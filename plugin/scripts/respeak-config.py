@@ -85,7 +85,7 @@ PROJECT_ONLY = (
     "version", "schema",
     "gate.enabled", "gate.include", "gate.exclude",
     "never_compress",
-    "style.banned_phrases", "style.replacements", "style.rules",
+    "style.banned_phrases", "style.replacements", "style.rules", "style.vocabulary",
 )
 PROJECT_KINDS = {"plugin", "project", "project-local", "env", "invocation"}
 CANONICAL_KINDS = ("plugin", "userconfig", "user", "project", "project-local", "invocation")
@@ -1177,6 +1177,8 @@ def parse_overrides(args):
         set_dotted(ov, "narrative.profile", args.profile)
     if getattr(args, "context", None):
         set_dotted(ov, "narrative.context_default", args.context)
+    if getattr(args, "vocabulary", None):
+        set_dotted(ov, "style.vocabulary", args.vocabulary)
     for item in getattr(args, "set", None) or []:
         if "=" not in item:
             raise SystemExit("respeak-config: --set expects key=value, got %r" % item)
@@ -1214,6 +1216,8 @@ def add_common(p):
     p.add_argument("--mode", choices=("eli5", "bluf", "technical"), default=None)
     p.add_argument("--profile", default=None)
     p.add_argument("--context", choices=("incident", "routine", "celebration"), default=None)
+    p.add_argument("--vocabulary", default=None, metavar="PATH",
+                   help="project vocabulary YAML (.agentik/vocabulary.yaml)")
     p.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     p.add_argument("--session", default=None, metavar="ID",
                    help="session id for agentik-session's resolved file "

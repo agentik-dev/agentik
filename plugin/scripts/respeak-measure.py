@@ -285,10 +285,25 @@ DEFAULT_ROW_CODE_PATTERN = (
 )
 
 
+NO_AUTO_VOCAB_VARS = ("RESPEAK_NO_AUTO_VOCAB", "AGENTIK_NO_AUTO_VOCAB")
+
+
+def _auto_vocab_disabled(env=None):
+    """Return True when either RESPEAK_NO_AUTO_VOCAB or AGENTIK_NO_AUTO_VOCAB
+    is set to a non-empty truthy value (e.g. '1')."""
+    env = os.environ if env is None else env
+    for var in NO_AUTO_VOCAB_VARS:
+        val = (env.get(var) or "").strip().lower()
+        if val and val not in ("0", "false", "no"):
+            return True
+    return False
+
+
 def discover_vocabulary(doc_path):
     """Walk up from doc_path's directory to the nearest git root looking for
-    .agentik/vocabulary.yaml. Returns None for stdin ('-') or when absent."""
-    if not doc_path or doc_path == "-" or os.environ.get("RESPEAK_NO_AUTO_VOCAB") == "1":
+    .agentik/vocabulary.yaml. Returns None for stdin ('-'), when absent, or
+    when disabled via RESPEAK_NO_AUTO_VOCAB or AGENTIK_NO_AUTO_VOCAB."""
+    if not doc_path or doc_path == "-" or _auto_vocab_disabled():
         return None
     cur = os.path.dirname(os.path.abspath(doc_path))
     while True:
@@ -794,7 +809,14 @@ def main():
                 raise SetupError("--baseline takes exactly one document")
             if args.baseline == "-" and args.docs[0] == "-":
                 raise SetupError("'-' (stdin) may be given once")
-        explicit_vocab = load_vocabulary(args.vocabulary) if args.vocabulary else None
+        vocab_opt = args.vocabulary
+        if not vocab_opt and config:
+            style_cfg = config.get("style") or {}
+            if isinstance(style_cfg, dict) and style_cfg.get("vocabulary"):
+                vocab_opt = style_cfg["vocabulary"]
+                if not isinstance(vocab_opt, str):
+                    raise SetupError("style.vocabulary must be a path string")
+        explicit_vocab = load_vocabulary(vocab_opt) if vocab_opt else None
         vocab_cache = {}
         results = []
         for doc in args.docs:
