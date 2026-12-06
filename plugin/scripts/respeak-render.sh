@@ -85,12 +85,23 @@ OUT=""
 CONTRACT=""
 MAX_ROUNDS=2
 RENDER_CMD="${RESPEAK_RENDER_CMD:-claude}"
-RENDER_MODEL="${RESPEAK_RENDER_MODEL:-claude-sonnet-5}"
+RUNNER="${RESPEAK_RUNNER:-}"
+if [ -z "$RUNNER" ]; then
+  case "$(basename "$RENDER_CMD")" in
+    agy) RUNNER="agy" ;;
+    *) RUNNER="claude" ;;
+  esac
+fi
+if [ "$RUNNER" = "agy" ]; then
+  RENDER_MODEL="${RESPEAK_RENDER_MODEL:-flash}"
+else
+  RENDER_MODEL="${RESPEAK_RENDER_MODEL:-claude-sonnet-5}"
+fi
 # The account failures (ADV10-3, ADV11-5): one extended regex, matched
 # without case. The relay's account stop owns the canonical pattern; this copy
 # holds until a re-sync brings it, and tests/test_render.sh pins each
 # measured phrasing so the two cannot drift silently.
-ACCOUNT_FAILURE_RE='usage limit|limit reached|rate_limit|/login|not logged in|invalid api key|credit balance|oauth token (has )?expired'
+ACCOUNT_FAILURE_RE='usage limit|limit reached|rate_limit|quota exceeded|resource_exhausted|/login|not logged in|invalid api key|credit balance|oauth token (has )?expired'
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -113,6 +124,7 @@ refuse() { echo "respeak-render: refusing: $*" >&2; exit 2; }
 if [ -n "${RESPEAK_RENDER_DEPTH:-}" ]; then
   refuse "RESPEAK_RENDER_DEPTH=$RESPEAK_RENDER_DEPTH is set (a render inside a render)"
 fi
+case "$RUNNER" in claude|agy) ;; *) refuse "RESPEAK_RUNNER must be 'claude' or 'agy', not '$RUNNER'" ;; esac
 case "$MAX_ROUNDS" in 1|2|3|4|5) ;; *) refuse "--max-rounds must be an integer from 1 to 5, not '$MAX_ROUNDS'" ;; esac
 MAX_TURNS="${RESPEAK_RENDER_MAX_TURNS:-8}"
 case "$MAX_TURNS" in ''|*[!0-9]*|0) refuse "RESPEAK_RENDER_MAX_TURNS must be a positive integer, not '$MAX_TURNS'" ;; esac
@@ -181,6 +193,12 @@ fi
 # --- 2. prompt: mode + resolved config + optional contract notes + source material ---
 prompt_body() {
   # writes the base prompt (mode + config + contract + source) to stdout
+  if [ "$RUNNER" = "agy" ]; then
+    echo "<system_instructions>"
+    cat "$SYSTEM_PROMPT"
+    echo "</system_instructions>"
+    echo
+  fi
   echo "Render the following source material as a respeak '$MODE' narrative."
   echo "Write only the rendered narrative, per your output contract — no preamble."
   echo
@@ -213,15 +231,30 @@ ADD_DIRS=("$PLUGIN_ROOT")
 run_agent() {
   # $1 = prompt file, $2 = destination for raw --output-format json.
   # In the background and waited on, so the TERM trap above can run.
-  RESPEAK_RENDER_DEPTH=1 bash "$SCRIPT_DIR/respeak-deadline.sh" "$WALL" "$RENDER_CMD" -p \
-    --model "$RENDER_MODEL" \
-    --tools Read Grep Glob \
-    --allowedTools Read Grep Glob \
-    --max-turns "$MAX_TURNS" \
-    --output-format json \
-    --system-prompt-file "$SYSTEM_PROMPT" \
-    --add-dir "${ADD_DIRS[@]}" \
-    < "$1" > "$2" &
+  if [ "$RUNNER" = "agy" ]; then
+    local agy_dirs=()
+    local d
+    for d in "${ADD_DIRS[@]}"; do
+      agy_dirs+=(--add-dir "$d")
+    done
+    RESPEAK_RENDER_DEPTH=1 bash "$SCRIPT_DIR/respeak-deadline.sh" "$WALL" "$RENDER_CMD" -p \
+      --model "$RENDER_MODEL" \
+      --mode plan \
+      --output-format json \
+      --print-timeout "${WALL}s" \
+      "${agy_dirs[@]}" \
+      < "$1" > "$2" &
+  else
+    RESPEAK_RENDER_DEPTH=1 bash "$SCRIPT_DIR/respeak-deadline.sh" "$WALL" "$RENDER_CMD" -p \
+      --model "$RENDER_MODEL" \
+      --tools Read Grep Glob \
+      --allowedTools Read Grep Glob \
+      --max-turns "$MAX_TURNS" \
+      --output-format json \
+      --system-prompt-file "$SYSTEM_PROMPT" \
+      --add-dir "${ADD_DIRS[@]}" \
+      < "$1" > "$2" &
+  fi
   runner_pid=$!
   wait "$runner_pid"
   local rc=$?
@@ -244,11 +277,16 @@ try:
         raise ValueError("not a JSON object")
 except ValueError as e:
     data, parse_error = None, e
-result = data.get("result", "") if data else ""
+result = data.get("result") if data else None
+if result is None and data is not None and "response" in data:
+    result = data.get("response", "")
 if not isinstance(result, str):
     result = ""
+agy_status = data.get("status") if data is not None else None
+agy_failed = agy_status is not None and str(agy_status).upper() != "SUCCESS"
 failed = status != "0" or (data is not None and (
-    data.get("is_error") is True or data.get("subtype", "success") != "success"))
+    data.get("is_error") is True or agy_failed or (
+        "response" not in data and data.get("subtype", "success") != "success")))
 if failed:
     try:
         err_lines = open(err_log, errors="replace").read().splitlines()

@@ -77,6 +77,7 @@ without it.
 """
 import argparse
 import bisect
+import fnmatch
 import json
 import os
 import re
@@ -276,6 +277,170 @@ def entry_flags(entry):
 
 
 SUGGESTIONS_FILE = "suggestions.yaml"
+VOCABULARY_REL = os.path.join(".agentik", "vocabulary.yaml")
+DEFAULT_ROW_CODE_PATTERN = (
+    r"(?<![vV./-])\b(?:(?:nm|al|hw|ux|nw|bs|lr|sc|ak|ar|dc|fk|rp|rw|sq|sr|sw|sd"
+    r"|pl|lg|ld|fl|hk|gs|rj|lk|ab|aw|rl|pd|ci|bl|da)[0-9]{1,3}[a-z0-9]*(?:-[a-z0-9-]+)?"
+    r"|[pkc][0-9]{1,3}[a-z]|r[0-9]{1,2}-[a-z0-9]+)\b"
+)
+
+
+def discover_vocabulary(doc_path):
+    """Walk up from doc_path's directory to the nearest git root looking for
+    .agentik/vocabulary.yaml. Returns None for stdin ('-') or when absent."""
+    if not doc_path or doc_path == "-" or os.environ.get("RESPEAK_NO_AUTO_VOCAB") == "1":
+        return None
+    cur = os.path.dirname(os.path.abspath(doc_path))
+    while True:
+        cand = os.path.join(cur, VOCABULARY_REL)
+        if os.path.isfile(cand):
+            return cand
+        if os.path.exists(os.path.join(cur, ".git")):
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def _check_str_list(val, where):
+    if val is None:
+        return []
+    if not isinstance(val, list) or any(not isinstance(x, str) or not x for x in val):
+        raise SetupError(f"{where}: must be a list of non-empty strings")
+    return val
+
+
+def load_vocabulary(path):
+    """Load and validate a project vocabulary YAML file."""
+    vocab = load_yaml(path)
+    if not isinstance(vocab, dict):
+        raise SetupError(f"{path}: vocabulary must be a YAML mapping")
+    unknown = set(vocab) - {"version", "domain", "rules", "preferred", "retired"}
+    if unknown:
+        raise SetupError(f"{path}: unknown top-level key(s): {', '.join(sorted(unknown))}")
+    rules = vocab.get("rules") or {}
+    if not isinstance(rules, dict):
+        raise SetupError(f"{path}: rules must be a mapping")
+    for bkey in ("no_coined_metaphors", "no_bare_row_codes_to_owner", "remarks_are_not_rules"):
+        if bkey in rules and not isinstance(rules[bkey], bool):
+            raise SetupError(f"{path}: rules.{bkey} must be true or false")
+    row_pat = rules.get("row_code_pattern", DEFAULT_ROW_CODE_PATTERN)
+    if not isinstance(row_pat, str) or not row_pat:
+        raise SetupError(f"{path}: rules.row_code_pattern must be a non-empty regex")
+    try:
+        re.compile(row_pat)
+    except re.error as exc:
+        raise SetupError(f"{path}: rules.row_code_pattern: {exc}")
+
+    entries = []
+    preferred = vocab.get("preferred") or []
+    if not isinstance(preferred, list):
+        raise SetupError(f"{path}: preferred must be a list")
+    for i, p in enumerate(preferred):
+        if not isinstance(p, dict) or not isinstance(p.get("term"), str) or not p["term"].strip():
+            raise SetupError(f"{path}: preferred[{i}] needs a non-empty 'term'")
+        term = p["term"].strip()
+        instead = _check_str_list(p.get("instead_of"), f"{path}: preferred[{i}].instead_of")
+        sev = p.get("severity", "warn")
+        if sev not in ("error", "warn"):
+            raise SetupError(f"{path}: preferred[{i}].severity must be error or warn")
+        excs = list(_check_str_list(p.get("exceptions"), f"{path}: preferred[{i}].exceptions"))
+        scopes = _check_str_list(p.get("scopes"), f"{path}: preferred[{i}].scopes")
+        cs = bool(p.get("case_sensitive", False))
+        flags = re.M if cs else re.I | re.M
+        for x in excs:
+            try:
+                re.compile(x, flags)
+            except re.error as exc:
+                raise SetupError(f"{path}: preferred[{i}] exception {x!r}: {exc}")
+        for bad in instead:
+            pat = (r"\b" + re.escape(bad) + r"\b"
+                   if re.match(r"^\w", bad) and re.search(r"\w$", bad)
+                   else re.escape(bad))
+            item_excs = list(excs)
+            if (bad in term) if cs else (bad.lower() in term.lower()):
+                item_excs.append(r"\b" + re.escape(term) + r"\b")
+            entries.append({
+                "pattern": pat,
+                "label": bad,
+                "severity": sev,
+                "fix": f"use '{term}'",
+                "exceptions": item_excs,
+                "scopes": scopes,
+                "case_sensitive": cs,
+            })
+
+    retired = vocab.get("retired") or []
+    if not isinstance(retired, list):
+        raise SetupError(f"{path}: retired must be a list")
+    for i, r in enumerate(retired):
+        if not isinstance(r, dict) or not (r.get("pattern") or r.get("phrase")):
+            raise SetupError(f"{path}: retired[{i}] needs 'pattern' or 'phrase'")
+        sev = r.get("severity", "error")
+        if sev not in ("error", "warn"):
+            raise SetupError(f"{path}: retired[{i}].severity must be error or warn")
+        excs = _check_str_list(r.get("exceptions"), f"{path}: retired[{i}].exceptions")
+        scopes = _check_str_list(r.get("scopes"), f"{path}: retired[{i}].scopes")
+        cs = bool(r.get("case_sensitive", False))
+        flags = re.M if cs else re.I | re.M
+        if r.get("pattern"):
+            try:
+                re.compile(r["pattern"], flags)
+            except re.error as exc:
+                raise SetupError(f"{path}: retired[{i}] pattern {r['pattern']!r}: {exc}")
+        for x in excs:
+            try:
+                re.compile(x, flags)
+            except re.error as exc:
+                raise SetupError(f"{path}: retired[{i}] exception {x!r}: {exc}")
+        entry = {
+            "severity": sev,
+            "fix": r.get("fix") or "",
+            "exceptions": excs,
+            "scopes": scopes,
+            "case_sensitive": cs,
+        }
+        if r.get("pattern"):
+            entry["pattern"] = r["pattern"]
+        else:
+            entry["phrase"] = r["phrase"]
+        entries.append(entry)
+
+    if rules.get("no_bare_row_codes_to_owner"):
+        entries.append({
+            "pattern": row_pat,
+            "label": "bare-row-code",
+            "severity": "error",
+            "fix": "describe the change in plain words and put any internal row id in backticks",
+            "exceptions": [],
+            "scopes": [],
+            "case_sensitive": True,
+        })
+    return entries
+
+
+def _scope_matches(scopes, doc_path) -> bool:
+    if not scopes:
+        return True
+    if not doc_path or doc_path == "-":
+        return False
+    norm = doc_path.replace(os.sep, "/")
+    base = os.path.basename(norm)
+    return any(fnmatch.fnmatchcase(norm, s) or fnmatch.fnmatchcase(base, s) for s in scopes)
+
+
+def corpus_with_vocabulary(corpus, vocab_entries, doc_path):
+    if not vocab_entries:
+        return corpus
+    active = [e for e in vocab_entries if _scope_matches(e.get("scopes"), doc_path)]
+    if not active:
+        return corpus
+    cats = dict(corpus["categories"])
+    existing = list((cats.get("project_vocabulary") or {}).get("entries") or [])
+    cats["project_vocabulary"] = {"entries": existing + active}
+    return dict(corpus, categories=cats)
 
 
 def validate_corpus(corpus, path, suggest_only=False):
@@ -386,9 +551,11 @@ def scan_doc(text: str, corpus, allow_regexes):
             bucket = "density" if e.get("tier") == "density" else e["severity"]
             hit = {
                 "category": cat,
-                "rule": e.get("pattern", e.get("phrase")),
+                "rule": e.get("label") or e.get("pattern", e.get("phrase")),
                 "count": count,
             }
+            if cat == "project_vocabulary" and e.get("fix"):
+                hit["fix"] = e["fix"]
             if bucket == "suggest":
                 hit["fix"] = e.get("fix") or ""
                 hit["hits"] = found
@@ -500,16 +667,17 @@ def apply_baseline(result, baseline_path, corpus, allow_regexes, max_sentence_wo
     result["budget_failures_introduced"] = sum(1 for b in result["budgets"].values() if b["worsened"])
 
 
-def measure(doc_path, corpus, config, max_sentence_words, baseline_path=None):
+def measure(doc_path, corpus, config, max_sentence_words, baseline_path=None, vocab_entries=None):
+    eff_corpus = corpus_with_vocabulary(corpus, vocab_entries, doc_path)
     text = strip_exempt(read_doc(doc_path))
     allow_regexes = get_allow(config)
     result = {"doc": "<stdin>" if doc_path == "-" else doc_path}
-    result.update(scan_text(text, corpus, allow_regexes, max_sentence_words))
+    result.update(scan_text(text, eff_corpus, allow_regexes, max_sentence_words))
     budgets = get_budgets(config)
     result["budgets"] = check_budgets(result, budgets)
     result["budget_failures"] = sum(1 for b in result["budgets"].values() if b["status"] == "FAIL")
     if baseline_path is not None:
-        apply_baseline(result, baseline_path, corpus, allow_regexes, max_sentence_words)
+        apply_baseline(result, baseline_path, eff_corpus, allow_regexes, max_sentence_words)
     return result
 
 
@@ -559,7 +727,8 @@ def print_result(result, max_sentence_words):
             tag = ""
             if "baseline" in result:
                 tag = f"  [new {h['introduced']}, pre-existing {min(h['count'], h['baseline'])}]"
-            print(f"  {h['count']:3d}  [{h['category']}] {h['rule']}{tag}")
+            fix = f" -> {h['fix']}" if h.get("category") == "project_vocabulary" and h.get("fix") else ""
+            print(f"  {h['count']:3d}  [{h['category']}] {h['rule']}{fix}{tag}")
     print_suggestions(result)
     print("budgets:")
     for name, b in result["budgets"].items():
@@ -589,6 +758,9 @@ def main():
     ap.add_argument("--baseline", default=None, metavar="PATH",
                     help="classify hits against this text; only hits beyond its per-rule "
                          "counts (and budgets that got worse) count for --fail-on")
+    ap.add_argument("--vocabulary", default=None, metavar="PATH",
+                    help="project vocabulary YAML (.agentik/vocabulary.yaml); discovered "
+                         "automatically when omitted for a file inside a repository")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -622,10 +794,19 @@ def main():
                 raise SetupError("--baseline takes exactly one document")
             if args.baseline == "-" and args.docs[0] == "-":
                 raise SetupError("'-' (stdin) may be given once")
+        explicit_vocab = load_vocabulary(args.vocabulary) if args.vocabulary else None
+        vocab_cache = {}
         results = []
         for doc in args.docs:
+            v_entries = explicit_vocab
+            if v_entries is None:
+                v_path = discover_vocabulary(doc)
+                if v_path:
+                    if v_path not in vocab_cache:
+                        vocab_cache[v_path] = load_vocabulary(v_path)
+                    v_entries = vocab_cache[v_path]
             results.append(measure(doc, corpus, config, args.max_sentence_words,
-                                   baseline_path=args.baseline))
+                                   baseline_path=args.baseline, vocab_entries=v_entries))
         if args.json:
             print(json.dumps(results, indent=1))
         else:

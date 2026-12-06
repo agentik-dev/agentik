@@ -65,7 +65,7 @@ The plugin needs no setup per project, and it ships no hooks: nothing runs until
 | `plugin/scripts/respeak-render.sh --mode M --source F --out F [--contract F]` | render with no session, for `make` targets; it measures and retries, exit 0 written, 1 still failing, 2 setup, 4 an account failure |
 | `plugin/scripts/respeak-verify-edit.py BEFORE AFTER` | prove an edit changed prose only: headings, links, fenced code, inline code and numbers byte-identical |
 | `plugin/scripts/respeak-check.sh [--verify REF] [FILE...]` | the style check from committed config, for a make target or CI; exit 0 clean, 1 a block, an error or a changed file, 2 setup |
-| `plugin/scripts/respeak-measure.py FILE --fail-on error` | the scanner: banned phrases, reword suggestions (listed, never counted), em-dash density, sentence length, in zero tokens |
+| `plugin/scripts/respeak-measure.py FILE [--vocabulary V] --fail-on error` | the scanner: banned phrases, project vocabulary, reword suggestions (listed, never counted), em-dash density, sentence length, in zero tokens |
 | `plugin/scripts/respeak-config.sh explain\|resolve\|gate\|validate` | show or check what the layers resolve to |
 
 ## Where the tone comes from
@@ -101,6 +101,7 @@ Each file runs alone in seconds:
 | File | What it pins |
 | --- | --- |
 | `tests/test_measure_gate.py` | the scanner and its budgets |
+| `tests/test_vocabulary.py` | the project vocabulary check and scoped rules |
 | `tests/test_corpus.py` | the shipped banned-phrase rules and reword suggestions |
 | `tests/test_verify_edit.py` | the prose-only proof |
 | `tests/test_config_layers.py` | the layers, the key policy, `never_compress` |
@@ -126,7 +127,7 @@ A confident wrong BLUF is worse than the raw transcript. `never_compress` and th
 
 ## Status
 
-Status: version `0.15.1`, rendered `2026-10-31`, `361` unittest cases and `6` bash suites.
+Status: version `0.16.0`, rendered `2026-12-05`, `367` unittest cases and `6` bash suites.
 
 | Surface | State |
 |---|---|
