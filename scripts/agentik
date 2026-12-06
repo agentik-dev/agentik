@@ -1,12 +1,11 @@
 #!/bin/sh
-# agentik: the front door to the agentik tools (agentik-r1 section 3, packets ak2 and sc13-door);
-# GUIDE.md section 10's rows `front door` and `exit codes` say what it does. It reads and
-# writes nothing and resolves no old name. POSIX sh.
-VERSION=0.3.1
+# agentik: the front door to the agentik tools (GUIDE.md section 10: `front door`, `exit codes`).
+# Reads and writes nothing, resolves no old name, prefers agentik-harness over agentik-suite. POSIX sh.
+VERSION=0.4.0
 LOWER=abcdefghijklmnopqrstuvwxyz
 UPPER=ABCDEFGHIJKLMNOPQRSTUVWXYZ
 USAGE="usage: agentik [<verb or tool> [args...]] | agentik help [<verb or tool>] | agentik --version"
-NEXT="next: git clone https://github.com/agentik-dev/agentik-commons && agentik-commons/setup"
+NEXT="next: git clone https://github.com/agentik-dev/agentik-harness && agentik-harness/setup"
 # The door's own folder, `./` before one that opens with `-`, so exec never reads it as an option.
 case $0 in -*/*) self=./${0%/*}/ ;; */*) self=${0%/*}/ ;; *) self= ;; esac
 
@@ -37,6 +36,7 @@ found() {
 	IFS=$oldifs
 	[ -n "$hit" ] || { [ -n "$self" ] && can "${self}agentik-$1"; }
 }
+plane() { found harness || found suite; }
 
 # target ARGS: the first word after the first that is no flag, in $t.
 target() {
@@ -46,13 +46,13 @@ target() {
 
 # back: NEXT is a clone's setup (`sh` one that cannot run), else the clone line or the folder's word.
 back() {
-	for r in agentik-commons/setup ./setup; do
-		[ "$r" = ./setup ] && [ "${PWD##*/}" != agentik-commons ] && continue
+	for r in agentik-harness/setup agentik-commons/setup ./setup; do
+		[ "$r" = ./setup ] && [ "${PWD##*/}" != agentik-harness ] && [ "${PWD##*/}" != agentik-commons ] && continue
 		[ -f "$r" ] && o=-x x= && { [ -x "$r" ] || { o=-f x='sh ' && [ "$r" != ./setup ]; }; } || continue
 		d=${PWD%/}/${r#./} NEXT="next: $x$r"
 		case $d in /*) plain "$d" / && [ $o "$d" ] && NEXT="next: $x$d" ;; esac; return
 	done
-	[ ! -d agentik-commons ] || NEXT="agentik: agentik-commons here has no setup, and stands in the way of a clone"
+	[ ! -d agentik-harness ] || NEXT="agentik: agentik-harness here has no setup, and stands in the way of a clone"
 }
 missing() {
 	back; printf '%s\n' "agentik: $1 is not installed, and neither is the agentik suite" "$NEXT" >&2
@@ -100,16 +100,16 @@ list() {
 	exit 0
 }
 
-[ $# -gt 0 ] || { found suite && exec "$hit"; list; }
+[ $# -gt 0 ] || { plane && exec "$hit"; list; }
 if [ "$1" = help ]; then
 	target "$@" && valid "$t" && found "$t" && exec "$hit" --help
-	found suite && exec "$hit" "$@"
+	plane && exec "$hit" "$@"
 	[ $# -gt 1 ] || list
 	[ $# -eq 2 ] && target "$@" || usage
 	set -- "$t"
 fi
 case $1 in -*) ;; *) valid "$1" && found "$1" && shift && exec "$hit" "$@" ;; esac
-found suite && exec "$hit" "$@"
+plane && exec "$hit" "$@"
 case $1 in
 --version) [ $# -eq 1 ] || usage; echo "agentik $VERSION (no suite installed)"; exit 0 ;;
 -h | --help) [ $# -eq 1 ] || usage; list ;;
