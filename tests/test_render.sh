@@ -363,7 +363,13 @@ else ok "...the retry's appended report holds no suggest block"; fi
 cat > "$work/bin/agy" <<'SH'
 #!/bin/bash
 echo "agy-args: $*" >> "$FAKE_LOG"
-prompt="$(cat)"
+prompt=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-p" ]; then prompt="$a"; fi
+  prev="$a"
+done
+[ -z "$prompt" ] && prompt="$(cat)"
 [ -n "${FAKE_PROMPTS:-}" ] && printf '=====AGY_PROMPT=====\n%s\n' "$prompt" >> "$FAKE_PROMPTS"
 case "${FAKE_MODE:-ok}" in
   quota) printf '%s\n' '{"status": "ERROR", "response": "Quota exceeded: resource_exhausted"}' ; exit 1 ;;
@@ -375,8 +381,8 @@ chmod +x "$work/bin/agy"
 FAKE_PROMPTS="$work/agy-prompts.txt" RESPEAK_RENDER_CMD="$work/bin/agy" \
   bash "$RENDER" --mode technical --source "$src" --out "$out" >/dev/null 2>&1; rc=$?
 check "render: agy runner succeeds and writes clean narrative (exit 0)" 0 "$rc"
-check_out "...passes --mode plan and --output-format json" '--mode plan --output-format json' "$(cat "$FAKE_LOG")"
-check_out "...inlines system_instructions on stdin" '<system_instructions>' "$(cat "$work/agy-prompts.txt")"
+check_out "...passes --mode plan and --output-format json" '--mode plan --disable-slash-commands --output-format json' "$(cat "$FAKE_LOG")"
+check_out "...inlines system_instructions in prompt" '<system_instructions>' "$(cat "$work/agy-prompts.txt")"
 rm -f "$out"
 err="$(FAKE_MODE=quota RESPEAK_RENDER_CMD="$work/bin/agy" bash "$RENDER" --mode technical --source "$src" --out "$out" 2>&1 >/dev/null)"; rc=$?
 check "render: agy quota error exits 4" 4 "$rc"

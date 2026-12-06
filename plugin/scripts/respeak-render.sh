@@ -84,17 +84,18 @@ SOURCE=""
 OUT=""
 CONTRACT=""
 MAX_ROUNDS=2
-RENDER_CMD="${RESPEAK_RENDER_CMD:-claude}"
 RUNNER="${RESPEAK_RUNNER:-}"
 if [ -z "$RUNNER" ]; then
-  case "$(basename "$RENDER_CMD")" in
+  case "$(basename "${RESPEAK_RENDER_CMD:-claude}")" in
     agy) RUNNER="agy" ;;
     *) RUNNER="claude" ;;
   esac
 fi
 if [ "$RUNNER" = "agy" ]; then
-  RENDER_MODEL="${RESPEAK_RENDER_MODEL:-flash}"
+  RENDER_CMD="${RESPEAK_RENDER_CMD:-agy}"
+  RENDER_MODEL="${RESPEAK_RENDER_MODEL:-gemini-4-neon-medium}"
 else
+  RENDER_CMD="${RESPEAK_RENDER_CMD:-claude}"
   RENDER_MODEL="${RESPEAK_RENDER_MODEL:-claude-sonnet-5}"
 fi
 # The account failures (ADV10-3, ADV11-5): one extended regex, matched
@@ -237,13 +238,16 @@ run_agent() {
     for d in "${ADD_DIRS[@]}"; do
       agy_dirs+=(--add-dir "$d")
     done
-    RESPEAK_RENDER_DEPTH=1 bash "$SCRIPT_DIR/respeak-deadline.sh" "$WALL" "$RENDER_CMD" -p \
+    local agy_prompt
+    agy_prompt="$(cat "$1")"
+    RESPEAK_RENDER_DEPTH=1 bash "$SCRIPT_DIR/respeak-deadline.sh" "$WALL" "$RENDER_CMD" \
       --model "$RENDER_MODEL" \
       --mode plan \
+      --disable-slash-commands \
       --output-format json \
       --print-timeout "${WALL}s" \
       "${agy_dirs[@]}" \
-      < "$1" > "$2" &
+      -p "$agy_prompt" </dev/null > "$2" &
   else
     RESPEAK_RENDER_DEPTH=1 bash "$SCRIPT_DIR/respeak-deadline.sh" "$WALL" "$RENDER_CMD" -p \
       --model "$RENDER_MODEL" \
