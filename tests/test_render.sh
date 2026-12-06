@@ -359,4 +359,33 @@ check_out "...the retry's report keeps the error hit" 'load-bearing' "$(printf '
 if printf '%s\n' "$retry" | grep -q '^suggest:\|held for: "'; then bad "...the retry's appended report holds no suggest block"
 else ok "...the retry's appended report holds no suggest block"; fi
 
+# --- ag1-vocabulary: RESPEAK_RUNNER=agy (auto-detected from agy command) -----
+cat > "$work/bin/agy" <<'SH'
+#!/bin/bash
+echo "agy-args: $*" >> "$FAKE_LOG"
+prompt=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-p" ]; then prompt="$a"; fi
+  prev="$a"
+done
+[ -z "$prompt" ] && prompt="$(cat)"
+[ -n "${FAKE_PROMPTS:-}" ] && printf '=====AGY_PROMPT=====\n%s\n' "$prompt" >> "$FAKE_PROMPTS"
+case "${FAKE_MODE:-ok}" in
+  quota) printf '%s\n' '{"status": "ERROR", "response": "Quota exceeded: resource_exhausted"}' ; exit 1 ;;
+  *) printf '%s\n' '{"conversation_id": "c1", "status": "SUCCESS", "response": "📣 respeak · technical\n# Fixture\n\nThe cache is warm.\n"}' ;;
+esac
+SH
+chmod +x "$work/bin/agy"
+: > "$FAKE_LOG"; : > "$work/agy-prompts.txt"; rm -f "$out"
+FAKE_PROMPTS="$work/agy-prompts.txt" RESPEAK_RENDER_CMD="$work/bin/agy" \
+  bash "$RENDER" --mode technical --source "$src" --out "$out" >/dev/null 2>&1; rc=$?
+check "render: agy runner succeeds and writes clean narrative (exit 0)" 0 "$rc"
+check_out "...passes --mode plan and --output-format json" '--mode plan --disable-slash-commands --output-format json' "$(cat "$FAKE_LOG")"
+check_out "...inlines system_instructions in prompt" '<system_instructions>' "$(cat "$work/agy-prompts.txt")"
+rm -f "$out"
+err="$(FAKE_MODE=quota RESPEAK_RENDER_CMD="$work/bin/agy" bash "$RENDER" --mode technical --source "$src" --out "$out" 2>&1 >/dev/null)"; rc=$?
+check "render: agy quota error exits 4" 4 "$rc"
+check_out "...with account failure message" 'respeak-render: account failure: Quota exceeded' "$err"
+
 echo; echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]
