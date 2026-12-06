@@ -10,6 +10,7 @@ import unittest
 
 HERE = os.path.dirname(__file__)
 MEASURE_PATH = os.path.join(HERE, "..", "plugin", "scripts", "respeak-measure.py")
+CONFIG_PATH = os.path.join(HERE, "..", "plugin", "scripts", "respeak-config.py")
 
 _spec = importlib.util.spec_from_file_location("respeak_measure_vocab", MEASURE_PATH)
 assert _spec is not None and _spec.loader is not None
@@ -19,6 +20,8 @@ _spec.loader.exec_module(rm)
 
 def run_measure(args, env=None):
     merged = dict(os.environ)
+    merged.pop("RESPEAK_NO_AUTO_VOCAB", None)
+    merged.pop("AGENTIK_NO_AUTO_VOCAB", None)
     if env:
         merged.update(env)
     return subprocess.run(
@@ -141,6 +144,67 @@ class TestVocabulary(unittest.TestCase):
         doc = self._doc("ok.md", "Clean sentence here.\n")
         r = run_measure([doc, "--vocabulary", bad_vocab, "--fail-on", "error"])
         self.assertEqual(r.returncode, 2)
+
+    def _make_repo_with_vocab(self):
+        repo = os.path.join(self.tmp, "envrepo")
+        os.makedirs(os.path.join(repo, ".git"), exist_ok=True)
+        os.makedirs(os.path.join(repo, ".agentik"), exist_ok=True)
+        shutil.copy(self.vocab_path, os.path.join(repo, ".agentik", "vocabulary.yaml"))
+        doc = os.path.join(repo, "notes.md")
+        with open(doc, "w", encoding="utf-8") as fh:
+            fh.write("The workflow window is open.\n")
+        return doc
+
+    def test_respeak_no_auto_vocab_env_disables_discovery(self):
+        doc = self._make_repo_with_vocab()
+        r_on = run_measure([doc, "--fail-on", "error"])
+        self.assertEqual(r_on.returncode, 1, r_on.stdout + r_on.stderr)
+
+        r_off = run_measure([doc, "--fail-on", "error"], env={"RESPEAK_NO_AUTO_VOCAB": "1"})
+        self.assertEqual(r_off.returncode, 0, r_off.stdout + r_off.stderr)
+
+        r_zero = run_measure([doc, "--fail-on", "error"], env={"RESPEAK_NO_AUTO_VOCAB": "0"})
+        self.assertEqual(r_zero.returncode, 1, r_zero.stdout + r_zero.stderr)
+
+        # Explicit --vocabulary still applies when auto-discovery is disabled
+        r_explicit = run_measure(
+            [doc, "--vocabulary", self.vocab_path, "--fail-on", "error"],
+            env={"RESPEAK_NO_AUTO_VOCAB": "1"},
+        )
+        self.assertEqual(r_explicit.returncode, 1, r_explicit.stdout + r_explicit.stderr)
+
+    def test_agentik_no_auto_vocab_env_disables_discovery(self):
+        doc = self._make_repo_with_vocab()
+        r_off = run_measure([doc, "--fail-on", "error"], env={"AGENTIK_NO_AUTO_VOCAB": "1"})
+        self.assertEqual(r_off.returncode, 0, r_off.stdout + r_off.stderr)
+
+        r_zero = run_measure([doc, "--fail-on", "error"], env={"AGENTIK_NO_AUTO_VOCAB": "0"})
+        self.assertEqual(r_zero.returncode, 1, r_zero.stdout + r_zero.stderr)
+
+        r_explicit = run_measure(
+            [doc, "--vocabulary", self.vocab_path, "--fail-on", "error"],
+            env={"AGENTIK_NO_AUTO_VOCAB": "1"},
+        )
+        self.assertEqual(r_explicit.returncode, 1, r_explicit.stdout + r_explicit.stderr)
+
+    def test_config_vocabulary_flag_flows_to_measure(self):
+        doc = self._doc("plain.md", "The workflow window is open.\n")
+        cfg_out = os.path.join(self.tmp, "resolved.yaml")
+        rc = subprocess.run(
+            [
+                sys.executable, CONFIG_PATH, "resolve",
+                "--for", doc, "--vocabulary", self.vocab_path,
+                "--format", "yaml", "--out", cfg_out,
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(rc.returncode, 0, rc.stdout + rc.stderr)
+        r = run_measure(
+            [doc, "--config", cfg_out, "--fail-on", "error"],
+            env={"AGENTIK_NO_AUTO_VOCAB": "1"},
+        )
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("[project_vocabulary]", r.stdout)
 
 
 if __name__ == "__main__":
