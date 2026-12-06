@@ -279,7 +279,7 @@ def entry_flags(entry):
 SUGGESTIONS_FILE = "suggestions.yaml"
 VOCABULARY_REL = os.path.join(".agentik", "vocabulary.yaml")
 DEFAULT_ROW_CODE_PATTERN = (
-    r"(?<![vV./-])\b(?:(?:nm|al|hw|ux|nw|bs|lr|sc|ak|ar|dc|fk|rp|rw|sq|sr|sw|sd"
+    r"(?<![vV./-])\b(?!k8s\b|p2p\b|c2c\b)(?:(?:nm|al|hw|ux|nw|bs|lr|sc|ak|ar|dc|fk|rp|rw|sq|sr|sw|sd"
     r"|pl|lg|ld|fl|hk|gs|rj|lk|ab|aw|rl|pd|ci|bl|da)[0-9]{1,3}[a-z0-9]*(?:-[a-z0-9-]+)?"
     r"|[pkc][0-9]{1,3}[a-z]|r[0-9]{1,2}-[a-z0-9]+)\b"
 )
