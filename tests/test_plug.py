@@ -486,7 +486,7 @@ class Doctor(Case):
                          ["python", "claude", "marketplace", "plugin", "provider", "config"])
         for c in obj["checks"]:
             self.assertEqual(set(c) >= {"name", "status", "detail", "remedy"}, True, c)
-            self.assertIn(c["status"], ("ok", "note", "warn", "fail"))
+            self.assertIn(c["status"], ("ok", "note", "warn", "fail", "unknown"))
         status = {c["name"]: c["status"] for c in obj["checks"]}
         self.assertEqual(status["python"], "ok")
         self.assertEqual(status["marketplace"], "ok")
@@ -524,9 +524,9 @@ class Doctor(Case):
 
     def test_doctor_text_from_a_forks_install_prints_its_id(self):
         path = self.box.stub(plugins=FORK_PLUGINS)
-        p = self.box.run("doctor", PATH=path)
+        p = self.box.run("doctor", "--all", PATH=path)
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertTrue(p.stdout.decode().splitlines()[3].startswith("plugin: respeak@acme-tools 0.12.6-acme.1, "))
+        self.assertIn("respeak@acme-tools 0.12.6-acme.1, ", p.stdout.decode())
 
     def test_doctor_text_is_the_scripts(self):
         path = self.box.stub()
@@ -535,7 +535,7 @@ class Doctor(Case):
                                 capture_output=True, timeout=30)
         self.assertEqual(mine.returncode, theirs.returncode)
         self.assertEqual(mine.stdout, theirs.stdout)
-        self.assertEqual(len(mine.stdout.decode().splitlines()), 6)
+        self.assertIn("agentik-respeak doctor", mine.stdout.decode())
 
 
 class Writes(Case):
@@ -607,7 +607,7 @@ class WritesUnpinned(unittest.TestCase):
                "XDG_DATA_HOME": os.path.join(home, ".local", "share")}
         p = subprocess.run([LAUNCHER] + words, cwd=proj, env=env, stdin=subprocess.DEVNULL,
                            capture_output=True, timeout=60)
-        self.assertIn(p.returncode, (0, 1, 2), (words, p.stderr))
+        self.assertIn(p.returncode, (0, 1, 2, 3), (words, p.stderr))
         if "--json" in words:
             self.assertIn("schema", json.loads(p.stdout.decode("utf-8")), words)
         keep = os.path.join(cache, "agentik")

@@ -9,7 +9,14 @@ set -u
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 . "$script_dir/respeak-python.sh"
 if [ -z "$RESPEAK_PY" ]; then
-  echo "respeak-config: no python3 with PyYAML found (tried python3, /usr/bin/python3, brew pythons); set RESPEAK_PYTHON=/path/to/python3 or install PyYAML" >&2
+  py_std="${RESPEAK_PY_STD:-}"
+  if [ -n "$py_std" ]; then
+    "$py_std" -B "$script_dir/respeak_term.py" refuse "respeak-config" \
+      "no python3 with PyYAML found (tried python3, /usr/bin/python3, brew pythons)" \
+      "python3 -m pip install pyyaml"
+  else
+    echo "x respeak-config  no python3 with PyYAML found; set RESPEAK_PYTHON=/path/to/python3 or install PyYAML" >&2
+  fi
   exit 2
 fi
 exec "$RESPEAK_PY" "$script_dir/respeak-config.py" "$@"

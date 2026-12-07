@@ -25,6 +25,12 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from agentik_term import term  # noqa: E402
+import respeak_term  # noqa: E402
+
 RESOLVER = os.path.join(HERE, "respeak-config.py")
 DOCTOR = os.path.join(HERE, "respeak-doctor.sh")
 TOOL = "respeak"
@@ -166,13 +172,20 @@ PLAIN = re.compile(r"[A-Za-z][A-Za-z0-9_./-]*")
 YAML_WORDS = {"true", "false", "null", "yes", "no", "on", "off", "y", "n"}
 
 
-def emit(obj):
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+_ACTIVE_TERM = None
 
 
-def error(schema, code, message, remedy=None):
+def emit(obj, t=None):
+    target = t or _ACTIVE_TERM
+    if target is not None:
+        target.json(obj)
+    else:
+        sys.stdout.write(json.dumps(term._cleaned(obj), ensure_ascii=False) + "\n")
+
+
+def error(schema, code, message, remedy=None, t=None):
     emit({"schema": schema, "ok": False, "tool": TOOL,
-          "error": {"code": code, "message": message, "remedy": remedy}})
+          "error": {"code": code, "message": message, "remedy": remedy}}, t=t)
     return 2
 
 
@@ -565,89 +578,182 @@ def config_main(key):
 # doctor --json
 # --------------------------------------------------------------------------
 
-def check(line, folder=None):
+def check(line, folder=None, raw_detail=False):
     name, _, detail = line.partition(":")
     name, detail = name.strip(), detail.strip()
     status, remedy, source = "ok", None, None
     if name == "python" and ("pyyaml=no" in detail or detail.startswith("missing")):
         status, remedy = "fail", "python3 -m pip install pyyaml"
-    elif name == "claude" and detail == "missing":
-        status = "warn"
-    elif name == "marketplace" and (detail == "none" or "; old" in detail):
-        status, remedy = "warn", MARKET_REMEDY
-    elif name == "plugin" and (detail.startswith("not installed") or "; old id" in detail):
-        status, remedy = "warn", PLUGIN_REMEDY
-    elif name == "plugin" and detail.split(" ", 1)[0] != SUITE_ID:
-        # The script found this id by its install folder alone: the detail keeps the release
-        # number and the manifest's version; the id, its marketplace, the folder and the full
-        # version stand under `source`.
-        pid, _, rest = detail.partition(" ")
-        version, _, manifest = rest.partition(", ")
-        m = re.match(r"\d+(?:\.\d+)*", version)
-        detail = "installed from another source %s%s" % (m.group(0) if m else "unknown",
-                                                         ", " + manifest if manifest else "")
-        source = {"id": pid, "marketplace": pid.partition("@")[2], "folder": folder,
-                  "version": version}
-    elif name == "provider" and (detail == "none" or detail.startswith("unknown")):
-        status = "note"
-    elif name == "config":
-        m = re.match(r"(\d+) unknown", detail)
-        if m and int(m.group(1)) > 0:
-            status, remedy = "warn", "agentik respeak config explain"
+    elif name == "claude":
+        if detail == "missing":
+            status = "warn"
+        elif detail.startswith(("unknown", "unchecked")):
+            status, remedy = "unknown", "claude --version"
+    elif name == "marketplace":
+        if detail.startswith("unchecked"):
+            status = "unknown"
         elif detail.startswith("unknown"):
+            status, remedy = "unknown", "claude plugin marketplace list --json"
+        elif detail == "none" or "; old" in detail:
+            status, remedy = "warn", MARKET_REMEDY
+    elif name == "plugin":
+        if detail.startswith("unchecked"):
+            status = "unknown"
+        elif detail.startswith("unknown"):
+            status, remedy = "unknown", "claude plugin list --json"
+        elif detail.startswith("not installed") or "; old id" in detail:
+            status, remedy = "warn", PLUGIN_REMEDY
+        elif detail.split(" ", 1)[0] != SUITE_ID:
+            # The script found this id by its install folder alone: the detail keeps the release
+            # number and the manifest's version; the id, its marketplace, the folder and the full
+            # version stand under `source`.
+            pid, _, rest = detail.partition(" ")
+            version, _, manifest = rest.partition(", ")
+            m = re.match(r"\d+(?:\.\d+)*", version)
+            if not raw_detail:
+                detail = "installed from another source %s%s" % (m.group(0) if m else "unknown",
+                                                                 ", " + manifest if manifest else "")
+            source = {"id": pid, "marketplace": pid.partition("@")[2], "folder": folder,
+                      "version": version}
+    elif name == "provider":
+        if detail == "none":
             status = "note"
+        elif detail.startswith(("unknown", "unchecked")):
+            status = "unknown"
+            if "no PyYAML" not in detail and "no python3" not in detail:
+                remedy = "agentik-respeak config explain"
+    elif name == "config":
+        if detail.startswith(("unknown", "unchecked")):
+            status = "unknown"
+        else:
+            m = re.match(r"(\d+) unknown", detail)
+            m_err = re.match(r"(\d+) unreadable", detail)
+            if m_err and int(m_err.group(1)) > 0:
+                status, remedy = "fail", "agentik-respeak config validate"
+            elif m and int(m.group(1)) > 0:
+                status, remedy = "warn", "agentik respeak config explain"
     out = {"name": name, "status": status, "detail": detail, "remedy": remedy}
-    if source is not None:
+    if source is not None and not raw_detail:
         out["source"] = source
     return out
 
 
-def doctor_main():
-    env = dict(os.environ)
+def _probe_doctor(env):
     prefix = getattr(sys, "pycache_prefix", None)
     if prefix and not env.get("PYTHONPYCACHEPREFIX"):
         env["PYTHONPYCACHEPREFIX"] = prefix   # the script's own pythons write no bytecode beside it
+    return subprocess.run(["bash", DOCTOR, "--probe"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=env, timeout=20)
+
+
+def doctor_main(t=None):
+    env = dict(os.environ)
     try:
-        p = subprocess.run(["bash", DOCTOR], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, env=env, timeout=20)
+        p = _probe_doctor(env)
     except subprocess.TimeoutExpired:
-        return error("agentik.doctor/1", "timeout", "respeak-doctor.sh did not end inside 20 s")
+        return error("agentik.doctor/1", "timeout", "respeak-doctor.sh did not end inside 20 s", t=t)
     folder = env.get("CLAUDE_PLUGIN_ROOT") or ROOT   # the script's own `root`
     checks = [check(l, folder) for l in p.stdout.decode("utf-8", "replace").splitlines() if l.strip()]
+    rc = term.grade_exit(checks)
     emit({"schema": "agentik.doctor/1", "ok": True, "tool": TOOL,
           "failed": sum(1 for c in checks if c["status"] == "fail"),
           "warned": sum(1 for c in checks if c["status"] == "warn"),
-          "checks": checks})
-    return p.returncode
+          "unknown": sum(1 for c in checks if c["status"] == "unknown"),
+          "checks": checks}, t=t)
+    return rc
+
+
+def doctor_reading_main(rest, flags):
+    all_rows = "--all" in rest
+    unknown_args = [a for a in rest if a != "--all"]
+    if unknown_args:
+        t = respeak_term.make_term(flags)
+        return respeak_term.refuse(t, "doctor", "unknown arguments: %s" % " ".join(unknown_args),
+                                   fix="agentik-respeak doctor --help")
+    folder = os.environ.get("CLAUDE_PLUGIN_ROOT") or ROOT
+    raw = sys.stdin.read().splitlines()
+    checks = [check(l, folder, raw_detail=True) for l in raw if l.strip()]
+    return respeak_term.render_doctor_reading(checks, all_rows=all_rows, flags=flags)
 
 
 # --------------------------------------------------------------------------
 # words
 # --------------------------------------------------------------------------
 
-def usage(line):
+def usage(line, t=None):
+    target = t or _ACTIVE_TERM
+    if target is not None:
+        return respeak_term.refuse(target, "agentik-respeak", line, fix="agentik-respeak --help", exit_code=2)
     sys.stderr.write("agentik-respeak: %s\n" % line)
     return 2
 
 
+def help_text():
+    lines = ["agentik-respeak: respeak's command for the agentik suite.", ""]
+    lines.append("commands:")
+    lines.extend([
+        "  describe --json                 Print what the tool is, what it needs and what it reads, as JSON.",
+        "  describe config --json [KEY]    Print each setting, its value and the file and line that set it.",
+        "  doctor [--all] [--json]         Check the tool and what it needs.",
+        "  config <explain|resolve|gate|validate> ...",
+        "                                  Explain, resolve, gate or validate the layered configuration.",
+        "  version, --version              Print the name and the plugin's version.",
+        "  help, --help, -h                Print this help.",
+        "",
+        "global:",
+        "  --plain                         Emit plain text with zero escapes",
+        "  --color                         Force color escapes",
+        "  --no-color                      Disable color escapes",
+        "  --ascii                         Use 1-column ASCII marks",
+        "  --accessible                    Screen-reader mode (no live redraw)",
+        "  --no-input                      Non-interactive mode",
+        "  --json                          Emit clean UTF-8 JSON on stdout",
+    ])
+    return "\n".join(lines)
+
+
 def main(argv):
-    if argv[:1] == ["describe"]:
-        rest = argv[1:]
-        if rest == ["--json"]:
-            emit(describe())
+    global _ACTIVE_TERM
+    flags, rest, err_rc = respeak_term.parse_flags(argv, tool_label="agentik-respeak",
+                                                   help_cmd="agentik-respeak --help")
+    if err_rc is not None:
+        return err_rc
+    t = respeak_term.make_term(flags)
+    _ACTIVE_TERM = t
+
+    if rest in (["--version"], ["version"]):
+        t.verbatim("agentik-respeak %s" % manifest_version())
+        return 0
+    if rest in (["--help"], ["-h"], ["help"]):
+        t.help_page(help_text(), version=manifest_version(), tool_name="agentik-respeak")
+        return 0
+    if rest == ["doctor-reading"] or (rest[:1] == ["doctor-reading"]):
+        return doctor_reading_main(rest[1:], flags)
+    if rest[:1] == ["describe"]:
+        sub = rest[1:]
+        if not sub and flags["json_mode"]:
+            emit(describe(), t=t)
             return 0
-        if rest[:1] == ["config"]:
-            words = rest[1:]
-            if "--json" not in words:
-                return usage("the config read is describe config --json [KEY]")
-            words.remove("--json")
+        if sub == ["config"]:
+            if not flags["json_mode"]:
+                return usage("the config read is describe config --json [KEY]", t=t)
+            return config_main(None)
+        if sub[:1] == ["config"]:
+            words = sub[1:]
+            if not flags["json_mode"] and "--json" not in words:
+                return usage("the config read is describe config --json [KEY]", t=t)
+            words = [w for w in words if w != "--json"]
             if len(words) > 1 or any(w.startswith("-") for w in words):
-                return usage("the config read is describe config --json [KEY]")
+                return usage("the config read is describe config --json [KEY]", t=t)
             return config_main(words[0] if words else None)
-        return usage("describe takes one form: describe --json, or describe config --json [KEY]")
-    if argv == ["doctor", "--json"]:
-        return doctor_main()
-    return usage("unknown words %r; see agentik-respeak --help" % " ".join(argv))
+        return usage("describe takes one form: describe --json, or describe config --json [KEY]", t=t)
+    if rest == ["doctor"]:
+        if flags["json_mode"]:
+            return doctor_main(t=t)
+        return usage("use agentik-respeak doctor or doctor --json", t=t)
+    if not rest:
+        return usage("missing verb; see agentik-respeak --help", t=t)
+    return usage("unknown words %r; see agentik-respeak --help" % " ".join(rest), t=t)
 
 
 if __name__ == "__main__":
