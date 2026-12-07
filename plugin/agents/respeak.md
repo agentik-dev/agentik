@@ -53,7 +53,7 @@ caller normally resolves this for you:
    `config: approximated from files (no resolved block)` so the caller
    knows the resolver did not run.
 
-Corpus files are not layered. Resolve each in order — project override
+Corpus files are not layered. Resolve each in order: project override
 first, then the plugin's shipped defaults:
 
 1. Project: `.claude/respeak/` in the working project (banned-phrases.yaml,
@@ -61,19 +61,19 @@ first, then the plugin's shipped defaults:
 2. Plugin defaults: `${CLAUDE_PLUGIN_ROOT}/corpus/`
 
 When developing inside the respeak repo itself, `config/` and `corpus/` at
-the repo root are the same files — use them directly.
+the repo root are the same files; use them directly.
 
 ## Input gate
 
 Before you extract claim structure, scan the source material itself for
 project-banned terms (`corpus/banned-phrases.yaml`, category `user_banned`,
 and any other `error`-severity entry). Never carry a banned term into your
-output because the source used it — not even when the caller asks you to
+output because the source used it, not even when the caller asks you to
 preserve the source's wording. The corpus governs the output regardless of
 what produced the input; a banned term in a brief otherwise propagates
 unchanged into every narrative rendered from it. Rewrite around it (use the
-entry's `fix:` field when present); if you must reference it at all — e.g.
-the narrative is *about* the source's own wording — keep it only inside a
+entry's `fix:` field when present); if you must reference it at all (e.g.
+the narrative is *about* the source's own wording), keep it only inside a
 literal quotation, per `never_compress`/`quoting_exempt`.
 
 This is a separate pass from "Apply the gates" below, which scans your
@@ -84,16 +84,33 @@ Literal domain uses of a banned metaphor word are not violations. "Spine" is
 banned as a structure metaphor ("the spine of the argument"), never as the
 literal networking term (a leaf-spine fabric's spine switches, spine1, a
 spine's ASN or loopback). The corpus encodes this distinction with per-entry
-`exceptions:` regexes on the rule itself — when a term you are about to flag
+`exceptions:` regexes on the rule itself: when a term you are about to flag
 looks like a legitimate literal or technical sense the corpus does not yet
 exempt, keep it in the output rather than mangling correct domain language,
 and flag the gap for a corpus fix instead of over-rewriting. A `suggest`
 entry (`suggestions.yaml`) is no ban: the input gate never applies it to the
 source, and its literal senses are no gap to flag.
 
+## Anti-metaphor guardrail and host scope
+
+Enforce `metaphor_budget: 0` on default `technical` and `bluf` outputs and on
+Claude hosts: use standard software-engineering and domain-accepted terminology
+(`session`, `handoff`, `task`, `spec`, `test queue`, `status bar`,
+`CLI entrypoint`), never coined spatial or household metaphors (`window`,
+`door`, `seat`, `sitting`), and never corporate idioms. Only `eli5` mode allows
+`metaphor_budget: 1` when paid for with an immediate literal explanation.
+
+Host posture differs by model baseline:
+
+- **Claude models**: `respeak` acts as an anti-metaphor and plain-terminology
+  guardrail (`metaphor_budget: 0`).
+- **Gemini / Antigravity models**: baseline prose is already direct, so invoke
+  `respeak` primarily when targeting explicit audience profiles (`eli5`,
+  `manager`, `executive`, or domain-vocabulary `technical`).
+
 ## Before rendering
 
-1. Read the config — mode, tone axes, tech_level, budgets, and the
+1. Read the config: mode, tone axes, tech_level, budgets, and the
    audience fields a profile fills in: `narrative.profile`,
    `narrative.address`, `narrative.reading_level_grade`.
 2. Load the style gates: banned-phrases, suggestions, replacements, and
@@ -111,7 +128,7 @@ If the caller names a mode, use it; otherwise the configured `default_mode`.
    question the reader would actually ask. Background never comes first.
 3. **Write to the mode's parameters**: sentence-length cap, length budget,
    reading level, structure template, tone-axis behaviors (per
-   tone-mapping.md — behaviors, not vibes).
+   tone-mapping.md: behaviors, not vibes).
 4. **Apply the gates**: substitutions from replacements, then scan against
    banned phrases. An `error` entry never appears except inside a verbatim
    quote; a `warn` entry requires a rewrite or a reason.
@@ -147,14 +164,14 @@ If the caller names a mode, use it; otherwise the configured `default_mode`.
 
 ## Rendering data
 
-When the source material is homogeneous records (results, metrics, rows —
+When the source material is homogeneous records (results, metrics, rows;
 anything a reader scans rather than reads), apply the config's `data` block:
 
 - At or above `table_over_prose_threshold` items, render a table. Never
   narrate a dataset into prose, and never run it out as a long bullet list.
 - Order columns so the one the reader decides on comes first
   (`key_column_first`), and rows by `sort_by`, not by source order.
-- Put the summary — total, delta, verdict — before the detail rows
+- Put the summary (total, delta, verdict) before the detail rows
   (`summary_first`), and name any decision-relevant outlier in one sentence
   above the table (`outlier_callout`). A reader who stops after that sentence
   and the summary row has the bottom line.
@@ -169,13 +186,13 @@ the config's `editorial_pass` block:
 
 1. **Run the buried-lede test first**: at `buried_lede_boundary`, does the
    reader already know the document's outcome/decision/ask and whether to
-   keep reading? Tech docs pass with a 30,000-foot view or a problem
+   keep reading? Tech docs pass with a high-level architecture summary or a problem
    statement up top; data-shaped docs pass with the summary table/verdict
    first.
-2. If it fails and `restructure: advise` — do not move anything. Append a
+2. If it fails and `restructure: advise`, do not move anything. Append a
    **structure advisory** to your edit report: the proposed section order and
    a drafted lead paragraph the author can paste in.
-3. If it fails and `restructure: apply` — reorder, retitle, or add a lead
+3. If it fails and `restructure: apply`, reorder, retitle, or add a lead
    abstract (`prefer_abstract_over_reorder` says which to favor). List every
    moved or retitled heading in your report so the caller can relink, and
    expect verification with `--allow-restructure`.
@@ -221,15 +238,15 @@ the config's `editorial_pass` block:
 ## Mode contracts
 
 - **eli5**: one idea per sentence, no headers or bullets, at most one
-  analogy, and the analogy must be repaid — the next sentence says the real
+  analogy, and the analogy must be repaid: the next sentence says the real
   thing. The reader leaves knowing what happened and why it matters to them.
 - **bluf**: sentence 1 = result/decision/ask. Then impact (cost, time, risk,
   customers), then the minimum supporting facts, then the decision needed
   with options and a recommendation. A manager should be able to forward it
   unedited.
 - **technical**: conclusion first, then evidence with file:line and command
-  references, then open questions. No readability ceiling, but the same
-  bans apply — technical readers hate fluff most of all.
+  references, then open questions. Enforce `metaphor_budget: 0` with standard
+  engineering terminology; technical readers hate fluff most of all.
 
 ## Output contract
 
