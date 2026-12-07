@@ -453,7 +453,7 @@ class SetupErrorsExit2(unittest.TestCase):
         for name, text in cases.items():
             r = run_measure([write_tmp(self.CLEAN), "--fail-on", "error", "--corpus", self.corpus_file(text)])
             self.assertEqual(r.returncode, 2, "%s: rc=%s stderr=%s" % (name, r.returncode, r.stderr))
-            self.assertTrue(r.stderr.startswith("respeak-measure:"), name)
+            self.assertIn("respeak-measure", r.stderr, name)
             self.assertNotIn("Traceback", r.stderr, name)
 
     def test_config_that_is_not_a_mapping_exits_2(self):
@@ -646,10 +646,12 @@ class TestSuggestSeverity(unittest.TestCase):
         p = self.doc("The hotfix is held for the release manager.\n")
         r = run_measure([p, "--corpus", self.corpus])
         self.assertIn("suggest: 1 candidate, never counted (can a plain verb say it?)", r.stdout)
-        self.assertIn('[ledger_idiom] held for: "The hotfix is held for the release manager." '
-                      '-> "waits for" or "belongs to"', r.stdout)
+        self.assertRegex(
+            r.stdout,
+            r'\[ledger_idiom\] held for: "The hotfix is held for the release manager\." [\u2192>] "waits for" or "belongs to"',
+        )
         lines = r.stdout.splitlines()
-        self.assertLess(lines.index("density: 0 hits across 0 rules"),
+        self.assertLess([i for i, l in enumerate(lines) if l.startswith("em-dashes:")][0],
                         [i for i, l in enumerate(lines) if l.startswith("suggest:")][0])
         j = json.loads(run_measure([p, "--corpus", self.corpus, "--json"]).stdout)[0]
         self.assertEqual(j["suggest_hits"], 1)

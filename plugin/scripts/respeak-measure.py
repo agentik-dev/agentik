@@ -14,12 +14,12 @@ and blockquotes are exempt (config style.quoting_exempt), and so are HTML
 comments (`<!-- ... -->`): nothing inside one reaches the rendered page, so
 a vendored banner must not spend the document's em-dash or phrase budget.
 URLs (bare, autolinked, or the target of an inline link) are dropped before
-anything is counted — an address is a target, not a word.
-Zero API tokens — pure local scan, no network.
+anything is counted: an address is a target, not a word.
+Zero API tokens: pure local scan, no network.
 
 --fail-on {none,error,warn} (default none): exit 1 if any document trips a
 hit (or, for warn, a budget failure) at or above that severity; exit 0
-otherwise. `none` never fails — this keeps the pre-enforcement behavior for
+otherwise. `none` never fails: this keeps the pre-enforcement behavior for
 callers that only want the report. Exit 2 is reserved for usage/IO errors
 (bad doc path, unreadable corpus/config).
 
@@ -32,11 +32,11 @@ the file and pass the result:
     respeak-config.sh resolve --for <file> --launch-dir <project> \
                               --format yaml --out <path>
 
-  * `style.budgets` — checked against the measured stats and reported
+  * `style.budgets` - checked against the measured stats and reported
     PASS/FAIL (see BUDGET_DEFAULTS below for the keys and defaults used when
     a key is absent from the config); a FAIL counts as a warn-level hit for
     --fail-on.
-  * `gate.allow` — a list of regexes; any corpus rule whose defining
+  * `gate.allow` - a list of regexes; any corpus rule whose defining
     `pattern`/`phrase` matches one of them is skipped entirely for this run.
     This is the per-project escape hatch for a domain term the corpus
     mis-flags (e.g. a networking-heavy project silencing a rule the shared
@@ -52,7 +52,7 @@ the file and pass the result:
   exactly one document.
 
 Per-entry `exceptions:` (list of regexes, already in the corpus) exempt a
-hit whose surrounding sentence also matches one of the entry's exceptions —
+hit whose surrounding sentence also matches one of the entry's exceptions:
 this is what lets "the spine switch" pass while "the spine of the argument"
 still flags the project-banned metaphor.
 
@@ -83,10 +83,24 @@ import os
 import re
 import sys
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from agentik_term import term  # noqa: E402
+import respeak_term  # noqa: E402
+
 try:
     import yaml
 except ImportError:
-    sys.exit("respeak-measure: pyyaml required (pip install pyyaml)")
+    t = respeak_term.make_term()
+    respeak_term.refuse(
+        t,
+        "respeak-measure",
+        "PyYAML is required",
+        fix="python3 -m pip install pyyaml",
+    )
+    sys.exit(2)
 
 
 # Budget key -> default used when the key is absent from style.budgets in
@@ -141,7 +155,7 @@ def sentences(text: str):
 
     Markdown is not one stream of prose. A bullet list is a run of separate
     statements, and splitting on `.!?` alone reads five unpunctuated bullets
-    as one 30-word sentence — which is how a clean page came to report an
+    as one 30-word sentence, which is how a clean page came to report an
     average sentence of 68.9 words. So: cut the text into blocks at blank
     lines; inside a block, a list item or a table row starts a new unit; and
     split each unit at sentence punctuation as before. Headings and table
@@ -240,7 +254,7 @@ def hit_sentence(text: str, start: int, end: int, bounds=None) -> str:
 def sentence_window(text: str, start: int, end: int) -> str:
     """Cheap, local approximation of "the sentence containing text[start:end]",
     used only to test an entry's `exceptions:` regexes against local context.
-    Not a real sentence tokenizer — bounded by the nearest .!? on either
+    Not a real sentence tokenizer; bounded by the nearest .!? on either
     side (or the string edges), which is enough for short exception regexes
     like literal networking terms next to a banned metaphor phrase."""
     a, b = sentence_bounds(text, start, end)
@@ -271,7 +285,7 @@ def entry_flags(entry):
     """The re flags an entry's pattern (and its exceptions) compile with:
     case-insensitive, unless the entry sets `case_sensitive: true`. That is
     what lets a rule flag the placeholder name "Lyra" while leaving the LYRA
-    pencils brand alone — an exception cannot do it, because an exception
+    pencils brand alone; an exception cannot do it, because an exception
     compiled with re.I matches the brand too."""
     return re.M if entry.get("case_sensitive") else re.I | re.M
 
@@ -636,7 +650,7 @@ def scan_text(text, corpus, allow_regexes, max_sentence_words):
     lens = [len(s.split()) for s in sents]
     over = [(l, s) for l, s in zip(lens, sents) if l > max_sentence_words]
     words = len(text.split())
-    emdash = len(re.findall(r" — ", text))
+    emdash = len(re.findall(" \u2014 ", text))
 
     return {
         "words": words,
@@ -713,53 +727,176 @@ def result_level(result) -> str:
     return "none"
 
 
-def print_suggestions(result):
+def print_suggestions(result, mode=None):
     """The suggest block: nothing when there is no candidate, else a count, at
     most SUGGEST_LIST_MAX candidates with their sentences, and `and N more`."""
     found = [(h, x) for h in result["detail"].get("suggest") or [] for x in h["hits"]]
     if not found:
         return
+    g = term.glyphs_for(mode)
     n = len(found)
     print(f"suggest: {n} candidate{'' if n == 1 else 's'}, never counted (can a plain verb say it?)")
     for h, x in found[:SUGGEST_LIST_MAX]:
-        fix = f" -> {h['fix']}" if h.get("fix") else ""
+        fix = f" {g.transition} {h['fix']}" if h.get("fix") else ""
         print(f"  [{h['category']}] {x['text']}: \"{x['sentence']}\"{fix}")
     if n > SUGGEST_LIST_MAX:
         print(f"  and {n - SUGGEST_LIST_MAX} more")
 
 
-def print_result(result, max_sentence_words):
+def print_result(result, max_sentence_words, t=None):
+    t = t or respeak_term.make_term()
     over_key = f"sentences_over_{max_sentence_words}"
-    print(f"{result['doc']}: {result['words']} words, {result['sentences']} sentences "
-          f"(avg {result['avg_sentence_words']}w, max {result['max_sentence_words']}w, "
-          f"{result[over_key]} over {max_sentence_words}w)")
-    print(f"em-dashes: {result['em_dashes']} ({result['em_dashes_per_1000_words']}/1000w)")
+    header = (
+        f"{result['doc']}: {result['words']} words, {result['sentences']} sentences "
+        f"(avg {result['avg_sentence_words']}w, max {result['max_sentence_words']}w, "
+        f"{result[over_key]} over {max_sentence_words}w)"
+    )
+    under = [f"em-dashes: {result['em_dashes']} ({result['em_dashes_per_1000_words']}/1000w)"]
+    if "baseline" in result:
+        under.append(
+            f"baseline: {result['preexisting_hits']} pre-existing hit(s) not counted; "
+            f"introduced: {result['introduced_error_hits']} error, "
+            f"{result['introduced_warn_hits']} warn, {result['introduced_density_hits']} density; "
+            f"budgets worsened: {result['budget_failures_introduced']}"
+        )
+
+    rows = []
+    need_hits = 0
+    err_hits = 0
     for sev in ("error", "warn", "density"):
         hits = result["detail"][sev]
-        total = sum(h["count"] for h in hits)
-        print(f"{sev}: {total} hits across {len(hits)} rules")
+        state = "fail" if sev == "error" else "warn"
         for h in sorted(hits, key=lambda x: (-x.get("introduced", x["count"]), -x["count"]))[:12]:
+            need_hits += 1
+            if sev == "error":
+                err_hits += 1
             tag = ""
             if "baseline" in result:
                 tag = f"  [new {h['introduced']}, pre-existing {min(h['count'], h['baseline'])}]"
-            fix = f" -> {h['fix']}" if h.get("category") == "project_vocabulary" and h.get("fix") else ""
-            print(f"  {h['count']:3d}  [{h['category']}] {h['rule']}{fix}{tag}")
-    print_suggestions(result)
-    print("budgets:")
+            fix = h["fix"] if h.get("category") == "project_vocabulary" and h.get("fix") else ""
+            finding = f"{h['count']} hit{'' if h['count'] == 1 else 's'}{tag}"
+            rows.append({
+                "state": state,
+                "label": f"[{h['category']}] {h['rule']}",
+                "finding": finding,
+                "fix": fix,
+            })
+
+    budget_pass = 0
+    budget_fail = 0
     for name, b in result["budgets"].items():
         tag = ""
         if "baseline" in result:
             tag = f" (baseline {b['baseline']}{', worsened' if b['worsened'] else ''})"
-        print(f"  {b['status']:4s}  {name}: {b['value']} (budget {b['threshold']}){tag}")
-    if "baseline" in result:
-        print(f"baseline: {result['preexisting_hits']} pre-existing hit(s) not counted; "
-              f"introduced: {result['introduced_error_hits']} error, "
-              f"{result['introduced_warn_hits']} warn, {result['introduced_density_hits']} density; "
-              f"budgets worsened: {result['budget_failures_introduced']}")
+        is_pass = b["status"] == "PASS"
+        if is_pass:
+            budget_pass += 1
+        else:
+            budget_fail += 1
+        rows.append({
+            "state": "ok" if is_pass else "warn",
+            "label": name,
+            "finding": f"{b['value']} (budget {b['threshold']}){tag}",
+        })
+
+    if err_hits > 0:
+        grade = "unhealthy"
+    elif need_hits > 0 or budget_fail > 0:
+        grade = "degraded"
+    else:
+        grade = "healthy"
+
+    g = term.glyphs_for(t.out.mode)
+    sep = f" {g.note} "
+    need_total = need_hits + budget_fail
+    say_parts = []
+    if need_total > 0:
+        say_parts.append("1 check needs you" if need_total == 1 else f"{need_total} checks need you")
+    say_parts.append(f"{budget_pass} pass")
+
+    t.reading(
+        header=header,
+        grade=grade,
+        rows=rows,
+        say=sep.join(say_parts),
+        under=under,
+        all_rows=True,
+    )
+    print_suggestions(result, mode=t.out.mode)
 
 
-def main():
-    ap = argparse.ArgumentParser()
+class _MeasureParser(argparse.ArgumentParser):
+    """ArgumentParser that raises SetupError on usage errors for refusal_card rendering."""
+
+    def error(self, message):
+        raise SetupError(message)
+
+
+def _help_text():
+    return "\n".join([
+        "respeak-measure: measure Markdown documents against the respeak style gates",
+        "",
+        "usage: respeak-measure <doc.md|-> [doc2.md ...] [options]",
+        "",
+        "options:",
+        "  --corpus PATH               Banned phrases YAML corpus",
+        "  --config PATH               Resolved respeak config YAML",
+        "  --fail-on {none,error,warn} Exit 1 at or above severity (default: none)",
+        "  --max-sentence-words N      Sentence word threshold (default: 25)",
+        "  --baseline PATH             Classify hits as introduced vs pre-existing",
+        "  --vocabulary PATH           Project vocabulary YAML (.agentik/vocabulary.yaml)",
+        "",
+        "commands:",
+        "  version, --version          Print tool version (zero I/O)",
+        "  help, --help, -h            Print this help (zero I/O)",
+        "  describe --json             Print tool metadata as JSON (zero I/O)",
+        "",
+        "global:",
+        "  --plain                     Emit plain text with zero escapes",
+        "  --color                     Force color escapes",
+        "  --no-color                  Disable color escapes",
+        "  --ascii                     Use 1-column ASCII marks",
+        "  --accessible                Screen-reader mode (no live redraw)",
+        "  --no-input                  Non-interactive mode",
+        "  --json                      Emit clean UTF-8 JSON on stdout",
+        "",
+        "exit codes:",
+        "  0  passed (or --fail-on none)",
+        "  1  style gate or budget violation at or above --fail-on",
+        "  2  usage error, conflicting flags, or unreadable corpus/config/doc",
+    ])
+
+
+def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    flags, rest, err_rc = respeak_term.parse_flags(
+        raw_argv, tool_label="respeak-measure", help_cmd="respeak-measure.py --help"
+    )
+    if err_rc is not None:
+        return sys.exit(err_rc)
+    t = respeak_term.make_term(flags)
+
+    # Zero-I/O metadata verbs.
+    if rest in (["--version"], ["version"]):
+        t.verbatim("respeak-measure %s" % respeak_term.manifest_version())
+        sys.exit(0)
+    if rest == ["describe"]:
+        if not flags["json_mode"]:
+            sys.exit(respeak_term.refuse(
+                t, "respeak-measure", "describe requires --json", fix="respeak-measure.py describe --json"
+            ))
+        t.json({
+            "schema": "agentik.describe/1",
+            "ok": True,
+            "tool": "respeak-measure",
+            "version": respeak_term.manifest_version(),
+        })
+        sys.exit(0)
+    if not rest or rest in (["--help"], ["-h"], ["help"]):
+        t.help_page(_help_text(), version=respeak_term.manifest_version(), tool_name="respeak-measure")
+        sys.exit(0)
+
+    ap = _MeasureParser(prog="respeak-measure", add_help=False)
     ap.add_argument("docs", nargs="+")
     ap.add_argument("--corpus", default=None)
     ap.add_argument("--config", default=None, metavar="PATH",
@@ -776,12 +913,6 @@ def main():
     ap.add_argument("--vocabulary", default=None, metavar="PATH",
                     help="project vocabulary YAML (.agentik/vocabulary.yaml); discovered "
                          "automatically when omitted for a file inside a repository")
-    ap.add_argument("--json", action="store_true")
-    args = ap.parse_args()
-
-    corpus_path = args.corpus or os.path.join(
-        os.environ.get("CLAUDE_PLUGIN_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-        "corpus", "banned-phrases.yaml")
 
     # The report carries corpus rule text (curly quotes, dashes), so a
     # non-UTF-8 stdout must never turn a pass into a crash.
@@ -795,9 +926,12 @@ def main():
     # Every failure that is not a style verdict exits 2, including ones
     # nobody anticipated: respeak-check.sh reads exit 1 as "the document failed
     # the gate", so an uncaught traceback (which CPython exits 1 for) would
-    # turn a broken corpus into a blocked file. Printing
-    # sits inside the same guard for the same reason.
+    # turn a broken corpus into a blocked file.
     try:
+        args = ap.parse_args(rest)
+        corpus_path = args.corpus or os.path.join(
+            os.environ.get("CLAUDE_PLUGIN_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+            "corpus", "banned-phrases.yaml")
         corpus = load_corpus(corpus_path)
         config = load_yaml(args.config) if args.config else None
         if config is not None and not isinstance(config, dict):
@@ -829,18 +963,20 @@ def main():
                     v_entries = vocab_cache[v_path]
             results.append(measure(doc, corpus, config, args.max_sentence_words,
                                    baseline_path=args.baseline, vocab_entries=v_entries))
-        if args.json:
-            print(json.dumps(results, indent=1))
+        if flags["json_mode"]:
+            t.json(results)
         else:
             for i, r in enumerate(results):
                 if i:
                     print()
-                print_result(r, args.max_sentence_words)
+                print_result(r, args.max_sentence_words, t=t)
     except (OSError, yaml.YAMLError, SetupError) as e:
-        print(f"respeak-measure: {e}", file=sys.stderr)
+        respeak_term.refuse(t, "respeak-measure", f"respeak-measure: {e}",
+                            fix="respeak-measure.py --help", exit_code=2)
         sys.exit(2)
-    except Exception as e:  # noqa: BLE001 — anything unexpected is a setup error, not a verdict
-        print(f"respeak-measure: internal error ({type(e).__name__}: {e})", file=sys.stderr)
+    except Exception as e:  # noqa: BLE001 - anything unexpected is a setup error, not a verdict
+        respeak_term.refuse(t, "respeak-measure", f"respeak-measure: internal error ({type(e).__name__}: {e})",
+                            fix="respeak-measure.py --help", exit_code=2)
         sys.exit(2)
 
     if args.fail_on != "none":

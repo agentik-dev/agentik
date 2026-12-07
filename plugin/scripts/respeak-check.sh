@@ -44,31 +44,106 @@
 set -u
 unset RESPEAK_CONFIG CLAUDE_CODE_SESSION_ID XDG_STATE_HOME 2>/dev/null || true
 script_dir="$(cd "$(dirname "$0")" && pwd)"
-RESPEAK_PY=""; RESPEAK_PY_STD=""
-. "$script_dir/respeak-python.sh"
-[ -n "$RESPEAK_PY" ] || { echo "respeak-check: no python3 with PyYAML found; set RESPEAK_PYTHON or install PyYAML" >&2; exit 2; }
-export CLAUDE_PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-$(cd "$script_dir/.." && pwd)}"
-resolver="$script_dir/respeak-config.py"
+plugin_root_default="$(cd "$script_dir/.." && pwd)"
 
 ref=""; quiet=0; files=(); cli_keys=""; cli_strings=0; cli_restructure=0
+plain=0; json_mode=0; ascii_mode=0; gflags=()
+help_mode=0; version_mode=0; describe_mode=0; bad_opt=""
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --verify) [ $# -ge 2 ] || { echo "respeak-check: --verify needs a git ref" >&2; exit 2; }; ref="$2"; shift 2 ;;
-    --prose-keys) [ $# -ge 2 ] || { echo "respeak-check: --prose-keys needs a key list" >&2; exit 2; }; cli_keys="$2"; shift 2 ;;
+    --verify) [ $# -ge 2 ] || { bad_opt="--verify needs a git ref"; break; }; ref="$2"; shift 2 ;;
+    --prose-keys) [ $# -ge 2 ] || { bad_opt="--prose-keys needs a key list"; break; }; cli_keys="$2"; shift 2 ;;
     --allow-strings) cli_strings=1; shift ;;
     --allow-restructure) cli_restructure=1; shift ;;
     --quiet) quiet=1; shift ;;
-    -h|--help) sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    --*) echo "respeak-check: unknown option $1" >&2; exit 2 ;;
+    --plain) plain=1; gflags+=("$1"); shift ;;
+    --json) json_mode=1; gflags+=("$1"); shift ;;
+    --ascii) ascii_mode=1; gflags+=("$1"); shift ;;
+    --color|--no-color|--accessible|--no-input) gflags+=("$1"); shift ;;
+    -h|--help) help_mode=1; shift ;;
+    --version) version_mode=1; shift ;;
+    --*) bad_opt="unknown option $1"; break ;;
     *) files+=("$1"); shift ;;
   esac
 done
+
+# Zero-I/O help/version/describe when passed as sole verb.
+if [ -z "$bad_opt" ] && [ "${#files[@]}" -eq 1 ]; then
+  case "${files[0]}" in
+    help) help_mode=1; files=() ;;
+    version) version_mode=1; files=() ;;
+    describe) describe_mode=1; files=() ;;
+  esac
+fi
+
+check_manifest_version() {
+  local v
+  v="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "${CLAUDE_PLUGIN_ROOT:-$plugin_root_default}/.claude-plugin/plugin.json" 2>/dev/null | head -n 1)"
+  printf '%s' "${v:-unknown}"
+}
+
+if [ "$plain" -eq 1 ] && [ "$json_mode" -eq 1 ]; then
+  RESPEAK_PY=""; RESPEAK_PY_STD=""
+  . "$script_dir/respeak-python.sh"
+  py="${RESPEAK_PY:-${RESPEAK_PY_STD:-}}"
+  if [ -n "$py" ]; then
+    "$py" -B "$script_dir/respeak_term.py" refuse "respeak-check" "refused: --json and --plain are two surfaces; give one" "respeak-check.sh --help"
+  else
+    echo "x respeak-check  refused: --json and --plain are two surfaces; give one" >&2
+  fi
+  exit 2
+fi
+
+if [ "$version_mode" -eq 1 ] && [ -z "$bad_opt" ]; then
+  echo "respeak-check $(check_manifest_version)"
+  exit 0
+fi
+
+if [ "$help_mode" -eq 1 ] && [ -z "$bad_opt" ]; then
+  sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'
+  echo ""
+  echo "Global flags: --plain --color --no-color --ascii --accessible --no-input --json"
+  exit 0
+fi
+
+if [ "$describe_mode" -eq 1 ] && [ -z "$bad_opt" ]; then
+  if [ "$json_mode" -ne 1 ]; then
+    echo "x respeak-check  describe requires --json" >&2
+    exit 2
+  fi
+  printf '{"schema": "agentik.describe/1", "ok": true, "tool": "respeak-check", "version": "%s"}\n' "$(check_manifest_version)"
+  exit 0
+fi
+
+RESPEAK_PY=""; RESPEAK_PY_STD=""
+. "$script_dir/respeak-python.sh"
+if [ -n "$bad_opt" ]; then
+  py="${RESPEAK_PY:-${RESPEAK_PY_STD:-}}"
+  if [ -n "$py" ]; then
+    "$py" -B "$script_dir/respeak_term.py" refuse ${gflags[@]+"${gflags[@]}"} "respeak-check" "respeak-check: $bad_opt" "respeak-check.sh --help"
+  else
+    echo "respeak-check: $bad_opt" >&2
+  fi
+  exit 2
+fi
+
+[ -n "$RESPEAK_PY" ] || { echo "respeak-check: no python3 with PyYAML found; set RESPEAK_PYTHON or install PyYAML" >&2; exit 2; }
+export CLAUDE_PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-$plugin_root_default}"
+resolver="$script_dir/respeak-config.py"
 named="${#files[@]}"
 if [ "${#files[@]}" -eq 0 ]; then
   git rev-parse --show-toplevel >/dev/null 2>&1 || { echo "respeak-check: not in a git repository; name the files to check" >&2; exit 2; }
   while IFS= read -r f; do [ -n "$f" ] && files+=("$f"); done < <(git ls-files --cached --others --exclude-standard -- '*.md' '*.markdown' '*.mdx' 2>/dev/null | sort -u)
 fi
-[ "${#files[@]}" -gt 0 ] || { echo "respeak-check: nothing to check"; exit 0; }
+if [ "${#files[@]}" -eq 0 ]; then
+  if [ "$json_mode" -eq 1 ]; then
+    printf '{"schema": "agentik.respeak.check/1", "ok": true, "passed": 0, "skipped": 0, "blocked": 0, "errors": 0, "missing": 0, "suggestions": 0, "suggest_files": 0, "verified": 0, "changed": 0, "files": []}\n'
+  else
+    echo "respeak-check: nothing to check"
+  fi
+  exit 0
+fi
 if [ -n "$ref" ]; then git rev-parse --verify --quiet "$ref^{commit}" >/dev/null || { echo "respeak-check: unknown git ref $ref" >&2; exit 2; }; fi
 launch_dir="$(pwd -P)"
 
@@ -117,15 +192,16 @@ for g in ((d.get("editorial_pass") or {}).get("verify") or {}).get("paths") or [
   fi
 fi
 
-say() { [ "$quiet" -eq 1 ] || echo "$*"; }
+say() { [ "$quiet" -eq 1 ] || [ "$json_mode" -eq 1 ] || echo "$*"; }
 # gate_one keeps the resolver's stderr to itself, so its exit 3 asks the
 # resolver once more for its reason; a `git failed` line is a failure of the
 # whole run, never one file's error (review ADV11-2).
 git_failure() {
   "$RESPEAK_PY" "$resolver" gate --for "$1" --committed 2>&1 >/dev/null | grep -m1 'respeak-config: git failed'
 }
-tmp="$(mktemp 2>/dev/null)" || { echo "respeak-check: mktemp failed" >&2; exit 2; }; trap 'rm -f "$tmp" "$tmp.before" "$tmp.cfg"' EXIT
+tmp="$(mktemp 2>/dev/null)" || { echo "respeak-check: mktemp failed" >&2; exit 2; }; trap 'rm -f "$tmp" "$tmp.before" "$tmp.cfg" "$tmp.records"' EXIT
 passed=0; skipped=0; blocked=0; errors=0; missing=0; verified=0; vfailed=0
+: > "$tmp.records"
 
 # The committed verdict for one file, its report on stdout. Exit 0 = passed
 # or not Markdown; 2 = blocked; 3 = no verdict; 4 = skipped, not applicable.
@@ -159,8 +235,11 @@ for x in d.get("dropped") or []:
   fi
   deadline="${RESPEAK_GATE_DEADLINE:-15}"
   case "$deadline" in ''|*[!0-9]*|0) deadline=15 ;; esac
+  ascii_flag=""
+  [ "$ascii_mode" -eq 1 ] && ascii_flag="--ascii"
   report="$(bash "$script_dir/respeak-deadline.sh" "$deadline" "$RESPEAK_PY" "$script_dir/respeak-measure.py" "$1" \
-    --fail-on "$fail_on" --config "$tmp.cfg" --corpus "$CLAUDE_PLUGIN_ROOT/corpus/banned-phrases.yaml" 2>&1 </dev/null)"
+    --fail-on "$fail_on" --config "$tmp.cfg" --corpus "$CLAUDE_PLUGIN_ROOT/corpus/banned-phrases.yaml" \
+    $ascii_flag --plain 2>&1 </dev/null)"
   status=$?
   # A passing file's suggest block (design/41): candidates to read, never a
   # verdict; the caller prints it under the file's pass line.
@@ -189,7 +268,10 @@ verify_one() {
   if "$RESPEAK_PY" "$script_dir/respeak-verify-edit.py" ${vargs[@]+"${vargs[@]}"} "$tmp.before" "$1" >"$tmp" 2>&1; then
     verified=$((verified + 1)); say "verified $1 (prose-only edit since $ref$note)"
   else
-    vfailed=$((vfailed + 1)); echo "CHANGED  $1 (meaning-carrying content differs from $ref)"; sed 's/^/         /' "$tmp"
+    vfailed=$((vfailed + 1))
+    if [ "$json_mode" -ne 1 ]; then
+      echo "CHANGED  $1 (meaning-carrying content differs from $ref)"; sed 's/^/         /' "$tmp"
+    fi
   fi
 }
 
@@ -209,24 +291,35 @@ suggest_count() {
 }
 
 for f in "${files[@]}"; do
-  [ -f "$f" ] || { missing=$((missing + 1)); say "missing  $f"; continue; }
+  [ -f "$f" ] || { missing=$((missing + 1)); say "missing  $f"; printf 'missing\t%s\n' "$f" >> "$tmp.records"; continue; }
   gate_one "$f" >"$tmp" 2>&1; rc=$?
   if [ "$rc" -eq 3 ] && gitfail="$(git_failure "$f")"; then
     echo "$gitfail" >&2
     echo "respeak-check: stopped at $f; a git failure spoils every file, not one" >&2
     exit 2
   elif [ "$rc" -eq 2 ]; then
-    blocked=$((blocked + 1)); echo "BLOCKED  $f"; suggest_count "$tmp"
-    if [ "$quiet" -eq 1 ]; then no_suggest_block < "$tmp" | sed 's/^/         /'; else sed 's/^/         /' "$tmp"; fi
+    blocked=$((blocked + 1)); suggest_count "$tmp"
+    printf 'blocked\t%s\n' "$f" >> "$tmp.records"
+    if [ "$json_mode" -ne 1 ]; then
+      echo "BLOCKED  $f"
+      if [ "$quiet" -eq 1 ]; then no_suggest_block < "$tmp" | sed 's/^/         /'; else sed 's/^/         /' "$tmp"; fi
+    fi
   elif [ "$rc" -eq 4 ]; then
-    skipped=$((skipped + 1)); say "skipped  $f"
+    skipped=$((skipped + 1)); say "skipped  $f"; printf 'skipped\t%s\n' "$f" >> "$tmp.records"
   elif [ "$rc" -ne 0 ]; then
-    errors=$((errors + 1)); echo "ERROR    $f"; sed 's/^/         /' "$tmp"
+    errors=$((errors + 1))
+    printf 'error\t%s\n' "$f" >> "$tmp.records"
+    if [ "$json_mode" -ne 1 ]; then
+      echo "ERROR    $f"; sed 's/^/         /' "$tmp"
+    fi
   else
     passed=$((passed + 1)); say "pass     $f"; suggest_count "$tmp"
+    printf 'pass\t%s\n' "$f" >> "$tmp.records"
     # A pass prints its suggest list alone, never gate_one's other lines (the
     # resolver's dropped keys), so its output is the one it had before (review 3 F2).
-    [ "$quiet" -eq 1 ] || suggest_block < "$tmp" | sed 's/^/         /'
+    if [ "$json_mode" -ne 1 ] && [ "$quiet" -ne 1 ]; then
+      suggest_block < "$tmp" | sed 's/^/         /'
+    fi
   fi
   [ -n "$ref" ] && verify_one "$f"
 done
@@ -240,9 +333,41 @@ if [ "$counted" -ne "${#files[@]}" ]; then
   echo "respeak-check: counted $counted of ${#files[@]} files; refusing to report" >&2
   exit 2
 fi
-sgline=""
-if [ "$suggestions" -gt 0 ]; then
-  sgline="; $suggestions suggestion$([ "$suggestions" -eq 1 ] || echo s) in $suggest_files file$([ "$suggest_files" -eq 1 ] || echo s)"
+if [ "$json_mode" -eq 1 ]; then
+  "$RESPEAK_PY" -B - "$tmp.records" "$passed" "$skipped" "$blocked" "$errors" "$missing" "$suggestions" "$suggest_files" "$verified" "$vfailed" "$ref" <<'PY'
+import json, os, sys
+here = os.path.dirname(os.path.abspath(sys.argv[1]))
+records_file, passed, skipped, blocked, errors, missing, suggestions, suggest_files, verified, vfailed, ref = sys.argv[1:12]
+rows = []
+with open(records_file, encoding="utf-8") as fh:
+    for ln in fh:
+        ln = ln.rstrip("\n")
+        if not ln:
+            continue
+        st, _, path = ln.partition("\t")
+        rows.append({"path": path, "status": st})
+obj = {
+    "schema": "agentik.respeak.check/1",
+    "ok": int(blocked) == 0 and int(errors) == 0 and int(vfailed) == 0,
+    "passed": int(passed),
+    "skipped": int(skipped),
+    "blocked": int(blocked),
+    "errors": int(errors),
+    "missing": int(missing),
+    "suggestions": int(suggestions),
+    "suggest_files": int(suggest_files),
+    "verified": int(verified),
+    "changed": int(vfailed),
+    "ref": ref or None,
+    "files": rows,
+}
+sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+PY
+else
+  sgline=""
+  if [ "$suggestions" -gt 0 ]; then
+    sgline="; $suggestions suggestion$([ "$suggestions" -eq 1 ] || echo s) in $suggest_files file$([ "$suggest_files" -eq 1 ] || echo s)"
+  fi
+  echo "respeak-check: $passed passed, $skipped skipped, $blocked blocked, $errors errors$sgline${ref:+; $verified verified, $vfailed changed against $ref}"
 fi
-echo "respeak-check: $passed passed, $skipped skipped, $blocked blocked, $errors errors$sgline${ref:+; $verified verified, $vfailed changed against $ref}"
 [ "$blocked" -eq 0 ] && [ "$errors" -eq 0 ] && [ "$vfailed" -eq 0 ]

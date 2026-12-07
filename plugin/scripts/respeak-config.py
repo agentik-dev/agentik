@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""respeak-config.py — resolve respeak's layered configuration for a path.
+"""respeak-config.py: resolve respeak's layered configuration for a path.
 
 Usage:
   respeak-config.py resolve  [--project DIR] [--for PATH] [--format yaml|json|line]
@@ -55,6 +55,7 @@ Exit codes: 0 ok; 1 validate found errors; 2 usage error or missing PyYAML.
 """
 import argparse
 import copy
+import io
 import json
 import os
 import re
@@ -62,12 +63,23 @@ import subprocess
 import sys
 import unicodedata
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from agentik_term import term  # noqa: E402
+import respeak_term  # noqa: E402
+
 try:
     import yaml
 except ImportError:  # pragma: no cover
-    sys.stderr.write(
-        "respeak-config: PyYAML is required (python3 -m pip install pyyaml); "
-        "scripts/respeak-config.sh picks an interpreter that has it\n")
+    t = respeak_term.make_term()
+    respeak_term.refuse(
+        t,
+        "respeak-config",
+        "PyYAML is required; scripts/respeak-config.sh picks an interpreter that has it",
+        fix="python3 -m pip install pyyaml",
+    )
     sys.exit(2)
 
 FOLDER_FILE = ".respeak.yaml"
@@ -426,7 +438,7 @@ def load_yaml_file(path, warnings, text=None):
                 data = yaml.load(f, Loader=_Loader)
     except FileNotFoundError:
         return None
-    except Exception as e:  # noqa: BLE001 — any parse/IO failure means "skip this layer"
+    except Exception as e:  # noqa: BLE001 - any parse/IO failure means "skip this layer"
         warnings.append("%s: unreadable (%s); ignored" % (path, str(e).splitlines()[0]))
         return None
     if data is None:
@@ -835,7 +847,7 @@ def apply_layer(cfg, origins, layer, data, target, warnings, applied, dropped=No
     prof = narrative.get("profile") if isinstance(narrative, dict) else None
     if prof is not None:
         # the lookup table is the profiles merged so far deep-merged with this
-        # layer's own `profiles:` — the same table `resolve` will report
+        # layer's own `profiles:` (the same table `resolve` will report)
         profiles = deep_merge(cfg.get("profiles") or {},
                               data.get("profiles") if isinstance(data.get("profiles"), dict) else {})
         p = profiles.get(prof) if isinstance(prof, str) else None
@@ -1022,45 +1034,64 @@ def fmt_brief(res, gate=None):
     return "\n".join(L)
 
 
-def fmt_explain(res, gate=None):
-    L = []
-    L.append("respeak config for %s" % res.short(res.target))
-    L.append("project: %s (%s)" % (res.short_abs(res.project) if res.project else "(none found)", res.project_how))
-    L.append(res.provider_line())
-    L.append("")
-    L.append("layers, lowest precedence first (* = present and applied):")
-    applied_labels = {a.label: a for a in res.applied}
+def fmt_explain(res, gate=None, mode=None):
+    """Render layered configuration explanation using `agentik_term` table and glyphs."""
+    m = mode if isinstance(mode, term.Mode) else term.Mode(surface=term.SURFACE_PLAIN, color=False)
+    buf_out = io.StringIO()
+    buf_err = io.StringIO()
+    t = term.Term(
+        no_color=(not m.color),
+        plain=(m.surface == term.SURFACE_PLAIN),
+        force_color=m.color,
+        ascii_mode=m.ascii,
+        env=os.environ,
+        out=buf_out,
+        err=buf_err,
+    )
+    t.out.mode = m
+    t.out.colour = m.color
+    t.out.ascii = m.ascii
+    t.out.tty = (m.surface == term.SURFACE_SCREEN)
+    g = term.glyphs_for(m)
+
+    t.verbatim("respeak config for %s" % res.short(res.target))
+    t.verbatim("project: %s (%s)" % (res.short_abs(res.project) if res.project else "(none found)", res.project_how))
+    t.verbatim(res.provider_line())
+    t.blank()
+    t.verbatim("layers, lowest precedence first (%s = applied, %s = absent):" % (g.ok, g.note))
+
+    layer_rows = []
     skipped = 0
     for lay in res.layers:
         if lay.present:
-            L.append("  * %-14s %s" % (lay.kind, res.short(lay.label)))
+            layer_rows.append(("ok", [term.name(lay.kind), term.path(res.short(lay.label))], None))
             for a in res.applied:
                 if a.kind == "scope" and a.label.startswith(lay.label + "#"):
-                    L.append("  * %-14s %s" % ("scope", res.short(a.label)))
+                    layer_rows.append(("ok", [term.name("scope"), term.path(res.short(a.label))], None))
         elif lay.kind in CANONICAL_KINDS:
-            L.append("    %-14s %s (absent)" % (lay.kind, res.short(lay.label)))
+            layer_rows.append(("note", [lay.kind, "%s  absent" % res.short(lay.label)], None))
         else:
             skipped += 1
+    t.table(layer_rows)
     if skipped:
-        L.append("    (%d director%s walked with no %s)" % (skipped // 2, "y" if skipped // 2 == 1 else "ies", FOLDER_FILE))
-    del applied_labels
-    L.append("")
+        t.verbatim("    %d director%s walked with no %s" % (skipped // 2, "y" if skipped // 2 == 1 else "ies", FOLDER_FILE))
+    t.blank()
     s = summary(res)
     tone = get_dotted(res.config, "narrative.tone", {}) or {}
-    L.append("effective narrative: mode=%s tech_level=%s profile=%s context=%s tone(f=%s d=%s c=%s)"
-             % (s["mode"], s["tech"], s["profile"], s["context"],
-                tone.get("formality"), tone.get("directness"), tone.get("confidence")))
+    t.verbatim("effective narrative: mode=%s tech_level=%s profile=%s context=%s tone(f=%s d=%s c=%s)"
+               % (s["mode"], s["tech"], s["profile"], s["context"],
+                  tone.get("formality"), tone.get("directness"), tone.get("confidence")))
     if gate is not None:
-        L.append("gate: enabled=%s fail_on=%s applies=%s (%s)"
-                 % (str(gate["enabled"]).lower(), gate["fail_on"],
-                    str(gate["applies"]).lower(), gate["reason"]))
+        t.verbatim("gate: enabled=%s fail_on=%s applies=%s (%s)"
+                   % (str(gate["enabled"]).lower(), gate["fail_on"],
+                      str(gate["applies"]).lower(), gate["reason"]))
     else:
-        L.append("gate: %s" % s["gate"])
+        t.verbatim("gate: %s" % s["gate"])
     if res.warnings:
-        L.append("")
-        L.append("warnings:")
+        t.blank()
+        t.verbatim("warnings:")
         for w in res.warnings:
-            L.append("  %s" % res.short(w))
+            t.verbatim("  %s %s" % (g.warn, res.short(w)))
     plugin = res.plugin_label()
     overrides = []
     seen_profiles = set()
@@ -1068,25 +1099,25 @@ def fmt_explain(res, gate=None):
         if lab.startswith(plugin):
             continue
         if k.startswith("profiles."):
-            # one line per profile, not one per field
             pk = ".".join(k.split(".")[:2])
             if pk in seen_profiles:
                 continue
             seen_profiles.add(pk)
             k = pk
         overrides.append((k, lab))
-    L.append("")
+    t.blank()
     if overrides:
-        L.append("overrides (key = value <- layer):")
-        width = max(len(k) for k, _ in overrides)
+        t.verbatim("overrides (setting, value, source):")
+        ov_rows = []
         for k, lab in overrides:
             val = get_dotted(res.config, k)
             if isinstance(val, (bool, list, dict)) or val is None:
                 val = json.dumps(val)
-            L.append("  %-*s = %-24s <- %s" % (width, k, val, res.short(lab)))
+            ov_rows.append((None, [term.name(k), str(val), term.path(res.short(lab))], None))
+        t.table(ov_rows)
     else:
-        L.append("overrides: none (plugin defaults throughout)")
-    return "\n".join(L)
+        t.verbatim("overrides: none (plugin defaults throughout)")
+    return buf_out.getvalue().rstrip("\n")
 
 
 # --------------------------------------------------------------------------
@@ -1224,21 +1255,129 @@ def add_common(p):
                         "(default: $CLAUDE_CODE_SESSION_ID)")
 
 
+class _ConfigParser(argparse.ArgumentParser):
+    """ArgumentParser that raises ValueError on syntax errors so refusals use `refusal_card`."""
+
+    def error(self, message):
+        raise ValueError(message)
+
+
+def _help_text(cmd=None):
+    if cmd == "resolve":
+        return "\n".join([
+            "respeak-config resolve: print the effective configuration",
+            "",
+            "usage: respeak-config resolve [--project DIR] [--for PATH] [--format yaml|json|line] [--out PATH]",
+            "",
+            "global:",
+            "  --plain  --color  --no-color  --ascii  --accessible  --no-input  --json",
+        ])
+    if cmd == "explain":
+        return "\n".join([
+            "respeak-config explain: show every layer and which one set each override",
+            "",
+            "usage: respeak-config explain [--project DIR] [--for PATH] [--brief] [--json]",
+            "",
+            "global:",
+            "  --plain  --color  --no-color  --ascii  --accessible  --no-input  --json",
+        ])
+    if cmd == "gate":
+        return "\n".join([
+            "respeak-config gate: decide whether the style gate applies to --for",
+            "",
+            "usage: respeak-config gate --for FILE [--project DIR] [--write-config PATH] [--committed]",
+            "",
+            "global:",
+            "  --plain  --color  --no-color  --ascii  --accessible  --no-input  --json",
+        ])
+    if cmd == "validate":
+        return "\n".join([
+            "respeak-config validate: check config files for shape and policy",
+            "",
+            "usage: respeak-config validate FILE... [--kind plugin|user|project|project-local|folder] [--json]",
+            "",
+            "global:",
+            "  --plain  --color  --no-color  --ascii  --accessible  --no-input  --json",
+        ])
+    return "\n".join([
+        "respeak-config: resolve respeak's layered configuration for a path",
+        "",
+        "usage: respeak-config <resolve|explain|gate|validate> [options]",
+        "",
+        "commands:",
+        "  resolve     Print the effective configuration",
+        "  explain     Show every layer and which one set each override",
+        "  gate        Decide whether the style gate applies to --for",
+        "  validate    Check config files for shape and policy",
+        "  version     Print the tool version (zero I/O)",
+        "  help        Print this help (zero I/O)",
+        "",
+        "global:",
+        "  --plain       Emit plain text with zero escapes",
+        "  --color       Force color escapes",
+        "  --no-color    Disable color escapes",
+        "  --ascii       Use 1-column ASCII marks",
+        "  --accessible  Screen-reader mode (no live redraw)",
+        "  --no-input    Non-interactive mode",
+        "  --json        Emit clean UTF-8 JSON on stdout",
+        "",
+        "exit codes:",
+        "  0  completed cleanly",
+        "  1  validate found one or more policy or shape errors",
+        "  2  usage error, conflicting flags, or unreadable setup",
+    ])
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="respeak-config", description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    env = os.environ
+    flags, rest, err_rc = respeak_term.parse_flags(
+        raw_argv, env=env, tool_label="respeak-config", help_cmd="respeak-config.sh --help"
+    )
+    if err_rc is not None:
+        return err_rc
+    t = respeak_term.make_term(flags, env=env)
+
+    # Zero-I/O metadata verbs before argparse or file resolution.
+    if rest in (["--version"], ["version"]):
+        t.verbatim("respeak-config %s" % respeak_term.manifest_version())
+        return 0
+    if rest == ["describe"]:
+        if not flags["json_mode"]:
+            return respeak_term.refuse(
+                t, "respeak-config", "describe requires --json", fix="respeak-config.sh describe --json"
+            )
+        t.json({
+            "schema": "agentik.describe/1",
+            "ok": True,
+            "tool": "respeak-config",
+            "version": respeak_term.manifest_version(),
+            "verbs": ["resolve", "explain", "gate", "validate"],
+        })
+        return 0
+    if not rest or rest in (["--help"], ["-h"], ["help"]):
+        t.help_page(_help_text(), version=respeak_term.manifest_version(), tool_name="respeak-config")
+        return 0
+    if rest[0] == "help" and len(rest) == 2 and rest[1] in ("resolve", "explain", "gate", "validate"):
+        t.help_page(_help_text(rest[1]), version=respeak_term.manifest_version(), tool_name="respeak-config")
+        return 0
+    if len(rest) >= 2 and rest[0] in ("resolve", "explain", "gate", "validate") and any(h in rest[1:] for h in ("-h", "--help")):
+        t.help_page(_help_text(rest[0]), version=respeak_term.manifest_version(), tool_name="respeak-config")
+        return 0
+
+    ap = _ConfigParser(prog="respeak-config", add_help=False)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("resolve", help="print the effective configuration")
+    p = sub.add_parser("resolve", add_help=False, help="print the effective configuration")
     add_common(p)
     p.add_argument("--format", choices=("yaml", "json", "line"), default="yaml")
     p.add_argument("--out", default=None, help="write the output to this file instead of stdout")
 
-    p = sub.add_parser("explain", help="show every layer and which one set each override")
+    p = sub.add_parser("explain", add_help=False, help="show every layer and which one set each override")
     add_common(p)
     p.add_argument("--brief", action="store_true", help="a few lines: project, layers, effective narrative, gate, warnings")
 
-    p = sub.add_parser("gate", help="decide whether the style gate applies to --for")
+    p = sub.add_parser("gate", add_help=False, help="decide whether the style gate applies to --for")
     add_common(p)
     p.add_argument("--write-config", default=None, help="also write the resolved config (YAML) here")
     p.add_argument("--committed", action="store_true",
@@ -1247,69 +1386,115 @@ def main(argv=None):
                         "The project file is the nearest one git tracks, read from the index; "
                         "outside a git work tree this exits 2")
 
-    p = sub.add_parser("validate", help="check config files for shape and policy")
+    p = sub.add_parser("validate", add_help=False, help="check config files for shape and policy")
     p.add_argument("files", nargs="+")
     p.add_argument("--plugin-root", default=None)
     p.add_argument("--project", default=None, help=argparse.SUPPRESS)      # accepted for symmetry
     p.add_argument("--launch-dir", nargs="?", const="", default=None, help=argparse.SUPPRESS)
     p.add_argument("--kind", choices=("plugin", "user", "project", "project-local", "folder"), default=None)
 
-    args = ap.parse_args(argv)
-    env = os.environ
+    try:
+        args = ap.parse_args(rest)
+    except ValueError as e:
+        return respeak_term.refuse(t, "respeak-config", "respeak-config: %s" % e, fix="respeak-config.sh --help")
 
     if args.cmd == "validate":
         total_errors = 0
+        total_warnings = 0
+        reading_rows = []
+        file_records = []
         for f in args.files:
             kind = args.kind or guess_kind(os.path.abspath(f), env)
             errors, warnings = validate_file(f, kind, env, args.plugin_root or env.get("CLAUDE_PLUGIN_ROOT"))
             total_errors += len(errors)
-            status = "ERROR" if errors else ("ok (with warnings)" if warnings else "ok")
-            print("%s [%s]: %s" % (f, kind, status))
-            for e in errors:
-                print("  error: %s" % e)
+            total_warnings += len(warnings)
+            file_records.append({"path": f, "kind": kind, "errors": errors, "warnings": warnings})
+            lbl = "%s [%s]" % (f, kind)
+            if errors:
+                for e in errors:
+                    reading_rows.append({"state": "fail", "label": lbl, "finding": e})
             for w in warnings:
-                print("  warn:  %s" % w)
+                reading_rows.append({"state": "warn", "label": lbl, "finding": w})
+            if not errors and not warnings:
+                reading_rows.append({"state": "ok", "label": lbl, "finding": "ok"})
+        if flags["json_mode"]:
+            t.json({
+                "schema": "agentik.respeak.validate/1",
+                "ok": total_errors == 0,
+                "failed": total_errors,
+                "warned": total_warnings,
+                "files": file_records,
+            })
+            return 1 if total_errors else 0
+        grade = "unhealthy" if total_errors else ("degraded" if total_warnings else "healthy")
+        passed_files = sum(1 for rec in file_records if not rec["errors"] and not rec["warnings"])
+        t.reading(
+            header="respeak-config validate",
+            grade=grade,
+            rows=reading_rows,
+            need=total_errors + total_warnings,
+            passed=passed_files,
+            all_rows=True,
+        )
         return 1 if total_errors else 0
 
     try:
         overrides = parse_overrides(args)
-    except ValueError as e:
-        sys.stderr.write("respeak-config: %s\n" % e)
-        return 2
+    except (ValueError, SystemExit) as e:
+        return respeak_term.refuse(t, "respeak-config", "respeak-config: %s" % e, fix="respeak-config.sh --help")
     try:
         res = resolve(target=args.target, project=args.project, plugin_root=args.plugin_root,
                       env=env, overrides=overrides, walk_from=args.walk_from,
                       launch_dir=args.launch_dir or None, session_id=args.session or None,
                       committed=getattr(args, "committed", False))
     except SetupError as e:
-        sys.stderr.write("respeak-config: %s\n" % e)
-        return 2
+        return respeak_term.refuse(t, "respeak-config", "respeak-config: %s" % e)
 
     if args.cmd == "resolve":
-        if args.format == "yaml":
+        fmt = "json" if flags["json_mode"] else args.format
+        if fmt == "yaml":
             text = yaml.safe_dump(res.config, sort_keys=False, default_flow_style=False)
-        elif args.format == "json":
-            text = json.dumps(res.config, indent=2) + "\n"
+        elif fmt == "json":
+            if args.out:
+                text = json.dumps(res.config, indent=2) + "\n"
+            else:
+                t.json(res.config)
+                text = None
         else:
             text = fmt_line(res) + "\n"
-        if args.out:
-            with open(args.out, "w") as f:
-                f.write(text)
-        else:
-            sys.stdout.write(text)
+        if text is not None:
+            if args.out:
+                with open(args.out, "w") as f:
+                    f.write(text)
+            else:
+                sys.stdout.write(text)
         for w in res.warnings:
             sys.stderr.write("respeak-config: %s\n" % w)
         return 0
 
     if args.cmd == "explain":
         gate = gate_decision(res) if not os.path.isdir(res.target) else None
-        print(fmt_brief(res, gate) if args.brief else fmt_explain(res, gate))
+        if flags["json_mode"]:
+            t.json({
+                "schema": "agentik.respeak.explain/1",
+                "ok": True,
+                "target": res.short(res.target),
+                "project": res.short_abs(res.project) if res.project else None,
+                "provider": res.provider,
+                "gate": gate,
+                "warnings": [res.short(w) for w in res.warnings],
+                "summary": summary(res),
+            })
+            return 0
+        t.verbatim(fmt_brief(res, gate) if args.brief else fmt_explain(res, gate, mode=t.out.mode))
         return 0
 
     if args.cmd == "gate":
         if not args.target:
-            sys.stderr.write("respeak-config gate: --for FILE is required\n")
-            return 2
+            return respeak_term.refuse(
+                t, "respeak-config", "respeak-config gate: --for FILE is required",
+                fix="respeak-config.sh gate --for README.md",
+            )
         decision = gate_decision(res)
         if args.write_config:
             with open(args.write_config, "w") as f:
@@ -1318,7 +1503,7 @@ def main(argv=None):
         if args.committed:
             decision["committed"] = True
             decision["dropped"] = res.dropped
-        print(json.dumps(decision))
+        t.json(decision)
         return 0
     return 2
 
@@ -1328,6 +1513,7 @@ if __name__ == "__main__":
         sys.exit(main())
     except SystemExit:
         raise
-    except Exception as e:  # noqa: BLE001 — a usage/setup problem, never a traceback (exit 2)
-        sys.stderr.write("respeak-config: %s: %s\n" % (type(e).__name__, e))
+    except Exception as e:  # noqa: BLE001 - a usage/setup problem, never a traceback (exit 2)
+        t_fallback = respeak_term.make_term()
+        respeak_term.refuse(t_fallback, "respeak-config", "respeak-config: %s: %s" % (type(e).__name__, e))
         sys.exit(2)

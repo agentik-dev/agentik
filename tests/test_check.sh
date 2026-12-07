@@ -316,8 +316,9 @@ want="$(printf 'pass     docs/plain.md\nrespeak-check: 1 passed, 0 skipped, 0 bl
 if [ "$out" = "$want" ]; then pass=$((pass + 1)); echo "ok   - ...and prints its pass and summary lines alone"
 else fail=$((fail + 1)); echo "FAIL - ...and prints its pass and summary lines alone (got: $out)"; fi
 out="$(cd "$sg" && CLAUDE_PLUGIN_ROOT="$sgroot" bash "$sgcheck" docs/held.md)"
-want="$(printf 'pass     docs/held.md\n         suggest: 1 candidate, never counted (can a plain verb say it?)\n           [ledger_idiom] parked behind: "The hotfix is parked behind the release manager." -> "waits for"\nrespeak-check: 1 passed, 0 skipped, 0 blocked, 0 errors; 1 suggestion in 1 file')"
-if [ "$out" = "$want" ]; then pass=$((pass + 1)); echo "ok   - a passing file with a dropped key prints its suggest list alone"
+want_utf8="$(printf 'pass     docs/held.md\n         suggest: 1 candidate, never counted (can a plain verb say it?)\n           [ledger_idiom] parked behind: "The hotfix is parked behind the release manager." \xe2\x86\x92 "waits for"\nrespeak-check: 1 passed, 0 skipped, 0 blocked, 0 errors; 1 suggestion in 1 file')"
+want_ascii="$(printf 'pass     docs/held.md\n         suggest: 1 candidate, never counted (can a plain verb say it?)\n           [ledger_idiom] parked behind: "The hotfix is parked behind the release manager." > "waits for"\nrespeak-check: 1 passed, 0 skipped, 0 blocked, 0 errors; 1 suggestion in 1 file')"
+if [ "$out" = "$want_utf8" ] || [ "$out" = "$want_ascii" ]; then pass=$((pass + 1)); echo "ok   - a passing file with a dropped key prints its suggest list alone"
 else fail=$((fail + 1)); echo "FAIL - a passing file with a dropped key prints its suggest list alone (got: $out)"; fi
 rm -f "$sg/docs/.respeak.yaml"
 
@@ -334,5 +335,18 @@ git -C "$tb" init -q && git -C "$tb" add docs .claude && git -C "$tb" -c user.em
 out="$(cd "$tb" && RESPEAK_GATE_DEADLINE=5 bash "$CHECK" 2>&1)"; rc=$?
 check "a 150 KB table with a hit on every row passes (exit 0)" 0 "$rc"
 check_out "...with a verdict, inside the deadline" 'respeak-check: 1 passed, 0 skipped, 0 blocked, 0 errors' "$out"
+
+# ux15: global flags and zero-I/O metadata verbs on respeak-check.sh
+out="$(cd "$proj" && bash "$CHECK" --plain --json 2>&1)"; rc=$?
+check "ux15: --plain + --json exits 2" 2 "$rc"
+out="$(cd "$proj" && bash "$CHECK" --json)"; rc=$?
+check "ux15: --json clean run exits 0" 0 "$rc"
+check_out "ux15: --json emits schema" '"schema": "agentik.respeak.check/1"' "$out"
+out="$(cd "$proj" && bash "$CHECK" --version)"; rc=$?
+check "ux15: --version exits 0" 0 "$rc"
+check_out "ux15: --version names respeak-check" 'respeak-check ' "$out"
+out="$(cd "$proj" && bash "$CHECK" describe --json)"; rc=$?
+check "ux15: describe --json exits 0" 0 "$rc"
+check_out "ux15: describe --json names tool" '"tool": "respeak-check"' "$out"
 
 echo; echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]

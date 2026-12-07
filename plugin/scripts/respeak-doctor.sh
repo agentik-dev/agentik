@@ -1,48 +1,150 @@
 #!/bin/bash
-# respeak-doctor.sh: one line per check, for `make doctor` and a bug report.
+# respeak-doctor.sh: check python, claude, marketplace, plugin, provider, and config.
 #
-#   python: <path> <version> pyyaml=<yes|no>
-#   claude: <version>                                   | claude: missing
-#   marketplace: agentik <source> <path>                | marketplace: none
-#   plugin: <id> <v>, manifest <v>                      | plugin: not installed
-#     (the entry of `claude plugin list --json` whose installPath is this plugin's
-#     folder, whatever its marketplace; with none there, respeak@agentik, then the old id)
-#   provider: ...        (the line `respeak-config.sh explain --for README.md` prints)
-#   config: <n> unknown keys   (user, project and project-local files; never fatal)
+#   respeak-doctor.sh [--all] [--json] [--plain] [--color] [--no-color]
+#                     [--ascii] [--accessible] [--no-input]
+#   respeak-doctor.sh --help | help | --version | version | describe --json
 #
-# Exit 0, or 2 when no python3 can import PyYAML (no script runs then).
+# Exit 0 ok/warn, 1 fail (missing PyYAML or unreadable config), 2 usage/refusal, 3 unknown.
 # Reads only: the plugin's own files, `claude --version`, and the two
 # `claude plugin ... --json` lists. Writes nothing. bash 3.2 compatible.
-#
-# Before the switch (agentik-r1 c7) a machine still knows the marketplace and the
-# plugin ID from before agentik-r1: the doctor names them with a warning,
-# `; old, the switch moves it` and `; old id, use respeak@agentik`. r2 drops them.
 set -u
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 root="${CLAUDE_PLUGIN_ROOT:-$(cd "$script_dir/.." && pwd)}"
+
+plain=0; json=0; all_rows=0; probe=0
+help_mode=0; version_mode=0; describe_mode=0
+bad_arg=""
+gflags=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --plain) plain=1; gflags+=("$1"); shift ;;
+    --json) json=1; gflags+=("$1"); shift ;;
+    --color|--no-color|--ascii|--accessible|--no-input) gflags+=("$1"); shift ;;
+    --all) all_rows=1; shift ;;
+    --probe) probe=1; shift ;;
+    -h|--help|help) help_mode=1; shift ;;
+    --version|version) version_mode=1; shift ;;
+    describe) describe_mode=1; shift ;;
+    *) bad_arg="$1"; break ;;
+  esac
+done
+
+manifest_version() {
+  local v
+  v="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$root/.claude-plugin/plugin.json" 2>/dev/null | head -n 1)"
+  printf '%s' "${v:-unknown}"
+}
+
+print_help_text() {
+  cat <<'EOF'
+respeak-doctor: check the tool and what it needs.
+
+usage: respeak-doctor [--all] [--json] [global flags]
+
+commands:
+  --all           Show every check row including passing checks
+  --json          Emit agentik.doctor/1 JSON on stdout
+  version         Print the tool version (zero I/O)
+  help            Print this help (zero I/O)
+
+global:
+  --plain         Emit plain text with zero escapes
+  --color         Force color escapes
+  --no-color      Disable color escapes
+  --ascii         Use 1-column ASCII marks
+  --accessible    Screen-reader mode (no live redraw)
+  --no-input      Non-interactive mode
+  --json          Emit clean UTF-8 JSON on stdout
+
+exit codes:
+  0  ok or warning only
+  1  one or more checks failed
+  2  usage error or conflicting flags
+  3  one or more checks could not be read (unknown)
+EOF
+}
+
+if [ "$version_mode" -eq 1 ] && [ -z "$bad_arg" ]; then
+  if [ "$plain" -eq 1 ] && [ "$json" -eq 1 ]; then
+    echo "x respeak-doctor  refused: --json and --plain are two surfaces; give one" >&2
+    exit 2
+  fi
+  echo "respeak-doctor $(manifest_version)"
+  exit 0
+fi
+
+if [ "$help_mode" -eq 1 ] && [ -z "$bad_arg" ]; then
+  if [ "$plain" -eq 1 ] && [ "$json" -eq 1 ]; then
+    echo "x respeak-doctor  refused: --json and --plain are two surfaces; give one" >&2
+    exit 2
+  fi
+  print_help_text
+  exit 0
+fi
+
+if [ "$describe_mode" -eq 1 ] && [ -z "$bad_arg" ]; then
+  if [ "$plain" -eq 1 ] && [ "$json" -eq 1 ]; then
+    echo "x respeak-doctor  refused: --json and --plain are two surfaces; give one" >&2
+    exit 2
+  fi
+  if [ "$json" -ne 1 ]; then
+    echo "x respeak-doctor  refused: describe requires --json" >&2
+    exit 2
+  fi
+  printf '{"schema": "agentik.describe/1", "ok": true, "tool": "respeak-doctor", "version": "%s"}\n' "$(manifest_version)"
+  exit 0
+fi
+
 . "$script_dir/respeak-python.sh"
 py="${RESPEAK_PY:-${RESPEAK_PY_STD:-}}"
-rc=0
+
+if [ "$plain" -eq 1 ] && [ "$json" -eq 1 ]; then
+  if [ -n "$py" ]; then
+    "$py" -B "$script_dir/respeak_term.py" refuse "respeak-doctor" "refused: --json and --plain are two surfaces; give one" "agentik-respeak doctor --help"
+  else
+    echo "x respeak-doctor  refused: --json and --plain are two surfaces; give one" >&2
+  fi
+  exit 2
+fi
+
+if [ -n "$bad_arg" ]; then
+  if [ -n "$py" ]; then
+    "$py" -B "$script_dir/respeak_term.py" refuse ${gflags[@]+"${gflags[@]}"} "respeak-doctor" "unknown argument $bad_arg" "agentik-respeak doctor --help"
+  else
+    echo "x respeak-doctor  unknown argument $bad_arg" >&2
+  fi
+  exit 2
+fi
+
+if [ "$json" -eq 1 ] && [ "$probe" -ne 1 ]; then
+  if [ -n "$py" ]; then
+    exec "$py" -B "$script_dir/respeak-plug.py" doctor ${gflags[@]+"${gflags[@]}"}
+  fi
+  printf '{"schema": "agentik.doctor/1", "ok": false, "tool": "respeak", "error": {"code": "missing_need", "message": "no python3 found on PATH", "remedy": null}}\n'
+  exit 2
+fi
+
 new_mkt="agentik"
 old_mkt="claude-code-respeak"
 
-# python
-if [ -n "$py" ]; then
-  ver="$("$py" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null)"
-  path="$("$py" -c 'import sys; print(sys.executable)' 2>/dev/null)"
-  if [ -n "${RESPEAK_PY:-}" ]; then yaml=yes; else yaml=no; rc=2; fi
-  echo "python: ${path:-$py} ${ver:-unknown} pyyaml=$yaml"
-else
-  echo "python: missing pyyaml=no"
-  rc=2
-fi
+probe_checks() {
+  # python
+  if [ -n "$py" ]; then
+    ver="$("$py" -B -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null)"
+    path="$("$py" -B -c 'import sys; print(sys.executable)' 2>/dev/null)"
+    if [ -n "${RESPEAK_PY:-}" ]; then yaml=yes; else yaml=no; fi
+    echo "python: ${path:-$py} ${ver:-unknown} pyyaml=$yaml"
+  else
+    echo "python: missing pyyaml=no"
+  fi
 
-# json_field <python expression over d> [arg] : reads JSON on stdin, prints the result or
-# nothing; the expression reads the arg as sys.argv[2]
-json_field() {
-  [ -n "$py" ] || return 0
-  "$py" -c 'import json, os, sys
+  # json_field <python expression over d> [arg]
+  json_field() {
+    [ -n "$py" ] || return 0
+    "$py" -B -c 'import json, os, sys
 try:
     d = json.load(sys.stdin)
     r = eval(sys.argv[1])
@@ -50,71 +152,114 @@ except Exception:
     r = None
 if r:
     print(r)' "$@" 2>/dev/null
+  }
+
+  json_is_list() {
+    [ -n "$py" ] || return 1
+    "$py" -B -c 'import json, sys
+try:
+    d = json.load(sys.stdin)
+    sys.exit(0 if isinstance(d, list) else 1)
+except Exception:
+    sys.exit(1)' 2>/dev/null
+  }
+
+  # claude, marketplace, plugin
+  inst=""
+  if command -v claude >/dev/null 2>&1; then
+    cver="$(claude --version 2>/dev/null | head -n 1)"
+    if [ -n "$cver" ]; then
+      echo "claude: ${cver%% *}"
+    else
+      echo "claude: unknown (claude --version unreadable)"
+    fi
+    mlist="$(claude plugin marketplace list --json 2>/dev/null)"
+    plist="$(claude plugin list --json 2>/dev/null)"
+
+    if [ -n "$py" ] && ! printf '%s' "$mlist" | json_is_list; then
+      echo "marketplace: unknown (unreadable marketplace list)"
+    else
+      mkt_of() { printf '%s' "$mlist" | json_field \
+        '" ".join(str(x) for x in next((m.get("source", "?"), m.get("path") or m.get("repo") or m.get("url") or m.get("installLocation", "?")) for m in d if m.get("name") == "'"$1"'"))'; }
+      mkt="$(mkt_of "$new_mkt")"
+      if [ -n "$mkt" ]; then
+        echo "marketplace: $new_mkt $mkt"
+      else
+        mkt="$(mkt_of "$old_mkt")"
+        if [ -n "$mkt" ]; then
+          echo "marketplace: $old_mkt $mkt; old, the switch moves it"
+        else
+          echo "marketplace: none"
+        fi
+      fi
+    fi
+
+    if [ -n "$py" ] && ! printf '%s' "$plist" | json_is_list; then
+      echo "plugin: unknown (unreadable plugin list)"
+      inst="__unknown__"
+    else
+      inst_of() { printf '%s' "$plist" | json_field \
+        'next(str(p.get("version", "?")) for p in d if p.get("id") == "'"$1"'")'; }
+      inst_at() { printf '%s' "$plist" | json_field \
+        'next("%s %s" % (p["id"], p.get("version", "?")) for p in d if isinstance(p, dict) and p.get("id") and isinstance(p.get("installPath"), str) and os.path.exists(p["installPath"]) and os.path.samefile(p["installPath"], sys.argv[2]))' "$1"; }
+      pid="respeak@$new_mkt"; note=""
+      hit="$(inst_at "$root")"
+      if [ -n "$hit" ]; then
+        pid="${hit%% *}"; inst="${hit#* }"
+      else
+        inst="$(inst_of "$pid")"
+        [ -z "$inst" ] && { inst="$(inst_of "respeak@$old_mkt")"; [ -n "$inst" ] && pid="respeak@$old_mkt"; }
+      fi
+      [ -n "$inst" ] && [ "$pid" = "respeak@$old_mkt" ] && note="; old id, use respeak@$new_mkt"
+      if [ -n "$inst" ]; then
+        mver="$(json_field 'd.get("version")' < "$root/.claude-plugin/plugin.json")"
+        echo "plugin: $pid $inst, manifest ${mver:-unknown}$note"
+      else
+        echo "plugin: not installed"
+      fi
+    fi
+  else
+    echo "claude: missing"
+    echo "marketplace: unchecked, claude missing"
+    echo "plugin: unchecked, claude missing"
+  fi
+
+  # provider, config
+  if [ -n "${RESPEAK_PY:-}" ]; then
+    prov="$(CLAUDE_PLUGIN_ROOT="$root" bash "$script_dir/respeak-config.sh" explain --for README.md 2>/dev/null | grep -m 1 '^provider:')"
+    echo "${prov:-provider: unknown}"
+    cfgdir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    proj="${CLAUDE_PROJECT_DIR:-$PWD}"
+    files=""
+    for f in "$cfgdir/respeak/config.yaml" "$proj/.claude/respeak/config.yaml" "$proj/.claude/respeak/config.local.yaml"; do
+      [ -f "$f" ] && files="$files
+$f"
+    done
+    n=0
+    if [ -n "$files" ]; then
+      n="$(printf '%s\n' "$files" | sed '/^$/d' | while IFS= read -r f; do
+        "$RESPEAK_PY" -B "$script_dir/respeak-config.py" validate --plugin-root "$root" "$f" 2>/dev/null
+      done | grep -c 'unknown top-level key')"
+    fi
+    echo "config: ${n:-0} unknown keys"
+  else
+    echo "provider: unchecked, no PyYAML"
+    echo "config: unchecked, no PyYAML"
+  fi
 }
 
-# claude, marketplace, plugin
-if command -v claude >/dev/null 2>&1; then
-  cver="$(claude --version 2>/dev/null | head -n 1)"
-  echo "claude: ${cver%% *}"
-  mlist="$(claude plugin marketplace list --json 2>/dev/null)"
-  plist="$(claude plugin list --json 2>/dev/null)"
-  # mkt_of <name>: "<source> <path>" of that marketplace; inst_of <id>: that plugin's version;
-  # inst_at <folder>: "<id> <version>" of the entry installed at that folder, as -ef compares
-  mkt_of() { printf '%s' "$mlist" | json_field \
-    '" ".join(str(x) for x in next((m.get("source", "?"), m.get("path") or m.get("repo") or m.get("url") or m.get("installLocation", "?")) for m in d if m.get("name") == "'"$1"'"))'; }
-  inst_of() { printf '%s' "$plist" | json_field \
-    'next(str(p.get("version", "?")) for p in d if p.get("id") == "'"$1"'")'; }
-  inst_at() { printf '%s' "$plist" | json_field \
-    'next("%s %s" % (p["id"], p.get("version", "?")) for p in d if isinstance(p, dict) and p.get("id") and isinstance(p.get("installPath"), str) and os.path.exists(p["installPath"]) and os.path.samefile(p["installPath"], sys.argv[2]))' "$1"; }
-  mkt="$(mkt_of "$new_mkt")"
-  if [ -n "$mkt" ]; then
-    echo "marketplace: $new_mkt $mkt"
-  else
-    mkt="$(mkt_of "$old_mkt")"
-    if [ -n "$mkt" ]; then echo "marketplace: $old_mkt $mkt; old, the switch moves it"; else echo "marketplace: none"; fi
-  fi
-  pid="respeak@$new_mkt"; note=""
-  hit="$(inst_at "$root")"
-  if [ -n "$hit" ]; then
-    pid="${hit%% *}"; inst="${hit#* }"
-  else
-    inst="$(inst_of "$pid")"
-    [ -z "$inst" ] && { inst="$(inst_of "respeak@$old_mkt")"; [ -n "$inst" ] && pid="respeak@$old_mkt"; }
-  fi
-  [ -n "$inst" ] && [ "$pid" = "respeak@$old_mkt" ] && note="; old id, use respeak@$new_mkt"
-else
-  echo "claude: missing"
-  echo "marketplace: none"
-  inst=""
-fi
-if [ -n "$inst" ]; then
-  mver="$(json_field 'd.get("version")' < "$root/.claude-plugin/plugin.json")"
-  echo "plugin: $pid $inst, manifest ${mver:-unknown}$note"
-else
-  echo "plugin: not installed"
+if [ "$probe" -eq 1 ]; then
+  probe_checks
+  exit 0
 fi
 
-# provider, config
-if [ -n "${RESPEAK_PY:-}" ]; then
-  prov="$(CLAUDE_PLUGIN_ROOT="$root" bash "$script_dir/respeak-config.sh" explain --for README.md 2>/dev/null | grep -m 1 '^provider:')"
-  echo "${prov:-provider: unknown}"
-  cfgdir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-  proj="${CLAUDE_PROJECT_DIR:-$PWD}"
-  files=""
-  for f in "$cfgdir/respeak/config.yaml" "$proj/.claude/respeak/config.yaml" "$proj/.claude/respeak/config.local.yaml"; do
-    [ -f "$f" ] && files="$files
-$f"
-  done
-  n=0
-  if [ -n "$files" ]; then
-    n="$(printf '%s\n' "$files" | sed '/^$/d' | while IFS= read -r f; do
-      "$RESPEAK_PY" "$script_dir/respeak-config.py" validate --plugin-root "$root" "$f" 2>/dev/null
-    done | grep -c 'unknown top-level key')"
-  fi
-  echo "config: ${n:-0} unknown keys"
-else
-  echo "provider: unknown (no python3 with PyYAML)"
-  echo "config: unknown (no python3 with PyYAML)"
+if [ -n "$py" ]; then
+  all_flag=""
+  [ "$all_rows" -eq 1 ] && all_flag="--all"
+  probe_checks | "$py" -B "$script_dir/respeak-plug.py" doctor-reading $all_flag ${gflags[@]+"${gflags[@]}"}
+  exit $?
 fi
 
-exit $rc
+# Fallback when no python3 exists on PATH at all.
+probe_checks
+exit 1

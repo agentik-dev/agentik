@@ -600,8 +600,8 @@ class TestSuggestFixesMatchTheSubjectTest(unittest.TestCase):
         r = run_measure([doc, "--corpus", CORPUS_PATH])
         lines = [l for l in r.stdout.splitlines() if l.startswith("  [ledger_idiom]")]
         self.assertEqual(len(lines), 2, r.stdout)
-        self.assertTrue(lines[0].endswith('release manager." -> ' + HELD_FIX), lines[0])
-        self.assertTrue(lines[1].endswith('incident closes." -> ' + STAYS_FIX), lines[1])
+        self.assertTrue(lines[0].endswith(('release manager." \u2192 ' + HELD_FIX, 'release manager." > ' + HELD_FIX)), lines[0])
+        self.assertTrue(lines[1].endswith(('incident closes." \u2192 ' + STAYS_FIX, 'incident closes." > ' + STAYS_FIX)), lines[1])
         self.assertNotIn("name who keeps it", r.stdout)
         self.assertNotIn("name who decides", r.stdout)
 
