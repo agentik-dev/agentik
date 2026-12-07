@@ -18,6 +18,13 @@ only, and it ships in the repo, so a reader without respeak still gets the
 rules. No personal layer reaches it: not `config.local.yaml`, the user file,
 the plugin's userConfig, the session or the environment. No model runs.
 
+On Claude models, `respeak` enforces `metaphor_budget: 0` with standard
+engineering terms (`session`, `handoff`, `task`, `spec`, `test queue`,
+`status bar`, `CLI entrypoint`), never coined metaphors (`window`, `door`,
+`seat`, `sitting`) or corporate idioms. On Gemini / Antigravity models, invoke
+`respeak` primarily for explicit audience profiles (`eli5`, `manager`,
+`executive`, or domain-vocabulary `technical`).
+
 Before a `write`, tell the author to commit `.claude/respeak/config.yaml`:
 the render reads only what git tracks, and `write` names it on stderr when
 it differs from HEAD (it still writes, exit 0).
