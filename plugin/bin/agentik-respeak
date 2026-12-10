@@ -7,7 +7,8 @@
 #   config <verb> ...                scripts/respeak-config.sh with the words after `config`
 #   version | --version | help | --help | -h
 #
-# Exports CLAUDE_PLUGIN_ROOT and keeps bytecode under ${XDG_CACHE_HOME:-~/.cache}/agentik/. bash 3.2.
+# Exports CLAUDE_PLUGIN_ROOT (its own root for the three reads, a caller's for the scripts) and
+# keeps bytecode under ${XDG_CACHE_HOME:-~/.cache}/agentik/. bash 3.2.
 set -u
 
 self="$0"
@@ -18,7 +19,7 @@ while [ -L "$self" ]; do
     *) self="$(dirname "$self")/$link" ;;
   esac
 done
-root="$(cd "$(dirname "$self")/.." && pwd -P)"
+root="$(CDPATH= cd -P "$(dirname "$self")/.." && pwd -P)"
 scripts="$root/scripts"
 if [ -z "${CLAUDE_PLUGIN_ROOT:-}" ]; then
   CLAUDE_PLUGIN_ROOT="$root"
@@ -44,6 +45,9 @@ while [ $# -gt 0 ]; do
 done
 
 plug() {
+  # The three reads answer for this plugin: a caller's root naming another plugin is not kept.
+  CLAUDE_PLUGIN_ROOT="$root"
+  export CLAUDE_PLUGIN_ROOT
   . "$scripts/respeak-python.sh"
   py="${RESPEAK_PY:-${RESPEAK_PY_STD:-}}"
   if [ -z "$py" ]; then
@@ -58,7 +62,8 @@ plug() {
     fi
     exit 2
   fi
-  exec "$py" -X pycache_prefix="$cache/pycache" "$scripts/respeak-plug.py" "$@"
+  # -E: no PYTHONPATH folder replaces a stdlib module; the bytecode prefix comes by -X
+  exec "$py" -E -X pycache_prefix="$cache/pycache" "$scripts/respeak-plug.py" "$@"
 }
 
 if [ "$plain" -eq 1 ] && [ "$json" -eq 1 ]; then
