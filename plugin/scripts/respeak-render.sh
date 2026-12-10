@@ -32,9 +32,10 @@
 #      a model might still emit — then a marker line on top (a marker-led
 #      line anywhere else is narrative and stays) and the
 #      agent's closing `gate:` and `config:` lines below the narrative, and
-#      its edit report (from an `Edit report` or `Editorial report` line,
-#      with a thematic break above it, to the end) to stderr, unless the
-#      source has such a line; in technical mode a fenced block that differs
+#      in technical mode its edit report (from an `Edit report` or
+#      `Editorial report` line, with a thematic break above it that is not a
+#      front matter's, to the end, with no heading after it) to stderr, unless
+#      the source has such a line; in technical mode a fenced block that differs
 #      from the source's only in whitespace is put back byte for byte; and
 #      writes it to --out. The output ends
 #      in exactly one newline when the source ends in one, and in none when
@@ -357,16 +358,20 @@ report = re.compile(r"^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*\n\s*" + report_line.pa
 # `=` or `-` (review 2 F1).
 heading = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)|^ {0,3}\S[^\n]*\n {0,3}(?:=+|-+)[ \t]*$", re.M)
 if mode == "technical" and not report_line.search(source_text):
+    # CRLF line ends are read as LF (review 2 F3); the cut, a line start, is
+    # mapped back to the reply by its line count.
+    lf = result.replace("\r\n", "\n")
     # A front matter (the reply's first line is `---`) is never the break,
     # its closing `---` included (review 2 F2): the search starts below it.
-    front = re.match(r"---[ \t]*\n(?:[^\n]*\n)*?(?:---|\.\.\.)[ \t]*(?:\n|\Z)", result)
-    for m in report.finditer(result, front.end() if front else 0):
-        if in_fence(result, m.start()) or any(
-                not in_fence(result, h.start()) for h in heading.finditer(result, m.end())):
+    front = re.match(r"---[ \t]*\n(?:[^\n]*\n)*?(?:---|\.\.\.)[ \t]*(?:\n|\Z)", lf)
+    for m in report.finditer(lf, front.end() if front else 0):
+        if in_fence(lf, m.start()) or any(
+                not in_fence(lf, h.start()) for h in heading.finditer(lf, m.end())):
             continue
         sys.stderr.write("respeak-render: the runner's report, kept out of the file:\n%s\n"
-                         % result[m.start():].strip("\n"))
-        result = result[:m.start()]
+                         % lf[m.start():].strip("\n"))
+        cut = sum(len(l) + 1 for l in result.split("\n")[:lf.count("\n", 0, m.start())])
+        result = re.sub(r"(\r?\n)(?:\r?\n)*\Z", r"\1", result[:cut])
         if not result.strip():
             sys.stderr.write("respeak-render: the runner's reply holds only its report, no narrative\n")
             sys.exit(2)

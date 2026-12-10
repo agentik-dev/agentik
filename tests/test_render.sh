@@ -251,6 +251,16 @@ said="$(printf -- '---\nstatus: current\n---\n\nThe cache is warm.\n\n---\n\nEdi
 rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/front.md" --out "$out" >/dev/null 2>&1; rc=$?
 [ "$rc" -eq 0 ] && cmp -s "$out" "$work/front.md" && ok "n22: below a front matter a trailing report after a break still leaves the file" \
   || bad "n22: below a front matter a trailing report after a break still leaves the file (rc $rc, got: $(cat "$out" 2>/dev/null))"
+# Review 2 F3: CRLF line ends are stripped as LF ones.
+printf '# T\r\n\r\nThe cache is warm.\r\n' > "$work/crlf.md"
+said="$(printf '# T\r\n\r\nThe cache is warm.\r\n\r\n---\r\n\r\nEdit report: no change.\r\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/crlf.md" --out "$out" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 0 ] && cmp -s "$out" "$work/crlf.md" && ok "n22: with CRLF line ends the trailing report leaves the file" \
+  || bad "n22: with CRLF line ends the trailing report leaves the file (rc $rc, got: $(od -c "$out" 2>/dev/null | tail -3))"
+said="$(printf -- '---\r\n\r\nEdit report: nothing to change.\r\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/nightly.md" --out "$out" >/dev/null 2>&1; rc=$?
+check "n22: with CRLF line ends a reply that is only a report fails (exit 2)" 2 "$rc"
+[ ! -e "$out" ] && ok "...and writes no file" || bad "...and writes no file (got: $(cat "$out"))"
 # --- a narrative keeps its lead; an --out that is the source is refused ------
 printf 'cutover notes: 3 of 3 checks pass; approve by Friday\n' | tee "$work/notes.txt" > "$work/notes.before"
 said='📣 respeak · bluf
