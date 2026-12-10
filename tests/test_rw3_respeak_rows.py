@@ -57,6 +57,23 @@ class ProfileLayers(Case):
         obj = self.config()
         self.assertEqual(obj["warnings"], [])
 
+    # Review 1 F2: a scope whose paths miss the target sees the profiles of the scopes of its own
+    # file that come before it, as the resolver does where it applies.
+    SIBLING = ("scopes:\n  - paths: [\"**\"]\n    profiles:\n      mine:\n        tech_level: 3\n"
+               "  - paths: [\"docs/**\"]\n    narrative:\n      profile: mine\n")
+
+    def test_f2_a_profile_an_earlier_scope_defines_is_no_warning_from_the_root(self):
+        self.box.write(self.box.project_file, self.SIBLING)
+        obj = self.config()
+        self.assertEqual(obj["warnings"], [])
+
+    def test_f2_the_same_profile_resolves_from_docs(self):
+        os.makedirs(os.path.join(self.box.proj, "docs"), exist_ok=True)
+        self.box.write(self.box.project_file, self.SIBLING)
+        obj = self.config(cwd=os.path.join(self.box.proj, "docs"))
+        self.assertEqual(self.setting(obj, "narrative.tech_level")["value"], 3)
+        self.assertEqual(obj["warnings"], [])
+
 
 @needs_yaml
 class DeepNesting(Case):
@@ -190,6 +207,30 @@ class ReportBelowAList(unittest.TestCase):
 
     def test_n24_a_paragraph_s_setext_title_below_the_report_keeps_it(self):
         reply = "# Tools\n\nThe tool runs.\n\n---\n\nEdit report: the next part covers usage.\n\nUsage\n---\n\nRun it.\n"
+        p, out = self.render(reply)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(out, reply)
+
+    # Review 1 F1: a line indented four spaces or a tab is a code line (or a list item's
+    # continuation), never a paragraph's, so a `---` below it is a break, as at main.
+    REPORT = "# Tools\n\nThe tool runs.\n\n---\n\nEdit report:\n\n"
+
+    def stripped(self, tail):
+        p, out = self.render(self.REPORT + tail)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(out, "# Tools\n\nThe tool runs.\n")
+
+    def test_f1_a_code_line_under_a_bullet_above_a_break_is_no_title(self):
+        self.stripped("- one change:\n\n    x = 1\n---\n")
+
+    def test_f1_a_tab_indented_line_above_a_break_is_no_title(self):
+        self.stripped("\tx = 1\n---\n")
+
+    def test_f1_an_indented_line_alone_above_a_break_is_no_title(self):
+        self.stripped("    x = 1\n---\n")
+
+    def test_f1_a_paragraph_below_a_code_line_keeps_its_title(self):
+        reply = self.REPORT + "    x = 1\nUsage\n---\n\nRun it.\n"
         p, out = self.render(reply)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(out, reply)
