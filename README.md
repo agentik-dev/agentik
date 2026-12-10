@@ -2,7 +2,7 @@
 
 <img src="assets/icon.svg" alt="" width="56" align="left">
 
-respeak is a Claude Code plugin that rewrites an agent's report for the person who has to read it. Pick `eli5` for a newcomer, `bluf` for a manager, `technical` for a peer.
+respeak is a Claude Code plugin that rewrites an agent's report for its reader. Use `eli5` for a newcomer, `bluf` for a manager, `technical` for a peer.
 Use it when a report is correct and unreadable.
 
 Install it in a terminal, then type the second line in a new Claude Code session:
@@ -19,7 +19,7 @@ Part of [agentik](https://github.com/agentik-dev): the other tools, and how to l
 
 One skill and one translator agent write a narrative in ELI5, BLUF or technical mode, in a tone you set by layers. Error messages, security findings, user quotes and numbers with units are never compressed.
 
-`/respeak:respeak [eli5|bluf|technical] [text or file]` reads the source and resolves the tone for that file. It hands both to the `respeak:respeak` agent, which measures what comes back against the banned-phrase corpus before you see it. The agent runs in its own context window, so the calling session's cost is one narrative, and nothing else.
+`/respeak:respeak [eli5|bluf|technical] [text or file]` reads the source and resolves the tone for that file. It hands both to the `respeak:respeak` agent, which measures what comes back against the banned-phrase corpus before you see it. The agent runs in its own context window, so the session that called it incurs the cost of one narrative and nothing else.
 
 | Mode | The reader | The contract |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ A caller may add a contract after a `;`, and a repository can render its README 
 claude -p "/respeak:respeak technical design/readme/source.md; $(cat design/readme/contract.txt)" --allowedTools 'Read Write' --max-turns 8
 ```
 
-A claim that work is done, fixed, passing or green is stated as fact only when the source holds the tool result that shows it. Otherwise the narrative says claimed, not verified, and what would verify it.
+A claim that work is done, fixed, passing or green is stated as fact only when the source holds the tool result that shows it. Otherwise, the narrative says claimed, not verified, and names what would verify it.
 
 ## Install
 
@@ -127,7 +127,7 @@ A confident wrong BLUF is worse than the raw transcript. `never_compress` and th
 
 ## Status
 
-Status: version `0.17.2`, rendered `2026-12-09`, `399` unittest cases and `6` bash suites.
+Status: version `0.17.4`, rendered `2026-12-10`, `419` unittest cases and `6` bash suites.
 
 | Surface | State |
 |---|---|
