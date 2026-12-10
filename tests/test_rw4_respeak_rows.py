@@ -46,5 +46,44 @@ class DeepSet(Case):
         self.assertEqual(p.returncode, 0, p.stderr[-400:])
 
 
+AGENT = os.path.join(test_plug.PLUGIN, "agents", "respeak.md")
+
+
+def flat(text):
+    return " ".join(text.split())
+
+
+class AgentReadsFirst(unittest.TestCase):
+    """n25: the agent page opens with the reads; a render with no corpus read says so."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(AGENT, encoding="utf-8") as f:
+            cls.page = f.read()
+        cls.body = cls.page.split("\n---\n", 1)[1]
+
+    def first_section(self):
+        parts = self.body.split("\n## ")
+        return parts[1].split("\n", 1)
+
+    def test_n25_the_first_section_is_the_reads(self):
+        title, text = self.first_section()
+        self.assertEqual(title, "The reads come first")
+        text = flat(text)
+        self.assertIn("Your first tool calls, in every call", text)
+        for name in ("banned-phrases.yaml", "suggestions.yaml", "replacements.yaml", "style/tone-mapping.md"):
+            self.assertIn(name, text)
+
+    def test_n25_a_render_with_no_corpus_read_says_so(self):
+        title, text = self.first_section()
+        self.assertIn("A render made with no corpus file read says so", flat(text))
+        self.assertIn("`corpus: not read (<why>)`", flat(text))
+
+    def test_n25_the_output_contract_names_the_corpus_line(self):
+        contract = flat(self.body.split("## Output contract", 1)[1])
+        self.assertIn("when no corpus file was read, the `corpus:` line", contract)
+        self.assertIn("the `corpus:` line and any report go in your reply, never in the file", contract)
+
+
 if __name__ == "__main__":
     unittest.main()
