@@ -135,18 +135,18 @@ class CliUxTests(unittest.TestCase):
         env = self._base_env(PATH="/usr/bin:/bin")
         with open(os.path.join(PLUGIN, ".claude-plugin", "plugin.json"), encoding="utf-8") as fh:
             ver = json.load(fh)["version"]
-        self.assertEqual(ver, "0.17.0")
+        self.assertRegex(ver, r"^[0-9]+\.[0-9]+\.[0-9]+$")
         for cmd, want in [
-            ([LAUNCHER, "version"], "agentik-respeak 0.17.0"),
-            ([LAUNCHER, "--version"], "agentik-respeak 0.17.0"),
+            ([LAUNCHER, "version"], "agentik-respeak " + ver),
+            ([LAUNCHER, "--version"], "agentik-respeak " + ver),
             ([LAUNCHER, "help"], "describe config --json"),
-            ([sys.executable, CONFIG_PY, "version"], "respeak-config 0.17.0"),
+            ([sys.executable, CONFIG_PY, "version"], "respeak-config " + ver),
             ([sys.executable, CONFIG_PY, "help"], "respeak-config"),
-            ([sys.executable, MEASURE_PY, "version"], "respeak-measure 0.17.0"),
+            ([sys.executable, MEASURE_PY, "version"], "respeak-measure " + ver),
             ([sys.executable, MEASURE_PY, "help"], "respeak-measure"),
-            (["bash", DOCTOR_SH, "version"], "respeak-doctor 0.17.0"),
+            (["bash", DOCTOR_SH, "version"], "respeak-doctor " + ver),
             (["bash", DOCTOR_SH, "help"], "respeak-doctor"),
-            (["bash", CHECK_SH, "version"], "respeak-check 0.17.0"),
+            (["bash", CHECK_SH, "version"], "respeak-check " + ver),
             (["bash", CHECK_SH, "help"], "respeak-check.sh"),
         ]:
             with self.subTest(cmd=" ".join(cmd)):
@@ -166,7 +166,7 @@ class CliUxTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 obj = json.loads(r.stdout)
                 self.assertTrue(obj["ok"])
-                self.assertEqual(obj["version"], "0.17.0")
+                self.assertEqual(obj["version"], ver)
 
     def test_visible_screen_equals_no_color_and_violet_unknown(self):
         self._write_claude_stub(
