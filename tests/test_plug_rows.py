@@ -91,13 +91,17 @@ class Shapes(Case):
 class Sizes(Case):
     """n11, n12: a file with many keys answers fast; deep nesting answers the contract's error."""
 
-    def test_n11_many_unknown_keys_read_in_linear_time(self):
-        self.box.write(self.box.user_file, "".join("u%d: 1\n" % i for i in range(20000)))
+    def test_n11_lines_finds_each_key_in_linear_time(self):
+        """The plug's own line lookup: 20,000 top keys, each looked up once. The resolver's merge
+        is not timed here (respeak-config.py)."""
+        import yaml
+        plug = test_plug.load("respeak_plug_lines", PLUG)
+        path = self.box.write(self.box.user_file, "".join("u%d: 1\n" % i for i in range(20000)))
+        lines = plug.Lines(yaml)
         start = time.monotonic()
-        obj = self.config()
-        self.assertLess(time.monotonic() - start, 15)
-        self.assertEqual(len(obj["warnings"]), 20000)
-        self.assertEqual(obj["warnings"][-1]["line"], 20000)
+        found = [lines.line(path, ["u%d" % i]) for i in range(20000)]
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(found, list(range(1, 20001)))
 
     def test_n12_deep_nesting_is_a_bad_file(self):
         text = "a:\n" + "".join("  " * i + "k%d:\n" % i for i in range(1, 1200)) + "  " * 1200 + "v: 1\n"

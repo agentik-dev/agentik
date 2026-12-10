@@ -271,6 +271,7 @@ class Lines:
         self.loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
         self.roots = {}
         self.errors = {}
+        self.index = {}   # id(mapping node) -> {key text: (key node, value node)}, built once a node
 
     def root(self, path):
         if path not in self.roots:
@@ -284,15 +285,32 @@ class Lines:
             self.roots[path] = node
         return self.roots[path]
 
-    @staticmethod
-    def child(node, seg):
-        key = None
+    MERGE_TAG = "tag:yaml.org,2002:merge"
+
+    def keys(self, node, depth=0):
+        """A mapping node's keys: its own (the last of a repeated key wins), over those a merge key
+        (`<<: *a` or `<<: [*a, *b]`) brings in, the first mapping named winning among those."""
+        found = self.index.get(id(node))
+        if found is not None:
+            return found
+        own, merged = {}, []
+        for k, v in node.value:
+            if k.id == "scalar" and k.tag == self.MERGE_TAG:
+                merged.extend(v.value if v.id == "sequence" else [v])
+            elif k.id == "scalar":
+                own[k.value] = (k, v)
+        found = {}
+        if depth < 50:
+            for m in reversed(merged):
+                if m.id == "mapping":
+                    found.update(self.keys(m, depth + 1))
+        found.update(own)
+        self.index[id(node)] = found
+        return found
+
+    def child(self, node, seg):
         if node is not None and node.id == "mapping":
-            for k, v in node.value:
-                if k.id == "scalar" and k.value == str(seg):
-                    key, found = k, v
-            if key is not None:
-                return key, found
+            return self.keys(node).get(str(seg), (None, None))
         return None, None
 
     def line(self, path, segs, scope=None, prefix=()):
@@ -310,20 +328,6 @@ class Lines:
             if key is None:
                 return None
         return key.start_mark.line + 1
-
-
-def leaves(d, prefix=""):
-    """Each leaf's dotted key. A file key spelt with a dot is no setting: the resolver merges it as
-    one literal key, so it would read as a second row of the real key; `walk` warns it instead."""
-    for k, v in d.items():
-        if "." in str(k):
-            continue
-        key = "%s.%s" % (prefix, k) if prefix else str(k)
-        if isinstance(v, dict) and v:
-            for item in leaves(v, key):
-                yield item
-        else:
-            yield key, v
 
 
 def type_of(v):
@@ -451,9 +455,13 @@ class Reader:
                     p = table.get(prof) if isinstance(prof, str) else None
                     if isinstance(p, dict) and segs[1] in p:
                         v, where = p[segs[1]], ["narrative", "profile"]
-                if v is not missing and not isinstance(v, dict):
-                    rows.append({"layer": NAMES.get(filed.kind, filed.kind), "value": shown(key, v),
-                                 "path": path, "line": self.lines.line(path, where, scope, self.prefix(filed))})
+                if key == "narrative.profile" and v is not missing and not isinstance(table.get(v) if isinstance(v, str) else None, dict):
+                    v = missing   # the resolver drops a profile it does not know
+                if v is not missing and (not isinstance(v, dict) or self.leaf(key)):
+                    rows.append({"layer": NAMES.get(filed.kind, filed.kind),
+                                 "value": None if isinstance(v, dict) else shown(key, v),
+                                 "path": path, "line": self.lines.line(path, where, scope, self.prefix(filed)),
+                                 "_mapping": isinstance(v, dict)})
             profiles = table
         return rows
 
@@ -483,11 +491,13 @@ class Reader:
 
     def settings(self):
         rc, out = self.rc, []
-        for key, raw in leaves(self.res.config):
+        for key, raw in self.leaves(self.res.config):
             text = summary_for(key)
             if text is None:
                 continue
-            value = shown(key, raw)
+            # a mapping on a known leaf is no value (the contract's "a mapping is never a value"):
+            # the setting reads null, sourced at the file and line that wrote the mapping
+            value = None if isinstance(raw, dict) else shown(key, raw)
             default = rc.get_dotted(self.defaults, key)
             default = None if isinstance(default, dict) else shown(key, default)
             kind = type_of(default) or type_of(value) or TYPE_HINTS.get(key.rsplit(".", 1)[-1], "string")
@@ -495,11 +505,48 @@ class Reader:
             if key == "gate.fail_on":
                 choices = list(rc.FAIL_ON_VALUES)
             rows = self.values(key)
-            source = self.source(key, rows)
+            mapped = [r for r in rows if r["_mapping"]]
+            for r in rows:
+                del r["_mapping"]
+            if isinstance(raw, dict) and mapped:
+                source = {"layer": mapped[-1]["layer"], "path": mapped[-1]["path"], "line": mapped[-1]["line"]}
+            else:
+                source = self.source(key, rows)
+            edit = default if isinstance(raw, dict) else raw
             out.append({"key": key, "value": value, "default": default, "type": kind, "choices": choices,
-                        "summary": text, "source": source, "change": self.change(key, raw, source),
+                        "summary": text, "source": source, "change": self.change(key, edit, source),
                         "live": True, "values": rows})
         return out
+
+    def leaf(self, key):
+        """A key the tool reads as one value: it has a summary and what ships is no mapping."""
+        if summary_for(key) is None:
+            return False
+        missing = object()
+        default = self.rc.get_dotted(self.defaults, key, missing)
+        return default is not missing and not isinstance(default, dict)
+
+    def leaves(self, d, prefix=""):
+        """Each leaf's dotted key; a mapping on a known leaf is that leaf, not its children. A file
+        key spelt with a dot is no setting: the resolver merges it as one literal key, so it would
+        read as a second row of the real key; `walk` warns it instead."""
+        for k, v in d.items():
+            if "." in str(k):
+                continue
+            key = "%s.%s" % (prefix, k) if prefix else str(k)
+            if isinstance(v, dict) and v and not self.leaf(key):
+                for item in self.leaves(v, key):
+                    yield item
+            else:
+                yield key, v
+
+    def choice(self, key, v):
+        """True when `v` is outside the key's closed set, or names a profile no layer defines."""
+        if key == "narrative.profile":
+            profiles = self.res.config.get("profiles")
+            return not (isinstance(v, str) and isinstance(profiles, dict) and isinstance(profiles.get(v), dict))
+        choices = list(self.rc.FAIL_ON_VALUES) if key == "gate.fail_on" else CHOICES.get(key)
+        return choices is not None and not isinstance(v, (dict, list)) and v not in choices
 
     # -- warnings ---------------------------------------------------------------
     def warnings(self):
@@ -524,7 +571,7 @@ class Reader:
         for k, v in data.items():
             segs = prefix + (str(k),)
             key = ".".join(segs)
-            reason = None
+            reason, value = None, None
             if top and k == "scopes" and scope is None:
                 for i, entry in enumerate(v if isinstance(v, list) else []):
                     if isinstance(entry, dict):
@@ -535,6 +582,8 @@ class Reader:
                 reason = "unknown"
             elif key in ("version", "schema"):
                 reason = None if self.rc.key_allowed(key, kind) else "ignored"
+            elif not isinstance(v, dict) and isinstance(self.rc.get_dotted(self.defaults, key), dict):
+                reason = "ignored"   # the resolver keeps a lower layer's mapping over a list or a scalar
             elif isinstance(v, dict) and v:
                 self.walk(rows, lay, v, kind, scope, segs, False)
                 continue
@@ -542,8 +591,10 @@ class Reader:
                 reason = None if isinstance(v, dict) and known_prefix(key) else "unknown"
             elif not self.rc.key_allowed(key, kind):
                 reason = "ignored"
+            elif self.choice(key, v):
+                reason, value = "choice", v
             if reason:
-                rows.append({"key": key, "reason": reason, "value": None, "path": lay.path,
+                rows.append({"key": key, "reason": reason, "value": value, "path": lay.path,
                              "line": self.lines.line(lay.path, segs, scope, self.prefix(lay))})
 
 
@@ -567,6 +618,9 @@ def config_main(key):
         return error("agentik.config/1", "missing_need", NEED_MESSAGE, "agentik respeak doctor")
     try:
         obj = config_read(key)
+    except RecursionError:
+        return error("agentik.config/1", "bad_file", "a configuration file nests too deep to read",
+                     "agentik respeak config validate")
     except Exception as e:  # noqa: BLE001 - the read still answers one object
         return error("agentik.config/1", "read_failed", "%s: %s" % (type(e).__name__, str(e).splitlines()[0] if str(e) else ""),
                      "agentik respeak config explain")
