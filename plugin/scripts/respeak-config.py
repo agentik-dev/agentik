@@ -1271,12 +1271,15 @@ def parse_overrides(args):
 
 def parse_set_value(raw):
     """YAML scalar parsing for --set, minus the YAML 1.1 surprise that turns
-    yes/no/on/off into booleans."""
+    yes/no/on/off into booleans. A value nested past MAX_DEPTH raises
+    ValueError before the C composer sees it, as a file's does (n12, n26)."""
     s = raw.strip()
     if s == "":
         return None
     if s.lower() in ("yes", "no", "on", "off"):
         return s
+    if nests_past(s):
+        raise ValueError("--set value nests more than %d levels deep" % MAX_DEPTH)
     try:
         return yaml.load(s, Loader=_Loader)
     except yaml.YAMLError:
