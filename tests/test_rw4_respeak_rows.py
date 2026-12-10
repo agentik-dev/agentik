@@ -1,12 +1,14 @@
 """Wish-list rows of rw4-respeak-rows: a `--set` value nested past what the C composer survives
-(n26), the agent page that opens with its reads (n25), and the README's gating line on the
-density the bookkeeping verbs take (n18). The config cases run in test_plug's temp HOME and temp
-project folder.
+(n26), the agent page that opens with its reads (n25), and `lands` and `owed`, which take no
+density budget at `--fail-on warn` (n18, obsolete). The config cases run in test_plug's temp
+HOME and temp project folder.
 Run: python3 -m unittest tests.test_rw4_respeak_rows -v
 """
+import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -85,19 +87,34 @@ class AgentReadsFirst(unittest.TestCase):
         self.assertIn("the `corpus:` line and any report go in your reply, never in the file", contract)
 
 
-READMES = (os.path.join(test_plug.REPO, "design", "readme", "source.md"), os.path.join(test_plug.REPO, "README.md"))
+MEASURE = os.path.join(test_plug.PLUGIN, "scripts", "respeak-measure.py")
 
 
-class GatingLine(unittest.TestCase):
-    """n18: the README's gating lines say what `lands` and `owed` take of the density budget."""
+@needs_yaml
+class LedgerIdiomsCostNoBudget(unittest.TestCase):
+    """n18, obsolete since 19b55fb: `lands` and `owed` are suggest entries, listed and never
+    counted, so a record full of them passes `--fail-on warn` with a density of 0.0."""
 
-    def test_n18_the_source_and_its_render_name_the_share(self):
-        for path in READMES:
-            with open(path, encoding="utf-8") as f:
-                text = flat(f.read())
-            for words in ("`--fail-on warn`", "`lands` and `owed`", "about 30% of the density budget",
-                          "`warn_phrases_per_1000_words: 5`", "`gate.allow`"):
-                self.assertIn(words, text, path)
+    def test_n18_ten_lands_and_ten_owed_pass_fail_on_warn(self):
+        lines = []
+        for i in range(10):
+            lines.append("The patch for step %d lands after the freeze.\n" % i)
+            lines.append("A second review of step %d is owed on the ticket.\n" % i)
+        lines.append("The build writes one file per run and reads the list from the project folder.\n" * 40)
+        with tempfile.TemporaryDirectory() as box:
+            doc = os.path.join(box, "record.md")
+            with open(doc, "w", encoding="utf-8") as f:
+                f.write("# Record\n\n" + "".join(lines))
+            p = subprocess.run([sys.executable, MEASURE, doc, "--fail-on", "warn", "--json"],
+                               cwd=box, env=dict(os.environ, HOME=box), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout[-400:] + p.stderr[-400:])
+        d = json.loads(p.stdout)[0]
+        self.assertEqual((d["warn_hits"], d["density_hits"]), (0, 0))
+        self.assertEqual(d["density_per_1000_words"], 0.0)
+        self.assertEqual(d["suggest_hits"], 20)
+        self.assertEqual({h["rule"] for h in d["detail"]["suggest"]},
+                         {r"\b(lands|landed)\b", r"\b(owes|owed)\b"})
 
 
 if __name__ == "__main__":
