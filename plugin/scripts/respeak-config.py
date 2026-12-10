@@ -426,21 +426,58 @@ class Resolution:
         return path
 
 
+# The deepest nesting a configuration file may hold. The C loader's composer
+# recurses without Python's recursion check, and some tens of thousands of
+# flow levels end the process on SIGSEGV (wish-list n12); a file past this
+# bound is refused before it is composed. Python's own walk of a value fails
+# at about 1,000 levels, so no file that reads today is refused.
+MAX_DEPTH = 2000
+
+
+def nests_past(text, bound=MAX_DEPTH):
+    """True when the YAML text holds a collection nested more than `bound`
+    levels deep. The parser's events come from libyaml's own stack, never
+    the composer's recursion; a text shorter than the bound cannot nest past
+    it, and a syntax error is left for the load to report."""
+    if len(text) <= bound:
+        return False
+    depth = 0
+    try:
+        for ev in yaml.parse(text, Loader=_Loader):
+            if isinstance(ev, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
+                depth += 1
+                if depth > bound:
+                    return True
+            elif isinstance(ev, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
+                depth -= 1
+    except yaml.YAMLError:
+        return False
+    return False
+
+
+def too_deep(path):
+    return RecursionError("%s: nests more than %d levels deep" % (path, MAX_DEPTH))
+
+
 def load_yaml_file(path, warnings, text=None):
     """A mapping, {} for an empty file, or None (absent / unreadable / not a
     mapping, the last two with a warning). `text`, when given, is parsed in
-    place of the file's contents (the index copy under --committed)."""
+    place of the file's contents (the index copy under --committed). A text
+    nested past MAX_DEPTH raises RecursionError, as a deep value's walk does."""
+    deep = False
     try:
-        if text is not None:
-            data = yaml.load(text, Loader=_Loader)
-        else:
+        if text is None:
             with open(path) as f:
-                data = yaml.load(f, Loader=_Loader)
+                text = f.read()
+        deep = nests_past(text)
+        data = None if deep else yaml.load(text, Loader=_Loader)
     except FileNotFoundError:
         return None
     except Exception as e:  # noqa: BLE001 - any parse/IO failure means "skip this layer"
         warnings.append("%s: unreadable (%s); ignored" % (path, str(e).splitlines()[0]))
         return None
+    if deep:
+        raise too_deep(path)
     if data is None:
         return {}
     if not isinstance(data, dict):
@@ -785,8 +822,8 @@ def merge(dst, src, prefix, layer, origins, warnings, dropped=None):
         if isinstance(v, dict):
             if not isinstance(dst.get(k), dict):
                 dst[k] = {}
-                for o in [o for o in origins if o == key or o.startswith(key + ".")]:
-                    del origins[o]
+                origins.pop(key, None)
+                drop_under(origins, key)
             merge(dst[k], v, key, layer, origins, warnings, dropped)
             continue
         if isinstance(dst.get(k), dict):
@@ -806,9 +843,19 @@ def merge(dst, src, prefix, layer, origins, warnings, dropped=None):
                                 % (layer.label, key, v))
                 continue
         dst[k] = copy.deepcopy(v)
+        drop_under(origins, key)
+        origins[key] = layer.label
+
+
+def drop_under(origins, key):
+    """Drop the origins below `key` once a value that is not a mapping replaces it. Such origins
+    exist only where `key` held a mapping: a mapping is replaced only by an appended list (the
+    scalar branch keeps a lower mapping, the mapping branch drops them), so only an APPEND_LISTS
+    key scans the table; any other key costs nothing (wish-list n23: a scan per key made a
+    layer's merge quadratic in its keys)."""
+    if key in APPEND_LISTS:
         for o in [o for o in origins if o.startswith(key + ".")]:
             del origins[o]
-        origins[key] = layer.label
 
 
 def scope_matches(patterns, layer, target, warnings, idx):
