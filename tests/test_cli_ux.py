@@ -137,6 +137,7 @@ class CliUxTests(unittest.TestCase):
             ver = json.load(fh)["version"]
         # The manifest is the one source: a bump moves every CLI with it.
         self.assertRegex(ver, r"^\d+\.\d+\.\d+")
+        self.assertRegex(ver, r"^[0-9]+\.[0-9]+\.[0-9]+$")
         for cmd, want in [
             ([LAUNCHER, "version"], "agentik-respeak " + ver),
             ([LAUNCHER, "--version"], "agentik-respeak " + ver),
