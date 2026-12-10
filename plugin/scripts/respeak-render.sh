@@ -353,7 +353,9 @@ def in_fence(t, i):
 # source has such a line of its own. A reply that is only a report fails.
 report_line = re.compile(r"^[*_ \t]*(?:edit|editorial) report\b", re.M | re.I)
 report = re.compile(r"^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*\n\s*" + report_line.pattern, re.M | re.I)
-heading = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)", re.M)
+# A heading is a `#` line, or a setext title: a text line underlined with
+# `=` or `-` (review 2 F1).
+heading = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)|^ {0,3}\S[^\n]*\n {0,3}(?:=+|-+)[ \t]*$", re.M)
 if mode == "technical" and not report_line.search(source_text):
     for m in report.finditer(result):
         if in_fence(result, m.start()) or any(

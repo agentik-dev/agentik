@@ -230,6 +230,15 @@ said="$(printf '%s\n\n---\n\nEdit report: nothing to change.\n' '📣 respeak ·
 rm -f "$out"; err="$(FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/nightly.md" --out "$out" 2>&1 >/dev/null)"; rc=$?
 check "n22: a reply that is only a report fails (exit 2)" 2 "$rc"
 [ ! -e "$out" ] && ok "...and writes no file" || bad "...and writes no file (got: $(cat "$out"))"
+# Review 2 F1: a setext heading (a title underlined with --- or ===) after the
+# report line is a heading too, so the section below it stays.
+printf '# Tools\n\nThe tool runs.\n\n---\n\nThe tool writes an edit report for each run.\n\nUsage\n-----\n\nRun it each night.\n' > "$work/usage.md"
+for u in ----- =====; do
+  said="$(printf '# Tools\n\nThe tool runs.\n\n---\n\n**Edit report:** the tool writes one for each run.\n\nUsage\n%s\n\nRun it each night.\n' "$u")"
+  rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/usage.md" --out "$out" >/dev/null 2>&1; rc=$?
+  [ "$rc" -eq 0 ] && [ "$(cat "$out")" = "$said" ] && ok "n22: a report line with a setext heading ($u) below it stays" \
+    || bad "n22: a report line with a setext heading ($u) below it stays (rc $rc, got: $(cat "$out" 2>/dev/null))"
+done
 # --- a narrative keeps its lead; an --out that is the source is refused ------
 printf 'cutover notes: 3 of 3 checks pass; approve by Friday\n' | tee "$work/notes.txt" > "$work/notes.before"
 said='📣 respeak · bluf
