@@ -354,9 +354,46 @@ def in_fence(t, i):
 # source has such a line of its own. A reply that is only a report fails.
 report_line = re.compile(r"^[*_ \t]*(?:edit|editorial) report\b", re.M | re.I)
 report = re.compile(r"^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*\n\s*" + report_line.pattern, re.M | re.I)
-# A heading is a `#` line, or a setext title: a text line underlined with
-# `=` or `-` (review 2 F1).
-heading = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)|^ {0,3}\S[^\n]*\n {0,3}(?:=+|-+)[ \t]*$", re.M)
+# A heading is a `#` line, or a setext title: a paragraph's last line
+# underlined with `=` or `-` (review 2 F1). A line of a list item or a quote
+# is no paragraph's, so a `---` below it is a thematic break (wish-list n24).
+atx = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
+underline = re.compile(r" {0,3}(?:=+|-+)[ \t]*$")
+# A line no paragraph runs through: a break, a fence, or an ATX heading ends
+# the paragraph above it; a list item or a quote holds the lines below it.
+ends_above = re.compile(r" {0,3}(?:(?:-[ \t]*){3,}$|(?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$|`{3,}|~{3,}|#{1,6}(?:[ \t]|$))")
+item = re.compile(r" {0,3}(?:[-*+](?:[ \t]|$)|>)")
+numbered = re.compile(r" {0,3}(\d{1,9})[.)](?:[ \t]|$)")
+
+def headings(t, start):
+    """The offset of each heading line at or after `start`."""
+    lines, pos = [], 0
+    for line in t.split("\n"):
+        lines.append((pos, line))
+        pos += len(line) + 1
+    for i, (at, line) in enumerate(lines):
+        if at < start:
+            continue
+        if atx.match(line):
+            yield at
+        elif i + 1 < len(lines) and underline.match(lines[i + 1][1]) and setext(lines, i):
+            yield at
+
+def setext(lines, i):
+    """True when line `i`, above an underline, ends a paragraph: walking up
+    to a blank line, a break, a fence or a heading meets no list item or
+    quote (a numbered item interrupts a paragraph only from 1)."""
+    for j in range(i, -1, -1):
+        line = lines[j][1]
+        top = j == 0 or not lines[j - 1][1].strip()
+        if not line.strip() or ends_above.match(line):
+            return j < i
+        n = numbered.match(line)
+        if item.match(line) or (n and (top or n.group(1) == "1")):
+            return False
+        if top:
+            return True
+    return True
 if mode == "technical" and not report_line.search(source_text):
     # CRLF line ends are read as LF (review 2 F3); the cut, a line start, is
     # mapped back to the reply by its line count.
@@ -366,7 +403,7 @@ if mode == "technical" and not report_line.search(source_text):
     front = re.match(r"---[ \t]*\n(?:[^\n]*\n)*?(?:---|\.\.\.)[ \t]*(?:\n|\Z)", lf)
     for m in report.finditer(lf, front.end() if front else 0):
         if in_fence(lf, m.start()) or any(
-                not in_fence(lf, h.start()) for h in heading.finditer(lf, m.end())):
+                not in_fence(lf, h) for h in headings(lf, m.end())):
             continue
         sys.stderr.write("respeak-render: the runner's report, kept out of the file:\n%s\n"
                          % lf[m.start():].strip("\n"))
