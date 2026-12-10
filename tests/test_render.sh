@@ -185,6 +185,20 @@ The cache is warm.
 '
 rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$src" --out "$out" >/dev/null 2>&1
 check_out "render: such a line inside the narrative stays" 'gate: 1 banned term removed from source' "$(cat "$out")"
+# --- n22: the edit report never reaches the file; a fence keeps its bytes ---
+printf '# Fence\n\nThe tree has one icon.\n\n```text\nassets/\n            icon.svg\n```\n' > "$work/fence.md"
+said="$(printf '📣 respeak · technical\n# Fence\n\nThe tree has one icon.\n\n```text\nassets/\n             icon.svg\n```\n\n---\n\nEdit report (reply only, not part of the rendered file): no prose changed.\n\nEditorial report: buried-lede test passes.\nconfig: approximated from files (no resolved block)\n')"
+rm -f "$out"; err="$(FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/fence.md" --out "$out" 2>&1 >/dev/null)"; rc=$?
+check "n22: a reply with an edit report renders (exit 0)" 0 "$rc"
+cmp -s "$out" "$work/fence.md" && ok "...the file is the source byte for byte: no report, the fence's spaces as the source has them" \
+  || bad "...the file is the source byte for byte (got: $(cat "$out"))"
+check_out "...the report goes to stderr" 'Edit report (reply only' "$err"
+said2="$(printf '# Fence\n\nThe tree has one icon.\n\n```text\nassets/\n  icon.png\n```\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said2" bash "$RENDER" --mode technical --source "$work/fence.md" --out "$out" >/dev/null 2>&1
+check_out "n22: a fence whose text changed is left as the runner wrote it" '  icon.png' "$(cat "$out")"
+said3="$(printf '# Fence\n\nThe tree has one icon.\n\n```text\nassets/\n  icon.svg\n```\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said3" bash "$RENDER" --mode bluf --source "$work/fence.md" --out "$out" >/dev/null 2>&1
+check_out "n22: outside technical mode a fence is left as the runner wrote it" '^  icon.svg' "$(cat "$out")"
 # --- a narrative keeps its lead; an --out that is the source is refused ------
 printf 'cutover notes: 3 of 3 checks pass; approve by Friday\n' | tee "$work/notes.txt" > "$work/notes.before"
 said='📣 respeak · bluf
