@@ -23,6 +23,22 @@ import test_plug  # noqa: E402
 Case, LAUNCHER, PLUG = test_plug.Case, test_plug.LAUNCHER, test_plug.PLUG
 
 
+def _yaml_in_a_new_home():
+    """True when this interpreter imports PyYAML with a temp HOME, as the launched reads run.
+    Apple's /usr/bin/python3 often has it in the user's site folder alone."""
+    home = tempfile.mkdtemp(prefix="respeak-yaml-")
+    try:
+        return subprocess.run([test_plug.PY, "-c", "import yaml"], env={"HOME": home, "PATH": "/usr/bin:/bin"},
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=30).returncode == 0
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+YAML = _yaml_in_a_new_home()
+needs_yaml = unittest.skipUnless(YAML, "this python3 has no PyYAML outside the user's HOME")
+
+
+@needs_yaml
 class Shapes(Case):
     """n2, n3, n4, n5, n6: what a user file's odd shapes print."""
 
@@ -103,6 +119,7 @@ class Sizes(Case):
         self.assertLess(time.monotonic() - start, 5)
         self.assertEqual(found, list(range(1, 20001)))
 
+    @needs_yaml
     def test_n12_deep_nesting_is_a_bad_file(self):
         text = "a:\n" + "".join("  " * i + "k%d:\n" % i for i in range(1, 1200)) + "  " * 1200 + "v: 1\n"
         self.box.write(self.box.user_file, text)
@@ -130,6 +147,7 @@ class Launcher(Case):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(obj["schema"], "agentik.describe/1")
 
+    @needs_yaml
     def test_n10_a_foreign_plugin_root_is_replaced(self):
         other = os.path.join(self.box.root, "other-plugin")
         os.makedirs(other)
@@ -139,6 +157,7 @@ class Launcher(Case):
         self.assertEqual(obj["layers"][0]["path"], test_plug.SHIPPED)
 
 
+@needs_yaml
 class Unpinned(Case):
     """n13: the read with no RESPEAK_PYTHON prints what the pinned read prints."""
 
@@ -171,6 +190,7 @@ esac
 """
 
 
+@needs_yaml
 class HungDoctor(Case):
     """n7: a check that hangs is answered alone; the checks that ended are kept; nothing is left."""
 
