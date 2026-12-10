@@ -785,8 +785,8 @@ def merge(dst, src, prefix, layer, origins, warnings, dropped=None):
         if isinstance(v, dict):
             if not isinstance(dst.get(k), dict):
                 dst[k] = {}
-                for o in [o for o in origins if o == key or o.startswith(key + ".")]:
-                    del origins[o]
+                origins.pop(key, None)
+                drop_under(origins, key)
             merge(dst[k], v, key, layer, origins, warnings, dropped)
             continue
         if isinstance(dst.get(k), dict):
@@ -806,9 +806,19 @@ def merge(dst, src, prefix, layer, origins, warnings, dropped=None):
                                 % (layer.label, key, v))
                 continue
         dst[k] = copy.deepcopy(v)
+        drop_under(origins, key)
+        origins[key] = layer.label
+
+
+def drop_under(origins, key):
+    """Drop the origins below `key` once a value that is not a mapping replaces it. Such origins
+    exist only where `key` held a mapping: a mapping is replaced only by an appended list (the
+    scalar branch keeps a lower mapping, the mapping branch drops them), so only an APPEND_LISTS
+    key scans the table; any other key costs nothing (wish-list n23: a scan per key made a
+    layer's merge quadratic in its keys)."""
+    if key in APPEND_LISTS:
         for o in [o for o in origins if o.startswith(key + ".")]:
             del origins[o]
-        origins[key] = layer.label
 
 
 def scope_matches(patterns, layer, target, warnings, idx):
