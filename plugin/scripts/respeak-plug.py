@@ -267,8 +267,9 @@ def split_label(label):
 class Lines:
     """Each file's node tree from PyYAML's composer; a key's line is its node's mark, plus one."""
 
-    def __init__(self, yaml):
+    def __init__(self, yaml, rc=None):
         self.yaml = yaml
+        self.rc = rc      # the resolver, whose nesting bound guards the composer (n12)
         self.loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
         self.roots = {}
         self.errors = {}
@@ -279,7 +280,12 @@ class Lines:
             node = None
             try:
                 with open(path, encoding="utf-8") as f:
-                    node = self.yaml.compose(f.read(), Loader=self.loader)
+                    text = f.read()
+                if self.rc is not None and self.rc.nests_past(text):
+                    raise self.rc.too_deep(path)
+                node = self.yaml.compose(text, Loader=self.loader)
+            except RecursionError:
+                raise
             except Exception as e:  # noqa: BLE001 - the loader skipped it too
                 mark = getattr(e, "problem_mark", None) or getattr(e, "context_mark", None)
                 self.errors[path] = mark.line + 1 if mark is not None else None
@@ -373,7 +379,7 @@ def block(key, v):
 class Reader:
     def __init__(self, rc, yaml, res):
         self.rc, self.res = rc, res
-        self.lines = Lines(yaml)
+        self.lines = Lines(yaml, rc)
         self.by_label = {lay.label: lay for lay in res.layers}
         self.user = next((lay for lay in res.layers if lay.kind == "user"), None)
         self.project = next((lay for lay in res.layers if lay.kind == "project"), None)
