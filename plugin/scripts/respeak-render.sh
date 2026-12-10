@@ -346,17 +346,26 @@ def fences(t):
 def in_fence(t, i):
     return any(a <= i < b for a, b in fences(t))
 
-# The agent's edit report, below a thematic break or not, is for its caller:
-# it goes to stderr, never into the file (wish-list n22). A source with such
-# a line of its own keeps today's behaviour.
-report = re.compile(r"(?:^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*\n\s*)?^[*_ \t]*(?:edit|editorial) report\b", re.M | re.I)
-if not report.search(source_text):
+# Technical mode: the agent's edit report at the reply's end, below a thematic
+# break with no heading after it, is for its caller: it goes to stderr, never
+# into the file (wish-list n22). A report line with no break above it is
+# narrative and stays, as does any report in another mode, or in a file whose
+# source has such a line of its own. A reply that is only a report fails.
+report_line = re.compile(r"^[*_ \t]*(?:edit|editorial) report\b", re.M | re.I)
+report = re.compile(r"^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*\n\s*" + report_line.pattern, re.M | re.I)
+heading = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)", re.M)
+if mode == "technical" and not report_line.search(source_text):
     for m in report.finditer(result):
-        if not in_fence(result, m.start()):
-            sys.stderr.write("respeak-render: the runner's report, kept out of the file:\n%s\n"
-                             % result[m.start():].strip("\n"))
-            result = result[:m.start()]
-            break
+        if in_fence(result, m.start()) or any(
+                not in_fence(result, h.start()) for h in heading.finditer(result, m.end())):
+            continue
+        sys.stderr.write("respeak-render: the runner's report, kept out of the file:\n%s\n"
+                         % result[m.start():].strip("\n"))
+        result = result[:m.start()]
+        if not result.strip():
+            sys.stderr.write("respeak-render: the runner's reply holds only its report, no narrative\n")
+            sys.exit(2)
+        break
 closing = re.compile(r"\n+(?:gate: \d+ banned terms? removed from source"
                      r"|config: approximated from files \(no resolved block\))\s*\Z")
 while closing.search(result):

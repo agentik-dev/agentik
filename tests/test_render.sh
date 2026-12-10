@@ -199,6 +199,37 @@ check_out "n22: a fence whose text changed is left as the runner wrote it" '  ic
 said3="$(printf '# Fence\n\nThe tree has one icon.\n\n```text\nassets/\n  icon.svg\n```\n')"
 rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said3" bash "$RENDER" --mode bluf --source "$work/fence.md" --out "$out" >/dev/null 2>&1
 check_out "n22: outside technical mode a fence is left as the runner wrote it" '^  icon.svg' "$(cat "$out")"
+# Review 1 F1: only a trailing report below a thematic break, in technical
+# mode, leaves the file; a report line elsewhere is narrative and stays.
+printf '# Tools\n\nThe tool writes an edit report for each run. It also lists the files it changed.\n' > "$work/tools.md"
+said="$(printf '# Tools\n\n**Edit report:** the tool writes one for each run.\n\nIt also lists the files it changed.\n')"
+for m in bluf technical; do
+  rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode "$m" --source "$work/tools.md" --out "$out" >/dev/null 2>&1; rc=$?
+  [ "$rc" -eq 0 ] && [ "$(cat "$out")" = "$said" ] && ok "n22 ($m): a report line with no break above it is narrative and stays" \
+    || bad "n22 ($m): a report line with no break above it is narrative and stays (rc $rc, got: $(cat "$out" 2>/dev/null))"
+done
+said="$(printf '# Tools\n\nThe tool runs.\n\n---\n\nEdit report: the next section covers the files.\n\n## Files\n\nIt lists the files it changed.\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/tools.md" --out "$out" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 0 ] && [ "$(cat "$out")" = "$said" ] && ok "n22: a break and a report line with a heading below them stay" \
+  || bad "n22: a break and a report line with a heading below them stay (rc $rc, got: $(cat "$out" 2>/dev/null))"
+said="$(printf '# Tools\n\nThe tool runs.\n\n---\n\nEdit report: no prose changed.\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode bluf --source "$work/tools.md" --out "$out" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 0 ] && [ "$(cat "$out")" = "$said" ] && ok "n22: outside technical mode a trailing report stays, as at 0.17.0" \
+  || bad "n22: outside technical mode a trailing report stays, as at 0.17.0 (rc $rc, got: $(cat "$out" 2>/dev/null))"
+# Review 1 F2: a reply that opens with its report is narrative unless a break
+# is above it, and a strip that leaves nothing fails (exit 2), as an empty
+# reply does.
+printf 'Notes: the tool runs each night and lists the files it changed.\n' > "$work/nightly.md"
+said="$(printf 'Editorial report: tightened one sentence.\n\nNotes: the tool runs each night and lists the files it changed.\n')"
+for m in eli5 technical; do
+  rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode "$m" --source "$work/nightly.md" --out "$out" >/dev/null 2>&1; rc=$?
+  [ "$rc" -eq 0 ] && [ "$(cat "$out")" = "$said" ] && ok "n22 ($m): a reply that opens with a report line keeps it" \
+    || bad "n22 ($m): a reply that opens with a report line keeps it (rc $rc, got: $(cat "$out" 2>/dev/null))"
+done
+said="$(printf '%s\n\n---\n\nEdit report: nothing to change.\n' '📣 respeak · technical')"
+rm -f "$out"; err="$(FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/nightly.md" --out "$out" 2>&1 >/dev/null)"; rc=$?
+check "n22: a reply that is only a report fails (exit 2)" 2 "$rc"
+[ ! -e "$out" ] && ok "...and writes no file" || bad "...and writes no file (got: $(cat "$out"))"
 # --- a narrative keeps its lead; an --out that is the source is refused ------
 printf 'cutover notes: 3 of 3 checks pass; approve by Friday\n' | tee "$work/notes.txt" > "$work/notes.before"
 said='📣 respeak · bluf
