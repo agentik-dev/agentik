@@ -85,5 +85,20 @@ class AgentReadsFirst(unittest.TestCase):
         self.assertIn("the `corpus:` line and any report go in your reply, never in the file", contract)
 
 
+READMES = (os.path.join(test_plug.REPO, "design", "readme", "source.md"), os.path.join(test_plug.REPO, "README.md"))
+
+
+class GatingLine(unittest.TestCase):
+    """n18: the README's gating lines say what `lands` and `owed` take of the density budget."""
+
+    def test_n18_the_source_and_its_render_name_the_share(self):
+        for path in READMES:
+            with open(path, encoding="utf-8") as f:
+                text = flat(f.read())
+            for words in ("`--fail-on warn`", "`lands` and `owed`", "about 30% of the density budget",
+                          "`warn_phrases_per_1000_words: 5`", "`gate.allow`"):
+                self.assertIn(words, text, path)
+
+
 if __name__ == "__main__":
     unittest.main()

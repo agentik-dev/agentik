@@ -68,6 +68,8 @@ The plugin needs no setup per project, and it ships no hooks: nothing runs until
 | `plugin/scripts/respeak-measure.py FILE [--vocabulary V] --fail-on error` | the scanner: banned phrases, project vocabulary, reword suggestions (listed, never counted), em-dash density, sentence length, in zero tokens |
 | `plugin/scripts/respeak-config.sh explain\|resolve\|gate\|validate` | show or check what the layers resolve to |
 
+A project that gates agent-written records at `--fail-on warn` should expect `lands` and `owed` alone to take about 30% of the density budget, the `warn_phrases_per_1000_words: 5` that every density rule shares. A project that uses them on purpose skips their rules through `gate.allow`.
+
 ## Where the tone comes from
 
 Configuration resolves from layers, and the layer nearest the target wins:
