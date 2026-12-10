@@ -560,9 +560,11 @@ class Reader:
         """The profiles a `narrative.profile` in `lay` (or its scope `scope`) is resolved against:
         the profiles of each applied layer up to and including that one, as `values()` builds
         them and the resolver looks them up (wish-list n5). A scope whose paths miss the target
-        takes its file's table and its own profiles."""
+        takes the table merged through its file and the applied scopes of that file before it,
+        and its own profiles (review 1 F2)."""
         rc, table = self.rc, {}
         target = lay.label if scope is None else "%s#scopes[%d]" % (lay.label, scope)
+        earlier = set() if scope is None else {"%s#scopes[%d]" % (lay.label, k) for k in range(scope)}
         own = None
         for a in self.res.applied:
             data = a.data if isinstance(a.data, dict) else {}
@@ -570,7 +572,7 @@ class Reader:
                 table = rc.deep_merge(table, data["profiles"])
             if a.label == target:
                 return table
-            if a.label == lay.label:
+            if a.label == lay.label or a.label in earlier:
                 own = table
         if own is None:
             return self.res.config.get("profiles")
