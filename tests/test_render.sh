@@ -239,6 +239,18 @@ for u in ----- =====; do
   [ "$rc" -eq 0 ] && [ "$(cat "$out")" = "$said" ] && ok "n22: a report line with a setext heading ($u) below it stays" \
     || bad "n22: a report line with a setext heading ($u) below it stays (rc $rc, got: $(cat "$out" 2>/dev/null))"
 done
+# Review 2 F2: a front matter's closing --- is never the break, so a body that
+# opens with a report line keeps it; a trailing report below a real break in
+# such a file still leaves it.
+printf -- '---\nstatus: current\n---\n\nThe cache is warm.\n' > "$work/front.md"
+said="$(printf -- '---\nstatus: current\n---\n\nEditorial report: tightened.\n\nThe cache is warm.\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/front.md" --out "$out" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 0 ] && [ "$(cat "$out")" = "$said" ] && ok "n22: a front matter's closing --- is not the break: the body's report line stays" \
+  || bad "n22: a front matter's closing --- is not the break: the body's report line stays (rc $rc, got: $(cat "$out" 2>/dev/null))"
+said="$(printf -- '---\nstatus: current\n---\n\nThe cache is warm.\n\n---\n\nEdit report: no change.\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/front.md" --out "$out" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 0 ] && cmp -s "$out" "$work/front.md" && ok "n22: below a front matter a trailing report after a break still leaves the file" \
+  || bad "n22: below a front matter a trailing report after a break still leaves the file (rc $rc, got: $(cat "$out" 2>/dev/null))"
 # --- a narrative keeps its lead; an --out that is the source is refused ------
 printf 'cutover notes: 3 of 3 checks pass; approve by Friday\n' | tee "$work/notes.txt" > "$work/notes.before"
 said='📣 respeak · bluf

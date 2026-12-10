@@ -357,7 +357,10 @@ report = re.compile(r"^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*\n\s*" + report_line.pa
 # `=` or `-` (review 2 F1).
 heading = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)|^ {0,3}\S[^\n]*\n {0,3}(?:=+|-+)[ \t]*$", re.M)
 if mode == "technical" and not report_line.search(source_text):
-    for m in report.finditer(result):
+    # A front matter (the reply's first line is `---`) is never the break,
+    # its closing `---` included (review 2 F2): the search starts below it.
+    front = re.match(r"---[ \t]*\n(?:[^\n]*\n)*?(?:---|\.\.\.)[ \t]*(?:\n|\Z)", result)
+    for m in report.finditer(result, front.end() if front else 0):
         if in_fence(result, m.start()) or any(
                 not in_fence(result, h.start()) for h in heading.finditer(result, m.end())):
             continue
