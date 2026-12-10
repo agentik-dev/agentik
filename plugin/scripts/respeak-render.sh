@@ -364,6 +364,9 @@ underline = re.compile(r" {0,3}(?:=+|-+)[ \t]*$")
 ends_above = re.compile(r" {0,3}(?:(?:-[ \t]*){3,}$|(?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$|`{3,}|~{3,}|#{1,6}(?:[ \t]|$))")
 item = re.compile(r" {0,3}(?:[-*+](?:[ \t]|$)|>)")
 numbered = re.compile(r" {0,3}(\d{1,9})[.)](?:[ \t]|$)")
+# A line indented less than four columns; one indented four spaces or a tab
+# is a code line or a list item's continuation (review 1 F1).
+unindented = re.compile(r" {0,3}\S")
 
 def headings(t, start):
     """The offset of each heading line at or after `start`."""
@@ -382,7 +385,11 @@ def headings(t, start):
 def setext(lines, i):
     """True when line `i`, above an underline, ends a paragraph: walking up
     to a blank line, a break, a fence or a heading meets no list item or
-    quote (a numbered item interrupts a paragraph only from 1)."""
+    quote (a numbered item interrupts a paragraph only from 1). Line `i`
+    itself is indented less than four columns, as before n24; an indented
+    line that starts a run is a code line, and the paragraph begins below it."""
+    if not unindented.match(lines[i][1]):
+        return False
     for j in range(i, -1, -1):
         line = lines[j][1]
         top = j == 0 or not lines[j - 1][1].strip()
