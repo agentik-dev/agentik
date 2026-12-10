@@ -189,7 +189,9 @@ class Bounds:
 
     def __init__(self, text: str):
         self.n = len(text)
-        self.marks = [m.start() for m in re.finditer(r"[.!?]", text)]
+        # A period between two digits is a decimal point, never a mark:
+        # "rides the 2.3 tag" is one sentence (wish-list n19).
+        self.marks = [m.start() for m in re.finditer(r"[!?]|\.(?!(?<=\d\.)\d)", text)]
         self.blanks = [m.start() for m in re.finditer(r"(?=\n\n)", text)]
 
     def sentence(self, start: int, end: int):
