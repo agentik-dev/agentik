@@ -547,13 +547,37 @@ class Reader:
             else:
                 yield key, v
 
-    def choice(self, key, v):
-        """True when `v` is outside the key's closed set, or names a profile no layer defines."""
+    def choice(self, key, v, lay=None, scope=None):
+        """True when `v` is outside the key's closed set, or names a profile that the profiles
+        merged up to its own layer (`lay`, its scope `scope`) do not define."""
         if key == "narrative.profile":
-            profiles = self.res.config.get("profiles")
+            profiles = self.res.config.get("profiles") if lay is None else self.profiles_at(lay, scope)
             return not (isinstance(v, str) and isinstance(profiles, dict) and isinstance(profiles.get(v), dict))
         choices = list(self.rc.FAIL_ON_VALUES) if key == "gate.fail_on" else CHOICES.get(key)
         return choices is not None and not isinstance(v, (dict, list)) and v not in choices
+
+    def profiles_at(self, lay, scope):
+        """The profiles a `narrative.profile` in `lay` (or its scope `scope`) is resolved against:
+        the profiles of each applied layer up to and including that one, as `values()` builds
+        them and the resolver looks them up (wish-list n5). A scope whose paths miss the target
+        takes its file's table and its own profiles."""
+        rc, table = self.rc, {}
+        target = lay.label if scope is None else "%s#scopes[%d]" % (lay.label, scope)
+        own = None
+        for a in self.res.applied:
+            data = a.data if isinstance(a.data, dict) else {}
+            if isinstance(data.get("profiles"), dict):
+                table = rc.deep_merge(table, data["profiles"])
+            if a.label == target:
+                return table
+            if a.label == lay.label:
+                own = table
+        if own is None:
+            return self.res.config.get("profiles")
+        entries = lay.data.get("scopes") if isinstance(lay.data, dict) else None
+        entry = entries[scope] if isinstance(entries, list) and scope < len(entries) else None
+        extra = entry.get("profiles") if isinstance(entry, dict) else None
+        return rc.deep_merge(own, extra) if isinstance(extra, dict) else own
 
     # -- warnings ---------------------------------------------------------------
     def warnings(self):
@@ -598,7 +622,7 @@ class Reader:
                 reason = None if isinstance(v, dict) and known_prefix(key) else "unknown"
             elif not self.rc.key_allowed(key, kind):
                 reason = "ignored"
-            elif self.choice(key, v):
+            elif self.choice(key, v, lay, scope):
                 reason, value = "choice", v
             if reason:
                 rows.append({"key": key, "reason": reason, "value": value, "path": lay.path,
