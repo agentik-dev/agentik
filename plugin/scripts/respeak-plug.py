@@ -20,6 +20,7 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 
@@ -692,22 +693,42 @@ def check(line, folder=None, raw_detail=False):
     return out
 
 
+# respeak-doctor.sh's checks, in the order it prints them; a check the script had not printed when
+# the read's time ran out answers `unknown` on its own (the contract's "a check that waits on a
+# process has a timeout of its own").
+DOCTOR_CHECKS = ("python", "claude", "marketplace", "plugin", "provider", "config")
+DOCTOR_TIMEOUT = 20
+
+
 def _probe_doctor(env):
+    """(the script's stdout, True when it ended in time). On a timeout the script's process group
+    is killed, so no child it started is left running, and the lines it printed are kept."""
     prefix = getattr(sys, "pycache_prefix", None)
     if prefix and not env.get("PYTHONPYCACHEPREFIX"):
         env["PYTHONPYCACHEPREFIX"] = prefix   # the script's own pythons write no bytecode beside it
-    return subprocess.run(["bash", DOCTOR, "--probe"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, env=env, timeout=20)
+    p = subprocess.Popen(["bash", DOCTOR, "--probe"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, env=env, start_new_session=True)
+    try:
+        return p.communicate(timeout=DOCTOR_TIMEOUT)[0], True
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        return p.communicate()[0], False
 
 
 def doctor_main(t=None):
     env = dict(os.environ)
-    try:
-        p = _probe_doctor(env)
-    except subprocess.TimeoutExpired:
-        return error("agentik.doctor/1", "timeout", "respeak-doctor.sh did not end inside 20 s", t=t)
+    out, ended = _probe_doctor(env)
     folder = env.get("CLAUDE_PLUGIN_ROOT") or ROOT   # the script's own `root`
-    checks = [check(l, folder) for l in p.stdout.decode("utf-8", "replace").splitlines() if l.strip()]
+    checks = [check(l, folder) for l in out.decode("utf-8", "replace").splitlines() if l.strip()]
+    if not ended:
+        if checks and not out.endswith(b"\n"):
+            checks.pop()   # a line cut off mid-write
+        done = {c["name"] for c in checks}
+        checks += [{"name": n, "status": "unknown", "detail": "unchecked (respeak-doctor.sh did not end inside %d s)"
+                    % DOCTOR_TIMEOUT, "remedy": "agentik-respeak doctor"} for n in DOCTOR_CHECKS if n not in done]
     rc = term.grade_exit(checks)
     emit({"schema": "agentik.doctor/1", "ok": True, "tool": TOOL,
           "failed": sum(1 for c in checks if c["status"] == "fail"),
