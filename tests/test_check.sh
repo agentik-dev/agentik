@@ -345,6 +345,22 @@ check_out "ux15: --json emits schema" '"schema": "agentik.respeak.check/1"' "$ou
 out="$(cd "$proj" && bash "$CHECK" --version)"; rc=$?
 check "ux15: --version exits 0" 0 "$rc"
 check_out "ux15: --version names respeak-check" 'respeak-check ' "$out"
+# n20: a project's own .claude/respeak/suggestions.yaml reaches the check, as it
+# reaches the narrator; the shipped plugin is the one run here.
+sp="$work/sp"; mkdir -p "$sp/.claude/respeak" "$sp/docs"
+printf 'version: 3\ngate: {enabled: true, include: ["**/*.md"], fail_on: warn}\n' > "$sp/.claude/respeak/config.yaml"
+printf '# Held\n\nThe hotfix is parked behind the release manager.\n' > "$sp/docs/held.md"
+git -C "$sp" init -q && git -C "$sp" add docs .claude && git -C "$sp" -c user.email=t@example.com -c user.name=t commit -q -m init
+out="$(cd "$sp" && bash "$CHECK")"; rc=$?
+check "n20: no project suggestions.yaml passes (exit 0)" 0 "$rc"
+if printf '%s' "$out" | grep -q 'parked behind'; then fail=$((fail + 1)); echo "FAIL - ...and lists no project candidate (got: $out)"
+else pass=$((pass + 1)); echo "ok   - ...and lists no project candidate"; fi
+cp "$sgroot/corpus/suggestions.yaml" "$sp/.claude/respeak/suggestions.yaml"
+out="$(cd "$sp" && bash "$CHECK")"; rc=$?
+check "n20: with the project's suggestions.yaml, still a pass (exit 0)" 0 "$rc"
+check_out "...its candidate under the pass line" '         \[ledger_idiom\] parked behind: "The hotfix is parked behind the release manager."' "$out"
+out="$(cd "$sp/docs" && bash "$CHECK" held.md)"; rc=$?
+check_out "n20: the same from a folder below the project" 'parked behind: "The hotfix' "$out"
 out="$(cd "$proj" && bash "$CHECK" describe --json)"; rc=$?
 check "ux15: describe --json exits 0" 0 "$rc"
 check_out "ux15: describe --json names tool" '"tool": "respeak-check"' "$out"

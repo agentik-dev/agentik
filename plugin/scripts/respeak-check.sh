@@ -199,7 +199,7 @@ say() { [ "$quiet" -eq 1 ] || [ "$json_mode" -eq 1 ] || echo "$*"; }
 git_failure() {
   "$RESPEAK_PY" "$resolver" gate --for "$1" --committed 2>&1 >/dev/null | grep -m1 'respeak-config: git failed'
 }
-tmp="$(mktemp 2>/dev/null)" || { echo "respeak-check: mktemp failed" >&2; exit 2; }; trap 'rm -f "$tmp" "$tmp.before" "$tmp.cfg" "$tmp.records"' EXIT
+tmp="$(mktemp 2>/dev/null)" || { echo "respeak-check: mktemp failed" >&2; exit 2; }; trap 'rm -f "$tmp" "$tmp.before" "$tmp.cfg" "$tmp.records" "$tmp.sg"; rm -rf "$tmp.corpus"' EXIT
 passed=0; skipped=0; blocked=0; errors=0; missing=0; verified=0; vfailed=0
 : > "$tmp.records"
 
@@ -210,18 +210,27 @@ gate_one() {
     *.md|*.markdown|*.mdx) ;;
     *) return 0 ;;
   esac
-  local decision verdict fail_on report status size max_bytes deadline
+  local decision verdict fail_on report status size max_bytes deadline corpus
   decision="$("$RESPEAK_PY" "$resolver" gate --for "$1" --committed --write-config "$tmp.cfg" 2>/dev/null)" \
     || { echo "respeak gate: resolver failed; no verdict for $1 (committed)"; return 3; }
   verdict="$(printf '%s' "$decision" | "$RESPEAK_PY" -c '
-import json, sys
+import json, os, sys
 d = json.load(sys.stdin)
+# The project'"'"'s own suggestions.yaml, found as the narrator finds it
+# (.claude/respeak/ in the project, else the plugin'"'"'s), written to argv[2].
+sg, rel = "", d.get("rel_path")
+if d.get("applies") and isinstance(rel, str):
+    target = os.path.realpath(sys.argv[1])
+    if target.endswith(os.sep + rel):
+        p = os.path.join(target[:-len(rel) - 1], ".claude", "respeak", "suggestions.yaml")
+        sg = p if os.path.isfile(p) else ""
+open(sys.argv[2], "w").write(sg)
 fail_on = d.get("fail_on") if d.get("fail_on") in ("none", "warn", "error") else "error"
 print(("1" if d.get("applies") else "0") + " " + fail_on)
 for x in d.get("dropped") or []:
     layer, _, key = str(x).rpartition(": ")
     print("respeak gate: ignored %s %s (committed)" % (layer, key))
-' 2>/dev/null)" || { echo "respeak gate: resolver output unparseable; no verdict for $1 (committed)"; return 3; }
+' "$1" "$tmp.sg" 2>/dev/null)" || { echo "respeak gate: resolver output unparseable; no verdict for $1 (committed)"; return 3; }
   printf '%s\n' "$verdict" | sed '1d'
   verdict="$(printf '%s\n' "$verdict" | sed -n '1p')"
   [ "${verdict%% *}" = "1" ] || return 4
@@ -237,8 +246,17 @@ for x in d.get("dropped") or []:
   case "$deadline" in ''|*[!0-9]*|0) deadline=15 ;; esac
   ascii_flag=""
   [ "$ascii_mode" -eq 1 ] && ascii_flag="--ascii"
+  # The measure reads suggestions.yaml beside the corpus it is given: a
+  # project's own file goes beside a copy of the plugin's corpus (wish-list n20).
+  corpus="$CLAUDE_PLUGIN_ROOT/corpus/banned-phrases.yaml"
+  if [ -s "$tmp.sg" ]; then
+    rm -rf "$tmp.corpus"
+    mkdir "$tmp.corpus" && cp "$corpus" "$tmp.corpus/banned-phrases.yaml" && cp "$(cat "$tmp.sg")" "$tmp.corpus/suggestions.yaml" \
+      || { echo "respeak gate: could not stage $(cat "$tmp.sg"); no verdict for $1 (committed)"; return 3; }
+    corpus="$tmp.corpus/banned-phrases.yaml"
+  fi
   report="$(bash "$script_dir/respeak-deadline.sh" "$deadline" "$RESPEAK_PY" "$script_dir/respeak-measure.py" "$1" \
-    --fail-on "$fail_on" --config "$tmp.cfg" --corpus "$CLAUDE_PLUGIN_ROOT/corpus/banned-phrases.yaml" \
+    --fail-on "$fail_on" --config "$tmp.cfg" --corpus "$corpus" \
     $ascii_flag --plain 2>&1 </dev/null)"
   status=$?
   # A passing file's suggest block (design/41): candidates to read, never a
