@@ -14,10 +14,10 @@ categories:
       its sense, or when unsure.
     entries:
       - { pattern: '\b(no longer held|held (by|for|to|until|back))\b', severity: suggest, fix: '"waits for", "is kept back" or "must meet"; name a holder only where the source names one; never "Y holds X"', keep: 'a lock or a runtime hold; custody; an event held; an asset, a title or an office', provenance: owner-preference, exceptions: ['\bheld to (ransom|account)\b'] }
-      - { pattern: '\b(pays|paid)\b', severity: suggest, fix: '"costs": say what it costs', keep: 'money paid to a person or a firm', provenance: owner-preference, exceptions: ['\bpa(ys|id) (attention|off)\b', '\b(get|gets|got) paid\b'] }
+      - { pattern: '\b(pays|paid)\b', severity: suggest, fix: '"costs": say what it costs', keep: 'money paid to a person or a firm', provenance: owner-preference, exceptions: ['\bpa(ys|id) (attention|off|a visit|tribute)\b', '\b(get|gets|got) paid\b'] }
       - { pattern: '\b(owes|owed)\b', severity: suggest, fix: '"is still to do", "needs" or "is due"', keep: 'a debt of money or of thanks', provenance: owner-preference }
       - { pattern: '\b(rides|riding|rode)\b', severity: suggest, fix: '"goes with", "ships in" or "is fixed in"', keep: 'a person or a load on a vehicle or an animal', provenance: owner-preference }
-      - { pattern: '\b(lands|landed)\b', severity: suggest, fix: '"merges", "is merged" or "arrives"', keep: 'an aircraft; a merge, for readers who say it of one', provenance: owner-preference }
+      - { pattern: '\b(lands|landed)\b', severity: suggest, fix: '"merges", "is merged" or "arrives"', keep: 'an aircraft; a merge, for readers who say it of one', provenance: owner-preference, exceptions: ['\b(ball|bird|cat|joke) (lands|landed)\b'] }
       - { pattern: '\bstay(s|ed)? with (the|its|their|whoever)\b', severity: suggest, fix: '"belongs to" or "is decided by"; name a decider only where the source names one', keep: 'a guest who stays with a host; a value kept unchanged', provenance: owner-preference }
       - { pattern: '\breads as\b', severity: suggest, fix: '"counts as", "is taken as" or "shows as"', keep: 'how a text is worded', provenance: owner-preference, exceptions: ['\breads as follows\b', '\breads as (many|much|few|little|long|far)( [a-z]+)? as\b'] }
       - { pattern: '\bcarries\b', severity: suggest, fix: '"has", "includes" or "brings": name what it holds', keep: 'a message or a payload that contains a field; a load carried', provenance: owner-preference }

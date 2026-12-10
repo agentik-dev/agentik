@@ -386,7 +386,7 @@ SUGGEST = rm.load_yaml(SUGGEST_PATH)
 FULL = rm.load_corpus(CORPUS_PATH)
 
 # The phrases made of the hit's own words, which pass (design/41 §2 item 6).
-FIXED_PHRASES = [r'\bheld to (ransom|account)\b', r'\bpa(ys|id) (attention|off)\b',
+FIXED_PHRASES = [r'\bheld to (ransom|account)\b', r'\bpa(ys|id) (attention|off|a visit|tribute)\b',
                  r'\b(get|gets|got) paid\b', r'\breads as follows\b']
 
 SUGGEST_RULES = {
@@ -421,8 +421,10 @@ class TestLedgerIdiomSuggestions(unittest.TestCase):
     def test_the_file_validates_and_holds_suggest_entries_alone(self):
         rm.validate_corpus(SUGGEST, SUGGEST_PATH, suggest_only=True)
 
-    def test_the_file_is_at_most_4096_bytes(self):
-        self.assertLessEqual(os.path.getsize(SUGGEST_PATH), 4096)
+    def test_the_file_is_at_most_5120_bytes(self):
+        # 4096 B until design/41 item 8's move and wish-list n15's anchored
+        # exceptions; the narrator reads the file whole into each narrative.
+        self.assertLessEqual(os.path.getsize(SUGGEST_PATH), 5120)
 
     def test_the_note_is_at_most_400_bytes(self):
         note = self.category().get("note") or ""
