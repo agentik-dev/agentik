@@ -2,7 +2,7 @@
 
 <img src="assets/icon.svg" alt="" width="56" align="left">
 
-respeak is a Claude Code plugin that rewrites an agent's report for the person who has to read it. `eli5` targets a newcomer, `bluf` a manager, `technical` a peer.
+respeak is a Claude Code plugin that rewrites an agent's report for the person who has to read it. Pick `eli5` for a newcomer, `bluf` for a manager, `technical` for a peer.
 Use it when a report is correct and unreadable.
 
 Install it in a terminal, then type the second line in a new Claude Code session:
@@ -17,9 +17,9 @@ Part of [agentik](https://github.com/agentik-dev): the other tools, and how to l
 
 ## What it does
 
-One skill and one translator agent write a narrative in ELI5, BLUF or technical mode, in a tone you set by layers. respeak never compresses error messages, security findings, user quotes or numbers with units.
+One skill and one translator agent write a narrative in ELI5, BLUF or technical mode, in a tone you set by layers. Error messages, security findings, user quotes and numbers with units are never compressed.
 
-`/respeak:respeak [eli5|bluf|technical] [text or file]` reads the source and resolves the tone for that file. It hands both to the `respeak:respeak` agent, then measures what comes back against the banned-phrase corpus before you see it. The agent runs in its own context window, so the calling session's cost is one narrative and nothing else.
+`/respeak:respeak [eli5|bluf|technical] [text or file]` reads the source and resolves the tone for that file. It hands both to the `respeak:respeak` agent, which measures what comes back against the banned-phrase corpus before you see it. The agent runs in its own context window, so the calling session's cost is one narrative, and nothing else.
 
 | Mode | The reader | The contract |
 | --- | --- | --- |
@@ -127,7 +127,7 @@ A confident wrong BLUF is worse than the raw transcript. `never_compress` and th
 
 ## Status
 
-Status: version `0.17.1`, rendered `2026-12-09`, `394` unittest cases and `6` bash suites.
+Status: version `0.17.2`, rendered `2026-12-09`, `399` unittest cases and `6` bash suites.
 
 | Surface | State |
 |---|---|
@@ -138,7 +138,7 @@ Status: version `0.17.1`, rendered `2026-12-09`, `394` unittest cases and `6` ba
 | Headless renderer: `respeak-render.sh` wraps `claude -p` | Working |
 | Configuration resolver: `respeak-config.sh resolve\|explain\|gate\|validate` | Working |
 
-The machine lane that left in 0.12.0 is the shorthand lexicon, its tooling, and the style-gate hook. They are in git history, last at commit `4cd4ec3`, removed on the owner's word of 2026-10-31.
+The machine lane left in 0.12.0: the shorthand lexicon, its tooling and the style-gate hook. They are in git history, last at commit `4cd4ec3`, removed on the owner's word of 2026-10-31.
 
 See CHANGELOG.md for what each version changed and why.
 

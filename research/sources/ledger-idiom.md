@@ -59,19 +59,19 @@ All patterns are RE2-safe: no lookaround and no backreference. Each entry is `se
 - **stays in / stays out:** "remains" and "keep out of" are the plain verbs themselves.
 - **stands, keeps, costs, spends, buys:** plain verbs. "keeps" and "costs" are among the fixes.
 - **stands in for:** plain English for "substitutes for", with 20 hits. It is not bookkeeping.
-- **earns its place / keep / turn:** 0 hits, and "earn" has 4 hits in 1.93M words. Informal lists name "earns its keep" as a Claude tic; it could join only as an unmeasured owner preference.
+- **`earns its place` / `keep` / `turn`:** 0 hits, and `earn` has 4 hits in 1.93M words. Informal lists name `earns its keep` as a Claude tic; it could join only as an unmeasured owner preference.
 - **reads (bare), "reads:" and "reads that":** a program reads a file, which is literal. "The clause now reads:" is plain English.
 - **landing (noun):** the corpus uses it as the name of a defined step in its process, so it would flag the step's name, not prose.
 - **pay (base form), "pays its way" and "paid per":** the base form brings in human "pay attention" and "pay the overhead". The other two have 0 hits.
 
 ## (d) Sources
 
-- **Wikipedia, "Signs of AI writing":** <https://en.wikipedia.org/wiki/Wikipedia:Signs_of_AI_writing>. Its section 3.2, "Avoidance of basic copulatives", lists "serves as", "stands as", "marks", "represents", "boasts", "features" and "maintains" in place of "is" or "has": the nearest catalogued relative, a showier verb that stands in for a plain one. It lists no bookkeeping verbs (holds, carries, lands, owes, pays, rides), and no section on personified abstractions.
-- **Kobak et al., "Delving into LLM-assisted writing in biomedical publications through excess vocabulary"** (Science Advances, 2025): <https://arxiv.org/abs/2406.07016>. Excess style verbs such as "delves", "showcasing" and "underscores"; the method behind flagging common words only at density.
+- **Wikipedia, "Signs of AI writing":** <https://en.wikipedia.org/wiki/Wikipedia:Signs_of_AI_writing>. Its section 3.2, "Avoidance of basic copulatives", lists `serves as`, `stands as`, `marks`, `represents`, `boasts`, `features` and `maintains` in place of `is` or `has`: the nearest catalogued relative, a showier verb that stands in for a plain one. It lists no bookkeeping verbs (holds, carries, lands, owes, pays, rides), and no section on personified abstractions.
+- **Kobak et al., `Delving into LLM-assisted writing in biomedical publications through excess vocabulary`** (Science Advances, 2025): <https://arxiv.org/abs/2406.07016>. Excess style verbs such as `delves`, `showcasing` and `underscores`; the method behind flagging common words only at density.
 - **Paech et al., Antislop:** <https://github.com/sam-paech/antislop-sampler>, <https://github.com/sam-paech/slop-forensics> and <https://arxiv.org/abs/2510.15061>. Over-represented words and n-grams, some over 1000 times the human rate. The lists are generated, and their summaries show no bookkeeping verbs.
 - **H. Sword, "Zombie Nouns"** (NYT Opinionator, 2012): <https://www.lsu.edu/hss/english/files/university_writing_files/item51054.pdf>. Abstractions displace people and active verbs: the style-guide frame for an abstract subject doing a human act ("the row owes", "the turn pays").
 - **Lakoff and Johnson, *Metaphors We Live By* (1980), TIME IS MONEY** (spend, cost, budget, invest): <https://cse.buffalo.edu/~rapaport/575/metaphor.html>. The accounting metaphor is ordinary English, which is why each entry flags only at density.
-- **Informal lists of Claude's tics** ("load-bearing", "earns its keep"): <https://arize.com/?p=32495> and <https://arxiv.org/abs/2604.19139> ("The Rise of Verbal Tics in Large Language Models"); anecdotal, apart from the arXiv paper.
+- **Informal lists of Claude's tics** (`load-bearing`, `earns its keep`): <https://arize.com/?p=32495> and <https://arxiv.org/abs/2604.19139> ("The Rise of Verbal Tics in Large Language Models"); anecdotal, apart from the arXiv paper.
 
 **Conclusion:** no published catalogue names this bookkeeping register (holding, owing, paying, riding, landing). Its relatives are catalogued: copula avoidance (Wikipedia), excess style verbs (Kobak), stock metaphor (informal Claude lists), and zombie nouns and abstract agents (Sword). The evidence for the entries is the measured overuse above, so `provenance: owner-preference` is the right mark.
 

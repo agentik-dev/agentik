@@ -185,6 +185,82 @@ The cache is warm.
 '
 rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$src" --out "$out" >/dev/null 2>&1
 check_out "render: such a line inside the narrative stays" 'gate: 1 banned term removed from source' "$(cat "$out")"
+# --- n22: the edit report never reaches the file; a fence keeps its bytes ---
+printf '# Fence\n\nThe tree has one icon.\n\n```text\nassets/\n            icon.svg\n```\n' > "$work/fence.md"
+said="$(printf '📣 respeak · technical\n# Fence\n\nThe tree has one icon.\n\n```text\nassets/\n             icon.svg\n```\n\n---\n\nEdit report (reply only, not part of the rendered file): no prose changed.\n\nEditorial report: buried-lede test passes.\nconfig: approximated from files (no resolved block)\n')"
+rm -f "$out"; err="$(FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/fence.md" --out "$out" 2>&1 >/dev/null)"; rc=$?
+check "n22: a reply with an edit report renders (exit 0)" 0 "$rc"
+cmp -s "$out" "$work/fence.md" && ok "...the file is the source byte for byte: no report, the fence's spaces as the source has them" \
+  || bad "...the file is the source byte for byte (got: $(cat "$out"))"
+check_out "...the report goes to stderr" 'Edit report (reply only' "$err"
+said2="$(printf '# Fence\n\nThe tree has one icon.\n\n```text\nassets/\n  icon.png\n```\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said2" bash "$RENDER" --mode technical --source "$work/fence.md" --out "$out" >/dev/null 2>&1
+check_out "n22: a fence whose text changed is left as the runner wrote it" '  icon.png' "$(cat "$out")"
+said3="$(printf '# Fence\n\nThe tree has one icon.\n\n```text\nassets/\n  icon.svg\n```\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said3" bash "$RENDER" --mode bluf --source "$work/fence.md" --out "$out" >/dev/null 2>&1
+check_out "n22: outside technical mode a fence is left as the runner wrote it" '^  icon.svg' "$(cat "$out")"
+# Review 1 F1: only a trailing report below a thematic break, in technical
+# mode, leaves the file; a report line elsewhere is narrative and stays.
+printf '# Tools\n\nThe tool writes an edit report for each run. It also lists the files it changed.\n' > "$work/tools.md"
+said="$(printf '# Tools\n\n**Edit report:** the tool writes one for each run.\n\nIt also lists the files it changed.\n')"
+for m in bluf technical; do
+  rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode "$m" --source "$work/tools.md" --out "$out" >/dev/null 2>&1; rc=$?
+  [ "$rc" -eq 0 ] && [ "$(cat "$out")" = "$said" ] && ok "n22 ($m): a report line with no break above it is narrative and stays" \
+    || bad "n22 ($m): a report line with no break above it is narrative and stays (rc $rc, got: $(cat "$out" 2>/dev/null))"
+done
+said="$(printf '# Tools\n\nThe tool runs.\n\n---\n\nEdit report: the next section covers the files.\n\n## Files\n\nIt lists the files it changed.\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/tools.md" --out "$out" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 0 ] && [ "$(cat "$out")" = "$said" ] && ok "n22: a break and a report line with a heading below them stay" \
+  || bad "n22: a break and a report line with a heading below them stay (rc $rc, got: $(cat "$out" 2>/dev/null))"
+said="$(printf '# Tools\n\nThe tool runs.\n\n---\n\nEdit report: no prose changed.\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode bluf --source "$work/tools.md" --out "$out" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 0 ] && [ "$(cat "$out")" = "$said" ] && ok "n22: outside technical mode a trailing report stays, as at 0.17.0" \
+  || bad "n22: outside technical mode a trailing report stays, as at 0.17.0 (rc $rc, got: $(cat "$out" 2>/dev/null))"
+# Review 1 F2: a reply that opens with its report is narrative unless a break
+# is above it, and a strip that leaves nothing fails (exit 2), as an empty
+# reply does.
+printf 'Notes: the tool runs each night and lists the files it changed.\n' > "$work/nightly.md"
+said="$(printf 'Editorial report: tightened one sentence.\n\nNotes: the tool runs each night and lists the files it changed.\n')"
+for m in eli5 technical; do
+  rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode "$m" --source "$work/nightly.md" --out "$out" >/dev/null 2>&1; rc=$?
+  [ "$rc" -eq 0 ] && [ "$(cat "$out")" = "$said" ] && ok "n22 ($m): a reply that opens with a report line keeps it" \
+    || bad "n22 ($m): a reply that opens with a report line keeps it (rc $rc, got: $(cat "$out" 2>/dev/null))"
+done
+said="$(printf '%s\n\n---\n\nEdit report: nothing to change.\n' '📣 respeak · technical')"
+rm -f "$out"; err="$(FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/nightly.md" --out "$out" 2>&1 >/dev/null)"; rc=$?
+check "n22: a reply that is only a report fails (exit 2)" 2 "$rc"
+[ ! -e "$out" ] && ok "...and writes no file" || bad "...and writes no file (got: $(cat "$out"))"
+# Review 2 F1: a setext heading (a title underlined with --- or ===) after the
+# report line is a heading too, so the section below it stays.
+printf '# Tools\n\nThe tool runs.\n\n---\n\nThe tool writes an edit report for each run.\n\nUsage\n-----\n\nRun it each night.\n' > "$work/usage.md"
+for u in ----- =====; do
+  said="$(printf '# Tools\n\nThe tool runs.\n\n---\n\n**Edit report:** the tool writes one for each run.\n\nUsage\n%s\n\nRun it each night.\n' "$u")"
+  rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/usage.md" --out "$out" >/dev/null 2>&1; rc=$?
+  [ "$rc" -eq 0 ] && [ "$(cat "$out")" = "$said" ] && ok "n22: a report line with a setext heading ($u) below it stays" \
+    || bad "n22: a report line with a setext heading ($u) below it stays (rc $rc, got: $(cat "$out" 2>/dev/null))"
+done
+# Review 2 F2: a front matter's closing --- is never the break, so a body that
+# opens with a report line keeps it; a trailing report below a real break in
+# such a file still leaves it.
+printf -- '---\nstatus: current\n---\n\nThe cache is warm.\n' > "$work/front.md"
+said="$(printf -- '---\nstatus: current\n---\n\nEditorial report: tightened.\n\nThe cache is warm.\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/front.md" --out "$out" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 0 ] && [ "$(cat "$out")" = "$said" ] && ok "n22: a front matter's closing --- is not the break: the body's report line stays" \
+  || bad "n22: a front matter's closing --- is not the break: the body's report line stays (rc $rc, got: $(cat "$out" 2>/dev/null))"
+said="$(printf -- '---\nstatus: current\n---\n\nThe cache is warm.\n\n---\n\nEdit report: no change.\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/front.md" --out "$out" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 0 ] && cmp -s "$out" "$work/front.md" && ok "n22: below a front matter a trailing report after a break still leaves the file" \
+  || bad "n22: below a front matter a trailing report after a break still leaves the file (rc $rc, got: $(cat "$out" 2>/dev/null))"
+# Review 2 F3: CRLF line ends are stripped as LF ones.
+printf '# T\r\n\r\nThe cache is warm.\r\n' > "$work/crlf.md"
+said="$(printf '# T\r\n\r\nThe cache is warm.\r\n\r\n---\r\n\r\nEdit report: no change.\r\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/crlf.md" --out "$out" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 0 ] && cmp -s "$out" "$work/crlf.md" && ok "n22: with CRLF line ends the trailing report leaves the file" \
+  || bad "n22: with CRLF line ends the trailing report leaves the file (rc $rc, got: $(od -c "$out" 2>/dev/null | tail -3))"
+said="$(printf -- '---\r\n\r\nEdit report: nothing to change.\r\n')"
+rm -f "$out"; FAKE_MODE=said FAKE_RESULT="$said" bash "$RENDER" --mode technical --source "$work/nightly.md" --out "$out" >/dev/null 2>&1; rc=$?
+check "n22: with CRLF line ends a reply that is only a report fails (exit 2)" 2 "$rc"
+[ ! -e "$out" ] && ok "...and writes no file" || bad "...and writes no file (got: $(cat "$out"))"
 # --- a narrative keeps its lead; an --out that is the source is refused ------
 printf 'cutover notes: 3 of 3 checks pass; approve by Friday\n' | tee "$work/notes.txt" > "$work/notes.before"
 said='📣 respeak · bluf

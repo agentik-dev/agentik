@@ -135,6 +135,8 @@ class CliUxTests(unittest.TestCase):
         env = self._base_env(PATH="/usr/bin:/bin")
         with open(os.path.join(PLUGIN, ".claude-plugin", "plugin.json"), encoding="utf-8") as fh:
             ver = json.load(fh)["version"]
+        # The manifest is the one source: a bump moves every CLI with it.
+        self.assertRegex(ver, r"^\d+\.\d+\.\d+")
         self.assertRegex(ver, r"^[0-9]+\.[0-9]+\.[0-9]+$")
         for cmd, want in [
             ([LAUNCHER, "version"], "agentik-respeak " + ver),

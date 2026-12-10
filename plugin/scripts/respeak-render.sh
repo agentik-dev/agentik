@@ -32,6 +32,11 @@
 #      a model might still emit — then a marker line on top (a marker-led
 #      line anywhere else is narrative and stays) and the
 #      agent's closing `gate:` and `config:` lines below the narrative, and
+#      in technical mode its edit report (from an `Edit report` or
+#      `Editorial report` line, with a thematic break above it that is not a
+#      front matter's, to the end, with no heading after it) to stderr, unless
+#      the source has such a line; in technical mode a fenced block that differs
+#      from the source's only in whitespace is put back byte for byte; and
 #      writes it to --out. The output ends
 #      in exactly one newline when the source ends in one, and in none when
 #      the source does not (ruling 10).
@@ -270,9 +275,9 @@ extract_and_write() {
   # $1 = raw --output-format json file, $2 = destination narrative file,
   # $3 = the runner's stderr log, $4 = the runner's exit status.
   # Exits 0 (written), 2 (runner or parse failure), 4 (account failure).
-  "$RESPEAK_PY" - "$1" "$2" "$3" "$4" "$ACCOUNT_FAILURE_RE" "$SOURCE" <<'PY'
+  "$RESPEAK_PY" - "$1" "$2" "$3" "$4" "$ACCOUNT_FAILURE_RE" "$SOURCE" "$MODE" <<'PY'
 import json, os, re, sys, tempfile
-src, dest, err_log, status, account_re, source = sys.argv[1:7]
+src, dest, err_log, status, account_re, source, mode = sys.argv[1:8]
 account = re.compile(account_re, re.I)
 raw = open(src).read()
 try:
@@ -321,10 +326,70 @@ if m and re.match(r"\s*(?:---|#)", open(source, errors="replace").read()):
 # The agent opens with an activation marker for interactive readers; a
 # rendered file does not want it, nor the closing lines it writes for its caller.
 result = result[marker.end():] if marker else result
+source_text = open(source, errors="replace").read()
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+def fences(t):
+    """The (start, end) span of each fenced block, opening line to closing line."""
+    out, pos, opened = [], 0, None
+    for line in t.splitlines(True):
+        m = FENCE.match(line)
+        if opened is None and m:
+            opened = (pos, m.group(1))
+        elif opened is not None and re.match(r" {0,3}%s%s*[ \t]*$" % (re.escape(opened[1]), re.escape(opened[1][0])), line.rstrip("\n")):
+            out.append((opened[0], pos + len(line.rstrip("\n"))))
+            opened = None
+        pos += len(line)
+    if opened is not None:
+        out.append((opened[0], len(t)))
+    return out
+
+def in_fence(t, i):
+    return any(a <= i < b for a, b in fences(t))
+
+# Technical mode: the agent's edit report at the reply's end, below a thematic
+# break with no heading after it, is for its caller: it goes to stderr, never
+# into the file (wish-list n22). A report line with no break above it is
+# narrative and stays, as does any report in another mode, or in a file whose
+# source has such a line of its own. A reply that is only a report fails.
+report_line = re.compile(r"^[*_ \t]*(?:edit|editorial) report\b", re.M | re.I)
+report = re.compile(r"^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*\n\s*" + report_line.pattern, re.M | re.I)
+# A heading is a `#` line, or a setext title: a text line underlined with
+# `=` or `-` (review 2 F1).
+heading = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)|^ {0,3}\S[^\n]*\n {0,3}(?:=+|-+)[ \t]*$", re.M)
+if mode == "technical" and not report_line.search(source_text):
+    # CRLF line ends are read as LF (review 2 F3); the cut, a line start, is
+    # mapped back to the reply by its line count.
+    lf = result.replace("\r\n", "\n")
+    # A front matter (the reply's first line is `---`) is never the break,
+    # its closing `---` included (review 2 F2): the search starts below it.
+    front = re.match(r"---[ \t]*\n(?:[^\n]*\n)*?(?:---|\.\.\.)[ \t]*(?:\n|\Z)", lf)
+    for m in report.finditer(lf, front.end() if front else 0):
+        if in_fence(lf, m.start()) or any(
+                not in_fence(lf, h.start()) for h in heading.finditer(lf, m.end())):
+            continue
+        sys.stderr.write("respeak-render: the runner's report, kept out of the file:\n%s\n"
+                         % lf[m.start():].strip("\n"))
+        cut = sum(len(l) + 1 for l in result.split("\n")[:lf.count("\n", 0, m.start())])
+        result = re.sub(r"(\r?\n)(?:\r?\n)*\Z", r"\1", result[:cut])
+        if not result.strip():
+            sys.stderr.write("respeak-render: the runner's reply holds only its report, no narrative\n")
+            sys.exit(2)
+        break
 closing = re.compile(r"\n+(?:gate: \d+ banned terms? removed from source"
                      r"|config: approximated from files \(no resolved block\))\s*\Z")
 while closing.search(result):
     result = closing.sub("", result)
+# Technical mode: a fenced block that differs from the source's only in
+# whitespace is put back byte for byte (wish-list n22); any other change stays
+# for the verifier to see.
+if mode == "technical":
+    have, want = fences(result), fences(source_text)
+    if len(have) == len(want):
+        for (a, b), (c, d) in reversed(list(zip(have, want))):
+            r, w = result[a:b], source_text[c:d]
+            if r != w and "".join(r.split()) == "".join(w.split()):
+                result = result[:a] + w + result[b:]
 with open(source, "rb") as f:
     source_newline = f.read().endswith(b"\n")
 result = result.rstrip("\n") + ("\n" if source_newline else "")
