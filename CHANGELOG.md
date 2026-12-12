@@ -2,6 +2,11 @@
 
 Versions follow `.claude-plugin/plugin.json`. Dates are commit dates.
 
+## 0.18.0 (2026-12-11)
+
+- A fourth shipped profile, `product`, for the reader on the product side: the person who decides what the product does and reads no code. It sets `tech_level: 2`, `reading_level_grade: 9`, `default_mode: bluf` and `address: you`. `--profile product` selects it; the skill picks it when you name a product owner or manager, or the author of a requirements file.
+- The default profile stays `peer-engineer`. A config that names no profile resolves as before, apart from the new entry in the resolved `profiles:` table.
+
 ## 0.15.1 (2026-12-03)
 
 - The plugin's description, the text `/plugin` shows, now matches the agentik marketplace's: "Explains agent work in plain language: a translator agent and one skill write it up simply (ELI5), bottom line first (BLUF) or in technical detail."

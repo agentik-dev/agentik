@@ -121,6 +121,24 @@ class Shape(Base):
         self.assertIn("narrative.profile 'nosuch' is not a known profile; ignored", err)
 
 
+class Listed(unittest.TestCase):
+    """R2: the include template names a reader for each shipped profile, `product` among them."""
+
+    def test_r2_each_shipped_profile_has_a_reader_line(self):
+        import importlib.util
+        import yaml
+        spec = importlib.util.spec_from_file_location(
+            "respeak_include_s5r", os.path.join(PLUGIN, "scripts", "respeak-include.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with open(mod.TEMPLATE, encoding="utf-8") as f:
+            _, _, readers = mod.parse_template(f.read())
+        with open(SHIPPED, encoding="utf-8") as f:
+            shipped = list(yaml.safe_load(f)["profiles"])
+        self.assertEqual(sorted(readers), sorted(shipped))
+        self.assertIn("reads no code", readers["product"])
+
+
 class NoDefaultMoves(Base):
     """A5: with no profile named, every output is the one of the config before this row, less
     the `product` entry of the resolved `profiles:` table."""
