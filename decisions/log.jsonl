@@ -46,3 +46,5 @@
 {"event":"release","adr":14,"date":"2026-12-11","digest":"sha256:a04842b900ca1a85547850c5b9103def22e4c1eb1108032e7395d59f66b0fe33","status":"accepted","source":"the archived ledger: each entry as the owner accepted it"}
 {"event":"release","adr":15,"date":"2026-12-11","digest":"sha256:47941af90e2787caaecf10c33120f3768fca33c8a4ca7baf0afb0c851ca53774","status":"accepted","source":"the archived ledger: each entry as the owner accepted it"}
 {"event":"release","adr":16,"date":"2026-12-11","digest":"sha256:d0233d220760d75966de9b7879720233ae70bdf26af8f8a8ca3fba5c16258b7a","status":"accepted","source":"the archived ledger: each entry as the owner accepted it"}
+{"event":"accept","adr":17,"date":"2026-12-12","digest":"sha256:46ff0b036dcccc61d8bcbfda58f18c9acc3b2256ffadcdf3d4a12fdf8dd3ed30","supersedes":[3]}
+{"event":"accept","adr":18,"date":"2026-12-12","digest":"sha256:11a93d9fff4ab3f097fc4d8f696266b07ad59fa894b2ce9b7875a06ac2265218","supersedes":[6]}

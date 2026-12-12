@@ -1,10 +1,11 @@
 ---
 adr: 18
 title: Writes to other repos
-status: proposed
+status: accepted
 area: The orchestrator row
 date: 2026-12-12
 supersedes: 6
+source: the owner's answer to question 19, in the hq session 2026-12-12-5: accept
 ---
 # ADR 18: Writes to other repos
 

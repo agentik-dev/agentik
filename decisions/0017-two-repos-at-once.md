@@ -1,10 +1,11 @@
 ---
 adr: 17
 title: Two repos at once
-status: proposed
+status: accepted
 area: The orchestrator row
 date: 2026-12-12
 supersedes: 3
+source: the owner's answer to question 19, in the hq session 2026-12-12-5: accept
 ---
 # ADR 17: Two repos at once
 

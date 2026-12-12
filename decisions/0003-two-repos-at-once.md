@@ -1,7 +1,7 @@
 ---
 adr: 3
 title: Two repos at once
-status: accepted
+status: superseded
 area: The orchestrator row
 date: 2026-09-29
 source: the owner's acceptance of 2026-12-10, hq sitting 2026-12-10-8

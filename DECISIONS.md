@@ -56,10 +56,6 @@ A classifier refusal is final for the run. When the auto-mode classifier refuses
 
 ### The orchestrator row
 
-#### ADR 3: Two repos at once
-
-One orchestrated night serves one repo. The account's lock allows one relay at a time, so while one repo's orchestrator runs as a night, any other repo's orchestrator stays attended.
-
 #### ADR 4: Who pushes after a night
 
 After an orchestrated night's merges, the relay runs the repo's full check in a linked worktree of the root and, when the row says `push: main`, pushes main through the repo's pre-push gate. A relay child still never pushes.
@@ -68,13 +64,17 @@ After an orchestrated night's merges, the relay runs the repo's full check in a 
 
 While a night runs, the owner answers with `agentik relay words "<text>"`, which only the owner's terminal may run: a row and a helper are refused. The next orchestrator sitting receives the text and records it with `agentik decisions answer`. Stopping the night, answering in the file, committing and starting again always works too.
 
-#### ADR 6: Writes to other repos
-
-An orchestrator row writes only its own repo. It reads a sibling repo as plain files and files a cross-repo ask as an intake file in its own `history/sessions/`. Work that writes several repos, such as example-ops's cross-repo moves, stays in an attended sitting.
-
 #### ADR 7: Notices keep quiet hours
 
 Notices keep quiet hours, not nights: the config names a quiet window (the owner's is 21:00 to 07:00, America/Los_Angeles), and a notice raised inside it goes to the log only. When the window ends and the run is still going, one catch-up notice gives the count of those held, never their text; outside the window, an unattended run notifies as it goes, whatever the hour it started. An orchestrated run refuses to start with no ntfy topic unless it is started with `--no-notify`, which keeps every notice of that run in its log.
+
+#### ADR 17: Two repos at once
+
+One queue runs at a time on an account: one orchestrated run serves one repo, and while it runs any other repo's orchestrator stays attended. A service session, which `serve` holds for an hq checkout, is a session and not a relay child: the limit does not count it, and one runs for each chain.
+
+#### ADR 18: Writes to other repos
+
+An orchestrator row writes only its own repo. It reads a sibling repo as plain files and files a cross-repo ask as an intake file in its own `history/sessions/`. Work that writes several repos, such as example-ops's cross-repo moves, stays in an attended session, with one exception: an hq's service session, which writes in the repos of its folder only as that hq's own ledger lets an hq session write.
 
 ### Usage limits
 
