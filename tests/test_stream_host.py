@@ -46,7 +46,7 @@ class ArgvTest(unittest.TestCase):
     def test_the_list_with_every_optional_value(self):
         cfg = ServiceConfig(session_id=SID, model="demo-model", permission_mode="acceptEdits",
                             allowed_tools=["Read", "Grep", "Bash(git log *)"],
-                            disallowed_tools="AskUserQuestion", settings="/work/demo/settings.json",
+                            disallowed_tools=["AskUserQuestion"], settings="/work/demo/settings.json",
                             effort="high", max_turns=20, append_system_prompt="a rule\nand a second",
                             chain="demo-chain", profile="service")
         self.assertEqual(sh.argv(cfg, program="/work/bin/claude"), [
@@ -73,9 +73,25 @@ class ArgvTest(unittest.TestCase):
 
     def test_a_tool_list_item_that_starts_with_a_dash_is_refused(self):
         for kw in ({"allowed_tools": ["Read", "--dangerously-skip-permissions"]},
-                   {"disallowed_tools": ("-p",)}, {"allowed_tools": "-x"}):
+                   {"disallowed_tools": ("-p",)}, {"allowed_tools": ["-x"]}):
             with self.subTest(kw=kw):
                 self.refused("'-", **kw)
+
+    def test_a_tool_list_given_as_one_string_is_refused(self):
+        # R7 (rr1's N1): an entry such as `Bash(agentik spec intake *)` holds spaces, so one
+        # string cannot be split into the items the `-` test must see
+        for kw in ({"allowed_tools": "Read,Bash(agentik spec intake *)"}, {"disallowed_tools": "AskUserQuestion"},
+                   {"allowed_tools": "Read,--dangerously-skip-permissions"}, {"allowed_tools": ""}):
+            with self.subTest(kw=kw):
+                self.refused("tool list", **kw)
+                cfg = ServiceConfig(**dict({"session_id": SID, "model": "demo-model"}, **kw))
+                with self.assertRaises(StreamHostError) as cm:
+                    sh.check(cfg)
+                self.assertIn(repr(next(iter(kw.values()))), str(cm.exception))
+        for tools, want in ((["Read", "Bash(agentik spec intake *)"], "--allowedTools=Read,Bash(agentik spec intake *)"),
+                            (("Read",), "--allowedTools=Read"), ([], None), (None, None)):
+            out = sh.argv(ServiceConfig(session_id=SID, model="demo-model", allowed_tools=tools))
+            self.assertEqual([a for a in out if a.startswith("--allowedTools")], [want] if want else [])
 
     def refused(self, needle, **kw):
         cfg = ServiceConfig(**dict({"session_id": SID, "model": "demo-model"}, **kw))
@@ -124,14 +140,15 @@ class EnvironmentTest(unittest.TestCase):
                "CLAUDECODE": "1", "CLAUDE_PID": "4242", "CLAUDE_SESSION_HELPER": "1",
                "CLAUDE_SESSION_DEPTH": "1", "CLAUDE_SESSION_PROFILE": "frontier",
                "CLAUDE_SESSION_CONFIG": "demo", "CLAUDE_EFFORT": "high",
-               "PATH": "/usr/bin:/bin", "DEMO_VAR": "kept", "CLAUDE_CONFIG_DIR": "/work/cfg"}
+               "PATH": "/usr/bin:/bin", "DEMO_VAR": "kept", "CLAUDE_CONFIG_DIR": "/work/cfg",
+               "RELAY_ROW": "demo-row"}
 
     def test_the_starter_s_session_is_dropped_and_the_mark_set(self):
         env = sh.environment(dict(self.STARTER), ServiceConfig(session_id=SID, model="demo-model"))
         for name in ("CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
                      "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDECODE", "CLAUDE_PID", "CLAUDE_SESSION_HELPER",
                      "CLAUDE_SESSION_DEPTH", "CLAUDE_SESSION_PROFILE", "CLAUDE_SESSION_CONFIG",
-                     "CLAUDE_EFFORT", "CLAUDE_SESSION_CHAIN"):
+                     "CLAUDE_EFFORT", "CLAUDE_SESSION_CHAIN", "RELAY_ROW"):
             self.assertNotIn(name, env)
         self.assertEqual(env["CLAUDE_SESSION_SERVICE"], SID)
         self.assertEqual({k: env[k] for k in ("PATH", "DEMO_VAR", "CLAUDE_CONFIG_DIR")},

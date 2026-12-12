@@ -35,9 +35,10 @@ HEAD = ("-p", "--input-format=stream-json", "--output-format=stream-json", "--ve
 
 @dataclass(frozen=True)
 class ServiceConfig:
-    """What the argument list and the environment read. A tool list is one string, as
-    `claude` takes it (`"Read,Grep,Bash(git log *)"`), or a sequence joined with commas;
-    None, or an empty string or sequence, leaves the option out."""
+    """What the argument list and the environment read. A tool list is a sequence of texts,
+    joined with commas as `claude` takes it (`["Read", "Grep", "Bash(git log *)"]`); one
+    string is refused, since an entry such as `Bash(git log *)` holds spaces and cannot be
+    split (R7 of rr2). None, or an empty sequence, leaves the option out."""
     session_id: str
     model: str
     permission_mode: str = "dontAsk"
@@ -58,10 +59,12 @@ def _text(name, value):
 
 
 def _tools(value):
-    if value is None or isinstance(value, str):
-        items = [value]
+    if value is None:
+        items = []
+    elif isinstance(value, str):
+        raise StreamHostError(f"tool list {value!r}: one string; a tool list is a sequence of texts")
     elif isinstance(value, (bytes, bytearray, dict)) or not hasattr(value, "__iter__"):
-        raise StreamHostError(f"tool list {value!r}: not a text or a sequence of texts")
+        raise StreamHostError(f"tool list {value!r}: not a sequence of texts")
     else:
         items = list(value)
     for item in items:
@@ -116,7 +119,8 @@ CHAIN_VAR = "CLAUDE_SESSION_CHAIN"
 PROFILE_VAR = "CLAUDE_SESSION_PROFILE"
 # The starter's own session: Claude Code's marks, and the plugin's names that would make
 # the child read as the starter's helper, at its depth, under its profile, config or chain,
-# or bound by its turn limit and model (as `launch.SCRUB` drops them for a launched child).
+# or bound by its turn limit and model (as `launch.SCRUB` drops them for a launched child),
+# and the relay's row name, which would make the child read as that row's worker (R2 of rr2).
 # The chain and the profile are set again where the configuration names them.
 DROPPED_PREFIX = "CLAUDE_CODE_"
 DROPPED = frozenset({"CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT",
@@ -124,7 +128,8 @@ DROPPED = frozenset({"CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT",
                      "CLAUDE_SESSION_PROFILE", "CLAUDE_SESSION_CONFIG",
                      "CLAUDE_SESSION_CHAIN",
                      "CLAUDE_SESSION_MAX_TURNS",
-                     "CLAUDE_SESSION_MODEL"})
+                     "CLAUDE_SESSION_MODEL",
+                     "RELAY_ROW"})
 
 
 def environment(starter, cfg: ServiceConfig) -> dict:
