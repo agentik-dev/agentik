@@ -11,7 +11,7 @@ export PY
 # The suite's build conventions: the plugin runs at a 3.9 floor on Apple's /usr/bin/python3.
 FLOOR ?= /usr/bin/python3
 
-.PHONY: check check-unlocked test lint doclint hygiene hygiene-range plugin-version-check \
+.PHONY: check check-unlocked test acceptance trace lintdoclint hygiene hygiene-range plugin-version-check \
 	descriptions validate readme-top ledger doctor install stamp checkers copies
 
 # GUIDE section 5: one gate per tree (.check.lock), an 840 s wall under the gate's verify limit, held off above load 4 x cores.
@@ -20,7 +20,7 @@ check:
 	@$(PY) scripts/bounded --lock .check.lock --wall 840 --load 4 -- $(MAKE) check-unlocked
 
 # The hygiene scan runs last, so a red there still shows every other gate.
-check-unlocked: copies test lint doclint plugin-version-check descriptions validate readme-top ledger hygiene
+check-unlocked: copies test acceptance lintdoclint plugin-version-check descriptions validate readme-top ledger hygiene
 
 test:
 	@echo "test: $(PY)"
@@ -29,12 +29,35 @@ test:
 	@echo "test: the floor, $(FLOOR)"
 	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(FLOOR) -m unittest discover -s tests -t .
 
+# The feature files under features/, whose tags cite statements of spec/, run by agentik-commons'
+# scripts/gherkin-run under the dev interpreter and again under the floor, as test runs the suite;
+# each run writes its Cucumber JSON report to ACCEPTANCE_REPORT.
+ACCEPTANCE_REPORT = dist/acceptance-cucumber.json
+acceptance:
+	@echo "acceptance: $(PY)"
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(PY) scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features
+	@[ -x "$(FLOOR)" ] || { echo "acceptance: the floor unrun, no $(FLOOR)" >&2; exit 2; }
+	@echo "acceptance: the floor, $(FLOOR)"
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(FLOOR) scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features
+
+# Not in check: acceptance, then the spec tool's reading of its report, a line a statement. The
+# report is read even after a red run, so a contradicted line shows; trace is red where the runner
+# was, where `agentik spec` is not on PATH, and where a line reads contradicted, since
+# `trace --results` itself exits 0 on one.
+trace:
+	@agentik spec trace --help >/dev/null 2>&1 || { echo "trace: unrun, no agentik spec on PATH" >&2; exit 2; }
+	@$(MAKE) --no-print-directory acceptance; rc=$$?; \
+	out=$$(agentik spec trace --results $(ACCEPTANCE_REPORT)) || rc=1; printf '%s\n' "$$out"; \
+	if printf '%s\n' "$$out" | grep -Eq '^[^ ]+ +contradicted( |$$)'; then \
+	echo "trace: a statement reads contradicted" >&2; [ $$rc -ne 0 ] || rc=1; fi; \
+	exit $$rc
+
 # The syntax of every file, compiled in memory so no bytecode is written, then pyflakes over this repo's own code where the interpreter has it.
 lint:
 	PYTHONDONTWRITEBYTECODE=1 $(PY) -c 'import ast, sys; [ast.parse(open(f, encoding="utf-8").read(), f) for f in sys.argv[1:]]' plugin/lib/agentik-consult scripts/stamp
-	PYTHONDONTWRITEBYTECODE=1 $(PY) -c 'import os, sys; [compile(open(os.path.join(d, f), encoding="utf-8").read(), os.path.join(d, f), "exec") for top in sys.argv[1:] for d, _, fs in os.walk(top) for f in fs if f.endswith(".py")]' plugin/lib tests
+	PYTHONDONTWRITEBYTECODE=1 $(PY) -c 'import os, sys; [compile(open(os.path.join(d, f), encoding="utf-8").read(), os.path.join(d, f), "exec") for top in sys.argv[1:] for d, _, fs in os.walk(top) for f in fs if f.endswith(".py")]' plugin/lib tests features
 	@if $(PY) -m pyflakes --version >/dev/null 2>&1; then \
-	echo "lint: pyflakes"; $(PY) -m pyflakes plugin/lib/consult tests; \
+	echo "lint: pyflakes"; $(PY) -m pyflakes plugin/lib/consult tests features/steps; \
 	else echo "lint: pyflakes unrun, not installed for $(PY)"; fi
 
 # check runs this plugin's own copies of the five script checkers (packet c1-check R4):
