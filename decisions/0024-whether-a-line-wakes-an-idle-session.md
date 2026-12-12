@@ -1,7 +1,7 @@
 ---
 adr: 24
 title: Whether a line wakes an idle session
-status: accepted
+status: superseded
 area: The lines
 date: 2026-12-02
 source: the owner's acceptance of 2026-12-10, hq sitting 2026-12-10-8
