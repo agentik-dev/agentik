@@ -72,7 +72,7 @@ Each proposal becomes one command of the ledger tool's `new`, and that tool prov
 
 ## Tests
 
-`make check` is the gate: the suite under the dev interpreter and again under `/usr/bin/python3`, the lint, the doc gate, the plugin's version and description checks, `claude plugin validate`, this README's top, the ledger's rendered blocks, and the hygiene scan. The tests use a temp home and a stub `claude`, and reach no network.
+`make check` is the gate: the suite under the dev interpreter and again under `/usr/bin/python3`, the lint, the doc gate, the plugin's version and description checks, `claude plugin validate`, this README's top, the ledger's rendered blocks, and the hygiene scan. The tests use a temp home and a stub `claude`, and reach no network. `make acceptance`, in the check, runs the feature files of `features/` under both interpreters into a Cucumber JSON report in `dist/`; `make trace` has `agentik spec trace` read it, and fails where a statement reads `contradicted`.
 
 ## Layout
 
