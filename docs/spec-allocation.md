@@ -224,17 +224,29 @@ no row: <repo>/<N.K>
 ```
 
 `FILE` holds one object of schema `agentik.rows/1`, the JSON in which the tool that holds the
-build rows prints them; `-` is standard input, read once, so it is never given to `--rows` and to
-a `--statements` both. The check reads `rows`, a list of objects, each with its `statements`, a
-list of `<repo>/<N.K>` strings, and, where the object has it, `closed`, the rows done, a list of
-objects of the same rule; it reads no other key. A statement any row of either list names,
-whatever the row's state, is not listed; a row's statement that no list holds, or that is not in
-force, says nothing. Where the file has no `closed` key and a statement is listed, one line goes
-before the `no row:` lines, since a statement built by a row since closed then lists too:
+build rows prints them, by `agentik decisions rows --json --closed`; `-` is standard input, read
+once, so it is never given to `--rows` and to a `--statements` both. The check reads `rows`, a
+list of objects, each with its `statements`, a list of `<repo>/<N.K>` strings, and, where the
+object has it, `closed`, the rows done, a list of objects of the same rule; it reads no other
+key. A statement any row of either list names, whatever the row's state, is not listed; a row's
+statement that no list holds, or that is not in force, says nothing. Where the file has no
+`closed` key and a statement is listed, one line goes before the `no row:` lines, since a
+statement built by a row since closed then lists too:
 
 ```
 no row: closed rows not read, the file has no closed list
 ```
+
+In the checkout that holds the build rows, the check reads them from a pipe:
+
+```
+agentik decisions rows --json --closed | agentik spec allocation --check --rows -
+```
+
+That command reads the folder of row folders of the checkout it runs in, or the one its
+`--root DIR` names, so a session in another checkout gives the check a file that command wrote.
+Where the command finds no such folder, its object has `ok` false, and the check refuses it at
+exit 2: `allocation: standard input is no agentik.rows/1 object`.
 
 A statement the check reads `not in force` or `unread` is not listed: its finding names it. The
 listing is never a finding, so the exit is the exit without `--rows`: a row is cut after the
@@ -264,7 +276,8 @@ Exit 2 prints one line on stderr; with `--json`, also the error object on stdout
 `accept` runs this check too, after its write, over each key of the holder and its own spec
 store as the batch leaves it, and prints one line of it on stderr: the ids the batch makes
 `suspect` and the count of ids owed, or `not checked` where a log cannot be read. It refuses
-nothing; this check, run by the holder's `make check`, stays the one that refuses
+nothing; this check, run by the holder's `make check`, which gives it `--rows` by the pipe above
+where its checkout holds the rows, stays the one that refuses
 ([spec-store.md](spec-store.md#the-allocations-line)).
 
 ## A worked example of three revisions
