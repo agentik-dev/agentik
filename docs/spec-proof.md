@@ -38,8 +38,8 @@ of it names the ledger, the ledger's folder or an ADR as what holds a statement,
 names the store, the store's top or a spec record.
 
 The report is the file godog (`--godog.format=cucumber`), Cucumber.js (`--format json`) and
-pytest-bdd (`--cucumberjson`) write, at most 50 MB; a file that is no such report is refused,
-exit 2.
+pytest-bdd (`--cucumberjson`) write, at most 32 MiB (33,554,432 bytes); a file that is no such
+report is refused, exit 2.
 
 ## The two milestone events
 
