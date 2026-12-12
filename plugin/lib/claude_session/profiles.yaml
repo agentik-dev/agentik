@@ -68,6 +68,11 @@ defaults:
   plugins: []
   notes: ""
   tools: null
+  # rs2-service-profile R1: the permission allowlist a supervisor passes as --allowedTools,
+  # and the tools it turns off as --disallowedTools; null in every profile but `service`,
+  # and a null one is left out of the resolved section.
+  allowed_tools: null
+  disallowed_tools: null
   permission_mode: auto
   posture: signal
   ceilings: {context: 180000, turns: 400}
@@ -252,6 +257,77 @@ profiles:
     ceilings: {context: 180000, turns: 400}
     ceilings_1m: {context: 400000, turns: 400}
     helpers: {wait: refuse}
+  # What a supervisor holds detached (packet rs2-service-profile; hq design/53 §4 and §9):
+  # the orchestrator's fields, under `dontAsk` with the allowlist, never `auto`, which ran calls
+  # off the list. The list is what an hq session acts with: each `agentik` entry names its
+  # verb, `gate run` only in its `--check` form and as `. -- make check` (R11: a wildcard
+  # before `--` admits any command); each `git` entry names its subcommand, none `-c` or
+  # `config`. No `claude`, interpreter given a command string, `sudo` or network fetch. The
+  # profile is read by `agentik session profile service --json`; no code here starts it.
+  # It states no `house_rules: keep`: the six profiles that state it are pinned by a test, so
+  # its house rules are the user file's, `on` as shipped, as the orchestrator's resolve there.
+  service:
+    description: A session a supervisor holds detached, in print mode with streamed input. The orchestrator's fields, under dontAsk with the profile's allowlist; no prompt only a person at the keyboard answers.
+    model: fable
+    effort: high
+    builders: {model: opus, max_concurrent: 3}
+    tiers:
+      build: {model: opus}
+    posture: signal
+    charter: {required: true}
+    ceilings: {context: 180000, turns: 400}
+    ceilings_1m: {context: 400000, turns: 400}
+    helpers: {wait: refuse}
+    permission_mode: dontAsk
+    disallowed_tools: [AskUserQuestion]
+    allowed_tools:
+      - "Read"
+      - "Glob"
+      - "Grep"
+      - "Edit"
+      - "Write"
+      - "Agent"
+      - "Bash(git status)"
+      - "Bash(git status *)"
+      - "Bash(git diff)"
+      - "Bash(git diff *)"
+      - "Bash(git log)"
+      - "Bash(git log *)"
+      - "Bash(git show *)"
+      - "Bash(git rev-parse *)"
+      - "Bash(git merge-base *)"
+      - "Bash(git branch *)"
+      - "Bash(git worktree *)"
+      - "Bash(git add *)"
+      - "Bash(git commit *)"
+      - "Bash(agentik session gate land *)"
+      - "Bash(agentik session gate train *)"
+      - "Bash(agentik session gate publish *)"
+      - "Bash(agentik session gate drop *)"
+      - "Bash(agentik session gate show *)"
+      - "Bash(agentik session gate status)"
+      - "Bash(agentik session gate status *)"
+      - "Bash(agentik session gate run --check *)"
+      - "Bash(agentik session gate run . -- make check)"
+      - "Bash(agentik session gate run . --within 100 -- make check)"
+      - "Bash(agentik session checkpoint *)"
+      - "Bash(agentik session charter *)"
+      - "Bash(agentik session line *)"
+      - "Bash(agentik session status)"
+      - "Bash(agentik session status *)"
+      - "Bash(agentik decisions rows)"
+      - "Bash(agentik decisions rows *)"
+      - "Bash(agentik decisions show *)"
+      - "Bash(agentik decisions accept *)"
+      - "Bash(agentik decisions propose *)"
+      - "Bash(agentik decisions render *)"
+      - "Bash(agentik spec intake *)"
+      - "Bash(agentik issues close *)"
+      - "Bash(agentik records)"
+      - "Bash(agentik records *)"
+      - "Bash(agentik update --yes *)"
+      - "Bash(scripts/hygiene *)"
+      - "Bash(scripts/doclint *)"
   # What `agentik session security-review` starts (packet sr1a-review-profile A1): a
   # defensive, read-only review of the repo it runs in. The coordinator is Opus 5.5, named
   # in full since the alias moves; every helper runs on `helpers.model`, which the verb pins

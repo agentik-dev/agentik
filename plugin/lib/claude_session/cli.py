@@ -1255,6 +1255,8 @@ def cmd_profile(args) -> int:
         defaults, profiles = resolver.load_profiles(os.environ)
     except resolver.ResolveError as e:
         _die(str(e), 2)
+    if getattr(args, "json", False) and not args.name:          # rs2-service-profile R2
+        _die("profile --json takes a profile's name", 2)
     if not args.name:
         up = defaults.get("profile")       # the user's: the shipped defaults name none
         user = up if isinstance(up, str) and up in profiles else None
@@ -1284,6 +1286,13 @@ def cmd_profile(args) -> int:
                              overlay={})
     except resolver.ResolveError as e:
         _die(str(e), 2)
+    if getattr(args, "json", False):    # rs2 R2: what a supervisor passes, read and not applied
+        s = r.sections["session"]
+        print(json.dumps({"profile": args.name, "permission_mode": s.get("permission_mode"),
+                          "allowed_tools": list(s.get("allowed_tools") or []),
+                          "disallowed_tools": list(s.get("disallowed_tools") or [])}),
+              flush=True)
+        return 0
     print(f"# tiers ({args.name}, resolved here): role, model, effort")   # mt1 R3
     for line in tiers.render(r.sections["session"]["tiers"]):
         print("#" + line[1:])
@@ -3460,6 +3469,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     pf = sub.add_parser("profile", help="list the profiles, or show one resolved here")
     pf.add_argument("name", nargs="?")
+    pf.add_argument("--json", action="store_true",
+                    help="with a name: the permission mode, the allowlist and the tools turned "
+                         "off, as JSON, for a supervisor")
     pf.set_defaults(func=cmd_profile)
 
     su = sub.add_parser("setup", help="ask once whether to restart from a written plan in "

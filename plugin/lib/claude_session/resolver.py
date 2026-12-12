@@ -94,7 +94,11 @@ SESSION_KEYS = ("profile", "description", "model", "effort", "subagents", "tools
                 "permission_mode", "posture", "ceilings", "ceilings_1m", "checkpoint_at",
                 "builders", "push", "device", "charter", "verify", "respawn", "priority",
                 "pacing", "admission", "reconcile", "tiers", "lane", "plugins", "notes", "run",
-                "helpers", "launch", "burst", "lines", "house_rules")
+                "helpers", "launch", "burst", "lines", "house_rules",
+                "allowed_tools", "disallowed_tools")
+# rs2-service-profile R1: the two lists a supervisor passes as --allowedTools and
+# --disallowedTools; a null one is left out of the resolved section.
+OPTIONAL_LISTS = ("allowed_tools", "disallowed_tools")
 # `reconcile` (packet R2) is resolved as `respawn` is and never validated here: its checks
 # are the `reconcile` verb's (exit 2), so a bad key never refuses a session.
 # The respawn chain's guards (respawn-r1 §4): a mapping of these, each a non-negative int.
@@ -725,6 +729,11 @@ def _validate(s: dict) -> None:
     """The ceilings are checked per window, in _window_ceilings."""
     if s.get("posture") not in POSTURES:
         raise ResolveError(f"posture must be one of {', '.join(POSTURES)}")
+    for k in OPTIONAL_LISTS:              # rs2-service-profile R1
+        v = s.get(k)
+        if v is not None and not (isinstance(v, list) and all(isinstance(x, str) and x.strip()
+                                                              for x in v)):
+            raise ResolveError(f"{k} must be a list of tool names or rules, or null")
     hp = s.get("helpers")                 # packet nw3-helper-wait R1, in the posture's voice
     if not isinstance(hp, dict) or any(k not in HELPERS_KEYS for k in hp):
         raise ResolveError("helpers must be a mapping of " + ", ".join(HELPERS_KEYS))
@@ -1001,6 +1010,9 @@ def resolve(cwd, session_id: str, env, profile: str | None = None,
             session["ceilings"] = {"context": windows[here]["context"],
                                    "turns": windows[here]["turns"]}
             session["window"] = window
+        elif k in OPTIONAL_LISTS:
+            if merged.get(k) is not None:       # rs2 R1: absent where null, as before
+                session[k] = merged.get(k)
         elif k != "ceilings_1m":
             session[k] = merged.get(k)
     session["house_rules_source"] = rules_why
