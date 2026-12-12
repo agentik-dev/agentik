@@ -5,6 +5,7 @@ repo's suite; `make acceptance` runs it with plugin/lib on PYTHONPATH, as `make 
 """
 
 import json
+import os
 
 from gherkin_run import step
 from tests import test_c1_check as c1
@@ -15,6 +16,16 @@ FINDINGS = {"render-lint": c1.RECORDED["render-lint lint"],
             "charter": c1.RECORDED["charter refused"]}
 NINE = {"render-lint", "render-check", "backlog-check", "recordlint", "doclint",
         "charter-check", "description-bytes", "readme-top", "hygiene"}
+
+
+def snapshot(case, top):
+    """The suite's snapshot (each file's bytes and mtime, each folder's mtime, .git whole) with
+    each path's mode added, and the repo's top folder as an entry of its own: a chmod moves no
+    mtime, and the suite's walk lists no entry for the top."""
+    seen = {path: kept + (os.lstat(path).st_mode,) for path, kept in case.snapshot(top).items()}
+    st = os.lstat(top)
+    seen[top] = ("top", st.st_mtime_ns, st.st_mode)
+    return seen
 
 
 @step(r"the two tools are stubs that report a finding for each checker")
@@ -35,7 +46,7 @@ def repo(ctx):
                   "history/sittings/2026-01-01-1.md": "# no\n"})
     ctx.top = ctx.case.repo(files=files)
     ctx.case.git(ctx.top, "add", "README.md")
-    ctx.before = ctx.case.snapshot(ctx.top)
+    ctx.before = snapshot(ctx.case, ctx.top)
 
 
 @step(r"check runs over the repo in (json|text) form")
@@ -59,6 +70,6 @@ def exits_1(ctx):
 
 @step(r"no file or folder of the repo changed")
 def unchanged(ctx):
-    after = ctx.case.snapshot(ctx.top)
+    after = snapshot(ctx.case, ctx.top)
     changed = sorted(p for p in set(after) | set(ctx.before) if after.get(p) != ctx.before.get(p))
     assert not changed, ("paths written, made or removed", changed)
