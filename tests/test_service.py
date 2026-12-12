@@ -557,6 +557,8 @@ class NoSpace(Fake):
             raise OSError(errno.ENOSPC, "No space left on device", path)
         return super().append(path, data)
 
+    append_line = append              # review 2, N6: the record's lines go through `append_line`
+
 
 class RecordFirstTest(Base):
     """B1: a start is counted before it is made."""
@@ -645,7 +647,8 @@ class DeliveredTest(Base):
             left["out"] = len(s.out)
             return left["passes"] > 8
         svc = self.service(fx, work=lambda: works.pop(0) if works else [], until=until)
-        self.assertEqual(svc.run().reason, "done")
+        # review 2, B5: an input found closed ends the child, and the loop returns `input_closed`
+        self.assertEqual(svc.run().reason, "input_closed" if close_input else "done")
         self.assertEqual(fx.children[0].lines, ["read the page"])
         self.assertEqual([m["length"] for m in self.record("message")], [13])
         (d,) = self.record("dropped")
@@ -662,7 +665,7 @@ class DeliveredTest(Base):
         svc, left, d = self.unwritten(True)
         self.assertEqual((d["why"], d["texts"]), ("input_closed", 2))
         self.assertTrue(380000 < d["bytes"], d)
-        self.assertEqual(svc.count, 0)
+        self.assertEqual(svc.count, 2)          # review 2, B5: the drop does not lower the count
 
 
 class GroupTest(Base):
@@ -729,6 +732,211 @@ class SymlinkHomeTest(Base):
             self.service(fx, passes=3).run()
         self.assertIn("symbolic link", str(cm.exception))
         self.assertEqual((fx.children, os.listdir(real)), ([], []))
+
+
+class Appends(Fake):
+    """The record's appends fail with ENOSPC while `full` is set."""
+    full = False
+
+    def append(self, path, data):
+        if self.full and path.endswith(sv.RECORD):
+            raise OSError(errno.ENOSPC, "No space left on device", path)
+        return super().append(path, data)
+
+    def append_line(self, path, data):
+        if self.full and path.endswith(sv.RECORD):
+            raise OSError(errno.ENOSPC, "No space left on device", path)
+        return super().append_line(path, data)
+
+
+class RestartFirstTest(Base):
+    """B4 (review 2): a restart counts the successor before it stops the predecessor."""
+
+    def test_a_restart_whose_line_cannot_be_written_stops_nothing(self):
+        fx = Appends(lambda n: dict(segments=[b"", ANSWER + CHECKPOINT] if n == 0 else [b"", ANSWER]))
+        seen = {"armed": 0}
+
+        def until(s):
+            if s.armed is not None and len(fx.children) == 1 and not fx.full and not seen.get("held"):
+                fx.full = True
+            if fx.full:
+                seen["armed"] += 1
+                if seen["armed"] == 100:
+                    (c,) = fx.children
+                    seen["held"] = (self.state()["state"], self.state()["reason"], c.rc, c.input_closed,
+                                    c.signals, s.sid)
+                    fx.full = False
+            return len(fx.children) == 2 and s.inited and s.count == 0
+        svc = self.service(fx, until=until, floor=0, settle=0)
+        self.assertEqual(svc.run(), sv.Outcome("done", 0))
+        self.assertEqual(seen["held"], ("held", "record", None, False, [], SID))
+        a, b = fx.children
+        starts = self.record("start")
+        self.assertEqual([(r["session_id"], r["predecessor"]) for r in starts], [(SID, None), (b.sid, SID)])
+        kinds = [(r["kind"], r.get("reason")) for r in self.record()]
+        self.assertLess(kinds.index(("start", None), 1), kinds.index(("child_exit", "restart")))
+        self.assertEqual([r["pid"] for r in self.record("child_start")], [a.pid, b.pid])
+
+    def test_a_restart_with_a_writable_record_writes_one_start_line(self):
+        fx, svc = RestartTest.run_restart(self, CHECKPOINT, floor=0)
+        a, b = fx.children
+        self.assertEqual([r["session_id"] for r in self.record("start")], [SID, b.sid])
+        kinds = [(r["kind"], r.get("reason")) for r in self.record()]
+        self.assertLess(kinds.index(("start", None), 1), kinds.index(("child_exit", "restart")))
+
+
+class ClosedInputTest(Base):
+    """B5 (review 2): an input found closed while the child lives ends the child."""
+
+    def test_work_is_asked_no_more_and_the_child_is_stopped(self):
+        fx = Partial(segments=[b"", ANSWER], ignore=("eof",))
+        asks = {"n": 0, "after": 0}
+        seen = {}
+
+        def work():
+            asks["n"] += 1
+            if fx.children[0].input_closed:
+                asks["after"] += 1
+            return ["A" * 200000] if asks["n"] == 1 else ["more %d" % asks["n"]]
+
+        def until(s):
+            if asks["n"] and not fx.children[0].input_closed and s.out:
+                seen["count"] = s.count
+                fx.children[0].input_closed = True
+            return False
+        svc = self.service(fx, work=work, until=until, passes=200)
+        self.assertEqual(svc.run(), sv.Outcome("input_closed", 143))
+        self.assertEqual(asks["after"], 0)
+        self.assertEqual([(d["why"], d["texts"]) for d in self.record("dropped")], [("input_closed", 1)])
+        self.assertEqual(svc.count, seen["count"])
+        (c,) = fx.children
+        self.assertEqual((c.rc, c.group), (-signal.SIGTERM, []))
+        self.assertEqual(self.record("child_exit")[-1]["reason"], "input_closed")
+        self.assertEqual((self.state()["state"], self.state()["reason"]), ("stopped", "input_closed"))
+
+
+class RecordKindTest(Base):
+    """N2, N3 (review 2): a record that is not a regular file is held at `record`, never opened."""
+
+    def test_a_fifo_a_directory_or_a_link_to_either(self):
+        import threading
+        from unittest import mock
+        for kind in ("fifo", "directory", "link to a fifo", "link to a directory"):
+            with self.subTest(kind=kind):
+                shutil.rmtree(self.home, True)
+                os.makedirs(self.home, mode=0o700)
+                path = os.path.join(self.home, sv.RECORD)
+                target = os.path.join(self.tmp, "target") if kind.startswith("link") else path
+                if os.path.lexists(target):
+                    (os.rmdir if os.path.isdir(target) and not os.path.islink(target) else os.unlink)(target)
+                os.mkfifo(target) if kind.endswith("fifo") else os.mkdir(target)
+                if target != path:
+                    os.symlink(target, path)
+                opened, done, timed_out = [], threading.Event(), []
+
+                def release():
+                    # its own time limit: past 5 s, a blocked open of the FIFO is released and the test fails
+                    if not done.wait(5.0):
+                        timed_out.append(1)
+                        while not done.is_set() and kind.endswith("fifo"):
+                            for flags in (os.O_RDONLY | os.O_NONBLOCK, os.O_WRONLY | os.O_NONBLOCK):
+                                try:
+                                    os.close(os.open(target, flags))
+                                except OSError:
+                                    pass
+                            done.wait(0.05)
+                watchdog = threading.Thread(target=release, daemon=True)
+                watchdog.start()
+                real_open, real_os_open = open, os.open
+
+                def spy_open(file, *a, **kw):
+                    opened.append(os.fspath(file) if not isinstance(file, int) else file)
+                    return real_open(file, *a, **kw)
+
+                def spy_os_open(file, *a, **kw):
+                    opened.append(os.fspath(file))
+                    return real_os_open(file, *a, **kw)
+                fx = Fake(segments=[b"", ANSWER])
+                svc, held = self.service(fx, passes=1), []
+                orig = svc.stop
+
+                def stop():
+                    if self.passes == 1:            # after one pass, before the stop's own state
+                        held.append((self.state()["state"], self.state()["reason"]))
+                    return orig()
+                svc.stop = stop
+                try:
+                    with mock.patch("builtins.open", spy_open), mock.patch.object(sv.os, "open", spy_os_open):
+                        out = svc.run()
+                finally:
+                    done.set()
+                    watchdog.join(10)
+                self.assertEqual(timed_out, [])
+                self.assertEqual(out, sv.Outcome("done", None))
+                self.assertEqual(fx.children, [])
+                self.assertEqual(held, [("held", "record")])
+                self.assertNotIn(path, opened)
+                self.assertNotIn(target, opened)
+
+
+class Missing(Fake):
+    """The program is missing while `missing` is set."""
+    missing = True
+
+    def start(self, argv, env, cwd, stderr_path):
+        if self.missing:
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", argv[0])
+        return super().start(argv, env, cwd, stderr_path)
+
+
+class SpawnTest(Base):
+    """N1 (review 2): a start whose child could not be started returns `spawn`; it counts for the
+    floor and not for the cap."""
+
+    def test_a_missing_program(self):
+        t, spawns = T0, []
+        while len(spawns) < 100:
+            fx = Missing(segments=[b"", ANSWER])
+            fx.t = t
+            out = self.service(fx, passes=1, floor=60).run()
+            if out.reason == "spawn":
+                self.assertEqual(out, sv.Outcome("spawn", None))
+                spawns.append(t)
+            t = fx.t + 10
+        self.assertLess(t - T0, sv.DAY)
+        self.assertEqual({r["reason"] for r in self.record("held")}, {"floor"})
+        self.assertTrue(all(b - a >= 60 for a, b in zip(spawns, spawns[1:])))
+        recs = self.record()
+        self.assertEqual(len(self.record("start")), 100)
+        self.assertEqual(len(self.record("not_started")), 100)
+        i = [r["kind"] for r in recs].index("start")
+        self.assertEqual((recs[i + 1]["kind"], recs[i + 1]["session_id"]), ("not_started", SID))
+        fx = Missing(segments=[b"", ANSWER])
+        fx.missing = False
+        fx.t = t + 60
+        self.assertEqual(self.service(fx, until=lambda s: s.inited and s.count == 0, floor=60).run(),
+                         sv.Outcome("done", 0))
+        self.assertEqual(len(fx.children), 1)
+        self.assertNotIn("cap", [r["reason"] for r in self.record("held")])
+
+
+class CutLineTest(Base):
+    """N6 (review 2): a record whose last byte is not a line feed gets one before the next line."""
+
+    def test_a_start_line_after_a_cut_line_is_counted(self):
+        os.makedirs(self.home, mode=0o700)
+        path = os.path.join(self.home, sv.RECORD)
+        cut = '{"at": %r, "kind": "sta' % (T0 - 5000)
+        with open(path, "w") as f:
+            f.write(cut)
+        fx = Fake(segments=[b"", ANSWER])
+        svc = self.service(fx, until=lambda s: s.inited and s.count == 0)
+        self.assertEqual(svc.run(), sv.Outcome("done", 0))
+        with open(path) as f:
+            lines = f.read().split("\n")
+        self.assertEqual(lines[0], cut)
+        self.assertEqual(json.loads(lines[1])["kind"], "start")
+        self.assertEqual(svc._starts(fx.t)[0], 1)
 
 
 def gone(pid, wait=3.0, kill=os.kill):
@@ -941,6 +1149,23 @@ class ProcessLayerTest(Base):
             holder.wait(10)
             holder.stdout.close()
         self.assertIsNotNone(holder.returncode)
+
+    def test_an_input_closed_while_the_child_lives_ends_it(self):
+        self.fx = StandIn(self.where, "close-stdin,grandchild")
+        asks = []
+
+        def work():
+            asks.append(time.time())
+            return ["text %d" % len(asks)]
+        svc = self.service(self.fx, work=work, passes=400)
+        self.assertEqual(svc.run(), sv.Outcome("input_closed", 143))
+        self.assertEqual(len(asks), 1)
+        self.assertEqual([(d["why"], d["texts"]) for d in self.record("dropped")], [("input_closed", 1)])
+        self.assertEqual(len(self.fx.pids), 1)
+        self.assertTrue(gone(self.fx.pids[0], 1.0))
+        self.assertTrue(group_gone(self.fx.pids[0], 1.0))
+        self.assertTrue(gone(self.grandchild(), 1.0))
+        self.assertEqual(self.record("child_exit")[-1]["reason"], "input_closed")
 
 
 if __name__ == "__main__":

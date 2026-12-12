@@ -12,11 +12,13 @@ Everything it does to the world goes through `ServiceEffects`, which a test repl
 from __future__ import annotations
 
 import dataclasses
+import errno
 import fcntl
 import json
 import os
 import select
 import signal
+import stat
 import subprocess
 import time
 from dataclasses import dataclass
@@ -101,12 +103,30 @@ def check(s: ServiceSettings) -> None:
         raise ServiceError(f"cap {s.cap!r}: not a positive whole number")
 
 
-def _private(path: str, flags: int) -> int:
-    """A descriptor on a file for the user alone: created 0600, an existing one narrowed to
-    0600, and a symbolic link refused (O_NOFOLLOW)."""
-    fd = os.open(path, flags | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+def _regular(path: str) -> bool:
+    """Whether the path is absent or a regular file, read without following a link."""
     try:
-        os.fchmod(fd, 0o600)
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return True
+
+
+def _not_regular(path: str) -> OSError:
+    return OSError(errno.EINVAL, "not a regular file, never opened", path)
+
+
+def _private(path: str, flags: int, create: bool = True) -> int:
+    """A descriptor on a regular file for the user alone: created 0600, an existing one
+    narrowed to 0600; a symbolic link, a FIFO, a directory or a device is refused before any
+    open (review 2, N2 and N3), and again on the descriptor, so no open waits on a FIFO."""
+    if not _regular(path):
+        raise _not_regular(path)
+    fd = os.open(path, flags | (os.O_CREAT if create else 0) | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _not_regular(path)
+        if create:
+            os.fchmod(fd, 0o600)
     except OSError:
         os.close(fd)
         raise
@@ -239,6 +259,24 @@ class ServiceEffects(ProcessEffects):
         finally:
             os.close(fd)
 
+    def append_line(self, path: str, data: bytes) -> None:
+        """One line appended with one write; where the file's last byte is not a line feed (a
+        line cut short), one goes first, so the new line stands alone (review 2, N6). A short
+        write raises: the line is not counted as written."""
+        fd = _private(path, os.O_RDWR | os.O_APPEND)
+        try:
+            size = os.fstat(fd).st_size
+            if size and os.pread(fd, 1, size - 1) != b"\n":
+                data = b"\n" + data
+            if os.write(fd, data) != len(data):
+                raise OSError(errno.EIO, "a short write", path)
+        finally:
+            os.close(fd)
+
+    def regular(self, path: str) -> bool:
+        """Whether the path is absent or a regular file (a link is not), looked at, not opened."""
+        return _regular(path)
+
     def replace(self, path: str, data: bytes) -> None:
         """The file replaced whole: written beside it, then renamed over it."""
         tmp = path + ".tmp"
@@ -252,12 +290,14 @@ class ServiceEffects(ProcessEffects):
         os.replace(tmp, path)
 
     def read_text(self, path: str):
-        """The file's text; None where it does not exist. Any other fault raises."""
+        """The file's text; None where it does not exist. Any other fault raises, and a path
+        that is not a regular file (a link, a FIFO, a directory) raises before any open."""
         try:
-            with open(path, encoding="utf-8") as f:
-                return f.read()
+            fd = _private(path, os.O_RDONLY, create=False)
         except FileNotFoundError:
             return None
+        with os.fdopen(fd, encoding="utf-8") as f:
+            return f.read()
 
 
 class Service:
@@ -289,6 +329,7 @@ class Service:
         self.cost = 0.0
         self.faults = 0               # record lines that could not be written
         self.group_done = False       # the ended child's group signalled
+        self.input_closed = False     # the child's input found closed while it lives (B5)
         self._signal = None
         self._held = None
         self._state = None
@@ -329,8 +370,11 @@ class Service:
                 return Outcome(why, status)
             if self.proc is None:
                 held = self._start_guard(self.fx.now())
-                if not held and not self._start():
-                    held = ("record", None)
+                if not held:
+                    if not self._record("start", session_id=self.sid, predecessor=self.predecessor):
+                        held = ("record", None)
+                    elif not self._spawn():
+                        return self._not_started()
                 if held:
                     self._hold(held)
                     self.fx.sleep(self.s.poll)
@@ -338,6 +382,11 @@ class Service:
             rc = self._pump(self.s.poll, write=True)
             if rc is not None:
                 return self._ended(rc)
+            if self.input_closed:                      # B5: it can take no message; no successor
+                status = self._stop_child()
+                self._record("child_exit", reason="input_closed", status=status)
+                self._set("stopped", "input_closed")
+                return Outcome("input_closed", status)
             if not self.inited and self.fx.now() - self.started >= self.s.init_wait:
                 status = self._stop_child()            # N1: no `init`; no successor
                 self._record("child_exit", reason="stalled", status=status)
@@ -348,9 +397,12 @@ class Service:
                 if held:
                     self._hold(held)
                     continue
-                self._restart()
+                if not self._restart():
+                    self._hold(("record", None))       # B4: the predecessor keeps running
+                elif self.proc is None:
+                    return self._not_started()
                 continue
-            if self.inited and self.count == 0 and not self.out:
+            if self.inited and self.count == 0 and not self.out and not self.input_closed:
                 texts = self.work()
                 if texts:
                     self._write(list(texts))
@@ -372,21 +424,28 @@ class Service:
             text = self.fx.read_text(self.path(RECORD))
         except (OSError, ValueError):
             return None
-        times = []
+        starts, last = [], {}         # [time, counted for the cap]; a session id's last start
         for line in (text or "").splitlines():
             try:
                 obj = json.loads(line)
             except ValueError:
                 continue
-            at = obj.get("at") if isinstance(obj, dict) and obj.get("kind") == "start" else None
-            if _seconds(at):
-                times.append(at)
+            if not isinstance(obj, dict):
+                continue
+            if obj.get("kind") == "start" and _seconds(obj.get("at")):
+                last[obj.get("session_id")] = len(starts)
+                starts.append([obj["at"], True])
+            elif obj.get("kind") == "not_started" and obj.get("session_id") in last:
+                starts[last.pop(obj.get("session_id"))][1] = False     # N1: no child, not for the cap
         # N2: a start dated ahead of now counts for the cap and holds no floor
-        return sum(1 for t in times if t > now - DAY), max((t for t in times if t <= now), default=None)
+        return (sum(1 for t, counted in starts if counted and t > now - DAY),
+                max((t for t, _ in starts if t <= now), default=None))
 
     def _start_guard(self, now: float):
         """Every start's guards, the first of a new supervisor process included: the floor
         from the record's last start, then the cap."""
+        if not self.fx.regular(self.path(RECORD)):
+            return ("record", None)            # review 2, N2 and N3: never opened
         starts = self._starts(now)
         if starts is not None and starts[1] is not None and now - starts[1] < self.s.floor:
             return ("floor", None)
@@ -405,6 +464,8 @@ class Service:
                 return ("hold", str(why))
         if now - self.started < self.s.floor:
             return ("floor", None)
+        if not self.fx.regular(self.path(RECORD)):
+            return ("record", None)
         starts = self._starts(now)
         if starts is None or starts[0] >= self.s.cap:
             return ("cap", None)
@@ -418,30 +479,46 @@ class Service:
 
     # ---- the child ------------------------------------------------------------------------
 
-    def _start(self) -> bool:
-        """A start counted before it is made: its line is written to the record first, and
-        where it cannot be, no child is started (False), so the floor and the cap still bind."""
+    def _spawn(self) -> bool:
+        """The child of a start already counted: its `start` line is in the record (B1, B4).
+        False where it could not be started (N1: the program missing); no child then."""
         host = dataclasses.replace(self.s.host, session_id=self.sid)
         argv = sh.argv(host, program=self.s.program)
         env = sh.environment(self.fx.environ(), host)
-        if not self._record("start", session_id=self.sid, predecessor=self.predecessor):
+        try:
+            self.proc = self.fx.start(argv, env, self.s.cwd, self.path(self.sid + ".stderr"))
+        except OSError as e:
+            self.proc = None
+            self._record("not_started", session_id=self.sid, why=str(e)[:EXCERPT])
             return False
-        self.proc = self.fx.start(argv, env, self.s.cwd, self.path(self.sid + ".stderr"))
         now = self.fx.now()
         self.started = self.last_event = now
         self.reader = sh.StreamReader()
         self.count, self.inited, self.armed, self._held = 0, False, None, None
-        self.out, self.pending, self.group_done = bytearray(), [], False
+        self.out, self.pending, self.group_done, self.input_closed = bytearray(), [], False, False
         self.cost_before, self.cost = self.cost_before + self.cost, 0.0
         self._record("child_start", session_id=self.sid, pid=self.proc.pid)
         self._write([self.s.prompt])
         self._set("starting")
         return True
 
-    def _restart(self) -> None:
+    def _restart(self) -> bool:
+        """B4: the successor is counted before the predecessor is stopped. Its `start` line is
+        written first; where it cannot be, nothing is stopped (False). Then the predecessor's
+        stop, and the successor's child on that one line."""
+        sid = self.fx.uuid()
+        if not self._record("start", session_id=sid, predecessor=self.sid):
+            return False
         status = self._stop_child()
         self._record("child_exit", reason="restart", status=status)
-        self.predecessor, self.sid = self.sid, self.fx.uuid()
+        self.predecessor, self.sid = self.sid, sid
+        self._spawn()
+        return True
+
+    def _not_started(self) -> Outcome:
+        """N1: the child could not be started; the start counts for the floor, not the cap."""
+        self._set("stopped", "spawn")
+        return Outcome("spawn", None)
 
     def _ended(self, rc: int) -> Outcome:
         """The child ended unasked: no successor; the next start is the caller's."""
@@ -509,7 +586,8 @@ class Service:
         if write and self.out:
             n = self.fx.write(self.proc, bytes(self.out))
             if n is None:
-                self._drop("input_closed")
+                self._drop("input_closed", lower=False)      # B5: the count stays; the loop ends it
+                self.input_closed = True
             else:
                 del self.out[:n]
                 self._delivered(n)
@@ -594,13 +672,15 @@ class Service:
             if not self.pending[0][0]:
                 self._record("message", **self.pending.pop(0)[1])
 
-    def _drop(self, why: str) -> None:
+    def _drop(self, why: str, lower: bool = True) -> None:
         """The bytes the child never took, at a stop, an unasked end or a closed input: one
-        `dropped` line with their count and the texts they held; they leave the count."""
+        `dropped` line with their count and the texts they held; at a stop or an end they leave
+        the count, at a closed input they do not (B5: the child is stopped next)."""
         if self.out:
             self._record("dropped", why=why, bytes=len(self.out),
                          texts=sum(m[1]["texts"] for m in self.pending))
-            self.count = max(0, self.count - len(self.pending))
+            if lower:
+                self.count = max(0, self.count - len(self.pending))
         self.out, self.pending = bytearray(), []
 
     # ---- the record and the state (R3) ----------------------------------------------------
@@ -610,7 +690,7 @@ class Service:
         line = json.dumps(dict({"at": self.fx.now(), "kind": kind}, **fields), sort_keys=False,
                           ensure_ascii=True) + "\n"
         try:
-            self.fx.append(self.path(RECORD), line.encode("ascii"))
+            self.fx.append_line(self.path(RECORD), line.encode("ascii"))
         except OSError:
             self.faults += 1
             return False

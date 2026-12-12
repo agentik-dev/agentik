@@ -12,6 +12,8 @@ separated by commas:
 - `grandchild`: it starts `/bin/sleep 60` in its process group (the child's) and writes `<id>.grandchild`;
 - `checkpoint-first`: its first answer carries a hook's `CHECKPOINT:` line, in the first
   session a folder sees (it leaves `checkpointed` there), so the successor runs on;
+- `close-stdin`: after reading its first message it closes its input, then answers and lives
+  on until a signal ends it;
 - `exit-after-1`: it exits with `STAND_IN_CODE` (0 by default) after its first answer, or by
   SIGKILL to itself where the code is `kill`.
 
@@ -60,6 +62,8 @@ def main():
         msg = json.loads(raw)
         with open(base + ".in", "a") as f:
             f.write(json.dumps(msg["message"]["content"]) + "\n")
+        if "close-stdin" in mode:
+            os.close(0)
         say({"type": "system", "subtype": "init", "session_id": sid, "model": "made-model",
              "permissionMode": "dontAsk"})
         mark = os.path.join(where, "checkpointed")
@@ -75,6 +79,9 @@ def main():
             if code == "kill":
                 os.kill(os.getpid(), signal.SIGKILL)
             sys.exit(int(code))
+        if "close-stdin" in mode:
+            while True:
+                time.sleep(0.05)
     if "ignore-eof" in mode:
         while True:
             time.sleep(0.05)
