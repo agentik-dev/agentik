@@ -26,8 +26,8 @@ from . import stream_host as sh
 from .process import ProcessEffects, exit_status
 
 # The launcher's guards, as the session plugin's chain has them (its DEFAULTS and the held
-# respawn's ceiling), and the stop's grace.
-DEFAULTS = {"settle": 60, "hold_max": 0, "floor": 600, "cap": 40, "grace": 30}
+# respawn's ceiling), the stop's grace, and the wait for a start's `init` (review 1, N1).
+DEFAULTS = {"settle": 60, "hold_max": 0, "floor": 600, "cap": 40, "grace": 30, "init_wait": 300}
 DAY = 86400
 EXCERPT = 4096                 # characters of a written message kept in the record
 READ_SIZE = 64 * 1024          # bytes a pipe read or write takes at once
@@ -67,11 +67,12 @@ class ServiceSettings:
     floor: float = DEFAULTS["floor"]
     cap: int = DEFAULTS["cap"]
     grace: float = DEFAULTS["grace"]
+    init_wait: float = DEFAULTS["init_wait"]
     poll: float = 0.5
 
 
 class Outcome(NamedTuple):
-    reason: str               # the consumer's stop reason, a signal's name, `ended` or `crash`
+    reason: str               # the consumer's stop reason, a signal's name, `ended`, `crash` or `stalled`
     status: int | None        # the child's status as `process.exit_status` gives it
 
 
@@ -93,10 +94,23 @@ def check(s: ServiceSettings) -> None:
     for name in ("settle", "hold_max", "floor", "grace"):
         if not _seconds(getattr(s, name)):
             raise ServiceError(f"{name} {getattr(s, name)!r}: not a count of seconds")
-    if not _seconds(s.poll) or not s.poll > 0:
-        raise ServiceError(f"poll {s.poll!r}: not a positive count of seconds")
+    for name in ("poll", "init_wait"):
+        if not _seconds(getattr(s, name)) or not getattr(s, name) > 0:
+            raise ServiceError(f"{name} {getattr(s, name)!r}: not a positive count of seconds")
     if isinstance(s.cap, bool) or not isinstance(s.cap, int) or s.cap < 1:
         raise ServiceError(f"cap {s.cap!r}: not a positive whole number")
+
+
+def _private(path: str, flags: int) -> int:
+    """A descriptor on a file for the user alone: created 0600, an existing one narrowed to
+    0600, and a symbolic link refused (O_NOFOLLOW)."""
+    fd = os.open(path, flags | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
 
 
 class ServiceEffects(ProcessEffects):
@@ -105,7 +119,7 @@ class ServiceEffects(ProcessEffects):
     def start(self, argv, env, cwd, stderr_path):
         """The child with input and output piped, standard error appended to the file, in a
         session of its own, so a signal to the supervisor's group is not the child's."""
-        err = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        err = _private(stderr_path, os.O_WRONLY | os.O_APPEND)
         try:
             proc = subprocess.Popen(list(argv), env=env, cwd=cwd, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=err, bufsize=0,
@@ -198,12 +212,14 @@ class ServiceEffects(ProcessEffects):
             signal.signal(sig, handler)
 
     def makedirs(self, path: str) -> None:
+        if os.path.islink(path):
+            raise ServiceError(f"home {path}: a symbolic link, refused")
         os.makedirs(path, mode=0o700, exist_ok=True)
         os.chmod(path, 0o700)
 
     def lock(self, path: str):
         """An open descriptor holding the lock, or None where another holds it."""
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = _private(path, os.O_RDWR)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -215,7 +231,7 @@ class ServiceEffects(ProcessEffects):
         os.close(fd)
 
     def append(self, path: str, data: bytes) -> None:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        fd = _private(path, os.O_WRONLY | os.O_APPEND)
         try:
             view = memoryview(data)
             while view:
@@ -226,7 +242,7 @@ class ServiceEffects(ProcessEffects):
     def replace(self, path: str, data: bytes) -> None:
         """The file replaced whole: written beside it, then renamed over it."""
         tmp = path + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = _private(tmp, os.O_WRONLY | os.O_TRUNC)
         try:
             view = memoryview(data)
             while view:
@@ -322,6 +338,11 @@ class Service:
             rc = self._pump(self.s.poll, write=True)
             if rc is not None:
                 return self._ended(rc)
+            if not self.inited and self.fx.now() - self.started >= self.s.init_wait:
+                status = self._stop_child()            # N1: no `init`; no successor
+                self._record("child_exit", reason="stalled", status=status)
+                self._set("stopped", "stalled")
+                return Outcome("stalled", status)
             if self.armed is not None:
                 held = self._restart_guard(self.fx.now())
                 if held:
@@ -344,8 +365,9 @@ class Service:
     # ---- the guards (R5) ------------------------------------------------------------------
 
     def _starts(self, now: float):
-        """(the record's starts in the 24 hours before now, its last start's time), or None
-        where the record cannot be read; a line that is no JSON object is skipped."""
+        """(the record's starts from 24 hours before now on, its last start's time not later
+        than now), or None where the record cannot be read; a line that is no JSON object is
+        skipped."""
         try:
             text = self.fx.read_text(self.path(RECORD))
         except (OSError, ValueError):
@@ -359,7 +381,8 @@ class Service:
             at = obj.get("at") if isinstance(obj, dict) and obj.get("kind") == "start" else None
             if _seconds(at):
                 times.append(at)
-        return sum(1 for t in times if now - DAY < t <= now), max(times, default=None)
+        # N2: a start dated ahead of now counts for the cap and holds no floor
+        return sum(1 for t in times if t > now - DAY), max((t for t in times if t <= now), default=None)
 
     def _start_guard(self, now: float):
         """Every start's guards, the first of a new supervisor process included: the floor
