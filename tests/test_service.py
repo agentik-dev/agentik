@@ -563,6 +563,7 @@ class StandIn(sv.ServiceEffects):
         return dict(self.env)
 
     def start(self, argv, env, cwd, stderr_path):
+        assert argv[0] == STAND_IN and os.path.basename(argv[0]) != "claude", argv[0]   # never `claude`
         proc = super().start(argv, env, cwd, stderr_path)
         self.pids.append(proc.pid)
         return proc
