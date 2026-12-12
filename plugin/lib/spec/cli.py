@@ -9,6 +9,7 @@
                  [--dry-run] [--json]
     agentik-spec allocation <key> <id>... --proposal P<n> [--dry-run] [--json]
     agentik-spec allocation --check [<key>] [--statements FILE]... [--json]
+    agentik-spec allocation --check [<key>] [--statements FILE]... --rows FILE [--json]
     agentik-spec raise <key> --kind K (--against ID)... --from TEXT --reason TEXT
                  [--proposed SENTENCE] [--dry-run] [--json]
     agentik-spec propose --title T --area A [--adr N] [--statement S ...] [--retires A.B ...]
@@ -147,6 +148,8 @@ DETAIL = {
         "       agentik spec allocation <key> <id>... --defer <reason> [--dry-run] [--json]",
         "       agentik spec allocation <key> <id>... --proposal P<n> [--dry-run] [--json]",
         "       agentik spec allocation --check [<key>] [--statements FILE]... [--json]",
+        "       agentik spec allocation --check [<key>] [--statements FILE]... --rows FILE",
+        "           [--json]",
         "",
         "Appends one line to requirements/<key>/allocation.jsonl in the records holder",
         "for each sentence or quality <id>, at the last revision the intake took in: the",
@@ -177,7 +180,14 @@ DETAIL = {
         "statements no line in force names (`unallocated:`) and ends with one line a key:",
         "its revision and counts. --json prints one agentik.spec.allocation/1 object, with",
         "each key's open proposals.",
-        "Exit 2: usage, a key with no intake log, or a log or list that cannot be read.",
+        "--rows FILE also lists each statement in force that a line in force of a checked",
+        "key names and no build row names, `no row: <repo>/<N.K>`, after the `unallocated:`",
+        "lines. FILE is one agentik.rows/1 object, the JSON of the tool that holds the build",
+        "rows; a statement any row of its `rows` or `closed` names is not listed, and where",
+        "it has no `closed` list a line says so before them. A listing: the exit is the",
+        "exit without it. --json adds `no_row`, the list, and `closed_rows`.",
+        "Exit 2: usage, a key with no intake log, or a log, list or rows file that cannot",
+        "be read.",
         "The page is docs/spec-allocation.md.",
     ),
     "raise": (

@@ -173,6 +173,7 @@ the answer in hand. The close is the intake's (see
 
 ```
 agentik spec allocation --check [<key>] [--statements FILE]... [--json]
+agentik spec allocation --check [<key>] [--statements FILE]... --rows FILE [--json]
 ```
 
 The check reads and never writes. It finds the records holder from the working folder, as the
@@ -213,6 +214,33 @@ and ends with one line a key, its last revision and how many ids are in each sta
 allocation: <key> revision <n>: <a> allocated, <c> by choices alone, <d> deferred, <p> to a proposal, <h> held, <o> owed
 ```
 
+With `--rows FILE` the check also lists each statement in force that a line in force of a
+checked key names, that its repo's list holds, and that no build row names: one line a
+statement, each once, after the `unallocated:` lines and before the closing lines, in their
+order (repo, record, statement):
+
+```
+no row: <repo>/<N.K>
+```
+
+`FILE` holds one object of schema `agentik.rows/1`, the JSON in which the tool that holds the
+build rows prints them; `-` is standard input, read once, so it is never given to `--rows` and to
+a `--statements` both. The check reads `rows`, a list of objects, each with its `statements`, a
+list of `<repo>/<N.K>` strings, and, where the object has it, `closed`, the rows done, a list of
+objects of the same rule; it reads no other key. A statement any row of either list names,
+whatever the row's state, is not listed; a row's statement that no list holds, or that is not in
+force, says nothing. Where the file has no `closed` key and a statement is listed, one line goes
+before the `no row:` lines, since a statement built by a row since closed then lists too:
+
+```
+no row: closed rows not read, the file has no closed list
+```
+
+A statement the check reads `not in force` or `unread` is not listed: its finding names it. The
+listing is never a finding, so the exit is the exit without `--rows`: a row is cut after the
+conversion's accept. With no `--rows` none of this is printed. The writer's forms do not take the
+option (``no option `--rows` here``).
+
 `--json` prints one object, schema `agentik.spec.allocation/1`: `schema`, `ok`, `tool`, `keys`
 (each `key` with its `revision`, its `counts` by state, and its `ids` in file order, each with
 `id`, `due`, `state` (`allocated`, `choices`, `deferred`, `proposal`, `held` or `owed`), `line`,
@@ -220,13 +248,16 @@ the line in force as an object or null, `held`, the questions that hold it, and 
 close that set its due revision as `proposal` and `closed`, or null), `lists` (the
 repos read), `findings` (each `key`, `id`, `finding`, `statement` and `said`, the plain line's
 words), `unallocated` (each `repo`, `record` and `statements`), and in each key, `proposals`:
-each open proposal of its log with its `id`, `kind` and `against`.
+each open proposal of its log with its `id`, `kind` and `against`. With `--rows`, the object also has
+`no_row`, the statements listed `no row:` in their order, `[]` where none, and `closed_rows`,
+`true` where the file has its `closed` key and `false` where not; with no `--rows` it has
+neither key.
 
 | exit | when |
 |---|---|
 | 0 | no finding |
 | 1 | a finding: an id owed, a statement not in force, a statement unread, or no proposal |
-| 2 | a bad argument, a second key, `-` twice, or two lists of one repo; a key that is no key, has no folder or no intake log; no git checkout; a log the reader refuses, of any key of the holder, with a key given or none: a line whose revision falls below the line before it, or a line of the allocation log at a revision above the intake log's last revision (`<key>: line <n> of the allocation log is at revision <r>, above the intake log's last revision, <m>`; where the intake log holds no revision, `..., and the intake log holds no revision`), a line the writer never writes and that would otherwise stand as the line in force for each later change of its id; or a proposals log of a checked key the reader refuses; a list that cannot be read, is not JSON, or is no `agentik.spec.statements/1` object: one whose `ok` is not `true`, or with a `removed` entry whose `by` is no object of a whole `record`, a `kind` (`rewords`, `replaces`, `retires` or `unbuilt`) and a `statement` that is a string or null, each key present, is none |
+| 2 | a bad argument, a second key, `-` twice, or two lists of one repo; a key that is no key, has no folder or no intake log; no git checkout; a log the reader refuses, of any key of the holder, with a key given or none: a line whose revision falls below the line before it, or a line of the allocation log at a revision above the intake log's last revision (`<key>: line <n> of the allocation log is at revision <r>, above the intake log's last revision, <m>`; where the intake log holds no revision, `..., and the intake log holds no revision`), a line the writer never writes and that would otherwise stand as the line in force for each later change of its id; or a proposals log of a checked key the reader refuses; a list that cannot be read, is not JSON, or is no `agentik.spec.statements/1` object: one whose `ok` is not `true`, or with a `removed` entry whose `by` is no object of a whole `record`, a `kind` (`rewords`, `replaces`, `retires` or `unbuilt`) and a `statement` that is a string or null, each key present, is none; `--rows` given twice (`--rows is given twice`), with no value (`--rows needs a value`), or `-` beside `--statements -` (`--rows - and --statements - read standard input once, and it is given to both`); a rows file that cannot be read (`<FILE>: cannot read the rows file (<why>)`), is not JSON (`<FILE> is not JSON`), or is no `agentik.rows/1` object whose `ok` is `true` (`<FILE> is no agentik.rows/1 object`); `rows` or `closed` no list (``<FILE>: `rows` is no list``), a row no object (``<FILE>: row <n> of `rows` is no object``), a row with no `statements` key, refused and never read as a row that names none (``<FILE>: row `<row>` of `rows` has no `statements` key``), a `statements` no list (``...: `statements` is no list``) or with a value no `<repo>/<N.K>` string (``...: `<value>` is not of the form <repo>/<N.K>``); a row is named by its `row` value, else by its place |
 
 Exit 2 prints one line on stderr; with `--json`, also the error object on stdout.
 
