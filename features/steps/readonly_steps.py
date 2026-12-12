@@ -28,6 +28,23 @@ def snapshot(case, top):
     return seen
 
 
+def ran(ctx):
+    """check ran and wrote its report: an uncaught exception exits 1 too."""
+    p = ctx.p
+    assert "Traceback" not in p.stderr, ("check raised", p.stderr[-400:])
+    if ctx.form == "json":
+        try:
+            got = json.loads(p.stdout)
+        except ValueError:
+            raise AssertionError(("standard output is not JSON", p.stdout[:200], p.stderr[-200:]))
+        assert isinstance(got, dict) and isinstance(got.get("checks"), list) and got["checks"], \
+            ("no checks in the JSON report", p.stdout[:200])
+        return got
+    assert any(name in p.stdout for name in NINE), \
+        ("standard output names no checker", p.stdout[:200], p.stderr[-200:])
+    return None
+
+
 @step(r"the two tools are stubs that report a finding for each checker")
 def stubs(ctx):
     case = c1.Readonly("test_readonly_a_finding_for_each_checker_changes_no_byte")
@@ -51,6 +68,7 @@ def repo(ctx):
 
 @step(r"check runs over the repo in (json|text) form")
 def run_check(ctx, form):
+    ctx.form = form
     argv = ["check", "--json", ctx.top] if form == "json" else ["check", ctx.top]
     ctx.p = ctx.case.run_tool(*argv)
 
@@ -58,7 +76,7 @@ def run_check(ctx, form):
 @step(r"check exits 1 with a failure from each of the nine checkers")
 def nine(ctx):
     assert ctx.p.returncode == 1, ("exit", ctx.p.returncode, ctx.p.stderr)
-    got = json.loads(ctx.p.stdout)
+    got = ran(ctx)
     failed = set(r["checker"] for r in got["checks"] if r["status"] == "fail")
     assert failed == NINE, ("failed checkers differ", sorted(failed ^ NINE))
 
@@ -66,6 +84,7 @@ def nine(ctx):
 @step(r"check exits 1")
 def exits_1(ctx):
     assert ctx.p.returncode == 1, ("exit", ctx.p.returncode, ctx.p.stderr)
+    ran(ctx)
 
 
 @step(r"no file or folder of the repo changed")
