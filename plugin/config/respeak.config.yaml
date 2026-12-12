@@ -94,6 +94,11 @@ profiles:
     reading_level_grade: 9
     default_mode: bluf
     address: you
+  product: # the product side's reader: decides what the product does, reads no code
+    tech_level: 2
+    reading_level_grade: 9
+    default_mode: bluf
+    address: you
   peer-engineer: # fills the tech_level-3 gap the three modes leave open
     tech_level: 3
     reading_level_grade: null
