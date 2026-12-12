@@ -1,0 +1,680 @@
+"""rr2-service-process: the process for one service session (R1 to R6, R8).
+
+The policy (delivery, the restart's guards, the stop's order) runs through the seam with a
+made clock and made children, the stream host's fixtures replayed. The process layer runs
+`tests/stand_in_child.py`, never `claude`; each test ends the processes it started and
+asserts none is left.
+"""
+
+import json
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from agentik_runner import service as sv  # noqa: E402
+from agentik_runner import stream_host as sh  # noqa: E402
+from agentik_runner.stream_host import ServiceConfig  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIXTURES = os.path.join(HERE, "fixtures", "stream_host")
+STAND_IN = os.path.join(HERE, "stand_in_child.py")
+SID = "0b7e5a1c-2f3d-4e5a-9b1c-00000000c0de"
+T0 = 1_800_000_000.0
+STARTER = {"PATH": "/usr/bin:/bin", "DEMO_VAR": "kept", "CLAUDE_SESSION_DEPTH": "1", "RELAY_ROW": "demo-row",
+           "CLAUDE_CODE_ENTRYPOINT": "cli"}
+
+
+def made_uuid(n):
+    return "00000000-0000-4000-8000-%012d" % n
+
+
+def line(obj):
+    return (json.dumps(obj) + "\n").encode()
+
+
+INIT = line({"type": "system", "subtype": "init", "session_id": SID})
+HOOK = line({"type": "system", "subtype": "hook_started", "hook_event": "PreToolUse", "hook_name": "PreToolUse"})
+CHECKPOINT = line({"type": "system", "subtype": "hook_response", "hook_event": "Stop",
+                   "output": json.dumps({"systemMessage": "CHECKPOINT: 75% context; land the act"})})
+EXIT = line({"type": "system", "subtype": "hook_response", "hook_event": "Stop", "output": "EXIT: the budget is spent"})
+
+
+def result(self_started=False, cost=0.01):
+    obj = {"type": "result", "subtype": "success", "total_cost_usd": cost}
+    if self_started:
+        obj["origin"] = {"kind": "task-notification"}
+    return line(obj)
+
+
+def wake(uuid="00000000-0000-4000-8000-0000000000aa"):
+    return line({"type": "command_lifecycle", "command_uuid": uuid, "state": "started", "wakeup_source": "loop_wakeup"})
+
+
+ANSWER = INIT + result()
+
+
+class Child:
+    """A made child: `segments[0]` at its start, `segments[k]` after its k-th message line;
+    `later` holds (time, bytes) released once the clock reaches the time."""
+
+    def __init__(self, fx, argv, env, cwd, stderr_path, segments=(b"",), later=(), ignore=(), exit_after=None):
+        self.fx, self.argv, self.env, self.cwd, self.stderr_path = fx, argv, env, cwd, stderr_path
+        self.pid = 4000 + len(fx.children)
+        self.sid = next(a.split("=", 1)[1] for a in argv if a.startswith("--session-id="))
+        self.segments, self.later, self.ignore, self.exit_after = list(segments), list(later), set(ignore), exit_after
+        self.out = bytearray(self.segments[0] if self.segments else b"")
+        self.written = bytearray()
+        self.lines = []
+        self.rc = None
+        self.input_closed = False
+        self.signals = []
+        self.wrote = bytearray(self.out)
+
+    def emit(self, data):
+        self.out += data
+        self.wrote += data
+
+    def take(self, data):
+        self.written += data
+        while b"\n" in self.written:
+            one, _, rest = bytes(self.written).partition(b"\n")
+            self.written = bytearray(rest)
+            self.lines.append(json.loads(one)["message"]["content"])
+            k = len(self.lines)
+            if k < len(self.segments):
+                self.emit(self.segments[k])
+            if self.exit_after is not None and k == self.exit_after[0]:
+                self.rc = self.exit_after[1]
+
+    def tick(self):
+        for at, data in list(self.later):
+            if self.fx.t >= at:
+                self.later.remove((at, data))
+                self.emit(data)
+
+
+class Fake(sv.ServiceEffects):
+    """The seam with a made clock and made children; the files are real, in a temp folder."""
+
+    def __init__(self, factory=None, **child):
+        self.t = T0
+        self.children = []
+        self.child = factory or child
+        self.n = 0
+        self.handler = None
+        self.untrapped = None
+        self.unreadable = False
+
+    def now(self):
+        return self.t
+
+    def monotonic(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += seconds
+
+    def uuid(self):
+        self.n += 1
+        return made_uuid(self.n)
+
+    def environ(self):
+        return dict(STARTER)
+
+    def start(self, argv, env, cwd, stderr_path):
+        kw = self.child(len(self.children)) if callable(self.child) else self.child
+        c = Child(self, argv, env, cwd, stderr_path, **kw)
+        self.children.append(c)
+        return c
+
+    def read(self, proc, timeout):
+        proc.tick()
+        if proc.out:
+            data = bytes(proc.out)
+            proc.out.clear()
+            return data
+        if proc.rc is not None:
+            return b""
+        self.t += timeout
+        proc.tick()
+        return None
+
+    def write(self, proc, data):
+        if proc.input_closed or proc.rc is not None:
+            return None
+        proc.take(data)
+        return len(data)
+
+    def close_input(self, proc):
+        proc.input_closed = True
+        if "eof" not in proc.ignore and proc.rc is None:
+            proc.rc = 0
+
+    def poll(self, proc):
+        return proc.rc
+
+    def wait(self, proc, timeout):
+        if proc.rc is None:
+            self.t += timeout
+        return proc.rc
+
+    def send(self, proc, sig):
+        proc.signals.append((self.t, sig))
+        if "term" not in proc.ignore and proc.rc is None:
+            proc.rc = -sig
+
+    def kill_group(self, proc, sig):
+        proc.signals.append((self.t, "group", sig))
+        if proc.rc is None:
+            proc.rc = -sig
+
+    def release(self, proc):
+        pass
+
+    def trap(self, handler):
+        self.handler = handler
+        return "previous"
+
+    def untrap(self, previous):
+        self.untrapped = previous
+
+    def read_text(self, path):
+        if self.unreadable and path.endswith(sv.RECORD):
+            raise PermissionError(13, "made unreadable", path)
+        return super().read_text(path)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="rr2-")
+        self.home = os.path.join(self.tmp, "home")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def settings(self, **kw):
+        base = dict(host=ServiceConfig(session_id=SID, model="made-model", allowed_tools=["Read"]),
+                    cwd=self.tmp, home=self.home, prompt="read the page", poll=1.0)
+        base.update(kw)
+        return sv.ServiceSettings(**base)
+
+    def service(self, fx, work=None, until=None, passes=None, hold=None, trap=False, **kw):
+        """A service whose stop gives `done` once `until(svc)` holds or after `passes` passes."""
+        self.passes = 0
+
+        def stop():
+            self.passes += 1
+            if self.passes > 100000:
+                return "runaway"
+            if passes is not None and self.passes > passes:
+                return "done"
+            if until is not None and until(svc):
+                return "done"
+            return None
+        svc = sv.Service(self.settings(**kw), work or (lambda: []), hold=hold, stop=stop, effects=fx, trap=trap)
+        return svc
+
+    def record(self, kind=None):
+        path = os.path.join(self.home, sv.RECORD)
+        out = []
+        if os.path.exists(path):
+            with open(path) as f:
+                out = [json.loads(x) for x in f]
+        return [r for r in out if kind is None or r["kind"] == kind]
+
+    def state(self):
+        with open(os.path.join(self.home, sv.STATE)) as f:
+            return json.load(f)
+
+
+class StartTest(Base):
+    def test_the_start_through_the_seam(self):
+        fx = Fake(segments=[b"", ANSWER])
+        svc = self.service(fx, until=lambda s: s.inited and s.count == 0)
+        self.assertEqual(svc.run(), sv.Outcome("done", 0))
+        (c,) = fx.children
+        host = self.settings().host
+        self.assertEqual(c.argv, sh.argv(host))
+        self.assertEqual(c.env, sh.environment(STARTER, host))
+        for name in ("CLAUDE_SESSION_DEPTH", "RELAY_ROW", "CLAUDE_CODE_ENTRYPOINT"):
+            self.assertNotIn(name, c.env)
+        self.assertEqual((c.env["DEMO_VAR"], c.env["CLAUDE_SESSION_SERVICE"]), ("kept", SID))
+        self.assertEqual((c.cwd, c.stderr_path), (self.tmp, os.path.join(self.home, SID + ".stderr")))
+        self.assertEqual(c.lines, ["read the page"])
+        self.assertEqual(self.record("start")[0]["predecessor"], None)
+
+    def test_a_configuration_with_no_prompt_or_a_bad_guard_is_refused(self):
+        for kw in (dict(prompt=""), dict(prompt=None), dict(floor=-1), dict(cap=0), dict(poll=0), dict(cwd="")):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                sv.Service(self.settings(**kw), lambda: [])
+
+
+class HomeTest(Base):
+    def test_the_state_is_replaced_whole(self):
+        fx = sv.ServiceEffects()
+        os.makedirs(self.home)
+        path = os.path.join(self.home, sv.STATE)
+        fx.replace(path, b'{"state": "idle"}\n')
+        seen = []
+        real = os.replace
+
+        def spy(a, b):
+            with open(b) as f:
+                seen.append(json.load(f))      # the old file, whole, up to the rename
+            with open(a) as f:
+                seen.append(json.load(f))      # the new one, whole, before it
+            real(a, b)
+        sv.os.replace = spy
+        try:
+            fx.replace(path, b'{"state": "busy"}\n')
+        finally:
+            sv.os.replace = real
+        self.assertEqual(seen, [{"state": "idle"}, {"state": "busy"}])
+        self.assertEqual(fx.read_text(path), '{"state": "busy"}\n')
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+
+def segments_of(data):
+    """The fixture cut for a made child: the start's lines, then one segment for each
+    message, ending at that message's own (not self-started) result."""
+    reader = sh.StreamReader()
+    lines = data.splitlines(True)
+    first = next(i for i, x in enumerate(lines) if b'"UserPromptSubmit"' in x)
+    out, cur = [b"".join(lines[:first])], b""
+    for x in lines[:first]:
+        reader.feed(x)
+    for x in lines[first:]:
+        cur += x
+        if any(e.kind == "turn_end" and not e.data["self_started"] for e in reader.feed(x)):
+            out.append(cur)
+            cur = b""
+    return out, cur
+
+
+class DeliveryTest(Base):
+    def test_b1_replayed_work_asked_only_when_idle(self):
+        with open(os.path.join(FIXTURES, "b1.jsonl"), "rb") as f:
+            data = f.read()
+        segs, rest = segments_of(data)
+        self.assertEqual(rest, b"")
+        texts = ["text %d" % i for i in range(1, len(segs) - 1)]
+        asked = []
+
+        def work():
+            self.assertTrue(svc.inited and svc.count == 0 and svc.armed is None and not svc.out)
+            asked.append(fx.t)
+            return [texts.pop(0)] if texts else []
+        fx = Fake(segments=segs)
+        svc = self.service(fx, work=work, until=lambda s: not texts and s.count == 0 and s.inited)
+        self.assertEqual(svc.run(), sv.Outcome("done", 0))
+        self.assertEqual(fx.children[0].lines, ["read the page"] + ["text %d" % i for i in range(1, len(segs) - 1)])
+        ends = self.record("turn_end")
+        self.assertEqual(sum(1 for r in ends if r["self_started"]), 2)
+        self.assertEqual(len(self.record("message")), len(segs) - 1)
+        with open(os.path.join(self.home, SID + ".stream.jsonl"), "rb") as f:
+            self.assertEqual(f.read(), data)
+        self.assertEqual(self.state()["cost_usd"], 0.018055)
+
+    def test_not_asked_before_init(self):
+        asked = []
+        fx = Fake(segments=[HOOK, HOOK])      # the prompt is never answered
+        self.service(fx, work=lambda: asked.append(1) or [], passes=10).run()
+        self.assertEqual(asked, [])
+        self.assertEqual(self.state()["state"], "stopped")
+
+    def test_texts_joined_in_order_and_the_rest_following(self):
+        big = "b" * (100 * 1024)
+        batches = [["one", "two", "three"], [big + "1", big + "2", big + "3"], ["", "kept", 5, "x" * (300 * 1024)]]
+        fx = Fake(segments=[b"", ANSWER, ANSWER, ANSWER, ANSWER, ANSWER, ANSWER])
+        svc = self.service(fx, work=lambda: batches.pop(0) if batches else [],
+                           until=lambda s: not batches and s.count == 0)
+        svc.run()
+        lines = fx.children[0].lines
+        self.assertEqual(lines[1], "one\n\ntwo\n\nthree")
+        self.assertEqual(lines[2:4], [big + "1\n\n" + big + "2", big + "3"])
+        self.assertEqual(lines[4:], ["kept"])
+        msgs = self.record("message")
+        self.assertEqual([m["texts"] for m in msgs], [1, 3, 2, 1, 1])
+        self.assertEqual(len(msgs[2]["text"]), sv.EXCERPT)
+        self.assertEqual(len(self.record("refused")), 3)
+
+    def test_a_self_started_end_does_not_lower_the_count_and_it_never_goes_below_zero(self):
+        counts = []
+        fx = Fake(segments=[b"", INIT + result(self_started=True)],
+                  later=[(T0 + 5, result()), (T0 + 10, result() + result())])
+        svc = self.service(fx, passes=20)
+        orig = svc._events
+
+        def spy(events):
+            orig(events)
+            counts.extend(svc.count for e in events if e.kind == "turn_end")
+        svc._events = spy
+        svc.run()
+        self.assertEqual(counts, [1, 0, 0, 0])
+
+    def test_the_overlap_of_a_wake_s_turn_and_a_message_s_turn(self):
+        # rr1's N5: whichever result carries the wake's mark, the count is zero after both
+        for order in ((wake(), result(), result()), (result(), wake(), result())):
+            with self.subTest(order=order):
+                shutil.rmtree(self.home, True)
+                fx = Fake(segments=[b"", ANSWER, b"".join(order)])
+                works = [["x"]]
+                svc = self.service(fx, work=lambda: works.pop(0) if works else [],
+                                   until=lambda s: len(self.record("turn_end")) == 3)
+                svc.run()
+                self.assertEqual(svc.count, 0)
+                self.assertEqual(sorted(r["self_started"] for r in self.record("turn_end")[1:]), [False, True])
+
+
+class RestartTest(Base):
+    def run_restart(self, signal_line, **kw):
+        fx = Fake(lambda n: dict(segments=[b"", ANSWER + signal_line] if n == 0 else [b"", ANSWER]))
+        svc = self.service(fx, until=lambda s: len(fx.children) == 2 and s.count == 0 and s.inited, **kw)
+        self.assertEqual(svc.run(), sv.Outcome("done", 0))
+        return fx, svc
+
+    def test_armed_by_checkpoint_and_by_exit_the_successor(self):
+        for signal_line in (CHECKPOINT, EXIT):
+            with self.subTest(line=signal_line[-40:]):
+                shutil.rmtree(self.home, True)
+                fx, svc = self.run_restart(signal_line, floor=0)
+                a, b = fx.children
+                self.assertEqual(b.sid, made_uuid(1))
+                self.assertNotEqual(a.sid, b.sid)
+                self.assertEqual(b.lines, ["read the page"])
+                self.assertEqual(self.record("start")[1]["predecessor"], SID)
+                self.assertEqual(self.record("child_exit")[0], dict(self.record("child_exit")[0], reason="restart", status=0))
+                self.assertGreaterEqual(fx.t, T0 + 60)            # the settle time
+                for sid in (a.sid, b.sid):
+                    self.assertTrue(os.path.exists(os.path.join(self.home, sid + ".stream.jsonl")))
+                with open(os.path.join(self.home, b.sid + ".stream.jsonl"), "rb") as f:
+                    self.assertEqual(f.read(), ANSWER)
+
+    def held_reasons(self, fx, svc):
+        return [r["reason"] for r in self.record("held")]
+
+    def test_not_before_the_count_is_zero(self):
+        fx = Fake(segments=[b"", CHECKPOINT], later=[(T0 + 500, ANSWER)], )
+        svc = self.service(fx, until=lambda s: len(fx.children) == 2, floor=0, settle=10)
+        svc.run()
+        start2 = self.record("start")[1]["at"]
+        self.assertGreaterEqual(start2, T0 + 510)
+        self.assertEqual(self.held_reasons(fx, svc)[:2], ["unanswered", "settle"])
+
+    def test_settle_starts_again_at_an_event_after_the_arming(self):
+        fx = Fake(segments=[b"", ANSWER + CHECKPOINT], later=[(T0 + 40, HOOK), (T0 + 90, HOOK)])
+        svc = self.service(fx, until=lambda s: len(fx.children) == 2, floor=0, settle=60)
+        svc.run()
+        self.assertGreaterEqual(self.record("start")[1]["at"], T0 + 150)
+
+    def test_hold_holds_and_hold_max_ends_it(self):
+        fx = Fake(segments=[b"", ANSWER + CHECKPOINT])
+        svc = self.service(fx, until=lambda s: len(fx.children) == 2, floor=0, settle=0,
+                           hold=lambda: "helpers busy" if fx.t < T0 + 200 else None)
+        svc.run()
+        self.assertGreaterEqual(self.record("start")[1]["at"], T0 + 200)
+        self.assertEqual(self.record("held")[0]["detail"], "helpers busy")
+        fx = Fake(segments=[b"", ANSWER + CHECKPOINT])
+        shutil.rmtree(self.home)
+        svc = self.service(fx, until=lambda s: len(fx.children) == 2, floor=0, settle=0, hold_max=300,
+                           hold=lambda: "helpers busy")
+        svc.run()
+        self.assertTrue(T0 + 300 <= self.record("start")[1]["at"] < T0 + 310)
+
+    def test_floor_holds_then_passes_with_the_made_clock(self):
+        fx = Fake(segments=[b"", ANSWER + CHECKPOINT])
+        svc = self.service(fx, until=lambda s: len(fx.children) == 2, floor=600, settle=0)
+        svc.run()
+        self.assertTrue(T0 + 600 <= self.record("start")[1]["at"] < T0 + 610)
+        self.assertEqual(self.held_reasons(fx, svc), ["floor"])
+
+
+class HeldTest(Base):
+    """In each held case the loop still runs after ten passes and the state names why."""
+
+    def seed(self, starts):
+        os.makedirs(self.home, mode=0o700)
+        with open(os.path.join(self.home, sv.RECORD), "w") as f:
+            for at in starts:
+                f.write(json.dumps({"at": at, "kind": "start", "session_id": SID}) + "\n")
+            f.write("not json, a cut line\n")
+
+    def ten_passes(self, fx, want, **kw):
+        seen = []
+        svc = self.service(fx, passes=10, **kw)
+        orig = svc.stop
+
+        def stop():
+            if self.passes == 10:
+                seen.append(self.state())
+            return orig()
+        svc.stop = stop
+        self.assertEqual(svc.run().reason, "done")
+        self.assertEqual(self.passes, 11)
+        self.assertEqual((seen[0]["state"], seen[0]["reason"]), ("held", want))
+        return svc
+
+    def test_at_the_cap_no_start_is_made(self):
+        self.seed([T0 - 86000 + 2000 * i for i in range(40)])
+        fx = Fake(segments=[b"", ANSWER])
+        self.ten_passes(fx, "cap")
+        self.assertEqual(fx.children, [])
+
+    def test_under_the_cap_a_start_is_made(self):
+        self.seed([T0 - 90000] + [T0 - 86000 + 2000 * i for i in range(39)])
+        fx = Fake(segments=[b"", ANSWER])
+        self.service(fx, until=lambda s: s.inited).run()
+        self.assertEqual(len(fx.children), 1)
+
+    def test_an_unreadable_record_holds_it(self):
+        fx = Fake(segments=[b"", ANSWER])
+        fx.unreadable = True
+        self.ten_passes(fx, "cap")
+        self.assertEqual(fx.children, [])
+
+    def test_the_floor_holds_the_first_start_of_a_new_supervisor(self):
+        self.seed([T0 - 100])
+        fx = Fake(segments=[b"", ANSWER])
+        self.ten_passes(fx, "floor")
+        self.assertEqual(fx.children, [])
+
+    def test_a_hold_and_an_unanswered_message(self):
+        fx = Fake(segments=[b"", ANSWER + CHECKPOINT])
+        svc = self.ten_passes(fx, "hold", hold=lambda: "a draft open", floor=0, settle=0)
+        self.assertEqual(self.state()["state"], "stopped")
+        self.assertEqual(len(fx.children), 1)
+        shutil.rmtree(self.home)
+        fx = Fake(segments=[b"", CHECKPOINT])
+        svc = self.ten_passes(fx, "unanswered", floor=0, settle=0)
+
+
+class StopTest(Base):
+    def test_the_order_end_of_input_sigterm_then_the_group_s_sigkill(self):
+        for ignore, status, sent in (((), 0, []), (("eof",), 143, [signal.SIGTERM]),
+                                     (("eof", "term"), 137, [signal.SIGTERM, ("group", signal.SIGKILL)])):
+            with self.subTest(ignore=ignore):
+                shutil.rmtree(self.home, True)
+                fx = Fake(segments=[b"", ANSWER], ignore=ignore)
+                asked = []
+                out = self.service(fx, until=lambda s: s.inited and s.count == 0 and not asked.append(fx.t),
+                                   grace=30).run()
+                self.assertEqual(out, sv.Outcome("done", status))
+                (c,) = fx.children
+                self.assertTrue(c.input_closed)
+                got = [s[1] if len(s) == 2 else s[1:] for s in c.signals]
+                self.assertEqual(got, sent)
+                for i, s in enumerate(c.signals):          # `grace` after the stop, then `grace` more
+                    self.assertTrue(asked[0] + 30 * (i + 1) <= s[0] < asked[0] + 30 * (i + 1) + 1.01, s)
+
+    def test_a_trapped_sigterm_ends_the_loop_with_its_reason(self):
+        fx = Fake(segments=[b"", ANSWER])
+
+        def work():
+            fx.handler(signal.SIGTERM, None)
+            return []
+        out = self.service(fx, work=work, trap=True).run()
+        self.assertEqual(out, sv.Outcome("terminated", 0))
+        self.assertEqual(fx.untrapped, "previous")
+        self.assertEqual(self.record("stop")[0]["reason"], "terminated")
+
+
+class EndedTest(Base):
+    def test_the_child_ends_unasked(self):
+        for rc, want in ((0, sv.Outcome("ended", 0)), (3, sv.Outcome("crash", 3)), (-9, sv.Outcome("crash", 137))):
+            with self.subTest(rc=rc):
+                shutil.rmtree(self.home, True)
+                fx = Fake(segments=[b"", ANSWER], exit_after=(1, rc))
+                self.assertEqual(self.service(fx, passes=50).run(), want)
+                self.assertEqual(len(fx.children), 1)
+                self.assertEqual(self.state()["state"], "stopped")
+                self.assertEqual(self.record("child_exit")[-1]["status"], want.status)
+                # the next start is the caller's, under the floor: ten passes, no start
+                fx2 = Fake(segments=[b"", ANSWER])
+                fx2.t = fx.t + 10
+                svc = self.service(fx2, passes=10)
+                self.assertEqual(svc.run().reason, "done")
+                self.assertEqual((fx2.children, self.record("held")[-1]["reason"]), ([], "floor"))
+
+
+def gone(pid, wait=3.0):
+    end = time.time() + wait
+    while time.time() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class StandIn(sv.ServiceEffects):
+    def __init__(self, where, mode="", code="0"):
+        self.env = {"PATH": "/usr/bin:/bin", "STAND_IN_DIR": where, "STAND_IN_MODE": mode, "STAND_IN_CODE": code,
+                    "CLAUDE_SESSION_DEPTH": "1", "RELAY_ROW": "demo-row"}
+        self.pids = []
+
+    def environ(self):
+        return dict(self.env)
+
+    def start(self, argv, env, cwd, stderr_path):
+        proc = super().start(argv, env, cwd, stderr_path)
+        self.pids.append(proc.pid)
+        return proc
+
+
+class ProcessLayerTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.where = os.path.join(self.tmp, "child")
+        os.makedirs(self.where)
+
+    def settings(self, **kw):
+        return super().settings(**dict(dict(program=STAND_IN, poll=0.02, grace=0.3, settle=0, floor=0), **kw))
+
+    def tearDown(self):
+        for pid in getattr(self, "fx", StandIn(self.where)).pids:
+            self.assertTrue(gone(pid), "a child left behind: %d" % pid)
+
+    def read(self, name, mode="r"):
+        with open(os.path.join(self.where, name), mode) as f:
+            return f.read()
+
+    def test_pipes_a_message_answered_the_home_and_end_of_input(self):
+        self.fx = StandIn(self.where)
+        works = [["second"]]
+        svc = self.service(self.fx, work=lambda: works.pop(0) if works else [],
+                           until=lambda s: not works and s.count == 0 and s.inited)
+        self.assertEqual(svc.run(), sv.Outcome("done", 0))
+        self.assertEqual([json.loads(x) for x in self.read(SID + ".in").splitlines()], ["read the page", "second"])
+        env = json.loads(self.read(SID + ".env.json"))
+        self.assertIn("CLAUDE_SESSION_SERVICE", env)
+        self.assertEqual([n for n in ("CLAUDE_SESSION_DEPTH", "RELAY_ROW") if n in env], [])
+        with open(os.path.join(self.home, SID + ".stream.jsonl"), "rb") as f:
+            self.assertEqual(f.read(), self.read(SID + ".out", "rb"))
+        with open(os.path.join(self.home, SID + ".stderr")) as f:
+            self.assertEqual(f.read(), "stand-in %s started\n" % SID)
+        self.assertEqual(stat.S_IMODE(os.stat(self.home).st_mode), 0o700)
+        for name in (SID + ".stream.jsonl", SID + ".stderr", sv.RECORD, sv.STATE, sv.LOCK):
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.home, name)).st_mode), 0o600, name)
+        self.assertEqual(sorted(os.listdir(self.home)),
+                         sorted([SID + ".stream.jsonl", SID + ".stderr", sv.RECORD, sv.STATE, sv.LOCK]))
+        self.assertEqual(self.state()["cost_usd"], 0.02)
+
+    def test_sigterm_for_a_child_that_ignores_end_of_input(self):
+        self.fx = StandIn(self.where, "ignore-eof")
+        out = self.service(self.fx, until=lambda s: s.inited and s.count == 0).run()
+        self.assertEqual(out, sv.Outcome("done", 143))
+
+    def test_the_group_s_sigkill_for_a_child_that_ignores_both(self):
+        self.fx = StandIn(self.where, "ignore-eof,ignore-term,grandchild")
+        out = self.service(self.fx, until=lambda s: s.inited and s.count == 0).run()
+        self.assertEqual(out, sv.Outcome("done", 137))
+        self.assertTrue(gone(int(self.read(SID + ".grandchild"))))
+        self.assertEqual([r["signal"] for r in self.record("signal")], ["SIGTERM", "SIGKILL"])
+
+    def test_a_child_that_exits_unasked(self):
+        for code, want in (("0", sv.Outcome("ended", 0)), ("3", sv.Outcome("crash", 3)),
+                           ("kill", sv.Outcome("crash", 137))):
+            with self.subTest(code=code):
+                shutil.rmtree(self.home, True)
+                self.fx = StandIn(self.where, "exit-after-1", code)
+                self.assertEqual(self.service(self.fx).run(), want)
+                self.assertEqual(len(self.fx.pids), 1)
+                self.assertTrue(gone(self.fx.pids[0]))
+
+    def test_a_restart_with_the_successor_s_first_message(self):
+        self.fx = StandIn(self.where, "checkpoint-first")
+        svc = self.service(self.fx, until=lambda s: s.sid != SID and s.inited and s.count == 0)
+        self.assertEqual(svc.run(), sv.Outcome("done", 0))
+        (first, second) = self.record("start")
+        self.assertEqual((first["session_id"], second["predecessor"]), (SID, SID))
+        succ = second["session_id"]
+        self.assertNotEqual(succ, SID)
+        self.assertEqual([json.loads(x) for x in self.read(succ + ".in").splitlines()], ["read the page"])
+        for sid in (SID, succ):
+            with open(os.path.join(self.home, sid + ".stream.jsonl"), "rb") as f:
+                self.assertEqual(f.read(), self.read(sid + ".out", "rb"))
+        self.assertEqual(len(self.fx.pids), 2)
+
+    def test_a_trapped_sigterm_with_the_real_traps(self):
+        self.fx = StandIn(self.where)
+        before = signal.getsignal(signal.SIGTERM)
+        sent = []
+
+        def work():
+            if not sent:
+                sent.append(1)
+                os.kill(os.getpid(), signal.SIGTERM)
+            return []
+        out = self.service(self.fx, work=work, trap=True).run()
+        self.assertEqual(out, sv.Outcome("terminated", 0))
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
+    def test_a_second_start_in_a_locked_home_is_refused(self):
+        self.fx = StandIn(self.where)
+        os.makedirs(self.home, mode=0o700)
+        holder = subprocess.Popen(
+            [sys.executable, "-c", "import fcntl,os,sys; fd=os.open(sys.argv[1], os.O_RDWR|os.O_CREAT, 0o600); "
+             "fcntl.flock(fd, fcntl.LOCK_EX); print('held', flush=True); sys.stdin.read()",
+             os.path.join(self.home, sv.LOCK)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "held")
+            with self.assertRaises(sv.ServiceError) as cm:
+                self.service(self.fx).run()
+            self.assertIn("lock", str(cm.exception))
+            self.assertEqual(self.fx.pids, [])
+        finally:
+            holder.stdin.close()
+            holder.wait(10)
+            holder.stdout.close()
+        self.assertIsNotNone(holder.returncode)
+
+
+if __name__ == "__main__":
+    unittest.main()
