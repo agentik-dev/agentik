@@ -1,0 +1,29 @@
+{
+"schema": "agentik.gherkin-lines/1",
+"reader": "agentik-spec plugin/lib/spec/gherkin.py at main 9132375: tests holds what it reads, reader_refused the line it refuses; refused is the line scripts/gherkin-run refuses",
+"cases": [
+{"id": "plain", "text": "Feature: f\n  Scenario: s\n    Given a widget\n", "tests": [{"line": 2, "rows": [], "tags": []}]},
+{"id": "tagged-feature", "text": "@feat @two\nFeature: f\n  @own\n  Scenario: s\n    Given a widget\n  Scenario: t\n    Given a widget\n", "tests": [{"line": 4, "rows": [], "tags": ["@feat", "@own", "@two"]}, {"line": 6, "rows": [], "tags": ["@feat", "@two"]}]},
+{"id": "background", "text": "Feature: f\n  Background: b\n    Given a widget\n  Scenario: s\n    Given a widget\n", "tests": [{"line": 4, "rows": [], "tags": []}]},
+{"id": "outline-two-tables", "text": "Feature: f\n  @out\n  Scenario Outline: o <a>\n    Given it is painted <a>\n\n    @first\n    Examples: one\n      | a   |\n      | red |\n\n    @second  # a note\n    Examples: two\n      | a    |\n      | blue |\n      | red  |\n", "tests": [{"line": 7, "rows": [9], "tags": ["@first", "@out"]}, {"line": 12, "rows": [14, 15], "tags": ["@out", "@second"]}]},
+{"id": "spellings", "text": "Ability: f\n  Example: e\n    Given a widget\n  Scenario Template: t\n    Given it is painted <a>\n    Scenarios:\n      | a   |\n      | red |\n", "tests": [{"line": 2, "rows": [], "tags": []}, {"line": 6, "rows": [8], "tags": []}]},
+{"id": "business-need", "text": "Business Need: f\n  Scenario: s\n    Given a widget\n", "tests": [{"line": 2, "rows": [], "tags": []}]},
+{"id": "doc-string-keyword-line", "text": "Feature: f\n  Scenario: s\n    Given a widget\n      \"\"\"\n      Scenario: inside\n      Examples:\n      \"\"\"\n    Then it is red\n  Scenario: t\n    Given a widget\n", "tests": [{"line": 2, "rows": [], "tags": []}, {"line": 9, "rows": [], "tags": []}]},
+{"id": "doc-string-backticks", "text": "Feature: f\n  Scenario: s\n    Given a widget\n      ```json\n      @not-a-tag\n      | not a row |\n      ```\n  Scenario: t\n    Given a widget\n", "tests": [{"line": 2, "rows": [], "tags": []}, {"line": 8, "rows": [], "tags": []}]},
+{"id": "tag-comment", "text": "@a #not a tag\nFeature: f\n  @b @c # note @d\n  Scenario: s\n    Given a widget\n", "tests": [{"line": 4, "rows": [], "tags": ["@a", "@b", "@c"]}]},
+{"id": "tag-hash-inside", "text": "Feature: f\n  @a#b\n  Scenario: s\n    Given a widget\n", "tests": [{"line": 3, "rows": [], "tags": ["@a#b"]}]},
+{"id": "outline-empty-table", "text": "Feature: f\n  Scenario Outline: o\n    Given it is <a>\n    Examples:\n      | a |\n    Examples:\n      | a |\n      | 1 |\n", "tests": [{"line": 6, "rows": [8], "tags": []}]},
+{"id": "cell-escape", "text": "Feature: f\n  Scenario Outline: o\n    Given it is <a>\n    Examples:\n      | a      |\n      | x \\| y |\n", "tests": [{"line": 4, "rows": [6], "tags": []}]},
+{"id": "step-table", "text": "Feature: f\n  Scenario: s\n    Given a widget\n      | a |\n      | 1 |\n  Scenario: t\n    Given a widget\n", "tests": [{"line": 2, "rows": [], "tags": []}, {"line": 6, "rows": [], "tags": []}]},
+{"id": "description", "text": "Feature: f\n  Some words about f.\n  More: words\n\n  Scenario: s\n    Words about s.\n    Given a widget\n", "tests": [{"line": 5, "rows": [], "tags": []}]},
+{"id": "language-en", "text": "# language: en\nFeature: f\n  Scenario: s\n    Given a widget\n", "tests": [{"line": 3, "rows": [], "tags": []}]},
+{"id": "rule", "text": "Feature: f\n  Rule: r\n    Scenario: s\n      Given a widget\n", "tests": [{"line": 3, "rows": [], "tags": []}], "refused": 2},
+{"id": "examples-outside-outline", "text": "Feature: f\n  Scenario: s\n    Given it is <a>\n    Examples:\n      | a |\n      | 1 |\n", "tests": [{"line": 4, "rows": [6], "tags": []}], "refused": 4},
+{"id": "row-with-no-step", "text": "Feature: f\n  Scenario: s\n    | a |\n    Given a widget\n", "tests": [{"line": 2, "rows": [], "tags": []}], "refused": 3},
+{"id": "step-outside-scenario", "text": "Feature: f\n  Given a widget\n  Scenario: s\n    Given a widget\n", "tests": [{"line": 3, "rows": [], "tags": []}], "refused": 2},
+{"id": "no-feature", "text": "# a comment\nScenario: s\n  Given a widget\n", "tests": [], "reader_refused": 2, "refused": 2},
+{"id": "no-feature-empty", "text": "# only a comment\n", "tests": [], "refused": 1},
+{"id": "language-fr", "text": "# language: fr\nFonctionnalité: f\n", "tests": [], "reader_refused": 1, "refused": 1},
+{"id": "outline-no-examples", "text": "Feature: f\n  Scenario Outline: o\n    Given it is <a>\n", "tests": [{"line": 2, "rows": [], "tags": []}], "refused": 2}
+]
+}
