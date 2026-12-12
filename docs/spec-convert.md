@@ -68,7 +68,9 @@ the additions under [An area in more than one repo](#an-area-in-more-than-one-re
    Then `agentik spec allocation --check`, with no key, gives no finding of this key and none the
    record caused in another.
 7. **Report**: `agentik spec status <key> --write`, then the ids converted, deferred and sent back,
-   the ids passed over, and the statements that the check lists as `unallocated`.
+   the ids passed over, the statements that the check lists as `unallocated`, and, where the
+   session gave the check `--rows FILE`, the statements it lists as `no row:`, which no build row
+   names: a build row is cut for each.
 
 ## An area in more than one repo
 

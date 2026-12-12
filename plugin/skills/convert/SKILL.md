@@ -120,6 +120,6 @@ key's proposals log; `1.1` is statement 1 of spec record 1, written `<repo>/1.1`
    with no key, every list given and each made after its repo's accept, as one made before reads
    its statements `not in force`: it must give no finding of this key, nor one your record caused.
 7. **Report.** Run `agentik spec status <key> --write`, every list given; it prints
-   `status: wrote requirements/<key>/STATUS.md` or `... is current`. Report: the ids converted
-   (to statements in force or new ones), deferred and sent back (with each `P<n>`), the ids passed
-   over, each ADR draft, and the statements the check lists as `unallocated:`.
+   `status: wrote requirements/<key>/STATUS.md` or `... is current`. Report: the ids converted,
+   deferred and sent back (each `P<n>`), the ids passed over, each ADR draft, the statements the
+   check lists as `unallocated:`, and as `no row:` where the session gave it `--rows FILE`.
