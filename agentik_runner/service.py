@@ -234,6 +234,7 @@ class Service:
         self.armed = None             # when a checkpoint or exit line armed the restart
         self.last_event = None
         self.out = bytearray()        # message bytes the child's input has not taken yet
+        self.pending = []             # [bytes of `out` left, its `message` line] per message
         self.cost_before = 0.0
         self.cost = 0.0
         self.faults = 0               # record lines that could not be written
@@ -372,7 +373,7 @@ class Service:
         self.started = self.last_event = now
         self.reader = sh.StreamReader()
         self.count, self.inited, self.armed, self._held = 0, False, None, None
-        self.out = bytearray()
+        self.out, self.pending = bytearray(), []
         self.cost_before, self.cost = self.cost_before + self.cost, 0.0
         self._record("child_start", session_id=self.sid, pid=self.proc.pid)
         self._write([self.s.prompt])
@@ -386,6 +387,7 @@ class Service:
 
     def _ended(self, rc: int) -> Outcome:
         """The child ended unasked: no successor; the next start is the caller's."""
+        self._drop("ended")
         self._finish()
         status = exit_status(rc)
         reason = "ended" if rc == 0 else "crash"
@@ -401,7 +403,7 @@ class Service:
     def _stop_child(self):
         """R6: input closed; SIGTERM after `grace`; the group's SIGKILL after `grace` more."""
         self._set("closing")
-        self.out = bytearray()
+        self._drop("stop")
         self.fx.close_input(self.proc)
         rc = self._await(self.s.grace)
         if rc is None:
@@ -429,10 +431,10 @@ class Service:
         if write and self.out:
             n = self.fx.write(self.proc, bytes(self.out))
             if n is None:
-                self._record("input_closed", dropped=len(self.out))
-                self.out = bytearray()
+                self._drop("input_closed")
             else:
                 del self.out[:n]
+                self._delivered(n)
         data = self.fx.read(self.proc, timeout)
         if data:
             self._output(data)
@@ -493,12 +495,31 @@ class Service:
                 size = n
         for group in groups:
             text = SEPARATOR.join(group)
-            self.out += sh.message(text).encode("ascii")
+            data = sh.message(text).encode("ascii")
+            self.out += data
             self.count += 1
-            self._record("message", length=len(text.encode("utf-8", "surrogatepass")),
-                         texts=len(group), text=text[:EXCERPT])
+            self.pending.append([len(data), dict(length=len(text.encode("utf-8", "surrogatepass")),
+                                                 texts=len(group), text=text[:EXCERPT])])
         if groups and self.proc is not None:
             self._pump(0, write=True)
+
+    def _delivered(self, n: int) -> None:
+        """`n` more bytes taken by the child: a message's line is written at its last byte."""
+        while n and self.pending:
+            take = min(n, self.pending[0][0])
+            self.pending[0][0] -= take
+            n -= take
+            if not self.pending[0][0]:
+                self._record("message", **self.pending.pop(0)[1])
+
+    def _drop(self, why: str) -> None:
+        """The bytes the child never took, at a stop, an unasked end or a closed input: one
+        `dropped` line with their count and the texts they held; they leave the count."""
+        if self.out:
+            self._record("dropped", why=why, bytes=len(self.out),
+                         texts=sum(m[1]["texts"] for m in self.pending))
+            self.count = max(0, self.count - len(self.pending))
+        self.out, self.pending = bytearray(), []
 
     # ---- the record and the state (R3) ----------------------------------------------------
 
