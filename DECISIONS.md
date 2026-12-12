@@ -30,9 +30,9 @@ The launcher restarts a marked sitting once its helpers are quiet, and thirty mi
 
 ### The lines
 
-#### ADR 24: Whether a line wakes an idle session
+#### ADR 28: Whether a line wakes an idle session
 
-A request or a text line that has waited a minute at a checkout wakes one idle session there, with no one typing: each line wakes a session once, lines that came together are one wake, and a session is woken at most four times in an hour. A close-back, the tool's own report and a line the session sent wake nobody. `lines.wake`, `on` or `off` in a repo's file or the user's, turns it off; the shipped profiles hold `off` until the wake is seen to work installed.
+A request or a text line that has waited a minute at a checkout wakes one idle session there, with no one typing: each line wakes a session once, lines that came together are one wake, and a session with a person at it is woken at most four times in an hour. A service session, which a supervisor holds with no person at it, has no such limit: every line that waits for it is delivered when it is idle, lines that came together as one message. A close-back, the tool's own report and a line the session sent wake nobody. `lines.wake`, `on` or `off` in a repo's file or the user's, turns the wake off; the shipped profiles hold `on`.
 
 ### The profiles
 

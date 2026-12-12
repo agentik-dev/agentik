@@ -1,10 +1,11 @@
 ---
 adr: 28
 title: Whether a line wakes an idle session
-status: proposed
+status: accepted
 area: The lines
 date: 2026-12-12
 supersedes: 24
+source: the owner's answer to question 29, in the hq session 2026-12-12-5: accept
 ---
 # ADR 28: Whether a line wakes an idle session
 
