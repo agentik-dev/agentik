@@ -136,7 +136,15 @@ class Listed(unittest.TestCase):
         with open(SHIPPED, encoding="utf-8") as f:
             shipped = list(yaml.safe_load(f)["profiles"])
         self.assertEqual(sorted(readers), sorted(shipped))
-        self.assertIn("reads no code", readers["product"])
+        # A noun phrase, as the other readers are, so `Write it for {{reader}} in {{mode}} mode`
+        # reads as one sentence (review 1, N1).
+        self.assertEqual(readers["product"], "the reader on the product side")
+
+    def test_r2_the_skill_sends_a_product_manager_not_any_manager(self):
+        with open(os.path.join(PLUGIN, "skills", "respeak", "SKILL.md"), encoding="utf-8") as f:
+            page = f.read()
+        self.assertIn("a product owner or a product manager", page)
+        self.assertNotIn("product owner or manager", page)
 
 
 class NoDefaultMoves(Base):

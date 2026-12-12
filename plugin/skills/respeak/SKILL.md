@@ -34,7 +34,7 @@ A denied tool is never retried: a denied step 3 or 5 is skipped, the render unme
 3. **The configuration.** The target is the source file when there is one (a
    folder's `.respeak.yaml` governs the files in it), else the working directory:
    `"${CLAUDE_PLUGIN_ROOT}/scripts/respeak-config.sh" resolve --for "<target>" --launch-dir "${CLAUDE_PROJECT_DIR}" [--mode <mode>] [--profile <name>] --format yaml --out "/tmp/respeak-${CLAUDE_CODE_SESSION_ID}.yaml"`
-   Add `--profile` when the user named an audience matching a `profiles:` entry; an audience named as the product side, a product owner or manager, or the author of a requirements file takes `--profile product`.
+   Add `--profile` when the user named an audience matching a `profiles:` entry; an audience named as the product side, a product owner or a product manager, or the author of a requirements file takes `--profile product`.
 4. **The render.** Hand every render to the `respeak:respeak` agent, a contract's too,
    since a caller's `--max-turns` does not count its turns: the mode, that file's
    contents under the heading `Resolved respeak configuration` if step 3 made it, the
