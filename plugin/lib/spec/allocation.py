@@ -595,11 +595,16 @@ STATES = (("allocated", "allocated"), ("choices", "by choices alone"),
           ("owed", "owed"))
 BY = {"rewords": "reworded as", "replaces": "replaced by"}
 KINDS = ("rewords", "replaces", "retires", "unbuilt")
+ROWS_SCHEMA = "agentik.rows/1"
+ROWS_TOOL = "agentik decisions rows --json"
+STDIN_TWICE = "--rows - and --statements - read standard input once, and it is given to both"
+NO_CLOSED = "no row: closed rows not read, the file has no closed list"
 
 
 def parse_check(argv):
-    """(key or None, the --statements values, as_json); a Refusal for a usage error."""
-    words, files, as_json, check = [], [], False, False
+    """(key or None, the --statements values, the --rows value or None, as_json); a Refusal
+    for a usage error."""
+    words, files, rows, as_json, check = [], [], None, False, False
     i = 0
     while i < len(argv):
         word = argv[i]
@@ -612,7 +617,15 @@ def parse_check(argv):
             value, i = _value(argv, i, word, name)
             if value == "-" and "-" in files:
                 raise Refusal("--statements - reads standard input once, and it is given twice")
+            if value == "-" and rows == "-":
+                raise Refusal(STDIN_TWICE)
             files.append(value)
+        elif name == "--rows":
+            if rows is not None:
+                raise Refusal("--rows is given twice; agentik spec allocation --help")
+            rows, i = _value(argv, i, word, name)
+            if rows == "-" and "-" in files:
+                raise Refusal(STDIN_TWICE)
         elif word.startswith("-"):
             raise Refusal("no option `%s` with --check; agentik spec allocation --help"
                           % reqlint.shown(word))
@@ -621,7 +634,7 @@ def parse_check(argv):
             i += 1
     if len(words) > 1:
         raise Refusal("--check takes one key or none; agentik spec allocation --help")
-    return (words[0] if words else None), files, as_json
+    return (words[0] if words else None), files, rows, as_json
 
 
 def _by_form(by):
@@ -690,6 +703,56 @@ def read_lists(files, stdin):
     return found
 
 
+def _row_named(shown, part, n, row):
+    """How a refusal names a row: by its `row` value where it is a string, else by place."""
+    if isinstance(row, dict) and isinstance(row.get("row"), str):
+        return "%s: row `%s` of `%s`" % (shown, reqlint.shown(row["row"]), part)
+    return "%s: row %d of `%s`" % (shown, n, part)
+
+
+def read_rows(name, stdin):
+    """(the statements the rows of one `agentik.rows/1` object name, as a set; whether it has
+    its `closed` list), from the file `name` or, for `-`, standard input."""
+    shown = "standard input" if name == "-" else reqlint.shown(name, None)
+    if name == "-":
+        data = stdin.read()
+    else:
+        try:
+            with open(name, "rb") as fh:
+                data = fh.read()
+        except OSError as exc:
+            raise Refusal("%s: cannot read the rows file (%s)" % (
+                shown, exc.strerror or exc.__class__.__name__), "bad_rows")
+    try:
+        obj = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise Refusal("%s is not JSON" % shown, "bad_rows")
+    if not (isinstance(obj, dict) and obj.get("schema") == ROWS_SCHEMA
+            and obj.get("ok") is True):
+        raise Refusal("%s is no %s object of `%s`" % (shown, ROWS_SCHEMA, ROWS_TOOL), "bad_rows")
+    named = set()
+    for part in ("rows", "closed"):
+        if part == "closed" and part not in obj:
+            continue
+        if not isinstance(obj.get(part), list):
+            raise Refusal("%s: `%s` is no list" % (shown, part), "bad_rows")
+        for n, row in enumerate(obj[part], 1):
+            which = _row_named(shown, part, n, row)
+            if not isinstance(row, dict):
+                raise Refusal("%s is no object" % which, "bad_rows")
+            if "statements" not in row:
+                raise Refusal("%s has no `statements` key" % which, "bad_rows")
+            if not isinstance(row["statements"], list):
+                raise Refusal("%s: `statements` is no list" % which, "bad_rows")
+            for value in row["statements"]:
+                if not (isinstance(value, str) and STATEMENT.match(value)):
+                    raise Refusal("%s: `%s` is not of the form <repo>/<N.K>" % (
+                        which, reqlint.shown(value if isinstance(value, str)
+                                             else json.dumps(value))), "bad_rows")
+                named.add(value)
+    return named, "closed" in obj
+
+
 def keys_of(holder):
     """The keys of the holder that have an intake log, in name order."""
     folder = os.path.join(holder, "requirements")
@@ -750,6 +813,13 @@ def check_key(key, items, lists, known=None):
     return findings
 
 
+def _record_of(ident, s):
+    """The spec record of a statement of a list."""
+    if type(s.get("record")) is int:
+        return s["record"]
+    return int(ident.split(".")[0]) if ident.split(".")[0].isdigit() else 0
+
+
 def unallocated(lists, named):
     """Each spec record of the lists with statements no line in force names: (repo, record,
     [statement values]), by repo and record."""
@@ -758,15 +828,25 @@ def unallocated(lists, named):
         for ident, s in lists[repo][0].items():
             value = "%s/%s" % (repo, ident)
             if value not in named:
-                record = s.get("record") if type(s.get("record")) is int \
-                    else int(ident.split(".")[0]) if ident.split(".")[0].isdigit() else 0
-                found.setdefault((repo, record), []).append(value)
+                found.setdefault((repo, _record_of(ident, s)), []).append(value)
     return [(repo, record, values) for (repo, record), values in found.items()]
+
+
+def no_row(lists, named, rowed):
+    """Each statement in force of the lists that a line in force of a checked key names, the
+    set `named`, and that no row names, the set `rowed`: by repo, record and statement."""
+    found = collections.OrderedDict()
+    for repo in sorted(lists):
+        for ident, s in lists[repo][0].items():
+            value = "%s/%s" % (repo, ident)
+            if value in named and value not in rowed:
+                found.setdefault((repo, _record_of(ident, s)), []).append(value)
+    return [value for values in found.values() for value in values]
 
 
 def run_check(argv, env, stdin):
     """(exit, stdout text); raises Refusal for exit 2. It writes nothing."""
-    key, files, as_json = parse_check(argv)
+    key, files, rows_file, as_json = parse_check(argv)
     holder = holder_of(os.getcwd())
     if key is not None:
         place = place_of(None, key, holder)
@@ -778,7 +858,8 @@ def run_check(argv, env, stdin):
         keys = keys_of(holder)
     from . import proposals
     lists = read_lists(files, stdin) if keys else {}
-    report, findings, named = [], [], set()
+    rows = read_rows(rows_file, stdin) if rows_file is not None else None
+    report, findings, named, checked = [], [], set(), set()
     # the findings and the closing lines are the checked keys'; the statements named are
     # read from the lines in force of every key of the holder, the checked ones first
     for k in keys + [k for k in keys_of(holder) if k not in keys]:
@@ -789,10 +870,13 @@ def run_check(argv, env, stdin):
         for item in items:
             if item.line is not None:
                 named.update(item.line.get("statements", []))
+                if k in keys:
+                    checked.update(item.line.get("statements", []))
         if k in keys:
             report.append((k, history[-1]["revision"] if history else None, items, known))
             findings.extend((k,) + f for f in check_key(k, items, lists, known))
     spare = unallocated(lists, named)
+    unrowed = no_row(lists, checked, rows[0]) if rows is not None else []
     code = 1 if findings else 0
     if as_json:
         keys_json = []
@@ -816,9 +900,15 @@ def run_check(argv, env, stdin):
                             for k, i, f, s, said in findings],
                "unallocated": [{"repo": r, "record": n, "statements": v}
                                for r, n, v in spare]}
+        if rows is not None:
+            obj["no_row"] = unrowed
+            obj["closed_rows"] = rows[1]
         return code, json.dumps(obj, ensure_ascii=True) + "\n"
     out = ["allocation: %s: %s: %s" % (k, i, said) for k, i, _f, _s, said in findings]
     out.extend("unallocated: %s/%d: %s" % (r, n, " ".join(v)) for r, n, v in spare)
+    if unrowed and not rows[1]:
+        out.append(NO_CLOSED)
+    out.extend("no row: " + value for value in unrowed)
     for k, revision, items, _known in report:
         counts = collections.Counter(state_of(item) for item in items)
         out.append("allocation: %s revision %s: %s" % (k, revision, ", ".join(
