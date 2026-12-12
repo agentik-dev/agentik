@@ -860,6 +860,27 @@ def chain_status_lines(root, name: str, now, alive=_alive) -> list[str]:
     return out
 
 
+def chain_status(root, name: str, now, alive=_alive) -> dict:
+    """rs2-service-profile R10, `gate status --chain <name> --json`: the chain's open jobs and
+    its results of the last 24 hours, as `chain_status_lines` reads them, one object. Each job
+    has its id, repo, label and state (`running`, `queued` or `ended`); an ended one its exit
+    code and the time it ended. Reads only."""
+    running = set(_running_ids(root, alive))
+    jobs = [{"id": e.get("id"), "repo": e.get("repo"), "label": e.get("label"),
+             "state": "running" if e.get("id") in running else "queued"}
+            for e in open_jobs(root, name)]
+    for n in _result_names(root):
+        r = _load(result_path(root, n))
+        if r is None or r.get("chain") != name:
+            continue
+        ended = r.get("ended")
+        if not isinstance(ended, (int, float)) or ended < now - OLD_LINE:
+            continue
+        jobs.append({"id": r.get("id"), "repo": r.get("repo"), "label": r.get("label"),
+                     "state": "ended", "exit": r.get("exit"), "ended": ended})
+    return {"chain": name, "jobs": jobs}
+
+
 def withheld(name, value=None) -> bool:
     """gs1-gate-env, G1: whether a name and its value are withheld from an entry: a name that
     reads as a secret's (`SECRET_SEGMENTS`, `SECRET_PAIRS`, `SECRET_ENDS`, `SECRET_NAMES`,

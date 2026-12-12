@@ -2721,12 +2721,13 @@ def cmd_gate(args) -> int:
                                      else [], root, env.get(gate.JOB_MARK))
         return publish.main(list(args.repos), root, env, dry=args.dry_run, install=args.install)
     if verb == "status" and args.chain is not None:
-        if args.json:                                  # brief 2, R5: as `wait --chain` refuses
-            _die("gate status --chain takes no --json", 2)
         name = args.chain or str(env.get(hooks.CHAIN_VAR) or "")
         if not hooks.CHAIN_RE.match(name):
             _die("gate status --chain: no chain is named, and $CLAUDE_SESSION_CHAIN names none",
                  2)
+        if args.json:                                  # rs2-service-profile R10: reads only
+            print(json.dumps(gate.chain_status(root, name, time.time())), flush=True)
+            return 0
         gate.spawn_serve(root)
         print("\n".join(gate.chain_status_lines(root, name, time.time())))
         return 0
