@@ -7,3 +7,4 @@ build/
 .claude/*/config.local.yaml
 .check.lock
 *.pyc
+dist/
