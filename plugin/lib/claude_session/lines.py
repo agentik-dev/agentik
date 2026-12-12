@@ -109,13 +109,50 @@ ID = re.compile(r"^[0-9a-f]{12}\Z")
 _SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 
 
-def service_thread(env, sid) -> bool:
-    """rs1 R1: whether a session is a supervised main thread: `CLAUDE_SESSION_SERVICE` is a
-    well-formed session id and equals `sid`, the session's own. Whether it is a helper is the
-    caller's test, made before this one (R2)."""
+SERVICE_REFUSED = ("agentik-session: this session's CLAUDE_SESSION_SERVICE names its own id, "
+                   "but a service session started from inside a Claude Code session's process "
+                   "tree is refused: it takes no lines and no gate results. A supervisor starts "
+                   "it detached, outside any Claude Code session.")
+SERVICE_UNREAD = ("agentik-session: this session's CLAUDE_SESSION_SERVICE names its own id, but "
+                  "its process tree could not be read, so it is refused as a service session: "
+                  "it takes no lines and no gate results.")
+
+
+def _marked(env, sid) -> bool:
+    """rs1 R1: `CLAUDE_SESSION_SERVICE` is a well-formed session id and equals `sid`, the
+    session's own. rs2 R5: a relay row or a started sitting (`RELAY_ROW` set, or
+    `CLAUDE_SESSION_DEPTH` 1 or more or unparsable) is never marked: the mark is not read, as
+    `gate._env_chain` reads it (`state.main_sitting`, its helper's test aside)."""
+    from . import state as statefile
+    if not statefile.main_sitting({**env, "CLAUDE_SESSION_HELPER": ""}):
+        return False
     mark = env.get(SERVICE_VAR)
     return isinstance(mark, str) and isinstance(sid, str) and bool(_SID.match(mark)) \
         and mark == sid
+
+
+def service_refusal(env, sid) -> str | None:
+    """rs2-service-profile R4: None where the session is unmarked (the process table is then
+    never read) or is a service thread; else the refusal's text: the mark matches, but the
+    session's `claude` process (`harness.claude_process`) has a `claude` process among its
+    ancestors, or the table cannot be read. A `claude -p --resume <id>` child of a service
+    session reports that session's id, and the service session's `claude` is its ancestor."""
+    if not _marked(env, sid):
+        return None
+    from . import harness
+    pid = harness.claude_process()
+    above = None if pid is None else harness.claude_above(pid)
+    if above is False:
+        return None
+    return SERVICE_REFUSED if above else SERVICE_UNREAD
+
+
+def service_thread(env, sid) -> bool:
+    """rs1 R1, rs2 R4 and R5: whether a session is a supervised main thread: marked
+    (`_marked`), and its `claude` process has no `claude` ancestor, read from the process
+    table only after the mark has matched. Whether it is a helper is the caller's test, made
+    before this one (R2)."""
+    return _marked(env, sid) and service_refusal(env, sid) is None
 
 
 def child(env, sid) -> bool:

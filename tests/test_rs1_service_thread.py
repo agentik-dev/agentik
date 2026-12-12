@@ -28,6 +28,19 @@ def plain(monkeypatch):
         monkeypatch.delenv(k, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def table(monkeypatch):
+    """rs2-service-profile R4: the process table as a fixture. The session's `claude` (this
+    test's parent, or this process under `mine`) has a supervisor above it and no `claude`
+    ancestor; the pids above them are made up."""
+    from claude_session import harness
+    sup = 900001
+    tree = {os.getpid(): (sup, "/usr/bin/python3 -m pytest"),
+            os.getppid(): (sup, "/usr/local/bin/claude -p --session-id x"),
+            sup: (1, "/usr/bin/python3 supervisor")}
+    monkeypatch.setattr(harness, "_ps", tree.get)
+
+
 @pytest.fixture
 def mine(monkeypatch):
     """This test's own process stands for the session's `claude`."""

@@ -16,7 +16,7 @@ import pytest
 
 from claude_session import cli, resolver
 
-SID = "rs2-sess-0000-1111"
+SID = "test-session"
 SAME = ("model", "effort", "ceilings", "charter", "house_rules", "tiers", "builders",
         "posture", "helpers")
 
@@ -196,3 +196,111 @@ def test_r2_json_takes_a_name(capsys):
     with pytest.raises(SystemExit) as e:
         cli.cmd_profile(argparse.Namespace(name=None, json=True))
     assert e.value.code == 2
+
+
+# R4 and R5: the test of the process, and a relay child. The process table is a fixture: the
+# session's `claude` is this test's parent (its `claude_process`), and the pids above it are
+# made up.
+
+import os  # noqa: E402
+
+from claude_session import harness, hooks, lines  # noqa: E402
+
+from test_in3_line import start_payload, two  # noqa: E402,F401
+from test_rs1_service_thread import THREE, taken  # noqa: E402
+
+VAR, ENTRY, OTHER = "CLAUDE_SESSION_SERVICE", "CLAUDE_CODE_ENTRYPOINT", "another-session"
+SUP, OUTER = 900001, 900002
+CLAUDE = "/usr/local/bin/claude -p --session-id x"
+TABLES = {
+    "none": {os.getppid(): (SUP, CLAUDE), SUP: (1, "/usr/bin/python3 supervisor")},
+    "ancestor": {os.getppid(): (SUP, CLAUDE), SUP: (OUTER, "/bin/zsh -c x"),
+                 OUTER: (1, "/usr/local/bin/claude --resume y")},
+    "unread": {os.getppid(): (SUP, CLAUDE)},
+    "no-claude": {os.getppid(): (1, "/bin/zsh")},
+}
+
+
+@pytest.fixture(autouse=True)
+def plain(monkeypatch):
+    for k in (ENTRY, VAR, "CLAUDE_SESSION_HELPER", "RELAY_ROW", "CLAUDE_SESSION_DEPTH"):
+        monkeypatch.delenv(k, raising=False)
+
+
+def _table(monkeypatch, name):
+    reads = []
+    tree = TABLES[name]
+
+    def ps(pid):
+        reads.append(pid)
+        return tree.get(pid)
+    monkeypatch.setattr(harness, "_ps", ps)
+    return reads
+
+
+@pytest.mark.parametrize("fn", sorted(THREE))
+@pytest.mark.parametrize("name,want", [("none", True), ("ancestor", False),
+                                       ("unread", False), ("no-claude", False)])
+def test_r4_a_marked_session_is_taken_only_with_no_claude_ancestor(two, monkeypatch, fn, name,
+                                                                   want):
+    alpha, beta = two
+    _table(monkeypatch, name)
+    assert taken(fn, alpha, SID, {ENTRY: "sdk-cli", VAR: SID}) is want
+
+
+@pytest.mark.parametrize("fn", sorted(THREE))
+@pytest.mark.parametrize("env", [{}, {VAR: OTHER}, {VAR: ""}, {VAR: "../x"}],
+                         ids=["absent", "another", "empty", "malformed"])
+def test_r4_no_mark_reads_no_process_table(two, monkeypatch, fn, env):
+    alpha, beta = two
+    reads = _table(monkeypatch, "none")
+    assert taken(fn, alpha, SID, {ENTRY: "sdk-cli", **env}) is False
+    assert taken(fn, alpha, SID, {ENTRY: "cli", **env}) is True
+    assert reads == []
+
+
+def test_r4_the_refusal_is_said_at_session_start(two, monkeypatch):
+    alpha, beta = two
+    monkeypatch.setenv(ENTRY, "sdk-cli")
+    monkeypatch.setenv(VAR, SID)
+    _table(monkeypatch, "ancestor")
+    out = hooks.session_start(start_payload(alpha))
+    said = out["hookSpecificOutput"]["additionalContext"]
+    assert "started from inside a Claude Code session's process tree is refused" in said
+    _table(monkeypatch, "unread")
+    said = hooks.session_start(start_payload(alpha))["hookSpecificOutput"]["additionalContext"]
+    assert "could not be read" in said
+    _table(monkeypatch, "none")
+    said = hooks.session_start(start_payload(alpha)).get("hookSpecificOutput") or {}
+    assert "is refused" not in (said.get("additionalContext") or "")
+    monkeypatch.setenv(VAR, OTHER)                                      # a child: nothing said
+    _table(monkeypatch, "ancestor")
+    said = hooks.session_start(start_payload(alpha)).get("hookSpecificOutput") or {}
+    assert "is refused" not in (said.get("additionalContext") or "")
+
+
+def test_r4_claude_above_reads_to_pid_1():
+    t = {10: (20, "claude"), 20: (30, "zsh"), 30: (1, "launchd-child")}
+    assert harness.claude_above(10, t.get) is False
+    t[30] = (40, "/opt/x/claude --resume y")
+    assert harness.claude_above(10, t.get) is True
+    assert harness.claude_above(10, {10: (20, "claude")}.get) is None           # unread
+    assert harness.claude_above(10, {10: (20, "c"), 20: (10, "z")}.get) is None  # a loop
+    long = {i: (i + 1, "sh") for i in range(10, 10 + harness.ABOVE_HOPS + 2)}
+    assert harness.claude_above(10, long.get) is None                           # past the hops
+    assert harness.claude_above(1, t.get) is None and harness.claude_above(None, t.get) is None
+
+
+@pytest.mark.parametrize("fn", ["taker", "main_thread"])
+@pytest.mark.parametrize("env", [{"RELAY_ROW": "row-a"}, {"CLAUDE_SESSION_DEPTH": "1"},
+                                 {"CLAUDE_SESSION_DEPTH": "2"}],
+                         ids=["relay-row", "depth-1", "depth-2"])
+def test_r5_a_relay_child_with_the_mark_is_refused(two, monkeypatch, fn, env):
+    alpha, beta = two
+    reads = _table(monkeypatch, "none")
+    assert taken(fn, alpha, SID, {ENTRY: "sdk-cli", VAR: SID}) is True
+    reads.clear()
+    assert taken(fn, alpha, SID, {ENTRY: "sdk-cli", VAR: SID, **env}) is False
+    assert reads == []
+    assert lines.service_thread({VAR: SID, **env}, SID) is False
+    assert taken(fn, alpha, SID, {ENTRY: "sdk-cli", VAR: SID, "CLAUDE_SESSION_DEPTH": "0"})
