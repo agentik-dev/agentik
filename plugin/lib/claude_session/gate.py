@@ -766,7 +766,8 @@ def chain_for(root, env, caller, named: bool = False) -> str | None:
 def chain_taker(root, env, sid) -> str | None:
     """design/31 item 9: the chain whose inbox this main-thread session takes from, or None.
     With `sitting.json`, the session it names; without, the environment's test of item 8,
-    no helper, and `lines.taker`'s test of the entrypoint (no `claude -p` or SDK child)."""
+    no helper, and `lines.taker`'s test of the entrypoint (no `claude -p` or SDK child; a
+    session a supervisor marks with its own id is none, rs1 R2)."""
     from . import lines
     name = _env_chain(env)
     if name is None or not isinstance(sid, str) or not _SID.match(sid):
@@ -774,8 +775,7 @@ def chain_taker(root, env, sid) -> str | None:
     there, named = sitting_of(root, name)
     if there:
         return name if named == sid else None
-    if env.get("CLAUDE_SESSION_HELPER") == "1" \
-            or env.get("CLAUDE_CODE_ENTRYPOINT") in lines.CHILD_ENTRYPOINTS:
+    if env.get("CLAUDE_SESSION_HELPER") == "1" or lines.child(env, sid):
         return None
     return name
 

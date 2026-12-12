@@ -315,6 +315,10 @@ Once a session, at its start: `lines: <n> requests open here, ...`; close each.
 `agentik/answers.yaml` in the user's config directory maps a repo to the checkout
 that gets its lines while no session is live there; a session that starts in the
 repo takes its own, and those waiting for it in that checkout's box.
+A helper and a `claude -p` or SDK child take none. A session a supervisor holds in print
+mode takes them where the supervisor started it with `--session-id <id>` and set
+`CLAUDE_SESSION_SERVICE=<id>`; the plugin never sets it, and a child inherits it under
+another id, so it marks no child.
 
 A direct message is a wake, never the record. What must outlast a restart is a
 line; the message says only `line <id> waits: agentik session line show <id>`, to

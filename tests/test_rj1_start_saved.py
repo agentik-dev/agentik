@@ -271,6 +271,28 @@ def test_a3_a_helper_and_a_print_mode_child_write_none_and_remove_none(fake, ove
     assert record().exists()
 
 
+PRINT = {"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}
+CHILD_ID = "99999999-2222-3333-4444-555555555555"
+
+
+@pytest.mark.parametrize("over,e,mark,want", [
+    ({}, PRINT, SID, True), ({}, {"CLAUDE_CODE_ENTRYPOINT": "sdk-ts"}, SID, True),
+    ({"agent_id": "a1"}, PRINT, SID, False),
+    ({}, {**PRINT, "CLAUDE_SESSION_HELPER": "1"}, SID, False),
+    ({}, PRINT, CHILD_ID, False), ({}, PRINT, "", False)],
+    ids=["print", "sdk", "agent", "helper", "child", "empty"])
+def test_a3_a_marked_print_mode_session_writes_and_removes_its_record(  # noqa: F811
+        fake, over, e, mark, want):
+    """rs1 R5: with `CLAUDE_SESSION_SERVICE` its own id, a print-mode session's SessionStart
+    writes its record and its SessionEnd removes it; a helper with the mark, and a child whose
+    inherited mark is another session's id, write none, as beside it above."""
+    e = {**e, "CLAUDE_SESSION_SERVICE": mark}
+    hooks.session_start(payload(**over), env(**e))
+    assert record().exists() is want
+    hooks.session_end({"session_id": SID, "cwd": os.getcwd(), "reason": "other", **over}, env(**e))
+    assert not record().exists()
+
+
 def test_a3_another_process_s_record_stays(fake, monkeypatch):                 # noqa: F811
     hooks.session_start(payload(), env())
     monkeypatch.setattr(harness, "claude_process", lambda *a, **kw: os.getppid())

@@ -101,8 +101,26 @@ LIST = "agentik session line list"
 # `cli`, and to `sdk-ts` or `sdk-py` under the Agent SDK; a hook inherits its process's env.
 # A print-mode child of a session whose entrypoint is not `cli` keeps that value (F8).
 CHILD_ENTRYPOINTS = ("sdk-cli", "sdk-ts", "sdk-py")
+# rs1 R1: a supervisor that holds a session in print mode starts it with `--session-id <id>`
+# and sets this variable to that id; the plugin never sets it. A child inherits it under
+# another id, so it marks no child.
+SERVICE_VAR = "CLAUDE_SESSION_SERVICE"
 ID = re.compile(r"^[0-9a-f]{12}\Z")
 _SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
+
+
+def service_thread(env, sid) -> bool:
+    """rs1 R1: whether a session is a supervised main thread: `CLAUDE_SESSION_SERVICE` is a
+    well-formed session id and equals `sid`, the session's own. Whether it is a helper is the
+    caller's test, made before this one (R2)."""
+    mark = env.get(SERVICE_VAR)
+    return isinstance(mark, str) and isinstance(sid, str) and bool(_SID.match(mark)) \
+        and mark == sid
+
+
+def child(env, sid) -> bool:
+    """A `claude -p` or SDK process (`CHILD_ENTRYPOINTS`) that is no supervised main thread."""
+    return env.get("CLAUDE_CODE_ENTRYPOINT") in CHILD_ENTRYPOINTS and not service_thread(env, sid)
 _FOLDER = re.compile(r"[^A-Za-z0-9._-]")
 REQUIRED = {"id": str, "from": str, "to": str, "file": str, "head": str, "sent": (int, float)}
 TEXT = "text"                               # a text line's `form` (in5t R4)
@@ -668,12 +686,13 @@ def render(ptr: dict) -> str | None:
 
 def taker(payload: dict, env) -> str | None:
     """R3: the checkout a session takes for, or None: a helper (`agent_id`,
-    `CLAUDE_SESSION_HELPER=1`), a `claude -p` or SDK child (`CHILD_ENTRYPOINTS`), a project
+    `CLAUDE_SESSION_HELPER=1`), a `claude -p` or SDK child (`child`: a supervised main thread,
+    rs1 R2, is none), a project
     directory that is no checkout's top or is a worktree, a checkout the map answers for (lr2
     A3, until lr6 R2: a mapped one takes its own). `CLAUDE_PROJECT_DIR` first, which a `cd` does not move; the payload's `cwd` only where
     it is unset."""
     if payload.get("agent_id") or env.get("CLAUDE_SESSION_HELPER") == "1" \
-            or env.get("CLAUDE_CODE_ENTRYPOINT") in CHILD_ENTRYPOINTS:
+            or child(env, payload.get("session_id")):
         return None
     pd = env.get("CLAUDE_PROJECT_DIR") or payload.get("cwd")
     if not isinstance(pd, str) or not os.path.isabs(pd):
