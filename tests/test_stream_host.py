@@ -512,5 +512,95 @@ class FixtureTest(unittest.TestCase):
                 self.assertIsInstance(json.loads(line)["type"], str)
 
 
+def life(uuid, state, source=None):
+    o = {"type": "command_lifecycle", "command_uuid": uuid, "state": state}
+    if source is not None:
+        o["wakeup_source"] = source
+    return json.dumps(o) + "\n"
+
+
+RESULT = '{"type": "result", "subtype": "success"}\n'
+
+
+def marks(text):
+    return [(e.data["self_started"], e.data["origin"]) for e in StreamReader().feed(text.encode())
+            if e.kind == "turn_end"]
+
+
+class WakeMarkTest(unittest.TestCase):
+    """B3 (review 2): a wake marks only its own turn; N4: the mark is cleared first."""
+
+    def test_a_wake_that_completes_with_no_turn_marks_no_later_turn(self):
+        self.assertEqual(marks(life("c-fake1", "started", "loop_wakeup") + life("c-fake1", "completed") + RESULT),
+                         [(False, None)])
+        # any state of the same command but `started` clears it
+        self.assertEqual(marks(life("c-fake1", "started", "loop_wakeup") + life("c-fake1", "failed") + RESULT),
+                         [(False, None)])
+
+    def test_another_command_s_end_leaves_the_mark(self):
+        self.assertEqual(marks(life("c-fake1", "started", "loop_wakeup") + life("c-fake2", "completed")
+                               + RESULT + RESULT), [(True, "loop_wakeup"), (False, None)])
+
+    def test_the_recorded_order_marks_the_wake_s_turn_alone(self):
+        # started, the wake's result, then completed (the spike's b1)
+        self.assertEqual(marks(life("c-fake1", "started", "loop_wakeup") + RESULT
+                               + life("c-fake1", "completed") + RESULT), [(True, "loop_wakeup"), (False, None)])
+
+    def test_two_wakes_before_one_result(self):
+        self.assertEqual(marks(life("c-fake1", "started", "loop_wakeup") + life("c-fake2", "started", "loop_wakeup")
+                               + RESULT + life("c-fake1", "completed") + life("c-fake2", "completed") + RESULT),
+                         [(True, "loop_wakeup"), (False, None)])
+
+    def test_a_result_that_faults_leaves_no_mark(self):
+        # N4: the fault the B1 tests use, raised while the result's denials are summarised
+        def boom(*_a, **_k):
+            raise RecursionError("a made-up fault")
+        r = StreamReader()
+        bad = '{"type": "result", "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": "x"}}]}\n'
+        saved = sh.summary
+        sh.summary = boom
+        try:
+            out = r.feed((life("c-fake1", "started", "loop_wakeup") + bad).encode())
+        finally:
+            sh.summary = saved
+        self.assertEqual((out, dict(r.faults)), ([], {"unreadable": 1}))
+        out = r.feed(RESULT.encode())
+        self.assertEqual([(e.data["self_started"], e.data["origin"]) for e in out], [(False, None)])
+
+
+class ReviewTwoNotesTest(unittest.TestCase):
+    """N2, N3 and N6 of review 2."""
+
+    def test_a_null_tool_input_gives_the_message(self):
+        out = StreamReader().feed(b'{"type": "system", "subtype": "permission_denied", "tool_name": "Bash", '
+                                  b'"tool_use_id": "toolu_fakeQ", "tool_input": null, "message": "m (made up)"}\n')
+        self.assertEqual([e.data["summary"] for e in out], ["m (made up)"])
+
+    def test_a_long_id_is_not_held(self):
+        r = StreamReader()
+        long_id = "toolu_" + "x" * 251
+        self.assertEqual(len(long_id), 257)
+        r.feed((json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": long_id, "name": "Bash", "input": {"command": "echo long"}},
+            {"type": "tool_use", "id": "toolu_" + "y" * 250, "name": "Bash", "input": {"command": "echo ok"}}]}})
+                + "\n").encode())
+        self.assertEqual(list(r._held), ["toolu_" + "y" * 250])
+        for i in range(sh.HELD_CALLS + 10):
+            r.feed((json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "%06d" % i + "z" * 1000000 if i % 2 else "%06d" % i + "z" * 250,
+                 "name": "Bash", "input": {}}]}}) + "\n").encode())
+        # the bound the held ids' total length stays under: 256 ids of at most 256 characters
+        self.assertLessEqual(sum(len(k) for k in r._held), 256 * 256)
+
+    def test_a_wrong_type_is_a_configuration_error(self):
+        for bad in (dict(settings=5), dict(effort=["x"]), dict(append_system_prompt=b"x"), dict(model="a\x00b"),
+                    dict(settings="a\x00b"), dict(chain=7), dict(profile=b"p"), dict(allowed_tools=5),
+                    dict(disallowed_tools=["Read", "a\x00b"])):
+            cfg = ServiceConfig(session_id=SID, model=bad.pop("model", "made-model"), **bad)
+            for call in (sh.argv, sh.check, lambda c: sh.environment({}, c)):
+                with self.assertRaises(StreamHostError, msg=repr(bad)):
+                    call(cfg)
+
+
 if __name__ == "__main__":
     unittest.main()

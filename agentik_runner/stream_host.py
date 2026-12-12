@@ -51,9 +51,21 @@ class ServiceConfig:
     profile: str | None = None
 
 
+def _text(name, value):
+    """N6 (review 2): an optional text is None or a string with no NUL, else refused."""
+    if value is not None and (not isinstance(value, str) or "\x00" in value):
+        raise StreamHostError(f"{name} {value!r}: not a text without a NUL")
+
+
 def _tools(value):
-    items = [value] if value is None or isinstance(value, str) else [str(v) for v in value]
+    if value is None or isinstance(value, str):
+        items = [value]
+    elif isinstance(value, (bytes, bytearray, dict)) or not hasattr(value, "__iter__"):
+        raise StreamHostError(f"tool list {value!r}: not a text or a sequence of texts")
+    else:
+        items = list(value)
     for item in items:
+        _text("tool list item", item)
         if item and item.lstrip().startswith("-"):
             raise StreamHostError(f"tool list item {item!r}: starts with `-`")
     return ",".join(i for i in items if i) or None
@@ -66,6 +78,8 @@ def check(cfg: ServiceConfig) -> None:
         raise StreamHostError(f"session id {sid!r}: not a UUID (8-4-4-4-12 hex digits)")
     if not isinstance(cfg.model, str) or not cfg.model.strip():
         raise StreamHostError(f"model {cfg.model!r}: empty; a service session names its model")
+    for name in ("model", "settings", "effort", "append_system_prompt", "chain", "profile"):
+        _text(name.replace("_", " "), getattr(cfg, name))
     mode = cfg.permission_mode
     if not isinstance(mode, str) or mode not in ALLOWED_MODES:
         raise StreamHostError(f"permission mode {mode!r}: refused for a service session, "
@@ -158,6 +172,7 @@ KINDS = ("init", "turn_end", "denied", "checkpoint", "exit", "hook", "rate_limit
 LINE_LIMIT = 16 * 1024 * 1024  # bytes; a result is a few kilobytes, a tool's output more
 SUMMARY = 200                  # characters of a tool input's summary
 HELD_CALLS = 256               # tool calls held by id for `denied`, the oldest let go first
+ID_LIMIT = 256                 # characters of a held call's id; a longer one is not held (N3)
 
 
 class Event(NamedTuple):
@@ -225,7 +240,7 @@ class StreamReader:
         self._buf = bytearray()
         self._skipping = False
         self._held = OrderedDict()   # tool_use id -> its input's summary
-        self._wake = None            # a wake's source, until the turn it started ends
+        self._wake = None            # (command uuid, source) of a wake, until its turn or its command ends
 
     def feed(self, data) -> list:
         if isinstance(data, str):
@@ -318,7 +333,8 @@ class StreamReader:
         msg = o.get("message")
         content = msg.get("content") if isinstance(msg, dict) else None
         for block in content if isinstance(content, list) else []:
-            if isinstance(block, dict) and block.get("type") == "tool_use" and isinstance(block.get("id"), str):
+            if (isinstance(block, dict) and block.get("type") == "tool_use" and isinstance(block.get("id"), str)
+                    and len(block["id"]) <= ID_LIMIT):
                 self._held.pop(block["id"], None)
                 self._held[block["id"]] = summary(block.get("input"))
                 while len(self._held) > HELD_CALLS:
@@ -326,10 +342,17 @@ class StreamReader:
         return []
 
     def _lifecycle(self, o):
-        """A wake's start marks the turn it starts as self-started; yields nothing."""
+        """A wake's start marks the turn it starts as self-started; the same command in any
+        other state clears the mark, so a wake that ends with no turn marks no later turn
+        (B3, review 2); yields nothing."""
         source = o.get("wakeup_source")
-        if o.get("state") == "started" and isinstance(source, str) and source:
-            self._wake = source
+        state = o.get("state")
+        uuid = _str(o.get("command_uuid"))
+        if state == "started":
+            if isinstance(source, str) and source:
+                self._wake = (uuid, source)
+        elif self._wake is not None and self._wake[0] == uuid:
+            self._wake = None
         return []
 
     def _denied(self, o):
@@ -337,11 +360,13 @@ class StreamReader:
         if uid is not None and uid in self._held:
             text = self._held[uid]
         else:
-            text = summary(o["tool_input"] if "tool_input" in o else o.get("message"))
+            given = o.get("tool_input")
+            text = summary(given if given is not None else o.get("message"))
         return [Event("denied", {"tool": _str(o.get("tool_name")), "tool_use_id": uid,
                                  "reason": _str(o.get("decision_reason_type")), "summary": text})]
 
     def _result(self, o):
+        wake, self._wake = self._wake, None   # cleared first, so a fault below leaves no mark (N4)
         denials = o.get("permission_denials")
         denials = [{"tool": _str(d.get("tool_name")), "tool_use_id": _str(d.get("tool_use_id")),
                     "summary": summary(d.get("tool_input"))}
@@ -352,9 +377,8 @@ class StreamReader:
             source = _str(origin.get("kind")) or _str(origin.get("producer")) or "unknown"
         elif origin is not None:
             source = "unknown"
-        elif self._wake is not None:
-            source = self._wake
-        self._wake = None
+        elif wake is not None:
+            source = wake[1]
         usage = o.get("model_usage_since_last_result")
         return [Event("turn_end", {
             "session_id": _str(o.get("session_id")), "subtype": _str(o.get("subtype")),
