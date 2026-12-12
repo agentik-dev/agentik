@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -23,10 +23,13 @@ class StreamHostError(ValueError):
 # --- the argument list (R2) ------------------------------------------------------------
 
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-# `bypassPermissions` asks nothing at all; `auto` passes what its classifier passes, whatever
-# the allowlist holds (design/53 section 9, the spike's b2): a service session runs neither.
-REFUSED_MODES = ("bypassPermissions", "auto")
-HEAD = ("-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+# The modes a service session runs, by exact match: every other value is refused, so no other
+# spelling of `bypassPermissions` (asks nothing at all) or `auto` (passes what its classifier
+# passes, whatever the allowlist holds; design/53 section 9, the spike's b2) gets through.
+ALLOWED_MODES = ("dontAsk", "acceptEdits", "plan", "manual")
+# Each option that takes one value is one argument, `--flag=value`, so a value that starts
+# with `-` cannot be read as an option of its own.
+HEAD = ("-p", "--input-format=stream-json", "--output-format=stream-json", "--verbose",
         "--include-hook-events")
 
 
@@ -49,9 +52,11 @@ class ServiceConfig:
 
 
 def _tools(value):
-    if value is None or isinstance(value, str):
-        return value or None
-    return ",".join(str(v) for v in value) or None
+    items = [value] if value is None or isinstance(value, str) else [str(v) for v in value]
+    for item in items:
+        if item and item.lstrip().startswith("-"):
+            raise StreamHostError(f"tool list item {item!r}: starts with `-`")
+    return ",".join(i for i in items if i) or None
 
 
 def check(cfg: ServiceConfig) -> None:
@@ -62,11 +67,11 @@ def check(cfg: ServiceConfig) -> None:
     if not isinstance(cfg.model, str) or not cfg.model.strip():
         raise StreamHostError(f"model {cfg.model!r}: empty; a service session names its model")
     mode = cfg.permission_mode
-    if mode in REFUSED_MODES:
+    if not isinstance(mode, str) or mode not in ALLOWED_MODES:
         raise StreamHostError(f"permission mode {mode!r}: refused for a service session, "
-                              "which runs `dontAsk` with an allowlist")
-    if not isinstance(mode, str) or not mode.strip():
-        raise StreamHostError(f"permission mode {mode!r}: empty")
+                              f"which runs one of {', '.join(ALLOWED_MODES)}")
+    _tools(cfg.allowed_tools)
+    _tools(cfg.disallowed_tools)
     turns = cfg.max_turns
     if turns is not None and (isinstance(turns, bool) or not isinstance(turns, int) or turns < 1):
         raise StreamHostError(f"max turns {turns!r}: not a positive whole number")
@@ -75,15 +80,15 @@ def check(cfg: ServiceConfig) -> None:
 def argv(cfg: ServiceConfig, program: str = "claude") -> list:
     """The child's argument list, the program first."""
     check(cfg)
-    out = [program, *HEAD, "--session-id", cfg.session_id, "--model", cfg.model,
-           "--permission-mode", cfg.permission_mode, "--permission-prompts", "none"]
+    out = [program, *HEAD, "--session-id=" + cfg.session_id, "--model=" + cfg.model,
+           "--permission-mode=" + cfg.permission_mode, "--permission-prompts=none"]
     for flag, value in (("--allowedTools", _tools(cfg.allowed_tools)),
                         ("--disallowedTools", _tools(cfg.disallowed_tools)),
                         ("--settings", cfg.settings), ("--effort", cfg.effort),
                         ("--max-turns", None if cfg.max_turns is None else str(cfg.max_turns)),
                         ("--append-system-prompt", cfg.append_system_prompt)):
         if value:
-            out += [flag, value]
+            out.append(flag + "=" + value)
     return out
 
 
@@ -96,11 +101,16 @@ SERVICE_VAR = "CLAUDE_SESSION_SERVICE"
 CHAIN_VAR = "CLAUDE_SESSION_CHAIN"
 PROFILE_VAR = "CLAUDE_SESSION_PROFILE"
 # The starter's own session: Claude Code's marks, and the plugin's names that would make
-# the child read as the starter's helper, at its depth, under its profile or config.
+# the child read as the starter's helper, at its depth, under its profile, config or chain,
+# or bound by its turn limit and model (as `launch.SCRUB` drops them for a launched child).
+# The chain and the profile are set again where the configuration names them.
 DROPPED_PREFIX = "CLAUDE_CODE_"
 DROPPED = frozenset({"CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT",
                      "CLAUDE_SESSION_HELPER", "CLAUDE_SESSION_DEPTH",
-                     "CLAUDE_SESSION_PROFILE", "CLAUDE_SESSION_CONFIG"})
+                     "CLAUDE_SESSION_PROFILE", "CLAUDE_SESSION_CONFIG",
+                     "CLAUDE_SESSION_CHAIN",
+                     "CLAUDE_SESSION_MAX_TURNS",
+                     "CLAUDE_SESSION_MODEL"})
 
 
 def environment(starter, cfg: ServiceConfig) -> dict:
@@ -124,7 +134,9 @@ def message(text: str) -> str:
     """The one line a user message is on standard input, its line feed included. Every
     character outside ASCII is escaped, so no separator `claude` might split on is left
     in the line."""
-    if not isinstance(text, str) or not text.strip():
+    if not isinstance(text, str):
+        raise StreamHostError(f"message {text!r}: not text but {type(text).__name__}")
+    if not text.strip():
         raise StreamHostError(f"message {text!r}: empty")
     size = len(text.encode("utf-8", "surrogatepass"))
     if size > MESSAGE_LIMIT:

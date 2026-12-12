@@ -39,9 +39,9 @@ def kinds(events, kind):
 class ArgvTest(unittest.TestCase):
     def test_the_list_with_no_optional_value(self):
         self.assertEqual(sh.argv(ServiceConfig(session_id=SID, model="demo-model")), [
-            "claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-            "--verbose", "--include-hook-events", "--session-id", SID, "--model", "demo-model",
-            "--permission-mode", "dontAsk", "--permission-prompts", "none"])
+            "claude", "-p", "--input-format=stream-json", "--output-format=stream-json",
+            "--verbose", "--include-hook-events", "--session-id=" + SID, "--model=demo-model",
+            "--permission-mode=dontAsk", "--permission-prompts=none"])
 
     def test_the_list_with_every_optional_value(self):
         cfg = ServiceConfig(session_id=SID, model="demo-model", permission_mode="acceptEdits",
@@ -50,12 +50,32 @@ class ArgvTest(unittest.TestCase):
                             effort="high", max_turns=20, append_system_prompt="a rule\nand a second",
                             chain="demo-chain", profile="service")
         self.assertEqual(sh.argv(cfg, program="/work/bin/claude"), [
-            "/work/bin/claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json",
-            "--verbose", "--include-hook-events", "--session-id", SID, "--model", "demo-model",
-            "--permission-mode", "acceptEdits", "--permission-prompts", "none",
-            "--allowedTools", "Read,Grep,Bash(git log *)", "--disallowedTools", "AskUserQuestion",
-            "--settings", "/work/demo/settings.json", "--effort", "high", "--max-turns", "20",
-            "--append-system-prompt", "a rule\nand a second"])
+            "/work/bin/claude", "-p", "--input-format=stream-json", "--output-format=stream-json",
+            "--verbose", "--include-hook-events", "--session-id=" + SID, "--model=demo-model",
+            "--permission-mode=acceptEdits", "--permission-prompts=none",
+            "--allowedTools=Read,Grep,Bash(git log *)", "--disallowedTools=AskUserQuestion",
+            "--settings=/work/demo/settings.json", "--effort=high", "--max-turns=20",
+            "--append-system-prompt=a rule\nand a second"])
+
+    def test_every_one_value_option_is_one_argument(self):
+        # R2 amended (N6): a value that starts with `-` cannot be read as an option
+        cfg = ServiceConfig(session_id=SID, model="--dangerously-skip-permissions", effort="-p",
+                            settings="--settings", append_system_prompt="--permission-mode=bypassPermissions")
+        out = sh.argv(cfg)
+        self.assertIn("--model=--dangerously-skip-permissions", out)
+        self.assertIn("--effort=-p", out)
+        self.assertIn("--settings=--settings", out)
+        self.assertIn("--append-system-prompt=--permission-mode=bypassPermissions", out)
+        for arg in out[1:]:
+            self.assertTrue(arg == "-p" or arg.startswith("--"), arg)
+            if arg not in ("-p", "--verbose", "--include-hook-events"):
+                self.assertIn("=", arg)
+
+    def test_a_tool_list_item_that_starts_with_a_dash_is_refused(self):
+        for kw in ({"allowed_tools": ["Read", "--dangerously-skip-permissions"]},
+                   {"disallowed_tools": ("-p",)}, {"allowed_tools": "-x"}):
+            with self.subTest(kw=kw):
+                self.refused("'-", **kw)
 
     def refused(self, needle, **kw):
         cfg = ServiceConfig(**dict({"session_id": SID, "model": "demo-model"}, **kw))
@@ -75,6 +95,17 @@ class ArgvTest(unittest.TestCase):
 
     def test_the_mode_auto(self):
         self.refused("'auto'", permission_mode="auto")
+
+    def test_only_the_four_modes_pass(self):
+        # R2 amended (N5): an exact allowlist, so no other spelling passes
+        for bad in ("auto", "AUTO", " auto", "auto\n", "BypassPermissions", "bypassPermissions",
+                    "default", "", None):
+            with self.subTest(bad=bad):
+                self.refused("permission mode %r" % (bad,), permission_mode=bad)
+        for good in ("dontAsk", "acceptEdits", "plan", "manual"):
+            with self.subTest(good=good):
+                self.assertIn("--permission-mode=" + good,
+                              sh.argv(ServiceConfig(session_id=SID, model="demo-model", permission_mode=good)))
 
     def test_an_empty_model(self):
         for bad in ("", "  ", None):
@@ -112,6 +143,19 @@ class EnvironmentTest(unittest.TestCase):
                                                                chain="demo-chain", profile="service"))
         self.assertEqual((env["CLAUDE_SESSION_CHAIN"], env["CLAUDE_SESSION_PROFILE"]), ("demo-chain", "service"))
 
+    def test_the_starter_s_chain_turn_limit_and_model_are_not_the_child_s(self):
+        # R3 amended (N2): as launch.SCRUB drops them; the chain only where the configuration names one
+        starter = dict(self.STARTER, CLAUDE_SESSION_CHAIN="starter-chain", CLAUDE_SESSION_MAX_TURNS="3",
+                       CLAUDE_SESSION_MODEL="demo-small")
+        names = ("CLAUDE_SESSION_CHAIN", "CLAUDE_SESSION_MAX_TURNS", "CLAUDE_SESSION_MODEL", "CLAUDE_SESSION_PROFILE")
+        for chain, profile in ((None, None), ("", ""), (None, "")):
+            with self.subTest(chain=chain, profile=profile):
+                env = sh.environment(starter, ServiceConfig(session_id=SID, model="demo-model",
+                                                            chain=chain, profile=profile))
+                self.assertEqual([n for n in names if n in env], [])
+        env = sh.environment(starter, ServiceConfig(session_id=SID, model="demo-model", chain="demo-chain"))
+        self.assertEqual({n: env[n] for n in names if n in env}, {"CLAUDE_SESSION_CHAIN": "demo-chain"})
+
     def test_the_starter_s_mapping_is_not_changed(self):
         starter = dict(self.STARTER)
         sh.environment(starter, ServiceConfig(session_id=SID, model="demo-model"))
@@ -133,6 +177,14 @@ class MessageTest(unittest.TestCase):
         for bad in ("", " \n ", None):
             with self.subTest(bad=bad), self.assertRaises(StreamHostError):
                 sh.message(bad)
+
+    def test_a_value_that_is_not_text_is_refused_as_such(self):
+        # R6 amended (N9)
+        for bad in (b"abc", 5, ["abc"]):
+            with self.subTest(bad=bad), self.assertRaises(StreamHostError) as cm:
+                sh.message(bad)
+            self.assertIn("not text", str(cm.exception))
+            self.assertNotIn("empty", str(cm.exception))
 
     def test_a_text_over_the_bound_is_refused(self):
         sh.message("x" * sh.MESSAGE_LIMIT)
