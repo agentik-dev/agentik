@@ -141,7 +141,7 @@ The launcher is the shell's foreground job. Its child runs in the launcher's own
 - **It restarts only on a confirmed RESPAWN.** It never restarts a sitting whose marker is missing or unconfirmed by the main thread, or whose Next act no longer opens on RESPAWN at decision time, or whose charter was not touched in this sitting.
 - **It never restarts after a crash.** That covers a non-zero exit or a signal it did not send, and also a hang-up, and the case where the stop file, the cap or the floor holds.
 - **It ends only a sitting it will restart.** It never ends a sitting while the main thread's turn is open. It never loops faster than the floor, and never restarts more often than the cap in 24 h.
-- **It never leaves the owner's terminal.** It never runs headless (`-p`), never detaches (no `nohup`, tmux or launchd), and never schedules.
+- **It never leaves the owner's terminal.** It never runs headless (`-p`), never detaches (no `nohup`, tmux or launchd), and never schedules. The rule is this launcher's: a service session, a headless process that a supervisor holds outside any terminal, is not started by this launcher.
 - **It never reads content.** It never reads or stats a transcript, never edits a charter, never commits, and never deletes a stop file.
 
 ### §3.9 What it cannot see
@@ -255,3 +255,4 @@ These are measured on the installed `claude` by an attended sitting or by the ow
 - 2026-11-20, packet rc1 (a launched sitting's background close stood unconfirmed for hours): §3.2 step 5, a RESPAWN close run in the background is refused at PreToolUse; §3.3, an unconfirmed chained mark is said at each main-thread prompt and in the band.
 - 2026-11-20, packet rc2 (rc1's two wish-list leads): §3.3 step 2, an unconfirmed marker of the sitting is held `not-main` after `settle`; §3.9, a main-thread background job is recorded and a RESPAWN close is refused once while one is not known to have ended.
 - 2026-11-20, packet rc3 (pl2 review 1's L1, L2, L11): §3.3, the PostToolUse line for a close run from a script and its three forms, the chained CHECKPOINT line making room for the short one.
+- 2026-12-12, packet rs2-service-profile (hq design/53 §7): §3.8, the terminal rule is said to be this launcher's, and a service session a supervisor holds is not started by it.
