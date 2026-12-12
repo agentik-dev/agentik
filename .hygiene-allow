@@ -17,9 +17,11 @@ scripts/doclint: renamed  # not vendored in r1, byte-identical across the repos
 .hygiene-allow: sibling  # this file names the ledger tool's paths
 plugin/lib/spec/store.py: sibling  # an earlier commit of this file held the ledger folder's name in one constant, for a refusal of the first propose that has left
 plugin/lib/spec/allocation.py: sibling  # an earlier commit of this file named, in one constant that has left, the ledger tool's command that prints the rows file
+tests/test_s6_rows_surface.py: sibling  # the tests hold the ledger tool's command that prints the rows file in the page and the help
 tests/test_fx3_propose_beside_ledger.py: sibling  # the tests make the ledger tool's folder at a checkout's top, to show that a first propose opens nothing in it
 plugin/lib/spec/adopt.py: sibling  # the export's schema string, which adopt checks, and the ledger tool's command that writes the export
-plugin/lib/spec/cli.py: sibling  # adopt's help names the ledger tool's command that writes the export
+plugin/lib/spec/cli.py: sibling  # adopt's help names the ledger tool's command that writes the export, and allocation's help the one that prints the rows file
+docs/spec-allocation.md: sibling  # the allocation page names the ledger tool's command that prints the rows file, and the pipe from it to the check
 docs/spec-adopt.md: sibling  # the adopt page names the export's schema and the ledger tool's command that writes it
 tests/fixtures/export-nine-adrs.json: sibling  # a fixture export carries the export's schema string
 tests/fixtures/export-one-milestone.json: sibling  # a fixture export carries the export's schema string
