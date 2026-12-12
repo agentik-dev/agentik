@@ -2891,10 +2891,11 @@ LEFT_OWN = LEFT + "The chain is started again by its own start line"
 
 def main_thread(payload: dict, env) -> bool:
     """A main thread's hook: no helper (`agent_id`, `CLAUDE_SESSION_HELPER=1`) and no
-    print-mode or SDK child, told as the lines' taker tells one."""
+    print-mode or SDK child, told as the lines' taker tells one (`lines.child`: a session a
+    supervisor marks with its own id is no child, rs1 R2)."""
     from . import lines
     return not (payload.get("agent_id") or env.get("CLAUDE_SESSION_HELPER") == "1"
-                or env.get("CLAUDE_CODE_ENTRYPOINT") in lines.CHILD_ENTRYPOINTS)
+                or lines.child(env, payload.get("session_id")))
 
 
 def _process(payload: dict, env, end: bool = False) -> None:
