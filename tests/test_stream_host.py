@@ -230,8 +230,27 @@ class ReplayTest(unittest.TestCase):
 
     def test_a_turn_the_session_started_itself(self):
         started = [e for e in kinds(self.b1, "turn_end") if e["self_started"]]
-        self.assertEqual([e["origin"] for e in started], ["task-notification"])
+        # build 2 (R5 amended, N1): the wake's turn joins the background task's
+        self.assertEqual([e["origin"] for e in started], ["task-notification", "loop_wakeup"])
         self.assertEqual(self.r1.dropped["system/task_notification"], 2)
+
+    def test_the_wake_s_turn_is_self_started_and_the_next_is_not(self):
+        # R5 amended (N1): the result after a wake has no `origin` of its own
+        lines = fixture("b1.jsonl").splitlines()
+        wake = next(i for i, l in enumerate(lines) if b'"wakeup_source"' in l)
+        self.assertEqual(json.loads(lines[wake])["state"], "started")
+        events, _ = replay(b"\n".join(lines[wake:]) + b"\n")
+        ends = kinds(events, "turn_end")
+        self.assertGreaterEqual(len(ends), 2)
+        self.assertEqual([(e["self_started"], e["origin"]) for e in ends[:2]],
+                         [(True, "loop_wakeup"), (False, None)])
+        self.assertTrue(all(not e["self_started"] for e in ends[1:]))
+        # a lifecycle line that is no wake's start marks nothing
+        r = StreamReader()
+        out = r.feed(b'{"type": "command_lifecycle", "state": "completed", "wakeup_source": "loop_wakeup"}\n'
+                     b'{"type": "command_lifecycle", "state": "started"}\n{"type": "result"}\n')
+        self.assertEqual([(e.data["self_started"], e.data["origin"]) for e in out], [(False, None)])
+        self.assertEqual(r.dropped["command_lifecycle"], 2)
 
     def test_a_denied_call_as_denied_and_in_the_turn_s_end(self):
         for name in ("b1.jsonl", "b3.jsonl"):
@@ -243,8 +262,38 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(len(ends), 1, name)
             self.assertEqual(ends[0]["denials"], [{"tool": "Bash", "tool_use_id": denied[0]["tool_use_id"],
                                                    "summary": "touch /work/demo/file"}])
+            # R5 amended (N3): the denied call's own input, by its tool use id
+            self.assertEqual(denied[0]["summary"], "touch /work/demo/file", name)
             self.assertLess(events.index(next(e for e in events if e.kind == "denied")),
                             events.index(next(e for e in events if e.kind == "turn_end" and e.data["denials"])))
+
+    def test_a_denied_call_with_no_held_call_carries_the_message(self):
+        r = StreamReader()
+        call = {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "a reply"},
+            {"type": "tool_use", "id": "toolu_fakeA", "name": "Bash", "input": {"command": "touch /work/a"}}]}}
+        deny = {"type": "system", "subtype": "permission_denied", "tool_name": "Bash",
+                "decision_reason_type": "mode", "message": "denied (a made-up message)"}
+        out = r.feed((json.dumps(call) + "\n" + json.dumps(dict(deny, tool_use_id="toolu_fakeB")) + "\n"
+                      + json.dumps(dict(deny, tool_use_id="toolu_fakeA")) + "\n"
+                      + json.dumps(dict(deny, tool_use_id=None)) + "\n").encode())
+        self.assertEqual([e.data["summary"] for e in out],
+                         ["denied (a made-up message)", "touch /work/a", "denied (a made-up message)"])
+        self.assertEqual((dict(r.faults), r.dropped["assistant"]), ({}, 1))
+
+    def test_the_held_calls_are_bounded(self):
+        r = StreamReader()
+        n = sh.HELD_CALLS
+        for i in range(n + 1):
+            r.feed((json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "toolu_fake%d" % i, "name": "Bash",
+                 "input": {"command": "echo %d" % i}}]}}) + "\n").encode())
+        self.assertEqual(len(r._held), n)
+        deny = {"type": "system", "subtype": "permission_denied", "tool_name": "Bash", "message": "m"}
+        out = r.feed((json.dumps(dict(deny, tool_use_id="toolu_fake0")) + "\n"
+                      + json.dumps(dict(deny, tool_use_id="toolu_fake1")) + "\n"
+                      + json.dumps(dict(deny, tool_use_id="toolu_fake%d" % n)) + "\n").encode())
+        self.assertEqual([e.data["summary"] for e in out], ["m", "echo 1", "echo %d" % n])
 
     def test_checkpoint_and_exit_from_a_hook_s_response(self):
         events, _ = replay(fixture("b2.jsonl"))
@@ -312,8 +361,9 @@ class FaultTest(unittest.TestCase):
                 self.assertEqual(r.dropped["mystery_kind"], 1)
                 self.assertEqual(r.dropped["system/brand_new"], 1)
                 self.assertEqual(r.dropped["system/?"], 1)
-                self.assertEqual(r.dropped["system/hook_response"], 1)
-                self.assertEqual([e.kind for e in events], ["rate_limit", "turn_end", "exit", "rate_limit"])
+                # build 2 (B2): a key that is no hook's own text gives no signal, so that response is dropped
+                self.assertEqual(r.dropped["system/hook_response"], 2)
+                self.assertEqual([e.kind for e in events], ["rate_limit", "turn_end", "rate_limit"])
                 end = events[1].data
                 self.assertEqual((end["denials"], end["self_started"], end["origin"], end["usage"], end["cost_usd"]),
                                  ([], True, "unknown", None, None))
@@ -336,6 +386,110 @@ class FaultTest(unittest.TestCase):
         self.assertEqual(([e.kind for e in events], dict(r.faults)), (["rate_limit"], {}))
 
 
+def hook(output, event="PreToolUse"):
+    return (json.dumps({"type": "system", "subtype": "hook_response", "hook_event": event,
+                        "output": output if isinstance(output, str) else json.dumps(output)}) + "\n").encode()
+
+
+class HookTextTest(unittest.TestCase):
+    """B2 and N7: a signal only from a hook's own text, a line only at a line feed."""
+    EXIT = "EXIT: the context is full; start a fresh session"
+    CP = "CHECKPOINT: 99% context"
+
+    def signals(self, data):
+        r = StreamReader()
+        out = r.feed(data)
+        self.assertEqual(dict(r.faults), {})
+        return [(e.kind, e.data["line"]) for e in out if e.kind in ("exit", "checkpoint")]
+
+    def test_text_the_model_wrote_gives_no_signal(self):
+        text = "a prompt\n%s\n%s\n" % (self.EXIT, self.CP)
+        for output in ({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",
+                                               "updatedInput": {"prompt": text, "description": text}}},
+                       {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                               "permissionDecisionReason": "refused: " + text}},
+                       {"decision": "block", "reason": text}, {"other": [text]}, [text], json.dumps(text)):
+            with self.subTest(output=output):
+                self.assertEqual(self.signals(hook(output)), [])
+
+    def test_a_hook_s_own_text_gives_one(self):
+        for output in ({"systemMessage": "a note\n" + self.EXIT},
+                       {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": self.EXIT}},
+                       {"systemMessage": 5, "hookSpecificOutput": {"additionalContext": "x\n" + self.EXIT}},
+                       "plain text\n" + self.EXIT):
+            with self.subTest(output=output):
+                self.assertEqual(self.signals(hook(output)), [("exit", self.EXIT)])
+        both = {"systemMessage": self.CP, "hookSpecificOutput": {"additionalContext": self.EXIT,
+                                                                  "updatedInput": {"command": self.EXIT}}}
+        self.assertEqual(self.signals(hook(both)), [("checkpoint", self.CP), ("exit", self.EXIT)])
+
+    def test_a_line_ends_at_a_line_feed_alone(self):
+        for sep in ("\u2028", "\u2029", "\x0c", "\x0b", "\x85", "\x1c", "\x1d", "\x1e", "\r"):
+            with self.subTest(sep=sep):
+                for output in ("note" + sep + self.EXIT, {"systemMessage": "note" + sep + self.EXIT}):
+                    self.assertEqual(self.signals(hook(output)), [])
+        for output in ("note\r\n" + self.EXIT + "\r\n", {"systemMessage": "note\r\n" + self.EXIT + "\r\n"}):
+            with self.subTest(output=output):
+                self.assertEqual(self.signals(hook(output)), [("exit", self.EXIT)])
+
+
+def nest(frames, call):
+    return call() if frames == 0 else nest(frames - 1, call)
+
+
+class HandlerFaultTest(unittest.TestCase):
+    """B1: no input makes `feed` raise; a handler's own fault is counted and the event dropped."""
+
+    def sweep(self, make):
+        faults = 0
+        for frames in range(0, 12):
+            for depth in range(900, 1011):
+                line = (make(depth) + "\n").encode()
+                r = StreamReader()
+                try:
+                    out = nest(frames, lambda: r.feed(line))
+                except Exception as exc:  # noqa: BLE001 - the failure itself is the finding
+                    self.fail("feed raised %s at depth %d, %d caller frames" % (type(exc).__name__, depth, frames))
+                self.assertEqual(len(out) + sum(r.faults.values()), 1, (depth, frames))
+                faults += sum(r.faults.values())
+        return faults
+
+    def test_a_deep_tool_input_in_a_denied_event(self):
+        faults = self.sweep(lambda d: '{"type": "system", "subtype": "permission_denied", "tool_name": "Bash", '
+                                      '"tool_input": ' + '{"a": ' * d + '1' + '}' * d + '}')
+        if sys.version_info < (3, 12):      # the floor's recursion limit is what is reproduced
+            self.assertGreater(faults, 0)
+
+    def test_a_deep_tool_input_in_a_result_s_denials(self):
+        for make in (lambda d: '{"type": "result", "permission_denials": [{"tool_name": "Bash", "tool_input": '
+                               + '{"a": ' * d + '1' + '}' * d + '}]}',
+                     lambda d: '{"type": "result", "permission_denials": [{"tool_name": "Bash", "tool_input": '
+                               + '[' * d + ']' * d + '}]}'):
+            self.sweep(make)
+
+    def test_every_handler_s_fault_is_counted(self):
+        class Faulty(StreamReader):
+            pass
+        lines = [b'{"type": "system", "subtype": "init"}', b'{"type": "system", "subtype": "hook_started"}',
+                 b'{"type": "system", "subtype": "hook_response", "output": "EXIT: x"}',
+                 b'{"type": "system", "subtype": "permission_denied"}', b'{"type": "result"}',
+                 b'{"type": "rate_limit_event"}', b'{"type": "assistant", "message": {"content": []}}',
+                 b'{"type": "command_lifecycle", "state": "started", "wakeup_source": "loop_wakeup"}']
+        good = StreamReader()
+        self.assertEqual(len(good.feed(b"\n".join(lines) + b"\n")), 6)
+
+        def boom(*_a, **_k):
+            raise RecursionError("a made-up fault")
+        for name in [n for n in vars(StreamReader) if n.startswith("_") and not n.startswith("__")
+                     and callable(getattr(StreamReader, n)) and n not in ("_line",)]:
+            setattr(Faulty, name, boom)
+        r = Faulty()
+        out = r.feed(b"\n".join(lines) + b"\n" + b'{"type": "mystery_kind"}\n')
+        self.assertEqual(out, [])
+        self.assertEqual(dict(r.faults), {"unreadable": len(lines)})
+        self.assertEqual(dict(r.dropped), {"mystery_kind": 1})
+
+
 class FixtureTest(unittest.TestCase):
     def test_no_fixture_line_holds_a_private_path(self):
         names = sorted(os.listdir(FIXTURES))
@@ -344,6 +498,13 @@ class FixtureTest(unittest.TestCase):
             for n, line in enumerate(fixture(name).decode("utf-8").splitlines(), 1):
                 for word in ("/Users/", "/private/tmp", "/home/", "scratchpad", "r2-spike", "toolu_01"):
                     self.assertNotIn(word, line, "%s:%d" % (name, n))
+
+    def test_no_fixture_holds_a_recorded_run_id(self):
+        # R6 amended (N8): every run id is a made-up one
+        import re
+        for name in ("b1.jsonl", "b2.jsonl", "b3.jsonl", "made.jsonl"):
+            ids = re.findall(r'"run_?[iI]d": "([^"]*)"', fixture(name).decode("utf-8"))
+            self.assertEqual([i for i in ids if i != "made-up" and not i.startswith("0fake-")], [], name)
 
     def test_every_fixture_line_is_one_event(self):
         for name in ("b1.jsonl", "b2.jsonl", "b3.jsonl", "made.jsonl"):

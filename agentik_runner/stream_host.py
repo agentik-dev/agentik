@@ -157,6 +157,7 @@ EXIT_HEAD = "EXIT:"
 KINDS = ("init", "turn_end", "denied", "checkpoint", "exit", "hook", "rate_limit")
 LINE_LIMIT = 16 * 1024 * 1024  # bytes; a result is a few kilobytes, a tool's output more
 SUMMARY = 200                  # characters of a tool input's summary
+HELD_CALLS = 256               # tool calls held by id for `denied`, the oldest let go first
 
 
 class Event(NamedTuple):
@@ -187,22 +188,35 @@ def summary(tool_input) -> str:
     return text if len(text) <= SUMMARY else text[:SUMMARY - 3] + "..."
 
 
-def _strings(v):
-    if isinstance(v, str):
-        yield v
-    elif isinstance(v, dict):
-        for x in v.values():
-            yield from _strings(x)
-    elif isinstance(v, list):
-        for x in v:
-            yield from _strings(x)
+def _texts(output: str):
+    """A hook's own text in its response: `systemMessage` and `hookSpecificOutput`'s
+    `additionalContext` where the response is JSON, else the raw text. No other key is read:
+    `updatedInput` and `permissionDecisionReason` carry text the model wrote."""
+    try:
+        obj = json.loads(output)
+    except (ValueError, RecursionError):
+        return [output]
+    if not isinstance(obj, dict):
+        return []
+    spec = obj.get("hookSpecificOutput")
+    found = [obj.get("systemMessage"), spec.get("additionalContext") if isinstance(spec, dict) else None]
+    return [t for t in found if isinstance(t, str)]
+
+
+def _lines(text: str):
+    """The lines of a text, split at a line feed alone, one trailing carriage return taken off:
+    no other separator (U+2028, a form feed, U+0085, a lone carriage return) opens a line."""
+    for line in text.split("\n"):
+        yield line[:-1] if line.endswith("\r") else line
 
 
 class StreamReader:
     """Fed the output stream's bytes as they arrive, in pieces of any size; `feed` and
     `close` return the events each completed line gives. Never raises on input: what it
     cannot read it counts, by type in `dropped` and by fault in `faults` (`not_json`,
-    `no_type`, `cut`, `over_long`). It holds at most one partial line."""
+    `no_type`, `cut`, `over_long`, and `unreadable` for an event its handler could not read,
+    such as one nested past the recursion limit). It holds at most one partial line, and the
+    last `HELD_CALLS` tool calls' summaries by id, so `denied` names the call it denies."""
 
     def __init__(self, line_limit: int = LINE_LIMIT):
         self.line_limit = line_limit
@@ -210,6 +224,8 @@ class StreamReader:
         self.faults = Counter()
         self._buf = bytearray()
         self._skipping = False
+        self._held = OrderedDict()   # tool_use id -> its input's summary
+        self._wake = None            # a wake's source, until the turn it started ends
 
     def feed(self, data) -> list:
         if isinstance(data, str):
@@ -263,50 +279,69 @@ class StreamReader:
                        "permission_denied": self._denied}.get(sub) if isinstance(sub, str) else None
             name = "system/%s" % (sub if isinstance(sub, str) else "?")
         else:
-            handler = {"result": self._result, "rate_limit_event": self._rate_limit}.get(kind)
+            handler = {"result": self._result, "rate_limit_event": self._rate_limit,
+                       "assistant": self._assistant, "command_lifecycle": self._lifecycle}.get(kind)
             name = kind
-        events = handler(obj) if handler else []
+        try:
+            events = handler(obj) if handler else []
+        except Exception:  # noqa: BLE001 - never raise on input (B1): a fault is counted
+            self.faults["unreadable"] += 1
+            return
         if events:
             out.extend(events)
         else:
             self.dropped[name] += 1
 
-    @staticmethod
-    def _init(o):
+    def _init(self, o):
         return [Event("init", {"session_id": _str(o.get("session_id")), "model": _str(o.get("model")),
                                "permission_mode": _str(o.get("permissionMode"))})]
 
-    @staticmethod
-    def _hook(o):
+    def _hook(self, o):
         return [Event("hook", {"event": _str(o.get("hook_event")), "name": _str(o.get("hook_name"))})]
 
-    @staticmethod
-    def _hook_response(o):
+    def _hook_response(self, o):
         text = o.get("output") if isinstance(o.get("output"), str) and o.get("output") else o.get("stdout")
         if not isinstance(text, str):
             return []
-        try:
-            texts = list(_strings(json.loads(text)))
-        except (ValueError, RecursionError):
-            texts = [text]
         event = _str(o.get("hook_event"))
         out = []
-        for t in texts:
-            for line in t.splitlines():
+        for t in _texts(text):
+            for line in _lines(t):
                 if line.startswith(CHECKPOINT_HEADS):
                     out.append(Event("checkpoint", {"line": line, "hook_event": event}))
                 elif line.startswith(EXIT_HEAD):
                     out.append(Event("exit", {"line": line, "hook_event": event}))
         return out
 
-    @staticmethod
-    def _denied(o):
-        return [Event("denied", {"tool": _str(o.get("tool_name")), "tool_use_id": _str(o.get("tool_use_id")),
-                                 "reason": _str(o.get("decision_reason_type")),
-                                 "summary": summary(o.get("tool_input", o.get("message")))})]
+    def _assistant(self, o):
+        """Holds each tool call's summary by id; yields nothing (the type is counted dropped)."""
+        msg = o.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_use" and isinstance(block.get("id"), str):
+                self._held.pop(block["id"], None)
+                self._held[block["id"]] = summary(block.get("input"))
+                while len(self._held) > HELD_CALLS:
+                    self._held.popitem(last=False)
+        return []
 
-    @staticmethod
-    def _result(o):
+    def _lifecycle(self, o):
+        """A wake's start marks the turn it starts as self-started; yields nothing."""
+        source = o.get("wakeup_source")
+        if o.get("state") == "started" and isinstance(source, str) and source:
+            self._wake = source
+        return []
+
+    def _denied(self, o):
+        uid = _str(o.get("tool_use_id"))
+        if uid is not None and uid in self._held:
+            text = self._held[uid]
+        else:
+            text = summary(o["tool_input"] if "tool_input" in o else o.get("message"))
+        return [Event("denied", {"tool": _str(o.get("tool_name")), "tool_use_id": uid,
+                                 "reason": _str(o.get("decision_reason_type")), "summary": text})]
+
+    def _result(self, o):
         denials = o.get("permission_denials")
         denials = [{"tool": _str(d.get("tool_name")), "tool_use_id": _str(d.get("tool_use_id")),
                     "summary": summary(d.get("tool_input"))}
@@ -317,6 +352,9 @@ class StreamReader:
             source = _str(origin.get("kind")) or _str(origin.get("producer")) or "unknown"
         elif origin is not None:
             source = "unknown"
+        elif self._wake is not None:
+            source = self._wake
+        self._wake = None
         usage = o.get("model_usage_since_last_result")
         return [Event("turn_end", {
             "session_id": _str(o.get("session_id")), "subtype": _str(o.get("subtype")),
@@ -324,9 +362,8 @@ class StreamReader:
             "stop_reason": _str(o.get("stop_reason")),
             "usage": usage if isinstance(usage, dict) else None,
             "cost_usd": _num(o.get("total_cost_usd")), "denials": denials,
-            "self_started": origin is not None, "origin": source})]
+            "self_started": source is not None, "origin": source})]
 
-    @staticmethod
-    def _rate_limit(o):
+    def _rate_limit(self, o):
         info = o.get("rate_limit_info")
         return [Event("rate_limit", dict(info) if isinstance(info, dict) else {})]
