@@ -16,6 +16,7 @@ Makefile: sibling  # the ledger target runs the ledger tool's render --check
 scripts/doclint: renamed  # not vendored in r1, byte-identical across the repos
 .hygiene-allow: sibling  # this file names the ledger tool's paths
 plugin/lib/spec/store.py: sibling  # an earlier commit of this file held the ledger folder's name in one constant, for a refusal of the first propose that has left
+plugin/lib/spec/allocation.py: sibling  # an earlier commit of this file named, in one constant that has left, the ledger tool's command that prints the rows file
 tests/test_fx3_propose_beside_ledger.py: sibling  # the tests make the ledger tool's folder at a checkout's top, to show that a first propose opens nothing in it
 plugin/lib/spec/adopt.py: sibling  # the export's schema string, which adopt checks, and the ledger tool's command that writes the export
 plugin/lib/spec/cli.py: sibling  # adopt's help names the ledger tool's command that writes the export
