@@ -11,7 +11,7 @@ export PY
 # The suite's build conventions: the plugin runs at a 3.9 floor on Apple's /usr/bin/python3.
 FLOOR ?= /usr/bin/python3
 
-.PHONY: check check-unlocked test acceptance trace lintdoclint hygiene hygiene-range plugin-version-check \
+.PHONY: check check-unlocked test acceptance trace lint doclint hygiene hygiene-range plugin-version-check \
 	descriptions validate readme-top ledger doctor install stamp checkers copies
 
 # GUIDE section 5: one gate per tree (.check.lock), an 840 s wall under the gate's verify limit, held off above load 4 x cores.
@@ -20,7 +20,7 @@ check:
 	@$(PY) scripts/bounded --lock .check.lock --wall 840 --load 4 -- $(MAKE) check-unlocked
 
 # The hygiene scan runs last, so a red there still shows every other gate.
-check-unlocked: copies test acceptance lintdoclint plugin-version-check descriptions validate readme-top ledger hygiene
+check-unlocked: copies test acceptance lint doclint plugin-version-check descriptions validate readme-top ledger hygiene
 
 test:
 	@echo "test: $(PY)"
