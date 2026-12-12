@@ -596,7 +596,6 @@ STATES = (("allocated", "allocated"), ("choices", "by choices alone"),
 BY = {"rewords": "reworded as", "replaces": "replaced by"}
 KINDS = ("rewords", "replaces", "retires", "unbuilt")
 ROWS_SCHEMA = "agentik.rows/1"
-ROWS_TOOL = "agentik decisions rows --json"
 STDIN_TWICE = "--rows - and --statements - read standard input once, and it is given to both"
 NO_CLOSED = "no row: closed rows not read, the file has no closed list"
 
@@ -729,7 +728,7 @@ def read_rows(name, stdin):
         raise Refusal("%s is not JSON" % shown, "bad_rows")
     if not (isinstance(obj, dict) and obj.get("schema") == ROWS_SCHEMA
             and obj.get("ok") is True):
-        raise Refusal("%s is no %s object of `%s`" % (shown, ROWS_SCHEMA, ROWS_TOOL), "bad_rows")
+        raise Refusal("%s is no %s object" % (shown, ROWS_SCHEMA), "bad_rows")
     named = set()
     for part in ("rows", "closed"):
         if part == "closed" and part not in obj:
