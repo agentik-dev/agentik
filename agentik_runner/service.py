@@ -18,6 +18,7 @@ import os
 import select
 import signal
 import subprocess
+import time
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -39,6 +40,10 @@ STATES = ("starting", "idle", "busy", "closing", "held", "stopped")
 # The first failing reason of a held restart, in the order they are read; `record` is a start
 # whose line could not be written to the record, so no child was started (review 1, B1).
 HELD_REASONS = ("unanswered", "settle", "hold", "floor", "cap", "record")
+GROUP_WAIT = 2.0               # seconds, at most `grace`, between the group's SIGTERM and SIGKILL
+# Where `os.waitid` is (Linux under the 3.9 floor; macOS only from 3.13), the child's end is
+# seen with WNOWAIT and it is reaped after its group's signals, so its zombie holds the id.
+_WAITID = hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
 SIGNALS = {signal.SIGTERM: "terminated", signal.SIGINT: "interrupted", signal.SIGHUP: "hangup"}
 
 
@@ -141,7 +146,27 @@ class ServiceEffects(ProcessEffects):
             pass
 
     def poll(self, proc):
-        return proc.poll()
+        """The child's status once it has ended, else None. Where `os.waitid` is, the child is
+        not reaped here: its zombie keeps its id, and so its group's, until `release`."""
+        if not _WAITID or proc.returncode is not None:
+            return proc.poll()
+        try:
+            info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return proc.poll()
+        if info is None:
+            return None
+        return -info.si_status if info.si_code in (os.CLD_KILLED, os.CLD_DUMPED) else info.si_status
+
+    def wait(self, proc, timeout: float):
+        if not _WAITID:
+            return super().wait(proc, timeout)
+        end = time.monotonic() + max(0.0, timeout)
+        while True:
+            rc = self.poll(proc)
+            if rc is not None or time.monotonic() >= end:
+                return rc
+            time.sleep(min(0.01, max(0.0, end - time.monotonic())))
 
     def kill_group(self, proc, sig: int) -> None:
         try:
@@ -149,12 +174,21 @@ class ServiceEffects(ProcessEffects):
         except (ProcessLookupError, PermissionError):
             pass
 
+    def group_alive(self, proc) -> bool:
+        """Whether the child's group has a member; one that is not this user's counts as none."""
+        try:
+            os.killpg(proc.pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return False
+        return True
+
     def release(self, proc) -> None:
         for f in (proc.stdin, proc.stdout):
             try:
                 f.close()
             except OSError:
                 pass
+        proc.poll()                  # the reap, where `poll` only looked
 
     def trap(self, handler):
         return {sig: signal.signal(sig, handler) for sig in SIGNALS}
@@ -238,6 +272,7 @@ class Service:
         self.cost_before = 0.0
         self.cost = 0.0
         self.faults = 0               # record lines that could not be written
+        self.group_done = False       # the ended child's group signalled
         self._signal = None
         self._held = None
         self._state = None
@@ -373,7 +408,7 @@ class Service:
         self.started = self.last_event = now
         self.reader = sh.StreamReader()
         self.count, self.inited, self.armed, self._held = 0, False, None, None
-        self.out, self.pending = bytearray(), []
+        self.out, self.pending, self.group_done = bytearray(), [], False
         self.cost_before, self.cost = self.cost_before + self.cost, 0.0
         self._record("child_start", session_id=self.sid, pid=self.proc.pid)
         self._write([self.s.prompt])
@@ -396,6 +431,7 @@ class Service:
         return Outcome(reason, status)
 
     def _finish(self) -> None:
+        self._end_group()
         self._events(self.reader.close())
         self.fx.release(self.proc)
         self.proc, self.inited = None, False
@@ -416,6 +452,25 @@ class Service:
             rc = self._await(max(self.s.grace, 5.0))
         self._finish()
         return exit_status(rc)
+
+    def _end_group(self) -> None:
+        """B3: once the child has ended, its group (its id the child's pid) is sent SIGTERM,
+        then SIGKILL after a short wait where a member is left. With `os.waitid` the child is
+        not reaped yet; without it this runs at once after the reap, and only while the group
+        has a member, which keeps the group's id from any other process or group."""
+        if self.group_done:
+            return
+        self.group_done = True
+        if not self.fx.group_alive(self.proc):
+            return
+        self._record("group", signal="SIGTERM")
+        self.fx.kill_group(self.proc, signal.SIGTERM)
+        end = self.fx.now() + min(GROUP_WAIT, self.s.grace)
+        while self.fx.group_alive(self.proc) and self.fx.now() < end:
+            self.fx.sleep(min(self.s.poll, max(0.0, end - self.fx.now())))
+        if self.fx.group_alive(self.proc):
+            self._record("group", signal="SIGKILL")
+            self.fx.kill_group(self.proc, signal.SIGKILL)
 
     def _await(self, seconds: float):
         end = self.fx.now() + seconds
@@ -439,9 +494,13 @@ class Service:
         if data:
             self._output(data)
         elif data == b"":
-            return self.fx.wait(self.proc, timeout)
+            rc = self.fx.wait(self.proc, timeout)
+            if rc is not None:
+                self._end_group()
+            return rc
         rc = self.fx.poll(self.proc)
         if rc is not None:
+            self._end_group()
             for _ in range(1024):
                 data = self.fx.read(self.proc, 0)
                 if not data:
