@@ -36,8 +36,9 @@ RECORD = "record.jsonl"
 STATE = "state.json"
 LOCK = "lock"
 STATES = ("starting", "idle", "busy", "closing", "held", "stopped")
-# The first failing reason of a held restart, in the order they are read.
-HELD_REASONS = ("unanswered", "settle", "hold", "floor", "cap")
+# The first failing reason of a held restart, in the order they are read; `record` is a start
+# whose line could not be written to the record, so no child was started (review 1, B1).
+HELD_REASONS = ("unanswered", "settle", "hold", "floor", "cap", "record")
 SIGNALS = {signal.SIGTERM: "terminated", signal.SIGINT: "interrupted", signal.SIGHUP: "hangup"}
 
 
@@ -276,11 +277,11 @@ class Service:
                 return Outcome(why, status)
             if self.proc is None:
                 held = self._start_guard(self.fx.now())
+                if not held and not self._start():
+                    held = ("record", None)
                 if held:
                     self._hold(held)
                     self.fx.sleep(self.s.poll)
-                    continue
-                self._start()
                 continue
             rc = self._pump(self.s.poll, write=True)
             if rc is not None:
@@ -358,10 +359,14 @@ class Service:
 
     # ---- the child ------------------------------------------------------------------------
 
-    def _start(self) -> None:
+    def _start(self) -> bool:
+        """A start counted before it is made: its line is written to the record first, and
+        where it cannot be, no child is started (False), so the floor and the cap still bind."""
         host = dataclasses.replace(self.s.host, session_id=self.sid)
         argv = sh.argv(host, program=self.s.program)
         env = sh.environment(self.fx.environ(), host)
+        if not self._record("start", session_id=self.sid, predecessor=self.predecessor):
+            return False
         self.proc = self.fx.start(argv, env, self.s.cwd, self.path(self.sid + ".stderr"))
         now = self.fx.now()
         self.started = self.last_event = now
@@ -369,9 +374,10 @@ class Service:
         self.count, self.inited, self.armed, self._held = 0, False, None, None
         self.out = bytearray()
         self.cost_before, self.cost = self.cost_before + self.cost, 0.0
-        self._record("start", session_id=self.sid, pid=self.proc.pid, predecessor=self.predecessor)
+        self._record("child_start", session_id=self.sid, pid=self.proc.pid)
         self._write([self.s.prompt])
         self._set("starting")
+        return True
 
     def _restart(self) -> None:
         status = self._stop_child()
@@ -496,13 +502,16 @@ class Service:
 
     # ---- the record and the state (R3) ----------------------------------------------------
 
-    def _record(self, kind: str, **fields) -> None:
+    def _record(self, kind: str, **fields) -> bool:
+        """The line appended; False where it could not be written (counted in `faults`)."""
         line = json.dumps(dict({"at": self.fx.now(), "kind": kind}, **fields), sort_keys=False,
                           ensure_ascii=True) + "\n"
         try:
             self.fx.append(self.path(RECORD), line.encode("ascii"))
         except OSError:
             self.faults += 1
+            return False
+        return True
 
     def _set(self, state: str, reason=None, detail=None) -> None:
         obj = {"session_id": self.sid, "pid": None if self.proc is None else self.proc.pid,

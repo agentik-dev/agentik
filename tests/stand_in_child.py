@@ -9,7 +9,7 @@ separated by commas:
 
 - `ignore-eof`: at the end of input it does not exit;
 - `ignore-term`: it ignores SIGTERM;
-- `grandchild`: it starts `/bin/sleep 60` in its own process group and writes `<id>.grandchild`;
+- `grandchild`: it starts `/bin/sleep 60` in its process group (the child's) and writes `<id>.grandchild`;
 - `checkpoint-first`: its first answer carries a hook's `CHECKPOINT:` line, in the first
   session a folder sees (it leaves `checkpointed` there), so the successor runs on;
 - `exit-after-1`: it exits with `STAND_IN_CODE` (0 by default) after its first answer, or by

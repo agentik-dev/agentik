@@ -6,6 +6,7 @@ made clock and made children, the stream host's fixtures replayed. The process l
 asserts none is left.
 """
 
+import errno
 import json
 import os
 import shutil
@@ -65,8 +66,10 @@ class Child:
     """A made child: `segments[0]` at its start, `segments[k]` after its k-th message line;
     `later` holds (time, bytes) released once the clock reaches the time."""
 
-    def __init__(self, fx, argv, env, cwd, stderr_path, segments=(b"",), later=(), ignore=(), exit_after=None):
+    def __init__(self, fx, argv, env, cwd, stderr_path, segments=(b"",), later=(), ignore=(), exit_after=None,
+                 group=()):
         self.fx, self.argv, self.env, self.cwd, self.stderr_path = fx, argv, env, cwd, stderr_path
+        self.group = list(group)          # the child's own children in its group: "ignore-term" or "dies"
         self.pid = 4000 + len(fx.children)
         self.sid = next(a.split("=", 1)[1] for a in argv if a.startswith("--session-id="))
         self.segments, self.later, self.ignore, self.exit_after = list(segments), list(later), set(ignore), exit_after
@@ -175,6 +178,10 @@ class Fake(sv.ServiceEffects):
         proc.signals.append((self.t, "group", sig))
         if proc.rc is None:
             proc.rc = -sig
+        proc.group = [m for m in proc.group if m == "ignore-term" and sig != signal.SIGKILL]
+
+    def group_alive(self, proc):
+        return proc.rc is None or bool(proc.group)
 
     def release(self, proc):
         pass
@@ -401,7 +408,7 @@ class RestartTest(Base):
 
     def test_not_before_the_count_is_zero(self):
         fx = Fake(segments=[b"", CHECKPOINT], later=[(T0 + 500, ANSWER)], )
-        svc = self.service(fx, until=lambda s: len(fx.children) == 2, floor=0, settle=10)
+        svc = self.service(fx, until=lambda s: len(fx.children) == 2, floor=0, settle=10, init_wait=1000)
         svc.run()
         start2 = self.record("start")[1]["at"]
         self.assertGreaterEqual(start2, T0 + 510)
@@ -542,15 +549,203 @@ class EndedTest(Base):
                 self.assertEqual((fx2.children, self.record("held")[-1]["reason"]), ([], "floor"))
 
 
-def gone(pid, wait=3.0):
+class NoSpace(Fake):
+    """The record cannot be appended to: a full disk."""
+
+    def append(self, path, data):
+        if path.endswith(sv.RECORD):
+            raise OSError(errno.ENOSPC, "No space left on device", path)
+        return super().append(path, data)
+
+
+class RecordFirstTest(Base):
+    """B1: a start is counted before it is made."""
+
+    def hour(self, make):
+        t, starts, seen = T0, 0, set()
+        while t < T0 + 3600:
+            fx = make(segments=[b""], exit_after=(1, 1))
+            fx.t = t
+            svc = self.service(fx, passes=20, floor=600)
+            orig = svc.stop
+
+            def stop():
+                if self.passes == 19:
+                    st = self.state()
+                    seen.add((st["state"], st["reason"]))
+                return orig()
+            svc.stop = stop
+            svc.run()
+            starts += len(fx.children)
+            t = fx.t + 10
+        return starts, seen
+
+    def test_a_record_that_cannot_be_appended_to_makes_no_start(self):
+        os.makedirs(self.home, mode=0o700)
+        self.assertEqual(self.hour(NoSpace), (0, {("held", "record")}))
+        path = os.path.join(self.home, sv.RECORD)
+        open(path, "w").close()
+        os.chmod(path, 0o444)
+        self.assertEqual(self.hour(Fake), (0, {("held", "record")}))
+        os.chmod(path, 0o600)
+        os.unlink(path)
+        self.assertEqual(self.hour(Fake)[0], 6)          # the same hour, a writable record
+
+    def test_the_start_s_line_is_in_the_record_before_the_child_exists(self):
+        test = self
+
+        class Seen(Fake):
+            def start(self, argv, env, cwd, stderr_path):
+                sid = next(a.split("=", 1)[1] for a in argv if a.startswith("--session-id="))
+                test.assertEqual([r["session_id"] for r in test.record("start")][-1:], [sid])
+                return super().start(argv, env, cwd, stderr_path)
+        fx = Seen(segments=[b"", ANSWER])
+        self.service(fx, until=lambda s: s.inited and s.count == 0).run()
+        self.assertEqual(len(fx.children), 1)
+        self.assertEqual(self.record("child_start")[0]["pid"], fx.children[0].pid)
+
+
+class Partial(Fake):
+    """The child's input takes 1,000 bytes a pass."""
+
+    def write(self, proc, data):
+        return super().write(proc, data[:1000])
+
+
+class DeliveredTest(Base):
+    """B2: the record says what reached the child."""
+
+    def test_a_message_s_line_only_after_its_last_byte(self):
+        fx = Partial(segments=[b"", ANSWER, ANSWER])
+        works = [["A" * 5000]]
+        svc = self.service(fx, work=lambda: works.pop(0) if works else [],
+                           until=lambda s: not works and s.count == 0 and s.inited)
+        seen, orig = [], svc._record
+
+        def spy(kind, **fields):
+            if kind == "message":
+                seen.append((len(fx.children[0].lines), fields["length"]))
+            return orig(kind, **fields)
+        svc._record = spy
+        svc.run()
+        self.assertEqual(fx.children[0].lines, ["read the page", "A" * 5000])
+        self.assertEqual(seen, [(1, 13), (2, 5000)])
+
+    def unwritten(self, close_input):
+        fx = Partial(segments=[b"", ANSWER])
+        works = [["A" * 200000, "B" * 200000]]
+        left = {"passes": 0}
+
+        def until(s):
+            if works:
+                return False
+            left["passes"] += 1
+            if close_input and left["passes"] == 4:
+                fx.children[0].input_closed = True
+            left["out"] = len(s.out)
+            return left["passes"] > 8
+        svc = self.service(fx, work=lambda: works.pop(0) if works else [], until=until)
+        self.assertEqual(svc.run().reason, "done")
+        self.assertEqual(fx.children[0].lines, ["read the page"])
+        self.assertEqual([m["length"] for m in self.record("message")], [13])
+        (d,) = self.record("dropped")
+        return svc, left, d
+
+    def test_a_stop_with_bytes_unwritten_records_them_dropped(self):
+        svc, left, d = self.unwritten(False)
+        self.assertEqual((d["why"], d["texts"]), ("stop", 2))
+        self.assertTrue(380000 < d["bytes"] == left["out"], (d, left))
+        kinds = [r["kind"] for r in self.record()]
+        self.assertLess(kinds.index("dropped"), kinds.index("stop"))
+
+    def test_the_input_found_closed_records_them_dropped(self):
+        svc, left, d = self.unwritten(True)
+        self.assertEqual((d["why"], d["texts"]), ("input_closed", 2))
+        self.assertTrue(380000 < d["bytes"], d)
+        self.assertEqual(svc.count, 0)
+
+
+class GroupTest(Base):
+    """B3 through the seam: after the child has ended, its group is sent SIGTERM and then SIGKILL."""
+
+    def test_the_group_s_sigterm_then_sigkill_after_an_end(self):
+        for group, want in ((["ignore-term"], [signal.SIGTERM, signal.SIGKILL]), (["dies"], [signal.SIGTERM]),
+                            ([], [])):
+            with self.subTest(group=group):
+                shutil.rmtree(self.home, True)
+                fx = Fake(segments=[b"", ANSWER], exit_after=(1, 0), group=group)
+                self.assertEqual(self.service(fx, passes=50, grace=30).run(), sv.Outcome("ended", 0))
+                (c,) = fx.children
+                self.assertEqual([s[2] for s in c.signals], want)
+                self.assertEqual(c.group, [])
+                self.assertEqual([r["signal"] for r in self.record("group")], [signal.Signals(s).name for s in want])
+                if len(want) == 2:
+                    self.assertTrue(1 <= c.signals[1][0] - c.signals[0][0] <= 2.01, c.signals)
+
+
+class StalledTest(Base):
+    """N1: a start that yields no `init` within `init_wait`."""
+
+    def test_no_init_is_stopped_and_the_loop_returns_stalled(self):
+        fx = Fake(segments=[HOOK])
+        self.assertEqual(self.service(fx).run(), sv.Outcome("stalled", 0))
+        (c,) = fx.children
+        self.assertTrue(c.input_closed)
+        self.assertTrue(T0 + 300 <= fx.t < T0 + 302, fx.t - T0)
+        self.assertEqual((self.state()["state"], self.state()["reason"]), ("stopped", "stalled"))
+        self.assertEqual(self.record("child_exit")[-1]["reason"], "stalled")
+        fx2 = Fake(segments=[b"", ANSWER])
+        fx2.t = fx.t + 10
+        self.assertEqual(self.service(fx2, passes=10).run().reason, "done")
+        self.assertEqual((fx2.children, self.record("held")[-1]["reason"]), ([], "floor"))
+
+
+class AheadTest(Base):
+    """N2: a start dated ahead does not hold the floor and is counted for the cap."""
+    seed, ten_passes = HeldTest.seed, HeldTest.ten_passes
+
+    def test_a_start_ten_years_ahead_holds_no_floor(self):
+        self.seed([T0 + 10 * 365 * sv.DAY])
+        fx = Fake(segments=[b"", ANSWER])
+        self.service(fx, until=lambda s: s.inited, passes=50).run()
+        self.assertEqual(len(fx.children), 1)
+
+    def test_a_start_ten_years_ahead_counts_for_the_cap(self):
+        self.seed([T0 - 86000 + 2000 * i for i in range(39)] + [T0 + 10 * 365 * sv.DAY])
+        fx = Fake(segments=[b"", ANSWER])
+        self.ten_passes(fx, "cap")
+        self.assertEqual(fx.children, [])
+
+
+class SymlinkHomeTest(Base):
+    """N3: a home that is a symbolic link is refused."""
+
+    def test_a_home_that_is_a_symbolic_link_is_refused(self):
+        real = os.path.join(self.tmp, "real")
+        os.makedirs(real, mode=0o700)
+        os.symlink(real, self.home)
+        fx = Fake(segments=[b"", ANSWER])
+        with self.assertRaises(sv.ServiceError) as cm:
+            self.service(fx, passes=3).run()
+        self.assertIn("symbolic link", str(cm.exception))
+        self.assertEqual((fx.children, os.listdir(real)), ([], []))
+
+
+def gone(pid, wait=3.0, kill=os.kill):
+    """Whether the process (or, with os.killpg, the group) is gone, looked at once at least."""
     end = time.time() + wait
-    while time.time() < end:
+    while True:
         try:
-            os.kill(pid, 0)
+            kill(pid, 0)
         except ProcessLookupError:
             return True
+        if time.time() >= end:
+            return False
         time.sleep(0.02)
-    return False
+
+
+def group_gone(pgid, wait=3.0):
+    return gone(pgid, wait, os.killpg)
 
 
 class StandIn(sv.ServiceEffects):
@@ -559,6 +754,8 @@ class StandIn(sv.ServiceEffects):
                     "CLAUDE_SESSION_DEPTH": "1", "RELAY_ROW": "demo-row"}
         self.pids = []
 
+    started = []          # every child of every test of the process layer, for its tearDown
+
     def environ(self):
         return dict(self.env)
 
@@ -566,6 +763,7 @@ class StandIn(sv.ServiceEffects):
         assert argv[0] == STAND_IN and os.path.basename(argv[0]) != "claude", argv[0]   # never `claude`
         proc = super().start(argv, env, cwd, stderr_path)
         self.pids.append(proc.pid)
+        StandIn.started.append(proc.pid)
         return proc
 
 
@@ -574,13 +772,24 @@ class ProcessLayerTest(Base):
         super().setUp()
         self.where = os.path.join(self.tmp, "child")
         os.makedirs(self.where)
+        StandIn.started = []
 
     def settings(self, **kw):
         return super().settings(**dict(dict(program=STAND_IN, poll=0.02, grace=0.3, settle=0, floor=0), **kw))
 
     def tearDown(self):
-        for pid in getattr(self, "fx", StandIn(self.where)).pids:
+        # every child started is gone, and so is its process group (the child is its group's leader)
+        for pid in StandIn.started:
             self.assertTrue(gone(pid), "a child left behind: %d" % pid)
+            self.assertTrue(group_gone(pid), "a child's group left behind: %d" % pid)
+
+    def fresh(self):
+        shutil.rmtree(self.home, True)
+        shutil.rmtree(self.where, True)
+        os.makedirs(self.where)
+
+    def grandchild(self, sid=SID):
+        return int(self.read(sid + ".grandchild"))
 
     def read(self, name, mode="r"):
         with open(os.path.join(self.where, name), mode) as f:
@@ -656,6 +865,63 @@ class ProcessLayerTest(Base):
         out = self.service(self.fx, work=work, trap=True).run()
         self.assertEqual(out, sv.Outcome("terminated", 0))
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
+    def test_nothing_of_the_group_is_left_after_a_stop_or_an_end(self):
+        for mode, want in (("grandchild", sv.Outcome("done", 0)), ("grandchild,ignore-eof", sv.Outcome("done", 143)),
+                           ("grandchild,exit-after-1", sv.Outcome("ended", 0))):
+            with self.subTest(mode=mode):
+                self.fresh()
+                self.fx = StandIn(self.where, mode)
+                until = None if "exit-after-1" in mode else (lambda s: s.inited and s.count == 0)
+                self.assertEqual(self.service(self.fx, until=until).run(), want)
+                self.assertTrue(gone(self.grandchild(), 1.0), mode)
+                self.assertTrue(group_gone(self.fx.pids[0], 1.0), mode)
+                self.assertEqual([r["signal"] for r in self.record("group")], ["SIGTERM"])
+
+    def test_the_predecessor_s_group_is_gone_when_the_successor_starts(self):
+        test, seen = self, []
+
+        class Successor(StandIn):
+            def start(self, argv, env, cwd, stderr_path):
+                if self.pids:
+                    seen.append((group_gone(self.pids[0], 0.0), gone(test.grandchild(), 0.5)))
+                return super().start(argv, env, cwd, stderr_path)
+        self.fx = Successor(self.where, "checkpoint-first,grandchild")
+        svc = self.service(self.fx, until=lambda s: s.sid != SID and s.inited and s.count == 0)
+        self.assertEqual(svc.run(), sv.Outcome("done", 0))
+        self.assertEqual(seen, [(True, True)])
+        self.assertTrue(gone(self.grandchild(svc.sid), 1.0))
+
+    def test_the_group_s_sigterm_then_sigkill_and_no_other_group(self):
+        self.fx = StandIn(self.where, "grandchild,ignore-term")        # the grandchild ignores SIGTERM too
+        sent, real = [], sv.os.killpg
+
+        def spy(pgid, sig):
+            sent.append((pgid, sig))
+            return real(pgid, sig)
+        sv.os.killpg = spy
+        try:
+            out = self.service(self.fx, until=lambda s: s.inited and s.count == 0).run()
+        finally:
+            sv.os.killpg = real
+        self.assertEqual(out, sv.Outcome("done", 0))
+        self.assertEqual([r["signal"] for r in self.record("group")], ["SIGTERM", "SIGKILL"])
+        self.assertEqual([sig for _, sig in sent if sig], [signal.SIGTERM, signal.SIGKILL])
+        self.assertEqual({pgid for pgid, _ in sent}, set(self.fx.pids))
+        self.assertTrue(gone(self.grandchild(), 1.0))
+
+    def test_files_that_existed_wider_are_narrowed(self):
+        os.makedirs(self.home, mode=0o755)
+        names = (sv.RECORD, SID + ".stream.jsonl", SID + ".stderr", sv.STATE, sv.LOCK)
+        for name in names:
+            path = os.path.join(self.home, name)
+            open(path, "w").close()
+            os.chmod(path, 0o644)
+        self.fx = StandIn(self.where)
+        self.assertEqual(self.service(self.fx, until=lambda s: s.inited and s.count == 0).run(), sv.Outcome("done", 0))
+        self.assertEqual(stat.S_IMODE(os.stat(self.home).st_mode), 0o700)
+        for name in names:
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.home, name)).st_mode), 0o600, name)
 
     def test_a_second_start_in_a_locked_home_is_refused(self):
         self.fx = StandIn(self.where)
