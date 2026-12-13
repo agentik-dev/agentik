@@ -109,9 +109,11 @@ override BASE = harness="$(HARNESS_REV)"; \
 	git merge-base --is-ancestor "$$pin" HEAD \
 	|| { echo "decisions: DECISIONS_BASE $$DECISIONS_BASE is not an ancestor of HEAD" >&2; exit 2; }; \
 	$(PIN_HARNESS) fi;
-# Extracts the paths $(1) at $$harness into $$tmp, removed on exit.
+# Extracts the paths $(1) at $$harness into $$tmp, removed on exit. `rev:./path` reads
+# the path beside this Makefile, wherever the git top is (mr2-decisions, R2); `git archive`
+# run here narrows to this folder and keeps the paths' form.
 override HARNESS = tmp=$$(mktemp -d) || exit 2; trap 'rm -rf "$$tmp"' EXIT; \
-	for path in $(1); do git cat-file -e "$$harness:$$path" 2>/dev/null \
+	for path in $(1); do git cat-file -e "$$harness:./$$path" 2>/dev/null \
 	|| { echo "harness: $$path absent at $$harness" >&2; exit 2; }; done; \
 	git archive "$$harness" $(1) | tar -x -C "$$tmp" || exit 2;
 # The decision-records design section 6: each repo's check runs `agentik decisions render
