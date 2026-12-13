@@ -133,3 +133,7 @@ spec/log.jsonl: sibling
 plugin/lib/agentik_runner/launch.py: sibling,renamed
 plugin/lib/relay_serve/config.py: sibling,renamed
 tests/serve/test_serve.py: renamed
+
+# row mr3e-converge R9: commons' doclint source names the old relay packet stems in its GRANDFATHERED
+# comment, the lint's own word, as every component that held this copy already allows
+scripts/doclint: renamed  # commons' copy, by the sync

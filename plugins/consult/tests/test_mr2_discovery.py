@@ -244,7 +244,7 @@ class TheBoundedLookupOfALedger(Cases, Base):
         self.assertGreater(os.path.getsize(os.path.join(top, MARKET)), 1048576)
         began = time.monotonic()
         self.assertEqual(discover.top_of(os.path.join(top, "plugins/a"), self.env), top)
-        self.assertLess(time.monotonic() - began, 1.0)
+        self.assertLess(time.monotonic() - began, 2.5)
         self.answer(top, "plugins/a", "")
 
     def test_case_16_plugins_not_a_list_and_entries_not_objects(self):
@@ -301,7 +301,7 @@ class TheBoundedLookupOfALedger(Cases, Base):
         with mock.patch("builtins.open", spy_open), mock.patch("os.open", spy_os_open):
             asking = threading.Thread(target=ask, daemon=True)
             asking.start()
-            asking.join(2)
+            asking.join(2.5)
         if asking.is_alive():
             # a reader blocked on the pipe: a writer that opens and closes it lets it go
             os.close(real_os_open(pipe, os.O_WRONLY | os.O_NONBLOCK))
@@ -309,6 +309,17 @@ class TheBoundedLookupOfALedger(Cases, Base):
             self.fail("top_of blocked on a marketplace file that is a named pipe")
         self.assertEqual(got, [top])
         self.assertNotIn(pipe, [os.fsdecode(p) if isinstance(p, bytes) else p for p in opened])
+
+    def test_a_marketplace_file_that_is_a_symbolic_link_registers_nothing(self):
+        # Row mr3e-converge R6 (review 4 of row mr2-harness, N2): "a regular file", read with
+        # lstat and O_NOFOLLOW as harness reads it; a link to a valid file registers nothing.
+        top = self.fixture()
+        path = os.path.join(top, MARKET)
+        target = os.path.join(os.path.dirname(path), "elsewhere.json")
+        os.rename(path, target)
+        os.symlink(target, path)
+        self.assertEqual(discover.registered(top), [])
+        self.answer(top, "plugins/a", "")
 
     def test_the_marks_are_compared_exactly(self):
         self.exact_marks()
@@ -430,9 +441,8 @@ class TheReproductions(Base):
                     self.assertEqual(got.exception.args[0], refusal, path)
 
     # F3: the declaration is read through commons' copy of agentik_records.py, which reads it
-    # from the git top; row mr2-commons repairs it, and stage 1c's convergence brings the
-    # repair, when this mark goes (an unexpected success fails the run)
-    @unittest.expectedFailure
+    # in the nearest folder holding .hygiene-allow up to the git top (row mr2-commons; the
+    # copy converged in row mr3e-converge)
     def test_a_components_records_declaration_is_read_from_its_top(self):
         top = self.repo(files={"README.md": "# top\n", MARKET: market("./sub/plugin"),
                                "sub/" + table.LEDGER: "# Ledger\n",

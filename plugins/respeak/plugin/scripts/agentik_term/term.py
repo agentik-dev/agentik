@@ -25,6 +25,7 @@ import select
 import signal
 import sys
 import threading
+import time
 import unicodedata
 
 from . import catalogue
@@ -1095,6 +1096,9 @@ def format_progress_bar(done, total, width=20, mode=None, nums=""):
     return track
 
 
+END_WAIT = 0.05     # cw5: the most a default end inside a write waits for its terminal bytes
+
+
 class LiveRegion:
     """Atomic DEC Mode 2026 live terminal region with cursor hide/restore and static fallback."""
 
@@ -1116,6 +1120,11 @@ class LiveRegion:
         self._closed = False
         self._last_static = None
         self._saved_handlers = {}
+        self._writing = False
+        self._stop_owed = None
+        self._in_flight = ""
+        self._ending = False
+        self._stopping = False
         self.frame = 0
 
     def _is_redrawing(self):
@@ -1137,8 +1146,17 @@ class LiveRegion:
     def _write_raw(self, data):
         if not data or self._stream is None or self._stream.gone:
             return
-        self._stream.put(data, wait=True)
-        self._stream.flush()
+        self._writing = True    # cw5: no signal handler writes inside this write
+        self._in_flight = data
+        try:
+            self._stream.put(data, wait=True)
+            self._stream.flush()
+        finally:
+            self._writing = False
+            self._in_flight = ""
+            owed, self._stop_owed = self._stop_owed, None
+            if owed is not None:    # a ^Z that came inside the write: show the cursor, then stop
+                self._stop_now(*owed)
 
     def _ensure_signals(self):
         if not self._install_signals or self._saved_handlers or not self._is_redrawing():
@@ -1179,9 +1197,62 @@ class LiveRegion:
             self._hidden = False
             self._write_raw(SHOW_CURSOR)
 
+    def _end_on_descriptor(self):
+        """cw5: what a default end inside the region's write owes the terminal, the end of the
+        frame's synchronized update and the cursor's show, written straight to the stream's
+        descriptor and never through the buffered stream, whose write is in flight. It waits
+        at most END_WAIT seconds in all for the descriptor to take them, so a slow reader still
+        gets the show; a descriptor still full at the bound, a closed pipe or a stream with no
+        descriptor is skipped, so the process ends soon even when nobody reads its output.
+        The show is owed when the cursor is hidden and also when the write in flight carries
+        the show itself (`close`, the show before a ^Z stop), whose `_hidden` is already false."""
+        owe_show = self._hidden or SHOW_CURSOR in self._in_flight
+        data = ((SYNC_END if SYNC_BEGIN in self._in_flight else "") + (
+            SHOW_CURSOR if owe_show else "")).encode("ascii")
+        if not data:
+            return
+        try:
+            fd = self._stream.raw.fileno()
+            deadline = time.monotonic() + END_WAIT
+            blocking = os.get_blocking(fd)
+            os.set_blocking(fd, False)
+            try:
+                while data:
+                    left = deadline - time.monotonic()
+                    if left <= 0 or not select.select([], [fd], [], left)[1]:
+                        break
+                    try:
+                        data = data[os.write(fd, data):]
+                    except BlockingIOError:     # writable, yet not room for all: wait again
+                        pass
+            finally:
+                os.set_blocking(fd, blocking)
+        except Exception:   # every failure is skipped: the process is ending
+            pass
+
     def _on_term_signal(self, signum, _frame):
+        if self._ending:    # cw5: any second end signal inside the bounded wait: the first ends
+            return
         prev = self._saved_handlers.get(signum)
-        self._restore_cursor_now()
+        if self._writing and prev == signal.SIG_DFL and hasattr(signal, "raise_signal"):
+            # cw5: a default end inside the write ends at once, never waiting on the stream; the
+            # handlers stay until the bytes are out, so a second end signal has no window.
+            # Whatever the wait raises, the end is still raised, and the mark never outlives
+            # this handler in a process that goes on living.
+            self._ending = True
+            try:
+                self._end_on_descriptor()
+            finally:
+                try:
+                    self._uninstall_signals()
+                finally:
+                    try:
+                        signal.raise_signal(signum)
+                    finally:
+                        self._ending = False
+            return
+        if not self._writing:   # cw5: in a write the cursor stays owed, and `close` shows it
+            self._restore_cursor_now()
         self._uninstall_signals()
         if prev is signal.default_int_handler:
             raise KeyboardInterrupt
@@ -1192,19 +1263,36 @@ class LiveRegion:
             signal.raise_signal(signum)
 
     def _on_sigtstp(self, signum, _frame):
+        if self._stopping:  # cw5: a ^Z while a stop is under way joins it, as pending ones do
+            return
         prev = self._saved_handlers.get(signum)
-        self._restore_cursor_now()
-        if threading.current_thread() is threading.main_thread():
-            try:
-                signal.signal(signum, signal.SIG_DFL if prev is None else prev)
-            except (ValueError, OSError):
-                pass
+        if self._writing:   # cw5: the stop waits for the write; `_write_raw` then shows and stops
+            if self._stop_owed is None:     # the handler it goes to is kept now: a SIGINT in
+                self._stop_owed = (signum, prev)    # the same write clears the saved ones
+            return
+        if self._stop_owed is not None:     # the write has ended and its owed stop is not yet
+            (signum, prev), self._stop_owed = self._stop_owed, None     # taken: one stop
+        self._stop_now(signum, prev)
+
+    def _stop_now(self, signum, prev):
+        self._stopping = True
+        try:
+            self._restore_cursor_now()
+            if threading.current_thread() is threading.main_thread():
+                try:
+                    signal.signal(signum, signal.SIG_DFL if prev is None else prev)
+                except (ValueError, OSError):
+                    pass
+        finally:
+            self._stopping = False
         if hasattr(signal, "raise_signal"):
             signal.raise_signal(signum)
 
     def _on_sigcont(self, signum, _frame):
         prev = self._saved_handlers.get(signum)
-        if self._is_redrawing() and self.cursor and not self._closed and self._drawn > 0 and not self._hidden:
+        # cw5: in a write the hide stays owed; `_hidden` stays false, so the next draw hides
+        if (not self._writing and self._is_redrawing() and self.cursor and not self._closed
+                and self._drawn > 0 and not self._hidden):
             self._write_raw(HIDE_CURSOR)
             self._hidden = True
         if callable(prev):
@@ -1340,6 +1428,7 @@ class LiveRegion:
     def close(self, final_lines=None):
         """Finalize the region with optional replacement lines and restore cursor visibility."""
         lines = self._norm_lines(final_lines) if final_lines is not None else None
+        self._closed = True     # cw5: a continue that lands during close's own writes hides nothing
         if lines is not None:
             if self._is_redrawing():
                 width = self._current_width()

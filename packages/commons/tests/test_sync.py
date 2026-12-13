@@ -163,6 +163,44 @@ class SyncTest(unittest.TestCase):
         self.assertTrue(Path(scripts, "gherkin-run").is_symlink())
         self.assertEqual(os.readlink(str(Path(scripts, "gherkin-run"))), "elsewhere")
 
+    def test_the_doc_gate_and_the_hygiene_module_land_where_the_repo_has_them(self):
+        # row mr3e-converge R2, R3: each at its mode, listed, and read current by --check
+        scripts, lib = Path(self.repo, "scripts"), Path(self.repo, "plugin", "lib")
+        scripts.mkdir()
+        lib.mkdir(parents=True)
+        Path(scripts, "doclint").write_text("an older gate\n")
+        Path(lib, "agentik_hygiene.py").write_text("an older scan\n")
+        Path(lib, "agentik-tool.conf").write_text("tool_name=agentik-x\nremedy=/x:install-cli\n")
+        self.assertEqual(sync("--check", self.repo)[0], 1)
+        code, out, err = sync(self.repo)
+        self.assertEqual((code, err), (0, ""))
+        rows = Path(scripts, "vendored.sha256").read_text().splitlines()
+        for placed, source, mode in ((Path(scripts, "doclint"), "scripts/doclint", 0o755),
+                                     (Path(lib, "agentik_hygiene.py"), "scripts/hygiene", 0o644)):
+            self.assertEqual(placed.read_bytes(), Path(ROOT, source).read_bytes(), placed.name)
+            self.assertEqual(placed.stat().st_mode & 0o777, mode, placed.name)
+            digest = hashlib.sha256(placed.read_bytes()).hexdigest()
+            self.assertIn("%s  %s" % (digest, placed.relative_to(self.repo).as_posix()), rows)
+        self.assertEqual(verify(self.repo)[0], 0)
+        self.assertEqual(sync("--check", self.repo)[0], 0)
+        Path(lib, "agentik_hygiene.py").write_text("drifted\n")
+        code, out, err = sync("--check", self.repo)
+        self.assertEqual((code, out), (1, "behind plugin/lib/agentik_hygiene.py\n"))
+
+    def test_a_repo_without_the_doc_gate_or_the_hygiene_module_gets_neither(self):
+        # row mr3e-converge R2, R3: absent or a link, nothing is placed or listed
+        code, out, err = sync(self.repo)
+        self.assertEqual((code, err), (0, ""))
+        scripts = Path(self.repo, "scripts")
+        self.assertFalse(Path(scripts, "doclint").exists())
+        os.symlink("elsewhere", str(Path(scripts, "doclint")))
+        code, out, err = sync(self.repo)
+        self.assertEqual((code, err), (0, ""))
+        names = [r.split("  ", 1)[1] for r in Path(scripts, "vendored.sha256").read_text().splitlines()]
+        self.assertNotIn("scripts/doclint", names)
+        self.assertNotIn("plugin/lib/agentik_hygiene.py", names)
+        self.assertEqual(os.readlink(str(Path(scripts, "doclint"))), "elsewhere")
+
 
 PLACED = {"plugin/lib/agentik_install.py": "scripts/agentik_install.py",
           "plugin/lib/agentik_records.py": "scripts/agentik_records.py",  # packet rr2-records-resolver R7

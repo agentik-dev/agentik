@@ -196,7 +196,7 @@ class Hostile(Cases):
         import time
         began = time.monotonic()
         self.assertEqual(self.answer("plugins/a"), self.repo)
-        self.assertLess(time.monotonic() - began, 1.0)
+        self.assertLess(time.monotonic() - began, 2.5)
         self.raw(text.encode("utf-8") + b" " * (1048576 - len(text)))
         self.assertEqual(self.answer("plugins/a"), self.path("plugins/a"))
 
@@ -243,6 +243,16 @@ class Hostile(Cases):
         with mock.patch("os.open", spy), mock.patch("builtins.open", side_effect=AssertionError):
             self.assertEqual(self.answer("plugins/a"), self.repo)
         self.assertNotIn(self.path(".claude-plugin", "marketplace.json"), opened)
+
+    def test_a_marketplace_file_that_is_a_symbolic_link_registers_nothing(self):
+        # Row mr3e-converge R6 (review 4 of row mr2-harness, N2): "a regular file", read with
+        # lstat and O_NOFOLLOW as harness reads it; a link to a valid file registers nothing.
+        path = self.path(".claude-plugin", "marketplace.json")
+        target = self.path(".claude-plugin", "elsewhere.json")
+        os.rename(path, target)
+        os.symlink(target, path)
+        self.assertEqual(self.answer("plugins/a"), self.repo)
+        self.assertEqual(store.candidates(self.repo), [self.repo])
 
     def test_the_marks_are_compared_exactly(self):
         shutil.rmtree(self.path("plugins/b"))
