@@ -139,20 +139,51 @@ def marked_top(cwd, marker, top):
     (`git_top(cwd)`): the nearest ancestor of `cwd` holding the file `marker`, stopping at
     the git top, else the git top; None when `top` is None. A repo with several components
     keeps one marker per component (design/57, R2); a repo with one at its top reads that
-    one, as before."""
+    one, as before.
+
+    The marker rule (hq 2026-12-12-10): a folder holds the marker only where its own
+    listing has the name byte for byte, never by a case-insensitive volume's answer for
+    another case (F1); a folder that is, or lies below, a folder named `decisions` whose
+    parent holds the marker is never a root, so the walk goes on to that parent, and a run
+    from `decisions/archive` meets the ledger it belongs to (F2)."""
     if not top:
         return None
     here = os.path.realpath(cwd)
-    rel = os.path.relpath(here, os.path.realpath(top))
+    real_top = os.path.realpath(top)
+    rel = os.path.relpath(here, real_top)
     if rel == os.curdir or rel == os.pardir or rel.startswith(os.pardir + os.sep):
         return top
-    while True:
-        if os.path.isfile(os.path.join(here, marker)):
-            return here
+    chain = []  # here, then each ancestor below the top
+    while os.path.relpath(here, real_top) != os.curdir:
+        chain.append(here)
         up = os.path.dirname(here)
-        if up == here or os.path.relpath(up, os.path.realpath(top)) == os.curdir:
+        if up == here:
             return top
         here = up
+    for i, folder in enumerate(chain):
+        if holds(folder, marker) and not in_a_ledger_folder(chain[i:], marker):
+            return folder
+    return top
+
+
+LEDGER_NAME = "DECISIONS.md"  # ledger.NAME, the marker of the repo the verbs serve
+LEDGER_FOLDER = "decisions"  # a format-2 ledger's folder beside it (format2.FOLDER)
+
+
+def holds(folder, marker):
+    """True where `folder`'s own listing has the file `marker` by its exact name."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return False
+    return marker in names and os.path.isfile(os.path.join(folder, marker))
+
+
+def in_a_ledger_folder(chain, marker):
+    """True where the first of `chain` (a folder, then its ancestors below the top) is, or
+    lies below, a folder named `decisions` whose parent holds `marker`."""
+    return any(os.path.basename(f) == LEDGER_FOLDER and holds(os.path.dirname(f), marker)
+               for f in chain)
 
 
 # rr4 (hq design/28 §3 items 12, 18): where a repo's records are, from commons' one resolver,
