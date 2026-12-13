@@ -2726,7 +2726,8 @@ def cmd_gate(args) -> int:
             _die("gate status --chain: no chain is named, and $CLAUDE_SESSION_CHAIN names none",
                  2)
         if args.json:                                  # rs2-service-profile R10: reads only
-            print(json.dumps(gate.chain_status(root, name, time.time())), flush=True)
+            print(json.dumps(gate.chain_status(root, name, time.time()), allow_nan=False),
+                  flush=True)
             return 0
         gate.spawn_serve(root)
         print("\n".join(gate.chain_status_lines(root, name, time.time())))

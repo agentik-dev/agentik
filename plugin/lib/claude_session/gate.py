@@ -864,7 +864,8 @@ def chain_status(root, name: str, now, alive=_alive) -> dict:
     """rs2-service-profile R10, `gate status --chain <name> --json`: the chain's open jobs and
     its results of the last 24 hours, as `chain_status_lines` reads them, one object. Each job
     has its id, repo, label and state (`running`, `queued` or `ended`); an ended one its exit
-    code and the time it ended. Reads only."""
+    code and the time it ended. Reads only. A result whose end time is no finite number, or
+    is a bool, is skipped as a cut-short one is, so the object is strict JSON."""
     running = set(_running_ids(root, alive))
     jobs = [{"id": e.get("id"), "repo": e.get("repo"), "label": e.get("label"),
              "state": "running" if e.get("id") in running else "queued"}
@@ -873,12 +874,14 @@ def chain_status(root, name: str, now, alive=_alive) -> dict:
         r = _load(result_path(root, n))
         if r is None or r.get("chain") != name:
             continue
-        ended = r.get("ended")
-        if not isinstance(ended, (int, float)) or ended < now - OLD_LINE:
+        ended = r.get("ended")             # review 1, B2: a finite number, never a bool
+        if (isinstance(ended, bool) or not isinstance(ended, (int, float))
+                or not math.isfinite(ended) or ended < now - OLD_LINE):
             continue
         jobs.append({"id": r.get("id"), "repo": r.get("repo"), "label": r.get("label"),
                      "state": "ended", "exit": r.get("exit"), "ended": ended})
-    return {"chain": name, "jobs": jobs}
+    return {"chain": name, "jobs": [j for j in jobs if not any(
+        isinstance(v, float) and not math.isfinite(v) for v in j.values())]}
 
 
 def withheld(name, value=None) -> bool:
