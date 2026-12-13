@@ -1,10 +1,23 @@
 #!/usr/bin/python3
-"""Print the components a range changed, one per line, and `root` for a path outside them.
+"""Print the components a change selects, one per line, and `root` for a path outside them.
 
-The range is --base..HEAD (default base: the merge base of HEAD with main). A component whose
-tree at HEAD equals its import.lock tree is not printed: its source's own check proved that
-tree. --run runs `make -C <prefix> check` for each printed component in turn and exits with
-the first failure's code; `root` runs nothing here, since the root's Makefile runs its proofs.
+The change is --base..HEAD (default base: the merge base of HEAD with main), with the working
+tree's uncommitted work: a tracked file changed in the index or the working tree, and an
+untracked file that is not ignored. It selects each component it touches and every component
+that depends on one through depends.tsv, to any depth. A change to a root path that decides
+what runs (Makefile, components.tsv, depends.tsv, scripts/, tests/) selects every component;
+any other root path selects none, since the root's own proofs cover it.
+
+A selected component whose lock row is sound (scripts/import --verify), whose tree at HEAD
+equals its import.lock tree and which has no uncommitted work is exempt and not printed: its
+source's own check proved that tree. This exemption is a staging mechanic, until every
+component's row has landed; --no-exempt prints and runs as if no component were exempt.
+
+Lines come in components.tsv's order. --run runs `make -C <prefix> check` for each printed
+component in turn and exits with the first failure's code; `root` runs nothing here, since the
+root's Makefile runs its proofs. --why prints instead one line per component of
+components.tsv: `<name> changed`, `depends on <name>`, `root: <path>`, `exempt: its tree is the
+lock's` or `unchanged`. A bad components.tsv or depends.tsv, or no base, is one line and exit 2.
 """
 
 import argparse

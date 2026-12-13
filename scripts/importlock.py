@@ -1,4 +1,6 @@
-"""What scripts/import and scripts/check-affected share: git, components.tsv and import.lock."""
+"""What scripts/import and scripts/check-affected share: git, components.tsv, depends.tsv and
+import.lock, and whether a lock row is sound: its commit and tree agree, and HEAD's history
+holds that commit's import at its prefix, by git subtree add and pull (lock_fault)."""
 
 import subprocess
 from functools import lru_cache

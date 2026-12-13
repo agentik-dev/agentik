@@ -6,9 +6,12 @@ whose source main is not an ancestor of HEAD is pulled (git subtree pull); else 
 After a change the row of import.lock (name, prefix, source commit, source tree) is
 rewritten and committed by path. One line per row: added, pulled or current, with the commit.
 
---verify checks every row both ways: the locked tree is the locked commit's tree and that
-commit is an ancestor of HEAD; then the prefix's tree equals the locked tree (ok pure) or
-differs (ok history). Anything else is red, and exit 1.
+--verify checks every row's soundness: the locked tree is the locked commit's tree, that
+commit is an ancestor of HEAD, and HEAD's history holds its import, a git subtree add of the
+prefix from it or from a commit it descends from, then a merge of it that changed the prefix
+(git subtree pull); a commit made by hand or an -s ours merge does not pass. Then the prefix's
+tree equals the locked tree (ok pure) or differs (ok history). Anything else is red, and exit 1.
+--verify reads no source.
 
 Refusals, all before any change (one line, exit 2): a dirty tree; nested prefixes; a source
 that is missing, not a repository's top, off main or dirty; a source whose main does not
