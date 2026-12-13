@@ -1,0 +1,1 @@
+- 19. Design 53's ledger changes for the service session, this ledger's two (drafts 17 and 18): Accept both (2026-12-12; the owner, in the hq session 2026-12-12-5: 19 accept)

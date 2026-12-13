@@ -1,0 +1,198 @@
+#!/bin/sh
+# install-door: place the agentik front door at DEST from SRC only where no
+# door or an older one is there (packet DW1R; the suite's install module's
+# rule). This repo's own script, not vendored.
+#
+#   install-door SRC DEST
+#
+# Nothing at DEST: written. DEST a link, or there and no regular file (a
+# FIFO, a device, a folder), never opened: left alone. A file's first VERSION=
+# line, in DEST or in SRC, not three numbers with dots between (a prerelease
+# included): left alone. SRC newer, number by number: written. Equal or newer
+# at DEST: kept, byte for byte. Written or kept prints nothing; left alone
+# prints one stdout line. Exit 0 for each; 1, with one stderr line, when SRC
+# cannot be read, the write fails, DEST is a file that cannot be read, or
+# DEST is kept and cannot be run (RL4 R3); 2 for usage. The write copies SRC
+# at 0755 to a temp file beside DEST, then moves it over DEST with one mv -f,
+# under a lock beside DEST, so runs at once end with the highest door.
+
+[ $# -eq 2 ] || { printf '%s\n' "usage: install-door SRC DEST" >&2; exit 2; }
+src=$1
+door=$2
+# A relative DEST is taken as ./DEST, so mv, rm and install read no name of
+# the script's as an option; the lines name DEST as given.
+case $door in /*) dest=$door ;; *) dest=./$door ;; esac
+
+if [ ! -f "$src" ] || [ ! -r "$src" ]; then
+	printf '%s\n' "install-door: cannot read $src" >&2
+	exit 1
+fi
+
+# version FILE: the value of FILE's first VERSION= line, or none.
+version() {
+	v=$(awk '/^VERSION=/ { print "=" substr($0, 9); exit }' "$1" 2>/dev/null)
+	case $v in
+	=*) printf '%s\n' "${v#=}" ;;
+	*) printf '%s\n' none ;;
+	esac
+}
+
+# numbered V: V is three numbers with dots between.
+numbered() {
+	printf '%s\n' "$1" | awk '/^[0-9]+\.[0-9]+\.[0-9]+$/ { ok++ } END { exit !(ok == 1 && NR == 1) }'
+}
+
+# above A B: A is above B, compared number by number, each as an integer of
+# any length: leading zeros dropped, the longer above, else the later string
+# (RL4 R2; floating point read two numbers past 2^53 as equal).
+above() {
+	LC_ALL=C awk -v a="$1" -v b="$2" 'BEGIN {
+		split(a, x, "."); split(b, y, ".")
+		for (i = 1; i <= 3; i++) {
+			p = "" x[i]; q = "" y[i]
+			sub(/^0+/, "", p); sub(/^0+/, "", q)
+			if (length(p) != length(q)) exit !(length(p) > length(q))
+			if (p != q) exit !(p > q)
+		}
+		exit 1
+	}'
+}
+
+# The lock (RL4 R1): a run that would write takes it, then decides again and
+# writes under it, so runs at once end with the highest door. It is a link
+# beside DEST whose target is the holder's pid and that process's start,
+# PID@START, made by ln -s, so it is there with its holder named or not at
+# all. A waiter takes it only when no process with that pid and start lives:
+# the holder is dead, or its pid was used again. A live holder keeps it
+# however long it stalls, stopped or asleep (review 1's F1). One waiter at a
+# time, through mkdir of the take folder, itself taken when over a minute
+# old.
+lock=$dest.install-door.lock
+takes=$dest.install-door.take
+held=
+me=
+
+# born PID: when PID started, as ps's lstart in UTC and the C locale, so
+# every run reads one string, its blanks dashes (Thu-Dec-3-13:34:55-2026);
+# nothing when PID is no process.
+born() {
+	b=$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2>/dev/null) || return 0
+	# Unquoted, echo joins the words with one blank: lstart holds no glob.
+	echo $b | tr ' ' -
+}
+
+# gone HOLDER: HOLDER, a lock's PID@START, names no living process: no
+# process has that pid, or it started at another time; anything else in
+# the link names no holder.
+gone() {
+	case $1 in [0-9]*@?*) ;; *) return 0 ;; esac
+	pid=${1%%@*}
+	case $pid in *[!0-9]*) return 0 ;; esac
+	[ "$(born "$pid")" != "${1#*@}" ]
+}
+
+# aged PATH: PATH, never followed, was last changed over a minute ago; the
+# take folder only, never the lock.
+aged() {
+	[ -n "$(find "$1" -prune -mmin +1 2>/dev/null)" ]
+}
+
+# take: hold the lock; fails when none can be made beside DEST.
+take() {
+	miss=0
+	waits=0
+	me=$$@$(born $$)
+	until ln -s "$me" "$lock" 2>/dev/null; do
+		if [ ! -L "$lock" ]; then
+			# No lock and none made: the folder takes no write, or a
+			# holder let go between the two; five in a row is the first.
+			miss=$((miss + 1))
+			[ "$miss" -lt 5 ] || return 1
+			continue
+		fi
+		miss=0
+		# A live holder lets go within milliseconds: the holder is
+		# looked at on every tenth wait, since ps costs as much.
+		waits=$((waits + 1))
+		holder=
+		[ $((waits % 10)) -ne 0 ] || holder=$(readlink "$lock" 2>/dev/null) || holder=-
+		if [ -n "$holder" ] && gone "$holder"; then
+			if mkdir "$takes" 2>/dev/null; then
+				[ "$(readlink "$lock" 2>/dev/null)" != "$holder" ] || rm -f "$lock"
+				rmdir "$takes" 2>/dev/null
+				continue
+			fi
+			! aged "$takes" || rmdir "$takes" 2>/dev/null
+		fi
+		sleep 0.01 2>/dev/null || sleep 1
+	done
+	held=1
+}
+
+# A signal or any exit removes the temp file this run wrote and lets the lock
+# go (RL4 R4): HUP, INT and TERM exit 128 plus their number, through the EXIT
+# trap.
+tmp=
+clean() {
+	[ -z "$tmp" ] || rm -f "$tmp" 2>/dev/null
+	[ -z "$held" ] || [ "$(readlink "$lock" 2>/dev/null)" != "$me" ] || rm -f "$lock" 2>/dev/null
+}
+trap clean EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# write: under the lock, copy SRC to a temp file and move it over DEST; not
+# yet under it, take it and decide again (place).
+write() {
+	if [ -z "$held" ]; then
+		take || cannot
+		place
+	fi
+	tmp=$dest.install-door.$$
+	if install -m 0755 "$src" "$tmp" 2>/dev/null && mv -f "$tmp" "$dest" 2>/dev/null; then
+		exit 0
+	fi
+	rm -f "$tmp" 2>/dev/null
+	cannot
+}
+
+cannot() {
+	printf '%s\n' "install-door: cannot write $door" >&2
+	exit 1
+}
+
+# place: decide what DEST gets, and do it; it always exits.
+place() {
+	if [ -L "$dest" ]; then
+		printf '%s\n' "the door $door is a link; left alone"
+		exit 0
+	fi
+	[ -e "$dest" ] || write
+	# Only a regular file is read: a FIFO or a device would block awk's open.
+	# One this user cannot read (mode 0000) is said, never taken for no version
+	# (RL4 R3).
+	theirs=none
+	if [ -f "$dest" ]; then
+		if [ ! -r "$dest" ]; then
+			printf '%s\n' "install-door: cannot read the door $door; left alone" >&2
+			exit 1
+		fi
+		theirs=$(version "$dest")
+	fi
+	ours=$(version "$src")
+	if ! numbered "$theirs" || ! numbered "$ours"; then
+		printf '%s\n' "the door $door has no version to compare ($theirs there, $ours here); left alone"
+		exit 0
+	fi
+	above "$ours" "$theirs" && write
+	# Kept, equal or newer: one this user cannot run is said, never left with
+	# exit 0 (RL4 R3; root reads a 0000 door).
+	if [ ! -x "$dest" ]; then
+		printf '%s\n' "install-door: the door $door ($theirs) cannot be run; left alone" >&2
+		exit 1
+	fi
+	exit 0
+}
+
+place
