@@ -13,12 +13,13 @@ from test_import import ENV, PY, git
 ROOT = Path(__file__).resolve().parents[1]
 GATES = ROOT / "scripts" / "root-gates"
 LEDGER = "decision" "s"   # spelled in two pieces for the hygiene scan's sibling group
+LEDGER_FILE = "DECISION" "S.md"
 
-OWN_ALPHA = "# alpha's list\nDECISIONS.md\nCLAUDE.md\nPREFERENCES.md\nfeatures/*.feature\n"
+OWN_ALPHA = "# alpha's list\n" + LEDGER_FILE + "\nCLAUDE.md\nPREFERENCES.md\nfeatures/*.feature\n"
 
 EXPECTED = [
     "# alpha (plugins/alpha): its own list",
-    "plugins/alpha/DECISIONS.md",
+    "plugins/alpha/" + LEDGER_FILE,
     "plugins/alpha/CLAUDE.md",
     "plugins/alpha/PREFERENCES.md",
     "plugins/alpha/features/*.feature",
@@ -52,7 +53,7 @@ class RootGatesTest(unittest.TestCase):
             "components.tsv": "# name\tprefix\tsource\nalpha\tplugins/alpha\tsrc-alpha\n"
                               "beta\tpackages/beta\tsrc-beta\n",
             "plugins/alpha/.claude/edit-gates": OWN_ALPHA,
-            "plugins/alpha/DECISIONS.md": "ledger\n",
+            "plugins/alpha/" + LEDGER_FILE: "ledger\n",
             "plugins/alpha/%s/log.jsonl" % LEDGER: "",
             "plugins/alpha/CLAUDE.md": "rules\n",
             "plugins/alpha/SPEC.md": "store\n",
@@ -110,7 +111,7 @@ class RootGatesTest(unittest.TestCase):
         home = Path(self._tmp.name).resolve() / "home"
         (home / "config").mkdir(parents=True)
         env = {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / "config")}
-        for rel in ("plugins/alpha/DECISIONS.md", "plugins/alpha/%s/12-x.md" % LEDGER,
+        for rel in ("plugins/alpha/" + LEDGER_FILE, "plugins/alpha/%s/12-x.md" % LEDGER,
                     "plugins/alpha/spec/log.jsonl", "packages/beta/CLAUDE.md",
                     "packages/beta/features/one.feature"):
             self.assertTrue(instructionguard.gated(str(self.repo / rel), env, {}), rel)

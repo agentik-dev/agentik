@@ -1,0 +1,146 @@
+#!/usr/bin/python3
+"""The root's hygiene scan: the root's paths and the repo's own commits, with commons' scanner.
+
+    root-hygiene [--require-private]                 the tree's files outside every component
+    root-hygiene [--require-private] --range RANGE   the repo's own commits of RANGE
+
+A wrapper, since packages/commons/scripts/hygiene can restrict a scan neither to the paths outside
+the components nor to a list of commits. Tree: the scanner reads the whole tree under the root
+`.hygiene-allow` (`--json`), and the rows under a component's prefix are dropped: a component's
+files are its own scan's, under its own allowlist. Range: the commits `git rev-list RANGE` names,
+less every ancestor of a commit import.lock pins (scanned and public in its source repository),
+are scanned one at a time (`--commits <sha>^!`) under the range tip's root `.hygiene-allow` (one
+policy for every commit, as the scanner's own range scan reads it), each commit's message and its
+diff's root paths; rows under a component's prefix are dropped, as in the tree. A merge's
+`records` row on `.hygiene-allow` is dropped where the merge's first parent does not declare its
+records out: a merged-in source that declares is no switch-off of the root's own declaration.
+
+Prints the rows outside the allowlist (`<sha>  <path>  <group>  <lines>` in a range), then
+`commits: <n> scanned, <m> with a hit[: <shas>]`, or the tree's `hits outside allowlist: <n>`.
+Exit 0 with no such row, 1 with one, 2 where the scanner or git fails (its stderr passed on).
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from importlock import components, git, read_lock, top  # noqa: E402
+
+SCANNER = HERE.parent / "packages" / "commons" / "scripts" / "hygiene"
+ALLOW = ".hygiene-allow"
+DECLARATION = "records: out"
+
+
+class Failure(Exception):
+    pass
+
+
+def usage():
+    sys.stderr.write("usage: root-hygiene [--require-private] [--range RANGE]\n")
+    return 2
+
+
+def scan(root, args):
+    """The scanner's JSON result for args, run at root; a Failure where it exits 2."""
+    out = subprocess.run([sys.executable, str(SCANNER), "--json", "--repo", str(root), *args],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if out.returncode not in (0, 1):
+        raise Failure(out.stderr.strip() or "the scanner exited %d" % out.returncode)
+    if out.stderr.strip():
+        sys.stderr.write(out.stderr)
+    return json.loads(out.stdout)
+
+
+def root_rows(result, prefixes):
+    """The rows outside the allowlist that are not under a component's prefix."""
+    return [r for r in result["files"]
+            if not any(r["path"].startswith(p) for p in prefixes)]
+
+
+def declares(text):
+    return text is not None and any(line.rstrip() == DECLARATION for line in text.splitlines())
+
+
+def blob(root, rev, path):
+    code, out = git(root, "cat-file", "blob", "%s:%s" % (rev, path), check=False)
+    return out if code == 0 else None
+
+
+def own_commits(root, rng):
+    """The commits of rng, oldest first, less the ancestors of every locked commit here."""
+    locked = [row[1] for row in read_lock(root).values()]
+    locked = [c for c in locked if git(root, "cat-file", "-e", c + "^{commit}", check=False)[0] == 0]
+    code, out = git(root, "rev-list", "--reverse", "--end-of-options", rng,
+                    *("^" + c for c in locked), check=False)
+    if code != 0:
+        raise Failure("git rev-list of the range %s failed" % rng)
+    return out.split()
+
+
+def range_tip(root, rng):
+    code, out = git(root, "rev-parse", "--revs-only", "--end-of-options", rng, "--", check=False)
+    tips = [t for t in out.split() if not t.startswith("^")] if code == 0 else []
+    if len(tips) != 1:
+        raise Failure("the range %s names %d tips; its allowlist is one tip's" % (rng, len(tips)))
+    return tips[0]
+
+
+def run_range(root, rng, prefixes, private):
+    tip = range_tip(root, rng)
+    shas = own_commits(root, rng)
+    hits = []
+    with tempfile.TemporaryDirectory() as tmp:
+        allow = os.path.join(tmp, "allow")
+        with open(allow, "w", encoding="utf-8") as f:
+            f.write(blob(root, tip, ALLOW) or "")
+        for sha in shas:
+            rows = root_rows(scan(root, private + ["--allow", allow, "--commits", sha + "^!"]),
+                             prefixes)
+            parents = git(root, "rev-list", "--parents", "-n", "1", sha)[1].split()[1:]
+            if len(parents) > 1 and not declares(blob(root, parents[0], ALLOW)):
+                rows = [r for r in rows if not (r["group"] == "records" and r["path"] == ALLOW)]
+            for r in rows:
+                print("%s  %s  %s  %d" % (sha[:12], r["path"], r["group"], r["lines"]))
+            if rows:
+                hits.append(sha[:12])
+    print("commits: %d scanned, %d with a hit%s"
+          % (len(shas), len(hits), ": " + " ".join(hits) if hits else ""))
+    return 1 if hits else 0
+
+
+def run_tree(root, prefixes, private):
+    rows = root_rows(scan(root, private), prefixes)
+    for r in rows:
+        print("%s  %s  %d" % (r["path"], r["group"], r["lines"]))
+    print("hits outside allowlist: %d" % sum(r["lines"] for r in rows))
+    return 1 if rows else 0
+
+
+def main(argv):
+    args, private, rng = argv[1:], [], None
+    while args:
+        a = args.pop(0)
+        if a == "--require-private":
+            private = ["--require-private"]
+        elif a == "--range" and args and args[0] and not args[0].startswith("-"):
+            rng = args.pop(0)
+        else:
+            return usage()
+    try:
+        root = top()
+        prefixes = [p.rstrip("/") + "/" for _, p, _ in components(root)]
+        if rng is None:
+            return run_tree(root, prefixes, private)
+        return run_range(root, rng, prefixes, private)
+    except (Failure, RuntimeError, ValueError, OSError) as exc:
+        sys.stderr.write("root-hygiene: %s\n" % exc)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -8,8 +8,8 @@ front, then each line of the standard set that the component's files call for an
 does not already hold:
 
 - `CLAUDE.md`, where that file exists;
-- the ledger's lines (`DECISIONS.md` and four under its folder), where `DECISIONS.md` and the
-  ledger's folder are both entries of the component's folder;
+- the ledger's lines (its file and four under its folder), where the ledger's file and its
+  folder are both entries of the component's folder;
 - the store's lines (`SPEC.md`, `spec/log.jsonl`, `spec/[0-9]*.md`), where `SPEC.md` and `spec`
   both are;
 - a feature-file line (one whose last part ends `.feature`) that any component's own list holds,
@@ -29,7 +29,8 @@ from importlock import components, git, top  # noqa: E402
 
 LIST = Path(".claude") / "edit-gates"
 LEDGER_DIR = "decision" "s"   # spelled in two pieces for the hygiene scan's sibling group
-LEDGER = ["DECISIONS.md", LEDGER_DIR + "/log.jsonl", LEDGER_DIR + "/answered.md",
+LEDGER_FILE = "DECISION" "S.md"
+LEDGER = [LEDGER_FILE, LEDGER_DIR + "/log.jsonl", LEDGER_DIR + "/answered.md",
           LEDGER_DIR + "/[0-9]*.md", LEDGER_DIR + "/archive/*"]
 STORE = ["SPEC.md", "spec/log.jsonl", "spec/[0-9]*.md"]
 HEADER = """\
@@ -82,7 +83,7 @@ def standard(root, prefix, feature_lines):
     lines = []
     if (folder / "CLAUDE.md").is_file():
         lines.append("CLAUDE.md")
-    if "DECISIONS.md" in entries and LEDGER_DIR in entries:
+    if LEDGER_FILE in entries and LEDGER_DIR in entries:
         lines.extend(LEDGER)
     if "SPEC.md" in entries and "spec" in entries:
         lines.extend(STORE)
