@@ -23,7 +23,30 @@ def state_sources_path(env):
 
 
 def _is_git_checkout(path):
-    return isinstance(path, str) and bool(path) and os.path.isdir(path) and os.path.exists(os.path.join(path, ".git"))
+    """A folder of a git work tree: a clone's top, or a component's folder inside one."""
+    return isinstance(path, str) and bool(path) and os.path.isdir(path) and find_git_top(path) is not None
+
+
+def _component_folder(top, names):
+    """The folder `<top>/<prefix>` of the first `components.tsv` row whose name or source is in
+    `names`, or None where the repo has no such file or row."""
+    try:
+        with open(os.path.join(top, "components.tsv"), encoding="utf-8") as fh:
+            rows = fh.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    for raw in rows:
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        cols = raw.split("\t")
+        if len(cols) < 2 or not cols[1].strip():
+            continue
+        if cols[0].strip() in names or (len(cols) > 2 and cols[2].strip() in names):
+            prefix = cols[1].strip()
+            if os.path.isabs(prefix) or ".." in prefix.split("/"):
+                return None
+            return os.path.abspath(os.path.join(top, prefix))
+    return None
 
 
 def _is_harness_checkout(path):
@@ -68,7 +91,8 @@ def _expand_path(raw, home):
 
 
 def detect_checkouts(lib, env, cwd=None):
-    """Detect local `agentik-harness` and sibling `agentik-observer` git checkouts."""
+    """Detect local `agentik-harness` and `agentik-observer` git checkouts: two clones side by
+    side, or two folders of one repository that `components.tsv` names."""
     home = env.get("HOME") or ""
     harness_root = None
     if lib and not agentik_install.is_frozen(lib):
@@ -79,6 +103,10 @@ def detect_checkouts(lib, env, cwd=None):
         top = find_git_top(cwd)
         if top and _is_harness_checkout(top):
             harness_root = os.path.abspath(top)
+        elif top:
+            comp = _component_folder(top, ("harness", "agentik-harness"))
+            if comp and _is_harness_checkout(comp):
+                harness_root = comp
     if harness_root is None and home:
         launcher = os.path.join(home, ".local", "bin", "agentik-harness")
         kept = agentik_install.checkout_of(lib, env, launcher) if lib else None
@@ -86,15 +114,24 @@ def detect_checkouts(lib, env, cwd=None):
             harness_root = os.path.abspath(kept)
 
     observer_root = None
+    observer_names = ("observer", "agentik-observer")
     if harness_root:
         sibling = os.path.join(os.path.dirname(harness_root), "agentik-observer")
         if _is_observer_checkout(sibling):
             observer_root = os.path.abspath(sibling)
+        else:
+            top = find_git_top(harness_root)
+            comp = _component_folder(top, observer_names) if top else None
+            if comp and _is_observer_checkout(comp):
+                observer_root = comp
     if observer_root is None and cwd:
         top = find_git_top(cwd)
         if top:
+            comp = _component_folder(top, observer_names)
             if os.path.basename(os.path.normpath(top)) == "agentik-observer" and _is_observer_checkout(top):
                 observer_root = os.path.abspath(top)
+            elif comp and _is_observer_checkout(comp):
+                observer_root = comp
             else:
                 sibling = os.path.join(os.path.dirname(top), "agentik-observer")
                 if _is_observer_checkout(sibling):
