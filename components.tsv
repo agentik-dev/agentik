@@ -1,0 +1,13 @@
+# name	prefix	source
+commons	packages/commons	agentik-commons
+runner	packages/agentik_runner	agentik-runner
+session	plugins/session	agentik-session
+relay	plugins/relay	agentik-relay
+decisions	plugins/decisions	agentik-decisions
+spec	plugins/spec	agentik-spec
+agents	plugins/agents	agentik-agents
+consult	plugins/consult	agentik-consult
+observer	plugins/observer	agentik-observer
+harness	plugins/harness	agentik-harness
+respeak	plugins/respeak	agentik-respeak
+site	docs	agentik-site
