@@ -1,0 +1,31 @@
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R1.1","key":"loans","revision":1,"statements":["counter-app/1.1"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R1.2","key":"loans","revision":1,"statements":["counter-app/1.2"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R1.3","key":"loans","revision":1,"statements":["counter-app/1.3"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R1.4","key":"loans","revision":1,"statements":["counter-app/1.4"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R1.5","key":"loans","revision":1,"statements":["counter-app/1.5"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R2.1","key":"loans","revision":1,"statements":["counter-app/2.1"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R2.2","key":"loans","revision":1,"statements":["counter-app/2.1","till-service/1.1"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R2.3","key":"loans","revision":1,"statements":["counter-app/2.2"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R2.4","key":"loans","revision":1,"statements":["counter-app/2.3"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R2.5","key":"loans","revision":1,"statements":["counter-app/2.4"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R3.1","key":"loans","revision":1,"statements":["counter-app/3.1"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R3.2","key":"loans","revision":1,"statements":["counter-app/3.2"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R3.3","key":"loans","revision":1,"statements":["counter-app/3.2","till-service/2.1","till-service/2.2"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R3.4","key":"loans","revision":1,"statements":["counter-app/3.3","till-service/2.2"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R3.5","key":"loans","proposal":"P1","revision":1}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R3.6","key":"loans","revision":1,"statements":["counter-app/3.4"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R4.1","key":"loans","revision":1,"statements":["till-service/1.2"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R4.2","key":"loans","revision":1,"statements":["till-service/1.3","counter-app/1.4"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R4.3","key":"loans","revision":1,"statements":["till-service/1.4"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R4.4","key":"loans","revision":1,"statements":["till-service/1.5"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R5.1","key":"loans","revision":1,"statements":["till-service/3.1"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R5.2","key":"loans","revision":1,"statements":["till-service/3.2"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R5.3","key":"loans","revision":1,"statements":["till-service/3.3"]}
+{"date":"2026-12-01","deferred":"the staff screen waits for the kiosk's layout","format":"agentik.spec-allocation/1","id":"R6.1","key":"loans","revision":1}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R6.2","key":"loans","proposal":"P2","revision":1}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"Q1","key":"loans","revision":1,"statements":["counter-app/1.1","counter-app/1.5"]}
+{"date":"2026-12-03","format":"agentik.spec-allocation/1","id":"R1.4","key":"loans","revision":2,"statements":["counter-app/1.4","counter-app/5.1"]}
+{"date":"2026-12-03","format":"agentik.spec-allocation/1","id":"R5.2","key":"loans","revision":2,"statements":["till-service/3.2","till-service/3.4"]}
+{"date":"2026-12-03","format":"agentik.spec-allocation/1","id":"Q2","key":"loans","revision":2,"statements":["till-service/3.1"]}
+{"date":"2026-12-03","format":"agentik.spec-allocation/1","id":"R3.5","key":"loans","revision":2,"statements":["counter-app/4.1","counter-app/4.2"]}
+{"date":"2026-12-03","deferred":"the staff screen waits for the kiosk's layout","format":"agentik.spec-allocation/1","id":"R6.2","key":"loans","revision":2}

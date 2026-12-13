@@ -1,0 +1,41 @@
+# The hygiene allowlist (scripts/hygiene): <path-glob>: <group>[,<group>]  # why
+# One row per file, each with its reason; no row allows a private name.
+
+# This repo's working records are held outside the clone.
+records: out
+
+LICENSE: person  # the copyright line keeps the owner's name
+plugin/.claude-plugin/plugin.json: person  # the author field keeps the owner's name
+.claude/edit-gates: sibling  # the ledger tool's gated paths, written by its init
+.gitattributes: sibling  # the log's merge line, written by the ledger tool's init
+CLAUDE.md: sibling  # the block the ledger tool renders names the tool
+DECISIONS.md: sibling  # the ledger's generated view names the tool
+decisions/*: sibling  # the ledger's log and its ADR files
+decisions/proposed/*: sibling  # draft ADRs
+Makefile: sibling  # the ledger target runs the ledger tool's render --check
+scripts/doclint: renamed  # not vendored in r1, byte-identical across the repos
+.hygiene-allow: sibling  # this file names the ledger tool's paths
+plugin/lib/spec/store.py: sibling  # an earlier commit of this file held the ledger folder's name in one constant, for a refusal of the first propose that has left
+plugin/lib/spec/allocation.py: sibling  # an earlier commit of this file named, in one constant that has left, the ledger tool's command that prints the rows file
+tests/test_s6_rows_surface.py: sibling  # the tests hold the ledger tool's command that prints the rows file in the page and the help
+tests/test_fx3_propose_beside_ledger.py: sibling  # the tests make the ledger tool's folder at a checkout's top, to show that a first propose opens nothing in it
+plugin/lib/spec/adopt.py: sibling  # the export's schema string, which adopt checks, and the ledger tool's command that writes the export
+plugin/lib/spec/cli.py: sibling  # adopt's help names the ledger tool's command that writes the export, and allocation's help the one that prints the rows file
+docs/spec-allocation.md: sibling  # the allocation page names the ledger tool's command that prints the rows file, and the pipe from it to the check
+docs/spec-adopt.md: sibling  # the adopt page names the export's schema and the ledger tool's command that writes it
+tests/fixtures/export-nine-adrs.json: sibling  # a fixture export carries the export's schema string
+tests/fixtures/export-one-milestone.json: sibling  # a fixture export carries the export's schema string
+tests/fixtures/export-converted-prose.json: sibling  # a fixture export carries the export's schema string
+tests/test_sb3_adopt.py: sibling  # the tests write exports with the schema string and read adopt's refusal that names it
+tests/test_sb3_carried.py: sibling  # the carried tests write exports with the schema string
+tests/test_fx2_adopt_converted_prose.py: sibling  # the tests write an export with the schema string
+tests/sb2_fixture.py: sibling  # an earlier commit of this file named the ledger's generated view in a list of files a test guards
+plugin/lib/spec/vocab.py: sibling  # the two environment variables that switch the vocabulary search off, as the ledger tool names them
+docs/spec-convert.md: sibling  # the conversion's page names the ledger tool's verb that drafts an ADR, at the step where the session stops
+plugin/skills/convert/SKILL.md: sibling  # the convert skill's allowed tools and its fourth step name the ledger tool's command
+tests/test_s5a_convert_page.py: sibling  # the test holds the ledger tool's command in the page against the page's text
+tests/test_s5a_convert_skill.py: sibling  # the test holds the skill's allowed tools, the ledger tool's command among them
+plugin/skills/author/SKILL.md: sibling  # the author skill names the plain-language skill it renders its questions through
+tests/test_s5b_author_skill.py: sibling  # the test holds the sentence of the skill that names the plain-language skill
+plugin/skills/merge/SKILL.md: sibling  # the merge skill names the plain-language skill it renders its batch through
+tests/test_s5c_merge_skill.py: sibling  # the test holds the sentence of the skill that names the plain-language skill

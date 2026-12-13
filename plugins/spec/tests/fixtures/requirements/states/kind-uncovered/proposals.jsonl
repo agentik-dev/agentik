@@ -1,0 +1,1 @@
+{"against":["R1.3"],"date":"2026-12-01","format":"agentik.spec-proposal/1","from":"a row","id":"P1","key":"bakery","kind":"uncovered","proposed":"When an order is paid, the shop shall print a ticket for the bakers within 5 seconds.","reason":"The uncovered reads two ways.","revision":1}

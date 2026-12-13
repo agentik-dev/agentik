@@ -1,0 +1,2 @@
+{"against":["R1.1","R1.3"],"date":"2026-12-01","format":"agentik.spec-proposal/1","from":"a row","id":"P1","key":"bakery","kind":"question","proposed":null,"reason":"The question reads two ways.","revision":1}
+{"against":["R2.1"],"date":"2026-12-01","format":"agentik.spec-proposal/1","from":"a row","id":"P2","key":"bakery","kind":"diverged","proposed":null,"reason":"The diverged reads two ways.","revision":1}

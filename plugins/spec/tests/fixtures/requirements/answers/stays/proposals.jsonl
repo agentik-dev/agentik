@@ -1,0 +1,2 @@
+{"against":["R1.2"],"date":"2026-12-01","format":"agentik.spec-proposal/1","from":"conversion","id":"P1","key":"kiln","kind":"question","proposed":null,"reason":"R1.2 does not say whether the alert waits 30 minutes from the program's planned end or from its last segment.","revision":1}
+{"closed":"answered","date":"2026-12-02","format":"agentik.spec-proposal/1","id":"P1","key":"kiln","revision":2,"text":"The alert waits 30 minutes from the program's planned end."}

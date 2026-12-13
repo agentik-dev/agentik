@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentik-spec"
+# The version has one place, plugin/.claude-plugin/plugin.json, which `make stamp` sets;
+# the package reads it there, and an installed wheel reads its own metadata, built from it.
+dynamic = ["version"]
+description = "Checks a product requirements file (requirements/1), takes each ready revision in, and follows every requirement to the behaviour statements and tests that prove it."
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+agentik-spec = "spec.cli:main"
+
+# The wheel holds the vendored modules beside the code, and the data file the writer reads; its
+# version is the build's, read from plugin.json, and the package falls back on it at run time.
+[tool.setuptools]
+package-dir = {"" = "plugin/lib"}
+packages = ["spec", "agentik_term"]
+py-modules = ["agentik_install", "agentik_records", "reqlint"]
+
+[tool.setuptools.package-data]
+agentik_term = ["messages.md"]
+
+[tool.setuptools.dynamic]
+version = {attr = "spec.__version__"}

@@ -1,0 +1,5 @@
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R1.1","key":"kiln","revision":1,"statements":["kiln-app/1.1"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R1.3","key":"kiln","revision":1,"statements":["kiln-app/1.3"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R2.1","key":"kiln","revision":1,"statements":["kiln-app/2.1"]}
+{"date":"2026-12-01","format":"agentik.spec-allocation/1","id":"R1.2","key":"kiln","proposal":"P1","revision":1}
+{"date":"2026-12-03","format":"agentik.spec-allocation/1","id":"R1.2","key":"kiln","revision":2,"statements":["kiln-app/1.2"]}

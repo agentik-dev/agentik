@@ -1,0 +1,59 @@
+#!/bin/sh
+# A plugin's own launcher (hq design/04 §2), canonical in agentik-commons: scripts/sync places it at
+# plugin/bin/agentik-<tool>, byte-identical in every tool, under vendored.sha256. It runs the runner
+# in the plugin's lib/ under the one interpreter a fresh Mac and this one share, and takes the
+# tool's names from lib/agentik-tool.conf, read with no fork and never executed. With no Python, no
+# conf or no runner a hook exits 0, SessionStart says so in a systemMessage, other verbs exit 3
+# (GUIDE §10): Python's "can't open file" exits 2, and exit 2 from a PreToolUse hook would deny
+# every tool call.
+root=${0%/*}/..
+who=${0##*/}
+refuse() {   # the reason, then this launcher's own arguments
+    why=$1
+    if [ "$2" != hook ]; then echo "$who: $why" >&2; exit 3; fi
+    msg="$who: $why; its hooks do nothing"   # a JSON string, with no fork: a hook may have no PATH
+    case $msg in *[\\\"[:cntrl:]]*) msg="a plugin launcher: its lib/agentik-tool.conf names what a JSON string cannot hold; its hooks do nothing" ;; esac
+    [ "$3" != SessionStart ] || printf '{"systemMessage": "%s"}\n' "$msg"
+    exit 0
+}
+conf=$root/lib/agentik-tool.conf
+[ -f "$conf" ] && [ -r "$conf" ] || refuse "no names in this plugin, at lib/agentik-tool.conf" "$@"
+tool= runner=
+# Whole lines, the last one read with no final newline too; whitespace or a CR at either end
+# refuses, as names() in agentik_install.py does.
+while IFS= read -r line || [ -n "$line" ]; do
+    case $line in
+        [[:space:]]* | *[[:space:]]) refuse "whitespace or a CR around a line of lib/agentik-tool.conf" "$@" ;;
+        tool_name=*) tool=${line#*=} ;;
+        runner=*) runner=${line#*=} ;;
+    esac
+done < "$conf"
+who=${tool:-$who}
+[ -n "$runner" ] && [ -f "$root/lib/$runner" ] && [ -r "$root/lib/$runner" ] || refuse "no runner in this plugin, at lib/$runner" "$@"
+py=${AGENTIK_PYTHON:-/usr/bin/python3}; [ -f "$py" ] && [ -x "$py" ] || py=$(command -v python3) || refuse "no python3, at /usr/bin/python3 or on PATH" "$@"
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/agentik/pycache
+# /usr/bin/python3 adds SDKROOT and LC_CTYPE where unset, and adds to CPATH, LIBRARY_PATH and
+# MANPATH even where set. Record what this shell saw, as the launcher install-cli writes does:
+# the tool restores it first thing (restore_parent_env), so what it spawns sees the parent's.
+for v in SDKROOT CPATH LIBRARY_PATH MANPATH LC_CTYPE; do
+    unset "AGENTIK_PARENT_$v"
+    eval "[ -z \"\${$v+x}\" ] || export AGENTIK_PARENT_$v=\"\$$v\""
+done
+export AGENTIK_PARENT_ENV=1
+# The word this was started with, for the command a line prints (commons GUIDE §10); a word the
+# root setup handed on is kept.
+[ -n "${AGENTIK_ARGV0-}" ] || AGENTIK_ARGV0=$0
+export AGENTIK_ARGV0
+# Any other interpreter may be no Python at all, and exit 2 on these flags where a hook's 2 is a
+# block, so this shell stays to read its exit. From what cannot print from Python, a hook's 2, 126
+# or 127 exits 0: nothing started, and what that costs is this tool's own PreToolUse block, as
+# with no Python; a hook's 1 is no block, and stands. A verb's failure exits 3. A real Python's
+# exit stands. Apple's is execed: with the runner tested above, it reaches the runner or exits 1.
+if [ "$py" != /usr/bin/python3 ]; then
+    "$py" -I -X pycache_prefix="$cache" "$root/lib/$runner" "$@"; rc=$?
+    if [ "$rc" != 0 ] && { [ "$1" != hook ] || [ "$rc" = 2 ] || [ "$rc" = 126 ] || [ "$rc" = 127 ]; }; then
+        [ "$("$py" -I -c 'print("python")' 2>/dev/null </dev/null)" = python ] || refuse "no python3 that starts: AGENTIK_PYTHON or PATH's is none" "$@"
+    fi
+    exit "$rc"
+fi
+exec "$py" -I -X pycache_prefix="$cache" "$root/lib/$runner" "$@"

@@ -1,0 +1,154 @@
+{
+  "schema": "agentik.decisions.statements-export/1",
+  "tags": {
+    "tag-adr": "adr",
+    "tag-reverses": "reverses-adr",
+    "tag-milestone": "milestone",
+    "tag-pending": "pending",
+    "tag-manual": "manual"
+  },
+  "next": 2,
+  "adrs": [
+    {
+      "adr": 1,
+      "title": "The command line",
+      "area": "Interface",
+      "date": "2026-02-01",
+      "source": "the maintainer, in review",
+      "status": "accepted",
+      "digest": "sha256:d91be63057fdc5b9c7665aa9849c708d6ea7e959c4061e62dd77fe9e6dc3e991",
+      "proof": null,
+      "supersedes": [],
+      "superseded_by": null,
+      "prose": false,
+      "statements": [
+        {
+          "id": "1.1",
+          "text": "`widget build` MUST exit 0 on success.",
+          "rewords": [],
+          "replaces": []
+        },
+        {
+          "id": "1.2",
+          "text": "`widget check` MUST exit 0 on success.",
+          "rewords": [],
+          "replaces": []
+        },
+        {
+          "id": "1.3",
+          "text": "`widget clean` MUST exit 0 on success.",
+          "rewords": [],
+          "replaces": []
+        },
+        {
+          "id": "1.4",
+          "text": "`widget list` MUST exit 0 on success.",
+          "rewords": [],
+          "replaces": []
+        },
+        {
+          "id": "1.5",
+          "text": "`widget show` MUST exit 0 on success.",
+          "rewords": [],
+          "replaces": []
+        }
+      ],
+      "retires": [],
+      "coverage": null
+    }
+  ],
+  "log": [
+    {
+      "line": 1,
+      "event": {
+        "event": "accept",
+        "adr": 1,
+        "date": "2026-02-01",
+        "digest": "sha256:d91be63057fdc5b9c7665aa9849c708d6ea7e959c4061e62dd77fe9e6dc3e991",
+        "adds": [
+          "1.1",
+          "1.2",
+          "1.3",
+          "1.4",
+          "1.5"
+        ],
+        "retires": []
+      }
+    },
+    {
+      "line": 2,
+      "event": {
+        "event": "milestone-open",
+        "milestone": 0,
+        "date": "2026-02-02",
+        "title": "widget 0.1 as built"
+      }
+    },
+    {
+      "line": 3,
+      "event": {
+        "event": "milestone-accept",
+        "milestone": 0,
+        "date": "2026-02-03",
+        "digest": "sha256:2bcb43cbc8f6b7ef66331532881143fcbae60a879db3a8fb853f645bb24c2b3c",
+        "source": "the maintainer",
+        "commits": {
+          "features": "c0f47c7"
+        },
+        "log": 2,
+        "proven": [
+          "1.1",
+          "1.2",
+          "1.3",
+          "1.4",
+          "1.5"
+        ],
+        "results": [
+          "build/cucumber.json"
+        ]
+      }
+    }
+  ],
+  "milestones": [
+    {
+      "milestone": 0,
+      "title": "widget 0.1 as built",
+      "open": 2,
+      "accept": 3,
+      "log": 2
+    }
+  ],
+  "in_force": [
+    {
+      "id": "1.1",
+      "text": "`widget build` MUST exit 0 on success.",
+      "adr": 1,
+      "area": "Interface"
+    },
+    {
+      "id": "1.2",
+      "text": "`widget check` MUST exit 0 on success.",
+      "adr": 1,
+      "area": "Interface"
+    },
+    {
+      "id": "1.3",
+      "text": "`widget clean` MUST exit 0 on success.",
+      "adr": 1,
+      "area": "Interface"
+    },
+    {
+      "id": "1.4",
+      "text": "`widget list` MUST exit 0 on success.",
+      "adr": 1,
+      "area": "Interface"
+    },
+    {
+      "id": "1.5",
+      "text": "`widget show` MUST exit 0 on success.",
+      "adr": 1,
+      "area": "Interface"
+    }
+  ],
+  "removed": []
+}

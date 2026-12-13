@@ -1,0 +1,49 @@
+{
+  "schema": "agentik.spec.statements/1",
+  "ok": true,
+  "tool": "spec",
+  "repo": "kiln-app",
+  "statements": [
+    {
+      "repo": "kiln-app",
+      "id": "1.1",
+      "text": "The app MUST record the kiln, the program and the start of each firing.",
+      "record": 1,
+      "area": "Kilns",
+      "adr": null,
+      "rewords": [],
+      "replaces": []
+    },
+    {
+      "repo": "kiln-app",
+      "id": "1.2",
+      "text": "The app MUST alert the lead when a firing runs 30 minutes past its end.",
+      "record": 1,
+      "area": "Kilns",
+      "adr": null,
+      "rewords": [],
+      "replaces": []
+    },
+    {
+      "repo": "kiln-app",
+      "id": "1.3",
+      "text": "The app MUST list each shelf of a load with its potter.",
+      "record": 1,
+      "area": "Kilns",
+      "adr": null,
+      "rewords": [],
+      "replaces": []
+    },
+    {
+      "repo": "kiln-app",
+      "id": "2.1",
+      "text": "The app MUST show the day's firings on its first screen.",
+      "record": 2,
+      "area": "Kilns",
+      "adr": null,
+      "rewords": [],
+      "replaces": []
+    }
+  ],
+  "removed": []
+}
