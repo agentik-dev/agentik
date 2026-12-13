@@ -16,7 +16,9 @@ Arguments: `$ARGUMENTS` is empty, or `report [--run ID]`.
 
 - **Empty:** the newest run's rows by state, the running row and the stop;
   `--json` adds `pid`, the loop's own from the run's `start` line (null for an
-  older run), with no claim that it still runs.
+  older run), with no claim that it still runs. `--live --json`, the read
+  `describe --json` names for `unattended`, prints the run only while it is
+  live (no stop, its process alive), else `null`.
 
   ```bash
   agentik-session unattended status

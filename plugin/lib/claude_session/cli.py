@@ -2995,6 +2995,11 @@ def cmd_unattended(args) -> int:
     an unknown run."""
     from . import unattended
     if args.unattended_verb == "status":
+        if args.live:                   # row n92 (R2): the suite's read, null when none is live
+            st = unattended.live(os.environ, time.time())
+            print(json.dumps(plug.envelope("unattended", st), indent=2) if args.json
+                  else "\n".join(unattended.status_lines(st)) if st else "no live run")
+            return 0
         st = unattended.status(os.environ, time.time())
         print(json.dumps(plug.envelope("unattended", st), indent=2) if args.json
               else "\n".join(unattended.status_lines(st)))
@@ -3852,6 +3857,9 @@ def build_parser() -> argparse.ArgumentParser:
     ns = nsub.add_parser("status", help="the newest run: rows by state, the running row, "
                                          "the stop")
     ns.add_argument("--json", action="store_true")
+    ns.add_argument("--live", action="store_true",
+                    help="the newest run only while it is live: no stop and its process "
+                         "alive; else null with --json")
     nrp = nsub.add_parser("report", help="a run's report in markdown, from its ledger")
     nrp.add_argument("--run", metavar="ID", help="the run (default: the newest)")
 

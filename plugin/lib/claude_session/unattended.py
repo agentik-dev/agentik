@@ -1937,6 +1937,16 @@ def status(env, now: float) -> dict | None:
             "stop": stop, "pid": pid}
 
 
+def live(env, now: float, alive=None) -> dict | None:
+    """The newest run's `status` where it is live, else None (row n92, R3): its ledger names
+    no stop and its `start` line's pid is alive, by the gate's own test of a runner's pid. A
+    ledger with no pid, a run that ended and a run whose process is gone are not live."""
+    st = status(env, now)
+    if st is None or st["stop"] is not None:
+        return None
+    return st if (alive or gate._alive)(st["pid"]) else None
+
+
 def _row_word(r: dict) -> str:
     """A status row: its id (`-` when the ledger's is null, a row refused `id`), its reason,
     its sha as 12."""

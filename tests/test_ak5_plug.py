@@ -141,7 +141,8 @@ def test_describe_names_the_charter_read(box):
     assert reads[2:6] == [
         {"kind": "status", "name": "meter", "argv": ["status", "--json"]},
         {"kind": "status", "name": "gate", "argv": ["gate", "status", "--json"]},
-        {"kind": "status", "name": "unattended", "argv": ["unattended", "status", "--json"]},
+        {"kind": "status", "name": "unattended",               # n92 R2: the live read
+         "argv": ["unattended", "status", "--live", "--json"]},
         {"kind": "status", "name": "sittings", "argv": ["status", "--all", "--json"]}]
     assert len(reads) == 8 and not [r for r in reads if "wall_s" in r]
 
