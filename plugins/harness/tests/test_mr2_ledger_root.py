@@ -1,9 +1,9 @@
-"""A ledger in a folder below the git top (row mr2-harness, rulings R1 and R2).
+"""A ledger in a folder below the git top (row mr2-harness, rulings R1 and R2a).
 
-In a repository that holds several components, each with its own `DECISIONS.md`, the
-decisions bridge takes the nearest ancestor folder holding the ledger, stops at the git top
-and falls back to the git top. The edit gates stay at the git top, where the session guard
-reads them.
+In a repository that holds several components, each with its own ledger, the decisions
+bridge takes the component's folder where the top's marketplace file registers the
+component's plugin and the folder holds `DECISIONS.md` and `decisions` (the bounded lookup),
+else the git top. The edit gates stay at the git top, where the session guard reads them.
 """
 
 import io
@@ -62,6 +62,11 @@ class LedgerRootTest(unittest.TestCase):
         subprocess.run(["git", "-C", self.top, "init", "-q"], env=git_env, check=True)
         self.comp = os.path.join(self.top, "plugins", "tool")
         self.write(os.path.join(self.comp, "DECISIONS.md"), "# Decisions\n\n## In force\n")
+        os.makedirs(os.path.join(self.comp, "decisions"))
+        self.write(
+            os.path.join(self.top, ".claude-plugin", "marketplace.json"),
+            json.dumps({"name": "m", "plugins": [{"name": "tool", "source": "./plugins/tool/plugin"}]}),
+        )
         self.write(os.path.join(self.comp, "CLAUDE.md"), CLAUDE_BLOCK)
 
     def write(self, path, text):

@@ -11,7 +11,7 @@
 ## Done-ness
 - [x] the branch reset; the re-sync, its version step and the fixture address commit kept on `mr2-harness-sync`
 - [x] the fixture address spelled as `3d6060084` spelled it, so the hygiene scan passes with no allowlist row
-- [ ] the bounded lookup in place of the walk, the twelve cases and the audit's two reproductions as tests, red first
+- [x] the bounded lookup in place of the walk (`yaml_lite.find_ledger_top`): `tests/test_mr2_bounded_lookup.py`, the twelve cases and F1's two, 11 red at the pin, green now; `tests/test_mr2_ledger_root.py`'s fixture gains the marketplace file and the `decisions` folder
 - [ ] the override flags: each added `--repo` or `--ledger` line given a verdict
 - [ ] the Makefile's ledger step names `DECISIONS.md` and its log line names the file
 - [ ] the version, one step above 0.5.2
@@ -24,7 +24,7 @@
 - none
 
 ## Next act
-The bounded lookup and its tests.
+The override flags.
 
 ## Exit
 open

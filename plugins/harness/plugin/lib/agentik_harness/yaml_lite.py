@@ -7,6 +7,7 @@ double/single-quoted strings.
 """
 
 import copy
+import json
 import os
 
 __all__ = [
@@ -355,24 +356,65 @@ def find_git_top(start):
         cur = parent
 
 
-def find_ledger_top(start, marker="DECISIONS.md"):
-    """The folder of the repo a ledger serves: the nearest ancestor of `start` holding
-    `marker`, searched up to and including the git top, else the git top; None outside git."""
+LEDGER_MARKS = (b"DECISIONS.md", b"decisions")
+
+
+def _registered_paths(top):
+    """Relative paths the top's marketplace file registers: each string source inside the
+    repo and its ancestors below the top. No file, or one that does not parse: none."""
+    try:
+        with open(os.path.join(top, ".claude-plugin", "marketplace.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    plugins = data.get("plugins") if isinstance(data, dict) else None
+    out = []
+    for entry in plugins if isinstance(plugins, list) else []:
+        source = entry.get("source") if isinstance(entry, dict) else None
+        if not isinstance(source, str) or not source or source.startswith("/"):
+            continue
+        parts = [p for p in source.split("/") if p not in ("", ".")]
+        if not parts or ".." in parts:
+            continue
+        for depth in range(len(parts), 0, -1):
+            rel = "/".join(parts[:depth])
+            if rel not in out:
+                out.append(rel)
+    return out
+
+
+def _holds_marks(folder, marks):
+    try:
+        names = set(os.listdir(os.fsencode(folder)))
+    except OSError:
+        return False
+    return all(m in names for m in marks)
+
+
+def find_ledger_top(start, marks=LEDGER_MARKS):
+    """The folder of the ledger `start` belongs to, by the bounded lookup (hq ruling R2a).
+
+    The candidates are the git top and the paths its `.claude-plugin/marketplace.json`
+    registers; a candidate holds a ledger where its listing has every name of `marks`. The
+    answer is the deepest such candidate that is `start` or an ancestor of it, else the git
+    top; None outside a git work tree, as before.
+    """
     top = find_git_top(start)
     if top is None:
         return None
-    cur = os.path.abspath(start)
-    if os.path.isfile(cur):
-        cur = os.path.dirname(cur)
-    while True:
-        if os.path.isfile(os.path.join(cur, marker)):
-            return cur
-        if cur == top:
-            return top
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return top
-        cur = parent
+    here = os.path.realpath(start)
+    if os.path.isfile(here):
+        here = os.path.dirname(here)
+    best, best_depth = top, -1
+    for rel in [""] + _registered_paths(top):
+        cand = os.path.join(top, *rel.split("/")) if rel else top
+        real = os.path.realpath(cand)
+        if here != real and not here.startswith(real.rstrip(os.sep) + os.sep):
+            continue
+        depth = len(real.split(os.sep))
+        if depth > best_depth and _holds_marks(cand, marks):
+            best, best_depth = cand, depth
+    return best
 
 
 def is_ignored_workspace_path(path, env=None):
