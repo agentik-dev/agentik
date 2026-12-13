@@ -120,10 +120,17 @@ The doctor prints bytes and no ceiling: the ceilings of these files are the deci
 
 A file is gated when a list names it. The lists are layered as the instruction files are:
 
-- the checkout's tracked `.claude/edit-gates`, relative to the top level (the nearest folder
-  above the target holding `.git`, so a worktree's own list applies);
+- each enclosing checkout's tracked `.claude/edit-gates`, relative to its top. Every folder
+  above the target holding a `.git` entry (a folder, an empty file or a `gitdir:` file) is a
+  top, and a folder spelled `<member>/.claude/worktrees/<n>` is one by its spelling, `.git` or
+  none; the target is gated where any top's list names it. The walk up ends at a worktree's top,
+  so a worktree's own list applies and its member's does not, while a nested clone that is no
+  worktree takes the outer list too. A `.git` planted in a subfolder, or a worktree's `.git`
+  moved aside, ungates nothing. When the home folder holds a `.git`, its list is the user's and
+  never a checkout's. The listing, the count, the outcome's files (gc1) and the list-removal
+  check read the same tops;
 - a folder's `<folder>/.claude/edit-gates`, which covers every repo under that folder: each one
-  in a folder above the checkout (above the file, for a file in no checkout, such as a folder's
+  in a folder above the outermost checkout (above the file, for a file in no checkout, such as a folder's
   own `CLAUDE.md`) and strictly inside the home folder, its lines relative to its folder. A
   folder inside a checkout holds no folder list, the home folder's own list is the user's, and
   a path outside the home folder reads none. A path in `<member>/.claude/worktrees/<n>/` is
@@ -138,10 +145,15 @@ depth, none included (`**/x.md` gates `x.md` and `a/b/x.md`, `hooks/**` everythi
 with `/` or `~`, or holding a `..` part, matches nothing. A line is the real path, never a
 tracked link's name, in every layer: a listed link guards only its own spelling (the user's
 list also matches the real path of a line with no glob). Every list file is gated with no
-line, its removal included. `agentik decisions render` and `answer` add the files they write to
+line, its removal included, and so is moving or removing the `.git` entry of a folder holding a
+list (removing the whole folder is not refused). A list longer than 64 KiB has none of its
+lines read and fails closed: a checkout's or a folder's gates every file under its folder, the
+user's every file under the home folder (`/dev/null` and a file outside it stay writable), and
+the refusal names the list and its size. `agentik decisions render` and `answer` add the files they write to
 their scope's list; any other line is one the owner approves through the lane.
-`agentik session gates` prints the lists as they apply where it runs: the checkout's, each
-folder's from the nearest up, then the user's, each with its file and its lines' count.
+`agentik session gates` prints the lists as they apply where it runs: each enclosing
+checkout's, each folder's, both from the nearest up, then the user's, each with its file and its
+lines' count, and a list past the cap with its size.
 
 The PreToolUse hook denies an `Edit`, `Write`, `MultiEdit` or `NotebookEdit` of a gated file in
 every permission mode and every run, a helper's included; it never asks, since the `auto` mode
@@ -182,12 +194,13 @@ script, a quoted example, a commit message) is refused: keep the text in a file 
 The lane's write: `agentik session gates write <file> --from <draft> --preview` prints the diff,
 the byte change and a hash and writes nothing; `--expect <hash>` writes the draft atomically,
 keeping the file's mode, and refuses a file or draft changed since, a changed line of a
-generated block, a `.json` draft that does not parse, and an ungated target. On a folder's
-list it also refuses a draft holding a line that would match nothing there (a line starting
-with `/` or `~`, or holding `..`); a checkout's list keeps the lane as it was.
+generated block, a `.json` draft that does not parse, an ungated target, and a list draft
+longer than 64 KiB. On a folder's list it also refuses a draft holding a line that would match
+nothing there (a line starting with `/` or `~`, or holding `..`). A draft gated only by a list
+past the cap is no gated draft, so the lane can bring that list to the cap or under.
 
-It has no knob: no profile key, session setting or variable opens a path. It fails open: an
-error lets the call through and writes an `open` line to the session's `guard.jsonl` (0600,
+It has no knob: no profile key, session setting or variable opens a path. It fails open, but
+for a list past the cap, which fails closed as above: an error lets the call through and writes an `open` line to the session's `guard.jsonl` (0600,
 64 KiB at most), the only `open` line it writes; each refusal and each `changed` line is logged
 there too, a helper's by its `agent_id`. It spawns no process and reads no launch line. The
 doctor's `guard` row, after the `instructions` rows, says it is on, how many lines are gated

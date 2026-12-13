@@ -1,12 +1,19 @@
 """The edit gates (packet g2b; hq design/09 §7.2; packet g4, hq design/12 §3.2).
 
-R1: a file is gated when a list names it, in three layers: the checkout's tracked
-`.claude/edit-gates` (a path or glob a line, relative to the top level, the nearest folder above
-the target holding `.git`, a worktree's own; `#` a comment); g4, each folder's
-`<folder>/.claude/edit-gates` above the checkout (or above the file, in no checkout) and strictly
-inside the home folder, its lines relative to its folder, a folder inside a checkout holding
-none, a path in `<member>/.claude/worktrees/<n>/` matched as `<member>/<rel>`; and the user's
-`edit-gates` in `CLAUDE_CONFIG_DIR`, else `~/.claude` (its lines absolute or `~/`). In a
+R1: a file is gated when a list names it, in three layers: each of its tops' tracked
+`.claude/edit-gates` (a path or glob a line, relative to that top; `#` a comment), where eg1 R1
+makes every folder above the target holding a `.git` entry a top, nearest first, and a folder
+spelled `<member>/.claude/worktrees/<n>` a top by its spelling, `.git` or none, which ends the
+walk, so a `.git` planted below a top ungates nothing and a member's list does not reach its
+worktree; a top whose list file is the user's list is none (`_tops`, the one walk the gate,
+the listing, the count, gc1's files in force and the list-removal check take); g4, each folder's
+`<folder>/.claude/edit-gates` above the outermost top the walk reached (or above the file, in no
+checkout) and strictly inside the home folder, its lines relative to its folder, a folder inside
+a checkout holding none, a path in `<member>/.claude/worktrees/<n>/` matched as
+`<member>/<rel>`; and the user's `edit-gates` in `CLAUDE_CONFIG_DIR`, else `~/.claude` (its
+lines absolute or `~/`). eg1 R4: a list longer than 64 KiB has no line read and fails closed:
+a top's or a folder's gates every file under its folder, the user's every file under the home
+folder (and nothing outside it), and the refusal names the list and its size. In a
 checkout's or a folder's list a line starting with `/` or `~`, or holding a `..` part, matches
 nothing. Every list file is always gated. One grammar in every layer (g4, F8): `*`, `?` and a
 bracket match within one path segment; a segment that is `**` matches any depth, none included;
@@ -16,7 +23,9 @@ folded where the volume folds case. Every other file passes in silence, with no 
 R2: `Edit`, `Write`, `MultiEdit` and `NotebookEdit` of a gated file, and (g3) a Bash line that
 writes one, are denied in every permission mode and every run, with one reason that routes the
 model to the instruct skill. The gate never asks: the `auto` mode approved a hook's ask with no
-dialog (the owner's test of 2026-11-12). The lane writes a gated file with `gates write`.
+dialog (the owner's test of 2026-11-12). The lane writes a gated file with `gates write`, which
+(eg1 R4) refuses a list longer than the cap, tests its draft with no list's overflow counted,
+and so repairs a list past the cap.
 
 R3, g3: a Bash line holding no write word costs one regex search and opens no file. Otherwise
 `shlex` splits it into simple commands, in the reader both readings live in since g7
@@ -24,7 +33,8 @@ R3, g3: a Bash line holding no write word costs one regex search and opens no fi
 `tee`, `sed -i`, `perl -i`, `cp`, `mv` and `install` (their last word or `-t` folder), one level
 of `bash -c` or `sh -c`, after a literal `cd`, and string literals in `python -c` code, or a
 `python -` heredoc body, that also holds `open(` or `write_`. A list file's removal (`rm`,
-`unlink`, `git rm`, `git checkout --`, `git restore`, `mv` from it) is refused too. A target
+`unlink`, `git rm`, `git checkout --`, `git restore`, `mv` from it) is refused too, and (eg1
+R2) removing or moving the `.git` entry of a folder holding a `.claude/edit-gates`. A target
 with `$`, a backquote or a glob, and a line `shlex` cannot split, pass: the gate fails open.
 g6: a second, loose reading blind to quotes, comments and heredocs (`loose_targets`) lists every
 target a line might have; one the strict reading did not resolve to the same path is resolved
@@ -37,7 +47,8 @@ command neither knows writes (`dd`, `truncate`, a script, a name in a variable),
 `cd` the strict reading wrongly follows on a plain line (`false && cd /tmp; ...`).
 
 R4: an exception lets the call through with one `open` line in the session's `guard.jsonl`;
-each refusal is a line there too, naming a helper by the payload's `agent_id`.
+each refusal is a line there too, naming a helper by the payload's `agent_id`. A list past the
+cap is no exception: it fails closed (eg1 R4).
 
 gc1, the outcome: a line neither reading can read whole (it cannot be split, or a target cannot
 be resolved) and that neither denies logs nothing; before it runs, the files the lists in force
@@ -306,7 +317,8 @@ def _same(a: str, b: str, fold: bool) -> bool:
 def folder_lists(p: str, env, cache: dict, fold: bool = False, itself: bool = False) -> list:
     """g4 R1: the folder lists that apply to `p` (to the folder `p`, with `itself`), nearest
     first, each `(folder, its lines, the path its lines are matched against)`. The walk starts
-    above the checkout (above the member, for a path in `<member>/.claude/worktrees/<n>/`,
+    above the outermost top `_tops` reached inside the home folder (eg1 R1, R3; above the
+    member, for a path in `<member>/.claude/worktrees/<n>/`,
     matched as `<member>/<rel>`), or above the file in no checkout, and stops below the home
     folder; a folder inside a checkout holds no folder list. Only files that exist are read."""
     homes = _homes(env)
@@ -1279,8 +1291,8 @@ def gates_write(file: str, draft: str, expect, env, cwd: str, out, err) -> int:
 
 
 def listing(env, cwd: str) -> list:
-    """What is gated where `cwd` is, each list with its lines: the checkout's, each folder's from
-    the nearest up (g4 R6), the user's."""
+    """What is gated where `cwd` is, each list with its lines: each top's (eg1 R3), each
+    folder's, both from the nearest up (g4 R6), the user's; a list past the cap with its size."""
     cache: dict = {}
     rows = []
     here = os.path.abspath(cwd)
