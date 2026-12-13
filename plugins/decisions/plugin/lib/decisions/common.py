@@ -145,11 +145,12 @@ def marked_top(cwd, marker, top):
     listing has the name byte for byte, never by a case-insensitive volume's answer for
     another case (F1); a folder that is, or lies below, a folder named `decisions` whose
     parent holds the marker is never a root, so the walk goes on to that parent, and a run
-    from `decisions/archive` meets the ledger it belongs to (F2)."""
+    from `decisions/archive` meets the ledger it belongs to (F2). Each folder is judged by
+    its on-disk spelling, never by the letters a path was typed in (review 2's F1)."""
     if not top:
         return None
-    here = os.path.realpath(cwd)
-    real_top = os.path.realpath(top)
+    here = as_listed(os.path.realpath(cwd))
+    real_top = as_listed(os.path.realpath(top))
     rel = os.path.relpath(here, real_top)
     if rel == os.curdir or rel == os.pardir or rel.startswith(os.pardir + os.sep):
         return top
@@ -168,6 +169,46 @@ def marked_top(cwd, marker, top):
 
 LEDGER_NAME = "DECISIONS.md"  # ledger.NAME, the marker of the repo the verbs serve
 LEDGER_FOLDER = "decisions"  # a format-2 ledger's folder beside it (format2.FOLDER)
+
+
+def as_listed(path):
+    """The absolute `path` with each name spelled as its folder's listing spells it, so a
+    volume blind to case gives one spelling for one folder (review 2's F1); a name no
+    listing shows, or under a folder that cannot be listed, stays as typed."""
+    names = []
+    head = path
+    while True:
+        up, name = os.path.split(head)
+        if not name:
+            break
+        names.append(name)
+        head = up
+    out = head
+    for name in reversed(names):
+        out = os.path.join(out, listed_name(out, name))
+    return out
+
+
+def listed_name(folder, name):
+    """The name `folder`'s listing gives the entry `name` reaches: `name` itself where the
+    listing has it byte for byte, else the one entry that is the same file."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return name
+    if name in names:
+        return name
+    try:
+        typed = os.lstat(os.path.join(folder, name))
+    except OSError:
+        return name
+    for other in names:
+        try:
+            if os.path.samestat(typed, os.lstat(os.path.join(folder, other))):
+                return other
+        except OSError:
+            continue
+    return name
 
 
 def holds(folder, marker):
