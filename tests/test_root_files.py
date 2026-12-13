@@ -1,0 +1,68 @@
+"""Tests of the root's own files that tools read at the git top (row mr3b-root, R2 and R3): the
+session config and the two workflows. No test runs a workflow."""
+
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github" / "workflows"
+
+
+def block(text, key):
+    """The lines of the top-level mapping `key:`, up to the next top-level line."""
+    lines, inside = [], False
+    for line in text.splitlines():
+        if re.match(r"^\S", line):
+            inside = line.split("#", 1)[0].strip() in (key + ":", '"%s":' % key)
+            continue
+        if inside and line.strip() and not line.strip().startswith("#"):
+            lines.append(line)
+    return lines
+
+
+def keys(lines):
+    """The keys of a block's first level (two spaces in)."""
+    return [m.group(1) for m in (re.match(r"^  ([A-Za-z_][\w-]*):", line) for line in lines)
+            if m]
+
+
+class WorkflowTest(unittest.TestCase):
+    def test_pages_is_started_by_hand_alone(self):
+        text = (WORKFLOWS / "pages.yml").read_text()
+        self.assertNotIn("push", text.split("permissions:")[0])
+        self.assertEqual(keys(block(text, "on")), ["workflow_dispatch"])
+
+    def test_pages_builds_the_site_folder(self):
+        text = (WORKFLOWS / "pages.yml").read_text()
+        self.assertIn("working-directory: docs", text)
+        self.assertIn("path: docs/site", text)
+
+    def test_site_check_runs_on_a_pull_request(self):
+        text = (WORKFLOWS / "site-check.yml").read_text()
+        self.assertEqual(keys(block(text, "on")), ["pull_request", "workflow_dispatch"])
+        self.assertIn("working-directory: docs", text)
+
+    def test_the_old_files_stay(self):
+        for name in ("check.yml", "pages.yml"):
+            self.assertTrue((ROOT / "docs" / ".github" / "workflows" / name).is_file(), name)
+
+
+class ConfigTest(unittest.TestCase):
+    def test_verify_seconds_allows_the_largest_component_check(self):
+        """The root's verify wall is at least each component's own (the session's 1,920 s)."""
+        root = (ROOT / ".claude" / "agentik" / "config.yaml").read_text()
+        wall = re.compile(r"^  verify_seconds:\s*(\d+)", re.M)
+        found = wall.search(root)
+        self.assertIsNotNone(found)
+        owns = [*ROOT.glob("*/.claude/agentik/config.yaml"),
+                *ROOT.glob("*/*/.claude/agentik/config.yaml")]
+        self.assertTrue(owns)
+        for own in owns:
+            theirs = wall.search(own.read_text())
+            if theirs:
+                self.assertGreaterEqual(int(found.group(1)), int(theirs.group(1)), own)
+
+
+if __name__ == "__main__":
+    unittest.main()
