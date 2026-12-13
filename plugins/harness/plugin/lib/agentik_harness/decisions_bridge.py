@@ -132,9 +132,14 @@ def _agents_block_from_claude_block(block_lines):
     return "".join(rewritten)
 
 
-def sync_agents_md(repo_dir, check_only=False, dry_run=False):
-    """Synchronize `AGENTS.md` beside `DECISIONS.md` and `CLAUDE.md` with zero em-dashes."""
-    top = find_ledger_top(repo_dir) or os.path.abspath(repo_dir)
+def sync_agents_md(repo_dir, check_only=False, dry_run=False, ledger_dir=None):
+    """Synchronize `AGENTS.md` beside `DECISIONS.md` and `CLAUDE.md` with zero em-dashes.
+
+    `ledger_dir`, where given, is the ledger's folder as named; else it is looked up."""
+    if ledger_dir:
+        top = os.path.abspath(ledger_dir)
+    else:
+        top = find_ledger_top(repo_dir) or os.path.abspath(repo_dir)
     ledger_path = os.path.join(top, "DECISIONS.md")
     claude_path = os.path.join(top, "CLAUDE.md")
     agents_path = os.path.join(top, "AGENTS.md")
@@ -306,12 +311,21 @@ def _parse_open_questions_agy(qpath, wanted_numbers=None):
 
 
 def cmd_render(args, out, err):
-    repo = os.path.abspath(args.repo or os.getcwd())
-    top = find_ledger_top(repo) or repo
+    named = getattr(args, "ledger", None)
+    if named:
+        ledger_path = os.path.abspath(named)
+        if not os.path.isfile(ledger_path):
+            err.write("render: no ledger at %s\n" % ledger_path)
+            return 2
+        top = os.path.dirname(ledger_path)
+    else:
+        repo = os.path.abspath(args.repo or os.getcwd())
+        top = find_ledger_top(repo) or repo
+        ledger_path = os.path.join(top, "DECISIONS.md")
     dec_bin = shutil.which("agentik-decisions")
     rc = 0
-    if dec_bin and os.path.isfile(os.path.join(top, "DECISIONS.md")):
-        cmd = [dec_bin, "render", "--ledger", os.path.join(top, "DECISIONS.md")]
+    if dec_bin and os.path.isfile(ledger_path):
+        cmd = [dec_bin, "render", "--ledger", ledger_path]
         if args.check:
             cmd.append("--check")
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
@@ -320,11 +334,15 @@ def cmd_render(args, out, err):
         if proc.stderr:
             err.write(proc.stderr)
         rc = proc.returncode
+        if named:
+            out.write("render: read %s (agentik-decisions exit %d)\n" % (ledger_path, rc))
         if rc != 0 and not args.check:
             return rc
+    elif named:
+        out.write("render: %s not linted: agentik-decisions is not on PATH\n" % ledger_path)
 
     if args.agents_md or os.path.isfile(os.path.join(top, "AGENTS.md")):
-        res = sync_agents_md(top, check_only=args.check)
+        res = sync_agents_md(top, check_only=args.check, ledger_dir=top if named else None)
         if args.check:
             if not res["ok"]:
                 out.write("render: %s is stale\n" % res.get("path", "AGENTS.md"))

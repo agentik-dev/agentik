@@ -43,7 +43,7 @@ descriptions:
 	$(PY) scripts/plugin-description-bytes plugin
 
 decisions:
-	PYTHONPATH=plugin/lib $(PY) -m agentik_harness.cli_entry render --check
+	PYTHONPATH=plugin/lib $(PY) -m agentik_harness.cli_entry render --check --ledger DECISIONS.md
 
 doctor:
 	PYTHONPATH=plugin/lib $(PY) -m agentik_harness.cli_entry doctor

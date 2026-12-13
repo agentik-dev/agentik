@@ -153,6 +153,33 @@ class LedgerRootTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("render: %s is stale" % os.path.join(self.comp, "AGENTS.md"), out.getvalue())
 
+    def test_render_check_reads_a_named_ledger_and_says_so(self):
+        """The Makefile's ledger step: a named file, read where no lookup would find it."""
+        self.stub_decisions()
+        os.remove(os.path.join(self.top, ".claude-plugin", "marketplace.json"))
+        sync_agents_md(self.comp, ledger_dir=self.comp)
+        out, err = io.StringIO(), io.StringIO()
+        rc = self.run_in(self.comp, ["render", "--check", "--ledger", "DECISIONS.md"], out, err)
+        ledger = os.path.join(self.comp, "DECISIONS.md")
+        self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
+        self.assertEqual(self.calls(), ["render --ledger %s --check" % ledger])
+        self.assertIn("render: read %s (agentik-decisions exit 0)" % ledger, out.getvalue())
+        self.assertIn("render: %s is fresh" % os.path.join(self.comp, "AGENTS.md"), out.getvalue())
+        self.assertFalse(os.path.exists(os.path.join(self.top, "AGENTS.md")))
+
+    def test_render_check_refuses_a_named_ledger_that_is_absent(self):
+        out, err = io.StringIO(), io.StringIO()
+        rc = self.run_in(self.top, ["render", "--check", "--ledger", "DECISIONS.md"], out, err)
+        self.assertEqual(rc, 2)
+        self.assertIn("render: no ledger at %s" % os.path.join(self.top, "DECISIONS.md"), err.getvalue())
+
+    def test_the_makefile_ledger_step_names_its_file(self):
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(here, "Makefile"), encoding="utf-8") as fh:
+            text = fh.read()
+        step = text.split("\ndecisions:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("render --check --ledger DECISIONS.md", step)
+
     def test_ask_reads_the_component_questions(self):
         self.write(
             os.path.join(self.comp, "OPEN-QUESTIONS.md"),
