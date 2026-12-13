@@ -1,0 +1,1 @@
+- 29. Design 53's ledger change for the service session, this ledger's one (draft 28): Accept (2026-12-12; the owner, in the hq session 2026-12-12-5: 29 accept)

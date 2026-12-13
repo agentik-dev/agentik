@@ -1,0 +1,2 @@
+{"event":"accept","adr":1,"date":"2026-12-09","digest":"sha256:5f9a6e914c1b4aee905cb7f2d844b4f576fe3f44f631ffff44966b532ed83d89","adds":["1.1","1.2","1.3","1.4","1.5","1.6"],"retires":[]}
+{"event":"release","adr":1,"date":"2026-12-11","digest":"sha256:166e8f0ef93f6f167ccb87d9bb848d5ae91dbbcb4de52a90ad8020202ba203f5","status":"accepted","source":"the owner's answer to hq question 122, 2026-12-10"}

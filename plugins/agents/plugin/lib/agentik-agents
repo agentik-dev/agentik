@@ -1,0 +1,460 @@
+#!/bin/sh
+# agentik-agents: the one command for the agents tools (agentik-r1 section 4.2).
+#
+#   agentik agents <verb> [args...]    through the agentik front door, or
+#   agentik-agents <verb> [args...]    directly
+#
+# Each verb execs one of the tools beside this file, its args unchanged (the case at the
+# foot; `--help` says what each does, in the new names alone, packet ux12-agents-verbs R2). The tools are found in this file's resolved directory (readlink -f): the
+# plugin's lib/, or the tree install-cli froze, which the launchers reach through the
+# runner, agentik-agents.py (packet a-s18). Exit: the tool's own code on dispatch;
+# install-cli's (0 done, 1 it could not); 0 for --help, help, --version and doctor (it
+# reports, it does not gate); 2 for usage, no verb or an unknown one. POSIX sh, no
+# interpreter but install-cli's. The API lane's verbs left with packet a-s17;
+# design/04-api-lane.md says what they were. The version is plugin.json's, the one pin.
+# fanout is the API lane's (apilane/) where a wall is proved; where none is, or apilane/ is absent,
+# it runs nothing and exits 2 with one line.
+
+# Where readlink has no -f (macOS before 12.3), the links are followed one at a time, at most 40
+# (packet ih1-held-links R3); `cd -P` below resolves the folders.
+self=$(readlink -f -- "$0" 2>/dev/null) || {
+	self=$0 n=0
+	while [ -L "$self" ] && [ "$n" -lt 40 ]; do
+		to=$(readlink -- "$self") || break
+		case $to in
+		/*) self=$to ;;
+		*) self=$(dirname -- "$self")/$to ;;
+		esac
+		n=$((n + 1))
+	done
+}
+here=$(CDPATH= cd -P -- "$(dirname -- "$self")" >/dev/null && pwd -P) || exit 2
+
+# Run by an old name or claude-fanout, a link install-cli wrote to this file in a frozen tree,
+# until 2026-12-31: the tool beside it, by its real path, so the process's command line names
+# the tree it runs from and every later prune counts that tree live (packets ag1-old-name-links,
+# ih1-held-links). A link that did
+# not resolve leaves `here` the link's own folder: the tool there is the link, never execed.
+# Run through a person's link of another name to one of those names, the name is the first hop
+# of the chain that bears one of the five, at most 40 hops (review 1 of ih1, F2).
+name=${0##*/}
+case $name in
+agentroute | claude-agents | claude-local | localrig | claude-fanout) ;;
+*)
+	hop=$0 n=0
+	while [ -L "$hop" ] && [ "$n" -lt 40 ]; do
+		to=$(readlink -- "$hop") || break
+		case $to in
+		/*) hop=$to ;;
+		*) hop=$(dirname -- "$hop")/$to ;;
+		esac
+		case ${hop##*/} in
+		agentroute | claude-agents | claude-local | localrig | claude-fanout)
+			name=${hop##*/}
+			break
+			;;
+		esac
+		n=$((n + 1))
+	done
+	;;
+esac
+case $name in
+agentroute | claude-agents | claude-local | localrig | claude-fanout)
+	old=$name
+	if [ -L "$0" ] && [ -f "$here/$old" ] && [ ! -L "$here/$old" ]; then
+		exec "$here/$old" "$@"
+	fi
+	echo "$old: $0 does not resolve to a frozen tree; run /agents:install-cli" >&2
+	exit 3
+	;;
+esac
+
+# The usage, every verb listed; given a word that is no verb, that word named first (packet
+# ux12-agents-verbs R1, GUIDE section 10).
+usage() {
+	[ $# -eq 0 ] || echo "agentik agents: no verb '$1'" >&2
+	echo "usage: agentik agents <verb> [args...] | agentik agents --help | --version" >&2
+	echo "verbs: local status rig route doctor describe install-cli fanout api help" >&2
+	exit 2
+}
+
+has_plug() {
+	[ -r "$here/agents_plug.py" ] && [ -d "$here/agentik_term" ]
+}
+
+plug_refuse() {
+	if has_plug && pick_py 2>/dev/null; then
+		plug refuse "$@"
+		exit $?
+	fi
+	shift
+	echo "agentik agents: $*" >&2
+	exit 2
+}
+
+table() {
+	cat <<EOF
+usage: agentik agents <verb> [args...]
+
+  local ...           an interactive claude session whose subagents run on the local model
+  status ...          what every agent here is doing: one row per seat, helper and local agent
+  rig ...             bring the local inference backends up and down
+  route ...           the model-name router in front of Claude Code; route --check, its preflight
+  doctor [--json]     each tool on PATH, python3, the local lane's check
+  describe --json     this tool, its verbs and its reads, as JSON (agents_plug.py)
+  describe config --json [KEY]
+                      its settings, or KEY's, with each one's value, default and source
+  install-cli [--prefix P]
+                      freeze this lib/, write the launcher, the agentik door and
+                      the old names' links (agents_install.py, under python3)
+EOF
+	! lane_on || lane_py help-lines
+	exit 0
+}
+
+run() {
+	tool=$1 && shift
+	exec "$here/$tool" "$@"
+}
+
+# The version: plugin.json beside this file in a frozen tree, else the plugin's manifest.
+version() {
+	for m in "$here/plugin.json" "${here%/*}/.claude-plugin/plugin.json"; do
+		[ -r "$m" ] || continue
+		v=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$m" | head -n 1)
+		[ -z "$v" ] || { echo "$v"; return 0; }
+	done
+	echo 0.0.0-unknown
+}
+
+# The launchers' interpreter, for install-cli and the plug: AGENTIK_PYTHON, else
+# /usr/bin/python3, else PATH's python3; none is exit 3 (GUIDE section 10).
+pick_py() {
+	py=${AGENTIK_PYTHON:-/usr/bin/python3}
+	[ -f "$py" ] && [ -x "$py" ] || py=$(command -v python3) || {
+		echo "agentik-agents: no python3, at /usr/bin/python3 or on PATH" >&2
+		return 3
+	}
+}
+
+install_cli() {
+	pick_py || exit 3
+	exec "$py" -I -X pycache_prefix="${XDG_CACHE_HOME:-$HOME/.cache}/agentik/pycache" \
+		"$here/agents_install.py" "$@"
+}
+
+# The plug's reads (packet ak7): describe --json, the config read, doctor --json, and `lane`,
+# the one function that says whether a local lane is set up here (exit 0 yes, 1 no). The
+# version goes first; the verb's own words follow it unchanged.
+plug() {
+	[ -r "$here/agents_plug.py" ] || return 3
+	pick_py || return 3
+	"$py" -I -X pycache_prefix="${XDG_CACHE_HOME:-$HOME/.cache}/agentik/pycache" \
+		"$here/agents_plug.py" "$(version)" "$@"
+}
+
+# A read through the plug: its one line, or, where it printed nothing (the script gone, no
+# python3, a fault before its own guard), the contract's section 2 answer and exit 2 (review 1,
+# R1-F1 and N6). Exit 2 with nothing printed is the plug's usage, left as it is.
+plug_read() {
+	schema=$1 && shift
+	answer=$(plug "$@") && rc=0 || rc=$?
+	if [ -n "$answer" ] || [ "$rc" -eq 2 ]; then
+		[ -z "$answer" ] || printf '%s\n' "$answer"
+		exit "$rc"
+	fi
+	printf '{"schema": "agentik.%s/1", "ok": false, "tool": "agents", "error": {"code": "unreadable", "message": "agents_plug.py gave no answer (exit %s): it is missing, or no python3 runs it", "remedy": "/agents:install-cli"}}\n' "$schema" "$rc"
+	exit 2
+}
+
+# The API lane (design/21): its verbs run apilane/cli.py under install-cli's interpreter, the
+# verb first and the args unchanged. lane_on is the cheap sh test of apilane/prefilter.sh (no
+# Python starts unless the user file holds the word api); cli.py then reads the file and prints
+# the help lines or the doctor block only while it says on. Where apilane/ is absent, `api` is
+# the usage error, as at a-s17, and `fanout` one line of its own; neither runs anything.
+lane_load() {
+	[ -f "$here/apilane/cli.py" ] && [ -r "$here/apilane/prefilter.sh" ] || return 1
+	apilane_dir=$here/apilane
+	. "$apilane_dir/prefilter.sh"
+}
+lane_on() {
+	lane_load && apilane_wants_start
+}
+lane_py() {
+	pick_py || exit 3
+	"$py" -I -X pycache_prefix="${XDG_CACHE_HOME:-$HOME/.cache}/agentik/pycache" \
+		"$here/apilane/cli.py" "$@"
+}
+# The lane's platform line, from its own messages, where no wall is proved; exit 2. The lane's
+# `unwalled` is silent while the file says off, and reads no file here.
+lane_platform() {
+	pick_py || exit 3
+	"$py" -I -X pycache_prefix="${XDG_CACHE_HOME:-$HOME/.cache}/agentik/pycache" -c '
+import platform, sys
+sys.path.insert(0, sys.argv[1])
+from apilane import messages
+sys.stderr.write(messages.say("wall.platform", platform=platform.system()) + "\n")
+' "$here"
+	exit 2
+}
+
+# The interpreter row (portfolio entry 26): PATH's python3, its version against the floor
+# (3.9), and the gate's pin, .python-version at the checkout's root above plugin/lib/, when the
+# two differ. -I keeps a
+# platform.py in the caller's directory or on PYTHONPATH out; the compare is sh. The pin is
+# read as pyenv reads it: the first word of the first line not blank or a comment, CRs dropped.
+python_row() {
+	p=$(command -v python3 2>/dev/null) || { echo "not on PATH"; return 0; }
+	v=$(python3 -I -c 'import platform; print(platform.python_version())' 2>/dev/null) || v=
+	maj=${v%%.*} min=${v#*.}
+	min=${min%%[!0-9]*}
+	case $maj in '' | *[!0-9]*) v= ;; esac
+	case $v in [0-9]*.[0-9]*) ;; *) v= ;; esac
+	[ -n "$v" ] || { echo "$p does not run"; return 0; }
+	if [ "$maj" -lt 3 ] || { [ "$maj" -eq 3 ] && [ "$min" -lt 9 ]; }; then
+		note="below 3.9"
+	else
+		note="3.9 or later"
+	fi
+	pin= vf=${here%/*/*}/.python-version
+	if [ -r "$vf" ]; then
+		while IFS=" 	$(printf '\r')" read -r w rest || [ -n "$w" ]; do
+			case $w in '' | '#'*) continue ;; esac
+			pin=$w && break
+		done <"$vf"
+	fi
+	[ -z "$pin" ] || [ "$pin" = "$v" ] || note="$note; the gate pins $pin"
+	echo "$p $v ($note)"
+}
+
+doctor_sh() {
+	missing=
+	for t in agentik-agents agentik; do
+		p=$(command -v "$t" 2>/dev/null) || { p= && missing=1; }
+		printf '  %-18s %s\n' "$t" "${p:-not on PATH}"
+	done
+	[ -z "$missing" ] || echo "  (/agents:install-cli, or 'agentik-agents install-cli', puts them on PATH)"
+	# the old names are not wanted (packet ia1-new-machine): one whose link stands on PATH is a note
+	for t in agentroute claude-local localrig claude-agents; do
+		p=$(command -v "$t" 2>/dev/null) && [ -L "$p" ] || continue
+		printf '  %-18s %s\n' "$t" "$p (an old name's link, until 2026-12-31)"
+	done
+	p=$(command -v claude 2>/dev/null) || p=
+	printf '  %-18s %s\n' claude "${p:-not on PATH (the local lane runs it)}"
+	printf '  %-18s %s\n' python3 "$(python_row)"
+	echo ""
+	echo "  Local lane:"
+	if [ "$(plug lane 2>/dev/null)" = no ]; then
+		echo "    no local lane is set up here, so the router, the upstream and the backends were not asked"
+	elif block=$(plug lane text 2>/dev/null); then
+		printf '%s\n' "$block" | sed 's/^/    /'
+	else
+		"$here/agentroute" --check 2>&1 | sed 's/^/    /'
+	fi
+	! lane_on || lane_py doctor-block
+	echo ""
+	echo "  doctor reports; for a script, use 'agentik agents route --check'."
+	exit 0
+}
+
+doctor() {
+	want_json=0 want_plain=0
+	for a in "$@"; do
+		case $a in
+		--json) want_json=1 ;;
+		--plain) want_plain=1 ;;
+		--all | --color | --no-color | --ascii | --accessible | --no-input) ;;
+		*) plug_refuse usage "unknown flag or argument '$a'" "agentik agents doctor --help" ;;
+		esac
+	done
+	if [ "$want_json" -eq 1 ] && [ "$want_plain" -eq 1 ]; then
+		plug_refuse usage "--plain and --json cannot be combined" "agentik agents doctor --json"
+	fi
+	if [ "$want_json" -eq 1 ]; then
+		plug_read doctor doctor "$@"
+	fi
+	if has_plug && pick_py 2>/dev/null; then
+		out=$(plug doctor "$@") && rc=0 || rc=$?
+		if [ -n "$out" ] || [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
+			[ -z "$out" ] || printf '%s\n' "$out"
+			exit "$rc"
+		fi
+	fi
+	doctor_sh
+}
+
+g_flags=
+g_plain=0 g_json=0 g_nocolor=0 g_acc=0
+while [ $# -gt 0 ]; do
+	case $1 in
+	--plain) g_plain=1; g_flags="$g_flags $1"; shift ;;
+	--color) g_nocolor=0; g_flags="$g_flags $1"; shift ;;
+	--no-color) g_nocolor=1; g_flags="$g_flags $1"; shift ;;
+	--ascii | --no-input) g_flags="$g_flags $1"; shift ;;
+	--accessible) g_acc=1; g_flags="$g_flags $1"; shift ;;
+	--json) g_json=1; g_flags="$g_flags $1"; shift ;;
+	*) break ;;
+	esac
+done
+
+if [ "$g_plain" -eq 1 ] && [ "$g_json" -eq 1 ]; then
+	plug_refuse usage "--plain and --json cannot be combined" "agentik agents doctor --json"
+fi
+
+if [ $# -eq 0 ]; then
+	if [ "$g_json" -eq 1 ]; then
+		plug_refuse usage "--json requires a verb" "agentik agents doctor --json"
+	fi
+	if has_plug && pick_py 2>/dev/null; then
+		# shellcheck disable=SC2086
+		plug welcome $g_flags
+		exit $?
+	fi
+	usage
+fi
+
+verb=$1 && shift
+case $verb in
+help | -h | --help)
+	if [ "$g_json" -eq 1 ]; then
+		plug_refuse usage "--json is not valid with help" "agentik agents help"
+	fi
+	case $#:${1-} in
+	0:)
+		if has_plug && pick_py 2>/dev/null; then
+			# shellcheck disable=SC2086
+			plug help $g_flags
+			exit $?
+		fi
+		table
+		;;
+	1:flags)
+		if has_plug && pick_py 2>/dev/null; then
+			# shellcheck disable=SC2086
+			plug help $g_flags flags
+			exit $?
+		fi
+		table
+		;;
+	1:status)
+		# shellcheck disable=SC2086
+		run claude-agents status --help $g_flags
+		;;
+	1:route)
+		# shellcheck disable=SC2086
+		run agentroute --help $g_flags
+		;;
+	1:local) run claude-local --help ;;
+	1:rig) run localrig --help ;;
+	1:install-cli)
+		# shellcheck disable=SC2086
+		install_cli --help $g_flags
+		;;
+	1:fanout)
+		lane_load || {
+			has_plug && pick_py 2>/dev/null && plug_refuse usage "unknown help topic '$1'" "agentik agents help"
+			usage
+		}
+		lane_py fanout --help
+		exit
+		;;
+	1:api)
+		lane_load || {
+			has_plug && pick_py 2>/dev/null && plug_refuse usage "unknown help topic '$1'" "agentik agents help"
+			usage
+		}
+		lane_py api --help
+		exit
+		;;
+	*)
+		if has_plug && pick_py 2>/dev/null; then
+			# shellcheck disable=SC2086
+			plug help $g_flags "$@"
+			exit $?
+		fi
+		usage
+		;;
+	esac
+	;;
+--version | version)
+	if [ $# -ne 0 ] || [ "$g_json" -eq 1 ]; then
+		plug_refuse usage "version takes no extra arguments" "agentik agents --version"
+	fi
+	echo "agentik-agents $(version)"
+	exit 0
+	;;
+local)
+	[ "$g_plain" -eq 0 ] && [ "$g_nocolor" -eq 0 ] || export NO_COLOR=1
+	[ "$g_acc" -eq 0 ] || export AGENTIK_AGENTS_ACCESSIBLE=1
+	run claude-local "$@"
+	;;
+status)
+	# a read writes nothing outside the cache folder: Apple's python3 would put its bytecode
+	# under ~/Library/Caches (ak7 R8)
+	[ -n "${PYTHONPYCACHEPREFIX:-}" ] || {
+		PYTHONPYCACHEPREFIX="${XDG_CACHE_HOME:-$HOME/.cache}/agentik/pycache"
+		export PYTHONPYCACHEPREFIX
+	}
+	# shellcheck disable=SC2086
+	run claude-agents status $g_flags "$@"
+	;;
+describe)
+	case ${1-} in
+	config)
+		# shellcheck disable=SC2086
+		plug_read config describe $g_flags "$@"
+		;;
+	*)
+		# shellcheck disable=SC2086
+		plug_read describe describe $g_flags "$@"
+		;;
+	esac
+	;;
+rig)
+	[ "$g_plain" -eq 0 ] && [ "$g_nocolor" -eq 0 ] || export NO_COLOR=1
+	run localrig "$@"
+	;;
+route)
+	# shellcheck disable=SC2086
+	run agentroute $g_flags "$@"
+	;;
+install-cli)
+	# shellcheck disable=SC2086
+	install_cli $g_flags "$@"
+	;;
+doctor)
+	# shellcheck disable=SC2086
+	doctor $g_flags "$@"
+	;;
+api)
+	lane_load || usage
+	# shellcheck disable=SC2086
+	lane_py api $g_flags "$@"
+	exit
+	;;
+fanout)
+	# where no wall is proved (design/21 item 13) nothing runs, whatever the file says: the lane
+	# refuses a file that says on or is refused in its own line, and else says its platform line
+	lane_load || {
+		echo "agentik agents fanout: the API lane is not in this copy of the tool (no apilane/ beside it); nothing ran." >&2
+		exit 2
+	}
+	if apilane_walled; then
+		# shellcheck disable=SC2086
+		lane_py fanout $g_flags "$@"
+		exit
+	fi
+	if apilane_wants_start; then
+		lane_py unwalled || exit
+	fi
+	lane_platform
+	;;
+*)
+	if has_plug && pick_py 2>/dev/null; then
+		# shellcheck disable=SC2086
+		plug refuse $g_flags unknown-verb "$verb"
+		exit $?
+	fi
+	usage "$verb"
+	;;
+esac

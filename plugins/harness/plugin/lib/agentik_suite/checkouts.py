@@ -1,0 +1,266 @@
+"""Local git checkout tracking (`sources.json` and `config.yaml`) for source-backed updates."""
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+
+import agentik_install
+from agentik_harness.yaml_lite import _config_home, find_git_top, load_yaml_file
+
+TRACKED_TOOLS = ("agentik-observer", "agentik-harness")
+GIT_ENV_STRIP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+
+
+def state_sources_path(env):
+    """Return `$XDG_STATE_HOME/agentik-harness/sources.json` (fallback `~/.local/state`)."""
+    home = env.get("HOME") or ""
+    state = env.get("XDG_STATE_HOME") or ""
+    if not os.path.isabs(state):
+        state = os.path.join(home, ".local", "state")
+    return os.path.join(state, "agentik-harness", "sources.json")
+
+
+def _is_git_checkout(path):
+    return isinstance(path, str) and bool(path) and os.path.isdir(path) and os.path.exists(os.path.join(path, ".git"))
+
+
+def _is_harness_checkout(path):
+    if not _is_git_checkout(path):
+        return False
+    conf = os.path.join(path, "plugin", "lib", agentik_install.CONF)
+    if os.path.isfile(conf):
+        try:
+            with open(conf, encoding="utf-8") as fh:
+                return "tool_name=agentik-harness" in fh.read()
+        except OSError:
+            return False
+    manifest = os.path.join(path, "plugin", ".claude-plugin", agentik_install.MANIFEST)
+    if os.path.isfile(manifest):
+        try:
+            with open(manifest, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            return isinstance(doc, dict) and doc.get("name") == "harness"
+        except (OSError, ValueError):
+            return False
+    return False
+
+
+def _is_observer_checkout(path):
+    if not _is_git_checkout(path):
+        return False
+    base = os.path.basename(os.path.normpath(path))
+    return base == "agentik-observer" or os.path.isfile(os.path.join(path, "pyproject.toml"))
+
+
+def _expand_path(raw, home):
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if val == "~" or val.startswith("~/"):
+        if not home:
+            return None
+        val = home.rstrip("/") + val[1:]
+    if not os.path.isabs(val):
+        return None
+    return os.path.abspath(val)
+
+
+def detect_checkouts(lib, env, cwd=None):
+    """Detect local `agentik-harness` and sibling `agentik-observer` git checkouts."""
+    home = env.get("HOME") or ""
+    harness_root = None
+    if lib and not agentik_install.is_frozen(lib):
+        cand = os.path.dirname(os.path.dirname(os.path.abspath(lib)))
+        if _is_harness_checkout(cand):
+            harness_root = os.path.abspath(cand)
+    if harness_root is None and cwd:
+        top = find_git_top(cwd)
+        if top and _is_harness_checkout(top):
+            harness_root = os.path.abspath(top)
+    if harness_root is None and home:
+        launcher = os.path.join(home, ".local", "bin", "agentik-harness")
+        kept = agentik_install.checkout_of(lib, env, launcher) if lib else None
+        if kept and _is_harness_checkout(kept):
+            harness_root = os.path.abspath(kept)
+
+    observer_root = None
+    if harness_root:
+        sibling = os.path.join(os.path.dirname(harness_root), "agentik-observer")
+        if _is_observer_checkout(sibling):
+            observer_root = os.path.abspath(sibling)
+    if observer_root is None and cwd:
+        top = find_git_top(cwd)
+        if top:
+            if os.path.basename(os.path.normpath(top)) == "agentik-observer" and _is_observer_checkout(top):
+                observer_root = os.path.abspath(top)
+            else:
+                sibling = os.path.join(os.path.dirname(top), "agentik-observer")
+                if _is_observer_checkout(sibling):
+                    observer_root = os.path.abspath(sibling)
+
+    found = {}
+    if harness_root:
+        found["agentik-harness"] = harness_root
+    if observer_root:
+        found["agentik-observer"] = observer_root
+    return found
+
+
+def _read_json_dict(path):
+    data = agentik_install.read_regular(path)
+    if data is None:
+        return {}
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def record_sources(lib, env, cwd=None):
+    """Record detected source checkouts in `$XDG_STATE_HOME/agentik-harness/sources.json`."""
+    found = detect_checkouts(lib, env, cwd=cwd)
+    if not found:
+        return None
+    path = state_sources_path(env)
+    existing = _read_json_dict(path)
+    merged = dict(existing)
+    merged.update(found)
+    if merged == existing and os.path.isfile(path):
+        return path
+    folder = os.path.dirname(path)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".sources.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(merged, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        return None
+    return path
+
+
+def _config_yaml_sources(env):
+    home = env.get("HOME") or ""
+    cfg_path = os.path.join(_config_home(env), "agentik", "config.yaml")
+    if not os.path.isfile(cfg_path):
+        return {}
+    try:
+        doc = load_yaml_file(cfg_path)
+    except OSError:
+        return {}
+    block = doc.get("sources") if isinstance(doc, dict) else None
+    if not isinstance(block, dict):
+        return {}
+    aliases = {
+        "agentik-harness": "agentik-harness",
+        "harness": "agentik-harness",
+        "agentik-observer": "agentik-observer",
+        "observer": "agentik-observer",
+    }
+    out = {}
+    for key, raw in block.items():
+        canon = aliases.get(key)
+        if not canon:
+            continue
+        expanded = _expand_path(raw, home)
+        if expanded:
+            out[canon] = expanded
+    return out
+
+
+def load_recorded_sources(env):
+    """Load existing local git checkouts from `sources.json` and `config.yaml` `sources:`."""
+    home = env.get("HOME") or ""
+    raw = _read_json_dict(state_sources_path(env))
+    merged = {}
+    for name in TRACKED_TOOLS:
+        expanded = _expand_path(raw.get(name), home)
+        if expanded:
+            merged[name] = expanded
+    merged.update(_config_yaml_sources(env))
+    return {name: merged[name] for name in TRACKED_TOOLS if name in merged and _is_git_checkout(merged[name])}
+
+
+def _git_env(env):
+    return {k: v for k, v in env.items() if k not in GIT_ENV_STRIP}
+
+
+def git_clean_and_upstream(repo, env, timeout=10):
+    """Return `(True, None)` when `repo` has a clean working tree and an upstream branch."""
+    git = shutil.which("git", path=env.get("PATH", ""))
+    if not git or not _is_git_checkout(repo):
+        return False, "git or checkout unavailable"
+    genv = _git_env(env)
+    try:
+        st = subprocess.run(
+            [git, "-C", repo, "status", "--porcelain"],
+            env=genv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    if st.returncode != 0 or st.stdout.strip():
+        return False, "working tree is dirty"
+    try:
+        up = subprocess.run(
+            [git, "-C", repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            env=genv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    if up.returncode != 0 or not up.stdout.strip():
+        return False, "no upstream branch"
+    return True, None
+
+
+def pull_ff_only(repo, env, timeout=30):
+    """Run `git -C <repo> pull --ff-only` with a bounded timeout; return `(returncode, detail)`."""
+    git = shutil.which("git", path=env.get("PATH", ""))
+    if not git:
+        return 1, "git is not on PATH"
+    genv = _git_env(env)
+    try:
+        proc = subprocess.run(
+            [git, "-C", repo, "pull", "--ff-only"],
+            env=genv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "timed out after %ds" % timeout
+    except OSError as exc:
+        return 1, exc.strerror or str(exc)
+    combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
+    return proc.returncode, (lines[-1] if lines else "")
+
+
+def observer_installed(env):
+    """True when `agentik-observer` is on PATH or in `~/.local/bin`."""
+    if shutil.which("agentik-observer", path=env.get("PATH", "")):
+        return True
+    home = env.get("HOME") or ""
+    if not home:
+        return False
+    cand = os.path.join(home, ".local", "bin", "agentik-observer")
+    return os.path.isfile(cand) and os.access(cand, os.X_OK)

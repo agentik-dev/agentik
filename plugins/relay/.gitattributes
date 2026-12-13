@@ -1,0 +1,2 @@
+decisions/log.jsonl merge=union
+spec/log.jsonl merge=union

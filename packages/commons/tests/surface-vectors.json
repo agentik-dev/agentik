@@ -1,0 +1,295 @@
+{
+  "schema": "agentik.surface-vectors/1",
+  "width_ladder": [
+    {"columns_env": "120", "tty_columns": 80, "want": 120},
+    {"columns_env": "40", "tty_columns": 80, "want": 40},
+    {"columns_env": "39", "tty_columns": 100, "want": 100},
+    {"columns_env": "39", "tty_columns": 20, "want": 80},
+    {"columns_env": "", "tty_columns": 64, "want": 64},
+    {"columns_env": "", "tty_columns": 0, "want": 80},
+    {"columns_env": "not-a-number", "tty_columns": null, "want": 80}
+  ],
+  "color_tiers": [
+    {"colorterm": "truecolor", "term": "xterm-256color", "want": "truecolor"},
+    {"colorterm": "24BIT", "term": "xterm", "want": "truecolor"},
+    {"colorterm": "", "term": "xterm-kitty", "want": "truecolor"},
+    {"colorterm": "", "term": "ghostty", "want": "truecolor"},
+    {"colorterm": "", "term": "wezterm", "want": "truecolor"},
+    {"colorterm": "", "term": "xterm-256color", "want": "256"},
+    {"colorterm": "", "term": "xterm", "want": "16"},
+    {"colorterm": "", "term": "", "want": "16"}
+  ],
+  "choose_mode": [
+    {
+      "name": "interactive_truecolor_tty",
+      "flags": {},
+      "stdout_tty": true,
+      "stdin_tty": true,
+      "env": {"COLORTERM": "truecolor", "TERM": "xterm-256color", "LANG": "en_US.UTF-8"},
+      "want": {"surface": "screen", "redraw": true, "prompt": true, "color": true, "tier": "truecolor", "ascii": false}
+    },
+    {
+      "name": "piped_stdout_defaults_plain",
+      "flags": {},
+      "stdout_tty": false,
+      "stdin_tty": true,
+      "env": {"COLORTERM": "truecolor", "TERM": "xterm-256color"},
+      "want": {"surface": "plain", "redraw": false, "prompt": false, "color": false, "tier": "none", "ascii": false}
+    },
+    {
+      "name": "plain_flag_on_tty",
+      "flags": {"plain": true},
+      "stdout_tty": true,
+      "stdin_tty": true,
+      "env": {"COLORTERM": "truecolor"},
+      "want": {"surface": "plain", "redraw": false, "prompt": true, "color": false, "tier": "none", "ascii": false}
+    },
+    {
+      "name": "no_color_preserves_screen_and_redraw",
+      "flags": {},
+      "stdout_tty": true,
+      "stdin_tty": true,
+      "env": {"NO_COLOR": "1", "COLORTERM": "truecolor", "TERM": "xterm-256color"},
+      "want": {"surface": "screen", "redraw": true, "prompt": true, "color": false, "tier": "none", "ascii": false}
+    },
+    {
+      "name": "force_color_on_pipe_for_pager",
+      "flags": {"force_color": true},
+      "stdout_tty": false,
+      "stdin_tty": false,
+      "env": {"TERM": "xterm-256color", "NO_COLOR": "1"},
+      "want": {"surface": "plain", "redraw": false, "prompt": false, "color": true, "tier": "256", "ascii": false}
+    },
+    {
+      "name": "term_dumb_forces_ascii_and_stops_redraw",
+      "flags": {},
+      "stdout_tty": true,
+      "stdin_tty": true,
+      "env": {"TERM": "dumb", "COLORTERM": "truecolor"},
+      "want": {"surface": "screen", "redraw": false, "prompt": true, "color": false, "tier": "none", "ascii": true}
+    },
+    {
+      "name": "ci_env_stops_redraw_keeps_color",
+      "flags": {},
+      "stdout_tty": true,
+      "stdin_tty": true,
+      "env": {"CI": "true", "TERM": "xterm-256color"},
+      "want": {"surface": "screen", "redraw": false, "prompt": true, "color": true, "tier": "256", "ascii": false}
+    },
+    {
+      "name": "cli_accessible_env_stops_redraw",
+      "flags": {},
+      "stdout_tty": true,
+      "stdin_tty": true,
+      "env": {"CLI_ACCESSIBLE": "1", "COLORTERM": "truecolor"},
+      "want": {"surface": "screen", "redraw": false, "prompt": true, "color": true, "tier": "truecolor", "ascii": false}
+    },
+    {
+      "name": "tool_accessible_env_stops_redraw",
+      "flags": {},
+      "stdout_tty": true,
+      "stdin_tty": true,
+      "accessible_env": "NODECTL_ACCESSIBLE",
+      "env": {"NODECTL_ACCESSIBLE": "1", "TERM": "xterm"},
+      "want": {"surface": "screen", "redraw": false, "prompt": true, "color": true, "tier": "16", "ascii": false}
+    },
+    {
+      "name": "c_locale_selects_ascii_marks",
+      "flags": {},
+      "stdout_tty": true,
+      "stdin_tty": true,
+      "env": {"LC_ALL": "C", "TERM": "xterm"},
+      "want": {"surface": "screen", "redraw": true, "prompt": true, "color": true, "tier": "16", "ascii": true}
+    },
+    {
+      "name": "json_surface_disables_prompt_and_redraw",
+      "flags": {"json_mode": true},
+      "stdout_tty": true,
+      "stdin_tty": true,
+      "env": {"COLORTERM": "truecolor"},
+      "want": {"surface": "json", "redraw": false, "prompt": false, "color": false, "tier": "none", "ascii": false}
+    }
+  ],
+  "measure_columns": [
+    {"input": "nodectl status", "want": 14},
+    {"input": "\u001b[38;2;56;189;248mnodectl\u001b[0m", "want": 7},
+    {"input": "e\u0301", "want": 1},
+    {"input": "\u65e5\u672c\u8a9e", "want": 6}
+  ],
+  "glyph_marks": {
+    "utf8": {
+      "ok": "\u2713",
+      "done": "\u2713",
+      "fail": "\u2717",
+      "broken": "\u2717",
+      "warn": "!",
+      "drift": "!",
+      "unknown": "?",
+      "waiting": "\u00b7",
+      "skipped": "\u00b7",
+      "transition": "\u2192"
+    },
+    "ascii": {
+      "ok": "+",
+      "done": "+",
+      "fail": "x",
+      "broken": "x",
+      "warn": "!",
+      "drift": "!",
+      "unknown": "?",
+      "waiting": ".",
+      "skipped": ".",
+      "transition": ">"
+    }
+  },
+  "palette_tokens": {
+    "truecolor": {
+      "accent": "\u001b[38;2;56;189;248m",
+      "ok": "\u001b[38;2;52;211;153m",
+      "warn": "\u001b[38;2;251;191;36m",
+      "broken": "\u001b[38;2;248;113;113m",
+      "unknown": "\u001b[38;2;192;132;252m",
+      "info": "\u001b[38;2;125;211;252m",
+      "muted": "\u001b[38;2;148;163;184m",
+      "rule": "\u001b[38;2;71;85;105m",
+      "title": "\u001b[1m\u001b[38;2;241;245;249m"
+    },
+    "256": {
+      "accent": "\u001b[38;5;81m",
+      "ok": "\u001b[38;5;78m",
+      "warn": "\u001b[38;5;214m",
+      "broken": "\u001b[38;5;203m",
+      "unknown": "\u001b[38;5;177m",
+      "info": "\u001b[38;5;117m",
+      "muted": "\u001b[38;5;245m",
+      "rule": "\u001b[38;5;240m",
+      "title": "\u001b[1m\u001b[38;5;255m"
+    },
+    "16": {
+      "accent": "\u001b[36m",
+      "ok": "\u001b[32m",
+      "warn": "\u001b[33m",
+      "broken": "\u001b[31m",
+      "unknown": "\u001b[35m",
+      "info": "\u001b[36m",
+      "muted": "\u001b[2m",
+      "rule": "\u001b[2m",
+      "title": "\u001b[1m"
+    },
+    "none": {
+      "accent": "",
+      "ok": "",
+      "warn": "",
+      "broken": "",
+      "unknown": "",
+      "info": "",
+      "muted": "",
+      "rule": "",
+      "title": ""
+    }
+  },
+  "reading": {
+    "input": {
+      "header": "nodectl status \u00b7 prod-east",
+      "grade": "degraded",
+      "need": 1,
+      "unknown": 1,
+      "passed": 42,
+      "elapsed": "0.4s",
+      "width": 80,
+      "rows": [
+        {"state": "ok", "label": "auth-api", "finding": "listening on 127.0.0.1:9091"},
+        {
+          "state": "warn",
+          "label": "tls",
+          "finding": "certificate for dash.example.org expires in 5 days",
+          "fix": "nodectl --context prod-east renew-cert --service edge"
+        },
+        {
+          "state": "unknown",
+          "label": "backup",
+          "finding": "vault-01 probe timed out",
+          "fix": "nodectl --context prod-east verify --only backup"
+        }
+      ],
+      "more": "nodectl --context prod-east status --all"
+    },
+    "screen_no_color": [
+      "nodectl status \u00b7 prod-east",
+      "\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500",
+      "\u25cf degraded   1 check needs you \u00b7 1 unknown \u00b7 42 pass                        0.4s",
+      "",
+      "  ! tls     certificate for dash.example.org expires in 5 days",
+      "            fix: nodectl --context prod-east renew-cert --service edge",
+      "  ? backup  vault-01 probe timed out",
+      "            fix: nodectl --context prod-east verify --only backup",
+      "",
+      "  more: nodectl --context prod-east status --all"
+    ],
+    "plain": [
+      "nodectl status \u00b7 prod-east",
+      "",
+      "\u25cf degraded   1 check needs you \u00b7 1 unknown \u00b7 42 pass  0.4s",
+      "",
+      "  ! tls     certificate for dash.example.org expires in 5 days",
+      "            fix: nodectl --context prod-east renew-cert --service edge",
+      "  ? backup  vault-01 probe timed out",
+      "            fix: nodectl --context prod-east verify --only backup",
+      "",
+      "  more: nodectl --context prod-east status --all"
+    ]
+  },
+  "refusal_card": {
+    "input": {
+      "label": "service",
+      "thing": "auth-api",
+      "chosen": true,
+      "state": "crash-looping",
+      "why": "exited 1 three times in 45s after config reload",
+      "rows": [
+        ["blocking", "edge-proxy"],
+        ["changed", "nothing on prod-east"]
+      ],
+      "next_": "nodectl --context prod-east logs auth-api -n 100",
+      "next_command": true,
+      "then": [
+        "nodectl --context prod-east restart auth-api"
+      ],
+      "at": "prod-east (192.0.2.20)",
+      "log": "~/.local/state/nodectl/apply-20261206.jsonl",
+      "width": 80
+    },
+    "screen_no_color": [
+      "\u2717 service     \"auth-api\" crash-looping",
+      "\u2502             exited 1 three times in 45s after config reload",
+      "\u2502 blocking    edge-proxy",
+      "\u2502 changed     nothing on prod-east",
+      "\u2502 fix",
+      "    nodectl --context prod-east logs auth-api -n 100",
+      "    nodectl --context prod-east restart auth-api",
+      "\u2502 at          prod-east (192.0.2.20)",
+      "\u2502 log         ~/.local/state/nodectl/apply-20261206.jsonl"
+    ],
+    "screen_ascii": [
+      "x service     \"auth-api\" crash-looping",
+      "|             exited 1 three times in 45s after config reload",
+      "| blocking    edge-proxy",
+      "| changed     nothing on prod-east",
+      "| fix",
+      "    nodectl --context prod-east logs auth-api -n 100",
+      "    nodectl --context prod-east restart auth-api",
+      "| at          prod-east (192.0.2.20)",
+      "| log         ~/.local/state/nodectl/apply-20261206.jsonl"
+    ],
+    "plain": [
+      "\u2717 service     \"auth-api\" crash-looping",
+      "              exited 1 three times in 45s after config reload",
+      "  blocking    edge-proxy",
+      "  changed     nothing on prod-east",
+      "  fix         nodectl --context prod-east logs auth-api -n 100",
+      "              nodectl --context prod-east restart auth-api",
+      "  at          prod-east (192.0.2.20)",
+      "  log         ~/.local/state/nodectl/apply-20261206.jsonl"
+    ]
+  }
+}

@@ -1,0 +1,104 @@
+{
+  "schema": "agentik.spec.statements/1",
+  "ok": true,
+  "tool": "spec",
+  "repo": "oven-app",
+  "statements": [
+    {
+      "repo": "oven-app",
+      "id": "1.1",
+      "text": "The till MUST print a ticket for each paid order.",
+      "record": 1,
+      "area": "Orders",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/ticket.feature",
+            "line": 4,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "oven-app",
+      "id": "1.2",
+      "text": "The till MUST list the orders of the day.",
+      "record": 1,
+      "area": "Orders",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "cited",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/orders.feature",
+            "line": 3,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "oven-app",
+      "id": "1.3",
+      "text": "The till MUST tell the bakers of a cancelled order.",
+      "record": 1,
+      "area": "Orders",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "contradicted",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/cancel.feature",
+            "line": 6,
+            "failed": true
+          }
+        ]
+      }
+    },
+    {
+      "repo": "oven-app",
+      "id": "1.4",
+      "text": "The ticket MAY carry the shop's name.",
+      "record": 1,
+      "area": "Orders",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "uncited",
+        "expected": false,
+        "tests": []
+      }
+    }
+  ],
+  "removed": [
+    {
+      "repo": "oven-app",
+      "id": "2.1",
+      "text": "The till MUST mail each order.",
+      "record": 2,
+      "area": "Orders",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "by": {
+        "record": 3,
+        "kind": "retires",
+        "statement": null
+      }
+    }
+  ],
+  "results": 1
+}

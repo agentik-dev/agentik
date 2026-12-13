@@ -1,0 +1,4 @@
+gate:
+  load_ceiling: 1000000
+  disk_floor_gb: 0
+  budget: observe

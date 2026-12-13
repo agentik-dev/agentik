@@ -1,0 +1,544 @@
+#!/usr/bin/python3
+"""vendor: copy the runner core into a consumer, by commit.
+
+    scripts/vendor [--rev <commit>] <consumer>
+    scripts/vendor --check [--rev <commit>] <consumer>
+
+Reads every file of agentik_runner/, at any depth, from a commit of this repository as its
+blob (`git ls-tree`, `git cat-file`), never from files on disk, so an uncommitted edit is never
+copied. --rev defaults to refs/heads/main of this repository. Writes them into
+<consumer>/plugin/lib/agentik_runner/, mode 644, with PIN, one line
+`agentik-runner <version> <full sha>`, the version read from that commit's
+__init__.py; removes a file there the commit lacks; and writes
+<consumer>/scripts/runner.sha256 in `shasum -a 256 -c` form: every file of the
+folder, PIN included, sorted, paths from the consumer's root. A
+copy whose files, modes and list all match writes nothing. Otherwise, in named steps: clean
+(remove what a stopped run left: every name in plugin/lib/ and scripts/ that starts with
+.agentik_runner.), stage the whole folder beside the target, read it back, write PIN into it
+last, stage the list, link the old list aside, move the old folder aside, swap the new folder
+in, rename the list in, remove the old copy. A failure undoes exactly the renames that
+happened, so the folder, PIN and list are byte for byte as before, and exits 1 with one line
+naming the step and the file. Only a removal of the old copy that has already removed
+something goes forward: the new copy stays whole, the line says so, and the next run removes
+the rest. Bytecode (__pycache__) is never read or listed; a swap drops it.
+
+--check writes nothing: `unreadable <path>` for a file or folder it cannot read or list,
+`stray <path>` for a name a stopped copy left, `behind <path>` for a file that is absent,
+differs from the commit's or is not mode 644 (the list itself when a digest it holds differs
+from the commit's), `unlisted <path>` for a path the list lacks or names wrongly (no list:
+every path), `extra <path>` for a file or folder in the folder the commit lacks; in that
+order, each sorted, on stdout, exit 1. When everything matches, one line and exit 0.
+
+Exit 2, with nothing written and nothing on stdout: usage; a consumer that is
+not a git checkout's top, or is this repository (any worktree of it); no
+plugin/lib/ folder; a --rev that names no commit; a commit with no
+agentik_runner/__init__.py or no __version__ there; a link or other
+non-regular file where a file goes, or a link where a folder goes; for a copy, a
+folder of the target that cannot be listed, searched or written, or an entry of it
+flagged immutable or append-only.
+Standard library only; Python 3.9.
+"""
+
+import ast
+import errno
+import hashlib
+import os
+import stat
+import subprocess
+import sys
+
+PACKAGE = "agentik_runner"
+FOLDER = "plugin/lib/" + PACKAGE
+LIST = "scripts/runner.sha256"
+NAME = "agentik-runner"
+PREFIX = "." + PACKAGE + "."
+BYTECODE = "__pycache__"
+FROZEN = (getattr(stat, "UF_IMMUTABLE", 0) | getattr(stat, "UF_APPEND", 0)
+          | getattr(stat, "SF_IMMUTABLE", 0) | getattr(stat, "SF_APPEND", 0))
+USAGE = "usage: scripts/vendor [--check] [--rev <commit>] <consumer>"
+
+
+class Refusal(Exception):
+    pass
+
+
+def git(cwd, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.run(["git", "-C", cwd] + list(args), env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def parse(argv):
+    check, rev, rest = False, None, []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--check" and not check:
+            check = True
+        elif a == "--rev" and rev is None:
+            if i + 1 >= len(argv):
+                raise Refusal(USAGE)
+            rev = argv[i + 1]
+            i += 1
+        elif a.startswith("-"):
+            raise Refusal(USAGE)
+        else:
+            rest.append(a)
+        i += 1
+    if len(rest) != 1 or (rev is not None and (not rev or rev.startswith("-"))):
+        raise Refusal(USAGE)
+    return check, rev, rest[0]
+
+
+def common_dir(top):
+    r = git(top, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if r.returncode != 0:
+        r = git(top, "rev-parse", "--git-common-dir")
+        if r.returncode != 0:
+            return None
+        return os.path.realpath(os.path.join(top, r.stdout.decode().strip()))
+    return os.path.realpath(r.stdout.decode().strip())
+
+
+def resolve_consumer(path, core):
+    if not os.path.isdir(path):
+        raise Refusal("vendor: %s is not a git checkout's top" % path)
+    real = os.path.realpath(path)
+    r = git(real, "rev-parse", "--show-toplevel")
+    if r.returncode != 0 or os.path.realpath(r.stdout.decode().strip()) != real:
+        raise Refusal("vendor: %s is not a git checkout's top" % path)
+    if common_dir(real) == common_dir(core):
+        raise Refusal("vendor: %s is agentik-runner itself, the source of the copy" % path)
+    lib = os.path.join(real, "plugin", "lib")
+    if os.path.islink(os.path.join(real, "plugin")) or os.path.islink(lib):
+        raise Refusal("vendor: %s/plugin/lib is a link; nothing is written through a link" % real)
+    if not os.path.isdir(lib):
+        raise Refusal("vendor: %s has no plugin/lib/ folder" % real)
+    for rel in (FOLDER, "scripts"):
+        p = os.path.join(real, rel)
+        if os.path.islink(p) or (os.path.lexists(p) and not os.path.isdir(p)):
+            raise Refusal("vendor: %s is not a folder (a link or a file); nothing written" % p)
+    return real
+
+
+def resolve_rev(core, rev):
+    r = git(core, "rev-parse", "--verify", "--quiet", rev + "^{commit}")
+    if r.returncode != 0:
+        raise Refusal("vendor: %s names no commit of agentik-runner" % rev)
+    return r.stdout.decode().strip()
+
+
+def read_commit(core, sha):
+    """The commit's agentik_runner/ tree as {path below it: bytes}: the blobs as committed.
+
+    git ls-tree and git cat-file read the objects themselves, so no attribute
+    (export-subst, export-ignore, a filter) changes a byte or drops a file. Every
+    blob at any depth is copied; an entry that is not a regular file (a link, a
+    submodule), a PIN, or bytecode is refused by name.
+    """
+    r = git(core, "ls-tree", "-r", "-z", sha, "--", PACKAGE + "/")
+    if r.returncode != 0:
+        raise Refusal("vendor: commit %s cannot be read" % sha)
+    files = {}
+    for entry in r.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not entry:
+            continue
+        meta, _, path = entry.partition("\t")
+        mode, kind, obj = meta.split()
+        name = path[len(PACKAGE) + 1:]
+        if kind != "blob" or mode not in ("100644", "100755"):
+            raise Refusal("vendor: %s in commit %s is not a regular file; it is not copied" % (path, sha))
+        if name == "PIN" or "__pycache__" in name.split("/") or name.endswith(".pyc"):
+            raise Refusal("vendor: %s in commit %s is a name vendor writes or skips; it is not copied"
+                          % (path, sha))
+        b = git(core, "cat-file", "blob", obj)
+        if b.returncode != 0:
+            raise Refusal("vendor: %s in commit %s cannot be read" % (path, sha))
+        files[name] = b.stdout
+    if "__init__.py" not in files:
+        raise Refusal("vendor: commit %s has no %s/__init__.py" % (sha, PACKAGE))
+    return files
+
+
+def version_of(init, sha):
+    """The last module-level string assigned to __version__, plain, chained or annotated."""
+    try:
+        tree = ast.parse(init)
+    except (SyntaxError, ValueError):
+        tree = None
+    found = None
+    for node in getattr(tree, "body", []):
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            targets = [node.target]
+        else:
+            continue
+        if any(isinstance(t, ast.Name) and t.id == "__version__" for t in targets):
+            v = node.value
+            ok = isinstance(v, ast.Constant) and isinstance(v.value, str)
+            found = v.value if ok and v.value and not any(c.isspace() for c in v.value) else False
+    if not found:
+        raise Refusal("vendor: commit %s has no __version__ string without spaces in %s/__init__.py"
+                      % (sha, PACKAGE))
+    return found
+
+
+def expected(files, version, sha):
+    """{relative path: bytes} the folder holds, and the list's bytes."""
+    want = {FOLDER + "/" + n: b for n, b in files.items()}
+    want[FOLDER + "/PIN"] = ("%s %s %s\n" % (NAME, version, sha)).encode()
+    lines = ["%s  %s\n" % (hashlib.sha256(want[p]).hexdigest(), p) for p in sorted(want)]
+    return want, "".join(lines).encode()
+
+
+def tree(root, skip=()):
+    """Every entry below root, a folder before its contents, as (path relative to root,
+    lstat), and the folders that could not be listed or searched ("" for root itself).
+    A link is an entry, never followed; a folder named in skip is neither listed nor entered."""
+    entries, errors = [], []
+
+    def visit(rel):
+        here = os.path.join(root, rel) if rel else root
+        try:
+            names = sorted(os.listdir(here))
+            stats = [(name, os.lstat(os.path.join(here, name))) for name in names]
+        except OSError:
+            errors.append(rel)
+            return
+        for name, st in stats:
+            r = rel + "/" + name if rel else name
+            if stat.S_ISDIR(st.st_mode):
+                if name not in skip:
+                    entries.append((r, st))
+                    visit(r)
+            else:
+                entries.append((r, st))
+    visit("")
+    return entries, errors
+
+
+def present(top):
+    """The consumer's folder as relative paths from its root: (its files and links, its
+    subfolders, the folders it could not list or search); bytecode folders are skipped."""
+    folder = os.path.join(top, FOLDER)
+    if not os.path.isdir(folder):
+        return [], [], []
+    entries, errors = tree(folder, skip=(BYTECODE,))
+    files = [FOLDER + "/" + r for r, st in entries if not stat.S_ISDIR(st.st_mode)]
+    dirs = [FOLDER + "/" + r for r, st in entries if stat.S_ISDIR(st.st_mode)]
+    bad = [FOLDER + "/" + r if r else FOLDER for r in errors]
+    return sorted(files), sorted(dirs), sorted(bad)
+
+
+def strays(top):
+    """Names this script made for a copy that are still there: a run that stopped part way."""
+    out = []
+    for folder in ("plugin/lib", "scripts"):
+        try:
+            names = os.listdir(os.path.join(top, folder))
+        except FileNotFoundError:
+            continue
+        out += [folder + "/" + n for n in sorted(names) if n.startswith(PREFIX)]
+    return out
+
+
+def regular_or_absent(top, rel):
+    p = os.path.join(top, rel)
+    if not os.path.lexists(p):
+        return False
+    if not stat.S_ISREG(os.lstat(p).st_mode):
+        raise Refusal("vendor: %s is not a regular file (a link or other); nothing written" % p)
+    return True
+
+
+def read_bytes(top, rel):
+    fd = os.open(os.path.join(top, rel), os.O_RDONLY)
+    try:
+        chunks = []
+        while True:
+            b = os.read(fd, 1 << 16)
+            if not b:
+                return b"".join(chunks)
+            chunks.append(b)
+    finally:
+        os.close(fd)
+
+
+def write_file(path, data):
+    """A new file holding data, mode 644; it must not exist."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+    finally:
+        os.close(fd)
+    os.chmod(path, 0o644)
+
+
+def guard(top, want):
+    for rel in sorted(set(want) | set(present(top)[0]) | {LIST}):
+        parts = rel.split("/")
+        for k in range(len(FOLDER.split("/")) + 1, len(parts)):
+            d = os.path.join(top, *parts[:k])
+            if os.path.islink(d) or (os.path.lexists(d) and not os.path.isdir(d)):
+                raise Refusal("vendor: %s is not a folder (a link or a file); nothing written" % d)
+        regular_or_absent(top, rel)
+
+
+def preflight(top):
+    """Refuse, before a copy writes anything, a target it could not remove whole: a folder
+    that cannot be listed, searched or written, or an entry flagged immutable or append-only."""
+    folder = os.path.join(top, FOLDER)
+    if not os.path.isdir(folder):
+        return
+    entries, errors = tree(folder)
+    if errors:
+        raise Refusal("vendor: %s cannot be listed or searched; nothing written"
+                      % os.path.join(folder, errors[0]).rstrip("/"))
+    for rel, st in [("", os.lstat(folder))] + entries:
+        p = os.path.join(folder, rel) if rel else folder
+        if getattr(st, "st_flags", 0) & FROZEN:
+            raise Refusal("vendor: %s is flagged immutable or append-only; nothing written" % p)
+        if stat.S_ISDIR(st.st_mode) and not os.access(p, os.R_OK | os.W_OK | os.X_OK):
+            raise Refusal("vendor: %s is not readable, writable and searchable; nothing written" % p)
+
+
+class Failure(Exception):
+    """Bytes read back that differ: one line naming the file, exit 1."""
+
+
+def fresh(folder, kind):
+    """A name for a copy's own use in folder, under the one prefix strays() looks for."""
+    return os.path.join(folder, PREFIX + kind + "-" + os.urandom(6).hex())
+
+
+def remove_tree(path, state):
+    """Remove a folder whole: list it all first, so a folder that cannot be listed fails
+    before anything is gone; state["deleted"] is set at the first removal."""
+    entries, errors = tree(path)
+    if errors:
+        raise OSError(errno.EACCES, "cannot be listed or searched", os.path.join(path, errors[0]))
+    for rel, st in reversed(entries):
+        p = os.path.join(path, rel)
+        if stat.S_ISDIR(st.st_mode):
+            os.rmdir(p)
+        else:
+            os.unlink(p)
+        state["deleted"] = True
+    os.rmdir(path)
+    state["deleted"] = True
+
+
+def discard(path, state=None):
+    if os.path.isdir(path) and not os.path.islink(path):
+        remove_tree(path, state if state is not None else {})
+    elif os.path.lexists(path):
+        os.unlink(path)
+        if state is not None:
+            state["deleted"] = True
+
+
+def failed(step, e, path, note=""):
+    if isinstance(e, OSError):
+        what = "%s: %s" % (e.filename or path, e.strerror or e)
+    else:
+        what = str(e)
+    print("vendor: %s: %s%s" % (step, what, note), file=sys.stderr)
+    return 1
+
+
+def copy(top, want, listing, version, sha):
+    """Clean what a stopped run left, then: stage the whole folder beside the target with PIN
+    written last, read every file back, stage the list, link the old list aside, move the old
+    folder aside, swap the new one in, rename the list in, and remove the old copy. A failure
+    undoes exactly the renames that happened, in reverse, so the folder, PIN and list are as
+    before; it exits 1 with one line naming the step. Only a removal that has already removed
+    something goes forward: the new copy stays, whole, and the next run removes the rest."""
+    lib = os.path.join(top, "plugin", "lib")
+    target = os.path.join(top, FOLDER)
+    scripts = os.path.join(top, "scripts")
+    listpath = os.path.join(top, LIST)
+    pin = FOLDER + "/PIN"
+    step = "clean"
+    try:
+        for rel in strays(top):
+            discard(os.path.join(top, rel))
+        step = "compare"
+        if not findings(top, want, listing):
+            print("vendor: %s: %s %s %s: unchanged" % (top, NAME, version, sha[:12]))
+            return 0
+    except (OSError, Failure) as e:
+        return failed(step, e, top)
+    state = {"deleted": False}
+    stage = newlist = oldlist = old = None
+    made_scripts = aside = swapped = listed = False
+    step = "stage"
+    try:
+        stage = fresh(lib, "stage")
+        os.mkdir(stage)
+        os.chmod(stage, 0o755)
+        for rel in sorted(want):
+            if rel == pin:
+                continue
+            parts = rel[len(FOLDER) + 1:].split("/")
+            for k in range(1, len(parts)):
+                d = os.path.join(stage, *parts[:k])
+                if not os.path.isdir(d):
+                    os.mkdir(d)
+                    os.chmod(d, 0o755)
+            write_file(os.path.join(stage, *parts), want[rel])
+        step = "read back"
+        for rel in sorted(want):
+            if rel != pin and read_bytes(stage, rel[len(FOLDER) + 1:]) != want[rel]:
+                raise Failure("%s: the bytes read back differ from the commit's" % rel)
+        step = "pin"
+        write_file(os.path.join(stage, "PIN"), want[pin])
+        if read_bytes(stage, "PIN") != want[pin]:
+            raise Failure("%s: the bytes read back differ from the commit's" % pin)
+        step = "list"
+        if not os.path.isdir(scripts):
+            os.mkdir(scripts)
+            made_scripts = True
+            os.chmod(scripts, 0o755)
+        newlist = fresh(scripts, "list")
+        write_file(newlist, listing)
+        if read_bytes(scripts, newlist) != listing:
+            raise Failure("%s: the bytes read back differ from the commit's" % LIST)
+        step = "list aside"
+        if os.path.lexists(listpath):
+            oldlist = fresh(scripts, "oldlist")
+            os.link(listpath, oldlist)
+        step = "folder aside"
+        if os.path.lexists(target):
+            old = fresh(lib, "old")
+            os.rename(target, old)
+            aside = True
+        step = "swap"
+        os.rename(stage, target)
+        swapped = True
+        step = "list in"
+        os.replace(newlist, listpath)
+        newlist, listed = None, True
+        step = "remove old"
+        if old:
+            remove_tree(old, state)
+        if oldlist:
+            discard(oldlist, state)
+    except (OSError, Failure) as e:
+        if state["deleted"]:
+            left = [p for p in (old, oldlist) if p and os.path.lexists(p)]
+            return failed(step, e, target, "; the new copy is in place and whole; the next run removes %s"
+                          % (", ".join(left) or "nothing"))
+        note = ""
+        try:
+            if listed:
+                if oldlist:
+                    os.replace(oldlist, listpath)
+                    oldlist = None
+                else:
+                    os.unlink(listpath)
+            if swapped:
+                os.rename(target, stage)
+            if aside:
+                os.rename(old, target)
+                old = None
+            for p in (stage, newlist, oldlist, old):
+                if p and os.path.lexists(p):
+                    discard(p)
+            if made_scripts:
+                os.rmdir(scripts)
+        except OSError as e2:
+            note = "; the rollback failed at %s: %s; the old folder is %s, the old list is %s" % (
+                e2.filename, e2.strerror or e2, old if aside else target, oldlist or listpath)
+        return failed(step, e, target, note)
+    print("vendor: %s: %s %s %s: %d files written" % (top, NAME, version, sha[:12], len(want) + 1))
+    return 0
+
+
+def parse_list(data):
+    listed = {}
+    for line in data.decode("utf-8", "replace").splitlines():
+        digest, sep, rel = line.partition("  ")
+        if sep:
+            listed[rel] = digest
+    return listed
+
+
+def readable(top, rel, unreadable):
+    """The file's bytes, or None when it is absent; an unreadable one is noted and gives None."""
+    if not regular_or_absent(top, rel):
+        return None
+    try:
+        return read_bytes(top, rel)
+    except OSError:
+        unreadable.append(rel)
+        return None
+
+
+def mode_644(top, rel):
+    return stat.S_IMODE(os.lstat(os.path.join(top, rel)).st_mode) == 0o644
+
+
+def findings(top, want, listing):
+    behind, unlisted, unreadable = [], [], []
+    for rel in sorted(want):
+        if readable(top, rel, unreadable) != want[rel] and rel not in unreadable:
+            behind.append(rel)
+        elif rel not in unreadable and not mode_644(top, rel):
+            behind.append(rel)
+    have = readable(top, LIST, unreadable)
+    if have is not None and not mode_644(top, LIST):
+        behind.append(LIST)
+    if have is not None:
+        listed = parse_list(have)
+        digests = parse_list(listing)
+        unlisted = sorted(set(digests) ^ set(listed))
+        stale = any(listed.get(r) not in (None, d) for r, d in digests.items())
+        if (stale or (have != listing and not unlisted)) and LIST not in behind:
+            behind.append(LIST)
+    elif LIST not in unreadable:
+        unlisted = sorted(want)
+    files, dirs, bad = present(top)
+    unreadable += bad
+    extra = [r for r in files if r not in want] + [d for d in dirs if not any(w.startswith(d + "/") for w in want)]
+    return ["unreadable " + r for r in sorted(unreadable)] + ["stray " + r for r in strays(top)] \
+        + ["behind " + r for r in sorted(behind)] + ["unlisted " + r for r in unlisted] \
+        + ["extra " + r for r in sorted(extra)]
+
+
+def check(top, want, listing, version, sha):
+    try:
+        lines = findings(top, want, listing)
+    except OSError as e:
+        return failed("check", e, top)
+    if lines:
+        print("\n".join(lines))
+        return 1
+    print("vendor: %s: every file is %s %s %s" % (top, NAME, version, sha[:12]))
+    return 0
+
+
+def main(argv):
+    core = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    try:
+        checking, rev, consumer = parse(argv)
+        top = resolve_consumer(consumer, core)
+        sha = resolve_rev(core, rev or "refs/heads/main")
+        files = read_commit(core, sha)
+        version = version_of(files["__init__.py"], sha)
+        want, listing = expected(files, version, sha)
+        guard(top, want)
+        if not checking:
+            preflight(top)
+    except Refusal as e:
+        print(e, file=sys.stderr)
+        return 2
+    if checking:
+        return check(top, want, listing, version, sha)
+    return copy(top, want, listing, version, sha)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

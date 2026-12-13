@@ -1,0 +1,785 @@
+{
+ "format": "agentik.reqlint-cases/1",
+ "cases": [
+  {
+   "name": "the design's sample group, a whole file",
+   "file": "pass/queue.md",
+   "history": null,
+   "exit": 0,
+   "findings": [],
+   "shows": "every section, a group with a story line, three sentences and an example"
+  },
+  {
+   "name": "While and when together",
+   "file": "pass/while-when.md",
+   "history": null,
+   "exit": 0,
+   "findings": []
+  },
+  {
+   "name": "a comma inside a clause",
+   "file": "pass/comma-in-clause.md",
+   "history": null,
+   "exit": 0,
+   "findings": []
+  },
+  {
+   "name": "a question that names a group's id",
+   "file": "pass/question-group.md",
+   "history": null,
+   "exit": 0,
+   "findings": []
+  },
+  {
+   "name": "a draft passes the lint",
+   "file": "pass/draft.md",
+   "history": null,
+   "exit": 0,
+   "findings": []
+  },
+  {
+   "name": "vague",
+   "file": "pass/vague.md",
+   "history": null,
+   "exit": 0,
+   "findings": [
+    {
+     "rule": "vague",
+     "line": 30,
+     "level": "warning"
+    }
+   ]
+  },
+  {
+   "name": "identifier",
+   "file": "pass/identifier.md",
+   "history": null,
+   "exit": 0,
+   "findings": [
+    {
+     "rule": "identifier",
+     "line": 29,
+     "level": "warning"
+    }
+   ]
+  },
+  {
+   "name": "goal-number",
+   "file": "pass/goal-number.md",
+   "history": null,
+   "exit": 0,
+   "findings": [
+    {
+     "rule": "goal-number",
+     "line": 15,
+     "level": "warning"
+    }
+   ]
+  },
+  {
+   "name": "front-matter",
+   "file": "refused/front-matter.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "front-matter",
+     "line": 7,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "format",
+   "file": "refused/format.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "format",
+     "line": 2,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "key",
+   "file": "refused/key.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "key",
+     "line": 3,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "title",
+   "file": "refused/title.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "title",
+     "line": 4,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "revision",
+   "file": "refused/revision.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "revision",
+     "line": 5,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "status",
+   "file": "refused/status.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "status",
+     "line": 6,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "section-unknown",
+   "file": "refused/section-unknown.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "section-unknown",
+     "line": 42,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "section-order",
+   "file": "refused/section-order.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "section-order",
+     "line": 43,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "section-missing",
+   "file": "refused/section-missing.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "section-missing",
+     "line": 9,
+     "level": "refused"
+    }
+   ],
+   "shows": "a `## Problem` that holds no text"
+  },
+  {
+   "name": "stray-text",
+   "file": "refused/stray-text.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "stray-text",
+     "line": 17,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "id-form",
+   "file": "refused/id-form.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "id-form",
+     "line": 21,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "id-duplicate",
+   "file": "refused/id-duplicate.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "id-duplicate",
+     "line": 16,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "id-group",
+   "file": "refused/id-group.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "id-group",
+     "line": 29,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "priority",
+   "file": "refused/priority.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "priority",
+     "line": 26,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "story",
+   "file": "refused/story.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "story",
+     "line": 27,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "group-empty",
+   "file": "refused/group-empty.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "group-empty",
+     "line": 38,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "group-line",
+   "file": "refused/group-line.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "group-line",
+     "line": 28,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "example",
+   "file": "refused/example.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "example",
+     "line": 33,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "shall",
+   "file": "refused/shall.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "shall",
+     "line": 29,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "pattern",
+   "file": "refused/pattern.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "pattern",
+     "line": 30,
+     "level": "refused"
+    }
+   ],
+   "shows": "`then` with no `If` clause"
+  },
+  {
+   "name": "clause-order",
+   "file": "refused/clause-order.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "clause-order",
+     "line": 29,
+     "level": "refused"
+    }
+   ],
+   "shows": "`When ..., while ...`"
+  },
+  {
+   "name": "quality",
+   "file": "refused/quality.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "quality",
+     "line": 40,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "term",
+   "file": "refused/term.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "term",
+     "line": 45,
+     "level": "refused"
+    }
+   ],
+   "shows": "a term given twice, letter case ignored"
+  },
+  {
+   "name": "question",
+   "file": "refused/question.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "question",
+     "line": 49,
+     "level": "refused"
+    }
+   ],
+   "shows": "no id in the brackets"
+  },
+  {
+   "name": "question-id",
+   "file": "refused/question-id.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "question-id",
+     "line": 49,
+     "level": "refused"
+    }
+   ],
+   "shows": "a question that names an absent id"
+  },
+  {
+   "name": "answered",
+   "file": "refused/answered.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "answered",
+     "line": 53,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "removed",
+   "file": "refused/removed.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "removed",
+     "line": 57,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "removed-present",
+   "file": "refused/removed-present.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "removed-present",
+     "line": 57,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "phrase",
+   "file": "refused/phrase.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "phrase",
+     "line": 30,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "a sentence's text moved to a new id, the old id reworded",
+   "file": "history/moved.md",
+   "history": "history/moved.jsonl",
+   "exit": 0,
+   "findings": []
+  },
+  {
+   "name": "a group's priority raised",
+   "file": "history/priority-raised.md",
+   "history": "history/priority-raised.jsonl",
+   "exit": 0,
+   "findings": []
+  },
+  {
+   "name": "a text restored to an earlier revision's wording",
+   "file": "history/restored.md",
+   "history": "history/restored.jsonl",
+   "exit": 0,
+   "findings": []
+  },
+  {
+   "name": "a group renumbered",
+   "file": "history/renumbered.md",
+   "history": "history/renumbered.jsonl",
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "history-missing",
+     "line": 55,
+     "level": "refused"
+    },
+    {
+     "rule": "history-missing",
+     "line": 55,
+     "level": "refused"
+    },
+    {
+     "rule": "history-missing",
+     "line": 55,
+     "level": "refused"
+    },
+    {
+     "rule": "history-missing",
+     "line": 55,
+     "level": "refused"
+    }
+   ],
+   "shows": "history-missing for R12 and each of its three sentences"
+  },
+  {
+   "name": "a removed line deleted and its id written again",
+   "file": "history/removed-again.md",
+   "history": "history/removed-again.jsonl",
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "history-reused",
+     "line": 31,
+     "level": "refused"
+    },
+    {
+     "rule": "history-removed-line",
+     "line": 55,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "a group removed by its own line, its sentences gone",
+   "file": "history/group-removed.md",
+   "history": "history/group-removed.jsonl",
+   "exit": 0,
+   "findings": []
+  },
+  {
+   "name": "an empty log passes",
+   "file": "history/empty-log.md",
+   "history": "history/empty-log.jsonl",
+   "exit": 0,
+   "findings": []
+  },
+  {
+   "name": "two spaces after a comma, then a clause word",
+   "file": "refused/clause-order-spaces.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "clause-order",
+     "line": 29,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "a clause that ends in a comma",
+   "file": "refused/pattern-comma.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "pattern",
+     "line": 29,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "a revision of 5000 digits",
+   "file": "refused/revision-long.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "revision",
+     "line": 5,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "a finding that quotes text outside ASCII",
+   "file": "refused/format-text.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "format",
+     "line": 2,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "a log line whose revision has 5001 digits",
+   "file": "usage/log-revision.md",
+   "history": "usage/log-revision.jsonl",
+   "exit": 2,
+   "findings": []
+  },
+  {
+   "name": "a file with CRLF line ends",
+   "file": "refused/crlf.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "front-matter",
+     "line": 1,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "a file that opens with a byte-order mark",
+   "file": "refused/bom.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "front-matter",
+     "line": 1,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "an empty file",
+   "file": "refused/empty.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "front-matter",
+     "line": 1,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "a quality read on its normal form, a tab and a no-break space between its parts",
+   "file": "pass/quality-tab.md",
+   "history": null,
+   "exit": 0,
+   "findings": []
+  },
+  {
+   "name": "spaces and tabs at a line's end",
+   "file": "pass/trailing-space.md",
+   "history": null,
+   "exit": 0,
+   "findings": []
+  },
+  {
+   "name": "the only group's heading with a bad id",
+   "file": "refused/group-heading.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "id-form",
+     "line": 25,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "a Priority line in another letter case",
+   "file": "refused/priority-case.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "priority",
+     "line": 26,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "a blank line inside an example",
+   "file": "refused/example-blank.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "example",
+     "line": 35,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "two sentences in one item",
+   "file": "refused/two-sentences.md",
+   "history": null,
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "pattern",
+     "line": 29,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "full stops inside a number and a version",
+   "file": "pass/decimal.md",
+   "history": null,
+   "exit": 0,
+   "findings": []
+  },
+  {
+   "name": "a bad key with a log",
+   "file": "refused/key-log.md",
+   "history": "refused/key-log.jsonl",
+   "exit": 1,
+   "findings": [
+    {
+     "rule": "key",
+     "line": 3,
+     "level": "refused"
+    }
+   ]
+  },
+  {
+   "name": "a blank line inside a log",
+   "file": "usage/log-blank.md",
+   "history": "usage/log-blank.jsonl",
+   "exit": 2,
+   "findings": []
+  },
+  {
+   "name": "a file that is not UTF-8",
+   "file": "usage/not-utf8.md",
+   "history": null,
+   "exit": 2,
+   "findings": []
+  },
+  {
+   "name": "a missing file",
+   "file": "usage/absent.md",
+   "history": null,
+   "exit": 2,
+   "findings": []
+  },
+  {
+   "name": "a log line of another key",
+   "file": "usage/other-key.md",
+   "history": "usage/other-key.jsonl",
+   "exit": 2,
+   "findings": []
+  },
+  {
+   "name": "a log line that is no intake line",
+   "file": "usage/bad-log.md",
+   "history": "usage/bad-log.jsonl",
+   "exit": 2,
+   "findings": []
+  },
+  {
+   "name": "the long pair, revision 1",
+   "file": "desk/1.md",
+   "history": null,
+   "exit": 0,
+   "findings": []
+  },
+  {
+   "name": "the long pair, revision 2",
+   "file": "desk/2.md",
+   "history": null,
+   "exit": 0,
+   "findings": []
+  },
+  {
+   "name": "the long pair, revision 2 against revision 1's line",
+   "file": "desk/2.md",
+   "history": "desk/intake.jsonl",
+   "exit": 0,
+   "findings": []
+  }
+ ]
+}

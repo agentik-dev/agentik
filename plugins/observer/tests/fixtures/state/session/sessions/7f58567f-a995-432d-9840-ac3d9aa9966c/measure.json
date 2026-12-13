@@ -1,0 +1,1 @@
+{"at": "2026-10-16T11:58:18+00:00", "context": {"tokens": 180400, "window": 1000000, "percent": 18}, "rateLimits": [{"kind": "five_hour", "percentUsed": 24, "resetsAt": "2026-10-16T13:00:00.000Z"}, {"kind": "seven_day", "percentUsed": 41, "resetsAt": "2026-10-20T09:00:00.000Z"}], "cost": {"usd": 30.0}, "changed": ["context", "rateLimits", "cost"]}

@@ -1,0 +1,50 @@
+# The hygiene allowlist (scripts/hygiene): <path-glob>: <group>[,<group>]  # why
+# One row per file, each with its reason; no row allows a private name.
+
+LICENSE: person  # the copyright line keeps the owner's name
+plugin/.claude-plugin/plugin.json: person  # the author field keeps the owner's name
+scripts/doclint: renamed  # not vendored in r1, byte-identical across the repos
+plugin/lib/agentik_hygiene.py: renamed  # canonical hygiene patterns imported by scrub
+plugin/lib/agentik_harness/band.py: renamed  # c1 fallback: reads old gate state folder when new one is absent
+plugin/lib/agentik_suite/sources.py: email  # ssh host prefix split across string literals
+# sibling: agentik-harness coordinates the sibling plugins across Antigravity, Claude Code and Auggie
+setup: sibling  # root bootstrap entrypoint invoking agentik-harness setup
+.claude/edit-gates: sibling  # edit-gates header names decisions render and answer
+.claude/respeak/*: sibling  # this repo's own respeak layer
+.gitignore: sibling  # local lock and worktree paths
+.hygiene-allow: sibling  # this file names the sibling plugins
+AGENTS.md: sibling  # dual-rendered contract naming decisions
+CLAUDE.md: sibling  # rendered contract naming decisions
+DECISIONS.md: sibling  # ledger naming sibling tools
+decisions/*.md: sibling  # the ADR files of the ledger
+decisions/archive/*: sibling  # the earlier ledger file and its answered lines, kept by the import
+decisions/log.jsonl: sibling  # the ledger's log
+decisions/proposed/*: sibling  # draft ADRs
+SPEC.md: sibling  # the spec store's view, the statements naming sibling tools
+spec/*.md: sibling  # the spec records of the store
+spec/log.jsonl: sibling  # the spec store's log
+.gitattributes: sibling  # the log's merge line names its folder
+HANDOFF.md: sibling  # build order naming sibling tools
+Makefile: sibling  # check and install targets
+NICE_TO_HAVE.md: sibling  # wish list naming sibling tools
+OPEN-QUESTIONS.md: sibling  # open questions file
+README.md: sibling  # public documentation naming sibling plugins
+design/readme/*: sibling  # README source naming sibling plugins
+design/packets/au1a-auggie-exec.md: sibling  # names the ledger skill's Auggie command file
+history/sittings/*: sibling  # sitting charters naming sibling tools
+plugin/.claude-plugin/*: sibling  # manifest
+plugin/bin/*: sibling  # canonical launcher and door
+plugin/lib/*: sibling  # runner and conf
+plugin/lib/agentik_term/*: sibling  # vendored writer package
+plugin/lib/agentik_suite/*: sibling  # multi-host suite control-plane package
+plugin/lib/scaffold/*/*: sibling  # hq scaffold files naming decisions
+plugin/lib/scaffold/*/*/*: sibling  # hq scaffold scripts
+plugin/lib/scaffold/*/*/*/*: sibling  # hq scaffold nested config
+plugin/lib/scaffold/hq/CLAUDE.md: sibling,renamed  # hq scaffold contract
+plugin/lib/agentik_harness/*: sibling  # driver package calling sibling tools
+plugin/lib/agentik_harness/agy_plugin/*: sibling  # Antigravity plugin template
+plugin/lib/agentik_harness/agy_plugin/*/*: sibling  # Antigravity rules and skills
+plugin/lib/agentik_harness/agy_plugin/*/*/*: sibling  # Antigravity skill scripts
+plugin/skills/*/*: sibling  # Claude skill wrapper
+scripts/*: sibling  # vendored commons scripts
+tests/*: sibling  # unit tests exercising sibling integrations

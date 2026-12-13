@@ -1,0 +1,42 @@
+{
+  "session_id": "fd599371-3791-4889-85da-effe270fc354",
+  "turns": 200,
+  "sidechain_turns": 0,
+  "tokens": 26000000,
+  "context": 163800,
+  "max_context": 163800,
+  "median_context": 109200,
+  "model": "claude-sonnet-5-5",
+  "started": "2026-10-16T09:30:04.512Z",
+  "ceilings": {
+    "context": 180000,
+    "turns": 400
+  },
+  "window": 200000,
+  "checkpoint_at": 0.8,
+  "pct_context": 91.0,
+  "pct_turns": 50.0,
+  "zone": "wind-down",
+  "ts": "2026-10-16T11:15:03+00:00",
+  "transcript": {
+    "path": "/opt/work/.claude/projects/-opt-work-beacon/fd599371-3791-4889-85da-effe270fc354.jsonl",
+    "inode": 400200014,
+    "size": 8200000,
+    "offset": 8200000
+  },
+  "signal": {
+    "crossed": false,
+    "tools_since": 0
+  },
+  "builders": [],
+  "total": {
+    "turns": 200,
+    "sidechain_turns": 0,
+    "tokens": 26000000,
+    "max_context": 163800,
+    "median_context": 81900
+  },
+  "builders_source": "none",
+  "window_source": "model:claude-sonnet-5-5",
+  "limits_source": "role:orchestrator window:200000"
+}

@@ -1,0 +1,1247 @@
+# agentik-session Runbook
+
+What the README does not say: setup detail, choosing a profile, what
+`local-only` measured on this machine, adjusting a session, and the budget
+zones. Two facts govern everything below. First, anything you change with
+`set` applies only to the running session; `--save` writes only a model tier. Second,
+an unattended run cannot answer a permission prompt, so an unanswered prompt
+resolves to deny, even though Claude Code still reports success. Read section
+3 and the `local-only` entry in section 2 before you run anything unattended.
+
+## 1. One-time setup
+
+1. Install the terminal's launcher: `/session:install-cli` inside Claude Code, or
+   `<plugin>/bin/agentik-session install-cli` (`make install` from a clone refuses a dirty
+   `plugin/lib/`, `plugin/bin/agentik` or `plugin.json` with exit 2, then runs the same verb).
+   It copies the plugin's `lib/`, `plugin.json` and the `agentik` door to
+   `~/.local/share/agentik-session/<hash>/` (`<hash>` is of their names and contents, so a
+   version bump alone is a new tree; an older copy is pruned unless a running
+   process names it, on its command line or in its environment, or it is among the newest
+   three), writes `~/.local/bin/agentik` where none or an older door is there (a newer or
+   equal door stays byte for byte; a link, or a door with no `VERSION=` to compare, is left
+   alone with one line), and writes `~/.local/bin/agentik-session`, its `VERSION=` line the plugin's, which
+   runs that copy under `/usr/bin/python3` with `-I`, so
+   neither the directory a command runs in nor a checkout can change it, with no clone or
+   venv. `AGENTIK_PYTHON` names another interpreter; `python3` on PATH is the fallback. What
+   Apple's interpreter adds to the environment, the package takes back, so a chain's `claude`
+   and a gate job see what the launcher's parent had. A `SessionStart` moves a launcher that
+   exists forward to the plugin's version, never back, and creates none; a launcher with no
+   `VERSION=` is left alone, and the doctor names it. `--prefix <dir>` (default
+   `~/.local`) moves both paths. Hooks do not use it, unless the switch below is on.
+   The relay on a fresh Mac needs this step for its band; nothing else about the relay moves.
+2. Install the plugin: `claude plugin marketplace add <clone>`, then
+   `claude plugin install session@agentik`. The plugin wires its
+   own hooks (`SessionStart`; `PreToolUse`, `PostToolUse` and
+   `PostToolUseFailure` on every tool; `PostToolBatch`, `UserPromptSubmit`,
+   `Stop`, `StopFailure`, `SessionEnd`, `PreCompact`, `PostModelSwitch`,
+   `InstructionsLoaded`, `SubagentStop`, `SubagentStart`) through `hooks/run`, which execs
+   the plugin's own `bin/agentik-session hook <event>`, never one on
+   PATH. `SessionStart` and `Stop` hold a second command, `hooks/run line-wait`, which
+   runs `line wait` in the background (`asyncRewake`): under `lines.wake: on`, the default, it wakes
+   an idle session, whose turn has ended, for a line that waits; under `off` it ends at once.
+   `lines.wake` is `on` or `off`, kept by hand: under `session` in a repo's
+   `.claude/agentik/config.yaml`, and in the user's file under `profiles.<name>`, or under
+   `defaults` for every profile. The repo's word is over the user's, and a profile's over
+   `defaults`. Nothing is merged into `~/.claude/settings.json`. To upgrade, the plugin
+   first: `claude plugin update session@agentik`, which new sessions pick up and
+   live ones when they respawn or run `/reload-plugins`; a new session moves the launcher. With
+   the switch on, or under an older shim, hooks run that CLI. A CLI older than its
+   plugin exits 2 on a hook event it does not know; the shim drops that exit
+   on `Stop`, `StopFailure`, `SubagentStop`, `InstructionsLoaded`, `PostToolUseFailure`, `PostToolBatch`,
+   `PostModelSwitch`, `PreCompact` and `SubagentStart` (keeping
+   PreCompact's stdout, its block, and SubagentStart's, a helper's rule; the others' streams go to `/dev/null`), so no turn end,
+   no helper's loop or end and no
+   compaction you type is blocked. The older
+   CLI's own doctor reads green: only a doctor of 2.0.0-alpha.4 or later
+   fails its `plugin` line and names an event its CLI does not handle.
+3. Run `agentik session doctor`. It checks the CLI, the python it runs under
+   (and the newest known release, and the launcher's interpreter), the plugin and its
+   dependencies; it warns on a launcher older than the plugin or with no `VERSION=`, and
+   fails on a launcher whose tree is gone; a failing check exits 2 and names itself.
+   Its last rows read the instruction files (section "The instruction files a session
+   loaded"), and none of them fails.
+
+Until the hooks fire, `agentik session status` and `budget` have no samples
+and say so.
+
+### The emergency: a bad hook in live sessions
+
+A live session's hooks stay on the plugin version it started with until it respawns or runs
+`/reload-plugins`. When a hook bug cannot wait for that (a PreToolUse bug denying tools), one
+file moves every session on this shim to the launcher on its next hook:
+
+1. Land the fix.
+2. `/session:install-cli` from a plugin holding it, or `make install` from that commit.
+   Touching the file first runs the old launcher.
+3. `touch ~/.config/agentik/hooks-follow-launcher`.
+4. `rm ~/.config/agentik/hooks-follow-launcher` once sessions have respawned.
+
+The file's existence is the whole state: a regular file, not a link, under 24 h by mtime and not
+in the future, with an executable regular file at `~/.local/bin/agentik-session`. It lapses by itself; a longer emergency touches it
+again. No verb, profile, `session set` key, config layer, `AGENTIK_*` or `XDG_CONFIG_HOME` turns
+it on. While it is on, the doctor warns and SessionStart's `systemMessage` says so, when the
+launcher's code is this version or later. Mixed versions are the cost, as before this plugin
+held its code. It cannot fix the shim itself, nor the mod, whose failure is a debug line. It has
+not yet run under a real session.
+
+### The instruction files a session loaded
+
+Claude Code fires `InstructionsLoaded` for each `CLAUDE.md` or `.claude/rules/*.md` file it
+loads, at session start and when one loads later. The plugin's hook appends one line per event
+to `instructions.jsonl` (0600) in the session's state directory: `at`, `file_path`,
+`load_reason`, `memory_type`, `trigger_file_path`, `parent_file_path`, `globs`, `cwd` and
+`agent_id`. It prints nothing, and the log stops growing at 256 KiB. The payload's fields are
+the hooks reference's; no live event had been seen when the hook was built.
+
+`agentik session doctor`, run in a repo, then adds these rows after `launcher`, and none of
+them fails the doctor:
+
+- `instructions`: the newest session whose log's first line has a `cwd` at or under the repo's
+  main checkout (its worktrees included), each file it logged with its bytes as the file stands
+  now (`gone` for one since deleted) and why it loaded, then the count and the sum. With no such
+  log, one row says so.
+- `tree-file` (warn): a checkout in the folder that holds the main checkout keeps a ledger
+  with a `### Every session of the tree` section, and no `CLAUDE.md` of that folder is in the
+  log. Render the tree's file from that ledger.
+- `plugin-descs` (warn): an enabled plugin whose command, skill and agent descriptions sum
+  past 1,024 B; a skill or command with `disable-model-invocation: true` is not counted.
+- `memory-index` (warn): the repo's `MEMORY.md`, in Claude Code's project folder, past 8 KiB.
+- `two-places` (warn): the repo's profile sets `effort` or `model`, and
+  `~/.claude/settings.json` sets it to another value (`effortLevel`,
+  `modelSettings.<m>.effortLevel`, `model`); case, spacing and quotes do not count, and an
+  alias such as `opus` for `opus[1m]` does. Each place is named with its value as written.
+- `memory-notes` (note): each memory note of the project folder (not `MEMORY.md`) written
+  since the newest ended session of the repo in the ledger, the logged session and the running
+  one aside, by name and first line, for the owner's batch.
+
+The doctor prints bytes and no ceiling: the ceilings of these files are the decisions tool's.
+
+### The edit gates
+
+A file is gated when a list names it. The lists are layered as the instruction files are:
+
+- the checkout's tracked `.claude/edit-gates`, relative to the top level (the nearest folder
+  above the target holding `.git`, so a worktree's own list applies);
+- a folder's `<folder>/.claude/edit-gates`, which covers every repo under that folder: each one
+  in a folder above the checkout (above the file, for a file in no checkout, such as a folder's
+  own `CLAUDE.md`) and strictly inside the home folder, its lines relative to its folder. A
+  folder inside a checkout holds no folder list, the home folder's own list is the user's, and
+  a path outside the home folder reads none. A path in `<member>/.claude/worktrees/<n>/` is
+  matched as `<member>/<rel>`, so `*/CLAUDE.md` gates a worktree's `CLAUDE.md` as it gates the
+  member's;
+- the user's `edit-gates` in `CLAUDE_CONFIG_DIR`, else `~/.claude` (its lines absolute or `~/`).
+
+A line is a path or a glob, `#` a comment. One grammar holds in every layer: `*`, `?` and a
+bracket match within one path segment, never `/`; a segment that is exactly `**` matches any
+depth, none included (`**/x.md` gates `x.md` and `a/b/x.md`, `hooks/**` everything under
+`hooks`); a line with no glob is one file. In a checkout's or a folder's list a line starting
+with `/` or `~`, or holding a `..` part, matches nothing. A line is the real path, never a
+tracked link's name, in every layer: a listed link guards only its own spelling (the user's
+list also matches the real path of a line with no glob). Every list file is gated with no
+line, its removal included. `agentik decisions render` and `answer` add the files they write to
+their scope's list; any other line is one the owner approves through the lane.
+`agentik session gates` prints the lists as they apply where it runs: the checkout's, each
+folder's from the nearest up, then the user's, each with its file and its lines' count.
+
+The PreToolUse hook denies an `Edit`, `Write`, `MultiEdit` or `NotebookEdit` of a gated file in
+every permission mode and every run, a helper's included; it never asks, since the `auto` mode
+approved a hook's ask with no dialog. The reason names the path and sends the change through
+the `decisions:instruct` skill, whose question reaches the owner. A Bash line is read too (g3):
+a line holding none of `>`, `tee`, `sed`, `perl`, `cp`, `mv`, `install`, `python`, `rm`,
+`unlink` or `git` costs one regex search and opens no file; otherwise `shlex` splits it, and a
+redirection (a heredoc's own included), `tee`, `sed -i`, `perl -i`, `cp`, `mv` or `install` onto
+a gated file, one level of `bash -c`, a literal `cd`, a `python -c` literal or a
+`python3 - <<EOF` body beside `open(` or `write_`, are refused, as is removing a list file
+(`rm`, `unlink`, `git rm`, `git checkout --`, `git restore`, `mv` from it). A target with `$`,
+a backquote or a glob, and a line `shlex` cannot split, pass, and the gate holds its rule by
+the outcome (gc1): before such a line it reads each file a list in force in the call's folder
+names by a plain path, and those lists, into `sessions/<sid>/guard-open/<tool_use_id>.json`
+(a sha256 each, size and mtime past 1 MiB, at most 64 files); at the call's PostToolUse or
+PostToolUseFailure, a helper's too, it reads them again and removes the file. A file that
+changed, appeared or went is one `changed` line in `guard.jsonl`, and one line to the session
+and the owner names it: if the line ran the lane nothing is wrong, else restore the file and use
+the skill. A change seen at a failure, or in a helper, is said at the main thread's next
+PostToolUse or prompt; till then it waits as its own small file in
+`sessions/<sid>/guard-said/`. A file there of its own naming that is no such record is one guard
+error and is removed; anything else there is left as it is, and either folder, where it is a
+link or no folder, is not used (one guard error a session). It never blocks and never restores. A `cd` or `pushd` inside `( ... )` ends at the `)` (a quoted or backslashed paren,
+and a `case` pattern's, is no subshell's edge), and `popd` returns to its `pushd`'s folder; a `cd` or `popd` it cannot read leaves the folder unknown, and a relative target after it
+passes the same way. A path matches by its absolute
+and its real spelling, in any case where the volume folds case.
+
+A second, loose reading (g6) reads the same line blind to quotes, comments and heredocs, split at
+every `;`, `&`, `|`, newline, paren, brace and backquote: a redirect's word and the targets of
+the commands above. A target of it the first reading did not resolve to the same path is tried
+in the call's folder, in the folder a plain line's `cd` moved to, and in each folder the first
+reading stood in; a gated one is refused with its own reason, which says the line was not read
+with confidence, and its `guard.jsonl` line says `the loose reading`. So a line the first
+reading cannot split, or a `cd "$T"` it cannot resolve, no longer passes when its target is
+gated where the call runs; and a line that only carries a write's text as data (a heredoc into a
+script, a quoted example, a commit message) is refused: keep the text in a file and name the file.
+
+The lane's write: `agentik session gates write <file> --from <draft> --preview` prints the diff,
+the byte change and a hash and writes nothing; `--expect <hash>` writes the draft atomically,
+keeping the file's mode, and refuses a file or draft changed since, a changed line of a
+generated block, a `.json` draft that does not parse, and an ungated target. On a folder's
+list it also refuses a draft holding a line that would match nothing there (a line starting
+with `/` or `~`, or holding `..`); a checkout's list keeps the lane as it was.
+
+It has no knob: no profile key, session setting or variable opens a path. It fails open: an
+error lets the call through and writes an `open` line to the session's `guard.jsonl` (0600,
+64 KiB at most), the only `open` line it writes; each refusal and each `changed` line is logged
+there too, a helper's by its `agent_id`. It spawns no process and reads no launch line. The
+doctor's `guard` row, after the `instructions` rows, says it is on, how many lines are gated
+here (the three layers' sum), and for the repo's newest logged session `N refusals, M guard
+errors, K gated files changed by an unread line`; it is `warn` when M or K is above 0. An old
+log's `open` lines for an unread line count as neither. The row ends with each guard that an
+entry's title arms: the entry, the file and the line that arm it here, or `no line here arms
+it`, which is no warning. Under `auto`, whether the lane may write inside a `.claude` folder is the
+owner's test (hq design/09 §7.2, step 7).
+
+`agentik session guard [--json]` lists the line rules and the edit gates where it runs: whether
+each is armed, what arms it, and how many of its refusals this session's log holds, 64 KiB at most
+(no count with no session; a call two rules refused counts in both). It leaves out the plugin's
+other denials (a spawn's, a Workflow call's). It writes nothing and changes no guard.
+
+## 2. Choosing a profile
+
+Four constraints apply before you pick a lane, not after:
+
+- `local`, `local-only`, and `scratch` run through your own `agentik-agents local`,
+  which points `ANTHROPIC_BASE_URL` at the router. That disables Remote
+  Control and voice dictation for the whole session. Use a seat profile
+  (`frontier`, `balanced`, `review`) if you need either.
+- The local-agent design names a local model on the main thread as an
+  explicit non-goal. `local-only` and `scratch` do exactly that.
+- `agentik agents route`'s local policy caps local subagent concurrency at 1. Local
+  subagents run one at a time: ten of them is ten sequential runs, not a
+  parallel sweep. Local is cheaper, not faster.
+- A bare `Bash` allow in a `tools` list is not a sandbox. File tools take
+  absolute paths, so a restrictive `cwd` buys nothing. `PreToolUse` hooks
+  still fire and still deny.
+
+`local-only` is the outlier: it is the only profile that can leave the seat
+completely idle end to end, but the measured cost runs about 65 seconds per
+turn (see below), and its own design guidance argues against using it as a
+default. `agentik session config list` shows every profile; the shipped ones:
+
+| config | lane | main thread | subagents (`tiers.build`) | effort | tools | posture |
+|---|---|---|---|---|---|---|
+| `frontier` | seat | opus | opus | high | default | signal |
+| `balanced` | seat | opus | sonnet | high | default | signal |
+| `local` | local | seat | agentik-agents local routing | high | default | signal |
+| `local-only` | local-only | local default (27B) | local default | medium | default | off |
+| `scratch` | local-only | local default | local default | low | default | off |
+| `review` | seat | opus | opus | high | Read, Glob, Grep + plan mode | signal |
+
+`frontier`, `balanced`, and `review` also load the respeak plugin, via
+`--plugin-dir`.
+
+- `agentik session start frontier`: full-effort seat work, opus on both
+  threads. Pick it when the task needs the strongest model everywhere. Cost:
+  full seat billing at `high` effort.
+- `agentik session start balanced`: opus main thread, sonnet subagents. Pick
+  it as the default seat config when subagent work does not need opus-grade
+  reasoning. Cost: seat billing, lighter than `frontier` on the subagent
+  side.
+- `agentik session start local`: seat main thread; subagents go through
+  `agentik-agents local`'s own router preflight and credential rules, which
+  never replace your seat OAuth. Pick it when opus should drive but
+  subagent work should stay off the seat. Cost: subagents serialize (see
+  above), plus routing overhead per call.
+- `agentik session start local-only`: local model on both threads at
+  `medium` effort. Pick it only for the mechanical, bounded work the design
+  doc scopes to rung 0 (retrieval, summaries, inventories, first-pass
+  review, run-the-tests, bulk edits with a test as the contract), entered
+  only through a named `local-*` agent with a small tool list. An unnamed
+  agent belongs on rung 1 instead. Cost: about 65 seconds per turn measured
+  (see below). With no permission mode set, an edit is declined outright.
+  Not a daily driver.
+- `agentik session start scratch`: same local-only lane, `low` effort. Pick
+  it for throwaway exploration you would not run unattended. Cost:
+  same serialization and reasoning-speed limits as `local-only`, at a lower
+  effort ceiling.
+- `agentik session start review`: opus, `high` effort, tools restricted to
+  `Read`, `Glob`, `Grep` plus plan mode. Pick it for an audit that cannot
+  edit anything by construction. Cost: full seat billing at `high`, same as
+  `frontier`.
+
+### What local-only actually measured (2026-09-05, this machine)
+
+- `qwen3.8:27b-mtp-q8_0` is what `local/default` resolves to: 29 GB, already
+  pulled.
+- `agentik agents route --check`: 8 ok, 0 warn, 0 FAIL.
+- Cold start evicts whatever model is resident and loads the 27B: about 25
+  seconds.
+- 155 s: local-only, tools limited to `Read`, `Glob`, `Grep` (3 tools), 2
+  turns, a trivial read-a-file task.
+- 327 s (about 65 s/turn): local-only, full default tool roster, 5 turns, a
+  real edit task, no permission mode set. This number and the 155 s figure
+  above are not interchangeable: different tool counts, different turn
+  counts, different task shapes.
+- On the 327 s run, the model reasoned correctly: it found `divide()`,
+  ruled out the irrelevant file, and wrote the right guard. The `Edit` call
+  itself was declined. Nobody was there to answer the prompt, and an
+  unanswered ask resolves to deny. Claude Code still reported
+  `subtype=success` / `is_error=false`. `agentik session` classified the run
+  `PARTIAL`, because it reads `permission_denials` in the transcript rather
+  than the process exit code.
+- Router ledger for both local-only runs above: every request routed
+  `local`, zero non-local. The seat stayed untouched on both.
+- `agentik agents route`'s local policy: effort default `low`, max `medium`;
+  `max_tokens<=8192`; concurrency 1.
+- `[claude-code:unrecognized_model]` on stderr for `local/default` is
+  expected and benign; the agents plugin's own end-to-end rigs grep it out.
+
+## 3. Configuring and adjusting sessions
+
+**Every `set` is session-only; `--save` writes a model tier alone.**
+
+Applying a config never writes to `~/.claude/settings.json` either. Every
+knob becomes a per-session CLI flag: `--model`, `--effort`, `--tools`,
+`--permission-mode`, `--plugin-dir`, `--setting-sources`, `--settings`,
+`--append-system-prompt`, `--add-dir`, `--name`. A configured session is
+exactly as disposable as an unconfigured one. Run
+`agentik session start <profile> --dry-run` to see the literal command before
+it runs anything.
+
+`set` writes to an overlay keyed by `$CLAUDE_CODE_SESSION_ID`. The
+`SessionEnd` hook drops that overlay when the session ends.
+`--save` on any key but `tier.<role>` is refused (exit 2) and writes nothing:
+the profiles are the one table (`profiles.yaml`, then the layers below), so a
+profile's field is changed in the user's `profiles.yaml`, under `profiles:`.
+No verb writes `configs.json` any more; one an earlier release wrote is read
+for the hooks' checkpoint cadence alone, one release more.
+
+Two kinds of key behave differently:
+
+- Launch-time keys (`lane`, `model`, `effort`, `subagent_model`, `tools`,
+  `permission_mode`, `plugins`, `setting_sources`, `add_dirs`,
+  `fallback_model`, `settings`, `env`) cannot change a process already
+  running, and a session-only `set` of one **is not applied by the next
+  `start` either**: the overlay dies with this session, and `start` reads the
+  profile. `set` says so, and prints the in-session command that does
+  change it now:
+
+  ```
+  note: model is a launch-time setting. This session-only record is
+  informational -- it will NOT be applied by the next `start` ... To change
+  it in this session right now, run  /model opus. To change what `start
+  frontier` launches, set it under `profiles: frontier:` in
+  ~/.claude/agentik/profiles.yaml.
+  ```
+
+  `--config NAME` is only accepted together with `--save`: a session-only
+  change always lands on the session you are in.
+
+- Live keys (`posture`, `reserve_pct`, `checkpoint`, `notes`) take effect
+  immediately, no restart needed.
+
+`agentik session config show [name] [--stored]` marks whatever the overlay
+is shadowing:
+
+```
+posture   ask   <- session only; stored: signal
+```
+
+Three keys are guarded because a typo or a bad value bricks or weakens every
+future `start`: `permission_mode` and `effort` must be values the CLI
+accepts; `setting_sources` must include `user`, since dropping it removes
+`~/.claude/settings.json` and with it the break-glass `PreToolUse` guard and
+these hooks. `env` refuses `PATH`, `PYTHONPATH`, `DYLD_*`, `ANTHROPIC_*` and
+the credential variables outright. `name` and `description` are not settable.
+
+Commands: `agentik session set <key> <value>`,
+`agentik session set tier.<role> <model|off> [--until <zoned time>] [--save [user|repo]]`,
+`agentik session set cap <model|off> [--until <zoned time>]`,
+`agentik session set fill <reset|opus> [--until <zoned time>]`,
+`agentik session set fill off`, `agentik session config list`, `agentik session config show [name] [--stored]`,
+`agentik session profile [name]`. `config new` and `config delete` are refused
+(exit 2): add a profile under `profiles:` in the user's `profiles.yaml`.
+
+### Model tiers
+
+Every profile holds `tiers`, five roles each with a model and an effort (hq
+design/13 §3), shipped in `profiles.yaml`'s `defaults`:
+
+| role | the work | model, effort |
+|---|---|---|
+| `design` | a design record, a refutation, a decomposition | fable, high |
+| `build` | a packet with an acceptance table; a review of landed code | opus, high |
+| `words` | a respeak edit, a record from a hand-back | sonnet, medium |
+| `mend` | one small commit whose test the brief names | sonnet, high |
+| `lookup` | a read-only search, a summary of named files | haiku, low |
+
+`orchestrator-opus` holds `design` at opus; `local-only` and `scratch` send
+every tier to `local/default`; `balanced` keeps sonnet as its build tier. No
+shipped profile says `xhigh`. `agentik session profile <name>` prints the table
+as resolved here, the lines a brief pastes. `start` exports `tiers.build`'s
+model as `CLAUDE_CODE_SUBAGENT_MODEL`, so a spawn that names no model runs on
+the build tier; the doctor warns when the variable differs from the table.
+`subagents` is read as `tiers.build`'s model for one release.
+
+The user file is `$CLAUDE_CONFIG_DIR/agentik/profiles.yaml` when it exists,
+else `~/.claude/agentik/profiles.yaml`; its `defaults.profile` names the profile
+a repo naming none runs (read after the repo's `session: {profile: ...}`, before
+`frontier`). The tiers' layers, lowest first, role by role: the shipped
+`defaults`; the user file's `defaults`; the shipped profile; the user file's
+body of it (`profiles: <name>:`); the user file's top-level `tiers:` block,
+which overrides a role in every repo; the repo's `.claude/agentik/config.yaml`,
+then its `config.local.yaml`, each by its top-level `tiers:` block, the one
+spelling (`session.tiers` is not read, and the doctor's config row names it
+unknown); last, when `start <profile>` named the profile, that profile's own
+tiers again (shipped, then the user's body), so a launched `local-only` stays
+local whatever a repo says. A profile named on the start line re-applies the
+tiers its body states above every file, as it does every other field, and
+`set tier.*` sits above it; frontier, packets, builder, orchestrator and
+orchestrator-opus state `build: opus`, so under their start a file's build tier
+loses. A layer's model that names no family or is null, and its effort that is
+not one of low, medium, high, xhigh and max or is null, is skipped (the role keeps
+the layer below it), and the doctor's config row names
+`<layer>: tiers.<role>.model` or `.effort`.
+
+```yaml
+defaults:
+  profile: orchestrator
+tiers:
+  mend: {model: opus}
+```
+
+Two session words, neither kept by a profile. `set tier.<role> <model>
+[--until <zoned time>]` changes one role for this session, shown as
+`tiers: build sonnet to Ddd HH:MM` by `agentik session rules` and on the
+SessionStart line, gone at its time or the session's end; `off` drops it.
+`--save` writes the role into the user file's `tiers:` block, `--save repo`
+into the repo's `config.yaml`; the block is rewritten whole (comments inside
+it, blank lines after it and CRLF endings are not kept), every line outside it
+stays. Then the verb resolves as the next session here would, with this
+session's launch profile; when the role's model is not the one written, it
+names the file and block that holds it (`... is sonnet, from
+<repo>/.claude/agentik/config.yaml: tiers: change it there`; under a launched
+profile's body, `change it under profiles.<name>.tiers in` the user file) and
+exits 1. A
+model word, for `set tier.<role>` and `set cap` alike, is letters, digits and
+`. _ / [ ] -` (`opus`, `claude-opus-5-5`, `opus[1m]`) naming a family, refused
+(exit 2) before anything is written; `--save` writes it quoted. `set cap <model>
+[--until <zoned time>]` holds every tier at that family or below
+(`cap: opus to Ddd HH:MM`); `--save` and `--config` are refused, and a `run`
+launcher hands a cap with an end to its successor while the end is ahead, as it
+hands `fill`.
+
+The role check. A spawn names its role with a line `tier: <role>` in the Agent
+call's prompt (any case, a trailing full stop allowed; the first line naming one
+of the five roles counts). When the call's model, else its agent file's `model:`, ranks
+above the role's (fable, opus, sonnet, haiku, local, highest first), the spawn
+gate warns under posture `signal` or `ask` and refuses under `deny`. A spawn
+naming no role meets the family rule alone, which runs first, in every posture,
+a helper's call too: a helper never starts above its session's family (a Sonnet
+session starts no Opus helper, a Haiku session no Opus or Sonnet one), and the
+refusal names the session's family as the `model` word. Where the session's
+model is not known (no record yet, its two records disagreeing after a switch,
+a model naming no family, or a helper's own spawn) a Fable helper alone is
+refused: it starts only under a Fable session.
+
+The type's model counts. A call that names no `model` is judged, by the family
+rule and the role check alike, on the `model:` in its agent type's frontmatter.
+A type is found as Claude Code names it: by the file's frontmatter `name:`,
+else the file's name. A type `<name>` is looked up in the `.claude/agents`
+folders of the working directory and each ancestor up to the repo's root (the
+folder holding `.git`), then `$CLAUDE_PROJECT_DIR`'s, the nearest folder that
+defines it winning, else the user's (`$CLAUDE_CONFIG_DIR`, else `~/.claude`,
+then `agents/`). A plugin's type `<plugin>[:<folder>...]:<name>` is looked up in
+`<installPath>/agents` (its subfolders the type's namespace) of each install of
+`<plugin>@<marketplace>` in that folder's `plugins/installed_plugins.json`. Where
+two files claim one type, the highest family counts. Only regular files are
+read, the frontmatter to 256 KB. A refusal names the type and its model; name
+`model: 'opus'` on the call, which outranks the file. A type with no file, no
+`model:` line or `model: inherit`, and a built-in type, meet no rule;
+`CLAUDE_CODE_SUBAGENT_MODEL` is not read.
+
+The start applies the profile. `start <profile>` takes every profile
+`profile` lists. A start, and each start of `run`, whose claude arguments name
+no `--model` passes the profile's `--model` and `--effort`; a `--model` on the
+line wins, and the profile then passes neither. `run` passes them on the seat
+lane only. `run` with no first prompt is refused (exit 2): give one,
+`agentik session run -- "<first prompt>"`.
+
+An overlay set with `set` is confirmed gone once the `SessionEnd` hook
+fires: this is covered by test, not just by design. It depends on the plugin's
+hooks firing, per section 1.
+
+**Fill: `agentik session set fill <reset|opus> [--until <zoned time>]`, and `set fill off`.**
+Fill (section 4, Priority and pacing) is the owner's word, never a key: it
+joins no configuration and no profile, and `--save` or `--config` is refused.
+`set fill` writes `fill` into this session's overlay as the word and three
+zoned times, `{"word", "until", "week", "set"}`, and prints `fill: <word> to <Ddd
+HH:MM>`, local, as the band line writes the week's reset.
+
+- The end. `--until` takes an ISO time with its zone. `opus` needs it; `reset`
+  alone ends at the week's reset, this session's own newest seven-day
+  reading's `resetsAt` on the admission ledger (another session's may be
+  another login's). A later `--until` is cut to the week's reset and the line
+  says ` (the week's reset; --until named <given>)`. Exit 2: `opus` with no
+  `--until`, a time with no zone, an unknown word, `--until` beside `off` or
+  another key. Exit 1: a passed time, no seven-day reading of this session's.
+- The seat. Refused, exit 1, nothing written: `--save` or `--config`, no
+  session id, a helper or a relay child (`CLAUDE_SESSION_HELPER`, `RELAY_ROW`,
+  a depth of 1 or more), a resolved profile other than `orchestrator` and
+  `orchestrator-opus`, or a window in force under 1M.
+- The read. The word binds only while its record is whole, now is before its
+  end, its end is not past its week, and the seat still holds, at every read:
+  a `/model` switch to a 200k window turns it off and back. Only this session's
+  overlay is read. `agentik session rules` prints `fill: <word> to <Ddd
+  HH:MM>`, `fill: off`, or `fill: off (<why>)` last; the SessionStart line's
+  `fill off` becomes `fill <word> to <Ddd HH:MM>` and each prompt says `fill:
+  <word> to <Ddd HH:MM>` while it is on; a spawn line on the admission ledger
+  carries `fill: <word>` only then.
+- One terminal. With no launcher the word ends with the sitting, since
+  `SessionEnd` deletes the overlay. Under `agentik session run`, `set` also
+  writes `<chain home>/fill.json` (`{"session", "fill"}`; `off` removes it),
+  and before each start the launcher hands a copy the session that just ended
+  held, its time ahead, to the successor's overlay and says `<chain>: fill
+  <word> to <Ddd HH:MM> goes to the successor`; any other copy is removed.
+- `agentik session set fill off` removes the chain's copy first, then drops
+  the key, so a kill between the two leaves the successor nothing to take. It
+  is never refused by the seat: a helper, a relay child or another profile may
+  run it. It is refused with `--save` or `--config` (exit 1), with no session
+  id (exit 1) and with `--until` (exit 2).
+- A failed write. `set fill <reset|opus>` writes the overlay first and the
+  chain's copy second; when either cannot be written (an OSError), the verb
+  takes back what it can, the copy first and the overlay's word second, and
+  exits 2 with one line on stderr that says what still stands, never a
+  traceback: a failure leaves the successor less fill, never more.
+
+**The priority and pacing keys.** `session.priority` and `session.pacing` sit
+in the shipped `defaults`, both on in every shipped profile. Any layer
+overrides them field by field: the user's `profiles.yaml`, the repo's
+`config.yaml` or `config.local.yaml`. `set` does not take them. A layer may
+replace one level's text, and the names S1 to S4 and their count stay fixed.
+Quote each text, since it holds ": " and a bare scalar is refused:
+
+```yaml
+session:
+  priority:
+    levels:
+      S4: "the rest: review notes and polish, filed in NICE_TO_HAVE.md; never ahead of S3"
+  pacing: {fallback: 2400, waiting: 2}
+```
+
+`enabled: false` turns a part off, and SessionStart then prints nothing of
+it. A level text is one line of 1 to 240 characters, `fallback` 60 to 3600
+seconds, `waiting` 1 to 9, `meter_line_minutes` 0 to 1440 (packet b1: the
+meter's percent line below the checkpoint at most this often, 30 by default; `0`
+is every prompt; it holds whatever `enabled` says). Anything else, or either key set to null or a
+scalar, fails the resolve and names the key. A field outside them is dropped
+and listed for the doctor as `<layer>: session.<key>.<field>`.
+
+**The reconcile key.** `session.reconcile` turns on the reconciler's
+detectors for a repo that holds a tree file (packet R2). It resolves through
+every layer as `respawn` does, and only `agentik session reconcile` checks
+it, so a bad key never refuses a session: the verb exits 2 and names each
+bad key by its path.
+
+```yaml
+session:
+  reconcile:
+    tree: suite.json          # required: a repo file with a `repos` list
+    goal: [tool-a, tool-b]    # the repos whose landing counts; default every repo but this one
+    window: 14                # days the detectors look back
+    every: 24                 # hours between runs; the floor is 24, the ceiling 8760
+    detectors: [eff.idle]     # default all three
+    thresholds: {eff.idle: 5} # a number, 0 or more, per detector
+    read: {every: 168, floor: 168, turns: 40, context: 120000}
+    record: history/reconcile # a relative folder inside the repo
+```
+
+`reconcile: false` is off, as no key is. The record folder's real path, its
+links followed, lies inside the repo and outside `.git`, and the folder can
+be written; else the verb exits 2 before the detectors run.
+Where the repo's records live outside its clone, `record` is read under the
+records folder, and the charters the detectors read are its own; where they
+are declared out and the key is unset or does not resolve, the verb exits 2
+with the key's line and writes nothing (packet rr5c).
+
+`agentik session reconcile [--json] [--force]` runs in the repo. When the
+newest `<record>/YYYY-MM-DD.md` says it ran less than `every` hours ago it
+prints `not due until <time>`, exits 0 and writes nothing; delete the record
+or pass `--force` to run now. A record named or stamped after now (a clock
+that ran fast) is named in one line on stderr and left out, so it holds
+nothing off. Otherwise it writes that date's record (a
+second run on one date replaces it): the run line, then one row per detector
+with its value, threshold, flag and the shell command that reproduces the
+value, never a charter's or a transcript's text. It exits 0 when nothing is
+flagged, 1 when a finding is and for nothing else, and 2 on any error, in
+one line; `--json` gives `{due, record, flagged,
+findings}`, or `{due, last, next}` when not due.
+
+## 4. Budget and checkpoints as a signal
+
+The band above the prompt (`session: <model> · <window> · ctx <c>% (<ceiling>) · turns <t>% · <zone>`, e.g. `session: opus 5.5 · 1M · ctx 64% (400K) · turns 6% · notice`; the zone's word is left out while it is `clear`, and `status` keeps `zone clear`, packet pl1) is the plugin's hooks module. The model is `meter.json`'s, shortened; the window is the one the ceilings apply; the figure beside ctx is the context ceiling the percent is a share of (`meter.json`'s `ceilings.context`), left out with its brackets where there is none; `1M (engine 200K)` means the meter has not caught up with the engine's latest reading (`measure.json`), and its next tool closes it (a session whose `resolved.json` has no `windows` block, written before they existed, stays so until a SessionStart); `status` prints the same in its `model:` line with the id and the window's source. A part it cannot read is left out. At session start the module runs `agentik session mod start --session <id>`, and `status` and `doctor` print `mod: seen` or `mod: not seen` (a `-p` child or a refused module is not an error).
+
+The same module keeps the admission ledger, in `observe`: it records and never refuses. Six hooks (start, a rate-limit reading, a helper's spawn, a SendMessage resume, a helper's turn, the end) each run `agentik session admission record --session <id>` with one JSON object on stdin; the verb appends one line to `${XDG_STATE_HOME:-~/.local/state}/agentik-session/admission/ledger.jsonl` (dir 0700, file 0600) under a lock waited for at most 2 s, exits 2 on a refused kind, key, id or JSON and 3 on the lock, writing nothing then. An `end` adds a `done` with `swept: true` for each of that session's spawns left open; past 29 hours the ledger is renamed `ledger.1.jsonl`. A failed record is one `admission: record <kind>: …` line in the debug log, never an error; a spawn's prompt and a message's text are never sent. One kind no hook of the module writes: `back`, a hand-back's cost, which the plugin's Stop hook appends itself under the same lock (see the launch room below), and which `record` refuses on stdin, as it refuses `verdict` and `spend`.
+
+Before each spawn, and each SendMessage resume, the module asks `agentik session admission admit --session <id>` for a verdict (one JSON object on stdin: the spawn's type, model, parent model, background, fork, its `tool_use_id`, the window readings and `resume`). Inside the same lock the verb reads the ledger, projects the five-hour window's peak at its reset (the burn of each active main thread, each running helper's life left and the new spawn's, fit from the ledger once it holds 20 ten-minute intervals, seeded before), appends one `verdict` line and prints `{verdict, mode, text, peak, window, resume_at}`: `admitted`, `unread` (no five-hour reading, and the week under its ceiling), `stale` or `wait` (the reading's reset has passed), `denied` (the seven-day window at its ceiling), `deferred` (interactive) or `not-started` (`-p`), the last three with the text the Agent tool will show once refusals are built. `resume_at` is the reset a holder waits for: the five-hour one, the week's on a weekly denial, null with nothing to name. `session.admission` sets `ceiling` (97), `margin` (3), `ceiling_7d` (97), the `seeds` and the window override below; `mode` is `observe` only, so nothing is refused yet: each answer is one `admission: admit …` line in the debug log, and the spawn goes ahead whatever it says.
+
+The band shows the window: at every `record` and `admit` the verb rewrites `admission/band.json` (0600, after the ledger's lock, under its own `band.lock`, never waited for: a build already running goes round for the new line) with the newest five-hour reading, its projected peak with no new spawn, the helpers in flight, the room left for spawns of the parent's family under `ceiling` less `margin`, the `deferred` and `wait` verdicts since the window began and the seven-day reading. Two logins on one Mac are told apart by a reading's seven-day `resetsAt`, to the minute, since the statusline names no account: with two or more in the ledger, each session's band (its reading, fit, helpers and room) and each verdict use only its own account's lines, and band.json adds `accounts` and `sessions`, from which each session draws its own (packet S35); its top level is the current login's entry, the key of the newest keyed reading, and a request with no list and no readings of its own is judged on that login too (packet S42); the one-at-a-time gate on a stale reading also counts the verdicts of other sessions with no key, so sibling relay rows still wait for one another. The module draws it as a second line under the session's, cut to the band's width, for example `5h 72% → 91% · resets 14:05 (1h12) · sub 2 · api 3 · 1 deferred · 7d 41% · week resets Wed 07:00 (5d4h)` (`5h no reading` before the first reading; `· <n>s old` past 120 s). `sub 2` is this session's helpers running now, `sub 0` with none: band.json's `subs` maps each session with a helper in flight to its count, by the login count's own rule (no done, not aged out), and a map or figure it cannot read draws `sub 0`. `api 3` is this session's agents of the API lane, from the lane's live records, left out with the lane off or at zero; `agentik agents status` lists their kinds (packet al15c-band-words). The prompt hook's copy keeps the login's count there instead: `helpers 3/5` is three running of five, the running count plus the room for more; with no room figure it reads `3 helpers`. A deferred count is drawn only from 1. The week's reset closes the line with its time left, `(5d4h)` from a day up and `(4h30)` under one, from band.json's `week_resets` (the seven-day reading `P7` reads); it is left out with no figure and where the reset's slot already reads `week resets HH:MM (h:mm), 5h HH:MM` (packet pl2). The line names no admission mode or ceiling: `status` prints `admission mode: observe · ceiling 97` and `status --json` has `admission.mode` and `admission.ceiling` (packets pl1, pl2). With `session.admission.mix` on, the mix's only words on the line are `resets <n>` after the 7d part, drawn only from 1, with ` by <Ddd> <HH:MM>` while its `until` is ahead, and `reset now` before it when a Fable reset is due; each family's share and target and the family the next helper should take are `status`'s `mix:` line (`mix: fable 33/50 · opus 27/50 · next fable · resets 1`) and `status --json`'s `admission.mix`. The mix still counts and still advises by its mode, as before: only its words left the prompt (packet pl1). While a survey holds the band it draws neither line; another plugin's line stays under the two. The UserPromptSubmit hook adds the same line to the budget context, with the login's helpers part in `sub`'s place and no `api` part; nothing that decides reads the file. `agentik session report` ends with `admission: five-hour windows`, one row per window in the ledger: its reset, its last reading, `held` when a spawn waited in it (in observe: would have) or `idle`, and `under 90` when the last reading is below 90, the use the target asks for; `admission: no ledger` without one.
+
+Each login has a window mode, worked out from the readings at every call and stored nowhere (packet S42). `five_hour`, the default, is all of the above. `none` is a login with no five-hour window: after its newest list carrying a five-hour entry, whatever that entry's percent, one session holds two readings or spawns at least 30 minutes apart, each listing a fresh seven-day and no five-hour, with the week up at least one whole point. The pair stays in one session because an idle Max login lists the week alone from its five-hour reset to its next response. One list carrying a five-hour entry switches it back. An idle login whose pair has rotated out of the ledger reads `five_hour` until it is busy again, and a new weekly key detects afresh. On `none` a verdict is `denied` at `ceiling_7d`, else `admitted`, with `resume_at` the week's reset and earlier five-hour readings ignored; nothing waits for a band, attended or not. Its band entry has `P`, `peak` and `room` null, `P7`, `ceiling_7d` and `resetsAt` the week's. Every entry carries `window` and `slot`, the week's reset as weekday and minute (`Wed-1500Z`), and `accounts` is written whenever a key is `none`. To override the rule, set `session.admission.window` to `auto`, `five_hour` or `none`, or `windows: {Wed-1500Z: none}` per login, where a slot beats `window`; a slot it cannot read is one note in the answer and ignored, and a key spelled with a space or colon is refused by the config loader. Set a login's override in the user layer, `defaults.admission` in `~/.claude/agentik/profiles.yaml`: a session with no resolved file, as a relay row's ask is before its child starts, reads `window` and `windows` from there alone, and no other knob, profile or repo layer, so a repo-layer override binds only the sessions resolved with it, and band.json follows whichever session wrote it last; a user-layer override set after a session resolved still flips band.json until that session re-resolves. If a verified login reports five_hour at 0% rather than leaving it out, the rule never fires and the override is the switch. A `none` login's band reads `no 5h window · 7d 62% · week resets Fri 13:00 (4d1h) · sub 3`, the prompt hook's copy `… · 3 helpers` (packets S43, S44, pl1, pl2, al15c), each part left out with no figure, then the age past 120 s: no five-hour countdown, ceiling, room or deferred. The weekday and the time are the stamp's own digits, in fixed English names, so no locale or system zone moves them. Any other `window` draws the five-hour line, unchanged. Its prompt cache's lifetime reads the week while the week's reset is ahead: 1h under 100%, 5m at 100% or past, else unknown.
+
+A `none` login reports no busy hours: the schedule of packet S44 is gone (packet rm-busy-hours, 2026-12-04). band.json carries no `demand`, an admit's answer no `band`, and `status` no `band:` line; `status --json` keeps `band: {window}` on a login `draws_week` takes: a `none` login, or a `five_hour` one with no five-hour reading and no ceiling yet (packet S51). A band.json an older version wrote with `demand` still reads. A leftover `~/.config/agentik/session/bands.yaml` (or under `$XDG_CONFIG_HOME`) is ignored: nothing reads it and `doctor` has no row for it. There is no reserve: attended or not, all work runs to `ceiling_7d`.
+
+The same module records the engine's own measure beside the meter: every `session.measure` runs `agentik session measure record --session <id>` with `{context, rateLimits, cost, changed}` on stdin, which writes `measure.json` (0600) in the session's directory; it exits 2 on a refused key, number, id, JSON or a window that is not a whole number from 1 to 10**9, and 1 when the session's directory is absent, writing nothing then. When the window has moved it also rewrites `resolved.json` and `resolved.yaml` (`window`, `ceilings`, `window_source`, `limits_source`; a failure is silent and the next measure retries). That window is the first source of the window pick (`window_source` `engine:<n>`), and the meter takes it at the next tool; `set` keeps it, and a reading holds for the rest of the session. `status` prints `measure: engine <t> tokens / meter <c> tokens, drift <d>% (<age>s apart)` when the two were written within 120 s, `measure: not comparable (…)` otherwise, and `measure: none` without the file; `doctor`'s `measure` row warns at a drift of 10% or more and never fails. A drift means the meter may parse the transcript wrong: the budget still reads only the meter, and the tokens, percent, rate limits and cost of a measure decide nothing.
+
+Budget is a signal, not a gate. The sitting's two ceilings (context, turns),
+chosen by the role within the engine's measured window (the `models:` table only
+before the first measure; a helper keeps its 200k ceilings on either window),
+drive the meter. Claude Code runs Opus 4.7 and later on 1M unmarked, and a transcript's
+`message.model` never carries `[1m]`, so the table reads a bare `opus` as 200k until
+the first measure replaces it. The meter and the ceilings then follow the reading; the used share, the larger of the two, sets the zone, as the
+`session` skill states it:
+
+| zone | from | meaning |
+|---|---|---|
+| clear | 0% | work |
+| notice | 80% | the checkpoint point: bring the charter current |
+| wind-down | 90% | stop starting what you cannot finish |
+| reserve | 92% | the wrap-up reserve: finish, commit, hand off |
+| exhausted | 100% | exit |
+
+`CHECKPOINT: ...` arrives at the profile's `checkpoint_at` (80% by default),
+then every tenth tool; `EXIT: ...` arrives at 100%. `agentik session status`
+prints the meter, and in a session that keeps the discipline its `launch:` line last (the
+room to the line and each helper out); `agentik session budget` the zone and checkpoint cadence.
+
+Postures, least to most restrictive, all confirmed by test:
+
+- `off`: no signalling.
+- `signal` (default): never blocks a spawn, at any zone. It surfaces
+  budget state and tightens checkpoint cadence instead.
+- `ask`: at wind-down and above, a subagent spawn returns
+  `permissionDecision: "ask"`. The reason names the zone.
+- `deny`: returns `"deny"` only in the reserve zone; in wind-down it still
+  just asks.
+
+Whatever the posture, a helper's call too, the spawn rule (packets wfd, wfg)
+denies two spawns. Every `Workflow` call, unread, with one line: this suite
+runs no workflows; spawn helpers with the Agent tool: name the model, or use an
+agent type whose definition names its own (packet b1 R6). And a Fable `Agent` or
+`Task` unless `model.json` (SessionStart, then each `PostModelSwitch`) and the
+meter both read Fable; its line says to name `model: 'opus'`, or use an agent
+type that names its own model.
+
+Both are the house rules (hq entry 20; packet ux-answers-hooks R1), with the h6
+rule that a helper runs at or below its session's family. The user file's
+`defaults.house_rules: off` turns all of them off, unless the session's profile
+states `house_rules: keep`: `orchestrator`, `orchestrator-opus`, `builder`,
+`packets`, `review` and `security-review` do. A repo's file cannot turn them
+off. The resolved file carries `house_rules` and `house_rules_source`, and
+`agentik session rules` prints both; with no resolved file they hold.
+
+- With the plugin off or its hook timed out nothing denies: a timed-out hook
+  does not block the call, and the tool's own caps alone hold, 16 agents at
+  once and 1000 a run.
+
+A checkpoint is a commit or a durable record: run one and the session is
+handoff-ready at that moment. `agentik session checkpoint [-m MSG]
+[--commit <paths...>]`: `--commit` commits the paths its line names and
+nothing else, through `commit`'s core (§6) with no check, so another
+writer's staged or edited file stays out (packet fw5, R3). There is no
+sweep: `--commit` with no path, or a path without `--commit`, exits 2
+naming the form, nothing committed or recorded; `commit`'s refusals exit 2
+the same way. Nothing to commit in the named paths prints `nothing to
+commit` and records; a red commit exits 1 and records nothing. With
+`--respawn`, a modified tracked charter passes only when the line names it.
+Where the repo's records live outside its clone, the record paths named
+make a second commit, after the clone's, in the repository holding the
+records folder, and a red second names the clone's commit and the record
+paths to name again (packet rr5b).
+
+### Priority and pacing
+
+SessionStart's line carries one block of at most 320 bytes after `resolved
+config at <path>`: the four level labels, that the Next act takes the highest
+ready, and the pacing. Each label is its level's text to the first colon, at
+most 24 characters. `agentik-session rules` prints both whole, as resolved:
+the levels, the rules for filing and for bugs, the pacing items, and the
+prompt cache's lifetime.
+
+- Priority: S1 harm, S2 blocks the goal, S3 the build order, S4 the rest. A
+  bug ranks by harm and what it blocks, never by how sure or cheap its fix
+  is. Each Handover lists the open items by level, highest first, and
+  `charter open` writes `- open by level: none yet`. S4 is taken on an S3
+  slice's path, or while fill is on: fill, off-path S4 work that uses a
+  window up, is off unless the owner's word turns it on: the main thread,
+  never a helper, runs `agentik session set fill <reset|opus> --until <zoned
+  time>` on an orchestrator's 1M window (section 3); it ends then, never past
+  the week's reset; no memory, ledger or charter turns it on or keeps it. Below the Handover,
+  `charter open` writes `## While waiting` with the one line `- none`. Its
+  other lines are `- ready: <row> (<repo>, S<n>)`, an off-path row built
+  without a gate, at most three, and `- owed: <item>; <what it needs>`, an
+  owed item that needs no gate (a runsheet, a refuter round, a draft).
+  Directly before it, `charter open` writes `## Waits on the owner` with
+  `- none`: the part is optional and may stand anywhere among the parts;
+  its other lines are ``- hand: <what>; `<command>` ``, one step on the
+  owner's hand each, the line ending in one code span (the command, no
+  backtick in it) with `; ` before it, `<what>` free to hold a `;`.
+  `agentik-session charter show [REPO...] [--json]` reads each REPO's
+  newest charter (the greatest date, then n, any suffix) under `--dir`, else
+  the REPO's own `session.charter.dir`; the default REPO is the git top of
+  the working directory. It prints the Next act, the hand lines, the form's
+  refusals, or `agentik.charter/1` under `--json`; a REPO that is no
+  directory, has no charter or cannot be read is skipped; it writes nothing
+  and exits 0 whenever the read ran.
+- Pacing: the fallback wakeup rides the act's last tool call. A pending
+  helper, Monitor or background task is the wake, with one fallback of
+  `fallback` seconds, never re-armed on a hand-back. An act ready takes the
+  minimum delay. Waiting on an outside party, the Next act says
+  `WAITING <n>: <what>; <how to tell>; by <who>; est <zoned time|none>`, no
+  part holding a `;`: n the wakes in a row with nothing changed, est the
+  blocker's own estimate, a time with its zone or `none`. A wait is legal
+  when no S1 to S3 row is ready and nothing is owed; While waiting's S4 rows
+  run only while fill is on. The wake, first that applies: est within 6 h, a
+  wakeup at est, kept warm before it only on the 1h cache (the next bullet);
+  by the owner, no wakeup; else no wakeup and one background task that ends
+  at est (6 h on when est is none) or when the event's file moves. STALLED
+  is said once, when a wait by the owner starts, when that task ends with
+  nothing changed, or at n = `waiting`: the Next act becomes
+  `STALLED: <what>; by <who>; since <when>` in a turn that ends on text with
+  one PushNotification and no ScheduleWakeup, and after it no wakeup is
+  armed. A wait never closes the sitting, only the checkpoint does. The
+  charter is brought current when a wait starts or its line changes, never
+  at each wake; a respawn reads n from the charter. A wait on
+  the usage meter
+  (room for 0, a usage limit hit, the week or the band) is not WAITING: the Next act stays the
+  act, the wake is the band's reset or one fallback, whichever is first, and
+  it never counts toward n.
+- The prompt cache's lifetime: on 1h (a subscription within plan usage) an
+  idle wait wakes at most 3300 s apart, so the cache survives; on 5m (usage
+  credits, an API key, a cloud provider, or `promptCacheTtl: 5m`) any wait
+  past about 270 s misses anyway, so an idle wait takes the long fallback and
+  never wakes early to keep the cache. It is read in Claude Code's order:
+  `FORCE_PROMPT_CACHING_5M`, `CLAUDE_CODE_PROMPT_CACHE_TTL`, `promptCacheTtl`
+  in the local, project (`CLAUDE_PROJECT_DIR`), then user settings
+  (`CLAUDE_CONFIG_DIR`, else `~/.claude`), `ENABLE_PROMPT_CACHING_1H`; then
+  a cloud provider is 5m; an API key (`ANTHROPIC_API_KEY`, an `apiKeyHelper`)
+  or a gateway (`ANTHROPIC_BASE_URL`) is unknown; and the band's five-hour
+  reading is 1h under 100%
+  and 5m at 100% or past (usage credits); on a login with no five-hour window,
+  its seven-day reading is. With none of these it is unknown.
+  `DISABLE_PROMPT_CACHING` or a per-model form reads off, first of all: no
+  wait keeps a cache warm, so an idle wait takes the long fallback.
+  `agentik-session rules` prints it as pacing item 6, and the prompt line
+  adds it after the band line at a session's first prompt and again only
+  when the lifetime or its idle-wake bound differs from the last one it
+  printed, kept in the session's own state, and without the usage figure,
+  which the meter's line gives; SessionStart's block names it only when the
+  whole block still fits 320 bytes.
+- A packet or brief bounds both: a builder files what lies outside it and
+  takes none. No hook enforces them. `charter check` and `charter close` warn
+  on stderr, their exit unchanged, when the Handover line is missing; when
+  the Next act's WAITING is misshapen, short of `; by <who>; est <zoned
+  time|none>`, or with an est that is neither; at `waiting` or past it,
+  where the line says to say STALLED once and arm no wakeup; and on a While
+  waiting line of another shape; on a Waits on the owner part that is
+  empty, holds `- none` beside other lines, holds a line that is neither a
+  hand line nor `- none`, or whose heading differs by case or a tail (no
+  part warns nothing). A charter opened before 2.0.0-alpha.24 has
+  no While waiting section: `check` passes it with one warning to add it
+  with `- none`. Two lines are red, with `session.pacing` on: a Next act of
+  WAITING or STALLED while While waiting holds a ready row of S1 to S3, an
+  owed item or a line of neither shape prints `WAITING while ready: <the
+  line>` first (S4 rows alone are no red), and a Next act opening STALLED
+  without its parts prints `STALLED without its parts`; `charter check`
+  exits 1 on either (2 on a refusal); `close`
+  keeps its exit. A wait on the usage meter is exempt. `check` resolves
+  from the current directory, and a failed resolve warns nothing.
+- A helper's Bash carries its sitting's session id, so the PreToolUse hook denies a helper's
+  Bash that runs `agentik-session charter` (any launcher name, quotes and continuations
+  read through, a first-level `bash -c` too) with any word but `check`, `show`, `-h` or
+  `--help` right after `charter`, flags included, whatever the posture. It reads the line's
+  commands (packet ux1-charter-reads): a line its text rule refuses passes only as one or more
+  simple commands joined by `|`, `;` or `&&`, each word the command's name, an operand that
+  does not start with `-`, or a flag of that command's exact list, none of which takes the next
+  word: `grep` and `rg` (`-n -i -l -r -R -w -v -F -E -h -H -o -s -q --`, clustered too, and
+  `-A<n> -B<n> -C<n> --max-count=<n>`), `git grep` (the same but `-r -R`), `git log`, `show`
+  and `diff` (`--oneline --stat --name-only --name-status -p --no-color --no-patch -<n> -U<n>
+  --unified=<n>`), `wc` (`-l -w -m`), `head` and `tail` (`-n<n> -<n> -c<n>`, `-n <n>`), `cat`,
+  `ls` (`-l -a -1 -d -h -R`), `sed -n '<n>[,<n>]p'`, and `agentik session` or `agentik-session`
+  `charter check`, `show`, `-h` or `--help` with operands. No word holds `` { } $ ` * ? [ ~ # ``,
+  a newline or a bare `^`, paren or `<`, and no redirect but `>/dev/null` and `2>/dev/null`.
+  Any other line, and one past 64 KB, is judged by its
+  text: write the charter by hand (a helper's charter calls are
+  `charter check <file>` and `charter show`, the verb first), and put a probe's own call in a script file. With hooks off, `charter open` refuses, exit 2 and
+  nothing written, to move the record off a charter still open in the same directory: close
+  it, open in a worktree, or take it on purpose with `charter open --replace`; a bare close
+  then refuses while the replaced file stays open.
+- An agent is never the wait. The profile key `helpers.wait` (`allow`, `say` or `refuse`;
+  `allow` ships, and `frontier`, `orchestrator` and `orchestrator-opus` state `refuse`) is
+  what the PreToolUse hook does with a helper's Bash that holds, as a command the shell runs,
+  a `sleep` of 60 seconds or more (its arguments summed; in a list, a loop, a substitution or
+  a `bash -c` script too, background or not) or this tool's `gate wait <id>` on a job the same
+  helper already waited on (`gate wait --chain` a second time too); and (packet hw2) a call
+  with `run_in_background`, `gate run --wait`, a `gate wait` with no `--timeout` or one over
+  100, sleeps on one line adding to a minute, and a `sleep` on a line whose text outside
+  quotes, comments and heredoc bodies holds `while`, `until` or `for` as a word. Under
+  `refuse` the call is denied with one line: queue the run with `agentik session gate run
+  <dir> --label <row> -- <command>` (add `--within 100` to wait once), write
+  `gate | <id> running` in your hand-back and end your turn; under `say` the same line is the
+  call's context and it runs. A heredoc's body, a quoted word or a message is never a
+  command; a sleep under a minute, an unread duration (`sleep "$N"`) and a reader's fault
+  pass, and `gate run --within` always passes. The value is the session's resolved one,
+  read at each call, so a helper is judged by its coordinator's session; its first waits are
+  kept in `helper-waits.json` under that session's folder (at most 256). The main thread's
+  foreground call (not `run_in_background`) is judged for three clauses alone: `gate run
+  --wait`, a `gate wait` with no bound of 100 s or less, and sleeps adding to a minute; denied
+  under `refuse`, told under `say` (mw1). Under `say` or `refuse` the SubagentStart hook gives
+  each helper the rule once, at its start; a read-only type (`Explore`, `Plan`, or one whose
+  agent files state a `tools:` list with no `Bash`) gets none, and the rule never says it
+  outranks the helper's brief (ux-answers-hooks R2). `helpers.heavy`, a list of patterns (none ship), matched with
+  `fnmatch` on a command's words joined by one space, tells a helper's run of one to queue it
+  through the gate; that run is told, never denied.
+- A sitting is told its room at each launch. In a session that keeps the sitting discipline
+  (every shipped profile but `starter`), the PreToolUse hook counts, at a main thread's Agent
+  or Task call, `room = 100 x checkpoint_at - the meter - launch.back for each helper out`
+  (the meter is the larger of the context and turns shares; a helper is out from its spawn in
+  the admission ledger to its `done`, a resumed one to its next) and says one line, as
+  context and to the person: `launch: room 21.5 to the line, 3 out; this review (about 10
+  min, 2.5) fits, wide`; a narrow launch (under `launch.narrow.points` left after it) fits
+  only where it ends no later than the last helper out, or with none out, or every one out
+  past its ninth decile, within `launch.narrow.alone` minutes, else `launch: narrow: this builder would end about 14:52, 12
+  min after the last one out; start a shorter helper or write its brief for the next
+  sitting`; with nothing left, `launch: no room: ...`. With no helper out, a held launch ends
+  `bring the charter current and respawn; the successor starts it`. Under `off` nothing is
+  said, under `signal` and `ask` the call passes, and under `deny` a held launch is refused
+  with the line as its reason. An end is the start plus the kind's median minutes, past it
+  the ninth decile, past that now; a kind (build, fix, phase, review, refute, or the type's
+  name) takes the ledger's minutes from ten runs, else the profile's `launch.kinds`. A
+  helper's own spawn is never counted or told, and a fault in a read gives no line.
+  `agentik session status` prints the same room last, `launch: room 21.5 to the line, 2 out:
+  a builder about 14:52, a review about 14:20`, or `..., none out`. A hand-back's cost is measured (packet nw4b): at a helper's end SubagentStop stamps the coordinator's context occupancy in `backs/<agent_id>.json` under the session's folder, and the main thread's next Stop appends one `back` line a stamp to the admission ledger (`ts`, `session`, `kind`, `agentId`, `done`, `before`, `after`, `tokens`, `shared`: the turn's growth from the least `before`, shared evenly among the stamps it read) and removes them; a kind with ten such lines, by its spawn's kind, counts its median in points of the session's context ceiling in place of `launch.back`, which stands for a kind with under ten. Nothing is said.
+- Upgrade the CLI first (`/session:install-cli`): it prints the block. The plugin's
+  skill names the verb. A 2.0.0-alpha.4 CLI prints no block.
+
+### Restarting a sitting: `agentik session run`
+
+`agentik session run` starts Claude Code and starts it again each time a
+sitting closes on RESPAWN, so a sitting near its ceilings restarts rather
+than compacts. Run it at a terminal, outside any Claude Code session:
+
+```sh
+CLAUDE_SESSION_PROFILE=orchestrator-opus agentik session run --chain night -- \
+    --model 'opus[1m]' "/loop 30m check in, then RESPAWN at 80%"
+```
+
+Everything after `--` goes to `claude` unchanged at every start, behind a
+fresh `--session-id` and, when it names no `--model`, the profile's `--model`
+and `--effort` (packet mt1). Flags that resume, fork, detach or print are refused,
+and so is `/compact`. A value that begins with `-` is refused after its
+flag; write it as `--flag=value`. The last argument is the first prompt,
+sent again at every start. Without one, every restart opens an idle session
+that waits for a person, so `run` refuses to start (exit 2). A list flag
+(`--add-dir`, `--tools`, `--allowedTools`, `--disallowedTools`,
+`--mcp-config`) reads every argument after it, the prompt too, so write it
+as `--flag=value`. A sitting restarts only when its charter's
+`## Next act` opens on `RESPAWN`, the main thread ran `agentik session
+checkpoint --respawn --charter <file>` in a foreground Bash call of its own,
+and the turn has ended and stood
+`settle` seconds with no helper call open. A helper call left open 20
+minutes with no helper activity since reads as stale (a rejected call
+never closes its file): the launcher goes on past it, says so in one line
+once the terminal is back, and names it in the restart line's
+`stale_calls`. The helpers hold the restart no longer than the ceiling,
+`hold_max` seconds after the sitting's first confirmed mark (shipped
+1800; 0 is none); the sitting's own turn and `settle` after it still
+hold. Past it the launcher goes on past a helper call still open, says
+`<chain>: went on past a helper call at the ceiling: <id> open <n> min`
+once the terminal is back, and names each such call in `stale_calls`
+with `"ceiling": true`. The launcher then ends the sitting, waits 10 s (Ctrl-C there ends the chain), writes a restart line to
+the ledger and starts the next. A sitting that exits without a confirmed
+RESPAWN stops the chain, and a crash (a nonzero exit) is never restarted.
+Every stop but a hang-up prints a start line that runs as printed (after a
+hang-up the launcher writes nothing more to the terminal).
+
+- A RESPAWN close runs in one order: `agentik session charter close --exit
+  "<text>" <file>`, then commit the charter (close prints the line, which
+  runs as is from any cwd: `next: git -C <dir> add -- <name> && git -C <dir>
+  commit -m "charter: the exit taken" -- <name>`, `<dir>` the charter's
+  absolute directory), then write the state file, then `agentik session
+  checkpoint --respawn --charter <file> --state <s>` (close prints it as its
+  `then:` line, without the optional `--state`), run in a foreground Bash
+  call of its own as the last act. A background call returns before the
+  verb writes the marker, so no hook confirms it and the launcher waits on
+  it: PreToolUse refuses a RESPAWN close with `run_in_background` in every
+  posture, and while a chained mark stands unconfirmed each main-thread
+  prompt carries a `RESPAWN unconfirmed:` line, as does the PostToolUse of a
+  main-thread Bash call that left it, such as a close run inside a script
+  (packet pl2), and the band reads
+  `respawn unconfirmed`; run the close again in the foreground. A main-thread
+  Bash job run in the background is recorded under `sessions/<id>/jobs/` when
+  its call returns, and the prompt that carries its task notice removes the
+  record; while a record stands that no close was refused for, a foreground
+  close is refused once, every posture, with how many jobs are not known to
+  have ended and when each started, since the launcher's restart ends any
+  still running. A job whose notice has already come has ended: where each
+  one's has, run the close again now rather than wait for a notice already
+  delivered (packet pl2). Else wait for each notice, or, where every job has
+  ended or may be cut, run the close again and it passes. The checkpoint refuses, exit 2 and nothing written, a charter that
+  `git status --porcelain` reads as modified, staged or untracked: `<file> is
+  not committed; commit it first: <the same line>`. With `--commit` a tracked charter passes,
+  an untracked one never; a git call that fails or times out goes on with a
+  note. An exit line left uncommitted leaves main dirty, and holds every
+  sibling that merges only into a clean main.
+- The state file is the sitting's own word to its successor, since no hook
+  sees a helper return or a gate finish. The checkpoint checks its shape:
+  - the first line is `# State for the successor of <sid-short>, <YYYY-MM-DD>
+    <HH:MM>`, a date and time that parse;
+  - then exactly four sections, in this order, each a bulleted list (every
+    line opens on `- `) or the one line `- none`: `## Helpers` (each open
+    helper: its name, its scratch directory, what it is doing, what wakes the
+    sitting), `## Gates` (each gate in flight: id, repo, result path), `## Last
+    acts` (at most three lines, each opening on a commit sha: `- <sha> what it
+    did`) and `## Read first` (at least one path line, `- <path> lines <a>-<b>`,
+    in reading order, then the closing line `- read nothing else before the
+    first act`, once and last);
+  - under 8,192 bytes, and no em-dash.
+
+  A fault refuses the checkpoint, exit 2, the faults on stderr. The copy lands
+  in `respawn/<chain>/state.md`, `state.json` beside it. At the next start the
+  launcher stamps the record with the successor's session id and deletes a
+  state any other session left; only that successor's SessionStart line names
+  it, and a copy that does not match its record is said so. A main-thread
+  sitting's checkpoint without `--state` says `no --state: the successor
+  orients from the charter alone` and clears an older copy (a helper, a relay
+  row or a started session clears nothing); with no chain the copy stays in
+  the session's own directory, where no successor looks.
+- The guards are `session: {respawn: {cap, floor, settle, hold_max}}` in
+  the config layers (defaults 40 restarts in any 24 h, 600 s, 60 s, and
+  the ceiling 1800 s, 0 for none); `--cap`, `--floor` and `--settle`
+  override the first three for one chain, and `hold_max` has no flag.
+- When the repo sets `session.reconcile` (section 3), each restart runs
+  `agentik session reconcile` once, after the restart line and before the
+  successor starts, and the terminal shows one line, `<chain>: reconcile exit
+  <n>: <its last line>`. The verb's `every` decides whether the detectors
+  run. The pass is cut at 30 s, the launcher's own kill grace, and a failure,
+  a cut or a bad key is that one line: the successor starts all the same. A
+  stop runs no pass. A Ctrl-C, SIGTERM or STOP file during the pass ends it
+  within a second and stops the chain as the grace would; no successor starts.
+- Two STOP files hold the chain: `respawn/<chain>/STOP` and
+  `respawn/STOP` under the state root (the `state-dir` line of
+  `agentik session doctor`). Touch one and the running sitting finishes
+  without a restart; a STOP older than the chain's start is ignored, and the
+  launcher never deletes one.
+- A hold is checked again at every poll, so it lifts when its reason does:
+  the sitting passes the floor, the charter opens on `RESPAWN` again under a
+  new mark, the STOP file goes, or the 24 h count falls under the cap. While
+  it stands, `respawn/<chain>/held.json` under the state root names the
+  reason, since when and the session, and `agentik session status` prints
+  `respawn held: <reason> since <HH:MM>`; the terminal stays silent. A mark
+  of the sitting that no confirm names is held `not-main` once it has stood
+  `settle` seconds, and a foreground close that confirms it clears it. A hold
+  that never lifts ends with the sitting: exit it, and the chain stops with
+  that reason.
+- The band counts down to that end. Once a respawn is marked and confirmed and
+  the turn has ended, the session's line says `respawn in 1:12`, or `respawn
+  at the floor in 4:10` where the floor is the later, and leaves the age out.
+  Held by helpers or a draft it says `respawn held: helpers at most 22:10`,
+  the time left to the ceiling; once the last helper call has closed it counts
+  down again. The part is yellow, and red in the last 10 seconds and past the
+  ceiling. It reads the launcher's `guards.json` and
+  decides nothing: without it, or with any other hold, it says `respawn
+  marked`. On the second line `7d <n>%` is green to 80, yellow to 94 and red
+  from 95.
+- The launcher saves how it was started. Once it holds the chain's lock it
+  writes two files in `respawn/<chain>/`, mode 0600: `launcher.json`, its
+  process's id and start time, and `start.json`, which holds its folder, its
+  words, claude's arguments and the names it adds to the environment. No verb
+  prints a value of `start.json` but the launcher's own words. `sitting.json`
+  and the ledger's stop line carry the same launch time, `launched`, so a
+  `start.json` of another launch is told apart. A `start.json` that cannot be
+  written is removed, said in one line, and the launch goes on.
+- A sitting resumed by hand outside its chain, its launcher gone, is told so at
+  its start or resume: the line names the chain and, where the saved files
+  hold, the command to rejoin. A launcher is gone where `launcher.json` names
+  a process that is gone; the lock is never read. Where no file says so (a
+  chain of an older install, a write that failed), nothing is said.
+- `agentik session run --rejoin [SID]` takes that sitting back under its
+  chain: alone, at a terminal, from the folder the chain was started in. The
+  launcher makes one first start, `claude --resume <SID>`, with no prompt,
+  under the saved profile, names and options; `--model` is the model the
+  sitting last ran on. Every later start is fresh. Without a SID it takes the
+  chain of this folder that stopped last by `hangup`, `terminated` or `crash`
+  within 24 hours; else it lists what can be rejoined and exits 2. It refuses,
+  in one line, a start that was not saved or is another launch's, a launcher
+  that is alive, a transcript that is gone, a sitting that had closed (the
+  line gives the saved start line) and a sitting a process has open, by
+  a record in its folder's `processes/` or a command line that names the id,
+  the command's own and its ancestors' passed over. Claude Code refuses
+  no second resume of an open session, so exit a hand resume first. A line
+  before the start says the stop and the context the resume reads. The floor
+  and `sitting_seconds` count from the rejoin, the charter from the sitting's
+  first start. A resume that ends at once (claude refused a saved option, say)
+  stops the chain as any start does, is said, and is not made again.
+- Give a `/loop` an interval under 60m, or none. A `/loop` of 60 minutes or
+  more asks its question before it arms, so every restarted sitting would
+  wait there; `run` warns once before the first start.
+- `run` needs the `Stop`, `PostToolUse`, `PostToolUseFailure` and
+  `PostToolBatch` hooks: install the CLI before the plugin update (section 1,
+  step 2). Until both are current a helper's failed call, or one another
+  PreToolUse hook blocked, stays open and holds the sitting.
+- `agentik session report --chains` lists the chain's restart, stop and
+  rejoin lines.
+
+The harness is measured, for this plugin alone (packet S49, Amendment 1). `plugin/hooks/run` is what it was, `exec` included, plus one line: the start, from one `date +%s%N`, exported in `AGENTIK_SESSION_HOOK_T0`, empty if `date` fails. The CLI pops the variable on entering `hook`, so nothing a hook spawns inherits it, and the last thing it does is append one line to `<state>/hooks.jsonl`: `{"event":"PreToolUse","ms":47,"exit":0,"sid":"<session_id>"}`. Since row hk1-hook-log, `sid` is the payload's `session_id` where it is id-shaped (as the session folders name it), else null; a helper's row adds `"agent"`, its `agent_id`; a PreCompact row adds `"trigger"`, the payload's, and `"blocked"`, true where its reply blocked (a cut row reads false, since nothing it buffered is printed). No time, path, prompt or tool input. `exit` is the tool's own, whichever way it left: a Stop that exits 3 reads 3 in the row while the hook still exits 0. `ms` runs from the shim's `date` to just before the append, so it leaves out the shim's start and the interpreter's teardown; on this Mac a real PreToolUse reads 47 ms in the row and takes 61 ms of wall time. The hook's exit, stdout and stderr do not move, and a failure of the measure says nothing. No row, and never a wrong one, for: a CLI older than the plugin, a refusal by the argument parser, an interpreter failure, a SIGKILL, a closed stdout (which exits 120 as it always did), no `date` with `%N`, a start that is not 19 digits or reads ahead of the clock, no state folder, or a file that is a link, a FIFO or not writable. A hook cut at its wall says so (packet hk1): its wall is `hooks.json`'s `timeout` (5 s; SessionStart 10 s, SessionEnd 15 s), and the CLI holds the same figures in `harness.HOOK_WALL`. On SIGTERM the row reads exit 143 and the hook exits 143; at its own deadline, half a second inside the wall, the row reads exit 124 and the hook exits 0 with nothing printed, so the call passes as the engine's cut lets it, and only the row differs. A call with no start in the variable, or one that is not 19 digits (an empty one when `date` fails), arms neither and runs as before. Doctor's `hooks` row, `warn`, appears only while the log, both generations, holds a cut PreToolUse, since a guard that was cut passed its line unread; it reads the account's log, every session's rows: a row names its session's and a helper's ids, and never a time, path, prompt or tool input. Another plugin's hooks are not visible to this one, so the total per tool call is not here. The cost, measured on this Mac by 400 alternating calls with a no-op tool: p50 10.8 ms before, 13.7 ms after, 2.9 ms per hook call, the one `date`; on the real CLI's PreToolUse, 56.1 ms to 60.9 ms (the shim's first form, with its second `date` and its append, cost 8.1 ms and 9.5 ms in the same run). The bound: every hook call lstats the file inside the CLI (10 µs); at 1 MiB or more it becomes `hooks.jsonl.1`, replacing the last, so the two hold at most 2 MiB and any line racing the rename.
+
+SessionEnd adds three keys to the ledger's row, null when the session has none. `claude_md_bytes` is the on-disk size of each file once by real path, as it stands at the end, in raw bytes: `CLAUDE.md` under `CLAUDE_CONFIG_DIR` or `~/.claude`; `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md` in the session's `cwd` and each ancestor; their `@` imports to five hops, relative to the importing file, `~/` or absolute, none in a code span or fence and none that is not text. It does not count managed policy, `.claude/rules/`, a subdirectory's file that loads on demand, auto memory, `--add-dir`, or a plugin's or a hook's context. A file it cannot read is left out and the rest count. It stops at 64 files or 1024 imports, and a file past 1 MiB, or past 2 MiB scanned in all, counts by size and is not scanned; past any of these the figure is a floor. A tree of three 1 MiB files of `@zz ` takes 0.23 s. `rate_limits` is the session's last `measure.json` `rateLimits`, whatever the shape check passes, and `rate_limits_at` is that reading's own `at`, since a reading can be old: nothing refreshes it once the engine stops measuring. `agentik session report --hooks` prints a row per event (count, p50, p95 in whole ms by nearest rank, nonzero exits) over both generations, then, only when a hook was cut, `cut: PreToolUse 1 at the deadline (124), 0 by TERM (143)` by event, then `claude_md_bytes: newest 14203 (abcd1234), p50 13980, max 18020, 41 rows`; `--since` filters the ledger's rows only, since a hook row has no time, and the output says so, and tells `no ledger row since X` from `no row since X carries it`; `--json` gives the same as an object, with `since`, `events_filtered`, `ledger_rows` and `cut` (`{event: {"124": n, "143": n}}`, empty when none); with neither source it exits 2. Packet b1 adds two more, `effort` and `effort_from`: the launch line's `--effort`, read from the nearest `claude` ancestor's argv (`flag`); else `modelSettings.<model>.effortLevel` in the local, project, then user settings, else their top-level `effortLevel` (`settings`); else both null. A value outside `low`, `medium`, `high`, `xhigh`, `max` counts as none, and a mid-session `/effort` is not seen. `report --json` prints each row as written, so a row older than b1 has neither key.
+
+## 5. The gate queue
+
+A full gate can take an hour behind one lock (the TLC lock is a directory with
+a pid file). `agentik session gate` queues gate commands per state root, so
+one queue per Mac unless `XDG_STATE_HOME` differs, each in its repo as argv
+under the environment `run` saw less its secrets. One runs per key, and a one-minute gate of one
+repo does not wait behind a long gate of another.
+
+```bash
+agentik session gate run . --lock <tlc-lock-dir> --label "land s38" -- make check
+# queued <id> position 1 repo <realpath> caller <sid-short>; result <state>/gate/<id>/result.json
+# est 5.4 min: the median of this repo's last 5 greens        (on stderr, when it has 3)
+agentik session gate wait <id> --timeout 6000     # in a background Bash
+agentik session gate wait <id> --strict           # the same line, exiting the job's code
+agentik session gate status                       # running, queued, the last five done, the runner
+agentik session gate show <id>                    # one entry as JSON, its environment's names and no value
+```
+
+- An entry holds no secret (gs1-gate-env). `gate run` and every other verb that
+  queues withhold a name that reads as a secret's (whole segments `TOKEN`,
+  `SECRET`, `PASSWORD`, `PASSWD`, `PASSPHRASE`, `CREDENTIAL`, `CREDENTIALS`,
+  `APIKEY`, the pairs `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY`, `SECRET_KEY`, the
+  ends `_PASS` and `MYSQL_PWD`, a last segment of the listed words with digits after it
+  (`GH_TOKEN2`), the names `PGPASSWORD`, `SSHPASS`, `GH_PAT`, `NPM_AUTHTOKEN` and
+  `OP_SESSION_*`, any case; never a name that ends in `_FILE`,
+  `_PATH`, `_DIR` or `_SOCK`) and a value of a known shape, whatever its name but
+  `PATH`, `MANPATH`, `INFOPATH` and `FPATH` (a
+  GitHub, Anthropic, Slack or AWS token, an age or PEM private key, a URL with a
+  password). The job runs without them, so a command that needs `GH_TOKEN` fails
+  in its own tool's words. Where git's `GIT_CONFIG_KEY_<n>` or `GIT_CONFIG_VALUE_<n>` is
+  withheld, that pair goes and the rest are renumbered, with `GIT_CONFIG_COUNT` the number
+  left, so an unattended child's push barrier reaches its jobs. A command's own words are
+  kept as typed: put no secret there.
+- `gate show <id>` prints a queued or running entry: every key but `env`, then
+  `env_names`, `withheld` (the names taken out, `[]` for an older plugin's entry)
+  and `head`, read now in the entry's folder, null where unread. A done job prints
+  its result; an id the gate does not know exits 2. It writes nothing and starts
+  no runner.
+
+- The caller is `--session SID`, else `$CLAUDE_CODE_SESSION_ID`, else none.
+  Its result reaches that session two ways: `gate wait <id>` in a background
+  Bash with a timeout past the gate's length prints `gate <id> <repo>: exit
+  <code> in <m> min; log <path>`, and the UserPromptSubmit and PostToolUse
+  hooks print the same line at the next prompt or tool call (main thread only,
+  at most three, then `<n> more: agentik session gate status`).
+- Under a chain (packet nw2-chain-inbox) the result is the chain's, not the
+  session's: a job queued by the chain's sitting or its helper, through `gate
+  run`, `gate land`, `commit` or the install, holds `chain`, and its line lands
+  in `respawn/<chain>/inbox/`. The session the chain home's `sitting.json` names
+  (the launcher writes it before each start) takes it; a sitting whose respawn
+  mark is confirmed is shown it once, `this sitting has closed: the line stays
+  for the successor`, and leaves it, so the successor's first prompt prints it.
+  `--session`, a session `sitting.json` does not name, and a `claude -p` child
+  keep today's address. The line adds `head`, `dirty` when not 0 and the label
+  cut to 48 bytes; a chain line older than 24 hours is set aside in `old/` and
+  counted. SessionStart names the chain's open jobs; `gate wait --chain
+  [--timeout S]` wakes on a line (exit 0), exits 2 with nothing open and no
+  line, 1 past the timeout (in a closed sitting, saying the lines wait for the
+  successor); the close does not ask about a background `gate
+  wait`, and a sitting with only gate jobs open closes at once.
+- `agentik session gate land <repo> <branch> <sha> <merge-file>` queues one
+  landing as one gate job (packet FW4c): `make check` in the branch's worktree,
+  `scripts/hygiene` when present, the merge `--no-ff` on main, the worktree's
+  removal, the branch's deletion. Stdout is the land line alone (`land <repo>:
+  ok <sha>, main readied`, or `red <step> exit <code>`), the queued and wait
+  lines go to stderr, and the exit is the job's; a log with no land line reads
+  `red gate`. Inside a gate job the queue form refuses, since it would wait on
+  its own repo until the wall: the job itself is `gate land --in-job`, which
+  runs only under the job's `CLAUDE_SESSION_GATE_JOB` mark. Four refusals
+  keep work and the check (packet land2), each read before the check and again
+  before the merge, main untouched: `red worktree` when another worktree sits
+  under the branch's, clean or dirty, named with its status lines, since
+  `worktree remove` would take it; `red sha` when main holds commits the
+  branch lacks, so the merge's tree is not the one checked (merge main into
+  the branch, land its new head); `red merge-file` when line 1 is not `Merge
+  <branch>: <text>` or line 2 is not blank; and `red merge-file` with
+  hygiene's code when `scripts/hygiene --commits` refuses the merge commit's
+  message, made as a dangling commit and scanned as `<sha>..<commit>`.
+- One check proves a landing (packet nw5-check-proof). `agentik session gate run
+  <worktree> --check` queues the landing's own check in a clean worktree, untracked
+  files and skip-worktree or assume-unchanged entries counted (exit 2 and nothing
+  queued for a dirty one, or a command after it): `make check` without `GIT_DIR`,
+  `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `MAKEFLAGS`, `MFLAGS`, `GNUMAKEFLAGS`, `MAKEFILES`,
+  `MAKELEVEL` or a name a pattern of `gate.check_drop` matches (by default the names
+  that differ by session or by process), its record `<state>/gate/<id>/check.json`,
+  which digests each name that reached the check and holds no value. What an entry
+  withholds is read by neither side of the proof, so a token in the caller voids nothing,
+  nor does a record from before the withholding that digests one. A landing then
+  takes the newest record of the readied head's tree, of a `--check` job or a landing,
+  where it is green, clean, not cut, of that head (or one the landing's own commits
+  follow), in the branch's own worktree, with main where the landing reads it, the same
+  `gate.check_links` and environment, within `gate.check_age` (six hours), and no newer
+  red `make check` of that tree, red `--check` job of that worktree or red job naming
+  the branch: its note
+  says `check: kept <id>`, and the land line ends `, check <id>`. Else it runs its own
+  through the same function, which keeps its record too. `gate land --fresh` always
+  runs its own; `--dry-run` says `check: would take <id> ...` or `check: would run its
+  own (<why>)`. `gate publish` is unchanged: a `--check` job proves no push.
+- The Bash tool's background tasks die when their session respawns: list each
+  open gate id in the state file's `## Gates` section, and the successor
+  re-arms `gate wait <id>` from there.
+- The key is the device and inode of `git -C <repo> rev-parse
+  --git-common-dir`, taken at `run` and written as `<st_dev>:<st_ino>` with the
+  repo's basename beside it, so a repo and all its worktrees are one key however
+  they are spelled, on a case-insensitive disk too. Git failing or timing out,
+  or an older queue's entry with no key, computes it the same way from
+  `<repo>/.git`, a worktree's `gitdir:` followed to its common dir, else from
+  the repo itself; a path that cannot be statted keeps its realpath. A younger
+  entry of a key never passes an older one of that key.
+- `--lock PATH` (repeatable) holds the entry while PATH exists, and while a
+  running entry names PATH, whatever its key, since that command may not have
+  made it yet: one TLC at a time passes its lock this way. One lock spelled two
+  ways is one lock: `run` stores it with its parent resolved and its own name as
+  typed, so a lock that is a symlink holds until the link goes, and running
+  entries compare by its parent's nearest existing part's device and inode plus
+  the rest of its path, in one case on a case-insensitive volume. A
+  younger entry of another key with no lock may run first. `--wall SECONDS` cuts the command
+  (default `gate.wall`, 5400). `--wait` waits after queueing.
+- The ceiling. With nothing running, the oldest free entry starts whatever the
+  load. With one or more running, another starts only when all three hold:
+  fewer than `gate.max_running` run (3); the 1-minute load average is under
+  `gate.load_ceiling` (0.75 of the cores, a failed read counting as over); and
+  60 s have passed since the last start, since a load average lags. Above the
+  ceiling the queue runs one at a time. Both keys are read from
+  `~/.claude/agentik/profiles.yaml`; a bad value reads as the default, one line
+  in `runner.log`.
+- `gate status` says why each entry waits: `waits on lock PATH`, `waits on key
+  <repo's name>`, `waits on load <x> over <c>`, `waits on running <n> of <m>`,
+  `waits on settle <s> s`. In `--json`, `running` is a list of `{id, repo, label,
+  since, seconds}`, empty with nothing running, and each queued entry adds `key`
+  and `wait`.
+- The estimate. A running or queued line ends `; est <m> min` when its key has
+  one: the median of the key's last five greens (`exit` 0, no cut, a `key`),
+  read from at most 200 results newest first, none under three greens; a
+  result older than alpha.55 has no key and is not counted. `status --json`
+  adds `est`, `{id: seconds}`; `run` says `est <m> min: the median of this
+  repo's last <n> greens` on stderr after its queued line, whose stdout stays
+  that one line. A WAITING line's `est` on a gate is worked from it: the gate's
+  start, or now while it queues, plus `est <m> min`. A key's greens mix its
+  commands, a land and a check alike.
+- Exit codes. `wait` exits 0 whatever the gate's code, 2 for an unknown id, 1
+  past `--timeout`. `gate wait <id> --strict` exits the job's code instead (the
+  result's `exit` when an int from 0 to 255, else 1); `wait`'s own 2 and 1
+  print nothing on stdout, so a line there marks the code as the job's. `run
+  --wait` takes no `--strict`, since the unattended loop reads its code. A result holds the command's own code, or 124 (the wall cut
+  its process group, SIGTERM then SIGKILL), 125 (its runner died; the next
+  runner killed each running group it names, and with a `pgid` of null kills
+  nothing), 126 (a lock held past the wall; never run:
+  the wall counts while the lock alone holds the oldest waiting entry, not behind
+  its own key or a running entry naming that path) or 127 (it could not start).
+- A finish. Before the key frees, the runner sends SIGKILL to the child's
+  process group, a group already gone being no error, so what the command left
+  in the background does not overlap the next of that key; a process that left
+  the group with `setsid` is out of reach. The code stays the command's.
+- A start. The entry's id reaches `runner.json` before the spawn, its `pgid`
+  null until the spawn answers, so a runner dying there leaves the entry named:
+  the next runner closes it 125 and never runs it twice.
+- An install. An alpha.31 runner keeps serving until it idles out, and its
+  `status` may misread a wait.
+- A downgrade while a set runs is unsafe: an alpha.31 `_recover` cannot read the
+  list form of `running`, so it kills nothing and runs those entries again. Let
+  the queue drain first.
+- ntfy: with `gate: {ntfy_url: <url>, ntfy_topic: <topic>}` in
+  `~/.claude/agentik/profiles.yaml` the runner POSTs each result line to
+  `<url>/<topic>`, `Title: gate <repo>: exit <code>`; a failure is one line in
+  `runner.log`. The runner reads that user layer alone, since it serves every
+  repo.
+
+The runner (`gate serve`, internal), one process holding a set of children it
+polls, is spawned detached by `run`, `wait` and `status` while the queue is not
+empty, and exits after 60 s with nothing running or queued. The state,
+under `<state>` (`${XDG_STATE_HOME:-~/.local/state}/agentik-session`, or
+`claude-code-session` there when only that pre-rename folder exists):
+
+| path | what |
+|---|---|
+| `gate/queue/<id>.json` | an entry: id, repo, command, env, locks, wall, label, caller, queued, key, key_name (0600) |
+| `gate/queue.lock`, `gate/counter` | the id's counter, taken under flock |
+| `gate/runner.lock`, `gate/runner.json` | the one runner's flock; its pid, since, running (a list of `{id, pgid}`, `pgid` null before the spawn) |
+| `gate/runner.log` | the runner's stdout and stderr |
+| `gate/<id>/log`, `gate/<id>/result.json` | the command's output; its result, written last, pruned after 14 days; it keeps `head` (the repo's commit, read before the spawn; null when unknown or never started) and `key` |
+| `sessions/<sid>/inbox/<id>.json` | the caller's message; a hook moves it to `inbox/read/` |
+| `respawn/<chain>/inbox/<id>.json` | a chain's job's message; its live sitting's hook moves it to `inbox/read/` |
+| `respawn/<chain>/sitting.json` | `{session, at, launched}`: the sitting the launcher started last, the one that takes the chain's inbox, and the launch it belongs to; `from` at a restart, the sitting it follows |
+| `respawn/<chain>/launcher.json`, `respawn/<chain>/start.json` | the launcher's process; how the chain was started (section 4) |
+| `sessions/<sid>/processes/<pid>.json` | `{pid, started}`: a live claude process of the main thread, written at its SessionStart, removed at its SessionEnd, a gone one's dropped by `run --rejoin` |
+| `sessions/<sid>/process.json` | an older install's one record of them: read by `run --rejoin`, removed at its own process's SessionEnd |
+
+## 6. Commit by path
+
+`agentik session commit <paths...> --check <cmd> --message-file <f>` (packet
+FW4d) adds each named path, runs the check in the repo's top and commits on
+green with `git commit --only`, so a path someone else staged stays staged and
+out of the commit. The add runs on a witness, a copy of the index in the git
+dir (`agentik-commit.witness`, by `GIT_INDEX_FILE` for that git call alone),
+so no path of the call is in the shared index while its check runs and
+another writer's plain `git commit` cannot take one (packet fw5, R1); the
+check's environment is the caller's. "Nothing to commit" and `moved` are asked
+of the witness; on green, `git add -N` for each new file the shared index
+lacks, then `commit --only`. The witness goes on every way out. Paths are literal (`GIT_LITERAL_PATHSPECS=1`: `a*` is no
+glob), as git takes them from the cwd. Stdout is one line, last:
+`commit <repo>: ok <sha>` (exit 0), or `red check exit <code>` (the check's
+code: 127 not found, 126 not runnable, 128+n a signal), `red moved exit 1` (a
+named path changed during the check), `red add` or `red commit` with git's
+code. One call at a time per work tree: a lock in its git dir
+(`agentik-commit.lock`) is held from before the add until the line, so the
+`ok` sha is the commit this call made; a second call waits up to the gate's
+wall, then `red lock exit 124`. Once HEAD has moved to this call's commit,
+nothing is restored: a red or a signal after it reads `red <step> exit
+<code>, the commit stands: <sha>` (`red signal exit 130` for SIGINT). Before
+the check nothing is written to the shared index, so a red check, a refusal
+or a signal there reads its own line (`red check exit <code>`) even when
+another writer committed meanwhile (fw5, R2). The span from the `add -N` to
+the commit alone is guarded: before the `add -N` HEAD's sha is read and the
+index file copied whole to `agentik-commit.index` in the git dir; right after
+it, the index's entries (`git ls-files -s -z`: a stat-only refresh, anyone's
+`git status`, is no change). On every failure in that span (a red, an error,
+SIGINT, SIGTERM, SIGHUP) the copy goes back over the index by git's
+own protocol (`index.lock`, then a rename) only when HEAD is that sha and
+the entries are those, asked again under `index.lock`; then the index is as
+it was found, no intent-to-add entry left. Otherwise another writer moved
+HEAD or the index in that span, and the old index over theirs would stage their work's reversal:
+nothing is written, the copy is dropped, and the line reads `red <step>
+exit <code>, the index moved under the check: nothing is restored` (the
+red's own code; `red refused exit 2` for a refusal, `red signal exit 143`
+for SIGTERM), stderr naming this call's paths still staged and
+`git -C <top> restore --staged -- <paths>` to unstage them. A restore that
+cannot be made reads `red restore exit 1, the index as found is kept at
+<path>`; the copy stays, and a later call refuses until it is moved back
+over the index or removed. After a SIGKILL the copy is the way back.
+- Refused, exit 2, the index as found: no path; `-A`, `-u`; the whole tree
+  (`.` at the top, `..` below it, its absolute path); a path outside the repo;
+  an untracked nested repo, or a directory holding one, which git would add as
+  a gitlink (each named, the first twenty; an ignored one is never added); a
+  path git would not add; a missing or blank message file; an empty check; a
+  merge, cherry-pick, revert or rebase under way; a detached HEAD; nothing to
+  commit in the named paths; an earlier call's `agentik-commit.index` not put
+  back.
+- The check is one string, split as a shell would but run with no shell. When
+  its first word is `make` or `gmake` it is one gate job in the repo, labelled
+  `commit check` (its code `gate wait --strict`'s, its wait line on stderr),
+  since the gate holds every `make` on the machine; any other check, a
+  `sh -c '...'` wrapper too, runs directly, its output on stderr. A call that
+  leaves the wait with no result (SIGINT, SIGTERM, an error) writes the job's
+  cancel mark, `gate/queue/<id>.cancel`, and says `commit-step: check <id>
+  cut` on stderr; the runner alone acts on it: an entry not started is closed
+  unrun, a running one is cut as the wall cuts, both exit 130, `cut` "caller
+  cut" (fw5, R4).
+- Inside a gate job (`$CLAUDE_SESSION_GATE_JOB` naming an entry of this state
+  root), `gate run --wait` on the job's own repo and `gate wait` on a queued id
+  of its key exit 2, nothing queued, since that job waits behind its caller
+  until the wall cuts it (fw5, R5); another repo or no `--wait` is as before.

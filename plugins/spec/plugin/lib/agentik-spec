@@ -1,0 +1,6 @@
+#!/usr/bin/python3
+"""The runner the plugin's launcher starts (GUIDE section 10): lib/ on sys.path, then the CLI."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from spec.cli import main
+raise SystemExit(main())

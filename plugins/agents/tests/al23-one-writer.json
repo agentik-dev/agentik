@@ -1,0 +1,170 @@
+{
+ "cli": {
+  "json": {
+   "rc": 0,
+   "stdout": "{\"schema\": \"agentik.fanout/1\", \"id\": \"w1\", \"rc\": 0, \"session\": \"sess-1\", \"spent_usd\": 0.01, \"budget_usd\": 3.0, \"shards\": [{\"label\": \"s1\", \"type\": \"implement\", \"state\": \"ok\", \"cost_usd\": 0.01, \"estimated\": false, \"result_path\": null, \"reason\": null, \"model\": \"m\", \"write\": {\"repo\": \"<root>/home/code/proj\", \"worktree\": \"<root>/home/code/proj/.claude/worktrees/w1\", \"branch\": \"w1\", \"from\": \"main\", \"from_sha\": \"a91b91ce71cc7c7e0335f939de6f0bf6e61bf9ed\", \"head\": \"892aaaaf36104721deb655aaaaecfd769509b777\", \"paths\": [\"f1.txt\"], \"ignored\": [], \"commit\": \"ok\", \"refused\": [], \"state\": \"ok\", \"check\": [], \"verify\": {\"proof\": \"unverified\", \"why\": \"no-check\", \"rounds\": 0, \"commands\": []}}}]}\n"
+  },
+  "plain": {
+   "rc": 2,
+   "stdout": ""
+  }
+ },
+ "record": {
+  "branches": [
+   "main",
+   "w1"
+  ],
+  "commit": "1cd7f10d7690161b30fbaae26ec5ab0a54edb115\nw1: fix\n\napi lane implement, run w1-01, state ok",
+  "events": [
+   "plan",
+   "reserved",
+   "shard.start",
+   "shard.end",
+   "write.end",
+   "done"
+  ],
+  "fanout_json": {
+   "budget_usd": 3.0,
+   "id": "w1",
+   "rc": 0,
+   "schema": "agentik.fanout/1",
+   "session": "sess-1",
+   "shards": [
+    {
+     "cost_usd": 0.01,
+     "estimated": false,
+     "label": "fix",
+     "model": "m",
+     "reason": null,
+     "result_path": null,
+     "state": "ok",
+     "type": "implement",
+     "write": {
+      "branch": "w1",
+      "check": [
+       "Makefile"
+      ],
+      "commit": "ok",
+      "from": "main",
+      "from_sha": "a91b91ce71cc7c7e0335f939de6f0bf6e61bf9ed",
+      "head": "1cd7f10d7690161b30fbaae26ec5ab0a54edb115",
+      "ignored": [
+       "x.log"
+      ],
+      "paths": [
+       "Makefile",
+       "new.txt",
+       "src/a.txt"
+      ],
+      "refused": [],
+      "repo": "<root>/home/code/proj",
+      "state": "ok",
+      "verify": {
+       "commands": [],
+       "proof": "unverified",
+       "rounds": 0,
+       "why": "no-check"
+      },
+      "worktree": "<root>/home/code/proj/.claude/worktrees/w1"
+     }
+    }
+   ],
+   "spent_usd": 0.01
+  },
+  "lines": [
+   "edited, not verified (no-check) $0.01    -  fix  branch w1 at 1cd7f10, 3 paths; read before any check: Makefile; ignored, not committed: x.log"
+  ],
+  "plan": {
+   "budget_usd": 3.0,
+   "day_sum_usd": 0.0,
+   "dirs": [],
+   "id": "w1",
+   "shards": [
+    {
+     "ceiling_usd": 2.222222,
+     "grant_usd": 3.0,
+     "label": "fix",
+     "model": "claude-opus-5-5",
+     "type": "implement"
+    }
+   ],
+   "warn": [
+    {
+     "budget_usd": 3.0,
+     "code": "soft.fanout",
+     "hard_usd": 3.0,
+     "max_fanout_usd": 2.0
+    }
+   ],
+   "worst_usd": 3.0,
+   "write": {
+    "branch": "w1",
+    "from": "main",
+    "from_sha": "a91b91ce71cc7c7e0335f939de6f0bf6e61bf9ed",
+    "repo": "<root>/home/code/proj",
+    "worktree": "<root>/home/code/proj/.claude/worktrees/w1"
+   }
+  },
+  "plan_text": "fan-out w1: 1 shard, budget $3.00, worst case $3.00; today $0.00 of $10.00 spent\n  warning: a budget of $3.00 is above the fan-out ceiling of $2.00; it runs, up to the hard bound of $3.00\n  01 implement claude-opus-5-5          grant $3.00, ceiling $2.22  fix\n  writes <root>/home/code/proj/.claude/worktrees/w1, branch w1 from main at a91b91ce71cc7c7e0335f939de6f0bf6e61bf9ed",
+  "rc": 0,
+  "run_json": {
+   "branch": "w1",
+   "check": [
+    "Makefile"
+   ],
+   "commit": "ok",
+   "from": "main",
+   "from_sha": "a91b91ce71cc7c7e0335f939de6f0bf6e61bf9ed",
+   "head": "1cd7f10d7690161b30fbaae26ec5ab0a54edb115",
+   "id": "w1-01",
+   "ignored": [
+    "x.log"
+   ],
+   "paths": [
+    "Makefile",
+    "new.txt",
+    "src/a.txt"
+   ],
+   "refused": [],
+   "repo": "<root>/home/code/proj",
+   "state": "ok",
+   "type": "implement",
+   "verify": {
+    "commands": [],
+    "proof": "unverified",
+    "rounds": 0,
+    "why": "no-check"
+   },
+   "worktree": "<root>/home/code/proj/.claude/worktrees/w1"
+  },
+  "worktrees": "worktree <root>/home/code/proj\nHEAD a91b91ce71cc7c7e0335f939de6f0bf6e61bf9ed\nbranch refs/heads/main\n\nworktree <root>/home/code/proj/.claude/worktrees/w1\nHEAD 1cd7f10d7690161b30fbaae26ec5ab0a54edb115\nbranch refs/heads/w1",
+  "write": {
+   "branch": "w1",
+   "check": [
+    "Makefile"
+   ],
+   "commit": "ok",
+   "from": "main",
+   "from_sha": "a91b91ce71cc7c7e0335f939de6f0bf6e61bf9ed",
+   "head": "1cd7f10d7690161b30fbaae26ec5ab0a54edb115",
+   "ignored": [
+    "x.log"
+   ],
+   "paths": [
+    "Makefile",
+    "new.txt",
+    "src/a.txt"
+   ],
+   "refused": [],
+   "repo": "<root>/home/code/proj",
+   "state": "ok",
+   "verify": {
+    "commands": [],
+    "proof": "unverified",
+    "rounds": 0,
+    "why": "no-check"
+   },
+   "worktree": "<root>/home/code/proj/.claude/worktrees/w1"
+  }
+ }
+}

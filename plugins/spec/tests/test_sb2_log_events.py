@@ -1,0 +1,150 @@
+"""Packet sb2-proof, and the library's additions: the log's two milestone events, read,
+written, folded and linted, `before`, and `store.display`, `store.of_view` and
+`store.bounded_err`. Each test writes in its own temp folder only."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LIB = os.path.join(ROOT, "plugin", "lib")
+if LIB not in sys.path:
+    sys.path.insert(0, LIB)
+
+from spec import record as rec  # noqa: E402
+from spec import speclog, store  # noqa: E402
+
+R1 = ("---\nspec: 1\ntitle: Dumps\nstatus: accepted\narea: Transport\ndate: 2026-12-01\n---\n"
+      "# Spec record 1: Dumps\n\n## Statements\n"
+      "- 1.1 `spoold` MUST serve `Diag.Dump` on TCP port `7070`.\n")
+R2 = ("---\nspec: 2\ntitle: Socket\nstatus: accepted\narea: Transport\ndate: 2026-12-02\n---\n"
+      "# Spec record 2: Socket\n\n## Statements\n"
+      "- 2.1 `spoold` MUST serve `Diag.Dump` on `admin.sock` alone. (rewords 1.1)\n")
+OPEN = {"event": "milestone-open", "milestone": 1, "date": "2026-12-01", "title": "First"}
+
+
+def accepted(number_log):
+    return {"event": "milestone-accept", "milestone": 1, "date": "2026-12-02",
+            "digest": "sha256:00", "source": "me", "commits": {"features": None},
+            "log": number_log, "proven": []}
+
+
+class Folder(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="spec-sb2-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.spec = os.path.join(self.tmp, "spec")
+        os.makedirs(self.spec)
+        self.log = os.path.join(self.spec, speclog.LOG)
+
+    def record(self, name, text, date="2026-12-01"):
+        with open(os.path.join(self.spec, name), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        speclog.append(self.log, speclog.record("accept", rec.parse(text), text, date))
+
+    def lines(self, *raw):
+        with open(self.log, "a", encoding="utf-8") as fh:
+            fh.write("".join(line + "\n" for line in raw))
+
+
+class TheReader(Folder):
+    def test_a_milestone_line_is_read_and_written_in_the_key_order(self):
+        text = speclog.line(dict(reversed(list(accepted(1).items()))))
+        self.assertEqual(list(json.loads(text)), ["event", "milestone", "date", "digest",
+                                                  "source", "commits", "log", "proven"])
+        self.assertEqual(speclog.line(dict(reversed(list(OPEN.items())))),
+                         '{"event":"milestone-open","milestone":1,"date":"2026-12-01",'
+                         '"title":"First"}')
+
+    def test_each_unreadable_milestone_line_is_refused(self):
+        good = speclog.line(accepted(0))
+        for line, said in (
+                (speclog.line(dict(OPEN, milestone=-1)), "milestone must be an integer"),
+                (speclog.line(dict(OPEN, milestone=1000000000)), "at most 9 digits"),
+                (speclog.line(dict(OPEN, milestone=True)), "milestone must be"),
+                (speclog.line(dict(OPEN, title=" ")), "a title that is not blank"),
+                (speclog.line(dict(OPEN, title="a b")), "holds a control character"),
+                (good.replace('"digest":"sha256:00",', ""), "`sha256:` digest"),
+                (good.replace('"source":"me",', ""), "needs a source"),
+                (good.replace('"log":0', '"log":-1'), "log must be an integer"),
+                (good.replace('{"features":null}', '[]'), "commits must be an object")):
+            with open(self.log, "w", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+            with self.assertRaises(speclog.Unreadable) as caught:
+                speclog.read(self.log)
+            self.assertIn(said, str(caught.exception), line)
+            self.assertEqual(caught.exception.line, 1)
+
+    def test_the_highest_milestone_number_is_read(self):
+        self.lines(speclog.line(dict(OPEN, milestone=999999999)))
+        self.assertEqual(speclog.read(self.log)[0]["milestone"], 999999999)
+
+
+class TheFold(Folder):
+    def test_the_fold_keeps_the_milestones_apart_from_the_records(self):
+        self.record("0001-dumps.md", R1)
+        self.lines(speclog.line(OPEN))
+        self.record("0002-socket.md", R2.replace("status: accepted", "status: accepted"))
+        self.lines(speclog.line(accepted(2)))
+        state = speclog.fold(self.spec)
+        self.assertEqual(sorted(state.logged), [1, 2])
+        self.assertEqual([n for n, _ in speclog.numbered(state.events)], [1, 3])
+        self.assertEqual(state.milestones[1][0], "First")
+        self.assertEqual(state.milestones[1][1][0], 2)
+        self.assertEqual(state.milestones[1][2][0], 4)
+        self.assertEqual(state.converted, {})
+        self.assertEqual(sorted(state.live), ["2.1"])
+        then = speclog.before(state, 2)
+        self.assertEqual(sorted(then.live), ["1.1"])
+        self.assertEqual(sorted(speclog.before(state, 0).live), [])
+
+    def test_the_lint_names_each_milestone_fault(self):
+        self.record("0001-dumps.md", R1)
+        self.lines(speclog.line(accepted(0)), speclog.line(OPEN), speclog.line(OPEN),
+                   speclog.line(accepted(9)), speclog.line(accepted(1)))
+        self.assertEqual(speclog.lint(self.spec), [
+            "log.jsonl:2: milestone 1 is accepted, and no earlier line opens it",
+            "log.jsonl:4: milestone 1 is opened again; its first milestone-open line is "
+            "line 3",
+            "log.jsonl:5: milestone 1 is accepted again; its first milestone-accept line is "
+            "line 2",
+            "log.jsonl:5: the milestone-accept line names log 9, which is not below its own "
+            "line number 5",
+            "log.jsonl:6: milestone 1 is accepted again; its first milestone-accept line is "
+            "line 2"])
+
+    def test_a_sound_milestone_is_no_problem(self):
+        self.record("0001-dumps.md", R1)
+        self.lines(speclog.line(OPEN), speclog.line(accepted(2)))
+        self.assertEqual(speclog.lint(self.spec), [])
+
+
+class TheLibrary(Folder):
+    def test_display_is_relative_below_the_folder_else_absolute(self):
+        inside = os.path.join(self.tmp, "features", "a.feature")
+        self.assertEqual(store.display(inside, self.tmp), os.path.join("features", "a.feature"))
+        self.assertEqual(store.display("/", self.tmp), "/")
+
+    def test_of_view_is_the_store_of_the_checkout(self):
+        env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+               "HOME": self.tmp, "PATH": "/usr/bin:/bin"}
+        subprocess.run(["git", "-C", self.tmp, "init", "-q", "-b", "main"], env=env,
+                       check=True, timeout=30)
+        found = store.of_view(os.path.join(self.tmp, store.VIEW))
+        self.assertEqual(found.top, self.tmp)
+        self.assertEqual(found.log, self.log)
+
+    def test_bounded_err_gives_both_streams_and_kills_past_its_bound(self):
+        code, out, err = store.bounded_err(["/bin/sh", "-c", "echo out; echo err >&2; exit 3"],
+                                           10)
+        self.assertEqual((code, out, err), (3, "out\n", "err\n"))
+        with self.assertRaises(subprocess.TimeoutExpired):
+            store.bounded_err(["/bin/sh", "-c", "sleep 5"], 0.2)
+
+
+if __name__ == "__main__":
+    unittest.main()

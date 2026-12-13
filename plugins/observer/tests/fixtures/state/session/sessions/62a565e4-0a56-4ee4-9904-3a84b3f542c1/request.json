@@ -1,0 +1,7 @@
+{
+  "cwd": "/opt/work/alpha",
+  "profile": "orchestrator-opus",
+  "transcript_path": "/opt/work/.claude/projects/-opt-work-alpha/62a565e4-0a56-4ee4-9904-3a84b3f542c1.jsonl",
+  "model": "claude-opus-5-5",
+  "model_source": "payload"
+}

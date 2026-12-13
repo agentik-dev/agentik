@@ -1,0 +1,66 @@
+{
+  "night": "2026-10-16-1",
+  "state": "running",
+  "reason": "",
+  "rows": [
+    {
+      "id": "r1",
+      "worktree": "/opt/work/alpha/.claude/worktrees/r1",
+      "state": "green",
+      "reason": "",
+      "merge_sha": "",
+      "turns": 34,
+      "context": 102000,
+      "ceiling": 400000,
+      "cost_usd": 1.5,
+      "unread": false,
+      "elapsed": "22m10s",
+      "last_tool": "Bash",
+      "builders": 0,
+      "acts": [
+        {
+          "sha": "faca30586f74ace7ea7b93047b60f25e572f2f06",
+          "subject": "importer: the schema map"
+        }
+      ],
+      "resume": "",
+      "cause": "",
+      "wait": "",
+      "band": null
+    },
+    {
+      "id": "r2",
+      "worktree": "/opt/work/alpha/.claude/worktrees/r2",
+      "state": "running",
+      "reason": "",
+      "merge_sha": "",
+      "turns": 12,
+      "context": 36000,
+      "ceiling": 400000,
+      "cost_usd": 0.5,
+      "unread": false,
+      "elapsed": "14m05s",
+      "last_tool": "Edit",
+      "builders": 0,
+      "acts": [],
+      "resume": "",
+      "cause": "",
+      "wait": "",
+      "band": null
+    }
+  ],
+  "burn": {
+    "sittings": 2,
+    "turns": 46,
+    "context": 102000,
+    "cost_usd": 2.0,
+    "unread": 0,
+    "builders": 0,
+    "builder_output_tokens": 0
+  },
+  "next": "",
+  "resume": [],
+  "pid": 6001,
+  "started": "Fri Oct 16 11:00:00 2026",
+  "root": "/opt/work/alpha"
+}

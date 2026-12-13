@@ -1,0 +1,48 @@
+{
+  "night": "2026-10-15-9",
+  "state": "stopped:lock-moved",
+  "reason": "lock-moved",
+  "rows": [
+    {
+      "id": "q3",
+      "worktree": "/opt/work/alpha/.claude/worktrees/q3",
+      "state": "red",
+      "reason": "",
+      "merge_sha": "",
+      "turns": 48,
+      "context": 144000,
+      "ceiling": 400000,
+      "cost_usd": 2.0,
+      "unread": false,
+      "elapsed": "31m40s",
+      "last_tool": "Bash",
+      "builders": 0,
+      "acts": [
+        {
+          "sha": "befe0055e7d98cfb6fd6fb49b9f88d1bdb85bd78",
+          "subject": "loader: retry the batch"
+        }
+      ],
+      "resume": "agentik relay resume q3",
+      "cause": "acceptance 2: last \"3\", want 5; verify: exit 1",
+      "wait": "",
+      "band": null
+    }
+  ],
+  "burn": {
+    "sittings": 1,
+    "turns": 48,
+    "context": 144000,
+    "cost_usd": 2.0,
+    "unread": 0,
+    "builders": 0,
+    "builder_output_tokens": 0
+  },
+  "next": "",
+  "resume": [
+    "agentik relay resume q3"
+  ],
+  "pid": 5990,
+  "started": "Thu Oct 15 23:30:00 2026",
+  "root": "/opt/work/alpha"
+}

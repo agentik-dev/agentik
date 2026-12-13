@@ -1,0 +1,124 @@
+#!/usr/bin/python3
+"""stamp: the version line a landing derives (GUIDE section 7), and nothing else.
+
+Usage: stamp [--base REV] [--version X.Y.Z]
+
+Sets the `"version"` line of plugin/.claude-plugin/plugin.json, the one place the version is
+kept (pyproject.toml reads it through the package, `dynamic`), so the landing's stamp step
+reads a change to that one line. With --version, that version, which must be above the
+base's. Without it: a version already above the base's is kept; else the base's with its last
+number raised by one (0.1.0 to 0.1.1, 1.0.0-alpha.3 to 1.0.0-alpha.4). A base with no
+plugin.json reads below any version, so the working version is kept. --base defaults to
+`main`; an empty value means `main`. A second run writes nothing.
+
+Exit 0 done (one line: `stamp: plugin <version>`, `kept` where nothing moved); 2 usage, a
+base that is no commit, an unreadable manifest, or a --version not above the base's.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+MANIFEST = "plugin/.claude-plugin/plugin.json"
+SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
+LINE = re.compile(r'^(\s*"version"\s*:\s*")([^"]*)(".*)$')
+
+
+def precedence(version):
+    """A sort key by semver precedence: numbers by number, a release above its pre-releases."""
+    m = SEMVER.match(version)
+    if not m:
+        raise ValueError("not a version: %s" % version)
+    core = tuple(int(m.group(i)) for i in (1, 2, 3))
+    if m.group(4) is None:
+        return core, 1, ()
+    parts = tuple((0, int(p), "") if p.isdigit() else (1, 0, p) for p in m.group(4).split("."))
+    return core, 0, parts
+
+
+def next_of(version):
+    """The version with its last number raised by one."""
+    precedence(version)
+    m = list(re.finditer(r"\d+", version.split("+", 1)[0]))[-1]
+    return version[:m.start()] + str(int(m.group()) + 1) + version.split("+", 1)[0][m.end():]
+
+
+def base_version(base):
+    show = subprocess.run(["git", "show", "%s:%s" % (base, MANIFEST)], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if show.returncode != 0:
+        return None
+    try:
+        found = json.loads(show.stdout.decode("utf-8"))["version"]
+    except (ValueError, KeyError, TypeError, UnicodeError):
+        return None
+    return found if isinstance(found, str) and SEMVER.match(found) else None
+
+
+def main(argv):
+    base, given, args = "main", None, list(argv)
+    while args:
+        word = args.pop(0)
+        if word in ("--base", "--version") and args:
+            value = args.pop(0)
+            if word == "--base":
+                base = value or "main"
+            else:
+                given = value or None
+        elif word in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            print("stamp: usage: stamp [--base REV] [--version X.Y.Z]", file=sys.stderr)
+            return 2
+    if subprocess.run(["git", "rev-parse", "--verify", "-q", base + "^{commit}"],
+                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL).returncode != 0:
+        print("stamp: the base %s is no commit" % base, file=sys.stderr)
+        return 2
+    try:
+        with open(MANIFEST, encoding="utf-8", newline="") as fh:
+            text = fh.read()
+        current = json.loads(text)["version"]
+        precedence(current)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print("stamp: %s: %s" % (MANIFEST, exc), file=sys.stderr)
+        return 2
+    was = base_version(base)
+    if given is not None:
+        try:
+            above = was is None or precedence(given) > precedence(was)
+        except ValueError as exc:
+            print("stamp: %s" % exc, file=sys.stderr)
+            return 2
+        if not above:
+            print("stamp: %s is not above %s at %s" % (given, was, base), file=sys.stderr)
+            return 2
+        target = given
+    elif was is None or precedence(current) > precedence(was):
+        target = current
+    else:
+        target = next_of(was)
+    if target == current:
+        print("stamp: plugin %s, kept" % current)
+        return 0
+    lines = text.splitlines(True)
+    hits = [i for i, line in enumerate(lines) if LINE.match(line)]
+    if len(hits) != 1:
+        print("stamp: %s: want one \"version\" line, found %d" % (MANIFEST, len(hits)),
+              file=sys.stderr)
+        return 2
+    m = LINE.match(lines[hits[0]])
+    lines[hits[0]] = m.group(1) + target + m.group(3) + lines[hits[0]][len(m.group(0)):]
+    tmp = MANIFEST + ".stamp"
+    with open(tmp, "w", encoding="utf-8", newline="") as fh:
+        fh.write("".join(lines))
+    os.replace(tmp, MANIFEST)
+    print("stamp: plugin %s" % target)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,88 @@
+#!/usr/bin/python3
+"""Print the components a range changed, one per line, and `root` for a path outside them.
+
+The range is --base..HEAD (default base: the merge base of HEAD with main). A component whose
+tree at HEAD equals its import.lock tree is not printed: its source's own check proved that
+tree. --run runs `make -C <prefix> check` for each printed component in turn and exits with
+the first failure's code; `root` runs nothing here, since the root's Makefile runs its proofs.
+"""
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from importlock import components, git, lock_fault, read_lock, top, tree_at  # noqa: E402
+
+
+def owner(path, comps):
+    """The name of the component whose prefix holds path (the longest prefix), or None."""
+    best = None
+    for name, prefix, _folder in comps:
+        p = prefix.rstrip("/") + "/"
+        if path.startswith(p) and (best is None or len(p) > len(best[1])):
+            best = (name, p)
+    return best[0] if best else None
+
+
+def affected(root, base):
+    comps = components(root)
+    lock = read_lock(root)
+    _, names = git(root, "diff", "--name-only", "--no-renames", base, "HEAD")
+    touched, at_root = set(), False
+    for path in names.splitlines():
+        name = owner(path, comps)
+        if name is None:
+            at_root = True
+        else:
+            touched.add(name)
+    result = []
+    for name, prefix, _folder in comps:
+        if name not in touched:
+            continue
+        row = lock.get(name)
+        if lock_fault(root, prefix, row) is None and tree_at(root, "HEAD", prefix) == row[2]:
+            continue
+        result.append((name, prefix))
+    return result, at_root
+
+
+def default_base(root):
+    """The merge base of HEAD with main, else with origin/main; else a one-line error."""
+    for ref in ("refs/heads/main", "refs/remotes/origin/main"):
+        if git(root, "rev-parse", "-q", "--verify", ref, check=False)[0] == 0:
+            code, base = git(root, "merge-base", "HEAD", ref, check=False)
+            if code != 0:
+                raise RuntimeError("HEAD and %s have no merge base: give --base" % ref)
+            return base
+    raise RuntimeError("no main and no origin/main: give --base")
+
+
+def main(argv):
+    p = argparse.ArgumentParser(prog="check-affected", description=__doc__.split("\n\n")[0])
+    p.add_argument("--base", help="the range's base (default: the merge base with main)")
+    p.add_argument("--run", action="store_true", help="run each printed component's check")
+    args = p.parse_args(argv)
+    root = top()
+    try:
+        base = args.base or default_base(root)
+        result, at_root = affected(root, base)
+    except (RuntimeError, ValueError) as e:
+        print("check-affected: %s" % e, file=sys.stderr)
+        return 2
+    for name, _prefix in result:
+        print(name, flush=True)
+    if at_root:
+        print("root", flush=True)
+    if args.run:
+        for name, prefix in result:
+            code = subprocess.run(["make", "-C", str(root / prefix), "check"]).returncode
+            if code != 0:
+                print("check-affected: %s's check exited %d" % (name, code), file=sys.stderr)
+                return code
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

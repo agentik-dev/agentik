@@ -1,0 +1,91 @@
+# The hygiene allowlist (scripts/hygiene): <path-glob>: <group>[,<group>]  # why
+# One row per file, each with its reason; no row allows a private name.
+
+LICENSE: person  # the copyright line keeps the owner's name
+plugin/.claude-plugin/plugin.json: person  # the author field keeps the owner's name
+tests/test_render.py: home  # the render tests name a ledger under their temp home
+design/d17-four-verbs.md: home  # the stand-in home path names no one
+history/packets/rows-2026-09-22-r4b.json: home  # a relay row's prompt path under the stand-in home
+history/packets/rows-2026-09-22-readme.json: home  # a relay row's prompt path under the stand-in home
+history/packets/rows-2026-09-22.json: home  # a relay row's prompt path under the stand-in home
+history/packets/rows-2026-09-23-r2.json: home  # a relay row's prompt path under the stand-in home
+history/packets/rows-2026-09-23-r5.json: home  # a relay row's prompt path under the stand-in home
+history/packets/rows-2026-09-23-r6.json: home  # a relay row's prompt path under the stand-in home
+history/packets/rows-2026-09-23-r7.json: home  # a relay row's prompt path under the stand-in home
+history/packets/rows-2026-09-23.json: home  # a relay row's prompt path under the stand-in home
+history/packets/rows-2026-09-24-r11.json: home  # a relay row's prompt path under the stand-in home
+history/packets/rows-2026-09-24-r12.json: home  # a relay row's prompt path under the stand-in home
+history/packets/rows-2026-09-24-r13.json: home  # a relay row's prompt path under the stand-in home
+history/packets/rows-2026-09-24-r16.json: home  # a relay row's prompt path under the stand-in home
+history/packets/core.md: email  # the commit trailer's no-reply address
+history/packets/p1-writing-verbs.md: email  # the commit trailer's no-reply address
+history/packets/p2-index-render.md: email  # the commit trailer's no-reply address
+history/packets/p3-check-stats.md: email  # the commit trailer's no-reply address
+history/packets/p4-plugin.md: email  # the commit trailer's no-reply address
+history/sessions/PROMPT-2026-09-22-first-sitting.md: email  # the commit trailer's no-reply address
+history/sessions/PROMPT-2026-09-22-second-sitting-continued.md: email  # the commit trailer's no-reply address
+history/sessions/PROMPT-2026-09-22-second-sitting.md: email  # the commit trailer's no-reply address
+history/sessions/PROMPT-example-app-init.md: email  # the commit trailer's no-reply address
+# sibling: the plugin's own name is a sibling term, and respeak renders its questions
+.gitignore: sibling                     # ignores the plugin's local files
+.python-version: sibling                # the virtualenv is named for the plugin
+CLAUDE.md: sibling                      # the plugin's name and its verbs
+Makefile: sibling                       # the plugin's name and its package path
+NICE_TO_HAVE.md: sibling                # the plugin's name
+history/NICE-2026-11-01.md: sibling     # the plugin's name, in the NICE frozen 2026-11-01
+history/NICE-overflow.md: sibling       # the plugin's name, in the S4 rows moved out of the NICE
+README.md: sibling                      # the plugin's name and its install lines
+pyproject.toml: sibling                 # the package is named for the plugin
+.claude/respeak/*: sibling              # this repo's own respeak config
+assets/*: sibling                       # the icon's file name
+design/d17-four-verbs.md: sibling       # the design names the plugin
+design/d18-one-flow.md: sibling         # the design names the plugin
+design/d23-backlog-view.md: sibling     # the design names the plugin
+design/d29-churn.md: sibling            # the design names the suite's repos it measured
+design/d44-decision-records.md: sibling # the design names the plugin and its verbs
+design/adrs-json.md: sibling            # the page names the plugin, its verb and agentik-spec, its reader
+design/packets/*: sibling               # the packets name the plugin and its repo
+design/readme/*: sibling                # the README's source, the same names
+history/design/*: sibling               # the design records name the plugin
+history/packets/*: sibling              # the packets and rows name the plugin and its repo
+history/sessions/*: sibling             # the session prompts name the plugin
+plugin/*: sibling                       # the respeak include names both plugins
+plugin/.claude-plugin/*: sibling        # the manifest names the plugin
+plugin/commands/*: sibling              # the commands name the plugin
+plugin/bin/agentik-decisions: sibling   # the canonical launcher, named for the tool (d25)
+plugin/lib/agentik-decisions: sibling   # the runner, named for the tool, imports the package
+plugin/lib/agentik-tool.conf: sibling   # the tool's names for install-cli (GUIDE 10)
+plugin/skills/*/*: sibling              # the skills name the plugin
+scripts/*: sibling                      # the plugin's name and the public siblings
+src/*: sibling                          # the entry point is named for the plugin
+plugin/lib/decisions/*: sibling         # the package is named for the plugin
+tests/*: sibling                        # the tests import the package and name respeak
+tests/fixtures/sectioned/*: sibling     # a fixture ledger is a DECISIONS file
+tests/fixtures/backlog/marker/*: sibling  # a fixture names the ledger
+tests/fixtures/d51/*: sibling  # a refused render of README.md beside its source
+tests/fixtures/own-ledger/*: sibling  # this repo's ledger at 0.49.5, before its release
+tests/fixtures/own-ledger/decisions/*: sibling  # its ADRs and log, the same copy
+.hygiene-allow: sibling                 # this file names the plugin and respeak
+DECISIONS.md: sibling                   # the repo's ledger, named for the plugin
+decisions/*: sibling                    # the ADRs and the log, in a folder named for the plugin
+decisions/proposed/*: sibling           # the draft ADRs, the same folder
+.claude/edit-gates: sibling             # the gate list names the ledger's files
+.gitattributes: sibling                 # the log's merge line names its folder
+# the spec store holds the statement text the ledger held (the ledger's move, hq line 178de3be781a)
+SPEC.md: sibling                        # the spec store's view, the statements naming the plugin
+spec/*.md: sibling                      # the spec records of the store
+spec/log.jsonl: sibling                 # the spec store's log
+# renamed (agentik-r1 6.1): the declared exceptions, each until r2 clears it
+.python-version: renamed        # c10's fallback, the virtualenv's name before the rename
+Makefile: renamed               # c10's fallback, respeak's virtualenv before the rename
+scripts/doclint: renamed        # not vendored in r1, byte-identical across the repos
+scripts/readme-render: renamed  # cites a record at the relay repo's name of the time
+plugin/lib/decisions/doctor.py: renamed  # c1 c7 c9's fallbacks: the old state folder and IDs
+plugin/lib/decisions/render.py: renamed  # the block's wording stays until r2 (agentik-r1 4.3)
+tests/test_render.py: renamed   # pins render's wording, which stays until r2
+tests/test_tree_scope.py: renamed  # pins the block's wording at the pin, which stays until r2
+tests/test_dc1_init.py: renamed  # holds the generated block's own line, which names the render verb as the block prints it
+tests/test_c7_audit_format2.py: renamed  # a fixture names the bare decisions command that audit's P6 mark must flag as stale
+tests/test_readme.py: renamed   # the reject list, and respeak's cache folder before the rename
+tests/test_doclint.py: renamed  # doclint's cases cite the relay repo by its name of the time
+records: out

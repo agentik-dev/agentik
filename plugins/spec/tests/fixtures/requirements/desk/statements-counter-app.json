@@ -1,0 +1,340 @@
+{
+  "schema": "agentik.spec.statements/1",
+  "ok": true,
+  "tool": "spec",
+  "repo": "counter-app",
+  "statements": [
+    {
+      "repo": "counter-app",
+      "id": "1.1",
+      "text": "The desk MUST record a loan of an item to the member whose card is scanned.",
+      "record": 1,
+      "area": "Loans",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/loans.feature",
+            "line": 3,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "counter-app",
+      "id": "1.2",
+      "text": "The desk MUST set a loan's due date from the item's kind.",
+      "record": 1,
+      "area": "Loans",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/loans.feature",
+            "line": 7,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "counter-app",
+      "id": "1.3",
+      "text": "The desk MUST refuse a loan to an expired card and name the renewal step.",
+      "record": 1,
+      "area": "Loans",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/loans.feature",
+            "line": 11,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "counter-app",
+      "id": "1.4",
+      "text": "The desk MUST refuse a loan past the member tier's loan limit.",
+      "record": 1,
+      "area": "Loans",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/loans.feature",
+            "line": 15,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "counter-app",
+      "id": "1.5",
+      "text": "The desk MUST print a slip of the member's items and due dates.",
+      "record": 1,
+      "area": "Loans",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/loans.feature",
+            "line": 19,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "counter-app",
+      "id": "2.1",
+      "text": "The desk MUST close a loan when its item is returned.",
+      "record": 2,
+      "area": "Returns",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/returns.feature",
+            "line": 23,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "counter-app",
+      "id": "2.2",
+      "text": "The desk MUST date a slot return to the last opening day.",
+      "record": 2,
+      "area": "Returns",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "cited",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/returns.feature",
+            "line": 27,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "counter-app",
+      "id": "2.3",
+      "text": "The desk MUST flag a returned item that has no open loan.",
+      "record": 2,
+      "area": "Returns",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/returns.feature",
+            "line": 31,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "counter-app",
+      "id": "2.4",
+      "text": "The desk MUST list the slot's overnight items at opening.",
+      "record": 2,
+      "area": "Returns",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "uncited",
+        "expected": false,
+        "tests": []
+      }
+    },
+    {
+      "repo": "counter-app",
+      "id": "3.1",
+      "text": "The desk MUST queue a hold behind the earlier holds on its item.",
+      "record": 3,
+      "area": "Holds",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/holds.feature",
+            "line": 39,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "counter-app",
+      "id": "3.2",
+      "text": "The desk MUST route a returned item with a hold to the hold shelf.",
+      "record": 3,
+      "area": "Holds",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/holds.feature",
+            "line": 43,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "counter-app",
+      "id": "3.3",
+      "text": "The desk MUST pass an uncollected hold to the next member after 7 days.",
+      "record": 3,
+      "area": "Holds",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/holds.feature",
+            "line": 47,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "counter-app",
+      "id": "3.4",
+      "text": "The desk MUST show a member the place of each hold in its queue.",
+      "record": 3,
+      "area": "Holds",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "contradicted",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/holds.feature",
+            "line": 51,
+            "failed": true
+          }
+        ]
+      }
+    },
+    {
+      "repo": "counter-app",
+      "id": "4.1",
+      "text": "The desk SHOULD keep a day's scans when the network is down.",
+      "record": 4,
+      "area": "Offline",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/offline.feature",
+            "line": 55,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "counter-app",
+      "id": "4.2",
+      "text": "The desk SHOULD send the kept scans when the network returns.",
+      "record": 4,
+      "area": "Offline",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/offline.feature",
+            "line": 59,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "counter-app",
+      "id": "5.1",
+      "text": "The desk MUST list the member's loans when it refuses a loan at the limit.",
+      "record": 5,
+      "area": "Loans",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "pending",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/loans.feature",
+            "line": 63,
+            "failed": false
+          }
+        ]
+      }
+    }
+  ],
+  "removed": [],
+  "results": 1
+}

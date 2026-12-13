@@ -1,0 +1,6 @@
+#!/bin/sh
+# The suite's setup from this checkout, whatever the cwd or a link to it: agentik-harness setup.
+f=$0; while [ -L "$f" ]; do l=$(readlink "$f"); case $l in /*) f=$l ;; *) f=$(dirname -- "$f")/$l ;; esac; done
+here=$(CDPATH= cd -- "$(dirname -- "$f")" && pwd -P) || exit 2
+export AGENTIK_ARGV0="$0"  # the word typed, for the command a line prints
+exec "$here/plugin/bin/agentik-harness" setup "$@"

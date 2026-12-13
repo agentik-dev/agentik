@@ -1,0 +1,51 @@
+#!/bin/sh
+# The plugin's one hook shim: hand the event (and stdin) to this plugin's own launcher, never
+# one on PATH (design/04 §2). With no launcher there it exits 0 silently, as a shim always has;
+# `agentik session doctor` reports the gap.
+# The switch (design/04 §3): one file, its existence the whole state, lapsing 24 h after its
+# mtime. While on, a hook runs the launcher `install-cli` last wrote, as every hook did before
+# sc2; RUNBOOK has the emergency's lines. Only HOME is read here: no other variable, PATH entry
+# or settings `env` can select that launcher, so find is by its full path. A future mtime would
+# never lapse, so it is refused; the [ -e ] forks nothing while the file is absent. `date` below
+# stays by name: it selects nothing, and a wrong start only skews one row's figure.
+tool=${CLAUDE_PLUGIN_ROOT}/bin/agentik-session; o=$HOME/.local/bin/agentik-session; f=$HOME/.config/agentik/hooks-follow-launcher
+if [ -e "$f" ] && [ -f "$o" ] && [ -x "$o" ] && [ -n "$(/usr/bin/find "$f" -type f -mmin -1440 ! -newermt now 2>/dev/null)" ]; then tool=$o; fi
+[ -f "$tool" ] && [ -x "$tool" ] || exit 0
+# Stop never blocks by its exit: exit 2 there holds every turn end, and a CLI older than the
+# plugin refuses `hook Stop` with exit 2, so the shim drops Stop's exit. Its stdout passes
+# (packet bs4a L5): the tool prints one block a burst, the JSON `decision` with exit 0, to say
+# ALL IN once the last helper is in, bounded by `stop_hook_active`, none out and an `ended/`
+# record newer than the `burst.json` the block itself stamps; so one burst holds one turn end,
+# well inside Claude Code's cap of 8 consecutive Stop blocks (CLAUDE_CODE_STOP_HOOK_BLOCK_CAP;
+# "Automate actions with hooks", as of 2026-10-14). An older CLI's refusal prints nothing on
+# stdout and holds nothing; its stderr is dropped, so its words reach no one. SubagentStop
+# (packets h4, bs4a L7) is as Stop for a helper: its exit 2 would hold the helper's stop and an
+# older CLI refuses it with exit 2, so its exit and stderr are dropped; its stdout passes, so
+# hw4b's one block at a park reaches the engine.
+# PostToolUseFailure and PostToolBatch keep no output: an older CLI refuses them too,
+# PostToolBatch's exit 2 stops the agentic loop, and neither has anything to say. StopFailure
+# (a turn an API error ended) is fire-and-forget; InstructionsLoaded (packet g1) only logs,
+# and Claude Code discards its output anyway.
+# PreCompact keeps the tool's stdout (its block) but never its exit: an
+# older CLI refuses `hook PreCompact` with exit 2, which would block every compaction, the
+# owner's typed /compact too. SubagentStart (packet hw2) is as PreCompact: its stdout is the
+# helper's rule, and an older CLI's exit 2 is dropped. Other events keep the tool's exit
+# (PreToolUse may block).
+# line-wait (packet lr5-wake) is the second command of SessionStart and of Stop, in the background
+# by `asyncRewake`, where exit 2 starts a turn and stderr is what it says. So the wake is the
+# tool's own code, 90 (waiter.py's WAKE), turned into 2 here; any other exit, an older CLI's 2 for
+# a verb it does not know among them, is 0 with nothing on stderr: the braces drop what dash and
+# ksh say themselves of a tool a signal ended. The waiter ends once the process named here is
+# gone, so one the engine cuts leaves no box held.
+if [ "$1" = line-wait ]; then
+  export AGENTIK_SESSION_WAITER=$$; { said=$("$tool" line wait 2>&1 >/dev/null); } 2>/dev/null; [ $? = 90 ] || exit 0
+  printf '%s\n' "$said" >&2; exit 2
+fi
+# Measure (packet S49, Amendment 1): the start, empty if `date` fails. The CLI ends the row.
+export AGENTIK_SESSION_HOOK_T0="$(date +%s%N 2>/dev/null)"
+case "$1" in
+  StopFailure|InstructionsLoaded|PostToolUseFailure|PostToolBatch|PostModelSwitch) "$tool" hook "$1" >/dev/null 2>&1; exit 0 ;;
+  Stop|SubagentStop) "$tool" hook "$1" 2>/dev/null; exit 0 ;;
+  PreCompact|SubagentStart) "$tool" hook "$1"; exit 0 ;;
+esac
+exec "$tool" hook "$1"

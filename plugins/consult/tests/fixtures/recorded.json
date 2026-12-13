@@ -1,0 +1,184 @@
+{
+ "audit clean": {
+  "argv": [
+   "agentik-decisions",
+   "audit",
+   "--json",
+   "--ledger",
+   "/tmp/example/clean1/DECISIONS.md"
+  ],
+  "exit": 0,
+  "stderr": "",
+  "stdout": "{\n  \"ledger\": \"/tmp/example/clean1/DECISIONS.md\",\n  \"in_force\": 0,\n  \"cap\": 25,\n  \"at_cap\": false,\n  \"every_session\": 0,\n  \"every_session_cap\": null,\n  \"every_session_entries\": [],\n  \"tree_session\": 0,\n  \"tree_session_entries\": [],\n  \"block_bytes\": 179,\n  \"candidates\": [],\n  \"leads\": [],\n  \"not_detected\": [\n    \"P7\"\n  ],\n  \"tree\": [\n    \"/tmp/example/clean1\"\n  ],\n  \"not_read\": []\n}\n"
+ },
+ "audit format-2": {
+  "argv": [
+   "agentik-decisions",
+   "audit",
+   "--json",
+   "--ledger",
+   "/tmp/example/clean2/DECISIONS.md"
+  ],
+  "exit": 2,
+  "stderr": "\u2717 audit       refused\n              DECISIONS.md: audit is not built for a format-2 ledger in agentik-decisions 0.42.1\n",
+  "stdout": ""
+ },
+ "audit marks": {
+  "argv": [
+   "agentik-decisions",
+   "audit",
+   "--json",
+   "--ledger",
+   "/tmp/example/marked1/DECISIONS.md"
+  ],
+  "exit": 0,
+  "stderr": "",
+  "stdout": "{\n  \"ledger\": \"/tmp/example/marked1/DECISIONS.md\",\n  \"in_force\": 1,\n  \"cap\": 25,\n  \"at_cap\": false,\n  \"every_session\": 0,\n  \"every_session_cap\": null,\n  \"every_session_entries\": [],\n  \"tree_session\": 0,\n  \"tree_session_entries\": [],\n  \"block_bytes\": 288,\n  \"candidates\": [\n    {\n      \"number\": 1,\n      \"title\": \"Widgets\",\n      \"area\": \"The widgets\",\n      \"every_session\": false,\n      \"tree\": false,\n      \"bytes\": 26,\n      \"marks\": [\n        {\n          \"mark\": \"P4\",\n          \"lead\": false,\n          \"evidence\": \"tail 25 B, paragraph 17 B\"\n        },\n        {\n          \"mark\": \"P5\",\n          \"lead\": false,\n          \"evidence\": \"nothing in the tree cites it\"\n        }\n      ]\n    }\n  ],\n  \"leads\": [],\n  \"not_detected\": [\n    \"P7\"\n  ],\n  \"tree\": [\n    \"/tmp/example/marked1\"\n  ],\n  \"not_read\": []\n}\n"
+ },
+ "backlog clean": {
+  "argv": [
+   "agentik-decisions",
+   "backlog",
+   "--check",
+   "--order",
+   "/tmp/example/backlog/HANDOFF.md",
+   "--json"
+  ],
+  "exit": 0,
+  "stderr": "",
+  "stdout": "{\"schema\": \"agentik.decisions.backlog/1\", \"ok\": true, \"handoff\": \"/tmp/example/backlog/HANDOFF.md\", \"checkout\": \"/tmp/example/backlog\", \"rows\": [{\"n\": 1, \"repo\": null, \"cell\": \"waiting: row 2\", \"reference\": {\"kind\": \"waiting\", \"on\": \"row\", \"n\": 2}, \"checked_in\": null, \"red\": null, \"skipped\": null, \"written\": false}, {\"n\": 2, \"repo\": null, \"cell\": \"open\", \"reference\": {\"kind\": \"open\"}, \"checked_in\": null, \"red\": null, \"skipped\": null, \"written\": false}], \"stale\": 0, \"written\": []}\n"
+ },
+ "backlog red": {
+  "argv": [
+   "agentik-decisions",
+   "backlog",
+   "--check",
+   "--order",
+   "/tmp/example/backlog/HANDOFF.md",
+   "--json"
+  ],
+  "exit": 1,
+  "stderr": "",
+  "stdout": "{\"schema\": \"agentik.decisions.backlog/1\", \"ok\": true, \"handoff\": \"/tmp/example/backlog/HANDOFF.md\", \"checkout\": \"/tmp/example/backlog\", \"rows\": [{\"n\": 1, \"repo\": null, \"cell\": \"waiting: row 9\", \"reference\": {\"kind\": \"waiting\", \"on\": \"row\", \"n\": 9}, \"checked_in\": null, \"red\": \"resolved\", \"skipped\": null, \"written\": false}, {\"n\": 2, \"repo\": null, \"cell\": \"open\", \"reference\": {\"kind\": \"open\"}, \"checked_in\": null, \"red\": null, \"skipped\": null, \"written\": false}], \"stale\": 1, \"written\": []}\n"
+ },
+ "charter refused": {
+  "argv": [
+   "agentik-session",
+   "charter",
+   "check",
+   "history/sittings/2026-01-01-1.md"
+  ],
+  "exit": 2,
+  "stderr": "history/sittings/2026-01-01-1.md: refused: part 1 (the title line '# Sitting <date>-<n>: <repo>, <component>') is missing\nhistory/sittings/2026-01-01-1.md: refused: part 2 (the table) is missing\nhistory/sittings/2026-01-01-1.md: refused: part 3 (## Done-ness) is missing\nhistory/sittings/2026-01-01-1.md: refused: part 4 (## Handover) is missing\nhistory/sittings/2026-01-01-1.md: refused: part 6 (## Next act) is missing\nhistory/sittings/2026-01-01-1.md: warning: no While waiting section (opened before alpha.24): add it with - none\n",
+  "stdout": ""
+ },
+ "charter unreadable": {
+  "argv": [
+   "agentik-session",
+   "charter",
+   "check",
+   "history/sittings/2026-01-09-9.md"
+  ],
+  "exit": 1,
+  "stderr": "error: history/sittings/2026-01-09-9.md: No such file or directory\n",
+  "stdout": ""
+ },
+ "describe": {
+  "argv": [
+   "agentik-decisions",
+   "describe",
+   "--json"
+  ],
+  "exit": 0,
+  "stderr": "",
+  "stdout": "{\"schema\": \"agentik.describe/1\", \"ok\": true, \"tool\": \"decisions\", \"version\": \"0.44.1\", \"summary\": \"Keeps each repo's ledger of decisions and the owner's open questions.\", \"repo\": \"agentik-dev/agentik-decisions\", \"plugin\": \"decisions@agentik\", \"needs\": [{\"name\": \"git\", \"kind\": \"program\", \"why\": \"finds the repo's top and reads its history\", \"optional\": false}, {\"name\": \"respeak@agentik\", \"kind\": \"plugin\", \"why\": \"it renders the owner's questions; without it `ask` keeps its text\", \"optional\": true}], \"verbs\": [{\"name\": \"show\", \"summary\": \"entries under their heading, one area, or a number only the archive holds\", \"top\": false}, {\"name\": \"find\", \"summary\": \"the title line of each entry holding a word, and the archive's legacy text\", \"top\": false}, {\"name\": \"new\", \"summary\": \"the four-part question and its Proposed line\", \"top\": false}, {\"name\": \"ask\", \"summary\": \"the open questions as AskUserQuestion calls, in JSON\", \"top\": false}, {\"name\": \"answer\", \"summary\": \"the owner's answer to question N, into the ledger\", \"top\": false}, {\"name\": \"render\", \"summary\": \"the lint (--lint counts imported ADRs), then the block rewritten in a CLAUDE.md\", \"top\": false}, {\"name\": \"init\", \"summary\": \"an empty ledger and its block in the CLAUDE.md beside it\", \"top\": false}, {\"name\": \"doctor\", \"summary\": \"check this machine and this repo\", \"top\": false}, {\"name\": \"backlog\", \"summary\": \"each repo's NICE_TO_HAVE.md against its build order\", \"top\": false}, {\"name\": \"questions\", \"summary\": \"each repo's open questions as one read\", \"top\": false}, {\"name\": \"reply\", \"summary\": \"the owner's answer typed onto question N's own answer line, at a terminal\", \"top\": false}, {\"name\": \"expire\", \"summary\": \"move closed and old S4 NICE items to history/NICE-overflow.md\", \"top\": false}, {\"name\": \"analyze\", \"summary\": \"what a repo's history says: churn, from git\", \"top\": false}, {\"name\": \"audit\", \"summary\": \"the ledger's retire and rewrite candidates\", \"top\": false}, {\"name\": \"migrate\", \"summary\": \"--plan [N]: what an import of this format-1 ledger would do\", \"top\": false}, {\"name\": \"convert\", \"summary\": \"N --draft: the conversion draft of imported ADR N, one coverage row a sentence\", \"top\": false}, {\"name\": \"rows\", \"summary\": \"each build row's stage from its records and git\", \"top\": true}, {\"name\": \"describe\", \"summary\": \"this tool and its settings here, as JSON for the suite\", \"top\": false}, {\"name\": \"install-cli\", \"summary\": \"put this plugin's launcher on the terminal's PATH (GUIDE section 10)\", \"top\": false}], \"reads\": [{\"kind\": \"config\", \"name\": \"settings\", \"argv\": [\"describe\", \"config\", \"--json\"]}, {\"kind\": \"doctor\", \"name\": \"doctor\", \"argv\": [\"doctor\", \"--json\"]}, {\"kind\": \"status\", \"name\": \"backlog\", \"argv\": [\"backlog\", \"--json\"]}, {\"kind\": \"status\", \"name\": \"rows\", \"argv\": [\"rows\", \"--json\"], \"wall_s\": 6}, {\"kind\": \"status\", \"name\": \"questions\", \"argv\": [\"questions\", \"--json\"]}]}\n"
+ },
+ "render-check clean": {
+  "argv": [
+   "agentik-decisions",
+   "render",
+   "--check",
+   "--ledger",
+   "/tmp/example/clean1/DECISIONS.md"
+  ],
+  "exit": 0,
+  "stderr": "",
+  "stdout": "render: CLAUDE.md loads 109 B, comments aside and imports included; the ceiling for a repo's file is 3,072 B\n"
+ },
+ "render-check lint": {
+  "argv": [
+   "agentik-decisions",
+   "render",
+   "--check",
+   "--ledger",
+   "/tmp/example/broken1/DECISIONS.md"
+  ],
+  "exit": 1,
+  "stderr": "",
+  "stdout": "DECISIONS.md:7: entry 1: it does not end in a parenthetical holding a date\nDECISIONS.md:8: entry 1 repeats the number of line 7\nDECISIONS.md:8: entry 1: its tail names a source after the date: `(YYYY-MM-DD; source)`\n"
+ },
+ "render-check stale": {
+  "argv": [
+   "agentik-decisions",
+   "render",
+   "--check",
+   "--ledger",
+   "/tmp/example/stale1/DECISIONS.md"
+  ],
+  "exit": 1,
+  "stderr": "",
+  "stdout": "--- CLAUDE.md\n+++ CLAUDE.md (rendered)\n@@ -1,3 +1,7 @@\n <!-- BEGIN GENERATED: decisions -->\n Generated from `DECISIONS.md` by `agentik decisions render`; edit the ledger and rerun it, never this block.\n+\n+The other entries in force, one line each; `agentik decisions show N` reads one.\n+\n+- 1 Every session: Widgets (The widgets)\n <!-- END GENERATED: decisions -->\nrender: CLAUDE.md loads 233 B, comments aside and imports included; the ceiling for a repo's file is 3,072 B\n"
+ },
+ "render-lint clean": {
+  "argv": [
+   "agentik-decisions",
+   "render",
+   "--lint",
+   "--ceiling",
+   "--ledger",
+   "/tmp/example/clean1/DECISIONS.md"
+  ],
+  "exit": 0,
+  "stderr": "",
+  "stdout": "render: the block for CLAUDE.md is 179 B; it is loaded on every turn\nrender: CLAUDE.md loads 109 B, comments aside and imports included; the ceiling for a repo's file is 3,072 B\n"
+ },
+ "render-lint lint": {
+  "argv": [
+   "agentik-decisions",
+   "render",
+   "--lint",
+   "--ceiling",
+   "--ledger",
+   "/tmp/example/broken1/DECISIONS.md"
+  ],
+  "exit": 1,
+  "stderr": "",
+  "stdout": "DECISIONS.md:7: entry 1: it does not end in a parenthetical holding a date\nDECISIONS.md:8: entry 1 repeats the number of line 7\nDECISIONS.md:8: entry 1: its tail names a source after the date: `(YYYY-MM-DD; source)`\n"
+ },
+ "render-lint over": {
+  "argv": [
+   "agentik-decisions",
+   "render",
+   "--lint",
+   "--ceiling",
+   "--ledger",
+   "/tmp/example/over1/DECISIONS.md"
+  ],
+  "exit": 1,
+  "stderr": "",
+  "stdout": "render: the block for CLAUDE.md is 179 B; it is loaded on every turn\nrender: CLAUDE.md loads 4,029 B, comments aside and imports included; the ceiling for a repo's file is 3,072 B; over by 957 B\n"
+ },
+ "render-lint warning": {
+  "argv": [
+   "agentik-decisions",
+   "render",
+   "--lint",
+   "--ceiling",
+   "--ledger",
+   "/tmp/example/clean1/DECISIONS.md"
+  ],
+  "exit": 0,
+  "stderr": "render: warning: ~/.claude/edit-gates:4: `~/work/CLAUDE.md` lies under ~/work, a layer with a list of its own; the owner's list holds the user-scoped files\n",
+  "stdout": "render: the block for CLAUDE.md is 179 B; it is loaded on every turn\nrender: CLAUDE.md loads 109 B, comments aside and imports included; the ceiling for a repo's file is 3,072 B\n"
+ }
+}

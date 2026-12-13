@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""marketplace-check: the shape of the `agentik` marketplace (agentik-r1 5.2).
+
+Usage: marketplace-check [--local] [FILE]
+
+FILE defaults to `.claude-plugin/marketplace.json`. The file is a JSON object
+named `agentik`, with `owner.name`, and eight plugins, each named once: the eight
+public tools, session, decisions, respeak, relay, agents, observer, consult and spec. Each tool's
+`source` is `{"source": "git-subdir", "url": ..., "path": "plugin"}`, its url
+`https://github.com/agentik-dev/agentik-<name>.git`. Every `version` is
+plugin.json's: an entry holding one is a problem line.
+
+Under `--local` (the file `make local-marketplace` writes) each url is a
+`file://` url whose last path segment is `agentik-<name>`; the eight are still
+required, `suite` is refused when present, and the file may hold further entries
+after the eight, from the owner's overlay (a plugin whose repo is not public).
+Each further entry has the same shape as the eight's: a name matching
+`[a-z][a-z0-9]*(-[a-z0-9]+)*`, every name once (so an overlay that repeats one
+of the eight fails), `git-subdir`, a `file://` url whose last segment is
+`agentik-<name>` and `path` `plugin`, and holds no `version`. The valid line
+counts the entries found. Without `--local` the file holds exactly the eight, on
+their public urls.
+
+The marketplace's `description` is the source of the text `/plugin` shows
+(packet ux15-plugin-descs): under `--local` each entry whose url passes reads
+its checkout's `<path>/.claude-plugin/plugin.json` and is three problem lines
+unless both descriptions are strings and equal (two absent, two null or two
+equal non-strings differ), the plugin named on each, then the marketplace's
+text, then plugin.json's (`(none)` where it holds no string); an absent
+checkout, or a plugin.json that cannot be read, is not JSON or is not an
+object, is one line. In both modes an entry's `description` of 200 characters
+or more is one problem line (GUIDE.md §2: under 200 chars). The check never
+rewrites a file. Nothing is fetched.
+
+Exit codes report the task, not the content: 0 the file is valid, 1 a check
+said no (each on one stderr line), 2 usage or no readable file. Stdlib only.
+"""
+import json
+import os
+import re
+import sys
+from urllib.parse import unquote, urlsplit
+
+NAME = "agentik"
+TOOLS = ("session", "decisions", "respeak", "relay", "agents", "observer", "consult", "spec")
+SUITE = "suite"
+PUBLISHED = TOOLS
+PUBLIC = "https://github.com/agentik-dev/agentik-%s.git"
+DEFAULT = ".claude-plugin/marketplace.json"
+USAGE = "usage: marketplace-check [--local] [FILE]"
+BOUND = 200  # a description's characters, under it (GUIDE.md §2)
+ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*\Z")
+
+
+def not_json(name):
+    """NaN, Infinity and -Infinity: Python reads them, JSON has no such value."""
+    raise ValueError("%s is not a JSON value" % name)
+
+
+def url_ok(url, tool, local):
+    if not isinstance(url, str):
+        return False
+    if not local:
+        return url == PUBLIC % tool
+    parts = urlsplit(url)
+    path = unquote(parts.path)
+    return (parts.scheme == "file" and parts.netloc == "" and path.startswith("/")
+            and path.rstrip("/").rsplit("/", 1)[-1] == "agentik-" + tool
+            and not parts.query and not parts.fragment)
+
+
+def said(text):
+    return json.dumps(text) if isinstance(text, str) else "(none)"
+
+
+def described(plugin, where, base):
+    """The lines saying plugin.json under base differs from the entry's text."""
+    if not os.path.isdir(base):
+        return ["%s: no checkout at %s" % (where, base)]
+    path = os.path.join(base, plugin["source"]["path"], ".claude-plugin", "plugin.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            manifest = json.loads(fh.read(), parse_constant=not_json)
+    except (OSError, UnicodeDecodeError) as exc:
+        return ["%s: cannot read %s: %s" % (where, path, getattr(exc, "strerror", None) or exc)]
+    except ValueError as exc:
+        return ["%s: %s is not JSON: %s" % (where, path, exc)]
+    if not isinstance(manifest, dict):
+        return ["%s: %s is not an object" % (where, path)]
+    mine, theirs = plugin.get("description"), manifest.get("description")
+    if isinstance(mine, str) and isinstance(theirs, str) and mine == theirs:
+        return []  # only two equal strings agree; two absent or two non-strings are drift
+    return ["%s: plugin.json's description differs from the marketplace's, the source" % where,
+            "%s: marketplace: %s" % (where, said(plugin.get("description"))),
+            "%s: %s: %s" % (where, path, said(manifest.get("description")))]
+
+
+def problems(data, local):
+    """Each check that said no, one line each; [] when the file is valid."""
+    if not isinstance(data, dict):
+        return ["the top level is not an object"]
+    out = []
+    if data.get("name") != NAME:
+        out.append("name is not %r" % NAME)
+    owner = data.get("owner")
+    if not (isinstance(owner, dict) and isinstance(owner.get("name"), str) and owner["name"]):
+        out.append("owner.name is missing")
+    plugins = data.get("plugins")
+    if not isinstance(plugins, list):
+        return out + ["plugins is not a list"]
+    names = [p.get("name") if isinstance(p, dict) else None for p in plugins]
+    if local:
+        out += ["plugins lacks %s" % tool for tool in TOOLS if tool not in names]
+        repeated = sorted({n for n in names if isinstance(n, str) and names.count(n) > 1})
+        out += ["plugin name %s appears %d times" % (n, names.count(n)) for n in repeated]
+    elif sorted(map(str, names)) != sorted(PUBLISHED):
+        # one line: what is lacking, when that is all, else the names found
+        found = set(map(str, names))  # a name may be a list or a dict, never hashed as one
+        if len(found) == len(names) and found < set(PUBLISHED):
+            out.append("plugins lacks %s" % ", ".join(t for t in PUBLISHED if t not in names))
+        else:
+            out.append("plugins holds %d entries, %s, not the %d: %s"
+                       % (len(plugins), ", ".join(map(str, names)), len(PUBLISHED),
+                          ", ".join(PUBLISHED)))
+    for i, plugin in enumerate(plugins):
+        if not isinstance(plugin, dict):
+            out.append("plugins[%d] is not an object" % i)
+            continue
+        tool = plugin.get("name")
+        where = "plugins[%d] (%s)" % (i, tool)
+        named = isinstance(tool, str) and bool(ID.match(tool)) if local else tool in PUBLISHED
+        if local and not named:
+            out.append("%s: name is not a lowercase id" % where)
+        if local and tool == SUITE:
+            out.append("%s: suite is in a local file; this Mac installs the tools by name" % where)
+            continue
+        source = plugin.get("source")
+        if not isinstance(source, dict):
+            out.append("%s: source is not an object" % where)
+            continue
+        if source.get("source") != "git-subdir":
+            out.append("%s: source.source is not 'git-subdir'" % where)
+        url = named and url_ok(source.get("url"), tool, local)
+        if not url:
+            out.append("%s: source.url is not the %s url for agentik-%s"
+                       % (where, "file://" if local else "public", tool))
+        if source.get("path") != "plugin":
+            out.append("%s: source.path is not 'plugin'" % where)
+        if "version" in plugin:
+            out.append("%s: version is set; plugin.json holds the one version" % where)
+        text = plugin.get("description")
+        if isinstance(text, str) and len(text) >= BOUND:
+            out.append("%s: description is %d characters; the bound is under %d"
+                       % (where, len(text), BOUND))
+        if url and source.get("path") == "plugin" and local:
+            base = unquote(urlsplit(source["url"]).path)
+            out += described(plugin, where, base)
+    return out
+
+
+def main(argv):
+    args = argv[1:]
+    if args in (["-h"], ["--help"]):
+        print(USAGE)
+        return 0
+    local = "--local" in args
+    rest = [a for a in args if a != "--local"]
+    if len(rest) > 1 or any(a.startswith("-") for a in rest) or args.count("--local") > 1:
+        sys.stderr.write(USAGE + "\n")
+        return 2
+    path = rest[0] if rest else DEFAULT
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        sys.stderr.write("marketplace-check: cannot read %s: %s\n" % (path, exc))
+        return 2
+    try:
+        data = json.loads(text, parse_constant=not_json)
+        found = problems(data, local)
+    except ValueError as exc:
+        found = ["not JSON: %s" % exc]
+    for line in found:
+        sys.stderr.write("marketplace-check: %s: %s\n" % (path, line))
+    if found:
+        return 1
+    print("marketplace-check: %s: %s, %d plugins, valid" % (path, NAME, len(data["plugins"])))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

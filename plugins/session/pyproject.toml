@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentik-session"
+dynamic = ["version"]
+description = "Re-enter the Claude Code session your usage window cut off, when the window resets."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+# Runtime dependencies are deliberately empty. This code runs unattended from a
+# scheduler hours after it was installed; every dependency is another way for
+# that invocation to fail with nobody watching.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-xdist>=3"]
+readme = ["pyyaml"]
+
+[project.scripts]
+agentik-session = "claude_session.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["plugin/lib"]
+include = ["claude_session*", "agentik_runner*", "agentik_term*"]
+
+# The one pin is plugin.json (design/04 §6); the package reads it.
+[tool.setuptools.dynamic]
+version = { attr = "claude_session.__version__" }
+
+[tool.setuptools.package-data]
+claude_session = ["profiles.yaml"]
+agentik_term = ["messages.md"]
+agentik_runner = ["PIN"]

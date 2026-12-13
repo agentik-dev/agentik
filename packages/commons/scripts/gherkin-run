@@ -1,0 +1,600 @@
+#!/usr/bin/python3
+r"""gherkin-run: run Gherkin feature files against Python step functions and write a
+Cucumber JSON report as `agentik spec trace --results` reads it. Standard library only,
+at the 3.9 floor (packet gr1-gherkin-run).
+
+    gherkin-run [--steps DIR] [--out REPORT] FEATURE_OR_DIR...
+
+A folder is searched for *.feature files. The steps folder defaults to features/steps;
+each *.py file in it is loaded, in name order. A steps file binds a step with
+`from gherkin_run import step` and `@step(r"regex")`; the regex must match the whole step
+text, and the function gets a context, then the regex's groups. The context holds what
+the steps set, `ctx.table` (the step's data table, a list of rows of cells, else None),
+`ctx.text` (the step's doc string, else None) and `ctx.cleanup(fn)`: the cleanups run in
+reverse after each scenario, passed or failed, and one that raises fails the scenario.
+The working folder is on sys.path, so a step imports the repo's tests.
+
+The subset: English keywords; Feature (Business Need, Ability), Background, Scenario
+(Example), Scenario Outline (Scenario Template) with one or more Examples (Scenarios)
+tables; tag lines, a comment after a tag; comment lines; description text under a title;
+a data table or a doc string after a step. A cell escapes \|, \\ and \n; a doc string is
+fenced by three double quotes or three backticks and loses up to its fence's indentation;
+<name> in an outline's step text, table cells and doc string takes the Examples row's
+value. Every file is read before any step runs, and anything else is refused with
+path:line and exit 2: Rule, Examples outside an outline, a table row with no step, a step
+outside a scenario, a file with no Feature, a `# language:` line that is not English, an
+outline with no Examples, a second Feature or Background, a Background after a scenario,
+tags before no title, text after a step, a row whose cells differ in number from its
+table's first row, a step with a table and a doc string. A step pattern bound twice, or
+bound to a coroutine or generator function, is exit 2 as well.
+
+The report: a feature's uri is its path from the working folder; a plain scenario is one
+element at its keyword line; each Examples row is one element at the row's line, with the
+tags of the feature, the outline and that row's table; a Background is one background
+element before each scenario. A step no pattern matches is undefined, a step two patterns
+match is ambiguous, and each later step of the scenario is skipped; a cleanup is an after
+hook. A scenario with no step of its own fails; a Background's steps do not count. One
+line a scenario on standard output: <uri>:<line> passed|failed <name>.
+
+Exit 0 when every scenario passed, 1 when one did not, 2 on a refusal or a usage error.
+The runner refuses to run with asserts stripped (python -O or PYTHONOPTIMIZE). A report
+left at --out by an earlier run is removed first, and a --out that cannot be written is
+exit 2 before any step runs. A step that raises fails its scenario, whatever it raises but
+KeyboardInterrupt.
+"""
+
+import importlib.util
+import inspect
+import json
+import os
+import re
+import sys
+import time
+import traceback
+import types
+
+USAGE = "usage: gherkin-run [--steps DIR] [--out REPORT] FEATURE_OR_DIR..."
+FEATURE = ("Feature", "Business Need", "Ability")
+BACKGROUND = ("Background",)
+OUTLINE = ("Scenario Outline", "Scenario Template")
+SCENARIO = ("Scenario", "Example")
+EXAMPLES = ("Examples", "Scenarios")
+RULE = ("Rule",)
+TITLES = OUTLINE + SCENARIO + FEATURE + BACKGROUND + EXAMPLES + RULE
+STEP = re.compile(r"(Given|When|Then|And|But|\*) ")
+FENCES = ('"""', "```")
+LANGUAGE = re.compile(r"^#\s*language\s*:\s*([a-zA-Z\-_]+)\s*$")
+COMMENT = re.compile(r"\s#")
+SPACE = re.compile(r"\s")
+CELL_ESCAPES = {"|": "|", "\\": "\\", "n": "\n"}
+PARAMETER = re.compile(r"<([^<>]*)>")
+NO_TITLE = "The tags here precede no Feature, Scenario or Examples line."
+HOLDS_STEPS = ("background", "scenario", "outline")
+# The after hook a scenario with no step of its own gets, so a report reader fails it too.
+NO_STEP = {"match": {"location": "gherkin-run: no step of its own"},
+           "result": {"status": "failed", "duration": 0,
+                      "error_message": "The scenario has no step of its own."}}
+
+STEPS = []  # (compiled pattern, function), in the order bound
+
+
+def step(pattern):
+    """Bind the decorated function to the steps whose whole text `pattern` matches."""
+    def bind(fn):
+        STEPS.append((re.compile(pattern), fn))
+        return fn
+    return bind
+
+
+class Context:
+    """One scenario's state: what its steps set, its step's `table` and `text`, and the
+    cleanups it was given."""
+
+    def __init__(self):
+        self.table = None
+        self.text = None
+        self._cleanups = []
+
+    def cleanup(self, fn):
+        """Run `fn` after the scenario, passed or failed, the last given first."""
+        self._cleanups.append(fn)
+        return fn
+
+
+class Refused(Exception):
+    """Text outside the subset: `.path`, `.line` and one sentence."""
+
+    def __init__(self, path, line, sentence):
+        Exception.__init__(self, "%s:%d: %s" % (path, line, sentence))
+        self.path = path
+        self.line = line
+
+
+def _title(line):
+    """(keyword, name) when `line` is a title line, else (None, None)."""
+    for word in TITLES:
+        if line.startswith(word + ":"):
+            return word, line[len(word) + 1:].strip()
+    return None, None
+
+
+def _cells(path, n, line):
+    """The cells of the table row `line`, which starts with `|`, unescaped and trimmed."""
+    cells, cell, i = [], "", 1
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and i + 1 < len(line):
+            cell += CELL_ESCAPES.get(line[i + 1], ch + line[i + 1])
+            i += 2
+            continue
+        if ch == "|":
+            cells.append(cell.strip())
+            cell = ""
+        else:
+            cell += ch
+        i += 1
+    if cell.strip():
+        raise Refused(path, n, "The table row does not end with `|`.")
+    return cells
+
+
+def _row(path, n, cells, rows):
+    """Append (n, cells) to `rows`, refusing a row whose width differs from the first."""
+    if rows and len(cells) != len(rows[0][1]):
+        raise Refused(path, n, "This row has %d cells, its table's first row %d."
+                      % (len(cells), len(rows[0][1])))
+    rows.append((n, cells))
+
+
+def _closed(path, held):
+    """Refuse an outline that ends with no Examples table."""
+    if held is not None and held.get("outline") and not held["tables"]:
+        raise Refused(path, held["line"], "This Scenario Outline has no Examples table.")
+
+
+def parse(path, text):
+    """The feature of one `.feature` text: {keyword, name, line, tags, background,
+    scenarios}, where `scenarios` are the runnable elements in file order, an outline's
+    each Examples row at the row's line. Each step is {keyword, text, line, rows, doc}.
+    A text outside the subset raises Refused."""
+    if text.startswith("﻿"):
+        text = text[1:]
+    feature, background, held, last, table, fence = None, None, None, None, None, None
+    made, tags, tags_at, header, where = [], [], 0, True, "top"
+    for n, raw in enumerate(text.split("\n"), 1):
+        line = raw.strip()
+        if fence is not None:
+            if line.startswith(fence["mark"]):
+                fence = None
+            else:
+                body = re.sub(r"^\s{0,%d}" % fence["indent"], "", raw.rstrip("\r"))
+                fence["lines"].append(body.replace("\\" + "\\".join(fence["mark"]),
+                                                   fence["mark"]))
+            continue
+        if not line:
+            continue
+        if line.startswith("#"):
+            match = LANGUAGE.match(line)
+            if match and header and feature is None and not tags:
+                header = False
+                if match.group(1) != "en":
+                    raise Refused(path, n, "The `# language: %s` line names a dialect other "
+                                  "than en, the only one this runner reads." % match.group(1))
+            continue
+        if line.startswith("@"):
+            tags_at = tags_at or n
+            for item in COMMENT.split(line, 1)[0].strip().split("@")[1:]:
+                tag = "@" + item.strip()
+                if SPACE.search(tag):
+                    raise Refused(path, n, "The tag `%s` holds whitespace." % tag)
+                tags.append({"name": tag, "line": n})
+            continue
+        word, name = _title(line)
+        if word in RULE:
+            raise Refused(path, n, "Rule is outside this runner's subset.")
+        if feature is None and word not in FEATURE:
+            raise Refused(path, n, "This line comes before any Feature line; the file "
+                          "needs one.")
+        if tags and word in (None,) + BACKGROUND:
+            raise Refused(path, tags_at, NO_TITLE)
+        if word is not None:
+            if word in FEATURE:
+                if feature is not None:
+                    raise Refused(path, n, "A file holds one Feature.")
+                feature, where = {"keyword": word, "name": name, "line": n,
+                                  "tags": tags}, "feature"
+            elif word in BACKGROUND:
+                if where != "feature" or background is not None:
+                    raise Refused(path, n, "A Background comes once, before the first "
+                                  "scenario of its feature.")
+                held = background = {"keyword": word, "name": name, "line": n, "steps": []}
+                where = "background"
+            elif word in EXAMPLES:
+                if held is None or not held.get("outline"):
+                    raise Refused(path, n, "Examples outside a Scenario Outline.")
+                table = {"line": n, "name": name, "tags": tags, "rows": []}
+                held["tables"].append(table)
+                where = "examples"
+            else:
+                _closed(path, held)
+                held = {"keyword": word, "name": name, "line": n, "outline": word in OUTLINE,
+                        "tags": feature["tags"] + tags, "steps": [], "tables": []}
+                made.append(held)
+                where = "outline" if word in OUTLINE else "scenario"
+            tags, tags_at, last = [], 0, None
+            continue
+        match = STEP.match(line)
+        if match:
+            if where not in HOLDS_STEPS:
+                raise Refused(path, n, "This step is outside a scenario.")
+            last = {"keyword": match.group(1) + " ", "text": line[match.end():].strip(),
+                    "line": n, "rows": None, "doc": None}
+            held["steps"].append(last)
+            continue
+        if line.startswith("|"):
+            cells = _cells(path, n, line)
+            if where == "examples":
+                _row(path, n, cells, table["rows"])
+            elif where not in HOLDS_STEPS or last is None:
+                raise Refused(path, n, "This table row follows no step.")
+            elif last["doc"] is not None:
+                raise Refused(path, n, "A step takes one data table or one doc string.")
+            else:
+                last["rows"] = last["rows"] or []
+                _row(path, n, cells, last["rows"])
+            continue
+        if line.startswith(FENCES):
+            if where not in HOLDS_STEPS or last is None:
+                raise Refused(path, n, "This doc string follows no step.")
+            if last["rows"] is not None or last["doc"] is not None:
+                raise Refused(path, n, "A step takes one data table or one doc string.")
+            fence = {"mark": line[:3], "line": n, "indent": len(raw) - len(raw.lstrip()),
+                     "lines": []}
+            last["doc"] = {"line": n, "content_type": line[3:].strip(),
+                           "lines": fence["lines"]}
+            continue
+        described = (where == "feature" or (where in HOLDS_STEPS and not held["steps"])
+                     or (where == "examples" and not table["rows"]))
+        if not described:
+            raise Refused(path, n, "This line is no step, table row or doc string.")
+    if fence is not None:
+        raise Refused(path, fence["line"], "The doc string opened here is never closed.")
+    if feature is None:
+        raise Refused(path, 1, "The file holds no Feature line.")
+    if tags:
+        raise Refused(path, tags_at, NO_TITLE)
+    _closed(path, held)
+    feature["background"] = background
+    feature["scenarios"] = [one for held in made for one in _elements(held)]
+    return feature
+
+
+def _sub(text, values):
+    """`text` with each <name> that names a column replaced by the row's value."""
+    return PARAMETER.sub(lambda m: values.get(m.group(1), m.group(0)), text)
+
+
+def _step(one, values):
+    """A runnable step from a parsed one, its parameters replaced by `values`."""
+    doc = one["doc"]
+    if doc is not None:
+        doc = {"line": doc["line"], "content_type": doc["content_type"],
+               "value": _sub("\n".join(doc["lines"]), values)}
+    rows = None if one["rows"] is None else [
+        [_sub(cell, values) for cell in cells] for _, cells in one["rows"]]
+    return {"keyword": one["keyword"], "text": _sub(one["text"], values), "line": one["line"],
+            "rows": rows, "doc": doc}
+
+
+def _elements(held):
+    """The runnable elements of one scenario or outline."""
+    if not held["outline"]:
+        return [{"keyword": held["keyword"], "name": held["name"], "line": held["line"],
+                 "tags": held["tags"], "steps": [_step(s, {}) for s in held["steps"]]}]
+    found = []
+    for table in held["tables"]:
+        if not table["rows"]:
+            continue
+        columns = table["rows"][0][1]
+        for n, cells in table["rows"][1:]:
+            values = dict(zip(columns, cells))
+            found.append({"keyword": held["keyword"], "name": _sub(held["name"], values),
+                          "line": n, "tags": held["tags"] + table["tags"],
+                          "steps": [_step(s, values) for s in held["steps"]]})
+    return found
+
+
+def _run(ctx, steps, broken):
+    """(report steps, broken) after running `steps`; once broken, each is skipped."""
+    out = []
+    for one in steps:
+        entry = {"keyword": one["keyword"], "name": one["text"], "line": one["line"]}
+        if one["rows"] is not None:
+            entry["rows"] = [{"cells": cells} for cells in one["rows"]]
+        if one["doc"] is not None:
+            entry["doc_string"] = {"value": one["doc"]["value"], "line": one["doc"]["line"],
+                                   "content_type": one["doc"]["content_type"]}
+        found = [] if broken else [(fn, m) for rx, fn in STEPS
+                                   for m in (rx.fullmatch(one["text"]),) if m]
+        if broken:
+            result = {"status": "skipped", "duration": 0}
+        elif not found:
+            result, broken = {"status": "undefined", "duration": 0}, True
+        elif len(found) > 1:
+            result = {"status": "ambiguous", "duration": 0, "error_message": "matched by: "
+                      + ", ".join(fn.__name__ for fn, _ in found)}
+            broken = True
+        else:
+            fn, m = found[0]
+            ctx.table, ctx.text = one["rows"], one["doc"] and one["doc"]["value"]
+            start = time.monotonic_ns()
+            try:
+                _never_ran(fn(ctx, *m.groups()))
+                result = {"status": "passed"}
+            except KeyboardInterrupt:
+                raise
+            except BaseException:
+                result, broken = {"status": "failed", "error_message": traceback.format_exc()}, True
+                sys.stderr.write(result["error_message"])
+            result["duration"] = time.monotonic_ns() - start
+        entry["result"] = result
+        out.append(entry)
+    return out, broken
+
+
+def _never_ran(value):
+    """Raise where a step's call returned a coroutine, a generator or an async generator,
+    whose body never ran; a coroutine or generator is closed first, so no warning is left."""
+    if inspect.iscoroutine(value) or inspect.isgenerator(value) or inspect.isasyncgen(value):
+        if not inspect.isasyncgen(value):
+            value.close()
+        raise TypeError("the step returned a %s, so its body never ran"
+                        % type(value).__name__)
+
+
+def _cleanups(ctx):
+    """The after hooks of a scenario: its cleanups, run in reverse, each kept."""
+    hooks = []
+    for fn in reversed(ctx._cleanups):
+        start = time.monotonic_ns()
+        try:
+            fn()
+            result = {"status": "passed"}
+        except KeyboardInterrupt:
+            raise
+        except BaseException:
+            result = {"status": "failed", "error_message": traceback.format_exc()}
+            sys.stderr.write(result["error_message"])
+        result["duration"] = time.monotonic_ns() - start
+        hooks.append({"match": {"location": getattr(fn, "__qualname__", repr(fn))},
+                      "result": result})
+    return hooks
+
+
+def run_feature(feature, uri):
+    """(the report's feature, whether every scenario passed)."""
+    elements, ok, background = [], True, feature["background"]
+    carried = [] if background is None else [_step(s, {}) for s in background["steps"]]
+    for one in feature["scenarios"]:
+        ctx, ran, broken, here = Context(), [], False, os.getcwd()
+        try:
+            if background is not None:
+                ran, broken = _run(ctx, carried, False)
+                elements.append({"keyword": background["keyword"],
+                                 "name": background["name"], "line": background["line"],
+                                 "description": "", "type": "background", "steps": ran})
+            steps, broken = _run(ctx, one["steps"], broken)
+        finally:
+            hooks = _cleanups(ctx)
+            os.chdir(here)
+        if not steps:
+            hooks.append(NO_STEP)
+        passed = bool(steps) and all(e["result"]["status"] == "passed"
+                                            for e in ran + steps + hooks)
+        element = {"id": "%s;%d" % (uri, one["line"]), "keyword": one["keyword"],
+                   "name": one["name"], "line": one["line"], "description": "",
+                   "type": "scenario", "tags": one["tags"], "steps": steps}
+        if hooks:
+            element["after"] = hooks
+        elements.append(element)
+        print("%s:%d %s %s" % (uri, one["line"], "passed" if passed else "failed",
+                               one["name"]), flush=True)
+        ok = ok and passed
+    return {"uri": uri, "id": uri, "keyword": feature["keyword"], "name": feature["name"],
+            "line": feature["line"], "description": "", "tags": feature["tags"],
+            "elements": elements}, ok
+
+
+def _usage(why):
+    print("gherkin-run: %s\n%s" % (why, USAGE), file=sys.stderr)
+    return 2
+
+
+def _an_input(out, paths, steps_dir):
+    """Whether the report path `out` is a named file, or a .feature or .py file inside a
+    named folder or the steps folder."""
+    real = os.path.realpath(out)
+    if any(real == os.path.realpath(path) for path in paths):
+        return True
+    folders = [os.path.realpath(path) for path in paths + [steps_dir] if os.path.isdir(path)]
+    return real.endswith((".feature", ".py")) and any(
+        real.startswith(folder.rstrip(os.sep) + os.sep) for folder in folders)
+
+
+def _ready(out):
+    """None when a report can be written at the absolute path `out`, else why not; its
+    folder is made."""
+    if os.path.isdir(out):
+        return "Is a directory"
+    probe = "%s.%d.tmp" % (out, os.getpid())
+    try:
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(probe, "w", encoding="utf-8"):
+            pass
+        os.unlink(probe)
+    except OSError as exc:
+        return exc.strerror or str(exc)
+    return None
+
+
+def _write(out, report):
+    """Write the report through a temporary file, removed on a failure; None, or why not."""
+    temp = "%s.%d.tmp" % (out, os.getpid())
+    try:
+        with open(temp, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, indent=1)
+            handle.write("\n")
+        os.replace(temp, out)
+    except OSError as exc:
+        return exc.strerror or str(exc)
+    finally:
+        if os.path.lexists(temp):
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+    return None
+
+
+def _files(paths):
+    """The feature files the arguments name, in order, each once; None names a missing one."""
+    found = []
+    for path in paths:
+        if os.path.isdir(path):
+            found += sorted(os.path.join(here, name) for here, _, names in os.walk(path)
+                            for name in names if name.endswith(".feature"))
+        elif os.path.isfile(path):
+            found.append(path)
+        else:
+            print("gherkin-run: %s: no such file or folder" % path, file=sys.stderr)
+            return None
+    seen = set()
+    return [f for f in found if not (os.path.realpath(f) in seen or seen.add(os.path.realpath(f)))]
+
+
+def _load(steps_dir):
+    """Load every steps file; an error message, or None when all loaded."""
+    module = types.ModuleType("gherkin_run")
+    module.step, module.Context = step, Context
+    sys.modules["gherkin_run"] = module
+    top = os.getcwd()
+    if top not in sys.path:
+        sys.path.insert(0, top)
+    for name in sorted(os.listdir(steps_dir)):
+        path = os.path.join(steps_dir, name)
+        if not name.endswith(".py") or not os.path.isfile(path):
+            continue
+        label = "gherkin_steps_" + re.sub(r"\W", "_", name[:-3])
+        spec = importlib.util.spec_from_file_location(label, path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[label] = mod
+        bound = len(STEPS)
+        try:
+            spec.loader.exec_module(mod)
+        except (Exception, SystemExit):
+            sys.stderr.write(traceback.format_exc())
+            return "%s: the steps file did not load" % path
+        for rx, fn in STEPS[bound:]:
+            if (inspect.iscoroutinefunction(fn) or inspect.isgeneratorfunction(fn)
+                    or inspect.isasyncgenfunction(fn)):
+                return ("%s: the step pattern %r is bound to a coroutine or generator "
+                        "function, whose body a call never runs" % (path, rx.pattern))
+    seen = set()
+    for rx, _ in STEPS:
+        if rx.pattern in seen:
+            return "the step pattern %r is bound twice" % rx.pattern
+        seen.add(rx.pattern)
+    return None
+
+
+def main(argv):
+    steps_dir, out, paths, i = "features/steps", None, [], 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        if arg in ("--steps", "--out"):
+            if i + 1 >= len(argv) or not argv[i + 1]:
+                return _usage("%s takes a value" % arg)
+            if arg == "--steps":
+                steps_dir = argv[i + 1]
+            else:
+                out = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("-") or not arg:
+            return _usage("unknown argument %r" % arg)
+        paths.append(arg)
+        i += 1
+    if not paths:
+        return _usage("no feature file or folder named")
+    given = out
+    if out:
+        out = os.path.abspath(out)
+        if _an_input(out, paths, steps_dir):
+            print("gherkin-run: %s: --out names an input of this run: a named feature file, "
+                  "or a .feature or .py file in a named folder or the steps folder" % given,
+                  file=sys.stderr)
+            return 2
+        try:
+            if os.path.lexists(out) and not os.path.isdir(out):
+                os.unlink(out)
+        except OSError as exc:
+            print("gherkin-run: %s: %s" % (given, exc.strerror), file=sys.stderr)
+            return 2
+    if sys.flags.optimize:
+        print("gherkin-run: Python runs with asserts stripped (-O or PYTHONOPTIMIZE), so a "
+              "step's assert would never fail; run it without them.", file=sys.stderr)
+        return 2
+    files = _files(paths)
+    if files is None:
+        return 2
+    if not files:
+        print("gherkin-run: no .feature file in %s" % ", ".join(paths), file=sys.stderr)
+        return 2
+    features, refused = [], False
+    for path in files:
+        uri = os.path.relpath(path)
+        try:
+            with open(path, "rb") as handle:
+                raw = handle.read()
+            features.append((uri, parse(uri, raw.decode("utf-8"))))
+        except OSError as exc:
+            print("gherkin-run: %s:1: The file cannot be read: %s." % (uri, exc.strerror),
+                  file=sys.stderr)
+            refused = True
+        except UnicodeDecodeError as exc:
+            print("gherkin-run: %s:%d: The file is not UTF-8 text."
+                  % (uri, raw[:exc.start].count(b"\n") + 1), file=sys.stderr)
+            refused = True
+        except Refused as exc:
+            print("gherkin-run: %s" % exc, file=sys.stderr)
+            refused = True
+    if refused:
+        return 2
+    if not os.path.isdir(steps_dir):
+        print("gherkin-run: %s: the steps folder does not exist" % steps_dir, file=sys.stderr)
+        return 2
+    problem = out and _ready(out)
+    if problem:
+        print("gherkin-run: %s: %s" % (given, problem), file=sys.stderr)
+        return 2
+    problem = _load(steps_dir)
+    if problem:
+        print("gherkin-run: %s" % problem, file=sys.stderr)
+        return 2
+    report, ok = [], True
+    for uri, feature in features:
+        written, passed = run_feature(feature, uri)
+        report.append(written)
+        ok = ok and passed
+    problem = out and _write(out, report)
+    if problem:
+        print("gherkin-run: %s: %s" % (given, problem), file=sys.stderr)
+        return 2
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,7 @@
+{
+  "cwd": "/opt/work/alpha",
+  "profile": "orchestrator",
+  "transcript_path": "/opt/work/.claude/projects/-opt-work-alpha/e4e589d6-312b-4615-95cd-84baaa4805de.jsonl",
+  "model": "claude-fable-5-1",
+  "model_source": "payload"
+}

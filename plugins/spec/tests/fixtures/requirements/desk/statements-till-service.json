@@ -1,0 +1,276 @@
+{
+  "schema": "agentik.spec.statements/1",
+  "ok": true,
+  "tool": "spec",
+  "repo": "till-service",
+  "statements": [
+    {
+      "repo": "till-service",
+      "id": "1.1",
+      "text": "The till MUST record a fine for each day an item is late.",
+      "record": 1,
+      "area": "Fines",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/fines.feature",
+            "line": 3,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "till-service",
+      "id": "1.2",
+      "text": "The till MUST add each fine to the member's balance.",
+      "record": 1,
+      "area": "Fines",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/fines.feature",
+            "line": 7,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "till-service",
+      "id": "1.3",
+      "text": "The till MUST suspend borrowing while a balance passes the tier's limit.",
+      "record": 1,
+      "area": "Fines",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/fines.feature",
+            "line": 11,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "till-service",
+      "id": "1.4",
+      "text": "The till MUST record no fine for a member under 16.",
+      "record": 1,
+      "area": "Fines",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/fines.feature",
+            "line": 15,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "till-service",
+      "id": "1.5",
+      "text": "The till MUST lower a balance by each payment the cashier reports.",
+      "record": 1,
+      "area": "Fines",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/fines.feature",
+            "line": 19,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "till-service",
+      "id": "2.1",
+      "text": "The till MUST notify a member when a held item reaches the shelf.",
+      "record": 2,
+      "area": "Holds",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/holds.feature",
+            "line": 23,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "till-service",
+      "id": "2.2",
+      "text": "The till MUST keep a held item for 7 days.",
+      "record": 2,
+      "area": "Holds",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "cited",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/holds.feature",
+            "line": 27,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "till-service",
+      "id": "3.1",
+      "text": "The till MUST send a notice 3 days before a due date.",
+      "record": 3,
+      "area": "Notices",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/notices.feature",
+            "line": 31,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "till-service",
+      "id": "3.2",
+      "text": "The till MUST print a notice for a member with no channel.",
+      "record": 3,
+      "area": "Notices",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/notices.feature",
+            "line": 35,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "till-service",
+      "id": "3.3",
+      "text": "The till MUST mark a contact whose notice cannot be delivered.",
+      "record": 3,
+      "area": "Notices",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/notices.feature",
+            "line": 39,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "till-service",
+      "id": "3.4",
+      "text": "The till MUST keep a printed notice at the desk for the member's next visit.",
+      "record": 3,
+      "area": "Notices",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/notices.feature",
+            "line": 43,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "till-service",
+      "id": "4.1",
+      "text": "The till SHOULD total the day's fines at closing.",
+      "record": 4,
+      "area": "Totals",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "proven",
+        "expected": true,
+        "tests": [
+          {
+            "path": "features/totals.feature",
+            "line": 47,
+            "failed": false
+          }
+        ]
+      }
+    },
+    {
+      "repo": "till-service",
+      "id": "4.2",
+      "text": "The till SHOULD export the day's total to the town's cashier.",
+      "record": 4,
+      "area": "Totals",
+      "adr": null,
+      "rewords": [],
+      "replaces": [],
+      "proof": {
+        "state": "uncited",
+        "expected": false,
+        "tests": []
+      }
+    }
+  ],
+  "results": 1
+}

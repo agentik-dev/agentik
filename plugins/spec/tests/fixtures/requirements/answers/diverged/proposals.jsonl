@@ -1,0 +1,1 @@
+{"against":["R1.2"],"date":"2026-12-01","format":"agentik.spec-proposal/1","from":"a landed change","id":"P1","key":"kiln","kind":"diverged","proposed":null,"reason":"The alert now waits 20 minutes, by a landed change to the timer; R1.2 says 30.","revision":1}

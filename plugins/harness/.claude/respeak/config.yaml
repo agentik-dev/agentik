@@ -1,0 +1,6 @@
+version: 3
+narrative: { profile: peer-engineer }
+gate:
+  enabled: true
+  include: [README.md, DECISIONS.md, NICE_TO_HAVE.md, OPEN-QUESTIONS.md, HANDOFF.md, design/readme/]
+  fail_on: error

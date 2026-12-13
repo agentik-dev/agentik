@@ -1,0 +1,157 @@
+#!/usr/bin/python3
+"""Import each component of components.tsv from its source repository, history whole.
+
+For each row: a prefix that is absent is added (git subtree add, never squashed); a prefix
+whose source main is not an ancestor of HEAD is pulled (git subtree pull); else nothing.
+After a change the row of import.lock (name, prefix, source commit, source tree) is
+rewritten and committed by path. One line per row: added, pulled or current, with the commit.
+
+--verify checks every row both ways: the locked tree is the locked commit's tree and that
+commit is an ancestor of HEAD; then the prefix's tree equals the locked tree (ok pure) or
+differs (ok history). Anything else is red, and exit 1.
+
+Refusals, all before any change (one line, exit 2): a dirty tree; nested prefixes; a source
+that is missing, not a repository's top, off main or dirty; a source whose main does not
+descend from the locked commit; untracked files at an absent prefix. A pull that conflicts is
+aborted, the tree left clean, and the line names the conflicting paths (exit 1).
+"""
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from importlock import (components, git, is_ancestor, lock_fault, main_checkout,  # noqa: E402
+                        read_lock, top, tree_at, write_lock)
+
+
+class Refused(Exception):
+    pass
+
+
+def short(commit):
+    return commit[:12]
+
+
+def preflight(root, sources, comps):
+    """Refuse before any change; return {name: (source path, commit, tree)}."""
+    if git(root, "status", "--porcelain", "--untracked-files=no")[1]:
+        raise Refused("import: refused, the working tree is dirty: commit or stash first")
+    found = {}
+    lock = read_lock(root)
+    for name, prefix, folder in comps:
+        src = sources / folder
+        code, inside = git(src, "rev-parse", "--is-inside-work-tree", check=False) \
+            if src.is_dir() else (1, "")
+        if code != 0 or inside != "true":
+            raise Refused("import: refused, the source of %s is missing: %s" % (name, src))
+        srctop = git(src, "rev-parse", "--show-toplevel", check=False)[1]
+        if not srctop or Path(srctop).resolve() != src.resolve():
+            raise Refused("import: refused, the source of %s is not a repository's top: %s" % (name, src))
+        branch = git(src, "rev-parse", "--abbrev-ref", "HEAD", check=False)[1]
+        if branch != "main":
+            raise Refused("import: refused, the source of %s is not on main (on %s)" % (name, branch or "?"))
+        if git(src, "status", "--porcelain", "--untracked-files=no")[1]:
+            raise Refused("import: refused, the source of %s is dirty: %s" % (name, src))
+        commit = git(src, "rev-parse", "main^{commit}")[1]
+        tree = git(src, "rev-parse", "main^{tree}")[1]
+        if tree_at(root, "HEAD", prefix) is None:
+            if (root / prefix).exists():
+                raise Refused("import: refused, %s is absent at HEAD but holds untracked files"
+                              % prefix)
+        elif name in lock and lock[name][0] == prefix:
+            locked = lock[name][1]
+            known = git(src, "cat-file", "-e", locked + "^{commit}", check=False)[0] == 0
+            if not known or git(src, "merge-base", "--is-ancestor", locked, "main",
+                                check=False)[0] != 0:
+                raise Refused("import: refused, the source of %s: main %s does not descend from "
+                              "the locked commit %s (rewound or rewritten)"
+                              % (name, short(commit), short(locked)))
+        found[name] = (src, commit, tree)
+    return found
+
+
+def run_import(root, sources):
+    comps = components(root)
+    found = preflight(root, sources, comps)
+    order = [c[0] for c in comps]
+    for name, prefix, _folder in comps:
+        src, commit, tree = found[name]
+        if tree_at(root, "HEAD", prefix) is None:
+            verb, cmd = "added", "add"
+        elif not is_ancestor(root, commit):
+            verb, cmd = "pulled", "pull"
+        else:
+            print("current %s %s" % (name, short(commit)), flush=True)
+            continue
+        out = subprocess.run(["git", "subtree", cmd, "--prefix=" + prefix, str(src), "main"],
+                             cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if out.returncode != 0 and git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD",
+                                       check=False)[0] == 0:
+            paths = git(root, "diff", "--name-only", "--diff-filter=U")[1].split()
+            git(root, "merge", "--abort", check=False)
+            print("import: the pull of %s into %s conflicts in %s; the merge is aborted"
+                  % (name, prefix, ", ".join(paths) or "(no path named)"), file=sys.stderr)
+            return 1
+        if out.returncode != 0:
+            last = (out.stderr.strip().splitlines() or [""])[-1]
+            print("import: git subtree %s of %s failed (exit %d): %s"
+                  % (cmd, name, out.returncode, last), file=sys.stderr)
+            return 1
+        lock = read_lock(root)
+        lock[name] = (prefix, commit, tree)
+        write_lock(root, lock, order)
+        git(root, "add", "--", "import.lock")
+        git(root, "commit", "-q", "-m", "import.lock: %s %s at %s" % (name, verb, short(commit)),
+            "--", "import.lock")
+        print("%s %s %s" % (verb, name, short(commit)), flush=True)
+    return 0
+
+
+def verify(root):
+    lock = read_lock(root)
+    red = False
+    for name, prefix, _folder in components(root):
+        row = lock.get(name)
+        fault = lock_fault(root, prefix, row)
+        if fault:
+            print("red %s %s" % (name, fault))
+            red = True
+            continue
+        _lprefix, commit, tree = row
+        here = tree_at(root, "HEAD", prefix)
+        if here == tree:
+            print("ok pure %s %s" % (name, short(commit)))
+        elif here is None:
+            print("red %s %s is absent" % (name, prefix))
+            red = True
+        else:
+            print("ok history %s %s" % (name, short(commit)))
+    return 1 if red else 0
+
+
+def main(argv):
+    p = argparse.ArgumentParser(prog="import", description=__doc__.split("\n\n")[0])
+    p.add_argument("--sources", help="the folder of the source checkouts "
+                   "(default: the parent of the repo's top)")
+    p.add_argument("--verify", action="store_true", help="check every row against import.lock")
+    args = p.parse_args(argv)
+    try:
+        root = top()
+    except RuntimeError as e:
+        print("import: refused, not in a git repository: %s" % e, file=sys.stderr)
+        return 2
+    sources = Path(args.sources).resolve() if args.sources else main_checkout(root).parent
+    try:
+        return verify(root) if args.verify else run_import(root, sources)
+    except ValueError as e:
+        print("import: refused, %s" % e, file=sys.stderr)
+        return 2
+    except Refused as e:
+        print(str(e), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

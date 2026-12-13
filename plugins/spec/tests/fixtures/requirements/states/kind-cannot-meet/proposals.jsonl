@@ -1,0 +1,1 @@
+{"against":["R1.2","R1.3"],"date":"2026-12-01","format":"agentik.spec-proposal/1","from":"a row","id":"P1","key":"bakery","kind":"cannot-meet","proposed":null,"reason":"The cannot-meet reads two ways.","revision":1}

@@ -1,0 +1,20 @@
+# The hygiene allowlist (scripts/hygiene): <path-glob>: <group>[,<group>]  # why
+# One row per file, each with its reason; no row allows a private name.
+
+# This repo's working records are held outside the clone.
+records: out
+
+LICENSE: person  # the copyright line keeps the owner's name
+plugin/.claude-plugin/plugin.json: person  # the author field keeps the owner's name
+.claude/edit-gates: sibling  # the ledger tool's gated paths, written by its init
+.gitattributes: sibling  # the log's merge line, written by the ledger tool's init
+CLAUDE.md: sibling  # the block the ledger tool renders names the tool
+DECISIONS.md: sibling  # the ledger's generated view names the tool
+decisions/*: sibling  # the ledger's log and its ADR files
+decisions/proposed/*: sibling  # draft ADRs
+Makefile: sibling  # the ledger target runs the ledger tool's render --check
+scripts/doclint: renamed  # not vendored in r1, byte-identical across the repos
+plugin/lib/consult/checkers/doclint: renamed  # check's own copy of scripts/doclint, byte for byte
+plugin/lib/consult/table.py: sibling  # the checkers' table names the ledger tool, its files and its install line
+tests/fixtures/recorded.json: sibling  # outputs recorded from the ledger tool's real runs
+.hygiene-allow: sibling  # this file names the ledger tool's paths

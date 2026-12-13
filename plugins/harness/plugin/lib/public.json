@@ -1,0 +1,19 @@
+{
+  "marketplace": "agentik",
+  "tools": {
+    "session": "agentik-dev/agentik-session",
+    "decisions": "agentik-dev/agentik-decisions",
+    "respeak": "agentik-dev/agentik-respeak",
+    "relay": "agentik-dev/agentik-relay",
+    "observer": "agentik-dev/agentik-observer",
+    "agents": "agentik-dev/agentik-agents",
+    "consult": "agentik-dev/agentik-consult",
+    "spec": "agentik-dev/agentik-spec",
+    "suite": "agentik-dev/agentik-commons"
+  },
+  "needs": {"relay": ["Go"], "respeak": ["PyYAML"], "observer": ["uv"]},
+  "own_command": ["relay", "observer"],
+  "reads": {"session": ["gate", "unattended", "charter"], "relay": ["run"],
+            "decisions": ["backlog", "rows"], "agents": ["sessions"],
+            "spec": ["revisions"]}
+}

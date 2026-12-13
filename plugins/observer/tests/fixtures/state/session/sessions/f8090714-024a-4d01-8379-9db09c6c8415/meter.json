@@ -1,0 +1,55 @@
+{
+  "session_id": "f8090714-024a-4d01-8379-9db09c6c8415",
+  "turns": 60,
+  "sidechain_turns": 0,
+  "tokens": 7800000,
+  "context": 140000,
+  "max_context": 140000,
+  "median_context": 93333,
+  "model": "claude-fable-5-1",
+  "started": "2026-10-16T10:30:04.512Z",
+  "ceilings": {
+    "context": 400000,
+    "turns": 400
+  },
+  "window": 1000000,
+  "checkpoint_at": 0.8,
+  "pct_context": 35.0,
+  "pct_turns": 15.0,
+  "zone": "clear",
+  "ts": "2026-10-16T11:34:58+00:00",
+  "transcript": {
+    "path": "/opt/work/.claude/projects/-opt-work-alpha/f8090714-024a-4d01-8379-9db09c6c8415.jsonl",
+    "inode": 400060014,
+    "size": 2460000,
+    "offset": 2460000
+  },
+  "signal": {
+    "crossed": false,
+    "tools_since": 0
+  },
+  "builders": [
+    {
+      "agent": "a320d34d4bb74f89a",
+      "turns": 40,
+      "tokens": 3200000,
+      "max_context": 120000
+    },
+    {
+      "agent": "acc29a70f69f40e97",
+      "turns": 20,
+      "tokens": 900000,
+      "max_context": 60000
+    }
+  ],
+  "total": {
+    "turns": 120,
+    "sidechain_turns": 60,
+    "tokens": 11900000,
+    "max_context": 140000,
+    "median_context": 70000
+  },
+  "builders_source": "subagents",
+  "window_source": "model:claude-fable-5-1",
+  "limits_source": "role:orchestrator window:1000000"
+}

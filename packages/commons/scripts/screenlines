@@ -1,0 +1,561 @@
+#!/usr/bin/python3
+"""screenlines: scan rendered CLI screen lines against a screen-prose corpus, one line at a time.
+
+    screenlines check   [--corpus C] [--overlay O] [--json] FILE...
+    screenlines ratchet [--corpus C] [--overlay O] [--json] --parent OLD NEW
+
+Runs on the Python 3.9+ standard library alone (`/usr/bin/python3 -I`), with zero
+external dependencies. Strips ANSI CSI/OSC escape sequences before matching each
+line so both colored terminal snapshots and plain text dumps can be checked.
+
+Exit codes:
+  0  clean (zero error hits in `check`; zero new error lines and zero rising error rules in `ratchet`)
+  1  screen-prose error hit found
+  2  usage error, unreadable file, or invalid corpus definition
+"""
+import argparse
+import collections
+import json
+import os
+import re
+import sys
+
+PROG = "screenlines"
+ESCAPE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*(?:[@-~]|\Z)"
+    r"|(?:\x1b[\]PX^_]|[\x90\x98\x9d\x9e\x9f])[^\x07\x1b\x9c\r\n]*(?:\x07|\x1b\\|\x9c|(?=[\x1b\r\n])|\Z)"
+    r"|\x1b[ -/]+(?:[0-~]|\Z)"
+    r"|\x1b[0-_]"
+)
+
+
+class Refusal(Exception):
+    """Input or corpus error reported on stderr with exit code 2."""
+
+
+def fail(msg):
+    print("%s: %s" % (PROG, msg), file=sys.stderr)
+    return 2
+
+
+def default_corpus_path():
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = (
+        os.path.join(here, "screen.yaml"),
+        os.path.join(os.path.dirname(here), "templates", "screen.yaml"),
+    )
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _unquote_scalar(raw):
+    val = raw.strip()
+    if not val:
+        return ""
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1].replace("''", "'")
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        body = val[1:-1]
+        out = []
+        i = 0
+        escapes = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"'}
+        while i < len(body):
+            ch = body[i]
+            if ch == "\\" and i + 1 < len(body):
+                nxt = body[i + 1]
+                if nxt in escapes:
+                    out.append(escapes[nxt])
+                    i += 2
+                    continue
+                if nxt == "u" and i + 5 < len(body):
+                    try:
+                        out.append(chr(int(body[i + 2:i + 6], 16)))
+                        i += 6
+                        continue
+                    except ValueError:
+                        pass
+                out.append("\\" + nxt)
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+    # Strip trailing unquoted comment (` # ...`)
+    for idx in range(len(val)):
+        if val[idx] == "#" and (idx == 0 or val[idx - 1].isspace()):
+            val = val[:idx].rstrip()
+            break
+    if val == "true":
+        return True
+    if val == "false":
+        return False
+    if re.fullmatch(r"-?[0-9]+", val):
+        return int(val)
+    return val
+
+
+def _parse_flow_list(raw, path, line_no):
+    s = raw.strip()
+    if not (s.startswith("[") and s.endswith("]")):
+        raise Refusal("%s:%d: expected flow list [...]" % (path, line_no))
+    inner = s[1:-1].strip()
+    if not inner:
+        return []
+    items = []
+    cur = []
+    quote = None
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if quote == "'":
+            if ch == "'" and i + 1 < len(inner) and inner[i + 1] == "'":
+                cur.append("''")
+                i += 2
+                continue
+            if ch == "'":
+                quote = None
+            cur.append(ch)
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < len(inner):
+                cur.append(inner[i:i + 2])
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            cur.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            items.append(_unquote_scalar("".join(cur)))
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    if quote is not None:
+        raise Refusal("%s:%d: unterminated quote in flow list" % (path, line_no))
+    if cur:
+        items.append(_unquote_scalar("".join(cur)))
+    return items
+
+
+def load_corpus_yaml(path):
+    """Parse a screen.yaml corpus file using Python's standard library alone."""
+    try:
+        with open(path, encoding="utf-8", newline="") as fh:
+            raw_lines = fh.read().splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Refusal("%s: unreadable (%s)" % (path, exc))
+
+    doc = {"version": None, "categories": {}}
+    in_categories = False
+    current_cat = None
+    in_entries = False
+    current_entry = None
+    in_block_list = None
+
+    for line_no, raw in enumerate(raw_lines, 1):
+        if "\t" in raw:
+            raise Refusal("%s:%d: tabs are not valid YAML indentation" % (path, line_no))
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+
+        if indent == 0:
+            in_entries = False
+            current_entry = None
+            in_block_list = None
+            current_cat = None
+            key, sep, rest = stripped.partition(":")
+            if not sep:
+                raise Refusal("%s:%d: expected top-level mapping key" % (path, line_no))
+            k = key.strip()
+            v = rest.strip()
+            if k == "categories":
+                if v:
+                    raise Refusal("%s:%d: categories must open a mapping block" % (path, line_no))
+                in_categories = True
+            else:
+                in_categories = False
+                doc[k] = _unquote_scalar(v)
+            continue
+
+        if not in_categories:
+            raise Refusal("%s:%d: unexpected indented line outside categories" % (path, line_no))
+
+        if indent == 2:
+            if not stripped.endswith(":"):
+                raise Refusal("%s:%d: expected category name ending with ':'" % (path, line_no))
+            cat_name = stripped[:-1].strip()
+            if not cat_name or cat_name in doc["categories"]:
+                raise Refusal("%s:%d: invalid or duplicate category %r" % (path, line_no, cat_name))
+            current_cat = cat_name
+            doc["categories"][current_cat] = {"note": "", "entries": []}
+            in_entries = False
+            current_entry = None
+            in_block_list = None
+            continue
+
+        if current_cat is None:
+            raise Refusal("%s:%d: entry outside a category" % (path, line_no))
+
+        if indent == 4:
+            current_entry = None
+            in_block_list = None
+            key, sep, rest = stripped.partition(":")
+            if not sep:
+                raise Refusal("%s:%d: expected category field" % (path, line_no))
+            k = key.strip()
+            v = rest.strip()
+            if k == "entries":
+                if v == "[]":
+                    doc["categories"][current_cat]["entries"] = []
+                    in_entries = False
+                elif v:
+                    raise Refusal("%s:%d: entries must be a list" % (path, line_no))
+                else:
+                    in_entries = True
+            else:
+                doc["categories"][current_cat][k] = _unquote_scalar(v)
+                in_entries = False
+            continue
+
+        if not in_entries:
+            raise Refusal("%s:%d: unexpected indentation under %s" % (path, line_no, current_cat))
+
+        if indent == 6 and stripped.startswith("- "):
+            in_block_list = None
+            current_entry = {}
+            doc["categories"][current_cat]["entries"].append(current_entry)
+            item_body = stripped[2:].strip()
+            if item_body:
+                key, sep, rest = item_body.partition(":")
+                if not sep:
+                    raise Refusal("%s:%d: expected mapping entry under '- '" % (path, line_no))
+                k = key.strip()
+                v = rest.strip()
+                if v.startswith("["):
+                    current_entry[k] = _parse_flow_list(v, path, line_no)
+                elif v == "":
+                    current_entry[k] = []
+                    in_block_list = k
+                else:
+                    current_entry[k] = _unquote_scalar(v)
+            continue
+
+        if indent == 8 and current_entry is not None:
+            if stripped.startswith("- ") and in_block_list:
+                current_entry[in_block_list].append(_unquote_scalar(stripped[2:]))
+                continue
+            in_block_list = None
+            key, sep, rest = stripped.partition(":")
+            if not sep:
+                raise Refusal("%s:%d: expected rule field" % (path, line_no))
+            k = key.strip()
+            v = rest.strip()
+            if v.startswith("["):
+                current_entry[k] = _parse_flow_list(v, path, line_no)
+            elif v == "":
+                current_entry[k] = []
+                in_block_list = k
+            else:
+                current_entry[k] = _unquote_scalar(v)
+            continue
+
+        if indent == 10 and current_entry is not None and in_block_list and stripped.startswith("- "):
+            current_entry[in_block_list].append(_unquote_scalar(stripped[2:]))
+            continue
+
+        raise Refusal("%s:%d: unsupported YAML structure" % (path, line_no))
+
+    if doc.get("version") != 1 or not isinstance(doc.get("categories"), dict) or not doc["categories"]:
+        raise Refusal("%s: corpus must declare version: 1 and non-empty categories" % path)
+    return doc
+
+
+class Rule:
+    def __init__(self, category, rid, severity, fix, regex, exceptions):
+        self.category = category
+        self.id = rid
+        self.severity = severity
+        self.fix = fix
+        self.regex = regex
+        self.exceptions = exceptions
+
+
+class Corpus:
+    def __init__(self, paths):
+        self.rules = []
+        self.fix = {}
+        self.ids = {"error": [], "warn": []}
+        seen_ids = set()
+        seen_patterns = set()
+
+        for path in paths:
+            data = load_corpus_yaml(path)
+            for cat, cdef in data["categories"].items():
+                entries = cdef.get("entries")
+                if not isinstance(entries, list):
+                    raise Refusal("%s: category %s has no entries list" % (path, cat))
+                for idx, entry in enumerate(entries):
+                    if not isinstance(entry, dict):
+                        raise Refusal("%s: %s[%d] is not a mapping" % (path, cat, idx))
+                    rid = str(entry.get("id") or ("%s[%d]" % (cat, idx)))
+                    if rid in seen_ids:
+                        raise Refusal("%s: duplicate rule id %s" % (path, rid))
+                    seen_ids.add(rid)
+                    sev = entry.get("severity")
+                    if sev not in ("error", "warn") or entry.get("tier") == "density":
+                        raise Refusal("%s: rule %s severity must be error or warn" % (path, rid))
+                    raw_pat = entry.get("pattern")
+                    raw_phrase = entry.get("phrase")
+                    if raw_pat is None and raw_phrase is None:
+                        raise Refusal("%s: rule %s lacks pattern or phrase" % (path, rid))
+                    pat_text = str(raw_pat) if raw_pat is not None else re.escape(str(raw_phrase))
+                    if (cat, pat_text) in seen_patterns:
+                        raise Refusal("%s: duplicate pattern in %s for rule %s" % (path, cat, rid))
+                    seen_patterns.add((cat, pat_text))
+
+                    flags = 0 if entry.get("case_sensitive") else re.IGNORECASE
+                    try:
+                        compiled = re.compile(pat_text, flags)
+                    except re.error as exc:
+                        raise Refusal("%s: invalid regex in rule %s (%s)" % (path, rid, exc))
+
+                    exc_list = []
+                    for ex_raw in entry.get("exceptions") or []:
+                        try:
+                            exc_list.append(re.compile(str(ex_raw), flags))
+                        except re.error as exc:
+                            raise Refusal("%s: invalid exception regex in rule %s (%s)" % (path, rid, exc))
+
+                    fix_text = str(entry.get("fix") or "no fix named")
+                    rule = Rule(cat, rid, sev, fix_text, compiled, tuple(exc_list))
+                    self.rules.append(rule)
+                    self.fix[rid] = fix_text
+                    self.ids[sev].append(rid)
+
+        self._memo = {}
+
+    def hits(self, raw_line):
+        clean_line = ESCAPE.sub("", raw_line)
+        cached = self._memo.get(clean_line)
+        if cached is not None:
+            return cached
+        got = {"error": collections.Counter(), "warn": collections.Counter()}
+        for rule in self.rules:
+            matches = list(rule.regex.finditer(clean_line))
+            if not matches:
+                continue
+            if any(ex.search(clean_line) for ex in rule.exceptions):
+                continue
+            got[rule.severity][rule.id] += len(matches)
+        self._memo[clean_line] = got
+        return got
+
+
+def read_lines(path):
+    try:
+        with open(path, encoding="utf-8", newline="") as fh:
+            text = fh.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Refusal("%s: unreadable (%s)" % (path, exc))
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in lines]
+
+
+def print_warns(warns, base=None):
+    for rid, count in sorted(warns.items()):
+        if base is None:
+            print("warn %s: %d" % (rid, count))
+        else:
+            print("warn %s: %d -> %d" % (rid, base.get(rid, 0), count))
+
+
+def run_check(corpus, files, json_out=False):
+    errors = 0
+    warns = collections.Counter()
+    nlines = 0
+    findings = []
+    for path in files:
+        lines = read_lines(path)
+        nlines += len(lines)
+        for line_no, line in enumerate(lines, 1):
+            h = corpus.hits(line)
+            for rid in sorted(h["error"]):
+                findings.append({
+                    "file": path,
+                    "line": line_no,
+                    "rule": rid,
+                    "fix": corpus.fix[rid],
+                })
+                errors += 1
+            warns.update(h["warn"])
+
+    if json_out:
+        print(json.dumps({
+            "ok": errors == 0,
+            "files": len(files),
+            "lines": nlines,
+            "errors": errors,
+            "warns": dict(sorted(warns.items())),
+            "findings": findings,
+        }))
+        return 1 if errors else 0
+
+    for item in findings:
+        print("%s:%d %s: %s" % (item["file"], item["line"], item["rule"], item["fix"]))
+    print_warns(warns)
+    print("check: %d lines in %d files, %d error hits, %d warn hits" % (
+        nlines, len(files), errors, sum(warns.values())
+    ))
+    return 1 if errors else 0
+
+
+def _totals(corpus, lines):
+    tot = {"error": collections.Counter(), "warn": collections.Counter()}
+    for line in lines:
+        h = corpus.hits(line)
+        tot["error"].update(h["error"])
+        tot["warn"].update(h["warn"])
+    return tot
+
+
+def run_ratchet(corpus, old_path, new_path, json_out=False):
+    old_lines = read_lines(old_path)
+    new_lines = read_lines(new_path)
+    in_old = collections.Counter(old_lines)
+    seen = collections.Counter()
+    added = []
+    for line_no, line in enumerate(new_lines, 1):
+        seen[line] += 1
+        if seen[line] > in_old[line]:
+            added.append((line_no, line))
+
+    hit_lines = 0
+    added_findings = []
+    for line_no, line in added:
+        err_hits = corpus.hits(line)["error"]
+        for rid in sorted(err_hits):
+            added_findings.append({
+                "file": new_path,
+                "line": line_no,
+                "rule": rid,
+                "fix": corpus.fix[rid],
+            })
+        if err_hits:
+            hit_lines += 1
+
+    t_old = _totals(corpus, old_lines)
+    t_new = _totals(corpus, new_lines)
+    rose_rules = []
+    for rid in corpus.ids["error"]:
+        old_n = t_old["error"][rid]
+        new_n = t_new["error"][rid]
+        if new_n > old_n:
+            rose_rules.append({
+                "rule": rid,
+                "old": old_n,
+                "new": new_n,
+                "fix": corpus.fix[rid],
+            })
+
+    failed = bool(hit_lines or rose_rules)
+    if json_out:
+        print(json.dumps({
+            "ok": not failed,
+            "added_lines": len(added),
+            "added_error_lines": hit_lines,
+            "rose_rules": rose_rules,
+            "added_findings": added_findings,
+            "warns_old": dict(sorted(t_old["warn"].items())),
+            "warns_new": dict(sorted(t_new["warn"].items())),
+        }))
+        return 1 if failed else 0
+
+    for item in added_findings:
+        print("%s:%d %s: %s (an added line)" % (
+            item["file"], item["line"], item["rule"], item["fix"]
+        ))
+    for item in rose_rules:
+        print("%s: %s rose from %d to %d over %s: %s" % (
+            new_path, item["rule"], item["old"], item["new"], old_path, item["fix"]
+        ))
+    print_warns(t_new["warn"], t_old["warn"])
+    print("ratchet: %d lines added, %d of them with an error hit, %d error rules rose" % (
+        len(added), hit_lines, len(rose_rules)
+    ))
+    return 1 if failed else 0
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        prog=PROG,
+        description="Scan CLI screen lines against a screen-prose corpus, one line at a time.",
+    )
+    sub = ap.add_subparsers(dest="verb", metavar="{check,ratchet}")
+
+    chk = sub.add_parser("check", help="print each error hit; exit 1 on any")
+    chk.add_argument("--corpus", default=None, help="path to screen.yaml (defaults to bundled template)")
+    chk.add_argument("--overlay", action="append", default=[], help="additional domain screen.yaml overlay")
+    chk.add_argument("--json", action="store_true", help="emit JSON report on stdout")
+    chk.add_argument("files", nargs="+", metavar="FILE")
+
+    rat = sub.add_parser("ratchet", help="refuse added lines with error hits or rising error totals")
+    rat.add_argument("--corpus", default=None, help="path to screen.yaml (defaults to bundled template)")
+    rat.add_argument("--overlay", action="append", default=[], help="additional domain screen.yaml overlay")
+    rat.add_argument("--json", action="store_true", help="emit JSON report on stdout")
+    rat.add_argument("--parent", required=True, metavar="OLD")
+    rat.add_argument("new", metavar="NEW")
+    return ap
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    ap = build_parser()
+    if argv in (["-h"], ["--help"], ["help"]):
+        ap.print_help(sys.stdout)
+        return 0
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit as exc:
+        return 0 if exc.code == 0 else 2
+    if not args.verb:
+        ap.print_usage(sys.stderr)
+        return 2
+
+    corpus_path = args.corpus or default_corpus_path()
+    if not corpus_path:
+        return fail("no --corpus given and no bundled screen.yaml found")
+
+    corpus_paths = [corpus_path] + list(args.overlay or [])
+    target_files = list(args.files) if args.verb == "check" else [args.parent, args.new]
+    try:
+        for path in corpus_paths + target_files:
+            try:
+                with open(path, "rb"):
+                    pass
+            except OSError as exc:
+                raise Refusal("%s: unreadable (%s)" % (path, exc))
+        corpus = Corpus(corpus_paths)
+        if args.verb == "check":
+            return run_check(corpus, args.files, json_out=args.json)
+        return run_ratchet(corpus, args.parent, args.new, json_out=args.json)
+    except Refusal as exc:
+        return fail(str(exc))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,88 @@
+{
+  "night": "2026-10-14-2",
+  "state": "stopped:owner-kill",
+  "reason": "owner-kill",
+  "rows": [
+    {
+      "id": "k1",
+      "worktree": "/opt/work/alpha/.claude/worktrees/k1",
+      "state": "green",
+      "reason": "",
+      "merge_sha": "",
+      "turns": 26,
+      "context": 78000,
+      "ceiling": 400000,
+      "cost_usd": 1.0,
+      "unread": false,
+      "elapsed": "18m02s",
+      "last_tool": "Bash",
+      "builders": 0,
+      "acts": [
+        {
+          "sha": "44499c3b9889047cc619045f0af4459c7d3f4ec7",
+          "subject": "cache: the eviction test"
+        }
+      ],
+      "resume": "",
+      "cause": "",
+      "wait": "",
+      "band": null
+    },
+    {
+      "id": "k2",
+      "worktree": "/opt/work/alpha/.claude/worktrees/k2",
+      "state": "failed",
+      "reason": "owner-kill",
+      "merge_sha": "",
+      "turns": 9,
+      "context": 27000,
+      "ceiling": 400000,
+      "cost_usd": 0.5,
+      "unread": false,
+      "elapsed": "6m31s",
+      "last_tool": "Bash",
+      "builders": 0,
+      "acts": [],
+      "resume": "agentik relay resume k2",
+      "cause": "",
+      "wait": "",
+      "band": null
+    },
+    {
+      "id": "k3",
+      "worktree": "/opt/work/alpha/.claude/worktrees/k3",
+      "state": "skipped",
+      "reason": "the night stopped: owner-kill",
+      "merge_sha": "",
+      "turns": 0,
+      "context": 0,
+      "ceiling": 400000,
+      "cost_usd": 0.0,
+      "unread": false,
+      "elapsed": "",
+      "last_tool": "",
+      "builders": 0,
+      "acts": [],
+      "resume": "",
+      "cause": "",
+      "wait": "",
+      "band": null
+    }
+  ],
+  "burn": {
+    "sittings": 3,
+    "turns": 35,
+    "context": 78000,
+    "cost_usd": 1.5,
+    "unread": 0,
+    "builders": 0,
+    "builder_output_tokens": 0
+  },
+  "next": "",
+  "resume": [
+    "agentik relay resume k2"
+  ],
+  "pid": 4800,
+  "started": "Wed Oct 14 22:10:00 2026",
+  "root": "/opt/work/alpha"
+}

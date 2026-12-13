@@ -1,0 +1,507 @@
+{
+  "schema": "agentik.decisions.statements-export/1",
+  "tags": {
+    "tag-adr": "adr",
+    "tag-reverses": "reverses-adr",
+    "tag-milestone": "milestone",
+    "tag-pending": "pending",
+    "tag-manual": "manual"
+  },
+  "next": 10,
+  "adrs": [
+    {
+      "adr": 1,
+      "title": "Jobs enter through one queue",
+      "area": "Queue",
+      "date": "2026-01-02",
+      "source": "the maintainer, in review",
+      "status": "accepted",
+      "digest": "sha256:d91be63057fdc5b9c7665aa9849c708d6ea7e959c4061e62dd77fe9e6dc3e991",
+      "proof": null,
+      "supersedes": [],
+      "superseded_by": null,
+      "prose": false,
+      "statements": [
+        {
+          "id": "1.1",
+          "text": "`spoold` MUST accept a job only through the `submit` call.",
+          "rewords": [],
+          "replaces": []
+        },
+        {
+          "id": "1.2",
+          "text": "`spoold` MUST refuse a job larger than `job_max_bytes` with `too_large`.",
+          "rewords": [],
+          "replaces": []
+        }
+      ],
+      "retires": [],
+      "coverage": null
+    },
+    {
+      "adr": 2,
+      "title": "Printers are named",
+      "area": "Devices",
+      "date": "2026-01-03",
+      "source": "the maintainer, in review",
+      "status": "accepted",
+      "digest": "sha256:c393e323121f6846f349cc714a07c0dca605963bb4d65c799ffb1e2a11699e57",
+      "proof": null,
+      "supersedes": [],
+      "superseded_by": null,
+      "prose": false,
+      "statements": [
+        {
+          "id": "2.1",
+          "text": "`spoold` MUST name each printer by its `queue_name`.",
+          "rewords": [],
+          "replaces": []
+        },
+        {
+          "id": "2.2",
+          "text": "`spoold` MUST refuse a printer name that holds a space.",
+          "rewords": [],
+          "replaces": []
+        }
+      ],
+      "retires": [],
+      "coverage": null
+    },
+    {
+      "adr": 3,
+      "title": "Jobs are logged",
+      "area": "Queue",
+      "date": "2026-01-04",
+      "source": "the maintainer, in review",
+      "status": "superseded",
+      "digest": "sha256:3973f8ec737e82a4dc206d72039db24c97b5e45afdc4c69651209ee1bdc6c684",
+      "proof": null,
+      "supersedes": [],
+      "superseded_by": null,
+      "prose": false,
+      "statements": [
+        {
+          "id": "3.1",
+          "text": "`spoold` MUST log each job's owner.",
+          "rewords": [],
+          "replaces": []
+        }
+      ],
+      "retires": [],
+      "coverage": null
+    },
+    {
+      "adr": 4,
+      "title": "The admin socket",
+      "area": "Transport",
+      "date": "2026-01-05",
+      "source": "the maintainer, in review",
+      "status": "accepted",
+      "digest": "sha256:e983a02cb490315929691c54b525757d53470b37b8705ae8c1fe7eb42af967f0",
+      "proof": null,
+      "supersedes": [],
+      "superseded_by": null,
+      "prose": false,
+      "statements": [
+        {
+          "id": "4.1",
+          "text": "`spoold` MUST serve `Diag.Dump` only on the Unix socket `admin.sock`.",
+          "rewords": [],
+          "replaces": []
+        },
+        {
+          "id": "4.2",
+          "text": "`spoold` MUST refuse a peer whose UID is not in `admin_uids` with `not_admin`.",
+          "rewords": [],
+          "replaces": []
+        }
+      ],
+      "retires": [],
+      "coverage": null
+    },
+    {
+      "adr": 5,
+      "title": "Retries are bounded",
+      "area": "Queue",
+      "date": "2026-01-06",
+      "source": "the maintainer, in review",
+      "status": "accepted",
+      "digest": "sha256:42b45141b47b517347cadfc3478a1374614787dcb88ee6c46c38e27bef4222b0",
+      "proof": null,
+      "supersedes": [],
+      "superseded_by": null,
+      "prose": false,
+      "statements": [
+        {
+          "id": "5.1",
+          "text": "`spoold` MUST retry a failed job at most three times.",
+          "rewords": [],
+          "replaces": []
+        },
+        {
+          "id": "5.2",
+          "text": "`spoold` MUST wait `retry_wait` seconds between two tries.",
+          "rewords": [],
+          "replaces": []
+        },
+        {
+          "id": "5.3",
+          "text": "`spoold` MUST mark a job `failed` after its last try.",
+          "rewords": [],
+          "replaces": []
+        }
+      ],
+      "retires": [],
+      "coverage": null
+    },
+    {
+      "adr": 6,
+      "title": "The settings file",
+      "area": "Build",
+      "date": "2026-01-07",
+      "source": "the maintainer, in review",
+      "status": "accepted",
+      "digest": "sha256:51e994e31f64799920049a2a92ab59dfc2c5099cdfaacf27d3a74e09f578cf1d",
+      "proof": null,
+      "supersedes": [],
+      "superseded_by": null,
+      "prose": false,
+      "statements": [
+        {
+          "id": "6.1",
+          "text": "`spoold` MUST read its settings from `spoold.toml` alone.",
+          "rewords": [],
+          "replaces": []
+        },
+        {
+          "id": "6.2",
+          "text": "`spoold` MUST refuse to start on a key it does not know.",
+          "rewords": [],
+          "replaces": []
+        },
+        {
+          "id": "6.3",
+          "text": "`spoold check` MUST print each setting with its source.",
+          "rewords": [],
+          "replaces": []
+        }
+      ],
+      "retires": [],
+      "coverage": null
+    },
+    {
+      "adr": 7,
+      "title": "Job logs name the size",
+      "area": "Queue",
+      "date": "2026-01-08",
+      "source": "the maintainer, in review",
+      "status": "accepted",
+      "digest": "sha256:dfa5a4b4e7dba9ee8e7a6b509bc6146835474da920444057f251049623217afa",
+      "proof": null,
+      "supersedes": [],
+      "superseded_by": null,
+      "prose": false,
+      "statements": [
+        {
+          "id": "7.1",
+          "text": "`spoold` MUST log each job's owner and size.",
+          "rewords": [
+            "3.1"
+          ],
+          "replaces": []
+        }
+      ],
+      "retires": [],
+      "coverage": null
+    },
+    {
+      "adr": 8,
+      "title": "Large jobs are split",
+      "area": "Queue",
+      "date": "2026-01-09",
+      "source": "the maintainer, in review",
+      "status": "superseded",
+      "digest": "sha256:138bacea919a31528117ede8b5e4e2f2568cc7daf9a9b97bf0db9789d8c997f2",
+      "proof": null,
+      "supersedes": [],
+      "superseded_by": null,
+      "prose": false,
+      "statements": [
+        {
+          "id": "8.1",
+          "text": "`spoold` MUST split a job larger than `job_max_bytes` into parts.",
+          "rewords": [
+            "1.2"
+          ],
+          "replaces": []
+        }
+      ],
+      "retires": [],
+      "coverage": null
+    },
+    {
+      "adr": 9,
+      "title": "Large jobs are refused again",
+      "area": "Queue",
+      "date": "2026-01-10",
+      "source": "the maintainer, in review",
+      "status": "accepted",
+      "digest": "sha256:b3e234ac570033203ce9e009f551fb0889cfefc27cb2af11edd85fa6cb1492c6",
+      "proof": null,
+      "supersedes": [],
+      "superseded_by": null,
+      "prose": false,
+      "statements": [
+        {
+          "id": "9.1",
+          "text": "`spoold` MUST refuse a job larger than `job_max_bytes` with `too_large`, naming the limit.",
+          "rewords": [
+            "8.1"
+          ],
+          "replaces": []
+        }
+      ],
+      "retires": [],
+      "coverage": null
+    }
+  ],
+  "log": [
+    {
+      "line": 1,
+      "event": {
+        "event": "accept",
+        "adr": 1,
+        "date": "2026-01-02",
+        "digest": "sha256:d91be63057fdc5b9c7665aa9849c708d6ea7e959c4061e62dd77fe9e6dc3e991",
+        "adds": [
+          "1.1",
+          "1.2"
+        ],
+        "retires": []
+      }
+    },
+    {
+      "line": 2,
+      "event": {
+        "event": "accept",
+        "adr": 2,
+        "date": "2026-01-03",
+        "digest": "sha256:c393e323121f6846f349cc714a07c0dca605963bb4d65c799ffb1e2a11699e57",
+        "adds": [
+          "2.1",
+          "2.2"
+        ],
+        "retires": []
+      }
+    },
+    {
+      "line": 3,
+      "event": {
+        "event": "accept",
+        "adr": 3,
+        "date": "2026-01-04",
+        "digest": "sha256:3973f8ec737e82a4dc206d72039db24c97b5e45afdc4c69651209ee1bdc6c684",
+        "adds": [
+          "3.1"
+        ],
+        "retires": []
+      }
+    },
+    {
+      "line": 4,
+      "event": {
+        "event": "accept",
+        "adr": 4,
+        "date": "2026-01-05",
+        "digest": "sha256:e983a02cb490315929691c54b525757d53470b37b8705ae8c1fe7eb42af967f0",
+        "adds": [
+          "4.1",
+          "4.2"
+        ],
+        "retires": []
+      }
+    },
+    {
+      "line": 5,
+      "event": {
+        "event": "accept",
+        "adr": 5,
+        "date": "2026-01-06",
+        "digest": "sha256:42b45141b47b517347cadfc3478a1374614787dcb88ee6c46c38e27bef4222b0",
+        "adds": [
+          "5.1",
+          "5.2",
+          "5.3"
+        ],
+        "retires": []
+      }
+    },
+    {
+      "line": 6,
+      "event": {
+        "event": "accept",
+        "adr": 6,
+        "date": "2026-01-07",
+        "digest": "sha256:51e994e31f64799920049a2a92ab59dfc2c5099cdfaacf27d3a74e09f578cf1d",
+        "adds": [
+          "6.1",
+          "6.2",
+          "6.3"
+        ],
+        "retires": []
+      }
+    },
+    {
+      "line": 7,
+      "event": {
+        "event": "accept",
+        "adr": 7,
+        "date": "2026-01-08",
+        "digest": "sha256:dfa5a4b4e7dba9ee8e7a6b509bc6146835474da920444057f251049623217afa",
+        "adds": [
+          "7.1"
+        ],
+        "retires": [
+          "3.1"
+        ]
+      }
+    },
+    {
+      "line": 8,
+      "event": {
+        "event": "accept",
+        "adr": 8,
+        "date": "2026-01-09",
+        "digest": "sha256:138bacea919a31528117ede8b5e4e2f2568cc7daf9a9b97bf0db9789d8c997f2",
+        "adds": [
+          "8.1"
+        ],
+        "retires": [
+          "1.2"
+        ]
+      }
+    },
+    {
+      "line": 9,
+      "event": {
+        "event": "accept",
+        "adr": 9,
+        "date": "2026-01-10",
+        "digest": "sha256:b3e234ac570033203ce9e009f551fb0889cfefc27cb2af11edd85fa6cb1492c6",
+        "adds": [
+          "9.1"
+        ],
+        "retires": [
+          "8.1"
+        ]
+      }
+    }
+  ],
+  "milestones": [],
+  "in_force": [
+    {
+      "id": "1.1",
+      "text": "`spoold` MUST accept a job only through the `submit` call.",
+      "adr": 1,
+      "area": "Queue"
+    },
+    {
+      "id": "2.1",
+      "text": "`spoold` MUST name each printer by its `queue_name`.",
+      "adr": 2,
+      "area": "Devices"
+    },
+    {
+      "id": "2.2",
+      "text": "`spoold` MUST refuse a printer name that holds a space.",
+      "adr": 2,
+      "area": "Devices"
+    },
+    {
+      "id": "4.1",
+      "text": "`spoold` MUST serve `Diag.Dump` only on the Unix socket `admin.sock`.",
+      "adr": 4,
+      "area": "Transport"
+    },
+    {
+      "id": "4.2",
+      "text": "`spoold` MUST refuse a peer whose UID is not in `admin_uids` with `not_admin`.",
+      "adr": 4,
+      "area": "Transport"
+    },
+    {
+      "id": "5.1",
+      "text": "`spoold` MUST retry a failed job at most three times.",
+      "adr": 5,
+      "area": "Queue"
+    },
+    {
+      "id": "5.2",
+      "text": "`spoold` MUST wait `retry_wait` seconds between two tries.",
+      "adr": 5,
+      "area": "Queue"
+    },
+    {
+      "id": "5.3",
+      "text": "`spoold` MUST mark a job `failed` after its last try.",
+      "adr": 5,
+      "area": "Queue"
+    },
+    {
+      "id": "6.1",
+      "text": "`spoold` MUST read its settings from `spoold.toml` alone.",
+      "adr": 6,
+      "area": "Build"
+    },
+    {
+      "id": "6.2",
+      "text": "`spoold` MUST refuse to start on a key it does not know.",
+      "adr": 6,
+      "area": "Build"
+    },
+    {
+      "id": "6.3",
+      "text": "`spoold check` MUST print each setting with its source.",
+      "adr": 6,
+      "area": "Build"
+    },
+    {
+      "id": "7.1",
+      "text": "`spoold` MUST log each job's owner and size.",
+      "adr": 7,
+      "area": "Queue"
+    },
+    {
+      "id": "9.1",
+      "text": "`spoold` MUST refuse a job larger than `job_max_bytes` with `too_large`, naming the limit.",
+      "adr": 9,
+      "area": "Queue"
+    }
+  ],
+  "removed": [
+    {
+      "id": "1.2",
+      "how": "rewords",
+      "by": 8,
+      "into": [
+        "8.1"
+      ]
+    },
+    {
+      "id": "3.1",
+      "how": "rewords",
+      "by": 7,
+      "into": [
+        "7.1"
+      ]
+    },
+    {
+      "id": "8.1",
+      "how": "rewords",
+      "by": 9,
+      "into": [
+        "9.1"
+      ]
+    }
+  ]
+}

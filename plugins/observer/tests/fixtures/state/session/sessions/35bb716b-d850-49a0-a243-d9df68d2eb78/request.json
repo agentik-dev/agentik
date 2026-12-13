@@ -1,0 +1,7 @@
+{
+  "cwd": "/opt/work/beacon",
+  "profile": "orchestrator-opus",
+  "transcript_path": "/opt/work/.claude/projects/-opt-work-beacon/35bb716b-d850-49a0-a243-d9df68d2eb78.jsonl",
+  "model": "claude-opus-5-5",
+  "model_source": "payload"
+}

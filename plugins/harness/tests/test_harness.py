@@ -1,0 +1,1381 @@
+"""Comprehensive unit tests for `agentik-harness` (Python 3.9+ stdlib)."""
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from agentik_harness import VERSION
+from agentik_harness.band import (
+    bucket_for_model,
+    classify_band,
+    collect_band_snapshot,
+    format_band_markdown,
+    normalize_auggie_usage,
+    read_auggie_usage,
+    read_meter,
+    state_dir,
+)
+from agentik_harness.cli import main as cli_main
+from agentik_harness.decisions_bridge import sync_agents_md
+from agentik_harness.hooks import handle_auggie_hook_event, handle_hook_event
+from agentik_harness.statusline import detect_statusline_host, render_statusline
+from agentik_harness.sync import sync_targets
+from agentik_harness.vocabulary import check_files, check_text, load_vocabulary_spec
+from agentik_harness.yaml_lite import load_merged_preferences, parse_yaml
+
+
+SAMPLE_USAGE = {
+    "command": {
+        "data": {
+            "groups": [
+                {
+                    "id": "gemini-5h",
+                    "remaining_fraction": 0.80,
+                    "reset_time": "2026-12-06T06:00:00Z",
+                },
+                {
+                    "id": "gemini-weekly",
+                    "remaining_fraction": 0.78,
+                    "reset_time": "2026-12-10T06:00:00Z",
+                },
+            ]
+        }
+    }
+}
+
+SAMPLE_VOCAB = """\
+version: 1
+domain: "cluster lifecycle"
+rules:
+  no_bare_row_codes_to_owner: true
+  no_em_dash: true
+preferred:
+  - term: "release slice"
+    instead_of: ["dropzone"]
+    severity: error
+retired:
+  - phrase: "window"
+    severity: error
+    exceptions: ["usage window", "context window"]
+    fix: "retired metaphor; name the concrete phase"
+  - phrase: "source"
+    severity: error
+    scopes: ["docs/chores/*.md"]
+    fix: "state the repository path directly"
+"""
+
+
+class HarnessBase(unittest.TestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.mkdtemp(prefix="agentik-harness-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = os.path.join(self.tmp, "home")
+        self.config = os.path.join(self.tmp, "config")
+        self.state = os.path.join(self.tmp, "state")
+        self.plugin_dir = os.path.join(self.home, ".gemini", "config", "plugins", "agentik-agy")
+        for d in (self.home, self.config, self.state):
+            os.makedirs(d)
+        self.env = {
+            "HOME": self.home,
+            "XDG_CONFIG_HOME": self.config,
+            "XDG_STATE_HOME": self.state,
+            "AGENTIK_AGY_PLUGIN_DIR": self.plugin_dir,
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        }
+        patcher = mock.patch.dict(os.environ, self.env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.repo = os.path.join(self.tmp, "workspace", "sample-repo")
+        os.makedirs(self.repo)
+        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        subprocess.run(["git", "-C", self.repo, "init", "-q"], env=git_env, check=True)
+
+    def write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        rc = cli_main(list(argv), out=out, err=err)
+        return rc, out.getvalue(), err.getvalue()
+
+
+class YamlAndLayersTest(HarnessBase):
+
+    def test_yaml_parser_handles_nested_maps_lists_and_blocks(self):
+        raw = """\
+version: 1
+context:
+  ceiling_tokens: 350000
+  avoid_compaction: true
+command_guards:
+  - deny_pattern: "ssh prod-box"
+    reason: >-
+      Never SSH directly
+      to the live box.
+"""
+        parsed = parse_yaml(raw)
+        self.assertEqual(parsed["version"], 1)
+        self.assertEqual(parsed["context"]["ceiling_tokens"], 350000)
+        self.assertIs(parsed["context"]["avoid_compaction"], True)
+        self.assertEqual(len(parsed["command_guards"]), 1)
+        self.assertEqual(
+            parsed["command_guards"][0]["reason"], "Never SSH directly to the live box."
+        )
+
+    def test_layered_preferences_merge_order(self):
+        self.write(
+            os.path.join(self.config, "agentik", "preferences.yaml"),
+            "context:\n  ceiling_tokens: 320000\nalignment:\n  cutoff_severity: S3\n",
+        )
+        self.write(
+            os.path.join(self.repo, ".agentik", "config.yaml"),
+            "alignment:\n  cutoff_severity: S2\n",
+        )
+        self.write(
+            os.path.join(self.repo, ".agentik", "config.local.yaml"),
+            "context:\n  ceiling_tokens: 350000\n",
+        )
+        merged, layers = load_merged_preferences(cwd=self.repo)
+        self.assertEqual(merged["context"]["ceiling_tokens"], 350000)
+        self.assertEqual(merged["alignment"]["cutoff_severity"], "S2")
+        present = [ly["name"] for ly in layers if ly["present"]]
+        self.assertEqual(present, ["default", "user", "repo", "local"])
+
+
+class BandAndMeterTest(HarnessBase):
+
+    def test_steady_paced_conserve_and_reserve_transitions(self):
+        now_ep = 1796518800.0  # 2026-12-06T01:00:00Z
+        steady = classify_band(SAMPLE_USAGE, now=now_ep)
+        self.assertEqual(steady["band"], "steady")
+        self.assertEqual(steady["build_model"], "flash")
+        self.assertEqual(steady["design_model"], "pro")
+
+        paced_usage = json.loads(json.dumps(SAMPLE_USAGE))
+        paced_usage["command"]["data"]["groups"][0]["remaining_fraction"] = 0.25  # 75% used
+        paced = classify_band(paced_usage, now=now_ep)
+        self.assertEqual(paced["band"], "paced")
+        self.assertEqual(paced["build_model"], "flash_lite")
+        self.assertEqual(paced["cooldown_seconds"], 90)
+
+        conserve_usage = json.loads(json.dumps(SAMPLE_USAGE))
+        conserve_usage["command"]["data"]["groups"][0]["remaining_fraction"] = 0.14  # 86% used
+        conserve = classify_band(conserve_usage, now=now_ep)
+        self.assertEqual(conserve["band"], "conserve")
+        self.assertIs(conserve["routine_only"], True)
+
+        reserve_usage = json.loads(json.dumps(SAMPLE_USAGE))
+        reserve_usage["command"]["data"]["groups"][0]["remaining_fraction"] = 0.05  # 95% used
+        reserve = classify_band(reserve_usage, now=now_ep)
+        self.assertEqual(reserve["band"], "reserve")
+        self.assertEqual(reserve["max_workers"], 0)
+        self.assertGreater(reserve["sleep_seconds"], 18000)
+
+    def test_live_nested_buckets_schema_parses_cleanly(self):
+        nested = {
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "remaining_fraction": 0.97,
+                                    "reset_time": "2026-12-13T01:47:36Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "remaining_fraction": 0.90,
+                                    "reset_time": "2026-12-06T06:47:36Z",
+                                },
+                            ],
+                        }
+                    ]
+                }
+            }
+        }
+        res = classify_band(nested, now=1796533200.0)
+        self.assertTrue(res["source_available"])
+        self.assertEqual(res["band"], "steady")
+        self.assertAlmostEqual(res["used_5h"], 0.10, places=2)
+        self.assertAlmostEqual(res["used_7d"], 0.03, places=2)
+
+    def test_context_meter_marks_ok_checkpoint_and_respawn(self):
+        tpath = os.path.join(self.tmp, "transcript.jsonl")
+        self.write(tpath, "x" * (42 * 4200))  # ~42k tokens
+        os.environ["AGENTIK_AGY_USAGE_JSON"] = json.dumps(SAMPLE_USAGE)
+
+        snap_ok = collect_band_snapshot(
+            cwd=self.repo, conversation_id="conv-1", transcript_path=tpath
+        )
+        self.assertEqual(snap_ok["context"]["mark"], "OK")
+        banner = format_band_markdown(snap_ok)
+        self.assertIn("band `steady`", banner)
+        self.assertNotIn("\u2014", banner)
+
+        self.write(tpath, "x" * int(290000 * 4.2))
+        snap_cp = collect_band_snapshot(
+            cwd=self.repo, conversation_id="conv-1", transcript_path=tpath
+        )
+        self.assertEqual(snap_cp["context"]["mark"], "CHECKPOINT")
+
+        self.write(tpath, "x" * int(325000 * 4.2))
+        snap_rs = collect_band_snapshot(
+            cwd=self.repo, conversation_id="conv-1", transcript_path=tpath
+        )
+        self.assertEqual(snap_rs["context"]["mark"], "RESPAWN")
+
+    def test_claude_3p_and_gemini_bucket_routing_and_cli_model_flag(self):
+        self.assertEqual(bucket_for_model("Claude Opus 5.5 (Medium)"), "claude")
+        self.assertEqual(bucket_for_model("claude-opus-5-5-high"), "claude")
+        self.assertEqual(
+            bucket_for_model({"id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5"}),
+            "claude",
+        )
+        self.assertEqual(bucket_for_model("gpt-4o"), "claude")
+        self.assertEqual(bucket_for_model("o3-mini"), "claude")
+        self.assertEqual(bucket_for_model("o1"), "claude")
+        self.assertEqual(bucket_for_model("gemini-4-carbon-high"), "gemini")
+        self.assertEqual(bucket_for_model("Gemini 4 Carbon (High)"), "gemini")
+        self.assertEqual(bucket_for_model("pro"), "gemini")
+        self.assertEqual(bucket_for_model("repo1"), "gemini")
+        self.assertEqual(bucket_for_model(None), "gemini")
+
+        now_ep = 1796533200.0
+        dual_usage = {
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-5h",
+                                    "remaining_fraction": 0.0,
+                                    "reset_time": "2026-12-06T09:00:00Z",
+                                },
+                                {
+                                    "id": "gemini-weekly",
+                                    "remaining_fraction": 0.0,
+                                    "reset_time": "2026-12-13T01:00:00Z",
+                                },
+                            ],
+                        },
+                        {
+                            "name": "Claude & GPT",
+                            "buckets": [
+                                {
+                                    "id": "3p-5h",
+                                    "remaining_fraction": 0.80,
+                                    "reset_time": "2026-12-06T08:00:00Z",
+                                },
+                                {
+                                    "id": "3p-weekly",
+                                    "remaining_fraction": 0.82,
+                                    "reset_time": "2026-12-12T01:00:00Z",
+                                },
+                            ],
+                        },
+                    ]
+                }
+            }
+        }
+        claude_res = classify_band(dual_usage, now=now_ep, model="Claude Opus 5.5 (Medium)")
+        self.assertEqual(claude_res["bucket"], "claude")
+        self.assertEqual(claude_res["band"], "steady")
+        self.assertAlmostEqual(claude_res["used_5h"], 0.20, places=2)
+        self.assertAlmostEqual(claude_res["used_7d"], 0.18, places=2)
+        self.assertEqual(claude_res["buckets"]["gemini"]["band"], "reserve")
+        self.assertEqual(claude_res["buckets"]["claude"]["band"], "steady")
+
+        gemini_res = classify_band(dual_usage, now=now_ep, model="Gemini 4 Carbon (High)")
+        self.assertEqual(gemini_res["bucket"], "gemini")
+        self.assertEqual(gemini_res["band"], "reserve")
+        self.assertEqual(gemini_res["max_workers"], 0)
+
+        # Reverse exhaustion: 3p exhausted while Gemini is steady
+        reverse_usage = json.loads(json.dumps(dual_usage))
+        reverse_usage["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = 0.90
+        reverse_usage["command"]["data"]["groups"][0]["buckets"][1]["remaining_fraction"] = 0.92
+        reverse_usage["command"]["data"]["groups"][1]["buckets"][0]["remaining_fraction"] = 0.04
+        self.assertEqual(
+            classify_band(reverse_usage, now=now_ep, model="claude-opus-5-5-high")["band"],
+            "reserve",
+        )
+        self.assertEqual(
+            classify_band(reverse_usage, now=now_ep, model="gemini-4-carbon-high")["band"],
+            "steady",
+        )
+
+        # CLI `band --model` and dual-bucket markdown banner
+        os.environ["AGENTIK_AGY_USAGE_JSON"] = json.dumps(dual_usage)
+        rc_c, out_c, err_c = self.run_cli(
+            "band", "--repo", self.repo, "--model", "claude-opus-5-5-high", "--json"
+        )
+        self.assertEqual(rc_c, 0, err_c)
+        snap_c = json.loads(out_c)
+        self.assertEqual(snap_c["band"]["bucket"], "claude")
+        self.assertEqual(snap_c["band"]["band"], "steady")
+        md_c = format_band_markdown(snap_c)
+        self.assertIn("band `steady` (claude 5h 20% wk 18% · gemini 5h 100% wk 100%", md_c)
+        self.assertNotIn("\u2014", md_c)
+
+        rc_g, out_g, err_g = self.run_cli(
+            "band", "--repo", self.repo, "--model", "gemini-4-carbon-high", "--json"
+        )
+        self.assertEqual(rc_g, 0, err_g)
+        self.assertEqual(json.loads(out_g)["band"]["band"], "reserve")
+
+
+class VocabularyScannerTest(HarnessBase):
+
+    def setUp(self):
+        super().setUp()
+        self.vpath = os.path.join(self.repo, ".agentik", "vocabulary.yaml")
+        self.write(self.vpath, SAMPLE_VOCAB)
+        self.spec = load_vocabulary_spec(self.vpath)
+
+    def test_catches_retired_preferred_em_dash_and_bare_row_codes(self):
+        bad = "Hold the drain window in the dropzone for p8c \u2014 now.\n"
+        hits = check_text(bad, self.spec, rel_path="OPEN-QUESTIONS.md", owner_facing=True)
+        kinds = {h["kind"] for h in hits}
+        self.assertEqual(kinds, {"retired", "preferred", "bare_row_code", "em_dash"})
+
+    def test_respects_exceptions_scopes_and_backticks(self):
+        clean = "Keep the 350k context window for `p8c` on k8s and p2p.\n"
+        hits = check_text(clean, self.spec, rel_path="OPEN-QUESTIONS.md", owner_facing=True)
+        self.assertEqual(hits, [])
+
+        # Scoped rule (`source` under `docs/chores/*.md` only).
+        unscoped = os.path.join(self.repo, "docs", "notes.md")
+        scoped = os.path.join(self.repo, "docs", "chores", "cleanup.md")
+        self.write(unscoped, "Read the source file.\n")
+        self.write(scoped, "Read the source file.\n")
+        rep_ok = check_files([unscoped], repo=self.repo)
+        self.assertTrue(rep_ok["ok"])
+        rep_bad = check_files([scoped], repo=self.repo)
+        self.assertFalse(rep_bad["ok"])
+        self.assertEqual(rep_bad["errors"], 1)
+
+    def test_no_auto_vocab_env_vars_disable_discovery(self):
+        scoped = os.path.join(self.repo, "docs", "chores", "cleanup.md")
+        self.write(scoped, "Read the source file.\n")
+        for var in ("AGENTIK_NO_AUTO_VOCAB", "RESPEAK_NO_AUTO_VOCAB"):
+            with mock.patch.dict(os.environ, {var: "1"}):
+                rep = check_files([scoped], repo=self.repo)
+                self.assertTrue(rep["ok"], var)
+                self.assertIsNone(rep["vocabulary"], var)
+                # Explicit --vocabulary still works even when auto-discovery is disabled
+                rep_exp = check_files([scoped], repo=self.repo, vocab_file=self.vpath)
+                self.assertFalse(rep_exp["ok"], var)
+
+
+class HooksContractTest(HarnessBase):
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIK_AGY_USAGE_JSON"] = json.dumps(SAMPLE_USAGE)
+        self.write(os.path.join(self.repo, ".agentik", "vocabulary.yaml"), SAMPLE_VOCAB)
+        self.write(
+            os.path.join(self.repo, ".agentik", "config.yaml"),
+            'command_guards:\n  - deny_pattern: "\\\\bssh\\\\s+live-nas\\\\b"\n'
+            '    reason: "Live NAS denies direct SSH."\n',
+        )
+        self.write(os.path.join(self.repo, ".claude", "edit-gates"), "DECISIONS.md\nAGENTS.md\n")
+
+    def test_pre_invocation_emits_zero_token_banner_in_steady_ok(self):
+        resp = handle_hook_event(
+            "PreInvocation",
+            {"conversationId": "c1", "cwd": self.repo},
+        )
+        step = resp["injectSteps"][0]["systemMessage"]
+        self.assertEqual(step["systemMessage"], "")
+        self.assertIn("**Agentik**", step["metadata"]["user_markdown"])
+
+    def test_pre_tool_use_denies_gated_file_with_exit_zero_json(self):
+        resp = handle_hook_event(
+            "PreToolUse",
+            {
+                "cwd": self.repo,
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {"Path": os.path.join(self.repo, "AGENTS.md")},
+                },
+            },
+        )
+        self.assertEqual(resp["decision"], "deny")
+        self.assertIn("AGENTS.md", resp["reason"])
+
+    def test_pre_tool_use_denies_ask_question_with_retired_word_or_em_dash(self):
+        resp = handle_hook_event(
+            "PreToolUse",
+            {
+                "cwd": self.repo,
+                "toolCall": {
+                    "name": "ask_question",
+                    "args": {
+                        "questions": [
+                            {
+                                "question": "Keep the drain window open?",
+                                "options": ["(Recommended) Yes: Keeps it", "No: Drops it"],
+                            }
+                        ]
+                    },
+                },
+            },
+        )
+        self.assertEqual(resp["decision"], "deny")
+        self.assertIn("window", resp["reason"])
+
+    def test_pre_tool_use_enforces_command_guards(self):
+        denied = handle_hook_event(
+            "PreToolUse",
+            {
+                "cwd": self.repo,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "ssh live-nas uname -a"}},
+            },
+        )
+        self.assertEqual(denied["decision"], "deny")
+        self.assertIn("Live NAS", denied["reason"])
+
+        allowed = handle_hook_event(
+            "PreToolUse",
+            {
+                "cwd": self.repo,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+            },
+        )
+        self.assertEqual(allowed["decision"], "allow")
+
+    def test_stop_hook_prevents_continuation_loops(self):
+        resp = handle_hook_event("Stop", {"continuationActive": True, "cwd": self.repo})
+        self.assertEqual(resp, {"decision": "stop"})
+
+    def test_pre_invocation_routes_claude_session_to_3p_bucket_from_meter_or_payload(self):
+        dual_usage = {
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini",
+                            "buckets": [
+                                {"id": "gemini-5h", "remaining_fraction": 0.0, "reset_time": "2026-12-06T09:00:00Z"},
+                                {"id": "gemini-weekly", "remaining_fraction": 0.0, "reset_time": "2026-12-13T01:00:00Z"},
+                            ],
+                        },
+                        {
+                            "name": "3P",
+                            "buckets": [
+                                {"id": "3p-5h", "remaining_fraction": 0.85, "reset_time": "2026-12-06T08:00:00Z"},
+                                {"id": "3p-weekly", "remaining_fraction": 0.75, "reset_time": "2026-12-12T01:00:00Z"},
+                            ],
+                        },
+                    ]
+                }
+            }
+        }
+        os.environ["AGENTIK_AGY_USAGE_JSON"] = json.dumps(dual_usage)
+        # Seed statusline telemetry with Claude model on `conv-claude-1`
+        render_statusline(
+            {
+                "cwd": self.repo,
+                "conversation_id": "conv-claude-1",
+                "conversation_title": "Claude Swarm Worker",
+                "model": {"id": "claude-opus-5-5-medium", "display_name": "Claude Opus 5.5 (Medium)"},
+                "context_window": {"current_usage": {"input_tokens": 40000}},
+                "agent_state": "working",
+            },
+            color=False,
+        )
+        tpath = os.path.join(self.tmp, "claude_turn.jsonl")
+        self.write(
+            tpath,
+            '{"step_index":1,"type":"PLANNER_RESPONSE","input_tokens":45000,"cache_read_tokens":5000,"output_tokens":1000}\n',
+        )
+        # Hook payload without explicit model reads `Claude Opus 5.5 (Medium)` from meter.json
+        resp = handle_hook_event(
+            "PreInvocation",
+            {"conversationId": "conv-claude-1", "cwd": self.repo, "transcriptPath": tpath},
+        )
+        step = resp["injectSteps"][0]["systemMessage"]
+        self.assertEqual(step["systemMessage"], "")
+        self.assertIn("band `steady` (claude 5h 15% wk 25%", step["metadata"]["user_markdown"])
+        meter = read_meter("conv-claude-1")
+        self.assertEqual(meter["quota_bucket"], "claude")
+        self.assertEqual(meter["conversation_title"], "Claude Swarm Worker")
+
+
+class SyncDualRenderAndPlugTest(HarnessBase):
+
+    def setUp(self):
+        super().setUp()
+        self.write(os.path.join(self.repo, "DECISIONS.md"), "# Decisions\n\n## In force\n")
+        self.write(
+            os.path.join(self.repo, "CLAUDE.md"),
+            "# Contract\n\n<!-- BEGIN GENERATED: decisions -->\n"
+            "Generated from `DECISIONS.md` by `agentik decisions render`; edit the ledger and rerun it, never this block.\n\n"
+            "- 1 Test rule (Build)\n"
+            "<!-- END GENERATED: decisions -->\n",
+        )
+        self.write(
+            os.path.join(self.repo, "OPEN-QUESTIONS.md"),
+            "# Decisions for the owner\n\n"
+            "## 4. Choose cache ttl\n\n"
+            "**Where things stand.** Usage polling runs locally.\n\n"
+            "**The choice.** Poll every 180 seconds?\n\n"
+            "**What each answer sets in motion.**\n\n"
+            "- **Keep 180s (Recommended).** Fast hook reads.\n"
+            "- **Use 60s.** Fresher window numbers.\n\n"
+            "**Recommendation.** Keep 180 seconds.\n\n"
+            "**Your answer:**\n",
+        )
+
+    def test_sync_writes_agy_plugin_auggie_rules_and_dual_agents_md(self):
+        rc, out, err = self.run_cli("sync", "--host", "all", self.repo)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.isfile(os.path.join(self.plugin_dir, "plugin.json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.plugin_dir, "hooks.json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.plugin_dir, "rules", "AGENTS.md")))
+        cli_ux_path = os.path.join(self.plugin_dir, "skills", "cli-ux", "SKILL.md")
+        self.assertTrue(os.path.isfile(cli_ux_path))
+        with open(cli_ux_path, encoding="utf-8") as fh:
+            cli_ux_text = fh.read()
+        self.assertIn("github.com/agentik-dev/cli-base", cli_ux_text)
+        self.assertNotIn("\u2014", cli_ux_text)
+        with open(os.path.join(self.plugin_dir, "rules", "AGENTS.md"), encoding="utf-8") as fh:
+            agy_rules_text = fh.read()
+        self.assertIn("cli-ux", agy_rules_text)
+        self.assertIn("One Designer/Coordinator per project tree", agy_rules_text)
+        self.assertIn("3,000", agy_rules_text)
+        self.assertIn("since=<last_seen_seq>", agy_rules_text)
+        self.assertIn("agentik harness session", agy_rules_text)
+        self.assertNotIn("agentik harness agy", agy_rules_text)
+        self.assertNotIn("\u2014", agy_rules_text)
+        for sk in ("cli-ux", "decisions", "respeak", "session", "unattended"):
+            sk_path = os.path.join(self.plugin_dir, "skills", sk, "SKILL.md")
+            with open(sk_path, encoding="utf-8") as fh:
+                sk_text = fh.read()
+            self.assertNotIn("\u2014", sk_text, sk)
+            self.assertNotIn("agentik harness agy", sk_text, sk)
+            fm = parse_yaml(sk_text.split("---", 2)[1])
+            self.assertLessEqual(len(str(fm["description"])), 200, sk)
+        with open(os.path.join(self.plugin_dir, "skills", "session", "SKILL.md"), encoding="utf-8") as fh:
+            sess_sk = fh.read()
+        self.assertIn("defaults.host", sess_sk)
+        self.assertIn("250", sess_sk)
+        with open(os.path.join(self.plugin_dir, "skills", "unattended", "SKILL.md"), encoding="utf-8") as fh:
+            unatt_sk = fh.read()
+        self.assertIn("since=<last_seen_seq>", unatt_sk)
+        self.assertIn("3,000", unatt_sk)
+        self.assertTrue(
+            os.path.isfile(
+                os.path.join(self.plugin_dir, "skills", "unattended", "scripts", "orchestrate.py")
+            )
+        )
+        auggie_rule_path = os.path.join(self.repo, ".augment", "rules", "agentik.md")
+        self.assertTrue(os.path.isfile(auggie_rule_path))
+        with open(auggie_rule_path, encoding="utf-8") as fh:
+            auggie_rule_text = fh.read()
+        self.assertLess(len(auggie_rule_text.encode("utf-8")), 2048)
+        self.assertIn("cli-base", auggie_rule_text)
+        self.assertNotIn("\u2014", auggie_rule_text)
+        agents_path = os.path.join(self.repo, "AGENTS.md")
+        self.assertTrue(os.path.isfile(agents_path))
+        with open(agents_path, encoding="utf-8") as fh:
+            agents_text = fh.read()
+        self.assertIn("agentik decisions render --into AGENTS.md", agents_text)
+        self.assertNotIn("\u2014", agents_text)
+
+    def test_ask_format_agy_standalone_bridge(self):
+        rc, out, err = self.run_cli("ask", "--repo", self.repo, "--format", "agy")
+        self.assertEqual(rc, 0, err)
+        batches = json.loads(out)
+        self.assertEqual(len(batches), 1)
+        q = batches[0]["questions"][0]
+        self.assertTrue(q["question"].startswith("[Decision 4: Choose cache ttl]"))
+        self.assertTrue(q["options"][0].startswith("(Recommended) Keep 180s:"))
+        self.assertIs(q["is_multi_select"], False)
+
+    def test_plug_describe_config_doctor_and_respawn_dry_run(self):
+        rc_d, out_d, err_d = self.run_cli("describe", "--json")
+        self.assertEqual(rc_d, 0, err_d)
+        desc = json.loads(out_d)
+        self.assertEqual(desc["schema"], "agentik.describe/1")
+        self.assertEqual(desc["tool"], "harness")
+        self.assertEqual(desc["version"], VERSION)
+
+        rc_c, out_c, err_c = self.run_cli("describe", "config", "--json")
+        self.assertEqual(rc_c, 0, err_c)
+        cfg = json.loads(out_c)
+        self.assertEqual(cfg["schema"], "agentik.config/1")
+
+        # The system folders alone: no sibling tool's command is found, so no sibling doctor
+        # reports on this temp home with whatever interpreter its launcher finds.
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}):
+            rc_doc, out_doc, err_doc = self.run_cli("doctor", "--json")
+        self.assertEqual(rc_doc, 0, err_doc)
+        doc = json.loads(out_doc)
+        self.assertEqual(doc["schema"], "agentik.doctor/1")
+        self.assertEqual(doc["failed"], 0)
+        self.assertEqual([g["name"] for g in doc["tools"]], ["harness"])
+
+        charter = os.path.join(self.repo, "charter.md")
+        self.write(charter, "# Sitting\n")
+        rc_r, out_r, err_r = self.run_cli("respawn", "--charter", charter, "--dry-run")
+        self.assertEqual(rc_r, 0, err_r)
+        resp = json.loads(out_r)
+        self.assertTrue(resp["dry_run"])
+        self.assertEqual(resp["request"]["model"], "pro")
+
+    def test_spawn_dry_run_and_project_inheritance(self):
+        pfile = os.path.join(self.tmp, "brief.txt")
+        self.write(pfile, "Survey the workspace read-only.\n")
+        os.environ["ANTIGRAVITY_PROJECT_ID"] = "default-cli-project"
+        rc_s, out_s, err_s = self.run_cli(
+            "spawn",
+            "--prompt-file",
+            pfile,
+            "--title",
+            "Read-only orientation",
+            "--tag",
+            "agentik",
+            "--tag",
+            "survey",
+            "--dry-run",
+        )
+        self.assertEqual(rc_s, 0, err_s)
+        sp = json.loads(out_s)
+        self.assertTrue(sp["dry_run"])
+        self.assertEqual(sp["request"]["projectId"], "default-cli-project")
+        self.assertEqual(sp["request"]["tags"], ["agentik", "survey"])
+        self.assertEqual(
+            sp["request"]["prompt"], [{"text": "Survey the workspace read-only.\n"}]
+        )
+
+    def test_statusline_renders_bar_persists_telemetry_and_exact_tokens(self):
+        tpath = os.path.join(self.tmp, "exact_transcript.jsonl")
+        self.write(
+            tpath,
+            '{"step_index":1,"type":"PLANNER_RESPONSE","input_tokens":50000,"cache_read_tokens":12000,"output_tokens":1000}\n',
+        )
+        os.environ["AGENTIK_AGY_USAGE_JSON"] = json.dumps(SAMPLE_USAGE)
+        snap = collect_band_snapshot(
+            cwd=self.repo, conversation_id="conv-exact", transcript_path=tpath
+        )
+        self.assertEqual(snap["context"]["estimated_tokens"], 63000)
+
+        payload = {
+            "cwd": self.repo,
+            "conversation_id": "conv-status-1",
+            "conversation_title": "Test Status",
+            "model": {"id": "gemini-4-carbon-high", "display_name": "Gemini 4 Carbon (High)"},
+            "context_window": {
+                "current_usage": {
+                    "input_tokens": 70000,
+                    "cache_read_input_tokens": 15000,
+                    "output_tokens": 2000,
+                }
+            },
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0.88, "reset_time": "2026-12-06T09:00:00Z"},
+                "gemini-weekly": {"remaining_fraction": 0.96, "reset_time": "2026-12-13T01:00:00Z"},
+            },
+            "agent_state": "working",
+            "subagents": [{"name": "r1", "status": "running"}],
+            "task_count": 2,
+        }
+        line = render_statusline(payload, color=False, now=1796533200.0)
+        self.assertIn("Agentik", line)
+        self.assertIn("sample-repo", line)
+        self.assertIn("BUSY", line)
+        self.assertIn("87k/350k", line)
+        self.assertIn("steady (5h 12% · wk 4%", line)
+        self.assertIn("helpers 1/2", line)
+        self.assertIn("decisions 1 open", line)
+        self.assertNotIn("\u2014", line)
+
+    def test_sync_agents_md_updates_hygiene_allow_idempotently(self):
+        allow_path = os.path.join(self.repo, ".hygiene-allow")
+        initial = (
+            "# allowlist\n"
+            "LICENSE: person\n"
+            "CLAUDE.md: sibling  # rendered contract\n"
+            "DECISIONS.md: sibling\n"
+        )
+        self.write(allow_path, initial)
+
+        chk = sync_agents_md(self.repo, check_only=True)
+        self.assertFalse(chk["ok"])
+        dry = sync_agents_md(self.repo, dry_run=True)
+        self.assertTrue(dry["ok"])
+        with open(allow_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), initial)
+
+        res = sync_agents_md(self.repo)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["hygiene_allow_added"])
+        with open(allow_path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        idx = lines.index("CLAUDE.md: sibling  # rendered contract")
+        self.assertEqual(lines[idx + 1], "AGENTS.md: sibling")
+
+        res_again = sync_agents_md(self.repo)
+        self.assertTrue(res_again["ok"])
+        self.assertFalse(res_again["hygiene_allow_added"])
+        with open(allow_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read().count("AGENTS.md: sibling"), 1)
+
+    def test_statusline_caches_quota_for_band_and_hooks_without_subprocess(self):
+        os.environ.pop("AGENTIK_AGY_USAGE_JSON", None)
+        payload = {
+            "cwd": self.repo,
+            "conversation_id": "conv-cache-1",
+            "model": {"id": "gemini-4-carbon-high", "display_name": "Gemini 4 Carbon (High)"},
+            "context_window": {"current_usage": {"input_tokens": 12000}},
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0.88, "reset_time": "2026-12-06T09:00:00Z"},
+                "gemini-weekly": {"remaining_fraction": 0.96, "reset_time": "2026-12-13T01:00:00Z"},
+            },
+            "agent_state": "idle",
+        }
+        render_statusline(payload, color=False)
+        cache_path = os.path.join(state_dir(), "agy-usage.json")
+        self.assertTrue(os.path.isfile(cache_path))
+        with open(cache_path, encoding="utf-8") as fh:
+            cached = json.load(fh)
+        buckets = cached["command"]["data"]["groups"][0]["buckets"]
+        self.assertEqual({b["id"] for b in buckets}, {"gemini-5h", "gemini-weekly"})
+
+        with mock.patch.dict(os.environ, {"AGENTIK_AUGGIE_BIN": ""}), mock.patch(
+            "agentik_harness.band.subprocess.run",
+            side_effect=AssertionError("unexpected subprocess call"),
+        ):
+            snap = collect_band_snapshot(cwd=self.repo)
+            self.assertEqual(snap["usage_source"], "cache")
+            self.assertEqual(snap["band"]["band"], "steady")
+            self.assertAlmostEqual(snap["band"]["used_5h"], 0.12, places=2)
+            self.assertAlmostEqual(snap["band"]["used_7d"], 0.04, places=2)
+
+            resp = handle_hook_event(
+                "PreInvocation", {"conversationId": "conv-cache-1", "cwd": self.repo}
+            )
+            banner = resp["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+            self.assertIn("5h 12%", banner)
+
+    def test_statusline_dual_bucket_claude_vs_gemini_wide_and_narrow(self):
+        dual_quota = {
+            "gemini-5h": {"remaining_fraction": 0.0, "reset_time": "2026-12-06T09:00:00Z"},
+            "gemini-weekly": {"remaining_fraction": 0.0, "reset_time": "2026-12-13T01:00:00Z"},
+            "3p-5h": {"remaining_fraction": 0.80, "reset_time": "2026-12-06T08:00:00Z"},
+            "3p-weekly": {"remaining_fraction": 0.82, "reset_time": "2026-12-12T01:00:00Z"},
+        }
+        claude_wide = render_statusline(
+            {
+                "cwd": self.repo,
+                "conversation_id": "conv-sl-claude",
+                "model": {"id": "claude-opus-5-5-medium", "display_name": "Claude Opus 5.5 (Medium)"},
+                "context_window": {"current_usage": {"input_tokens": 50000}},
+                "quota": dual_quota,
+                "terminal_width": 150,
+            },
+            color=False,
+            now=1796533200.0,
+        )
+        self.assertIn("steady (claude 5h 20% · wk 18% · gemini wk 100%", claude_wide)
+        meter_c = read_meter("conv-sl-claude")
+        self.assertEqual(meter_c["quota_bucket"], "claude")
+        self.assertEqual(meter_c["band"], "steady")
+
+        claude_narrow = render_statusline(
+            {
+                "cwd": self.repo,
+                "conversation_id": "conv-sl-claude",
+                "model": {"id": "claude-opus-5-5-medium", "display_name": "Claude Opus 5.5 (Medium)"},
+                "context_window": {"current_usage": {"input_tokens": 50000}},
+                "quota": dual_quota,
+                "terminal_width": 120,
+            },
+            color=False,
+            now=1796533200.0,
+        )
+        self.assertIn("steady (claude 5h 20% · wk 18%,", claude_narrow)
+        self.assertNotIn("gemini wk", claude_narrow)
+
+        gemini_wide = render_statusline(
+            {
+                "cwd": self.repo,
+                "conversation_id": "conv-sl-gemini",
+                "model": {"id": "gemini-4-carbon-high", "display_name": "Gemini 4 Carbon (High)"},
+                "context_window": {"current_usage": {"input_tokens": 50000}},
+                "quota": dual_quota,
+                "terminal_width": 150,
+            },
+            color=False,
+            now=1796533200.0,
+        )
+        self.assertIn("reserve (gemini 5h 100% · wk 100% · claude wk 18%", gemini_wide)
+        meter_g = read_meter("conv-sl-gemini")
+        self.assertEqual(meter_g["quota_bucket"], "gemini")
+        self.assertEqual(meter_g["band"], "reserve")
+        self.assertNotIn("\n", claude_wide)
+        self.assertNotIn("\n", gemini_wide)
+
+    def test_statusline_claude_host_from_stdin_and_session_state(self):
+        cstate = os.path.join(self.state, "-".join(("claude", "code", "session")))
+        sdir = os.path.join(cstate, "sessions", "cc-sid-1")
+        adir = os.path.join(cstate, "admission")
+        os.makedirs(sdir, exist_ok=True)
+        os.makedirs(adir, exist_ok=True)
+        self.write(
+            os.path.join(sdir, "meter.json"),
+            json.dumps({
+                "session_id": "cc-sid-1",
+                "context": 176000,
+                "ceilings": {"context": 400000, "turns": 400},
+                "window": 1000000,
+                "zone": "clear",
+                "model": "claude-opus-5-5",
+            }),
+        )
+        self.write(
+            os.path.join(adir, "band.json"),
+            json.dumps({
+                "P": None,
+                "P7": 88.0,
+                "until": "2026-12-11T13:00:00Z",
+                "resetsAt": "2026-12-11T13:00:00Z",
+                "window": "none",
+                "running": 2,
+                "subs": {"cc-sid-1": 2},
+            }),
+        )
+        # Non-waiting observer headline stays hidden so status remains one clean line
+        obs_dir = os.path.join(self.state, "agentik-observer")
+        os.makedirs(obs_dir, exist_ok=True)
+        self.write(
+            os.path.join(obs_dir, "headline.json"),
+            json.dumps({"v": 1, "at": 1796533200.0, "fresh_s": 300, "writer": "watch", "line": "0 sessions", "waits": False}),
+        )
+        os.utime(os.path.join(obs_dir, "headline.json"), (1796533200.0, 1796533200.0))
+
+        payload = {
+            "hook_event_name": "Status",
+            "session_id": "cc-sid-1",
+            "cwd": self.repo,
+            "model": {"id": "claude-opus-5-5", "display_name": "Opus"},
+        }
+        self.assertEqual(detect_statusline_host(payload), "claude")
+        line = render_statusline(payload, color=False, now=1796533200.0)
+        self.assertNotIn("\n", line)
+        self.assertIn("Agentik · sample-repo · READY · Claude Opus 5.5", line)
+        self.assertIn("ctx ████░░░░ 176k/400k (44% OK)", line)
+        self.assertIn("band conserve (wk 88%,", line)
+        self.assertIn("helpers 2", line)
+        self.assertNotIn("obs ", line)
+        # Never writes Claude sessions into agentik-harness/sessions/
+        self.assertFalse(os.path.exists(os.path.join(state_dir(), "sessions", "cc-sid-1")))
+
+        # Native rate_limits + limited.json + waiting observer alert all stay on one line
+        self.write(os.path.join(sdir, "limited.json"), "{}")
+        self.write(
+            os.path.join(obs_dir, "headline.json"),
+            json.dumps({"v": 1, "at": 1796533200.0, "fresh_s": 300, "writer": "watch", "line": "1 waiting on you", "waits": True}),
+        )
+        os.utime(os.path.join(obs_dir, "headline.json"), (1796533200.0, 1796533200.0))
+        rl_line = render_statusline(
+            {
+                "hook_event_name": "Status",
+                "session_id": "cc-sid-1",
+                "cwd": self.repo,
+                "model": {"id": "claude-sonnet-5-5", "display_name": "Sonnet"},
+                "context_window": {
+                    "context_window_size": 1000000,
+                    "current_usage": {"input_tokens": 330000, "output_tokens": 5000},
+                },
+                "rate_limits": {
+                    "five_hour": {"used_percentage": 14, "resets_at": 1796544000},
+                    "seven_day": {"used_percentage": 22, "resets_at": 1796965200},
+                },
+            },
+            color=False,
+            now=1796533200.0,
+        )
+        self.assertNotIn("\n", rl_line)
+        self.assertIn("LIMITED", rl_line)
+        self.assertIn("Claude Sonnet 5.5", rl_line)
+        self.assertIn("335k/400k (84% CHECKPOINT)", rl_line)
+        self.assertIn("band steady (5h 14% · wk 22%, 3h00m)", rl_line)
+        self.assertIn("obs \u23f81", rl_line)
+
+    def test_statusline_auggie_host_and_hooks(self):
+        aug_payload = {
+            "session_id": "aug-1",
+            "cwd": self.repo,
+            "client": "auggie",
+            "model": "Claude Sonnet 4.5",
+            "usage": {"input_tokens": 28000, "output_tokens": 2000},
+            "credits": {"used_usd": 30, "monthly_limit_usd": 200},
+        }
+        self.assertEqual(detect_statusline_host(aug_payload), "auggie")
+        line = render_statusline(aug_payload, color=False, now=1796533200.0)
+        self.assertNotIn("\n", line)
+        self.assertIn("Agentik · sample-repo · READY · Claude Sonnet 4.5", line)
+        self.assertIn("30k/140k (21% OK)", line)
+        self.assertIn("band steady ($30/$200 mo · 15%)", line)
+
+        # Auggie UserPromptSubmit hook emits single-line systemMessage and zero model context at OK
+        resp_ok = handle_auggie_hook_event(
+            "UserPromptSubmit",
+            {"session_id": "aug-1", "cwd": self.repo, "usage": {"total_tokens": 35000}},
+        )
+        self.assertTrue(resp_ok["continue"])
+        self.assertIn("BUSY", resp_ok["systemMessage"])
+        self.assertNotIn("\n", resp_ok["systemMessage"])
+        self.assertNotIn("hookSpecificOutput", resp_ok)
+
+        # Crossing 90% of 140k (126k+) adds RESPAWN additionalContext on UserPromptSubmit
+        resp_rs = handle_auggie_hook_event(
+            "UserPromptSubmit",
+            {"session_id": "aug-1", "cwd": self.repo, "usage": {"total_tokens": 130000}},
+        )
+        self.assertIn("RESPAWN", resp_rs["systemMessage"])
+        self.assertIn("RESPAWN", resp_rs["hookSpecificOutput"]["additionalContext"])
+
+        # Auggie PreToolUse blocks direct edits to gated DECISIONS.md
+        self.write(os.path.join(self.repo, ".claude", "edit-gates"), "DECISIONS.md\n")
+        deny = handle_auggie_hook_event(
+            "PreToolUse",
+            {
+                "cwd": self.repo,
+                "tool_name": "save-file",
+                "tool_input": {"path": os.path.join(self.repo, "DECISIONS.md")},
+            },
+        )
+        self.assertFalse(deny["continue"])
+        self.assertEqual(deny["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_sync_wires_claude_statusline_and_auggie_hooks_idempotently(self):
+        cset = os.path.join(self.tmp, "claude-settings.json")
+        aset = os.path.join(self.tmp, "augment-settings.json")
+        self.write(cset, json.dumps({"model": "opus", "tui": "fullscreen"}))
+        self.write(
+            aset,
+            json.dumps({
+                "statusLine": {"type": "command", "command": "~/.local/bin/agentik-harness statusline --host auggie"},
+                "hooks": {
+                    "PreToolUse": [
+                        {"matcher": "bash", "hooks": [{"type": "command", "command": "/opt/custom/guard.sh"}]}
+                    ]
+                }
+            }),
+        )
+        env = dict(os.environ)
+        env["AGENTIK_CLAUDE_SETTINGS"] = cset
+        env["AGENTIK_AUGGIE_SETTINGS"] = aset
+
+        res_c = sync_targets(host="claude", repos=[self.repo], env=env)
+        self.assertTrue(res_c["ok"])
+        with open(cset, encoding="utf-8") as fh:
+            cdoc = json.load(fh)
+        self.assertEqual(cdoc["model"], "opus")
+        expected_launcher = os.path.join(
+            os.path.abspath(env.get("HOME") or os.path.expanduser("~")),
+            ".local",
+            "bin",
+            "agentik-harness",
+        )
+        self.assertEqual(
+            cdoc["statusLine"],
+            {"type": "command", "command": "%s statusline --host claude" % expected_launcher},
+        )
+        # Second run is fresh; custom non-agentik statusLine is preserved
+        res_c2 = sync_targets(host="claude", repos=[self.repo], env=env)
+        self.assertEqual(res_c2["actions"][0]["status"], "fresh")
+        self.write(cset, json.dumps({"statusLine": {"type": "command", "command": "/opt/other/bar"}}))
+        res_c3 = sync_targets(host="claude", repos=[self.repo], env=env)
+        self.assertEqual(res_c3["actions"][0]["status"], "preserved_custom")
+
+        res_a = sync_targets(host="auggie", repos=[self.repo], env=env)
+        self.assertTrue(res_a["ok"])
+        with open(aset, encoding="utf-8") as fh:
+            adoc = json.load(fh)
+        self.assertNotIn("statusLine", adoc)
+        for ev in ("SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"):
+            self.assertIn(ev, adoc["hooks"])
+        # User's custom /opt/custom/guard.sh hook is preserved alongside agentik-harness
+        pre_cmds = [
+            h["command"]
+            for grp in adoc["hooks"]["PreToolUse"]
+            for h in grp.get("hooks", [])
+        ]
+        self.assertIn("/opt/custom/guard.sh", pre_cmds)
+        self.assertTrue(any("agentik-harness hook --host auggie PreToolUse" in c for c in pre_cmds))
+        res_a2 = sync_targets(host="auggie", repos=[self.repo], env=env)
+        self.assertEqual(res_a2["actions"][0]["status"], "fresh")
+
+    def test_statusline_observer_alert_glyphs_counts_regex_and_ascii_fallback(self):
+        import io
+        import unicodedata
+        from agentik_harness.agy_assets import render_agy_plugin_files
+        from agentik_harness.doctor import cmd_doctor
+        from agentik_harness.yaml_lite import DEFAULT_PREFERENCES
+
+        obs_dir = os.path.join(self.state, "agentik-observer")
+        os.makedirs(obs_dir, exist_ok=True)
+        hpath = os.path.join(obs_dir, "headline.json")
+        now = 1796533200.0
+        base_payload = {
+            "cwd": self.repo,
+            "conversation_id": "conv-obs-1",
+            "model": {"id": "gemini-4-carbon-high", "display_name": "Gemini 4 Carbon (High)"},
+            "context_window": {"current_usage": {"input_tokens": 50000}},
+            "subagents": [{"name": "r1", "status": "running"}],
+            "task_count": 2,
+        }
+
+        # 1. Structured counts from observer 0.9.0
+        self.write(
+            hpath,
+            json.dumps({
+                "v": 1,
+                "at": now,
+                "fresh_s": 300,
+                "waits": True,
+                "line": "8 sessions; 4 wait on you, 1 open question; first: sample-hq",
+                "counts": {
+                    "sessions": 8,
+                    "stuck": 0,
+                    "limited": 0,
+                    "waiting": 4,
+                    "helpers": 2,
+                    "questions": 1,
+                    "first_repo": "sample-hq",
+                },
+            }),
+        )
+        os.utime(hpath, (now, now))
+        line_struct = render_statusline(base_payload, color=False, now=now)
+        self.assertIn("obs \u25c98 \u23f84 \u26961 \u2192 sample-hq", line_struct)
+        self.assertNotIn("\u29d6", line_struct)
+        for ch in line_struct:
+            self.assertNotIn(unicodedata.east_asian_width(ch), ("W", "F"))
+
+        # 2. Helpers shown only when no stuck/waiting
+        self.write(
+            hpath,
+            json.dumps({
+                "v": 1,
+                "at": now,
+                "fresh_s": 300,
+                "waits": True,
+                "counts": {
+                    "sessions": 3,
+                    "stuck": 0,
+                    "limited": 0,
+                    "waiting": 0,
+                    "helpers": 2,
+                    "questions": 0,
+                    "first_repo": "harness",
+                },
+            }),
+        )
+        os.utime(hpath, (now, now))
+        self.assertIn("obs \u25c93 \u29d62 \u2192 harness", render_statusline(base_payload, color=False, now=now))
+
+        # 3. Legacy prose fallback (no counts key) + zero mid-word truncation
+        self.write(
+            hpath,
+            json.dumps({
+                "v": 1,
+                "at": now,
+                "fresh_s": 300,
+                "waits": True,
+                "line": "8 sessions; 1 stuck, 4 wait on you, 1 open question; first: sample-hq",
+            }),
+        )
+        os.utime(hpath, (now, now))
+        line_prose = render_statusline(base_payload, color=False, now=now)
+        self.assertIn("obs \u25c98 \u27171 \u23f84 \u26961 \u2192 sample-hq", line_prose)
+        self.assertNotIn("firs", line_prose.replace("sample-hq", ""))
+
+        # 4. ASCII fallback for TERM=dumb and LC_ALL=C
+        for extra_env in ({"TERM": "dumb"}, {"LC_ALL": "C"}):
+            env = dict(os.environ, **extra_env)
+            ascii_line = render_statusline(base_payload, color=False, env=env, now=now)
+            self.assertIn("obs 8s x1 !4 ?1 -> sample-hq", ascii_line)
+
+        # 5. Tight-width counter compaction (Unicode and ASCII)
+        tight_payload = dict(base_payload, terminal_width=100)
+        tight_line = render_statusline(tight_payload, color=False, now=now)
+        self.assertIn("\u29d61/2", tight_line)
+        self.assertIn("\u26961", tight_line)
+        tight_ascii = render_statusline(
+            tight_payload, color=False, env=dict(os.environ, TERM="dumb"), now=now
+        )
+        self.assertIn("h1/2", tight_ascii)
+        self.assertIn("q1", tight_ascii)
+
+        # 6. Skill template and harness doctor guidance
+        session_md = render_agy_plugin_files(DEFAULT_PREFERENCES)["skills/session/SKILL.md"]
+        self.assertIn("agentik harness session --host claude --profile orchestrator-opus --park", session_md)
+        self.assertIn("agentik harness exec", session_md)
+        self.assertIn("agentik observer watch", session_md)
+        self.assertIn("agentik observer inspect", session_md)
+
+        doc_out, doc_err = io.StringIO(), io.StringIO()
+        doc_args = type("Args", (), {"json": False})()
+        rc_doc = cmd_doctor(doc_args, doc_out, doc_err)
+        self.assertEqual(rc_doc, 0)
+        doc_txt = doc_out.getvalue()
+        self.assertIn("agentik harness session", doc_txt)
+        self.assertIn("agentik harness session --host claude --profile orchestrator-opus --park", doc_txt)
+        self.assertIn('agentik harness exec --host claude --model opus -- "<prompt>"', doc_txt)
+        self.assertIn("agentik observer watch", doc_txt)
+
+    def test_auggie_usage_probing_normalization_cache_and_scrubbed_diagnostics(self):
+        import stat
+
+        # 1. Nested JSON and plain-text normalization
+        nested = {
+            "subscription": {"billing": {"allowance": {"usedCredits": 450, "totalCredits": 1000}}},
+            "renewsAt": "2026-12-31T00:00:00Z",
+        }
+        norm_nested = normalize_auggie_usage(nested)
+        self.assertEqual(norm_nested["credits_used"], 450.0)
+        self.assertEqual(norm_nested["credits_ceiling"], 1000.0)
+        self.assertEqual(norm_nested["used_ratio"], 0.45)
+        self.assertEqual(norm_nested["reset_at"], "2026-12-31T00:00:00Z")
+
+        norm_rem = normalize_auggie_usage({"quota": {"limit": 500, "remaining": 100}})
+        self.assertEqual(norm_rem["used_ratio"], 0.8)
+
+        norm_text = normalize_auggie_usage("Plan: Pro\nUsage: 1,700 / 2,000 credits (85%)\n")
+        self.assertEqual(norm_text["credits_used"], 1700.0)
+        self.assertEqual(norm_text["credits_ceiling"], 2000.0)
+        self.assertEqual(norm_text["used_ratio"], 0.85)
+
+        # 2. Fake auggie CLI advertising `--help` + `account` + `--json` via AGENTIK_AUGGIE_BIN
+        fake_auggie = os.path.join(self.tmp, "bin", "auggie")
+        self.write(
+            fake_auggie,
+            "#!/usr/bin/python3\nimport json, sys\n"
+            "if sys.argv[1:] == ['--help']:\n"
+            "    print('Commands:\\n  account  Manage account\\nOptions:\\n  --json  JSON output')\n"
+            "    sys.exit(0)\n"
+            "if sys.argv[1:] == ['account', 'status', '--json']:\n"
+            "    print(json.dumps({'usage': {'creditsUsed': 720, 'creditsLimit': 1000}, 'email': 'secret' + '@' + 'example.invalid'}))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n",
+        )
+        os.chmod(fake_auggie, 0o755)
+        env = dict(os.environ, AGENTIK_AUGGIE_BIN=fake_auggie, AGENTIK_HOST="auggie")
+        env.pop("AGENTIK_AGY_USAGE_JSON", None)
+
+        aug_res = read_auggie_usage(refresh=True, env=env, now=1796533200.0)
+        self.assertTrue(aug_res["available"])
+        self.assertTrue(aug_res["parsed"])
+        self.assertEqual(aug_res["source"], "live")
+        self.assertEqual(aug_res["used_ratio"], 0.72)
+
+        cache_path = os.path.join(state_dir(env), "auggie-usage.json")
+        self.assertTrue(os.path.isfile(cache_path))
+        self.assertEqual(stat.S_IMODE(os.stat(cache_path).st_mode), 0o600)
+
+        # Cached read succeeds with zero subprocess calls; band snapshot classifies paced at 72%
+        with mock.patch(
+            "agentik_harness.band.subprocess.run",
+            side_effect=AssertionError("should use auggie-usage.json cache"),
+        ):
+            cached_res = read_auggie_usage(refresh=False, ttl_seconds=180, env=env, now=1796533250.0)
+            self.assertEqual(cached_res["source"], "cache")
+            snap = collect_band_snapshot(cwd=self.repo, refresh=False, env=env, host="auggie")
+            self.assertEqual(snap["auggie_usage"]["used_ratio"], 0.72)
+            self.assertEqual(snap["band"]["band"], "paced")
+            self.assertEqual(snap["band"]["bucket"], "auggie")
+            self.assertIn("auggie 72%", format_band_markdown(snap))
+            sl_line = render_statusline(
+                {"cwd": self.repo, "client": "auggie", "session_id": "aug-probe-1"},
+                color=False,
+                env=env,
+                now=1796533250.0,
+            )
+            self.assertIn("band paced (auggie 72%)", sl_line)
+
+        # 3. Never runs bare positional `auggie account status` when `--help` lacks `--json`
+        tui_log = os.path.join(self.tmp, "auggie_tui_calls.log")
+        text_bin_dir = os.path.join(self.tmp, "path-bin")
+        text_auggie = os.path.join(text_bin_dir, "auggie")
+        self.write(
+            text_auggie,
+            "#!/usr/bin/python3\nimport os, sys\n"
+            "with open(%r, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1:] == ['--help']:\n"
+            "    print('Commands:\\n  account  Manage account\\n  login  Sign in')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(2)\n" % tui_log,
+        )
+        os.chmod(text_auggie, 0o755)
+        env_path = dict(os.environ, PATH=text_bin_dir + ":" + os.environ.get("PATH", ""), AGENTIK_HOST="auggie")
+        env_path.pop("AGENTIK_AUGGIE_BIN", None)
+        env_path.pop("AGENTIK_AGY_USAGE_JSON", None)
+        nojson_res = read_auggie_usage(refresh=True, env=env_path, now=1796533300.0)
+        self.assertFalse(nojson_res["parsed"])
+        self.assertEqual(nojson_res["probe_attempts"][0]["cmd"], "auggie --help")
+        self.assertEqual(nojson_res["probe_attempts"][0]["key_shape"]["subcommands"], ["account", "login"])
+        with open(tui_log, encoding="utf-8") as tfh:
+            self.assertEqual(tfh.read().splitlines(), ["--help"])
+
+        # 4. Unrecognized JSON key-shape diagnostics scrub all raw secrets and surface `auggie ?` + bucket='auggie'
+        secret_tok = "tok_live_SECRET_VALUE_999"
+        secret_mail = "private.person" + "@" + "corp.invalid"
+        secret_org = "AcmeSecretOrg"
+        secret_path = "/opt/private-tree/creds"
+        unknown_auggie = os.path.join(self.tmp, "bin", "auggie-unknown")
+        self.write(
+            unknown_auggie,
+            "#!/usr/bin/python3\nimport json, sys\n"
+            "if sys.argv[1:] == ['--help']:\n"
+            "    print('Commands:\\n  account  Account\\nOptions:\\n  --json  JSON')\n"
+            "    sys.exit(0)\n"
+            "if '--json' in sys.argv:\n"
+            "    print(json.dumps({\n"
+            "        'identity': {'email': %r, 'org': %r, 'token': %r},\n"
+            "        'deep': {'a': {'b': {'c': 'inner'}}},\n"
+            "        'flags': [True, False],\n"
+            "        'tier_code': 3,\n"
+            "    }))\n"
+            "    sys.exit(0)\n"
+            "sys.stderr.write(%r + '/' + %r + '\\n')\n"
+            "sys.exit(1)\n" % (secret_mail, secret_org, secret_tok, secret_path, secret_tok),
+        )
+        os.chmod(unknown_auggie, 0o755)
+        env_unk = dict(os.environ, AGENTIK_AUGGIE_BIN=unknown_auggie)
+        env_unk.pop("AGENTIK_AGY_USAGE_JSON", None)
+
+        snap_unk = collect_band_snapshot(cwd=self.repo, refresh=True, env=env_unk, host="auggie")
+        aug_unk = snap_unk["auggie_usage"]
+        self.assertTrue(aug_unk["available"])
+        self.assertFalse(aug_unk["parsed"])
+        self.assertIsNone(aug_unk["used_ratio"])
+        self.assertEqual(snap_unk["band"]["bucket"], "auggie")
+        self.assertIn("auggie ?", format_band_markdown(snap_unk))
+
+        attempts = snap_unk["probe_attempts"]
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0]["cmd"], "auggie --help")
+        self.assertEqual(
+            attempts[1]["key_shape"],
+            {
+                "identity": {"email": "str", "org": "str", "token": "str"},
+                "deep": {"a": {"b": "dict"}},
+                "flags": "list",
+                "tier_code": "int",
+            },
+        )
+        serialized = json.dumps(snap_unk)
+        for leaked in (secret_tok, secret_mail, secret_org, secret_path):
+            self.assertNotIn(leaked, serialized)
+        with open(cache_path, encoding="utf-8") as cf:
+            cache_raw = cf.read()
+        for leaked in (secret_tok, secret_mail, secret_org, secret_path):
+            self.assertNotIn(leaked, cache_raw)
+
+        # CLI `band --host auggie --json` includes probe_attempts
+        with mock.patch.dict(os.environ, {"AGENTIK_AUGGIE_BIN": unknown_auggie}):
+            rc_b, out_b, err_b = self.run_cli("band", "--host", "auggie", "--refresh", "--json")
+        self.assertEqual(rc_b, 0, err_b)
+        b_doc = json.loads(out_b)
+        self.assertEqual(len(b_doc["probe_attempts"]), 2)
+        self.assertEqual(b_doc["auggie_usage"]["parsed"], False)
+        self.assertEqual(b_doc["band"]["bucket"], "auggie")
+
+        # 5. Local $AUGMENT_HOME/*.json records scrubbed filenames + key_shape and parses usage.json
+        aug_home = os.path.join(self.tmp, "augment-home")
+        self.write(
+            os.path.join(aug_home, "session.json"),
+            json.dumps({"tenantURL": "https://tenant.example.invalid", "accessToken": secret_tok}),
+        )
+        self.write(
+            os.path.join(aug_home, "usage.json"),
+            json.dumps({
+                "credits_used": 950,
+                "credits_limit": 1000,
+                "token": secret_tok,
+                "user": {"email": secret_mail},
+            }),
+        )
+        env_local = dict(os.environ, AGENTIK_AUGGIE_BIN="", AUGMENT_HOME=aug_home)
+        with mock.patch("agentik_harness.band.urllib.request.urlopen", side_effect=OSError("offline")):
+            local_res = read_auggie_usage(refresh=True, env=env_local, now=1796533400.0)
+        self.assertTrue(local_res["parsed"])
+        self.assertEqual(local_res["source"], "local")
+        self.assertEqual(local_res["used_ratio"], 0.95)
+        local_cmds = {a["cmd"]: a for a in local_res["probe_attempts"] if a["cmd"].startswith("local:")}
+        self.assertIn("local:session.json", local_cmds)
+        self.assertEqual(local_cmds["local:session.json"]["key_shape"], {"tenantURL": "str", "accessToken": "str"})
+        self.assertNotIn(secret_tok, json.dumps(local_res))
+        self.assertNotIn(secret_mail, json.dumps(local_res))
+        self.assertNotIn("tenant.example.invalid", json.dumps(local_res))
+
+        # 6. HTTPS endpoint probing via $AUGMENT_SESSION_AUTH scrubs portalUrl/tokens/hosts
+        class FakeHTTPResp:
+            def __init__(self, status, body_dict):
+                self.status = status
+                self._raw = json.dumps(body_dict).encode("utf-8")
+
+            def read(self, _n=-1):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        seen_reqs = []
+
+        def fake_urlopen(req, timeout=0):
+            seen_reqs.append((req.full_url, req.get_method(), req.get_header("Authorization"), timeout))
+            if req.full_url.endswith("/get-credit-info"):
+                return FakeHTTPResp(200, {"portalUrl": "https://portal.example.invalid/secret", "creditsUsed": 300, "creditsLimit": 1000})
+            return FakeHTTPResp(404, {})
+
+        env_https = dict(
+            os.environ,
+            AGENTIK_AUGGIE_BIN="",
+            AUGMENT_SESSION_AUTH=json.dumps({
+                "tenantURL": "https://t99.api.augmentcode.invalid",
+                "accessToken": secret_tok,
+            }),
+        )
+        with mock.patch("agentik_harness.band.urllib.request.urlopen", side_effect=fake_urlopen):
+            https_res = read_auggie_usage(refresh=True, env=env_https, now=1796533500.0)
+        self.assertTrue(https_res["parsed"])
+        self.assertEqual(https_res["source"], "live")
+        self.assertEqual(https_res["used_ratio"], 0.3)
+        self.assertEqual(seen_reqs[0][0], "https://t99.api.augmentcode.invalid/get-credit-info")
+        self.assertEqual(seen_reqs[0][1], "POST")
+        self.assertEqual(seen_reqs[0][2], "Bearer " + secret_tok)
+        self.assertEqual(seen_reqs[0][3], 3)
+        https_att = [a for a in https_res["probe_attempts"] if a["cmd"] == "https:POST /get-credit-info"][0]
+        self.assertTrue(https_att["key_shape"]["has_portal_url"])
+        dumped_https = json.dumps(https_res)
+        self.assertNotIn("portal.example.invalid", dumped_https)
+        self.assertNotIn("t99.api.augmentcode.invalid", dumped_https)
+        self.assertNotIn(secret_tok, dumped_https)
+
+
+if __name__ == "__main__":
+    unittest.main()

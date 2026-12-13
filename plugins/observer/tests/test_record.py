@@ -1,0 +1,147 @@
+"""The record for agentik-hq (observer-r1 section 3.6; criterion 3)."""
+import errno
+import json
+import os
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+from observer import guard, record, verdict
+from tests import kit
+
+SESSION_KEYS = {"ts", "kind", "session", "verdict", "why", "level", "evidence"}
+TOOL_KEYS = {"ts", "kind", "tool", "what", "evidence"}
+
+
+class TestRecord(kit.FixtureCase):
+    def lines(self):
+        with open(os.path.join(self.observer_state, "record.jsonl"), encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh]
+
+    def test_a_session_lines_keys(self):
+        code, _out, err = self.cli("report", "--peek", *self.hooks())
+        self.assertEqual(code, 0, err)
+        sessions = [line for line in self.lines() if line["kind"] == "session"]
+        self.assertEqual(len(sessions), 13)
+        for line in sessions:
+            self.assertEqual(set(line), SESSION_KEYS)
+            self.assertEqual(set(line["session"]), {"sid", "chain", "repo"})
+            self.assertIn(line["session"]["repo"], ("alpha", "beacon"))
+            self.assertEqual(line["ts"], kit.NOW_ISO)
+            for ev in line["evidence"]:
+                self.assertEqual(set(ev), {"path", "line"})
+        busy = next(line for line in sessions if line["session"]["sid"] == kit.sid("busy"))
+        self.assertEqual((busy["verdict"], busy["session"]["chain"]), ("busy", "alpha-orchestrator"))
+
+    def test_a_tool_lines_keys(self):
+        self.cli("report", "--peek", *self.hooks())
+        tools = [line for line in self.lines() if line["kind"] == "tool"]
+        self.assertEqual(len(tools), 1)
+        self.assertEqual(set(tools[0]), TOOL_KEYS)
+        self.assertEqual(tools[0]["tool"], "agentik-session")
+        self.assertIn("stalled at RESPAWN", tools[0]["what"])
+        self.assertNotIn("level", tools[0])
+
+    def test_status_writes_nothing(self):
+        self.cli("status", *self.hooks())
+        self.cli("status", "--json", *self.hooks())
+        self.assertFalse(os.path.exists(os.path.join(self.observer_state, "record.jsonl")))
+
+    def test_each_report_appends_no_deduplication(self):
+        self.cli("report", "--peek", *self.hooks())
+        self.cli("report", *self.hooks())
+        lines = self.lines()
+        self.assertEqual(sum(1 for line in lines if line["kind"] == "session"), 26)
+        self.assertEqual(sum(1 for line in lines if line["kind"] == "tool"), 2)
+
+    def test_findings_prints_the_tool_lines(self):
+        self.cli("report", "--peek", *self.hooks())
+        code, out, err = self.cli("findings")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(out.splitlines()), 1)
+        self.assertIn("agentik-session: chain alpha-orchestrator stalled at RESPAWN", out)
+        code, out, _err = self.cli("findings", "--json")
+        self.assertEqual([row["kind"] for row in json.loads(out)], ["tool"])
+        code, out, _err = self.cli("findings", "--since", "2099-01-01T00:00:00Z")
+        self.assertIn("none", out)
+
+    def test_the_sightings_the_sources_show(self):
+        with open(os.path.join(self.session_dir("busy"), "turn-ended.json"), "w", encoding="utf-8") as fh:
+            fh.write("[]")
+        os.rename(self.session_dir("resumed"), self.session_dir("resumed") + ".moved")
+        sessions, _meta = self.gather()
+        verdicts = {sid: verdict.decide(s, kit.NOW) for sid, s in sessions.items()}
+        whats = [line["what"] for line in record.sightings(list(sessions.values()), verdicts, kit.NOW)]
+        self.assertTrue(any("turn-ended.json misshapen" in w for w in whats), whats)
+        self.assertTrue(any("with no state directory" in w for w in whats), whats)
+
+
+class TestAppend(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = os.path.join(tmp.name, "observer")
+        env = mock.patch.dict(os.environ, {"AGENTIK_OBSERVER_STATE": self.state})
+        env.start()
+        self.addCleanup(env.stop)
+        torn = mock.patch.object(record, "_torn", False)
+        torn.start()
+        self.addCleanup(torn.stop)
+
+    def rows(self):
+        with open(record.path(), encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh]
+
+    def test_append_never_truncates(self):
+        self.assertIsNone(record.append([]))
+        record.append([{"n": 1}, {"n": 2}])
+        with open(record.path(), "rb") as fh:
+            old = fh.read()
+        inode = os.stat(record.path()).st_ino
+        with mock.patch.object(guard, "write", side_effect=AssertionError("rewrote the record")), \
+                mock.patch.object(record, "_text", side_effect=AssertionError("read the record first")):
+            record.append([{"n": 3}])
+        with open(record.path(), "rb") as fh:
+            now = fh.read()
+        self.assertTrue(now.startswith(old))
+        self.assertEqual(os.stat(record.path()).st_ino, inode)
+        self.assertEqual([row["n"] for row in self.rows()], [1, 2, 3])
+
+    def test_append_after_a_torn_write_loses_only_the_fragment(self):
+        record.append([{"n": 1}])
+        real_write = os.write
+        calls = []
+
+        def torn(fd, data):
+            calls.append(len(data))
+            if len(calls) == 1:
+                return real_write(fd, bytes(data[:5]))
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch.object(guard.os, "write", side_effect=torn):
+            with self.assertRaises(OSError):
+                record.append([{"n": 2}])
+        record.append([{"n": 3}])
+        record.append([{"n": 4}])
+        self.assertEqual([row.get("n") for row in record.read()], [1, 3, 4])
+        self.assertEqual(len(calls), 2)
+
+    def test_append_two_threads_of_200_lose_no_line(self):
+        def writer(name):
+            for n in range(200):
+                record.append([{"by": name, "n": n, "pad": "x" * 200}])
+
+        threads = [threading.Thread(target=writer, args=(name,)) for name in ("watch", "report")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        rows = self.rows()
+        self.assertEqual(len(rows), 400)
+        for name in ("watch", "report"):
+            self.assertEqual([row["n"] for row in rows if row["by"] == name], list(range(200)))
+
+
+if __name__ == "__main__":
+    unittest.main()

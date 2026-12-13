@@ -1,0 +1,196 @@
+# .hygiene-allow: <path-glob>: <group>[,<group>]; `*` stays inside one path segment.
+# No row allows a private group: the owner's own terms are rewritten (public-r1),
+# never excepted. `sibling` is the public plugin names; `person` keeps the name
+# only where the packet keeps it.
+# LICENSE's copyright line and plugin.json's author field carry the owner's name.
+LICENSE: person
+plugin/.claude-plugin/plugin.json: sibling,person
+# The repo's own name (pyproject's project name, the Makefile's install paths).
+pyproject.toml: sibling
+Makefile: sibling,renamed
+# The design records name the sibling plugins they read and write.
+design/*.md: sibling
+bugs/*.md: sibling
+# ADV6-1's reproduction names a generic mDNS host name and an RFC 1918 address.
+design/review-adv6.md: lan
+# The tool's own state path (its name) and the plugins it loads by id.
+plugin/lib/claude_session/config.py: sibling,renamed
+plugin/lib/agentik_runner/launch.py: sibling,renamed
+# The conf's old names (GUIDE §10): the old launcher link and the old state folder the
+# canonical install-cli falls back on, as install.py's OLD_NAME and config's OLD_APP (s52 a2 F2).
+plugin/lib/agentik-tool.conf: sibling,renamed
+plugin/lib/claude_session/sessionconfig.py: sibling
+tests/test_launch.py: sibling,renamed
+# The launcher's one-time marker lives under the tool's state path (ADV10-5).
+tests/test_install.py: sibling,renamed
+# ak10d-session-launcher: the test proves uninstall takes back the old-name launcher link (install.py's OLD_NAME).
+tests/test_ak10d_launcher.py: renamed
+# The manifests: the repo's name and the dependency names.
+plugin/lib/claude_session/profiles.yaml: sibling
+plugin/lib/claude_session/resolver.py: sibling,renamed
+plugin/lib/claude_session/doctor.py: sibling,renamed
+tests/test_resolver.py: sibling,renamed
+tests/test_doctor.py: sibling,renamed
+tests/test_hook_session_start.py: sibling
+tests/test_hook_meter.py: sibling
+tests/test_ss5_meter_rest.py: sibling
+tests/test_hooks.py: sibling
+tests/fixtures/repo/.claude/*/config.yaml: sibling
+# The fixture's path names the tool's own config directory (paths scan since ADV6-1).
+tests/fixtures/repo-deny/.claude/*/config.yaml: sibling
+plugin/skills/session/SKILL.md: sibling
+# The README and its source: the dependency ids and the marketplace name.
+README.md: sibling
+design/readme/source.md: sibling
+RUNBOOK.md: sibling,renamed
+# The render script names the renderer it calls; the README test names the repo's tokens.
+scripts/readme-render: sibling
+tests/test_readme.py: sibling
+# The respeak config's path names the plugin; this file names it on the line above.
+.claude/respeak/config.yaml: sibling
+.hygiene-allow: sibling
+# The review's open items name the repo in the title.
+NICE_TO_HAVE.md: sibling
+history/NICE-2026-11-01.md: sibling
+history/NICE-overflow.md: sibling
+# The owner's question file keeps the shared heading "Decisions for the owner".
+OPEN-QUESTIONS.md: sibling
+# The rows files' `repo` is a ~-rooted path to a public plugin repo; no user name.
+design/packets/rows-2026-09-22-r4.json: home,sibling
+design/packets/rows-2026-09-22-readme.json: home,sibling
+design/packets/rows-2026-09-22.json: home,sibling
+design/packets/rows-2026-09-23-r2.json: home,sibling
+design/packets/rows-2026-09-23-r5.json: home,sibling
+design/packets/rows-2026-09-23-r6.json: home,sibling
+design/packets/rows-2026-09-23-r7.json: home,sibling
+design/packets/rows-2026-09-23.json: home,sibling
+design/packets/rows-2026-09-24-r11.json: sibling
+design/packets/rows-2026-09-24-r16.json: sibling
+design/packets/rows-2026-09-24.json: sibling
+# Each packet names the sibling plugins it reads, writes or waits on (one row per file, no blanket).
+design/packets/a1-relay-birth.md: sibling
+design/packets/ar1-relay-hooks.md: sibling
+design/packets/m1-band.md: sibling
+design/packets/s1-hygiene.md: sibling
+design/packets/s10-fixes-r6.md: sibling
+design/packets/s11-readme-r7.md: sibling
+design/packets/s13-conventions-r10.md: sibling
+design/packets/s14-fixes-adv11.md: sibling
+design/packets/s15-resync.md: sibling
+design/packets/s16-resync.md: sibling
+design/packets/s17-exit-rule-respawns.md: sibling
+design/packets/s2-retire-chain.md: sibling
+design/packets/s22-close-commit.md: sibling
+design/packets/s25-admission-observe.md: sibling
+design/packets/s3-plugin-skeleton.md: sibling
+design/packets/s4-meter.md: sibling
+design/packets/s5-commands.md: sibling
+design/packets/s6-readme.md: sibling
+design/packets/s7-conventions-and-doctor.md: sibling
+design/packets/s8-conventions-plugins.md: sibling
+design/packets/s9-hygiene-and-charters.md: sibling
+# agentik-r1 §6.1, §6.3 (packet ruling 12): `renamed` is allowed where the old name is load-
+# bearing until r2: the alias and its note (Makefile), the fallbacks to the
+# old state, repo and user folders, section key, plugin IDs, checkout folders and local lane
+# (config, resolver, doctor, launch), the respawn match's old spelling (hooks) and the start line's (chain), the hook
+# shim's and module's old CLI (c11), and each one's test. The rows above carry it beside
+# `sibling`; the rows below are the files `sibling` never needed.
+plugin/lib/claude_session/hooks.py: renamed
+plugin/lib/claude_session/chain.py: renamed
+plugin/hooks/run: renamed
+plugin/hooks/session.ts: renamed
+tests/test_hooks.py: renamed
+# scripts/doclint stays byte-identical across the repos (pinned by sha256 until r2); its
+# tests name the relay's legacy packet stems.
+scripts/doclint: renamed
+tests/test_doclint.py: renamed
+# n33's tests name the old launcher link among the five names the hook denies.
+tests/test_n33.py: renamed
+# n239: the unattended reader still recognises the old CLI name's commit spelling (agentik-r1 §4.3, until r2), and its test names it.
+plugin/lib/claude_session/unattended.py: renamed
+tests/test_n239_option_make.py: renamed
+# g2b: the edit gates name the ledger tool that writes a gated file (its render verb, its skill).
+design/packets/g2b-edit-gates.md: sibling
+plugin/lib/claude_session/instructionguard.py: sibling
+tests/test_g2b_gates.py: sibling
+# h4: the packet lists the repo's one tracked `.claude` file, the README renderer's config, by its path.
+design/packets/h4-hardening.md: sibling
+# g4: the folder list gates a member's ledger by its file name (the brief's own line), and the packet names the ledger tool.
+design/packets/g4-folder-gates.md: sibling
+tests/test_g4_folder_gates.py: sibling
+# mt1: the packet cites the owner's decisions by the ledger tool's word.
+design/packets/mt1-model-tiers.md: sibling
+# in2: the packet's first commit names the ledger file a sibling plugin reads.
+design/packets/in2-charter-show.md: sibling
+# ak5: the plug's module names an attribute `local` (the local layer), no network name.
+plugin/lib/claude_session/plug.py: lan
+# ak5: the plug's tests name a public plugin by its id.
+tests/test_ak5_plug.py: sibling
+# ss2: the R5 test's heading named the public summary tool in 38ebafc (a later commit drops it).
+tests/test_ss2_quiet_errors.py: sibling
+# ss4: a test path named the old repo folder, as resolver.OLD_REPO_DIR spells it, in one commit of this row (a75051b; b05f574 drops it).
+tests/test_ss4_quiet_values.py: sibling
+# ss3: the R4 tests named the removed settings section, a settings key and no private name, 13 times in fa4b34e (de382fb builds it at run time).
+tests/test_ss3_true_lines.py: sibling
+# g8a: the packet names the ledger file a sibling plugin reads, one line since its first commit (e28379e).
+design/packets/g8a-reader-parts.md: sibling
+# g8: the identity rule's tests named a made-up address at the reserved `.invalid` name, two lines in e9ae475 (b23b0b9 writes it in pieces); g10 R7: the product refusals' words name this repo's own ledger file, one line since d702844.
+tests/test_g8_refusals.py: email,sibling
+# g10: the product refusals name this repo's own ledger file (R7), and the push rule knows the tool's own old command name (R3), one line each since f49cb2d and d702844.
+plugin/lib/claude_session/lineguard.py: sibling,renamed
+# g10: the tests hold the same two words, R7's ledger file and R3's old command name, since 42f7dcf; and `home`, since one test comment of 86aa679 named a made-up home path (reworded in 2b90758, still in the branch's history).
+tests/test_g10_push_guard.py: sibling,renamed,home
+# rp7: the tests name this repo's own ledger file, to show the issue rule's reason cites no entry, two lines since bd805e1.
+tests/test_rp7_guard.py: sibling
+# in5s: the reply rule's tests name the public ledger tool whose verb the rule reads, the rule's own command words, since 4f3890a.
+tests/test_in5s_reply_guard.py: sibling
+# g10: the packet names this repo's own ledger file (§1 and A9), since its first commit (408ac16).
+design/packets/g10-push-guard.md: sibling
+# rp7: the packet names this repo's own ledger file (§1, entry 11 carried verbatim), one line since its first commit (5209ce9).
+design/packets/rp7-guard.md: sibling
+# land4: the packet names the ledger file a sibling plugin reads, one line in 3f1a1c6 and c5ab5a9 (631b284 drops it).
+design/packets/land4-ready.md: sibling
+# akt-run: the packet names the suite's public respeak tool, two lines since its first commit (7a61cd6): the owner's R4a quote and R4a (the coordinator's ruling).
+design/packets/akt-run.md: sibling
+# su3: the packet names this repo's own ledger file in its wall row, one line since its first commit (742aaa1).
+design/packets/su3-start-check.md: sibling
+design/packets/st1-starter.md: sibling
+# sl1: this tool's own ledger says which public tool's verb reads an entry, one line since aa9cccb.
+DECISIONS.md: sibling
+# sl1: the packet names the ledger file and the public ledger tool's verbs that write it, since its first commit (49fb15c).
+design/packets/sl1-session-ledger.md: sibling
+# gl2: the ledger's gate list names the ledger's file and the ledger tool's verbs, two lines since its first commit (6463686).
+.claude/edit-gates: sibling
+# in3-line: the packet's wall row named this repo's own ledger file, one line, in c20d418 until 65dc99c.
+design/packets/in3-line.md: sibling
+# in3-line: acceptance 4's test held two made-up paths in a home folder's form, in c9d99bd until 2516157.
+tests/test_in3_line.py: home
+# is3-readme-needs: the packet named the suite's public respeak renderer plugin, five lines of prose about the renderer and the verifier, in its first commit (8c4d1fe); the tree's packet no longer has it (the coordinator's ruling).
+design/packets/is3-readme-needs.md: sibling
+# nw5-check-proof: gate.check_drop's default name, an environment variable's name that holds the sibling ledger tool's word, in a fixture and an assert, in 667f9d1 until b1e47ed; the tip builds it from parts (the coordinator's ruling).
+tests/test_nw5_check_proof.py: sibling
+tests/test_s47.py: sibling
+# hw6-budget: a test's `git -c user.email` flag held a made-up address at the reserved `.invalid` name, one line in e9161c44; the head's file holds it split (the coordinator's ruling).
+tests/test_hw6_budget.py: email
+# sr1a-review-profile: a test's `git -c user.email` flag held a made-up address at the reserved `.invalid` name, one line in bd00a459; 257b5b7b splits it (the coordinator's ruling).
+tests/test_sr1a_review_profile.py: email
+# sq3-schedule: the verb's one bounded call names the sibling rows tool's command, as lineguard.py does, two lines each since 85de7566 (the coordinator's ruling D2).
+plugin/lib/claude_session/schedule.py: sibling
+tests/test_sq3_schedule.py: sibling
+# op3b-asks-scheduled: the test's stub is named for the sibling rows tool's command, as sq3's test is, one line since 1947a37f (the coordinator's ruling U1).
+tests/test_op3b_asks_scheduled.py: sibling
+# rs2-start-launcher: the tests' stand-in plugin folder was named for the suite's public respeak plugin, one line in ad2b0c9f until b3b82b3e, so the tree no longer has it (the coordinator's ruling).
+tests/test_rs2_start_launcher.py: sibling
+# gs1-gate-env: four tests' made-up URL and scp addresses at the reserved `.invalid` name, four lines in 5ccd5815; the head's file builds them from parts (the coordinator's ruling).
+tests/test_gs1_gate_env.py: email
+records: out
+# The rendered decisions block names its plugin.
+CLAUDE.md: sibling
+# mi1-session-import: the imported ledger's ADRs, archive and log name the ledger tool by its word; the log's merge rule names the log's path.
+decisions/*.md: sibling
+decisions/archive/*: sibling
+decisions/log.jsonl: sibling
+decisions/proposed/*: sibling  # draft ADRs
+.gitattributes: sibling
+# rs2-service-profile: the R12 test named the ledger's folder and file, three lines in 1f323df1; 4304b2b6 builds the word from parts (the coordinator's ruling).
+tests/test_rs2_service_profile.py: sibling

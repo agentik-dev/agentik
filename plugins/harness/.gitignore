@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.check.lock
+.new.lock
+.rows-close.lock
+.agentik/config.local.yaml
+.claude/worktrees/
+.claude/settings.local.json
+.augment/

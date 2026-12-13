@@ -1,0 +1,129 @@
+# .hygiene-allow: <path-glob>: <group>[,<group>]; `*` stays inside one path segment.
+# The groups `person` and `env` come from the private list outside the repo (scripts/hygiene's docstring);
+# without that list these entries match nothing.
+
+# The copyright line and the plugin's author field keep the owner's name (packet public-r1's table).
+LICENSE: person
+plugin/.claude-plugin/plugin.json: person
+
+# The relay's push notifier is a public push service the product supports, and these files name it
+# (its config key, the effects notifier type, doctor's check). The private list names that service's
+# word for the owner's setup; these files name the product's feature, never a host or topic of the owner's.
+DECISIONS.md: env
+README.md: env
+design/readme/source.md: env
+plugin/commands/doctor.md: env
+cmd/agentik-relay/main.go: env
+cmd/agentik-relay/main_test.go: env
+cmd/agentik-relay/nonotify_test.go: env
+cmd/agentik-relay/ar32a_test.go: env
+cmd/agentik-relay/ar32a_fix_test.go: env
+cmd/agentik-relay/ar32b_test.go: env
+cmd/agentik-relay/ar66_test.go: env
+internal/effects/config.go: env
+internal/effects/config_test.go: env
+internal/effects/notify.go: env
+internal/effects/notify_test.go: env
+design/relay-r1.md: env
+design/relay-orchestrator-r1.md: env
+design/review-r6.md: env
+design/packets/a5-effects-plan.md: env
+design/packets/a8-night.md: env
+design/packets/a9-tmux-notify.md: env
+design/packets/ar3-readme.md: env
+design/packets/ar32a-orchestrator-row.md: env
+design/packets/ux1-review.md: env
+design/packets/rows-2026-09-22-tail.json: env
+internal/packet/testdata/a5-effects-plan.md: env
+internal/packet/testdata/a8-night.md: env
+history/sittings/2026-09-22-2.md: env
+history/sittings/2026-09-22-8.md: env
+history/sittings/2026-09-22-10.md: env
+
+# AR2-9's test feeds an invented home-shaped path to prove the exit line drops it.
+internal/night/ar2_test.go: home
+# The e2e and AR13 landed fixtures commit as an @example.invalid identity.
+cmd/agentik-relay/e2e_test.go: email
+internal/night/ar13_landed_test.go: email
+
+# `sibling` holds only the public sibling plugins' names (respeak, decisions, session, agents), so these
+# entries allow nothing private. Design records, packets and ledgers name the siblings; the packets entry
+# stays a glob because the relay copies each row's packet in, and a gate must not go red on a public name.
+design/*.md: sibling
+design/packets/*.md: sibling
+design/readme/source.md: sibling
+README.md: sibling
+Makefile: sibling
+DECISION[S].md: sibling
+# The ledger's gate list names the decisions tool whose render and answer add the files they write.
+.claude/edit-gates: sibling
+DESIGN.md: sibling
+# The open items, and their archive of 2026-11-01, name the siblings as the ledgers do.
+NICE_TO_HAVE.md: sibling
+history/NICE-2026-11-01.md: sibling
+OPEN-QUESTIONS.md: sibling
+decision[s]/*: sibling
+# The effects, the prompt's block reader and the night's plan name the session plugin or the ledger file.
+internal/effects/*.go: sibling
+internal/prompt/block.go: sibling
+internal/night/plan.go: sibling
+# The plugin's commands and agents name an optional sibling plugin they detect.
+plugin/commands/*.md: sibling
+plugin/agents/*.md: sibling
+# The respeak config names the plugin in its path, and this file names that path.
+.claude/respeak/config.yaml: sibling
+.hygiene-allow: sibling
+# The parser tests' samples are copies of old packets, which name the siblings as design/packets does.
+internal/packet/testdata/packets/*.md: sibling
+internal/packet/testdata/peract/*.md: sibling
+
+# agentik-r1 §6.1, packet agentik-r1-relay ruling 10: the record copies of old packets keep the names they had.
+internal/packet/testdata/a*.md: renamed
+
+# The relay reads each old name while only it exists, new else old (agentik-r1 §6.3 c2-c4, c6): the state root's,
+# the config layers' and the section's old spellings live in these two files, beside their new ones.
+internal/effects/config.go: renamed
+cmd/agentik-relay/describe.go: renamed
+cmd/agentik-relay/ak8_fix_test.go: sibling,renamed
+# ak8w's test once named the rewrite pass by a sibling tool's name (its first commit).
+cmd/agentik-relay/ak8w_test.go: sibling
+internal/hooks/hooks.go: renamed
+
+# The guards deny the old spellings too (§6.3 c12, "the old stays denied"): the session guard's pattern, and the
+# tests that pin a guard on an old spelling.
+internal/hooks/guards.go: renamed
+internal/hooks/agentik_r1_test.go: renamed
+internal/hooks/ar11_test.go: renamed
+internal/hooks/ar20_6_test.go: renamed
+internal/hooks/ar21_2_test.go: renamed
+internal/hooks/ar25_test.go: renamed
+internal/hooks/ar27b_test.go: renamed
+internal/hooks/ar40_test.go: renamed
+internal/hooks/ar89_test.go: renamed
+internal/hooks/public_r1_test.go: renamed
+
+# Tests that pin an old path's or section's fallback (§6.3: readers take the new path, else the old).
+internal/effects/agentik_r1_test.go: renamed
+internal/effects/config_test.go: renamed
+internal/night/agentik_r1_test.go: renamed
+# AR95: the rendered decisions block names its plugin and old short name.
+CLAUDE.md: sibling,renamed
+records: out
+# rl1-relay-ledger-allow: the imported ledger's files name the decisions tool by its word, as the ledger does.
+# The ADR files of the ledger.
+decisions/*.md: sibling
+# The earlier ledger file and its answered lines, kept by the import.
+decisions/archive/*: sibling
+# The ledger's log.
+decisions/log.jsonl: sibling
+# Draft ADRs, for the conversion that follows.
+decisions/proposed/*: sibling
+# The log's merge line names its folder.
+.gitattributes: sibling
+# mv5a-relay-spec-allow: the spec store holds the statement text the ledger held.
+# The spec store's view, the statements naming sibling tools.
+SPEC.md: sibling
+# The spec records of the store.
+spec/*.md: sibling
+# The spec store's log.
+spec/log.jsonl: sibling

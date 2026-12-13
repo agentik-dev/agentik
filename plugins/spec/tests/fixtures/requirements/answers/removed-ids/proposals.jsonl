@@ -1,0 +1,2 @@
+{"against":["R1.3"],"date":"2026-12-01","format":"agentik.spec-proposal/1","from":"a row","id":"P1","key":"kiln","kind":"cannot-meet","proposed":null,"reason":"The shelves carry no marks, so a load's shelves cannot be told apart.","revision":1}
+{"against":["R1.2","R1.3"],"date":"2026-12-01","format":"agentik.spec-proposal/1","from":"conversion","id":"P2","key":"kiln","kind":"question","proposed":null,"reason":"R1.2 and R1.3 both name the lead's screen, and neither says which comes first.","revision":1}

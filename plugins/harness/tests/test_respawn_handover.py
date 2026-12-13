@@ -1,0 +1,814 @@
+"""Respawn handover (`cx1-ephemeral-respawn`): charter, ephemeral, modes, fallback, statusline."""
+
+import json
+import os
+import shlex
+import stat
+import threading
+import time
+from unittest import mock
+
+from agentik_harness import conversations_client as cc
+from agentik_harness.band import (
+    modify_meter,
+    patch_meter,
+    read_meter,
+    session_dir,
+    valid_conversation_id,
+)
+from agentik_harness.statusline import handover_segment, render_statusline
+from tests.test_harness import SAMPLE_USAGE, HarnessBase
+
+PRED = "pred-1234abcd-0000-4000-8000-000000000001"
+SUCC = "succ-5678efgh-0000-4000-8000-000000000002"
+
+HANDOVER_TEXT = (
+    "## Goal\nShip cx1.\n\n## Completed\nTests.\n\n"
+    "## Working tree and branches\nclean on main\n\n## Next act\nReview.\n"
+)
+
+
+class FakeResp(object):
+    """A urlopen answer whose read() returns `body` or raises `read_exc`."""
+
+    def __init__(self, body=b"", read_exc=None):
+        self.body = body
+        self.read_exc = read_exc
+
+    def read(self):
+        if self.read_exc:
+            raise self.read_exc
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def bad_body_http_error(code, body_exc):
+    """An HTTPError whose error body cannot be read."""
+    import io
+    import urllib.error
+
+    class BadBody(urllib.error.HTTPError):
+        def read(self, *a):
+            raise body_exc
+
+    return BadBody("u", code, "x", {}, io.BytesIO(b""))
+
+
+def fake_urlopen(create, update=None):
+    """`create`/`update`: callables returning a FakeResp or raising."""
+    def fake(req, timeout=10):
+        url = req.full_url
+        if url.endswith("/GetConversation"):
+            return FakeResp(b'{"metadata": {"projectId": "p"}}')
+        if url.endswith("/CreateConversation"):
+            return create()
+        if url.endswith("/UpdateConversation"):
+            return update() if update else FakeResp(b'{"conversation": {"id": "x"}}')
+        return FakeResp(b"{}")
+    return fake
+
+
+def raiser(exc):
+    def f():
+        raise exc
+    return f
+
+
+class FakeLS(object):
+    """Records ConversationService calls and answers like a live language server."""
+
+    def __init__(self, new_cid=SUCC, fail_create=None, fail_update=None):
+        self.calls = []
+        self.new_cid = new_cid
+        self.fail_create = fail_create
+        self.fail_update = fail_update
+
+    def __call__(self, method, payload, env=None, timeout=10):
+        self.calls.append((method, json.loads(json.dumps(payload))))
+        if method == "GetConversation":
+            return {"metadata": {"projectId": "proj-1"}}, None
+        if method == "CreateConversation":
+            if self.fail_create:
+                return None, self.fail_create
+            return {"conversation": {"id": self.new_cid, "annotations": {"title": payload.get("title")}}}, None
+        if method == "UpdateConversation":
+            if self.fail_update:
+                return None, self.fail_update
+            return {"conversation": {"id": payload["conversationId"]}}, None
+        return {}, None
+
+    def by_method(self, method):
+        return [p for m, p in self.calls if m == method]
+
+
+class RespawnHandoverTest(HarnessBase):
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIK_AGY_USAGE_JSON"] = json.dumps(SAMPLE_USAGE)
+        os.environ["PWD"] = self.repo
+        self.charter = os.path.join(self.repo, "history", "sittings", "2026-12-06-1.md")
+        self.write(self.charter, "# Sitting\n\n## Next act\nBuild cx2.\n")
+
+    def write_handover(self, cid=PRED, text=HANDOVER_TEXT):
+        path = cc.ephemeral_handover_path(cid)
+        self.write(path, text)
+        return path
+
+    def live_env(self, cid=PRED):
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = cid
+        os.environ["ANTIGRAVITY_LS_ADDRESS"] = "127.0.0.1:9"
+        os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "tok"
+
+    # dry-run paths
+
+    def test_charter_dry_run_defaults_to_unattended_next_act_without_writes(self):
+        rc, out, err = self.run_cli("respawn", "--charter", self.charter, "--dry-run")
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertTrue(doc["dry_run"])
+        self.assertEqual(doc["mode"], "unattended")
+        self.assertEqual(doc["mode_source"], "charter-default")
+        self.assertEqual(doc["source"], "charter")
+        prompt = doc["request"]["prompt"][0]["text"]
+        self.assertIn("execute `Next act`", prompt)
+        self.assertIn("2. Check `agentik harness band`", prompt)
+        self.assertEqual(doc["request"]["tags"], ["agentik", "respawn", "unattended"])
+        self.assertFalse(os.path.isdir(os.path.join(self.state, "agentik-harness", "sessions")))
+
+    def test_charter_declared_interactive_mode_uses_orient_and_park(self):
+        self.write(self.charter, "# Sitting\n\n- **Mode:** interactive\n\n## Next act\nWait.\n")
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = PRED
+        rc, out, err = self.run_cli("respawn", "--charter", self.charter, "--dry-run")
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertEqual((doc["mode"], doc["mode_source"]), ("interactive", "charter"))
+        self.assertNotIn("prompt", doc["request"])
+        prompt = doc["initial_prompt"]
+        self.assertIn("3-line readiness summary", prompt)
+        self.assertIn("`Loaded from %s`" % PRED[:8], prompt)
+        self.assertIn("Make zero file edits and start zero helpers.", prompt)
+        self.assertEqual(
+            doc["predecessor_update"],
+            {"conversationId": PRED, "annotations": {"tags": ["agentik", "handed-over"]}},
+        )
+
+    def test_mode_resolution_flag_env_meter_order(self):
+        self.assertEqual(cc.resolve_respawn_mode("unattended", env={}), ("unattended", "flag"))
+        self.assertEqual(
+            cc.resolve_respawn_mode(None, env={"AGENTIK_SESSION_MODE": "unattended"}),
+            ("unattended", "env"),
+        )
+        self.assertEqual(
+            cc.resolve_respawn_mode(None, env={}, meter={"session_mode": "unattended"}),
+            ("unattended", "meter"),
+        )
+        self.assertEqual(cc.resolve_respawn_mode(None, env={}), ("interactive", "default"))
+
+    def test_ephemeral_dry_run_interactive_by_default(self):
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = PRED
+        path = self.write_handover()
+        rc, out, err = self.run_cli("respawn", "--ephemeral", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertEqual(doc["mode"], "interactive")
+        self.assertEqual(doc["handover_path"], path)
+        self.assertTrue(path.startswith(os.path.join(self.state, "agentik-harness", "sessions", PRED)))
+        self.assertEqual(doc["warnings"], [])
+        self.assertNotIn("prompt", doc["request"])
+        self.assertIn(path, doc["initial_prompt"])
+
+    # refusals
+
+    def test_refuses_without_exactly_one_source(self):
+        rc, _, err = self.run_cli("respawn", "--dry-run")
+        self.assertEqual(rc, 2)
+        self.assertIn("exactly one of --charter FILE, --ephemeral, or --handover FILE", err)
+        rc2, _, _ = self.run_cli("respawn", "--ephemeral", "--charter", self.charter)
+        self.assertEqual(rc2, 2)
+
+    def test_ephemeral_refuses_without_conversation_id(self):
+        rc, _, err = self.run_cli("respawn", "--ephemeral", "--dry-run")
+        self.assertEqual(rc, 2)
+        self.assertIn("needs the current conversation id", err)
+
+    def test_ephemeral_refuses_missing_handover_with_copy_safe_rerun(self):
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = PRED
+        rc, _, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 2)
+        self.assertIn("## Goal, ## Completed, ## Working tree and branches, ## Next act", err)
+        self.assertIn("\n    agentik harness respawn --ephemeral\n", err)
+
+    def test_missing_charter_and_state_refuse(self):
+        rc, _, err = self.run_cli("respawn", "--charter", os.path.join(self.tmp, "nope.md"))
+        self.assertEqual(rc, 2)
+        self.assertIn("does not exist", err)
+        rc2, _, err2 = self.run_cli(
+            "respawn", "--charter", self.charter, "--state", os.path.join(self.tmp, "w.json")
+        )
+        self.assertEqual(rc2, 2)
+        self.assertIn("state file", err2)
+
+    def test_validate_handover_warns_on_size_and_headings(self):
+        path = self.write_handover(text="## Goal\n" + ("x" * 5000) + "\n")
+        warns = cc.validate_handover(path)
+        self.assertTrue(any("above the 4096 B bound" in w for w in warns))
+        self.assertTrue(any("## Next act" in w for w in warns))
+        self.assertEqual(cc.validate_handover(self.write_handover()), [])
+
+    # live paths against a mocked ConversationService
+
+    def test_ephemeral_interactive_live_links_meters_and_tags_predecessor(self):
+        self.live_env()
+        path = self.write_handover()
+        os.chmod(path, 0o644)
+        patch_meter(PRED, {"model": "Gemini 4 Carbon", "workspace": self.repo, "estimated_tokens": 320000})
+        fake = FakeLS()
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("respawn: started interactive successor %s" % SUCC, out)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+        create = fake.by_method("CreateConversation")[0]
+        self.assertEqual(create["tags"], ["agentik", "respawn", "interactive"])
+        self.assertEqual(create["projectId"], "proj-1")
+        self.assertNotIn("prompt", create)
+        update = fake.by_method("UpdateConversation")[0]
+        self.assertEqual(update, {"conversationId": PRED, "annotations": {"tags": ["agentik", "handed-over"]}})
+
+        pred = read_meter(PRED)
+        self.assertEqual(pred["handover_state"], "completed")
+        self.assertEqual(pred["successor_cid"], SUCC)
+        self.assertEqual(pred["handover_path"], path)
+        self.assertEqual(pred["handover_mode"], "interactive")
+        self.assertIsInstance(pred["handed_over_at"], float)
+        self.assertEqual(pred["estimated_tokens"], 320000)
+        succ = read_meter(SUCC)
+        self.assertEqual(succ["predecessor_cid"], PRED)
+        self.assertEqual(succ["workspace"], self.repo)
+        self.assertEqual(succ["handover_path"], path)
+        self.assertEqual(succ["tags"], ["agentik", "respawn"])
+        self.assertEqual(succ["model"], "Gemini 4 Carbon")
+        self.assertEqual(succ["handover_state"], "none")
+        self.assertEqual(succ["session_mode"], "interactive")
+        self.assertIn("3-line readiness summary", succ["initial_prompt"])
+        self.assertIn(path, succ["initial_prompt"])
+        self.assertFalse(succ.get("initial_prompt_consumed"))
+        ip_path = os.path.join(session_dir(SUCC), "initial-prompt.txt")
+        self.assertTrue(os.path.isfile(ip_path))
+        self.assertEqual(stat.S_IMODE(os.stat(ip_path).st_mode), 0o600)
+        with open(ip_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), succ["initial_prompt"])
+        # R1: the paste line's -i is exactly the successor's orient-and-park prompt
+        expected = "cd %s && agy -r %s -i %s" % (self.repo, SUCC, shlex.quote(succ["initial_prompt"]))
+        self.assertIn("\n    %s\n" % expected, out)
+        self.assertIn("Make zero file edits and start zero helpers.", succ["initial_prompt"])
+        self.assertIn(shlex.quote(succ["initial_prompt"]), out)
+        self.assertNotIn("and orient (3-line summary", out)
+
+    def test_ephemeral_interactive_json_attach_command_carries_initial_prompt(self):
+        self.live_env()
+        self.write_handover()
+        with mock.patch.object(cc, "call_conversation_service", FakeLS()):
+            rc, out, err = self.run_cli("respawn", "--ephemeral", "--json")
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        prompt = read_meter(SUCC)["initial_prompt"]
+        self.assertEqual(doc["initial_prompt"], prompt)
+        self.assertEqual(
+            doc["attach_command"],
+            "cd %s && agy -r %s -i %s" % (self.repo, SUCC, shlex.quote(prompt)),
+        )
+        self.assertIn("Make zero file edits and start zero helpers.", doc["attach_command"])
+
+    def test_unattended_charter_live_archives_and_reports_json(self):
+        self.live_env()
+        fake = FakeLS()
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, out, err = self.run_cli(
+                "respawn", "--charter", self.charter, "--mode", "unattended", "--archive", "--json"
+            )
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["successor_cid"], SUCC)
+        self.assertEqual(doc["mode"], "unattended")
+        self.assertEqual(doc["attach_command"], "cd %s && agy -r %s" % (self.repo, SUCC))
+        create = fake.by_method("CreateConversation")[0]
+        self.assertIn("execute `Next act`", create["prompt"][0]["text"])
+        self.assertIn("Predecessor conversation: `%s`" % PRED, create["prompt"][0]["text"])
+        update = fake.by_method("UpdateConversation")[0]
+        self.assertTrue(update["annotations"]["archived"])
+        self.assertEqual(read_meter(PRED)["handover_path"], os.path.abspath(self.charter))
+        self.assertEqual(read_meter(SUCC)["session_mode"], "unattended")
+        self.assertNotIn("initial_prompt", read_meter(SUCC))
+        self.assertFalse(os.path.exists(os.path.join(session_dir(SUCC), "initial-prompt.txt")))
+
+    def test_tag_failure_is_a_warning_not_a_failure(self):
+        self.live_env()
+        self.write_handover()
+        fake = FakeLS(fail_update="HTTP 500: boom")
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("could not tag %s handed-over" % PRED, err)
+        self.assertEqual(read_meter(PRED)["successor_cid"], SUCC)
+
+    def test_unreachable_language_server_keeps_handover_and_prints_fallback(self):
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = PRED
+        os.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
+        path = self.write_handover()
+        rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 2)
+        self.assertIn("ConversationService unavailable", err)
+        self.assertIn("ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN is unset", err)
+        self.assertIn("start the successor yourself:\n    cd ", out)
+        # R2(a): an interactive fallback orients and parks; it never invites unasked work
+        prompt = cc.build_handover_prompt("interactive", handover_path=path, predecessor_cid=PRED)
+        expected = "cd %s && agy -i %s" % (self.repo, shlex.quote(prompt))
+        self.assertIn("\n    %s\n" % expected, out)
+        self.assertIn("Make zero file edits and start zero helpers.", out)
+        self.assertNotIn("and continue", out)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "written_unspawned")
+        self.assertEqual(meter["handover_path"], path)
+        self.assertEqual(meter["handover_mode"], "interactive")
+        self.assertEqual(meter["fallback_command"], expected)
+        self.assertIn("ANTIGRAVITY_LS_ADDRESS", meter["handover_error"])
+        self.assertNotIn("successor_cid", meter)
+
+    def test_unattended_fallback_keeps_read_and_continue(self):
+        # R2(b)
+        self.live_env()
+        charter = os.path.abspath(self.charter)
+        with mock.patch.object(cc, "call_conversation_service", FakeLS(fail_create="HTTP 403: sandbox")):
+            rc, out, err = self.run_cli("respawn", "--charter", self.charter, "--mode", "unattended")
+        self.assertEqual(rc, 2)
+        self.assertIn("ConversationService unavailable (HTTP 403: sandbox)", err)
+        expected = "cd %s && agy -i %s" % (self.repo, shlex.quote("Read %s and continue" % charter))
+        self.assertIn("\n    %s\n" % expected, out)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "written_unspawned")
+        self.assertEqual(meter["handover_mode"], "unattended")
+        self.assertEqual(meter["fallback_command"], expected)
+        self.assertNotIn("successor_cid", meter)
+
+    def test_create_with_no_conversation_id_is_written_unspawned(self):
+        # R2(c)
+        self.live_env()
+        self.write_handover()
+        with mock.patch.object(cc, "call_conversation_service", FakeLS(new_cid="")):
+            rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 2)
+        self.assertIn("CreateConversation returned no conversation id", err)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "written_unspawned")
+        self.assertIn("Make zero file edits", meter["fallback_command"])
+        self.assertNotIn("successor_cid", meter)
+
+    def test_http_protocol_error_is_returned_and_respawn_writes_unspawned(self):
+        # R2(d)
+        import http.client
+        self.live_env()
+        self.write_handover()
+        boom = mock.Mock(side_effect=http.client.BadStatusLine("garbage"))
+        with mock.patch("urllib.request.urlopen", boom):
+            res, why = cc.call_conversation_service("CreateConversation", {})
+            self.assertIsNone(res)
+            self.assertIsInstance(why, str)
+            self.assertTrue(why)
+            for exc in (http.client.IncompleteRead(b"x"), http.client.RemoteDisconnected("gone")):
+                boom.side_effect = exc
+                self.assertIsNone(cc.call_conversation_service("CreateConversation", {})[0])
+            boom.side_effect = http.client.BadStatusLine("garbage")
+            rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 2, err)
+        self.assertIn("ConversationService unavailable", err)
+        self.assertNotIn("Traceback", err)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "written_unspawned")
+        self.assertNotIn("successor_cid", meter)
+
+    def test_http_refusal_fallback_json_and_retry_clears_error(self):
+        self.live_env()
+        path = self.write_handover()
+        with mock.patch.object(cc, "call_conversation_service", FakeLS(fail_create="HTTP 403: sandbox")):
+            rc, out, _ = self.run_cli("respawn", "--ephemeral", "--json")
+        self.assertEqual(rc, 2)
+        doc = json.loads(out)
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["handover_state"], "written_unspawned")
+        self.assertEqual(doc["source_path"], path)
+        with mock.patch.object(cc, "call_conversation_service", FakeLS()):
+            rc2, _, err2 = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc2, 0, err2)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "completed")
+        self.assertNotIn("fallback_command", meter)
+        self.assertNotIn("handover_error", meter)
+
+    def test_unreadable_http_error_body_is_a_failure_not_a_traceback(self):
+        # F1: the error body's read may raise; the create's failure is still written_unspawned
+        import http.client
+        import socket
+        for body_exc in (http.client.IncompleteRead(b"par"), OSError("reset"), socket.timeout("timed out")):
+            with self.subTest(exc=type(body_exc).__name__):
+                with mock.patch("urllib.request.urlopen", fake_urlopen(raiser(bad_body_http_error(403, body_exc)))):
+                    res, why = cc.call_conversation_service("CreateConversation", {}, env={
+                        "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9", "ANTIGRAVITY_CSRF_TOKEN": "t"})
+                    self.assertIsNone(res)
+                    self.assertTrue(why.startswith("HTTP 403"), why)
+                    for cid in ("conv-f1-a", "conv-f1-b"):
+                        self.live_env(cid)
+                        self.write_handover(cid)
+                    self.live_env("conv-f1-a")
+                    rc, out, err = self.run_cli("respawn", "--ephemeral")
+                    self.assertEqual(rc, 2, err)
+                    self.assertIn("ConversationService unavailable (HTTP 403", err)
+                    meter = read_meter("conv-f1-a")
+                    self.assertEqual(meter["handover_state"], "written_unspawned")
+                    self.assertTrue(meter["handover_error"])
+                    self.live_env("conv-f1-b")
+                    rc, out, err = self.run_cli("respawn", "--charter", self.charter, "--mode", "unattended", "--json")
+                    self.assertEqual(rc, 2, err)
+                    self.assertEqual(json.loads(out)["handover_state"], "written_unspawned")
+                patch_meter("conv-f1-a", {"handover_state": "none"})
+                patch_meter("conv-f1-b", {"handover_state": "none"})
+
+    def test_failed_update_with_unreadable_body_keeps_the_successor_recorded(self):
+        # F1: the create succeeded; a later failing call never loses the successor
+        import http.client
+        self.live_env()
+        self.write_handover()
+        ok = lambda: FakeResp(json.dumps({"conversation": {"id": SUCC}}).encode())
+        upd = raiser(bad_body_http_error(500, http.client.IncompleteRead(b"par")))
+        with mock.patch("urllib.request.urlopen", fake_urlopen(ok, upd)):
+            rc, out, err = self.run_cli("respawn", "--ephemeral", "--mode", "interactive")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("could not tag %s handed-over: HTTP 500" % PRED, err)
+        pred = read_meter(PRED)
+        self.assertEqual(pred["handover_state"], "completed")
+        self.assertEqual(pred["successor_cid"], SUCC)
+        self.assertEqual(read_meter(SUCC)["predecessor_cid"], PRED)
+        fake = FakeLS(new_cid="succ-other-0000-4000-8000-000000000003")
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc2, _, err2 = self.run_cli("respawn", "--ephemeral")
+        self.assertNotEqual(rc2, 0)
+        self.assertEqual(fake.by_method("CreateConversation"), [])
+        self.assertEqual(read_meter(PRED)["successor_cid"], SUCC)
+
+    def test_successor_is_recorded_before_the_predecessor_tag_call(self):
+        # F1: an unexpected exception in the tag call cannot lose the successor
+        self.live_env()
+        self.write_handover()
+        seen = {}
+
+        def fake(method, payload, env=None, timeout=10):
+            if method == "UpdateConversation":
+                seen["succ_at_update"] = read_meter(PRED).get("successor_cid")
+                return None, "HTTP 500: later"
+            return FakeLS()(method, payload, env=env, timeout=timeout)
+
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, _, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(seen["succ_at_update"], SUCC)
+
+    def test_create_answer_of_the_wrong_shape_is_written_unspawned(self):
+        # F2: a 200 that is not an object, or has no usable conversation id
+        bodies = [b"[1]", b'"abc"', b"7", b"null", b'{"conversation": "abc"}', b'{"conversation": [1]}',
+                  b'{"conversation": {}}', b'{"conversation": {"id": null}}', b"{}"]
+        for idx, body in enumerate(bodies):
+            for extra in ((), ("--json",)):
+                with self.subTest(body=body, extra=extra):
+                    cid = "conv-f2-%d-%d" % (idx, len(extra))
+                    self.live_env(cid)
+                    self.write_handover(cid)
+                    with mock.patch("urllib.request.urlopen", fake_urlopen(lambda: FakeResp(body))):
+                        rc, out, err = self.run_cli("respawn", "--ephemeral", *extra)
+                    self.assertEqual(rc, 2, err)
+                    self.assertNotIn("Traceback", err)
+                    meter = read_meter(cid)
+                    self.assertEqual(meter["handover_state"], "written_unspawned")
+                    self.assertIn("CreateConversation returned", meter["handover_error"])
+                    self.assertNotIn("successor_cid", meter)
+                    if extra:
+                        self.assertFalse(json.loads(out)["ok"])
+
+    def test_error_text_is_never_empty(self):
+        # F6: an exception whose str is empty or '' gives its class name
+        import http.client
+        env = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9", "ANTIGRAVITY_CSRF_TOKEN": "t"}
+        cases = [
+            (http.client.BadStatusLine(""), "BadStatusLine"),
+            (http.client.RemoteDisconnected(""), "RemoteDisconnected"),
+            (OSError(), "OSError"),
+            (ValueError(""), "ValueError"),
+        ]
+        for exc, name in cases:
+            with self.subTest(exc=name):
+                with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=exc)):
+                    res, why = cc.call_conversation_service("CreateConversation", {}, env=env)
+                self.assertIsNone(res)
+                self.assertIn(name, why)
+                self.assertNotIn(why.strip(), ("", "''", '""'))
+        self.live_env()
+        self.write_handover()
+        with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=http.client.BadStatusLine(""))):
+            rc, _, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 2, err)
+        self.assertIn("BadStatusLine", read_meter(PRED)["handover_error"])
+        # a message that says something is kept as it is
+        with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=OSError("Connection refused"))):
+            self.assertEqual(cc.call_conversation_service("X", {}, env=env), (None, "Connection refused"))
+
+    def test_second_respawn_refuses_without_force(self):
+        self.live_env()
+        self.write_handover()
+        patch_meter(PRED, {"handover_state": "completed", "successor_cid": SUCC, "workspace": self.repo})
+        fake = FakeLS(new_cid="succ-other")
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, _, err = self.run_cli("respawn", "--ephemeral")
+            self.assertEqual(rc, 2)
+            self.assertIn("already handed over to %s" % SUCC, err)
+            self.assertIn("\n    cd %s && agy -r %s\n" % (self.repo, SUCC), err)
+            self.assertEqual(fake.by_method("CreateConversation"), [])
+            rc2, _, err2 = self.run_cli("respawn", "--ephemeral", "--force")
+        self.assertEqual(rc2, 0, err2)
+        self.assertEqual(read_meter(PRED)["successor_cid"], "succ-other")
+
+    # id safety and meter locking
+
+    def test_unsafe_conversation_ids_are_refused_and_never_leave_xdg(self):
+        evil = os.path.join(self.tmp, "evil")
+        rel = os.path.relpath(evil, os.path.join(self.state, "agentik-harness", "sessions"))
+        self.write(os.path.join(evil, "handover.md"), HANDOVER_TEXT)
+        for bad in (rel, "../x", "a/b", ".hidden", "a..b", ""):
+            self.assertFalse(valid_conversation_id(bad), bad)
+        with self.assertRaises(ValueError):
+            session_dir(rel)
+        self.assertIsNone(patch_meter(rel, {"x": 1}))
+        self.assertIsNone(read_meter(rel))
+        rc, _, err = self.run_cli("respawn", "--ephemeral", "--conversation-id", rel)
+        self.assertEqual(rc, 2)
+        self.assertIn("not a safe id", err)
+        self.assertFalse(os.path.exists(os.path.join(evil, "meter.json")))
+        self.assertNotEqual(stat.S_IMODE(os.stat(os.path.join(evil, "handover.md")).st_mode), 0o600)
+
+    def test_unsafe_successor_id_from_server_is_not_written(self):
+        self.live_env()
+        self.write_handover()
+        with mock.patch.object(cc, "call_conversation_service", FakeLS(new_cid="../../escape")):
+            rc, _, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 2)
+        self.assertIn("unsafe conversation id", err)
+        self.assertEqual(read_meter(PRED)["handover_state"], "written_unspawned")
+        self.assertFalse(os.path.exists(os.path.join(self.state, "escape")))
+
+    def test_session_dir_is_private(self):
+        patch_meter(PRED, {"x": 1})
+        self.assertEqual(stat.S_IMODE(os.stat(session_dir(PRED)).st_mode), 0o700)
+
+    def test_concurrent_meter_writers_never_lose_fields(self):
+        patch_meter(PRED, {"estimated_tokens": 1})
+        errors = []
+
+        def refresher(i):
+            # A statusline-style read-merge-replace with a slow merge step.
+            def merge(prev):
+                time.sleep(0.002)
+                prev["estimated_tokens"] = i
+                return prev
+            try:
+                for _ in range(5):
+                    modify_meter(PRED, merge)
+            except Exception as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        def writer(i):
+            patch_meter(PRED, {"field_%d" % i: i})
+
+        threads = [threading.Thread(target=refresher, args=(i,)) for i in range(4)]
+        threads += [threading.Thread(target=writer, args=(i,)) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        meter = read_meter(PRED)
+        for i in range(12):
+            self.assertEqual(meter.get("field_%d" % i), i)
+
+    # statusline surfacing
+
+    def _status_payload(self, cid=PRED):
+        return {
+            "cwd": self.repo,
+            "conversation_id": cid,
+            "model": {"id": "gemini-4-carbon-high", "display_name": "Gemini 4 Carbon (High)"},
+            "context_window": {"current_usage": {"input_tokens": 320000, "output_tokens": 1000}},
+            "agent_state": "idle",
+        }
+
+    def test_statusline_renders_handed_segment_and_keeps_lineage(self):
+        patch_meter(PRED, {"handover_state": "completed", "successor_cid": SUCC, "predecessor_cid": "older"})
+        line = render_statusline(self._status_payload(), color=False, now=1796533200.0)
+        self.assertIn("RESPAWN) · HANDED -> agy -r %s · band" % SUCC[:8], line)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["successor_cid"], SUCC)
+        self.assertEqual(meter["predecessor_cid"], "older")
+        self.assertEqual(meter["estimated_tokens"], 321000)
+
+        colored = render_statusline(self._status_payload(), color=True, now=1796533200.0)
+        self.assertIn("\033[1m\033[36mHANDED -> agy -r %s" % SUCC[:8], colored)
+        os.environ["NO_COLOR"] = "1"
+        self.assertEqual(render_statusline(self._status_payload(), color=True, now=1796533200.0), line)
+
+    def test_statusline_supervisor_and_pending_states(self):
+        meter = {"handover_state": "completed", "successor_cid": SUCC}
+        self.assertEqual(
+            handover_segment(meter, env={"AGENTIK_SUPERVISOR_PID": "42"}),
+            ("HANDED -> type /exit to switch to %s" % SUCC[:8], "handed"),
+        )
+        self.assertEqual(handover_segment({"handover_state": "requested"}, env={}),
+                         ("HANDOVER requested", "pending"))
+        self.assertEqual(handover_segment({"handover_state": "written_unspawned"}, env={}),
+                         ("HANDOVER unspawned", "unspawned"))
+        self.assertEqual(handover_segment({"handover_state": "none"}, env={}), (None, None))
+        self.assertEqual(handover_segment(None, env={}), (None, None))
+
+    def test_statusline_without_handover_is_unchanged(self):
+        line = render_statusline(self._status_payload("plain-cid"), color=False, now=1796533200.0)
+        self.assertNotIn("HANDED", line)
+        self.assertNotIn("HANDOVER", line)
+
+    def test_narrow_statusline_keeps_handed_segment(self):
+        patch_meter(PRED, {"handover_state": "completed", "successor_cid": SUCC})
+        payload = self._status_payload()
+        payload["terminal_width"] = 100
+        line = render_statusline(payload, color=False, now=1796533200.0)
+        self.assertIn("HANDED -> agy -r %s" % SUCC[:8], line)
+        self.assertNotIn("Gemini 4 Carbon", line)
+
+    def test_respawn_seeds_clean_workspace_from_predecessor_or_charter_when_cwd_is_plugin_dir(self):
+        self.live_env()
+        os.makedirs(self.plugin_dir, exist_ok=True)
+        os.environ["PWD"] = self.plugin_dir
+        os.environ["AGENTIK_INTERACTIVE_WRAPPER"] = "1"
+        path = self.write_handover()
+        patch_meter(PRED, {"workspace": self.repo, "model": "pro"})
+        fake = FakeLS()
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("type /exit (or Ctrl+D twice) to switch this terminal tab to %s" % SUCC, out)
+        succ = read_meter(SUCC)
+        self.assertEqual(succ["workspace"], self.repo)
+        self.assertEqual(succ["handover_path"], path)
+        self.assertEqual(succ["tags"], ["agentik", "respawn"])
+
+        # Charter git root also wins when predecessor meter has no workspace and PWD is ~/.gemini/...
+        pred2 = "pred-charter-2"
+        succ2 = "succ-charter-2"
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = pred2
+        with mock.patch.object(cc, "call_conversation_service", FakeLS(new_cid=succ2)):
+            rc2, _, err2 = self.run_cli("respawn", "--charter", self.charter)
+        self.assertEqual(rc2, 0, err2)
+        succ2_m = read_meter(succ2)
+        self.assertEqual(succ2_m["workspace"], self.repo)
+        self.assertEqual(succ2_m["handover_path"], os.path.abspath(self.charter))
+        self.assertEqual(succ2_m["tags"], ["agentik", "respawn"])
+
+    def test_statusline_detects_500k_native_compaction_drop_with_sticky_respawn_mark(self):
+        cid = "conv-compact-1"
+        p1 = self._status_payload(cid)
+        p1["context_window"] = {"current_usage": {"input_tokens": 495000, "output_tokens": 5000}}
+        line1 = render_statusline(p1, color=False, now=1796533200.0)
+        self.assertIn("500k/350k (143% RESPAWN)", line1)
+        self.assertNotIn("compacted_count", read_meter(cid))
+
+        # Engine compacts context down to 32k without a successor_cid -> compacted_count = 1, sticky RESPAWN
+        p2 = self._status_payload(cid)
+        p2["context_window"] = {"current_usage": {"input_tokens": 31000, "output_tokens": 1000}}
+        line2 = render_statusline(p2, color=False, now=1796533260.0)
+        self.assertIn("32k/350k (9% RESPAWN)", line2)
+        m2 = read_meter(cid)
+        self.assertEqual(m2["compacted_count"], 1)
+        self.assertEqual(m2["pre_compaction_tokens"], 500000)
+        self.assertEqual(m2["mark"], "RESPAWN")
+
+        # Subsequent turn at 90k stays sticky RESPAWN because compacted_count > 0
+        p3 = self._status_payload(cid)
+        p3["context_window"] = {"current_usage": {"input_tokens": 89000, "output_tokens": 1000}}
+        line3 = render_statusline(p3, color=False, now=1796533320.0)
+        self.assertIn("90k/350k (26% RESPAWN)", line3)
+        self.assertEqual(read_meter(cid)["mark"], "RESPAWN")
+        self.assertEqual(read_meter(cid)["compacted_count"], 1)
+
+    def test_respawn_done_marks_completed_without_http_calls(self):
+        self.live_env()
+        patch_meter(PRED, {"workspace": self.repo, "estimated_tokens": 320000})
+        fake = FakeLS()
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, out, err = self.run_cli("respawn", "--done", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(fake.calls, [])
+        doc = json.loads(out)
+        self.assertTrue(doc["ok"])
+        self.assertTrue(doc["done"])
+        self.assertIsNone(doc["successor_cid"])
+        self.assertEqual(doc["handover_state"], "completed")
+        self.assertEqual(doc["handover_kind"], "done")
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "completed")
+        self.assertEqual(meter["handover_kind"], "done")
+        self.assertIsInstance(meter["handed_over_at"], float)
+        self.assertIsNone(meter.get("successor_cid"))
+        self.assertEqual(handover_segment(meter), (None, None))
+
+    def test_respawn_ephemeral_auto_completes_when_next_act_has_no_pending_work(self):
+        self.live_env()
+        done_text = (
+            "## Goal\nFinish work.\n\n## Completed\nAll done.\n\n"
+            "## Working tree and branches\nclean on main\n\n## Next act\nNo pending work remains.\n"
+        )
+        self.write_handover(text=done_text)
+        fake = FakeLS()
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(fake.calls, [])
+        self.assertIn("completed with no pending work", out)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "completed")
+        self.assertEqual(meter["handover_kind"], "done")
+        self.assertIsNone(meter.get("successor_cid"))
+
+        # --force overrides auto-done detection and spawns a successor
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc2, _, err2 = self.run_cli("respawn", "--ephemeral", "--force")
+        self.assertEqual(rc2, 0, err2)
+        self.assertEqual(len(fake.by_method("CreateConversation")), 1)
+        self.assertEqual(read_meter(PRED)["successor_cid"], SUCC)
+
+    # fix 2 F1: an interrupt anywhere before the tag call leaves a successor opened with its prompt
+
+    def _respawn_interrupted_at(self, step, pred, succ):
+        """Run `respawn --ephemeral`, raising KeyboardInterrupt when `step` is reached."""
+        real_patch = cc.patch_meter
+        real_open = os.open
+        ls = FakeLS(new_cid=succ)
+
+        def patch(cid, updates, env=None, create=True):
+            if step == "succ-meter-landed" and cid == succ:
+                real_patch(cid, updates, env=env, create=create)
+                raise KeyboardInterrupt()
+            if step == "pred-meter" and cid == pred and "successor_cid" in (updates or {}):
+                raise KeyboardInterrupt()
+            return real_patch(cid, updates, env=env, create=create)
+
+        def opener(path, *a, **kw):
+            if step == "initial-prompt" and str(path).endswith("initial-prompt.txt"):
+                raise KeyboardInterrupt()
+            return real_open(path, *a, **kw)
+
+        def service(method, payload, env=None, timeout=10):
+            if step == "tag" and method == "UpdateConversation":
+                raise KeyboardInterrupt()
+            return ls(method, payload, env=env, timeout=timeout)
+
+        with mock.patch.object(cc, "patch_meter", patch), \
+                mock.patch.object(cc, "call_conversation_service", service), \
+                mock.patch("os.open", opener):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_cli("respawn", "--ephemeral")
+        return ls
+
+    def test_an_interrupt_before_the_tag_leaves_a_successor_opened_with_its_prompt(self):
+        from agentik_harness import hooks
+        for step in ("succ-meter-landed", "initial-prompt", "pred-meter", "tag"):
+            with self.subTest(step=step):
+                pred, succ = "pred-f1-%s" % step, "succ-f1-%s" % step
+                self.live_env(pred)
+                self.write_handover(pred)
+                first = self._respawn_interrupted_at(step, pred, succ)
+                self.assertEqual(len(first.by_method("CreateConversation")), 1)
+                prompt = (read_meter(succ) or {}).get("initial_prompt")
+                self.assertTrue(prompt, "the successor's meter holds no initial_prompt")
+                self.assertIn("Make zero file edits and start zero helpers.", prompt)
+                retry = FakeLS(new_cid="succ-f1-second")
+                with mock.patch.object(cc, "call_conversation_service", retry):
+                    rc, out, err = self.run_cli("respawn", "--ephemeral")
+                self.assertEqual(rc, 2, err)
+                self.assertEqual(retry.by_method("CreateConversation"), [])
+                banner = hooks._handover_callout(read_meter(pred) or {}, self.repo)
+                expected = cc.agy_resume_line(succ, prompt)
+                for name, text in (("retry", out + err), ("banner", banner)):
+                    self.assertGreater(text.count("agy -r "), 0, "%s prints no paste line" % name)
+                    self.assertEqual(text.count("agy -r "), text.count(expected), "%s: %s" % (name, text))

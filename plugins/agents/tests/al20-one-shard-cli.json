@@ -1,0 +1,10 @@
+{
+ "json": {
+  "rc": 0,
+  "stdout": "{\"schema\": \"agentik.fanout/1\", \"id\": \"w1\", \"rc\": 0, \"session\": \"sess-1\", \"spent_usd\": 0.01, \"budget_usd\": 3.0, \"shards\": [{\"label\": \"s1\", \"type\": \"implement\", \"state\": \"ok\", \"cost_usd\": 0.01, \"estimated\": false, \"result_path\": null, \"reason\": null, \"model\": \"m\", \"write\": {\"repo\": \"<root>/home/code/proj\", \"worktree\": \"<root>/home/code/proj/.claude/worktrees/w1\", \"branch\": \"w1\", \"from\": \"main\", \"from_sha\": \"a91b91ce71cc7c7e0335f939de6f0bf6e61bf9ed\", \"head\": \"892aaaaf36104721deb655aaaaecfd769509b777\", \"paths\": [\"f1.txt\"], \"ignored\": [], \"commit\": \"ok\", \"refused\": [], \"state\": \"ok\", \"check\": []}}]}\n"
+ },
+ "plain": {
+  "rc": 0,
+  "stdout": "ok          $0.01    -  s1  branch w1 at 892aaaa, 1 path\n"
+ }
+}

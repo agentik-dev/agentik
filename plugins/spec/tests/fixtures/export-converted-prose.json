@@ -1,0 +1,334 @@
+{
+  "schema": "agentik.decisions.statements-export/1",
+  "tags": {
+    "tag-adr": "adr",
+    "tag-reverses": "reverses-adr",
+    "tag-milestone": "milestone",
+    "tag-pending": "pending",
+    "tag-manual": "manual"
+  },
+  "next": 6,
+  "adrs": [
+    {
+      "adr": 1,
+      "title": "Build output",
+      "area": "Build",
+      "date": "2026-02-01",
+      "source": null,
+      "status": "accepted",
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "proof": null,
+      "supersedes": [],
+      "superseded_by": null,
+      "prose": false,
+      "statements": [
+        {
+          "id": "1.1",
+          "text": "`widget build` MUST write one archive.",
+          "rewords": [],
+          "replaces": []
+        },
+        {
+          "id": "1.2",
+          "text": "`widget build` MUST write the archive's checksum next to it.",
+          "rewords": [],
+          "replaces": []
+        }
+      ],
+      "retires": [],
+      "coverage": "- 1.1 to 1.2: The build writes one archive, and a checksum next to it."
+    },
+    {
+      "adr": 2,
+      "title": "Exit codes",
+      "area": "Interface",
+      "date": "2026-02-02",
+      "source": null,
+      "status": "accepted",
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "proof": null,
+      "supersedes": [],
+      "superseded_by": null,
+      "prose": false,
+      "statements": [
+        {
+          "id": "2.1",
+          "text": "`widget` MUST exit 2 on a usage error.",
+          "rewords": [],
+          "replaces": []
+        }
+      ],
+      "retires": [],
+      "coverage": "- 2.1: A usage error exits 2."
+    },
+    {
+      "adr": 3,
+      "title": "Design principles",
+      "area": "Process",
+      "date": "2026-02-03",
+      "source": null,
+      "status": "superseded",
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "proof": null,
+      "supersedes": [],
+      "superseded_by": null,
+      "prose": true,
+      "statements": [],
+      "retires": [],
+      "coverage": "- context: Two principles guide the design.\n- context: First, a command does one thing.\n- context: Second, a command prints plain text."
+    },
+    {
+      "adr": 4,
+      "title": "The settings file",
+      "area": "Settings",
+      "date": "2026-02-04",
+      "source": null,
+      "status": "accepted",
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "proof": null,
+      "supersedes": [],
+      "superseded_by": null,
+      "prose": false,
+      "statements": [
+        {
+          "id": "4.1",
+          "text": "`widget` MUST read its settings from one TOML file.",
+          "rewords": [],
+          "replaces": []
+        },
+        {
+          "id": "4.2",
+          "text": "`widget` MUST refuse a settings key it does not know.",
+          "rewords": [],
+          "replaces": []
+        }
+      ],
+      "retires": [],
+      "coverage": "- 4.1 to 4.2: The settings file is TOML, and a key it does not know is an error."
+    },
+    {
+      "adr": 5,
+      "title": "Release notes",
+      "area": "Process",
+      "date": "2026-03-02",
+      "source": "the maintainer",
+      "status": "accepted",
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "proof": null,
+      "supersedes": [],
+      "superseded_by": null,
+      "prose": true,
+      "statements": [],
+      "retires": [],
+      "coverage": null
+    }
+  ],
+  "log": [
+    {
+      "line": 1,
+      "event": {
+        "event": "migrate",
+        "date": "2026-03-01"
+      }
+    },
+    {
+      "line": 2,
+      "event": {
+        "event": "import",
+        "adr": 1,
+        "date": "2026-03-01",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "adds": [
+          "1.0"
+        ],
+        "retires": [],
+        "source": "the import"
+      }
+    },
+    {
+      "line": 3,
+      "event": {
+        "event": "import",
+        "adr": 2,
+        "date": "2026-03-01",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "adds": [
+          "2.0"
+        ],
+        "retires": [],
+        "source": "the import"
+      }
+    },
+    {
+      "line": 4,
+      "event": {
+        "event": "import",
+        "adr": 3,
+        "date": "2026-03-01",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "adds": [
+          "3.0"
+        ],
+        "retires": [],
+        "source": "the import"
+      }
+    },
+    {
+      "line": 5,
+      "event": {
+        "event": "import",
+        "adr": 4,
+        "date": "2026-03-01",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "adds": [
+          "4.0"
+        ],
+        "retires": [],
+        "source": "the import"
+      }
+    },
+    {
+      "line": 6,
+      "event": {
+        "event": "accept",
+        "adr": 5,
+        "date": "2026-03-02",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "adds": [],
+        "retires": [],
+        "source": "the maintainer"
+      }
+    },
+    {
+      "line": 7,
+      "event": {
+        "event": "convert",
+        "adr": 1,
+        "date": "2026-03-05",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "adds": [
+          "1.1",
+          "1.2"
+        ],
+        "retires": [
+          "1.0"
+        ],
+        "source": "the conversion"
+      }
+    },
+    {
+      "line": 8,
+      "event": {
+        "event": "convert",
+        "adr": 2,
+        "date": "2026-03-06",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "adds": [
+          "2.1"
+        ],
+        "retires": [
+          "2.0"
+        ],
+        "source": "the conversion"
+      }
+    },
+    {
+      "line": 9,
+      "event": {
+        "event": "convert",
+        "adr": 3,
+        "date": "2026-03-07",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "adds": [],
+        "retires": [
+          "3.0"
+        ],
+        "source": "the conversion"
+      }
+    },
+    {
+      "line": 10,
+      "event": {
+        "event": "convert",
+        "adr": 4,
+        "date": "2026-03-08",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "adds": [
+          "4.1",
+          "4.2"
+        ],
+        "retires": [
+          "4.0"
+        ],
+        "source": "the conversion"
+      }
+    }
+  ],
+  "milestones": [],
+  "in_force": [
+    {
+      "id": "1.1",
+      "text": "`widget build` MUST write one archive.",
+      "adr": 1,
+      "area": "Build"
+    },
+    {
+      "id": "1.2",
+      "text": "`widget build` MUST write the archive's checksum next to it.",
+      "adr": 1,
+      "area": "Build"
+    },
+    {
+      "id": "2.1",
+      "text": "`widget` MUST exit 2 on a usage error.",
+      "adr": 2,
+      "area": "Interface"
+    },
+    {
+      "id": "4.1",
+      "text": "`widget` MUST read its settings from one TOML file.",
+      "adr": 4,
+      "area": "Settings"
+    },
+    {
+      "id": "4.2",
+      "text": "`widget` MUST refuse a settings key it does not know.",
+      "adr": 4,
+      "area": "Settings"
+    }
+  ],
+  "removed": [
+    {
+      "id": "1.0",
+      "how": "rewords",
+      "by": 1,
+      "into": [
+        "1.1",
+        "1.2"
+      ]
+    },
+    {
+      "id": "2.0",
+      "how": "rewords",
+      "by": 2,
+      "into": [
+        "2.1"
+      ]
+    },
+    {
+      "id": "3.0",
+      "how": "rewords",
+      "by": 3,
+      "into": []
+    },
+    {
+      "id": "4.0",
+      "how": "rewords",
+      "by": 4,
+      "into": [
+        "4.1",
+        "4.2"
+      ]
+    }
+  ]
+}
