@@ -8,7 +8,7 @@ This catalogue is the tool's own, not a vendored copy: scripts/sync wrote it onc
 - `usage.verb_shape`: agentik-spec: no verb by that name; agentik spec --help lists the verbs
 - `usage.option`: agentik-spec: {verb} takes no option '{word}'; agentik spec {verb} --help
 - `usage.option_shape`: agentik-spec: {verb} takes no such option; agentik spec {verb} --help
-- `usage.describe`: agentik-spec: describe takes `describe --json` alone
+- `usage.describe`: agentik-spec: describe takes `describe --json` or `describe config --json [KEY]`
 - `usage.prefix`: agentik-spec: install-cli --prefix wants a folder
 - `usage.help`: agentik-spec: help takes at most one verb; agentik spec --help
 - `usage.top_option`: agentik-spec: no option '{word}' here; agentik spec --help

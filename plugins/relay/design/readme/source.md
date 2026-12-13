@@ -58,6 +58,10 @@ GOBIN="$HOME/.local/bin" go install github.com/agentik-dev/agentik-relay/cmd/age
 - The target repo keeps its records in its own clone: where `git config agentik.records` is set, or `records: out` is committed in `.hygiene-allow`, `plan`, `run`, `gate` and `resume` refuse in one line, and `doctor` warns.
 - State directory: `${XDG_STATE_HOME:-~/.local/state}/agentik-relay` (the old name's folder while only it exists) (ledger, `status.json`, logs, control file). The ledger never enters a repo.
 
+## Service sessions
+
+`agentik relay serve <checkout> --profile service --foreground` runs one checkout's service session on the runner core, in the foreground, until it is asked to stop. A checkout is served only where its relay section says `serve: on` (`.claude/agentik/config.yaml`). Its work comes from the owner's messages, from the lines waiting at the checkout and from the gate's ended jobs. `agentik relay ps` lists the service sessions, one row per chain. `agentik relay say <chain> <text>` leaves the owner's message for the next idle turn. `agentik relay stop <chain> [--now] [--wait]` asks the session to stop. Each chain's files are under `${XDG_STATE_HOME:-~/.local/state}/agentik-relay/serve/<chain>/`, for the user alone. These four verbs run the Python side, `agentik-relay-serve`, which `make install` puts beside the binary. `agentik-relay-serve describe config --json` lists their keys.
+
 ## The plugin
 
 Commands (each runs one verb with `--json`):

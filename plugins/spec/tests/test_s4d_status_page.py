@@ -112,7 +112,8 @@ class TheRead(Checkout):
     def test_reads_holds_the_two_entries_in_order(self):
         self.assertEqual(self.reads(), [
             {"kind": "doctor", "name": "doctor", "argv": ["doctor", "--json"]},
-            {"kind": "status", "name": "revisions", "argv": ["status", "--check", "--json"]}])
+            {"kind": "status", "name": "revisions", "argv": ["status", "--check", "--json"]},
+            {"kind": "config", "name": "settings", "argv": ["describe", "config", "--json"]}])
 
     def test_the_declared_argv_runs_and_names_a_revision_waiting(self):
         argv = self.reads()[1]["argv"]
