@@ -74,7 +74,7 @@ UX15_MARK = b"agents_cli"
 def before_ux12(base):
     """Whether the base's dispatcher predates packet ux12-agents-verbs."""
     try:
-        return UX12_MARK not in git("show", "%s:plugin/lib/agentik-agents" % base)
+        return UX12_MARK not in git("show", "%s:./plugin/lib/agentik-agents" % base)
     except subprocess.CalledProcessError:
         return True
 
@@ -82,7 +82,7 @@ def before_ux12(base):
 def before_ux15(base):
     """Whether the base predates ux15-suite-cli-ux-overhaul."""
     try:
-        git("cat-file", "-e", "%s:plugin/lib/agents_cli.py" % base)
+        git("cat-file", "-e", "%s:./plugin/lib/agents_cli.py" % base)
         return False
     except subprocess.CalledProcessError:
         return True
@@ -91,7 +91,7 @@ def before_ux15(base):
 def before_ia1(base):
     """Whether the base's install-cli predates packet ia1-new-machine."""
     try:
-        return IA1_MARK not in git("show", "%s:plugin/lib/agents_install.py" % base)
+        return IA1_MARK not in git("show", "%s:./plugin/lib/agents_install.py" % base)
     except subprocess.CalledProcessError:
         return True
 

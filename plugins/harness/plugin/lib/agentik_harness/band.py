@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover - non-POSIX hosts run without the meter 
 from agentik_term import term
 
 from .term_io import refuse, term_from_args
-from .yaml_lite import find_git_top, is_ignored_workspace_path, load_merged_preferences
+from .yaml_lite import find_git_top, find_ledger_top, is_ignored_workspace_path, load_merged_preferences
 
 __all__ = [
     "COMPACTION_DROP_CEILING",
@@ -1587,7 +1587,11 @@ def read_meter(conversation_id=None, env=None):
 
 
 def _count_open_questions(cwd):
-    top = find_git_top(cwd) or cwd
+    # The ledger's folder, as `ask` reads it (the bounded lookup, hq ruling R2a). The status
+    # bar starts no subprocess, so its top is the walk's over the resolved path, not git's.
+    real = os.path.realpath(cwd)
+    git_top = find_git_top(real)
+    top = (find_ledger_top(real, top=git_top) if git_top else None) or cwd
     qpath = os.path.join(top, "OPEN-QUESTIONS.md")
     if not os.path.isfile(qpath):
         return 0

@@ -7,7 +7,10 @@ double/single-quoted strings.
 """
 
 import copy
+import json
 import os
+import stat
+import subprocess
 
 __all__ = [
     "DEFAULT_PREFERENCES",
@@ -16,6 +19,7 @@ __all__ = [
     "deep_merge",
     "dump_yaml",
     "find_git_top",
+    "find_ledger_top",
     "is_ignored_workspace_path",
     "load_merged_preferences",
     "load_yaml_file",
@@ -352,6 +356,133 @@ def find_git_top(start):
         if parent == cur:
             return None
         cur = parent
+
+
+LEDGER_MARKS = (b"DECISIONS.md", b"decisions")
+MARKETPLACE_LIMIT = 1048576
+
+
+def _git_work_top(start):
+    """Git's own top of `start`'s work tree (`git rev-parse --show-toplevel`, hq ruling R2a
+    rule 1), a linked work tree's own top; None outside a work tree. An exported `GIT_DIR` or
+    `GIT_WORK_TREE` is dropped for this call, so that the start folder alone decides."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+    try:
+        out = subprocess.run(["git", "-C", start, "rev-parse", "--show-toplevel"], env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    top = out.stdout.decode("utf-8", "surrogateescape").strip()
+    if out.returncode != 0 or not top or not os.path.isdir(top):
+        return None
+    return top
+
+
+def _read_marketplace(top):
+    """The top's marketplace file, parsed, or None (hq ruling R2a rule 2a): only a regular
+    file of at most MARKETPLACE_LIMIT bytes is opened; any failure to read or parse it is None."""
+    path = os.path.join(top, ".claude-plugin", "marketplace.json")
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MARKETPLACE_LIMIT:
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MARKETPLACE_LIMIT:
+                return None
+            raw = os.read(fd, MARKETPLACE_LIMIT + 1)
+        finally:
+            os.close(fd)
+        if len(raw) > MARKETPLACE_LIMIT:
+            return None
+        return json.loads(raw.decode("utf-8"))
+    except Exception:  # rule 2a: a hostile or broken file registers nothing, raises nothing
+        return None
+
+
+def _registered_paths(top):
+    """Relative paths the top's marketplace file registers: each string source inside the
+    repo and its ancestors below the top. No file, or one that does not parse: none."""
+    data = _read_marketplace(top)
+    plugins = data.get("plugins") if isinstance(data, dict) else None
+    if not isinstance(plugins, list):
+        return []
+    out, seen = [], set()
+    for entry in plugins:
+        if not isinstance(entry, dict):
+            continue
+        source = entry.get("source")
+        if not isinstance(source, str) or not source or "\x00" in source or source.startswith("/"):
+            continue
+        parts = [p for p in source.split("/") if p not in ("", ".")]
+        if not parts or ".." in parts:
+            continue
+        for depth in range(len(parts), 0, -1):
+            rel = "/".join(parts[:depth])
+            if rel not in seen:
+                seen.add(rel)
+                out.append(rel)
+    return out
+
+
+def _holds_marks(folder, marks):
+    try:
+        names = set(os.listdir(os.fsencode(folder)))
+    except (OSError, ValueError):
+        return False
+    return all(m in names for m in marks)
+
+
+def _same(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        return False
+
+
+def find_ledger_top(start, marks=LEDGER_MARKS, top=None):
+    """The folder of the ledger `start` belongs to, by the bounded lookup (hq ruling R2a).
+
+    The top is git's own (`git rev-parse --show-toplevel` in the start folder). The candidates
+    are the top and the paths its `.claude-plugin/marketplace.json` registers; a candidate
+    holds a ledger where its listing has every name of `marks`, compared exactly. The answer
+    is the deepest such candidate that is the start folder or an ancestor of it, by the
+    folder's identity (rule 5a), else the top; None outside a git work tree, as before.
+    `top`, where given, is taken as the top with no subprocess: the status bar's path only.
+    """
+    here = os.path.realpath(start)
+    # A file, or a path not made yet, starts at its nearest existing folder, as the walk did.
+    while not os.path.isdir(here):
+        parent = os.path.dirname(here)
+        if parent == here:
+            return None
+        here = parent
+    if top is None:
+        top = _git_work_top(here)
+    if top is None:
+        return None
+    # The start folder's own parents, up to the top and no further, for rule 5a's identity test.
+    chain, cur = [], here
+    while True:
+        chain.append(cur)
+        if _same(cur, top):
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    best, best_depth = top, -1
+    for rel in [""] + _registered_paths(top):
+        parts = rel.split("/") if rel else []
+        cand = os.path.join(top, *parts) if parts else top
+        if not any(_same(cand, folder) for folder in chain):
+            continue
+        if len(parts) > best_depth and _holds_marks(cand, marks):
+            best, best_depth = cand, len(parts)
+    return best
 
 
 def is_ignored_workspace_path(path, env=None):

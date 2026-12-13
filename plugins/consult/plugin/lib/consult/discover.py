@@ -6,12 +6,14 @@ caller's own repository variables dropped, so no read takes the index lock, answ
 repository or starts a program the repository's configuration names. Nothing here writes a file.
 """
 
+import json
 import os
+import stat
 import subprocess
 
 import agentik_records
 
-from .table import LEDGER_FILES, LEDGER_FOLDER, SPEC_FILE
+from .table import LEDGER, LEDGER_FILES, LEDGER_FOLDER, SPEC_FILE, SPEC_FOLDER
 
 # the git variables that would aim a read at another repository than the folder named
 GIT_DROP = agentik_records.LOCAL_ENV
@@ -25,6 +27,12 @@ NO_PROGRAM = (("core.fsmonitor", "false"),)
 KINDS = ("claude-md", "agents-md", "rule", "ledger", "requirements", "spec", "backlog", "charter",
          "packet", "design", "skill", "agent", "command", "readme")
 BACKLOG_FILES = ("HANDOFF.md", "NICE_TO_HAVE.md")
+# a candidate's marks (the bounded lookup, rule 4): a ledger's file and its folder, a spec
+# store's SPEC.md and its folder; and the file, from the git top, whose plugin sources are the
+# candidates below it (rule 2)
+LEDGER_MARKS = (LEDGER, LEDGER_FOLDER)
+STORE_MARKS = (SPEC_FILE, SPEC_FOLDER)
+MARKETPLACE = os.path.join(".claude-plugin", "marketplace.json")
 
 
 class Refused(Exception):
@@ -55,12 +63,140 @@ def git(folder, env, *args):
     return p.returncode, p.stdout.decode("utf-8", errors="surrogateescape")
 
 
-def top_of(folder, env):
-    """The top of the git working tree `folder` stands in, a linked worktree its own; None
-    where it stands in none."""
+def top_of(folder, env, marks=(LEDGER_MARKS, STORE_MARKS)):
+    """The top of the repository `folder` stands in, by the bounded lookup (draft hq ADR 142;
+    hq's ruling of 2026-12-12-12, rules 1 to 7 with 2a and 5a); None where it stands in no git
+    working tree. The candidates are the git top (a linked worktree's its own) and the paths
+    `registered` reads from that top's marketplace file; the answer is the deepest candidate
+    that is `folder` or holds it and whose listing has one of `marks`, else the git top. A
+    candidate holds `folder` where it is the same folder, by device and inode, as `folder` or
+    one of its parents up to the top (rule 5a), so a spelling in another letter case on a
+    volume that ignores case is that folder. A ledger is known by its marks, a spec store by
+    its own; no other folder is ever asked."""
     code, out = git(folder, env, "rev-parse", "--show-toplevel")
     top = out.strip()
-    return os.path.realpath(top) if code == 0 and top else None
+    if code != 0 or not top:
+        return None
+    top = os.path.realpath(top)
+    chain = lineage(folder, top)
+    found, here = top, identity(top)
+    best = chain.index(here) if here in chain else len(chain)
+    for rel in registered(top):
+        try:
+            candidate = os.path.realpath(os.path.join(top, rel))
+        except (OSError, ValueError):
+            continue
+        seen = identity(candidate)
+        if seen in chain and chain.index(seen) < best and holds(candidate, marks):
+            found, best = candidate, chain.index(seen)
+    return found
+
+
+def identity(path):
+    """(st_dev, st_ino) of `path`, or None where it cannot be read."""
+    try:
+        st = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return st.st_dev, st.st_ino
+
+
+def lineage(folder, top):
+    """The identities of `folder`'s real path and of each of its parents, nearest first, up to
+    the first that is `top` and no further (rule 5a); a parent that cannot be read ends it."""
+    stop = identity(top)
+    chain = []
+    try:
+        at = os.path.realpath(folder)
+    except (OSError, ValueError):
+        return chain
+    while True:
+        seen = identity(at)
+        if seen is None:
+            return chain
+        chain.append(seen)
+        up = os.path.dirname(at)
+        if seen == stop or up == at:
+            return chain
+        at = up
+
+
+def rel_of(path, top):
+    """`path`'s real path from `top`, with '/' between its names as typed, where `top` is the
+    same folder, by device and inode, as the path's own folder or one of its parents; else
+    None. A spelling in another letter case on a volume that ignores case is inside its top."""
+    stop = identity(top)
+    at = os.path.realpath(path)
+    names = []
+    while stop is not None:
+        if identity(at) == stop:
+            return "/".join(reversed(names)) or "."
+        up, name = os.path.split(at)
+        if up == at:
+            return None
+        names.append(name)
+        at = up
+    return None
+
+
+# the most bytes the marketplace file may hold to be read (rule 2a); a larger one registers nothing
+MARKETPLACE_MOST = 1048576
+
+
+def registered(top):
+    """The paths, from `top`, that its marketplace file registers: each plugin's `source` that
+    is a relative path inside the repo, and each of its ancestors below `top` (rule 2). The
+    file is read only where it is a regular file of at most MARKETPLACE_MOST bytes; one that is
+    not, is missing, or fails to read or parse registers nothing and raises nothing, as does a
+    `plugins` that is no list; an entry that is no object is skipped, and so is a source that
+    is no string, holds a NUL, is absolute or holds `..` (rule 2a)."""
+    path = os.path.join(top, MARKETPLACE)
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MARKETPLACE_MOST:
+            return []
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MARKETPLACE_MOST:
+                return []
+            raw = b""
+            while len(raw) <= MARKETPLACE_MOST:
+                more = os.read(fd, MARKETPLACE_MOST + 1 - len(raw))
+                if not more:
+                    break
+                raw += more
+        finally:
+            os.close(fd)
+        if len(raw) > MARKETPLACE_MOST:
+            return []
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:  # rule 2a: any failure to read or parse the file registers nothing
+        return []
+    plugins = data.get("plugins") if isinstance(data, dict) else None
+    paths = []
+    for entry in plugins if isinstance(plugins, list) else ():
+        source = entry.get("source") if isinstance(entry, dict) else None
+        if not isinstance(source, str) or "\x00" in source or source.startswith("/"):
+            continue
+        parts = [part for part in source.split("/") if part not in ("", ".")]
+        if ".." in parts:
+            continue
+        for n in range(len(parts), 0, -1):
+            rel = "/".join(parts[:n])
+            if rel not in paths:
+                paths.append(rel)
+    return paths
+
+
+def holds(folder, marks):
+    """Whether `folder`'s own listing has every name of one of `marks`, compared as bytes: a
+    volume that ignores letter case answers a name's lower case, its listing does not (rule 4)."""
+    try:
+        names = set(os.listdir(os.fsencode(folder)))
+    except (OSError, ValueError):
+        return False
+    return any(all(os.fsencode(name) in names for name in mark) for mark in marks)
 
 
 def is_checkout(folder):

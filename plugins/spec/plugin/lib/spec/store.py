@@ -1,8 +1,11 @@
 """The spec store and its verbs: `propose`, `accept`, `reject`, `render`, `statements` and
 `adopt`, whose reading and check are in `adopt`.
 
-The store is at the top of the git working tree the working folder stands in, or of the
-folder `--repo DIR` names: `SPEC.md` (generated, its front matter `format: spec/1`),
+The store is found from the working folder by the bounded lookup (hq ADR 142's ruling): the
+deepest of the folders the git top's `.claude-plugin/marketplace.json` registers, and the top
+itself, that holds `SPEC.md` and `spec` and is the working folder or above it; where none does,
+the top, where `propose` makes one. `--repo DIR` names the top of the git working tree `DIR`
+stands in, not looked up. A store is `SPEC.md` (generated, its front matter `format: spec/1`),
 `spec/NNNN-<slug>.md` (a record, frozen at its acceptance), `spec/proposed/` (drafts) and
 `spec/log.jsonl`. This module holds the place, the lock, the whole-or-none writer, the
 main-tree guard and the verbs; `record` parses one record and `speclog` folds the store. It
@@ -18,6 +21,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -151,11 +155,13 @@ def bounded_err(argv, timeout, **kwargs):
 
 
 class Store:
-    """The place of a store: `top`, `spec` (the folder), `view`, `drafts`, `log`, and the
-    checkout's `git_dir` and `common_dir`, each absolute."""
+    """The place of a store: `top` (the folder that holds it), `spec` (the folder), `view`,
+    `drafts`, `log`, and the checkout's `git_dir`, `common_dir` and `checkout` (its git top,
+    `top` itself where the store is at the top), each absolute."""
 
-    def __init__(self, top, git_dir, common_dir):
+    def __init__(self, top, git_dir, common_dir, checkout=None):
         self.top, self.git_dir, self.common_dir = top, git_dir, common_dir
+        self.checkout = top if checkout is None else checkout
         self.spec = os.path.join(top, FOLDER)
         self.view = os.path.join(top, VIEW)
         self.drafts = os.path.join(self.spec, DRAFTS)
@@ -186,9 +192,58 @@ class Store:
                           "propose` makes one" % (verb, shown(self.top), VIEW), "no_store")
 
 
+MARKETPLACE = os.path.join(".claude-plugin", "marketplace.json")
+MARKETPLACE_MOST = 1048576  # bytes; a larger file registers nothing (rule 2a)
+MARKS = (VIEW, FOLDER)
+
+
 def place(repo):
-    """The `Store` of the checkout `repo` (or the working folder) stands in."""
-    folder = os.path.abspath(repo if repo is not None else os.getcwd())
+    """The `Store` of the working folder, by the bounded lookup (`found`); with `repo`
+    (`--repo DIR`), the store at the top of the checkout `repo` stands in, not looked up (hq
+    ADR 142's ruling page, rule 6)."""
+    if repo is None:
+        return found(os.getcwd())
+    return Store(*_checkout(repo))
+
+
+def found(start):
+    """The `Store` the folder `start` reads (hq ADR 142's ruling page, rules 1 to 5a): the
+    deepest candidate that holds the marks and is `start` or above it, else the git top.
+    Containment is by the folder's identity (device and inode), walking `start`'s own parents
+    up to the top, so a start folder typed in another letter case is the folder it opens."""
+    top, git_dir, common_dir = _checkout(start)
+    held = {}
+    for each in candidates(top):
+        if marked(each):
+            ident = _identity(each)
+            if ident is not None and ident not in held:
+                held[ident] = each
+    top_ident = _identity(top)
+    folder = os.path.realpath(start)
+    while held:
+        ident = _identity(folder)
+        if ident in held:
+            return Store(held[ident], git_dir, common_dir, top)
+        parent = os.path.dirname(folder)
+        if ident is None or ident == top_ident or parent == folder:
+            break
+        folder = parent
+    return Store(top, git_dir, common_dir, top)
+
+
+def _identity(folder):
+    """(device, inode) of `folder`, or None where it cannot be read."""
+    try:
+        info = os.stat(folder)
+    except (OSError, ValueError):
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _checkout(folder):
+    """(top, git_dir, common_dir) of the git working tree `folder` stands in, each
+    resolved; a Refusal where it is no folder or in no working tree."""
+    folder = os.path.abspath(folder)
     if not os.path.isdir(folder):
         raise Refusal("%s is no folder" % shown(folder), "no_checkout")
     code, said = git(folder, "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir")
@@ -196,15 +251,68 @@ def place(repo):
     if code != 0 or len(lines) != 3 or not lines[0]:
         raise Refusal("%s is in no git working tree, so it holds no spec store"
                       % shown(folder), "no_checkout")
-    top = os.path.realpath(lines[0])
-    return Store(top, os.path.realpath(os.path.join(folder, lines[1])),
-                 os.path.realpath(os.path.join(folder, lines[2])))
+    return (os.path.realpath(lines[0]), os.path.realpath(os.path.join(folder, lines[1])),
+            os.path.realpath(os.path.join(folder, lines[2])))
+
+
+def candidates(top):
+    """The folders a store may be in, resolved: each path `<top>/.claude-plugin/
+    marketplace.json` registers as a plugin's string `source` inside the repo, with each of its
+    ancestors below `top`, then `top`. An object source, a path that leaves the repo, or a file
+    that is missing or does not parse registers nothing, and is no error. A hostile or broken
+    file registers nothing and raises nothing (rule 2a): it is read only where it is a regular
+    file of at most `MARKETPLACE_MOST` bytes, so a named pipe is never opened."""
+    listed = _registered(os.path.join(top, MARKETPLACE))
+    found = []
+    for entry in listed:
+        source = entry.get("source") if isinstance(entry, dict) else None
+        if not isinstance(source, str) or source.startswith("/") or "\x00" in source:
+            continue
+        parts = [part for part in source.split("/") if part not in ("", ".")]
+        if ".." in parts:
+            continue
+        for depth in range(len(parts), 0, -1):
+            each = os.path.realpath(os.path.join(top, *parts[:depth]))
+            if each not in found:
+                found.append(each)
+    return found + [top]
+
+
+def _registered(path):
+    """The `plugins` list of the marketplace file `path`, or [] where it is no regular file,
+    is larger than `MARKETPLACE_MOST` bytes, cannot be read or parsed, or holds no list."""
+    try:
+        info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MARKETPLACE_MOST:
+            return []
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return []
+            data = handle.read(MARKETPLACE_MOST + 1)
+        if len(data) > MARKETPLACE_MOST:
+            return []
+        listed = json.loads(data.decode("utf-8")).get("plugins")
+    except Exception:
+        # rule 2a: a decode error, a JSON error, a recursion limit, a top that is no object
+        return []
+    return listed if isinstance(listed, list) else []
+
+
+def marked(folder):
+    """True where the listing of `folder` holds the entries `SPEC.md` and `spec`, compared
+    exactly, as bytes, so a volume that ignores letter case does not answer for
+    `spec.md`; a folder whose listing cannot be read holds none."""
+    try:
+        names = set(os.listdir(os.fsencode(folder)))
+    except (OSError, ValueError):
+        return False
+    return all(os.fsencode(mark) in names for mark in MARKS)
 
 
 def of_view(path):
-    """The `Store` whose `SPEC.md` is `path`: the store of the checkout its folder stands
-    in."""
-    return place(os.path.dirname(os.path.abspath(path)))
+    """The `Store` whose `SPEC.md` is `path`: the one its folder reads (`found`)."""
+    return found(os.path.dirname(os.path.abspath(path)))
 
 
 def read_text(path, code="bad_store"):
@@ -489,19 +597,22 @@ def _unlink(path, verb, err):
 
 def list_gates(store, verb, out, err):
     """Name `SPEC.md`, `spec/log.jsonl` and `spec/[0-9]*.md` once each in the checkout's
-    `.claude/edit-gates`, every other line kept; one line on `out` when a line was added,
-    one warning on `err` when the list cannot be written. A checkout under a folder named
-    `tests`, `testdata` or `fixtures` is passed over."""
+    `.claude/edit-gates` at its git top, the list the session guard reads, each its path from
+    the top (`sub/SPEC.md` for a store in `sub`), every other line kept; one line on `out`
+    when a line was added, one warning on `err` when the list cannot be written. A store
+    under a folder named `tests`, `testdata` or `fixtures` is passed over."""
     if GATE_EXEMPT & set(store.top.split(os.sep)):
         return
-    gates = os.path.join(store.top, GATES)
+    gates = os.path.join(store.checkout, GATES)
+    below = os.path.relpath(store.top, store.checkout).split(os.sep)
+    prefix = "" if below == [os.curdir] else "/".join(below) + "/"
     try:
         old = None
         if os.path.lexists(gates):
             with open(gates, "rb") as handle:
                 old = handle.read().decode("utf-8")
         have = {line.strip() for line in old.split("\n")} if old is not None else set()
-        missing = [line for line in GATE_LINES if line not in have]
+        missing = [prefix + line for line in GATE_LINES if prefix + line not in have]
         if not missing:
             return
         text = GATES_HEAD if old is None else (old if old.endswith("\n") or not old
@@ -510,10 +621,10 @@ def list_gates(store, verb, out, err):
         commit_texts([(gates, text + "".join(line + "\n" for line in missing))])
     except (OSError, UnicodeDecodeError, Refusal) as exc:
         reqlint.write(err, "%s: warning: the edit-gates list %s cannot be written (%s)\n"
-                      % (verb, store.rel(gates), getattr(exc, "message", None) or exc))
+                      % (verb, shown(GATES), getattr(exc, "message", None) or exc))
         return
     reqlint.write(out, "%s: %s now on the edit-gates list %s\n"
-                  % (verb, ", ".join(missing), store.rel(gates)))
+                  % (verb, ", ".join(missing), shown(GATES)))
 
 
 # Reading the store

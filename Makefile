@@ -1,16 +1,35 @@
 PY := /usr/bin/python3
 COMPONENTS := $(shell awk -F'\t' '$$1 ~ /^[a-z]/ && NF == 3 {print $$1}' components.tsv)
 
-.PHONY: check check-all test
+.PHONY: check check-all test root-lints hygiene hygiene-range
 
 # The root's proofs, then the check of each component the branch changed (scripts/check-affected).
 check:
 	$(PY) scripts/import --verify
 	$(PY) -m unittest discover -s tests
+	$(MAKE) --no-print-directory root-lints
 	$(PY) scripts/check-affected --run
 
 test:
 	$(PY) -m unittest discover -s tests
+
+# The root's own files: the edit-gate list is current (scripts/root-gates), then the root's scan.
+root-lints:
+	$(PY) scripts/root-gates --check
+	$(MAKE) --no-print-directory hygiene
+
+# The root's hygiene scan: the tree's files outside every component, under the root .hygiene-allow
+# (scripts/root-hygiene calls packages/commons/scripts/hygiene; a component's files are its own).
+hygiene:
+	$(PY) scripts/root-hygiene
+
+# The repo's own commits of a range, RANGE=<a>..<b>: what gate land and gate publish run on a span.
+# Each own commit whole: its root paths under the root .hygiene-allow, a component's paths from
+# that component's folder under its own, and a merge's own content. An ancestor of a commit
+# import.lock pins was scanned in its source and is not scanned again.
+hygiene-range:
+	@[ -n "$(RANGE)" ] || { echo "hygiene-range: RANGE=<a>..<b> names the span"; exit 2; }
+	$(PY) scripts/root-hygiene --require-private --range "$(RANGE)"
 
 # Every component's check in turn; stops at the first failure.
 check-all:

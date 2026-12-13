@@ -1,0 +1,12 @@
+./.venv/bin/python -m pytest -q -p no:cacheprovider -n 4 tests
+....
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+10 passed, 3 xfailed, 2 warnings, 4 subtests passed in 1.50s
+PATH="/tmp/demo/.venv-floor/bin:$PATH" ./.venv-floor/bin/python -m pytest -q -p no:cacheprovider -n 4 tests
+....
+8 passed, 2 skipped, 3 xfailed, 1 warnings in 1.20s (0:00:01)
+scripts/bounded --wall 60 -- claude plugin test plugin
+ 7 pass
+ 0 fail
+Ran 7 tests across 2 files. [0.10s]
+gate demo-1: exit 0 in 9 s

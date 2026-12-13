@@ -172,7 +172,7 @@ func TestAK8_1_Describe(t *testing.T) {
 		}
 		verbs = append(verbs, row["name"].(string))
 	}
-	if want := []string{"status", "resume", "report", "attach", "plan", "run", "stop", "kill", "gate", "clean", "doctor", "describe"}; !reflect.DeepEqual(verbs, want) {
+	if want := []string{"status", "resume", "report", "attach", "plan", "run", "stop", "serve", "ps", "say", "kill", "gate", "clean", "doctor", "describe"}; !reflect.DeepEqual(verbs, want) {
 		t.Errorf("verbs = %q, want %q", verbs, want)
 	}
 	var usageText bytes.Buffer

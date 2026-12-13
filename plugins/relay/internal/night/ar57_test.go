@@ -13,8 +13,9 @@ import (
 )
 
 // boundedCanonical is the sha256 of the one canonical scripts/bounded,
-// agentik-commons', byte-identical in every repo that carries a copy (AR57).
-const boundedCanonical = "c4f53f6425aff771781d4813fcb2c432541f8073d11c1e1756bf0af8749033c9"
+// agentik-commons', byte-identical in every repo that carries a copy (AR57);
+// commons' cw6-bounded-floor copy (rl1-serve R1, its scripts/sync).
+const boundedCanonical = "1a3571ecd83052d0c857ba47df0eec8117b7988a6bde81639f63efb557f335e3"
 
 // TestAR57_1_BoundedIsCanonical (AR57, ruling 1, 5): scripts/bounded is the
 // canonical copy byte for byte, and keeps its executable mode.

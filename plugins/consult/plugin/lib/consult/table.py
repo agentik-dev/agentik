@@ -31,6 +31,8 @@ REMEDY = {
 REQUIREMENTS = "requirements"
 REQUIREMENT_LOGS = (("--history", "intake.jsonl"), ("--proposals", "proposals.jsonl"))
 SPEC_FILE = "SPEC.md"
+# the store's folder beside SPEC.md, with it the store's marks at a top (the bounded lookup)
+SPEC_FOLDER = "spec"
 
 
 def inside_remedy(tool):

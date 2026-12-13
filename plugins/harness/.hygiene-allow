@@ -48,3 +48,8 @@ plugin/lib/agentik_harness/agy_plugin/*/*/*: sibling  # Antigravity skill script
 plugin/skills/*/*: sibling  # Claude skill wrapper
 scripts/*: sibling  # vendored commons scripts
 tests/*: sibling  # unit tests exercising sibling integrations
+
+# row mr2-harness: commit c38ce818d set a made-up committer address under the reserved .invalid
+# domain in the linked-component test's git fixture, which the email group reads; no one's address,
+# re-spelled since (hq ruling R11)
+tests/test_mr2_linked_component.py: email

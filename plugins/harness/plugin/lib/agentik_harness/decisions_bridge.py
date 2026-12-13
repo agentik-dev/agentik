@@ -7,7 +7,7 @@ import re
 import shutil
 import subprocess
 
-from .yaml_lite import find_git_top
+from .yaml_lite import find_git_top, find_ledger_top
 
 __all__ = [
     "BEGIN",
@@ -134,7 +134,7 @@ def _agents_block_from_claude_block(block_lines):
 
 def sync_agents_md(repo_dir, check_only=False, dry_run=False):
     """Synchronize `AGENTS.md` beside `DECISIONS.md` and `CLAUDE.md` with zero em-dashes."""
-    top = find_git_top(repo_dir) or os.path.abspath(repo_dir)
+    top = find_ledger_top(repo_dir) or os.path.abspath(repo_dir)
     ledger_path = os.path.join(top, "DECISIONS.md")
     claude_path = os.path.join(top, "CLAUDE.md")
     agents_path = os.path.join(top, "AGENTS.md")
@@ -185,7 +185,9 @@ def sync_agents_md(repo_dir, check_only=False, dry_run=False):
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(new_agents)
         os.replace(tmp, agents_path)
-    gated = _ensure_edit_gate(top, "AGENTS.md")
+    git_top = find_git_top(top) or top
+    rel_agents = os.path.relpath(agents_path, git_top).replace(os.sep, "/")
+    gated = _ensure_edit_gate(git_top, rel_agents)
     hygiene_added = _ensure_hygiene_allow(top)
     return {
         "ok": True,
@@ -305,11 +307,12 @@ def _parse_open_questions_agy(qpath, wanted_numbers=None):
 
 def cmd_render(args, out, err):
     repo = os.path.abspath(args.repo or os.getcwd())
-    top = find_git_top(repo) or repo
+    top = find_ledger_top(repo) or repo
+    ledger_path = os.path.join(top, "DECISIONS.md")
     dec_bin = shutil.which("agentik-decisions")
     rc = 0
-    if dec_bin and os.path.isfile(os.path.join(top, "DECISIONS.md")):
-        cmd = [dec_bin, "render", "--ledger", os.path.join(top, "DECISIONS.md")]
+    if dec_bin and os.path.isfile(ledger_path):
+        cmd = [dec_bin, "render", "--ledger", ledger_path]
         if args.check:
             cmd.append("--check")
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
@@ -318,8 +321,12 @@ def cmd_render(args, out, err):
         if proc.stderr:
             err.write(proc.stderr)
         rc = proc.returncode
+        # The file the lookup found, by name, so that a log shows what was read (hq ruling R11).
+        out.write("render: read %s (agentik-decisions exit %d)\n" % (ledger_path, rc))
         if rc != 0 and not args.check:
             return rc
+    elif os.path.isfile(ledger_path):
+        out.write("render: %s not linted: agentik-decisions is not on PATH\n" % ledger_path)
 
     if args.agents_md or os.path.isfile(os.path.join(top, "AGENTS.md")):
         res = sync_agents_md(top, check_only=args.check)
@@ -339,7 +346,7 @@ def cmd_render(args, out, err):
 
 def cmd_ask(args, out, err):
     repo = os.path.abspath(args.repo or os.getcwd())
-    top = find_git_top(repo) or repo
+    top = find_ledger_top(repo) or repo
     if args.format == "claude":
         dec_bin = shutil.which("agentik-decisions")
         if dec_bin:

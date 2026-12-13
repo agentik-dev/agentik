@@ -95,6 +95,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		usage(stderr)
 		return exitUsage
 	}
+	if servePass(args) {
+		return serveSide(args, stderr)
+	}
 	verb, asJSON := args[0], false
 	for _, a := range args[1:] {
 		if a == "--json" {
@@ -969,6 +972,10 @@ func usage(w io.Writer) {
   run     [--rows a,b] [--until HH:MM] [--dry]  the night
           [--max-sittings N] [--max-usd X] [--parallel N] [--words T] [--no-tmux]
   stop                                ask the night to stop after the running sittings
+  serve   <checkout> --profile service --foreground  run a checkout's service session
+  ps      [--json]                    the service sessions, one row per chain
+  say     <chain> <text>              leave the owner's message for a chain's service session
+  stop    <chain> [--now] [--wait]    ask a chain's service session to stop
   kill    [<row>]                     stop a row now
   gate    <row>                       the gate by hand
   clean   --merged                    remove the worktrees of merged rows
@@ -978,6 +985,70 @@ func usage(w io.Writer) {
   version
 every verb takes --json
 `)
+}
+
+// serveName is the Python side the four service verbs pass to (rl1-serve R9).
+const serveName = "agentik-relay-serve"
+
+// selfPath and execServe are variables so a test can place the binary and
+// run the Python side as a child rather than in place of the test.
+var selfPath = os.Executable
+var execServe = func(bin string, argv []string) error { return syscall.Exec(bin, argv, os.Environ()) }
+
+// servePass is whether a line is the Python side's: serve, ps, say, and
+// stop with one positional argument; stop with none stays the night's.
+func servePass(args []string) bool {
+	switch args[0] {
+	case "serve", "ps", "say":
+		return true
+	case "stop":
+		n := 0
+		for _, a := range args[1:] {
+			if !strings.HasPrefix(a, "-") {
+				n++
+			}
+		}
+		return n == 1
+	}
+	return false
+}
+
+// serveSide runs agentik-relay-serve with the arguments unchanged: the file
+// beside the binary's own resolved path, else the first on PATH; with
+// neither, one line naming make install and exit 3.
+func serveSide(args []string, stderr io.Writer) int {
+	bin := ""
+	if self, err := selfPath(); err == nil {
+		if real, err := filepath.EvalSymlinks(self); err == nil {
+			if p := filepath.Join(filepath.Dir(real), serveName); isExec(p) {
+				bin = p
+			}
+		}
+	}
+	if bin == "" {
+		if p, err := exec.LookPath(serveName); err == nil {
+			bin = p
+		}
+	}
+	if bin == "" {
+		fmt.Fprintf(stderr, "relay %s: %s is not installed; run make install in the relay's checkout\n", args[0], serveName)
+		return exitNotBuilt
+	}
+	err := execServe(bin, append([]string{bin}, args...))
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "relay %s: %v\n", args[0], err)
+		return exitUsage
+	}
+	return exitOK
+}
+
+func isExec(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0
 }
 
 // gateReport is `gate --json`: the gate's facts, its result and reason, and

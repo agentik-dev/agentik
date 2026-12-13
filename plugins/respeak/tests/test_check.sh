@@ -10,6 +10,7 @@ CHECK="$REPO_ROOT/plugin/scripts/respeak-check.sh"
 pass=0; fail=0
 check() { if [ "$2" -eq "$3" ]; then pass=$((pass + 1)); echo "ok   - $1"; else fail=$((fail + 1)); echo "FAIL - $1 (expected exit $2, got $3)"; fi; }
 check_out() { if printf '%s' "$3" | grep -q -- "$2"; then pass=$((pass + 1)); echo "ok   - $1"; else fail=$((fail + 1)); echo "FAIL - $1 (expected '$2' in: $3)"; fi; }
+check_eq() { if [ "$2" = "$3" ]; then pass=$((pass + 1)); echo "ok   - $1"; else fail=$((fail + 1)); echo "FAIL - $1 (expected: $2; got: $3)"; fi; }
 
 work="$(mktemp -d)"; work="$(cd "$work" && pwd -P)"
 trap 'rm -rf "$work"' EXIT
@@ -159,9 +160,67 @@ out="$(cd "$proj" && bash "$CHECK" --verify HEAD)"; rc=$?
 check "verify: a changed number exits 1" 1 "$rc"
 check_out "verify: ...and names the file" 'CHANGED  docs/guide.md' "$out"
 printf '# New\n\nA new page.\n' > "$proj/docs/new.md"; ( cd "$proj" && git add docs/new.md )
-out="$(cd "$proj" && bash "$CHECK" --verify HEAD docs/new.md)"; rc=$?
+out="$(cd "$proj" && bash "$CHECK" --verify HEAD docs/new.md 2>"$work/err")"; rc=$?
 check "verify: a file absent from the ref is gated but not verified" 0 "$rc"
+# The output is the one respeak-check printed before the move into a larger
+# repo, line for line: the gate's line and the summary, nothing on stderr.
+check_eq "verify: ...and prints what it printed before, the gate's line and the summary" \
+  "$(printf 'pass     docs/new.md\nrespeak-check: 1 passed, 0 skipped, 0 blocked, 0 errors; 0 verified, 0 changed against HEAD')" "$out"
+check_eq "verify: ...with nothing on stderr" "" "$(cat "$work/err")"
 ( cd "$proj" && git checkout -q -- docs/guide.md )
+
+# --verify from a project nested in a larger repo (a component folder): each
+# path is read at the ref from the folder the run is in, never from the repo's
+# top. The top holds an unrelated docs/guide.md at the same relative path, so a
+# read from the top compares the wrong file; docs/only.md is the component's
+# alone, so a read from the top finds nothing and would pass it in silence.
+mono="$work/mono"; comp="$mono/plugins/comp"; mkdir -p "$mono/docs" "$comp/docs" "$comp/.claude/respeak"
+cp "$proj/.claude/respeak/config.yaml" "$comp/.claude/respeak/config.yaml"
+printf '# Other\n\nAn unrelated top-level page with 12 items.\n' > "$mono/docs/guide.md"
+printf '# Guide\n\nThe release ships on Friday. Run `make check`; 3 steps.\n' > "$comp/docs/guide.md"
+printf '# Only\n\nThe component alone holds this page; 5 rows.\n' > "$comp/docs/only.md"
+( cd "$mono" && git init -q && git add docs/guide.md plugins/comp/.claude/respeak/config.yaml plugins/comp/docs/guide.md plugins/comp/docs/only.md \
+  && git -c user.email=t@example.com -c user.name=t commit -q -m init )
+printf '# Guide\n\nThe release ships on Friday. Run `make check` then; 3 steps.\n' > "$comp/docs/guide.md"
+out="$(cd "$comp" && bash "$CHECK" --verify HEAD docs/guide.md)"; rc=$?
+check "verify nested: a prose-only edit to the component's file exits 0" 0 "$rc"
+check_out "verify nested: ...and is verified against the component's own file" 'verified docs/guide.md' "$out"
+printf '# Only\n\nThe component alone holds this page; 6 rows.\n' > "$comp/docs/only.md"
+out="$(cd "$comp" && bash "$CHECK" --verify HEAD docs/only.md)"; rc=$?
+check "verify nested: a changed number in a file the top does not hold exits 1" 1 "$rc"
+check_out "verify nested: ...and names the file" 'CHANGED  docs/only.md' "$out"
+check_out "verify nested: ...for its number" "numeric tokens: lost {'5': 1} gained {'6': 1}" "$out"
+out="$(cd "$comp" && bash "$CHECK" --verify HEAD)"; rc=$?
+check "verify nested: the full run exits 1, the same as a run at a repo's top" 1 "$rc"
+check_out "verify nested: ...verifies the prose-only edit" 'verified docs/guide.md' "$out"
+check_out "verify nested: ...reports the changed number" 'CHANGED  docs/only.md' "$out"
+check_out "verify nested: ...and counts both against the ref" '1 verified, 1 changed against HEAD' "$out"
+printf '# New\n\nA new page.\n' > "$comp/docs/new.md"; ( cd "$comp" && git add docs/new.md )
+out="$(cd "$comp" && bash "$CHECK" --verify HEAD docs/new.md 2>"$work/err")"; rc=$?
+check "verify nested: a file absent from the ref is gated but not verified" 0 "$rc"
+check_eq "verify nested: ...and prints what a run at a repo's top prints" \
+  "$(printf 'pass     docs/new.md\nrespeak-check: 1 passed, 0 skipped, 0 blocked, 0 errors; 0 verified, 0 changed against HEAD')" "$out"
+check_eq "verify nested: ...with nothing on stderr" "" "$(cat "$work/err")"
+# The proof that --verify read its target (hq ADR 140, draft): the same
+# component file, unchanged since the ref, turns the run green; changed above,
+# it turned the run red. The top holds no docs/only.md, so a read from the top
+# would pass the changed file in silence.
+( cd "$comp" && git checkout -q -- docs/only.md )
+out="$(cd "$comp" && bash "$CHECK" --verify HEAD docs/only.md)"; rc=$?
+check "verify nested: the same file unchanged since the ref exits 0" 0 "$rc"
+check_out "verify nested: ...and is neither verified nor changed" '0 verified, 0 changed against HEAD' "$out"
+# On a case-insensitive volume a FILE named in another case is found on disk
+# but not in the ref, which knows the committed spelling alone: it is gated
+# and not verified, as a new file is.
+touch "$work/case-probe"
+if [ -e "$work/CASE-PROBE" ]; then
+  out="$(cd "$comp" && bash "$CHECK" --verify HEAD docs/ONLY.md 2>"$work/err")"; rc=$?
+  check_eq "verify nested, case-insensitive volume: a FILE in another case is gated and not verified, as a new file is" \
+    "$(printf 'pass     docs/ONLY.md\nrespeak-check: 1 passed, 0 skipped, 0 blocked, 0 errors; 0 verified, 0 changed against HEAD')" "$out"
+else
+  echo "skip - verify nested, case-insensitive volume: $work is case-sensitive"
+fi
+rm -f "$work/case-probe"
 
 out="$(cd "$proj" && bash "$CHECK" --verify no-such-ref 2>&1)"; rc=$?
 check "usage: an unknown ref exits 2" 2 "$rc"
@@ -364,5 +423,8 @@ check_out "n20: the same from a folder below the project" 'parked behind: "The h
 out="$(cd "$proj" && bash "$CHECK" describe --json)"; rc=$?
 check "ux15: describe --json exits 0" 0 "$rc"
 check_out "ux15: describe --json names tool" '"tool": "respeak-check"' "$out"
+out="$(bash "$CHECK" --help)"; rc=$?
+check "--help exits 0" 0 "$rc"
+check_out "--help prints the header to the exit-code paragraph's end" 'per-file counts do not add up to the files named' "$out"
 
 echo; echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]

@@ -50,8 +50,8 @@ import tempfile
 
 from . import backlog, common
 from .ask import LOCK, NEW_WAIT
-from .common import (GIT_TIMEOUT, Refusal, bounded, file_mode, git_top, held, read_text,
-                     records_of, records_prime, records_repo)
+from .common import (GIT_TIMEOUT, Refusal, bounded, file_mode, git_top, held, ledger_top,
+                     read_text, records_of, records_prime, records_repo)
 from .render import head_holds
 from .tree import REPO_VARIABLES
 
@@ -443,7 +443,7 @@ def cmd_expire(args, out, err):
     names = list(getattr(args, "repos", None) or [])
     if not names:
         here = os.getcwd()
-        names = [git_top(here) or here]
+        names = [ledger_top(here, git_top(here)) or here]  # the bounded lookup (draft hq ADR 142)
     repos, keys = [], set()
     records_prime(names)  # bk1 R2: every REPO's resolver child at once
     for name in names:

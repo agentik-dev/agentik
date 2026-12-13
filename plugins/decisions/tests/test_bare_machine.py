@@ -27,7 +27,7 @@ class BareMachine(unittest.TestCase):
     def setUpClass(cls):
         cls.t = os.path.realpath(tempfile.mkdtemp(prefix="decisions-bare-"))
         cls.addClassCleanup(shutil.rmtree, cls.t, True)
-        manifest = subprocess.run(["git", "show", "HEAD:plugin/.claude-plugin/plugin.json"],
+        manifest = subprocess.run(["git", "show", "HEAD:./plugin/.claude-plugin/plugin.json"],
                                   cwd=REPO, check=True, capture_output=True, text=True).stdout
         cls.version = json.loads(manifest)["version"]
         cls.plugin = os.path.join(cls.t, ".claude", "plugins", "cache", "agentik", "decisions",

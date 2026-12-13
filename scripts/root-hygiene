@@ -1,0 +1,417 @@
+#!/usr/bin/python3
+"""The root's hygiene scan: the root's paths and the repo's own commits, with commons' scanner.
+
+    root-hygiene [--require-private]                 the tree's files outside every component
+    root-hygiene [--require-private] --range RANGE   the repo's own commits of RANGE, whole
+
+A wrapper, since packages/commons/scripts/hygiene can restrict a scan neither to the paths outside
+the components nor to a list of commits. Tree: the scanner reads the whole tree under the root
+`.hygiene-allow` (`--json`), and the rows under a component's prefix are dropped: a component's
+files are its own tree scan's, under its own allowlist.
+
+Range: the commits `git rev-list RANGE` names, less every ancestor of a commit import.lock pins
+(scanned and public in its source repository), are scanned one at a time (`--commits <sha>^!`),
+whole, as publishing them reads them:
+- the commit's message and its root paths, under the range tip's root `.hygiene-allow` (one
+  policy for every commit, as the scanner's own range scan reads it);
+- the paths under each component the commit changes against its first parent, by the scanner run
+  from that component's folder (`--repo <prefix>`), under the range tip's `.hygiene-allow` of that
+  folder: the component's own allowlist, never the root's;
+- a merge's own content: the lines of each file the merge changes against its first parent that
+  no parent's blob holds (a parent that is an imported source commit is read at the prefix it was
+  merged under), and the path itself where no parent holds it, put in a scratch repository's one
+  commit and scanned there as above. Commons never scans a merge's diff, so a hit written while
+  resolving a merge is red here though a later commit removes it.
+A merge's `records` row on `.hygiene-allow` is dropped where the merge's first parent does not
+declare its records out: a merged-in source that declares is no switch-off of the root's own.
+
+A component's name is allowed at the root by rule: a `sibling` row on a root path is dropped where
+the rule's own read of its scanned lines (the file's lines and its path in the tree, decoded as the
+scanner decodes them; a commit's added lines, and its path where the commit adds the file, the path
+given to git as a literal path) finds a `sibling` match and every one is, case folded, a name of
+components.tsv. The rule fails closed (hq R4d): a read that finds no match, a binary, oversized or
+unreadable file keeps the row.
+
+Prints the rows outside the allowlist (`<sha>  <path>  <group>  <lines>` in a range), then
+`commits: <n> scanned, <m> with a hit[: <shas>]`, or the tree's `hits outside allowlist: <n>`.
+Exit 0 with no such row, 1 with one, 2 where the scanner or git fails (its stderr passed on).
+"""
+
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from importlock import components, git, read_lock, top  # noqa: E402
+
+SCANNER = HERE.parent / "packages" / "commons" / "scripts" / "hygiene"
+ALLOW = ".hygiene-allow"
+DECLARATION = "records: out"
+MESSAGE = "(commit message)"
+SIBLING = "sibling"
+READ_CAP = 4 * 1024 * 1024
+PROBE = 8192
+SCRATCH_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+SCRATCH_ID = ["-c", "user.name=root-hygiene", "-c", "user.email=scratch",
+              "-c", "commit.gpgsign=false"]
+
+
+class Failure(Exception):
+    pass
+
+
+def usage():
+    sys.stderr.write("usage: root-hygiene [--require-private] [--range RANGE]\n")
+    return 2
+
+
+def raw(root, *args, env=None):
+    """git's stdout as bytes, unstripped; a Failure where git fails."""
+    out = subprocess.run(["git", *args], cwd=str(root), stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, env=env)
+    if out.returncode != 0:
+        raise Failure("git %s: %s" % (" ".join(args[:3]),
+                                      out.stderr.decode("utf-8", "replace").strip()))
+    return out.stdout
+
+
+def scan(repo, args):
+    """The scanner's JSON result for args, run at repo; a Failure where it exits 2."""
+    out = subprocess.run([sys.executable, str(SCANNER), "--json", "--repo", str(repo), *args],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if out.returncode not in (0, 1):
+        raise Failure(out.stderr.strip() or "the scanner exited %d" % out.returncode)
+    if out.stderr.strip():
+        sys.stderr.write(out.stderr)
+    return json.loads(out.stdout)
+
+
+def root_rows(result, prefixes):
+    """The rows outside the allowlist that are not under a component's prefix."""
+    return [r for r in result["files"]
+            if not any(r["path"].startswith(p) for p in prefixes)]
+
+
+def declares(text):
+    return text is not None and any(line.rstrip() == DECLARATION for line in text.splitlines())
+
+
+def blob(root, rev, path):
+    code, out = git(root, "cat-file", "blob", "%s:%s" % (rev, path), check=False)
+    return out if code == 0 else None
+
+
+_SCANNER = []
+
+
+def scanner():
+    """commons' scanner as a module, loaded once: its patterns and its codec test."""
+    if not _SCANNER:
+        loader = importlib.machinery.SourceFileLoader("commons_hygiene", str(SCANNER))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        _SCANNER.append(mod)
+    return _SCANNER[0]
+
+
+class Names:
+    """The sibling group's patterns (the scanner's own and the private list's rows of the group)
+    and the component names that are allowed words of it at the root."""
+
+    def __init__(self, names):
+        self.names = {n.casefold() for n in names}
+        self._rxs = None
+
+    def rxs(self):
+        if self._rxs is None:
+            mod = scanner()
+            with contextlib.redirect_stderr(io.StringIO()):
+                private = mod.load_private(mod.private_path(), False)
+            self._rxs = [rx for name, rx in list(mod.COMPILED) + private if name == SIBLING]
+        return self._rxs
+
+    def only_names(self, lines):
+        """True where the lines hold a sibling match and every one is a component's name; a read
+        that finds no match is no proof (hq R4d: the rule fails closed)."""
+        found = False
+        for line in lines:
+            for rx in self.rxs():
+                for m in rx.finditer(line):
+                    if not m.group():
+                        continue
+                    if m.group().casefold() not in self.names:
+                        return False
+                    found = True
+        return found
+
+
+def textual(data):
+    """A blob read as UTF-8 lines: no NUL in its probe, not over the cap, and no UTF-16 file by
+    the scanner's own test (a byte-order mark, or NULs on one byte of two)."""
+    return (data is not None and len(data) <= READ_CAP and b"\0" not in data[:PROBE]
+            and not scanner().utf16(data))
+
+
+def tree_lines(root, path):
+    """A root file's scanned lines for the sibling rule, decoded as the scanner decodes it, or
+    None where it is kept as is (binary, oversized, unreadable)."""
+    full = os.path.join(str(root), path)
+    if os.path.islink(full):
+        return [path, os.readlink(full)]
+    try:
+        with open(full, "rb") as fh:
+            data = fh.read(READ_CAP + 1)
+    except OSError:
+        return None
+    if data is None or len(data) > READ_CAP:
+        return None
+    codec = scanner().utf16(data)
+    if codec:
+        return [path] + data.decode(codec, "replace").splitlines()
+    if b"\0" in data[:PROBE]:
+        return None
+    return [path] + data.decode("utf-8", "replace").splitlines()
+
+
+def commit_lines(repo, sha, path):
+    """A commit's added lines on path (and the path where the commit adds the file), or None."""
+    out = raw(repo, "--literal-pathspecs", "diff-tree", "-p", "-U0", "--root", "--no-renames",
+              "--no-color", "--no-ext-diff", "--no-textconv", sha, "--", path)
+    lines, body = [], False
+    for line in out.decode("utf-8", "replace").splitlines():
+        if line.startswith("@@"):
+            body = True
+        elif not body and line.startswith("new file mode"):
+            lines.append(path)
+        elif not body and line.startswith(("Binary files", "GIT binary patch")):
+            return None
+        elif body and line.startswith("+"):
+            lines.append(line[1:])
+    return lines
+
+
+def by_rule(rows, names, lines_of):
+    """The rows less each sibling row where the rule's own read finds a sibling match and every
+    one is a component's name; a read that finds none, or cannot read the file, keeps it."""
+    kept = []
+    for r in rows:
+        if r["group"] == SIBLING and r["path"] != MESSAGE:
+            lines = lines_of(r["path"])
+            if lines is not None and names.only_names(lines):
+                continue
+        kept.append(r)
+    return kept
+
+
+def own_commits(root, rng):
+    """The commits of rng, oldest first, less the ancestors of every locked commit here."""
+    locked = [row[1] for row in read_lock(root).values()]
+    locked = [c for c in locked if git(root, "cat-file", "-e", c + "^{commit}", check=False)[0] == 0]
+    code, out = git(root, "rev-list", "--reverse", "--end-of-options", rng,
+                    *("^" + c for c in locked), check=False)
+    if code != 0:
+        raise Failure("git rev-list of the range %s failed" % rng)
+    return out.split()
+
+
+def range_tip(root, rng):
+    code, out = git(root, "rev-parse", "--revs-only", "--end-of-options", rng, "--", check=False)
+    tips = [t for t in out.split() if not t.startswith("^")] if code == 0 else []
+    if len(tips) != 1:
+        raise Failure("the range %s names %d tips; its allowlist is one tip's" % (rng, len(tips)))
+    return tips[0]
+
+
+def changed(repo, sha, merge):
+    """[(status, path)] of sha against its first parent (its empty tree for a root commit)."""
+    args = ["diff-tree", "-r", "-z", "--no-renames", "--name-status", "--no-commit-id"]
+    args += [sha + "^1", sha] if merge else ["--root", sha]
+    parts = raw(repo, *args).decode("utf-8", "surrogateescape").split("\0")
+    return list(zip(parts[0::2], parts[1::2]))
+
+
+def entries(repo, rev):
+    """{path: blob id} of rev's tree."""
+    found = {}
+    for item in raw(repo, "ls-tree", "-r", "-z", "--full-tree", rev).split(b"\0"):
+        if item:
+            meta, path = item.split(b"\t", 1)
+            found[path.decode("utf-8", "surrogateescape")] = meta.split()[2].decode("ascii")
+    return found
+
+
+class Ctx:
+    def __init__(self, root, prefixes, private, names, allows):
+        self.root, self.prefixes, self.private = root, prefixes, private
+        self.names, self.allows = names, allows
+
+
+def scan_commit(ctx, repo, sha, merge):
+    """The rows outside the allowlists of one commit: its message and root paths under the root
+    allowlist, then each component's paths it changes, from that component's folder."""
+    rows = root_rows(scan(repo, ctx.private + ["--allow", ctx.allows[""],
+                                               "--commits", sha + "^!"]), ctx.prefixes)
+    if merge:
+        parents = git(repo, "rev-list", "--parents", "-n", "1", sha)[1].split()[1:]
+        if not declares(blob(repo, parents[0], ALLOW)):
+            rows = [r for r in rows if not (r["group"] == "records" and r["path"] == ALLOW)]
+    rows = by_rule(rows, ctx.names, lambda path: commit_lines(repo, sha, path))
+    paths = [p for _, p in changed(repo, sha, merge)]
+    for prefix in ctx.prefixes:
+        if not any(p.startswith(prefix) for p in paths):
+            continue
+        folder = Path(repo) / prefix
+        if not folder.is_dir():
+            raise Failure("the component folder %s is not in the work tree" % prefix)
+        result = scan(folder, ctx.private + ["--allow", ctx.allows[prefix],
+                                             "--commits", sha + "^!"])
+        rows += [dict(r, path=prefix + r["path"]) for r in result["files"]
+                 if r["path"] != MESSAGE]
+    return rows
+
+
+def tree_at(root, rev, prefix=""):
+    code, out = git(root, "rev-parse", "--verify", "-q",
+                    "%s:%s" % (rev, prefix.rstrip("/")) if prefix else rev + "^{tree}", check=False)
+    return out if code == 0 else None
+
+
+def source_prefix(root, sha, parents, parent, lock):
+    """The prefix an imported source commit was merged under, or "" for an own commit. Where
+    sources share history the parent descends into several locked commits: the prefix the merge
+    brings the parent's own tree to (its tree there in the merge, not in the first parent) is
+    taken, else the first, as before."""
+    found = [prefix.rstrip("/") + "/" for prefix, commit, _ in lock.values()
+             if git(root, "merge-base", "--is-ancestor", parent, commit, check=False)[0] == 0]
+    if len(found) > 1:
+        want = tree_at(root, parent)
+        for prefix in found:
+            if want and tree_at(root, sha, prefix) == want != tree_at(root, parents[0], prefix):
+                return prefix
+    return found[0] if found else ""
+
+
+def merge_content(root, sha, parents, lock):
+    """{path: (data, new)}: what the merge's tree holds that no parent holds, for each path it
+    changes against its first parent; `new` where no parent holds the path."""
+    at = entries(root, sha)
+    views = [entries(root, parents[0])]
+    for parent in parents[1:]:
+        prefix = source_prefix(root, sha, parents, parent, lock)
+        views.append({prefix + p: b for p, b in entries(root, parent).items()})
+    found = {}
+    for status, path in changed(root, sha, True):
+        if status.startswith("D") or path not in at:
+            continue
+        held = [v[path] for v in views if path in v]
+        if at[path] in held:
+            continue
+        data = raw(root, "cat-file", "blob", at[path])
+        if textual(data):
+            seen = set()
+            for b in held:
+                seen.update(raw(root, "cat-file", "blob", b).splitlines())
+            data = b"".join(line + b"\n" for line in data.splitlines() if line not in seen)
+            if not data and held:
+                continue
+        found[path] = (data, not held)
+    return found
+
+
+def scan_merge_content(ctx, sha, content, tmp):
+    """The rows of a merge's own content, put in a scratch repository's one commit."""
+    work = os.path.join(tmp, "merge-" + sha[:12])
+    env = dict({k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **SCRATCH_ENV)
+    raw(tmp, "init", "-q", "--template=", work, env=env)
+    for path, (_, new) in content.items():
+        if not new:
+            full = os.path.join(work, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            open(full, "wb").close()
+    raw(work, "add", "-A", "--", ".", env=env)
+    raw(work, *SCRATCH_ID, "commit", "-q", "--allow-empty", "--no-verify", "-m", "base", env=env)
+    for path, (data, _) in content.items():
+        full = os.path.join(work, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as fh:
+            fh.write(data)
+    raw(work, "add", "-A", "--", ".", env=env)
+    raw(work, *SCRATCH_ID, "commit", "-q", "--allow-empty", "--no-verify", "-m", "merge content",
+        env=env)
+    tip = raw(work, "rev-parse", "HEAD", env=env).decode("ascii").strip()
+    return scan_commit(ctx, work, tip, False)
+
+
+def run_range(root, rng, prefixes, private, names):
+    tip = range_tip(root, rng)
+    shas = own_commits(root, rng)
+    lock = read_lock(root)
+    hits = []
+    with tempfile.TemporaryDirectory() as tmp:
+        allows = {}
+        for prefix in [""] + prefixes:
+            allows[prefix] = os.path.join(tmp, "allow-%d" % len(allows))
+            with open(allows[prefix], "w", encoding="utf-8") as f:
+                f.write(blob(root, tip, prefix + ALLOW) or "")
+        ctx = Ctx(root, prefixes, private, names, allows)
+        for sha in shas:
+            parents = git(root, "rev-list", "--parents", "-n", "1", sha)[1].split()[1:]
+            merge = len(parents) > 1
+            rows = scan_commit(ctx, root, sha, merge)
+            if merge:
+                content = merge_content(root, sha, parents, lock)
+                if content:
+                    rows += scan_merge_content(ctx, sha, content, tmp)
+            for r in rows:
+                print("%s  %s  %s  %d" % (sha[:12], r["path"], r["group"], r["lines"]))
+            if rows:
+                hits.append(sha[:12])
+    print("commits: %d scanned, %d with a hit%s"
+          % (len(shas), len(hits), ": " + " ".join(hits) if hits else ""))
+    return 1 if hits else 0
+
+
+def run_tree(root, prefixes, private, names):
+    rows = by_rule(root_rows(scan(root, private), prefixes), names,
+                   lambda path: tree_lines(root, path))
+    for r in rows:
+        print("%s  %s  %d" % (r["path"], r["group"], r["lines"]))
+    print("hits outside allowlist: %d" % sum(r["lines"] for r in rows))
+    return 1 if rows else 0
+
+
+def main(argv):
+    args, private, rng = argv[1:], [], None
+    while args:
+        a = args.pop(0)
+        if a == "--require-private":
+            private = ["--require-private"]
+        elif a == "--range" and args and args[0] and not args[0].startswith("-"):
+            rng = args.pop(0)
+        else:
+            return usage()
+    # a path is git's bytes: one that is not UTF-8 prints as git holds it, never a traceback
+    sys.stdout.reconfigure(errors="surrogateescape")
+    try:
+        root = top()
+        comps = components(root)
+        prefixes = [p.rstrip("/") + "/" for _, p, _ in comps]
+        names = Names(name for name, _, _ in comps)
+        if rng is None:
+            return run_tree(root, prefixes, private, names)
+        return run_range(root, rng, prefixes, private, names)
+    except (Failure, RuntimeError, ValueError, OSError) as exc:
+        sys.stderr.write("root-hygiene: %s\n" % exc)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -67,6 +67,7 @@ class Base(unittest.TestCase):
             "README.md": "mono\n",
             "components.tsv": "# name\tprefix\tsource\none\tplugins/one\tsrc-one\n"
                               "two\tpackages/two\tsrc-two\n",
+            "depends.tsv": "# name\tdepends on\none\ntwo\n",
         })
 
     def tearDown(self):

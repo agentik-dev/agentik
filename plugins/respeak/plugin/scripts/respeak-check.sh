@@ -14,7 +14,9 @@
 # --verify REF  For each file that differs from REF, also require the edit
 #               to be meaning-invariant (scripts/respeak-verify-edit.py):
 #               headings, block structure, links, fenced code, inline code,
-#               and numbers unchanged. Files absent from REF are new and are
+#               and numbers unchanged. Each path is read at REF from the
+#               current directory, so a project nested in a larger repo
+#               compares its own files. Files absent from REF are new and are
 #               not verified. What the verifier may relax comes from each
 #               file's resolved configuration, `editorial_pass`:
 #               `restructure: apply` passes --allow-restructure,
@@ -101,7 +103,9 @@ if [ "$version_mode" -eq 1 ] && [ -z "$bad_opt" ]; then
 fi
 
 if [ "$help_mode" -eq 1 ] && [ -z "$bad_opt" ]; then
-  sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'
+  # The header runs from line 2 to the line before "# bash 3.2 compatible.",
+  # found by that pattern so an edit to the header never cuts the help short.
+  sed -n '2,/^# bash 3\.2 compatible/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
   echo ""
   echo "Global flags: --plain --color --no-color --ascii --accessible --no-input --json"
   exit 0
@@ -273,10 +277,13 @@ for x in d.get("dropped") or []:
   return 3
 }
 
-# Verify one file against REF when it exists there and differs.
+# Verify one file against REF when it exists there and differs. The path is
+# read at REF from the folder the run is in (`REF:./path`), as `git ls-files`
+# and a named FILE give it, so a project nested in a larger repo compares its
+# own files, never the repo top's file at the same relative path.
 verify_one() {
-  git cat-file -e "$ref:$1" 2>/dev/null && ! git diff --quiet "$ref" -- "$1" 2>/dev/null || return 0
-  git show "$ref:$1" > "$tmp.before"
+  git cat-file -e "$ref:./$1" 2>/dev/null && ! git diff --quiet "$ref" -- "$1" 2>/dev/null || return 0
+  git show "$ref:./$1" > "$tmp.before"
   vargs=()
   while IFS= read -r a; do [ -n "$a" ] && vargs+=("$a"); done < <(verify_flags "$1")
   [ -n "$cli_keys" ] && vargs+=("--prose-keys=$cli_keys")
