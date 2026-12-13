@@ -1,0 +1,335 @@
+#!/usr/bin/python3
+"""Read two check logs of a component and hold the parity rule between them.
+
+    scripts/parity <component> --old <log> --new <log>
+    scripts/parity --table <file>
+
+The first form prints one line per runner block of the component,
+`<component> <runner> old <passed>/<skipped> new <passed>/<skipped>`, then
+`parity <component>: ok`, `red: <why>`, `unmeasured: <why>` or `unread: <why>`. The table is
+tab-separated: component, old log, new log; a `-` names a side with no log; blank lines and
+lines starting with `#` are skipped. It prints each row's result, then a count of rows by result.
+
+The rule, summed over the component's runner blocks: the new log passes at least as many tests
+as the old, skips no more, and its section of the component holds no zero-target line. Exit 0
+when every row is ok, 1 when one is red, 2 on usage, an unreadable log, a log in which the
+component's patterns find no summary line, or a side with no log; the highest code wins.
+
+A log holding a `scripts/check-affected --run` line is a new repo's: the root's own block before
+it is skipped, and the component's section starts after the line that names the component and
+ends at a line that names another. A figure the log does not print is printed as `-` and counts
+as 0 in the sums. Go's figure is packages (`ok` lines), not tests.
+"""
+
+import argparse
+import os
+import re
+import sys
+
+NAMES = ("commons", "runner", "session", "relay", "decisions", "spec", "agents", "consult",
+         "observer", "harness", "respeak", "site")
+
+CHECK_AFFECTED = re.compile(r"(^|\s)scripts/check-affected --run$")
+ZERO_TARGET = [re.compile(p) for p in (
+    r"^Ran 0 tests in ", r"collected 0 items", r"(?i)no tests ran", r"\b0 scenarios\b",
+    r": skip: no such file$", r"pyflakes (unrun|absent)", r": skipped, node_modules absent")]
+
+UT_RAN = re.compile(r"^Ran (\d+) tests? in ")
+UT_END = re.compile(r"^(OK|FAILED)(?: \((.*)\))?$")
+PYTEST = re.compile(r"^(?:(\d+) failed, )?(\d+) passed(?:, (\d+) skipped)?(?:, (\d+) xfailed)?"
+                    r".* in [\d.]+s")
+BUN_PASS = re.compile(r"^ (\d+) pass$")
+BUN_SKIP = re.compile(r"^ (\d+) skip$")
+GO_OK = re.compile(r"^ok\s+(\S+)\s+(\(cached\)|[\d.]+s)(\s|$)")
+SPEC = re.compile(r"^test: (\S+): Ran (\d+) of (\d+) discovered tests in \d+ s over (\d+) modules:"
+                  r" (OK|FAILED)(?: \((.*)\))?$")
+SHELL = re.compile(r"^(?:[\w-]+: )?(\d+) passed, (\d+) failed$")
+GHERKIN = re.compile(r"^(features/\S+\.feature):(\d+) (passed|failed|skipped) ")
+RESPEAK_CHECK = re.compile(r"^respeak-check: (\d+) passed, (\d+) skipped, ")
+COMMONS_LINT = re.compile(r"^check: (\d+) lines in (\d+) files?, (\d+) error hits, (\d+) warn hits$")
+SITE_CHECK = re.compile(r"^check: (\d+) pages, (\d+) source notes, (\d+) failures$")
+SITE_RUN = re.compile(r"^bash scripts/(test-[\w-]+)$")
+OK_LINE = re.compile(r"^ok (\S+)$")
+
+
+class Unread(Exception):
+    """A log that cannot be read, or one the component's patterns find no summary line in."""
+
+
+def py_tag(path):
+    """A short name for a python: `floor` for the system one, else its version, else its name."""
+    if path == "/usr/bin/python3":
+        return "floor"
+    m = re.search(r"(\d+\.\d+(?:\.\d+)?)", path)
+    return "py" + m.group(1) if m else os.path.basename(path)
+
+
+def counts(text):
+    """The key=value pairs of a unittest `OK (...)` or `FAILED (...)` clause, as ints."""
+    out = {}
+    for part in (text or "").split(","):
+        k, _, v = part.strip().partition("=")
+        if v.isdigit():
+            out[k] = int(v)
+    return out
+
+
+def ut_passed(ran, clause):
+    """(passed, skipped) of a unittest summary: ran less skipped, expected failures and faults."""
+    c = counts(clause)
+    skipped = c.get("skipped", 0)
+    bad = c.get("expected failures", 0) + c.get("failures", 0) + c.get("errors", 0)
+    return ran - skipped - bad, skipped
+
+
+# Each component: headers, in order, as (pattern, tag function); a header sets the tag that
+# the tagged kinds (unittest, pytest, shell, gherkin) add to their runner's name. kinds: the
+# summary formats read in the component's section.
+def fixed(tag):
+    return lambda m: tag
+
+
+READERS = {
+    "commons": ([(r"scripts/voice --check$", fixed("voice"))], ("unittest", "commons-lint")),
+    "runner": ([(r"^test: (\S+)$", lambda m: py_tag(m.group(1)))], ("unittest",)),
+    "session": ([(r"\.venv-floor/bin/python -m pytest", fixed("floor")),
+                 (r"claude plugin test", fixed(None))], ("pytest", "bun")),
+    "relay": ([(r"^(\S+) -B -m unittest discover -s tests/serve$", lambda m: py_tag(m.group(1))),
+               (r"^py-test: (\S+)$", lambda m: py_tag(m.group(1)))], ("go", "unittest")),
+    "decisions": ([(r"^test: tests/run\.py at ", fixed(None)),
+                   (r"^test: the floor, ", fixed("floor"))], ("unittest",)),
+    "spec": ([], ("spec",)),
+    "agents": ([(r"^=== tests/\S+( \(the 3\.9 floor\))? ===$",
+                 lambda m: "floor" if m.group(1) else None)], ("shell", "unittest")),
+    "consult": ([(r"^(?:test|acceptance): the floor, ", fixed("floor")),
+                 (r"^(?:test|acceptance): (\S+)$", lambda m: py_tag(m.group(1)))],
+                ("unittest", "gherkin")),
+    "observer": ([], ("unittest", "bun")),
+    "harness": ([(r"^PYTHONPATH=plugin/lib (\S+) -m unittest discover", lambda m: py_tag(m.group(1)))],
+                ("unittest",)),
+    "respeak": ([], ("unittest", "shell", "respeak-check")),
+    "site": ([], ("site-check", "ok-lines", "respeak-check")),
+}
+
+
+def section(lines, name):
+    """(start, end) of the component's lines: the whole log, or in a new repo's log the lines
+    after the check-affected line's naming of it, up to a line naming another component."""
+    for i, line in enumerate(lines):
+        if CHECK_AFFECTED.search(line):
+            for j in range(i + 1, len(lines)):
+                if lines[j].strip() == name:
+                    for k in range(j + 1, len(lines)):
+                        if lines[k].strip() in NAMES and lines[k].strip() != name:
+                            return j + 1, k
+                    return j + 1, len(lines)
+            raise Unread("check-affected names no %s" % name)
+    return 0, len(lines)
+
+
+def blocks(lines, start, end, name):
+    """The runner blocks of the section, as (runner, passed, skipped or None) in log order."""
+    headers, kinds = READERS[name]
+    headers = [(re.compile(p), f) for p, f in headers]
+    out = []
+    tag = None
+    run = None  # the site's open `bash scripts/test-*` block: [name, passed]
+
+    def add(kind, passed, skipped, tagged=True):
+        out.append((kind + ("-" + tag if tagged and tag else ""), passed, skipped))
+
+    for i in range(start, end):
+        line = lines[i]
+        if run is not None:
+            m = OK_LINE.match(line)
+            if m:
+                run[1] += 1
+                continue
+            if not line.startswith("not ok "):
+                add(run[0], run[1], None, False)
+                run = None
+        for pat, f in headers:
+            m = pat.search(line)
+            if m:
+                tag = f(m)
+                break
+        if "unittest" in kinds:
+            m = UT_RAN.match(line)
+            if m:
+                for nxt in lines[i + 1:min(i + 4, end)]:
+                    e = UT_END.match(nxt)
+                    if e:
+                        add("unittest", *ut_passed(int(m.group(1)), e.group(2)))
+                        break
+                continue
+        if "pytest" in kinds:
+            m = PYTEST.match(line)
+            if m:
+                add("pytest", int(m.group(2)), int(m.group(3) or 0))
+                continue
+        if "bun" in kinds:
+            m = BUN_PASS.match(line)
+            if m:
+                skipped = None
+                for nxt in lines[i + 1:min(i + 4, end)]:
+                    s = BUN_SKIP.match(nxt)
+                    if s:
+                        skipped = int(s.group(1))
+                add("bun", int(m.group(1)), skipped, False)
+                continue
+        if "go" in kinds and GO_OK.match(line):
+            add("go-packages", 1, None, False)
+            continue
+        if "spec" in kinds:
+            m = SPEC.match(line)
+            if m:
+                c = counts(m.group(6))
+                skipped = c.get("skipped", 0)
+                bad = c.get("failures", 0) + c.get("errors", 0) + c.get("expected failures", 0)
+                out.append(("test-suite-" + py_tag(m.group(1)), int(m.group(2)) - skipped - bad,
+                            skipped))
+                continue
+        if "shell" in kinds:
+            m = SHELL.match(line)
+            if m:
+                add("shell", int(m.group(1)), None)
+                continue
+        if "gherkin" in kinds:
+            m = GHERKIN.match(line)
+            if m:
+                add("gherkin", int(m.group(3) == "passed"), int(m.group(3) == "skipped"))
+                continue
+        if "respeak-check" in kinds:
+            m = RESPEAK_CHECK.match(line)
+            if m:
+                add("respeak-check", int(m.group(1)), int(m.group(2)), False)
+                continue
+        if "commons-lint" in kinds:
+            m = COMMONS_LINT.match(line)
+            if m:
+                add("lint", int(m.group(1)), None, False)
+                continue
+        if "site-check" in kinds:
+            m = SITE_CHECK.match(line)
+            if m:
+                add("check", int(m.group(1)), None, False)
+                continue
+        if "ok-lines" in kinds:
+            m = SITE_RUN.match(line)
+            if m:
+                run = [m.group(1), 0]
+    if run is not None:
+        add(run[0], run[1], None, False)
+    return out
+
+
+def read(path, name):
+    """(runner sums in log order, zero-target lines of the section) of one log.
+    A runner's sum is [passed, skipped or None]; a zero-target line is `L<n>: <text>`."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError as e:
+        raise Unread("%s: %s" % (path, e.strerror or e))
+    start, end = section(lines, name)
+    found = blocks(lines, start, end, name)
+    if not found:
+        raise Unread("%s: no summary line of %s" % (path, name))
+    sums = {}
+    for runner, passed, skipped in found:
+        s = sums.setdefault(runner, [0, None])
+        s[0] += passed
+        if skipped is not None:
+            s[1] = (s[1] or 0) + skipped
+    zero = ["L%d: %s" % (i + 1, lines[i].strip()) for i in range(start, end)
+            if any(p.search(lines[i]) for p in ZERO_TARGET)]
+    return sums, zero
+
+
+def fig(s):
+    if s is None:
+        return "-/-"
+    return "%d/%s" % (s[0], "-" if s[1] is None else s[1])
+
+
+def compare(name, old, new):
+    """Print the component's lines and its result; return the result's word."""
+    sides = {}
+    why = []
+    for side, path in (("old", old), ("new", new)):
+        if path == "-":
+            continue
+        try:
+            sides[side] = read(path, name)
+        except Unread as e:
+            why.append(str(e))
+    o = sides.get("old", ({}, []))[0]
+    n = sides.get("new", ({}, []))[0]
+    for runner in list(o) + [r for r in n if r not in o]:
+        print("%s %s old %s new %s" % (name, runner, fig(o.get(runner)), fig(n.get(runner))))
+    if why:
+        print("parity %s: unread: %s" % (name, "; ".join(why)))
+        return "unread"
+    missing = [s for s, p in (("old", old), ("new", new)) if p == "-"]
+    if missing:
+        print("parity %s: unmeasured: no %s log" % (name, " or ".join(missing)))
+        return "unmeasured"
+    op, nps = sum(s[0] for s in o.values()), sum(s[0] for s in n.values())
+    osk, nsk = (sum(s[1] or 0 for s in d.values()) for d in (o, n))
+    if nps < op:
+        why.append("passed %d < %d" % (nps, op))
+    if nsk > osk:
+        why.append("skipped %d > %d" % (nsk, osk))
+    why += ["zero-target " + z for z in sides["new"][1]]
+    if why:
+        print("parity %s: red: %s" % (name, "; ".join(why)))
+        return "red"
+    print("parity %s: ok" % name)
+    return "ok"
+
+
+EXIT = {"ok": 0, "red": 1, "unmeasured": 2, "unread": 2}
+
+
+def table_rows(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except (OSError, UnicodeDecodeError) as e:
+        sys.stderr.write("parity: %s: %s\n" % (path, e))
+        raise SystemExit(2)
+    rows = []
+    for i, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) != 3 or cols[0] not in NAMES:
+            sys.stderr.write("parity: %s: row %d is not `component<TAB>old log<TAB>new log` "
+                             "with a known component\n" % (path, len(rows) + 1))
+            raise SystemExit(2)
+        rows.append([c if c == "-" else os.path.expanduser(c) for c in cols])
+    return rows
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="parity", description=__doc__.split("\n\n")[0])
+    ap.add_argument("component", nargs="?", choices=NAMES)
+    ap.add_argument("--old")
+    ap.add_argument("--new")
+    ap.add_argument("--table")
+    a = ap.parse_args(argv)
+    if a.table:
+        if a.component or a.old or a.new:
+            ap.error("--table takes no component, --old or --new")
+        results = [compare(*row) for row in table_rows(a.table)]
+        n = {k: results.count(k) for k in EXIT}
+        print("parity table: %d rows: %d ok, %d red, %d unmeasured, %d unread"
+              % (len(results), n["ok"], n["red"], n["unmeasured"], n["unread"]))
+        return max([EXIT[r] for r in results] or [0])
+    if not (a.component and a.old and a.new):
+        ap.error("give a component with --old and --new, or --table")
+    return EXIT[compare(a.component, a.old, a.new)]
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
