@@ -28,3 +28,6 @@ LICENSE: person
 # (the script's first commit on its branch spelled it whole; the range scan still reads it).
 scripts/root-gates: sibling
 tests/test_root_gates.py: sibling
+
+# The root's marketplace file (row mr3c-marketplace, on main) names the suite's public plugins.
+.claude-plugin/marketplace.json: sibling
