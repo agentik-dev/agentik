@@ -1,0 +1,95 @@
+# screen.yaml: universal screen-prose corpus for CLI terminal output.
+#
+# Scanned line-by-line by scripts/screenlines (stdlib Python 3.9+, no external
+# packages required). Rules at severity `error` fail `screenlines check` and
+# `screenlines ratchet`; rules at severity `warn` report aggregate counts.
+# Product repositories may layer domain terminology rules via `--overlay`.
+version: 1
+
+categories:
+  typography:
+    note: Sealed typography and glyph vocabulary (CLI Style Guide section 2 and 5).
+    entries:
+      - id: em-dash
+        pattern: '\u2014'
+        severity: error
+        fix: "use a colon, a comma, or split into two rows"
+      - id: en-dash
+        pattern: '\u2013'
+        severity: error
+        fix: "use a plain ASCII hyphen or separate rows"
+      - id: retired-glyph
+        pattern: '[\u26a0\u2714\u2190\u2194\u2264\u2588\u2591\u22ef\u00a7]'
+        severity: error
+        fix: "use one of the sealed marks from the CLI Style Guide"
+  point1_two_facts:
+    note: One fact per row; two facts belong on two rows.
+    entries:
+      - id: semicolon
+        pattern: ';\s'
+        severity: error
+        fix: "split into two rows"
+      - id: comma-join
+        pattern: ',\s+(and|but|so|then|or)\b'
+        severity: error
+        fix: "split into two rows"
+  point2_sentence:
+    note: State words rather than prose sentences on status rows.
+    entries:
+      - id: contraction
+        pattern: "\\b\\w+n't\\b"
+        severity: error
+        fix: "use a state phrase: not ready, not found, cannot read"
+      - id: full-stop
+        pattern: '[a-z)]\.(\s|$)'
+        severity: error
+        fix: "end a row fragment without a full stop"
+      - id: finite-verb
+        pattern: '\b(is|are|was|were|been|has|have|had|does|did|do|will|would|can|cannot|could)\b'
+        severity: warn
+        fix: "prefer a label and state word: daemon    running"
+      - id: pronoun
+        pattern: '\b(it|its|this|that|these|those|there|which|who|whose|you|your)\b'
+        severity: warn
+        exceptions: ['\bneeds you\b']
+        fix: "name the concrete subject or drop the clause"
+  point5_next_act:
+    note: Runnable follow-up commands use standard action labels (fix, next, more, start, guide).
+    entries:
+      - id: next-phrase
+        pattern: '\b(picks up here|continues on|go back to|look again|read again|watch with|run again|then run|then read)\b'
+        severity: error
+        fix: "fix       <command>"
+      - id: next-label
+        pattern: '(^|\s)(Next|then|recovery|Recovery|renew|resume):'
+        severity: error
+        case_sensitive: true
+        fix: "use fix, next, more, start, or guide"
+  point6_marks:
+    note: Marks carry status; avoid shouting status words in all-caps.
+    entries:
+      - id: capitals
+        pattern: '\b[A-Z]{4,}\b'
+        severity: warn
+        case_sensitive: true
+        exceptions: ['\b(HTTP|HTTPS|JSON|YAML|SHA256|SHA256SUMS|SPKI|UUID|RAID|SMART|INFO|UTF8|ASCII|POSIX|ANSI|TLS|SSH|HTML|TOML|OIDC|SAML|REST|GRPC)\b']
+        fix: "use a sealed mark and a lowercase state word"
+  point7_one_reading:
+    note: State observed facts without hedges or filler reassurances.
+    entries:
+      - id: hedge
+        pattern: '\b(may|might|should|perhaps|probably|maybe)\b'
+        severity: error
+        fix: "report the observed state directly"
+      - id: reason
+        pattern: '(?<!--)\b(because|since|so that|in order to|as it|so it|so the|so a|so nothing|so there)\b'
+        severity: error
+        fix: "move causal prose to the diagnostic log"
+      - id: reassurance
+        pattern: '\b(loses nothing|costs nothing|changes nothing|never a pass|on purpose|no action is needed|keeps trying)\b'
+        severity: error
+        fix: "omit filler reassurances"
+      - id: parenthesis
+        pattern: '\([^)]*\)'
+        severity: warn
+        fix: "drop parenthetical aside or promote it to its own row"

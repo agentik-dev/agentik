@@ -1,0 +1,96 @@
+# agentik-commons: shared base library, linters, conventions, front door, and
+# marketplace for the agentik suite (hq design/45). It ships no plugin or
+# installer of its own; agentik-harness owns ./setup and the multi-host control
+# plane. `make install` places the `agentik` door (never downgrading a newer
+# copy) and a compatibility shim at `agentik-suite` forwarding to
+# `agentik-harness` (ends 2026-12-31). `make help` lists the targets. No
+# marketplace entry holds a `version`: each plugin.json is the one pin, so
+# nothing compares them.
+
+REPO := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+AGENTIK_CODE ?= $(patsubst %/,%,$(dir $(REPO)))
+AGENTIK_MARKETPLACE_DIR ?= $(HOME)/.local/share/agentik/marketplace
+AGENTIK_MARKETPLACE_OVERLAY ?= $(HOME)/.config/agentik/marketplace-local.json
+PREFIX ?= $(HOME)/.local
+PYTHON ?= python3
+FLOOR ?= /usr/bin/python3
+FRONT_DOOR_MAX_LINES := 120
+
+.PHONY: check test lint hygiene recordlint marketplace-check voice voice-check surface-check local-marketplace install help
+
+check: test lint hygiene recordlint marketplace-check voice-check surface-check
+
+test:
+	$(PYTHON) -m unittest discover -s tests
+
+lint:
+	sh -n bin/agentik
+	sh -n scripts/sync
+	$(PYTHON) -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1])' scripts/gherkin-run
+	scripts/readme-top
+	@n=$$(wc -l < bin/agentik); [ "$$n" -lt $(FRONT_DOOR_MAX_LINES) ] || \
+		{ echo "bin/agentik: $$n lines, the bound is under $(FRONT_DOOR_MAX_LINES)" >&2; exit 1; }
+
+hygiene:
+	scripts/hygiene
+
+# HANDOFF.md and NICE_TO_HAVE.md held to their tables (hq design/05 §4); a file
+# without its canonical header, or absent, prints skip and passes.
+recordlint:
+	scripts/recordlint
+
+marketplace-check:
+	scripts/marketplace-check
+
+# The base catalogue against its voice (packet ak1a R5, hq design/45): `voice`
+# runs the voice scanner (scripts/voice says where it finds one) and, on its
+# pass, writes design/voice/checked.sha256; `check` runs `voice-check`, a
+# stdlib compare of lib/agentik_term/messages.md with that line.
+voice:
+	$(PYTHON) scripts/voice
+
+voice-check:
+	$(PYTHON) scripts/voice --check
+
+surface-check:
+	@if [ -x "$(FLOOR)" ]; then $(FLOOR) -m unittest tests/test_term.py tests/test_cli_style.py tests/test_cw6_bounded_floor.py tests/test_gr1_gherkin_run.py; fi
+	@$(PYTHON) -I -c 'import json, pathlib, subprocess, sys, tempfile; sys.path.insert(0, "lib"); from agentik_term import term; vec = json.loads(pathlib.Path("tests/surface-vectors.json").read_text(encoding="utf-8")); rv = dict(vec["reading"]["input"]); w = rv.pop("width"); lines = term.format_reading(mode=term.Mode(surface=term.SURFACE_SCREEN, color=True, tier=term.ColorTrue), width=w, **rv); tf = tempfile.NamedTemporaryFile("w", suffix=".txt", encoding="utf-8", delete=False); tf.write("\n".join(lines) + "\n"); tf.close(); rc = subprocess.run([sys.executable, "-I", "scripts/screenlines", "check", "--corpus", "templates/screen.yaml", tf.name], check=False).returncode; pathlib.Path(tf.name).unlink(); raise SystemExit(rc)'
+	@$(PYTHON) -I -c 'import pathlib, sys; bad = [str(p) for p in [*pathlib.Path("lib/agentik_term").rglob("*.py"), pathlib.Path("tests/test_term.py"), pathlib.Path("tests/test_cli_style.py")] if "\u2014" in p.read_text(encoding="utf-8")]; sys.exit("em-dash found: " + ", ".join(bad) if bad else 0)'
+
+# The same marketplace with file:// urls, one checkout per tool under
+# $(AGENTIK_CODE), plus the entries of the owner's overlay, kept outside every
+# repo, for a plugin whose repo is not public (absent: none), written into
+# $(AGENTIK_MARKETPLACE_DIR) (agentik-r1 D1).
+local-marketplace:
+	$(PYTHON) scripts/local-marketplace .claude-plugin/marketplace.json "$(abspath $(AGENTIK_CODE))" \
+		"$(AGENTIK_MARKETPLACE_OVERLAY)" "$(AGENTIK_MARKETPLACE_DIR)/.claude-plugin/marketplace.json"
+	scripts/marketplace-check --local "$(AGENTIK_MARKETPLACE_DIR)/.claude-plugin/marketplace.json"
+
+# Places `agentik` (forward-only, never downgrading a newer door) and a POSIX
+# `sh` compatibility shim at `agentik-suite` forwarding to `agentik-harness`
+# (ends 2026-12-31) under $(PREFIX)/bin.
+install:
+	@mkdir -p "$(PREFIX)/bin"
+	@$(PYTHON) -c 'import os, sys; sys.path.insert(0, "scripts"); import agentik_install as a; dst = os.path.join(sys.argv[1], "bin", "agentik"); note = a._door(dst, "bin/agentik"); note and print(note)' "$(PREFIX)"
+	@tmp="$(PREFIX)/bin/.agentik-suite.$$$$.tmp"; \
+		printf '%s\n' \
+			'#!/bin/sh' \
+			'# agentik-suite compatibility shim (ends 2026-12-31): forwards to agentik-harness.' \
+			'case $$0 in -*/*) h=./$${0%/*}/agentik-harness ;; */*) h=$${0%/*}/agentik-harness ;; *) h= ;; esac' \
+			'[ -n "$$h" ] && [ -f "$$h" ] && [ -x "$$h" ] && exec "$$h" "$$@"' \
+			'exec agentik-harness "$$@"' \
+			> "$$tmp" && chmod 755 "$$tmp" && mv -f "$$tmp" "$(PREFIX)/bin/agentik-suite"
+
+help:
+	@echo 'make check              test, lint, hygiene, recordlint, marketplace-check and voice-check'
+	@echo 'make test               the stdlib unittest suite'
+	@echo 'make lint               sh -n on the front door and sync, the feature runner parsed, the front door line bound, the README top'
+	@echo 'make hygiene            the hygiene scan of this repo'
+	@echo 'make recordlint         HANDOFF.md and NICE_TO_HAVE.md against their tables'
+	@echo 'make marketplace-check  the shape of .claude-plugin/marketplace.json'
+	@echo 'make voice              the base catalogue through the voice scanner, then its sidecar'
+	@echo 'make voice-check        the base catalogue against design/voice/checked.sha256 (in check)'
+	@echo 'make local-marketplace  the marketplace with file:// urls into AGENTIK_MARKETPLACE_DIR,'
+	@echo '                        plus the entries of AGENTIK_MARKETPLACE_OVERLAY when present'
+	@echo 'make install            the agentik front door (forward-only) and agentik-suite compatibility shim,'
+	@echo '                        under PREFIX (default ~/.local)'

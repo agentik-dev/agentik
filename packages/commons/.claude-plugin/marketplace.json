@@ -1,0 +1,80 @@
+{
+  "name": "agentik",
+  "owner": {
+    "name": "agentik-dev"
+  },
+  "plugins": [
+    {
+      "name": "session",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/agentik-dev/agentik-session.git",
+        "path": "plugin"
+      },
+      "description": "Profiles for Claude Code sittings: one resolved configuration per session, offered to the plugins that depend on it, and a doctor that checks the setup."
+    },
+    {
+      "name": "decisions",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/agentik-dev/agentik-decisions.git",
+        "path": "plugin"
+      },
+      "description": "Keeps a repo's decisions in one DECISIONS.md: show, find and add entries, ask the owner and record answers, and render them into each CLAUDE.md; the file stays in the repo, the plugin holds no data."
+    },
+    {
+      "name": "respeak",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/agentik-dev/agentik-respeak.git",
+        "path": "plugin"
+      },
+      "description": "Explains agent work in plain language: a translator agent and one skill write it up simply (ELI5), bottom line first (BLUF) or in technical detail."
+    },
+    {
+      "name": "relay",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/agentik-dev/agentik-relay.git",
+        "path": "plugin"
+      },
+      "description": "Resume a stopped sitting with /relay:resume; status, plan, gate, report and doctor over the relay binary, plus the guards: one commit per act, no remote writes."
+    },
+    {
+      "name": "agents",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/agentik-dev/agentik-agents.git",
+        "path": "plugin"
+      },
+      "description": "See every agent on this computer, run a session's routine subagents on a local model through a loopback router, and write a repo's records from a hand-back."
+    },
+    {
+      "name": "observer",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/agentik-dev/agentik-observer.git",
+        "path": "plugin"
+      },
+      "description": "A lightweight watcher over open Claude Code sessions: what each did, what it waits on, and whether it is stuck. It reads; it never acts on a session."
+    },
+    {
+      "name": "consult",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/agentik-dev/agentik-consult.git",
+        "path": "plugin"
+      },
+      "description": "Checks the files agents load and keep (CLAUDE.md, AGENTS.md, skills, agent definitions, decision ledgers) with the suite's own checkers, one report a repo; it reads and never edits."
+    },
+    {
+      "name": "spec",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/agentik-dev/agentik-spec.git",
+        "path": "plugin"
+      },
+      "description": "Checks the form of a product requirements file (requirements/1), with a lint that also runs as one file copied into the product's repository."
+    }
+  ]
+}
