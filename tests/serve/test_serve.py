@@ -665,6 +665,12 @@ class Describe(Base):
         self.assertEqual(keys["serve"]["source"]["layer"], "repo")
         self.assertEqual(keys["serve.stuck"]["default"], 3600)
 
+    def test_version_is_the_plugins(self):
+        with open(os.path.join(ROOT, "plugin", ".claude-plugin", "plugin.json")) as f:
+            want = json.load(f)["version"]
+        rc, out, _ = self.main("--version")
+        self.assertEqual((rc, out), (0, "agentik-relay-serve %s\n" % want))
+
 
 if __name__ == "__main__":
     unittest.main()

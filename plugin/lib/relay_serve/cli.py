@@ -17,7 +17,6 @@ from agentik_runner import stream_host as sh
 from . import config, sources
 from .sources import SourceError, read_json, run_json
 
-VERSION = "0.3.0"
 PROMPT = ("Read the newest charter under history/sittings and act from its Next act; "
           "with no act there, wait for a message.")
 CHAIN = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*\Z")
@@ -358,7 +357,8 @@ def main(argv=None, env=None, program="claude", effects=None, clock=None, sleep=
         return OK if argv else REFUSED
     verb, args = argv[0], argv[1:]
     if verb == "--version":
-        print("agentik-relay-serve %s" % VERSION)
+        import agentik_install
+        print("agentik-relay-serve %s" % agentik_install.version())
         return OK
     if verb == "serve":
         return serve(args, env, program, effects, clock)
