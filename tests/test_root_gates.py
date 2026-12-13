@@ -1,5 +1,5 @@
 """Tests of scripts/root-gates: the root edit-gate list, made from each component's own list and
-the standard set (row mr3b-root, R1 and R1a), against a tiny repo in a temporary folder."""
+the standard set, against a tiny repo in a temporary folder."""
 
 import os
 import subprocess
@@ -36,6 +36,16 @@ EXPECTED = [
     "packages/beta/CLAUDE.md",
     "packages/beta/features/*.feature",
 ]
+
+
+def instructionguard():
+    """The session component's own reader of the list."""
+    sys.path.insert(0, str(ROOT / "plugins" / "session" / "plugin" / "lib"))
+    try:
+        from claude_session import instructionguard as guard
+    finally:
+        sys.path.pop(0)
+    return guard
 
 
 def body(text):
@@ -82,16 +92,19 @@ class RootGatesTest(unittest.TestCase):
         text = (self.repo / ".claude" / "edit-gates").read_text()
         self.assertTrue(text.startswith("# "), text)
         self.assertEqual(body(text), EXPECTED)
+        self.commit_all()
         self.assertEqual(self.run_gates("--check").returncode, 0)
 
     def test_check_is_red_on_a_changed_list(self):
         self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
         own = self.repo / "plugins/alpha/.claude/edit-gates"
         own.write_text(OWN_ALPHA + "NOTES.md\n")
         out = self.run_gates("--check")
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
         self.assertIn(".claude/edit-gates", out.stdout + out.stderr)
         self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
         self.assertEqual(self.run_gates("--check").returncode, 0)
         root = self.repo / ".claude" / "edit-gates"
         root.write_text(root.read_text().replace("plugins/alpha/SPEC.md\n", ""))
@@ -100,24 +113,82 @@ class RootGatesTest(unittest.TestCase):
     def test_check_is_red_with_no_root_list(self):
         self.assertEqual(self.run_gates("--check").returncode, 1)
 
+    def guard_env(self):
+        home = Path(self._tmp.name).resolve() / "home"
+        (home / "config").mkdir(parents=True, exist_ok=True)
+        return {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / "config")}
+
+    def commit_all(self):
+        git(self.repo, "add", "-f", "--", ".")
+        git(self.repo, "commit", "-q", "-m", "the tree")
+
+    def test_check_reads_the_committed_list(self):
+        """--check is red where the committed list differs, though the working file is current."""
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        self.assertEqual(self.run_gates("--check").returncode, 0)
+        own = self.repo / "plugins/alpha/.claude/edit-gates"
+        own.write_text(OWN_ALPHA + "NOTES.md\n")
+        self.assertEqual(self.run_gates().returncode, 0)
+        out = self.run_gates("--check")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("commit", out.stdout)
+        self.commit_all()
+        self.assertEqual(self.run_gates("--check").returncode, 0)
+
+    def test_feature_files_are_gated_with_no_list_naming_them(self):
+        """A component holding features/*.feature gets that line though no own list names one;
+        a feature file elsewhere in it (a test's fixture) stays writable."""
+        own = self.repo / "plugins/alpha/.claude/edit-gates"
+        own.write_text(OWN_ALPHA.replace("features/*.feature\n", ""))
+        fixture = self.repo / "packages/beta/tests/fixtures/two.feature"
+        fixture.parent.mkdir(parents=True)
+        fixture.write_text("Feature: two\n")
+        self.assertEqual(self.run_gates().returncode, 0)
+        lines = (self.repo / ".claude" / "edit-gates").read_text().splitlines()
+        self.assertIn("packages/beta/features/*.feature", lines)
+        self.assertNotIn("plugins/alpha/features/*.feature", lines)
+        guard, env = instructionguard(), self.guard_env()
+        self.assertTrue(guard.gated(str(self.repo / "packages/beta/features/one.feature"),
+                                    env, {}))
+        self.assertFalse(guard.gated(str(fixture), env, {}))
+
+    def test_an_own_line_is_normalised_before_its_prefix(self):
+        """A leading ./ goes, as the session component's reader drops it in the component's
+        own repo; the prefixed line then refuses the path."""
+        own = self.repo / "plugins/alpha/.claude/edit-gates"
+        own.write_text(OWN_ALPHA + "./NOTES.md\n././notes/*.md\n")
+        self.assertEqual(self.run_gates().returncode, 0)
+        lines = (self.repo / ".claude" / "edit-gates").read_text().splitlines()
+        self.assertIn("plugins/alpha/NOTES.md", lines)
+        self.assertIn("plugins/alpha/notes/*.md", lines)
+        self.assertFalse(any("/./" in line for line in lines), lines)
+        guard, env = instructionguard(), self.guard_env()
+        for rel in ("plugins/alpha/NOTES.md", "plugins/alpha/notes/one.md"):
+            self.assertTrue(guard.gated(str(self.repo / rel), env, {}), rel)
+
+    def test_an_own_line_that_leaves_its_prefix_is_red(self):
+        own = self.repo / "plugins/alpha/.claude/edit-gates"
+        for line in ("../CLAUDE.md", "notes/../../x.md", "/etc/x", "~/x.md"):
+            own.write_text(OWN_ALPHA + line + "\n")
+            for args in ((), ("--check",)):
+                out = self.run_gates(*args)
+                self.assertEqual(out.returncode, 2, (line, args, out.stdout + out.stderr))
+                self.assertIn("leaves its prefix", out.stderr)
+            self.assertFalse((self.repo / ".claude" / "edit-gates").exists(), line)
+
     def test_a_prefixed_line_refuses_its_path(self):
         """Through the session component's own reader of the list (instructionguard.gated)."""
         self.assertEqual(self.run_gates().returncode, 0)
-        sys.path.insert(0, str(ROOT / "plugins" / "session" / "plugin" / "lib"))
-        try:
-            from claude_session import instructionguard
-        finally:
-            sys.path.pop(0)
-        home = Path(self._tmp.name).resolve() / "home"
-        (home / "config").mkdir(parents=True)
-        env = {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / "config")}
+        instructionguard_ = instructionguard()
+        env = self.guard_env()
         for rel in ("plugins/alpha/" + LEDGER_FILE, "plugins/alpha/%s/12-x.md" % LEDGER,
                     "plugins/alpha/spec/log.jsonl", "packages/beta/CLAUDE.md",
                     "packages/beta/features/one.feature"):
-            self.assertTrue(instructionguard.gated(str(self.repo / rel), env, {}), rel)
+            self.assertTrue(instructionguard_.gated(str(self.repo / rel), env, {}), rel)
         for rel in ("plugins/alpha/README.md", "packages/beta/SPEC.md",
                     "packages/beta/%s/log.jsonl" % LEDGER, "CLAUDE.md"):
-            self.assertFalse(instructionguard.gated(str(self.repo / rel), env, {}), rel)
+            self.assertFalse(instructionguard_.gated(str(self.repo / rel), env, {}), rel)
 
 
 if __name__ == "__main__":

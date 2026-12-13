@@ -4,23 +4,28 @@
 The session component's edit gate reads the list at the git top alone, so a component's own
 `<prefix>/.claude/edit-gates` is not read in this repo. The root list is generated, never typed:
 for each component of components.tsv, in its order, the component's own list with its prefix in
-front, then each line of the standard set that the component's files call for and its own list
-does not already hold:
+front, each line first normalised as the session component's reader reads it in the component's
+own repo (a leading `./` goes; a line that would leave the prefix, starting `/` or `~` or holding
+a `..` part, is an error), then each line of the standard set that the component's files call for
+and its own list does not already hold:
 
 - `CLAUDE.md`, where that file exists;
 - the ledger's lines (its file and four under its folder), where the ledger's file and its
   folder are both entries of the component's folder;
 - the store's lines (`SPEC.md`, `spec/log.jsonl`, `spec/[0-9]*.md`), where `SPEC.md` and `spec`
   both are;
-- a feature-file line (one whose last part ends `.feature`) that any component's own list holds,
-  where a file of the component matches it.
+- `features/*.feature`, and any other feature-file line (one whose last part ends `.feature`)
+  that a component's own list holds, where a file of the component matches it: feature files are
+  gated wherever they exist, a test's fixture deeper in the tree not among them.
 
---check exits 1, naming the file, where the committed list differs from what it would write;
-an error (no components.tsv, a nested prefix) exits 2.
+--check exits 1, naming the file, where the list committed at HEAD or the working file differs
+from what it would write; an error (no components.tsv, a nested prefix, a line that leaves its
+prefix) exits 2 and writes nothing.
 """
 
 import fnmatch
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -33,6 +38,7 @@ LEDGER_FILE = "DECISION" "S.md"
 LEDGER = [LEDGER_FILE, LEDGER_DIR + "/log.jsonl", LEDGER_DIR + "/answered.md",
           LEDGER_DIR + "/[0-9]*.md", LEDGER_DIR + "/archive/*"]
 STORE = ["SPEC.md", "spec/log.jsonl", "spec/[0-9]*.md"]
+FEATURES = "features/*.feature"
 HEADER = """\
 # The edit gates of this repository: the files below are refused to an edit tool and a shell
 # write; change one through the instruct skill. A path or glob a line, from the repository's top.
@@ -42,8 +48,22 @@ HEADER = """\
 """
 
 
-def own_lines(folder):
-    """A component's own list: its lines, stripped, without blanks and `#` comments."""
+def normal(line, where):
+    """A component's own line as the session component's reader matches it in the component's
+    own repo: a leading `./` goes; None where nothing is left. A line starting `/` or `~`, or
+    holding a `..` part, would leave the prefix once prefixed: a ValueError."""
+    while line.startswith("./"):
+        line = line[2:]
+    if not line:
+        return None
+    if line.startswith(("/", "~")) or ".." in line.split("/"):
+        raise ValueError("%s: the line %r leaves its prefix" % (where, line))
+    return line
+
+
+def own_lines(folder, where):
+    """A component's own list: its lines, stripped and normalised, without blanks and `#`
+    comments."""
     path = folder / LIST
     if not path.is_file():
         return []
@@ -51,7 +71,9 @@ def own_lines(folder):
     for line in path.read_text(encoding="utf-8").splitlines():
         s = line.strip()
         if s and not s.startswith("#"):
-            lines.append(s)
+            s = normal(s, where)
+            if s is not None:
+                lines.append(s)
     return lines
 
 
@@ -87,15 +109,23 @@ def standard(root, prefix, feature_lines):
         lines.extend(LEDGER)
     if "SPEC.md" in entries and "spec" in entries:
         lines.extend(STORE)
-    if feature_lines:
-        names = files_of(root, prefix)
-        lines.extend(f for f in feature_lines if any(matches(n, f) for n in names))
+    names = files_of(root, prefix)
+    lines.extend(f for f in dict.fromkeys([FEATURES] + feature_lines)
+                 if any(matches(n, f) for n in names))
     return lines
+
+
+def committed(root):
+    """The list's text as HEAD holds it, or None where HEAD or the file is absent."""
+    out = subprocess.run(["git", "cat-file", "blob", "HEAD:" + LIST.as_posix()], cwd=str(root),
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return out.stdout.decode("utf-8") if out.returncode == 0 else None
 
 
 def render(root):
     comps = components(root)
-    owns = {name: own_lines(root / prefix) for name, prefix, _ in comps}
+    owns = {name: own_lines(root / prefix, "%s/%s" % (prefix.rstrip("/"), LIST))
+            for name, prefix, _ in comps}
     feature_lines = list(dict.fromkeys(
         line for name, _, _ in comps for line in owns[name]
         if line.split("/")[-1].endswith(".feature")))
@@ -125,7 +155,7 @@ def main(argv):
     path = root / LIST
     if check:
         current = path.read_text(encoding="utf-8") if path.is_file() else None
-        if current != text:
+        if current != text or committed(root) != text:
             print("root-gates: %s is not current: run scripts/root-gates and commit it" % LIST)
             return 1
         return 0
