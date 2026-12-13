@@ -1,0 +1,14 @@
+test: tests/run.py at 0123456789abcdef
+...
+----------------------------------------------------------------------
+Ran 9 tests in 0.100s
+
+OK
+skips: 0 allowed
+test: the floor, /usr/bin/python3, tests/test_slow.py excepted
+...
+----------------------------------------------------------------------
+Ran 8 tests in 0.100s
+
+OK
+skips: 0 allowed

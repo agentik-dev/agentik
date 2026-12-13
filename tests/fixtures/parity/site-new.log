@@ -1,0 +1,20 @@
+gate demo-2: /tmp/demo/worktree: python3
+land-step: check: make check in /tmp/demo/worktree
+/usr/bin/python3 scripts/import --verify
+ok pure site 0123456789ab
+/usr/bin/python3 -m unittest discover -s tests
+........................
+----------------------------------------------------------------------
+Ran 24 tests in 1.000s
+
+OK
+/usr/bin/python3 scripts/check-affected --run
+site
+check: 6 pages, 20 source notes, 0 failures
+bash scripts/test-makefile
+ok component
+ok top
+bash scripts/test-git-env
+ok hook
+mkdocs build --strict
+respeak-check: 2 passed, 9 skipped, 0 blocked, 0 errors; 0 suggestions in 0 files

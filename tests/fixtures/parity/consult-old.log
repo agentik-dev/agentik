@@ -1,0 +1,18 @@
+test: /opt/demo/3.12.7/bin/python3
+...
+----------------------------------------------------------------------
+Ran 6 tests in 0.100s
+
+OK
+test: the floor, /usr/bin/python3
+...
+----------------------------------------------------------------------
+Ran 6 tests in 0.100s
+
+OK
+acceptance: /opt/demo/3.12.7/bin/python3
+features/demo.feature:3 passed a first scenario
+features/demo.feature:9 passed a second scenario
+acceptance: the floor, /usr/bin/python3
+features/demo.feature:3 passed a first scenario
+features/demo.feature:9 passed a second scenario

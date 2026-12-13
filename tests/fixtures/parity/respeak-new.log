@@ -1,0 +1,22 @@
+gate demo-2: /tmp/demo/worktree: python3
+land-step: check: make check in /tmp/demo/worktree
+/usr/bin/python3 scripts/import --verify
+ok pure respeak 0123456789ab
+/usr/bin/python3 -m unittest discover -s tests
+........................
+----------------------------------------------------------------------
+Ran 24 tests in 1.000s
+
+OK
+/usr/bin/python3 scripts/check-affected --run
+respeak
+...
+----------------------------------------------------------------------
+Ran 9 tests in 0.100s
+
+OK
+== tests/test_a.sh
+4 passed, 0 failed
+== tests/test_b.sh
+3 passed, 0 failed
+respeak-check: 3 passed, 5 skipped, 0 blocked, 0 errors; 1 suggestions in 1 files

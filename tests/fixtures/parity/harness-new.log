@@ -1,0 +1,24 @@
+gate demo-2: /tmp/demo/worktree: python3
+land-step: check: make check in /tmp/demo/worktree
+/usr/bin/python3 scripts/import --verify
+ok pure harness 0123456789ab
+/usr/bin/python3 -m unittest discover -s tests
+........................
+----------------------------------------------------------------------
+Ran 24 tests in 1.000s
+
+OK
+/usr/bin/python3 scripts/check-affected --run
+harness
+PYTHONPATH=plugin/lib /opt/demo/bin/python3 -m unittest discover -s tests -t .
+...
+----------------------------------------------------------------------
+Ran 6 tests in 0.100s
+
+OK
+PYTHONPATH=plugin/lib /usr/bin/python3 -m unittest discover -s tests -t .
+...
+----------------------------------------------------------------------
+Ran 6 tests in 0.100s
+
+OK

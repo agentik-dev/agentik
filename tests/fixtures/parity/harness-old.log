@@ -1,0 +1,12 @@
+PYTHONPATH=plugin/lib /opt/demo/bin/python3 -m unittest discover -s tests -t .
+...
+----------------------------------------------------------------------
+Ran 5 tests in 0.100s
+
+OK
+PYTHONPATH=plugin/lib /usr/bin/python3 -m unittest discover -s tests -t .
+...
+----------------------------------------------------------------------
+Ran 5 tests in 0.100s
+
+OK
