@@ -397,10 +397,21 @@ def components(top):
                        capture_output=True, text=True)
     if p.returncode != 0:
         return None
-    mine = subprocess.run([GIT, "-C", str(ROOT), "rev-parse", "--show-prefix"], capture_output=True,
-                          text=True).stdout.strip().rstrip("/")
+    mine = subprocess.run([GIT, "-C", str(ROOT), "rev-parse", "--show-toplevel"], capture_output=True,
+                          text=True).stdout.strip()
     rows = [row.split("\t") for row in p.stdout.splitlines() if not row.startswith("#")]
-    return [(r[0], r[1]) for r in rows if len(r) == 3 and r[1] and r[1] != mine]
+    # this component is known by the folder's identity in its own work tree, never by its
+    # prefix's text (row mr2-commons fix 1)
+    return [(r[0], r[1]) for r in rows if len(r) == 3 and r[1]
+            and not (mine and same(os.path.join(mine, r[1]), str(ROOT)))]
+
+
+def same(a, b):
+    """Whether `a` and `b` are the same folder on disk (device and inode), however typed."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def sources(code):
@@ -408,10 +419,11 @@ def sources(code):
     or, where `code` is a list of components, this repo's main checkout and each prefix."""
     if isinstance(code, list):
         return [(name, main_checkout(), sub) for name, sub in code]
-    own = os.path.realpath(str(main_checkout()))
-    # os.path.exists is False for a folder it cannot read (review 1 F2), where Path.exists raises
+    own = str(main_checkout())
+    # os.path.exists is False for a folder it cannot read (review 1 F2), where Path.exists raises;
+    # this checkout is left out by its identity, never by its path's text (row mr2-commons fix 1)
     return [(src.name, src, "") for src in sorted(code.iterdir())
-            if os.path.exists(str(src / ".git")) and os.path.realpath(str(src)) != own]
+            if os.path.exists(str(src / ".git")) and not same(str(src), own)]
 
 
 def probe(p, code):
