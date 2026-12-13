@@ -315,3 +315,84 @@ def test_r4_a_draft_gated_by_more_than_the_overflow_is_still_refused(lout):
     for draft in (lout.wlist, lout.home / ".claude" / "edit-gates"):
         rc, _, err = _lane(lout, lout.mlist, draft)
         assert rc == 1 and "is gated" in err, (draft, err)
+
+
+# ---- fix 1, R7: a brace list is expanded before a target is judged ------------------------
+
+from claude_session import shellreader as sr  # noqa: E402
+
+
+def _got(b, line, cwd):
+    return ig._bash_gated(_bash(line, cwd), b.env)
+
+
+R7_DENIED = [("rm -rf {.git,}", ".", ".git"), ("mv .git{,.x}", ".", ".git"),
+             ("rm .claude/edit-gate{s,}", ".", "edit-gates"),
+             ("tee CLAUDE.m{d,} < /dev/null", "sub", "CLAUDE.md"),
+             ("rm -rf {x,{.git,y}}", ".", ".git"),
+             ("tee sub/{a,{CLAUDE,b}.md}", ".", "CLAUDE.md"),
+             ("echo x > sub/CLAUDE.{md,txt}", ".", "CLAUDE.md")]
+
+
+@pytest.mark.parametrize("line,where,names", R7_DENIED)
+def test_r7_a_brace_list_is_judged_word_by_word_by_both_readings(lout, line, where, names):
+    cwd = lout.member / where
+    out = ig.check(_bash(line, cwd), lout.env)
+    assert _decision(out)[0] == "deny", line
+    assert names in _decision(out)[1], line
+    got = _got(lout, line, cwd)
+    assert got is not None and got[1] == ig.STRICT, line
+    got = _got(lout, line + " '", cwd)          # an open quote: the loose reading alone
+    assert got is not None and got[1] == ig.LOOSE and names in got[0], line
+    assert any(names in w for _, w in sr.loose_targets(line)), line
+
+
+def test_r7_the_words_as_bash_gives_them():
+    def args(line):
+        return [a for c in sr.commands(line, None, {"HOME": "/nonexistent"})[0] for a in c.args]
+    assert args("rm -rf {.git,}") == ["-rf", ".git"]
+    assert args("mv .git{,.x}") == [".git", ".git.x"]
+    assert args("echo a{b,c{d,e}}f") == ["abf", "acdf", "acef"]
+    assert args("echo {a,b}{c,d}") == ["ac", "ad", "bc", "bd"]
+    assert args("echo {1..9} {a..c} {x} {} a{b}c{d,e}") == [
+        "{1..9}", "{a..c}", "{x}", "{}", "a{b}cd", "a{b}ce"]
+    assert args("echo '{a,b}' \"{c,d}\" \\{e,f\\} {g\\,h} a'{'b,c}") == [
+        "{a,b}", "{c,d}", "{e,f}", "{g,h}", "a{b,c}"]
+    assert args("echo ${x,} ${y:-{a,b}}") == ["${x,}", "${y:-{a,b}}"]
+    assert args("echo {'a b',c}") == ["a b", "c"]
+    loose = [w for _, w in sr.loose_targets("tee a{b,c} 'd{e,f}' g\\{h,i\\}")]
+    assert loose[:2] == ["ab", "ac"] and not {"de", "df", "gh", "gi"} & set(loose), loose
+
+
+@pytest.mark.parametrize("line", ["tee 'CLAUDE.m{d,}'", 'tee "CLAUDE.m{d,}"',
+                                  "tee CLAUDE.m\\{d,\\}", "tee CLAUDE.m{d..e}",
+                                  "tee 'CLAUDE.m{d,}' < /dev/null; echo {1..3}"])
+def test_r7_a_quoted_brace_and_a_sequence_are_left_as_they_are(lout, line):
+    assert ig.check(_bash(line, lout.member / "sub"), lout.env) == {}, line
+
+
+def _long(n=13):
+    return "rm " + "{a,b}" * n           # 2 ** 13 = 8,192 words
+
+
+def test_r7_a_line_past_4096_words_is_refused_where_a_list_is_in_force(lout):
+    for line in (_long(), _long(40), "rm " + " ".join(["{a,b}{c,d}"] * 1100),
+                 "echo x > " + "{a,b}" * 13):
+        out = ig.check(_bash(line, lout.member), lout.env)
+        assert _decision(out)[0] == "deny", line[:40]
+        assert "4,096" in _decision(out)[1] and "brace" in _decision(out)[1]
+    assert _decision(ig.check(_bash("rm " + "{a,b}" * 12, lout.member), lout.env))[0] is None
+
+
+def test_r7_a_line_past_4096_words_passes_with_no_list_in_force(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    env = {"HOME": str(home), "XDG_STATE_HOME": str(tmp_path / "state"), "PATH": "/usr/bin:/bin"}
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    for line in (_long(), _long(40)):
+        assert ig.check(_bash(line, plain), env) == {}, line[:40]
+    _w(home / ".claude" / "edit-gates", "~/x.md\n")
+    assert _decision(ig.check(_bash(_long(), plain), env))[0] == "deny"

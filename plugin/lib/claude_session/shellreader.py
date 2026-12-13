@@ -38,7 +38,11 @@ _PH_RE = re.compile(r"__g3_heredoc_(\d+)__\Z")
 _PUNCT = ";&|<>()\n"
 _OPS = re.compile(r"&>>|&>|>>|>\||>&|<&|<<<|<>|<<|>|<|\|\||&&|;;&|;;|;&|\|&|[;&|()\n]")
 _MASK = {"(": "", ")": "", "`": ""}    # a quoted or escaped paren, never an operator
-_UNMASK = str.maketrans({v: k for k, v in _MASK.items()})
+_BRACE_MASK = {"{": "\ue003", "}": "\ue004", ",": "\ue005"}    # eg1 R7: quoted or escaped,
+_QUOTED = {**_MASK, **_BRACE_MASK}       # a brace list's characters expand nothing
+_UNMASK = str.maketrans({v: k for k, v in _QUOTED.items()})
+_BRACE_UNMASK = str.maketrans({v: k for k, v in _BRACE_MASK.items()})
+BRACE_BOUND = 4096                        # eg1 R7: the words a line's brace lists give, at most
 _CASE_NEXT = frozenset({";;", ";&", ";;&"})
 _KEY = re.compile(r"(?:[a-z]+|!|\{)(?=[ \t\n;&|()<>`]|\\\n|\Z)")    # r3 F5: `\`-NL
 _LEAD = frozenset({"if", "then", "else", "elif", "while", "until", "do", "time", "!", "{"})
@@ -129,7 +133,7 @@ def _mask(text: str, bash3: bool = False, ticks: bool = True) -> str:
         if quote is None:
             if c == "\\" and i + 1 < n:
                 esc ^= tick and text[i + 1] == "`"
-                out += [c, _MASK.get(text[i + 1], text[i + 1])]
+                out += [c, _QUOTED.get(text[i + 1], text[i + 1])]
                 i, start, prev, cmd = i + 2, False, "", cmd and not start
                 continue
             if c == "#" and start and opened[-1:] != ["${"]:
@@ -191,12 +195,12 @@ def _mask(text: str, bash3: bool = False, ticks: bool = True) -> str:
             i += 1
             continue
         if quote == '"' and c == "\\" and i + 1 < n:
-            out += [c, _MASK.get(text[i + 1], text[i + 1])]
+            out += [c, _QUOTED.get(text[i + 1], text[i + 1])]
             i += 2
             continue
         if c == quote:
             quote = None
-        out.append(_MASK.get(c, c))
+        out.append(_QUOTED.get(c, c))
         prev = ""
         i += 1
     return "".join(out)
@@ -219,6 +223,7 @@ def _commands(text: str, bash3: bool = False, ticks: bool = True, ops: bool = Fa
     lex.whitespace_split = True
     words, outs, expect, before, ins = [], [], None, None, []
     wr, fd = [], None
+    spent = [0]                           # eg1 R7: the words the text's brace lists gave
     cases: list = []                      # per open `case`: `head`, `subject`, `pattern`, `body`
     ticks = 0                             # the real backticks read so far
     for tok in lex:
@@ -247,8 +252,9 @@ def _commands(text: str, bash3: bool = False, ticks: bool = True, ops: bool = Fa
         ticks += raw.count("`")
         if expect is not None:
             if expect in _WRITE_OPS and not (expect == ">&" and (tok.isdigit() or tok == "-")):
-                outs.append(tok)
-                wr.append((fd, expect, tok))
+                for w in braces(raw, spent):      # eg1 R7: each word a brace list gives
+                    outs.append(w)
+                    wr.append((fd, expect, w))
             elif expect == ">&":
                 wr.append((fd, expect, None))
             elif ops and expect in _READ_OPS:
@@ -271,9 +277,97 @@ def _commands(text: str, bash3: bool = False, ticks: bool = True, ops: bool = Fa
                 words[-2] == "case" or words[-2].endswith("`case")) or
                 cases[-1] == "subject" and not words and not outs):
             cases[-1] = "pattern"
-        words.append(tok)
+        words += braces(raw, spent)       # eg1 R7: as bash expands an unquoted brace list
     if words or outs:
         yield (words, outs, before, ins, wr) if ops else (words, outs)
+
+
+class _Braces(Exception):
+    """eg1 R7: a line's brace lists would expand past `BRACE_BOUND` words; `path` is the first
+    word past it. A `_Bound` to every reader but the edit gate, which refuses the line only
+    where a list is in force at the call's folder."""
+
+    def __init__(self, path):
+        super().__init__(path)
+        self.path = path
+
+
+def _brace_pairs(w: str) -> dict:
+    """{a `{`'s index: (its `}`'s index, its commas at its own level)} for each unquoted pair;
+    a `${` and every brace inside it are none (bash expands no list in a parameter)."""
+    pairs, stack = {}, []                 # [(index, commas, in a `${`)]
+    for i, c in enumerate(w):
+        if c == "{":
+            stack.append((i, [], (i and w[i - 1] == "$") or bool(stack and stack[-1][2])))
+        elif c == "," and stack:
+            stack[-1][1].append(i)
+        elif c == "}" and stack:
+            j, commas, dollar = stack.pop()
+            if not dollar:
+                pairs[j] = (i, commas)
+    return pairs
+
+
+def _brace_tree(w: str, pairs: dict, a: int, b: int) -> list:
+    """`w[a:b]` as [text, or [each alternative's tree]]: a pair is a list where it holds a
+    comma at its own level; a sequence form (`{1..9}`) and `{x}` stay text."""
+    out, lit, i = [], a, a
+    while i < b:
+        got = pairs.get(i)
+        if got is not None and got[0] < b and got[1]:
+            if lit < i:
+                out.append(w[lit:i])
+            bounds = [i, *got[1], got[0]]
+            out.append([_brace_tree(w, pairs, x + 1, y) for x, y in zip(bounds, bounds[1:])])
+            i = lit = got[0] + 1
+        else:
+            i += 1
+    if lit < b:
+        out.append(w[lit:b])
+    return out
+
+
+def _brace_count(tree: list) -> int:
+    """The words `tree` gives, counted to `BRACE_BOUND + 1` at most."""
+    n = 1
+    for seg in tree:
+        if isinstance(seg, list):
+            n = min(n * sum(_brace_count(t) for t in seg), BRACE_BOUND + 1)
+    return n
+
+
+def _brace_words(tree: list) -> list:
+    out = [""]
+    for seg in tree:
+        alts = [seg] if isinstance(seg, str) else [x for t in seg for x in _brace_words(t)]
+        out = [o + x for o in out for x in alts]
+    return out
+
+
+def braces(raw: str, spent: list) -> list:
+    """eg1 R7: the words an unquoted brace list in the masked word `raw` gives, in bash's order
+    (`a{b,c}` is `ab ac`; `{.git,}` is `.git`, the empty word dropped as bash drops it), each
+    unmasked; [the word] where it holds none. `spent[0]` counts the words lists gave, and past
+    `BRACE_BOUND` `_Braces` is raised."""
+    return [w.translate(_UNMASK) for w in _brace_list(raw, spent)]
+
+
+def _brace_list(raw: str, spent: list) -> list:
+    """`braces`, its words left masked."""
+    if "{" not in raw or "," not in raw:
+        return [raw]
+    pairs = _brace_pairs(raw)
+    if not any(c for _, c in pairs.values()):
+        return [raw]
+    try:
+        tree = _brace_tree(raw, pairs, 0, len(raw))
+        n = _brace_count(tree)
+    except RecursionError:
+        raise _Braces(raw[:80].translate(_UNMASK)) from None
+    spent[0] += n
+    if spent[0] > BRACE_BOUND:
+        raise _Braces(raw[:80].translate(_UNMASK))
+    return [w for w in _brace_words(tree) if w]
 
 
 def _resolve(word: str, cwd, env) -> str | None:
@@ -1362,6 +1456,31 @@ def _clean(word: str) -> str:
     return word.strip("'\"").rstrip("\\")
 
 
+_LOOSE_WORD = re.compile(r"[^\s;&|<>()`]+")
+
+
+def _loose_braces(text: str) -> str:
+    """eg1 R7: the text with each word's unquoted brace list expanded, its words joined by a
+    blank, as `braces` gives them; a brace or comma in a quoted span, or after an odd run of
+    backslashes, expands nothing. A word is a run between blanks and operators, quotes
+    unread, so a list holding a quoted blank is left to the strict reading. Past
+    `BRACE_BOUND` words in the line `_Braces` is raised."""
+    if "{" not in text or "," not in text:
+        return text
+    chars = list(text)
+    for a, e, _ in _quote_spans(text):
+        for k in range(a, min(e, len(text))):
+            chars[k] = _BRACE_MASK.get(chars[k], chars[k])
+    for k, c in enumerate(text):
+        if c in _BRACE_MASK and _run(text, k) % 2:
+            chars[k] = _BRACE_MASK[c]
+    masked, spent = "".join(chars), [0]
+
+    def one(m):
+        return " ".join(_brace_list(m.group(), spent) or [""])
+    return _LOOSE_WORD.sub(one, masked).translate(_BRACE_UNMASK)
+
+
 def _loose(text: str) -> list:
     """[(kind, word, the `cd` words before it, or None where the text before it is not plain,
     its command's number)]: `loose_targets` with the folder moves a plain line makes (g6 R2).
@@ -1371,7 +1490,7 @@ def _loose(text: str) -> list:
     it splits after a run of backslashes, the text is read unsplit there too, as before n186,
     and a target only that reading finds follows with no `cd` words, so a misread quote loses
     no word the reading found before."""
-    text = text.replace("\\\n", "")
+    text = _loose_braces(text.replace("\\\n", ""))
     seps = _loose_seps(text)
     out = _loose_read(text, seps)
     whole = [m for m in seps if text[m.start() - 1:m.start()] != "\\"]

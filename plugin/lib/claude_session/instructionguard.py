@@ -77,7 +77,7 @@ from pathlib import Path
 
 from . import resolver
 
-from .shellreader import _Bound, _home, _loose, _resolve, _strict, _tilde
+from .shellreader import BRACE_BOUND, _Bound, _Braces, _home, _loose, _resolve, _strict, _tilde
 TOOLS = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path",
          "NotebookEdit": "notebook_path", "Bash": "command"}
 SKILL = "decision" "s:instruct"           # spelled in two pieces for the hygiene scan
@@ -91,6 +91,10 @@ LOOSE_REASON = ("agentik-session: `{path}` is gated, and this Bash line may writ
                 "yes. A line that only carries such text as data keeps the text in a file and "
                 "names the file.")
 STRICT, LOOSE = "the strict reading", "the loose reading"   # g6 R3: which reading denied
+BRACES = "the brace bound"                # eg1 R7: a line whose brace lists give too many words
+BRACE_REASON = ("agentik-session: this Bash line's brace lists expand past " + f"{BRACE_BOUND:,}"
+                + " words, more than the edit gate reads, and the list `{path}` is in force "
+                "here, so the line is refused unread. Split it into shorter lines.")
 LIST = "edit-gates"
 REPO_LIST = ".claude/" + LIST
 LOG = "guard.jsonl"
@@ -625,6 +629,32 @@ def _spent(loose: list, at: list, found: list, cwd, env) -> set:
     return spent
 
 
+def _lists_here(cwd, env) -> list:
+    """The list files in force at the folder `cwd` that exist: each top's, each folder's, the
+    user's (the user's alone where `cwd` is None)."""
+    cache: dict = {}
+    here = os.path.abspath(cwd) if cwd else None
+    lists = [os.path.join(t, ".claude", LIST)
+             for t in (_tops(here, env, cache, itself=True) if here else [])]
+    lists += [os.path.join(d, ".claude", LIST)
+              for d, _, _ in (folder_lists(here, env, cache, itself=True) if here else [])]
+    lists.append(os.path.join(user_dir(env), LIST))
+    return [p for p in dict.fromkeys(lists) if os.path.lexists(p)]
+
+
+def _brace_bound(payload: dict, env, cwd):
+    """eg1 R7: a line whose brace lists give past `BRACE_BOUND` words: (the first list in force
+    at the call's folder, BRACES), or None where none is, the line then held as an unread one."""
+    lists = _lists_here(cwd, env)
+    if lists:
+        return lists[0], BRACES
+    try:
+        before(payload, env, cwd)
+    except Exception as e:                              # noqa: BLE001 - R5: a guard error
+        log(payload, env, "open", None, why=type(e).__name__)
+    return None
+
+
 def _bash_gated(payload: dict, env):
     """(the first gated target of a Bash line, a list file for a removal; the reading that
     found it), or None when it has none the gate can read."""
@@ -640,6 +670,8 @@ def _bash_gated(payload: dict, env):
         found, raised = _strict(command, cwd, env, 0, False, True, stood), False
     except ValueError:                    # an open quote: the loose reading alone (g6 R2)
         found, raised = [], True
+    except _Braces:                       # eg1 R7: refused where a list is in force
+        return _brace_bound(payload, env, cwd)
     except _Bound as b:                   # r2 R1: past the bound, denied unread
         return b.path, STRICT
     cache: dict = {}
@@ -661,7 +693,10 @@ def _bash_gated(payload: dict, env):
             lf = _removes_list(path, env, cache)
             if lf is not None:
                 return lf, STRICT
-    loose = _loose_gated(command, cwd, env, cache, found, stood)
+    try:
+        loose = _loose_gated(command, cwd, env, cache, found, stood)
+    except _Braces:
+        return _brace_bound(payload, env, cwd)
     if loose is not None:
         return loose, LOOSE
     if raised or split or unresolved:     # gc1 R1: not all read; held by the outcome instead
@@ -1140,7 +1175,7 @@ def check(payload: dict, env) -> dict:
             if got is None:
                 return {}
             path, why = got
-            reason = LOOSE_REASON if why == LOOSE else REASON
+            reason = {LOOSE: LOOSE_REASON, BRACES: BRACE_REASON}.get(why, REASON)
         else:
             path = _target(payload)
             if path is None:
