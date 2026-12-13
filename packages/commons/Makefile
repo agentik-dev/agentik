@@ -8,7 +8,9 @@
 # nothing compares them.
 
 REPO := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
-AGENTIK_CODE ?= $(patsubst %/,%,$(dir $(REPO)))
+# the repo's top, whose components.tsv gives each tool's `<prefix>/plugin` (row mr2-commons);
+# a folder of one checkout per tool, set by hand, is read as before
+AGENTIK_CODE ?= $(shell git -C "$(REPO)" rev-parse --show-toplevel 2>/dev/null)
 AGENTIK_MARKETPLACE_DIR ?= $(HOME)/.local/share/agentik/marketplace
 AGENTIK_MARKETPLACE_OVERLAY ?= $(HOME)/.config/agentik/marketplace-local.json
 PREFIX ?= $(HOME)/.local
@@ -57,7 +59,7 @@ surface-check:
 	@$(PYTHON) -I -c 'import json, pathlib, subprocess, sys, tempfile; sys.path.insert(0, "lib"); from agentik_term import term; vec = json.loads(pathlib.Path("tests/surface-vectors.json").read_text(encoding="utf-8")); rv = dict(vec["reading"]["input"]); w = rv.pop("width"); lines = term.format_reading(mode=term.Mode(surface=term.SURFACE_SCREEN, color=True, tier=term.ColorTrue), width=w, **rv); tf = tempfile.NamedTemporaryFile("w", suffix=".txt", encoding="utf-8", delete=False); tf.write("\n".join(lines) + "\n"); tf.close(); rc = subprocess.run([sys.executable, "-I", "scripts/screenlines", "check", "--corpus", "templates/screen.yaml", tf.name], check=False).returncode; pathlib.Path(tf.name).unlink(); raise SystemExit(rc)'
 	@$(PYTHON) -I -c 'import pathlib, sys; bad = [str(p) for p in [*pathlib.Path("lib/agentik_term").rglob("*.py"), pathlib.Path("tests/test_term.py"), pathlib.Path("tests/test_cli_style.py")] if "\u2014" in p.read_text(encoding="utf-8")]; sys.exit("em-dash found: " + ", ".join(bad) if bad else 0)'
 
-# The same marketplace with file:// urls, one checkout per tool under
+# The same marketplace with file:// urls, each tool's plugin in its component of
 # $(AGENTIK_CODE), plus the entries of the owner's overlay, kept outside every
 # repo, for a plugin whose repo is not public (absent: none), written into
 # $(AGENTIK_MARKETPLACE_DIR) (agentik-r1 D1).

@@ -110,3 +110,7 @@ tests/test_in5b_inbox_answer.py: sibling
 tests/test_marketplace.py: lan
 
 records: out
+
+# row mr2-commons: the component test's git fixture sets a made-up committer address under the
+# reserved .invalid domain, which the email group reads; no one's address (the coordinator's ruling)
+tests/test_mr2_component.py: email
