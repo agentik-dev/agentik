@@ -17,8 +17,13 @@ component holds no zero-target line the old log's does not hold too. A zero-targ
 sides hold is printed and counted on the result line, not red. Exit 0 when every row is ok, 1
 when one is red, 2 on usage or a side with no log, and 2 on an unread log: one that cannot be
 read, one in which the component's patterns find no summary line, one that lacks a runner block
-the component's reader expects or the old log holds, a unittest block with no end, and a log
-that does not end (no gate end line closes the section). The highest code wins.
+the component's reader expects on its side or the old log holds, a unittest block with no end,
+and a log that does not end (no gate end line closes the section). The highest code wins.
+
+A side's expected runner blocks are its own: the old repo of site ran no `scripts/test-*` block,
+so on the old side site's reader expects `check` and `respeak-check` alone. A runner the new
+side holds and the old lacks is a gain, printed `old -/-`, neither unread nor red; one the old
+side holds and the new lacks leaves the new log unread.
 
 A log holding a `scripts/check-affected --run` line is a new repo's: the root's own block before
 it is never a component's. check-affected prints the names, then runs each check in that order,
@@ -146,6 +151,12 @@ EXPECT = {
     "respeak": [("unittest", "unittest"), ("shell", "shell"), ("respeak-check", "respeak-check")],
     "site": [("check", "check"), ("test-makefile", "test-makefile"), ("test-git-env", "test-git-env"),
              ("respeak-check", "respeak-check")],
+}
+
+# Where an old repo's check ran fewer runners than its component's does now (R11): the old
+# repo of site ran no scripts/test-* block, tests the component gained in the one repository.
+OLD_EXPECT = {
+    "site": [("check", "check"), ("respeak-check", "respeak-check")],
 }
 
 # A check's first line, beside the bounded wrapper's, where a component's check runs unwrapped.
@@ -361,7 +372,8 @@ def read(path, name, side):
         if skipped is not None:
             s[1] = (s[1] or 0) + skipped
         s[2] += failed
-    why = ["no %s block of %s" % (label, name) for pat, label in EXPECT[name]
+    expect = OLD_EXPECT.get(name, EXPECT[name]) if side == "old" else EXPECT[name]
+    why = ["no %s block of %s" % (label, name) for pat, label in expect
            if not any(re.fullmatch(pat, r) for r in sums)]
     if open_why:
         why.append(open_why)
