@@ -172,7 +172,7 @@ class RootGatesTest(GatesBase):
 
     def test_feature_files_are_gated_with_no_list_naming_them(self):
         """A component holding features/*.feature gets that line though no own list names one;
-        a feature file elsewhere in it (a test's fixture) stays writable."""
+        a feature file elsewhere in it (a test's fixture) is gated too (hq R30)."""
         own = self.repo / "plugins/alpha/.claude/edit-gates"
         own.write_text(OWN_ALPHA.replace("features/*.feature\n", ""))
         # with no store in either folder, the feature line comes from R1b alone
@@ -191,7 +191,7 @@ class RootGatesTest(GatesBase):
         guard, env = instructionguard(), self.guard_env()
         self.assertTrue(guard.gated(str(self.repo / "packages/beta/features/one.feature"),
                                     env, {}))
-        self.assertFalse(guard.gated(str(fixture), env, {}))
+        self.assertTrue(guard.gated(str(fixture), env, {}))
 
     def test_an_own_line_is_normalised_before_its_prefix(self):
         """A leading ./ goes, as the session component's reader drops it in the component's
