@@ -18,9 +18,25 @@ and its own list does not already hold:
   that a component's own list holds, where a file of the component matches it: feature files are
   gated wherever they exist, a test's fixture deeper in the tree not among them.
 
+Before them, at the top: the three self-gating lines (the list itself, each component's list,
+this script), then the top's structural set; after the components, the structural set of each
+folder under plugins/ and packages/ that is no component's (hq R2, the owner's rule 3). For a
+component's folder under plugins/ or packages/, or docs, the structural set takes the place of the
+first three items above: CLAUDE.md and AGENTS.md whether or not the file exists, the ledger's
+lines where its file or its folder is an entry, the store's lines with `spec/*` and
+`features/*.feature` where `SPEC.md` or `spec` is.
+
+A list holds blank lines, `#` comments and normalised positive paths or globs alone (hq R1, the
+owner's rule 1): a component's own line that is a negation (`!`), starts `/` or `~`, holds a `..`
+part or a control character, or names a symbolic link is an error naming the component and the
+line.
+
 --check exits 1, naming the file, where the list committed at HEAD or the working file differs
-from what it would write; an error (no components.tsv, a nested prefix, a line that leaves its
-prefix) exits 2 and writes nothing.
+from what it would write, where a line of the working list is of another kind than the above, or
+where an active pattern of `main:.claude/edit-gates` (on main itself, of HEAD's first parent) is
+not in the working list verbatim, naming each (hq R3, the owner's rule 2 until the session tool's
+`gates write` holds it); an error (no components.tsv, a nested prefix, a refused own line) exits 2
+and writes nothing.
 """
 
 import fnmatch
@@ -219,11 +235,43 @@ def standard(root, prefix, feature_lines, wide):
     return lines
 
 
-def committed(root):
-    """The list's text as HEAD holds it, or None where HEAD or the file is absent."""
-    out = subprocess.run(["git", "cat-file", "blob", "HEAD:" + LIST.as_posix()], cwd=str(root),
+def committed(root, rev="HEAD"):
+    """The list's text as rev holds it, or None where rev or the file is absent."""
+    out = subprocess.run(["git", "cat-file", "blob", rev + ":" + LIST.as_posix()], cwd=str(root),
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     return out.stdout.decode("utf-8", "surrogateescape") if out.returncode == 0 else None
+
+
+def patterns(text):
+    """A list's active patterns as the session component's reader takes them: each line
+    stripped, less blanks and `#` comments."""
+    return [s for s in (line.strip() for line in (text or "").splitlines())
+            if s and not s.startswith("#")]
+
+
+def base(root):
+    """hq R3: the revision whose list the working list must hold, `main`, or `HEAD^1` where HEAD
+    is main's commit; None where there is no such commit."""
+    def rev(name):
+        code, out = git(root, "rev-parse", "--verify", "-q", name + "^{commit}", check=False)
+        return out if code == 0 else None
+    main = rev("main")
+    if main is None:
+        return None
+    if main == rev("HEAD"):
+        return "HEAD^1" if rev("HEAD^1") else None
+    return "main"
+
+
+def removed(root, current):
+    """hq R3 (the owner's rule 2, its interim half): each active pattern of the base's list that
+    the working list does not hold verbatim, with the base's name: a removal, a narrowing or an
+    edit; a comment's change and an addition are none."""
+    rev = base(root)
+    if rev is None:
+        return None, []
+    have = set(patterns(current))
+    return rev, [s for s in dict.fromkeys(patterns(committed(root, rev))) if s not in have]
 
 
 def root_refusals(root, text):
@@ -297,10 +345,14 @@ def main(argv):
         bad = root_refusals(root, current or "")
         for m in bad:
             print("root-gates: %s: %s" % (LIST, m))
+        rev, gone = removed(root, current)
+        for s in gone:
+            print("root-gates: the pattern %r of %s:%s is not in %s: a removal, a narrowing or "
+                  "an edit waits for the owner" % (s, rev, LIST, LIST))
         if bad or current != text or committed(root) != text:
             print("root-gates: %s is not current: run scripts/root-gates and commit it" % LIST)
             return 1
-        return 0
+        return 1 if gone else 0
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return 0

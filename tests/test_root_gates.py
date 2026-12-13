@@ -67,7 +67,7 @@ def body(text):
     return lines[first:]
 
 
-class RootGatesTest(unittest.TestCase):
+class GatesBase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.repo = Path(self._tmp.name).resolve() / "mono"
@@ -98,6 +98,17 @@ class RootGatesTest(unittest.TestCase):
         return subprocess.run([PY, str(GATES), *args], cwd=str(self.repo), env=ENV,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
+    def guard_env(self):
+        home = Path(self._tmp.name).resolve() / "home"
+        (home / "config").mkdir(parents=True, exist_ok=True)
+        return {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / "config")}
+
+    def commit_all(self):
+        git(self.repo, "add", "-f", "--", ".")
+        git(self.repo, "commit", "-q", "-m", "the tree")
+
+
+class RootGatesTest(GatesBase):
     def test_lines_and_order(self):
         out = self.run_gates()
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -124,15 +135,6 @@ class RootGatesTest(unittest.TestCase):
 
     def test_check_is_red_with_no_root_list(self):
         self.assertEqual(self.run_gates("--check").returncode, 1)
-
-    def guard_env(self):
-        home = Path(self._tmp.name).resolve() / "home"
-        (home / "config").mkdir(parents=True, exist_ok=True)
-        return {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / "config")}
-
-    def commit_all(self):
-        git(self.repo, "add", "-f", "--", ".")
-        git(self.repo, "commit", "-q", "-m", "the tree")
 
     def test_check_reads_the_committed_list(self):
         """--check is red where the committed list differs, though the working file is current."""
@@ -267,6 +269,62 @@ class RootGatesTest(unittest.TestCase):
         for rel in ("plugins/alpha/README.md", "packages/beta/%s/log.jsonl" % LEDGER,
                     "README.md"):
             self.assertFalse(instructionguard_.gated(str(self.repo / rel), env, {}), rel)
+
+
+class SubsetTest(GatesBase):
+    """hq R3 (the owner's rule 2, its interim half): --check is red where an active pattern of
+    main's list is absent from the working list, and names each; on main itself it compares
+    with HEAD's first parent."""
+
+    def setUp(self):
+        super().setUp()
+        self.own = self.repo / "plugins/alpha/.claude/edit-gates"
+        self.own.write_text(OWN_ALPHA + "notes/*\n")
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        git(self.repo, "checkout", "-q", "-b", "side")
+
+    def regenerate(self, own):
+        self.own.write_text(own)
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        return self.run_gates("--check")
+
+    def assert_red(self, out, pattern, base="main"):
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("%r of %s:" % (pattern, base), out.stdout)
+
+    def test_a_removed_pattern_is_red(self):
+        out = self.regenerate(OWN_ALPHA.replace("PREFERENCES.md\n", "") + "notes/*\n")
+        self.assert_red(out, "plugins/alpha/PREFERENCES.md")
+
+    def test_a_narrowed_pattern_is_red(self):
+        out = self.regenerate(OWN_ALPHA + "notes/*.md\n")
+        self.assert_red(out, "plugins/alpha/notes/*")
+
+    def test_an_edited_pattern_is_red(self):
+        out = self.regenerate(OWN_ALPHA.replace("PREFERENCES.md", "PREFERENCE.md") + "notes/*\n")
+        self.assert_red(out, "plugins/alpha/PREFERENCES.md")
+        self.assertNotIn("PREFERENCE.md'", out.stdout)
+
+    def test_an_added_pattern_is_green(self):
+        out = self.regenerate(OWN_ALPHA + "notes/*\nNOTES.md\n")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_a_comments_change_is_green(self):
+        git(self.repo, "checkout", "-q", "main")
+        root = self.repo / ".claude" / "edit-gates"
+        root.write_text(root.read_text().replace("its own list", "the list it keeps"))
+        self.commit_all()
+        git(self.repo, "checkout", "-q", "side")
+        git(self.repo, "merge", "-q", "--no-edit", "-s", "ours", "main")
+        out = self.run_gates("--check")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_on_main_itself_the_first_parent_is_the_base(self):
+        git(self.repo, "checkout", "-q", "main")
+        out = self.regenerate(OWN_ALPHA)
+        self.assert_red(out, "plugins/alpha/notes/*", "HEAD^1")
 
 
 class StructuralTest(unittest.TestCase):
