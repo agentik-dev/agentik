@@ -8,6 +8,7 @@ each time and never stored.
 
     agentik spec status [<key>] [--statements FILE]... [--json | --write] [--repo DIR]
     agentik spec status --check [--json] [--repo DIR]
+    agentik spec status --check --send CHECKOUT [--repo DIR]
 
 `status --check` is its own form, unchanged: the one-line notice of each revision that waits
 for an intake ([requirements-1.md](requirements-1.md#revisions-that-wait-status---check)).
@@ -37,6 +38,34 @@ that is no folder (`<DIR> is no folder`) or in no git checkout (`<DIR> is in no 
 so it has no records holder`). A key with no intake log is ``key `<key>` has no intake log
 <path>``, and a working checkout's own store that its reader refuses, where no
 `--statements` is given, is `the working checkout's spec store cannot be read: <why>`.
+
+## Sending a line: `--send CHECKOUT`
+
+`status --check --send CHECKOUT` asks the service session of the checkout `CHECKOUT` for an
+intake with no person (hq's design/55, section 4.3). It prints the check's lines, then, only where
+the records holder's setting `spec.accept` is `intake`, writes for each revision that waits one
+file, `history/sessions/spec-intake-<key>-<revision>.md` of the records folder (the clone's top
+where the records are in), and sends it with `agentik session line send --file <file> CHECKOUT`,
+run from the clone's main checkout; one line a revision says where it went. The file holds the
+requirements file by its absolute path, the revision, the sentence that the intake is one command
+run by itself, the command `agentik spec intake <path>`, and the two closes of the line
+(`--as done` with the intake's last line, `--as declined` with the refusal's). A revision whose
+file is there was sent before: nothing is sent, and its line says `the line was sent before`.
+
+Under `notice`, the default, nothing is written or sent, and one line says
+`spec.accept is notice, so no line is sent`. Exit 3, nothing written: no `agentik` with an
+`agentik-session` on PATH (`no `agentik session` on PATH, so no line is sent`), or a send that
+fails, whose file is then removed (`the line for <key> revision <n> was not sent`). Exit 2, on one
+line: `--send` with no value (`--send needs a checkout`), given twice (`--send is given twice`)
+or beside `--json` (`--send takes no --json`); a value of `spec.accept` refused
+(`convert`, not in this version, or a value not one of `notice` and `intake`); and, before any file is written, a waiting file
+whose path `<path> holds a character outside letters, digits, `.`, `_`, `-` and `/`, so no line
+names it; nothing is sent`.
+
+The setting is read from the user's `~/.config/agentik/spec/config.yaml` (`accept: VALUE`) and,
+above it, the records holder's `.claude/agentik/config.yaml` (`spec:` then `  accept: VALUE`);
+`agentik spec describe config --json` prints it. Where `CLAUDE_SESSION_SERVICE` is set, `intake`
+runs only under `intake`, so a line can ask for an intake and cannot grant one.
 
 ## The inputs
 

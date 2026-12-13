@@ -2,6 +2,7 @@
 
     agentik spec status [<key>] [--statements FILE]... [--json | --write] [--repo DIR]
     agentik spec status --check [--json] [--repo DIR]
+    agentik spec status --check --send CHECKOUT [--repo DIR]
 
 `--repo DIR`, in either form, takes the place of the working folder: the records holder and
 the checkout's own spec store are found from `DIR` as from inside it, and a path a form prints
@@ -28,13 +29,25 @@ further, at most 64 KB, with reqlint's front-matter reader, and the last line of
 `requirements/<key>/intake.jsonl`, with reqlint's log reader. It starts no process but the
 resolver's, writes nothing, and exits 0 whatever it finds, so it never fails a caller; only a
 usage error exits 2.
+
+`--send CHECKOUT`, with `--check`, is the sender of hq's design/55 section 4.3: after the
+check's lines, where the records holder's setting `spec.accept` is `intake` (module `config`), it
+sends one session line to CHECKOUT for each waiting revision, `agentik session line send --file
+<file> CHECKOUT` run from the clone's main checkout. The file is
+`history/sessions/spec-intake-<key>-<revision>.md` of the records folder (the clone's top where
+the records are in), in `line_text`'s one form; a revision whose file is there is not sent again.
+Under `notice` nothing is sent and one line says so. No `agentik` with an `agentik-session` on
+PATH, or a send that fails (its file then removed), is exit 3; a waiting file's path with a
+character outside letters, digits, `.`, `_`, `-` and `/` is exit 2 before any file is written.
 """
 
 import json
 import os
 import re
 import shlex
+import shutil
 import stat
+import subprocess
 import sys
 
 import reqlint
@@ -50,6 +63,7 @@ FRONT = 65536
 PLAIN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 SAFE = re.compile(r"^[A-Za-z0-9/._-]+$")
 REPO = "--repo"
+SEND = "--send"
 # the end of `holder_of`'s words for a folder in no git checkout: with `--repo`, the `--check`
 # form refuses such a `DIR`, as the store's verbs refuse it for theirs
 NO_CHECKOUT = " is in no git checkout, so it has no records holder"
@@ -249,10 +263,11 @@ def shown_from(path, here):
     return reqlint.shown(path, None)
 
 
-def parse_args(argv):
-    """(as_json, DIR or None) of the `--check` form; a Refusal for a usage error."""
+def parse_args(argv, sending=False):
+    """(as_json, DIR or None) of the `--check` form, and CHECKOUT or None after them where
+    `sending`; a Refusal for a usage error."""
     check = as_json = False
-    repo = None
+    repo = send = None
     i = 0
     while i < len(argv):
         word = argv[i]
@@ -262,11 +277,111 @@ def parse_args(argv):
             as_json, i = True, i + 1
         elif word.split("=", 1)[0] == REPO:
             repo, i = repo_value(argv, i, word, repo)
+        elif word.split("=", 1)[0] == SEND:
+            if send is not None:
+                raise Refusal("%s is given twice; agentik spec status --help" % SEND)
+            if word == SEND:
+                if i + 1 >= len(argv) or not argv[i + 1] or argv[i + 1].startswith("-"):
+                    raise Refusal("%s needs a checkout; agentik spec status --help" % SEND)
+                send, i = argv[i + 1], i + 2
+            else:
+                send, i = word.split("=", 1)[1], i + 1
+                if not send:
+                    raise Refusal("%s needs a checkout; agentik spec status --help" % SEND)
         elif PLAIN.match(word):
             raise Refusal("status takes no word `%s`; agentik spec status --help" % word)
         else:
             raise Refusal("status takes no such word; agentik spec status --help")
-    return as_json, repo
+    if send is not None and as_json:
+        raise Refusal("%s takes no --json; agentik spec status --help" % SEND)
+    return (as_json, repo, send) if sending else (as_json, repo)
+
+
+def line_name(key, revision):
+    return "spec-intake-%s-%d.md" % (key, revision)
+
+
+def line_text(path, revision):
+    """The line's whole text (hq's row ruling R4): the file by its absolute path, the revision,
+    the sentence that the intake is one command run by itself, the command, the two closes."""
+    return ("Revision %d of the requirements file %s is ready for intake.\n"
+            "The intake is one command, run by itself and never joined to another:\n"
+            "agentik spec intake %s\n"
+            "Where it exits 0: agentik session line close <id> --as done "
+            "--note \"<the intake's last line>\"\n"
+            "Where it refuses: agentik session line close <id> --as declined "
+            "--note \"<the refusal's line>\"\n" % (revision, path, path))
+
+
+def session_tool(env):
+    """The `agentik` on PATH where `agentik session` would run: an `agentik-session` on PATH or
+    beside that door, as the door looks; else None."""
+    path = env.get("PATH", "")
+    door = shutil.which("agentik", path=path)
+    if not door:
+        return None
+    if shutil.which("agentik-session", path=path) or \
+            os.access(os.path.join(os.path.dirname(door), "agentik-session"), os.X_OK):
+        return door
+    return None
+
+
+class Unsent(Exception):
+    """The sender stopped where no line could go: one line, exit 3."""
+
+
+def send_lines(start, waiting, checkout, env):
+    """The sender's lines; a Refusal (exit 2) or Unsent (exit 3)."""
+    import agentik_records
+    from . import config
+    try:
+        answer = agentik_records.resolve(start)
+        holder = holder_of(start)
+    except (agentik_records.NoRepo, Refusal):
+        answer, holder = None, None
+    try:
+        value = config.accept(holder, env)
+    except config.BadValue as exc:
+        raise Refusal(exc.message, exc.code)
+    if value != "intake":
+        return ["spec: %s is %s, so no line is sent (%d waiting)"
+                % (config.SHOWN, value, len(waiting))]
+    if not waiting:
+        return ["spec: no revision waits, so no line is sent"]
+    door = session_tool(env)
+    if door is None:
+        raise Unsent("no `agentik session` on PATH, so no line is sent")
+    for _, _, _, path in waiting:
+        if not SAFE.match(path):
+            raise Refusal("%s holds a character outside letters, digits, `.`, `_`, `-` and "
+                          "`/`, so no line names it; nothing is sent" % reqlint.shown(path, None))
+    folder = os.path.join(answer["records"], "history", "sessions")
+    target = os.path.abspath(checkout)
+    lines = []
+    for key, revision, _, path in waiting:
+        name = os.path.join(folder, line_name(key, revision))
+        if os.path.lexists(name):
+            lines.append("spec: %s revision %d: the line was sent before, %s; nothing is sent"
+                         % (key, revision, reqlint.shown(name, None)))
+            continue
+        made = [d for d in (os.path.dirname(folder), folder) if not os.path.lexists(d)]
+        os.makedirs(folder, exist_ok=True)
+        with open(name, "x", encoding="utf-8") as fh:
+            fh.write(line_text(path, revision))
+        p = subprocess.run([door, "session", "line", "send", "--file", name, target],
+                           cwd=answer["repo"], env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        if p.returncode != 0:
+            os.remove(name)
+            for made_folder in reversed(made):
+                os.rmdir(made_folder)
+            said = p.stderr.decode("utf-8", "replace").strip().splitlines()
+            raise Unsent("the line for %s revision %d was not sent (exit %d%s)"
+                         % (key, revision, p.returncode,
+                            ": " + reqlint.shown(said[-1], None) if said else ""))
+        lines.append("spec: %s revision %d: a line sent to %s, %s"
+                     % (key, revision, reqlint.shown(target, None), reqlint.shown(name, None)))
+    return lines
 
 
 def parse_states(argv):
@@ -612,7 +727,7 @@ def main(argv, out, err, stdin=None):
         reqlint.write(out, text)
         return code
     try:
-        as_json, repo = parse_args(argv)
+        as_json, repo, send = parse_args(argv, sending=True)
         start = start_of(repo)
         waiting, unreadable = scan(start, repo is not None)
     except Refusal as exc:
@@ -638,4 +753,16 @@ def main(argv, out, err, stdin=None):
     lines.sort(key=lambda pair: pair[0])
     if lines:
         reqlint.write(out, "".join(line + "\n" for _, line in lines))
+    if send is None:
+        return 0
+    try:
+        sent = send_lines(start, waiting, send, os.environ)
+    except Refusal as exc:
+        reqlint.write(err, "status: %s\n" % exc.message)
+        return 2
+    except (Unsent, OSError, subprocess.SubprocessError) as exc:
+        reqlint.write(err, "status: %s\n" % (exc if isinstance(exc, Unsent) else
+                                              "no line sent: %s" % exc))
+        return 3
+    reqlint.write(out, "".join(line + "\n" for line in sent))
     return 0
