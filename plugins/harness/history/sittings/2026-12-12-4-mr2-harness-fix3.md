@@ -12,7 +12,7 @@
 - [x] the branch reset; the re-sync, its version step and the fixture address commit kept on `mr2-harness-sync`
 - [x] the fixture address spelled as `3d6060084` spelled it, so the hygiene scan passes with no allowlist row
 - [x] the bounded lookup in place of the walk (`yaml_lite.find_ledger_top`): `tests/test_mr2_bounded_lookup.py`, the twelve cases and F1's two, 11 red at the pin, green now; `tests/test_mr2_ledger_root.py`'s fixture gains the marketplace file and the `decisions` folder
-- [ ] the override flags: each added `--repo` or `--ledger` line given a verdict
+- [x] the override flags, four added lines in `tests/test_mr2_ledger_root.py`: the two `render --check --repo` and the `ask --repo` now run with no flag, started in the component's folder (the fixture's temp folder resolved); the stub's expected `render --ledger <file> --check` is the bridge's own call to the decisions tool, left
 - [ ] the Makefile's ledger step names `DECISIONS.md` and its log line names the file
 - [ ] the version, one step above 0.5.2
 - [ ] the check through the gate, once, on a branch that holds main with row mr3c-marketplace
@@ -24,7 +24,7 @@
 - none
 
 ## Next act
-The override flags.
+The Makefile's ledger step.
 
 ## Exit
 open

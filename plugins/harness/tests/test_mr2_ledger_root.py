@@ -38,7 +38,7 @@ sys.exit(0)
 class LedgerRootTest(unittest.TestCase):
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="agentik-harness-mr2-")
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="agentik-harness-mr2-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home = os.path.join(self.tmp, "home")
         self.bindir = os.path.join(self.tmp, "bin")
@@ -73,6 +73,15 @@ class LedgerRootTest(unittest.TestCase):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(text)
+
+    def run_in(self, folder, argv, out, err):
+        """The CLI with no --repo, started in `folder`: what it finds there is the subject."""
+        here = os.getcwd()
+        os.chdir(folder)
+        try:
+            return cli_main(argv, out=out, err=err)
+        finally:
+            os.chdir(here)
 
     def stub_decisions(self):
         path = os.path.join(self.bindir, "agentik-decisions")
@@ -128,7 +137,7 @@ class LedgerRootTest(unittest.TestCase):
         self.stub_decisions()
         sync_agents_md(self.comp)
         out, err = io.StringIO(), io.StringIO()
-        rc = cli_main(["render", "--check", "--repo", self.comp], out=out, err=err)
+        rc = self.run_in(self.comp, ["render", "--check"], out, err)
         self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
         self.assertEqual(
             self.calls(),
@@ -140,7 +149,7 @@ class LedgerRootTest(unittest.TestCase):
         self.stub_decisions()
         self.write(os.path.join(self.comp, "AGENTS.md"), "# Contract\n")
         out, err = io.StringIO(), io.StringIO()
-        rc = cli_main(["render", "--check", "--repo", self.comp], out=out, err=err)
+        rc = self.run_in(self.comp, ["render", "--check"], out, err)
         self.assertEqual(rc, 1)
         self.assertIn("render: %s is stale" % os.path.join(self.comp, "AGENTS.md"), out.getvalue())
 
@@ -157,7 +166,7 @@ class LedgerRootTest(unittest.TestCase):
             "**Recommendation.** Keep 180 seconds.\n",
         )
         out, err = io.StringIO(), io.StringIO()
-        rc = cli_main(["ask", "--repo", self.comp, "--format", "agy"], out=out, err=err)
+        rc = self.run_in(self.comp, ["ask", "--format", "agy"], out, err)
         self.assertEqual(rc, 0, err.getvalue())
         calls = json.loads(out.getvalue())
         self.assertEqual(len(calls[0]["questions"]), 1)
