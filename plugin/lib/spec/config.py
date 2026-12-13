@@ -1,0 +1,182 @@
+"""The tool's configuration: one key, `accept`, which the suite reads as `spec.accept`.
+
+Two layers above what ships, lowest first (agentik-commons GUIDE section 3): the user's file
+`~/.config/agentik/spec/config.yaml`, whose top level is the tool's (`accept: VALUE`), and the
+section `spec:` of the repo's `.claude/agentik/config.yaml` (`spec:` then `  accept: VALUE`),
+the repo being the records holder's checkout, whose `requirements/` the intake writes. The home
+is `HOME`, so a test's temp home is the user's. `agentik-commons`' `scripts/sync` places no
+reader of the layers, so this is the smallest one for them: top-level mappings, one level of
+keys under them, scalars plain or quoted, and comments. A tab in an indent, a line that is no
+`key: value`, or bytes that are not UTF-8 skip the file with one `unreadable` warning; a key the
+tool does not read is an `unknown` warning. Neither is fatal.
+
+`accept` takes `notice` (what ships) and `intake`. `convert` is refused as a value not in this
+version, any other value as not one of the two: every layer's value is checked, so a value
+mistyped in a lower layer is never silent. The refusal is `BadValue`, one line that names the
+file and the line.
+"""
+
+import os
+import re
+
+SCHEMA = "agentik.config/1"
+KEY = "accept"
+SHOWN = "spec.accept"
+SECTION = "spec"
+DEFAULT = "notice"
+CHOICES = ("notice", "intake")
+LATER = ("convert",)
+SERVICE = "CLAUDE_SESSION_SERVICE"
+SUMMARY = "Whether a service session takes a ready revision in, or leaves it as a notice."
+PLAIN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+class BadValue(Exception):
+    """A value of `accept` the tool does not take: one line, `message`."""
+
+    def __init__(self, message):
+        Exception.__init__(self, message)
+        self.message, self.code = message, "bad_value"
+
+
+def user_path(env):
+    home = env.get("HOME") or os.path.expanduser("~")
+    return os.path.join(home, ".config", "agentik", "spec", "config.yaml")
+
+
+def repo_path(top):
+    return os.path.join(top, ".claude", "agentik", "config.yaml")
+
+
+def _scalar(text):
+    """The value of `key: text`, a comment cut; a ValueError for a quote left open."""
+    text = text.strip()
+    if text[:1] in ("'", '"'):
+        end = text.find(text[0], 1)
+        rest = text[end + 1:].strip() if end > 0 else None
+        if rest is None or (rest and not rest.startswith("#")):
+            raise ValueError("a quote not closed")
+        return text[1:end]
+    if text.startswith("#"):
+        return ""
+    return text.split(" #", 1)[0].rstrip()
+
+
+def _warning(key, reason, path, line, value=None):
+    return {"key": key, "reason": reason, "value": value, "path": path, "line": line}
+
+
+def read_file(path, section):
+    """(present, {key: (value, line)}, warnings) of one file: its top level where `section` is
+    None, else the keys of the mapping `section:`. A file that is absent is not present."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except (FileNotFoundError, NotADirectoryError):
+        return False, {}, []
+    except OSError:
+        return True, {}, [_warning(None, "unreadable", path, None)]
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return True, {}, [_warning(None, "unreadable", path, None)]
+    found, warnings = {}, []
+    inside, child = section is None, None
+    for n, raw in enumerate(text.splitlines(), 1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        lead = raw[:len(raw) - len(raw.lstrip())]
+        name, colon, rest = stripped.partition(":")
+        if "\t" in lead or (not stripped.startswith("- ") and
+                            (not colon or (rest and not rest[:1].isspace()))):
+            return True, {}, [_warning(None, "unreadable", path, n)]
+        try:
+            value = _scalar(rest) if colon else None
+        except ValueError:
+            return True, {}, [_warning(None, "unreadable", path, n)]
+        name = name.strip()
+        if not lead:
+            child = None
+            if section is not None:
+                inside = name == section and value == ""
+                continue
+        elif section is None or not inside:
+            continue
+        else:
+            child = len(lead) if child is None else child
+            if len(lead) != child or stripped.startswith("- "):
+                continue
+        if name == KEY:
+            found[KEY] = (value, n)
+        else:
+            warnings.append(_warning(name, "unknown", path, n))
+    return True, found, warnings
+
+
+def check(value, path, line):
+    """`value` where the tool takes it, else BadValue."""
+    if value in CHOICES:
+        return value
+    where = "%s:%d" % (path, line)
+    if value in LATER:
+        raise BadValue("%s: %s holds `%s`, which is not in this version; it takes notice or "
+                       "intake" % (where, SHOWN, value))
+    shown = "`%s`" % value if value and PLAIN.match(value) else "a value"
+    raise BadValue("%s: %s holds %s, which is not one of notice, intake" % (where, SHOWN, shown))
+
+
+def layers(top, env):
+    """[(name, path, present, found, warnings)], lowest first: user, then repo (its path None
+    where there is no checkout)."""
+    rows = []
+    for name, path, section in (("user", user_path(env), None),
+                                ("repo", repo_path(top) if top else None, SECTION)):
+        present, found, warnings = read_file(path, section) if path else (False, {}, [])
+        rows.append((name, path, present, found, warnings))
+    return rows
+
+
+def resolved(top, env):
+    """(value, layer, path, line, rows): the value in force and where it stands, every layer's
+    value checked."""
+    value, layer, path, line = DEFAULT, "default", None, None
+    rows = layers(top, env)
+    for name, where, _, found, _ in rows:
+        if KEY in found:
+            value, line = check(found[KEY][0], where, found[KEY][1]), found[KEY][1]
+            layer, path = name, where
+    return value, layer, path, line, rows
+
+
+def accept(top, env):
+    return resolved(top, env)[0]
+
+
+def answer(top, env, key=None):
+    """The `agentik.config/1` object (GUIDE section 11.4); BadValue where a value is refused."""
+    value, layer, path, line, rows = resolved(top, env)
+    user = rows[0][1]
+    edit = path if layer == "repo" else user
+    block = ("%s:\n  %s: %s" % (SECTION, KEY, value) if layer == "repo"
+             else "%s: %s" % (KEY, value))
+    setting = {
+        "key": KEY, "value": value, "default": DEFAULT, "type": "string",
+        "choices": list(CHOICES), "summary": SUMMARY,
+        "source": {"layer": layer, "path": path, "line": line},
+        "change": {"kind": "edit", "command": None, "path": edit, "block": block, "note": None},
+        "live": True,
+        "values": [{"layer": "default", "value": DEFAULT}] + [
+            {"layer": name, "value": found[KEY][0], "path": where, "line": found[KEY][1]}
+            for name, where, _, found, _ in rows if KEY in found]}
+    return {"schema": SCHEMA, "ok": True, "tool": "spec",
+            "layers": [{"name": "default", "path": None, "present": True, "travels": False}] + [
+                {"name": name, "path": where, "present": present, "travels": name == "user"}
+                for name, where, present, _, _ in rows],
+            "settings": [setting] if key is None or key == KEY else [],
+            "warnings": [w for row in rows for w in row[4]]}
+
+
+def failure(exc):
+    return {"schema": SCHEMA, "ok": False, "tool": "spec",
+            "error": {"code": exc.code, "message": exc.message, "remedy": None}}

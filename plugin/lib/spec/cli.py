@@ -5,6 +5,7 @@
     agentik-spec intake <file> [--dry-run] [--json]
     agentik-spec status [<key>] [--statements FILE]... [--json | --write] [--repo DIR]
     agentik-spec status --check [--json] [--repo DIR]
+    agentik-spec status --check --send CHECKOUT [--repo DIR]
     agentik-spec allocation <key> <id>... (--to R/N.K)... (--choice R/N)... | --defer REASON
                  [--dry-run] [--json]
     agentik-spec allocation <key> <id>... --proposal P<n> [--dry-run] [--json]
@@ -23,13 +24,14 @@
     agentik-spec milestone accept M --source S (--results FILE... | --no-results)
                  [--manual WHO] [--repo DIR]
     agentik-spec log [N | N.K | --area A | --milestone M] [--repo DIR]
-    agentik-spec describe --json
+    agentik-spec describe --json | describe config --json [KEY]
     agentik-spec doctor [--json]
     agentik-spec install-cli [--prefix P] [--force]
 
 Every byte a person reads leaves through `agentik_term`. An unknown verb or option exits 2 with
 one line on stderr and nothing on stdout; `--json` never changes an exit code. `describe`
-imports nothing that starts a process and writes nothing (GUIDE section 11.1). `lint` runs
+imports nothing that starts a process and writes nothing (GUIDE section 11.1); `describe config
+--json` reads the setting `spec.accept` (module `config`) and writes nothing. `lint` runs
 `reqlint.main`, the module beside this package, in this process, and its stdout, stderr and exit
 code are reqlint's; `intake`, `status`, `allocation`, `raise` and the spec store's five verbs (module `store`) write
 through reqlint's `write` as well, so the bytes of these verbs do not leave through
@@ -120,11 +122,16 @@ DETAIL = {
         "the key has a proposals log. Exit 1: the lint refused, a draft, or a revision not",
         "above the last; exit 2: usage, a file outside its place, a proposals log that",
         "cannot be read, or closes that cannot be appended.",
+        "Where CLAUDE_SESSION_SERVICE is set (a service session or its child), it runs only",
+        "where the setting spec.accept is intake: under notice, the default, it exits 1,",
+        "names the file that sets the key, and writes nothing. Unset or empty, the setting",
+        "is not read. agentik spec describe config --json shows the setting.",
     ),
     "status": (
         "usage: agentik spec status [<key>] [--statements FILE]... [--json | --write]",
         "           [--repo DIR]",
         "       agentik spec status --check [--json] [--repo DIR]",
+        "       agentik spec status --check --send CHECKOUT [--repo DIR]",
         "",
         "For <key>, or each key with an intake log in name order, gives each sentence and",
         "quality the first state that applies: removed, held, question, diverged, owed,",
@@ -141,6 +148,12 @@ DETAIL = {
         "prints one agentik.spec.status-check/1 object. --repo DIR, in either form, reads",
         "from DIR in place of the working folder: the records holder and the checkout's",
         "own store are found from it, and the output is what a run inside DIR prints.",
+        "--send CHECKOUT, with --check, sends a session line to CHECKOUT for each revision",
+        "--check prints, only where the setting spec.accept is intake: the line's file is",
+        "history/sessions/spec-intake-<key>-<revision>.md of the records folder, and a",
+        "revision whose file is there is not sent again. Under notice, the default, it",
+        "sends nothing and says so. Exit 3: no agentik session on PATH, or a send failed;",
+        "exit 2: a path outside letters, digits, ., _, - and /, before any file is written.",
     ),
     "allocation": (
         "usage: agentik spec allocation <key> <id>... (--to <repo>/<N.K>)...",
@@ -351,9 +364,15 @@ DETAIL = {
     ),
     "describe": (
         "usage: agentik spec describe --json",
+        "       agentik spec describe config --json [KEY]",
         "",
         "Prints one agentik.describe/1 object: the tool, its version, its verbs and its",
         "doctor read, for the suite's own commands. It starts no process and writes nothing.",
+        "describe config --json prints one agentik.config/1 object: the setting accept,",
+        "read as spec.accept, from ~/.config/agentik/spec/config.yaml (accept: VALUE) and",
+        "the records holder's .claude/agentik/config.yaml (spec: then accept: VALUE), the",
+        "second above the first; notice (the default) or intake. A value refused is exit 2",
+        "with the object's error.",
     ),
     "install-cli": (
         "usage: agentik spec install-cli [--prefix P] [--force]",
@@ -427,9 +446,28 @@ def _page(t, text):
 
 
 def cmd_describe(t, rest):
+    if rest[:2] == ["config", "--json"] and len(rest) <= 3:
+        return cmd_config(t, rest[2] if len(rest) == 3 else None)
     if rest != ["--json"]:
         return _refuse(t, "usage.describe")
     t.json(describe_answer())
+    return 0
+
+
+def cmd_config(t, key):
+    """GUIDE section 11.4: the setting as the records holder of the working folder has it."""
+    from . import config
+    from .intake import Refusal, holder_of
+    try:
+        top = holder_of(os.getcwd())
+    except (Refusal, OSError):
+        top = None
+    try:
+        got = config.answer(top, os.environ, key)
+    except config.BadValue as exc:
+        t.json(config.failure(exc))
+        return 2
+    t.json(got)
     return 0
 
 
@@ -560,7 +598,7 @@ def _run(t, argv):
         return _unknown_verb(t, first)
     if "-h" in rest or "--help" in rest:
         return _page(t, verb_help(first))
-    if first != "describe":
+    if first != "describe" or rest[:1] == ["config"]:
         # GUIDE section 10: the launcher's record undone before a verb can start a process
         from agentik_install import restore_parent_env
         restore_parent_env()
