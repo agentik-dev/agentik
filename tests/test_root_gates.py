@@ -793,6 +793,103 @@ class DeepInstructionsTest(GatesBase):
             self.assertFalse((self.repo / ".claude" / "edit-gates").exists(), repr(c))
 
 
+# hq R18: the repository and object override variables, taken out of the environment at start
+OVERRIDES = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
+             "GIT_COMMON_DIR", "GIT_NAMESPACE"]
+
+
+def second_repository(test, first, change):
+    """A second repository beside first, of its own history: first's files with change(second)
+    made, committed on its main, and a file `shallow` in it naming first's HEAD. Returns the
+    value R18's test points each variable at; first is unchanged but for a ref under refs/alt/
+    and one under refs/namespaces/other/, the second's main, which the two variables that name
+    a ref would follow."""
+    second = first.parent / (first.name + "-second")
+    shutil.copytree(str(first), str(second), ignore=shutil.ignore_patterns(".git"))
+    git(second, "init", "-q", "-b", "main")
+    change(second)
+    git(second, "add", "-f", "--", ".")
+    git(second, "commit", "-q", "-m", "the second repository's own change")
+    shallow = second / "shallow"
+    shallow.write_text(git(first, "rev-parse", "HEAD") + "\n")
+    git(first, "fetch", "-q", "file://" + str(second),
+        "main:refs/namespaces/other/refs/heads/main")
+    blob = git(first, "rev-parse", "refs/heads/main:.claude/edit-gates")
+    other = git(first, "rev-parse", "refs/namespaces/other/refs/heads/main:.claude/edit-gates")
+    git(first, "update-ref", "refs/alt/" + blob, other)
+    dot_git = str(second / ".git")
+    return {"GIT_DIR": dot_git, "GIT_WORK_TREE": str(second),
+            "GIT_INDEX_FILE": str(second / ".git" / "index"),
+            "GIT_OBJECT_DIRECTORY": str(second / ".git" / "objects"),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(second / ".git" / "objects"),
+            "GIT_REPLACE_REF_BASE": "refs/alt/", "GIT_SHALLOW_FILE": str(shallow),
+            "GIT_COMMON_DIR": dot_git, "GIT_NAMESPACE": "other"}
+
+
+def logged_overrides(test, run):
+    """The R18 variables each git call of a run sees, through a logging git first on PATH:
+    one set of names a call."""
+    real = shutil.which("git")
+    folder = Path(test.tmp_root) / "override-git"
+    folder.mkdir(exist_ok=True)
+    log = folder / "log"
+    fake = folder / "git"
+    fake.write_text("#!/bin/sh\n"
+                    "env | sed -n 's/^\\(GIT_[A-Z_]*\\)=.*/\\1/p' | tr '\\n' ' ' "
+                    ">> \"$FAKE_GIT_LOG\"\necho >> \"$FAKE_GIT_LOG\"\n"
+                    "exec %s \"$@\"\n" % real)
+    fake.chmod(0o755)
+    run({"PATH": str(folder) + os.pathsep + ENV.get("PATH", ""), "FAKE_GIT_LOG": str(log)})
+    return [set(line.split()) for line in log.read_text().splitlines()]
+
+
+class OverrideTest(GatesBase):
+    """hq R18: scripts/root-gates takes GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE,
+    GIT_OBJECT_DIRECTORY, GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_REPLACE_REF_BASE,
+    GIT_SHALLOW_FILE, GIT_COMMON_DIR and GIT_NAMESPACE out of the environment before any git
+    call: each set to a second repository, or a file or ref of it, --check reads the first."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp_root = self._tmp.name
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+
+        def change(second):
+            own = second / "plugins/alpha/.claude/edit-gates"
+            own.write_text(OWN_ALPHA + "EXTRA.md\n")
+            extra = second / "plugins/gamma/README.md"
+            extra.parent.mkdir(parents=True)
+            extra.write_text("a folder the first repository lacks\n")
+            git(second, "add", "-f", "--", ".")
+            out = subprocess.run([PY, str(GATES)], cwd=str(second), env=ENV,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+        self.values = second_repository(self, self.repo, change)
+
+    def check_with(self, extra):
+        return subprocess.run([PY, str(GATES), "--check"], cwd=str(self.repo),
+                              env=dict(ENV, **extra), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True)
+
+    def test_each_variable_leaves_the_check_on_the_first_repository(self):
+        clean = self.check_with({})
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+        for name in OVERRIDES:
+            with self.subTest(variable=name):
+                out = self.check_with({name: self.values[name]})
+                self.assertEqual((out.returncode, out.stdout, out.stderr),
+                                 (clean.returncode, clean.stdout, clean.stderr), name)
+
+    def test_no_git_call_sees_a_variable(self):
+        calls = logged_overrides(self, lambda extra: [
+            self.check_with(dict(self.values, **extra)) for _ in (0,)])
+        self.assertTrue(calls)
+        for seen in calls:
+            self.assertEqual(seen & set(OVERRIDES), set(), seen)
+
+
 class StructuralTest(unittest.TestCase):
     """hq R2 (the owner's rule 3) on a scratch tree: the structural patterns at the git top and
     for every folder under plugins/, packages/ and docs, a component's or not, and the three

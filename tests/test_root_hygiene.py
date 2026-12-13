@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 
 from test_import import ENV, PY, ROOT, Base, commit, git
+from test_root_gates import OVERRIDES, logged_overrides, second_repository
 
 ROOT_HYGIENE = ROOT / "scripts" / "root-hygiene"
 COMMONS = ROOT / "packages" / "commons" / "scripts" / "hygiene"
@@ -484,6 +485,48 @@ class GateReadTest(RootHygieneBase):
             self.assertIn("main..%s  %s  edit-gates  the list is %d bytes"
                           % (tip[:12], path, len(text.encode("utf-8"))), out.stdout)
         self.assertIn(str(64 * 1024), out.stdout)
+
+
+class OverrideRangeTest(RootHygieneBase):
+    """hq R18: scripts/root-hygiene takes the nine repository and object override variables out
+    of the environment before any git call, its own and commons' scanner's: each set to a
+    second repository, or a file or ref of it, the range screen reads the first."""
+
+    OWN = GateRangeTest.OWN
+    ROOT_LIST = GateRangeTest.ROOT_LIST
+
+    def setUp(self):
+        super().setUp()
+        self.tmp_root = self.tmp
+        commit(self.mono, {LIST: self.ROOT_LIST, "plugins/one/" + LIST: self.OWN}, "the lists")
+        git(self.mono, "checkout", "-q", "-b", "side")
+        commit(self.mono, {LIST: self.ROOT_LIST + "plugins/one/NOTES.md\n"}, "an addition")
+
+        def change(second):
+            (second / LIST).write_text(self.ROOT_LIST.replace("plugins/one/CLAUDE.md\n", ""))
+            (second / "plugins/one" / LIST).write_text("CLAUDE.md\n")
+        self.values = second_repository(self, self.mono, change)
+        git(self.mono.parent / (self.mono.name + "-second"), "branch", "side")
+
+    def screen_with(self, extra):
+        return subprocess.run([PY, str(ROOT_HYGIENE), "--require-private", "--range",
+                               "main..side"], cwd=str(self.mono), env=dict(self.env, **extra),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def test_each_variable_leaves_the_screen_on_the_first_repository(self):
+        clean = self.screen_with({})
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+        for name in OVERRIDES:
+            with self.subTest(variable=name):
+                out = self.screen_with({name: self.values[name]})
+                self.assertEqual((out.returncode, out.stdout, out.stderr),
+                                 (clean.returncode, clean.stdout, clean.stderr), name)
+
+    def test_no_git_call_sees_a_variable_the_scanners_neither(self):
+        calls = logged_overrides(self, lambda extra: self.screen_with(dict(self.values, **extra)))
+        self.assertTrue(calls)
+        for seen in calls:
+            self.assertEqual(seen & set(OVERRIDES), set(), seen)
 
 
 def logged_git_calls(test, run):
