@@ -1,6 +1,8 @@
 """Tests of scripts/import and scripts/check-affected against tiny repos in a temporary folder."""
 
 import os
+import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -181,6 +183,96 @@ class ImportTest(Base):
 
     def test_refuses_a_missing_source(self):
         self.assertRefused(self.run_script(IMPORT, "--sources", str(self.tmp / "nowhere")), "missing")
+
+
+IDENTITY = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
+GLOBAL_ID = ("Global Person", "global@example.invalid")
+
+
+class IdentityTest(Base):
+    """hq R31 (with R32's N3): the import.lock commit takes the identity scripts/import resolves
+    in its preflight, never one git derives from the machine: the four GIT_AUTHOR_* and
+    GIT_COMMITTER_* variables where all four are set, else user.name and user.email from the
+    caller's configuration; with neither, a refusal before git subtree runs. Run with a
+    temporary HOME and no identity variable; no email or hostname is ever printed."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.tmp / "home"
+        (self.home / ".config").mkdir(parents=True)
+
+    def global_identity(self):
+        (self.home / ".gitconfig").write_text("[user]\n\tname = %s\n\temail = %s\n" % GLOBAL_ID)
+
+    def run_import(self, **extra):
+        """scripts/import through a logging git first on PATH; (result, each call's argv)."""
+        folder = self.tmp / "argv-git"
+        folder.mkdir(exist_ok=True)
+        log = folder / "log"
+        fake = folder / "git"
+        fake.write_text("#!/bin/sh\necho \"$*\" >> \"$FAKE_GIT_LOG\"\nexec %s \"$@\"\n"
+                        % shutil.which("git"))
+        fake.chmod(0o755)
+        env = {k: v for k, v in ENV.items() if k not in IDENTITY and k != "GIT_CONFIG_GLOBAL"}
+        env.update(HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / ".config"),
+                   PATH=str(folder) + os.pathsep + ENV.get("PATH", ""), FAKE_GIT_LOG=str(log))
+        env.update(extra)
+        out = subprocess.run([PY, str(IMPORT), "--sources", str(self.tmp)], cwd=str(self.mono),
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return out, (log.read_text().splitlines() if log.exists() else [])
+
+    def lock_identities(self):
+        """(author name, author email, committer name, committer email) of each import.lock
+        commit of HEAD's history."""
+        rows = git(self.mono, "log", "--format=%s%x00%an%x00%ae%x00%cn%x00%ce").splitlines()
+        return [tuple(r.split("\0")[1:]) for r in rows if r.startswith("import.lock:")]
+
+    def assert_no_host_email(self):
+        """No commit of a test repository has an email that ends in the machine's hostname,
+        compared here and never printed."""
+        host = socket.gethostname().lower()
+        short = host.split(".")[0]
+        for repo in (self.mono, self.one, self.two):
+            emails = git(repo, "log", "--all", "--format=%ae%n%ce").splitlines()
+            domains = [e.rsplit("@", 1)[-1].lower() for e in emails]
+            bad = [d for d in domains if d in (host, short) or d.startswith(short + ".")]
+            self.assertFalse(bad, "%d email(s) of %s end in the machine's hostname"
+                             % (len(bad), repo.name))
+
+    def test_a_global_identity_is_the_lock_commits_author_and_committer(self):
+        self.global_identity()
+        out, _ = self.run_import()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        ids = self.lock_identities()
+        self.assertEqual(len(ids), 2)
+        self.assertTrue(all(i == GLOBAL_ID * 2 for i in ids),
+                        "an import.lock commit's identity is not the global file's")
+        self.assert_no_host_email()
+
+    def test_no_identity_anywhere_is_refused_before_git_subtree(self):
+        before = self.head()
+        out, calls = self.run_import()
+        self.assertNotEqual(out.returncode, 0, "the import ran with no identity")
+        self.assertIn("user.name", out.stderr)
+        self.assertEqual([c for c in calls if c.split()[:1] == ["subtree"]], [])
+        self.assertEqual(self.head(), before)
+        self.assertEqual(git(self.mono, "status", "--porcelain", "--ignored"), "")
+        self.assertFalse((self.mono / "plugins").exists())
+        self.assert_no_host_email()
+
+    def test_the_four_variables_are_used_and_no_configuration_is_read(self):
+        self.global_identity()
+        given = ("Var Author", "var-author@example.invalid", "Var Committer",
+                 "var-committer@example.invalid")
+        out, calls = self.run_import(**dict(zip(IDENTITY, given)))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        ids = self.lock_identities()
+        self.assertEqual(len(ids), 2)
+        self.assertTrue(all(i == given for i in ids),
+                        "an import.lock commit's identity is not the four variables'")
+        self.assertEqual([c for c in calls if "config" in c.split() and
+                          ("user.name" in c or "user.email" in c)], [])
+        self.assert_no_host_email()
 
 
 class CheckAffectedTest(Base):
