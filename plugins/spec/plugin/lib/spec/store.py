@@ -21,6 +21,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -192,6 +193,7 @@ class Store:
 
 
 MARKETPLACE = os.path.join(".claude-plugin", "marketplace.json")
+MARKETPLACE_MOST = 1048576  # bytes; a larger file registers nothing (rule 2a)
 MARKS = (VIEW, FOLDER)
 
 
@@ -205,14 +207,37 @@ def place(repo):
 
 
 def found(start):
-    """The `Store` the folder `start` reads (hq ADR 142's ruling page, rules 1 to 5): the
-    deepest candidate that holds the marks and is `start` or above it, else the git top."""
+    """The `Store` the folder `start` reads (hq ADR 142's ruling page, rules 1 to 5a): the
+    deepest candidate that holds the marks and is `start` or above it, else the git top.
+    Containment is by the folder's identity (device and inode), walking `start`'s own parents
+    up to the top, so a start folder typed in another letter case is the folder it opens."""
     top, git_dir, common_dir = _checkout(start)
+    held = {}
+    for each in candidates(top):
+        if marked(each):
+            ident = _identity(each)
+            if ident is not None and ident not in held:
+                held[ident] = each
+    top_ident = _identity(top)
     folder = os.path.realpath(start)
-    held = [each for each in candidates(top)
-            if (folder == each or folder.startswith(each.rstrip(os.sep) + os.sep))
-            and marked(each)]
-    return Store(max(held, key=len) if held else top, git_dir, common_dir, top)
+    while held:
+        ident = _identity(folder)
+        if ident in held:
+            return Store(held[ident], git_dir, common_dir, top)
+        parent = os.path.dirname(folder)
+        if ident is None or ident == top_ident or parent == folder:
+            break
+        folder = parent
+    return Store(top, git_dir, common_dir, top)
+
+
+def _identity(folder):
+    """(device, inode) of `folder`, or None where it cannot be read."""
+    try:
+        info = os.stat(folder)
+    except (OSError, ValueError):
+        return None
+    return info.st_dev, info.st_ino
 
 
 def _checkout(folder):
@@ -234,16 +259,14 @@ def candidates(top):
     """The folders a store may be in, resolved: each path `<top>/.claude-plugin/
     marketplace.json` registers as a plugin's string `source` inside the repo, with each of its
     ancestors below `top`, then `top`. An object source, a path that leaves the repo, or a file
-    that is missing or does not parse registers nothing, and is no error."""
-    try:
-        with open(os.path.join(top, MARKETPLACE), "rb") as handle:
-            listed = json.loads(handle.read().decode("utf-8")).get("plugins")
-    except (OSError, ValueError, AttributeError):
-        listed = None
+    that is missing or does not parse registers nothing, and is no error. A hostile or broken
+    file registers nothing and raises nothing (rule 2a): it is read only where it is a regular
+    file of at most `MARKETPLACE_MOST` bytes, so a named pipe is never opened."""
+    listed = _registered(os.path.join(top, MARKETPLACE))
     found = []
-    for entry in listed if isinstance(listed, list) else ():
+    for entry in listed:
         source = entry.get("source") if isinstance(entry, dict) else None
-        if not isinstance(source, str) or source.startswith("/"):
+        if not isinstance(source, str) or source.startswith("/") or "\x00" in source:
             continue
         parts = [part for part in source.split("/") if part not in ("", ".")]
         if ".." in parts:
@@ -255,14 +278,36 @@ def candidates(top):
     return found + [top]
 
 
+def _registered(path):
+    """The `plugins` list of the marketplace file `path`, or [] where it is no regular file,
+    is larger than `MARKETPLACE_MOST` bytes, cannot be read or parsed, or holds no list."""
+    try:
+        info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MARKETPLACE_MOST:
+            return []
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return []
+            data = handle.read(MARKETPLACE_MOST + 1)
+        if len(data) > MARKETPLACE_MOST:
+            return []
+        listed = json.loads(data.decode("utf-8")).get("plugins")
+    except Exception:
+        # rule 2a: a decode error, a JSON error, a recursion limit, a top that is no object
+        return []
+    return listed if isinstance(listed, list) else []
+
+
 def marked(folder):
     """True where the listing of `folder` holds the entries `SPEC.md` and `spec`, compared
-    exactly, so a volume that ignores letter case does not answer for `spec.md`."""
+    exactly, as bytes, so a volume that ignores letter case does not answer for
+    `spec.md`; a folder whose listing cannot be read holds none."""
     try:
-        names = set(os.listdir(folder))
-    except OSError:
+        names = set(os.listdir(os.fsencode(folder)))
+    except (OSError, ValueError):
         return False
-    return all(mark in names for mark in MARKS)
+    return all(os.fsencode(mark) in names for mark in MARKS)
 
 
 def of_view(path):

@@ -169,6 +169,97 @@ class Cases(Fixture):
                           self.path("plugins/a", "spec")))
 
 
+class Hostile(Cases):
+    """The ruling page's cases 13 to 18 (rules 2a and 5a), and its two tests of rules 4 and 5:
+    the marks compared exactly, and the deepest candidate."""
+
+    def raw(self, data):
+        with open(self.path(".claude-plugin", "marketplace.json"), "wb") as fh:
+            fh.write(data)
+
+    def test_13_json_nested_past_the_recursion_limit_reads_the_top(self):
+        # review 1's F2: a RecursionError left the verbs with a traceback
+        self.raw(b'{"plugins": ' + b"[" * 100000 + b"]" * 100000 + b"}")
+        self.assertEqual(self.answer("plugins/a"), self.repo)
+        self.assertEqual(store.candidates(self.repo), [self.repo])
+
+    def test_14_a_source_holding_a_nul_is_skipped(self):
+        self.market(REGISTERED[:1] + ["./plugins/b\x00x/plugin"])
+        self.assertEqual(self.answer("plugins/a"), self.path("plugins/a"))
+        self.assertEqual(store.candidates(self.repo), [
+            self.path("plugins/a/plugin"), self.path("plugins/a"), self.path("plugins"),
+            self.repo])
+
+    def test_15_a_file_over_one_mebibyte_reads_the_top_at_once(self):
+        text = json.dumps({"plugins": [{"source": s} for s in REGISTERED]})
+        self.raw(text.encode("utf-8") + b" " * (1048577 - len(text)))
+        import time
+        began = time.monotonic()
+        self.assertEqual(self.answer("plugins/a"), self.repo)
+        self.assertLess(time.monotonic() - began, 1.0)
+        self.raw(text.encode("utf-8") + b" " * (1048576 - len(text)))
+        self.assertEqual(self.answer("plugins/a"), self.path("plugins/a"))
+
+    def test_16_plugins_not_a_list_and_entries_not_objects(self):
+        self.raw(json.dumps({"plugins": "./plugins/a/plugin"}).encode("utf-8"))
+        self.assertEqual(self.answer("plugins/a"), self.repo)
+        os.makedirs(self.path("plugins/a/plugin"), exist_ok=True)
+        with open(self.path("plugins/a/plugin/notes.txt"), "w") as fh:
+            fh.write("a file\n")
+        self.raw(json.dumps({"plugins": [
+            7, "./plugins/a/plugin", {"source": "./plugins/a/plugin"},
+            {"source": "./plugins/a/plugin/"}, {"source": "plugins/a/plugin"},
+            {"source": "./plugins/a/plugin/notes.txt"}]}).encode("utf-8"))
+        self.assertEqual(self.answer("plugins/a"), self.path("plugins/a"))
+        self.assertEqual(store.candidates(self.repo), [
+            self.path("plugins/a/plugin"), self.path("plugins/a"), self.path("plugins"),
+            self.path("plugins/a/plugin/notes.txt"), self.repo])
+        self.assertFalse(store.marked(self.path("plugins/a/plugin/notes.txt")))
+
+    def test_17_a_start_folder_typed_in_another_case(self):
+        typed = self.path("Plugins", "A")
+        if not os.path.isdir(typed):
+            self.skipTest("the temp volume keeps letter case")
+        os.makedirs(self.path("plugins/a/plugin"))
+        self.assertEqual(store.found(typed).top, self.path("plugins/a"))
+        self.assertEqual(store.found(os.path.join(typed, "PLUGIN")).top, self.path("plugins/a"))
+
+    def test_18_a_marketplace_file_that_is_a_named_pipe_is_never_opened(self):
+        os.remove(self.path(".claude-plugin", "marketplace.json"))
+        os.mkfifo(self.path(".claude-plugin", "marketplace.json"))
+        probe = ("import sys; sys.path.insert(0, sys.argv[1]); from spec import store; "
+                 "print(store.found(sys.argv[2]).top)")
+        p = subprocess.run([sys.executable, "-c", probe, LIB, self.path("plugins/a")],
+                           env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=10, universal_newlines=True)
+        self.assertEqual((p.returncode, p.stdout), (0, self.repo + "\n"), p.stderr)
+        opened = []
+        real_open = os.open
+
+        def spy(path, *args, **kwargs):
+            opened.append(path)
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("os.open", spy), mock.patch("builtins.open", side_effect=AssertionError):
+            self.assertEqual(self.answer("plugins/a"), self.repo)
+        self.assertNotIn(self.path(".claude-plugin", "marketplace.json"), opened)
+
+    def test_the_marks_are_compared_exactly(self):
+        shutil.rmtree(self.path("plugins/b"))
+        os.makedirs(self.path("plugins/b", "Spec"))
+        with open(self.path("plugins/b", "spec.md"), "w") as fh:
+            fh.write("---\nformat: spec/1\n---\n")
+        self.assertFalse(store.marked(self.path("plugins/b")))
+        self.assertEqual(self.answer("plugins/b"), self.repo)
+
+    def test_the_deepest_candidate_holding_the_marks(self):
+        self.mark("plugins")
+        self.mark("")
+        self.assertEqual(self.answer("plugins/a/plugin/lib"), self.path("plugins/a"))
+        self.assertEqual(self.answer("plugins/c"), self.path("plugins"))
+        self.assertEqual(self.answer("other"), self.repo)
+
+
 class TwoStores(Fixture):
     """Two stores at `plugins/a` and `plugins/b`, both registered: each verb run inside one
     reads that one; a third folder with the marks, not registered, reads the top's."""

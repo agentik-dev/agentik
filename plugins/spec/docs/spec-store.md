@@ -14,8 +14,13 @@ plugin's `source` that is a relative path inside the repository, and each of its
 the top) and the top itself; nothing else is ever tried. A candidate holds a store where its
 listing holds the exact entries `SPEC.md` and `spec`. The store is the deepest candidate that
 holds one and is the working folder or above it; where none does, it is the top, where
-`propose` makes one. A missing or unreadable marketplace file registers nothing. `--repo DIR`
-names the top of the git working tree `DIR` stands in, and is not looked up.
+`propose` makes one. A missing or unreadable marketplace file registers nothing, and so does
+one that is no regular file (it is never opened), one larger than 1,048,576 bytes, one that
+does not parse or nests too deep, and any entry or source of another form; none is an error.
+A candidate contains the working folder by the folder's identity, so a folder typed in another
+letter case on a volume that ignores case reads the store it opens. `--repo DIR`, in every verb
+`status` among them, names the top of the git working tree `DIR` stands in, and is not looked
+up.
 
 | path | what it is |
 |---|---|
