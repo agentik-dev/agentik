@@ -11,20 +11,20 @@
 ## Done-ness
 - [x] F1 to F5: the marketplace file read as rule 2a has it (a regular file of at most 1 MiB, by `lstat` then `O_NONBLOCK|O_NOFOLLOW` and `fstat`; any exception registers nothing; duplicates in a set; a NUL source skipped), containment by identity (rule 5a); cases 13 to 18 and the two required tests, 5 red at the pin, green now
 - [x] F6: the top from `git rev-parse --show-toplevel`, `GIT_DIR` and `GIT_WORK_TREE` dropped for the call; a path not made yet starts at its nearest existing folder, as the walk did; 3 tests red at the pin (two links, an empty `.git` folder), a fourth guards an exported `GIT_DIR`. One commit with F1 to F5, since both rewrite `find_ledger_top`
-- [ ] F7: the band's open-question count at the ledger's folder
+- [x] F7: the band's open-question count at the ledger's folder (`band._count_open_questions` through `find_ledger_top`); 1 test red at the pin, green now. The status bar starts no subprocess (`test_statusline_caches_quota_for_band_and_hooks_without_subprocess`), so it passes the lookup a `top=` from the walk over the resolved path
 - [ ] R11: `render --ledger` removed; the Makefile step with no flag; the log line names the file
 - [ ] R11: the allow row for `c38ce818d`'s two hits
 - [ ] the version, one step above 0.5.3, in its own commit
 - [ ] the check through the gate, queued once after the last commit
 
 ## Handover
-- none yet
+- decide, owner: hq, consumer the review: the status bar's question count takes its top from the walk over the resolved start folder (`find_git_top(realpath(cwd))`), not from `git rev-parse`, since an existing test forbids any subprocess on the status bar's path; an empty `.git` folder below the ledger's folder would make the count 0 there
 
 ## Waits on the owner
 - none
 
 ## Next act
-F7.
+R11.
 
 ## Exit
 open

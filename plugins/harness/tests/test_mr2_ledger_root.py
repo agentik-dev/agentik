@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from agentik_harness.band import _count_open_questions
 from agentik_harness.cli import main as cli_main
 from agentik_harness.decisions_bridge import is_gated_path, sync_agents_md
 from agentik_harness.sync import sync_targets
@@ -198,6 +199,18 @@ class LedgerRootTest(unittest.TestCase):
         calls = json.loads(out.getvalue())
         self.assertEqual(len(calls[0]["questions"]), 1)
         self.assertIn("Choose cache ttl", calls[0]["questions"][0]["question"])
+
+    def test_the_band_counts_the_component_questions(self):
+        """Review 3, F7: the status bar reads the questions file that `ask` reads."""
+        self.write(os.path.join(self.comp, "OPEN-QUESTIONS.md"),
+                   "# Decisions for the owner\n\n## 1. Keep the limit?\n\n## 2. Keep the cap?\n")
+        deeper = os.path.join(self.comp, "plugin", "lib")
+        os.makedirs(deeper)
+        self.assertEqual(_count_open_questions(self.comp), 2)
+        self.assertEqual(_count_open_questions(deeper), 2)
+        other = os.path.join(self.top, "packages", "bare")
+        os.makedirs(other)
+        self.assertEqual(_count_open_questions(other), 0)
 
     def test_sync_writes_agents_md_beside_the_component_ledger(self):
         sync_targets(host="agy", repos=[self.comp], env=dict(os.environ))

@@ -443,7 +443,7 @@ def _same(a, b):
         return False
 
 
-def find_ledger_top(start, marks=LEDGER_MARKS):
+def find_ledger_top(start, marks=LEDGER_MARKS, top=None):
     """The folder of the ledger `start` belongs to, by the bounded lookup (hq ruling R2a).
 
     The top is git's own (`git rev-parse --show-toplevel` in the start folder). The candidates
@@ -451,6 +451,7 @@ def find_ledger_top(start, marks=LEDGER_MARKS):
     holds a ledger where its listing has every name of `marks`, compared exactly. The answer
     is the deepest such candidate that is the start folder or an ancestor of it, by the
     folder's identity (rule 5a), else the top; None outside a git work tree, as before.
+    `top`, where given, is taken as the top with no subprocess: the status bar's path only.
     """
     here = os.path.realpath(start)
     # A file, or a path not made yet, starts at its nearest existing folder, as the walk did.
@@ -459,7 +460,8 @@ def find_ledger_top(start, marks=LEDGER_MARKS):
         if parent == here:
             return None
         here = parent
-    top = _git_work_top(here)
+    if top is None:
+        top = _git_work_top(here)
     if top is None:
         return None
     # The start folder's own parents, up to the top and no further, for rule 5a's identity test.
