@@ -217,3 +217,77 @@ class SyncTakesAComponent(unittest.TestCase):
             for args in ((target,), ("--check", target)):
                 self.assertEqual(run([sync, *args], self.repo.top)[:2], (2, ""), args)
         self.assertEqual(os.listdir(unlisted), [])
+
+
+class DoorProbeOnComponents(unittest.TestCase):
+    """Item 5: with no --code and no AGENTIK_CODE, door-probe's sources are the components of
+    its main checkout's components.tsv at main, its own left out, each named by its row."""
+
+    def test_each_listed_component_is_probed_by_name(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("door_probe_cases", ROOT / "tests" / "test_door_probe.py")
+        dp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dp)
+        old = (ROOT / "bin" / "agentik").read_text().replace("VERSION=0.4.0", "VERSION=0.1.0")
+        repo = Repo(self, "")
+        repo.write("components.tsv", "# name\tprefix\tsource\ncommons\tpackages/commons\tagentik-commons\n"
+                   "careful\tplugins/careful\tagentik-careful\nblind\tplugins/blind\tagentik-blind\n")
+        for rel, text in (("packages/commons/scripts/door-probe", (SCRIPTS / "door-probe").read_text()),
+                          ("packages/commons/bin/agentik", (ROOT / "bin" / "agentik").read_text()),
+                          ("packages/commons/Makefile", dp.BLIND),
+                          ("plugins/careful/Makefile", dp.CAREFUL), ("plugins/careful/scripts/agentik", old),
+                          ("plugins/careful/scripts/put-door", dp.PUT_DOOR),
+                          ("plugins/blind/Makefile", dp.BLIND), ("plugins/blind/scripts/agentik", old)):
+            repo.write(rel, text).chmod(0o644 if rel.endswith("Makefile") else 0o755)
+        repo.commit()
+        tmp = repo.top.parent / "tmp"
+        tmp.mkdir()
+        env = {k: v for k, v in ENV.items() if k != "AGENTIK_CODE"}
+        env.update(PATH="/usr/bin:/bin", HOME=str(repo.top.parent), TMPDIR=str(tmp), DOOR_PROBE_WALL="6")
+        p = subprocess.run([str(repo.top / "packages/commons/scripts/door-probe"), "--rounds", "1"],
+                           capture_output=True, text=True, env=env, cwd=str(repo.top), timeout=100)
+        lines = p.stdout.splitlines()
+        rows = {tuple(line.split()[:4]) for line in lines}
+        self.assertIn(("careful", "make", "kept", "ok"), rows, lines)
+        self.assertIn(("blind", "make", "kept", "FAIL"), rows, lines)
+        self.assertFalse([line for line in lines if line.split()[:1] == ["commons"]], lines)
+        self.assertEqual((p.returncode, lines[-1]), (1, "door-probe: stop: 1 failed"), lines)
+        self.assertEqual(os.listdir(str(tmp)), [])
+
+
+class LocalMarketplaceOnComponents(unittest.TestCase):
+    """Item 5: `make local-marketplace` names the repo's top, and local-marketplace given a top
+    with components.tsv points each tool at that top with path `<prefix>/plugin`, which
+    marketplace-check --local holds as it holds a checkout per tool."""
+
+    def test_the_make_line_names_the_repo_top(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        top = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--show-toplevel"], capture_output=True,
+                             text=True, check=True).stdout.strip()
+        # -n prints the recipe and runs nothing; every path it would write is under the temp dir
+        p = subprocess.run(["make", "-n", "-s", "-C", str(ROOT), "local-marketplace",
+                            "AGENTIK_MARKETPLACE_DIR=" + tmp.name, "AGENTIK_MARKETPLACE_OVERLAY=" + tmp.name],
+                           capture_output=True, text=True, env={k: v for k, v in ENV.items() if k != "AGENTIK_CODE"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(' "%s" ' % os.path.realpath(top), p.stdout.splitlines()[0])
+
+    def test_a_top_with_components_is_held_by_the_check(self):
+        published = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text())
+        repo = Repo(self, "")
+        rows = ["# name\tprefix\tsource"]
+        for entry in published["plugins"]:
+            rows.append("%s\tplugins/%s\tagentik-%s" % (entry["name"], entry["name"], entry["name"]))
+            repo.write("plugins/%s/%s" % (entry["name"], MANIFEST),
+                       json.dumps({"name": entry["name"], "description": entry.get("description")}))
+        repo.write("components.tsv", "\n".join(rows) + "\n")
+        out = repo.top.parent / "market.json"
+        code, _, err = run([SCRIPTS / "local-marketplace", ROOT / ".claude-plugin" / "marketplace.json",
+                            repo.top, repo.top.parent / "none.json", out], repo.top)
+        self.assertEqual((code, err), (0, ""))
+        doc = json.loads(out.read_text())
+        self.assertEqual({p["name"]: (p["source"]["url"], p["source"]["path"]) for p in doc["plugins"]},
+                         {p["name"]: (repo.top.as_uri(), "plugins/%s/plugin" % p["name"])
+                          for p in published["plugins"]})
+        code, said, err = run([SCRIPTS / "marketplace-check", "--local", out], repo.top)
+        self.assertEqual((code, err), (0, ""), said)

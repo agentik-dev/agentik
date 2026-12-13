@@ -3,6 +3,12 @@
 
 Usage: local-marketplace PUBLISHED CODE OVERLAY OUT
 
+CODE is the repo's top where it holds `components.tsv` (row mr2-commons): an
+entry whose name is a row's `name` then reads `file://CODE` with `path`
+`<prefix>/plugin`, the row's prefix; an entry no row names reads
+`file://<CODE's parent>/agentik-<name>`, path as written. Otherwise CODE is the
+folder of the tools' checkouts, as below.
+
 Reads the published marketplace PUBLISHED (dropping any legacy `suite` entry
 if present), appends the entries of OVERLAY after the eight public
 tools' entries (session to spec), in the overlay's order, rewrites every url to
@@ -73,13 +79,35 @@ def merged(published, code, overlay):
         if not (isinstance(extra, dict) and isinstance(extra.get("plugins"), list)):
             raise Refused("%s: plugins is not a list" % overlay, 1)
         data["plugins"] += extra["plugins"]
+    rows = components(code)
     for plugin in data["plugins"]:
         if isinstance(plugin, dict):
             plugin.pop("version", None)  # an older overlay still passes --local
         if (isinstance(plugin, dict) and isinstance(plugin.get("source"), dict)
                 and isinstance(plugin.get("name"), str)):
-            plugin["source"]["url"] = Path(code, "agentik-" + plugin["name"]).as_uri()
+            if rows is None:
+                plugin["source"]["url"] = Path(code, "agentik-" + plugin["name"]).as_uri()
+            elif plugin["name"] in rows:
+                plugin["source"]["url"] = Path(os.path.abspath(code)).as_uri()
+                plugin["source"]["path"] = rows[plugin["name"]] + "/plugin"
+            else:
+                parent = os.path.dirname(os.path.abspath(code))
+                plugin["source"]["url"] = Path(parent, "agentik-" + plugin["name"]).as_uri()
     return data
+
+
+def components(code):
+    """{name: prefix} of CODE's components.tsv, or None where CODE holds no such file."""
+    path = os.path.join(code, "components.tsv")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Refused("cannot read %s: %s" % (path, exc), 2)
+    rows = [row.split("\t") for row in text.splitlines() if not row.startswith("#")]
+    return {r[0]: r[1] for r in rows if len(r) == 3 and r[0] and r[1]}
 
 
 def main(argv):
