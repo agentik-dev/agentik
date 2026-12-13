@@ -736,8 +736,8 @@ class TrackedNameTest(GatesBase):
 
 
 class DeepInstructionsTest(GatesBase):
-    """hq R17 (the owner's rule 3): a tracked CLAUDE.md or AGENTS.md in any folder, at any depth,
-    has its line; a fixture's file among them, since no test changes a fixture in place; R16's
+    """hq R17 (the owner's rule 3), widened by R25 to the whole structural set: a tracked
+    CLAUDE.md or AGENTS.md in any folder, at any depth, has its line; a fixture's file among them, since no test changes a fixture in place; R16's
     refusal holds for every folder found."""
 
     DEEP = ["plugins/alpha/one/two/three/CLAUDE.md", "tools/one/two/AGENTS.md",
@@ -763,6 +763,40 @@ class DeepInstructionsTest(GatesBase):
         out = self.run_gates("--check")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
+    # hq R25 (widening R17; the review's N1): the whole structural set at any depth, each tracked
+    # file of it: a ledger's files where its file is, a store's where SPEC.md is, any feature file
+    STRUCT = ["tools/x/" + LEDGER_FILE, "tools/x/%s/log.jsonl" % LEDGER,
+              "tools/x/%s/0001-a.md" % LEDGER, "plugins/alpha/tests/fixtures/sb2/diag.feature",
+              "misc/y/SPEC.md", "misc/y/spec/log.jsonl", "misc/y/spec/0001-s.md",
+              "plugins/alpha/tests/fixtures/own/" + LEDGER_FILE]
+    # a folder named like a store's or a ledger's, with no SPEC.md or ledger file beside it
+    NOT_STRUCT = ["plugins/alpha/lib/spec/code.py", "plugins/alpha/lib/%s/model.py" % LEDGER,
+                  "tools/z/spec/x.md"]
+
+    def test_the_structural_set_at_any_depth_has_its_lines(self):
+        self.write(self.DEEP + self.STRUCT + self.NOT_STRUCT)
+        self.stage()
+        out = self.run_gates()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = (self.repo / ".claude" / "edit-gates").read_text().splitlines()
+        for name in self.DEEP + self.STRUCT:
+            self.assertEqual(lines.count(name), 1, name)
+        for name in self.NOT_STRUCT:
+            self.assertNotIn(name, lines)
+        active = [x for x in lines if x and not x.startswith("#")]
+        self.assertEqual(len(active), len(set(active)))
+        self.commit_all()
+        out = self.run_gates("--check")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_a_file_an_earlier_glob_gates_is_not_written(self):
+        self.write(["plugins/alpha/%s/archive/%s" % (LEDGER, LEDGER_FILE)])
+        self.stage()
+        self.assertEqual(self.run_gates().returncode, 0)
+        lines = (self.repo / ".claude" / "edit-gates").read_text().splitlines()
+        self.assertNotIn("plugins/alpha/%s/archive/%s" % (LEDGER, LEDGER_FILE), lines)
+        self.assertIn("plugins/alpha/%s/archive/*" % LEDGER, lines)
+
     def test_a_file_a_line_already_names_is_not_written_twice(self):
         self.write(["plugins/alpha/CLAUDE.md", "plugins/alpha/x/CLAUDE.md"])
         self.stage()
@@ -779,7 +813,7 @@ class DeepInstructionsTest(GatesBase):
         self.assertEqual(body("\n".join(lines)), EXPECTED)
 
     def test_a_deep_folder_name_holding_a_break_is_refused(self):
-        for c in ("\n", "\r", " "):
+        for c in ("\n", "\r", "\u2028"):
             if c != "\n":
                 self.tearDown()
                 self.setUp()

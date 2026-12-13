@@ -23,6 +23,7 @@ or no base, is one line and exit 2: zero components never pass as zero checks ru
 """
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -130,7 +131,16 @@ def default_base(root):
     raise RuntimeError("no main and no origin/main: give --base")
 
 
+# hq R18, R25: the repository and object override variables, taken out of the environment at
+# start, before any git call, the script's own and a child's
+OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
+             "GIT_COMMON_DIR", "GIT_NAMESPACE")
+
+
 def main(argv):
+    for name in OVERRIDES:   # hq R18, R25: before any git call
+        os.environ.pop(name, None)
     p = argparse.ArgumentParser(prog="check-affected", description=__doc__.split("\n\n")[0])
     p.add_argument("--base", help="the range's base (default: the merge base with main)")
     p.add_argument("--run", action="store_true", help="run each printed component's check")

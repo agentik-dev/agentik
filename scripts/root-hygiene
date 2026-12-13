@@ -48,7 +48,10 @@ repository and one holding a graft file are exit 2 before any scan, each named (
 file of the range tip's tree, root or own, of 64 KiB or more, comments counted, is red (hq R15):
 `main..<tip>  <path>  edit-gates  the list is <n> bytes, ...`. Every git call runs with
 replacement off, GIT_NO_REPLACE_OBJECTS=1 in the environment (commons' scanner inherits it) and
---no-replace-objects, so no replace ref changes what is read (hq R14).
+--no-replace-objects, so no replace ref changes what is read (hq R14). The nine repository and
+object override variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY,
+GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_REPLACE_REF_BASE, GIT_SHALLOW_FILE, GIT_COMMON_DIR,
+GIT_NAMESPACE) are taken out of the environment at start, before any git call (hq R18, R25).
 
 Git attributes cannot change what a list's file holds (hq R21): in the tree, each tracked
 `.gitattributes` at any depth, and in a range, each one a commit changes, is red where a rule
@@ -107,6 +110,11 @@ SCRATCH_ID = ["-c", "user.name=root-hygiene", "-c", "user.email=scratch",
 GATES = HERE / "root-gates"
 LIST = ".claude/edit-gates"
 GATE_GROUP = "edit-gates"
+# hq R18, R25: the repository and object override variables, taken out of the environment at
+# start, before any git call, the script's own and a child's
+OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
+             "GIT_COMMON_DIR", "GIT_NAMESPACE")
 ATTRIBUTES = ".gitattributes"
 # hq R21: the attributes that change the bytes a checkout writes, or what git shows of a file
 ATTR_REFUSED = ("working-tree-encoding", "filter", "diff", "ident")
@@ -752,6 +760,8 @@ def main(argv):
             return usage()
     # a path is git's bytes: one that is not UTF-8 prints as git holds it, never a traceback
     sys.stdout.reconfigure(errors="surrogateescape")
+    for name in OVERRIDES:   # hq R18, R25: before any git call, the scanner's included
+        os.environ.pop(name, None)
     gates().isolate()   # hq R14: replacement off for every git call, the scanner's too
     try:
         root = top()
