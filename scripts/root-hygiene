@@ -57,7 +57,8 @@ GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_REPLACE_REF_BASE, GIT_SHALLOW_FILE, GIT_CO
 GIT_NAMESPACE) are taken out of the environment at start, before any git call (hq R18, R25),
 with GIT_ATTR_SOURCE, GIT_CONFIG and every GIT_CONFIG_* variable; then GIT_CONFIG_NOSYSTEM=1 and
 GIT_CONFIG_GLOBAL=/dev/null are set, so no config or attribute source outside the repository
-changes what is read (hq R29).
+changes what is read (hq R29), and GIT_ATTR_NOSYSTEM=1, so the system attributes file is not
+read either (hq R40).
 
 Git attributes cannot change what a list's file holds (hq R21): in the tree, each tracked
 `.gitattributes` at any depth, and in a range, each one a commit changes, is red where a rule
@@ -66,14 +67,16 @@ other than git's built-in ones (`text`, `binary`, `union`); a `[attr]` macro's d
 as a rule, and an attribute unset (`-`) or unspecified (`!`) sets nothing. A row a rule:
 `[<sha>  ]<path>  edit-gates  line <n> '<line>' sets <attribute>, ...`. On a list file itself
 (`.claude/edit-gates` and every tracked `<prefix>/.claude/edit-gates`), `ident`, `eol`, `text`,
-`working-tree-encoding` and `filter`, as `git check-attr` reads them (in the tree from the working
-tree, in a range from each commit that changes a `.gitattributes` or a list file, with
-`--source`), are red unless unset or unspecified (hq R28): `[<sha>  ]<path>  edit-gates  git
-check-attr reads <attribute>=<value> ...`. The range reads every commit of the range for this,
+`working-tree-encoding` and `filter`, as `git check-attr` reads them (in the tree from the index
+with `--cached`, never from a `.gitattributes` the index does not hold, hq R40; in a range from
+each commit that changes a `.gitattributes` or a list file, with `--source`), are red unless
+unset or unspecified (hq R28): `[<sha>  ]<path>  edit-gates  git check-attr reads
+<attribute>=<value> ...`. The range reads every commit of the range for this,
 an imported one included, and the tree every tracked `.gitattributes`, a component's included.
 
 No path differs from another by case alone (hq R22): the tree's index, and each commit's tree in a
-range, is red where two paths or folders are equal after str.casefold(), a row for each spelling
+range, is red where two paths or folders are equal as a volume that folds names compares them,
+Unicode normalization (NFD) and then str.casefold() (hq R40), a row for each spelling
 (`... differs from '<other>' by case alone, ...`), and where a list file is spelled otherwise
 than `.claude/edit-gates` in lowercase (`... spells .claude/edit-gates otherwise than in
 lowercase, ...`); what a commit removes from a list is read against every first-parent path
@@ -98,6 +101,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -111,7 +115,8 @@ MESSAGE = "(commit message)"
 SIBLING = "sibling"
 READ_CAP = 4 * 1024 * 1024
 PROBE = 8192
-SCRATCH_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+SCRATCH_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_ATTR_NOSYSTEM": "1"}   # hq R40
 SCRATCH_ID = ["-c", "user.name=root-hygiene", "-c", "user.email=scratch",
               "-c", "commit.gpgsign=false"]
 GATES = HERE / "root-gates"
@@ -126,12 +131,14 @@ OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY
 # environment, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT with its keys and values), then no system
 # and no global config file is read, for every git call, the scanner's included
 DROPPED = ("GIT_ATTR_SOURCE", "GIT_CONFIG")
-CONFIG_SET = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+# hq R40: and no system attributes file is read
+CONFIG_SET = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+              "GIT_ATTR_NOSYSTEM": "1"}
 
 
 def scrub(env):
-    """hq R18, R25, R29: env without the override, attribute-source and config variables, with
-    no system and no global config; changed in place."""
+    """hq R18, R25, R29, R40: env without the override, attribute-source and config variables,
+    with no system and no global config and no system attributes file; changed in place."""
     for name in list(env):
         if name in OVERRIDES or name in DROPPED or name.startswith("GIT_CONFIG_"):
             del env[name]
@@ -612,13 +619,13 @@ LIST_ATTRS = ("ident", "eol", "text", "working-tree-encoding", "filter")
 
 def list_attribute_rows(root, paths, rev=None):
     """hq R28 on R21: (path, note) for each attribute of LIST_ATTRS that git check-attr reads as
-    set on one of paths (from rev's tree with --source, else the working tree's attributes);
-    the user's own attributes file is not read, and an attr.tree setting of the repository's own
-    configuration is cleared (hq R32: git ignores an attr.tree it cannot resolve, so the empty
-    value reads the working tree's attributes, and --source still wins in a range)."""
+    set on one of paths (from rev's tree with --source, else the index's attributes with
+    --cached, never a `.gitattributes` the index does not hold, hq R40); the user's own
+    attributes file is not read, nor the system's (GIT_ATTR_NOSYSTEM, hq R40), and an attr.tree
+    setting of the repository's own configuration is cleared (hq R32: git ignores an attr.tree
+    it cannot resolve, and --source or --cached still wins)."""
     args = ["-c", "core.attributesFile=" + os.devnull, "-c", "attr.tree=", "check-attr", "-z"]
-    if rev:
-        args += ["--source", rev]
+    args += ["--source", rev] if rev else ["--cached"]
     out = raw(root, *args, *LIST_ATTRS, "--", *paths).decode("utf-8", "surrogateescape")
     fields = out.split("\0")
     rows = []
@@ -639,19 +646,26 @@ def attribute_note(n, line, name):
             "it (hq R21)" % (n, line, name))
 
 
+def fold(name):
+    """hq R40: a name as a volume that folds names compares it (this Mac's): Unicode
+    normalization (NFD), then str.casefold()."""
+    return unicodedata.normalize("NFD", name).casefold()
+
+
 def case_rows(paths):
-    """hq R22: (path, note) for each path or folder of paths equal to another after casefold(),
-    and for each list file spelled otherwise than `.claude/edit-gates` in lowercase."""
+    """hq R22: (path, note) for each path or folder of paths equal to another after the
+    volume's fold (NFD, then casefold(): hq R40), and for each list file spelled otherwise than
+    `.claude/edit-gates` in lowercase."""
     groups, rows = {}, []
     for path in paths:
         parts = path.split("/")
         tail = "/".join(parts[-2:])
-        if tail != LIST and tail.casefold() == LIST:
+        if tail != LIST and fold(tail) == LIST:
             rows.append((path, "spells %s otherwise than in lowercase, and the hook's reader "
                                "reads the lowercase file alone (hq R22)" % LIST))
         for k in range(1, len(parts) + 1):
             sub = "/".join(parts[:k])
-            groups.setdefault(sub.casefold(), {})[sub] = None
+            groups.setdefault(fold(sub), {})[sub] = None
     for spellings in groups.values():
         if len(spellings) > 1:
             names = list(spellings)
