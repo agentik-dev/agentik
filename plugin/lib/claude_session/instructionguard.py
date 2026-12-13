@@ -42,11 +42,17 @@ beside it): by the file tools, a write target of either reading, what `touch`, `
 `install -d` make (a `create` target, the gate's alone), and the `.git` entry `git init` or
 `git clone` writes in the folder the reading names (its call's, its folder argument, `-C`);
 a line whose only write word is `touch` or `mkdir` is read for that alone, and its unread
-part held by no outcome. A folder that already holds a `.git` entry is untouched. eg1 R7:
-both readings expand an unquoted comma brace list in a word as bash does (`shellreader.braces`)
-and judge each word; a quoted brace and a sequence stay; a line whose lists give past
-`BRACE_BOUND` words is refused where a list is in force at the call's folder (`_brace_bound`),
-else held as an unread line. A target with `$`, a backquote or a glob, and a line `shlex`
+part held by no outcome. A folder that already holds a `.git` entry is untouched. eg1 R11:
+with `--bare` or `--mirror`, and for a `GIT_DIR=` or `--git-dir`, the named path is the entry
+(`shellreader.git_makes`). eg1 R10: a `create` target is judged by `gated` as a write is, and
+R10, R12: what a `cp`, `mv` or `ln` brings (`shellreader.into`: a source's `edit-gates` onto a
+`.claude` entry, a folder's contents' `.git` and `.claude/edit-gates`, each where the source
+holds it or cannot be read) is a `create` too. eg1 R7, R13: both readings expand an unquoted
+comma brace list and a sequence in a word as bash does (`shellreader.braces`) and judge each
+word; a quoted brace stays; a line whose forms give past `BRACE_BOUND` words is refused where a
+list is in force at the call's folder (`_brace_bound`), else held as an unread line; a write's
+or a removal's target holding a pair with `..` that is no sequence (`BRACE_MARK`) is refused
+where a list is in force (`_brace_form`, FORM). A target with `$`, a backquote or a glob, and a line `shlex`
 cannot split, pass: the gate fails open.
 g6: a second, loose reading blind to quotes, comments and heredocs (`loose_targets`) lists every
 target a line might have; one the strict reading did not resolve to the same path is resolved
@@ -56,7 +62,7 @@ reading cannot split, a `cd` it cannot resolve, and text that holds a write (a h
 quoted line, a commit message naming the file after a write word) are refused when the loose
 reading's word is gated; what passes is a target neither reading resolves, a gated file a
 command neither knows writes (`dd`, `truncate`, a script, a name in a variable; eg1 R9: a
-listed folder's `.git` entry made by a script file or `python -c`), and a
+listed folder's `.git` entry made by a script file, `python -c`, `rsync` or `tar`), and a
 `cd` the strict reading wrongly follows on a plain line (`false && cd /tmp; ...`).
 
 R4: an exception lets the call through with one `open` line in the session's `guard.jsonl`;
@@ -90,7 +96,8 @@ from pathlib import Path
 
 from . import resolver
 
-from .shellreader import BRACE_BOUND, _Bound, _Braces, _home, _loose, _resolve, _strict, _tilde
+from .shellreader import (BRACE_BOUND, BRACE_MARK, _Bound, _Braces, _home, _loose, _resolve,
+                          _strict, _tilde, into)
 TOOLS = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path",
          "NotebookEdit": "notebook_path", "Bash": "command"}
 SKILL = "decision" "s:instruct"           # spelled in two pieces for the hygiene scan
@@ -108,6 +115,10 @@ BRACES = "the brace bound"                # eg1 R7: a line whose brace lists giv
 BRACE_REASON = ("agentik-session: this Bash line's brace lists expand past " + f"{BRACE_BOUND:,}"
                 + " words, more than the edit gate reads, and the list `{path}` is in force "
                 "here, so the line is refused unread. Split it into shorter lines.")
+FORM = "a brace form"                     # eg1 R13: a target holding a form it cannot expand
+FORM_REASON = ("agentik-session: a target of this Bash line holds a brace form the edit gate "
+               "cannot expand, and the list `{path}` is in force here, so the line is refused "
+               "unread. Spell the target out.")
 PLACE_REASON = ("agentik-session: `{path}` would create the `.git` entry `{git}` in a folder that "
                 "holds the list `{list}` and no `.git` entry. That entry would make the folder a "
                 "checkout's top and take the folder lists below it out of force, so the edit "
@@ -602,7 +613,7 @@ _MAKE_WORD = re.compile(r"\b(?:touch|mkdir)\b")   # eg1 R9: read for a `.git` en
 def _loose_gated(command: str, cwd, env, cache: dict, found: list, stood: set):
     """The first gated path (a list file, for a removal) of a loose target the strict reading
     did not judge in the same place (g6 R2); None when there is none it can resolve."""
-    loose = _loose(command)
+    loose = _loose(command, True)
     judged: dict = {}
     owns, at = [cwd], []                  # r1 R4: each `cd` resolved once, each target once
     for kind, word, moves, _ in loose:
@@ -624,6 +635,8 @@ def _loose_gated(command: str, cwd, env, cache: dict, found: list, stood: set):
         if key[1] is not None and judged.get(key):
             judged[key] -= 1
             continue
+        if BRACE_MARK in word and kind in ("write", "remove", "create"):
+            raise _Braces(word, FORM)     # eg1 R13: a form neither reading expands
         (joins if seg == -1 else left).append((kind, word, own))
     left = list(dict.fromkeys(left))
     folders = list(dict.fromkeys([cwd] + sorted(f for f in stood if f)))
@@ -634,13 +647,19 @@ def _loose_gated(command: str, cwd, env, cache: dict, found: list, stood: set):
     for kind, word, own, fs in [t + (folders,) for t in left] + [    # sw2a fix 1 F3: a
             t + ([],) for t in dict.fromkeys(joins)]:     # joined target (n176) is tried in
         for f in dict.fromkeys([cwd, own] + fs):          # its own folder, out of the bound
+            if kind == "into":            # eg1 R10, R12: what a copy brings, in each folder
+                name, *args = word.split("\0")
+                for p in (into(name, args, f, env) if f else ()):
+                    if _places_git(p, cache) or gated(p, env, cache):
+                        return p
+                continue
             p = _resolve(word, f, env) if f else None
             if p is None or (kind, p) in tried:
                 continue
             tried.add((kind, p))
             if kind in ("write", "create") and _places_git(p, cache):    # eg1 R9
                 return p
-            if kind == "write" and gated(p, env, cache):
+            if kind in ("write", "create") and gated(p, env, cache):     # eg1 R10
                 return p
             if kind == "remove":
                 lf = _removes_list(p, env, cache)
@@ -715,6 +734,12 @@ def _brace_bound(payload: dict, env, cwd):
     return None
 
 
+def _brace_form(cwd, env):
+    """eg1 R13: (the first list in force at the call's folder, FORM), or None where none is."""
+    lists = _lists_here(cwd, env)
+    return (lists[0], FORM) if lists else None
+
+
 def _bash_gated(payload: dict, env):
     """(the first gated target of a Bash line, a list file for a removal; the reading that
     found it), or None when it has none the gate can read."""
@@ -740,19 +765,23 @@ def _bash_gated(payload: dict, env):
     cache: dict = {}
     unresolved = split = False
     seen: set = set()
-    for kind, path, _, _ in found:
+    for kind, path, word, _ in found:
         if kind == "split":
             split = True
             continue
         if path is None:
             unresolved = unresolved or kind != "create"     # eg1 R9: gc1's lines as before
+            if word and BRACE_MARK in word and kind in ("write", "remove", "create"):
+                form = _brace_form(cwd, env)                # eg1 R13
+                if form is not None:
+                    return form
             continue
         if (kind, path) in seen:          # one answer a path: a long line costs no more
             continue
         seen.add((kind, path))
         if kind in ("write", "create") and _places_git(path, cache):     # eg1 R9
             return path, STRICT
-        if kind == "write" and gated(path, env, cache):
+        if kind in ("write", "create") and gated(path, env, cache):  # eg1 R10: a creation
             return path, STRICT
         if kind == "remove":
             lf = _removes_list(path, env, cache)
@@ -760,8 +789,14 @@ def _bash_gated(payload: dict, env):
                 return lf, STRICT
     try:
         loose = _loose_gated(command, cwd, env, cache, found, stood)
-    except _Braces:
-        return _brace_bound(payload, env, cwd)
+    except _Braces as e:
+        if getattr(e, "why", None) == FORM:
+            form = _brace_form(cwd, env)
+            if form is not None:
+                return form
+            loose = None
+        else:
+            return _brace_bound(payload, env, cwd)
     if loose is not None:
         return loose, LOOSE
     if wrote and (raised or split or unresolved):     # gc1 R1: not all read; held by the outcome
@@ -1240,7 +1275,8 @@ def check(payload: dict, env) -> dict:
             if got is None:
                 return {}
             path, why = got
-            reason = {LOOSE: LOOSE_REASON, BRACES: BRACE_REASON}.get(why, REASON)
+            reason = {LOOSE: LOOSE_REASON, BRACES: BRACE_REASON,
+                      FORM: FORM_REASON}.get(why, REASON)
         else:
             path = _target(payload)
             if path is None:
@@ -1248,7 +1284,7 @@ def check(payload: dict, env) -> dict:
                 return {}
             if not _places_git(path, {}) and not gated(path, env):
                 return {}
-        placed = _places_git(path, {}) if why != BRACES else None
+        placed = _places_git(path, {}) if why not in (BRACES, FORM) else None
         log(payload, env, "deny", path, why=why)
         text = (PLACE_REASON.format(path=path, git=placed[0], list=placed[1]) if placed
                 else reason.format(path=path) + _over_note(path, env))      # eg1 R9

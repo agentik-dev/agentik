@@ -347,15 +347,20 @@ def test_r7_a_brace_list_is_judged_word_by_word_by_both_readings(lout, line, whe
     assert any(names in w for _, w in sr.loose_targets(line)), line
 
 
+def _expanded(line):
+    """The words after each command word, as the target reading splits and expands them."""
+    return [w for words, outs in sr._commands(line, expand=True) if outs is not None
+            for w in words[1:]]
+
+
 def test_r7_the_words_as_bash_gives_them():
-    def args(line):
-        return [a for c in sr.commands(line, None, {"HOME": "/nonexistent"})[0] for a in c.args]
+    args = _expanded
     assert args("rm -rf {.git,}") == ["-rf", ".git"]
     assert args("mv .git{,.x}") == [".git", ".git.x"]
     assert args("echo a{b,c{d,e}}f") == ["abf", "acdf", "acef"]
     assert args("echo {a,b}{c,d}") == ["ac", "ad", "bc", "bd"]
-    assert args("echo {1..9} {a..c} {x} {} a{b}c{d,e}") == [
-        "{1..9}", "{a..c}", "{x}", "{}", "a{b}cd", "a{b}ce"]
+    assert args("echo {1..3} {a..c} {x} {} a{b}c{d,e}") == [      # eg1 R13: a sequence too
+        "1", "2", "3", "a", "b", "c", "{x}", "{}", "a{b}cd", "a{b}ce"]
     assert args("echo '{a,b}' \"{c,d}\" \\{e,f\\} {g\\,h} a'{'b,c}") == [
         "{a,b}", "{c,d}", "{e,f}", "{g,h}", "a{b,c}"]
     assert args("echo ${x,} ${y:-{a,b}}") == ["${x,}", "${y:-{a,b}}"]
@@ -365,9 +370,9 @@ def test_r7_the_words_as_bash_gives_them():
 
 
 @pytest.mark.parametrize("line", ["tee 'CLAUDE.m{d,}'", 'tee "CLAUDE.m{d,}"',
-                                  "tee CLAUDE.m\\{d,\\}", "tee CLAUDE.m{d..e}",
+                                  "tee CLAUDE.m\\{d,\\}", "tee 'CLAUDE.m{d..e}'",
                                   "tee 'CLAUDE.m{d,}' < /dev/null; echo {1..3}"])
-def test_r7_a_quoted_brace_and_a_sequence_are_left_as_they_are(lout, line):
+def test_r7_a_quoted_brace_is_left_as_it_is(lout, line):     # eg1 R13: a sequence is expanded
     assert ig.check(_bash(line, lout.member / "sub"), lout.env) == {}, line
 
 
@@ -587,3 +592,249 @@ def test_r9_the_public_target_lists_keep_their_kinds(tmp_path, monkeypatch):
     b = _nest(tmp_path, monkeypatch)
     assert sr.bash_targets("touch a && mkdir b && git init c", str(b.code), b.env) == []
     assert sr.loose_targets("touch a && mkdir b && git init c") == []
+
+
+# ---- fix 2, R10: what a line creates is judged as a write --------------------------------
+
+def _tpl(b, name="tpl", what="edit-gates"):
+    """A folder outside the home folder holding `what` (an `edit-gates` file or a `.git`)."""
+    d = b.tmp / name
+    if what == ".git":
+        _w(d / ".git" / "HEAD", "ref: refs/heads/main\n")
+    elif what:
+        _w(d / what, "x.md\n")
+    else:
+        d.mkdir(parents=True)
+    return d
+
+
+def _place(d, kind):
+    if kind == "empty":
+        _w(d / ".git", "")
+    else:                                 # what `git init -q` leaves, no git process run
+        _w(d / ".git" / "HEAD", "ref: refs/heads/main\n")
+        (d / ".git" / "objects").mkdir()
+
+
+def _r8_held(b):
+    """Review 2's `r8` layout still holds: `suite/CLAUDE.md`, `inner/SPEC.md`, the inner list."""
+    for p in (b.suite / "CLAUDE.md", b.inner / "SPEC.md", b.ilist):
+        assert ig.gated(str(p), b.env), p
+
+
+def _denied_by_both(b, cmd, cwd, names=None):
+    out = ig.check(_bash(cmd, cwd), b.env)
+    assert _decision(out)[0] == "deny", cmd
+    if names:
+        assert names in _decision(out)[1], (cmd, _decision(out)[1])
+    got = _got(b, cmd, cwd)
+    assert got is not None and got[1] == ig.STRICT, (cmd, got)
+    got = _got(b, cmd + " '", cwd)              # an open quote: the loose reading alone
+    assert got is not None and got[1] == ig.LOOSE, (cmd, got)
+
+
+R10_LINES = ["touch .claude/edit-gates", "mkdir -p .claude/edit-gates",
+             "install -d .claude/edit-gates", "touch .claude/edit-gate{{s,}}",
+             "ln -s {src} .claude", "cp -R {src} .claude", "mv {src} .claude",
+             "cp -R $X .claude", "ln -s {tmp}/nowhere .claude"]
+
+
+@pytest.mark.parametrize("plant", ["none", "empty", "init"])
+@pytest.mark.parametrize("line", R10_LINES)
+def test_r10_a_list_file_is_not_made_in_a_placed_holder(tmp_path, monkeypatch, line, plant):
+    b = _nest(tmp_path, monkeypatch)
+    src = _tpl(b)
+    if plant != "none":
+        _place(b.code, plant)
+    if line.startswith("touch"):                       # after `mkdir -p .claude`, allowed
+        (b.code / ".claude").mkdir()
+    _denied_by_both(b, line.format(src=src, tmp=b.tmp), b.code, "edit-gates")
+    _r8_held(b)
+    assert not (b.code / ".claude" / "edit-gates").exists()
+
+
+@pytest.mark.parametrize("plant", ["empty", "init"])
+def test_r10_a_claude_folder_alone_and_a_source_with_no_list_pass(tmp_path, monkeypatch, plant):
+    b = _nest(tmp_path, monkeypatch)
+    _place(b.code, plant)
+    empty = _tpl(b, "bare", None)
+    _w(b.code / "notes.txt", "x\n")                     # a file brings no entry
+    for line in ("mkdir .claude", "mkdir -p .claude", f"cp -R {empty} .claude",
+                 f"mv {empty} .claude", f"ln -s {empty} .claude", "cp notes.txt .claude"):
+        assert ig.check(_bash(line, b.code), b.env) == {}, line
+        assert _got(b, line + " '", b.code) is None, line
+
+
+@pytest.mark.parametrize("line", R10_LINES)
+def test_r10_the_same_forms_where_the_list_path_is_not_gated_pass(tmp_path, monkeypatch, line):
+    b = _nest(tmp_path, monkeypatch)
+    src = _tpl(b)
+    free = b.tmp / "free"                               # outside the home folder, no checkout
+    free.mkdir()
+    assert not ig.gated(str(free / ".claude" / "edit-gates"), b.env)
+    assert ig.check(_bash(line.format(src=src, tmp=b.tmp), free), b.env) == {}, line
+
+
+# ---- fix 2, R11: `--bare`, `--mirror`, `GIT_DIR` and `--git-dir` name the entry ------------
+
+R11_FROM_CODE = ["git init --bare suite/.git", "git init -q --bare suite/.git",
+                 "git -C suite init --bare .git", "git clone --bare /src/x suite/.git",
+                 "git clone -q --mirror /src/x suite/.git", "GIT_DIR=suite/.git git init",
+                 "git --git-dir=suite/.git init", "git --git-dir suite/.git init",
+                 "GIT_DIR=suite/.git git clone /src/x elsewhere"]
+
+
+@pytest.mark.parametrize("line", R11_FROM_CODE)
+def test_r11_a_bare_repository_or_a_git_dir_in_a_listed_folder_is_denied(
+        tmp_path, monkeypatch, line):
+    b = _nest(tmp_path, monkeypatch)
+    _denied_by_both(b, line, b.code, "by hand")
+    _inner_held(b)
+
+
+@pytest.mark.parametrize("line", ["git init --bare .git", "GIT_DIR=.git git init",
+                                  "git --git-dir=.git init ."])
+def test_r11_in_the_listed_folder_itself(tmp_path, monkeypatch, line):
+    b = _nest(tmp_path, monkeypatch)
+    _denied_by_both(b, line, b.suite, "by hand")
+
+
+@pytest.mark.parametrize("line", R11_FROM_CODE)
+def test_r11_a_folder_with_no_list_or_with_a_git_passes(tmp_path, monkeypatch, line):
+    b = _nest(tmp_path, monkeypatch)
+    assert ig.check(_bash(line.replace("suite", "plain"), b.code), b.env) == {}, line
+    (b.suite / ".git").mkdir()
+    assert ig.check(_bash(line, b.code), b.env) == {}, line
+
+
+N8_ALLOWED = ["git add sub/x.py", "git commit -m 'a .git entry'", "git status", "git stash",
+              "git fetch", "git rebase main", "git gc", "git checkout -b n3", "git init",
+              "git init .", "git -C . init", "git worktree add .claude/worktrees/n2",
+              "git clone /src/x vendor/x", "git clone /src/x", "git -C sub init",
+              "git submodule add /src/x vendor/y", "mkdir -p tests/fx && touch tests/fx/a",
+              "touch .git", "echo x >> .git/info/exclude", "mkdir -p .git/hooks",
+              "git diff && git log -1", "git init --bare ../scratch.git"]
+
+
+@pytest.mark.parametrize("line", N8_ALLOWED)
+def test_r11_review_2s_allowed_lines_stay_allowed(lin, line):
+    for cwd in (lin.member, lin.wt):
+        assert ig.check(_bash(line, cwd), lin.env) == {}, (line, cwd)
+
+
+# ---- fix 2, R12: a recursive copy or move of a folder's contents ---------------------------
+
+R12_LINES = ["cp -R {t}/. suite", "cp -a {t}/. suite", "cp -R {t}/ suite", "cp -r {t}/. suite/",
+             "cp -R {t}/.* suite", "cp -R {t}/.g* suite", "mv {t}/.[g]* suite",
+             "cp -R -t suite {t}/."]
+
+
+@pytest.mark.parametrize("line", R12_LINES)
+def test_r12_a_folders_contents_bring_no_git_into_a_listed_folder(tmp_path, monkeypatch, line):
+    b = _nest(tmp_path, monkeypatch)
+    t = _tpl(b, "tmpl", ".git")
+    _denied_by_both(b, line.format(t=t), b.code, "by hand")
+    _inner_held(b)
+
+
+@pytest.mark.parametrize("line", R12_LINES)
+def test_r12_a_source_with_no_git_passes_and_one_unread_is_denied(tmp_path, monkeypatch, line):
+    b = _nest(tmp_path, monkeypatch)
+    t = _tpl(b, "tmpl", "x.md")
+    assert ig.check(_bash(line.format(t=t), b.code), b.env) == {}, line
+    assert _got(b, line.format(t=t) + " '", b.code) is None, line
+    if "*" not in line:
+        _denied_by_both(b, line.format(t="$T"), b.code, "by hand")
+    assert ig.check(_bash(line.format(t=_tpl(b, "other", ".git")).replace("suite", "plain"),
+                          b.code), b.env) == {}, line
+
+
+def test_r12_a_source_that_cannot_be_read_is_denied(tmp_path, monkeypatch):
+    b = _nest(tmp_path, monkeypatch)
+    t = _tpl(b, "tmpl", "x.md")
+    t.chmod(0)
+    try:
+        if os.access(t, os.R_OK):                          # a superuser reads it anyway
+            pytest.skip("the folder stays readable")
+        _denied_by_both(b, f"cp -R {t}/. suite", b.code, "by hand")
+    finally:
+        t.chmod(0o755)
+
+
+# ---- fix 2, R13: a sequence is expanded too ------------------------------------------------
+
+R13_DENIED = [("tee CLAUDE.m{d..d} < /dev/null", "sub", "CLAUDE.md"),
+              ("rm .claude/edit-gate{s..s}", ".", "edit-gates"),
+              ("rm -rf .gi{t..t}", ".", ".git"), ("mv .gi{t..t} y", ".", ".git"),
+              ("tee n{1..9}.md", "sub", "n7.md"), ("tee n{9..1..2}.md", "sub", "n7.md"),
+              ("tee CLAUDE.m{b..f..2}", "sub", "CLAUDE.md"),
+              ("tee CLAUDE.m{f..a}", "sub", "CLAUDE.md"),
+              ("tee {x,CLAUDE.m{c..e}}", "sub", "CLAUDE.md"),
+              ("echo x > n{07..7}.md", "sub", "n7.md"), ("tee n{+7..+7}.md", "sub", "n7.md")]
+
+
+@pytest.mark.parametrize("line,where,names", R13_DENIED)
+def test_r13_a_sequence_is_judged_word_by_word_by_both_readings(lout, line, where, names):
+    _w(lout.mlist, LISTED + "sub/n7.md\n")
+    _denied_by_both(lout, line, lout.member / where, names)
+    assert any(names in w for _, w in sr.loose_targets(line)), line
+
+
+R13_FORMS = ["x{1..3}", "x{3..1}", "x{-2..1}", "x{1..-2}", "x{+1..3}", "x{-0..2}", "x{9..11}",
+             "x{a..c}", "x{c..a}", "x{d..d}", "x{Y..b}", "x{a..C}", "x{1..a}", "x{aa..b}",
+             "x{!..#}", "x{1...2}", "x{1..2..}", "x{a,{b..c}}", "x{,{1..2}}", "x{1..2}{a..b}",
+             "{1..2}", "x{0..2}y", "'x{1..2}'", "x\\{1..2}",
+             "x{1..2}\\}", "x{1..2}}", "{{1..2}"]
+
+
+R13_ODD = ["x{1..a}", "x{aa..b}", "x{!..#}", "x{1...2}", "x{1..2..}"]   # no sequence form
+# A quoted or escaped end or dot (`x{\a..c}`, `x{a'..'c}`) is still read as a sequence:
+# bash gives `x{a..c}`; the reading's more words only add targets (build 4's choice).
+
+
+def test_r13_the_words_as_bin_bash_gives_them():
+    import subprocess
+    for form in R13_FORMS:
+        out = subprocess.run(["/bin/bash", "-c", f"printf '%s\\n' {form}"],
+                             capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"},
+                             check=True).stdout.splitlines()
+        got = _expanded(f"echo {form}")
+        assert [w.replace(sr.BRACE_MARK, "") for w in got] == out, form
+        assert any(sr.BRACE_MARK in w for w in got) == (form in R13_ODD), form
+
+
+def test_r13_a_step_and_a_padded_sequence_take_a_newer_bashs_words_too():
+    # bash 3.2 leaves a step as it is and pads no number; bash 4 and later expand both
+    assert _expanded("echo n{1..10..3}") == ["n1", "n4", "n7", "n10"]
+    assert _expanded("echo n{10..1..-4}") == ["n10", "n6", "n2"]
+    assert _expanded("echo n{a..e..2}") == ["na", "nc", "ne"]
+    assert _expanded("echo n{1..3..0}") == ["n1", "n2", "n3"]
+    assert _expanded("echo n{01..3}") == ["n1", "n2", "n3", "n01", "n02", "n03"]
+    assert _expanded("echo x{\\a..c}") == ["xa", "xb", "xc"]        # see R13_ODD's note
+
+
+def test_r13_past_4096_words_by_a_sequence(lout):
+    for line in ("rm x{1..5000}", "rm {1..100}{1..100}", "rm {a,b}{1..3000}",
+                 "rm x{1..99999999999999}"):
+        out = ig.check(_bash(line, lout.member), lout.env)
+        assert _decision(out)[0] == "deny", line
+        assert "4,096" in _decision(out)[1], line
+    assert _decision(ig.check(_bash("rm x{1..64}{1..64}", lout.member), lout.env))[0] is None
+
+
+def test_r13_a_brace_form_the_readings_cannot_expand_is_refused_where_a_list_is_in_force(
+        lout, tmp_path, monkeypatch):
+    for line in ("tee CLAUDE.m{d..ee}", "rm .claude/edit-gate{s..1}", "rm -rf .gi{t..tt}"):
+        out = ig.check(_bash(line, lout.member / "sub"), lout.env)
+        assert _decision(out)[0] == "deny", line
+        assert "cannot expand" in _decision(out)[1], line
+        got = _got(lout, line + " '", lout.member / "sub")
+        assert got is not None and got[1] == ig.FORM, line
+    assert ig.check(_bash("echo {d..ee} {1..a}", lout.member), lout.env) == {}
+    home = tmp_path / "bare-home"
+    home.mkdir()
+    env = {"HOME": str(home), "XDG_STATE_HOME": str(tmp_path / "s2"), "PATH": "/usr/bin:/bin"}
+    monkeypatch.setenv("HOME", str(home))
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert ig.check(_bash("tee CLAUDE.m{d..ee}", plain), env) == {}
