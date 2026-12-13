@@ -31,7 +31,9 @@ owner's rule 1): a component's own line that is a negation (`!`), starts `/` or 
 part, or names a symbolic link is an error naming the component and the line. A list's lines are
 split where str.splitlines() splits them, as the hook's reader does, and a line of an own list or
 of the root list, comment or not, holding a character it breaks on but the line feed (a control
-character, U+2028, U+2029) or U+FEFF is refused (hq R9).
+character, U+2028, U+2029) or U+FEFF is refused (hq R9). An own list that is a symbolic link,
+or sits in a `.claude` folder or below a folder that is one, is an error naming the component
+(hq R10): a link is never followed to a list.
 
 --check exits 1, naming the file, where the list committed at HEAD or the working file differs
 from what it would write, where a line of the working list is of another kind than the above, or
@@ -167,9 +169,16 @@ def list_lines(data, where):
 
 def own_lines(root, prefix, where):
     """A component's own list: its lines, stripped and normalised, without blanks and `#`
-    comments; a line naming a symbolic link is a ValueError naming where and the line."""
+    comments; a line naming a symbolic link is a ValueError naming where and the line, and so is
+    a list, its `.claude` folder or a folder on its path from the top that is one (hq R10)."""
     folder = root / prefix
     path = folder / LIST
+    rel = Path(prefix.rstrip("/")) / LIST
+    for k in range(1, len(rel.parts) + 1):   # hq R10: a link is never followed to a list
+        part = Path(*rel.parts[:k])
+        if os.path.islink(str(root / part)):
+            raise ValueError("%s: %s is a symbolic link, and an own list is read through none "
+                             "(hq R10)" % (where, part.as_posix()))
     if not path.is_file():
         return []
     names, lines = None, []

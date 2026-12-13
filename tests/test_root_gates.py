@@ -382,6 +382,49 @@ class FirstCommitTest(GatesBase):
             self.assertEqual(out.returncode, 0, (branch, out.stdout + out.stderr))
 
 
+class LinkedListTest(GatesBase):
+    """hq R10 (review 1's F3): a component's own list that is a symbolic link, its `.claude`
+    folder or a folder on its path from the top that is one: exit 2 from the generator and from
+    --check, the component named, nothing written."""
+
+    def assert_refused(self, part):
+        for args in ((), ("--check",)):
+            out = self.run_gates(*args)
+            self.assertEqual(out.returncode, 2, (part, args, out.stdout + out.stderr))
+            self.assertIn("alpha (plugins/alpha/.claude/edit-gates)", out.stderr, part)
+            self.assertIn("%s is a symbolic link" % part, out.stderr)
+        self.assertFalse((self.repo / ".claude" / "edit-gates").exists(), part)
+
+    def test_a_list_linked_to_a_file_outside_the_repository(self):
+        outside = Path(self._tmp.name).resolve() / "outside-list.txt"
+        outside.write_text("FROM-OUTSIDE.md\n")
+        own = self.repo / "plugins/alpha/.claude/edit-gates"
+        own.unlink()
+        os.symlink(str(outside), str(own))
+        self.assert_refused("plugins/alpha/.claude/edit-gates")
+
+    def test_a_list_linked_to_a_file_inside_the_repository(self):
+        inside = self.repo / "lists" / "alpha.txt"
+        inside.parent.mkdir()
+        inside.write_text(OWN_ALPHA)
+        own = self.repo / "plugins/alpha/.claude/edit-gates"
+        own.unlink()
+        os.symlink("../../../lists/alpha.txt", str(own))
+        self.assert_refused("plugins/alpha/.claude/edit-gates")
+
+    def test_a_linked_claude_folder(self):
+        folder = self.repo / "plugins/alpha/.claude"
+        os.rename(str(folder), str(self.repo / "alpha-claude"))
+        os.symlink("../../alpha-claude", str(folder))
+        self.assert_refused("plugins/alpha/.claude")
+
+    def test_a_linked_folder_on_the_path(self):
+        folder = self.repo / "plugins/alpha"
+        os.rename(str(folder), str(self.repo / "alpha-real"))
+        os.symlink("../alpha-real", str(folder))
+        self.assert_refused("plugins/alpha")
+
+
 def root_gates():
     """scripts/root-gates as a module."""
     loader = importlib.machinery.SourceFileLoader("root_gates_t", str(GATES))
