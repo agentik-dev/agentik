@@ -166,8 +166,10 @@ def import_fault(root, prefix, commit):
     It holds it where a merge reachable from HEAD added prefix from a commit (its message names
     prefix as `git-subtree-dir`, prefix is absent at its first parent and holds its second
     parent's tree), and commit is that second parent, or descends from it and is the second
-    parent of a merge that changed the tree at prefix, as git subtree pull writes it. A
-    hand-made commit and an `-s ours` merge do not pass."""
+    parent of a merge that changed the tree at prefix, as git subtree pull writes it. That
+    merge's tree at prefix is the locked tree, unless prefix carried edits of its own at the
+    merge's first parent (its tree there is not the tree of the commit imported before), where
+    the merge is a three-way result. A hand-made commit and an `-s ours` merge do not pass."""
     head = git(root, "rev-parse", "HEAD")[1]
     by_second, by_dir = _merges(str(root), head)
     folder = prefix.rstrip("/")
@@ -180,8 +182,15 @@ def import_fault(root, prefix, commit):
         return None
     if not any(is_ancestor(root, a, commit) for a in added):
         return "%s does not descend from the commit added at %s" % (commit[:12], folder)
+    locked = commit_tree(root, commit)
     for merge, first in by_second.get(commit, []):
-        if tree_at(root, merge, folder) != tree_at(root, first, folder):
+        here, before = tree_at(root, merge, folder), tree_at(root, first, folder)
+        if here == before:
+            continue
+        if here == locked:
+            return None
+        code, last = git(root, "merge-base", first, commit, check=False)
+        if code == 0 and last and before != commit_tree(root, last):
             return None
     return "no merge brought %s into %s" % (commit[:12], folder)
 

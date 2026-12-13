@@ -5,7 +5,8 @@ The change is --base..HEAD (default base: the merge base of HEAD with main), wit
 tree's uncommitted work: a tracked file changed in the index or the working tree, and an
 untracked file that is not ignored. It selects each component it touches and every component
 that depends on one through depends.tsv, to any depth. A change to a root path that decides
-what runs (Makefile, components.tsv, depends.tsv, scripts/, tests/) selects every component;
+what runs (Makefile, components.tsv, depends.tsv, import.lock, scripts/, tests/) selects
+every component;
 any other root path selects none, since the root's own proofs cover it.
 
 A selected component whose lock row is sound (scripts/import --verify), whose tree at HEAD
@@ -41,7 +42,7 @@ def owner(path, comps):
 
 
 # Root paths that decide what runs: a change to one selects every component.
-DECIDING_FILES = ("Makefile", "components.tsv", "depends.tsv")
+DECIDING_FILES = ("Makefile", "components.tsv", "depends.tsv", "import.lock")
 DECIDING_DIRS = ("scripts/", "tests/")
 EXEMPT = "exempt: its tree is the lock's"
 

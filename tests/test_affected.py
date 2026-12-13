@@ -70,9 +70,10 @@ class DependentsTest(Graph):
 
 class RootTest(Graph):
     def test_a_root_path_that_decides_what_runs_selects_every_component(self):
-        for path in ("scripts/x", "tests/t.py", "Makefile", "components.tsv", "depends.tsv"):
+        for path in ("scripts/x", "tests/t.py", "Makefile", "components.tsv", "depends.tsv",
+                     "import.lock"):
             base = self.head()
-            if path in ("components.tsv", "depends.tsv"):
+            if path in ("components.tsv", "depends.tsv", "import.lock"):
                 text = (self.mono / path).read_text() + "# a comment\n"
             else:
                 text = "x\n"

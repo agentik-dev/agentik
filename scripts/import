@@ -9,7 +9,8 @@ rewritten and committed by path. One line per row: added, pulled or current, wit
 --verify checks every row's soundness: the locked tree is the locked commit's tree, that
 commit is an ancestor of HEAD, and HEAD's history holds its import, a git subtree add of the
 prefix from it or from a commit it descends from, then a merge of it that changed the prefix
-(git subtree pull); a commit made by hand or an -s ours merge does not pass. Then the prefix's
+to the locked tree, or over the prefix's own edits (git subtree pull); a commit made by hand or
+an -s ours merge does not pass. Then the prefix's
 tree equals the locked tree (ok pure) or differs (ok history). Anything else is red, and exit 1.
 --verify reads no source.
 
