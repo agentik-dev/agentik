@@ -1,8 +1,8 @@
 """The command line of the proof's verbs: `trace`, `milestone` and `log`.
 
-Each reads the store at the top of the git working tree the working folder stands in, or
-of the folder `--repo DIR` names, and refuses a checkout with no store, naming `agentik spec
-propose`. The flags are the source's, read by argparse; a usage error is one stderr line and
+Each reads the store the bounded lookup finds from the working folder (docs/spec-store.md),
+or the one at the top of the git working tree the folder `--repo DIR` names, not looked up,
+and refuses a checkout with no store, naming `agentik spec propose`. The flags are the source's, read by argparse; a usage error is one stderr line and
 exit 2, as the store's other verbs give it. Standard library, Python 3.9.
 """
 
