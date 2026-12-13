@@ -70,7 +70,7 @@ class ForgedRowTest(Base):
 
 
     def test_a_merge_whose_prefix_is_not_the_locked_tree_is_red(self):
-        """R2b: the merge's tree at the prefix is held to the locked tree. A hand-made commit
+        """The merge's tree at the prefix is held to the locked tree. A hand-made commit
         merged with -s ours and an edit in the merge itself changes the prefix to a tree that
         is not the locked one."""
         locked = git(self.mono, "rev-parse", "%s^{tree}" % self.added)
