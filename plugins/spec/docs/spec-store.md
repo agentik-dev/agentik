@@ -8,8 +8,14 @@ share no library and neither opens the other's files.
 
 ## The layout
 
-The store is at the top of the git working tree, the folder `git rev-parse --show-toplevel`
-names for the working folder or for `--repo DIR`.
+The store is found from the working folder by a bounded lookup (hq ADR 142's ruling). The
+candidates are the folders the git top's `.claude-plugin/marketplace.json` registers (each
+plugin's `source` that is a relative path inside the repository, and each of its folders below
+the top) and the top itself; nothing else is ever tried. A candidate holds a store where its
+listing holds the exact entries `SPEC.md` and `spec`. The store is the deepest candidate that
+holds one and is the working folder or above it; where none does, it is the top, where
+`propose` makes one. A missing or unreadable marketplace file registers nothing. `--repo DIR`
+names the top of the git working tree `DIR` stands in, and is not looked up.
 
 | path | what it is |
 |---|---|

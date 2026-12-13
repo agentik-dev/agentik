@@ -1,8 +1,11 @@
 """The spec store and its verbs: `propose`, `accept`, `reject`, `render`, `statements` and
 `adopt`, whose reading and check are in `adopt`.
 
-The store is at the top of the git working tree the working folder stands in, or of the
-folder `--repo DIR` names: `SPEC.md` (generated, its front matter `format: spec/1`),
+The store is found from the working folder by the bounded lookup (hq ADR 142's ruling): the
+deepest of the folders the git top's `.claude-plugin/marketplace.json` registers, and the top
+itself, that holds `SPEC.md` and `spec` and is the working folder or above it; where none does,
+the top, where `propose` makes one. `--repo DIR` names the top of the git working tree `DIR`
+stands in, not looked up. A store is `SPEC.md` (generated, its front matter `format: spec/1`),
 `spec/NNNN-<slug>.md` (a record, frozen at its acceptance), `spec/proposed/` (drafts) and
 `spec/log.jsonl`. This module holds the place, the lock, the whole-or-none writer, the
 main-tree guard and the verbs; `record` parses one record and `speclog` folds the store. It
@@ -151,11 +154,13 @@ def bounded_err(argv, timeout, **kwargs):
 
 
 class Store:
-    """The place of a store: `top`, `spec` (the folder), `view`, `drafts`, `log`, and the
-    checkout's `git_dir` and `common_dir`, each absolute."""
+    """The place of a store: `top` (the folder that holds it), `spec` (the folder), `view`,
+    `drafts`, `log`, and the checkout's `git_dir`, `common_dir` and `checkout` (its git top,
+    `top` itself where the store is at the top), each absolute."""
 
-    def __init__(self, top, git_dir, common_dir):
+    def __init__(self, top, git_dir, common_dir, checkout=None):
         self.top, self.git_dir, self.common_dir = top, git_dir, common_dir
+        self.checkout = top if checkout is None else checkout
         self.spec = os.path.join(top, FOLDER)
         self.view = os.path.join(top, VIEW)
         self.drafts = os.path.join(self.spec, DRAFTS)
@@ -186,9 +191,34 @@ class Store:
                           "propose` makes one" % (verb, shown(self.top), VIEW), "no_store")
 
 
+MARKETPLACE = os.path.join(".claude-plugin", "marketplace.json")
+MARKS = (VIEW, FOLDER)
+
+
 def place(repo):
-    """The `Store` of the checkout `repo` (or the working folder) stands in."""
-    folder = os.path.abspath(repo if repo is not None else os.getcwd())
+    """The `Store` of the working folder, by the bounded lookup (`found`); with `repo`
+    (`--repo DIR`), the store at the top of the checkout `repo` stands in, not looked up (hq
+    ADR 142's ruling page, rule 6)."""
+    if repo is None:
+        return found(os.getcwd())
+    return Store(*_checkout(repo))
+
+
+def found(start):
+    """The `Store` the folder `start` reads (hq ADR 142's ruling page, rules 1 to 5): the
+    deepest candidate that holds the marks and is `start` or above it, else the git top."""
+    top, git_dir, common_dir = _checkout(start)
+    folder = os.path.realpath(start)
+    held = [each for each in candidates(top)
+            if (folder == each or folder.startswith(each.rstrip(os.sep) + os.sep))
+            and marked(each)]
+    return Store(max(held, key=len) if held else top, git_dir, common_dir, top)
+
+
+def _checkout(folder):
+    """(top, git_dir, common_dir) of the git working tree `folder` stands in, each
+    resolved; a Refusal where it is no folder or in no working tree."""
+    folder = os.path.abspath(folder)
     if not os.path.isdir(folder):
         raise Refusal("%s is no folder" % shown(folder), "no_checkout")
     code, said = git(folder, "rev-parse", "--show-toplevel", "--git-dir", "--git-common-dir")
@@ -196,15 +226,48 @@ def place(repo):
     if code != 0 or len(lines) != 3 or not lines[0]:
         raise Refusal("%s is in no git working tree, so it holds no spec store"
                       % shown(folder), "no_checkout")
-    top = os.path.realpath(lines[0])
-    return Store(top, os.path.realpath(os.path.join(folder, lines[1])),
-                 os.path.realpath(os.path.join(folder, lines[2])))
+    return (os.path.realpath(lines[0]), os.path.realpath(os.path.join(folder, lines[1])),
+            os.path.realpath(os.path.join(folder, lines[2])))
+
+
+def candidates(top):
+    """The folders a store may be in, resolved: each path `<top>/.claude-plugin/
+    marketplace.json` registers as a plugin's string `source` inside the repo, with each of its
+    ancestors below `top`, then `top`. An object source, a path that leaves the repo, or a file
+    that is missing or does not parse registers nothing, and is no error."""
+    try:
+        with open(os.path.join(top, MARKETPLACE), "rb") as handle:
+            listed = json.loads(handle.read().decode("utf-8")).get("plugins")
+    except (OSError, ValueError, AttributeError):
+        listed = None
+    found = []
+    for entry in listed if isinstance(listed, list) else ():
+        source = entry.get("source") if isinstance(entry, dict) else None
+        if not isinstance(source, str) or source.startswith("/"):
+            continue
+        parts = [part for part in source.split("/") if part not in ("", ".")]
+        if ".." in parts:
+            continue
+        for depth in range(len(parts), 0, -1):
+            each = os.path.realpath(os.path.join(top, *parts[:depth]))
+            if each not in found:
+                found.append(each)
+    return found + [top]
+
+
+def marked(folder):
+    """True where the listing of `folder` holds the entries `SPEC.md` and `spec`, compared
+    exactly, so a volume that ignores letter case does not answer for `spec.md`."""
+    try:
+        names = set(os.listdir(folder))
+    except OSError:
+        return False
+    return all(mark in names for mark in MARKS)
 
 
 def of_view(path):
-    """The `Store` whose `SPEC.md` is `path`: the store of the checkout its folder stands
-    in."""
-    return place(os.path.dirname(os.path.abspath(path)))
+    """The `Store` whose `SPEC.md` is `path`: the one its folder reads (`found`)."""
+    return found(os.path.dirname(os.path.abspath(path)))
 
 
 def read_text(path, code="bad_store"):

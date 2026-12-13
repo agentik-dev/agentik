@@ -465,7 +465,7 @@ def own_lists(start=None):
     none. A path a refusal of that read names is shown from `start`, as from inside it."""
     from . import allocation, store
     try:
-        here = store.place(os.getcwd() if start is None else start)
+        here = store.found(os.getcwd() if start is None else start)
         obj = store.statements_answer(here, True, [], cwd=start) if here.exists() else None
     except store.Refusal as exc:
         raise Refusal("the working checkout's spec store cannot be read: %s" % exc.message,
