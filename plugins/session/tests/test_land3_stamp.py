@@ -602,3 +602,66 @@ def test_line9_the_version_order_is_the_checks():
                 "2.1.0", "10.0.0", "2.0.0+b1", "next", "2.0", "2.0.0-alpha.07"]
     for v in versions:
         assert stamp.precedence(v) == check.precedence(v), v
+
+
+# 10: a component one folder down (row mr2-session): the stamp reads and writes the nearest
+# folder up to the git top that holds plugin.json, never the git top's own files.
+
+def deep(tmp_path):
+    """The made-up repo with its tree moved to `comp/` on main, a decoy plugin.json, README
+    and test file at the top, and `quince` at main; the box then works inside `comp/`."""
+    box = Box(tmp_path)
+    box.git("checkout", "-q", "main")
+    top = box.repo
+    (top / "comp").mkdir()
+    for name in box.git("ls-tree", "--name-only", "HEAD").splitlines():
+        box.git("mv", name, "comp/" + name)
+    box.write(MANIFEST, manifest_text("9.0.0"))
+    box.write(README, "# The top\n\nNo Status line here.\n")
+    box.write("tests/test_top.py", pear_tests(("test_v", "test_w", "test_x", "test_y")))
+    box.write(".gitignore", "__pycache__/\n")
+    box.commit("main: the plugin one folder down")
+    box.git("checkout", "-q", "quince")
+    box.git("reset", "-q", "--hard", "main")
+    box.repo = top / "comp"
+    return box, top
+
+
+def test_mr2_a_component_one_folder_down_is_stamped_in_its_own_folder(tmp_path):
+    box, top = deep(tmp_path)
+    box.write("plugin/lib/pear.py", "def pear():\n    return 2\n")
+    box.write(TESTS, pear_tests(("test_a", "test_b", "test_c", "test_d")))
+    box.commit("quince: a change and a test")
+    p = box.stamp()
+    assert p.returncode == 0, p.stderr
+    assert p.stdout.splitlines() == ["stamp: version 2.0.0-alpha.7 -> 2.0.0-alpha.8",
+                                     "stamp: count 3 -> 4", "stamp: sidecar written",
+                                     ok_line("2.0.0-alpha.8", 4)]
+    assert box.numstat() == sorted(["1\t1\tcomp/" + MANIFEST, "1\t1\tcomp/" + README,
+                                    "1\t1\tcomp/" + SOURCE, "2\t2\tcomp/" + SIDECAR])
+    assert box.shasum_ok()
+    assert README_STATUS.findall(box.read(README)) == [("2.0.0-alpha.8", DATE, "4")]
+    assert (top / MANIFEST).read_text() == manifest_text("9.0.0")
+    # From a folder inside the component, the same root: a second run writes nothing.
+    before = box.snapshot()
+    p = box.stamp(repo=box.repo / "plugin" / "lib")
+    assert (p.returncode, p.stdout.splitlines(), p.stderr) == (
+        0, [ok_line("2.0.0-alpha.8", 4, nothing=True)], "")
+    assert box.snapshot() == before
+
+
+def test_mr2_a_component_one_folder_down_holds_the_merge_equation(tmp_path):
+    box, _ = deep(tmp_path)
+    merged(box, main_name="test_new_main", quince_name="test_new_quince")
+    p = box.stamp()
+    assert p.returncode == 0, p.stderr
+    assert p.stdout.splitlines() == ["stamp: count 4 -> 5", "stamp: sidecar written",
+                                     ok_line("2.0.0-alpha.7", 5)]
+
+
+def test_mr2_a_component_one_folder_down_reds_a_merge_that_drops_a_test(tmp_path):
+    box, _ = deep(tmp_path)
+    merged(box)
+    p = box.stamp()
+    assert p.returncode == 1, (p.stdout, p.stderr)
+    assert p.stderr.splitlines() == [red_count(4, 4, 4, 3, 5)]

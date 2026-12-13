@@ -40,8 +40,16 @@ def _git(*argv, **kw):
 
 
 def _archive(rev, tree, dest, strip=0):
+    # Run from the git top: from ROOT git narrows the archive to ROOT's folder, which an old
+    # commit lacks. The component's root in `rev` is ROOT's folder where `rev` holds it (HEAD),
+    # else `rev`'s top (an old commit, before the component moved one level down).
     dest.mkdir(parents=True, exist_ok=True)
-    tar = _git("archive", rev, tree).stdout
+    top = _git("rev-parse", "--show-toplevel", text=True).stdout.strip()
+    prefix = _git("rev-parse", "--show-prefix", text=True).stdout.strip().rstrip("/")
+    here = prefix and subprocess.run(["git", "cat-file", "-e", "%s:%s" % (rev, prefix)],
+                                     cwd=top, capture_output=True).returncode == 0
+    tar = subprocess.run(["git", "archive", "%s:%s" % (rev, prefix) if here else rev, tree],
+                         cwd=top, check=True, capture_output=True).stdout
     subprocess.run(["tar", "-x", "--strip-components", str(strip), "-C", str(dest)], input=tar,
                    check=True)
 
