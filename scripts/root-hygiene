@@ -50,6 +50,13 @@ file of the range tip's tree, root or own, of 64 KiB or more, comments counted, 
 replacement off, GIT_NO_REPLACE_OBJECTS=1 in the environment (commons' scanner inherits it) and
 --no-replace-objects, so no replace ref changes what is read (hq R14).
 
+Git attributes cannot change what a list's file holds (hq R21): in the tree, each tracked
+`.gitattributes` at any depth, and in a range, each one a commit changes, is red where a rule
+sets `working-tree-encoding`, `filter`, `diff` or `ident`, `eol=crlf`, or a `merge` driver
+other than git's built-in ones (`text`, `binary`, `union`); a `[attr]` macro's definition is read
+as a rule, and an attribute unset (`-`) or unspecified (`!`) sets nothing. A row a rule:
+`[<sha>  ]<path>  edit-gates  line <n> '<line>' sets <attribute>, ...`.
+
 Prints the rows outside the allowlist (`<sha>  <path>  <group>  <lines>` in a range), then
 `commits: <n> scanned, <m> with a hit[: <shas>]`, or the tree's `hits outside allowlist: <n>`.
 Exit 0 with no such row, 1 with one, 2 where the scanner or git fails (its stderr passed on).
@@ -83,6 +90,10 @@ SCRATCH_ID = ["-c", "user.name=root-hygiene", "-c", "user.email=scratch",
 GATES = HERE / "root-gates"
 LIST = ".claude/edit-gates"
 GATE_GROUP = "edit-gates"
+ATTRIBUTES = ".gitattributes"
+# hq R21: the attributes that change the bytes a checkout writes, or what git shows of a file
+ATTR_REFUSED = ("working-tree-encoding", "filter", "diff", "ident")
+MERGE_BUILT_IN = ("text", "binary", "union")
 
 
 class Failure(Exception):
@@ -481,6 +492,60 @@ def screen_gates(root, shas, tip):
             rows += [(sha[:12], path, "removes %r" % p) for p in dict.fromkeys(before)
                      if p not in now]
             rows += [(sha[:12], path, g.refusal_note(*b)) for b in g.refusals(text)]
+        for status, path in changed(root, sha, len(parents) > 1):
+            if is_attributes(path) and not status.startswith("D"):   # hq R21
+                rows += [(sha[:12], path, attribute_note(*r))
+                         for r in attribute_rules(list_text(root, sha, path))]
+    return rows
+
+
+def attribute_rules(text):
+    """hq R21: (number, line, attribute) for each rule of a `.gitattributes` text that sets an
+    attribute of ATTR_REFUSED, `eol=crlf`, or a merge driver other than git's built-in ones; a
+    `[attr]` macro's definition is a rule; `-name` and `!name` set nothing."""
+    out = []
+    for n, line in enumerate(text.splitlines(), 1):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith('"'):   # a quoted pattern, its backslash escapes kept whole
+            i, esc = 1, False
+            while i < len(s) and (esc or s[i] != '"'):
+                esc = not esc and s[i] == "\\"
+                i += 1
+            rest = s[i + 1:]
+        else:
+            rest = s.split(None, 1)[1] if len(s.split(None, 1)) > 1 else ""
+        for attr in rest.split():
+            if attr[0] in "-!":
+                continue
+            name, eq, value = attr.partition("=")
+            if (name in ATTR_REFUSED or (name == "merge" and eq and value not in MERGE_BUILT_IN)
+                    or (name == "eol" and value == "crlf")):
+                out.append((n, line, name))
+                break
+    return out
+
+
+def attribute_note(n, line, name):
+    return ("line %d %r sets %s, which can change what a list's file holds or how git shows "
+            "it (hq R21)" % (n, line, name))
+
+
+def is_attributes(path):
+    return path.rsplit("/", 1)[-1] == ATTRIBUTES
+
+
+def tree_gate_rows(root):
+    """The tree's gate rows (path, note): hq R21, each rule of a tracked `.gitattributes` file,
+    read from the working tree, that attribute_rules refuses."""
+    rows = []
+    for item in raw(root, "ls-files", "-z", "--cached", "--", ".").split(b"\0"):
+        path = item.decode("utf-8", "surrogateescape")
+        full = Path(root) / path
+        if item and is_attributes(path) and full.is_file() and not full.is_symlink():
+            text = full.read_bytes().decode("utf-8", "surrogateescape")
+            rows += [(path, attribute_note(*r)) for r in attribute_rules(text)]
     return rows
 
 
@@ -524,8 +589,11 @@ def run_tree(root, prefixes, private, names):
                    lambda path: tree_lines(root, path))
     for r in rows:
         print("%s  %s  %d" % (r["path"], r["group"], r["lines"]))
+    gate_rows = tree_gate_rows(root)
+    for path, note in gate_rows:
+        print("%s  %s  %s" % (path, GATE_GROUP, note))
     print("hits outside allowlist: %d" % sum(r["lines"] for r in rows))
-    return 1 if rows else 0
+    return 1 if rows or gate_rows else 0
 
 
 def main(argv):
