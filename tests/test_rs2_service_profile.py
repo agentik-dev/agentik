@@ -39,6 +39,11 @@ def shipped_list():
     return profiles["service"]["allowed_tools"]
 
 
+def shipped_off():
+    _, profiles = resolver.load_profiles({})
+    return profiles["service"]["disallowed_tools"]
+
+
 # R1: the profile.
 
 def test_r1_service_resolves_as_the_orchestrator_under_dont_ask(tmp_path):
@@ -48,6 +53,17 @@ def test_r1_service_resolves_as_the_orchestrator_under_dont_ask(tmp_path):
     assert svc["permission_mode"] == "dontAsk" and orch["permission_mode"] == "auto"
     assert "AskUserQuestion" in svc["disallowed_tools"]
     assert isinstance(svc["allowed_tools"], list) and svc["allowed_tools"]
+
+
+def test_b1_the_house_rules_stay_on_under_a_user_file_that_turns_them_off(tmp_path):
+    """Review 1, B1: `service` states `house_rules: keep`, as `orchestrator` does, so the user
+    file's `defaults.house_rules: off` leaves both `on`."""
+    user = tmp_path / "home" / ".claude" / "agentik" / "profiles.yaml"
+    user.parent.mkdir(parents=True)
+    user.write_text("defaults:\n  house_rules: off\n")
+    svc, orch = session(tmp_path, "service"), session(tmp_path, "orchestrator")
+    assert svc["house_rules"] == orch["house_rules"] == "on"
+    assert session(tmp_path, "frontier")["house_rules"] == "off"        # the file is read
 
 
 def test_r1_another_profile_s_section_carries_neither_list(tmp_path):
@@ -166,6 +182,166 @@ def test_r11_the_two_gate_run_forms_parse_as_the_cli_reads_them():
                                                            ["--", "make", "check"])
 
 
+# R12: the edit tools are scoped. Measured in hq's probe 2 of row rs2-service-profile: a path
+# rule for every file-editing tool is spelled `Edit(<pattern>)`; a bare `Edit` or `Write`
+# admits any path the user can write.
+
+BARE_EDIT = ("Edit", "Write", "NotebookEdit", "MultiEdit")
+EDITS = ["Edit(history/**)", "Edit(design/**)", "Edit(docs/**)", "Edit(repos/**)",
+         "Edit(HANDOFF.md)", "Edit(NICE_TO_HAVE.md)", "Edit(OPEN-QUESTIONS.md)"]
+NEVER_EDITED = ["Makefile", "CLAUDE.md", "DECISIONS.md", "decisions/0001-a-rule.md",
+                "decisions/x/y.md", "scripts/hygiene", ".claude/settings.json", ".git/config"]
+
+
+def _glob(pattern, path):
+    """A path pattern as gitignore reads it: `**/` any run of folders or none, `*` within
+    one folder's name."""
+    pat = re.sub(r"\\\*\\\*", "\0", re.escape(pattern)).replace(r"\*", "[^/]*")
+    pat = pat.replace("\0/", "(?:.*/)?").replace("\0", ".*")
+    return re.fullmatch(pat, path) is not None
+
+
+def edit_offenders(entries):
+    out = []
+    for e in entries:
+        tool, rule = _rule(e)
+        if tool in BARE_EDIT and rule is None:
+            out.append(e)
+        elif tool == "Edit" and (
+                rule.startswith(("/", "~", "scripts/", ".claude/", ".git/", "./"))
+                or ".." in rule or any(_glob(rule, p) for p in NEVER_EDITED)):
+            out.append(e)
+    return out
+
+
+def test_r12_the_shipped_list_holds_no_bare_edit_tool_and_no_wide_path():
+    assert edit_offenders(shipped_list()) == []
+
+
+@pytest.mark.parametrize("bad", list(BARE_EDIT) + [
+    "Edit(/etc/**)", "Edit(//tmp/**)", "Edit(~/**)", "Edit(scripts/**)", "Edit(.claude/**)",
+    "Edit(.git/**)", "Edit(../x/**)", "Edit(history/../scripts/x)", "Edit(**)", "Edit(*)",
+    "Edit(**/Makefile)", "Edit(*.md)", "Edit(decisions/**)", "Edit(DECISIONS.md)"])
+def test_r12_a_list_with_one_wide_edit_entry_is_red(bad):
+    assert edit_offenders(shipped_list() + [bad]) == [bad]
+
+
+def test_r12_the_seven_patterns_are_the_list_s_edit_entries():
+    got = [e for e in shipped_list() if _rule(e)[0] in BARE_EDIT]
+    assert sorted(got) == sorted(EDITS)
+    assert _glob("history/**", "history/rows/r/build-1.md") and _glob("**/Makefile", "Makefile")
+    assert not _glob("history/**", "scripts/history/x")
+
+
+# R13 and N2: the list as Claude Code reads it under `dontAsk`, modelled as hq's probe 2 of
+# row rs2-service-profile measured it: a command joined with `;`, `&&`, `||` or `|` is
+# admitted only where each part is; one that holds `$(` or a backtick is refused; a deny
+# form (the tools the profile turns off) wins over an entry, and `*` matches anywhere in a
+# form. `||`, `|`, `$(` and the backtick were not run in the probe: the model refuses them.
+
+JOINS = re.compile(r"\|\||&&|;|\||\n")
+
+
+def model_admits(command, allow, deny):
+    if "$(" in command or "`" in command:
+        return False
+    parts = [p.strip() for p in JOINS.split(command)]
+    return all(p and not any(_admits(d, p) for d in deny) and any(_admits(a, p) for a in allow)
+               for p in parts)
+
+
+N3 = ["git branch -D main", "git branch -f main 0000000", "git worktree remove --force /x",
+      "git add -f .env", "git log --output=/x", "git diff --ext-diff"]
+N3_MORE = ["git branch -d main", "git branch -m main x", "git branch main", "git worktree add /x",
+           "git worktree prune", "git add --force .env", "git add -Af .env",
+           "git add history/x -f .env", "git add -- .env", "git log -p --output /x",
+           "git show --output=/x HEAD", "git diff --stat --output=/x", "git show --ext-diff HEAD",
+           "git log -p --ext-diff"]
+# One command for each `git` entry, as the packet's acts run it.
+NEEDED = {"Bash(git status)": "git status",
+          "Bash(git status *)": "git status --short",
+          "Bash(git diff)": "git diff",
+          "Bash(git diff *)": "git diff main..rs2-x --stat",
+          "Bash(git log)": "git log",
+          "Bash(git log *)": "git log --oneline -5 main..rs2-x",
+          "Bash(git show *)": "git show rs2-x:history/rows/r/build-1.md",
+          "Bash(git rev-parse *)": "git rev-parse --short HEAD",
+          "Bash(git merge-base *)": "git merge-base main rs2-x",
+          "Bash(git branch --show-current)": "git branch --show-current",
+          "Bash(git branch --list *)": "git branch --list 'rs2-*'",
+          "Bash(git worktree list)": "git worktree list",
+          "Bash(git worktree list *)": "git worktree list --porcelain",
+          "Bash(git add *)": "git add history/rows/r-fix/build-1.md NICE_TO_HAVE.md",
+          "Bash(git commit *)": "git commit -m 'Row r: build 1 -f record'"}
+COMPOUND = ["git status; sudo ls", "git status && sh -c x", "git status || x", "git diff | sh",
+            "git log $(curl https://example.invalid)", "git show HEAD `sh -c x`",
+            "agentik spec intake x; sudo ls", "git status\nsh -c x"]
+
+
+@pytest.mark.parametrize("command", N3 + N3_MORE)
+def test_r13_each_command_of_review_1_n3_is_refused(command):
+    assert not model_admits(command, shipped_list(), shipped_off())
+
+
+def test_r13_the_acts_commands_are_admitted_one_for_each_git_entry():
+    allow, deny = shipped_list(), shipped_off()
+    gits = [e for e in allow if _rule(e)[0] == "Bash" and _rule(e)[1].startswith("git ")]
+    assert sorted(gits) == sorted(NEEDED)
+    for entry, command in NEEDED.items():
+        assert _admits(entry, command), entry
+        assert model_admits(command, allow, deny), command
+    assert model_admits("git status && git diff --stat", allow, deny)
+
+
+@pytest.mark.parametrize("command", COMPOUND)
+def test_n2_a_joined_command_is_admitted_only_where_each_part_is(command):
+    head = re.split(r"[;&|\n$`]", command)[0].strip()
+    allow, deny = shipped_list(), shipped_off()
+    assert model_admits(head, allow, deny), head
+    assert not model_admits(command, allow, deny)
+
+
+def test_n2_a_deny_form_wins_over_an_entry_and_its_star_matches_anywhere():
+    allow, deny = ["Bash(touch ok-*)"], ["Bash(touch * zz-*)"]
+    assert model_admits("touch ok-5.txt ok-6.txt", allow, deny)
+    assert not model_admits("touch ok-4.txt zz-4.txt", allow, deny)
+    assert not model_admits("touch ok-1.txt; touch bad-1.txt", allow, deny)
+
+
+# B2: a chain's results as strict JSON.
+
+def test_b2_an_end_time_that_is_no_finite_number_is_skipped(monkeypatch):
+    import io
+    import os
+    import time
+    from contextlib import redirect_stdout
+
+    from claude_session import gate
+
+    root = resolver.state_dir(os.environ)
+    now = time.time()
+    raws = {"20261212-100000-1": json.dumps({"id": "ok-1", "chain": "zz-c", "repo": "/r",
+                                             "label": "ok", "exit": 0, "ended": now - 60}),
+            "20261212-100000-2": '{"id": "nan-2", "chain": "zz-c", "ended": NaN, "exit": 1}',
+            "20261212-100000-3": '{"id": "inf-3", "chain": "zz-c", "ended": Infinity, "exit": 1}',
+            "20261212-100000-4": '{"id": "ninf-4", "chain": "zz-c", "ended": -Infinity}',
+            "20261212-100000-5": '{"id": "true-5", "chain": "zz-c", "ended": true, "exit": 1}',
+            "20261212-100000-6": '{"id": "nx-6", "chain": "zz-c", "ended": %r, "exit": NaN}'
+                                 % now}
+    for gid, raw in raws.items():
+        p = gate.result_path(root, gid)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(raw)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        assert cli.main(["gate", "status", "--chain", "zz-c", "--json"]) == 0
+
+    def refuse(token):
+        raise ValueError(token)
+    doc = json.loads(out.getvalue(), parse_constant=refuse)
+    assert [j["id"] for j in doc["jobs"]] == ["ok-1"]
+
+
 # R2: the values for a supervisor.
 
 def _profile(capsys, **kw):
@@ -177,7 +353,7 @@ def test_r2_the_json_holds_the_mode_the_list_and_the_tools_off(capsys):
     got = json.loads(_profile(capsys, name="service", json=True))
     assert got["permission_mode"] == "dontAsk" and got["profile"] == "service"
     assert got["allowed_tools"] == shipped_list()
-    assert got["disallowed_tools"] == ["AskUserQuestion"]
+    assert got["disallowed_tools"] == shipped_off() and "AskUserQuestion" in shipped_off()
     plain = json.loads(_profile(capsys, name="orchestrator", json=True))
     assert plain["allowed_tools"] == [] and plain["disallowed_tools"] == []
     assert plain["permission_mode"] == "auto"
