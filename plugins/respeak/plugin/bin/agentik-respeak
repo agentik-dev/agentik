@@ -1,0 +1,118 @@
+#!/bin/bash
+# agentik-respeak: respeak's command for the agentik suite.
+#
+#   describe --json                  what the tool is, its needs, verbs and reads (JSON)
+#   describe config --json [KEY]     every setting, its value and the file and line that set it (JSON)
+#   doctor [--all] [--json]          scripts/respeak-doctor.sh, reading or JSON
+#   config <verb> ...                scripts/respeak-config.sh with the words after `config`
+#   version | --version | help | --help | -h
+#
+# Exports CLAUDE_PLUGIN_ROOT (its own root for the three reads, a caller's for the scripts) and
+# keeps bytecode under ${XDG_CACHE_HOME:-~/.cache}/agentik/. bash 3.2.
+set -u
+
+self="$0"
+while [ -L "$self" ]; do
+  link="$(readlink "$self")"
+  case "$link" in
+    /*) self="$link" ;;
+    *) self="$(dirname "$self")/$link" ;;
+  esac
+done
+root="$(CDPATH= cd -P "$(dirname "$self")/.." && pwd -P)"
+scripts="$root/scripts"
+if [ -z "${CLAUDE_PLUGIN_ROOT:-}" ]; then
+  CLAUDE_PLUGIN_ROOT="$root"
+  export CLAUDE_PLUGIN_ROOT
+fi
+cache="${XDG_CACHE_HOME:-${HOME:-}/.cache}/agentik"
+PYTHONPYCACHEPREFIX="$cache/pycache"
+export PYTHONPYCACHEPREFIX
+if [ -z "${RESPEAK_CACHE_DIR:-}" ]; then
+  RESPEAK_CACHE_DIR="$cache/respeak"
+  export RESPEAK_CACHE_DIR
+fi
+
+gflags=(); args=(); plain=0; json=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --plain) plain=1; gflags+=("$1"); shift ;;
+    --json) json=1; gflags+=("$1"); shift ;;
+    --color|--no-color|--ascii|--accessible|--no-input) gflags+=("$1"); shift ;;
+    --) shift; while [ $# -gt 0 ]; do args+=("$1"); shift; done ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+
+plug() {
+  # The three reads answer for this plugin: a caller's root naming another plugin is not kept.
+  CLAUDE_PLUGIN_ROOT="$root"
+  export CLAUDE_PLUGIN_ROOT
+  . "$scripts/respeak-python.sh"
+  py="${RESPEAK_PY:-${RESPEAK_PY_STD:-}}"
+  if [ -z "$py" ]; then
+    case "${1:-}" in
+      doctor) schema="agentik.doctor/1" ;;
+      *) if [ "${2:-}" = config ]; then schema="agentik.config/1"; else schema="agentik.describe/1"; fi ;;
+    esac
+    if [ "$json" -eq 1 ]; then
+      printf '{"schema": "%s", "ok": false, "tool": "respeak", "error": {"code": "missing_need", "message": "no python3 found on PATH", "remedy": null}}\n' "$schema"
+    else
+      echo "x agentik-respeak  missing verb or python3; see agentik-respeak --help" >&2
+    fi
+    exit 2
+  fi
+  # -E: no PYTHONPATH folder replaces a stdlib module; the bytecode prefix comes by -X
+  exec "$py" -E -X pycache_prefix="$cache/pycache" "$scripts/respeak-plug.py" "$@"
+}
+
+if [ "$plain" -eq 1 ] && [ "$json" -eq 1 ]; then
+  plug ${gflags[@]+"${gflags[@]}"}
+fi
+
+if [ "${#args[@]}" -eq 0 ]; then
+  plug ${gflags[@]+"${gflags[@]}"}
+fi
+
+verb="${args[0]}"
+rest=(); i=1
+while [ "$i" -lt "${#args[@]}" ]; do
+  rest+=("${args[$i]}")
+  i=$((i + 1))
+done
+
+case "$verb" in
+  --version|version)
+    [ "${#rest[@]}" -eq 0 ] || plug ${gflags[@]+"${gflags[@]}"} "${args[@]}"
+    version="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$root/.claude-plugin/plugin.json" | head -n 1)"
+    echo "agentik-respeak ${version:-unknown}"
+    exit 0 ;;
+  --help|-h|help)
+    [ "${#rest[@]}" -eq 0 ] || plug ${gflags[@]+"${gflags[@]}"} "${args[@]}"
+    cat <<'EOF'
+agentik-respeak: respeak's command for the agentik suite.
+
+  describe --json                 Print what the tool is, what it needs and what it reads, as JSON.
+  describe config --json [KEY]    Print each setting, its value and the file and line that set it.
+  doctor [--all] [--json]         Check the tool and what it needs.
+  config <explain|resolve|gate|validate> ...
+                                  Explain, resolve, gate or validate the layered configuration.
+  version, --version              Print the name and the plugin's version.
+  help, --help, -h                Print this help.
+
+global:
+  --plain  --color  --no-color  --ascii  --accessible  --no-input  --json
+EOF
+    exit 0 ;;
+  describe)
+    plug ${gflags[@]+"${gflags[@]}"} "${args[@]}" ;;
+  doctor)
+    if [ "$json" -eq 1 ]; then
+      plug ${gflags[@]+"${gflags[@]}"} "${args[@]}"
+    fi
+    exec bash "$scripts/respeak-doctor.sh" ${rest[@]+"${rest[@]}"} ${gflags[@]+"${gflags[@]}"} ;;
+  config)
+    exec bash "$scripts/respeak-config.sh" ${rest[@]+"${rest[@]}"} ${gflags[@]+"${gflags[@]}"} ;;
+  *)
+    plug ${gflags[@]+"${gflags[@]}"} "${args[@]}" ;;
+esac

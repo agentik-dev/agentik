@@ -1,0 +1,34 @@
+{
+  "name": "respeak",
+  "displayName": "Respeak",
+  "description": "Explains agent work in plain language: a translator agent and one skill write it up simply (ELI5), bottom line first (BLUF) or in technical detail.",
+  "version": "0.18.1",
+  "license": "MIT",
+  "author": {"name": "Kevin Tegtmeier"},
+  "homepage": "https://github.com/agentik-dev/agentik-respeak",
+  "repository": "https://github.com/agentik-dev/agentik-respeak",
+  "keywords": [
+    "communication",
+    "narrative",
+    "translation",
+    "style",
+    "layered-config",
+    "tone"
+  ],
+  "userConfig": {
+    "default_mode": {
+      "type": "string",
+      "title": "Default narrative mode",
+      "description": "Mode the translator uses when none is specified: eli5, bluf, or technical. Install-time convenience; overridden by ~/.claude/respeak/config.yaml, a project's .claude/respeak/config.yaml, and any folder .respeak.yaml.",
+      "default": "technical"
+    },
+    "tech_level": {
+      "type": "number",
+      "title": "Audience technical depth",
+      "description": "1 = no assumed background ... 5 = the engineer who wrote it. Same precedence as default_mode (config files nearer the target win).",
+      "default": 3,
+      "min": 1,
+      "max": 5
+    }
+  }
+}
