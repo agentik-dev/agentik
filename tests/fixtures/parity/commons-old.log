@@ -1,0 +1,16 @@
+gate demo-1: /tmp/demo/old: python3
+python3 -m unittest discover -s tests
+...
+----------------------------------------------------------------------
+Ran 12 tests in 0.100s
+
+OK (skipped=2)
+scripts/readme-top
+python3 scripts/voice --check
+...
+----------------------------------------------------------------------
+Ran 3 tests in 0.100s
+
+OK
+check: 10 lines in 1 files, 0 error hits, 0 warn hits
+gate demo-1: exit 0 in 9 s

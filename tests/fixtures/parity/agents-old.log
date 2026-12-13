@@ -1,0 +1,26 @@
+=== tests/test-dispatch.sh ===
+test-dispatch: 4 passed, 0 failed
+=== tests/test-rig.sh ===
+== a group of checks ==
+3 passed, 0 failed
+=== tests/test_a.py ===
+...
+----------------------------------------------------------------------
+Ran 5 tests in 0.100s
+
+OK (skipped=1)
+=== tests/test_b.py ===
+...
+----------------------------------------------------------------------
+Ran 2 tests in 0.100s
+
+OK
+=== tests/test-rig.sh (the 3.9 floor) ===
+3 passed, 0 failed
+=== tests/test_a.py (the 3.9 floor) ===
+...
+----------------------------------------------------------------------
+Ran 5 tests in 0.100s
+
+OK (skipped=1)
+gate demo-1: exit 0 in 9 s

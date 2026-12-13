@@ -1,0 +1,11 @@
+...
+----------------------------------------------------------------------
+Ran 8 tests in 0.100s
+
+OK
+== tests/test_a.sh
+4 passed, 0 failed
+== tests/test_b.sh
+2 passed, 0 failed
+respeak-check: 3 passed, 5 skipped, 0 blocked, 0 errors; 1 suggestions in 1 files
+gate demo-1: exit 0 in 9 s

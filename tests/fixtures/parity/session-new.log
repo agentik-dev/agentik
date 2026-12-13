@@ -1,0 +1,24 @@
+gate demo-2: /tmp/demo/worktree: python3
+land-step: check: make check in /tmp/demo/worktree
+/usr/bin/python3 scripts/import --verify
+ok pure session 0123456789ab
+/usr/bin/python3 -m unittest discover -s tests
+........................
+----------------------------------------------------------------------
+Ran 24 tests in 1.000s
+
+OK
+/usr/bin/python3 scripts/check-affected --run
+session
+./.venv/bin/python -m pytest -q -p no:cacheprovider -n 4 tests
+....
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+11 passed, 3 xfailed, 2 warnings, 4 subtests passed in 1.60s
+PATH="/tmp/demo/.venv-floor/bin:$PATH" ./.venv-floor/bin/python -m pytest -q -p no:cacheprovider -n 4 tests
+....
+9 passed, 2 skipped, 3 xfailed, 1 warnings in 1.30s (0:00:01)
+scripts/bounded --wall 60 -- claude plugin test plugin
+ 7 pass
+ 0 fail
+Ran 7 tests across 2 files. [0.10s]
+gate demo-2: exit 0 in 9 s

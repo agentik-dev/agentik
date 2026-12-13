@@ -1,0 +1,13 @@
+gate demo-2: /tmp/demo/worktree: make -C plugins/observer check
+bounded: load rule skipped: gate job demo-2
+/opt/demo/bin/python3 tests/run.py
+...
+----------------------------------------------------------------------
+Ran 9 tests in 0.100s
+
+OK
+bun test
+ 3 pass
+ 0 fail
+Ran 3 tests across 1 file. [0.10s]
+gate demo-2: exit 0 in 9 s
