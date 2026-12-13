@@ -2,6 +2,10 @@
 
 Versions follow `.claude-plugin/plugin.json`. Dates are commit dates.
 
+## 0.18.5 (2026-12-12)
+
+- `/respeak:include` takes a folder below the git top as its root only where that folder's `.claude/respeak/config.yaml` is a regular file, a link to one included. A dangling link, a folder of that name or a link to a folder is no config: the search goes on to the parent, and with none found the root is the git top.
+
 ## 0.18.4 (2026-12-12)
 
 - `respeak-check.sh --help` prints its whole header again, the exit-code paragraph included. It now ends the help at the line before `# bash 3.2 compatible.`, found by that text, not at a fixed line 42.
