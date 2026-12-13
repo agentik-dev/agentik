@@ -45,6 +45,11 @@ def components(root):
         if len(row) != 3:
             raise ValueError("components.tsv: a row needs three fields: %r" % "\t".join(row))
         result.append(tuple(row))
+    for name, prefix, _ in result:
+        for other, oprefix, _ in result:
+            if other != name and (oprefix.rstrip("/") + "/").startswith(prefix.rstrip("/") + "/"):
+                raise ValueError("components.tsv: nested prefixes: %s (%s) holds %s (%s)"
+                                 % (prefix, name, oprefix, other))
     return result
 
 
@@ -77,3 +82,24 @@ def is_ancestor(root, commit, rev="HEAD"):
         return False
     code, _ = git(root, "merge-base", "--is-ancestor", commit, rev, check=False)
     return code == 0
+
+
+def commit_tree(root, commit):
+    """The tree of commit here, or None where the commit is absent."""
+    code, out = git(root, "rev-parse", "--verify", "-q", commit + "^{tree}", check=False)
+    return out if code == 0 and out else None
+
+
+def lock_fault(root, prefix, row):
+    """Why a lock row cannot vouch for prefix, or None where it can: the row exists, names the
+    prefix, its commit is an ancestor of HEAD and its tree is that commit's tree."""
+    if row is None:
+        return "no row in import.lock"
+    lprefix, commit, tree = row
+    if lprefix != prefix:
+        return "import.lock has prefix %s, components.tsv %s" % (lprefix, prefix)
+    if not is_ancestor(root, commit):
+        return "%s is not an ancestor of HEAD" % commit[:12]
+    if commit_tree(root, commit) != tree:
+        return "the locked tree %s is not the tree of %s" % (tree[:12], commit[:12])
+    return None
