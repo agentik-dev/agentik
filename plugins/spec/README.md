@@ -23,8 +23,9 @@ Version 0.4 has the format, its lint, the intake, and the spec store:
 - the page [docs/requirements-1.md](docs/requirements-1.md), which states the format for a product-side reader: the front matter, the sections, a requirement group, how a sentence is read, every rule by name, and a whole example file;
 - `plugin/lib/reqlint.py`, the lint: one file on the standard library alone, which a product's repository may carry, pinned by its SHA-256 in `plugin/lib/reqlint.sha256`;
 - `agentik spec lint <file> [--history <log>] [--proposals <log>] [--json]`, which runs that lint and prints its findings and its exit code byte for byte;
-- `agentik spec intake <file> [--dry-run] [--json]`, which takes a ready revision of `requirements/<key>.md` in: the lint with the file's intake log as history, then the frozen copy `requirements/<key>/<revision>.md` and one line appended to `requirements/<key>/intake.jsonl`, and the delta of each id against the last revision (removed, added, reworded, group changed, held, released or unchanged);
-- `agentik spec status --check [--json]`, which prints one line for each requirements file whose ready revision waits for an intake, writes nothing and exits 0;
+- `agentik spec intake <file> [--dry-run] [--json]`, which takes a ready revision of `requirements/<key>.md` in: the lint with the file's intake log as history, then the frozen copy `requirements/<key>/<revision>.md` and one line appended to `requirements/<key>/intake.jsonl`, and the delta of each id against the last revision (removed, added, reworded, group changed, held, released or unchanged); where `CLAUDE_SESSION_SERVICE` is set it runs only where the setting `spec.accept` is `intake`;
+- `agentik spec status --check [--json]`, which prints one line for each requirements file whose ready revision waits for an intake, writes nothing and exits 0; with `--send CHECKOUT`, under `spec.accept: intake`, it also sends that checkout's service session one session line a revision that asks for the intake;
+- the setting `spec.accept`, `notice` (the default) or `intake`, in the user's `~/.config/agentik/spec/config.yaml` or the repo's `.claude/agentik/config.yaml` under `spec:`, which `agentik spec describe config --json` prints;
 - since 0.11, `agentik spec status [<key>] [--statements FILE]... [--json | --write]`, as the page [docs/spec-status.md](docs/spec-status.md) states it: each sentence and quality's state, the first of ten that applies, its open and closed proposals and `stale`, as JSON, or as `requirements/<key>/STATUS.md` for a reader with no agentik; and `statements --json --proof [--results FILE]...`, each statement's proof in the list;
 - the spec store, as the page [docs/spec-store.md](docs/spec-store.md) states it: `SPEC.md`, the spec records under `spec/` and their log `spec/log.jsonl`, with `agentik spec propose`, which writes a draft spec record and makes the store where there is none; `accept`, which takes drafts in, all or none, in the main working tree after the lint; `reject`; `render [--check]`, which writes `SPEC.md` or checks the store's five invariants; and `statements --json [--all]`, the statements in force as one object;
 - since 0.5, the proof, as the page [docs/spec-proof.md](docs/spec-proof.md) states it: `trace`, which tests cite each statement in force, read against a runner's Cucumber JSON report; `milestone open` and `milestone accept`, a milestone's two lines in the log; and `log`, the store's events;
@@ -52,6 +53,7 @@ The two lines at the top install the plugin, which runs without the terminal com
 | `agentik spec lint <file> [--history <log>] [--proposals <log>] [--json]` | checks a requirements file's form, one line a finding |
 | `agentik spec intake <file> [--dry-run] [--json]` | takes a ready revision in and prints its delta |
 | `agentik spec status --check [--json] [--repo DIR]` | lists the ready revisions that wait for an intake |
+| `agentik spec status --check --send CHECKOUT [--repo DIR]` | under `spec.accept: intake`, sends CHECKOUT one session line a waiting revision, once |
 | `agentik spec status [<key>] [--statements FILE]... [--json \| --write] [--repo DIR]` | gives each id's state; `--write` writes `requirements/<key>/STATUS.md`; `--repo DIR` reads from `DIR` in place of the working folder |
 | `agentik spec propose --title T --area A [--adr N]` | writes a draft spec record; `--renumber N` gives a draft the next number |
 | `agentik spec accept N [N ...] --source S` | accepts drafts into the spec store; `--preview` prints the batch and writes nothing |
@@ -60,6 +62,7 @@ The two lines at the top install the plugin, which runs without the terminal com
 | `agentik spec render [--check]` | writes `SPEC.md`, or checks the store and lists each problem |
 | `agentik spec --version` | prints `agentik-spec` and the version `plugin.json` holds |
 | `agentik spec describe --json` | prints what the suite reads of the tool, one `agentik.describe/1` object |
+| `agentik spec describe config --json [KEY]` | prints the setting `spec.accept`, one `agentik.config/1` object |
 | `agentik spec doctor [--json]` | checks this machine for the tool, one row a check |
 | `agentik spec install-cli [--prefix P]` | places the command on PATH |
 | the skill `convert` | the procedure a session follows to convert one key's newest delta to statements in force, new statements, deferrals and proposals, as the page [docs/spec-convert.md](docs/spec-convert.md) states it |

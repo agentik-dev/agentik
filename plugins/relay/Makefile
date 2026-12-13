@@ -5,6 +5,13 @@ PY := $(shell pyenv which python3 2>/dev/null || command -v python3)
 UNLOCKED := $(MAKE)
 DOCLINT_SHA := 3040666c1e9ad08faf1befe9c2efffaff0660f0464554d240f1d07437a03fcda
 BINDIR ?= $(HOME)/.local/bin
+# The Python side's prefix (rl1-serve R10): install-cli writes $(PREFIX)/bin/agentik-relay-serve.
+PREFIX ?= $(HOME)/.local
+# The Python side's floor and the python3.12 its tests also run under, where one runs (rl1-serve R11).
+FLOOR := /usr/bin/python3
+ifeq ($(origin PY312),undefined)
+PY312 := $(shell for p in "$$(command -v python3.12 2>/dev/null)" "$$(uv python find 3.12 2>/dev/null)"; do [ -n "$$p" ] && "$$p" -c '' >/dev/null 2>&1 && { echo "$$p"; break; }; done)
+endif
 # The plugin's version, the one read of plugin.json (readme-status's), and the
 # stamp build and install give the binary (RV1 R1); a bare go build says unstamped.
 PLUGIN_VERSION := $(shell sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' plugin/.claude-plugin/plugin.json)
@@ -14,12 +21,12 @@ NIGHT := github.com/agentik-dev/agentik-relay/internal/night
 JAVA ?= $(shell test -x /opt/homebrew/opt/openjdk/bin/java && echo /opt/homebrew/opt/openjdk/bin/java || command -v java)
 TLA_JAR = design/tla/.tools/tla2tools.jar
 
-.PHONY: help check check-unlocked test vet fmt lint doclint hygiene descriptions validate binary-version-check build install doctor readme readme-status readme-stamp clean tla tla-tools
+.PHONY: help check check-unlocked test py-test vet fmt lint doclint hygiene descriptions validate binary-version-check build install doctor readme readme-status readme-stamp clean tla tla-tools
 help:
 	@grep -E '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/'
 check:  ## the gate, bounded (conventions §5): one per tree (.check.lock), an 840 s wall, held above load 4 x cores only when the CPU confirms the load
 	$(PY) -B scripts/bounded --lock .check.lock --wall 840 --load 4 -- $(UNLOCKED) check-unlocked
-check-unlocked: test vet fmt doclint hygiene plugin-version-check binary-version-check descriptions validate  ## the gate's body: test, vet, fmt, doclint, hygiene, the binary's stamp, descriptions, validate, README freshness
+check-unlocked: test py-test vet fmt doclint hygiene plugin-version-check binary-version-check descriptions validate  ## the gate's body: test, vet, fmt, doclint, hygiene, the binary's stamp, descriptions, validate, README freshness
 	@if [ ! -f design/readme/source.md ]; then echo "readme: skipped, absent design/readme/source.md"; \
 	elif shasum -c --status design/readme/rendered.sha256; then echo "readme: fresh"; \
 	else echo "readme: stale, run make readme"; exit 2; fi
@@ -28,6 +35,9 @@ test:  ## go test (no network, no quota): every package but internal/night in on
 	pids=; go test -race -timeout 15m $$(go list ./... | grep -v '/internal/night$$') & pids=$$!; \
 	while read -r p; do go test -race -timeout 15m -run "$$p" ./internal/night & pids="$$pids $$!"; done < internal/night/testdata/shards.txt; \
 	rc=0; for p in $$pids; do wait $$p || rc=$$?; done; exit $$rc
+py-test:  ## the Python side's tests (rl1-serve R11) under the floor, then under python3.12 where one runs (each says which ran)
+	$(FLOOR) -B -m unittest discover -s tests/serve
+	@if [ -n "$(PY312)" ]; then echo "py-test: $(PY312)"; "$(PY312)" -B -m unittest discover -s tests/serve; else echo "py-test: no python3.12 runs here; the floor alone ran"; fi
 vet:  ## go vet, then the README's top (GUIDE §10)
 	go vet ./...
 	$(PY) -B scripts/readme-top
@@ -56,12 +66,15 @@ validate:  ## claude plugin validate plugin/ (doclint's plugin rule runs in chec
 	$(PY) -B scripts/bounded --wall 60 -- claude plugin validate plugin/
 build:  ## bin/agentik-relay, stamped with the plugin's version
 	go build -ldflags "$(STAMP)" -o bin/agentik-relay ./cmd/agentik-relay
-install:  ## agentik-relay into BINDIR, relay a link to it (until 2026-12-31), the agentik front door beside it where none or an older one is there (scripts/install-door, DW1R); GOPATH's relay relinked when it exists (agentik-r1 §4.1, D3)
+install:  ## agentik-relay into BINDIR, then the Python side's install-cli into PREFIX behind the clean-tree guard (rl1-serve R10); relay a link to it (until 2026-12-31), the agentik front door beside it where none or an older one is there (scripts/install-door, DW1R); GOPATH's relay relinked when it exists (agentik-r1 §4.1, D3)
 	mkdir -p $(BINDIR)
 	go build -ldflags "$(STAMP)" -o $(BINDIR)/agentik-relay ./cmd/agentik-relay
 	ln -sf agentik-relay $(BINDIR)/relay
 	sh scripts/install-door scripts/agentik $(BINDIR)/agentik
 	g="$$(go env GOPATH)/bin/relay"; if [ -e "$$g" ] || [ -L "$$g" ]; then ln -sf $(BINDIR)/agentik-relay "$$g"; fi
+	@if [ -n "$$(git status --porcelain --ignored=matching -- plugin/lib plugin/bin plugin/.claude-plugin/plugin.json | grep -vE '/(__pycache__/|\.DS_Store)$$|\.pyc$$')" ]; then \
+	  echo "install: plugin/lib, plugin/bin or plugin.json is dirty; commit it first (the Python side installs one committed tree)" >&2; exit 2; fi
+	plugin/bin/agentik-relay-serve install-cli --prefix "$(PREFIX)"
 doctor:  ## claude, git, tmux on PATH
 	go run ./cmd/agentik-relay doctor
 readme-status:  ## rewrite the source's one Status: line (plugin version, today, the Go test count); idempotent

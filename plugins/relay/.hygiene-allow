@@ -127,3 +127,9 @@ SPEC.md: sibling
 spec/*.md: sibling
 # The spec store's log.
 spec/log.jsonl: sibling
+# rl1-serve: the runner core vendored byte for byte (agentik-runner's scripts/vendor) resolves the suite's old
+# public command names; the Python side's config reader reads the old layer paths and section the Go reader
+# reads; its test asserts that nothing is written under the Go relay's state.
+plugin/lib/agentik_runner/launch.py: sibling,renamed
+plugin/lib/relay_serve/config.py: sibling,renamed
+tests/serve/test_serve.py: renamed

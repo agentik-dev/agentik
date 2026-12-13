@@ -1,0 +1,53 @@
+{
+  "name": "agentik",
+  "owner": {
+    "name": "agentik-dev"
+  },
+  "plugins": [
+    {
+      "name": "session",
+      "source": "./plugins/session/plugin",
+      "description": "Profiles for Claude Code sittings: one resolved configuration per session, offered to the plugins that depend on it, and a doctor that checks the setup."
+    },
+    {
+      "name": "relay",
+      "source": "./plugins/relay/plugin",
+      "description": "Resume a stopped sitting with /relay:resume; status, plan, gate, report and doctor over the relay binary, plus the guards: one commit per act, no remote writes."
+    },
+    {
+      "name": "decisions",
+      "source": "./plugins/decisions/plugin",
+      "description": "Keeps a repo's decisions in one DECISIONS.md: show, find and add entries, ask the owner and record answers, and render them into each CLAUDE.md; the file stays in the repo, the plugin holds no data."
+    },
+    {
+      "name": "spec",
+      "source": "./plugins/spec/plugin",
+      "description": "Checks the form of a product requirements file (requirements/1), with a lint that also runs as one file copied into the product's repository."
+    },
+    {
+      "name": "agents",
+      "source": "./plugins/agents/plugin",
+      "description": "See every agent on this computer, run a session's routine subagents on a local model through a loopback router, and write a repo's records from a hand-back."
+    },
+    {
+      "name": "consult",
+      "source": "./plugins/consult/plugin",
+      "description": "Checks the files agents load and keep (CLAUDE.md, AGENTS.md, skills, agent definitions, decision ledgers) with the suite's own checkers, one report a repo; it reads and never edits."
+    },
+    {
+      "name": "observer",
+      "source": "./plugins/observer/plugin",
+      "description": "A lightweight watcher over open Claude Code sessions: what each did, what it waits on, and whether it is stuck. It reads; it never acts on a session."
+    },
+    {
+      "name": "harness",
+      "source": "./plugins/harness/plugin",
+      "description": "Compiles declarative Agentik preferences and project vocabulary into native configurations, hooks, and unattended pacing for Antigravity, Claude Code, and Auggie."
+    },
+    {
+      "name": "respeak",
+      "source": "./plugins/respeak/plugin",
+      "description": "Explains agent work in plain language: a translator agent and one skill write it up simply (ELI5), bottom line first (BLUF) or in technical detail."
+    }
+  ]
+}

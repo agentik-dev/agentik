@@ -14,6 +14,12 @@ the store's reader, gives it to the lint, and closes each open proposal an intak
 or whose ids are all removed: the closes are derived from the intake log alone and appended
 after its own line, so a run cut between the two writes loses nothing, and every later run
 first writes the closes the log owes.
+
+Where `CLAUDE_SESSION_SERVICE` is a non-empty string (a service session, or a child of one), the
+intake runs only where the records holder's setting `spec.accept` is `intake` (module `config`);
+under `notice`, or where a layer's file is there and cannot be read (`config.limit`), it is
+`Held`, exit 1, before anything is written, naming the file. Unset or empty, the setting is not
+read: a person's intake is the person's.
 """
 
 import datetime
@@ -22,6 +28,8 @@ import os
 import re
 
 import reqlint
+
+from . import config
 
 SCHEMA = "agentik.spec.intake/1"
 CLASSES = ("removed", "added", "reworded", "group changed", "held", "released", "unchanged")
@@ -37,6 +45,35 @@ class Refusal(Exception):
     def __init__(self, message, code="usage"):
         Exception.__init__(self, message)
         self.message, self.code = message, code
+
+
+class Held(Refusal):
+    """The intake held by `spec.accept` in a service session: one line, exit 1."""
+
+    exit = 1
+
+
+def service_limit(holder, env):
+    """Nothing where no service session asks or the setting is `intake`; else Held, naming the
+    key and the file that sets it. A value refused is a Refusal, exit 2."""
+    if not env.get(config.SERVICE):
+        return
+    try:
+        value, closed = config.limit(holder, env)
+    except config.BadValue as exc:
+        raise Refusal(exc.message, exc.code)
+    if closed:
+        _, path, line = closed
+        raise Held("%s cannot be read whole from %s%s and %s is set, so a service session "
+                   "takes no revision in; the file is read as `%s:` then `  %s: VALUE`"
+                   % (config.SHOWN, reqlint.shown(path, None),
+                      " (line %d)" % line if line else "", config.SERVICE, config.SECTION,
+                      config.KEY), "held")
+    if value != "intake":
+        raise Held("%s is %s and %s is set, so a service session takes no revision in; "
+                   "`accept: intake` under `%s:` in %s lets it"
+                   % (config.SHOWN, value, config.SERVICE, config.SECTION,
+                      reqlint.shown(config.repo_path(holder), None)), "held")
 
 
 def shown_path(path):
@@ -388,6 +425,7 @@ def run(argv, env):
     date = today(env)
     real = os.path.realpath(path)
     holder = holder_of(os.path.dirname(real))
+    service_limit(holder, env)
     folder = os.path.join(holder, "requirements")
     data, text = read_bytes(path, "requirements file")
     doc = reqlint.parse(text)
@@ -505,6 +543,6 @@ def main(argv, out, err, env=None):
         if "--json" in argv:
             reqlint.write(out, error_object(SCHEMA, exc))
         reqlint.write(err, "intake: %s\n" % exc.message)
-        return 2
+        return getattr(exc, "exit", 2)
     reqlint.write(out, text)
     return code
