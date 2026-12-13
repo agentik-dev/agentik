@@ -14,7 +14,10 @@ the repo's .claude/respeak/config.yaml when git tracks it as a regular file
 root; `scopes:` is not read, since the file is repo-wide), the template
 config/include.md.tmpl. The user, userConfig, ancestor, folder
 and local layers, the session and the environment never reach the file.
-The repo is the git work tree of the current directory.
+The repo is the git work tree of the current directory; its root here, the
+"git root" below, is the nearest folder from the current directory up to
+the git top that holds .claude/respeak/config.yaml, else the git top, so a
+project nested in a larger repo is served from its own folder.
 
 `--out` defaults to .claude/respeak/include.md under the git root; a
 relative PATH is read from the current directory and must resolve inside
@@ -86,6 +89,23 @@ def git_root(cwd):
     if p.returncode != 0 or not top:
         raise Usage("not inside a git work tree: %s" % cwd)
     return os.path.realpath(top)
+
+
+def project_root(cwd):
+    """The root the include serves: the nearest folder from cwd up to the
+    git top that holds .claude/respeak/config.yaml as a regular file (a link
+    is followed; a dangling link or a folder of that name is no config),
+    else the git top. A repo with one project config at its top is served
+    from its top."""
+    top = git_root(cwd)
+    here = os.path.realpath(cwd)
+    if not under(here, top):
+        return top
+    while here != top:
+        if os.path.isfile(os.path.join(here, PROJECT_REL)):
+            return here
+        here = os.path.dirname(here)
+    return top
 
 
 def index_mode(root, rel):
@@ -449,7 +469,7 @@ def main(argv=None):
                        help="output path inside the git root (default %s)" % DEFAULT_OUT)
     args = p.parse_args(argv)
     try:
-        root = git_root(os.getcwd())
+        root = project_root(os.getcwd())
         path, rel = out_path(root, args.out)
         data, short, sources = render(root)
     except Usage as e:
