@@ -32,6 +32,12 @@ check's first line (the bounded wrapper's line, or the component's own first lin
 ends where the next one starts. A new log with no check-affected line, or any log with the root's
 `scripts/import --verify` and no such line, holds no section. A figure the log does not print is
 printed as `-` and counts as 0 in the sums. Go's figure is packages (`ok` lines), not tests.
+
+A log whose first line is the gate's and ends `make -C <prefix> check` or `make check-<name>`
+is one component's check run by itself, on either side: the prefix is that component's in
+`components.tsv` beside `scripts/`. It holds no root block, the whole log is that component's
+section, read as any other (a gate end line closes it, every expected block is there), and any
+other component asked of it is unread.
 """
 
 import argparse
@@ -45,6 +51,9 @@ NAMES = ("commons", "runner", "session", "relay", "decisions", "spec", "agents",
 CHECK_AFFECTED = re.compile(r"(^|\s)scripts/check-affected --run$")
 ROOT_MARK = re.compile(r"(^|\s)scripts/import --verify$")
 GATE_END = re.compile(r"^gate \S+: exit \d+ in \d+ s$")
+SOLO = re.compile(r"^gate \S+: .*\smake (?:-C (\S+) check|check-([\w-]+))$")
+COMPONENTS = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+                          "components.tsv")
 BOUNDED = re.compile(r"(^|\s)scripts/bounded --lock |^bounded: ")
 ZERO_TARGET = [re.compile(p) for p in (
     r"^Ran 0 tests in ", r"collected 0 items", r"(?i)no tests ran", r"\b0 scenarios\b",
@@ -217,9 +226,37 @@ def sections(lines):
     return order, out
 
 
+def prefixes():
+    """Each component's prefix in components.tsv at the repo's top, mapped to its name."""
+    try:
+        with open(COMPONENTS, encoding="utf-8") as fh:
+            rows = [l.split("\t") for l in fh.read().splitlines()]
+    except OSError:
+        return {}
+    return {r[1].rstrip("/"): r[0] for r in rows if len(r) == 3 and re.match(r"[a-z]", r[0])}
+
+
+def solo(lines):
+    """The component whose check alone the log ran (R12): its gate line ends `make -C <prefix>
+    check` or `make check-<name>`; else None. An unknown prefix is named by itself."""
+    m = SOLO.match(lines[0]) if lines else None
+    if not m:
+        return None
+    if m.group(2):
+        return m.group(2)
+    return prefixes().get(m.group(1).rstrip("/"), m.group(1))
+
+
 def section(lines, name, side):
-    """(start, end, why it is open or None) of the component's lines (R6, R8): the whole log of
-    an old repo, or the component's own section of a new repo's log."""
+    """(start, end, why it is open or None) of the component's lines (R6, R8, R12): the whole
+    log of an old repo or of a component's check run by itself, or the component's own section
+    of a new repo's log."""
+    owner = solo(lines)
+    if owner is not None:
+        if owner != name:
+            raise Unread("the log is the check of %s alone, so it holds no section of %s"
+                         % (owner, name))
+        return 0, len(lines), ended(lines, name)
     found = sections(lines)
     if found is None:
         if side == "new" or any(ROOT_MARK.search(l) for l in lines):
