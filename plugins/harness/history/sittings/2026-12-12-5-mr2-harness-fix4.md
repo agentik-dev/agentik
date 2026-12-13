@@ -13,8 +13,8 @@
 - [x] F6: the top from `git rev-parse --show-toplevel`, `GIT_DIR` and `GIT_WORK_TREE` dropped for the call; a path not made yet starts at its nearest existing folder, as the walk did; 3 tests red at the pin (two links, an empty `.git` folder), a fourth guards an exported `GIT_DIR`. One commit with F1 to F5, since both rewrite `find_ledger_top`
 - [x] F7: the band's open-question count at the ledger's folder (`band._count_open_questions` through `find_ledger_top`); 1 test red at the pin, green now. The status bar starts no subprocess (`test_statusline_caches_quota_for_band_and_hooks_without_subprocess`), so it passes the lookup a `top=` from the walk over the resolved path
 - [x] R11: `render --ledger` and `sync_agents_md`'s `ledger_dir=` removed; the Makefile step runs `render --check`; the log line `render: read <file> (agentik-decisions exit <n>)` under default discovery; 3 tests red without the change. Run in `plugins/harness`: `render: read <wt>/plugins/harness/DECISIONS.md (agentik-decisions exit 0)`
-- [ ] R11: the allow row for `c38ce818d`'s two hits
-- [ ] the version, one step above 0.5.3, in its own commit
+- [x] R11: the allow row for `c38ce818d`'s two hits (`.hygiene-allow`, `tests/test_mr2_linked_component.py: email`, with its reason); commons' copy on `main..HEAD` from the component's folder: 21 commits, 0 hits outside the allowlist, exit 0
+- [x] the version, 0.5.4, one step above 0.5.3, in its own commit
 - [ ] the check through the gate, queued once after the last commit
 
 ## Handover
@@ -24,7 +24,7 @@
 - none
 
 ## Next act
-The allow row for `c38ce818d`.
+The check through the gate, after `main` is merged where it moved.
 
 ## Exit
 open
