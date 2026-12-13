@@ -343,6 +343,84 @@ def test_b2_an_end_time_that_is_no_finite_number_is_skipped(monkeypatch):
     assert [j["id"] for j in doc["jobs"]] == ["ok-1"]
 
 
+# Review 2, F1: each job is built only from fields of the expected type.
+
+BAD_FIELDS = [("ended", "1" + "0" * 400), ("ended", "NaN"), ("ended", "Infinity"),
+              ("ended", "-Infinity"), ("ended", "true"), ("ended", '"1765530000"'),
+              ("ended", "[NaN]"), ("ended", "-60"), ("ended", "0"), ("ended", "1e12"),
+              ("label", "NaN"), ("label", "[NaN]"), ("repo", "NaN"), ("repo", "[NaN]"),
+              ("repo", '{"x": Infinity}'), ("id", "NaN"), ("id", "[NaN]"),
+              ("exit", "NaN"), ("exit", "1e400"), ("exit", "0.0"), ("exit", "true"),
+              ("exit", '"0"')]
+
+
+def _chain_json(records, queued=()):
+    """`gate status --chain zz-c --json` over result records given as raw text (and queue
+    entries), parsed with every non-finite constant refused: the call's code and the ids."""
+    import io
+    import os
+    from contextlib import redirect_stdout
+
+    from claude_session import gate
+
+    root = resolver.state_dir(os.environ)
+    for i, raw in enumerate(records, 1):
+        p = gate.result_path(root, f"20261212-100000-{i}")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(raw)
+    for i, raw in enumerate(queued, 1):
+        p = gate._queue(root) / f"20261212-110000-{i}.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(raw % f"20261212-110000-{i}")
+    out = io.StringIO()
+    with redirect_stdout(out):
+        rc = cli.main(["gate", "status", "--chain", "zz-c", "--json"])
+
+    def refuse(token):
+        raise ValueError(token)
+    doc = json.loads(out.getvalue(), parse_constant=refuse)
+    return rc, [j["id"] for j in doc["jobs"]], doc
+
+
+def _result(now, **over):
+    f = {"id": '"bad-2"', "chain": '"zz-c"', "repo": '"/r"', "label": '"l"', "exit": "0",
+         "ended": repr(now - 60)}
+    f.update(over)
+    return "{" + ", ".join(f'"{k}": {v}' for k, v in f.items()) + "}"
+
+
+@pytest.mark.parametrize("field,raw", BAD_FIELDS, ids=lambda v: str(v)[:12])
+def test_f1_a_field_of_another_type_skips_its_job_and_the_ordinary_one_stays(field, raw):
+    import time
+    now = time.time()
+    ok = json.dumps({"id": "ok-1", "chain": "zz-c", "repo": "/r", "label": "ok", "exit": 0,
+                     "ended": now - 60})
+    rc, ids, _ = _chain_json([ok, _result(now, **{field: raw})])
+    assert rc == 0
+    assert ids == ["ok-1"]
+
+
+@pytest.mark.parametrize("raw", ["NaN", "[NaN]", '{"x": Infinity}', "7"])
+def test_f1_a_queued_job_with_a_label_or_repo_of_another_type_is_skipped(raw):
+    ok = '{"id": "%s", "chain": "zz-c", "repo": "/r", "label": "ok"}'
+    rc, ids, _ = _chain_json([], [ok, '{"id": "%%s", "chain": "zz-c", "repo": "/r", "label": %s}'
+                                  % raw, '{"id": "%%s", "chain": "zz-c", "repo": %s}' % raw])
+    assert rc == 0
+    assert ids == ["20261212-110000-1"]
+
+
+def test_f1_a_field_the_record_lacks_stays_null_and_an_integer_end_time_is_kept():
+    import time
+    now = time.time()
+    rc, ids, doc = _chain_json(['{"id": "lean-1", "chain": "zz-c", "ended": %d}' % int(now - 60),
+                                _result(now, id='"full-2"', ended="%d" % int(now - 30))])
+    assert rc == 0
+    assert sorted(ids) == ["full-2", "lean-1"]
+    lean = next(j for j in doc["jobs"] if j["id"] == "lean-1")
+    assert lean == {"id": "lean-1", "repo": None, "label": None, "state": "ended",
+                    "exit": None, "ended": int(now - 60)}
+
+
 # R2: the values for a supervisor.
 
 def _profile(capsys, **kw):

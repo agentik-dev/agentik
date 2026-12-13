@@ -130,6 +130,7 @@ MARKER, CONFIRMED = "respawn.json", "respawn-main.json"     # hooks.MARKER, hook
 SHOWN = "gate-shown.json"           # a closed sitting's chain lines already shown, by id
 OLD_LINE = 86400.0                  # a chain line older than this is set aside (nw2 R2)
 LABEL_MOST = 48                     # a chain line's label, in bytes (nw2 R3)
+END_MOST = 10 ** 12                 # an end time at or above this is no time (rs2 review 2, F1)
 CHAIN_KEYS = ("chain", "label")     # a chain's result's keys after RESULT_KEYS
 MEASURE_KEYS = ("waited", "cpu_seconds", "tree", "peak_mb", "cpu", "mem_mb")    # hw1 W2, hw6 R6
 FAIL_MOST = 80                      # a red line's failing text, in bytes (hw1 W5)
@@ -860,28 +861,54 @@ def chain_status_lines(root, name: str, now, alive=_alive) -> list[str]:
     return out
 
 
+def _a_text(v) -> bool:
+    """A job's `id`, `repo` or `label` as R10's JSON takes it: a string, or none, the record
+    lacking it (review 2, F1)."""
+    return v is None or isinstance(v, str)
+
+
+def _an_exit(v) -> bool:
+    """A job's exit code as R10's JSON takes it: an integer and no bool, or none (F1)."""
+    return v is None or (isinstance(v, int) and not isinstance(v, bool))
+
+
+def _an_end_time(v) -> bool:
+    """A job's end time as R10's JSON takes it: an integer or a finite float, no bool,
+    above 0 and below END_MOST. The type is read before any call that can raise (F1)."""
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, float):
+        return math.isfinite(v) and 0 < v < END_MOST
+    return isinstance(v, int) and 0 < v < END_MOST
+
+
 def chain_status(root, name: str, now, alive=_alive) -> dict:
     """rs2-service-profile R10, `gate status --chain <name> --json`: the chain's open jobs and
     its results of the last 24 hours, as `chain_status_lines` reads them, one object. Each job
     has its id, repo, label and state (`running`, `queued` or `ended`); an ended one its exit
-    code and the time it ended. Reads only. A result whose end time is no finite number, or
-    is a bool, is skipped as a cut-short one is, so the object is strict JSON."""
+    code and the time it ended. Reads only. Review 2, F1: a job is built only from fields of
+    the expected type (`_a_text`, `_an_exit`, `_an_end_time`); one with a field of another
+    type is skipped as a cut-short result is, so no value of a record reaches the printer
+    that is no strict JSON."""
     running = set(_running_ids(root, alive))
-    jobs = [{"id": e.get("id"), "repo": e.get("repo"), "label": e.get("label"),
-             "state": "running" if e.get("id") in running else "queued"}
-            for e in open_jobs(root, name)]
+    jobs = []
+    for e in open_jobs(root, name):
+        gid, repo, label = e.get("id"), e.get("repo"), e.get("label")
+        if _a_text(gid) and _a_text(repo) and _a_text(label):
+            jobs.append({"id": gid, "repo": repo, "label": label,
+                         "state": "running" if gid in running else "queued"})
     for n in _result_names(root):
         r = _load(result_path(root, n))
         if r is None or r.get("chain") != name:
             continue
-        ended = r.get("ended")             # review 1, B2: a finite number, never a bool
-        if (isinstance(ended, bool) or not isinstance(ended, (int, float))
-                or not math.isfinite(ended) or ended < now - OLD_LINE):
+        gid, repo, label = r.get("id"), r.get("repo"), r.get("label")
+        code, ended = r.get("exit"), r.get("ended")
+        if not (_a_text(gid) and _a_text(repo) and _a_text(label) and _an_exit(code)
+                and _an_end_time(ended)) or ended < now - OLD_LINE:
             continue
-        jobs.append({"id": r.get("id"), "repo": r.get("repo"), "label": r.get("label"),
-                     "state": "ended", "exit": r.get("exit"), "ended": ended})
-    return {"chain": name, "jobs": [j for j in jobs if not any(
-        isinstance(v, float) and not math.isfinite(v) for v in j.values())]}
+        jobs.append({"id": gid, "repo": repo, "label": label,
+                     "state": "ended", "exit": code, "ended": ended})
+    return {"chain": name, "jobs": jobs}
 
 
 def withheld(name, value=None) -> bool:
