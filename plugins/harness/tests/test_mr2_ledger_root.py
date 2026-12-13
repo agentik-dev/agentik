@@ -154,13 +154,12 @@ class LedgerRootTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("render: %s is stale" % os.path.join(self.comp, "AGENTS.md"), out.getvalue())
 
-    def test_render_check_reads_a_named_ledger_and_says_so(self):
-        """The Makefile's ledger step: a named file, read where no lookup would find it."""
+    def test_render_check_names_the_ledger_it_found(self):
+        """The Makefile's ledger step, with no flag: its log line names the file it read."""
         self.stub_decisions()
-        os.remove(os.path.join(self.top, ".claude-plugin", "marketplace.json"))
-        sync_agents_md(self.comp, ledger_dir=self.comp)
+        sync_agents_md(self.comp)
         out, err = io.StringIO(), io.StringIO()
-        rc = self.run_in(self.comp, ["render", "--check", "--ledger", "DECISIONS.md"], out, err)
+        rc = self.run_in(self.comp, ["render", "--check"], out, err)
         ledger = os.path.join(self.comp, "DECISIONS.md")
         self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
         self.assertEqual(self.calls(), ["render --ledger %s --check" % ledger])
@@ -168,18 +167,23 @@ class LedgerRootTest(unittest.TestCase):
         self.assertIn("render: %s is fresh" % os.path.join(self.comp, "AGENTS.md"), out.getvalue())
         self.assertFalse(os.path.exists(os.path.join(self.top, "AGENTS.md")))
 
-    def test_render_check_refuses_a_named_ledger_that_is_absent(self):
+    def test_render_takes_no_ledger_flag(self):
+        """hq ruling R11: `render` finds its ledger by the lookup alone."""
+        self.stub_decisions()
         out, err = io.StringIO(), io.StringIO()
-        rc = self.run_in(self.top, ["render", "--check", "--ledger", "DECISIONS.md"], out, err)
-        self.assertEqual(rc, 2)
-        self.assertIn("render: no ledger at %s" % os.path.join(self.top, "DECISIONS.md"), err.getvalue())
+        rc = self.run_in(self.comp, ["render", "--check", "--ledger", "DECISIONS.md"], out, err)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("--ledger", out.getvalue() + err.getvalue())
+        self.assertEqual(self.calls(), [])
 
-    def test_the_makefile_ledger_step_names_its_file(self):
+    def test_the_makefile_ledger_step_runs_with_no_flag(self):
         here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(here, "Makefile"), encoding="utf-8") as fh:
             text = fh.read()
         step = text.split("\ndecisions:\n", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("render --check --ledger DECISIONS.md", step)
+        self.assertIn("render --check", step)
+        self.assertNotIn("--ledger", step)
+        self.assertNotIn("--repo", step)
 
     def test_ask_reads_the_component_questions(self):
         self.write(

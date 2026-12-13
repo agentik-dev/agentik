@@ -235,8 +235,6 @@ def build_parser():
 
     p_render = subs.add_parser("render", help=HARNESS_ONLY_SUMMARIES["render"])
     p_render.add_argument("--repo", default=None)
-    p_render.add_argument("--ledger", default=None, metavar="FILE",
-                          help="the ledger to read, taken as named, never looked up")
     p_render.add_argument("--check", action="store_true")
     p_render.add_argument("--agents-md", action="store_true", default=True)
 
