@@ -44,7 +44,10 @@ too, an addition or not: `<sha>  <path>  edit-gates  line <n> '<line>' holds U+<
 list's lines are split as str.splitlines() splits them. main is the branch, read as
 `refs/heads/main` (hq R8): with no such branch, or a list its tree names and git cannot read,
 the screen exits 2, but at a repository's first commit, refs/heads/main with no parent; a shallow
-repository and one holding a graft file are exit 2 before any scan, each named (hq R13). A list
+repository and one holding a graft file are exit 2 before any scan, each named (hq R13). So is a
+repository whose own attribute file (`info/attributes`, where `git rev-parse --git-path` puts
+it), which ranks above every tracked `.gitattributes`, holds a line that is neither blank nor a
+`#` comment, in the tree scan and in a range (hq R34). A list
 file of the range tip's tree, root or own, of 64 KiB or more, comments counted, is red (hq R15):
 `main..<tip>  <path>  edit-gates  the list is <n> bytes, ...`. Every git call runs with
 replacement off, GIT_NO_REPLACE_OBJECTS=1 in the environment (commons' scanner inherits it) and
@@ -146,6 +149,31 @@ class Failure(Exception):
 def usage():
     sys.stderr.write("usage: root-hygiene [--require-private] [--range RANGE]\n")
     return 2
+
+
+def info_attributes_refusal(root):
+    """hq R34 (review 6's N1): a Failure naming the repository's own attribute file where it
+    holds a line that is neither blank nor a `#` comment, as git's attribute reader splits a
+    line (blanks are space, tab, carriage return and newline), else None: that file ranks above
+    every tracked `.gitattributes`, so a rule in it can hide an attribute set on a list from the
+    check-attr reads. A file that cannot be read is refused too."""
+    path = git(root, "rev-parse", "--path-format=absolute", "--git-path", "info/attributes")[1]
+    if not path or not os.path.lexists(path):
+        return None
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as exc:
+        raise Failure("the repository's own attribute file, %s, cannot be read (%s), and a rule "
+                      "in it would rank above every tracked .gitattributes (hq R34): remove it"
+                      % (path, exc.strerror))
+    if any(line.lstrip(b" \t\r\n") and not line.lstrip(b" \t\r\n").startswith(b"#")
+           for line in data.split(b"\n")):
+        raise Failure("the repository's own attribute file, %s, holds a rule, which ranks above "
+                      "every tracked .gitattributes and can hide an attribute set on a list from "
+                      "this screen (hq R34): remove it, or leave in it only blank lines and "
+                      "comments" % path)
+    return None
 
 
 def git(cwd, *args, check=True):
@@ -784,6 +812,7 @@ def main(argv):
     gates().isolate()   # hq R14: replacement off for every git call, the scanner's too
     try:
         root = top()
+        info_attributes_refusal(root)   # hq R34: before any scan, the tree's and a range's
         comps = components(root)
         prefixes = [p.rstrip("/") + "/" for _, p, _ in comps]
         names = Names(name for name, _, _ in comps)
