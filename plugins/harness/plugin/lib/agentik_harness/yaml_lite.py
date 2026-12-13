@@ -16,6 +16,7 @@ __all__ = [
     "deep_merge",
     "dump_yaml",
     "find_git_top",
+    "find_ledger_top",
     "is_ignored_workspace_path",
     "load_merged_preferences",
     "load_yaml_file",
@@ -351,6 +352,26 @@ def find_git_top(start):
         parent = os.path.dirname(cur)
         if parent == cur:
             return None
+        cur = parent
+
+
+def find_ledger_top(start, marker="DECISIONS.md"):
+    """The folder of the repo a ledger serves: the nearest ancestor of `start` holding
+    `marker`, searched up to and including the git top, else the git top; None outside git."""
+    top = find_git_top(start)
+    if top is None:
+        return None
+    cur = os.path.abspath(start)
+    if os.path.isfile(cur):
+        cur = os.path.dirname(cur)
+    while True:
+        if os.path.isfile(os.path.join(cur, marker)):
+            return cur
+        if cur == top:
+            return top
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return top
         cur = parent
 
 

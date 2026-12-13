@@ -8,7 +8,7 @@ from agentik_term import term
 from .agy_assets import auggie_command_files, auggie_rules_markdown, render_agy_plugin_files
 from .decisions_bridge import sync_agents_md
 from .term_io import refuse, term_from_args
-from .yaml_lite import find_git_top, load_merged_preferences
+from .yaml_lite import find_git_top, find_ledger_top, load_merged_preferences
 
 __all__ = [
     "cmd_sync",
@@ -223,12 +223,12 @@ def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=Non
             st = _write_if_changed(dst, content, dry_run=dry_run)
             actions.append({"host": "agy", "target": dst, "status": st})
         for r in repos:
-            top = find_git_top(r) or r
-            if os.path.isfile(os.path.join(top, "DECISIONS.md")):
-                res = sync_agents_md(top, dry_run=dry_run)
+            ltop = find_ledger_top(r) or r
+            if os.path.isfile(os.path.join(ltop, "DECISIONS.md")):
+                res = sync_agents_md(ltop, dry_run=dry_run)
                 actions.append({
                     "host": "agy",
-                    "target": res.get("path", os.path.join(top, "AGENTS.md")),
+                    "target": res.get("path", os.path.join(ltop, "AGENTS.md")),
                     "status": res.get("status", "skipped"),
                 })
 
@@ -247,11 +247,12 @@ def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=Non
                 cdst = os.path.join(top, ".augment", "commands", name)
                 cst = _write_if_changed(cdst, text, dry_run=dry_run)
                 actions.append({"host": "auggie", "target": cdst, "status": cst})
-            if os.path.isfile(os.path.join(top, "DECISIONS.md")):
-                res = sync_agents_md(top, dry_run=dry_run)
+            ltop = find_ledger_top(r) or r
+            if os.path.isfile(os.path.join(ltop, "DECISIONS.md")):
+                res = sync_agents_md(ltop, dry_run=dry_run)
                 actions.append({
                     "host": "auggie",
-                    "target": res.get("path", os.path.join(top, "AGENTS.md")),
+                    "target": res.get("path", os.path.join(ltop, "AGENTS.md")),
                     "status": res.get("status", "skipped"),
                 })
 
