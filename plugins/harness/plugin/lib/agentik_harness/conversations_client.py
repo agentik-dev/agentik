@@ -1,0 +1,852 @@
+"""Antigravity `ConversationService` client, session spawn, charter respawn, and unified status."""
+
+import http.client
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+from .band import (
+    is_interactive_wrapper,
+    patch_meter,
+    read_meter,
+    session_dir,
+    state_dir,
+    valid_conversation_id,
+)
+from .yaml_lite import find_git_top, is_ignored_workspace_path
+
+__all__ = [
+    "HANDOVER_HEADINGS",
+    "HANDOVER_MAX_BYTES",
+    "RESPAWN_MODES",
+    "build_handover_prompt",
+    "build_respawn_prompt",
+    "call_conversation_service",
+    "cmd_respawn",
+    "cmd_spawn",
+    "cmd_status",
+    "collect_agy_status",
+    "create_respawn_conversation",
+    "create_spawned_conversation",
+    "ephemeral_handover_path",
+    "infer_project_and_env",
+    "list_conversations",
+    "resolve_respawn_mode",
+    "validate_handover",
+]
+
+HANDOVER_HEADINGS = ("## Goal", "## Completed", "## Working tree and branches", "## Next act")
+DONE_NEXT_ACT_PREFIXES = ("no pending work", "none", "nothing pending")
+
+
+def _next_act_is_done(path):
+    """True when `path`'s `## Next act` body starts with a no-pending-work marker."""
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return False
+    in_next = False
+    body_lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not in_next:
+            if re.match(r"^##\s+Next act\s*$", stripped, re.IGNORECASE):
+                in_next = True
+            continue
+        if re.match(r"^#{1,6}\s+", stripped):
+            break
+        body_lines.append(line)
+    body = "\n".join(body_lines).strip().lower()
+    if not body:
+        return False
+    return any(
+        body == prefix or (body.startswith(prefix) and not body[len(prefix)].isalnum())
+        for prefix in DONE_NEXT_ACT_PREFIXES
+    )
+HANDOVER_MAX_BYTES = 4096
+RESPAWN_MODES = ("interactive", "unattended")
+_CHARTER_MODE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?\**\s*mode\s*\**\s*:\s*\**\s*`?(interactive|unattended)\b",
+    re.I | re.M,
+)
+
+
+def _exc_text(exc):
+    """An exception's message, or its class name where the message says nothing (`''`)."""
+    text = str(exc)
+    if text.strip() in ("", "''", '""'):
+        return type(exc).__name__
+    return text
+
+
+def call_conversation_service(method, payload, env=None, timeout=10):
+    """POST `payload` to `http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/<method>`."""
+    env = os.environ if env is None else env
+    addr = env.get("ANTIGRAVITY_LS_ADDRESS")
+    csrf = env.get("ANTIGRAVITY_CSRF_TOKEN")
+    if not addr or not csrf:
+        return None, "ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN is unset"
+    url = "http://%s/product.v1.ConversationService/%s" % (addr, method)
+    data = json.dumps(payload).encode("utf-8")
+    try:
+        # row hw2 n16: built inside the `try`, so a malformed address (`[::1`) is a reason
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": csrf,
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return (json.loads(raw) if raw.strip() else {}), None
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:300]
+        except (OSError, ValueError, http.client.HTTPException):
+            body = ""  # an unreadable error body is still the HTTP failure, never a traceback
+        return None, "HTTP %d: %s" % (exc.code, body)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        return None, _exc_text(exc)
+
+
+def list_conversations(page_size=20, env=None, timeout=10):
+    return call_conversation_service(
+        "ListConversations",
+        {"pageSize": int(page_size), "includeArchived": False},
+        env=env,
+        timeout=timeout,
+    )
+
+
+def build_respawn_prompt(charter_path, state_path=None):
+    """Autonomous `Next act` prompt for a chartered unattended successor."""
+    cpath = os.path.abspath(charter_path)
+    parts = [
+        "Resume the unattended Agentik sitting from its charter without compacting prior context.",
+        "1. Read the sitting charter at `%s` (`Done-ness`, `Handover`, `Waits on the owner`, `Next act`)." % cpath,
+    ]
+    if state_path:
+        parts.append("%d. Read the structured handover state at `%s`." % (
+            len(parts), os.path.abspath(state_path)))
+    parts.append(
+        "%d. Check `agentik harness band` and `DECISIONS.md` / `AGENTS.md`, then execute `Next act`."
+        % len(parts)
+    )
+    return "\n".join(parts)
+
+
+def build_handover_prompt(mode, charter_path=None, handover_path=None, state_path=None,
+                          predecessor_cid=None):
+    """Successor prompt: orient-and-park (`interactive`) or autonomous `Next act` (`unattended`)."""
+    source = os.path.abspath(charter_path or handover_path or ".")
+    pred = str(predecessor_cid or "")
+    if mode == "interactive":
+        extra = ""
+        if state_path:
+            extra = " and the structured state at `%s`" % os.path.abspath(state_path)
+        return (
+            "Read the predecessor handover at `%s`%s and workspace `AGENTS.md`, run "
+            "`agentik harness band`, reply with a concise 3-line readiness summary "
+            "(`Loaded from %s`, current branch/status, next queued step), and stop immediately "
+            "waiting for the owner's instruction. Make zero file edits and start zero helpers."
+            % (source, extra, pred[:8] or "predecessor")
+        )
+    if charter_path:
+        text = build_respawn_prompt(charter_path, state_path=state_path)
+    else:
+        parts = [
+            "Resume the unattended Agentik work from the predecessor handover without compacting prior context.",
+            "1. Read the handover at `%s` (`Goal`, `Completed`, `Working tree and branches`, `Next act`)."
+            % source,
+        ]
+        if state_path:
+            parts.append("%d. Read the structured handover state at `%s`." % (
+                len(parts), os.path.abspath(state_path)))
+        parts.append(
+            "%d. Check `agentik harness band` and `DECISIONS.md` / `AGENTS.md`, then execute `Next act`."
+            % len(parts)
+        )
+        text = "\n".join(parts)
+    if pred:
+        text += "\nPredecessor conversation: `%s` (handed over; do not resume it)." % pred
+    return text
+
+
+def ephemeral_handover_path(conversation_id, env=None):
+    """Out-of-tree handover file: `$XDG_STATE_HOME/agentik-harness/sessions/<cid>/handover.md`."""
+    return os.path.join(session_dir(conversation_id, env), "handover.md")
+
+
+def validate_handover(path):
+    """Return a list of soft warnings for a handover file (size, missing headings)."""
+    warnings = []
+    try:
+        size = os.path.getsize(path)
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read(65536)
+    except OSError as exc:
+        return ["handover unreadable: %s" % exc]
+    if size > HANDOVER_MAX_BYTES:
+        warnings.append("handover is %d B, above the %d B bound" % (size, HANDOVER_MAX_BYTES))
+    lines = {ln.strip() for ln in text.splitlines()}
+    missing = [h for h in HANDOVER_HEADINGS if h not in lines]
+    if missing:
+        warnings.append("handover lacks heading(s): %s" % ", ".join(missing))
+    return warnings
+
+
+def _charter_declared_mode(charter_path):
+    try:
+        with open(charter_path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read(8192)
+    except OSError:
+        return None
+    m = _CHARTER_MODE_RE.search(text)
+    return m.group(1).lower() if m else None
+
+
+def resolve_respawn_mode(explicit=None, charter_path=None, env=None, meter=None):
+    """Resolve `(mode, source)`: flag > `$AGENTIK_SESSION_MODE` > meter > charter > default.
+
+    A charter without a declared `Mode:` keeps the pre-0.2.3 autonomous behavior
+    (`unattended`); out-of-tree handovers default to `interactive` (orient-and-park).
+    """
+    env = os.environ if env is None else env
+    if explicit in RESPAWN_MODES:
+        return explicit, "flag"
+    env_mode = str(env.get("AGENTIK_SESSION_MODE") or "").strip().lower()
+    if env_mode in RESPAWN_MODES:
+        return env_mode, "env"
+    meter_mode = str((meter or {}).get("session_mode") or "").strip().lower()
+    if meter_mode in RESPAWN_MODES:
+        return meter_mode, "meter"
+    if charter_path:
+        declared = _charter_declared_mode(charter_path)
+        if declared:
+            return declared, "charter"
+        return "unattended", "charter-default"
+    return "interactive", "default"
+
+
+def infer_project_and_env(env=None, project_id=None, environment_id=None, dry_run=False):
+    """Resolve `(projectId, environmentId)` from args, env vars, or `GetConversation`."""
+    env = os.environ if env is None else env
+    pid = project_id or env.get("ANTIGRAVITY_PROJECT_ID") or None
+    eid = environment_id or env.get("ANTIGRAVITY_ENVIRONMENT_ID") or None
+    if not pid and not dry_run:
+        cid = env.get("ANTIGRAVITY_CONVERSATION_ID")
+        if cid:
+            cur, err = call_conversation_service(
+                "GetConversation", {"conversationId": cid}, env=env
+            )
+            if not err and isinstance(cur, dict):
+                meta = cur.get("metadata")
+                meta = meta if isinstance(meta, dict) else {}  # row hw2 n15: a shape, not a crash
+                pid = meta.get("projectId") or None
+                if not eid:
+                    eid = meta.get("environmentId") or None
+    return pid, eid
+
+
+def create_spawned_conversation(prompt_text=None, title=None, model="pro",
+                                project_id=None, environment_id=None, tags=None,
+                                dry_run=False, env=None):
+    env = os.environ if env is None else env
+    body = {
+        "model": model or "pro",
+        "tags": list(tags) if tags else ["agentik"],
+    }
+    if title:
+        body["title"] = title
+    if prompt_text:
+        body["prompt"] = [{"text": prompt_text}]
+    pid, eid = infer_project_and_env(
+        env=env, project_id=project_id, environment_id=environment_id, dry_run=dry_run
+    )
+    if pid:
+        body["projectId"] = pid
+        if eid:
+            body["environmentId"] = eid
+    if dry_run:
+        return {"dry_run": True, "request": body}, None
+    return call_conversation_service("CreateConversation", body, env=env)
+
+
+def create_respawn_conversation(charter_path, state_path=None, title=None, model="pro",
+                                project_id=None, environment_id=None, dry_run=False, env=None):
+    env = os.environ if env is None else env
+    prompt_text = build_respawn_prompt(charter_path, state_path=state_path)
+    return create_spawned_conversation(
+        prompt_text=prompt_text,
+        title=title or ("Sitting respawn: %s" % os.path.basename(charter_path)),
+        model=model or "pro",
+        project_id=project_id,
+        environment_id=environment_id,
+        tags=["agentik", "respawn"],
+        dry_run=dry_run,
+        env=env,
+    )
+
+
+def _local_agy_sessions(env=None):
+    sdir = os.path.join(state_dir(env), "sessions")
+    if not os.path.isdir(sdir):
+        return []
+    rows = []
+    try:
+        for cid in sorted(os.listdir(sdir)):
+            mpath = os.path.join(sdir, cid, "meter.json")
+            if not os.path.isfile(mpath):
+                continue
+            try:
+                with open(mpath, encoding="utf-8") as fh:
+                    rows.append(json.load(fh))
+            except (OSError, ValueError):
+                continue
+    except OSError:
+        return []
+    return rows
+
+
+def collect_agy_status(env=None, procs=None, uid=None):
+    """Return Antigravity metered sessions, live agy process PIDs, and ConversationService list."""
+    env = os.environ if env is None else env
+    agy_meters = _local_agy_sessions(env)
+    live_convs, conv_err = list_conversations(page_size=20, env=env, timeout=0.5)
+    live_pids = []
+    if procs is not None:
+        uid = os.getuid() if uid is None else uid
+        for pid, p_uid, words in procs:
+            if p_uid != uid or not words:
+                continue
+            for w in words[:4]:
+                base = os.path.basename(w)
+                if base == "agy":
+                    live_pids.append(pid)
+                    break
+    return {
+        "metered_sessions": agy_meters,
+        "live_pids": live_pids,
+        "live_conversations": (live_convs or {}).get("conversations", []) if live_convs else [],
+        "live_note": conv_err,
+    }
+
+
+def _claude_observer_status(env=None):
+    env = os.environ if env is None else env
+    obs_bin = shutil.which("agentik-observer", path=env.get("PATH"))
+    if not obs_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [obs_bin, "status", "--json"],
+            env=dict(env),
+            capture_output=True,
+            text=True,
+            timeout=6,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return json.loads(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+    return None
+
+
+def _create_answer_problem(res):
+    """The reason a `CreateConversation` answer of `200` has the wrong shape, else None."""
+    if res is not None and not isinstance(res, dict):
+        return "CreateConversation returned an unexpected answer (a JSON %s)" % type(res).__name__
+    conversation = res.get("conversation") if isinstance(res, dict) else None
+    if conversation is not None and not isinstance(conversation, dict):
+        return "CreateConversation returned an unexpected answer (conversation is a JSON %s)" % (
+            type(conversation).__name__)
+    return None
+
+
+def cmd_spawn(args, out, err):
+    sources = [
+        bool(args.prompt is not None),
+        bool(args.prompt_file is not None),
+        bool(args.prompt_words),
+    ]
+    if sum(sources) > 1:
+        err.write("spawn: pass at most one of PROMPT, --prompt, or --prompt-file\n")
+        return 2
+    prompt_text = None
+    if args.prompt is not None:
+        prompt_text = args.prompt
+    elif args.prompt_file is not None:
+        if args.prompt_file == "-":
+            prompt_text = sys.stdin.read()
+        else:
+            if not os.path.isfile(args.prompt_file):
+                err.write("spawn: prompt file %s does not exist\n" % args.prompt_file)
+                return 2
+            with open(args.prompt_file, encoding="utf-8") as fh:
+                prompt_text = fh.read()
+    elif args.prompt_words:
+        prompt_text = " ".join(args.prompt_words)
+
+    res, failure = create_spawned_conversation(
+        prompt_text=prompt_text,
+        title=args.title,
+        model=args.model,
+        project_id=args.project_id,
+        environment_id=args.environment_id,
+        tags=args.tags,
+        dry_run=args.dry_run,
+    )
+    if not failure and not args.dry_run:
+        failure = _create_answer_problem(res)  # row hw2 n15: a reason, as respawn gives
+    if failure:
+        err.write("spawn: %s\n" % failure)
+        return 2
+    if args.json or args.dry_run:
+        out.write(json.dumps(res, indent=2) + "\n")
+    else:
+        conv = (res or {}).get("conversation") or {}
+        cid = conv.get("id", "unknown")
+        notes = conv.get("annotations")
+        ctitle = (notes if isinstance(notes, dict) else {}).get("title") or args.title or ""
+        out.write("spawn: started conversation %s (%s)\n" % (cid, ctitle))
+        out.write("attach: agy -r %s\n" % cid)
+        out.write("link: conversation://%s\n" % cid)
+    return 0
+
+
+def _respawn_repo(args, meter, env, charter=None):
+    if getattr(args, "repo", None):
+        explicit = os.path.abspath(args.repo)
+        return find_git_top(explicit) or explicit
+    if charter:
+        ctop = find_git_top(charter)
+        if ctop and not is_ignored_workspace_path(ctop, env):
+            return ctop
+    ws = (meter or {}).get("workspace")
+    if ws and os.path.isdir(ws) and not is_ignored_workspace_path(ws, env):
+        return find_git_top(ws) or ws
+    cwd = env.get("PWD") if env.get("PWD") and os.path.isdir(env.get("PWD")) else os.getcwd()
+    if cwd and not is_ignored_workspace_path(cwd, env):
+        top = find_git_top(cwd)
+        if top and not is_ignored_workspace_path(top, env):
+            return top
+        return cwd
+    if charter:
+        return os.path.dirname(os.path.abspath(charter))
+    return "."
+
+
+def agy_resume_line(cid, initial_prompt=None):
+    """`agy -r <cid>`, with `-i <prompt>` for an interactive successor not yet started."""
+    cmd = "agy -r %s" % cid
+    if initial_prompt:
+        cmd += " -i %s" % shlex.quote(initial_prompt)
+    return cmd
+
+
+def attach_command(repo, cid, initial_prompt=None):
+    """The paste line: respawn's stdout and JSON, the Stop step and the banner all use it."""
+    return "cd %s && %s" % (shlex.quote(repo), agy_resume_line(cid, initial_prompt))
+
+
+_attach_command = attach_command
+
+
+def successor_attach_command(repo, succ, env=None):
+    """The paste line for a recorded successor, from its meter.
+
+    It carries `-i <initial_prompt>` until the wrapper has started the successor with it
+    (`initial_prompt_consumed`). The refusal, the Stop step, both banners and the wrapper's
+    own refusal all print this line.
+    """
+    succ_meter = read_meter(succ, env=env) if valid_conversation_id(succ) else None
+    succ_meter = succ_meter if isinstance(succ_meter, dict) else {}
+    prompt = None
+    if succ_meter.get("initial_prompt") and not succ_meter.get("initial_prompt_consumed"):
+        prompt = str(succ_meter["initial_prompt"])
+    return attach_command(repo, succ, prompt)
+
+
+def _unrecorded_successor(cid, env):
+    """A successor whose meter names `cid` as its predecessor while `cid`'s meter does not.
+
+    A respawn writes the successor's meter before the predecessor's, so an interrupt between
+    the two leaves this state; the newest such successor is returned, else "".
+    """
+    root = os.path.join(state_dir(env), "sessions")
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return ""
+    best = (None, "")
+    for name in names:
+        if name == cid or not valid_conversation_id(name):
+            continue
+        mpath = os.path.join(root, name, "meter.json")
+        try:
+            with open(mpath, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            mtime = os.path.getmtime(mpath)
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict) and doc.get("predecessor_cid") == cid:
+            if best[0] is None or mtime > best[0]:
+                best = (mtime, name)
+    return best[1]
+
+
+def _fallback_command(repo, mode, source_path, prompt=None):
+    """The line that starts a successor by hand when the conversation service is out.
+
+    Interactive: the orient-and-park prompt, so a fresh tab never starts unasked work.
+    Unattended: `Read <path> and continue`.
+    """
+    if mode == "interactive" and prompt:
+        text = prompt
+    else:
+        text = "Read %s and continue" % source_path
+    return "cd %s && agy -i %s" % (shlex.quote(repo), shlex.quote(text))
+
+
+def _emit_json(out, doc):
+    out.write(json.dumps(doc, indent=2) + "\n")
+
+
+def cmd_respawn(args, out, err):
+    """Start a successor conversation from a charter or an out-of-tree handover file.
+
+    Exit codes: 0 successor started (or `--dry-run` plan printed), 2 usage refusal,
+    missing input, an existing successor without `--force`, or an unreachable
+    `ConversationService` (the handover is kept and a fallback launch line printed).
+    """
+    env = getattr(args, "_env", None)
+    env = os.environ if env is None else env
+    charter = getattr(args, "charter", None)
+    ephemeral = bool(getattr(args, "ephemeral", False))
+    handover_arg = getattr(args, "handover", None)
+    done_flag = bool(getattr(args, "done", False))
+    src_count = sum((bool(charter), ephemeral, bool(handover_arg)))
+    if (done_flag and src_count > 1) or (not done_flag and src_count != 1):
+        err.write("respawn: pass exactly one of --charter FILE, --ephemeral, or --handover FILE\n")
+        return 2
+
+    cid = getattr(args, "conversation_id", None) or env.get("ANTIGRAVITY_CONVERSATION_ID") or None
+    if cid and not valid_conversation_id(cid):
+        err.write(
+            "respawn: conversation id %r is not a safe id (letters, digits, `_`, `.`, `-`; no `..`)\n"
+            % cid
+        )
+        return 2
+    meter = read_meter(conversation_id=cid, env=env) if cid else None
+
+    source_path = None
+    handover_path = None
+    if charter:
+        if not os.path.isfile(charter):
+            err.write("respawn: charter %s does not exist\n" % charter)
+            return 2
+        source_path = os.path.abspath(charter)
+    elif ephemeral or handover_arg:
+        if ephemeral:
+            if not cid:
+                err.write(
+                    "respawn: --ephemeral needs the current conversation id; run it inside agy "
+                    "(ANTIGRAVITY_CONVERSATION_ID) or pass --conversation-id CID\n"
+                )
+                return 2
+            handover_path = ephemeral_handover_path(cid, env)
+        else:
+            handover_path = os.path.abspath(handover_arg)
+        if not done_flag and (not os.path.isfile(handover_path) or os.path.getsize(handover_path) == 0):
+            err.write(
+                "respawn: handover %s is missing or empty; write it (under %d B) with the headings "
+                "%s, then rerun:\n" % (handover_path, HANDOVER_MAX_BYTES, ", ".join(HANDOVER_HEADINGS))
+            )
+            rerun = "agentik harness respawn --ephemeral" if ephemeral else (
+                "agentik harness respawn --handover %s" % shlex.quote(handover_path))
+            err.write("    %s\n" % rerun)
+            return 2
+        if os.path.isfile(handover_path):
+            source_path = handover_path
+
+    state_path = getattr(args, "state", None)
+    if state_path and not os.path.isfile(state_path):
+        err.write("respawn: state file %s does not exist\n" % state_path)
+        return 2
+
+    force = bool(getattr(args, "force", False))
+    prior_succ = str((meter or {}).get("successor_cid") or "")
+    repo = _respawn_repo(args, meter, env, charter=charter)
+    if (cid and not prior_succ and not force and not args.dry_run
+            and str((meter or {}).get("handover_state") or "none") != "completed"):
+        # An interrupt after the successor's meter and before the predecessor's: record it now.
+        prior_succ = _unrecorded_successor(cid, env)
+        if prior_succ:
+            succ_meter = read_meter(prior_succ, env=env) or {}
+            patch_meter(cid, {
+                "handover_state": "completed",
+                "successor_cid": prior_succ,
+                "successor_attached_at": None,
+                "handover_path": succ_meter.get("handover_path"),
+                "handover_mode": succ_meter.get("session_mode"),
+                "handed_over_at": round(time.time(), 3),
+                "fallback_command": None,
+                "handover_error": None,
+            }, env=env)
+    if prior_succ and not force:
+        err.write(
+            "respawn: %s already handed over to %s; attach to it, or pass --force to start "
+            "another successor:\n" % (cid, prior_succ)
+        )
+        err.write("    %s\n" % successor_attach_command(repo, prior_succ, env=env))
+        return 2
+
+    warnings = validate_handover(handover_path) if (handover_path and os.path.isfile(handover_path)) else []
+    if ephemeral and handover_path and os.path.isfile(handover_path) and not args.dry_run:
+        for target, mode_bits in ((handover_path, 0o600), (os.path.dirname(handover_path), 0o700)):
+            try:
+                os.chmod(target, mode_bits)
+            except OSError:
+                pass
+    if not cid:
+        warnings.append("no conversation id (ANTIGRAVITY_CONVERSATION_ID); meter linkage skipped")
+
+    auto_done = (not done_flag) and (not force) and _next_act_is_done(source_path)
+    if done_flag or auto_done:
+        now = round(time.time(), 3)
+        if not args.dry_run and cid:
+            fields = {
+                "handover_state": "completed",
+                "handover_kind": "done",
+                "handed_over_at": now,
+                "successor_cid": None,
+                "successor_attached_at": None,
+                "fallback_command": None,
+                "handover_error": None,
+            }
+            if source_path is not None:
+                fields["handover_path"] = source_path
+            patch_meter(cid, fields, env=env)
+        doc = {
+            "ok": True,
+            "done": True,
+            "successor_cid": None,
+            "handover_state": "completed",
+            "handover_kind": "done",
+            "handed_over_at": now,
+            "predecessor_cid": cid,
+            "source_path": source_path,
+            "auto_done": auto_done,
+            "warnings": warnings,
+        }
+        if args.dry_run:
+            doc["dry_run"] = True
+        if args.json or args.dry_run:
+            _emit_json(out, doc)
+            return 0
+        out.write("respawn: completed with no pending work (no successor spawned)\n")
+        if source_path:
+            out.write("handover: %s\n" % source_path)
+        for w in warnings:
+            err.write("respawn: warning: %s\n" % w)
+        return 0
+
+    mode, mode_source = resolve_respawn_mode(
+        getattr(args, "mode", None), charter_path=charter, env=env, meter=meter
+    )
+    prompt_text = build_handover_prompt(
+        mode,
+        charter_path=charter,
+        handover_path=handover_path,
+        state_path=state_path,
+        predecessor_cid=cid,
+    )
+    if args.title:
+        title = args.title
+    elif charter:
+        title = "Sitting respawn: %s" % os.path.basename(charter)
+    else:
+        title = "Handover from %s" % (cid[:8] if cid else "session")
+    model = args.model or "pro"
+    pred_tags = ["agentik", "handed-over"]
+    pred_update = None
+    if cid:
+        pred_update = {"conversationId": cid, "annotations": {"tags": pred_tags}}
+        if getattr(args, "archive", False):
+            pred_update["annotations"]["archived"] = True
+
+    create_prompt = None if mode == "interactive" else prompt_text
+    res, failure = create_spawned_conversation(
+        prompt_text=create_prompt,
+        title=title,
+        model=model,
+        project_id=getattr(args, "project_id", None),
+        environment_id=getattr(args, "environment_id", None),
+        tags=["agentik", "respawn", mode],
+        dry_run=args.dry_run,
+        env=env,
+    )
+    plan = {
+        "mode": mode,
+        "mode_source": mode_source,
+        "source": "charter" if charter else ("ephemeral" if ephemeral else "handover"),
+        "source_path": source_path,
+        "handover_path": handover_path,
+        "predecessor_cid": cid,
+        "repo": repo,
+        "warnings": warnings,
+    }
+    if mode == "interactive":
+        plan["initial_prompt"] = prompt_text
+
+    if args.dry_run:
+        doc = dict(res or {})
+        doc.update(plan)
+        doc["predecessor_update"] = pred_update
+        _emit_json(out, doc)
+        return 0
+
+    conversation = res.get("conversation") if isinstance(res, dict) else None
+    if not isinstance(conversation, dict):
+        conversation = None
+    new_cid = ""
+    if not failure:
+        new_cid = str((conversation or {}).get("id") or "")
+        # A 200 of the wrong shape is a failure with a reason, never an AttributeError.
+        failure = _create_answer_problem(res)
+    if not failure and new_cid and not valid_conversation_id(new_cid):
+        failure = "CreateConversation returned an unsafe conversation id %r" % new_cid[:80]
+        new_cid = ""
+    if failure or not new_cid:
+        why = failure or "CreateConversation returned no conversation id"
+        fallback = _fallback_command(repo, mode, source_path, prompt_text)
+        if cid:
+            patch_meter(cid, {
+                "handover_state": "written_unspawned",
+                "handover_path": source_path,
+                "handover_mode": mode,
+                "fallback_command": fallback,
+                "handover_error": str(why)[:300],
+            }, env=env)
+        if args.json:
+            doc = dict(plan)
+            doc.update({"ok": False, "error": str(why), "handover_state": "written_unspawned",
+                        "fallback_command": fallback})
+            _emit_json(out, doc)
+        else:
+            err.write("respawn: ConversationService unavailable (%s); the handover stays at %s\n"
+                      % (why, source_path))
+            out.write("start the successor yourself:\n    %s\n" % fallback)
+        return 2
+
+    # Order (fix 2): the successor's meter and initial-prompt.txt, then the predecessor's
+    # meter, then the tag call. An interrupt before the tag leaves a successor that a retry
+    # finds (`_unrecorded_successor`) and opens with its orient-and-park prompt.
+    seeded_ws = "" if is_ignored_workspace_path(repo, env) else repo
+    new_meter_fields = {
+        "predecessor_cid": cid,
+        "workspace": seeded_ws,
+        "handover_path": source_path,
+        "model": (meter or {}).get("model") or model,
+        "handover_state": "none",
+        "session_mode": mode,
+        "tags": ["agentik", "respawn"],
+    }
+    if mode == "interactive":
+        new_meter_fields["initial_prompt"] = prompt_text
+    patch_meter(new_cid, new_meter_fields, env=env)
+    if mode == "interactive":
+        ip_path = os.path.join(session_dir(new_cid, env), "initial-prompt.txt")
+        fd = os.open(ip_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(prompt_text)
+        os.chmod(ip_path, 0o600)
+    now = round(time.time(), 3)
+    if cid:
+        patch_meter(cid, {
+            "handover_state": "completed",
+            "successor_cid": new_cid,
+            "successor_attached_at": None,
+            "handover_path": source_path,
+            "handover_mode": mode,
+            "handed_over_at": now,
+            "fallback_command": None,
+            "handover_error": None,
+        }, env=env)
+    if pred_update:
+        _, upd_err = call_conversation_service("UpdateConversation", pred_update, env=env)
+        if upd_err:
+            warnings.append("could not tag %s handed-over: %s" % (cid, upd_err))
+
+    # The paste line's -i is the very orient-and-park prompt the successor's meter holds.
+    attach_prompt = prompt_text if mode == "interactive" else None
+    attach = _attach_command(repo, new_cid, initial_prompt=attach_prompt)
+    if args.json:
+        doc = dict(plan)
+        doc.update({"ok": True, "successor_cid": new_cid, "handover_state": "completed",
+                    "attach_command": attach, "conversation": conversation})
+        _emit_json(out, doc)
+        return 0
+    out.write("respawn: started %s successor %s (%s)\n" % (mode, new_cid, title))
+    out.write("handover: %s\n" % source_path)
+    for w in warnings:
+        err.write("respawn: warning: %s\n" % w)
+    out.write("attach this terminal to the successor:\n    %s\n" % attach)
+    if is_interactive_wrapper(env):
+        out.write(
+            "in-tab wrapper: type /exit (or Ctrl+D twice) to switch this terminal tab to %s\n"
+            % new_cid
+        )
+    return 0
+
+
+def cmd_status(args, out, err):
+    _ = err
+    agy_meters = _local_agy_sessions()
+    live_convs, conv_err = list_conversations(page_size=20)
+    observer = _claude_observer_status()
+    doc = {
+        "schema": "agentik.harness.status/1",
+        "ok": True,
+        "antigravity": {
+            "metered_sessions": agy_meters,
+            "live_conversations": (live_convs or {}).get("conversations", []) if live_convs else [],
+            "live_note": conv_err,
+        },
+        "claude_observer": observer,
+    }
+    if args.json:
+        out.write(json.dumps(doc, indent=2) + "\n")
+        return 0
+    out.write("antigravity metered sessions: %d\n" % len(agy_meters))
+    for m in agy_meters[:10]:
+        out.write(
+            "  %s  band=%s  ctx=%dk/%dk [%s]  %s\n"
+            % (
+                str(m.get("conversation_id", ""))[:12],
+                m.get("band", "steady"),
+                int(round((m.get("estimated_tokens", 0)) / 1000.0)),
+                int(round((m.get("ceiling_tokens", 350000)) / 1000.0)),
+                m.get("mark", "OK"),
+                m.get("workspace", ""),
+            )
+        )
+    if live_convs and live_convs.get("conversations"):
+        out.write("antigravity live conversations: %d\n" % len(live_convs["conversations"]))
+    if observer and isinstance(observer.get("sessions"), list):
+        out.write("claude observer sessions: %d\n" % len(observer["sessions"]))
+    return 0

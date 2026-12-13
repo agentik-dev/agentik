@@ -1,0 +1,326 @@
+"""`sync`: compile declarative Agentik preferences into Antigravity, Claude Code, and Auggie targets."""
+
+import json
+import os
+
+from agentik_term import term
+
+from .agy_assets import auggie_command_files, auggie_rules_markdown, render_agy_plugin_files
+from .decisions_bridge import sync_agents_md
+from .term_io import refuse, term_from_args
+from .yaml_lite import find_git_top, load_merged_preferences
+
+__all__ = [
+    "cmd_sync",
+    "default_agy_plugin_dir",
+    "default_auggie_settings_path",
+    "default_claude_settings_path",
+    "sync_targets",
+]
+
+DEFAULT_LAUNCHER = "~/.local/bin/agentik-harness"
+
+
+def default_agy_plugin_dir(env=None):
+    env = os.environ if env is None else env
+    override = env.get("AGENTIK_AGY_PLUGIN_DIR")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    home = env.get("HOME") or os.path.expanduser("~")
+    return os.path.join(os.path.abspath(home), ".gemini", "config", "plugins", "agentik-agy")
+
+
+def default_claude_settings_path(env=None):
+    env = os.environ if env is None else env
+    override = env.get("AGENTIK_CLAUDE_SETTINGS")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    cdir = env.get("CLAUDE_CONFIG_DIR")
+    if cdir:
+        return os.path.join(os.path.abspath(os.path.expanduser(cdir)), "settings.json")
+    home = env.get("HOME") or os.path.expanduser("~")
+    return os.path.join(os.path.abspath(home), ".claude", "settings.json")
+
+
+def default_auggie_settings_path(env=None):
+    env = os.environ if env is None else env
+    override = env.get("AGENTIK_AUGGIE_SETTINGS")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    home = env.get("HOME") or os.path.expanduser("~")
+    return os.path.join(os.path.abspath(home), ".augment", "settings.json")
+
+
+def _write_if_changed(path, content, dry_run=False):
+    old = None
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            old = fh.read()
+    if old == content:
+        return "fresh"
+    if dry_run:
+        return "would_write"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.replace(tmp, path)
+    return "wrote"
+
+
+_LEGACY_AGENTIK_TOKENS = (
+    "agentik",
+    "claude-" + "code-session",
+    "claude-" + "session",
+    "claude_session",
+    "statusline",
+    "hooks/band",
+    "CLAUDE_PLUGIN_ROOT",
+)
+
+
+def _resolve_launcher_cmd(launcher_cmd=DEFAULT_LAUNCHER, env=None):
+    """Expand `~` in `launcher_cmd` so `/bin/sh` (`dash`) or non-shell `exec` never fails."""
+    env = os.environ if env is None else env
+    cmd = str(launcher_cmd or DEFAULT_LAUNCHER)
+    home = env.get("HOME") or os.path.expanduser("~")
+    if home and home != "~":
+        abs_home = os.path.abspath(home)
+        if cmd == DEFAULT_LAUNCHER:
+            return os.path.join(abs_home, ".local", "bin", "agentik-harness")
+        if cmd.startswith("~/"):
+            return os.path.join(abs_home, cmd[2:])
+    expanded = os.path.expanduser(cmd)
+    return os.path.abspath(expanded) if not expanded.startswith("~") else expanded
+
+
+def _is_agentik_command(cmd_str):
+    return isinstance(cmd_str, str) and any(tok in cmd_str for tok in _LEGACY_AGENTIK_TOKENS)
+
+
+def _sync_claude_statusline(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=False, force=False, env=None):
+    """Ensure Claude Code `settings.json` configures the unified single-line `statusLine`."""
+    resolved_cmd = _resolve_launcher_cmd(launcher_cmd, env=env)
+    desired = {
+        "type": "command",
+        "command": "%s statusline --host claude" % resolved_cmd,
+    }
+    doc = {}
+    if os.path.isfile(settings_path):
+        try:
+            with open(settings_path, encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if not isinstance(loaded, dict):
+                return "unreadable"
+            doc = loaded
+        except (OSError, ValueError):
+            return "unreadable"
+
+    cur = doc.get("statusLine")
+    if isinstance(cur, dict):
+        if cur == desired:
+            return "fresh"
+        if not force and cur.get("command") and not _is_agentik_command(cur.get("command")):
+            return "preserved_custom"
+
+    updated = dict(doc)
+    updated["statusLine"] = desired
+    return _write_if_changed(
+        settings_path, json.dumps(updated, indent=2) + "\n", dry_run=dry_run
+    )
+
+
+def _upsert_auggie_event_hook(event_list, cmd_str, matcher=None):
+    cleaned = []
+    for item in event_list if isinstance(event_list, list) else []:
+        if not isinstance(item, dict):
+            cleaned.append(item)
+            continue
+        inner = item.get("hooks")
+        if isinstance(inner, list):
+            kept = [
+                h for h in inner
+                if not (isinstance(h, dict) and _is_agentik_command(h.get("command")))
+            ]
+            if kept:
+                copy_item = dict(item)
+                copy_item["hooks"] = kept
+                cleaned.append(copy_item)
+        elif not _is_agentik_command(item.get("command")):
+            cleaned.append(item)
+
+    entry = {
+        "hooks": [
+            {
+                "type": "command",
+                "command": cmd_str,
+                "timeout": 8000,
+            }
+        ]
+    }
+    if matcher is not None:
+        entry = {"matcher": matcher, "hooks": entry["hooks"]}
+    cleaned.append(entry)
+    return cleaned
+
+
+def _sync_auggie_settings(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=False, env=None):
+    """Configure Auggie `settings.json` with lifecycle guards (no unsupported `statusLine` key)."""
+    resolved_cmd = _resolve_launcher_cmd(launcher_cmd, env=env)
+    doc = {}
+    if os.path.isfile(settings_path):
+        try:
+            with open(settings_path, encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if not isinstance(loaded, dict):
+                return "unreadable"
+            doc = loaded
+        except (OSError, ValueError):
+            return "unreadable"
+
+    updated = json.loads(json.dumps(doc))
+    cur_sl = updated.get("statusLine")
+    if (
+        (isinstance(cur_sl, dict) and "agentik-harness" in str(cur_sl.get("command") or ""))
+        or (isinstance(cur_sl, str) and "agentik-harness" in cur_sl)
+    ):
+        updated.pop("statusLine", None)
+
+    hooks = updated.get("hooks")
+    if not isinstance(hooks, dict):
+        hooks = {}
+    for ev in ("SessionStart", "UserPromptSubmit", "Stop"):
+        hooks[ev] = _upsert_auggie_event_hook(
+            hooks.get(ev), "%s hook --host auggie %s" % (resolved_cmd, ev)
+        )
+    hooks["PreToolUse"] = _upsert_auggie_event_hook(
+        hooks.get("PreToolUse"),
+        "%s hook --host auggie PreToolUse" % resolved_cmd,
+        matcher=".*",
+    )
+    updated["hooks"] = hooks
+
+    if updated == doc and os.path.isfile(settings_path):
+        return "fresh"
+    return _write_if_changed(
+        settings_path, json.dumps(updated, indent=2) + "\n", dry_run=dry_run
+    )
+
+
+def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=None, force=False):
+    env = os.environ if env is None else env
+    repos = [os.path.abspath(r) for r in (repos or [os.getcwd()])]
+    primary_cwd = repos[0] if repos else os.getcwd()
+    prefs, layers = load_merged_preferences(cwd=primary_cwd, env=env)
+    hosts = ("agy", "claude", "auggie") if host == "all" else (host,)
+    actions = []
+
+    if "agy" in hosts:
+        pdir = os.path.abspath(os.path.expanduser(plugin_dir)) if plugin_dir else default_agy_plugin_dir(env)
+        rendered = render_agy_plugin_files(prefs)
+        for rel, content in sorted(rendered.items()):
+            dst = os.path.join(pdir, rel)
+            st = _write_if_changed(dst, content, dry_run=dry_run)
+            actions.append({"host": "agy", "target": dst, "status": st})
+        for r in repos:
+            top = find_git_top(r) or r
+            if os.path.isfile(os.path.join(top, "DECISIONS.md")):
+                res = sync_agents_md(top, dry_run=dry_run)
+                actions.append({
+                    "host": "agy",
+                    "target": res.get("path", os.path.join(top, "AGENTS.md")),
+                    "status": res.get("status", "skipped"),
+                })
+
+    if "auggie" in hosts:
+        aug_settings = default_auggie_settings_path(env)
+        aug_st = _sync_auggie_settings(aug_settings, dry_run=dry_run, env=env)
+        actions.append({"host": "auggie", "target": aug_settings, "status": aug_st})
+        rule_text = auggie_rules_markdown(prefs)
+        commands = auggie_command_files(prefs)
+        for r in repos:
+            top = find_git_top(r) or r
+            dst = os.path.join(top, ".augment", "rules", "agentik.md")
+            st = _write_if_changed(dst, rule_text, dry_run=dry_run)
+            actions.append({"host": "auggie", "target": dst, "status": st})
+            for name, text in sorted(commands.items()):
+                cdst = os.path.join(top, ".augment", "commands", name)
+                cst = _write_if_changed(cdst, text, dry_run=dry_run)
+                actions.append({"host": "auggie", "target": cdst, "status": cst})
+            if os.path.isfile(os.path.join(top, "DECISIONS.md")):
+                res = sync_agents_md(top, dry_run=dry_run)
+                actions.append({
+                    "host": "auggie",
+                    "target": res.get("path", os.path.join(top, "AGENTS.md")),
+                    "status": res.get("status", "skipped"),
+                })
+
+    if "claude" in hosts:
+        home = env.get("HOME") or os.path.expanduser("~")
+        csettings = default_claude_settings_path(env)
+        if host == "claude" or os.path.isdir(os.path.dirname(csettings)):
+            cst = _sync_claude_statusline(csettings, dry_run=dry_run, force=force, env=env)
+            actions.append({"host": "claude", "target": csettings, "status": cst})
+        inst_path = os.path.join(home, ".claude", "plugins", "installed_plugins.json")
+        actions.append({
+            "host": "claude",
+            "target": inst_path,
+            "status": "preserved" if os.path.isfile(inst_path) else "absent",
+        })
+
+    return {
+        "ok": True,
+        "host": host,
+        "dry_run": bool(dry_run),
+        "layers": [ly["path"] for ly in layers if ly["present"] and ly["path"]],
+        "actions": actions,
+    }
+
+
+_SYNC_STATE = {
+    "wrote": "ok",
+    "fresh": "ok",
+    "preserved": "ok",
+    "would_write": "note",
+    "absent": "note",
+    "skipped": "note",
+    "preserved_custom": "warn",
+    "unreadable": "fail",
+    "error": "fail",
+}
+
+
+def cmd_sync(args, out, err):
+    env = getattr(args, "_env", None)
+    t = term_from_args(args, out=out, err=err, env=env)
+    if getattr(args, "plain", False) and getattr(args, "json", False):
+        return refuse(t, "sync", "--json and --plain name two surfaces: give one")
+    check = bool(getattr(args, "check", False))
+    res = sync_targets(
+        host=args.host,
+        repos=args.repos,
+        plugin_dir=args.plugin_dir,
+        dry_run=args.dry_run or check,
+        env=env,
+        force=getattr(args, "force", False),
+    )
+    actions = res["actions"]
+    states = [_sync_state(a["status"], check) for a in actions]
+    if args.json:
+        t.json(res)
+        return term.grade_exit(states)  # review 1 F2: --json never changes the exit code
+    if not actions:
+        t.empty_section("sync")
+        return 0
+    rows = []
+    for act, st in zip(actions, states):
+        rows.append((st, [term.name(act["host"]), term.path(act["target"]), act["status"]], None))
+    t.table(rows)
+    return term.grade_exit(states)
+
+
+def _sync_state(status, check=False):
+    """`--check` grades a target that would be written as a fail: the host's files have drifted."""
+    if check and status == "would_write":
+        return "fail"
+    return _SYNC_STATE.get(status, "note")

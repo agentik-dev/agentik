@@ -1,0 +1,119 @@
+#!/bin/sh
+# agentik: the front door to the agentik tools (GUIDE.md section 10: `front door`, `exit codes`).
+# Reads and writes nothing, resolves no old name, prefers agentik-harness over agentik-suite. POSIX sh.
+VERSION=0.4.0
+LOWER=abcdefghijklmnopqrstuvwxyz
+UPPER=ABCDEFGHIJKLMNOPQRSTUVWXYZ
+USAGE="usage: agentik [<verb or tool> [args...]] | agentik help [<verb or tool>] | agentik --version"
+NEXT="next: git clone https://github.com/agentik-dev/agentik-harness && agentik-harness/setup"
+# The door's own folder, `./` before one that opens with `-`, so exec never reads it as an option.
+case $0 in -*/*) self=./${0%/*}/ ;; */*) self=${0%/*}/ ;; *) self= ;; esac
+
+usage() { echo "$USAGE" >&2; exit 2; }
+
+# valid NAME: NAME matches ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ (ASCII only, no newline).
+valid() {
+	case $1 in
+	'' | [!$LOWER]* | *[!${LOWER}0123456789-]* | *--* | *-) return 1 ;;
+	esac
+}
+
+# can FILE: FILE is an executable file, in $hit.
+can() { [ -f "$1" ] && [ -x "$1" ] && hit=$1; }
+
+# found NAME: the first agentik-NAME on PATH, else in the door's own folder, in $hit.
+# An empty PATH entry, the trailing one included, is the current directory; an unset PATH is none.
+found() {
+	hit=
+	oldifs=$IFS
+	IFS=: p=${PATH+$PATH:}
+	set -f
+	for dir in $p; do
+		case ${dir:-.} in -*) dir=./$dir ;; esac
+		can "${dir:-.}/agentik-$1" && break
+	done
+	set +f
+	IFS=$oldifs
+	[ -n "$hit" ] || { [ -n "$self" ] && can "${self}agentik-$1"; }
+}
+plane() { found harness || found suite; }
+
+# target ARGS: the first word after the first that is no flag, in $t.
+target() {
+	shift
+	for t in "$@"; do case $t in -*) ;; *) return 0 ;; esac; done; return 1
+}
+
+# back: NEXT is a clone's setup (`sh` one that cannot run), else the clone line or the folder's word.
+back() {
+	for r in agentik-harness/setup agentik-commons/setup ./setup; do
+		[ "$r" = ./setup ] && [ "${PWD##*/}" != agentik-harness ] && [ "${PWD##*/}" != agentik-commons ] && continue
+		[ -f "$r" ] && o=-x x= && { [ -x "$r" ] || { o=-f x='sh ' && [ "$r" != ./setup ]; }; } || continue
+		d=${PWD%/}/${r#./} NEXT="next: $x$r"
+		case $d in /*) plain "$d" / && [ $o "$d" ] && NEXT="next: $x$d" ;; esac; return
+	done
+	[ ! -d agentik-harness ] || NEXT="agentik: agentik-harness here has no setup, and stands in the way of a clone"
+}
+missing() {
+	back; printf '%s\n' "agentik: $1 is not installed, and neither is the agentik suite" "$NEXT" >&2
+	exit 3
+}
+
+# plain WORD [/]: WORD holds no byte a terminal reads: ASCII letters, digits, `.`, `_`, `-`, and `/`
+# when it is given.
+plain() { case $1 in '' | *[!${LOWER}${UPPER}0123456789._$2-]*) return 1 ;; esac; }
+
+# refuse WORD: not a name; the word is shown only when it is plain.
+refuse() {
+	plain "$1" || set -- 'that word'
+	printf '%s\n' "agentik: $1 is not a name: lowercase letters, digits and dashes" "next: agentik help" >&2
+	exit 2
+}
+
+# listdir DIR: each agentik-NAME in DIR not yet seen, under set -f; a path that is not plain
+# is shown as `that folder`.
+listdir() {
+	set +f
+	for path in "$1"agentik-*; do
+		name=${path##*/agentik-}
+		valid "$name" && can "$path" || continue
+		case $seen in *" $name "*) continue ;; esac
+		seen="$seen$name "
+		[ "$count" -gt 0 ] || echo "tools on PATH:"
+		count=$((count + 1))
+		plain "$path" / || path='that folder'
+		printf '  %-12s %s\n' "$name" "$path"
+	done
+	set -f
+}
+
+list() {
+	echo "$USAGE"
+	seen=' ' count=0 oldifs=$IFS
+	IFS=: p=${PATH+$PATH:}
+	set -f
+	for dir in $p; do listdir "${dir:-.}/"; done
+	[ -z "$self" ] || listdir "$self"
+	set +f && IFS=$oldifs
+	[ "$count" -gt 0 ] || echo "no agentik-* tool on PATH"
+	back; echo "$NEXT" >&2
+	exit 0
+}
+
+[ $# -gt 0 ] || { plane && exec "$hit"; list; }
+if [ "$1" = help ]; then
+	target "$@" && valid "$t" && found "$t" && exec "$hit" --help
+	plane && exec "$hit" "$@"
+	[ $# -gt 1 ] || list
+	[ $# -eq 2 ] && target "$@" || usage
+	set -- "$t"
+fi
+case $1 in -*) ;; *) valid "$1" && found "$1" && shift && exec "$hit" "$@" ;; esac
+plane && exec "$hit" "$@"
+case $1 in
+--version) [ $# -eq 1 ] || usage; echo "agentik $VERSION (no suite installed)"; exit 0 ;;
+-h | --help) [ $# -eq 1 ] || usage; list ;;
+-*) usage ;;
+esac
+valid "$1" || refuse "$1"
+missing "$1"

@@ -1,0 +1,18 @@
+{
+  "name": "harness",
+  "displayName": "Harness",
+  "description": "Compiles declarative Agentik preferences and project vocabulary into native configurations, hooks, and unattended pacing for Antigravity, Claude Code, and Auggie.",
+  "version": "0.5.0",
+  "license": "MIT",
+  "author": {"name": "Kevin Tegtmeier"},
+  "homepage": "https://github.com/agentik-dev/agentik-harness",
+  "repository": "https://github.com/agentik-dev/agentik-harness",
+  "keywords": [
+    "antigravity",
+    "claude-code",
+    "auggie",
+    "harness",
+    "pacing",
+    "vocabulary"
+  ]
+}
