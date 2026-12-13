@@ -67,6 +67,7 @@ plugins/consult/SPEC.md
 plugins/consult/spec/log.jsonl
 plugins/consult/spec/[0-9]*.md
 # consult (plugins/consult): the standard set
+plugins/consult/features/*.feature
 # observer (plugins/observer): its own list
 plugins/observer/DECISIONS.md
 plugins/observer/decisions/log.jsonl
