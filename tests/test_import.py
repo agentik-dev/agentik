@@ -227,7 +227,9 @@ class CheckAffectedTest(Base):
         self.assertIn("one-check", out.stdout)
         commit(self.mono, {"packages/two/b.txt": "edited\n"}, "edit two")
         out = self.affected("--run")
-        self.assertEqual(out.returncode, 3, out.stdout + out.stderr)
+        # make exits 2 when a recipe fails; check-affected passes make's code on.
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("two's check exited 2", out.stderr)
 
 
 if __name__ == "__main__":
