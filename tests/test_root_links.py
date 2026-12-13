@@ -203,12 +203,15 @@ class IndexDiskAgreementTest(GatesBase):
         runs.append(("clone, the generator", self.gates_in(clone)))
         return runs, before
 
-    def assert_refused_in_all_four(self, change, name, own_extra=""):
+    def assert_refused_in_all_four(self, change, name, own_extra="", clone_names=None):
+        """clone_names: what the clone's refusal names where its words, older than R34, name
+        another thing than the link: an own list's line (hq R1) or the `.claude` folder (R10)."""
         runs, before = self.four(change, own_extra)
-        for where, out in runs:
+        for i, (where, out) in enumerate(runs):
             self.assertEqual(out.returncode, 2, (where, out.stdout + out.stderr))
             self.assertIn("symbolic link", out.stdout + out.stderr, where)
-            self.assertIn(repr(name), out.stdout + out.stderr, where)
+            named = clone_names if clone_names and i >= 2 else repr(name)
+            self.assertIn(named, out.stdout + out.stderr, where)
         self.assertEqual((self.repo / LIST).read_bytes(), before)
         self.assertEqual((self.repo.parent / "clone" / LIST).read_bytes(), before)
         return runs
@@ -233,7 +236,8 @@ class IndexDiskAgreementTest(GatesBase):
         """`plugins/alpha/dec`, which alpha's own line `*/one.md` goes through."""
         self.assert_refused_in_all_four(
             lambda: self.index_link("plugins/alpha/dec", "../../packages"),
-            "plugins/alpha/dec", own_extra="*/one.md\n")
+            "plugins/alpha/dec", own_extra="*/one.md\n",
+            clone_names="the line '*/one.md' names a symbolic link")
 
     def test_an_index_only_link_at_a_components_claude_folder(self):
         """`plugins/alpha/.claude`, the own list's folder, out of the index and off the disk
@@ -241,7 +245,9 @@ class IndexDiskAgreementTest(GatesBase):
         self.assert_refused_in_all_four(
             lambda: self.index_link("plugins/alpha/.claude", "../../packages",
                                     remove="plugins/alpha/.claude"),
-            "plugins/alpha/.claude")
+            "plugins/alpha/.claude",
+            clone_names="plugins/alpha/.claude is a symbolic link, and an own list is read "
+                        "through none (hq R10)")
 
     def test_a_disk_link_with_another_target_than_the_index_entrys(self):
         runs = self.assert_refused_in_all_four(
