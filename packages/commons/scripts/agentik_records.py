@@ -140,25 +140,34 @@ def _name(path):
 
 
 def _base(start, top):
-    """The nearest folder from `start` up to `top` that holds the marker, else `top`."""
+    """The nearest folder from `start` up to `top` that holds the marker, else `top`, named from
+    `top` as its parents list it. The walk stops at `top` by the folder's identity, never by its
+    path's text: a real path keeps the case it was typed in, git's top the case on disk (fix 2)."""
     path = start
-    while path != top and os.path.dirname(path) != path:
+    while not _same(path, top) and os.path.dirname(path) != path:
         if os.path.isfile(os.path.join(path, MARKER)):
-            return path
+            break
         path = os.path.dirname(path)
-    return top
+    else:
+        return top
+    names = []
+    while not _same(path, top) and os.path.dirname(path) != path:
+        names.append(_name(path))
+        path = os.path.dirname(path)
+    return os.path.join(top, *reversed(names))
 
 
 def _source(top, base):
-    """The `source` the top's components.tsv at HEAD lists for the folder `base`; "" where the
-    file is there and lists no such folder (the top itself among them); None with no file."""
+    """The `source` the top's components.tsv at HEAD lists for the folder `base`, the row's
+    folder matched by identity; "" where the file is there and lists no such folder (the top
+    itself among them); None with no file."""
     code, text = _git(top, "cat-file", "-p", "HEAD:" + COMPONENTS)
     if code != 0:
         return None
-    rel = os.path.relpath(base, top).replace(os.sep, "/")
     for row in text.splitlines():
         cells = row.split("\t")
-        if not row.startswith("#") and len(cells) == 3 and cells[1] == rel and cells[2]:
+        if (not row.startswith("#") and len(cells) == 3 and cells[1] and cells[2]
+                and _same(os.path.join(top, cells[1]), base)):
             return cells[2]
     return ""
 

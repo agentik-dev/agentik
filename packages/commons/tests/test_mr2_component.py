@@ -355,3 +355,53 @@ class SyncKnowsCommonsByIdentity(unittest.TestCase):
     def test_commons_of_another_checkout(self):
         self.refused(self.other / "packages" / "commons")
 
+
+class RecordsStopAtTheTopByIdentity(unittest.TestCase):
+    """Fix 2 (review 1 F2): the walk for the declaration stops at the git top by the folder's
+    identity, so a start typed in another letter case answers as its own spelling does."""
+
+    def setUp(self):
+        self.r = records_module()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(os.path.realpath(tmp.name))
+        if not blind_to_case(self.base):
+            self.skipTest("the temporary folder's file system tells letter cases apart")
+
+    def git(self, folder, *args):
+        subprocess.run(["git", "-C", str(folder), *args], check=True, env=ENV, capture_output=True)
+
+    def repo(self, top, files):
+        top.mkdir(parents=True)
+        self.git(top, "init", "-q", "-b", "main")
+        for rel, text in files.items():
+            (top / rel).parent.mkdir(parents=True, exist_ok=True)
+            (top / rel).write_text(text)
+        self.git(top, "add", "--", ".")
+        self.git(top, "commit", "-q", "-m", "a made-up repo")
+        return top
+
+    def same(self, start, typed):
+        keys = ("records", "holder", "prefix", "state", "why")
+        want = self.r.resolve(str(start))
+        got = self.r.resolve(str(typed))
+        self.assertEqual({k: got[k] for k in keys}, {k: want[k] for k in keys}, typed)
+        return want
+
+    def test_a_component_typed_in_another_case(self):
+        holder = self.base / "holder"
+        (holder / "repos" / "agentik-x").mkdir(parents=True)
+        self.git(holder, "init", "-q", "-b", "main")
+        top = self.repo(self.base / "agentik", {
+            "components.tsv": "# name\tprefix\tsource\nx\tplugins/x\tagentik-x\n",
+            "plugins/x/.hygiene-allow": "records: out\n", "plugins/x/lib/a.py": "a = 1\n"})
+        self.git(top, "config", "--local", "agentik.records", str(holder / "repos"))
+        start = top / "plugins" / "x"
+        self.assertEqual(self.same(start, other_case(start, top))["state"], "out")
+        self.same(start, other_case(start, self.base))
+
+    def test_a_repo_nested_in_a_declaring_repo(self):
+        outer = self.repo(self.base / "outer", {".hygiene-allow": "records: out\n", "README.md": "o\n"})
+        inner = self.repo(outer / "inner-clone", {"README.md": "i\n"})
+        answer = self.same(inner, other_case(inner, outer))
+        self.assertEqual((answer["state"], answer["records"], answer["prefix"]), ("own", str(inner), "."))
