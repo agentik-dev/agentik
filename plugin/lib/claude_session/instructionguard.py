@@ -35,7 +35,14 @@ R3, g3: a Bash line holding no write word costs one regex search and opens no fi
 of `bash -c` or `sh -c`, after a literal `cd`, and string literals in `python -c` code, or a
 `python -` heredoc body, that also holds `open(` or `write_`. A list file's removal (`rm`,
 `unlink`, `git rm`, `git checkout --`, `git restore`, `mv` from it) is refused too, and (eg1
-R2) removing or moving the `.git` entry of a folder holding a `.claude/edit-gates`. eg1 R7:
+R2) removing or moving the `.git` entry of a folder holding a `.claude/edit-gates`. eg1 R9:
+creating that entry, or a path below it, in a folder that holds a list and no `.git` entry is
+refused, the reason naming the list and the owner's hand (`_places_git`, R2's `_holds_list`
+beside it): by the file tools, a write target of either reading, what `touch`, `mkdir` and
+`install -d` make (a `create` target, the gate's alone), and the `.git` entry `git init` or
+`git clone` writes in the folder the reading names (its call's, its folder argument, `-C`);
+a line whose only write word is `touch` or `mkdir` is read for that alone, and its unread
+part held by no outcome. A folder that already holds a `.git` entry is untouched. eg1 R7:
 both readings expand an unquoted comma brace list in a word as bash does (`shellreader.braces`)
 and judge each word; a quoted brace and a sequence stay; a line whose lists give past
 `BRACE_BOUND` words is refused where a list is in force at the call's folder (`_brace_bound`),
@@ -48,7 +55,8 @@ strict reading stood in, and a gated one is denied with its own reason. So a lin
 reading cannot split, a `cd` it cannot resolve, and text that holds a write (a heredoc body, a
 quoted line, a commit message naming the file after a write word) are refused when the loose
 reading's word is gated; what passes is a target neither reading resolves, a gated file a
-command neither knows writes (`dd`, `truncate`, a script, a name in a variable), and a
+command neither knows writes (`dd`, `truncate`, a script, a name in a variable; eg1 R9: a
+listed folder's `.git` entry made by a script file or `python -c`), and a
 `cd` the strict reading wrongly follows on a plain line (`false && cd /tmp; ...`).
 
 R4: an exception lets the call through with one `open` line in the session's `guard.jsonl`;
@@ -100,6 +108,10 @@ BRACES = "the brace bound"                # eg1 R7: a line whose brace lists giv
 BRACE_REASON = ("agentik-session: this Bash line's brace lists expand past " + f"{BRACE_BOUND:,}"
                 + " words, more than the edit gate reads, and the list `{path}` is in force "
                 "here, so the line is refused unread. Split it into shorter lines.")
+PLACE_REASON = ("agentik-session: `{path}` would create the `.git` entry `{git}` in a folder that "
+                "holds the list `{list}` and no `.git` entry. That entry would make the folder a "
+                "checkout's top and take the folder lists below it out of force, so the edit "
+                "gate refuses it in every permission mode. The owner places the entry by hand.")
 LIST = "edit-gates"
 REPO_LIST = ".claude/" + LIST
 LOG = "guard.jsonl"
@@ -323,9 +335,14 @@ def _same(a: str, b: str, fold: bool) -> bool:
     return a.casefold() == b.casefold() if fold else a == b
 
 
+def _holds_list(d: str) -> bool:
+    """eg1 R2, R8, R9: True where the folder `d` holds a `.claude/edit-gates`."""
+    return os.path.lexists(os.path.join(d, ".claude", LIST))
+
+
 def _governed(top: str, fold: bool) -> bool:
     """eg1 R8: a top that holds a `.claude/edit-gates`, or a worktree's top by its spelling."""
-    return _worktree_top(top, fold) or os.path.lexists(os.path.join(top, ".claude", LIST))
+    return _worktree_top(top, fold) or _holds_list(top)
 
 
 def folder_lists(p: str, env, cache: dict, fold: bool = False, itself: bool = False) -> list:
@@ -528,9 +545,8 @@ def _removes_list(t: str, env, cache: dict) -> str | None:
                 lf = os.path.join(top, ".claude", LIST)
                 if _under(lf, p, fold):
                     return lf
-            if (_same(os.path.basename(p), ".git", fold)              # eg1 R2
-                    and os.path.lexists(os.path.join(os.path.dirname(p), ".claude", LIST))):
-                return p
+            if _same(os.path.basename(p), ".git", fold) and _holds_list(os.path.dirname(p)):
+                return p                                              # eg1 R2
             ud = user_dir(env)
             for u in {os.path.abspath(ud), os.path.realpath(ud)}:
                 lf = os.path.join(u, LIST)
@@ -539,6 +555,25 @@ def _removes_list(t: str, env, cache: dict) -> str | None:
             lf = _folder_list_removed(p, env, fold)
             if lf is not None:
                 return lf
+    return None
+
+
+def _places_git(t: str, cache: dict) -> tuple | None:
+    """eg1 R9: (the `.git` entry, the list) where writing or making `t` creates a `.git` entry
+    in a folder that holds a list (`_holds_list`, R2's test) and holds no `.git` entry: `t` is
+    that entry or a path below it. None otherwise; a path with no `.git` part costs one test."""
+    for p in sorted({os.path.abspath(t), _real(t, cache)}):
+        if ".git" not in p.casefold():
+            continue
+        for fold in (False, True):
+            if fold and not _case_blind(p):
+                continue
+            q, up = p, os.path.dirname(p)
+            while up != q:
+                if (_same(os.path.basename(q), ".git", fold) and _holds_list(up)
+                        and not os.path.lexists(q)):
+                    return q, os.path.join(up, ".claude", LIST)
+                q, up = up, os.path.dirname(up)
     return None
 
 
@@ -561,6 +596,7 @@ def _folder_list_removed(p: str, env, fold: bool) -> str | None:
 # ---- R3, g3: the Bash line --------------------------------------------------------------
 
 _WRITE_WORD = re.compile(r">|\b(?:tee|sed|perl|cp|mv|install|ln|python[0-9.]*|rm|unlink|git)\b")
+_MAKE_WORD = re.compile(r"\b(?:touch|mkdir)\b")   # eg1 R9: read for a `.git` entry it makes
 
 
 def _loose_gated(command: str, cwd, env, cache: dict, found: list, stood: set):
@@ -575,7 +611,8 @@ def _loose_gated(command: str, cwd, env, cache: dict, found: list, stood: set):
         at.append(owns[len(moves)] if moves is not None else cwd)
     spent = _spent(loose, at, found, cwd, env)
     for kind, path, word, f in found:
-        if kind in ("write", "remove") and path is not None and word and len(word.split()) < 2:
+        if kind in ("write", "remove", "create") and path is not None and word \
+                and len(word.split()) < 2:
             k = (kind, path, _where(word, f))
             judged[k] = judged.get(k, 0) + 1
     left, joins = [], []
@@ -601,6 +638,8 @@ def _loose_gated(command: str, cwd, env, cache: dict, found: list, stood: set):
             if p is None or (kind, p) in tried:
                 continue
             tried.add((kind, p))
+            if kind in ("write", "create") and _places_git(p, cache):    # eg1 R9
+                return p
             if kind == "write" and gated(p, env, cache):
                 return p
             if kind == "remove":
@@ -681,9 +720,12 @@ def _bash_gated(payload: dict, env):
     found it), or None when it has none the gate can read."""
     ti = payload.get("tool_input")
     command = ti.get("command") if isinstance(ti, dict) else None
-    if not isinstance(command, str) or not (_WRITE_WORD.search(command) or
-                                            _WRITE_WORD.search(command.replace("\\\n", ""))):
-        return None                       # g6 R4: `c\` newline `p` is a `cp`
+    if not isinstance(command, str):
+        return None
+    wrote = bool(_WRITE_WORD.search(command) or _WRITE_WORD.search(command.replace("\\\n", "")))
+    if not wrote and not (_MAKE_WORD.search(command) or       # g6 R4: `c\` newline `p` is a
+                          _MAKE_WORD.search(command.replace("\\\n", ""))):     # `cp`
+        return None
     cwd = payload.get("cwd")
     cwd = cwd if isinstance(cwd, str) and os.path.isabs(cwd) and "\0" not in cwd else None
     stood: set = set()
@@ -703,11 +745,13 @@ def _bash_gated(payload: dict, env):
             split = True
             continue
         if path is None:
-            unresolved = True
+            unresolved = unresolved or kind != "create"     # eg1 R9: gc1's lines as before
             continue
         if (kind, path) in seen:          # one answer a path: a long line costs no more
             continue
         seen.add((kind, path))
+        if kind in ("write", "create") and _places_git(path, cache):     # eg1 R9
+            return path, STRICT
         if kind == "write" and gated(path, env, cache):
             return path, STRICT
         if kind == "remove":
@@ -720,7 +764,7 @@ def _bash_gated(payload: dict, env):
         return _brace_bound(payload, env, cwd)
     if loose is not None:
         return loose, LOOSE
-    if raised or split or unresolved:     # gc1 R1: not all read; held by the outcome instead
+    if wrote and (raised or split or unresolved):     # gc1 R1: not all read; held by the outcome
         try:
             before(payload, env, cwd)
         except Exception as e:                          # noqa: BLE001 - R5: a guard error
@@ -1202,13 +1246,15 @@ def check(payload: dict, env) -> dict:
             if path is None:
                 log(payload, env, "open", None, why="the target cannot be resolved")
                 return {}
-            if not gated(path, env):
+            if not _places_git(path, {}) and not gated(path, env):
                 return {}
+        placed = _places_git(path, {}) if why != BRACES else None
         log(payload, env, "deny", path, why=why)
+        text = (PLACE_REASON.format(path=path, git=placed[0], list=placed[1]) if placed
+                else reason.format(path=path) + _over_note(path, env))      # eg1 R9
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                        "permissionDecision": "deny",
-                                       "permissionDecisionReason": reason.format(path=path)
-                                       + _over_note(path, env)}}
+                                       "permissionDecisionReason": text}}
     except Exception as e:                              # noqa: BLE001 - R4: fail open
         log(payload, env, "open", path, why=type(e).__name__)
         return {}

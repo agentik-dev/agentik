@@ -475,3 +475,115 @@ def test_r8_a_checkout_with_no_list_and_a_folder_list_inside_it(lin):
     _w(tool / ".claude" / "edit-gates", "none.md\n")              # governed: none again
     assert not ig.gated(str(tool / "sub" / "a.md"), lin.env)
     assert not ig.gated(str(flist), lin.env)
+
+
+# ---- fix 1 part 2, R9: no `.git` entry is created in a folder that holds a list ------------
+
+def _nest(tmp_path, monkeypatch):
+    """Build 2's case: in the home folder `code/suite` holds a folder's list, and
+    `code/suite/inner` its own list naming `SPEC.md`; `code/plain` holds no list."""
+    b = _layout(tmp_path, monkeypatch, True)
+    b.code = b.home / "code"
+    b.suite = b.code / "suite"
+    b.flist = _w(b.suite / ".claude" / "edit-gates", "CLAUDE.md\n")
+    b.inner = b.suite / "inner"
+    b.ilist = _w(b.inner / ".claude" / "edit-gates", "SPEC.md\n")
+    _w(b.inner / "SPEC.md", "x\n")
+    (b.code / "plain").mkdir()
+    return b
+
+
+def _inner_held(b):
+    for p in (b.inner / "SPEC.md", b.ilist):
+        assert ig.gated(str(p), b.env), p
+        assert _write(b, p, b.inner) == "deny", p
+
+
+R9_FROM_CODE = [": > {d}/.git", "touch {d}/.git", "mkdir {d}/.git", "mkdir -p {d}/.git/objects",
+                "cp x {d}/.git", "mv x {d}/.git", "ln -s x {d}/.git", "tee {d}/.git < /dev/null",
+                "install x {d}/.git", "install -d {d}/.git", ": > {d}/.gi{{t,}}",
+                "touch {d}/.gi{{t,}}", "git init {d}", "git -C {d} init",
+                "git init -b main {d}", "git clone https://example.invalid/x.git {d}",
+                "git clone -b main /src/x {d}"]
+R9_IN_IT = [": > .git", "touch .git", "mkdir .git", "git init", "git init .",
+            "git init --initial-branch main"]
+
+
+def test_r9_the_reproduction_a_git_beside_a_folder_list_takes_the_inner_lists_away(
+        tmp_path, monkeypatch):
+    b = _nest(tmp_path, monkeypatch)
+    _inner_held(b)
+    _w(b.suite / ".git", "")                 # what R9 refuses a helper, placed by hand
+    assert not ig.gated(str(b.inner / "SPEC.md"), b.env)
+
+
+@pytest.mark.parametrize("line", R9_FROM_CODE)
+def test_r9_a_git_entry_created_in_a_listed_folder_is_denied(tmp_path, monkeypatch, line):
+    b = _nest(tmp_path, monkeypatch)
+    for cmd, cwd in ((line.format(d="suite"), b.code), (line.format(d=str(b.suite)), b.tmp)):
+        out = ig.check(_bash(cmd, cwd), b.env)
+        assert _decision(out)[0] == "deny", cmd
+        why = _decision(out)[1]
+        assert str(b.flist) in why and "by hand" in why, (cmd, why)
+        got = _got(b, cmd, cwd)
+        assert got is not None and got[1] == ig.STRICT, cmd
+        got = _got(b, cmd + " '", cwd)          # an open quote: the loose reading alone
+        assert got is not None and got[1] == ig.LOOSE, cmd
+        _inner_held(b)
+    assert not (b.suite / ".git").exists()
+
+
+@pytest.mark.parametrize("line", R9_IN_IT)
+def test_r9_in_the_listed_folder_itself(tmp_path, monkeypatch, line):
+    b = _nest(tmp_path, monkeypatch)
+    out = ig.check(_bash(line, b.suite), b.env)
+    assert _decision(out)[0] == "deny", line
+    assert str(b.flist) in _decision(out)[1]
+    got = _got(b, line + " '", b.suite)
+    assert got is not None and got[1] == ig.LOOSE, line
+    _inner_held(b)
+
+
+def test_r9_the_write_and_edit_tools(tmp_path, monkeypatch):
+    b = _nest(tmp_path, monkeypatch)
+    for p in (b.suite / ".git", b.suite / ".git" / "HEAD", b.suite / ".git" / "refs" / "x"):
+        for tool in ("Write", "Edit"):
+            out = ig.check(_payload(tool, p, cwd=b.code), b.env)
+            assert _decision(out)[0] == "deny", (tool, p)
+            assert str(b.flist) in _decision(out)[1] and "by hand" in _decision(out)[1]
+    _inner_held(b)
+    for p in (b.code / "plain" / ".git", b.code / "plain" / ".git" / "HEAD",
+              b.member / ".git" / "HEAD", b.suite / "git", b.suite / ".gitignore"):
+        assert _write(b, p, b.code) == "allow", p
+
+
+@pytest.mark.parametrize("line", R9_FROM_CODE)
+def test_r9_a_folder_with_no_list_or_with_a_git_passes(tmp_path, monkeypatch, line):
+    b = _nest(tmp_path, monkeypatch)
+    assert ig.check(_bash(line.format(d="plain"), b.code), b.env) == {}, line
+    assert ig.check(_bash(line.format(d="member"), b.code), b.env) == {}, line
+    (b.suite / ".git").mkdir()                    # the owner's checkout: untouched by R9
+    assert ig.check(_bash(line.format(d="suite"), b.code), b.env) == {}, line
+
+
+@pytest.mark.parametrize("line", R9_IN_IT)
+def test_r9_in_a_checkout_and_in_an_unlisted_folder_passes(tmp_path, monkeypatch, line):
+    b = _nest(tmp_path, monkeypatch)
+    for cwd in (b.code / "plain", b.member, b.wt):
+        assert ig.check(_bash(line, cwd), b.env) == {}, (line, cwd)
+
+
+@pytest.mark.parametrize("line", ["git add sub/x.py", "git commit -m 'R9: a .git entry'",
+                                  "git worktree add .claude/worktrees/n9 -b n9 main",
+                                  "git status && git diff", "git -C sub init",
+                                  "git clone /src/x vendor/x", "mkdir -p sub/new && touch sub/new/a"])
+def test_r9_a_builders_ordinary_git_use_passes(tmp_path, monkeypatch, line):
+    b = _nest(tmp_path, monkeypatch)
+    for cwd in (b.member, b.wt):
+        assert ig.check(_bash(line, cwd), b.env) == {}, (line, cwd)
+
+
+def test_r9_the_public_target_lists_keep_their_kinds(tmp_path, monkeypatch):
+    b = _nest(tmp_path, monkeypatch)
+    assert sr.bash_targets("touch a && mkdir b && git init c", str(b.code), b.env) == []
+    assert sr.loose_targets("touch a && mkdir b && git init c") == []

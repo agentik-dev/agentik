@@ -8,7 +8,9 @@ and `_strict` judge them for the paths a line writes: packets g3, g5, g8a. The l
 blind to quotes, comments and heredocs, lists every target a line might have (`_loose`,
 `loose_targets`): packet g6. eg1 R7: both expand an unquoted comma brace list in a word as bash
 does (`braces`, `_loose_braces`) before a word is judged, and past `BRACE_BOUND` words raise
-`_Braces`. It knows no list, no log and no payload, and imports nothing of the
+`_Braces`. eg1 R9: both also list a `create` target, what `touch`, `mkdir` and `install -d`
+make and the `.git` entry `git init` or `git clone` writes (`git_makes`); `bash_targets` and
+`loose_targets` leave it out, as the edit gate alone judges it. It knows no list, no log and no payload, and imports nothing of the
 package: the edit gates (`instructionguard.py`) and the loop's make rule (`unattended.py`) read a
 line through it.
 """
@@ -468,13 +470,83 @@ def _git_paths(args: list):
     return chdirs, []
 
 
+_MAKES = {"touch": frozenset({"-r", "-t", "-d", "--reference", "--date"}),
+          "mkdir": frozenset({"-m", "--mode"})}   # eg1 R9: what they make, each a `create`
+_INIT_TAKES = frozenset({"-b", "--initial-branch", "--separate-git-dir", "--template",
+                         "--object-format", "--ref-format"})
+_CLONE_TAKES = frozenset({"-b", "--branch", "-o", "--origin", "-c", "--config", "--depth",
+                          "--reference", "--reference-if-able", "--template", "-u",
+                          "--upload-pack", "--separate-git-dir", "--shallow-since",
+                          "--shallow-exclude", "-j", "--jobs", "--filter", "--server-option",
+                          "--bundle-uri", "--ref-format"})
+
+
+def _made(name: str, args: list) -> list:
+    """eg1 R9: the words `touch` or `mkdir` makes, an option's operand left out."""
+    out, i, takes = [], 0, _MAKES[name]
+    while i < len(args):
+        a = args[i]
+        if a in takes:
+            i += 1
+        elif a and (not a.startswith("-") or a == "-"):
+            out.append(a)
+        i += 1
+    return out
+
+
+def _installs_dirs(args: list) -> bool:
+    """eg1 R9: True for an `install -d` (`--directory`, or a `d` in a group of its flags)."""
+    for a in args:
+        if a == "--":
+            return False
+        if a == "--directory":
+            return True
+        if a.startswith("-") and not a.startswith("--") and "d" in a[1:]:
+            if not set(a[1:a.index("d")]) & set("tmogS"):     # no operand's flag before it
+                return True
+    return False
+
+
+def git_makes(args: list) -> tuple:
+    """eg1 R9: (the `-C` words, the folders a `git init` or `git clone` writes a `.git` entry
+    in): `init`'s folder argument, else `.`; `clone`'s second word, else the name it takes
+    from the source's last part. A `--bare` or `--mirror` writes no `.git` entry: none."""
+    globs, sub, rest = git_words(args)
+    chdirs = [v for o, v in globs if o == "-C" and v is not None]
+    if sub not in ("init", "clone") or "--bare" in rest or "--mirror" in rest:
+        return chdirs, []
+    takes, plain, i = (_INIT_TAKES if sub == "init" else _CLONE_TAKES), [], 0
+    while i < len(rest):
+        a = rest[i]
+        if a in takes:
+            i += 1
+        elif a == "--":
+            plain += rest[i + 1:]
+            break
+        elif not a.startswith("-"):
+            plain.append(a)
+        i += 1
+    if sub == "init":
+        return chdirs, [plain[-1] if plain else "."]
+    if len(plain) > 1:
+        return chdirs, [plain[1]]
+    if plain:
+        name = plain[0].rstrip("/")
+        name = name[:-5] if name.endswith("/.git") else name
+        name = re.split(r"[/:]", name)[-1]
+        name = name[:-4] if name.endswith(".git") else name
+        return chdirs, [name] if name else []
+    return chdirs, []
+
+
 def bash_targets(command: str, cwd, env, depth: int = 0, bash3: bool = False,
                  ticks: bool = True) -> list:
     """[(`write` or `remove`, a path or None)] in the line's order, then (`split`, None) where
     `shlex` stops splitting after a command; ValueError where it cannot read the first (g5 r1 F3).
     Where bash 3.2's reading, or the one that masks no pattern's `)` in backticks, masks the
     line otherwise, its targets follow (g5 r2, r3)."""
-    return [(k, p) for k, p, _, _ in _strict(command, cwd, env, depth, bash3, ticks, set())]
+    return [(k, p) for k, p, _, _ in _strict(command, cwd, env, depth, bash3, ticks, set())
+            if k != "create"]             # eg1 R9: a `create` is the edit gate's alone
 
 
 class _Bound(Exception):
@@ -622,6 +694,12 @@ def _judge(name, args, plain, here, mine, env, depth, stood, add, found, paid,
         if name == "mv":
             for s in srcs:
                 add("remove", s, here)
+        if name == "install" and _installs_dirs(args):        # eg1 R9: each folder it makes
+            for s in srcs:
+                add("create", s, here)
+    elif name in _MAKES:                  # eg1 R9: what `touch` and `mkdir` make
+        for a in _made(name, args):
+            add("create", a, here)
     elif name in ("rm", "unlink"):
         for a in plain:
             add("remove", a, here)
@@ -632,6 +710,8 @@ def _judge(name, args, plain, here, mine, env, depth, stood, add, found, paid,
             at = _resolve(d, at, env)
         for p in paths:
             add("remove", p, at)
+        for d in git_makes(args)[1]:      # eg1 R9: the `.git` entry `init` or `clone` writes
+            add("create", os.path.join(d, ".git"), at)
     elif _PY.match(name):
         codes = list(mine)
         if "-c" in args and args.index("-c") + 1 < len(args):
@@ -1563,14 +1643,19 @@ def _loose_read(text: str, seps: list) -> list:
                 found.append(("write", os.path.basename(srcs[0].rstrip("/")), moves))
             if name == "mv":
                 found += [("remove", s, moves) for s in srcs]
+            if name == "install" and _installs_dirs(args):    # eg1 R9
+                found += [("create", s, moves) for s in srcs]
+        elif name in _MAKES:                      # eg1 R9: what `touch` and `mkdir` make
+            found += [("create", a, moves) for a in _made(name, args)]
         elif name in ("rm", "unlink"):
             found += [("remove", a, moves) for a in plain_args]
         elif name == "git":
             chdirs, paths = _git_paths(args)
-            for p in paths:
+            made = [("create", os.path.join(d, ".git")) for d in git_makes(args)[1]]
+            for kind, p in [("remove", p) for p in paths] + made:
                 for d in reversed(chdirs):
                     p = os.path.join(d, p)
-                found.append(("remove", p, moves))
+                found.append((kind, p, moves))
         if moves is None and seen:
             for k, w, _ in found[had:]:
                 tried[k, w] = max(tried.get((k, w), 0), seen)
@@ -1591,5 +1676,5 @@ def _loose_read(text: str, seps: list) -> list:
 def loose_targets(text: str) -> list:
     """[(`write` or `remove`, word)]: every target a reading blind to quotes, comments and
     heredocs finds (g6 R1). Pure: no list, no folder, no file."""
-    return [(k, w) for k, w, _, n in _loose(text) if n != -1]
+    return [(k, w) for k, w, _, n in _loose(text) if n != -1 and k != "create"]   # eg1 R9
 
