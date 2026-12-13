@@ -262,19 +262,27 @@ through unasked only where every active pattern of the current file, read whole 
 and of `HEAD`'s copy where the file is tracked, is in the draft; patterns are compared as sets,
 so a reorder, a repeated line and a changed comment ask nothing. `HEAD`'s copy is looked for
 in every checkout the list is in, from its path as typed and from its real path; in each it is
-the entry `HEAD`'s tree holds at the list's path from that top, matched with case folded where
-the volume folds case, and every copy found counts. git is run by a fixed path
+the entry `HEAD`'s tree holds at the list's path from that top, matched in one Unicode
+normalization form (a name tracked decomposed and typed composed, or the reverse, is the same
+entry) and with case folded where the volume folds case, and every copy found counts. git is run by a fixed path
 (`/usr/bin/git`, `/opt/homebrew/bin/git`, `/usr/local/bin/git`, the first that exists) with an
 environment built from nothing (a fixed `PATH` and `HOME`, `LC_ALL=C`, no system or global
 config, no `GIT_*` variable of the caller's). A path absent from `HEAD` and an unborn `HEAD`
 count no pattern; any other failure of that read, no git at those paths included, counts as a
-removal. Any other draft (one that drops or edits a
+removal. The first write of a top's list takes the folder lists at or below that top out of
+force, so where the target is a top's list that does not exist yet, every active pattern of
+each folder list at or below the top that is in force before the write counts as removed,
+shown with its list's path; a walk below the top that fails or runs past ten seconds counts as
+a removal too. A top with no folder list at or below it takes its first list unasked, and a
+top's list that exists adds lines unasked as before. Any other draft (one that drops or edits a
 pattern, or brings a list past the cap under it) is written only on a code typed at a
 terminal: the preview names each pattern removed and says the write will ask; the write prints
 the patterns and a fresh six-character code on `/dev/tty` alone, never on stdout or stderr,
 reads one answer there, and writes only where it is that code, after reading the file and the
 draft again and finding the hash unchanged ("preview again" otherwise). A pattern shown there
-or in a refusal has each control character escaped (`\x1b`), so an old line cannot hide another.
+or in a refusal has each character of Unicode categories Cc and Cf (the C0 and C1 controls,
+the bidirectional and zero-width marks) and U+2028 and U+2029 escaped (`\x1b`, `\x9b`,
+`\u202e`), so an old line cannot hide another; other letters are printed as they are.
 With no terminal it refuses and names each pattern removed. Inside a Claude Code session
 (`CLAUDECODE` or `CLAUDE_CODE_SESSION_ID` in the environment, or an ancestor process named
 `claude` in any case) it refuses

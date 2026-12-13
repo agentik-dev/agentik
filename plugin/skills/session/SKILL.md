@@ -186,11 +186,12 @@ every mode. Do not write the file another way: make the change through the
 `decisions:instruct` skill, which writes it with `agentik session gates write` on the
 owner's yes. `agentik session gates` lists what is gated here. A list file's draft holds only
 blank lines, `#` comments and normalized relative paths and globs (the user's list, where it
-is no checkout's or folder's list: absolute and `~/` lines alone); a line starting `!`, `/` or
+is no checkout's or folder's list: absolute lines and lines under the home folder alone); a line starting `!`, `/` or
 `~`, a `..`, `.` or empty part, a control character or byte-order mark, a draft not UTF-8, and
 a list file reached through a symbolic link are refused, the preview exiting 1 with no hash. A
 draft that only adds is written on the preview's hash; one that drops or edits a pattern of the
-file or of `HEAD`'s copy in any checkout it is in is written only on a code shown on
+file or of `HEAD`'s copy in any checkout it is in, or a top's first list that takes a folder
+list below it out of force, is written only on a code shown on
 `/dev/tty` and typed back there by the owner, in a terminal of their own: inside a session it
 is refused, and no flag or variable stands in.
 

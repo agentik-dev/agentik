@@ -436,6 +436,41 @@ def _folder_list_of(path: str, env) -> str | None:
     return None
 
 
+FORCE_WALL = 10.0                         # eg2 R16: seconds for the walk below a top
+
+
+def lists_out_of_force(t: str, env) -> tuple:
+    """eg2 R16: where `t` is the list of a top (a folder holding a `.git` entry, or a worktree's
+    top) and does not exist yet, the folder lists at or below that top that are in force now
+    and that its first write takes out of force (eg1 R8): ([(list path, its bytes)], None), or
+    (the lists read so far, why) where the walk or a read failed or ran past `FORCE_WALL`."""
+    if os.path.lexists(t):
+        return [], None
+    top = None
+    for p in dict.fromkeys((t, os.path.realpath(t))):
+        fold = _case_blind(p)
+        up, d = os.path.dirname(p), os.path.dirname(os.path.dirname(p))
+        if (_same(os.path.basename(p), LIST, fold) and _same(os.path.basename(up), ".claude", fold)
+                and (_worktree_top(d, fold) or os.path.lexists(os.path.join(d, ".git")))):
+            top = os.path.dirname(os.path.dirname(t))
+            break
+    if top is None or not _in_home(top, _homes(env), _case_blind(top)):
+        return [], None                   # folder lists are in force inside the home alone
+    found, end = [], time.monotonic() + FORCE_WALL
+    for root, _dirs, _files in os.walk(top):
+        if time.monotonic() > end:
+            return found, f"the folders below {top} could not all be read in {FORCE_WALL:.0f} s"
+        lf = os.path.join(root, ".claude", LIST)
+        if root == top or not os.path.lexists(lf) or _folder_list_of(lf, env) is None:
+            continue
+        try:
+            with open(lf, "rb") as f:
+                found.append((lf, f.read()))
+        except OSError as e:
+            return found, f"{lf} cannot be read ({e.strerror or e})"
+    return found, None
+
+
 def _gated_form(p: str, env, cache: dict, fold: bool, over: bool = True):
     """False, True, or `(a list past the cap, its size)` where that list's overflow gates `p`
     (eg1 R4); with `over` False an overflow gates nothing."""

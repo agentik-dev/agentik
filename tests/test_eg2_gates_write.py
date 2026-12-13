@@ -695,3 +695,101 @@ def test_r13_a_list_whose_claude_folder_is_absent_is_refused_in_one_line(lw):
         assert rc == 1 and err.count("\n") == 1 and "make the folder" in err, err
         assert "nothing written" in err and "Traceback" not in err
     assert not (fresh / ".claude").exists()
+
+
+# ---- R15: the name git holds, whatever its Unicode form -------------------------------------
+
+@pytest.mark.parametrize("tracked,typed", [("NFD", "NFC"), ("NFC", "NFD")])
+def test_r15_a_folder_list_tracked_in_one_form_and_typed_in_the_other(lw, tracked, typed):
+    import unicodedata
+    repo = lw.home / "code" / "nf"
+    stored = unicodedata.normalize(tracked, "café")
+    other = unicodedata.normalize(typed, "café")
+    lf = repo / stored / ".claude" / "edit-gates"
+    lf.parent.mkdir(parents=True)
+    lf.write_text("CLAUDE.md\nnotes.md\n")
+    spelled = repo / other / ".claude" / "edit-gates"
+    if not (spelled.exists() and os.path.samefile(spelled, lf)):
+        pytest.skip("this volume does not open one Unicode form by the other")
+    _git(repo, "init", "-q")
+    _git(repo, "-c", "core.precomposeunicode=false", "add", "-A")
+    _git(repo, "-c", "core.precomposeunicode=false", "commit", "-q", "-m", "l")
+    names = subprocess.run(["git", "-c", "core.precomposeunicode=false", "ls-files", "-z"],
+                           cwd=repo, capture_output=True, check=True).stdout
+    if stored.encode() not in names:
+        pytest.skip("git did not keep the name in the form it was made in")
+    lf.write_text("notes.md\n")                     # by hand: HEAD keeps CLAUDE.md
+    rc, pre, err = _try(lw, spelled, "notes.md\nmore.md\n")
+    assert "removes: CLAUDE.md\n" in pre[1], pre
+    assert rc == 1 and "`CLAUDE.md`" in err and "no terminal" in err, err
+    assert lf.read_text() == "notes.md\n"
+
+
+# ---- R16: a list that takes other lists out of force removes their patterns -----------------
+
+def _plain(b, folder_list=True):
+    """home/code/tree/plain: a checkout with no list of its own; with `folder_list`, its
+    docs/.claude/edit-gates holds `secret.md`."""
+    plain = b.tree / "plain"
+    (plain / ".claude").mkdir(parents=True)
+    (plain / "README.md").write_text("r\n")
+    if folder_list:
+        (plain / "docs" / ".claude").mkdir(parents=True)
+        (plain / "docs" / ".claude" / "edit-gates").write_text("# docs\nsecret.md\n")
+        (plain / "docs" / "secret.md").write_text("s\n")
+    _git(plain, "init", "-q")
+    _git(plain, "add", "-A")
+    _git(plain, "commit", "-q", "-m", "p")
+    return plain
+
+
+def test_r16_a_first_top_list_over_a_folder_list_in_force_asks(lw):
+    plain = _plain(lw)
+    lf, fl = plain / ".claude" / "edit-gates", plain / "docs" / ".claude" / "edit-gates"
+    secret = plain / "docs" / "secret.md"
+    assert ig.gated(str(secret), lw.env)
+    rc, pre, err = _try(lw, lf, "x.md\n")
+    assert pre[0] == 0 and f"removes: secret.md (the list {fl}" in pre[1], pre
+    assert "asks: the write" in pre[1], pre
+    assert rc == 1 and "`secret.md`" in err and str(fl) in err and "no terminal" in err, err
+    assert not lf.exists() and ig.gated(str(secret), lw.env)
+    tty = FakeTty()
+    rc, _, err = _try(lw, lf, "x.md\n", tty=tty)
+    assert rc == 0 and tty.asked == 1, err
+    assert b"`secret.md`" in tty.said and str(fl).encode() in tty.said, tty.said
+    assert lf.read_text() == "x.md\n"
+
+
+def test_r16_a_first_top_list_with_no_folder_list_below_is_written_unasked(lw):
+    plain = _plain(lw, folder_list=False)            # the tree's folder list sits above it
+    lf = plain / ".claude" / "edit-gates"
+    rc, pre, err = _try(lw, lf, "x.md\n", tty=_no_ask)
+    assert rc == 0 and "asks: nothing" in pre[1], (pre, err)
+    assert lf.read_text() == "x.md\n"
+
+
+def test_r16_a_top_list_that_exists_adds_unasked_over_a_folder_list(lw):
+    (lw.repo / "docs" / ".claude").mkdir(parents=True)
+    (lw.repo / "docs" / ".claude" / "edit-gates").write_text("secret.md\n")
+    rc, pre, err = _try(lw, lw.clist, CHECKOUT + "more.md\n", tty=_no_ask)
+    assert rc == 0 and "asks: nothing" in pre[1], (pre, err)
+    assert lw.clist.read_text() == CHECKOUT + "more.md\n"
+
+
+# ---- R17: the escape covers what a terminal acts on -----------------------------------------
+
+def test_r17_c1_bidi_and_zero_width_are_escaped_and_letters_are_not(lw):
+    hidden = "a\u009b1Ab‮c​d.md"
+    lw.clist.write_text(CHECKOUT + hidden + "\ncafé.md\n")     # old lines, by hand
+    tty = FakeTty(lambda c: b"ZZZZZZ\n")
+    rc, pre, err = _try(lw, lw.clist, CHECKOUT, tty=tty)
+    assert rc == 1 and tty.asked == 1, err
+    said = tty.said.decode("utf-8")
+    for ch in ("\u009b", "‮", "​"):
+        assert ch not in said and ch not in pre[1].split("hash:")[1], repr(ch)
+    shown = "a\\x9b1Ab\\u202ec\\u200bd.md"
+    assert f"`{shown}`" in said and f"removes: {shown}\n" in pre[1], (said, pre)
+    assert "`café.md`" in said and "removes: café.md\n" in pre[1], (said, pre)
+    rc, _, err = _try(lw, lw.clist, CHECKOUT)       # the refusal with no terminal
+    assert rc == 1 and f"`{shown}`" in err and "`café.md`" in err, err
+    assert all(ch not in err for ch in ("\u009b", "‮", "​")), err

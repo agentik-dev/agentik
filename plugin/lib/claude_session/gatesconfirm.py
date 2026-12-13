@@ -23,8 +23,15 @@ run by a fixed absolute path (`GITS`) with an environment built from nothing (`_
 `HEAD`, and an unborn `HEAD` (a branch with no commit yet), count no pattern; any other failure,
 no git at those paths included, counts as a removal.
 
-R12: a pattern shown on the terminal or in a refusal has each character R6 refuses escaped
-(`visible`), so an old line cannot hide another from the person who answers.
+R12, R17: a pattern shown on the terminal or in a refusal has each character of Unicode
+categories Cc and Cf, and U+2028 and U+2029, escaped (`visible`), so an old line cannot hide
+another from the person who answers; other letters are printed as they are.
+
+R15: a name of `HEAD`'s tree and a typed part are compared in one normalization form, on every
+volume, with case folded where the volume folds case (`_name_key`); a match too wide only asks.
+
+R16: the first write of a top's list takes the folder lists at or below that top out of force
+(eg1 R8), so each of their patterns counts as removed, shown with its list's path.
 
 The edit gate's hook never imports this module: it spawns processes, and the hook spawns none.
 """
@@ -33,6 +40,7 @@ from __future__ import annotations
 import os
 import secrets
 import subprocess
+import unicodedata
 
 SESSION_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID")
 GITS = ("/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git")    # R9: by full path
@@ -52,10 +60,22 @@ def _lines(raw: bytes) -> set:
     return set(_lines_of(raw))
 
 
+def _shown(ch: str) -> str:
+    if ch in "\u2028\u2029" or unicodedata.category(ch) in ("Cc", "Cf"):
+        return ch.encode("unicode_escape").decode("ascii")
+    return ch
+
+
 def visible(s: str) -> str:
-    """R12: `s` with each character R6 and R11 refuse in a list shown escaped (`\\x1b`)."""
-    from .instructionguard import _CONTROL
-    return _CONTROL.sub(lambda m: m.group().encode("unicode_escape").decode("ascii"), s)
+    """R12, R17: `s` with each character of categories Cc and Cf, and U+2028 and U+2029, shown
+    escaped (`\\x1b`, `\\u202e`); every other character as it is."""
+    return "".join(_shown(ch) for ch in s)
+
+
+def _name_key(s: str, fold: bool) -> str:
+    """R15: a name in one normalization form (NFD), case folded where `fold`."""
+    s = unicodedata.normalize("NFD", s)
+    return unicodedata.normalize("NFD", s.casefold()) if fold else s
 
 
 def _checkouts(p: str) -> list:
@@ -104,6 +124,7 @@ def _copies_at(git, parts: list, fold: bool) -> tuple:
         return None, (_why(r) if r.stderr.strip() else "HEAD cannot be read")
     oids = [r.stdout.strip()]
     for i, part in enumerate(parts):
+        key = _name_key(part, fold)
         want = b"blob" if i == len(parts) - 1 else b"tree"
         nxt = []
         for oid in oids:
@@ -116,7 +137,7 @@ def _copies_at(git, parts: list, fold: bool) -> tuple:
                 if not tab or len(words) != 3 or words[1] != want:
                     continue
                 n = name.decode("utf-8", "surrogateescape")
-                if n == part or (fold and n.casefold() == part.casefold()):
+                if _name_key(n, fold) == key:
                     nxt.append(words[2])
         oids = nxt
         if not oids:
@@ -162,13 +183,37 @@ def head_copies(path: str, env) -> tuple:
 
 
 def removed(path: str, old, new: bytes, env) -> tuple:
-    """R2, R6: (the patterns of the current file and of `HEAD`'s copy that the draft lacks,
-    sorted; why `HEAD`'s copy could not be read, or None). Sets: order and repeats count none."""
+    """R2, R6, R16: (the patterns of the current file and of `HEAD`'s copy that the draft lacks,
+    sorted, then each `(pattern, list path)` of a folder list a first top list takes out of
+    force; why a copy or a list could not be read, or None). Sets: order and repeats count
+    none."""
+    from .instructionguard import lists_out_of_force
     have = _lines(old or b"")
     heads, failed = head_copies(path, env)
     for head in heads or ():
         have |= _lines(head)
-    return sorted(have - _lines(new)), failed
+    out = sorted(have - _lines(new))
+    if old is None:
+        lists, why = lists_out_of_force(path, env)
+        out += sorted({(g, lf) for lf, raw in lists for g in _lines(raw)}, key=lambda x: x[::-1])
+        if failed is None and why is not None:
+            failed = ("lists", why)
+    return out, failed
+
+
+def _failure(failed) -> str:
+    """The words for a read that failed: `HEAD`'s copy (a string), or R16's walk (a pair)."""
+    if isinstance(failed, tuple):
+        return (f"every pattern of the folder lists this list takes out of force, which cannot "
+                f"all be read ({visible(failed[1])})")
+    return f"every pattern of HEAD's copy, which cannot be read ({visible(failed)})"
+
+
+def _of(g) -> tuple:
+    """A removed item's pattern and, for a folder list's (R16), the words that name its list."""
+    if isinstance(g, tuple):
+        return g[0], f" (the list {visible(g[1])}, out of force once this list exists)"
+    return g, ""
 
 
 def ancestor_names() -> list | None:
@@ -221,19 +266,17 @@ def in_session(env, ancestors) -> str | None:
 
 
 def _listed(gone: list, failed) -> str:
-    rows = [f"  - `{visible(g)}`\n" for g in gone]
+    rows = [f"  - `{visible(p)}`{w}\n" for p, w in map(_of, gone)]
     if failed is not None:
-        rows.append(f"  - every pattern of `HEAD`'s copy, which cannot be read "
-                    f"({visible(failed)})\n")
+        rows.append(f"  - {_failure(failed)}\n")
     return "".join(rows)
 
 
 def preview_lines(gone: list, failed) -> list:
     """The preview's lines after the hash: one per pattern removed, then whether it asks."""
-    rows = [f"removes: {visible(g)}\n" for g in gone]
+    rows = [f"removes: {visible(p)}{w}\n" for p, w in map(_of, gone)]
     if failed is not None:
-        rows.append(f"removes: every pattern of HEAD's copy, which cannot be read "
-                    f"({visible(failed)})\n")
+        rows.append(f"removes: {_failure(failed)}\n")
     if gone or failed is not None:
         rows.append("asks: the write removes or changes a pattern, so it asks for a code typed "
                     "at a terminal of your own (/dev/tty); no flag or variable stands in\n")
