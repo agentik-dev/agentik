@@ -1,0 +1,1 @@
+{"type": "system", "subtype": "hook_started", "hook_id": "00000000-0000-4000-8000-000000000901", "hook_name": "SessionEnd:other", "hook_event": "SessionEnd", "uuid": "00000000-0000-4000-8000-000000000902", "session_id": "00000000-0000-4000-8000-000000000003", "written_at": "2026-12-12T14:08:10.000Z"}

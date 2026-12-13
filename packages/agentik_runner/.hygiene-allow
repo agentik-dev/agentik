@@ -1,0 +1,7 @@
+# .hygiene-allow: <path-glob>: <group>[,<group>]; `*` stays inside one path segment.
+# No row allows a private group: the owner's own terms are rewritten (public-r1),
+# never excepted. `sibling` is the public plugin names; `person` keeps the name
+# only where the packet keeps it.
+LICENSE: person
+records: out
+agentik_runner/launch.py: sibling,renamed
