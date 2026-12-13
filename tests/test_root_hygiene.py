@@ -461,15 +461,29 @@ class GateReadTest(RootHygieneBase):
 
     def test_every_git_call_runs_with_replacement_off(self):
         """Every git call has GIT_NO_REPLACE_OBJECTS=1; each of the script's own, from its own
-        process, also --no-replace-objects (commons' scanner, a child, inherits the first)."""
+        process, also --no-replace-objects (commons' scanner, a child, inherits the first).
+        importlock._trees_at's one call, run with the variable unset, has the option itself
+        (hq R19)."""
         self.drop()
-        calls = logged_git_calls(self, lambda env: self.hygiene_in(
-            self.mono, "main..side", dict(self.env, PATH=env["PATH"],
-                                          FAKE_GIT_LOG=env["FAKE_GIT_LOG"])))
+        trees_at = ("import sys; sys.path.insert(0, sys.argv[1]); import importlock; "
+                    "print(importlock._trees_at(sys.argv[2], ['HEAD', 'refs/heads/main'], "
+                    "'plugins/one'))")
+
+        def run(env):
+            self.hygiene_in(self.mono, "main..side",
+                            dict(self.env, PATH=env["PATH"], FAKE_GIT_LOG=env["FAKE_GIT_LOG"]))
+            out = subprocess.run([PY, "-c", trees_at, str(ROOT / "scripts"), str(self.mono)],
+                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+        calls = logged_git_calls(self, run)
         own = [c for c in calls if "root-hygiene" in c[2]]
+        trees = [c for c in calls if "_trees_at" in c[2]]
         self.assertTrue(own)
-        self.assertEqual({c[0] for c in calls}, {"1"})
-        self.assertEqual({c[1] for c in own}, {"--no-replace-objects"})
+        self.assertEqual(len(trees), 1, calls)
+        self.assertEqual({c[0] for c in calls if c not in trees}, {"1"})
+        self.assertEqual({c[0] for c in trees}, {"unset"})
+        self.assertEqual({c[1] for c in own + trees}, {"--no-replace-objects"})
 
     def test_a_tip_holding_a_list_at_the_cap_is_red(self):
         """hq R15 (review 2's F3): comment lines pad a list past 64 KiB, an addition alone."""
