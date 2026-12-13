@@ -1,0 +1,16 @@
+#!/bin/sh
+# A stand-in for `agentik` on a test's PATH: never the installed one. It prints the fixture
+# $FIXTURES/<name>.json for `session profile service --json` (profile), `session line list --json`
+# (lines) and `session gate status --chain <name> --json` (gates); where <name>.exit holds a code it
+# exits with it, where <name>.sleep holds seconds it sleeps first. Each call's line and folder
+# are appended to $FIXTURES/calls.
+echo "$(pwd) $*" >> "$FIXTURES/calls"
+case "$*" in
+"session profile service --json") n=profile ;;
+"session line list --json") n=lines ;;
+"session gate status --chain "*" --json") n=gates ;;
+*) echo "stand-in agentik: $*" >&2; exit 2 ;;
+esac
+[ -f "$FIXTURES/$n.sleep" ] && sleep "$(cat "$FIXTURES/$n.sleep")"
+[ -f "$FIXTURES/$n.exit" ] && exit "$(cat "$FIXTURES/$n.exit")"
+cat "$FIXTURES/$n.json"
