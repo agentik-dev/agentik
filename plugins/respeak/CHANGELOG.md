@@ -2,6 +2,11 @@
 
 Versions follow `.claude-plugin/plugin.json`. Dates are commit dates.
 
+## 0.18.3 (2026-12-12)
+
+- `respeak-check.sh --verify REF` reads each file at REF from the current directory. Run from a project nested in a larger repo, it compares the project's own files, so a changed number is reported and the exit is 1, the same as at a repo's top. Before, it read the path from the repo's top: it compared another file at the same relative path, or found none and passed the file without a word.
+- A file that REF does not hold is named `unverified`, never passed in silence. Its exit is unchanged.
+
 ## 0.18.2 (2026-12-12)
 
 - `/respeak:include` serves the nearest folder, from the current directory up to the git top, that holds `.claude/respeak/config.yaml`; with none below the top it serves the git top. A project nested in a larger repo gets its include file in its own folder. A repo with one project config at its top is served as before.
