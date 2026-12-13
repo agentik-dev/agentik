@@ -57,6 +57,13 @@ other than git's built-in ones (`text`, `binary`, `union`); a `[attr]` macro's d
 as a rule, and an attribute unset (`-`) or unspecified (`!`) sets nothing. A row a rule:
 `[<sha>  ]<path>  edit-gates  line <n> '<line>' sets <attribute>, ...`.
 
+No path differs from another by case alone (hq R22): the tree's index, and each commit's tree in a
+range, is red where two paths or folders are equal after str.casefold(), a row for each spelling
+(`... differs from '<other>' by case alone, ...`), and where a list file is spelled otherwise
+than `.claude/edit-gates` in lowercase (`... spells .claude/edit-gates otherwise than in
+lowercase, ...`); what a commit removes from a list is read against every first-parent path
+equal to its own after casefold().
+
 Prints the rows outside the allowlist (`<sha>  <path>  <group>  <lines>` in a range), then
 `commits: <n> scanned, <m> with a hit[: <shas>]`, or the tree's `hits outside allowlist: <n>`.
 Exit 0 with no such row, 1 with one, 2 where the scanner or git fails (its stderr passed on).
@@ -488,10 +495,11 @@ def screen_gates(root, shas, tip):
                 continue
             text = list_text(root, sha, path)
             now = set(g.patterns(text))
-            before = list_patterns(root, parents[0], path) if parents else []
+            before = folded_patterns(root, parents[0], path) if parents else []   # hq R22
             rows += [(sha[:12], path, "removes %r" % p) for p in dict.fromkeys(before)
                      if p not in now]
             rows += [(sha[:12], path, g.refusal_note(*b)) for b in g.refusals(text)]
+        rows += [(sha[:12], path, note) for path, note in case_rows(tree_names(root, sha))]
         for status, path in changed(root, sha, len(parents) > 1):
             if is_attributes(path) and not status.startswith("D"):   # hq R21
                 rows += [(sha[:12], path, attribute_note(*r))
@@ -532,15 +540,62 @@ def attribute_note(n, line, name):
             "it (hq R21)" % (n, line, name))
 
 
+def case_rows(paths):
+    """hq R22: (path, note) for each path or folder of paths equal to another after casefold(),
+    and for each list file spelled otherwise than `.claude/edit-gates` in lowercase."""
+    groups, rows = {}, []
+    for path in paths:
+        parts = path.split("/")
+        tail = "/".join(parts[-2:])
+        if tail != LIST and tail.casefold() == LIST:
+            rows.append((path, "spells %s otherwise than in lowercase, and the hook's reader "
+                               "reads the lowercase file alone (hq R22)" % LIST))
+        for k in range(1, len(parts) + 1):
+            sub = "/".join(parts[:k])
+            groups.setdefault(sub.casefold(), {})[sub] = None
+    for spellings in groups.values():
+        if len(spellings) > 1:
+            names = list(spellings)
+            for name in names:
+                other = next(n for n in names if n != name)
+                rows.append((name, "differs from %r by case alone, which a volume that folds case "
+                                   "holds as one file (hq R22)" % other))
+    return rows
+
+
+_NAMES = {}
+
+
+def tree_names(root, rev):
+    """The paths of rev's tree, read once."""
+    if rev not in _NAMES:
+        out = raw(root, "ls-tree", "-r", "-z", "--name-only", "--full-tree", rev)
+        _NAMES[rev] = [p.decode("utf-8", "surrogateescape") for p in out.split(b"\0") if p]
+    return _NAMES[rev]
+
+
+def folded_patterns(root, rev, path):
+    """hq R22: the active patterns of every list of rev's tree whose path equals path after
+    casefold(), [] where there is none."""
+    key, out = path.casefold(), []
+    for name in tree_names(root, rev):
+        if name.casefold() == key:
+            out += list_patterns(root, rev, name)
+    return out
+
+
 def is_attributes(path):
     return path.rsplit("/", 1)[-1] == ATTRIBUTES
 
 
 def tree_gate_rows(root):
-    """The tree's gate rows (path, note): hq R21, each rule of a tracked `.gitattributes` file,
+    """The tree's gate rows (path, note): hq R22, two paths of the index equal after casefold()
+    and a list spelled otherwise than in lowercase; hq R21, each rule of a tracked `.gitattributes` file,
     read from the working tree, that attribute_rules refuses."""
     rows = []
-    for item in raw(root, "ls-files", "-z", "--cached", "--", ".").split(b"\0"):
+    items = raw(root, "ls-files", "-z", "--cached", "--", ".").split(b"\0")
+    rows += case_rows(dict.fromkeys(i.decode("utf-8", "surrogateescape") for i in items if i))
+    for item in items:
         path = item.decode("utf-8", "surrogateescape")
         full = Path(root) / path
         if item and is_attributes(path) and full.is_file() and not full.is_symlink():
