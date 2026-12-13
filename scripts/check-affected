@@ -3,11 +3,11 @@
 
 The change is --base..HEAD (default base: the merge base of HEAD with main), with the working
 tree's uncommitted work: a tracked file changed in the index or the working tree, and an
-untracked file that is not ignored. It selects each component it touches and every component
-that depends on one through depends.tsv, to any depth. A change to a root path that decides
-what runs (Makefile, components.tsv, depends.tsv, import.lock, scripts/, tests/) selects
-every component;
-any other root path selects none, since the root's own proofs cover it.
+untracked file that is not ignored; a committed .gitignore thus decides which untracked files
+count. It selects each component it touches and every component that depends on one through
+depends.tsv, to any depth. A change to a root path selects every component, unless the path is
+on the closed inert list (README.md, LICENSE, .gitignore), which selects none: an unknown root
+path may change what runs.
 
 A selected component whose lock row is sound (scripts/import --verify), whose tree at HEAD
 equals its import.lock tree and which has no uncommitted work is exempt and not printed: its
@@ -18,7 +18,8 @@ Lines come in components.tsv's order. --run runs `make -C <prefix> check` for ea
 component in turn and exits with the first failure's code; `root` runs nothing here, since the
 root's Makefile runs its proofs. --why prints instead one line per component of
 components.tsv: `<name> changed`, `depends on <name>`, `root: <path>`, `exempt: its tree is the
-lock's` or `unchanged`. A bad components.tsv or depends.tsv, or no base, is one line and exit 2.
+lock's` or `unchanged`. A bad, missing or empty components.tsv, a bad or missing depends.tsv,
+or no base, is one line and exit 2: zero components never pass as zero checks run.
 """
 
 import argparse
@@ -41,15 +42,16 @@ def owner(path, comps):
     return best[0] if best else None
 
 
-# Root paths that decide what runs: a change to one selects every component.
-DECIDING_FILES = ("Makefile", "components.tsv", "depends.tsv", "import.lock")
-DECIDING_DIRS = ("scripts/", "tests/")
+# The root paths that cannot change what runs. The list is closed: any other root path selects
+# every component, so a file make or python reads before the root's own (a GNUmakefile, a
+# makefile, a root unittest.py) is never a change that runs no check.
+INERT = ("README.md", "LICENSE", ".gitignore")
 EXEMPT = "exempt: its tree is the lock's"
 
 
 def decides(path):
-    """Whether a root path decides what runs."""
-    return path in DECIDING_FILES or path.startswith(DECIDING_DIRS)
+    """Whether a root path decides what runs: every one but those of INERT."""
+    return path not in INERT
 
 
 def _names(root, *args):
@@ -80,6 +82,8 @@ def affected(root, base, use_exempt=True):
     """Every component with why it runs or not, in components.tsv order, and whether a path
     outside every prefix changed: ([(name, prefix, why, selected)], at_root)."""
     comps = components(root)
+    if not comps:
+        raise ValueError("components.tsv is missing or has no row: no check would run")
     table = read_depends(root, comps)
     lock = read_lock(root)
     why, at_root, deciding, dirty = {}, False, None, set()

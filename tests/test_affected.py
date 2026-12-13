@@ -2,9 +2,21 @@
 decide what runs, the exemption of a component whose tree is its lock's, --no-exempt and --why."""
 
 import unittest
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 
 from test_import import AFFECTED, IMPORT, Base, commit, git, make_repo
 
+
+def _load(path):
+    loader = SourceFileLoader("check_affected", str(path))
+    module = module_from_spec(spec_from_loader("check_affected", loader))
+    loader.exec_module(module)
+    return module
+
+
+SCRIPT = _load(AFFECTED)
+INERT = ("README.md", "LICENSE", ".gitignore")
 NAMES = ("a", "b", "c", "d")
 PREFIX = {"a": "packages/a", "b": "plugins/b", "c": "plugins/c", "d": "plugins/d"}
 
@@ -87,11 +99,27 @@ class RootTest(Graph):
         commit(self.mono, {"scripts/x": "x\n"}, "root")
         self.assertEqual(self.printed("--base", base), ["b", "root"])
 
-    def test_another_root_path_selects_none(self):
-        commit(self.mono, {"README.md": "changed\n"}, "readme")
-        self.assertEqual(self.printed(), ["root"])
-        self.assertEqual(self.printed("--no-exempt"), ["root"])
-        self.assertEqual(set(self.why().values()), {"unchanged"})
+    def test_an_inert_root_path_selects_none(self):
+        for path in INERT:
+            base = self.head()
+            commit(self.mono, {path: "changed\n"}, "root " + path)
+            self.assertEqual(self.printed("--base", base), ["root"], path)
+            self.assertEqual(self.printed("--base", base, "--no-exempt"), ["root"], path)
+            self.assertEqual(set(self.why("--base", base).values()), {"unchanged"}, path)
+
+    def test_the_inert_list_is_closed(self):
+        self.assertEqual(SCRIPT.INERT, INERT)
+
+    def test_a_root_path_off_the_inert_list_selects_every_component(self):
+        """make reads GNUmakefile or makefile before Makefile, and a root unittest.py replaces
+        the test runner the root's check starts: an unknown root path fails closed."""
+        for path in ("GNUmakefile", "makefile", "unittest.py", "notes.txt", "README",
+                     "new/x.json", "docs.md"):
+            base = self.head()
+            commit(self.mono, {path: "x\n"}, "root " + path)
+            self.assertEqual(self.printed("--base", base, "--no-exempt"),
+                             ["a", "b", "c", "d", "root"], path)
+            self.assertEqual(self.why("--base", base, "--no-exempt")["d"], "root: " + path)
 
 
 class ExemptionTest(Graph):
@@ -126,7 +154,7 @@ class WhyTest(Graph):
 
 
 class UncommittedTest(Base):
-    """Review 1's N7: an uncommitted edit under a prefix printed nothing."""
+    """Uncommitted work under a prefix selects its component, as a commit would."""
 
     def setUp(self):
         super().setUp()
@@ -170,6 +198,22 @@ class TableFaultTest(Graph):
         self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
         self.assertEqual(len(out.stderr.splitlines()), 1, out.stderr)
         self.assertIn("zz", out.stderr)
+
+    def test_an_empty_or_missing_components_tsv_is_exit_2(self):
+        """Zero components would run zero checks and exit 0: that is red, never green."""
+        commit(self.mono, {"components.tsv": "# name\tprefix\tsource\n",
+                           "depends.tsv": "# name\tdepends on\n",
+                           PREFIX["a"] + "/x.txt": "broken\n"}, "empty tables")
+        for state in ("empty", "missing"):
+            if state == "missing":
+                git(self.mono, "rm", "-q", "components.tsv")
+                git(self.mono, "commit", "-q", "-m", "no components.tsv")
+            for args in ((), ("--run",), ("--why",), ("--no-exempt",)):
+                out = self.run_script(AFFECTED, *args)
+                self.assertEqual(out.returncode, 2, (state, args, out.stdout + out.stderr))
+                self.assertEqual(out.stdout, "", (state, args))
+                self.assertEqual(len(out.stderr.splitlines()), 1, out.stderr)
+                self.assertIn("components.tsv", out.stderr)
 
 
 if __name__ == "__main__":
