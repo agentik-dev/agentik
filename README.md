@@ -64,7 +64,7 @@ GOBIN="$HOME/.local/bin" go install github.com/agentik-dev/agentik-relay/cmd/age
 
 ## The plugin
 
-Commands (each runs one verb with `--json`):
+Commands (each but `/relay:install-cli` runs one verb with `--json`):
 
 - `/relay:resume`: the door back into a stopped sitting.
 - `/relay:status`: where the run is.
@@ -72,6 +72,7 @@ Commands (each runs one verb with `--json`):
 - `/relay:gate`: gate one row by hand.
 - `/relay:report`: the read after a run; a narrative through respeak when installed.
 - `/relay:doctor`: check the machine for a run.
+- `/relay:install-cli`: give the terminal the Python side, `agentik-relay-serve`, through the plugin's own launcher; the Go binary is `make install`'s.
 
 Agents (for hand-run coordinator sittings):
 
