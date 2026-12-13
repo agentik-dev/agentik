@@ -5,8 +5,9 @@ a table under NICE_HEADER (d26, agentik-hq design/05 section 2).
     decisions backlog [REPO...] [--order FILE] [--json]
     decisions backlog --check --order FILE [REPO...] [--write] [--json]
 
-REPO is a directory, by default the git top level of the working directory (or
-the working directory outside a work tree). The verb reads the two files and
+REPO is a directory, by default the folder of the nearest DECISIONS.md from the working
+directory up to its git top level, else that git top level (or the working directory
+outside a work tree). The verb reads the two files and
 nothing else: it writes nothing, takes no lock, runs no model, renders nothing
 through respeak and ignores `--ledger`; `--check` (d39, below) reads git too, and
 `--check --write` alone writes, HANDOFF.md and its done file. `--order FILE` (d26) reads FILE as the one
@@ -26,8 +27,8 @@ import subprocess
 
 from agentik_term import term
 
-from .common import (GIT_TIMEOUT, Refusal, bounded, commit_texts, disk_text, git_top,
-                     read_text, records_of, records_prime, records_repo)
+from .common import (GIT_TIMEOUT, LEDGER_NAME, Refusal, bounded, commit_texts, disk_text,
+                     git_top, marked_top, read_text, records_of, records_prime, records_repo)
 
 __all__ = ["cmd_backlog", "nice_items", "build_order", "placement"]
 
@@ -465,7 +466,7 @@ def cmd_backlog(args, out, err):
     names = list(getattr(args, "repos", None) or [])
     if not names:
         here = os.getcwd()
-        names = [git_top(here) or here]
+        names = [marked_top(here, LEDGER_NAME, git_top(here)) or here]  # review 1 F3
     repos, keys = [], {}
     records_prime(names)  # bk1 R2: every REPO's resolver child at once
     for name in names:

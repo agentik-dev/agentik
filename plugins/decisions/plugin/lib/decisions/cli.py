@@ -876,7 +876,8 @@ def build_parser(term_obj=None):
     backlog = add_verb("backlog", parents=[ledger],
                               help="each repo's NICE_TO_HAVE.md against its build order")
     backlog.add_argument("repos", nargs="*", metavar="REPO",
-                         help="a repo's directory; the default is the git top level")
+                         help="a repo's directory; the default is the folder of the "
+                              "nearest DECISIONS.md, else the git top level")
     backlog.add_argument("--order", metavar="FILE",
                          help="one HANDOFF.md for every REPO: its steps whose `repo` cell "
                               "is the repo's name less `agentik-`, or `suite`")
@@ -891,7 +892,8 @@ def build_parser(term_obj=None):
     questions = add_verb("questions", parents=[ledger],
                                 help="each repo's open questions as one read; writes nothing")
     questions.add_argument("repos", nargs="*", metavar="REPO",
-                           help="a repo's directory; the default is the git top level")
+                           help="a repo's directory; the default is the folder of the "
+                                "nearest DECISIONS.md, else the git top level")
     questions.add_argument("--json", action="store_true")
 
     reply = add_verb("reply", parents=[ledger],
@@ -909,7 +911,8 @@ def build_parser(term_obj=None):
     expire = add_verb("expire", parents=[ledger],
                              help="move closed and old S4 NICE items to history/NICE-overflow.md")
     expire.add_argument("repos", nargs="*", metavar="REPO",
-                        help="a repo's directory; the default is the git top level")
+                        help="a repo's directory; the default is the folder of the "
+                             "nearest DECISIONS.md, else the git top level")
     expire.add_argument("--order", metavar="FILE",
                         help="one HANDOFF.md for every REPO, as backlog takes it")
     expire.add_argument("--days", type=int, default=14, metavar="N",
