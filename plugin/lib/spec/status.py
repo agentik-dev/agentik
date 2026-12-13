@@ -35,10 +35,14 @@ check's lines, where the records holder's setting `spec.accept` is `intake` (mod
 sends one session line to CHECKOUT for each waiting revision, `agentik session line send --file
 <file> CHECKOUT` run from the clone's main checkout. The file is
 `history/sessions/spec-intake-<key>-<revision>.md` of the records folder (the clone's top where
-the records are in), in `line_text`'s one form; a revision whose file is there is not sent again.
-Under `notice` nothing is sent and one line says so. No `agentik` with an `agentik-session` on
-PATH, or a send that fails (its file then removed), is exit 3; a waiting file's path with a
-character outside letters, digits, `.`, `_`, `-` and `/` is exit 2 before any file is written.
+the records are in), in `line_text`'s one form, made by an exclusive create: a revision whose
+file is there, made before or by another call a moment ago, is not sent again. Under `notice`, or
+where a layer's file is there and cannot be read (`config.limit`), nothing is sent and one line
+says so. No `agentik` with an `agentik-session` on PATH, checked before the waiting revisions, or
+a send that fails in any way (its file and the folders made for it then removed), is exit 3; a
+waiting file's path with a character outside letters, digits, `.`, `_`, `-` and `/`, or a
+`history/sessions` that leads out of the records folder through a link, is exit 2 before any
+file is written.
 """
 
 import json
@@ -61,9 +65,11 @@ BLOCK = 65536
 FRONT = 65536
 # a word is echoed back only where it is plain, as the command line's own refusals do
 PLAIN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-SAFE = re.compile(r"^[A-Za-z0-9/._-]+$")
+SAFE = re.compile(r"^[A-Za-z0-9/._-]+\Z")
 REPO = "--repo"
 SEND = "--send"
+# the seconds a `session line send` has before it counts as failed
+TIMEOUT = 120
 # the end of `holder_of`'s words for a folder in no git checkout: with `--repo`, the `--check`
 # form refuses such a `DIR`, as the store's verbs refuse it for theirs
 NO_CHECKOUT = " is in no git checkout, so it has no records holder"
@@ -308,9 +314,9 @@ def line_text(path, revision):
             "The intake is one command, run by itself and never joined to another:\n"
             "agentik spec intake %s\n"
             "Where it exits 0: agentik session line close <id> --as done "
-            "--note \"<the intake's last line>\"\n"
+            "--note '<the last line the intake printed>'\n"
             "Where it refuses: agentik session line close <id> --as declined "
-            "--note \"<the refusal's line>\"\n" % (revision, path, path))
+            "--note '<the line of the refusal>'\n" % (revision, path, path))
 
 
 def session_tool(env):
@@ -324,6 +330,17 @@ def session_tool(env):
             os.access(os.path.join(os.path.dirname(door), "agentik-session"), os.X_OK):
         return door
     return None
+
+
+def unmake(name, made):
+    """The line's file where `name`, then each folder this call made for it, deepest first;
+    what is gone already, or a folder another call has filled, is left."""
+    for path, remove in ([(name, os.remove)] if name else []) + [(d, os.rmdir)
+                                                                 for d in reversed(made)]:
+        try:
+            remove(path)
+        except OSError:
+            pass
 
 
 class Unsent(Exception):
@@ -340,45 +357,67 @@ def send_lines(start, waiting, checkout, env):
     except (agentik_records.NoRepo, Refusal):
         answer, holder = None, None
     try:
-        value = config.accept(holder, env)
+        value, closed = config.limit(holder, env)
     except config.BadValue as exc:
         raise Refusal(exc.message, exc.code)
+    if closed:
+        return ["spec: %s cannot be read whole from %s%s, so no line is sent (%d waiting)"
+                % (config.SHOWN, reqlint.shown(closed[1], None),
+                   " (line %d)" % closed[2] if closed[2] else "", len(waiting))]
     if value != "intake":
         return ["spec: %s is %s, so no line is sent (%d waiting)"
                 % (config.SHOWN, value, len(waiting))]
-    if not waiting:
-        return ["spec: no revision waits, so no line is sent"]
     door = session_tool(env)
     if door is None:
         raise Unsent("no `agentik session` on PATH, so no line is sent")
+    if not waiting:
+        return ["spec: no revision waits, so no line is sent"]
     for _, _, _, path in waiting:
         if not SAFE.match(path):
             raise Refusal("%s holds a character outside letters, digits, `.`, `_`, `-` and "
                           "`/`, so no line names it; nothing is sent" % reqlint.shown(path, None))
     folder = os.path.join(answer["records"], "history", "sessions")
+    real = os.path.realpath(answer["records"])
+    if not os.path.realpath(folder).startswith(real.rstrip(os.sep) + os.sep):
+        raise Refusal("%s leads out of the records folder %s through a link, so no line is "
+                      "written there; nothing is sent" % (reqlint.shown(folder, None),
+                                                          reqlint.shown(real, None)))
     target = os.path.abspath(checkout)
     lines = []
     for key, revision, _, path in waiting:
         name = os.path.join(folder, line_name(key, revision))
-        if os.path.lexists(name):
+        made = [d for d in (os.path.dirname(folder), folder) if not os.path.lexists(d)]
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except BaseException:
+            unmake(None, made)
+            raise
+        try:
+            fh = open(name, "x", encoding="utf-8")
+        except FileExistsError:
+            # the file is there, made long before or by another call a moment ago: sent
             lines.append("spec: %s revision %d: the line was sent before, %s; nothing is sent"
                          % (key, revision, reqlint.shown(name, None)))
             continue
-        made = [d for d in (os.path.dirname(folder), folder) if not os.path.lexists(d)]
-        os.makedirs(folder, exist_ok=True)
-        with open(name, "x", encoding="utf-8") as fh:
-            fh.write(line_text(path, revision))
-        p = subprocess.run([door, "session", "line", "send", "--file", name, target],
-                           cwd=answer["repo"], env=env, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
-        if p.returncode != 0:
-            os.remove(name)
-            for made_folder in reversed(made):
-                os.rmdir(made_folder)
-            said = p.stderr.decode("utf-8", "replace").strip().splitlines()
-            raise Unsent("the line for %s revision %d was not sent (exit %d%s)"
-                         % (key, revision, p.returncode,
-                            ": " + reqlint.shown(said[-1], None) if said else ""))
+        except BaseException:
+            unmake(None, made)
+            raise
+        try:
+            with fh:
+                fh.write(line_text(path, revision))
+            p = subprocess.run([door, "session", "line", "send", "--file", name, target],
+                               cwd=answer["repo"], env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=TIMEOUT)
+            if p.returncode != 0:
+                said = p.stderr.decode("utf-8", "replace").strip().splitlines()
+                raise Unsent("the line for %s revision %d was not sent (exit %d%s)"
+                             % (key, revision, p.returncode,
+                                ": " + reqlint.shown(said[-1], None) if said else ""))
+        except BaseException:
+            # any failure, an exception, the timeout or an interrupt among them: the next
+            # --send finds no file and sends
+            unmake(name, made)
+            raise
         lines.append("spec: %s revision %d: a line sent to %s, %s"
                      % (key, revision, reqlint.shown(target, None), reqlint.shown(name, None)))
     return lines

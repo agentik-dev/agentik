@@ -17,8 +17,9 @@ first writes the closes the log owes.
 
 Where `CLAUDE_SESSION_SERVICE` is a non-empty string (a service session, or a child of one), the
 intake runs only where the records holder's setting `spec.accept` is `intake` (module `config`);
-under `notice` it is `Held`, exit 1, before anything is written. Unset or empty, the setting is
-not read: a person's intake is the person's.
+under `notice`, or where a layer's file is there and cannot be read (`config.limit`), it is
+`Held`, exit 1, before anything is written, naming the file. Unset or empty, the setting is not
+read: a person's intake is the person's.
 """
 
 import datetime
@@ -58,9 +59,16 @@ def service_limit(holder, env):
     if not env.get(config.SERVICE):
         return
     try:
-        value = config.accept(holder, env)
+        value, closed = config.limit(holder, env)
     except config.BadValue as exc:
         raise Refusal(exc.message, exc.code)
+    if closed:
+        _, path, line = closed
+        raise Held("%s cannot be read whole from %s%s and %s is set, so a service session "
+                   "takes no revision in; the file is read as `%s:` then `  %s: VALUE`"
+                   % (config.SHOWN, reqlint.shown(path, None),
+                      " (line %d)" % line if line else "", config.SERVICE, config.SECTION,
+                      config.KEY), "held")
     if value != "intake":
         raise Held("%s is %s and %s is set, so a service session takes no revision in; "
                    "`accept: intake` under `%s:` in %s lets it"

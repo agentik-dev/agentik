@@ -7,8 +7,14 @@ the repo being the records holder's checkout, whose `requirements/` the intake w
 is `HOME`, so a test's temp home is the user's. `agentik-commons`' `scripts/sync` places no
 reader of the layers, so this is the smallest one for them: top-level mappings, one level of
 keys under them, scalars plain or quoted, and comments. A tab in an indent, a line that is no
-`key: value`, or bytes that are not UTF-8 skip the file with one `unreadable` warning; a key the
-tool does not read is an `unknown` warning. Neither is fatal.
+`key: value`, or bytes that are not UTF-8 make the file `unreadable`, and so does a line the
+reader does not take as the key or its section while the word `spec` or `accept` is on it (a
+flow mapping `spec: {accept: notice}`, a quoted key `"spec":`, a key nested deeper): one
+`unreadable` warning with the line. A key the tool does not read is an `unknown` warning.
+
+The reading is closed: a layer whose file is there and `unreadable` holds the value at `notice`,
+its source that layer, whatever the other layers say (`limit`), so the service limit never falls
+through to a lower layer past a file it could not read.
 
 `accept` takes `notice` (what ships) and `intake`. `convert` is refused as a value not in this
 version, any other value as not one of the two: every layer's value is checked, so a value
@@ -29,6 +35,8 @@ LATER = ("convert",)
 SERVICE = "CLAUDE_SESSION_SERVICE"
 SUMMARY = "Whether a service session takes a ready revision in, or leaves it as a notice."
 PLAIN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# the words that make a line the reader does not take a doubt about the setting
+WORD = re.compile(r"(?<![A-Za-z0-9_])(?:%s|%s)(?![A-Za-z0-9_])" % (SECTION, KEY))
 
 
 class BadValue(Exception):
@@ -96,17 +104,22 @@ def read_file(path, section):
         except ValueError:
             return True, {}, [_warning(None, "unreadable", path, n)]
         name = name.strip()
+        taken = True
         if not lead:
             child = None
             if section is not None:
                 inside = name == section and value == ""
-                continue
+                taken = inside
         elif section is None or not inside:
-            continue
+            taken = False
         else:
             child = len(lead) if child is None else child
-            if len(lead) != child or stripped.startswith("- "):
-                continue
+            taken = len(lead) == child and not stripped.startswith("- ")
+        header = section is not None and not lead and inside
+        if not header and not (taken and name == KEY) and WORD.search(stripped):
+            return True, {}, [_warning(None, "unreadable", path, n)]
+        if header or not taken:
+            continue
         if name == KEY:
             found[KEY] = (value, n)
         else:
@@ -137,11 +150,23 @@ def layers(top, env):
     return rows
 
 
+def shut(rows):
+    """(layer, path, line) of the first layer whose file is there and `unreadable`, else None."""
+    for name, where, present, _, warnings in rows:
+        for warning in warnings:
+            if present and warning["reason"] == "unreadable":
+                return name, where, warning["line"]
+    return None
+
+
 def resolved(top, env):
     """(value, layer, path, line, rows): the value in force and where it stands, every layer's
-    value checked."""
+    value checked; `notice` from the layer that is `unreadable` where one is (`shut`)."""
     value, layer, path, line = DEFAULT, "default", None, None
     rows = layers(top, env)
+    closed = shut(rows)
+    if closed:
+        return (DEFAULT,) + closed + (rows,)
     for name, where, _, found, _ in rows:
         if KEY in found:
             value, line = check(found[KEY][0], where, found[KEY][1]), found[KEY][1]
@@ -151,6 +176,13 @@ def resolved(top, env):
 
 def accept(top, env):
     return resolved(top, env)[0]
+
+
+def limit(top, env):
+    """(value, closed): the value in force, and (layer, path, line) of the file that holds it at
+    `notice` because it could not be read, else None. BadValue where a value is refused."""
+    value, _, _, _, rows = resolved(top, env)
+    return value, shut(rows)
 
 
 def answer(top, env, key=None):

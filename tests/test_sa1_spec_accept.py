@@ -7,11 +7,13 @@ its working folder and its arguments; no test runs the session tool itself.
 """
 
 import hashlib
+import io
 import json
 import os
 import subprocess
+from unittest import mock
 
-from spec import config
+from spec import config, status
 from tests.test_s2_intake import Checkout, desk, file_of
 
 SERVICE = {"CLAUDE_SESSION_SERVICE": "svc-0001"}
@@ -224,9 +226,20 @@ class Sender(Accept):
                 "The intake is one command, run by itself and never joined to another:\n"
                 "agentik spec intake %s\n"
                 "Where it exits 0: agentik session line close <id> --as done --note "
-                "\"<the intake's last line>\"\n"
+                "'<the last line the intake printed>'\n"
                 "Where it refuses: agentik session line close <id> --as declined --note "
-                "\"<the refusal's line>\"\n" % (revision, path, path))
+                "'<the line of the refusal>'\n" % (revision, path, path))
+
+    def in_process(self, *argv, **env):
+        """`status` run in this process with `--repo`, under the test's environment and `env`:
+        (exit, stdout, stderr)."""
+        out, err = io.TextIOWrapper(io.BytesIO()), io.TextIOWrapper(io.BytesIO())
+        with mock.patch.dict(os.environ, dict(self.env, **env), clear=True):
+            code = status.main(list(argv) + ["--repo", self.repo], out, err)
+        return code, out.buffer.getvalue(), err.buffer.getvalue()
+
+    def line_file(self, revision=3):
+        return os.path.join(self.repo, "history", "sessions", "spec-intake-loans-%d.md" % revision)
 
 
 class Line4TheSender(Sender):
@@ -345,3 +358,177 @@ class Line6Holds(Sender):
         p = self.run_tool("status", "--check", **self.stand_in())
         self.assertEqual(p.returncode, 0)
         self.assertEqual(self.calls(), [])
+
+
+# fix 1 (review 1): the repo's files that say `notice` in a form the small reader does not take
+DOUBTS = ("---\nspec:\n  accept: notice\n", "spec: {accept: notice}\n",
+          '"spec":\n  accept: notice\n', "this is no YAML at all\n")
+
+
+class Fix1EveryFailure(Sender):
+    """F1: any failure of the send removes the line's file and the folders made for it."""
+
+    def resend(self):
+        p = self.send(self.service, **self.stand_in())
+        self.assertEqual((p.returncode, p.stderr), (0, b""))
+        self.assertEqual(len(self.calls()), 1)
+        self.assertTrue(os.path.exists(self.line_file()))
+
+    def test_a_door_that_is_no_executable_format(self):
+        self.write(self.live, file_of("loans", 3))
+        before = self.tree_hash()
+        env = self.stand_in()
+        self.write(os.path.join(self.bin, "agentik"), b"\x00\x01\x02 no format\xff\n")
+        p = self.send(self.service, **env)
+        self.assertEqual(p.returncode, 3)
+        self.assertTrue(p.stderr.startswith(b"status: no line sent: "), p.stderr)
+        self.assertEqual(self.tree_hash(), before)
+        self.assertFalse(os.path.lexists(os.path.join(self.repo, "history")))
+        self.resend()
+
+    def test_a_send_past_its_time(self):
+        self.write(self.live, file_of("loans", 3))
+        before = self.tree_hash()
+        env = self.stand_in()
+        os.chmod(self.write(os.path.join(self.bin, "agentik"), "#!/bin/sh\nexec sleep 5\n"), 0o755)
+        with mock.patch.object(status, "TIMEOUT", 0.5):
+            code, _, err = self.in_process("--check", "--send", self.service, **env)
+        self.assertEqual(code, 3)
+        self.assertIn(b"timed out", err)
+        self.assertEqual(self.tree_hash(), before)
+        self.resend()
+
+    def test_an_interrupt(self):
+        self.write(self.live, file_of("loans", 3))
+        before = self.tree_hash()
+        env, real, seen = self.stand_in(), subprocess.run, []
+
+        def interrupted(argv, *more, **named):
+            if argv[1:4] != ["session", "line", "send"]:
+                return real(argv, *more, **named)
+            seen.append(os.path.exists(argv[5]))
+            raise KeyboardInterrupt
+
+        with mock.patch.object(status.subprocess, "run", interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                self.in_process("--check", "--send", self.service, **env)
+        self.assertEqual(seen, [True])
+        self.assertEqual(self.tree_hash(), before)
+        self.resend()
+
+
+class Fix2Closed(Accept):
+    """F2: a layer's file that is there and that the reader cannot read closes the limit."""
+
+    def test_the_intake_refuses_and_names_the_file(self):
+        self.user("accept: intake\n")
+        for n, text in enumerate(DOUBTS):
+            self.fresh("closed-%d" % n)
+            path = self.settings(text)
+            self.write(self.live, desk(1))
+            p = self.refused(None, 1, **SERVICE)
+            self.assertEqual(p.stderr.decode("utf-8"),
+                             "intake: spec.accept cannot be read whole from %s (line 1) and "
+                             "CLAUDE_SESSION_SERVICE is set, so a service session takes no "
+                             "revision in; the file is read as `spec:` then `  accept: VALUE`\n"
+                             % path, text)
+            self.assertFalse(os.path.exists(self.log), text)
+
+    def test_a_quoted_or_nested_key_and_the_user_layer_close_it_too(self):
+        self.write(self.live, desk(1))
+        for user, repo in (("accept: intake\n", "spec:\n  'accept': notice\n"),
+                           ("accept: intake\n", "other:\n  accept: notice\nspec:\n"
+                                                 "  accept: intake\n"),
+                           ('"accept": notice\n', INTAKE)):
+            self.user(user)
+            self.settings(repo)
+            p = self.refused(None, 1, **SERVICE)
+            self.assertIn(b"cannot be read whole", p.stderr, (user, repo))
+
+    def test_describe_config_shows_the_layer_unreadable(self):
+        self.user("accept: intake\n")
+        path = self.settings("spec: {accept: notice}\n")
+        code, got = self.described()
+        self.assertEqual(code, 0)
+        setting, = got["settings"]
+        self.assertEqual((setting["value"], setting["source"]),
+                         ("notice", {"layer": "repo", "path": path, "line": 1}))
+        self.assertEqual(got["warnings"], [{"key": None, "reason": "unreadable", "value": None,
+                                            "path": path, "line": 1}])
+
+    def test_a_person_is_unchanged(self):
+        self.fresh("reference")
+        reference = self.taken(desk(1))
+        self.user("accept: intake\n")
+        for n, text in enumerate(DOUBTS):
+            for env in ({}, {"CLAUDE_SESSION_SERVICE": ""}):
+                self.fresh("person-%d-%d" % (n, len(env)))
+                self.settings(text)
+                self.assertEqual(self.taken(desk(1), **env), reference, (text, env))
+
+
+class Fix2Sender(Sender):
+    def test_send_sends_nothing_and_one_line_says_why(self):
+        self.user("accept: intake\n")
+        self.write(self.live, file_of("loans", 3))
+        for text in DOUBTS:
+            path = self.settings(text)
+            check = self.run_tool("status", "--check").stdout
+            before = self.tree_hash()
+            p = self.send(self.service, **self.stand_in())
+            self.assertEqual((p.returncode, p.stderr), (0, b""), text)
+            self.assertEqual(p.stdout, check + ("spec: spec.accept cannot be read whole from %s "
+                                                "(line 1), so no line is sent (1 waiting)\n"
+                                                % path).encode("utf-8"))
+            self.assertEqual((self.calls(), self.tree_hash()), ([], before))
+
+
+class Fix1Riding(Sender):
+    """R8 and the small items that ride the round."""
+
+    def test_describe_names_the_config_read_once(self):
+        p = self.run_tool("describe", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        entry = {"kind": "config", "name": "settings", "argv": ["describe", "config", "--json"]}
+        self.assertEqual(json.loads(p.stdout)["reads"].count(entry), 1)
+        self.assertEqual(self.run_tool(*entry["argv"]).returncode, 0)
+
+    def test_a_sessions_folder_linked_out_of_the_records_is_refused(self):
+        self.write(self.live, file_of("loans", 3))
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(outside)
+        os.makedirs(os.path.join(self.repo, "history"))
+        os.symlink(outside, os.path.join(self.repo, "history", "sessions"))
+        before = self.snapshot(self.repo)
+        p = self.send(self.service, **self.stand_in())
+        self.assertEqual(p.returncode, 2)
+        self.assertIn(b"leads out of the records folder", p.stderr)
+        self.assertEqual((os.listdir(outside), self.calls(), self.snapshot(self.repo)),
+                         ([], [], before))
+
+    def test_a_file_made_just_before_the_create_reads_sent_before(self):
+        self.write(self.live, file_of("loans", 3))
+        name, real = self.line_file(), os.makedirs
+
+        def racing(path, *more, **named):
+            real(path, *more, **named)
+            if path.endswith("sessions") and not os.path.exists(name):
+                with open(name, "w", encoding="utf-8") as fh:
+                    fh.write("another call's line\n")
+
+        with mock.patch.object(status.os, "makedirs", racing):
+            code, out, err = self.in_process("--check", "--send", self.service,
+                                             **self.stand_in())
+        self.assertEqual((code, err), (0, b""))
+        self.assertTrue(out.endswith(("spec: loans revision 3: the line was sent before, %s; "
+                                      "nothing is sent\n" % name).encode("utf-8")), out)
+        self.assertEqual((self.calls(), self.read(name)), ([], b"another call's line\n"))
+
+    def test_no_session_tool_with_nothing_waiting_is_exit_3(self):
+        p = self.send(self.service)
+        self.assertEqual((p.returncode, p.stderr),
+                         (3, b"status: no `agentik session` on PATH, so no line is sent\n"))
+
+    def test_the_path_test_ends_at_the_end(self):
+        self.assertTrue(status.SAFE.match("/a/b.md"))
+        self.assertIsNone(status.SAFE.match("/a/b.md\n"))
