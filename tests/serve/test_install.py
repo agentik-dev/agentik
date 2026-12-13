@@ -1,8 +1,10 @@
 """rl1-serve R10: `make install` runs the Python side's install-cli after the Go binary's, behind
 the clean-tree guard. Shown by a dry run with a temp prefix; nothing is installed. Python 3.9."""
 
+import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -24,6 +26,36 @@ class Install(unittest.TestCase):
             self.assertLess(guard, cli)
             self.assertIn('--prefix "%s"' % tmp, lines[cli])
             self.assertFalse(os.listdir(tmp))                 # a dry run writes nothing
+
+
+LIB = os.path.join(ROOT, "plugin", "lib")
+
+
+class ShippedConf(unittest.TestCase):
+    """rl1b-install-conf: the shipped plugin/lib/agentik-tool.conf, read through the shipped reader
+    (agentik_install.names), as install-cli reads it. `remedy=make install` failed there at 0.3.1."""
+
+    def setUp(self):
+        sys.path.insert(0, LIB)
+        self.addCleanup(sys.path.remove, LIB)
+        import agentik_install
+        self.ai = agentik_install
+
+    def test_every_key_reads(self):
+        with open(os.path.join(LIB, self.ai.CONF), encoding="utf-8") as f:
+            written = {l.split("=", 1)[0]: l.split("=", 1)[1] for l in f.read().splitlines()
+                       if l and not l.startswith("#")}
+        got = self.ai.names(LIB)                          # raises on a line the reader refuses
+        self.assertEqual(sorted(got), sorted(self.ai.KEYS))
+        self.assertEqual(got, written)
+
+    def test_remedy_is_this_plugins_install_cli(self):
+        with open(os.path.join(ROOT, "plugin", ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
+            plugin = json.load(f)["name"]
+        remedy = self.ai.names(LIB)["remedy"]
+        self.assertEqual(remedy, "/%s:install-cli" % plugin)
+        with open(os.path.join(ROOT, "plugin", "commands", "install-cli.md"), encoding="utf-8") as f:
+            self.assertIn("/bin/agentik-relay-serve install-cli $ARGUMENTS", f.read())
 
 
 if __name__ == "__main__":
