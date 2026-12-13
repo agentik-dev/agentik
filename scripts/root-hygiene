@@ -38,7 +38,10 @@ list file (`.claude/edit-gates` at any depth) that a pattern of main's root list
 matches, and the change is other than an addition: an active pattern of its first parent's blob
 that its own blob lacks (a removal, a narrowing, an edit, a move or a deletion). A path matches
 as named or after realpath, folding case where the volume folds it. Each is a row
-`<sha or main..tip>  <path>  edit-gates  removes '<pattern>'`. main is the branch, read as
+`<sha or main..tip>  <path>  edit-gates  removes '<pattern>'`. A changed list file's line holding
+a character a list may not hold (hq R9: a control character, U+2028, U+2029 or U+FEFF) is red
+too, an addition or not: `<sha>  <path>  edit-gates  line <n> '<line>' holds U+<code>, ...`. A
+list's lines are split as str.splitlines() splits them. main is the branch, read as
 `refs/heads/main` (hq R8): with no such branch, or a list its tree names and git cannot read,
 the screen exits 2, but at a repository's first commit.
 
@@ -407,21 +410,25 @@ def is_list(rel, fold):
     return tail == LIST or (fold and tail.casefold() == LIST)
 
 
-def list_patterns(root, rev, path):
-    """The active patterns of rev's blob at path, [] where there is none."""
+def list_text(root, rev, path):
+    """rev's blob at path as text, "" where there is none."""
     out = subprocess.run(["git", "cat-file", "blob", "%s:%s" % (rev, path)], cwd=str(root),
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if out.returncode != 0:
-        return []
-    return gates().patterns(out.stdout.decode("utf-8", "surrogateescape"))
+    return out.stdout.decode("utf-8", "surrogateescape") if out.returncode == 0 else ""
+
+
+def list_patterns(root, rev, path):
+    """The active patterns of rev's blob at path, [] where there is none."""
+    return gates().patterns(list_text(root, rev, path))
 
 
 def screen_gates(root, shas, tip):
-    """hq R4 (the owner's rule 4): rows (where, path, pattern) for each active pattern of main's
+    """hq R4 (the owner's rule 4): rows (where, path, note) for each active pattern of main's
     root list that the range tip's lacks, then, for each commit, each active pattern of a list
     file it changes that its first parent's blob holds and its own does not: a removal, a
-    narrowing, an edit, a move or a deletion. A list file is screened where a pattern of main's
-    root list or the tip's matches it."""
+    narrowing, an edit, a move or a deletion; and each line of the commit's blob that holds a
+    character a list may not hold (hq R9), though the change only adds. A list file is screened
+    where a pattern of main's root list or the tip's matches it."""
     g = gates()
     # hq R8: main by its full name; with no refs/heads/main, base() raises (exit 2) but at a
     # repository's first commit, where main's side is empty
@@ -433,15 +440,19 @@ def screen_gates(root, shas, tip):
     of_tip = list_patterns(root, tip, LIST)
     union = list(dict.fromkeys(of_main + of_tip))
     fold = folds(root)
-    rows = [("main.." + tip[:12], LIST, p) for p in of_main if p not in set(of_tip)]
+    rows = [("main.." + tip[:12], LIST, "removes %r" % p) for p in of_main
+            if p not in set(of_tip)]
     for sha in shas:
         parents = git(root, "rev-list", "--parents", "-n", "1", sha)[1].split()[1:]
         for _, path in changed(root, sha, len(parents) > 1):
             if not (is_list(path, fold) and gated(root, path, union, fold)):
                 continue
-            now = set(list_patterns(root, sha, path))
+            text = list_text(root, sha, path)
+            now = set(g.patterns(text))
             before = list_patterns(root, parents[0], path) if parents else []
-            rows += [(sha[:12], path, p) for p in dict.fromkeys(before) if p not in now]
+            rows += [(sha[:12], path, "removes %r" % p) for p in dict.fromkeys(before)
+                     if p not in now]
+            rows += [(sha[:12], path, g.refusal_note(*b)) for b in g.refusals(text)]
     return rows
 
 
@@ -470,8 +481,8 @@ def run_range(root, rng, prefixes, private, names):
             if rows:
                 hits.append(sha[:12])
     removed = screen_gates(root, shas, tip)
-    for where, path, pattern in removed:
-        print("%s  %s  %s  removes %r" % (where, path, GATE_GROUP, pattern))
+    for where, path, note in removed:
+        print("%s  %s  %s  %s" % (where, path, GATE_GROUP, note))
     hits = [s for s in shas if s[:12] in hits or any(w == s[:12] for w, _, _ in removed)]
     hits = [s[:12] for s in hits]
     print("commits: %d scanned, %d with a hit%s"

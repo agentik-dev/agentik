@@ -368,6 +368,27 @@ class GateRangeTest(RootHygieneBase):
             self.assertEqual(out.returncode, 2, (tag, out.stdout + out.stderr))
             self.assertIn("refs/heads/main", out.stderr)
 
+    def test_a_line_holding_a_refused_character_is_red(self):
+        """hq R9 (review 1's F2): a commit that adds to an own list or the root list a line
+        holding a character of R9's set is red, naming the list, though it only adds."""
+        splitters = ([chr(c) for c in range(0x20) if c != 0x0a]
+                     + ["\x7f", "\x85", " ", " ", "﻿"])
+        own, root, shas = self.OWN, self.ROOT_LIST, []
+        for c in splitters:
+            own += "NOTES.md%s../x.md\n" % c
+            root += "plugins/one/NOTES.md%s!plugins/one/CLAUDE.md\n" % c
+            for path, text in (("plugins/one/" + LIST, own), (LIST, root)):
+                f = self.mono / path
+                f.write_bytes(text.encode("utf-8"))
+                git(self.mono, "add", "--", path)
+                git(self.mono, "commit", "-q", "-m", "a line holding %r" % c)
+                shas.append((self.head(), path, c))
+        out = self.screen()
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        for sha, path, c in shas:
+            self.assertIn("%s  %s  edit-gates  line " % (sha[:12], path), out.stdout, repr(c))
+        self.assertNotIn("removes", out.stdout)
+
     def test_a_list_no_pattern_matches_is_not_screened(self):
         """Where neither main's list nor the branch's matches the list file, its change is
         not this screen's (hq R4 reads the union of the two lists)."""

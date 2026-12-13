@@ -28,8 +28,10 @@ lines where its file or its folder is an entry, the store's lines with `spec/*` 
 
 A list holds blank lines, `#` comments and normalised positive paths or globs alone (hq R1, the
 owner's rule 1): a component's own line that is a negation (`!`), starts `/` or `~`, holds a `..`
-part or a control character, or names a symbolic link is an error naming the component and the
-line.
+part, or names a symbolic link is an error naming the component and the line. A list's lines are
+split where str.splitlines() splits them, as the hook's reader does, and a line of an own list or
+of the root list, comment or not, holding a character it breaks on but the line feed (a control
+character, U+2028, U+2029) or U+FEFF is refused (hq R9).
 
 --check exits 1, naming the file, where the list committed at HEAD or the working file differs
 from what it would write, where a line of the working list is of another kind than the above, or
@@ -60,6 +62,7 @@ LEDGER = [LEDGER_FILE, LEDGER_DIR + "/log.jsonl", LEDGER_DIR + "/answered.md",
 STORE = ["SPEC.md", "spec/log.jsonl", "spec/[0-9]*.md"]
 FEATURES = "features/*.feature"
 GLOB = set("*?[")
+UNSPLIT = frozenset("  ﻿")   # hq R9, beside every control character
 SELF_GATING = [LIST.as_posix(), "*/*/" + LIST.as_posix(), "scripts/root-gates"]
 INSTRUCTIONS = ["CLAUDE.md", "AGENTS.md"]
 STORE_WIDE = STORE + ["spec/*", FEATURES]
@@ -76,10 +79,27 @@ HEADER = """\
 """
 
 
-def control(line):
-    """True where the line holds a control character (Unicode's Cc: tab, CR, VT, ESC and the
-    rest), which a reader that splits on more than a newline reads as two lines."""
-    return any(unicodedata.category(c) == "Cc" for c in line)
+def refused(line):
+    """hq R9: the first character of the line that a list may not hold, or None: a control
+    character (Unicode's Cc, which holds U+0000 to U+001F, U+007F and U+0085: tab, CR, VT, ESC and
+    the rest), U+2028 and U+2029, on which the hook's reader (str.splitlines()) also breaks a
+    line, and U+FEFF, which it never strips."""
+    return next((c for c in line if c in UNSPLIT or unicodedata.category(c) == "Cc"), None)
+
+
+def refusals(text):
+    """hq R9: (number, line, character) for each line of a list's text, split on a line feed,
+    that holds a refused character. Where there is none, that split is str.splitlines()'s."""
+    out = []
+    for n, line in enumerate(text.split("\n"), 1):
+        c = refused(line)
+        if c is not None:
+            out.append((n, line, c))
+    return out
+
+
+def refusal_note(n, line, c):
+    return "line %d %r holds U+%04X, which a list may not hold (hq R9)" % (n, line, ord(c))
 
 
 def refusal(line):
@@ -136,15 +156,13 @@ def names_link(folder, line, names):
 
 
 def list_lines(data, where):
-    """A list's lines, split on a newline alone, each checked for a control character first,
-    comments and blanks included: a ValueError naming where and the line."""
-    lines = data.decode("utf-8").split("\n")
-    if lines[-1] == "":
-        lines.pop()
-    for line in lines:
-        if control(line):
-            raise ValueError("%s: the line %r holds a control character" % (where, line))
-    return lines
+    """A list's lines as str.splitlines() splits them, the hook reader's split (hq R9); a line
+    holding a refused character, comments and blanks included, is first a ValueError naming
+    where and the line."""
+    text = data.decode("utf-8")
+    for n, line, c in refusals(text):
+        raise ValueError("%s: the %s" % (where, refusal_note(n, line, c)))
+    return text.splitlines()
 
 
 def own_lines(root, prefix, where):
@@ -304,15 +322,16 @@ def removed(root, current):
 def root_refusals(root, text):
     """hq R1 in --check: each line of the root list that is no blank, no `#` comment and no
     normalised positive path or glob from the git top, named with its number and reason."""
-    out, names = [], None
-    for n, line in enumerate(text.split("\n"), 1):
+    bad = refusals(text)
+    out, names = [refusal_note(*b) for b in bad], None
+    # hq R9: with no refused character the two splits are one, str.splitlines()'s
+    lines = text.split("\n") if bad else text.splitlines()
+    skip = {n for n, _, _ in bad}
+    for n, line in enumerate(lines, 1):
         s = line.strip()
-        if control(line):
-            why = "holds a control character"
-        elif not s or s.startswith("#"):
+        if n in skip or not s or s.startswith("#"):
             continue
-        else:
-            why = refusal(s) or (None if parts(s) == s else "is not normalised")
+        why = refusal(s) or (None if parts(s) == s else "is not normalised")
         if why is None:
             if names is None:
                 names = files_of(root, "")

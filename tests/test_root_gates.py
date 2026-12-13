@@ -1,6 +1,8 @@
 """Tests of scripts/root-gates: the root edit-gate list, made from each component's own list and
 the standard set, against a tiny repo in a temporary folder."""
 
+import importlib.machinery
+import importlib.util
 import os
 import subprocess
 import sys
@@ -378,6 +380,62 @@ class FirstCommitTest(GatesBase):
             self.commit_all()
             out = self.run_gates("--check")
             self.assertEqual(out.returncode, 0, (branch, out.stdout + out.stderr))
+
+
+def root_gates():
+    """scripts/root-gates as a module."""
+    loader = importlib.machinery.SourceFileLoader("root_gates_t", str(GATES))
+    spec = importlib.util.spec_from_loader("root_gates_t", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+# hq R9: every character the hook's reader (str.splitlines()) breaks a line on, but the line
+# feed, and the byte order mark it never strips
+SPLITTERS = ([chr(c) for c in range(0x20) if c != 0x0a]
+             + ["\x7f", "\x85", " ", " ", "﻿"])
+
+
+class SplitTest(GatesBase):
+    """hq R9 (review 1's F2): a list's lines are split where str.splitlines() splits them, and
+    each character of R9's set is refused in an own list and in the root list."""
+
+    def test_an_own_line_holding_each_character_is_refused(self):
+        own = self.repo / "plugins/alpha/.claude/edit-gates"
+        for c in SPLITTERS:
+            line = "NOTES.md%s../outside.md" % c
+            own.write_text(OWN_ALPHA + line + "\n")
+            for args in ((), ("--check",)):
+                out = self.run_gates(*args)
+                self.assertEqual(out.returncode, 2, (c, args, out.stdout + out.stderr))
+                self.assertIn("alpha (plugins/alpha/.claude/edit-gates)", out.stderr, repr(c))
+                self.assertIn(repr(line), out.stderr, repr(c))
+            self.assertFalse((self.repo / ".claude" / "edit-gates").exists(), repr(c))
+
+    def test_a_root_line_holding_each_character_is_refused(self):
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        root = self.repo / ".claude" / "edit-gates"
+        text = root.read_text()
+        for c in SPLITTERS:
+            line = "plugins/alpha/NOTES.md%s!plugins/alpha/CLAUDE.md" % c
+            root.write_bytes((text + line + "\n").encode("utf-8"))
+            out = self.run_gates("--check")
+            self.assertEqual(out.returncode, 1, (c, out.stdout + out.stderr))
+            self.assertIn("root-gates: .claude/edit-gates: line ", out.stdout, repr(c))
+            self.assertIn(repr(line), out.stdout, repr(c))
+
+    def test_a_list_splits_where_splitlines_does(self):
+        rg = root_gates()
+        for text in ("", "a\n", "a\nb", "# c\n\n  x/*.md  \ny\n", "a\n\n\nb\n"):
+            data = text.encode("utf-8")
+            self.assertEqual(rg.list_lines(data, "w"), text.splitlines(), repr(text))
+            self.assertEqual(rg.root_refusals(self.repo, text), [], repr(text))
+        for c in SPLITTERS:
+            with self.assertRaises(ValueError):
+                rg.list_lines(("a\nb%sc\n" % c).encode("utf-8"), "w")
+            self.assertEqual(len(rg.root_refusals(self.repo, "a\nb%sc\n" % c)), 1, repr(c))
 
 
 class StructuralTest(unittest.TestCase):
