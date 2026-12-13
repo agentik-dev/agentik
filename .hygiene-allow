@@ -192,3 +192,5 @@ decisions/archive/*: sibling
 decisions/log.jsonl: sibling
 decisions/proposed/*: sibling  # draft ADRs
 .gitattributes: sibling
+# rs2-service-profile: the R12 test named the ledger's folder and file, three lines in 1f323df1; 4304b2b6 builds the word from parts (the coordinator's ruling).
+tests/test_rs2_service_profile.py: sibling
