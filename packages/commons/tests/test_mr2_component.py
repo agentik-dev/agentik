@@ -176,3 +176,44 @@ class RecordsInAComponent(unittest.TestCase):
         self.assertEqual(self.r.resolve(str(top / "plugins" / "x"))["state"], "unset")
         at_top = self.r.resolve(str(top))
         self.assertEqual((at_top["state"], at_top["records"], at_top["prefix"]), ("own", str(top), "."))
+
+
+class SyncTakesAComponent(unittest.TestCase):
+    """Item 4: scripts/sync takes a folder its work tree's components.tsv lists as its target,
+    and writes it as it writes a tool repo; a folder in no work tree, a work tree's folder no
+    row lists, and commons' own folder are still refused."""
+
+    def setUp(self):
+        self.repo = Repo(self, "plugins/x")
+        self.repo.write("components.tsv", "# name\tprefix\tsource\nx\tplugins/x\tagentik-x\n", top=True)
+        self.repo.write(MANIFEST, json.dumps({"name": "x", "version": "1.0.0"}) + "\n")
+        (self.repo.dir / "plugin" / "lib").mkdir()
+        self.repo.commit()
+        self.clone = Repo(self, "")
+        self.clone.write(MANIFEST, json.dumps({"name": "x", "version": "1.0.0"}) + "\n")
+        (self.clone.dir / "plugin" / "lib").mkdir()
+
+    def tree(self, top):
+        return sorted(str(p.relative_to(top)) for p in top.rglob("*") if ".git" not in p.parts)
+
+    def test_a_component_is_written_as_a_tool_repo(self):
+        sync = SCRIPTS / "sync"
+        self.assertEqual(run([sync, "--check", "plugins/x"], self.repo.top)[0], 1)
+        self.assertEqual(run([sync, "plugins/x"], self.repo.top)[::2], (0, ""))
+        self.assertEqual(run([sync, self.clone.dir], self.clone.top)[::2], (0, ""))
+        self.assertEqual(self.tree(self.repo.dir), self.tree(self.clone.dir))
+        self.assertEqual((self.repo.dir / "scripts" / "vendored.sha256").read_text(),
+                         (self.clone.dir / "scripts" / "vendored.sha256").read_text())
+        code, out, err = run([sync, "--check", "plugins/x"], self.repo.top)
+        self.assertEqual((code, err), (0, ""), out)
+
+    def test_refusals(self):
+        sync = SCRIPTS / "sync"
+        unlisted = self.repo.top / "plugins" / "y"
+        unlisted.mkdir(parents=True)
+        nowhere = self.repo.top.parent / "plain"
+        nowhere.mkdir()
+        for target in (unlisted, nowhere, ROOT):
+            for args in ((target,), ("--check", target)):
+                self.assertEqual(run([sync, *args], self.repo.top)[:2], (2, ""), args)
+        self.assertEqual(os.listdir(unlisted), [])
