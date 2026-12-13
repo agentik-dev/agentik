@@ -37,7 +37,9 @@ Run exactly this command and relay its output to the user as written. When
 ```
 
 - `write [--out PATH]` renders `.claude/respeak/include.md` under the git
-  root, or PATH, which must resolve inside the git root. Exit 0: written.
+  root, or PATH, which must resolve inside the git root. The git root is
+  the nearest folder, up to the git top, that holds
+  `.claude/respeak/config.yaml`, else the git top. Exit 0: written.
   Exit 2: a usage error. Over 1,500 bytes it prints the size and writes
   nothing; tell the user which input made it long (usually a long
   `gate.include` list) and do not edit their config to fit.
