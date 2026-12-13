@@ -64,5 +64,26 @@ class ConfigTest(unittest.TestCase):
                 self.assertGreaterEqual(int(found.group(1)), int(theirs.group(1)), own)
 
 
+class MakefileTest(unittest.TestCase):
+    def recipe(self, target):
+        lines, inside = [], False
+        for line in (ROOT / "Makefile").read_text().splitlines():
+            if re.match(r"^[\w.%-]+:", line):
+                inside = line.startswith(target + ":")
+            elif inside and line.startswith("\t"):
+                lines.append(line.strip())
+        return lines
+
+    def test_check_runs_root_lints_after_the_root_tests(self):
+        check = self.recipe("check")
+        tests = check.index("$(PY) -m unittest discover -s tests")
+        self.assertEqual(check[tests + 1], "$(MAKE) --no-print-directory root-lints")
+
+    def test_root_lints_holds_the_gate_list_then_the_scan(self):
+        self.assertEqual(self.recipe("root-lints"),
+                         ["$(PY) scripts/root-gates --check",
+                          "$(MAKE) --no-print-directory hygiene"])
+
+
 if __name__ == "__main__":
     unittest.main()
