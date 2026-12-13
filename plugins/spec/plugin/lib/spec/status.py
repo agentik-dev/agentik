@@ -4,10 +4,11 @@
     agentik spec status --check [--json] [--repo DIR]
     agentik spec status --check --send CHECKOUT [--repo DIR]
 
-`--repo DIR`, in either form, takes the place of the working folder: the records holder and
-the checkout's own spec store are found from `DIR` as from inside it, and a path a form prints
-is made as it is made from inside `DIR`; a `DIR` that is no folder, or in no git checkout, is
-exit 2. No function changes the process's working folder.
+`--repo DIR`, in either form, takes the place of the working folder: the records holder is
+found from `DIR` as from inside it, the checkout's own spec store is the one at the top of the
+git checkout `DIR` stands in (not looked up, as the store's verbs read `--repo`), and a path a
+form prints is made as it is made from inside `DIR`; a `DIR` that is no folder, or in no git
+checkout, is exit 2. No function changes the process's working folder.
 
 The first form gives each sentence and quality of a key the first of the ten states of
 `states.STATES` that applies, the key's open questions, its open proposals (each marked `stale`
@@ -459,13 +460,16 @@ def parse_states(argv):
     return (words[0] if words else None), files, as_json, write, repo
 
 
-def own_lists(start=None):
+def own_lists(start=None, given=False):
     """{repo: (live, removed)} of the own spec store of the checkout `start` (the working
     folder where None) stands in, read with its proof and no result file; empty where it has
-    none. A path a refusal of that read names is shown from `start`, as from inside it."""
+    none. With `given` (`start` is `--repo DIR`), the store at the top of DIR's checkout, not
+    looked up, as the store's verbs read `--repo`; else the store the bounded lookup finds from
+    `start`. A path a refusal of that read names is shown from `start`, as from inside it."""
     from . import allocation, store
     try:
-        here = store.place(os.getcwd() if start is None else start)
+        here = store.place(start) if given else store.found(
+            os.getcwd() if start is None else start)
         obj = store.statements_answer(here, True, [], cwd=start) if here.exists() else None
     except store.Refusal as exc:
         raise Refusal("the working checkout's spec store cannot be read: %s" % exc.message,
@@ -711,7 +715,8 @@ def run_states(argv, stdin):
         keys = allocation.keys_of(holder)
     lists = {}
     if keys:
-        lists = allocation.read_lists(files, stdin) if files else own_lists(start)
+        lists = allocation.read_lists(files, stdin) if files else own_lists(
+            start, repo is not None)
     found, unread = [], set()
     # as `allocation --check` reads them: every key's logs of the holder, the keys given first,
     # so that a log its reader refuses is exit 2 with a key given or none

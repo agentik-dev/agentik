@@ -7,7 +7,8 @@ allowed-tools: Bash(agentik spec *), Bash(agentik-spec *), Read, Grep, Glob
 # Read and cite the spec statements
 
 You build or review code in a repo with a spec store: `SPEC.md` at the top of the git checkout,
-with `format: spec/1` in its front matter. A statement is one sentence of behaviour with one RFC
+or in a plugin's folder its marketplace file registers, with `format: spec/1` in its front
+matter. A statement is one sentence of behaviour with one RFC
 2119 keyword (MUST, MUST NOT, SHOULD, SHOULD NOT or MAY) that a test of the repo proves. Its id `2.1` is statement 1 of
 spec record 2, the file `spec/0002-<slug>.md`. A requirement's id, such as `R1.2`, is sentence 2
 of requirement group `R1` of a requirements file, which the product side writes. The pages named

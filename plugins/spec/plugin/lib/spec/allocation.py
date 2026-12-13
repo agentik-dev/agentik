@@ -675,7 +675,7 @@ def read_lists(files, stdin):
     if not files:
         from . import store
         try:
-            here = store.place(os.getcwd())
+            here = store.found(os.getcwd())
             obj = store.statements_answer(here, True) if here.exists() else None
         except store.Refusal as exc:
             raise Refusal("the working checkout's spec store cannot be read: %s"

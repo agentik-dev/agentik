@@ -8,8 +8,19 @@ share no library and neither opens the other's files.
 
 ## The layout
 
-The store is at the top of the git working tree, the folder `git rev-parse --show-toplevel`
-names for the working folder or for `--repo DIR`.
+The store is found from the working folder by a bounded lookup (hq ADR 142's ruling). The
+candidates are the folders the git top's `.claude-plugin/marketplace.json` registers (each
+plugin's `source` that is a relative path inside the repository, and each of its folders below
+the top) and the top itself; nothing else is ever tried. A candidate holds a store where its
+listing holds the exact entries `SPEC.md` and `spec`. The store is the deepest candidate that
+holds one and is the working folder or above it; where none does, it is the top, where
+`propose` makes one. A missing or unreadable marketplace file registers nothing, and so does
+one that is no regular file (it is never opened), one larger than 1,048,576 bytes, one that
+does not parse or nests too deep, and any entry or source of another form; none is an error.
+A candidate contains the working folder by the folder's identity, so a folder typed in another
+letter case on a volume that ignores case reads the store it opens. `--repo DIR`, in every verb
+`status` among them, names the top of the git working tree `DIR` stands in, and is not looked
+up.
 
 | path | what it is |
 |---|---|
@@ -168,7 +179,8 @@ on for 10 s and then named, and a dead holder's lock is taken with one line. One
 whole or none: each file goes to a temp file beside it, then the renames follow in order, and
 a failure gives each replaced file its bytes back. After a write, `accept`, `reject` and
 `render` name `SPEC.md`, `spec/log.jsonl` and `spec/[0-9]*.md` once each in the checkout's
-`.claude/edit-gates`.
+`.claude/edit-gates` at its git top, the list the session guard reads, each line the path from
+the top (`plugins/a/SPEC.md` for a store in `plugins/a`).
 
 ### The allocation's line
 
