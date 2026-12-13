@@ -16,7 +16,12 @@ Arguments: `$ARGUMENTS` is empty, or `report [--run ID]`.
 
 - **Empty:** the newest run's rows by state, the running row and the stop;
   `--json` adds `pid`, the loop's own from the run's `start` line (null for an
-  older run), with no claim that it still runs.
+  older run), with no claim that it still runs. `--live --json`, the read
+  `describe --json` names for `unattended`, reads every run folder newest
+  first and prints the first run that is live (no stop, its process alive),
+  else `null`. A run whose ledger is there and cannot be read counts as live:
+  its object names the run, with `rows` `{}`, `running`, `stop` and `pid`
+  null, and `unreadable` the error's class name (such as `PermissionError`).
 
   ```bash
   agentik-session unattended status

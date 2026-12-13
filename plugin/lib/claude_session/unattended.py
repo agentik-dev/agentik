@@ -1909,8 +1909,11 @@ def status(env, now: float) -> dict | None:
     its stop, and `pid`, its first `start` line's (packet su4, R2), null for a ledger with
     none; no claim that the process lives. None with no run yet."""
     d = newest_run(env)
-    if d is None:
-        return None
+    return None if d is None else _run_status(d, now)
+
+
+def _run_status(d: Path, now: float) -> dict:
+    """`status`'s object for the run folder `d`."""
     rows, ended, spawned, stop, pid = {}, set(), [], None, None
     for e in read_ledger(d / "ledger.jsonl"):
         k = e.get("kind")
@@ -1937,6 +1940,49 @@ def status(env, now: float) -> dict | None:
             "stop": stop, "pid": pid}
 
 
+def _run_dirs(env) -> list:
+    """Every run folder, newest first."""
+    try:
+        names = [n for n in os.listdir(runs_dir(env)) if _key(n)]
+    except OSError:
+        return []
+    return [runs_dir(env) / n for n in sorted(names, key=_key, reverse=True)]
+
+
+def _ledger_unreadable(d: Path) -> str | None:
+    """The error's class name where `d`'s ledger is there and cannot be opened, else None
+    (absent, or `d` no folder)."""
+    try:
+        with open(d / "ledger.jsonl", "rb"):
+            pass
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as err:
+        return type(err).__name__
+    return None
+
+
+def live(env, now: float, alive=None) -> dict | None:
+    """The first live run's `status`, the run folders read newest first, else None (row n92,
+    R3; fix 1, F1): its ledger names no stop and its `start` line's pid is alive, by the
+    gate's own test of a runner's pid. A ledger with no pid, a pid no process can hold
+    (F4: not 1 to 2**31 - 1), a run that ended and a run whose process is gone are not live.
+    A ledger that is there and cannot be read is taken as live (F5): the object names the
+    run, with `rows` {}, `running`, `stop` and `pid` null, and `unreadable` the error's
+    class name, a key no other object holds."""
+    test = alive or gate._alive
+    for d in _run_dirs(env):
+        why = _ledger_unreadable(d)
+        if why is not None:
+            return {"run": d.name, "dir": str(d), "rows": {}, "running": None,
+                    "stop": None, "pid": None, "unreadable": why}
+        st = _run_status(d, now)
+        pid = st["pid"]             # an int or None (`_run_status`)
+        if st["stop"] is None and pid is not None and 0 < pid < 2**31 and test(pid):
+            return st
+    return None
+
+
 def _row_word(r: dict) -> str:
     """A status row: its id (`-` when the ledger's is null, a row refused `id`), its reason,
     its sha as 12."""
@@ -1952,6 +1998,8 @@ def status_lines(st: dict | None) -> list:
     if st is None:
         return ["no run yet"]
     out = [f"{st['run']}: {st['dir']}"]
+    if st.get("unreadable"):            # the live read's (row n92, fix 1, F5)
+        out.append(f"  ledger unreadable ({st['unreadable']})")
     for state, rows in st["rows"].items():
         out.append(f"  {state} {len(rows)}: " + ", ".join(_row_word(r) for r in rows))
     if st["running"]:

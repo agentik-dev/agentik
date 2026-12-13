@@ -197,7 +197,8 @@ def describe(parser) -> dict:
              {"kind": "doctor", "name": "doctor", "argv": ["doctor", "--json"]},
              {"kind": "status", "name": "meter", "argv": ["status", "--json"]},
              {"kind": "status", "name": "gate", "argv": ["gate", "status", "--json"]},
-             {"kind": "status", "name": "unattended", "argv": ["unattended", "status", "--json"]},
+             {"kind": "status", "name": "unattended",
+              "argv": ["unattended", "status", "--live", "--json"]},     # n92 R2
              {"kind": "status", "name": "sittings", "argv": ["status", "--all", "--json"]},
              {"kind": "status", "name": "charter", "argv": ["charter", "show", "--json"]},
              {"kind": "status", "name": "guard", "argv": ["guard", "--json"]}]
