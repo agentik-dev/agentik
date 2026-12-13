@@ -22,6 +22,9 @@
 # there, mode 644, listed in the same file (packet lc1-line-corpus); any other repo gets none.
 # The same holds for scripts/gherkin-run, mode 755, and scripts/gherkin-lines.json, mode 644, each
 # on its own (packet gr1-gherkin-run R6).
+# The same holds for scripts/doclint, the doc gate, mode 755, and for
+# plugin/lib/agentik_hygiene.py, mode 644, a module copy of scripts/hygiene a tool imports at
+# run time, each on its own (row mr3e-converge R2, R3).
 #
 # A repo with a plugin/lib/ also gets, in the same file, scripts/agentik_install.py
 # at plugin/lib/agentik_install.py, scripts/agentik_records.py, the records root's resolver
@@ -195,6 +198,9 @@ table() {
 	# The feature runner and its cases, each for a repo that has it (packet gr1-gherkin-run R6).
 	[ -f "$target/scripts/gherkin-run" ] && ! [ -L "$target/scripts/gherkin-run" ] && echo "scripts/gherkin-run scripts/gherkin-run 755 y"
 	[ -f "$target/scripts/gherkin-lines.json" ] && ! [ -L "$target/scripts/gherkin-lines.json" ] && echo "scripts/gherkin-lines.json scripts/gherkin-lines.json 644 y"
+	# The doc gate, and the hygiene scan as a module, each for a repo that has it (row mr3e-converge R2, R3).
+	[ -f "$target/scripts/doclint" ] && ! [ -L "$target/scripts/doclint" ] && echo "scripts/doclint scripts/doclint 755 y"
+	[ -f "$target/plugin/lib/agentik_hygiene.py" ] && ! [ -L "$target/plugin/lib/agentik_hygiene.py" ] && echo "scripts/hygiene plugin/lib/agentik_hygiene.py 644 y"
 	if [ -n "$tool" ]; then
 		echo "scripts/agentik_install.py plugin/lib/agentik_install.py 644 y"
 		echo "scripts/agentik_records.py plugin/lib/agentik_records.py 644 y"

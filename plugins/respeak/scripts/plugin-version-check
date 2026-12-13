@@ -12,7 +12,9 @@ of `plugin/.claude-plugin/plugin.json`: each commit of `git log --first-parent -
 reading as no value (so a version that never changed takes the file's first
 commit). It then lists the files under `plugin/` changed since: `git diff
 <since> HEAD -- plugin/`, plus the uncommitted ones `git status` shows, untracked
-files included and ignored ones not, each path from the checkout's top level.
+files included and ignored ones not, each path from the folder checked: a repo's
+top level, or a component's folder below it, where `plugin/` and the manifest are
+that folder's.
 
 A working tree whose `version` differs from HEAD's holds a bump in flight, which
 covers every change: the check passes, `since` null and nothing listed.
@@ -119,12 +121,24 @@ def uncommitted(repo):
     """The paths under plugin/ `git status` shows, untracked ones included."""
     _, out = git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all",
                  "--no-renames", "--", PLUGIN)
-    return {r[3:] for r in out.decode("utf-8", "replace").split("\0") if len(r) > 3}
+    return {ours(repo, r[3:]) for r in out.decode("utf-8", "replace").split("\0") if len(r) > 3}
 
 
 def diff_names(repo, rev):
     _, out = git(repo, "diff", "--name-only", "--no-renames", "-z", rev, "HEAD", "--", PLUGIN)
-    return {p for p in out.decode("utf-8", "replace").split("\0") if p}
+    return {ours(repo, p) for p in out.decode("utf-8", "replace").split("\0") if p}
+
+
+_PREFIX = {}
+
+
+def ours(repo, path):
+    """A path git gives from the work tree's top, made relative to `repo`, the folder the check
+    serves: a plugin repo's top, or a component one folder or more below it (row mr2-commons)."""
+    if repo not in _PREFIX:
+        _PREFIX[repo] = git(repo, "rev-parse", "--show-prefix")[1].decode("utf-8", "replace").strip("\n")
+    prefix = _PREFIX[repo]
+    return path[len(prefix):] if prefix and path.startswith(prefix) else path
 
 
 def precedence(version):

@@ -3,7 +3,7 @@ PY := $(shell pyenv which python3 2>/dev/null || command -v python3)
 # make through a variable: a literal $(MAKE) in check's line would run it under
 # `make -n check` (the relay's verify probe), taking the lock or waiting on load.
 UNLOCKED := $(MAKE)
-DOCLINT_SHA := 3040666c1e9ad08faf1befe9c2efffaff0660f0464554d240f1d07437a03fcda
+DOCLINT_SHA := 26eaf2c84aadb822f8d63a0257b063afcc0ba6d9bbcf1d2d856abe4c6388341f
 BINDIR ?= $(HOME)/.local/bin
 # The Python side's prefix (rl1-serve R10): install-cli writes $(PREFIX)/bin/agentik-relay-serve.
 PREFIX ?= $(HOME)/.local

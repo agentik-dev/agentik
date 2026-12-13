@@ -149,13 +149,16 @@ def registered(top):
     file is read only where it is a regular file of at most MARKETPLACE_MOST bytes; one that is
     not, is missing, or fails to read or parse registers nothing and raises nothing, as does a
     `plugins` that is no list; an entry that is no object is skipped, and so is a source that
-    is no string, holds a NUL, is absolute or holds `..` (rule 2a)."""
+    is no string, holds a NUL, is absolute or holds `..` (rule 2a). A symbolic link is no
+    regular file: it is read with lstat and opened with O_NOFOLLOW, as harness reads it (row
+    mr3e-converge R6)."""
     path = os.path.join(top, MARKETPLACE)
     try:
-        st = os.stat(path)
+        st = os.lstat(path)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MARKETPLACE_MOST:
             return []
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_size > MARKETPLACE_MOST:

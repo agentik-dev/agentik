@@ -436,11 +436,13 @@ def _holds_marks(folder, marks):
     return all(m in names for m in marks)
 
 
-def _same(a, b):
+def _identity(path):
+    """(device, inode) of `path`, or None where it cannot be read (rule 5a)."""
     try:
-        return os.path.samefile(a, b)
+        st = os.stat(path)
     except (OSError, ValueError):
-        return False
+        return None
+    return (st.st_dev, st.st_ino)
 
 
 def find_ledger_top(start, marks=LEDGER_MARKS, top=None):
@@ -464,11 +466,15 @@ def find_ledger_top(start, marks=LEDGER_MARKS, top=None):
         top = _git_work_top(here)
     if top is None:
         return None
-    # The start folder's own parents, up to the top and no further, for rule 5a's identity test.
-    chain, cur = [], here
+    # The identities of the start folder and its own parents, up to the top and no further,
+    # held in a set for rule 5a's identity test, as decisions holds them (row mr3e-converge R6):
+    # one stat per parent and one per candidate.
+    last, within, cur = _identity(top), set(), here
     while True:
-        chain.append(cur)
-        if _same(cur, top):
+        own = _identity(cur)
+        if own is not None:
+            within.add(own)
+        if own is not None and own == last:
             break
         parent = os.path.dirname(cur)
         if parent == cur:
@@ -478,7 +484,7 @@ def find_ledger_top(start, marks=LEDGER_MARKS, top=None):
     for rel in [""] + _registered_paths(top):
         parts = rel.split("/") if rel else []
         cand = os.path.join(top, *parts) if parts else top
-        if not any(_same(cand, folder) for folder in chain):
+        if _identity(cand) not in within:
             continue
         if len(parts) > best_depth and _holds_marks(cand, marks):
             best, best_depth = cand, len(parts)

@@ -427,8 +427,11 @@ def exit_code(code):
 def guard(fd, report, cmd):
     """The guardian: cmd in its own group, reported on `report`; the pipe's EOF or cmd's
     exit ends the group."""
+    # Popen's process_group came with 3.11; below it the child calls setpgrp itself (the
+    # guardian is single-threaded), never start_new_session: cmd stays in the guardian's session.
+    group = {"process_group": 0} if sys.version_info >= (3, 11) else {"preexec_fn": os.setpgrp}
     try:
-        child = subprocess.Popen(cmd, process_group=0)
+        child = subprocess.Popen(cmd, **group)
     except OSError as exc:
         os.close(report)
         sys.stderr.write("bounded: cannot run %s: %s\n" % (cmd[0], exc))
