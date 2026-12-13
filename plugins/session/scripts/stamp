@@ -4,7 +4,10 @@
 Usage: stamp [--repo DIR] [--base REF] [--version X]
 
 Run in a branch's work tree (DIR, default the working directory) after it merges REF
-(default main), it writes the lines a landing derives, and only those:
+(default main), it writes the lines a landing derives, and only those. The tree read and
+written is the nearest folder from DIR up to the git top that holds plugin.json (a
+component one folder down), else the git top; a commit's tree is that folder in it where
+the commit holds it, else the commit's top:
 
   version  plugin.json's `version`. The branch's own paths are the version check's
            second read, taken against REF: the paths under plugin/ that differ from
@@ -141,6 +144,32 @@ def blob_at(repo, rev, path):
     return out if code == 0 else None
 
 
+def below(repo):
+    """`repo`'s path below the git top, ending in `/`; empty at the top."""
+    return git(repo, "rev-parse", "--show-prefix")[1].decode("utf-8").strip()
+
+
+def tree_of(repo, sha):
+    """The tree-ish of `repo`'s folder at `sha`, or `sha` itself where `repo` is the git top
+    or `sha` predates the folder (a commit from before a component moved one folder down)."""
+    prefix = below(repo).rstrip("/")
+    if prefix and git(repo, "cat-file", "-e", "%s:%s" % (sha, prefix), ok=(0, 1, 128))[0] == 0:
+        return "%s:%s" % (sha, prefix)
+    return sha
+
+
+def own_root(start, top):
+    """The nearest folder from `start` up to `top` that holds MANIFEST, else `top`."""
+    here, top = os.path.realpath(start), os.path.realpath(top)
+    while True:
+        if os.path.isfile(os.path.join(here, MANIFEST)):
+            return here
+        up = os.path.dirname(here)
+        if here == top or up == here:
+            return top
+        here = up
+
+
 def read(repo, path):
     try:
         with open(os.path.join(repo, path), "rb") as fh:
@@ -198,7 +227,9 @@ def own_paths(repo, ref_sha, head):
     for base in bases:
         _, out = git(repo, "diff", "--name-only", "--no-renames", "-z", base, "HEAD", "--", PLUGIN)
         paths |= {p for p in out.decode("utf-8", "replace").split("\0") if p}
-    return paths - {MANIFEST}
+    # Both name a path from the git top; the stamp's own are from `repo`.
+    prefix = below(repo)
+    return {p[len(prefix):] for p in paths if p.startswith(prefix)} - {MANIFEST}
 
 
 def manifest_version(data, where):
@@ -270,7 +301,9 @@ def collect_at(repo, sha):
     try:
         tree, tar = os.path.join(tmp, "tree"), os.path.join(tmp, "tree.tar")
         os.mkdir(tree)
-        git(repo, "archive", "--format=tar", "-o", tar, sha)
+        # From the git top: in a folder below it git narrows an archive to that folder.
+        top = git(repo, "rev-parse", "--show-toplevel")[1].decode("utf-8").strip()
+        git(top, "archive", "--format=tar", "-o", tar, tree_of(repo, sha))
         p = subprocess.run(["tar", "-xf", tar, "-C", tree], capture_output=True)
         if p.returncode != 0:
             raise Stop("tar of %s: %s" % (sha[:12], one_line(p.stderr.decode("utf-8", "replace"))))
@@ -437,7 +470,14 @@ def declares(repo):
     spec = importlib.util.spec_from_file_location("_stamp_agentik_records", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return bool(mod._declares(repo))
+    # The resolver's DECLARED lines, each read as its _declares reads it, at `repo`'s folder
+    # in HEAD (its own read names a path from the git top).
+    for path, line in mod.DECLARED:
+        data = blob_at(repo, "HEAD", path)
+        if data is not None and any(row.rstrip() == line
+                                    for row in data.decode("utf-8", "replace").splitlines()):
+            return True
+    return False
 
 
 def plan(repo, base, forced):
@@ -447,7 +487,7 @@ def plan(repo, base, forced):
     code, out = git(repo, "rev-parse", "--is-inside-work-tree", ok=(0, 128))
     if code != 0 or out.strip() != b"true":
         raise Stop("%s is not inside a git work tree" % repo)
-    repo = git(repo, "rev-parse", "--show-toplevel")[1].decode("utf-8").strip()
+    repo = own_root(repo, git(repo, "rev-parse", "--show-toplevel")[1].decode("utf-8").strip())
     code, out = git(repo, "rev-parse", "--verify", "-q", "HEAD^{commit}", ok=(0, 1))
     if code != 0:
         raise Stop("%s has no commit at HEAD" % repo)
