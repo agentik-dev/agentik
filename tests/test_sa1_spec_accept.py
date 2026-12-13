@@ -532,3 +532,68 @@ class Fix1Riding(Sender):
     def test_the_path_test_ends_at_the_end(self):
         self.assertTrue(status.SAFE.match("/a/b.md"))
         self.assertIsNone(status.SAFE.match("/a/b.md\n"))
+
+
+ESCAPED = (('spec:\n  "\\x61ccept": notice\n', 2), ('spec:\n  "\\u0061ccept": notice\n', 2),
+           ('"sp\\x65c": {"\\x61ccept": notice}\n', 1),
+           ('x: &x {"\\x61ccept": notice}\nspec:\n  <<: *x\n', 1))
+# one file for each form outside the grammar, and the line that closes it
+FORMS = (("spec:\n  'accept': notice\n", 2), ('spec:\n  "accept": notice\n', 2),
+         ("other:\n  \"x\": 1\n" + INTAKE, 2), ("spec:\n  acc\\ept: notice\n", 2),
+         ("other:\n  a\\b: 1\n" + INTAKE, 2)) + tuple(
+    ("other:\n  x: %s1\n" % c + INTAKE, 2) for c in "{[&*!|>") + tuple(
+    (INTAKE.replace("intake", c + "intake"), 2) for c in "{[&*!|>") + (
+    ("spec:\n  <<: {}\n", 2), ("other:\n  <<: 1\n" + INTAKE, 2), ("spec:\n\taccept: notice\n", 2),
+    ("other:\n \tx: 1\n" + INTAKE, 2), ("---\n" + INTAKE, 1), (INTAKE + "...\n", 3),
+    ("--- # a note\n" + INTAKE, 1), (INTAKE + "---\nspec:\n  accept: intake\n", 3))
+
+
+class Fix3Grammar(Accept):
+    """F1 of review 2: the closed reading is by the grammar, not by a word."""
+
+    def test_review_twos_four_files_refuse_the_intake(self):
+        self.user("accept: intake\n")
+        for n, (text, line) in enumerate(ESCAPED):
+            self.fresh("escaped-%d" % n)
+            path = self.settings(text)
+            self.write(self.live, desk(1))
+            p = self.refused(None, 1, **SERVICE)
+            self.assertIn(("cannot be read whole from %s (line %d)" % (path, line)).encode(),
+                          p.stderr, text)
+            self.assertFalse(os.path.exists(self.log), text)
+            code, got = self.described()
+            setting, = got["settings"]
+            self.assertEqual((code, setting["value"], setting["source"]),
+                             (0, "notice", {"layer": "repo", "path": path, "line": line}), text)
+            self.assertEqual([(w["reason"], w["line"]) for w in got["warnings"]],
+                             [("unreadable", line)], text)
+
+    def test_each_form_outside_the_grammar_closes(self):
+        env = {"HOME": self.home}
+        self.user("accept: intake\n")
+        for text, line in FORMS:
+            path = self.settings(text)
+            self.assertEqual(config.read_file(path, "spec"),
+                             (True, {}, [config._warning(None, "unreadable", path, line)]), text)
+            self.assertEqual(config.limit(self.repo, env), ("notice", ("repo", path, line)), text)
+        self.settings(INTAKE)
+        for text, line in (('"\\x61ccept": notice\n', 1), ("accept: |\n  notice\n", 1),
+                           ("\taccept: notice\n", 1), ("---\naccept: notice\n", 1)):
+            path = self.user(text)
+            self.assertEqual(config.limit(self.repo, env), ("notice", ("user", path, line)), text)
+
+    def test_the_plain_forms_read_as_written(self):
+        env = {"HOME": self.home}
+        self.assertEqual(config.limit(self.repo, env), ("notice", None))
+        self.user("accept: intake  # mine\n")
+        for value in ("notice", "intake"):
+            for text in ("spec:\n  accept: %s\n", "spec:  # spec's own\n  accept: '%s'  # why\n",
+                         "# shared\nrelay:\n  model: small  # for spec rows\n  tools:\n"
+                         "    - lint\n    - name: x\n\nspec:\n    accept: \"%s\"\n"):
+                path = self.settings(text % value)
+                self.assertEqual(config.read_file(path, "spec")[2], [], text)
+                self.assertEqual(config.limit(self.repo, env), (value, None), text)
+        self.fresh("shared")
+        self.settings("relay:\n  model: small  # for spec rows\nspec:\n  accept: intake  # yes\n")
+        self.taken(desk(1), **SERVICE)
+        self.assertTrue(os.path.exists(self.log))

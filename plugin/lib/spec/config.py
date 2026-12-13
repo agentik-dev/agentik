@@ -5,12 +5,16 @@ Two layers above what ships, lowest first (agentik-commons GUIDE section 3): the
 section `spec:` of the repo's `.claude/agentik/config.yaml` (`spec:` then `  accept: VALUE`),
 the repo being the records holder's checkout, whose `requirements/` the intake writes. The home
 is `HOME`, so a test's temp home is the user's. `agentik-commons`' `scripts/sync` places no
-reader of the layers, so this is the smallest one for them: top-level mappings, one level of
-keys under them, scalars plain or quoted, and comments. A tab in an indent, a line that is no
-`key: value`, or bytes that are not UTF-8 make the file `unreadable`, and so does a line the
-reader does not take as the key or its section while the word `spec` or `accept` is on it (a
-flow mapping `spec: {accept: notice}`, a quoted key `"spec":`, a key nested deeper): one
-`unreadable` warning with the line. A key the tool does not read is an `unknown` warning.
+reader of the layers, so this is the smallest one for them, read by its grammar: blank lines,
+comments, and plain lines `key: value` or `key:` (a key of word characters, spaces, `.`, `-` and
+`/`; a value plain or quoted, a comment after it cut), top-level mappings with keys nested under
+them, and plain list items in another tool's section. Every other line makes the file
+`unreadable`: a tab in an indent, a document marker `---` or `...`, a line that is no
+`key: value`, a key that opens with a quote, holds a backslash or is `<<`, a value that opens
+with `{`, `[`, `&`, `*`, `!`, `|` or `>`, a line under `spec:` at another indent than its first
+key or a list item there or at the top level, the key `spec` or `accept` where the reader does
+not take it as the section or the key, and bytes that are not UTF-8: one `unreadable` warning
+with the line. A key the tool does not read under `spec:` is an `unknown` warning.
 
 The reading is closed: a layer whose file is there and `unreadable` holds the value at `notice`,
 its source that layer, whatever the other layers say (`limit`), so the service limit never falls
@@ -35,8 +39,11 @@ LATER = ("convert",)
 SERVICE = "CLAUDE_SESSION_SERVICE"
 SUMMARY = "Whether a service session takes a ready revision in, or leaves it as a notice."
 PLAIN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-# the words that make a line the reader does not take a doubt about the setting
-WORD = re.compile(r"(?<![A-Za-z0-9_])(?:%s|%s)(?![A-Za-z0-9_])" % (SECTION, KEY))
+# the plain forms of the grammar the reader takes; any other line closes the reading
+NAME = re.compile(r"^\w[\w .\-/]*\Z")
+OPENERS = "{[&*!|>"
+MARKER = re.compile(r"^(?:---|\.\.\.)(?:\s|\Z)")
+PAIR = re.compile(r":(?:\s|\Z)")
 
 
 class BadValue(Exception):
@@ -70,6 +77,27 @@ def _scalar(text):
     return text.split(" #", 1)[0].rstrip()
 
 
+def _pair(body):
+    """(name, value) of a plain `key: value` or `key:`; a ValueError for any other form."""
+    name, colon, rest = body.partition(":")
+    name = name.strip()
+    if not colon or (rest and not rest[:1].isspace()) or not NAME.match(name):
+        raise ValueError("no plain key")
+    if rest.strip()[:1] and rest.strip()[0] in OPENERS:
+        raise ValueError("no plain value")
+    return name, _scalar(rest)
+
+
+def _item(body):
+    """A list item's text after its `- `: a plain pair, a plain scalar, or nothing."""
+    if PAIR.search(body):
+        return _pair(body)[0]
+    if body[:1] and body[0] in OPENERS:
+        raise ValueError("no plain value")
+    _scalar(body)
+    return None
+
+
 def _warning(key, reason, path, line, value=None):
     return {"key": key, "reason": reason, "value": value, "path": path, "line": line}
 
@@ -95,16 +123,18 @@ def read_file(path, section):
         if not stripped or stripped.startswith("#"):
             continue
         lead = raw[:len(raw) - len(raw.lstrip())]
-        name, colon, rest = stripped.partition(":")
-        if "\t" in lead or (not stripped.startswith("- ") and
-                            (not colon or (rest and not rest[:1].isspace()))):
-            return True, {}, [_warning(None, "unreadable", path, n)]
+        item = stripped == "-" or stripped.startswith("- ")
+        closed = "\t" in lead or MARKER.match(raw) or (item and (not lead or (section is not None and inside)))
         try:
-            value = _scalar(rest) if colon else None
+            if closed:
+                raise ValueError("no plain line")
+            if item:
+                name, value = _item(stripped[1:].strip()), None
+            else:
+                name, value = _pair(stripped)
         except ValueError:
             return True, {}, [_warning(None, "unreadable", path, n)]
-        name = name.strip()
-        taken = True
+        taken = not item
         if not lead:
             child = None
             if section is not None:
@@ -114,9 +144,10 @@ def read_file(path, section):
             taken = False
         else:
             child = len(lead) if child is None else child
-            taken = len(lead) == child and not stripped.startswith("- ")
+            if len(lead) != child:
+                return True, {}, [_warning(None, "unreadable", path, n)]
         header = section is not None and not lead and inside
-        if not header and not (taken and name == KEY) and WORD.search(stripped):
+        if not header and not (taken and name == KEY) and name in (SECTION, KEY):
             return True, {}, [_warning(None, "unreadable", path, n)]
         if header or not taken:
             continue

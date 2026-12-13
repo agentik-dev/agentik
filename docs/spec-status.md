@@ -56,9 +56,10 @@ line says `the line was sent before`, and the exit is 0.
 
 Under `notice`, the default, nothing is written or sent, and one line says
 `spec.accept is notice, so no line is sent`. The reading is closed: where a layer's file is there
-and its reader cannot take it whole (a first line `---`, a flow mapping `spec: {accept: notice}`,
-a quoted key `"spec":`, a file that is no YAML, or any line the reader does not take while the
-word `spec` or `accept` is on it), the value is `notice` whatever the other layers say, nothing is
+and its reader cannot take it whole (any line but a blank, a comment, and a plain `key: value`
+or `key:`: a document marker `---`, a key that opens with a quote, holds a backslash or is `<<`,
+a value that opens with `{`, `[`, `&`, `*`, `!`, `|` or `>`, a tab in an indent, a file that is
+no YAML, or the key `spec` or `accept` where the reader does not take it), the value is `notice` whatever the other layers say, nothing is
 written or sent, and one line says `spec.accept cannot be read whole from <file> (line <n>), so
 no line is sent`. Exit 3, nothing written: no `agentik` with an `agentik-session` on PATH
 (`no `agentik session` on PATH, so no line is sent`), checked before the revisions that wait, or
