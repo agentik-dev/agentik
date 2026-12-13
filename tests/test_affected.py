@@ -124,6 +124,44 @@ class WhyTest(Graph):
         self.assertEqual(self.why("--base", base, "--no-exempt")["d"], "root: scripts/x")
 
 
+class UncommittedTest(Base):
+    """Review 1's N7: an uncommitted edit under a prefix printed nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.imp().returncode, 0)
+        git(self.mono, "checkout", "-q", "-b", "work")
+
+    def printed(self, *args):
+        out = self.run_script(AFFECTED, *args)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        return self.lines(out)
+
+    def test_an_edited_tracked_file_selects_its_component(self):
+        (self.mono / "plugins/one/a.txt").write_text("edited, not committed\n")
+        self.assertEqual(self.printed(), ["one"])
+        self.assertEqual(self.printed("--why"), ["one changed", "two unchanged"])
+
+    def test_a_staged_edit_selects_its_component(self):
+        (self.mono / "packages/two/b.txt").write_text("staged\n")
+        git(self.mono, "add", "packages/two/b.txt")
+        self.assertEqual(self.printed(), ["two"])
+
+    def test_a_new_untracked_file_selects_its_component(self):
+        (self.mono / "packages/two/new.txt").write_text("new\n")
+        self.assertEqual(self.printed(), ["two"])
+
+    def test_an_ignored_file_selects_nothing(self):
+        commit(self.mono, {".gitignore": "*.log\n"}, "ignore logs")
+        (self.mono / "plugins/one/run.log").write_text("log\n")
+        self.assertEqual(self.printed(), ["root"])
+
+    def test_an_untracked_deciding_root_path_selects_every_component(self):
+        (self.mono / "scripts").mkdir()
+        (self.mono / "scripts/new").write_text("new\n")
+        self.assertEqual(self.printed("--no-exempt"), ["one", "two", "root"])
+
+
 class TableFaultTest(Graph):
     def test_a_bad_table_is_one_line_and_exit_2(self):
         commit(self.mono, {"depends.tsv": "a\tzz\nb\nc\nd\n"}, "bad table")

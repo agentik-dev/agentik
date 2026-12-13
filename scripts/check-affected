@@ -38,15 +38,27 @@ def decides(path):
     return path in DECIDING_FILES or path.startswith(DECIDING_DIRS)
 
 
+def _names(root, *args):
+    _, out = git(root, *args)
+    return {p for p in out.split("\0") if p}
+
+
 def changed_paths(root, base):
-    """The paths changed from base to HEAD."""
-    _, out = git(root, "diff", "--name-only", "--no-renames", "-z", base, "HEAD")
-    return sorted(p for p in out.split("\0") if p)
+    """The paths changed from base: committed up to HEAD, or changed in the index or the working
+    tree, or untracked and not ignored. Return (every changed path, the uncommitted ones)."""
+    committed = _names(root, "diff", "--name-only", "--no-renames", "-z", base, "HEAD")
+    uncommitted = (_names(root, "diff", "--name-only", "--no-renames", "-z", "HEAD")
+                   | _names(root, "diff", "--name-only", "--no-renames", "-z", "--cached", "HEAD")
+                   | _names(root, "ls-files", "--others", "--exclude-standard", "-z"))
+    return sorted(committed | uncommitted), uncommitted
 
 
-def exempt(root, prefix, row):
-    """Whether a selected component is spared its check: its lock row is sound and its tree at
-    HEAD is the lock's. The one place the exemption is decided; --no-exempt bypasses it."""
+def exempt(root, prefix, row, dirty=False):
+    """Whether a selected component is spared its check: its lock row is sound, its tree at HEAD
+    is the lock's and nothing under it is uncommitted. The one place the exemption is decided;
+    --no-exempt bypasses it."""
+    if dirty:
+        return False
     return lock_fault(root, prefix, row) is None and tree_at(root, "HEAD", prefix) == row[2]
 
 
@@ -56,9 +68,12 @@ def affected(root, base, use_exempt=True):
     comps = components(root)
     table = read_depends(root, comps)
     lock = read_lock(root)
-    why, at_root, deciding = {}, False, None
-    for path in changed_paths(root, base):
+    why, at_root, deciding, dirty = {}, False, None, set()
+    paths, uncommitted = changed_paths(root, base)
+    for path in paths:
         name = owner(path, comps)
+        if name is not None and path in uncommitted:
+            dirty.add(name)
         if name is None:
             at_root = True
             if deciding is None and decides(path):
@@ -79,7 +94,7 @@ def affected(root, base, use_exempt=True):
             reason = "root: " + deciding
         if reason is None:
             result.append((name, prefix, "unchanged", False))
-        elif use_exempt and exempt(root, prefix, lock.get(name)):
+        elif use_exempt and exempt(root, prefix, lock.get(name), name in dirty):
             result.append((name, prefix, EXEMPT, False))
         else:
             result.append((name, prefix, reason, True))
