@@ -1,14 +1,16 @@
 #!/usr/bin/python3
 """test-suite: the whole suite under each interpreter, its modules spread over processes.
 
-Usage: test-suite [--jobs N] [--times] [-s START] [-t TOP] -- PYTHON...
+Usage: test-suite [--jobs N] [--alone MODULE]... [--times] [-s START] [-t TOP] -- PYTHON...
 
 Each test module that `unittest discover -s START -t TOP` finds (START/test*.py, and the same
 in each package below it) runs once under each PYTHON, as `PYTHON -m unittest <module>` from
 TOP in a process of its own, at most N processes at a time (default: TEST_JOBS, else the
-cores). A module never runs under two interpreters at once. Before the modules, each PYTHON
+cores). A module never runs under two interpreters at once. A module named by --alone (one
+that asserts on elapsed time) runs after every other module has ended, with no other process
+of the suite running, under each PYTHON in turn. Before the modules, each PYTHON
 counts what discover finds; an interpreter whose modules ran a different number of tests is
-red, so no module is left out.
+red, so no module is left out; the alone modules count with the rest.
 
 Output: a module that fails prints its whole output under
 `test: FAILED under <PYTHON>: <module> (exit <code>)` when it ends; then one line per
@@ -41,13 +43,16 @@ def usage(message):
 
 def parse(argv):
     jobs = os.environ.get("TEST_JOBS") or str(os.cpu_count() or 2)
-    start, top, times = "tests", ".", False
+    start, top, times, alone = "tests", ".", False, []
     i = 0
     while i < len(argv) and argv[i] != "--":
         arg = argv[i]
-        if arg in ("--jobs", "-s", "-t") and i + 1 < len(argv):
+        if arg in ("--jobs", "--alone", "-s", "-t") and i + 1 < len(argv):
             value = argv[i + 1]
-            if arg == "--jobs":
+            if arg == "--alone":
+                if value not in alone:
+                    alone.append(value)
+            elif arg == "--jobs":
                 jobs = value
             elif arg == "-s":
                 start = value
@@ -63,7 +68,7 @@ def parse(argv):
         usage("name at least one interpreter after --")
     if not jobs.isdigit() or int(jobs) < 1:
         usage("--jobs takes a whole number above 0, not %r" % jobs)
-    return int(jobs), start, top, times, pythons
+    return int(jobs), start, top, times, alone, pythons
 
 
 def modules(start, top):
@@ -169,16 +174,22 @@ def report(task):
 
 
 def main(argv):
-    jobs, start, top, times, pythons = parse(argv)
+    jobs, start, top, times, alone, pythons = parse(argv)
     if not os.path.isdir(start):
         usage("no folder %r" % start)
     names = modules(start, top)
     if not names:
         usage("no test module under %r" % start)
-    # Each interpreter's count first, then the modules interleaved by interpreter.
-    tasks = [Task(p, None) for p in pythons] + [Task(p, m) for m in names for p in pythons]
+    unknown = [m for m in alone if m not in names]
+    if unknown:
+        usage("--alone names no discovered module: %s" % ", ".join(unknown))
+    # Each interpreter's count first, then the modules interleaved by interpreter; then each
+    # alone module under each interpreter in turn, one process at a time.
+    tasks = [Task(p, None) for p in pythons] + [Task(p, m) for m in names if m not in alone
+                                                 for p in pythons]
     began = time.monotonic()
     finished = run(jobs, start, top, tasks)
+    finished += run(1, start, top, [Task(p, m) for m in alone for p in pythons])
     wall = time.monotonic() - began
     green = True
     lines = []
@@ -217,7 +228,8 @@ def main(argv):
                 lines.append("test: FAILED under %s: %s: %s" % (python, kind, test))
         if times:
             for task in sorted((t for t in mine if t.module), key=lambda t: -t.took):
-                lines.append("test: %s: %6.1f s %s" % (python, task.took, task.module))
+                lines.append("test: %s: %6.1f s %s%s" % (python, task.took, task.module,
+                                                         " (alone)" if task.module in alone else ""))
     sys.stdout.write("\n".join(lines) + "\n")
     return 0 if green else 1
 
