@@ -4,6 +4,9 @@
 #   scripts/sync <repo>
 #   scripts/sync --check <repo>
 #
+# <repo> is a git checkout's top, or a component of one: a folder its top's components.tsv lists
+# as a prefix, written as a repo is, its paths from that folder (row mr2-commons).
+#
 # Copies bin/agentik to <repo>/scripts/agentik, and scripts/hygiene,
 # scripts/recordlint, scripts/readme-top, scripts/bounded, scripts/plugin-version-check and
 # scripts/plugin-description-bytes to <repo>/scripts/, then
@@ -38,7 +41,7 @@
 #   plugin/scripts/agentik_term/
 # with __init__.py, term.py, and catalogue.py listed in scripts/vendored.sha256 and messages.md
 # seeded once when absent.
-# Exit 0 done; 2 usage, a target that is not a git checkout (or is this repo),
+# Exit 0 done; 2 usage, a target that is neither a git checkout nor a component (or is commons itself),
 # a plugin/lib/ that names no tool, or a seed id commons' messages.md lacks, with nothing written. CDPATH is never followed.
 #
 # --check reads the same table and writes nothing (packet sy4-sync-check): `behind <path>` for a
@@ -64,12 +67,34 @@ fi
 [ $# -eq 1 ] || usage
 case $1 in -*) usage ;; esac
 here=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." >/dev/null && pwd -P)
-if ! [ -d "$1" ] || ! [ -e "$1/.git" ]; then
-	echo "sync: $1 is not a git checkout" >&2
+# A component of a repo is a target too (row mr2-commons): a folder below its work tree's top
+# that the top's components.tsv lists as a prefix (`name`, `prefix`, `source`, tab-separated).
+# component DIR prints the row's source where a row's folder is DIR itself, by the folder's
+# identity (-ef: device and inode), never by its path's text: on a file system blind to case, a
+# path typed in another case or reached through a link is the same folder (fix 1).
+component() {
+	top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || return 1
+	[ -n "$top" ] && [ -f "$top/components.tsv" ] || return 1
+	tab=$(printf '\t')
+	while IFS=$tab read -r name prefix source extra || [ -n "$name" ]; do
+		case $name in '#'*) continue ;; esac
+		if [ -n "$prefix" ] && [ -n "$source" ] && [ -z "$extra" ] && [ "$top/$prefix" -ef "$1" ]; then
+			echo "$source"
+			return 0
+		fi
+	done <"$top/components.tsv"
+	return 1
+}
+if ! [ -d "$1" ] || { ! [ -e "$1/.git" ] && ! component "$1" >/dev/null; }; then
+	echo "sync: $1 is not a git checkout or a component one lists" >&2
 	exit 2
 fi
 target=$(CDPATH= cd -P -- "$1" >/dev/null && pwd -P)
-if [ "$target" = "$here" ]; then
+# Commons' own folder is known by its identity: the same folder (-ef), however typed or
+# reached, or the folder another checkout of this repo lists in commons' own row (fix 1).
+mine=$(component "$here") || mine=
+theirs=$(component "$target") || theirs=
+if [ "$target" -ef "$here" ] || { [ -n "$mine" ] && [ "$theirs" = "$mine" ]; }; then
 	echo "sync: $target is agentik-commons itself, the source of the copies" >&2
 	exit 2
 fi

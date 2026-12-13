@@ -19,7 +19,9 @@ Each further entry has the same shape as the eight's: a name matching
 of the eight fails), `git-subdir`, a `file://` url whose last segment is
 `agentik-<name>` and `path` `plugin`, and holds no `version`. The valid line
 counts the entries found. Without `--local` the file holds exactly the eight, on
-their public urls.
+their public urls. Under `--local` an entry may instead read a repo of components
+(row mr2-commons): a `file://` url naming a folder whose `components.tsv` has a
+row with the entry's name as its `name`, and `path` that row's `<prefix>/plugin`.
 
 The marketplace's `description` is the source of the text `/plugin` shows
 (packet ux15-plugin-descs): under `--local` each entry whose url passes reads
@@ -67,6 +69,23 @@ def url_ok(url, tool, local):
     return (parts.scheme == "file" and parts.netloc == "" and path.startswith("/")
             and path.rstrip("/").rsplit("/", 1)[-1] == "agentik-" + tool
             and not parts.query and not parts.fragment)
+
+
+def component_path(url, tool):
+    """`<prefix>/plugin` where `url` is a file:// url naming a folder whose components.tsv
+    lists `tool` by name, else None."""
+    if not isinstance(url, str):
+        return None
+    parts = urlsplit(url)
+    top = unquote(parts.path)
+    if parts.scheme != "file" or parts.netloc or not top.startswith("/") or parts.query or parts.fragment:
+        return None
+    try:
+        with open(os.path.join(top, "components.tsv"), encoding="utf-8") as fh:
+            rows = [row.split("\t") for row in fh.read().splitlines() if not row.startswith("#")]
+    except (OSError, UnicodeDecodeError):
+        return None
+    return next((r[1] + "/plugin" for r in rows if len(r) == 3 and r[0] == tool and r[1]), None)
 
 
 def said(text):
@@ -140,19 +159,21 @@ def problems(data, local):
             continue
         if source.get("source") != "git-subdir":
             out.append("%s: source.source is not 'git-subdir'" % where)
-        url = named and url_ok(source.get("url"), tool, local)
+        inside = component_path(source.get("url"), tool) if local and named else None
+        want = inside or "plugin"
+        url = named and (inside is not None or url_ok(source.get("url"), tool, local))
         if not url:
             out.append("%s: source.url is not the %s url for agentik-%s"
                        % (where, "file://" if local else "public", tool))
-        if source.get("path") != "plugin":
-            out.append("%s: source.path is not 'plugin'" % where)
+        if source.get("path") != want:
+            out.append("%s: source.path is not %r" % (where, want))
         if "version" in plugin:
             out.append("%s: version is set; plugin.json holds the one version" % where)
         text = plugin.get("description")
         if isinstance(text, str) and len(text) >= BOUND:
             out.append("%s: description is %d characters; the bound is under %d"
                        % (where, len(text), BOUND))
-        if url and source.get("path") == "plugin" and local:
+        if url and source.get("path") == want and local:
             base = unquote(urlsplit(source["url"]).path)
             out += described(plugin, where, base)
     return out
