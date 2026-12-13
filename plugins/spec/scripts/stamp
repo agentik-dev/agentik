@@ -46,7 +46,8 @@ def next_of(version):
 
 
 def base_version(base):
-    show = subprocess.run(["git", "show", "%s:%s" % (base, MANIFEST)], stdin=subprocess.DEVNULL,
+    # `./`: the path from the folder the stamp runs in, so a plugin below the git top reads
+    show = subprocess.run(["git", "show", "%s:./%s" % (base, MANIFEST)], stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if show.returncode != 0:
         return None
