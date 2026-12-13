@@ -10,6 +10,7 @@ CHECK="$REPO_ROOT/plugin/scripts/respeak-check.sh"
 pass=0; fail=0
 check() { if [ "$2" -eq "$3" ]; then pass=$((pass + 1)); echo "ok   - $1"; else fail=$((fail + 1)); echo "FAIL - $1 (expected exit $2, got $3)"; fi; }
 check_out() { if printf '%s' "$3" | grep -q -- "$2"; then pass=$((pass + 1)); echo "ok   - $1"; else fail=$((fail + 1)); echo "FAIL - $1 (expected '$2' in: $3)"; fi; }
+check_eq() { if [ "$2" = "$3" ]; then pass=$((pass + 1)); echo "ok   - $1"; else fail=$((fail + 1)); echo "FAIL - $1 (expected: $2; got: $3)"; fi; }
 
 work="$(mktemp -d)"; work="$(cd "$work" && pwd -P)"
 trap 'rm -rf "$work"' EXIT
@@ -159,9 +160,13 @@ out="$(cd "$proj" && bash "$CHECK" --verify HEAD)"; rc=$?
 check "verify: a changed number exits 1" 1 "$rc"
 check_out "verify: ...and names the file" 'CHANGED  docs/guide.md' "$out"
 printf '# New\n\nA new page.\n' > "$proj/docs/new.md"; ( cd "$proj" && git add docs/new.md )
-out="$(cd "$proj" && bash "$CHECK" --verify HEAD docs/new.md)"; rc=$?
+out="$(cd "$proj" && bash "$CHECK" --verify HEAD docs/new.md 2>"$work/err")"; rc=$?
 check "verify: a file absent from the ref is gated but not verified" 0 "$rc"
-check_out "verify: ...and is said, never passed in silence" 'unverified docs/new.md (not in HEAD' "$out"
+# The output is the one respeak-check printed before the move into a larger
+# repo, line for line: the gate's line and the summary, nothing on stderr.
+check_eq "verify: ...and prints what it printed before, the gate's line and the summary" \
+  "$(printf 'pass     docs/new.md\nrespeak-check: 1 passed, 0 skipped, 0 blocked, 0 errors; 0 verified, 0 changed against HEAD')" "$out"
+check_eq "verify: ...with nothing on stderr" "" "$(cat "$work/err")"
 ( cd "$proj" && git checkout -q -- docs/guide.md )
 
 # --verify from a project nested in a larger repo (a component folder): each
@@ -191,15 +196,27 @@ check_out "verify nested: ...verifies the prose-only edit" 'verified docs/guide.
 check_out "verify nested: ...reports the changed number" 'CHANGED  docs/only.md' "$out"
 check_out "verify nested: ...and counts both against the ref" '1 verified, 1 changed against HEAD' "$out"
 printf '# New\n\nA new page.\n' > "$comp/docs/new.md"; ( cd "$comp" && git add docs/new.md )
-out="$(cd "$comp" && bash "$CHECK" --verify HEAD docs/new.md)"; rc=$?
+out="$(cd "$comp" && bash "$CHECK" --verify HEAD docs/new.md 2>"$work/err")"; rc=$?
 check "verify nested: a file absent from the ref is gated but not verified" 0 "$rc"
-check_out "verify nested: ...and is said, never passed in silence" 'unverified docs/new.md (not in HEAD' "$out"
+check_eq "verify nested: ...and prints what a run at a repo's top prints" \
+  "$(printf 'pass     docs/new.md\nrespeak-check: 1 passed, 0 skipped, 0 blocked, 0 errors; 0 verified, 0 changed against HEAD')" "$out"
+check_eq "verify nested: ...with nothing on stderr" "" "$(cat "$work/err")"
+# The proof that --verify read its target (hq ADR 140, draft): the same
+# component file, unchanged since the ref, turns the run green; changed above,
+# it turned the run red. The top holds no docs/only.md, so a read from the top
+# would pass the changed file in silence.
+( cd "$comp" && git checkout -q -- docs/only.md )
+out="$(cd "$comp" && bash "$CHECK" --verify HEAD docs/only.md)"; rc=$?
+check "verify nested: the same file unchanged since the ref exits 0" 0 "$rc"
+check_out "verify nested: ...and is neither verified nor changed" '0 verified, 0 changed against HEAD' "$out"
 # On a case-insensitive volume a FILE named in another case is found on disk
-# but not in the ref, which knows the committed spelling alone: it is said.
+# but not in the ref, which knows the committed spelling alone: it is gated
+# and not verified, as a new file is.
 touch "$work/case-probe"
 if [ -e "$work/CASE-PROBE" ]; then
-  out="$(cd "$comp" && bash "$CHECK" --verify HEAD docs/ONLY.md)"; rc=$?
-  check_out "verify nested, case-insensitive volume: a FILE in another case is said, never passed in silence" 'unverified docs/ONLY.md (not in HEAD' "$out"
+  out="$(cd "$comp" && bash "$CHECK" --verify HEAD docs/ONLY.md 2>"$work/err")"; rc=$?
+  check_eq "verify nested, case-insensitive volume: a FILE in another case is gated and not verified, as a new file is" \
+    "$(printf 'pass     docs/ONLY.md\nrespeak-check: 1 passed, 0 skipped, 0 blocked, 0 errors; 0 verified, 0 changed against HEAD')" "$out"
 else
   echo "skip - verify nested, case-insensitive volume: $work is case-sensitive"
 fi
