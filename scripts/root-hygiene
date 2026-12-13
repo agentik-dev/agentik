@@ -64,6 +64,10 @@ than `.claude/edit-gates` in lowercase (`... spells .claude/edit-gates otherwise
 lowercase, ...`); what a commit removes from a list is read against every first-parent path
 equal to its own after casefold().
 
+A gitlink is refused, not read (hq R24): a `160000` entry of the index, in the tree, or of a
+commit's tree or the tip's, in a range, prints `[<sha>  ]<path>  edit-gates  a gitlink ...` and
+exits 1 before any blob is read or any commit scanned.
+
 Prints the rows outside the allowlist (`<sha>  <path>  <group>  <lines>` in a range), then
 `commits: <n> scanned, <m> with a hit[: <shas>]`, or the tree's `hits outside allowlist: <n>`.
 Exit 0 with no such row, 1 with one, 2 where the scanner or git fails (its stderr passed on).
@@ -563,15 +567,45 @@ def case_rows(paths):
     return rows
 
 
-_NAMES = {}
+_ITEMS = {}
+GITLINK = "160000"
+GITLINK_NOTE = ("a gitlink (mode 160000), whose content no list or scan can read: refused "
+                "before any blob is read (hq R24)")
+
+
+def tree_items(root, rev):
+    """[(mode, path)] of rev's tree, read once."""
+    if rev not in _ITEMS:
+        found = []
+        for item in raw(root, "ls-tree", "-r", "-z", "--full-tree", rev).split(b"\0"):
+            if item:
+                meta, _, path = item.partition(b"\t")
+                found.append((meta.split()[0].decode("ascii"),
+                              path.decode("utf-8", "surrogateescape")))
+        _ITEMS[rev] = found
+    return _ITEMS[rev]
 
 
 def tree_names(root, rev):
-    """The paths of rev's tree, read once."""
-    if rev not in _NAMES:
-        out = raw(root, "ls-tree", "-r", "-z", "--name-only", "--full-tree", rev)
-        _NAMES[rev] = [p.decode("utf-8", "surrogateescape") for p in out.split(b"\0") if p]
-    return _NAMES[rev]
+    """The paths of rev's tree."""
+    return [p for _, p in tree_items(root, rev)]
+
+
+def gitlink_rows(root, revs):
+    """hq R24: (rev, path, note) for each 160000 entry of each rev's tree, from git's listing
+    alone, no blob read."""
+    return [(rev[:12], path, GITLINK_NOTE) for rev in dict.fromkeys(revs)
+            for mode, path in tree_items(root, rev) if mode == GITLINK]
+
+
+def index_gitlinks(root):
+    """hq R24: the paths of the index's 160000 entries."""
+    found = []
+    for item in raw(root, "ls-files", "-s", "-z", "--", ".").split(b"\0"):
+        meta, _, path = item.partition(b"\t")
+        if item and meta.split()[0].decode("ascii") == GITLINK:
+            found.append(path.decode("utf-8", "surrogateescape"))
+    return list(dict.fromkeys(found))
 
 
 def folded_patterns(root, rev, path):
@@ -608,6 +642,13 @@ def run_range(root, rng, prefixes, private, names):
     gates().base(root)   # hq R13: a shallow or grafted repository, or no main, is exit 2 first
     tip = range_tip(root, rng)
     shas = own_commits(root, rng)
+    links = gitlink_rows(root, shas + [tip])   # hq R24: before any blob is read
+    if links:
+        for where, path, note in links:
+            print("%s  %s  %s  %s" % (where, path, GATE_GROUP, note))
+        hit = list(dict.fromkeys(w for w, _, _ in links))
+        print("commits: %d scanned, %d with a hit: %s" % (len(shas), len(hit), " ".join(hit)))
+        return 1
     lock = read_lock(root)
     hits = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -640,6 +681,12 @@ def run_range(root, rng, prefixes, private, names):
 
 
 def run_tree(root, prefixes, private, names):
+    links = index_gitlinks(root)   # hq R24: before any scan
+    if links:
+        for path in links:
+            print("%s  %s  %s" % (path, GATE_GROUP, GITLINK_NOTE))
+        print("hits outside allowlist: 0")
+        return 1
     rows = by_rule(root_rows(scan(root, private), prefixes), names,
                    lambda path: tree_lines(root, path))
     for r in rows:
