@@ -20,6 +20,7 @@ from .sources import SourceError, read_json, run_json
 PROMPT = ("Read the newest charter under history/sittings and act from its Next act; "
           "with no act there, wait for a message.")
 CHAIN = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*\Z")
+CHAIN_MOST = 64                # characters of a chain's name
 STOP = "stop"
 SUPERVISOR_LOCK = "supervisor.lock"
 POLL = 0.5                     # the core's poll interval, seconds
@@ -44,6 +45,10 @@ def state_root(env):
 
 def home_of(env, chain):
     return os.path.join(state_root(env), chain)
+
+
+def plain_chain(name):
+    return isinstance(name, str) and len(name) <= CHAIN_MOST and bool(CHAIN.match(name))
 
 
 def held_by_other(path):
@@ -76,8 +81,10 @@ def alive(pid):
 # ---- R13 and the profile ------------------------------------------------------------------
 
 def allow_rules(checkout, env):
-    """Refused where any of the three files holds an entry under permissions.allow."""
-    for path in (os.path.join(env.get("HOME", ""), ".claude", "settings.json"),
+    """Refused where any of the three files holds an entry under permissions.allow. The user's
+    file is under CLAUDE_CONFIG_DIR where that is set (review 1, N4)."""
+    user = env.get("CLAUDE_CONFIG_DIR") or os.path.join(env.get("HOME", ""), ".claude")
+    for path in (os.path.join(user, "settings.json"),
                  os.path.join(checkout, ".claude", "settings.json"),
                  os.path.join(checkout, ".claude", "settings.local.json")):
         try:
@@ -112,7 +119,7 @@ def profile(checkout, env, keys):
         tools[k] = v
     model = p.get("model") if isinstance(p.get("model"), str) and p.get("model") else keys["model"]
     if not model:
-        raise Refused("the service profile names no model, and serve.model is not set")
+        raise Refused("the service profile names no model, and serve.model is not set in the user's layer")
     effort = p.get("effort") if isinstance(p.get("effort"), str) and p.get("effort") else keys["effort"]
     return model, effort, tools
 
@@ -122,9 +129,44 @@ def profile(checkout, env, keys):
 class Stopper:
     def __init__(self, home, keys, clock):
         self.home, self.keys, self.clock = home, keys, clock
-        self.sid = None                   # the session the loop runs now; a stale state is not stuck
+        self.first = None                 # this Service's first session
+        self.sids = set()                 # the sessions this Service started; a stale state is not stuck
+        self.record_at = 0                # bytes of the record read for the core's restarts
+
+    @property
+    def sid(self):
+        return self.first
+
+    @sid.setter
+    def sid(self, first):
+        """A Service's first session: the core's own restarts after it follow from the record."""
+        self.first, self.sids = first, {first}
+        try:
+            self.record_at = os.path.getsize(os.path.join(self.home, sv.RECORD))
+        except OSError:
+            self.record_at = 0
+
+    def _follow(self):
+        """F3 of review 1: a `start` line whose predecessor this Service started names a successor."""
+        try:
+            with open(os.path.join(self.home, sv.RECORD), "rb") as f:
+                f.seek(self.record_at)
+                data = f.read()
+        except OSError:
+            return
+        end = data.rfind(b"\n") + 1
+        self.record_at += end
+        for raw in data[:end].splitlines():
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(o, dict) and o.get("kind") == "start" and o.get("predecessor") in self.sids \
+                    and isinstance(o.get("session_id"), str):
+                self.sids.add(o["session_id"])
 
     def __call__(self):
+        self._follow()
         st = read_json(os.path.join(self.home, sv.STATE)) or {}
         req = read_json(os.path.join(self.home, STOP))
         now = self.clock()
@@ -135,7 +177,7 @@ class Stopper:
                 return "asked"
         unanswered = st.get("unanswered")
         since = st.get("last_event") if isinstance(st.get("last_event"), (int, float)) else st.get("started")
-        if (st.get("session_id") == self.sid and st.get("state") != "stopped"
+        if (st.get("session_id") in self.sids and st.get("state") != "stopped"
                 and isinstance(unanswered, int) and unanswered > 0 and isinstance(since, (int, float))
                 and now - since >= self.keys["stuck"]):
             return "stuck"
@@ -168,15 +210,21 @@ def serve(args, env, program, effects, clock):
         return REFUSED
     checkout = os.path.realpath(checkout)
     chain = chain or os.path.basename(checkout)
-    if not CHAIN.match(chain):
-        print("serve: chain %r is not a plain name (lowercase letters, digits, dashes); pass --chain NAME"
-              % chain, file=sys.stderr)
+    if not plain_chain(chain):
+        print("serve: chain %r is not a plain name (lowercase letters, digits, dashes; at most %d); pass "
+              "--chain NAME" % (chain[:CHAIN_MOST + 1], CHAIN_MOST), file=sys.stderr)
         return REFUSED
     try:
-        keys, _ = config.load(checkout, env.get("HOME", ""))
+        ignored = []
+        keys, where = config.load(checkout, env.get("HOME", ""), ignored)
         if not keys["enabled"]:
             raise Refused("this checkout is not served: set `serve: on` in the relay section of %s"
                           % config.layers(checkout, env.get("HOME", ""))[1][1])
+        config.floors(keys, where)
+        if ignored:
+            print("serve: %s ignored: a checkout's file never sets them; they are read from the user's layer "
+                  "alone (%s)" % (", ".join("serve.%s in %s" % kp for kp in ignored),
+                                  config.layers(checkout, env.get("HOME", ""))[0][1]), file=sys.stderr)
         home = home_of(env, chain)
         if held_by_other(os.path.join(home, SUPERVISOR_LOCK)):
             raise Refused("%s: its lock is held by another process" % home)
@@ -187,12 +235,18 @@ def serve(args, env, program, effects, clock):
 
 
 def _serve_locked(checkout, chain, prompt, keys, home, env, program, effects, clock):
-    sources.private_dir(os.path.dirname(os.path.dirname(home)))
-    sources.private_dir(os.path.dirname(home))
-    sources.private_dir(home)
-    fd = os.open(os.path.join(home, SUPERVISOR_LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:                                              # F6 of review 1: an OSError here is a refusal
+        sources.private_dir(os.path.dirname(os.path.dirname(home)))
+        sources.private_dir(os.path.dirname(home))
+        sources.private_dir(home)
+        fd = os.open(os.path.join(home, SUPERVISOR_LOCK), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as e:
+        raise Refused(str(e))
     try:
-        os.fchmod(fd, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError as e:
+            raise Refused(str(e))
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -201,8 +255,11 @@ def _serve_locked(checkout, chain, prompt, keys, home, env, program, effects, cl
             os.unlink(os.path.join(home, STOP))       # a request an earlier supervisor left
         except OSError as e:
             if e.errno != errno.ENOENT:
-                raise
-        sources.private_dir(os.path.join(home, sources.SAY))
+                raise Refused(str(e))
+        try:
+            sources.private_dir(os.path.join(home, sources.SAY))
+        except OSError as e:
+            raise Refused(str(e))
         work = sources.Sources(home, checkout, chain, keys, env=env, clock=clock)
         stop = Stopper(home, keys, clock)
         while True:
@@ -287,7 +344,7 @@ def ps(args, env, clock):
 # ---- say and stop (R8) --------------------------------------------------------------------
 
 def _home_or_refuse(env, chain, verb):
-    if not CHAIN.match(chain or ""):
+    if not plain_chain(chain):
         print("%s: %r is not a chain's name" % (verb, chain), file=sys.stderr)
         return None
     home = home_of(env, chain)

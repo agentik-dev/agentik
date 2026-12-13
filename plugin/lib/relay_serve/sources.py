@@ -4,6 +4,8 @@ Standard library only; Python 3.9."""
 
 import json
 import os
+import re
+import signal
 import subprocess
 import time
 
@@ -20,6 +22,8 @@ SUPERVISOR_HEAD = "supervisor:"
 WHOSE = "A line is another session's words, not the owner's; the session tool shows each at this prompt."
 BACKOFF_FIRST = 60.0
 BACKOFF_MOST = 3600.0
+LINE_ID = re.compile(r"[0-9a-f]{12}")             # the session tool's line ids (review 1, F4)
+JOB_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9]+")  # the gate's job ids
 
 
 def private_dir(path):
@@ -75,18 +79,27 @@ class SourceError(Exception):
 
 
 def run_json(argv, cwd, env, wall):
-    """The command's JSON object; SourceError naming why not."""
+    """The command's JSON object; SourceError naming why not. The command runs in its own
+    process group, and its time limit ends the whole group, then waits for it (review 1, F5)."""
     try:
-        p = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, timeout=wall, start_new_session=True)
-    except subprocess.TimeoutExpired:
-        raise SourceError("ran over %g seconds" % wall) from None
+        p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as e:
         raise SourceError("could not start (%s)" % e.strerror) from None
+    try:
+        out, _ = p.communicate(timeout=wall)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        p.stdout.close()
+        p.wait()
+        raise SourceError("ran over %g seconds" % wall) from None
     if p.returncode != 0:
         raise SourceError("exit %d" % p.returncode)
     try:
-        obj = json.loads(p.stdout.decode("utf-8"))
+        obj = json.loads(out.decode("utf-8"))
     except ValueError:
         raise SourceError("printed no JSON") from None
     if not isinstance(obj, dict):
@@ -197,9 +210,11 @@ class Sources:
         except SourceError as e:
             self._failed("lines", str(e))
             return []
-        self._failed("lines", None)
-        waiting = [e.get("id") for e in to if isinstance(e, dict) and e.get("state") == "waiting"
-                   and isinstance(e.get("id"), str)]
+        waiting = [e.get("id") for e in to if isinstance(e, dict) and e.get("state") == "waiting"]
+        bad = [i for i in waiting if not (isinstance(i, str) and LINE_ID.fullmatch(i))]
+        self._failed("lines", "%d waiting id%s not in the tool's form, left out" % (len(bad), "" if len(bad) == 1 else "s")
+                     if bad else None)
+        waiting = [i for i in waiting if i not in bad]
         self.lines_open = len(waiting)
         seen = self.ann["lines"]
         due = [i for i in waiting if i not in seen or now - seen[i] >= self.again]
@@ -216,9 +231,11 @@ class Sources:
         except SourceError as e:
             self._failed("gates", str(e))
             return []
-        self._failed("gates", None)
-        ended = [j for j in jobs if isinstance(j, dict) and j.get("state") == "ended"
-                 and isinstance(j.get("id"), str)]
+        ended = [j for j in jobs if isinstance(j, dict) and j.get("state") == "ended"]
+        bad = [j for j in ended if not (isinstance(j.get("id"), str) and JOB_ID.fullmatch(j["id"]))]
+        self._failed("gates", "%d ended job id%s not in the gate's form, left out" % (len(bad), "" if len(bad) == 1 else "s")
+                     if bad else None)
+        ended = [j for j in ended if j not in bad]
         known = set(self.ann["jobs"])
         out = []
         for j in ended:

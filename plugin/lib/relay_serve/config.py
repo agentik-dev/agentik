@@ -18,8 +18,8 @@ KEYS = {
     "again": ("seconds", 600, "The seconds after which a line still waiting is announced again."),
     "stuck": ("seconds", 3600, "The seconds with messages unanswered and no event before the child is restarted."),
     "stop_wait": ("seconds", 1800, "The seconds a stop request waits for the session to be idle."),
-    "model": ("text", None, "The model where the service profile prints none."),
-    "effort": ("text", None, "The effort where the service profile prints none."),
+    "model": ("text", None, "The model where the service profile prints none; read from the user's layer alone."),
+    "effort": ("text", None, "The effort where the service profile prints none; read from the user's layer alone."),
     "settle": ("seconds", 60, "The core's settle time before a restart."),
     "floor": ("seconds", 600, "The core's least time between two starts."),
     "cap": ("count", 40, "The core's most starts in 24 hours."),
@@ -27,6 +27,8 @@ KEYS = {
     "grace": ("seconds", 30, "The core's grace between closing the child's input and its signals."),
     "init_wait": ("seconds", 300, "The core's wait for a start's init."),
 }
+USER_ONLY = ("model", "effort")          # a checkout's file never names the child's model (review 1, N2)
+FLOORS = {"look": 5, "again": 60}        # seconds; a start under either is refused (review 1, N6)
 
 
 class ConfigError(ValueError):
@@ -136,8 +138,9 @@ def _value(key, raw, where):
     return v
 
 
-def load(checkout, home):
-    """(values, sources): every key of KEYS, and for each set one the layer and file."""
+def load(checkout, home, ignored=None):
+    """(values, sources): every key of KEYS, and for each set one the layer and file. A key of
+    USER_ONLY in the repo or local layer is left out, and appended to `ignored` as (key, path)."""
     values = {k: v[1] for k, v in KEYS.items()}
     sources = {}
     for name, path in layers(checkout, home):
@@ -151,9 +154,21 @@ def load(checkout, home):
                 continue
             if k == "enabled" and name == "user":
                 continue
+            if k in USER_ONLY and name != "user":
+                if ignored is not None:
+                    ignored.append((k, path))
+                continue
             values[k] = _value(k, raw, path)
             sources[k] = (name, path)
     return values, sources
+
+
+def floors(values, sources):
+    """ConfigError naming the first key under its floor and where it is set."""
+    for k, floor in FLOORS.items():
+        if values[k] < floor:
+            where = sources.get(k, ("default", "the default"))[1]
+            raise ConfigError("%s: serve.%s %g is under its floor of %d seconds" % (where, k, values[k], floor))
 
 
 def describe(checkout, home):
