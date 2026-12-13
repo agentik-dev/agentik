@@ -2,6 +2,11 @@
 
 Versions follow `.claude-plugin/plugin.json`. Dates are commit dates.
 
+## 0.18.4 (2026-12-12)
+
+- `respeak-check.sh --help` prints its whole header again, the exit-code paragraph included. It now ends the help at the line before `# bash 3.2 compatible.`, found by that text, not at a fixed line 42.
+- `respeak-check.sh --verify REF` no longer prints an `unverified` line for a file that REF does not hold. Such a file is gated and not verified, and the output and the exit are those of 0.18.1. Each path is still read at REF from the current directory.
+
 ## 0.18.3 (2026-12-12)
 
 - `respeak-check.sh --verify REF` reads each file at REF from the current directory. Run from a project nested in a larger repo, it compares the project's own files, so a changed number is reported and the exit is 1, the same as at a repo's top. Before, it read the path from the repo's top: it compared another file at the same relative path, or found none and passed the file without a word.
