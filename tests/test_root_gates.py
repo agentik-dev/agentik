@@ -735,6 +735,64 @@ class TrackedNameTest(GatesBase):
         self.assertIsNone(rg.refuse_output("a\n# b\n"))
 
 
+class DeepInstructionsTest(GatesBase):
+    """hq R17 (the owner's rule 3): a tracked CLAUDE.md or AGENTS.md in any folder, at any depth,
+    has its line; a fixture's file among them, since no test changes a fixture in place; R16's
+    refusal holds for every folder found."""
+
+    DEEP = ["plugins/alpha/one/two/three/CLAUDE.md", "tools/one/two/AGENTS.md",
+            "plugins/alpha/tests/fixtures/review/CLAUDE.md", "misc/CLAUDE.md"]
+
+    def write(self, names):
+        for name in names:
+            f = self.repo / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("rules\n")
+
+    def test_a_file_three_folders_deep_has_its_line(self):
+        self.write(self.DEEP)
+        self.stage()
+        out = self.run_gates()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = (self.repo / ".claude" / "edit-gates").read_text().splitlines()
+        for name in self.DEEP:
+            self.assertEqual(lines.count(name), 1, name)
+        active = [x for x in lines if x and not x.startswith("#")]
+        self.assertEqual(len(active), len(set(active)))
+        self.commit_all()
+        out = self.run_gates("--check")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_a_file_a_line_already_names_is_not_written_twice(self):
+        self.write(["plugins/alpha/CLAUDE.md", "plugins/alpha/x/CLAUDE.md"])
+        self.stage()
+        self.assertEqual(self.run_gates().returncode, 0)
+        lines = (self.repo / ".claude" / "edit-gates").read_text().splitlines()
+        self.assertEqual(lines.count("plugins/alpha/CLAUDE.md"), 1)
+        self.assertEqual(lines.count("plugins/alpha/x/CLAUDE.md"), 1)
+
+    def test_an_untracked_deep_file_adds_nothing(self):
+        self.write(["tools/one/two/CLAUDE.md"])
+        self.assertEqual(self.run_gates().returncode, 0)
+        lines = (self.repo / ".claude" / "edit-gates").read_text().splitlines()
+        self.assertNotIn("tools/one/two/CLAUDE.md", lines)
+        self.assertEqual(body("\n".join(lines)), EXPECTED)
+
+    def test_a_deep_folder_name_holding_a_break_is_refused(self):
+        for c in ("\n", "\r", " "):
+            if c != "\n":
+                self.tearDown()
+                self.setUp()
+            folder = "plugins/alpha/one/x%sy/two" % c
+            self.write([folder + "/AGENTS.md"])
+            self.stage()
+            for args in ((), ("--check",)):
+                out = self.run_gates(*args)
+                self.assertEqual(out.returncode, 2, (c, args, out.stdout + out.stderr))
+                self.assertIn(repr(folder), out.stderr, (c, args))
+            self.assertFalse((self.repo / ".claude" / "edit-gates").exists(), repr(c))
+
+
 class StructuralTest(unittest.TestCase):
     """hq R2 (the owner's rule 3) on a scratch tree: the structural patterns at the git top and
     for every folder under plugins/, packages/ and docs, a component's or not, and the three
