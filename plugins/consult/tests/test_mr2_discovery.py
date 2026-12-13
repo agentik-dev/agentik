@@ -430,9 +430,8 @@ class TheReproductions(Base):
                     self.assertEqual(got.exception.args[0], refusal, path)
 
     # F3: the declaration is read through commons' copy of agentik_records.py, which reads it
-    # from the git top; row mr2-commons repairs it, and stage 1c's convergence brings the
-    # repair, when this mark goes (an unexpected success fails the run)
-    @unittest.expectedFailure
+    # in the nearest folder holding .hygiene-allow up to the git top (row mr2-commons; the
+    # copy converged in row mr3e-converge)
     def test_a_components_records_declaration_is_read_from_its_top(self):
         top = self.repo(files={"README.md": "# top\n", MARKET: market("./sub/plugin"),
                                "sub/" + table.LEDGER: "# Ledger\n",
