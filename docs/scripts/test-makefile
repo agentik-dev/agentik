@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Proofs of where the Makefile's style and hygiene steps find respeak and commons.
+# Each case copies the Makefile into a scratch git repo, with stub scripts at the paths
+# it should run, and runs `make style hygiene` there:
+#   component: the site at docs/ of a repo whose components.tsv names respeak and commons,
+#              under a folder whose name holds a space; the components' scripts run.
+#   top:       the site at a repo's top, with no components.tsv; the .sources/ links that
+#              scripts/sources makes run, as before the move, and make writes no stderr.
+# The Makefile tested is the site's own, or the file the first argument names.
+# Exit 0 when every case passes, 1 otherwise.
+set -u
+site="$(cd "$(dirname "$0")/.." && pwd -P)"
+makefile="$(cd "$(dirname "${1:-$site/Makefile}")" && pwd -P)/$(basename "${1:-$site/Makefile}")"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+py="$(command -v python3)"
+fail=0
+
+stubs() { # stubs <respeak folder> <commons folder>
+  mkdir -p "$1/plugin/scripts" "$2/scripts"
+  printf 'echo "stub respeak-check ran"\n' > "$1/plugin/scripts/respeak-check.sh"
+  printf 'print("stub hygiene ran")\n' > "$2/scripts/hygiene"
+}
+
+run() { # run <case> <site folder>
+  local out err code
+  out="$tmp/$1.out" err="$tmp/$1.err"
+  ( cd "$2" && env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL -u GIT_DIR -u GIT_WORK_TREE \
+      make --no-print-directory style hygiene PY="$py" ) > "$out" 2> "$err"
+  code=$?
+  if [ "$code" -ne 0 ] || ! grep -q 'stub respeak-check ran' "$out" || ! grep -q 'stub hygiene ran' "$out"; then
+    echo "FAIL $1: make exit $code, the stubs did not both run"; sed 's/^/  /' "$out" "$err"; fail=1; return
+  fi
+  if [ "$1" = top ] && [ -s "$err" ]; then
+    echo "FAIL $1: make wrote to stderr"; sed 's/^/  /' "$err"; fail=1; return
+  fi
+  echo "ok $1"
+}
+
+repo="$tmp/sp ace/repo"
+mkdir -p "$repo/docs" && git -C "$repo" init -q
+printf '# name\tprefix\tsource\nrespeak\tplugins/respeak\tagentik-respeak\ncommons\tpackages/commons\tagentik-commons\n' > "$repo/components.tsv"
+cp "$makefile" "$repo/docs/Makefile"
+stubs "$repo/plugins/respeak" "$repo/packages/commons"
+run component "$repo/docs"
+
+top="$tmp/top"
+mkdir -p "$top" && git -C "$top" init -q
+cp "$makefile" "$top/Makefile"
+stubs "$top/.sources/agentik-respeak" "$top/.sources/agentik-commons"
+run top "$top"
+
+exit "$fail"

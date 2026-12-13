@@ -11,12 +11,12 @@ Every claim carries a footnote to a source opened when its page was written. Eve
 ```sh
 make venv    # once, with pyenv: the virtualenv .python-version names, with requirements.txt
 make setup   # .sources/: the agentik-dev repos, read-only; the Python and npm packages
-make check   # structure, respeak's style gate, the hygiene scan, mkdocs --strict, a11y, links
+make check   # structure, the Makefile's path test, respeak's style gate, the hygiene scan, mkdocs --strict, a11y, links
 make serve   # http://127.0.0.1:8000
 make shots   # every page at 390, 768, 1280 and 1680 px, light and dark, into .cache/shots/
 ```
 
-`make setup` links each agentik-dev repository that is a component of this repository (a folder `components.tsv` names) under `.sources/` in this folder, links an attached checkout of the others or clones them shallow from GitHub, and installs the packages `requirements.txt` and `package.json` pin. Where pyenv is installed, `make venv` creates the virtualenv `agentik-site` on Python 3.12.7 and installs the Python packages into it, `make setup` runs it, and every target uses its python; elsewhere they use `python3`, and `PY=<path>` overrides either. The a11y, links and shots checks need Chromium for Playwright: `npx playwright install chromium` fetches it, and on a machine that has one already, `CHROMIUM=<path>` points at it. `make check` runs the style gate and the hygiene scan from the respeak and commons folders of this repository, and must pass before a push; the pull request workflow runs it.
+`make setup` links each agentik-dev repository that is a component of this repository (a folder `components.tsv` names) under `.sources/` in this folder, links an attached checkout of the others or clones them shallow from GitHub, and installs the packages `requirements.txt` and `package.json` pin. Where pyenv is installed, `make venv` creates the virtualenv `agentik-site` on Python 3.12.7 and installs the Python packages into it, `make setup` runs it, and every target uses its python; elsewhere they use `python3`, and `PY=<path>` overrides either. The a11y, links and shots checks need Chromium for Playwright: `npx playwright install chromium` fetches it, and on a machine that has one already, `CHROMIUM=<path>` points at it. `make check` runs the style gate and the hygiene scan from the respeak and commons folders of this repository (with the site at a repository's top, from their `.sources/` links), and must pass before a push; the pull request workflow runs it.
 
 `.github/workflows/pages.yml` builds the site with `mkdocs build --strict` and deploys it with `actions/deploy-pages` on every push to `main`.
 
