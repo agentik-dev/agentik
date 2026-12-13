@@ -1,0 +1,443 @@
+"""The checkers' table (packet c1-check R3): one entry a checker, its id, when it applies, its
+command, its exits, and how a line of its output becomes a row.
+
+No rule of another tool is held here (ADR 1.2): an entry knows the shape of its checker's
+lines, never what makes a line a finding. Each entry's `runs(repo)` gives the runs it makes in
+one repository, each a `Run`; `parse(run, code, out, err)` gives the rows of one finished run as
+(status, detail, line) triples, where `line` is the checker's own line or None.
+"""
+
+import json
+import os
+import re
+
+# This module is the one place of the tool's own code that names the three tools and the
+# ledger's files, so the public-hygiene scan's sibling row is this file's alone.
+LEDGER_TOOL = "agentik-decisions"
+SESSION = "agentik-session"
+SPEC_TOOL = "agentik-spec"
+TOOLS = (LEDGER_TOOL, SESSION, SPEC_TOOL)
+LEDGER = "DECISIONS.md"
+LEDGER_FOLDER = "decisions"
+LEDGER_FILES = (LEDGER, "OPEN-QUESTIONS.md", "PREFERENCES.md")
+# each tool's install line, then its own install-cli command, as its doctor words them
+REMEDY = {
+    LEDGER_TOOL: "claude plugin install decisions@agentik, then /decisions:install-cli",
+    SESSION: "claude plugin install session@agentik, then /session:install-cli",
+    SPEC_TOOL: "claude plugin install spec@agentik, then /spec:install-cli",
+}
+# the spec tool's files (packet c9-spec-kinds): a requirements file's two logs beside it, and
+# the store's rendered file and its folder at the top
+REQUIREMENTS = "requirements"
+REQUIREMENT_LOGS = (("--history", "intake.jsonl"), ("--proposals", "proposals.jsonl"))
+SPEC_FILE = "SPEC.md"
+
+
+def inside_remedy(tool):
+    """The remedy for `tool` found on PATH inside a repo under review: installing alone does not
+    change which command is first on PATH, so the install line is only the way to get one."""
+    return ("put an installed %s ahead of the repo's folder on PATH; to get one: %s"
+            % (tool, REMEDY[tool]))
+
+
+WALL = 60
+HYGIENE_WALL = 120
+# the block's markers render reads in a companion AGENTS.md
+BLOCK_MARK = "<!-- BEGIN GENERATED: %s -->" % LEDGER_FOLDER
+
+FILE_LINE = re.compile(r"^\S[^:]*:\d+: ")            # `file:line: message`
+ADR_LINE = re.compile(r"^ADR \d+: ")
+RENDER_WARNING = re.compile(r"^render: warning: ")
+# n8: the ledger tool's warning about the user's own edit-gates file describes the machine,
+# not the repo: check's run shows it once, apart from the repos' rows; the rows themselves stay
+# warns, as `review` and `ledger` take them (review 1 B3)
+MACHINE_WARNING = re.compile(r"^render: warning: \S*/\.claude/edit-gates\b")
+RENDER_LINE = re.compile(r"^render: ")
+SIZE_LINE = re.compile(r"^render: \S.* loads [\d,]+ B\b")
+BLOCK_SIZE = re.compile(r"^render: the block for \S.* is [\d,]+ B\b")
+OVER = re.compile(r"; over by [\d,]+ B")
+DIFF_LINE = re.compile(r"^(--- |\+\+\+ |@@ |[ +\-]|$)")
+RECORD_FINDING = re.compile(r"^\S[^:]*:\d+: \S[^:]*: ")  # `path:line: rule: detail`
+RECORD_PASS = re.compile(r"^\S[^:]*: (held|skip): ")
+DOC_FINDING = re.compile(r"^\S[^:]*: \S+: ")          # `path: rule: detail`
+CHARTER_REFUSED = re.compile(r"^\S.*: refused: ")
+CHARTER_WARNING = re.compile(r"^\S.*: warning: ")
+BYTES_ENTRY = re.compile(r"^(\d+|hidden)  \S+  \S")
+BYTES_TOTAL = re.compile(r"^total \d+ of \d+ B$")
+README_LINE = re.compile(r"^\S[^:]*: top: ")
+
+
+class Unread(Exception):
+    """The run gave no verdict: its output is not the shape its table entry reads."""
+
+
+class Run(object):
+    """One child: `argv` (its command word first, a tool name or a script under checkers/),
+    what it is about (a File, or the folder as the report names it), the files it reads, and
+    its wall."""
+
+    def __init__(self, checker, argv, about, reads, wall=WALL, tool=None, script=None):
+        self.checker, self.argv, self.about, self.reads = checker, argv, about, reads
+        self.wall, self.tool, self.script = wall, tool, script
+
+
+def lines(text):
+    return [ln for ln in text.splitlines() if ln.strip()]
+
+
+def ledger_format(path):
+    """The ledger's format as the ledger tool tells it (its `format_of` and format 2's
+    `located`): "2" where the front matter's first `format:` line says 2 and a `decisions/`
+    folder stands beside it, else "1" for no front matter, an unclosed one or no key."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    rows = text.splitlines()
+    if rows and rows[0].startswith("﻿"):
+        rows[0] = rows[0][1:]
+    if not rows or rows[0].strip() != "---":
+        return "1"
+    close = next((i for i in range(1, len(rows)) if rows[i].strip() == "---"), None)
+    if close is None:
+        return "1"
+    for row in rows[1:close]:
+        found = re.match(r"format[ \t]*:(.*)$", row)
+        if found:
+            value = found.group(1).split("#")[0].strip().strip("\"'")
+            if value == "2" and os.path.isdir(os.path.join(os.path.dirname(path), LEDGER_FOLDER)):
+                return "2"
+            return value or "(empty)"
+    return "1"
+
+
+def classify(text, rules, finding):
+    """Rows of `text`'s lines by `rules`, (pattern, what) pairs tried in order, `what` one of
+    `fail`, `warn`, `note` or `skip`. A `fail` line on a passing exit is a `warn`, since the
+    verdict is the checker's; a line no rule knows is a `fail` on a finding exit and a `warn`
+    on a passing one, never dropped (R5)."""
+    rows = []
+    for line in lines(text):
+        what = next((w for pattern, w in rules if pattern.search(line)), None)
+        if what is None:
+            what = "fail" if finding else "warn"
+        if what == "skip":
+            continue
+        if what == "fail" and not finding:
+            what = "warn"
+        rows.append((what, line, line))
+    return rows
+
+
+def as_json(text):
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        raise Unread("its JSON does not parse")
+    if not isinstance(data, dict):
+        raise Unread("its JSON is not one object")
+    return data
+
+
+# --- the entries -------------------------------------------------------------------------------
+
+def ledger_of(repo):
+    found = repo.find(LEDGER, records=False)
+    return found[0] if found else None
+
+
+def ledger_reads(repo):
+    return [f for f in repo.files if f.kind == "ledger" and not f.records] + \
+        repo.find("CLAUDE.md", records=False)
+
+
+def companion(repo):
+    """The top AGENTS.md where it holds the block's markers, which render --check reads."""
+    out = []
+    for f in repo.find("AGENTS.md", records=False):
+        try:
+            with open(f.path, encoding="utf-8", errors="replace") as fh:
+                if BLOCK_MARK in fh.read():
+                    out.append(f)
+        except OSError:
+            pass
+    return out
+
+
+def runs_render_lint(repo):
+    led = ledger_of(repo)
+    if not led:
+        return []
+    return [Run("render-lint", [LEDGER_TOOL, "render", "--lint", "--ceiling", "--ledger", led.path],
+                led, ledger_reads(repo), tool=LEDGER_TOOL)]
+
+
+def parse_render_lint(run, code, out, err, finding):
+    rules = [(FILE_LINE, "fail"), (ADR_LINE, "fail"), (OVER, "fail"), (BLOCK_SIZE, "skip"),
+             (SIZE_LINE, "skip")]
+    return classify(out, rules, finding) + classify(err, [(RENDER_WARNING, "warn")], finding)
+
+
+def runs_render_check(repo):
+    led = ledger_of(repo)
+    if not led:
+        return []
+    return [Run("render-check", [LEDGER_TOOL, "render", "--check", "--ledger", led.path], led,
+                [led] + repo.find("CLAUDE.md", records=False) + companion(repo), tool=LEDGER_TOOL)]
+
+
+def parse_render_check(run, code, out, err, finding):
+    """The lint's lines each a row; a diff is one row, its two header lines; the size line is
+    the lint's to judge, so it is no row here."""
+    rows, diff = [], []
+    rest = []
+    for line in out.splitlines():
+        if line.startswith(("--- ", "+++ ")) or diff and DIFF_LINE.match(line) \
+                and not RENDER_LINE.match(line):
+            diff.append(line)
+        else:
+            rest.append(line)
+    if diff:
+        head = "  ".join(ln for ln in diff if ln.startswith(("--- ", "+++ ")))
+        rows.append(("fail" if finding else "warn", head, head))
+    rules = [(FILE_LINE, "fail"), (ADR_LINE, "fail"), (SIZE_LINE, "skip"), (RENDER_LINE, "fail")]
+    rows += classify("\n".join(rest), rules, finding)
+    return rows + classify(err, [(RENDER_WARNING, "warn")], finding)
+
+
+def runs_audit(repo):
+    led = ledger_of(repo)
+    if not led or ledger_format(led.path) != "1":
+        return []
+    return [Run("audit", [LEDGER_TOOL, "audit", "--json", "--ledger", led.path], led, [led],
+                tool=LEDGER_TOOL)]
+
+
+def parse_audit(run, code, out, err, finding):
+    data = as_json(out)
+    rows = []
+    for c in data.get("candidates") or []:
+        if not isinstance(c, dict):
+            raise Unread("a candidate is not an object")
+        for m in c.get("marks") or []:
+            rows.append(("note", "entry %s (%s): %s %s" % (c.get("number"), c.get("title"),
+                                                         m.get("mark"), m.get("evidence")), None))
+    for lead in data.get("leads") or []:
+        if not isinstance(lead, dict):
+            raise Unread("a lead is not an object")
+        said = lead.get("evidence") or ", ".join(str(n) for n in lead.get("numbers") or [])
+        rows.append(("note", "lead %s: %s" % (lead.get("mark"), said), None))
+    return rows + classify(err, [], finding)
+
+
+def runs_requirements(repo):
+    """One run a requirements file: the spec tool's lint, with each log beside it that exists
+    (packet c9-spec-kinds R3)."""
+    out = []
+    for f in repo.files:
+        if f.kind != "requirements":
+            continue
+        argv, reads = [SPEC_TOOL, "lint", f.path], [f]
+        folder = os.path.join(REQUIREMENTS, os.path.basename(f.rel)[:-3])
+        for flag, name in REQUIREMENT_LOGS:
+            log = os.path.join(f.base, folder, name)
+            # a log that is a link is not passed: it may lead out of the repo (c9 R10)
+            if os.path.isfile(log) and not os.path.islink(log):
+                argv += [flag, log]
+                reads += repo.find("%s/%s" % (folder, name), records=f.records)
+        out.append(Run("requirements-lint", argv + ["--json"], f, reads, tool=SPEC_TOOL))
+    return out
+
+
+def parse_requirements(run, code, out, err, finding):
+    """Each finding of the lint's object a row about the file: `refused` a fail, `warning` a
+    warn; what makes a finding is the lint's alone (ADR 1)."""
+    data = as_json(out)
+    if not isinstance(data.get("findings"), list):
+        raise Unread("its JSON has no findings")
+    rows = []
+    for f in data["findings"]:
+        if not isinstance(f, dict):
+            raise Unread("a finding is not an object")
+        # a level other than `warning` is read as `refused`, which a passing exit makes a warn,
+        # as classify rules for every checker (the exit carries the verdict)
+        what = "warn" if f.get("level") == "warning" or not finding else "fail"
+        # the line is the row's `line`; a missing line, rule or message is left out (c9 R10)
+        line = f.get("line")
+        line = line if isinstance(line, int) and not isinstance(line, bool) else None
+        said = [] if line is None else ["line %d" % line]
+        said += [str(f[k]) for k in ("rule", "message") if f.get(k) is not None]
+        rows.append((what, ": ".join(said), line))
+    return rows + classify(err, [], finding)
+
+
+def runs_spec(repo):
+    """One run a repo whose top holds SPEC.md: the spec tool's render --check, about SPEC.md
+    (c9 R4a; a `spec/` folder alone is no store, and starts no run)."""
+    spec_md = repo.find(SPEC_FILE, records=False)
+    if not spec_md:
+        return []
+    reads = [f for f in repo.files if f.kind == "spec" and not f.records]
+    return [Run("spec-check", [SPEC_TOOL, "render", "--check", "--repo", repo.top], spec_md[0],
+                reads, tool=SPEC_TOOL)]
+
+
+def parse_spec(run, code, out, err, finding):
+    # each line of the store's lint a row, as classify gives a line no rule knows
+    return classify(out, [], finding) + classify(err, [], finding)
+
+
+def runs_backlog(repo):
+    found = repo.find("HANDOFF.md", records=False) + repo.find("HANDOFF.md", records=True)
+    return [Run("backlog-check", [LEDGER_TOOL, "backlog", "--check", "--order", f.path, "--json"],
+                f, [f], tool=LEDGER_TOOL) for f in found[:1]]
+
+
+def parse_backlog(run, code, out, err, finding):
+    data = as_json(out)
+    if not isinstance(data.get("rows"), list):
+        raise Unread("its JSON has no rows")
+    rows = []
+    for r in data["rows"]:
+        if isinstance(r, dict) and r.get("red"):
+            rows.append(("fail" if finding else "warn",
+                         "row %s (%s): %s" % (r.get("n"), r.get("cell"), r.get("red")), None))
+    return rows + classify(err, [], finding)
+
+
+def runs_recordlint(repo):
+    found = [f for f in repo.files if f.kind == "backlog" or f.records and f.rel in
+             ("HANDOFF.md", "NICE_TO_HAVE.md")]
+    if not found:
+        return []
+    return [Run("recordlint", ["recordlint"] + [f.path for f in found], found[0], found,
+                script="recordlint")]
+
+
+def parse_recordlint(run, code, out, err, finding):
+    return classify(out, [(RECORD_PASS, "skip"), (RECORD_FINDING, "fail")], finding) + \
+        classify(err, [], finding)
+
+
+DOCLINT_KINDS = ("charter", "packet", "skill", "agent", "command")
+
+
+def runs_doclint(repo):
+    out = [Run("doclint", ["doclint", "--repo", repo.top], ".",
+               [f for f in repo.files if not f.records and f.kind in DOCLINT_KINDS],
+               script="doclint")]
+    if repo.records:
+        out.append(Run("doclint", ["doclint", "--repo", repo.records], repo.records,
+                       [f for f in repo.files if f.records and f.kind in DOCLINT_KINDS],
+                       script="doclint"))
+    return out
+
+
+def parse_doclint(run, code, out, err, finding):
+    return classify(out, [(DOC_FINDING, "fail")], finding) + classify(err, [], finding)
+
+
+def charter_key(f):
+    name = os.path.basename(f.rel)[:-3]
+    date, _, n = name[:10], name[10:11], name[11:].split("-")[0]
+    return (date, int(n) if n.isdigit() else -1, name)
+
+
+def runs_charter(repo):
+    found = [f for f in repo.files if f.kind == "charter"]
+    if not found:
+        return []
+    newest = max(found, key=charter_key)
+    return [Run("charter-check", [SESSION, "charter", "check", newest.path], newest, [newest],
+                tool=SESSION)]
+
+
+def parse_charter(run, code, out, err, finding):
+    # exit 1 is the red of a warning alone, so its warnings are the finding; beside a
+    # refusal (exit 2) they stay warnings
+    warn_as = "fail" if code == 1 else "warn"
+    return classify(err, [(CHARTER_REFUSED, "fail"), (CHARTER_WARNING, warn_as)], finding) + \
+        classify(out, [], finding)
+
+
+def runs_bytes(repo):
+    if not os.path.isdir(os.path.join(repo.top, "plugin")):
+        return []
+    reads = [f for f in repo.files if not f.records and f.rel.startswith("plugin/")
+             and f.kind in ("skill", "agent", "command")]
+    return [Run("description-bytes", ["plugin-description-bytes", "plugin"], "plugin", reads,
+                script="plugin-description-bytes")]
+
+
+def parse_bytes(run, code, out, err, finding):
+    rows = classify(out, [(BYTES_ENTRY, "skip"), (BYTES_TOTAL, "skip")], finding)
+    return rows + classify(err, [], finding)
+
+
+def runs_readme(repo):
+    found = repo.find("README.md", records=False)
+    return [Run("readme-top", ["readme-top", "README.md"], f, [f], script="readme-top")
+            for f in found]
+
+
+def parse_readme(run, code, out, err, finding):
+    # its passing line is the ok row's detail (ok_detail)
+    rows = classify(out, [(README_LINE, "fail" if finding else "skip")], finding)
+    return rows + classify(err, [], finding)
+
+
+def runs_hygiene(repo):
+    return [Run("hygiene", ["hygiene", "--repo", repo.top, "--json"], ".", list(repo.files),
+                wall=HYGIENE_WALL, script="hygiene")]
+
+
+def parse_hygiene(run, code, out, err, finding):
+    data = as_json(out)
+    if not isinstance(data.get("files"), list):
+        raise Unread("its JSON has no files")
+    rows = []
+    if finding:
+        for f in data["files"]:
+            if isinstance(f, dict):
+                rows.append(("fail", "%s: %s, %s line(s)" % (f.get("path"), f.get("group"),
+                                                            f.get("lines")), None))
+    return rows + classify(err, [], finding)
+
+
+def ok_detail(checker, code, out, err):
+    """The line an `ok` row shows: the checker's own passing line where it prints one."""
+    if checker == "description-bytes":
+        return next((ln for ln in lines(out) if BYTES_TOTAL.match(ln)), "clean")
+    if checker == "readme-top":
+        return next(iter(lines(out)), "clean")
+    return "clean"
+
+
+class Checker(object):
+    def __init__(self, id, applies, runs, ok, finding, parse):
+        self.id, self.applies, self.runs = id, applies, runs
+        self.ok, self.finding, self.parse = ok, finding, parse
+
+
+# id, when it applies, its runs, its passing exits, its finding exits, its parse
+TABLE = (
+    Checker("render-lint", "the repo has a ledger", runs_render_lint, (0,), (1,), parse_render_lint),
+    Checker("render-check", "the repo has a ledger", runs_render_check, (0,), (1,),
+            parse_render_check),
+    Checker("audit", "a format-1 ledger", runs_audit, (0,), (), parse_audit),
+    Checker("requirements-lint", "a requirements file is found; one run a file",
+            runs_requirements, (0,), (1,), parse_requirements),
+    Checker("spec-check", "the top holds SPEC.md or spec/", runs_spec, (0,), (1,), parse_spec),
+    Checker("backlog-check", "a HANDOFF.md is found", runs_backlog, (0,), (1,), parse_backlog),
+    Checker("recordlint", "a backlog file is found", runs_recordlint, (0,), (2,),
+            parse_recordlint),
+    Checker("doclint", "always, and over the records folder when it is out", runs_doclint, (0,),
+            (2,), parse_doclint),
+    Checker("charter-check", "a charter is found; the newest alone", runs_charter, (0,), (1, 2),
+            parse_charter),
+    Checker("description-bytes", "plugin/ exists", runs_bytes, (0,), (1,), parse_bytes),
+    Checker("readme-top", "README.md exists", runs_readme, (0,), (1,), parse_readme),
+    Checker("hygiene", "always", runs_hygiene, (0,), (1,), parse_hygiene),
+)
+JSON_CHECKERS = ("audit", "requirements-lint", "backlog-check", "hygiene")

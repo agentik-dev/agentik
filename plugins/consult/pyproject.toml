@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentik-consult"
+# The version has one place, plugin/.claude-plugin/plugin.json, which `make stamp` sets;
+# the package reads it there, and an installed wheel reads its own metadata, built from it.
+dynamic = ["version"]
+description = "Checks the files agents load and keep (CLAUDE.md, AGENTS.md, skills, agent definitions, decision ledgers) with the suite's own checkers, one report a repo; it reads and never edits."
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+agentik-consult = "consult.cli:main"
+
+# n1: the wheel holds the vendored modules beside the code, and the data files each reads; its
+# version is the build's, read from plugin.json, and the package falls back on it at run time.
+[tool.setuptools]
+package-dir = {"" = "plugin/lib"}
+packages = ["consult", "agentik_term"]
+py-modules = ["agentik_install", "agentik_records"]
+
+[tool.setuptools.package-data]
+consult = ["checkers/*", "rubrics/*.md"]
+agentik_term = ["messages.md"]
+
+[tool.setuptools.dynamic]
+version = {attr = "consult.__version__"}

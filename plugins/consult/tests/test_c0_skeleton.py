@@ -1,0 +1,314 @@
+"""Packet c0-skeleton, the acceptance rows 1 to 4 and the stamp: each test names its row.
+
+Every run is a child process with a temp HOME and a PATH of a stub `claude` and the system's
+folders, so no test reads live state, spends quota or reaches the network. The plugin's
+launcher runs the code under this interpreter (AGENTIK_PYTHON), so the suite under the dev
+interpreter and again under /usr/bin/python3 tests each.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LAUNCHER = os.path.join(ROOT, "plugin", "bin", "agentik-consult")
+VERSION = json.load(open(os.path.join(ROOT, "plugin", ".claude-plugin", "plugin.json")))["version"]
+sys.path.insert(0, os.path.join(ROOT, "plugin", "lib"))
+from consult.table import TOOLS  # noqa: E402
+
+# c1-check R8: a row for each of the two tools whose checkers `check` runs
+IDS = ["python", "tool", "marketplace", "plugin"] + list(TOOLS) + ["agentik-harness exec"]
+STUB = """#!/bin/sh
+case "$*" in
+    "plugin marketplace list --json") printf '%s\\n' "$STUB_MARKETPLACES" ;;
+    "plugin list --json") printf '%s\\n' "$STUB_PLUGINS" ;;
+    *) exit 9 ;;
+esac
+"""
+LISTED = '[{"name": "other", "source": "github"}, {"name": "agentik", "source": "github"}]'
+INSTALLED = '[{"id": "consult@agentik", "version": "0.1.0", "enabled": true}]'
+
+
+class Home(unittest.TestCase):
+    """A temp home with a stub `claude` first on PATH."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="consult-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = os.path.join(self.tmp, "home")
+        self.stubs = os.path.join(self.tmp, "stubs")
+        os.makedirs(self.home)
+        os.makedirs(self.stubs)
+        stub = os.path.join(self.stubs, "claude")
+        with open(stub, "w") as fh:
+            fh.write(STUB)
+        os.chmod(stub, 0o755)
+        self.env = {"HOME": self.home, "PATH": self.stubs + ":/usr/bin:/bin",
+                    "AGENTIK_PYTHON": sys.executable, "LANG": "C.UTF-8",
+                    "STUB_MARKETPLACES": LISTED, "STUB_PLUGINS": INSTALLED}
+
+    def run_tool(self, *argv, exe=LAUNCHER, **more):
+        env = dict(self.env, **more)
+        return subprocess.run([exe] + list(argv), env=env, cwd=self.home, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=60)
+
+    def files(self):
+        found = set()
+        for top, _, names in os.walk(self.home):
+            for name in names:
+                found.add(os.path.relpath(os.path.join(top, name), self.home))
+        return found
+
+
+class Row1Surface(Home):
+    def test_version_names_the_tool_and_the_version(self):
+        p = self.run_tool("--version")
+        self.assertEqual((p.returncode, p.stdout, p.stderr),
+                         (0, "agentik-consult %s\n" % VERSION, ""))
+
+    def test_unknown_verbs_exit_2_on_one_stderr_line(self):
+        for word in ("nosuch", "review", "--nosuch"):
+            p = self.run_tool(word)
+            self.assertEqual(p.returncode, 2, word)
+            self.assertEqual(p.stdout, "", word)
+            self.assertEqual(len(p.stderr.splitlines()), 1, (word, p.stderr))
+
+    def test_help_names_no_verb_not_built(self):
+        p = self.run_tool("--help")
+        self.assertEqual(p.returncode, 0)
+        for verb in ("doctor", "describe", "install-cli"):
+            self.assertIn(verb, p.stdout)
+        verbs = [ln.split()[0] for ln in p.stdout.splitlines() if ln.startswith("  ") and ln.split()]
+        self.assertIn("check", verbs)  # c1-check
+        self.assertIn("review", verbs)  # c3-review
+        for verb in ("doctor", "describe", "install-cli"):
+            p = self.run_tool(verb, "--help")
+            self.assertEqual(p.returncode, 0, verb)
+
+
+class Row2Describe(Home):
+    def test_describe_json_is_one_object_inside_1s_writing_only_the_cache(self):
+        before = self.files()
+        start = time.monotonic()
+        p = self.run_tool("describe", "--json")
+        took = time.monotonic() - start
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        self.assertLess(took, 1.0)
+        self.assertTrue(p.stdout.endswith("}\n") and p.stdout.count("\n") == 1)
+        got = json.loads(p.stdout)
+        self.assertEqual(got["schema"], "agentik.describe/1")
+        self.assertIs(got["ok"], True)
+        self.assertEqual((got["tool"], got["version"], got["repo"], got["plugin"]),
+                         ("consult", VERSION, "agentik-dev/agentik-consult", "consult@agentik"))
+        self.assertLess(len(got["summary"]), 80)
+        self.assertEqual([n["name"] for n in got["needs"]], list(TOOLS))  # c1-check R8
+        self.assertEqual([v["name"] for v in got["verbs"]],
+                         ["check", "review", "doctor", "describe", "install-cli"])
+        self.assertTrue(all(v["top"] is False for v in got["verbs"]))
+        self.assertEqual(got["reads"], [{"kind": "doctor", "name": "doctor",
+                                         "argv": ["doctor", "--json"]}])
+        new = self.files() - before
+        self.assertEqual([f for f in new if not f.startswith(".cache/agentik/")], [])
+
+    def test_describe_alone_and_with_another_word_exit_2(self):
+        for argv in (["describe"], ["describe", "--json", "config"]):
+            p = self.run_tool(*argv)
+            self.assertEqual((p.returncode, p.stdout), (2, ""), argv)
+            self.assertIn("describe --json", p.stderr)
+
+
+class Row3Doctor(Home):
+    def doctor(self, *flags, **more):
+        p = self.run_tool("doctor", *flags, **more)
+        return p, (json.loads(p.stdout) if "--json" in flags else None)
+
+    def test_doctor_json_carries_the_rows_by_id(self):
+        p, got = self.doctor("--json")
+        self.assertEqual(p.stdout.count("\n"), 1)
+        self.assertEqual((got["schema"], got["ok"], got["tool"]), ("agentik.doctor/1", True, "consult"))
+        self.assertEqual([c["name"] for c in got["checks"]], IDS)
+        for c in got["checks"]:
+            self.assertEqual(set(c), {"name", "status", "detail", "remedy"})
+        status = {c["name"]: c["status"] for c in got["checks"]}
+        self.assertEqual(status, dict({"python": "ok", "tool": "warn", "marketplace": "ok",
+                                       "plugin": "ok", "agentik-harness exec": "warn"},
+                                      **{name: "warn" for name in TOOLS}))
+        self.assertEqual(p.returncode, 0)
+
+    def test_absent_from_the_lists_is_a_warn_with_the_remedy(self):
+        p, got = self.doctor("--json", STUB_MARKETPLACES="[]", STUB_PLUGINS="[]")
+        rows = {c["name"]: c for c in got["checks"]}
+        self.assertEqual(rows["marketplace"]["status"], "warn")
+        self.assertEqual(rows["marketplace"]["remedy"],
+                         "claude plugin marketplace add agentik-dev/agentik-commons")
+        self.assertEqual(rows["plugin"]["status"], "warn")
+        self.assertEqual(rows["plugin"]["remedy"], "claude plugin install consult@agentik")
+        self.assertEqual(p.returncode, 0)
+
+    def test_an_unread_row_is_unknown_and_exits_3_with_json_and_without(self):
+        p, got = self.doctor("--json", STUB_MARKETPLACES="not json")
+        rows = {c["name"]: c for c in got["checks"]}
+        self.assertEqual(rows["marketplace"]["status"], "unknown")
+        self.assertEqual(got["unknown"], 1)
+        self.assertEqual(p.returncode, 3)
+        plain, _ = self.doctor(STUB_MARKETPLACES="not json")
+        self.assertEqual(plain.returncode, 3)
+
+    def test_a_failing_list_is_unknown(self):
+        p, got = self.doctor("--json", STUB_PLUGINS="{}")
+        self.assertEqual({c["name"]: c["status"] for c in got["checks"]}["plugin"], "unknown")
+        self.assertEqual(p.returncode, 3)
+
+    def test_the_tool_on_path_at_this_version_is_ok(self):
+        p = self.run_tool("install-cli", "--prefix", os.path.join(self.tmp, "pfx"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        bin_ = os.path.join(self.tmp, "pfx", "bin")
+        p, got = self.doctor("--json", PATH=self.stubs + ":" + bin_ + ":/usr/bin:/bin")
+        tool = {c["name"]: c for c in got["checks"]}["tool"]
+        self.assertEqual(tool["status"], "ok", tool)
+        self.assertEqual(p.returncode, 0)
+
+
+class Row4Install(Home):
+    def test_install_cli_places_a_command_that_prints_the_version(self):
+        prefix = os.path.join(self.tmp, "pfx")
+        p = self.run_tool("install-cli", "--prefix", prefix)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        placed = os.path.join(prefix, "bin", "agentik-consult")
+        self.assertTrue(os.path.isfile(placed))
+        p = self.run_tool("--version", exe=placed)
+        self.assertEqual((p.returncode, p.stdout), (0, "agentik-consult %s\n" % VERSION))
+
+    def test_make_install_on_a_dirty_tree_exits_2_and_places_nothing(self):
+        if not shutil.which("make") or not shutil.which("git"):
+            self.skipTest("no make or git")
+        repo = os.path.join(self.tmp, "repo")
+        shutil.copytree(os.path.join(ROOT, "plugin"), os.path.join(repo, "plugin"),
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy(os.path.join(ROOT, "Makefile"), repo)
+        env = {k: v for k, v in self.env.items()}
+        env.update(GIT_AUTHOR_NAME="test", GIT_COMMITTER_NAME="test",
+                   GIT_AUTHOR_EMAIL="test", GIT_COMMITTER_EMAIL="test",
+                   GIT_CONFIG_NOSYSTEM="1")
+
+        def git(*args):
+            subprocess.run(["git"] + list(args), cwd=repo, env=env, check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-q", "-m", "a temp repo")
+        with open(os.path.join(repo, "Makefile"), "a") as fh:
+            fh.write("\n")
+        prefix = os.path.join(self.tmp, "pfx")
+        p = subprocess.run(["make", "-s", "install", "PREFIX=" + prefix, "PY=" + sys.executable],
+                           cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("install: refused", p.stderr)
+        self.assertFalse(os.path.exists(prefix))
+
+
+class Stamp(Home):
+    """`make stamp` in a temp copy: the version line alone, as the landing reads it."""
+
+    def setUp(self):
+        super().setUp()
+        if not shutil.which("make") or not shutil.which("git"):
+            self.skipTest("no make or git")
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(os.path.join(self.repo, "plugin", ".claude-plugin"))
+        os.makedirs(os.path.join(self.repo, "scripts"))
+        shutil.copy(os.path.join(ROOT, "Makefile"), self.repo)
+        shutil.copy(os.path.join(ROOT, "scripts", "stamp"), os.path.join(self.repo, "scripts"))
+        self.genv = dict(self.env, GIT_AUTHOR_NAME="test", GIT_COMMITTER_NAME="test",
+                         GIT_AUTHOR_EMAIL="test", GIT_COMMITTER_EMAIL="test",
+                         GIT_CONFIG_NOSYSTEM="1")
+        self.git("init", "-q")
+        self.git("checkout", "-q", "-b", "main")
+
+    def git(self, *args):
+        return subprocess.run(["git"] + list(args), cwd=self.repo, env=self.genv, check=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              universal_newlines=True).stdout
+
+    def manifest(self, version=None):
+        path = os.path.join(self.repo, "plugin", ".claude-plugin", "plugin.json")
+        if version is not None:
+            with open(path, "w") as fh:
+                fh.write('{\n  "name": "consult",\n  "version": "%s",\n  "license": "MIT"\n}\n'
+                         % version)
+        with open(path) as fh:
+            return json.load(fh)["version"]
+
+    def commit(self, message):
+        self.git("add", ".")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+
+    def stamp(self, *more):
+        return subprocess.run(["make", "-s", "stamp", "PY=" + sys.executable] + list(more),
+                              cwd=self.repo, env=self.genv, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=60)
+
+    def changed_lines(self):
+        diff = self.git("diff", "-U0", "HEAD")
+        return [ln for ln in diff.splitlines()
+                if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
+
+    def branch_at(self, main_version, branch_version):
+        self.manifest(main_version)
+        self.commit("main")
+        self.git("checkout", "-q", "-b", "row")
+        self.manifest(branch_version)
+        self.commit("row")
+
+    def test_the_next_patch_above_main(self):
+        self.branch_at("0.1.0", "0.1.0")
+        p = self.stamp("STAMP_BASE=main")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.manifest(), "0.1.1")
+        self.assertEqual(self.changed_lines(), ['-  "version": "0.1.0",', '+  "version": "0.1.1",'])
+        self.assertEqual(self.git("status", "--porcelain"), " M plugin/.claude-plugin/plugin.json\n")
+        again = self.stamp("STAMP_BASE=main")
+        self.assertEqual((again.returncode, self.manifest()), (0, "0.1.1"))
+
+    def test_an_empty_base_is_main_and_a_prerelease_moves_its_last_number(self):
+        self.branch_at("1.0.0-alpha.3", "1.0.0-alpha.3")
+        p = self.stamp("STAMP_BASE=")
+        self.assertEqual((p.returncode, self.manifest()), (0, "1.0.0-alpha.4"), p.stderr)
+
+    def test_stamp_version_is_taken_and_must_be_above_main(self):
+        self.branch_at("0.1.0", "0.1.0")
+        p = self.stamp("STAMP_VERSION=0.2.0")
+        self.assertEqual((p.returncode, self.manifest()), (0, "0.2.0"), p.stderr)
+        self.manifest("0.1.0")
+        p = self.stamp("STAMP_VERSION=0.1.0")
+        self.assertEqual((p.returncode, self.manifest()), (2, "0.1.0"))
+
+    def test_a_version_above_main_is_kept(self):
+        self.branch_at("0.1.0", "0.3.0")
+        p = self.stamp()
+        self.assertEqual((p.returncode, self.manifest()), (0, "0.3.0"), p.stderr)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_a_base_with_no_manifest_keeps_the_version(self):
+        with open(os.path.join(self.repo, "README.md"), "w") as fh:
+            fh.write("a repo\n")
+        self.commit("main")
+        self.git("checkout", "-q", "-b", "row")
+        self.manifest("0.1.0")
+        self.commit("row")
+        p = self.stamp()
+        self.assertEqual((p.returncode, self.manifest()), (0, "0.1.0"), p.stderr)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

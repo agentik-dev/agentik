@@ -1,0 +1,10 @@
+__pycache__/
+.venv/
+.claude/worktrees/
+.DS_Store
+build/
+*.egg-info/
+.claude/*/config.local.yaml
+.check.lock
+*.pyc
+dist/
