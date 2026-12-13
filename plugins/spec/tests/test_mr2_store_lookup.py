@@ -260,6 +260,28 @@ class TwoStores(Fixture):
                   encoding="utf-8") as fh:
             return fh.read()
 
+    def gates(self):
+        with open(self.path(".claude", "edit-gates"), encoding="utf-8") as fh:
+            return [line for line in fh.read().split("\n") if line and line[0] != "#"]
+
+    def test_a_store_below_the_top_writes_the_top_s_gate_list(self):
+        """A store below the top puts its lines on the git top's `.claude/edit-gates`, each
+        its path from the top, the list the session guard reads; the top's store keeps its
+        own lines there."""
+        os.makedirs(self.path("plugins", "a", "plugin"))
+        said = self.ok(self.path("plugins", "a", "plugin"), "render")
+        self.assertIn("now on the edit-gates list .claude/edit-gates", said)
+        self.assertEqual(self.gates(), ["plugins/a/SPEC.md", "plugins/a/spec/log.jsonl",
+                                        "plugins/a/spec/[0-9]*.md"])
+        self.assertFalse(os.path.lexists(self.path("plugins", "a", ".claude")))
+        self.ok(self.path("plugins", "b"), "render")
+        self.ok(self.repo, "render")
+        self.assertEqual(self.gates(), [
+            "plugins/a/SPEC.md", "plugins/a/spec/log.jsonl", "plugins/a/spec/[0-9]*.md",
+            "plugins/b/SPEC.md", "plugins/b/spec/log.jsonl", "plugins/b/spec/[0-9]*.md",
+            "SPEC.md", "spec/log.jsonl", "spec/[0-9]*.md"])
+        self.assertNotIn("edit-gates", self.ok(self.path("plugins", "a"), "render"))
+
 
 if __name__ == "__main__":
     unittest.main()

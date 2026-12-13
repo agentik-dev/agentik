@@ -552,19 +552,22 @@ def _unlink(path, verb, err):
 
 def list_gates(store, verb, out, err):
     """Name `SPEC.md`, `spec/log.jsonl` and `spec/[0-9]*.md` once each in the checkout's
-    `.claude/edit-gates`, every other line kept; one line on `out` when a line was added,
-    one warning on `err` when the list cannot be written. A checkout under a folder named
-    `tests`, `testdata` or `fixtures` is passed over."""
+    `.claude/edit-gates` at its git top, the list the session guard reads, each its path from
+    the top (`sub/SPEC.md` for a store in `sub`), every other line kept; one line on `out`
+    when a line was added, one warning on `err` when the list cannot be written. A store
+    under a folder named `tests`, `testdata` or `fixtures` is passed over."""
     if GATE_EXEMPT & set(store.top.split(os.sep)):
         return
-    gates = os.path.join(store.top, GATES)
+    gates = os.path.join(store.checkout, GATES)
+    below = os.path.relpath(store.top, store.checkout).split(os.sep)
+    prefix = "" if below == [os.curdir] else "/".join(below) + "/"
     try:
         old = None
         if os.path.lexists(gates):
             with open(gates, "rb") as handle:
                 old = handle.read().decode("utf-8")
         have = {line.strip() for line in old.split("\n")} if old is not None else set()
-        missing = [line for line in GATE_LINES if line not in have]
+        missing = [prefix + line for line in GATE_LINES if prefix + line not in have]
         if not missing:
             return
         text = GATES_HEAD if old is None else (old if old.endswith("\n") or not old
@@ -573,10 +576,10 @@ def list_gates(store, verb, out, err):
         commit_texts([(gates, text + "".join(line + "\n" for line in missing))])
     except (OSError, UnicodeDecodeError, Refusal) as exc:
         reqlint.write(err, "%s: warning: the edit-gates list %s cannot be written (%s)\n"
-                      % (verb, store.rel(gates), getattr(exc, "message", None) or exc))
+                      % (verb, shown(GATES), getattr(exc, "message", None) or exc))
         return
     reqlint.write(out, "%s: %s now on the edit-gates list %s\n"
-                  % (verb, ", ".join(missing), store.rel(gates)))
+                  % (verb, ", ".join(missing), shown(GATES)))
 
 
 # Reading the store

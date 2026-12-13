@@ -174,7 +174,8 @@ on for 10 s and then named, and a dead holder's lock is taken with one line. One
 whole or none: each file goes to a temp file beside it, then the renames follow in order, and
 a failure gives each replaced file its bytes back. After a write, `accept`, `reject` and
 `render` name `SPEC.md`, `spec/log.jsonl` and `spec/[0-9]*.md` once each in the checkout's
-`.claude/edit-gates`.
+`.claude/edit-gates` at its git top, the list the session guard reads, each line the path from
+the top (`plugins/a/SPEC.md` for a store in `plugins/a`).
 
 ### The allocation's line
 
