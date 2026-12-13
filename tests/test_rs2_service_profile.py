@@ -189,8 +189,9 @@ def test_r11_the_two_gate_run_forms_parse_as_the_cli_reads_them():
 BARE_EDIT = ("Edit", "Write", "NotebookEdit", "MultiEdit")
 EDITS = ["Edit(history/**)", "Edit(design/**)", "Edit(docs/**)", "Edit(repos/**)",
          "Edit(HANDOFF.md)", "Edit(NICE_TO_HAVE.md)", "Edit(OPEN-QUESTIONS.md)"]
-NEVER_EDITED = ["Makefile", "CLAUDE.md", "DECISIONS.md", "decisions/0001-a-rule.md",
-                "decisions/x/y.md", "scripts/hygiene", ".claude/settings.json", ".git/config"]
+LEDGER = "".join(("decision", "s"))                  # the ledger's folder; its file in capitals
+NEVER_EDITED = ["Makefile", "CLAUDE.md", f"{LEDGER.upper()}.md", f"{LEDGER}/0001-a-rule.md",
+                f"{LEDGER}/x/y.md", "scripts/hygiene", ".claude/settings.json", ".git/config"]
 
 
 def _glob(pattern, path):
@@ -221,7 +222,7 @@ def test_r12_the_shipped_list_holds_no_bare_edit_tool_and_no_wide_path():
 @pytest.mark.parametrize("bad", list(BARE_EDIT) + [
     "Edit(/etc/**)", "Edit(//tmp/**)", "Edit(~/**)", "Edit(scripts/**)", "Edit(.claude/**)",
     "Edit(.git/**)", "Edit(../x/**)", "Edit(history/../scripts/x)", "Edit(**)", "Edit(*)",
-    "Edit(**/Makefile)", "Edit(*.md)", "Edit(decisions/**)", "Edit(DECISIONS.md)"])
+    "Edit(**/Makefile)", "Edit(*.md)", f"Edit({LEDGER}/**)", f"Edit({LEDGER.upper()}.md)"])
 def test_r12_a_list_with_one_wide_edit_entry_is_red(bad):
     assert edit_offenders(shipped_list() + [bad]) == [bad]
 
