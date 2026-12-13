@@ -1,6 +1,9 @@
-"""What scripts/import and scripts/check-affected share: git, components.tsv and import.lock."""
+"""What scripts/import and scripts/check-affected share: git, components.tsv, depends.tsv and
+import.lock, and whether a lock row is sound: its commit and tree agree, and HEAD's history
+holds that commit's import at its prefix, by git subtree add and pull (lock_fault)."""
 
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 
 LOCK_HEADER = "# name\tprefix\tcommit\ttree\n"
@@ -53,6 +56,49 @@ def components(root):
     return result
 
 
+def read_depends(root, comps=None):
+    """depends.tsv as {name: (the names it depends on, ...)} in components.tsv order.
+
+    A row is a name, then the names it depends on, comma separated (none for a component that
+    depends on nothing). Raise ValueError where the table is missing, a component has no row, a
+    name has two rows, a name is not a component of components.tsv, or the rows make a cycle."""
+    comps = components(root) if comps is None else comps
+    names = [c[0] for c in comps]
+    path = root / "depends.tsv"
+    if not path.exists():
+        raise ValueError("depends.tsv is missing")
+    table = {}
+    for row in rows(path):
+        if len(row) > 2:
+            raise ValueError("depends.tsv: a row has a name and one list: %r" % "\t".join(row))
+        name = row[0].strip()
+        deps = tuple(d.strip() for d in (row[1] if len(row) == 2 else "").split(",") if d.strip())
+        if name in table:
+            raise ValueError("depends.tsv: %s has a row twice" % name)
+        for n in (name,) + deps:
+            if n not in names:
+                raise ValueError("depends.tsv: %s is not a component of components.tsv" % n)
+        table[name] = deps
+    missing = [n for n in names if n not in table]
+    if missing:
+        raise ValueError("depends.tsv: no row for %s" % ", ".join(missing))
+    state = {}
+
+    def visit(name, path):
+        if state.get(name) == "done":
+            return
+        if state.get(name) == "open":
+            raise ValueError("depends.tsv: a cycle: %s" % " -> ".join(path + [name]))
+        state[name] = "open"
+        for dep in table[name]:
+            visit(dep, path + [name])
+        state[name] = "done"
+
+    for name in names:
+        visit(name, [])
+    return {n: table[n] for n in names}
+
+
 def read_lock(root):
     """import.lock as {name: (prefix, commit, tree)}."""
     lock = {}
@@ -90,9 +136,121 @@ def commit_tree(root, commit):
     return out if code == 0 and out else None
 
 
+@lru_cache(maxsize=None)
+def _merges(root, head):
+    """The merges reachable from head: ({second parent: [(merge, first parent)]},
+    {subtree dir: [(merge, first parent, second parent)]}) for those whose message names a
+    `git-subtree-dir:`, as git subtree add writes it."""
+    by_second = {}
+    for line in git(root, "rev-list", "--merges", "--parents", head)[1].splitlines():
+        ids = line.split()
+        by_second.setdefault(ids[2], []).append((ids[0], ids[1]))
+    by_dir = {}
+    out = git(root, "log", "--merges", "-F", "--grep=git-subtree-dir:", "--format=%H %P%n%B%x00",
+              head)[1]
+    for entry in out.split("\0"):
+        lines = entry.strip().splitlines()
+        if not lines:
+            continue
+        ids = lines[0].split()
+        for line in lines[1:]:
+            if line.startswith("git-subtree-dir:"):
+                folder = line.split(":", 1)[1].strip().rstrip("/")
+                by_dir.setdefault(folder, []).append((ids[0], ids[1], ids[2]))
+    return by_second, by_dir
+
+
+def _trees_at(root, revs, folder):
+    """The tree id of folder at each of revs, None where it is absent, in one git call."""
+    out = subprocess.run(["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                         cwd=str(root), input="".join("%s:%s\n" % (r, folder) for r in revs),
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+    result = []
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        result.append(parts[0] if len(parts) == 2 and parts[1] == "tree" else None)
+    return result
+
+
+def added_at(root, head, folder, adds):
+    """The commit whose add brought head's tree at folder, else (None, why).
+
+    Walk head's first-parent line back to the commit where folder appeared. Where that is a
+    merge whose second parent holds the same tree at folder, the tree came from that side:
+    walk its first-parent line in turn. Where it is a merge among adds (its message names folder
+    as `git-subtree-dir`) whose tree at folder is its second parent's whole tree, that second
+    parent is the commit added. Anything else, as an add on a branch joined with -s ours, which
+    folder never came through, or folder written back by hand, has no add."""
+    rev = head
+    while True:
+        chain = [line.split() for line in
+                 git(root, "rev-list", "--first-parent", "--parents", rev)[1].splitlines()]
+        trees = _trees_at(root, [ids[0] for ids in chain], folder)
+        if trees[0] is None:
+            return None, "%s is absent at %s" % (folder, rev[:12])
+        i = 0
+        while i + 1 < len(chain) and trees[i + 1] is not None:
+            i += 1
+        ids, here = chain[i], trees[i]
+        if len(ids) < 3:
+            return None, "%s appeared at %s, no merge" % (folder, ids[0][:12])
+        if tree_at(root, ids[2], folder) == here:
+            rev = ids[2]
+            continue
+        if ids[0] in adds and commit_tree(root, ids[2]) == here:
+            return ids[2], None
+        return None, "%s appeared at %s, no git subtree add" % (folder, ids[0][:12])
+
+
+def import_fault(root, prefix, commit):
+    """Why HEAD's history does not hold the import of commit at prefix, or None where it does.
+
+    It holds it where the add that brought HEAD's tree at prefix (added_at: a merge whose
+    message names prefix as `git-subtree-dir`, prefix absent at its first parent and holding its
+    second parent's whole tree, on the line the prefix came down to HEAD, never one joined with
+    -s ours) added a commit, and commit is that second parent, or descends from it and is the second
+    parent of a merge that changed the tree at prefix, as git subtree pull writes it. That
+    merge's tree at prefix is what a real merge of commit into its first parent gives
+    (merged_tree): the locked tree, or the three-way result over the prefix's own edits. A
+    hand-made commit and an `-s ours` merge do not pass."""
+    head = git(root, "rev-parse", "HEAD")[1]
+    by_second, by_dir = _merges(str(root), head)
+    folder = prefix.rstrip("/")
+    adds = {merge for merge, _first, _second in by_dir.get(folder, [])}
+    added, why = added_at(root, head, folder, adds)
+    if added is None:
+        return why
+    if commit == added:
+        return None
+    if not is_ancestor(root, added, commit):
+        return "%s does not descend from the commit added at %s" % (commit[:12], folder)
+    for merge, first in by_second.get(commit, []):
+        here, before = tree_at(root, merge, folder), tree_at(root, first, folder)
+        if here != before and here == merged_tree(root, first, commit, before):
+            return None
+    return "no merge brought %s into %s" % (commit[:12], folder)
+
+
+def merged_tree(root, first, commit, before):
+    """The tree a real merge of commit into first gives at the prefix, where first's tree there
+    is before: three-way, from the tree of their merge base, as git subtree pull merges. None
+    where it would conflict or the inputs are missing."""
+    locked = commit_tree(root, commit)
+    code, last = git(root, "merge-base", first, commit, check=False)
+    base = commit_tree(root, last) if code == 0 and last else None
+    if locked is None or before is None or base is None:
+        return None
+    if before == base:
+        return locked
+    code, out = git(root, "merge-tree", "--write-tree", "--merge-base=" + base, before, locked,
+                    check=False)
+    return out.splitlines()[0] if code == 0 and out else None
+
+
 def lock_fault(root, prefix, row):
     """Why a lock row cannot vouch for prefix, or None where it can: the row exists, names the
-    prefix, its commit is an ancestor of HEAD and its tree is that commit's tree."""
+    prefix, its commit is an ancestor of HEAD, its tree is that commit's tree, and HEAD's
+    history holds that commit's import at the prefix (import_fault)."""
     if row is None:
         return "no row in import.lock"
     lprefix, commit, tree = row
@@ -102,4 +260,4 @@ def lock_fault(root, prefix, row):
         return "%s is not an ancestor of HEAD" % commit[:12]
     if commit_tree(root, commit) != tree:
         return "the locked tree %s is not the tree of %s" % (tree[:12], commit[:12])
-    return None
+    return import_fault(root, prefix, commit)

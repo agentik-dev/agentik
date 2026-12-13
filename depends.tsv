@@ -1,0 +1,13 @@
+# name	depends on (comma separated; none for a component that depends on nothing)
+commons
+runner	commons
+session	commons,runner
+relay	commons,runner
+decisions	commons
+spec	commons
+agents	commons
+consult	commons
+observer	commons
+harness	commons
+respeak	commons
+site	commons,respeak
