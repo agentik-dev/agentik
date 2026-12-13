@@ -4,8 +4,10 @@ The candidates are the git top and the folders the top's `.claude-plugin/marketp
 registers as plugin sources, with their ancestors below the top. A candidate holds a ledger
 only where its listing holds both `DECISIONS.md` and `decisions`. The answer is the deepest
 marked candidate that is the start folder or an ancestor of it, else the git top. No folder is
-tried because a file's name was seen in it. The twelve cases are hq's, in its ruling of the
-bounded lookup; the last two tests are the audit's finding F1, by name.
+tried because a file's name was seen in it. The eighteen cases are hq's, in its ruling of the
+bounded lookup; the two F1 tests are the audit's finding F1, by name. Cases 13 to 18 (rules
+2a and 5a), the exact-marks and deepest-candidate tests, and the rule 1 tests (the top is git's
+own) are review 3's blocks F1 to F6.
 """
 
 import json
@@ -13,6 +15,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 
 from agentik_harness.yaml_lite import find_ledger_top
@@ -30,7 +34,8 @@ def git(cwd, *args):
 class BoundedLookupTest(unittest.TestCase):
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="agentik-harness-lookup-")
+        # Resolved, since git names its top by the folder's own path (`/private/var` here).
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="agentik-harness-lookup-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.r = os.path.join(self.tmp, "R")
         os.makedirs(self.r)
@@ -160,6 +165,144 @@ class BoundedLookupTest(unittest.TestCase):
         scaffold = self.folder("plugins", "harness", "plugin", "lib", "scaffold", "hq")
         self.mark(scaffold)
         self.assertEqual(find_ledger_top(scaffold), comp)
+
+    # Rule 2a: a hostile or broken marketplace file registers nothing and raises nothing.
+
+    def bounded(self, start, limit=5.0):
+        """The lookup in a thread, so that a hang is a failure and not a stuck run."""
+        box = {}
+
+        def run():
+            try:
+                box["answer"] = find_ledger_top(start)
+            except BaseException as exc:  # the test reports any raise as a failure
+                box["raised"] = exc
+        worker = threading.Thread(target=run, daemon=True)
+        began = time.monotonic()
+        worker.start()
+        worker.join(limit)
+        self.assertFalse(worker.is_alive(), "the lookup hung past %.0f s" % limit)
+        self.assertNotIn("raised", box, repr(box.get("raised")))
+        return box["answer"], time.monotonic() - began
+
+    def test_13_a_deeply_nested_file_gives_the_top(self):
+        depth = 100000
+        self.write(self.path(".claude-plugin", "marketplace.json"), "[" * depth + "]" * depth)
+        answer, _ = self.bounded(self.path("plugins", "a"))
+        self.assertEqual(answer, self.r)
+
+    def test_14_a_source_with_a_nul_is_skipped(self):
+        self.register("./plugins/a/plugin", "./plugins/b\x00/plugin", "./plugins/a\x00")
+        answer, _ = self.bounded(self.path("plugins", "a"))
+        self.assertEqual(answer, self.path("plugins", "a"))
+        answer, _ = self.bounded(self.path("plugins", "b"))
+        self.assertEqual(answer, self.r)
+
+    def test_15_a_file_over_the_limit_registers_nothing(self):
+        entries = [{"name": "p%d" % i, "source": "./plugins/a/plugin/x%d" % i}
+                   for i in range(30000)]
+        entries.append({"name": "a", "source": "./plugins/a/plugin"})
+        text = json.dumps({"name": "m", "plugins": entries})
+        self.assertGreater(len(text.encode("utf-8")), 1048576)
+        self.write(self.path(".claude-plugin", "marketplace.json"), text)
+        answer, took = self.bounded(self.path("plugins", "a"))
+        self.assertEqual(answer, self.r)
+        self.assertLess(took, 1.0)
+
+    def test_15b_a_file_at_the_limit_is_read(self):
+        text = json.dumps({"name": "m", "plugins": [{"name": "a", "source": "./plugins/a/plugin"}]})
+        text = text[:-1] + " " * (1048576 - len(text)) + "}"
+        self.assertEqual(len(text.encode("utf-8")), 1048576)
+        self.write(self.path(".claude-plugin", "marketplace.json"), text)
+        answer, _ = self.bounded(self.path("plugins", "a"))
+        self.assertEqual(answer, self.path("plugins", "a"))
+
+    def test_16_plugins_not_a_list_and_odd_entries(self):
+        self.write(self.path(".claude-plugin", "marketplace.json"),
+                   json.dumps({"name": "m", "plugins": "./plugins/a/plugin"}))
+        answer, _ = self.bounded(self.path("plugins", "a"))
+        self.assertEqual(answer, self.r)
+        self.write(self.path("plugins", "a", "plugin", "x.json"), "{}")
+        self.write(self.path(".claude-plugin", "marketplace.json"), json.dumps(
+            {"name": "m", "plugins": [7, {"source": "./plugins/a/plugin"},
+                                      {"source": "./plugins/a/plugin"},
+                                      {"source": "./plugins/a/plugin/x.json"}]}))
+        answer, _ = self.bounded(self.path("plugins", "a"))
+        self.assertEqual(answer, self.path("plugins", "a"))
+
+    def test_17_a_start_typed_in_other_letter_case(self):
+        probe = self.path("plugins", "a")
+        if not os.path.isdir(self.path("Plugins", "A")) or not os.path.samefile(
+                self.path("Plugins", "A"), probe):
+            self.skipTest("the temporary volume keeps letter case")
+        answer, _ = self.bounded(self.path("Plugins", "A"))
+        self.assertTrue(os.path.samefile(answer, probe), answer)
+        self.assertEqual(os.path.normcase(answer), os.path.normcase(probe))
+        self.assertNotEqual(answer, self.r)
+
+    def test_18_a_named_pipe_is_never_opened(self):
+        mp = self.path(".claude-plugin", "marketplace.json")
+        os.remove(mp)
+        os.mkfifo(mp)
+        answer, took = self.bounded(self.path("plugins", "a"))
+        self.assertEqual(answer, self.r)
+        self.assertLess(took, 1.0)
+
+    def test_the_marks_are_compared_exactly(self):
+        a = self.path("plugins", "a")
+        os.remove(os.path.join(a, "DECISIONS.md"))
+        os.rmdir(os.path.join(a, "decisions"))
+        self.write(os.path.join(a, "decisions.md"), "# notes\n")
+        os.makedirs(os.path.join(a, "Decisions"))
+        self.assertEqual(find_ledger_top(self.folder("plugins", "a", "plugin", "lib")), self.r)
+
+    def test_the_deepest_of_two_nested_candidates(self):
+        inner = self.path("plugins", "a", "plugin")
+        self.mark(inner)
+        self.assertEqual(find_ledger_top(self.folder("plugins", "a", "plugin", "lib")), inner)
+        self.assertEqual(find_ledger_top(self.path("plugins", "a", "decisions")),
+                         self.path("plugins", "a"))
+
+    # Rule 1: the top is git's own, `git rev-parse --show-toplevel` in the start folder.
+
+    def test_rule_1_a_start_reached_through_a_link_from_another_repo(self):
+        q = os.path.join(self.tmp, "Q")
+        os.makedirs(q)
+        git(q, "init", "-q")
+        self.mark(q)
+        target = self.folder("plugins", "a", "plugin", "lib")
+        link = os.path.join(q, "link")
+        os.symlink(target, link)
+        self.assertEqual(find_ledger_top(link), self.path("plugins", "a"))
+
+    def test_rule_1_a_start_reached_through_a_link_outside_any_repo(self):
+        target = self.folder("plugins", "a", "plugin", "lib")
+        link = os.path.join(self.tmp, "link")
+        os.symlink(target, link)
+        self.assertEqual(find_ledger_top(link), self.path("plugins", "a"))
+
+    def test_rule_1_an_empty_git_folder_in_a_fixture_is_not_a_top(self):
+        start = self.folder("plugins", "a", "tests", "fixtures", "repo")
+        os.makedirs(os.path.join(start, ".git"))
+        self.mark(start)
+        self.assertEqual(find_ledger_top(start), self.path("plugins", "a"))
+
+    def test_rule_1_an_exported_git_dir_does_not_move_the_top(self):
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(other)
+        git(other, "init", "-q")
+        saved = {k: os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE")}
+        os.environ["GIT_DIR"] = os.path.join(other, ".git")
+        os.environ["GIT_WORK_TREE"] = other
+        try:
+            answer = find_ledger_top(self.path("plugins", "a"))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(answer, self.path("plugins", "a"))
 
 
 if __name__ == "__main__":
