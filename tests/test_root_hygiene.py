@@ -372,7 +372,7 @@ class GateRangeTest(RootHygieneBase):
         """hq R9 (review 1's F2): a commit that adds to an own list or the root list a line
         holding a character of R9's set is red, naming the list, though it only adds."""
         splitters = ([chr(c) for c in range(0x20) if c != 0x0a]
-                     + ["\x7f", "\x85", " ", " ", "﻿"])
+                     + ["\x7f", "\x85", "\u2028", "\u2029", "\ufeff"])
         own, root, shas = self.OWN, self.ROOT_LIST, []
         for c in splitters:
             own += "NOTES.md%s../x.md\n" % c

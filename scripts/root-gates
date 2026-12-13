@@ -45,7 +45,9 @@ from what it would write, where a line of the working list is of another kind th
 where an active pattern of `main:.claude/edit-gates` (on main itself, of HEAD's first parent) is
 not in the working list verbatim, naming each (hq R3, the owner's rule 2 until the session tool's
 `gates write` holds it); an error (no components.tsv, a nested prefix, a refused own line) exits 2
-and writes nothing. main is the branch, read as `refs/heads/main`, never the bare word a tag of
+and writes nothing. A list of 64 KiB or more, which the hook's reader would read the first 64 KiB
+of alone, is refused (hq R12): the generator writes none and exits 2, and --check is red, each
+naming the size and the cap. main is the branch, read as `refs/heads/main`, never the bare word a tag of
 that name would shadow (hq R8): with no such branch, or a list its tree names and git cannot read,
 --check exits 2 and says so, but at a repository's first commit, which has no base.
 """
@@ -69,7 +71,8 @@ LEDGER = [LEDGER_FILE, LEDGER_DIR + "/log.jsonl", LEDGER_DIR + "/answered.md",
 STORE = ["SPEC.md", "spec/log.jsonl", "spec/[0-9]*.md"]
 FEATURES = "features/*.feature"
 GLOB = set("*?[")
-UNSPLIT = frozenset("  ﻿")   # hq R9, beside every control character
+UNSPLIT = frozenset("\u2028\u2029\ufeff")   # hq R9, beside every control character
+CAP = 64 * 1024   # hq R12: the hook's reader reads a list's first 64 KiB alone (its LIST_CAP)
 SELF_GATING = [LIST.as_posix(), "*/*/" + LIST.as_posix(), "scripts/root-gates"]
 INSTRUCTIONS = ["CLAUDE.md", "AGENTS.md"]
 STORE_WIDE = STORE + ["spec/*", FEATURES]
@@ -371,6 +374,16 @@ def root_refusals(root, text):
     return out
 
 
+def size_refusal(text, what="the list"):
+    """hq R12: why a list of text is refused for its size, or None: one of CAP bytes or more,
+    of which the hook's reader would read the first CAP alone."""
+    size = len(text.encode("utf-8", "surrogateescape"))
+    if size < CAP:
+        return None
+    return ("%s is %d bytes, at or over the cap of %d bytes the hook's reader reads, past which "
+            "its lines would stop gating (hq R12)" % (what, size, CAP))
+
+
 def render(root):
     comps = components(root)
     owns = {name: own_lines(root, prefix, "%s (%s/%s)" % (name, prefix.rstrip("/"), LIST))
@@ -428,10 +441,20 @@ def main(argv):
         for s in gone:
             print("root-gates: the pattern %r of %s:%s is not in %s: a removal, a narrowing or "
                   "an edit waits for the owner" % (s, rev, LIST, LIST))
+        sized = [m for m in (size_refusal(current or "", "the working %s" % LIST),
+                             size_refusal(text, "the %s it would write" % LIST)) if m]
+        for m in sized:
+            print("root-gates: %s" % m)
+        if sized:
+            return 1
         if bad or current != text or committed(root) != text:
             print("root-gates: %s is not current: run scripts/root-gates and commit it" % LIST)
             return 1
         return 1 if gone else 0
+    too_big = size_refusal(text, "the %s it would write" % LIST)
+    if too_big:
+        sys.stderr.write("root-gates: %s; nothing written\n" % too_big)
+        return 2
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return 0

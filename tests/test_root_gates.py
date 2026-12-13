@@ -433,6 +433,52 @@ class LinkedListTest(GatesBase):
         self.assert_refused("plugins/alpha")
 
 
+class CapTest(GatesBase):
+    """hq R12 (review 1's F5): the hook's reader reads a list's first 64 KiB alone, so a list of
+    64 KiB or more is refused: the generator writes none and --check is red, each naming the size
+    and the cap."""
+
+    CAP = 64 * 1024
+    MANY = "".join("notes/n%05d-a-long-enough-name.md\n" % i for i in range(2200))
+
+    def test_the_generator_writes_no_list_at_the_cap(self):
+        own = self.repo / "plugins/alpha/.claude/edit-gates"
+        own.write_text(OWN_ALPHA + self.MANY)
+        out = self.run_gates()
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("bytes", out.stderr)
+        self.assertIn(str(self.CAP), out.stderr)
+        self.assertFalse((self.repo / ".claude" / "edit-gates").exists())
+
+    def test_check_is_red_on_a_working_list_at_the_cap(self):
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        root = self.repo / ".claude" / "edit-gates"
+        grown = root.read_text() + "".join("plugins/alpha/" + s + "\n"
+                                           for s in self.MANY.splitlines())
+        root.write_text(grown)
+        out = self.run_gates("--check")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("%d bytes" % len(grown.encode("utf-8")), out.stdout)
+        self.assertIn(str(self.CAP), out.stdout)
+
+    def test_check_is_red_where_the_generated_list_is_at_the_cap(self):
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        own = self.repo / "plugins/alpha/.claude/edit-gates"
+        own.write_text(OWN_ALPHA + self.MANY)
+        out = self.run_gates("--check")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn(str(self.CAP), out.stdout)
+
+    def test_the_bound(self):
+        rg = root_gates()
+        self.assertEqual(rg.CAP, instructionguard().LIST_CAP)
+        self.assertIsNone(rg.size_refusal("x" * (self.CAP - 1)))
+        self.assertIn("%d bytes" % self.CAP, rg.size_refusal("x" * self.CAP))
+        self.assertIn("%d bytes" % (self.CAP + 1), rg.size_refusal("x" * (self.CAP - 1) + "é"))
+
+
 def root_gates():
     """scripts/root-gates as a module."""
     loader = importlib.machinery.SourceFileLoader("root_gates_t", str(GATES))
@@ -445,7 +491,7 @@ def root_gates():
 # hq R9: every character the hook's reader (str.splitlines()) breaks a line on, but the line
 # feed, and the byte order mark it never strips
 SPLITTERS = ([chr(c) for c in range(0x20) if c != 0x0a]
-             + ["\x7f", "\x85", " ", " ", "﻿"])
+             + ["\x7f", "\x85", "\u2028", "\u2029", "\ufeff"])
 
 
 class SplitTest(GatesBase):
