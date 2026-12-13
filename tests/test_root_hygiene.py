@@ -427,6 +427,25 @@ class GateReadTest(RootHygieneBase):
         git(self.tmp, "clone", "-q", *args, "file://" + str(self.mono), str(where))
         return where
 
+    def test_a_shallow_clone_exits_2_naming_it(self):
+        self.drop()
+        commit(self.mono, {"notes.md": "a note\n"}, "one more")
+        where = self.clone("shallow", "--depth", "2", "-b", "side")
+        out = self.hygiene_in(where, "HEAD~1..HEAD")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("shallow", out.stderr)
+
+    def test_a_graft_file_exits_2_naming_it(self):
+        self.drop()
+        where = self.clone("grafted", "-b", "side", "--single-branch")
+        grafts = Path(git(where, "rev-parse", "--path-format=absolute", "--git-path",
+                          "info/grafts"))
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(git(where, "rev-parse", "HEAD") + "\n")
+        out = self.hygiene_in(where, "HEAD")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("graft", out.stderr)
+
     def test_replace_refs_on_mains_lists_change_nothing(self):
         sha = self.drop()
         for path in (LIST, "plugins/one/" + LIST):

@@ -377,19 +377,94 @@ class MainRefTest(GatesBase):
 
 
 class FirstCommitTest(GatesBase):
-    """hq R8: at a repository's first commit there is no base, and --check is green, the branch
-    named main or not."""
+    """hq R8 and R13: at a repository's first commit there is no base, and --check is green, but
+    only where that commit is refs/heads/main; a first commit on another branch, with no
+    refs/heads/main, is exit 2 (R13 narrows build 2's reading, which held it green)."""
 
-    def test_at_the_first_commit_check_is_green(self):
-        for branch in ("main", "trunk"):
-            if branch != "main":
-                self.tearDown()
-                self.setUp()
-                git(self.repo, "checkout", "-q", "-b", branch)
-            self.assertEqual(self.run_gates().returncode, 0)
-            self.commit_all()
-            out = self.run_gates("--check")
-            self.assertEqual(out.returncode, 0, (branch, out.stdout + out.stderr))
+    def test_at_the_first_commit_on_main_check_is_green(self):
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        out = self.run_gates("--check")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_a_first_commit_on_another_branch_exits_2(self):
+        git(self.repo, "checkout", "-q", "-b", "trunk")
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        out = self.run_gates("--check")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("refs/heads/main", out.stderr)
+
+
+class NarrowExceptionTest(GatesBase):
+    """hq R13 (review 2's F1): the first-commit exception holds only where refs/heads/main
+    exists, HEAD is that commit and it has no parent, in a repository that is not shallow and
+    holds no graft file. A shallow repository and one with grafts are exit 2, each named; a
+    missing refs/heads/main is exit 2 everywhere else. The branch side drops a pattern of main's
+    list and adds a commit after it."""
+
+    def setUp(self):
+        super().setUp()
+        self.base = Path(self._tmp.name).resolve()
+        self.own = self.repo / "plugins/alpha/.claude/edit-gates"
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        git(self.repo, "checkout", "-q", "-b", "side")
+        self.own.write_text(OWN_ALPHA.replace("PREFERENCES.md\n", ""))
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        (self.repo / "plugins/alpha/CLAUDE.md").write_text("more rules\n")
+        self.commit_all()
+
+    def clone(self, name, *args):
+        where = self.base / name
+        git(self.base, "clone", "-q", *args, "file://" + str(self.repo), str(where))
+        return where
+
+    def assert_exit_2(self, where, cause):
+        out = subprocess.run([PY, str(GATES), "--check"], cwd=str(where), env=ENV,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn(cause, out.stderr)
+
+    def graft(self, where, line):
+        grafts = Path(git(where, "rev-parse", "--path-format=absolute", "--git-path",
+                          "info/grafts"))
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(line + "\n")
+
+    def test_a_shallow_clone_with_no_main_exits_2_naming_it(self):
+        where = self.clone("shallow", "--depth", "1", "-b", "side")
+        self.assertEqual(git(where, "rev-parse", "--is-shallow-repository"), "true")
+        self.assert_exit_2(where, "shallow")
+
+    def test_a_shallow_clone_of_main_past_its_first_commit_exits_2(self):
+        git(self.repo, "checkout", "-q", "main")
+        (self.repo / "plugins/alpha/CLAUDE.md").write_text("main's rules\n")
+        self.commit_all()
+        where = self.clone("shallow-main", "--depth", "1", "-b", "main")
+        self.assert_exit_2(where, "shallow")
+
+    def test_a_graft_file_with_no_main_exits_2_naming_it(self):
+        where = self.clone("grafted", "-b", "side", "--single-branch")
+        self.graft(where, git(where, "rev-parse", "HEAD"))
+        self.assert_exit_2(where, "graft")
+
+    def test_a_graft_file_with_main_exits_2_naming_it(self):
+        self.graft(self.repo, git(self.repo, "rev-parse", "HEAD"))
+        self.assert_exit_2(self.repo, "graft")
+
+    def test_a_head_grafted_parentless_by_a_replace_ref_with_no_main_exits_2(self):
+        where = self.clone("replaced", "-b", "side", "--single-branch")
+        git(where, "replace", "--graft", "HEAD")
+        self.assert_exit_2(where, "refs/heads/main")
+
+    def test_a_parentless_head_that_is_not_main_exits_2(self):
+        git(self.repo, "checkout", "-q", "--orphan", "orph")
+        self.commit_all()
+        where = self.clone("orphan", "-b", "orph", "--single-branch")
+        self.assertEqual(git(where, "rev-list", "--count", "HEAD"), "1")
+        self.assert_exit_2(where, "refs/heads/main")
 
 
 class ReplaceTest(GatesBase):

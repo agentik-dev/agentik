@@ -436,13 +436,11 @@ def screen_gates(root, shas, tip):
     character a list may not hold (hq R9), though the change only adds. A list file is screened
     where a pattern of main's root list or the tip's matches it."""
     g = gates()
-    # hq R8: main by its full name; with no refs/heads/main, base() raises (exit 2) but at a
-    # repository's first commit, where main's side is empty
-    if g.rev_of(root, g.MAIN) is None:
-        g.base(root)
-        of_main = []
-    else:
-        of_main = g.patterns(g.base_list(root, g.MAIN))
+    # hq R8 and R13: main by its full name; base() raises (exit 2) on a shallow or grafted
+    # repository and on a missing refs/heads/main, but at a repository's first commit
+    g.base(root)
+    of_main = (g.patterns(g.base_list(root, g.MAIN)) if g.rev_of(root, g.MAIN) is not None
+               else [])
     of_tip = list_patterns(root, tip, LIST)
     union = list(dict.fromkeys(of_main + of_tip))
     fold = folds(root)
@@ -463,6 +461,7 @@ def screen_gates(root, shas, tip):
 
 
 def run_range(root, rng, prefixes, private, names):
+    gates().base(root)   # hq R13: a shallow or grafted repository, or no main, is exit 2 first
     tip = range_tip(root, rng)
     shas = own_commits(root, rng)
     lock = read_lock(root)

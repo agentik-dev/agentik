@@ -348,20 +348,39 @@ def rev_of(root, name):
 
 
 def base(root):
-    """hq R3 and R8: (shown name, revision) whose list the working list must hold: the branch
-    main, read by its full name `refs/heads/main` (a tag named main never stands in for it), or
-    HEAD's first parent where HEAD is main's commit; None at a repository's first commit, or
-    with no commit. A RuntimeError where refs/heads/main cannot be read elsewhere."""
-    main, head = rev_of(root, MAIN), rev_of(root, "HEAD")
-    first = head is None or rev_of(root, "HEAD^1") is None
+    """hq R3, R8 and R13: (shown name, revision) whose list the working list must hold: the
+    branch main, read by its full name `refs/heads/main` (a tag named main never stands in for
+    it), or HEAD's first parent where HEAD is main's commit. None at a repository's first commit
+    alone: where refs/heads/main is HEAD and has no parent, in a repository that is neither
+    shallow nor grafted; and with no commit at all, where nothing is committed for --check to
+    pass. A RuntimeError for a shallow repository, one with a graft file, and a missing
+    refs/heads/main anywhere else."""
+    head = rev_of(root, "HEAD")
+    shallow = git(root, "rev-parse", "--is-shallow-repository")[1]
+    if shallow != "false":
+        raise RuntimeError("the repository is shallow, so a commit's parents cannot be read and "
+                           "main's list cannot be compared (hq R13): fetch it whole")
+    grafts = grafts_file(root)
+    if grafts is not None:
+        raise RuntimeError("the repository holds a graft file, %s, which rewrites a commit's "
+                           "parents, so main's list cannot be compared (hq R13): remove it"
+                           % grafts)
+    main = rev_of(root, MAIN)
+    if head is None:
+        return None if main is None else ("main", MAIN)
     if main is None:
-        if first:
-            return None
-        raise RuntimeError("%s cannot be read, so main's list cannot be compared (hq R8): "
+        raise RuntimeError("%s cannot be read, so main's list cannot be compared (hq R8, R13): "
                            "fetch main as a local branch" % MAIN)
     if main == head:
-        return None if first else ("HEAD^1", "HEAD^1")
+        return None if rev_of(root, "HEAD^1") is None else ("HEAD^1", "HEAD^1")
     return ("main", MAIN)
+
+
+def grafts_file(root):
+    """hq R13: the repository's graft file (`info/grafts`, or where GIT_GRAFT_FILE points) where
+    it exists, else None."""
+    out = git(root, "rev-parse", "--path-format=absolute", "--git-path", "info/grafts")[1]
+    return out if out and os.path.lexists(out) else None
 
 
 def base_list(root, rev):
