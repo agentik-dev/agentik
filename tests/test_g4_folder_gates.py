@@ -267,7 +267,9 @@ def test_7_a_checkout_list_keeps_todays_lane(fb, capsys, monkeypatch):
     draft.write_text("CLAUDE.md\n/abs.md\n")
     monkeypatch.chdir(fb.member)
     code, out, err = _cli(capsys, "gates", "write", str(lf), "--from", str(draft))
-    assert code == 0, err
+    # eg2 R7: a preview of a refused draft exits 1 on a checkout's list too, no hash printed
+    assert code == 1 and "`/abs.md`" in err and "hash:" not in out, (out, err)
+    assert lf.read_text() == "CLAUDE.md\n"
 
 
 def _refused_by_every_mode(b, capsys, spelling):

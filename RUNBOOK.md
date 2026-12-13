@@ -229,15 +229,57 @@ command neither knows writes (`dd`, `truncate`, `git worktree add` or `git submo
 such a folder; `rsync -a src/ suite/`, and `tar -C src -cf - .git | tar -C suite -xf -`, which
 put a source's `.git` in a listed folder and take the folder lists below it out of force), and a
 name in a variable. These are open classes: the gate does not refuse them, and the outcome (gc1)
-holds only the files a list names.
+holds only the files a list names. One more open class is the lane's code (below): it guards
+against drift in a session a person drives, not against a hostile process of that user, since
+a process outside the session's process tree and environment that makes a terminal of its own,
+or drives one a person has open (a terminal application's scripting, a multiplexer's keys), can
+still read the code and answer itself.
 
 The lane's write: `agentik session gates write <file> --from <draft> --preview` prints the diff,
 the byte change and a hash and writes nothing; `--expect <hash>` writes the draft atomically,
 keeping the file's mode, and refuses a file or draft changed since, a changed line of a
 generated block, a `.json` draft that does not parse, an ungated target, and a list draft
-longer than 64 KiB. On a folder's list it also refuses a draft holding a line that would match
-nothing there (a line starting with `/` or `~`, or holding `..`). A draft gated only by a list
-past the cap is no gated draft, so the lane can bring that list to the cap or under.
+longer than 64 KiB. A draft gated only by a list past the cap is no gated draft, so the lane can
+bring that list to the cap or under.
+
+On a list file the lane holds the owner's rules (eg2). First, the lines a list may hold: a
+checkout's or a folder's list holds only blank lines, `#` comments and normalized paths and
+globs relative to its folder. A line starting with `!`, `/` or `~`, a `..` part, a leading `./`,
+an empty part or a `.` part is refused, each named with its line number, whatever the list held
+before, so a list with such a line is brought to the grammar by one confirmed write. The user's
+list holds absolute and `~/` lines alone: `!`, a `..` part, and a line that is neither (a
+relative line, a `~other/` line), which its reader drops, are refused. A list is judged by its
+place: a checkout's or a folder's list keeps the relative grammar even where `CLAUDE_CONFIG_DIR`
+also makes it the user's, so a config folder moved inside a checkout holds a list of relative
+lines. In every list a control character (U+0000 to U+001F but the line feed, U+007F, U+0085,
+U+2028, U+2029) or a byte-order mark (U+FEFF) anywhere, a comment included, and a draft that
+is not UTF-8 are refused, and so is a list file reached through a symbolic link, the file, its
+`.claude` folder or any folder between them and the checkout's top: nothing is written through
+it. A list whose `.claude` folder does not exist is refused in one line: make the folder first.
+The preview of a refused draft says why, prints no hash and exits 1, on every list. Second, a
+list only grows without a yes: the write goes
+through unasked only where every active pattern of the current file, read whole with no cap,
+and of `HEAD`'s copy where the file is tracked, is in the draft; patterns are compared as sets,
+so a reorder, a repeated line and a changed comment ask nothing. `HEAD`'s copy is looked for
+in every checkout the list is in, from its path as typed and from its real path; in each it is
+the entry `HEAD`'s tree holds at the list's path from that top, matched with case folded where
+the volume folds case, and every copy found counts. git is run by a fixed path
+(`/usr/bin/git`, `/opt/homebrew/bin/git`, `/usr/local/bin/git`, the first that exists) with an
+environment built from nothing (a fixed `PATH` and `HOME`, `LC_ALL=C`, no system or global
+config, no `GIT_*` variable of the caller's). A path absent from `HEAD` and an unborn `HEAD`
+count no pattern; any other failure of that read, no git at those paths included, counts as a
+removal. Any other draft (one that drops or edits a
+pattern, or brings a list past the cap under it) is written only on a code typed at a
+terminal: the preview names each pattern removed and says the write will ask; the write prints
+the patterns and a fresh six-character code on `/dev/tty` alone, never on stdout or stderr,
+reads one answer there, and writes only where it is that code, after reading the file and the
+draft again and finding the hash unchanged ("preview again" otherwise). A pattern shown there
+or in a refusal has each control character escaped (`\x1b`), so an old line cannot hide another.
+With no terminal it refuses and names each pattern removed. Inside a Claude Code session
+(`CLAUDECODE` or `CLAUDE_CODE_SESSION_ID` in the environment, or an ancestor process named
+`claude` in any case) it refuses
+before any prompt: run the line in a terminal of your own. No flag, option or variable stands
+in for the code.
 
 It has no knob: no profile key, session setting or variable opens a path. It fails open, but
 for a list past the cap, a line past the brace bound and a target holding a brace form it
