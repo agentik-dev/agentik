@@ -22,3 +22,4 @@ test: /opt/demo/python-3.12/bin/python3.12
 Ran 6 tests in 0.100s
 
 OK
+gate demo-2: exit 0 in 9 s

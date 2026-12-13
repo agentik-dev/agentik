@@ -13,3 +13,4 @@ spec
 test: /opt/demo/3.12.7/bin/python3 and the floor, /usr/bin/python3
 test: /opt/demo/3.12.7/bin/python3: Ran 21 of 21 discovered tests in 3 s over 4 modules: OK (skipped=2)
 test: /usr/bin/python3: Ran 21 of 21 discovered tests in 3 s over 4 modules: OK (skipped=2)
+gate demo-2: exit 0 in 9 s

@@ -10,6 +10,7 @@ Ran 24 tests in 1.000s
 OK
 /usr/bin/python3 scripts/check-affected --run
 agents
+scripts/bounded --lock .check.lock --wall 840 -- make check-unlocked
 === tests/test-dispatch.sh ===
 test-dispatch: 4 passed, 0 failed
 === tests/test-rig.sh ===
@@ -35,3 +36,4 @@ OK
 Ran 5 tests in 0.100s
 
 OK (skipped=1)
+gate demo-2: exit 0 in 9 s

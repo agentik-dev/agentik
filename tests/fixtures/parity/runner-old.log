@@ -10,3 +10,4 @@ test: /opt/demo/python-3.12/bin/python3.12
 Ran 5 tests in 0.100s
 
 OK
+gate demo-1: exit 0 in 9 s

@@ -9,3 +9,4 @@ scripts/bounded --wall 60 -- claude plugin test plugin
  7 pass
  0 fail
 Ran 7 tests across 2 files. [0.10s]
+gate demo-1: exit 0 in 9 s

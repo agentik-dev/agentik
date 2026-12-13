@@ -18,3 +18,4 @@ bash scripts/test-git-env
 ok hook
 mkdocs build --strict
 respeak-check: 2 passed, 9 skipped, 0 blocked, 0 errors; 0 suggestions in 0 files
+gate demo-2: exit 0 in 9 s

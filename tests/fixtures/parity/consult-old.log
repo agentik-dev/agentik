@@ -16,3 +16,4 @@ features/demo.feature:9 passed a second scenario
 acceptance: the floor, /usr/bin/python3
 features/demo.feature:3 passed a first scenario
 features/demo.feature:9 passed a second scenario
+gate demo-1: exit 0 in 9 s

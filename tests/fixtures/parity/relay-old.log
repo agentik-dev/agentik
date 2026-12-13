@@ -13,3 +13,4 @@ Ran 4 tests in 0.100s
 
 OK
 go vet ./...
+gate demo-1: exit 0 in 9 s

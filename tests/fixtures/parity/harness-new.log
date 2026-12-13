@@ -22,3 +22,4 @@ PYTHONPATH=plugin/lib /usr/bin/python3 -m unittest discover -s tests -t .
 Ran 6 tests in 0.100s
 
 OK
+gate demo-2: exit 0 in 9 s
