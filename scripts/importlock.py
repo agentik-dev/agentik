@@ -160,39 +160,91 @@ def _merges(root, head):
     return by_second, by_dir
 
 
+def _trees_at(root, revs, folder):
+    """The tree id of folder at each of revs, None where it is absent, in one git call."""
+    out = subprocess.run(["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                         cwd=str(root), input="".join("%s:%s\n" % (r, folder) for r in revs),
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+    result = []
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        result.append(parts[0] if len(parts) == 2 and parts[1] == "tree" else None)
+    return result
+
+
+def added_at(root, head, folder, adds):
+    """The commit whose add brought head's tree at folder, else (None, why).
+
+    Walk head's first-parent line back to the commit where folder appeared. Where that is a
+    merge whose second parent holds the same tree at folder, the tree came from that side:
+    walk its first-parent line in turn. Where it is a merge among adds (its message names folder
+    as `git-subtree-dir`) whose tree at folder is its second parent's whole tree, that second
+    parent is the commit added. Anything else, as an add on a branch joined with -s ours, which
+    folder never came through, or folder written back by hand, has no add."""
+    rev = head
+    while True:
+        chain = [line.split() for line in
+                 git(root, "rev-list", "--first-parent", "--parents", rev)[1].splitlines()]
+        trees = _trees_at(root, [ids[0] for ids in chain], folder)
+        if trees[0] is None:
+            return None, "%s is absent at %s" % (folder, rev[:12])
+        i = 0
+        while i + 1 < len(chain) and trees[i + 1] is not None:
+            i += 1
+        ids, here = chain[i], trees[i]
+        if len(ids) < 3:
+            return None, "%s appeared at %s, no merge" % (folder, ids[0][:12])
+        if tree_at(root, ids[2], folder) == here:
+            rev = ids[2]
+            continue
+        if ids[0] in adds and commit_tree(root, ids[2]) == here:
+            return ids[2], None
+        return None, "%s appeared at %s, no git subtree add" % (folder, ids[0][:12])
+
+
 def import_fault(root, prefix, commit):
     """Why HEAD's history does not hold the import of commit at prefix, or None where it does.
 
-    It holds it where a merge reachable from HEAD added prefix from a commit (its message names
-    prefix as `git-subtree-dir`, prefix is absent at its first parent and holds its second
-    parent's tree), and commit is that second parent, or descends from it and is the second
+    It holds it where the add that brought HEAD's tree at prefix (added_at: a merge whose
+    message names prefix as `git-subtree-dir`, prefix absent at its first parent and holding its
+    second parent's whole tree, on the line the prefix came down to HEAD, never one joined with
+    -s ours) added a commit, and commit is that second parent, or descends from it and is the second
     parent of a merge that changed the tree at prefix, as git subtree pull writes it. That
-    merge's tree at prefix is the locked tree, unless prefix carried edits of its own at the
-    merge's first parent (its tree there is not the tree of the commit imported before), where
-    the merge is a three-way result. A hand-made commit and an `-s ours` merge do not pass."""
+    merge's tree at prefix is what a real merge of commit into its first parent gives
+    (merged_tree): the locked tree, or the three-way result over the prefix's own edits. A
+    hand-made commit and an `-s ours` merge do not pass."""
     head = git(root, "rev-parse", "HEAD")[1]
     by_second, by_dir = _merges(str(root), head)
     folder = prefix.rstrip("/")
-    added = [second for merge, first, second in by_dir.get(folder, [])
-             if tree_at(root, first, folder) is None
-             and tree_at(root, merge, folder) == commit_tree(root, second)]
-    if not added:
-        return "no git subtree add of %s in HEAD's history" % folder
-    if commit in added:
+    adds = {merge for merge, _first, _second in by_dir.get(folder, [])}
+    added, why = added_at(root, head, folder, adds)
+    if added is None:
+        return why
+    if commit == added:
         return None
-    if not any(is_ancestor(root, a, commit) for a in added):
+    if not is_ancestor(root, added, commit):
         return "%s does not descend from the commit added at %s" % (commit[:12], folder)
-    locked = commit_tree(root, commit)
     for merge, first in by_second.get(commit, []):
         here, before = tree_at(root, merge, folder), tree_at(root, first, folder)
-        if here == before:
-            continue
-        if here == locked:
-            return None
-        code, last = git(root, "merge-base", first, commit, check=False)
-        if code == 0 and last and before != commit_tree(root, last):
+        if here != before and here == merged_tree(root, first, commit, before):
             return None
     return "no merge brought %s into %s" % (commit[:12], folder)
+
+
+def merged_tree(root, first, commit, before):
+    """The tree a real merge of commit into first gives at the prefix, where first's tree there
+    is before: three-way, from the tree of their merge base, as git subtree pull merges. None
+    where it would conflict or the inputs are missing."""
+    locked = commit_tree(root, commit)
+    code, last = git(root, "merge-base", first, commit, check=False)
+    base = commit_tree(root, last) if code == 0 and last else None
+    if locked is None or before is None or base is None:
+        return None
+    if before == base:
+        return locked
+    code, out = git(root, "merge-tree", "--write-tree", "--merge-base=" + base, before, locked,
+                    check=False)
+    return out.splitlines()[0] if code == 0 and out else None
 
 
 def lock_fault(root, prefix, row):
