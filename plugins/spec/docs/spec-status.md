@@ -18,8 +18,9 @@ allowed.
 `--repo DIR`, in either form, reads from `DIR` in place of the working folder, as the store's
 verbs read their `--repo` ([spec-store.md](spec-store.md)): the records holder is found from
 `DIR`, and, where no `--statements` is given, the own spec store of the checkout `DIR` stands
-in. `DIR` may be relative, end in a slash or be a folder below the checkout's top. Each form
-then gives the bytes and the exit it gives when run inside `DIR` with no option: a path it
+in, the one at its top, not looked up. `DIR` may be relative, end in a slash or be a folder
+below the checkout's top. Each form then gives the bytes and the exit it gives when run inside
+`DIR` with no option, where the store found from `DIR` is the one at the top: a path it
 prints, in the `--check` form's lines among them, is made from `DIR` and never from the working
 folder, and `--write` writes inside the holder `DIR` finds alone. A `--statements FILE` is a
 path as given, read from the working folder as any path of the command line is. With no

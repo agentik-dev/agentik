@@ -341,6 +341,35 @@ class TwoStores(Fixture):
                          ["0001-ping-topd.md", "log.jsonl", "proposed"])
         self.assertEqual(os.listdir(self.path("spec", "proposed")), [])
 
+    def test_status_repo_names_the_top_and_is_not_looked_up(self):
+        """Row R12: `status --repo DIR` reads the store at the top of DIR's checkout, as
+        `statements --repo DIR` does; with no `--repo` the working folder is looked up."""
+        from spec import status
+        here = self.path("plugins", "a")
+        with mock.patch("os.getcwd", return_value=here):
+            given = status.own_lists(status.start_of(here), True)
+            looked = status.own_lists(status.start_of(None), False)
+        self.assertIn("topd", json.dumps(given))
+        self.assertNotIn("alpha", json.dumps(given))
+        self.assertIn("alpha", json.dumps(looked))
+        # `run_states` passes whether `--repo` was given
+        calls = []
+
+        def own(*args):
+            calls.append(args)
+            raise status.Refusal("stop")
+
+        with mock.patch.object(status, "own_lists", side_effect=own), \
+                mock.patch.object(status, "holder_of", return_value=self.repo), \
+                mock.patch("spec.allocation.keys_of", return_value=["k"]), \
+                mock.patch("os.getcwd", return_value=here):
+            for argv in (["--repo", here], []):
+                with self.assertRaises(status.Refusal):
+                    status.run_states(argv, None)
+        self.assertEqual(calls, [(here, True), (here, False)])
+        statements = json.loads(self.ok(self.repo, "statements", "--json", "--repo", here))
+        self.assertIn("topd", json.dumps(statements))
+
     def test_an_unregistered_store_reads_the_top_s(self):
         here = self.path("other", "c")
         self.assertIn("topd", json.dumps(self.said(here)))
