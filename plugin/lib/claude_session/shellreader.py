@@ -6,12 +6,19 @@ a substitution's and a first-level shell's script's included, and the parts it d
 `commands` gives them (`Cmd`, `Unread`; `git_words` sets git's options apart); `bash_targets`
 and `_strict` judge them for the paths a line writes: packets g3, g5, g8a. The loose reading,
 blind to quotes, comments and heredocs, lists every target a line might have (`_loose`,
-`loose_targets`): packet g6. It knows no list, no log and no payload, and imports nothing of the
+`loose_targets`): packet g6. eg1 R7, R13: the target readings expand an unquoted comma brace
+list and a sequence in a word as bash does (`braces`, `_loose_braces`) before a word is judged,
+and past `BRACE_BOUND` words raise `_Braces`; `commands` and the other readers see the words as
+written. eg1 R9: both also list a `create` target, what `touch`, `mkdir` and `install -d` make
+and the `.git` entry `git init` or `git clone` writes (`git_makes`; R11 `--bare`, `--mirror`,
+`GIT_DIR=`, `--git-dir`), and R10, R12 what a copy brings (`into`); `bash_targets` and
+`loose_targets` leave it out, as the edit gate alone judges it. It knows no list, no log and no payload, and imports nothing of the
 package: the edit gates (`instructionguard.py`) and the loop's make rule (`unattended.py`) read a
 line through it.
 """
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 import shlex
@@ -38,7 +45,11 @@ _PH_RE = re.compile(r"__g3_heredoc_(\d+)__\Z")
 _PUNCT = ";&|<>()\n"
 _OPS = re.compile(r"&>>|&>|>>|>\||>&|<&|<<<|<>|<<|>|<|\|\||&&|;;&|;;|;&|\|&|[;&|()\n]")
 _MASK = {"(": "", ")": "", "`": ""}    # a quoted or escaped paren, never an operator
-_UNMASK = str.maketrans({v: k for k, v in _MASK.items()})
+_BRACE_MASK = {"{": "\ue003", "}": "\ue004", ",": "\ue005"}    # eg1 R7: quoted or escaped,
+_QUOTED = {**_MASK, **_BRACE_MASK}       # a brace list's characters expand nothing
+_UNMASK = str.maketrans({v: k for k, v in _QUOTED.items()})
+_BRACE_UNMASK = str.maketrans({v: k for k, v in _BRACE_MASK.items()})
+BRACE_BOUND = 4096                        # eg1 R7: the words a line's brace lists give, at most
 _CASE_NEXT = frozenset({";;", ";&", ";;&"})
 _KEY = re.compile(r"(?:[a-z]+|!|\{)(?=[ \t\n;&|()<>`]|\\\n|\Z)")    # r3 F5: `\`-NL
 _LEAD = frozenset({"if", "then", "else", "elif", "while", "until", "do", "time", "!", "{"})
@@ -129,7 +140,7 @@ def _mask(text: str, bash3: bool = False, ticks: bool = True) -> str:
         if quote is None:
             if c == "\\" and i + 1 < n:
                 esc ^= tick and text[i + 1] == "`"
-                out += [c, _MASK.get(text[i + 1], text[i + 1])]
+                out += [c, _QUOTED.get(text[i + 1], text[i + 1])]
                 i, start, prev, cmd = i + 2, False, "", cmd and not start
                 continue
             if c == "#" and start and opened[-1:] != ["${"]:
@@ -191,18 +202,19 @@ def _mask(text: str, bash3: bool = False, ticks: bool = True) -> str:
             i += 1
             continue
         if quote == '"' and c == "\\" and i + 1 < n:
-            out += [c, _MASK.get(text[i + 1], text[i + 1])]
+            out += [c, _QUOTED.get(text[i + 1], text[i + 1])]
             i += 2
             continue
         if c == quote:
             quote = None
-        out.append(_MASK.get(c, c))
+        out.append(_QUOTED.get(c, c))
         prev = ""
         i += 1
     return "".join(out)
 
 
-def _commands(text: str, bash3: bool = False, ticks: bool = True, ops: bool = False):
+def _commands(text: str, bash3: bool = False, ticks: bool = True, ops: bool = False,
+              expand: bool = False):
     """Simple commands: (words, the words after a write redirection), in order; a subshell's
     `(` and `)` as (`(`, None) and (`)`, None). A paren that ends a `case` pattern, or opens
     one, is no subshell's edge (r2 F2), in backticks too (r3 F1); a quoted or escaped one is a
@@ -219,6 +231,7 @@ def _commands(text: str, bash3: bool = False, ticks: bool = True, ops: bool = Fa
     lex.whitespace_split = True
     words, outs, expect, before, ins = [], [], None, None, []
     wr, fd = [], None
+    spent = [0]                           # eg1 R7: the words the text's brace lists gave
     cases: list = []                      # per open `case`: `head`, `subject`, `pattern`, `body`
     ticks = 0                             # the real backticks read so far
     for tok in lex:
@@ -247,8 +260,9 @@ def _commands(text: str, bash3: bool = False, ticks: bool = True, ops: bool = Fa
         ticks += raw.count("`")
         if expect is not None:
             if expect in _WRITE_OPS and not (expect == ">&" and (tok.isdigit() or tok == "-")):
-                outs.append(tok)
-                wr.append((fd, expect, tok))
+                for w in (braces(raw, spent) if expand else [tok]):   # eg1 R7: each word
+                    outs.append(w)
+                    wr.append((fd, expect, w))
             elif expect == ">&":
                 wr.append((fd, expect, None))
             elif ops and expect in _READ_OPS:
@@ -271,13 +285,155 @@ def _commands(text: str, bash3: bool = False, ticks: bool = True, ops: bool = Fa
                 words[-2] == "case" or words[-2].endswith("`case")) or
                 cases[-1] == "subject" and not words and not outs):
             cases[-1] = "pattern"
-        words.append(tok)
+        words += braces(raw, spent) if expand else [tok]  # eg1 R7: the target reading's
     if words or outs:
         yield (words, outs, before, ins, wr) if ops else (words, outs)
 
 
+class _Braces(Exception):
+    """eg1 R7: a line's brace lists would expand past `BRACE_BOUND` words; `path` is the first
+    word past it. A `_Bound` to every reader but the edit gate, which refuses the line only
+    where a list is in force at the call's folder. R13: `why` is the gate's FORM where a target
+    holds a brace form it cannot expand."""
+
+    def __init__(self, path, why=None):
+        super().__init__(path)
+        self.path, self.why = path, why
+
+
+def _brace_pairs(w: str) -> dict:
+    """{a `{`'s index: (its `}`'s index, its commas at its own level)} for each unquoted pair;
+    a `${` and every brace inside it are none (bash expands no list in a parameter)."""
+    pairs, stack = {}, []                 # [(index, commas, in a `${`)]
+    for i, c in enumerate(w):
+        if c == "{":
+            stack.append((i, [], (i and w[i - 1] == "$") or bool(stack and stack[-1][2])))
+        elif c == "," and stack:
+            stack[-1][1].append(i)
+        elif c == "}" and stack:
+            j, commas, dollar = stack.pop()
+            if not dollar:
+                pairs[j] = (i, commas)
+    return pairs
+
+
+_SEQ = re.compile(r"(?:([+-]?\d+)\.\.([+-]?\d+)|([A-Za-z])\.\.([A-Za-z]))(?:\.\.([+-]?\d+))?\Z")
+BRACE_MARK = "\ue006"                    # eg1 R13: leads a word holding a form not expanded
+
+
+class _Seq:
+    """eg1 R13: a sequence form's words, counted before any is built: bash 3.2's (numbers and
+    single letters, either order) and a newer bash's (a step, its sign ignored and 0 read as
+    1; a number padded where either end opens with a 0), each word once."""
+    __slots__ = ("a", "b", "k", "pad", "chars", "n")
+
+    def __init__(self, m):
+        step = m.group(5)
+        self.k = (abs(int(step)) or 1) if step is not None else 1
+        self.chars = m.group(3) is not None
+        if self.chars:
+            self.a, self.b, self.pad = ord(m.group(3)), ord(m.group(4)), 0
+        else:
+            ends = (m.group(1), m.group(2))
+            self.a, self.b = int(ends[0]), int(ends[1])
+            self.pad = max(map(len, ends)) if any(
+                len(e.lstrip("+-")) > 1 and e.lstrip("+-").startswith("0") for e in ends) else 0
+        self.n = (abs(self.b - self.a) // self.k + 1) * (2 if self.pad else 1)
+
+    def words(self) -> list:
+        d = self.k if self.b >= self.a else -self.k
+        vals = range(self.a, self.b + (1 if d > 0 else -1), d)
+        if self.chars:                    # bash removes the backslash `{Y..b}` gives
+            return [chr(v) if v != 92 else "" for v in vals]
+        out = [str(v) for v in vals]
+        return out + [w for w in (f"{v:0{self.pad}d}" for v in vals) if w not in out] \
+            if self.pad else out
+
+
+def _brace_tree(w: str, pairs: dict, a: int, b: int, odd: list | None = None) -> list:
+    """`w[a:b]` as [text, a `_Seq`, or [each alternative's tree]]: a pair is a list where it
+    holds a comma at its own level, a sequence where it holds a sequence form alone (eg1 R13);
+    `{x}` stays text, and a pair holding `..` that is neither goes in `odd`."""
+    out, lit, i = [], a, a
+    while i < b:
+        got = pairs.get(i)
+        seq = None
+        if got is not None and got[0] < b and not got[1]:
+            seq = _SEQ.match(w, i + 1, got[0])
+            if seq is None and odd is not None and ".." in w[i + 1:got[0]]:
+                odd.append(i)
+        if got is not None and got[0] < b and (got[1] or seq):
+            if lit < i:
+                out.append(w[lit:i])
+            if seq:
+                out.append(_Seq(seq))
+            else:
+                bounds = [i, *got[1], got[0]]
+                out.append([_brace_tree(w, pairs, x + 1, y, odd)
+                            for x, y in zip(bounds, bounds[1:])])
+            i = lit = got[0] + 1
+        else:
+            i += 1
+    if lit < b:
+        out.append(w[lit:b])
+    return out
+
+
+def _brace_count(tree: list) -> int:
+    """The words `tree` gives, counted to `BRACE_BOUND + 1` at most."""
+    n = 1
+    for seg in tree:
+        if isinstance(seg, _Seq):
+            n = min(n * seg.n, BRACE_BOUND + 1)
+        elif isinstance(seg, list):
+            n = min(n * sum(_brace_count(t) for t in seg), BRACE_BOUND + 1)
+    return n
+
+
+def _brace_words(tree: list) -> list:
+    out = [""]
+    for seg in tree:
+        alts = [seg] if isinstance(seg, str) else seg.words() if isinstance(seg, _Seq) \
+            else [x for t in seg for x in _brace_words(t)]
+        out = [o + x for o in out for x in alts]
+    return out
+
+
+def braces(raw: str, spent: list) -> list:
+    """eg1 R7: the words an unquoted brace list in the masked word `raw` gives, in bash's order
+    (`a{b,c}` is `ab ac`; `{.git,}` is `.git`, the empty word dropped as bash drops it), each
+    unmasked; [the word] where it holds none. R13: a sequence form too (`_Seq`). `spent[0]`
+    counts the words lists gave, and past `BRACE_BOUND` `_Braces` is raised. A word that
+    holds a pair with `..` that is no sequence form leads with `BRACE_MARK`."""
+    return [w.translate(_UNMASK) for w in _brace_list(raw, spent)]
+
+
+def _brace_list(raw: str, spent: list) -> list:
+    """`braces`, its words left masked."""
+    if "{" not in raw or ("," not in raw and ".." not in raw):
+        return [raw]
+    pairs, odd = _brace_pairs(raw), []
+    if not pairs:
+        return [raw]
+    try:
+        tree = _brace_tree(raw, pairs, 0, len(raw), odd)
+        n = _brace_count(tree)
+    except RecursionError:
+        raise _Braces(raw[:80].translate(_UNMASK)) from None
+    mark = BRACE_MARK if odd else ""
+    if len(tree) < 2 and all(isinstance(t, str) for t in tree):
+        return [mark + raw]
+    spent[0] += n
+    if spent[0] > BRACE_BOUND:
+        raise _Braces(raw[:80].translate(_UNMASK))
+    return [mark + w for w in _brace_words(tree) if w]
+
+
+_UNRESOLVED = "$`*?[{" + BRACE_MARK
+
+
 def _resolve(word: str, cwd, env) -> str | None:
-    if not word or word == "-" or "\0" in word or any(c in word for c in "$`*?[{"):
+    if not word or word == "-" or "\0" in word or any(c in word for c in _UNRESOLVED):
         return None
     word = _tilde(word, env)
     if word is None:
@@ -372,13 +528,163 @@ def _git_paths(args: list):
     return chdirs, []
 
 
+_MAKES = {"touch": frozenset({"-r", "-t", "-d", "--reference", "--date"}),
+          "mkdir": frozenset({"-m", "--mode"})}   # eg1 R9: what they make, each a `create`
+_INIT_TAKES = frozenset({"-b", "--initial-branch", "--separate-git-dir", "--template",
+                         "--object-format", "--ref-format"})
+_CLONE_TAKES = frozenset({"-b", "--branch", "-o", "--origin", "-c", "--config", "--depth",
+                          "--reference", "--reference-if-able", "--template", "-u",
+                          "--upload-pack", "--separate-git-dir", "--shallow-since",
+                          "--shallow-exclude", "-j", "--jobs", "--filter", "--server-option",
+                          "--bundle-uri", "--ref-format"})
+
+
+def _made(name: str, args: list) -> list:
+    """eg1 R9: the words `touch` or `mkdir` makes, an option's operand left out."""
+    out, i, takes = [], 0, _MAKES[name]
+    while i < len(args):
+        a = args[i]
+        if a in takes:
+            i += 1
+        elif a and (not a.startswith("-") or a == "-"):
+            out.append(a)
+        i += 1
+    return out
+
+
+def _installs_dirs(args: list) -> bool:
+    """eg1 R9: True for an `install -d` (`--directory`, or a `d` in a group of its flags)."""
+    for a in args:
+        if a == "--":
+            return False
+        if a == "--directory":
+            return True
+        if a.startswith("-") and not a.startswith("--") and "d" in a[1:]:
+            if not set(a[1:a.index("d")]) & set("tmogS"):     # no operand's flag before it
+                return True
+    return False
+
+
+def git_makes(args: list, gitdir: str | None = None) -> tuple:
+    """eg1 R9: (the `-C` words, the repositories a `git init` or `git clone` writes, each the
+    `.git` entry of a folder): `init`'s folder argument, else `.`; `clone`'s second word, else
+    the name it takes from the source's last part; each `<folder>/.git`. R11: with `--bare`
+    (or clone's `--mirror`) the folder itself is the repository, and a `--git-dir` (either
+    spelling) or a leading `GIT_DIR=` (`gitdir`) names it, as git reads it after `-C`."""
+    globs, sub, rest = git_words(args)
+    chdirs = [v for o, v in globs if o == "-C" and v is not None]
+    for o, v in globs:
+        if o == "--git-dir" and v is not None:
+            gitdir = v
+        elif o.startswith("--git-dir="):
+            gitdir = o.split("=", 1)[1]
+    if sub not in ("init", "clone"):
+        return chdirs, []
+    bare = "--bare" in rest or (sub == "clone" and "--mirror" in rest)
+    named = [gitdir] if gitdir else []
+    takes, plain, i = (_INIT_TAKES if sub == "init" else _CLONE_TAKES), [], 0
+    while i < len(rest):
+        a = rest[i]
+        if a in takes:
+            i += 1
+        elif a == "--":
+            plain += rest[i + 1:]
+            break
+        elif not a.startswith("-"):
+            plain.append(a)
+        i += 1
+    if sub == "init":
+        d = plain[-1] if plain else "."
+        return chdirs, named or [d if bare else os.path.join(d, ".git")]
+    if len(plain) > 1:
+        d = plain[1]
+    elif plain:
+        name = plain[0].rstrip("/")
+        name = name[:-5] if name.endswith("/.git") else name
+        name = re.split(r"[/:]", name)[-1]
+        name = name[:-4] if name.endswith(".git") else name
+        d = (name + ".git" if bare else name) if name else None
+    else:
+        d = None
+    made = [d if bare else os.path.join(d, ".git")] if d else []
+    return chdirs, named + made
+
+
+def _git_dir_set(pre) -> str | None:
+    """eg1 R11: the value of the last `GIT_DIR=` among the words before a command."""
+    got = None
+    for w in pre or ():
+        if w.startswith("GIT_DIR="):
+            got = w[len("GIT_DIR="):]
+    return got
+
+
+_GLOB = re.compile(r"[*?[]")
+
+
+def _contents(word: str) -> bool:
+    """eg1 R12: True where a copy's source word brings a folder's contents (`src/.`, a BSD
+    `src/`) or is a glob whose last part can match a dot entry (`src/.*`, `src/.g*`)."""
+    if word.endswith("/") or word == "." or word.endswith("/."):
+        return True
+    last = os.path.basename(word)
+    return last.startswith(".") and bool(_GLOB.search(last)) and any(
+        fnmatch.fnmatchcase(n, last) for n in (".git", ".claude"))
+
+
+def into(name: str, args: list, cwd, env) -> list:
+    """eg1 R10, R12: the paths a `cp`, `mv` or `ln` in the folder `cwd` would make that the
+    edit gate judges as a `create`. A destination that is a `.claude` entry brings the source's
+    `edit-gates` there (R10); a source's contents (`_contents`) bring its `.git` and its
+    `.claude/edit-gates` into the destination folder (R12). Each is listed where the source
+    holds it or cannot be read (no word resolved, no such entry, a folder not readable); a
+    source that is a file brings none."""
+    if name not in ("cp", "mv", "ln"):
+        return []
+    srcs, tdir = _copy_args(name, args)
+    if tdir is not None:
+        dst = tdir
+    elif len(srcs) > 1:
+        dst, srcs = srcs[-1], srcs[:-1]
+    elif name == "ln" and srcs:
+        dst = "."
+    else:
+        return []
+    d = _resolve(dst, cwd, env)
+    if d is None:
+        return []
+    sym = name == "ln" and any(a in ("-s", "--symbolic") or (
+        a.startswith("-") and not a.startswith("--") and "s" in a[1:]) for a in args)
+    out = []
+    for s in srcs:
+        if _contents(s) and name != "ln":
+            where, src = d, (os.path.dirname(s) or ".") if _GLOB.search(
+                os.path.basename(s)) else s
+            names = (".git", os.path.join(".claude", "edit-gates"))
+        else:
+            where = os.path.join(d, os.path.basename(s.rstrip("/"))) if (
+                tdir is not None or os.path.isdir(d)) else d
+            if os.path.basename(where).casefold() != ".claude":
+                continue
+            src, names = s, ("edit-gates",)
+        at = os.path.dirname(where) if sym else cwd       # a link's source is read from it
+        r = _resolve(src, at, env) if at else None
+        if r is not None and os.path.lexists(r) and not os.path.isdir(r):
+            continue                      # a file brings no entry
+        seen = r is not None and os.path.isdir(r) and os.access(r, os.R_OK | os.X_OK)
+        out += [os.path.join(where, n) for n in names
+                if not seen or os.path.lexists(os.path.join(r, n))]
+    return out
+
+
 def bash_targets(command: str, cwd, env, depth: int = 0, bash3: bool = False,
                  ticks: bool = True) -> list:
     """[(`write` or `remove`, a path or None)] in the line's order, then (`split`, None) where
     `shlex` stops splitting after a command; ValueError where it cannot read the first (g5 r1 F3).
     Where bash 3.2's reading, or the one that masks no pattern's `)` in backticks, masks the
     line otherwise, its targets follow (g5 r2, r3)."""
-    return [(k, p) for k, p, _, _ in _strict(command, cwd, env, depth, bash3, ticks, set())]
+    return [(k, p) for k, p, _, _ in _strict(command, cwd, env, depth, bash3, ticks, set())
+            if k != "create"]             # eg1 R9: a `create` is the edit gate's alone
 
 
 class _Bound(Exception):
@@ -432,6 +738,7 @@ def _strict_read(command: str, cwd, env, depth: int, bash3: bool, ticks: bool, s
     `_STRICT_READS` judgements or `_STRICT_BOUND` distinct paths on the line it raises
     `_Bound`, counted as it reads (r2 R1). g8a R3: it reads the line through `_walk`."""
     paid = _Paid() if paid is None else paid
+    paid.parsed["braces"] = True          # eg1 R7: the target reading expands a brace form
     if (command, bash3, ticks) not in paid.parsed:
         paid.parsed[command, bash3, ticks] = _parse(command, bash3, ticks)
     text, bodies, quoted, opers, other = paid.parsed[command, bash3, ticks]
@@ -470,7 +777,7 @@ def _strict_read(command: str, cwd, env, depth: int, bash3: bool, ticks: bool, s
         for h in heres:
             n = len(found)
             _judge(s.name, s.args, plain, h, s.mine, env, depth, stood, add, found, paid,
-                   s.script)
+                   s.script, s.pre)
             if h != heres[0]:             # r2 R4: a word judged in several folder states is one
                 found[n:] = [(k, p, None, a) for k, p, _, a in found[n:]]  # credit, the followed
                                           # state's, as db19d51 judged it: never one per state
@@ -503,7 +810,7 @@ def _states(st: list, fa: int):
 
 
 def _judge(name, args, plain, here, mine, env, depth, stood, add, found, paid,
-           script=None) -> None:
+           script=None, pre=None) -> None:
     """Adds the targets of one command, its words read in `here`; `script` is a shell's, as
     the walk read it (g8a R5)."""
     if script is not None:
@@ -523,9 +830,17 @@ def _judge(name, args, plain, here, mine, env, depth, stood, add, found, paid,
         srcs, dsts = _copy_like(name, args, here, env)
         for d in dsts:
             add("write", d, here)
+        for p in into(name, args, here, env):     # eg1 R10, R12: what a copy brings
+            add("create", p, here)
         if name == "mv":
             for s in srcs:
                 add("remove", s, here)
+        if name == "install" and _installs_dirs(args):        # eg1 R9: each folder it makes
+            for s in srcs:
+                add("create", s, here)
+    elif name in _MAKES:                  # eg1 R9: what `touch` and `mkdir` make
+        for a in _made(name, args):
+            add("create", a, here)
     elif name in ("rm", "unlink"):
         for a in plain:
             add("remove", a, here)
@@ -536,6 +851,8 @@ def _judge(name, args, plain, here, mine, env, depth, stood, add, found, paid,
             at = _resolve(d, at, env)
         for p in paths:
             add("remove", p, at)
+        for g in git_makes(args, _git_dir_set(pre))[1]:   # eg1 R9, R11: the `.git` entry
+            add("create", g, at)
     elif _PY.match(name):
         codes = list(mine)
         if "-c" in args and args.index("-c") + 1 < len(args):
@@ -896,12 +1213,13 @@ def _subst(text: str, body: bool, bash3: bool, depth: int):
     return "".join(out), subs
 
 
-def _split(text: str, bash3: bool, ticks: bool, depth: int) -> tuple:
-    """(substitutions, `_commands`' yields with their operators, the ValueError or None)."""
+def _split(text: str, bash3: bool, ticks: bool, depth: int, expand: bool = False) -> tuple:
+    """(substitutions, `_commands`' yields with their operators, the ValueError or None);
+    `expand`: brace forms expanded, the target reading's alone (eg1 R7)."""
     held, subs = _subst(text, False, bash3, depth)
     read, err = [], None
     try:
-        for c in _commands(held, bash3, ticks, ops=True):
+        for c in _commands(held, bash3, ticks, ops=True, expand=expand):
             read.append(c)
     except ValueError as e:
         err = e
@@ -1022,8 +1340,8 @@ def _walk(text: str, bodies: list, quoted: list, opers: list, st: list, fa: int,
     written = cache.setdefault("written", {})
     vars_, follows = cache.setdefault("vars", {}), cache.setdefault("follows", [0])
     key = ("split", text, bash3, ticks)
-    if key not in cache:
-        cache[key] = _split(text, bash3, ticks, depth)
+    if key not in cache:                  # eg1 R7: the strict reading's cache expands braces
+        cache[key] = _split(text, bash3, ticks, depth, bool(cache.get("braces")))
     subs, read, err = cache[key]
     walked, subshells, pipe, groups = set(), [], [], 0
 
@@ -1362,7 +1680,32 @@ def _clean(word: str) -> str:
     return word.strip("'\"").rstrip("\\")
 
 
-def _loose(text: str) -> list:
+_LOOSE_WORD = re.compile(r"[^\s;&|<>()`]+")
+
+
+def _loose_braces(text: str) -> str:
+    """eg1 R7: the text with each word's unquoted brace list expanded, its words joined by a
+    blank, as `braces` gives them; a brace or comma in a quoted span, or after an odd run of
+    backslashes, expands nothing. A word is a run between blanks and operators, quotes
+    unread, so a list holding a quoted blank is left to the strict reading. Past
+    `BRACE_BOUND` words in the line `_Braces` is raised."""
+    if "{" not in text or ("," not in text and ".." not in text):
+        return text
+    chars = list(text)
+    for a, e, _ in _quote_spans(text):
+        for k in range(a, min(e, len(text))):
+            chars[k] = _BRACE_MASK.get(chars[k], chars[k])
+    for k, c in enumerate(text):
+        if c in _BRACE_MASK and _run(text, k) % 2:
+            chars[k] = _BRACE_MASK[c]
+    masked, spent = "".join(chars), [0]
+
+    def one(m):
+        return " ".join(_brace_list(m.group(), spent) or [""])
+    return _LOOSE_WORD.sub(one, masked).translate(_BRACE_UNMASK)
+
+
+def _loose(text: str, into: bool = False) -> list:
     """[(kind, word, the `cd` words before it, or None where the text before it is not plain,
     its command's number)]: `loose_targets` with the folder moves a plain line makes (g6 R2).
     n176: a target where the text is not plain follows, number -1, joined to each `cd` word
@@ -1370,8 +1713,9 @@ def _loose(text: str) -> list:
     `_JOIN_BOUND` of them, past which the guard's own bound denies the line. sw2b fix 1: where
     it splits after a run of backslashes, the text is read unsplit there too, as before n186,
     and a target only that reading finds follows with no `cd` words, so a misread quote loses
-    no word the reading found before."""
-    text = text.replace("\\\n", "")
+    no word the reading found before. eg1 R10, R12: with `into`, a copy's words follow too as
+    one (`into`, its name and words joined by NUL) for the gate to judge in each folder."""
+    text = _loose_braces(text.replace("\\\n", ""))
     seps = _loose_seps(text)
     out = _loose_read(text, seps)
     whole = [m for m in seps if text[m.start() - 1:m.start()] != "\\"]
@@ -1381,7 +1725,7 @@ def _loose(text: str) -> list:
             if (k, w) not in have:
                 have.add((k, w))
                 out.append((k, w, None, -1 if n == -1 else n + top))
-    return out
+    return out if into else [t for t in out if t[0] != "into"]
 
 
 def _loose_read(text: str, seps: list) -> list:
@@ -1417,7 +1761,7 @@ def _loose_read(text: str, seps: list) -> list:
                                   or os.path.basename(words[i]) in _SHELLS      # (an inner
                                   or (words[i].startswith("-") and i + 1 < len(words))):  # line)
             i += 1
-        words = words[i:]
+        sets, words = words[:i], words[i:]        # eg1 R11: a `GIT_DIR=` among them
         if not words:
             continue
         name, args = os.path.basename(words[0]), words[1:]
@@ -1442,17 +1786,26 @@ def _loose_read(text: str, seps: list) -> list:
                 found.append(("write", os.path.basename(srcs[0].rstrip("/")), moves))
             if name == "mv":
                 found += [("remove", s, moves) for s in srcs]
+            if name == "install" and _installs_dirs(args):    # eg1 R9
+                found += [("create", s, moves) for s in srcs]
+            if name in ("cp", "mv", "ln"):        # eg1 R10, R12: judged by `into` in each
+                found.append(("into", "\0".join([name] + args), moves))   # folder
+
+        elif name in _MAKES:                      # eg1 R9: what `touch` and `mkdir` make
+            found += [("create", a, moves) for a in _made(name, args)]
         elif name in ("rm", "unlink"):
             found += [("remove", a, moves) for a in plain_args]
         elif name == "git":
             chdirs, paths = _git_paths(args)
-            for p in paths:
+            made = [("create", g) for g in git_makes(args, _git_dir_set(sets))[1]]
+            for kind, p in [("remove", p) for p in paths] + made:
                 for d in reversed(chdirs):
                     p = os.path.join(d, p)
-                found.append(("remove", p, moves))
+                found.append((kind, p, moves))
         if moves is None and seen:
             for k, w, _ in found[had:]:
-                tried[k, w] = max(tried.get((k, w), 0), seen)
+                if k != "into":                   # eg1 R10: judged in the line's folders
+                    tried[k, w] = max(tried.get((k, w), 0), seen)
     segs += [len(segs) and segs[-1] + 1] * (len(found) - len(segs))
     out = [(k, w, m, n) for (k, w, m), n in zip(found, segs)]
     have, dirs, n = {(k, w) for k, w, _, _ in out}, list(dirs), 0
@@ -1470,5 +1823,6 @@ def _loose_read(text: str, seps: list) -> list:
 def loose_targets(text: str) -> list:
     """[(`write` or `remove`, word)]: every target a reading blind to quotes, comments and
     heredocs finds (g6 R1). Pure: no list, no folder, no file."""
-    return [(k, w) for k, w, _, n in _loose(text) if n != -1]
+    return [(k, w) for k, w, _, n in _loose(text)
+            if n != -1 and k in ("write", "remove")]      # eg1 R9, R10: the gate's alone
 

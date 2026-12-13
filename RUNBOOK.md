@@ -120,15 +120,25 @@ The doctor prints bytes and no ceiling: the ceilings of these files are the deci
 
 A file is gated when a list names it. The lists are layered as the instruction files are:
 
-- the checkout's tracked `.claude/edit-gates`, relative to the top level (the nearest folder
-  above the target holding `.git`, so a worktree's own list applies);
+- each enclosing checkout's tracked `.claude/edit-gates`, relative to its top. Every folder
+  above the target holding a `.git` entry (a folder, an empty file or a `gitdir:` file) is a
+  top, and a folder spelled `<member>/.claude/worktrees/<n>` is one by its spelling, `.git` or
+  none; the target is gated where any top's list names it. The walk up ends at a worktree's top,
+  so a worktree's own list applies and its member's does not, while a nested clone that is no
+  worktree takes the outer list too. A `.git` planted below a top, or a worktree's `.git` moved
+  aside, takes no top's list out of force. A top whose list file is the user's list (the home
+  folder holding a `.git`, while `CLAUDE_CONFIG_DIR` is unset) is no checkout's. The listing,
+  the count, the outcome's files (gc1) and the list-removal check read the same tops;
 - a folder's `<folder>/.claude/edit-gates`, which covers every repo under that folder: each one
-  in a folder above the checkout (above the file, for a file in no checkout, such as a folder's
-  own `CLAUDE.md`) and strictly inside the home folder, its lines relative to its folder. A
-  folder inside a checkout holds no folder list, the home folder's own list is the user's, and
-  a path outside the home folder reads none. A path in `<member>/.claude/worktrees/<n>/` is
-  matched as `<member>/<rel>`, so `*/CLAUDE.md` gates a worktree's `CLAUDE.md` as it gates the
-  member's;
+  in a folder from the target's own up and strictly inside the home folder, its lines relative
+  to its folder, less the folders at or below a governed top, one that holds its own list or is
+  a worktree's top. So a `.git` with no list beside it (an empty file, a `git init`) takes no
+  folder list out of force, and a folder's list inside a checkout that has no list of its own
+  gates there. A folder's list file is gated wherever it lies inside the home folder and inside
+  no governed top, so a `.git` holder placed above a folder's list cannot be given a list of
+  its own: creating it is refused before the placing and after. The home folder's own list is the user's, and a path outside the home folder reads
+  none. A path in `<member>/.claude/worktrees/<n>/` is matched as `<member>/<rel>`, so
+  `*/CLAUDE.md` gates a worktree's `CLAUDE.md` as it gates the member's;
 - the user's `edit-gates` in `CLAUDE_CONFIG_DIR`, else `~/.claude` (its lines absolute or `~/`).
 
 A line is a path or a glob, `#` a comment. One grammar holds in every layer: `*`, `?` and a
@@ -137,22 +147,57 @@ depth, none included (`**/x.md` gates `x.md` and `a/b/x.md`, `hooks/**` everythi
 `hooks`); a line with no glob is one file. In a checkout's or a folder's list a line starting
 with `/` or `~`, or holding a `..` part, matches nothing. A line is the real path, never a
 tracked link's name, in every layer: a listed link guards only its own spelling (the user's
-list also matches the real path of a line with no glob). Every list file is gated with no
-line, its removal included. `agentik decisions render` and `answer` add the files they write to
+list also matches the real path of a line with no glob). Every list file in force is gated
+with no line, its removal included, and so is moving or removing the `.git` entry of a folder holding a
+list (removing the whole folder is not refused). Creating that entry is refused too, where the
+folder holding a list holds none yet: a `.git` there would make the folder a governed top and take
+the folder lists below it out of force, so the reason names the list and says the owner places
+the entry by hand. The `Write` and `Edit` tools, a Bash write (a redirection, `tee`, `cp`, `mv`,
+`ln`, `install`), `touch`, `mkdir` and `install -d`, onto that `.git` or a path below it
+(`mkdir -p suite/.git/objects`), are refused, and so are `git init` and `git clone` where the
+folder they write the entry in is the call's folder, their folder argument or a `-C` folder (a
+`clone` with no folder argument, the name it takes from the source). With `git init --bare` or
+`git clone --bare` or `--mirror` the folder argument is itself the repository, and a leading
+`GIT_DIR=` or `git --git-dir` names it: each is judged as that entry. A copy or move of a
+folder's contents (`cp -R src/. suite`, a BSD `src/`, a glob such as `src/.*` that can match a
+dot entry) is judged as creating each `.git` and `.claude/edit-gates` the source holds there,
+and every one of them where the source cannot be read. A folder that already holds a `.git`
+entry is untouched by this rule, so it refuses none of a checkout's own git use. What `touch`,
+`mkdir` and `install -d` make is judged as a write: `touch`, `mkdir -p` or `install -d` of a
+`.claude/edit-gates` is refused wherever the `Write` tool on that path is, and a copy, move or
+link onto a `.claude` entry is judged as creating its `edit-gates`, refused where that path is
+gated and the source holds an `edit-gates` or cannot be read; `mkdir .claude` alone passes. So a
+`.git` holder placed above a folder's list cannot be made governed by these forms. The forms
+these rules name keep whether a folder holding a list is a governed top as it was; the open
+classes below do not. A list longer than 64 KiB has none of its
+lines read and fails closed: a checkout's or a folder's gates every file under its folder (a
+member's, not its worktrees', whose walk ends at their own top), the user's every file under the
+home folder (`/dev/null` and a file outside it stay writable), and
+the refusal names the list and its size. `agentik decisions render` and `answer` add the files they write to
 their scope's list; any other line is one the owner approves through the lane.
-`agentik session gates` prints the lists as they apply where it runs: the checkout's, each
-folder's from the nearest up, then the user's, each with its file and its lines' count.
+`agentik session gates` prints the lists as they apply where it runs: each enclosing
+checkout's, each folder's, both from the nearest up, then the user's, each with its file and its
+lines' count, and a list past the cap with its size.
 
 The PreToolUse hook denies an `Edit`, `Write`, `MultiEdit` or `NotebookEdit` of a gated file in
 every permission mode and every run, a helper's included; it never asks, since the `auto` mode
 approved a hook's ask with no dialog. The reason names the path and sends the change through
 the `decisions:instruct` skill, whose question reaches the owner. A Bash line is read too (g3):
 a line holding none of `>`, `tee`, `sed`, `perl`, `cp`, `mv`, `install`, `python`, `rm`,
-`unlink` or `git` costs one regex search and opens no file; otherwise `shlex` splits it, and a
+`unlink`, `git`, `touch` or `mkdir` costs one regex search and opens no file; otherwise `shlex` splits it, and a
 redirection (a heredoc's own included), `tee`, `sed -i`, `perl -i`, `cp`, `mv` or `install` onto
 a gated file, one level of `bash -c`, a literal `cd`, a `python -c` literal or a
 `python3 - <<EOF` body beside `open(` or `write_`, are refused, as is removing a list file
-(`rm`, `unlink`, `git rm`, `git checkout --`, `git restore`, `mv` from it). A target with `$`,
+(`rm`, `unlink`, `git rm`, `git checkout --`, `git restore`, `mv` from it). Both readings
+expand an unquoted comma brace list and a sequence in a word as bash does, nested forms too,
+and judge each word it gives (`rm -rf {.git,}` and `rm -rf .gi{t..t}` remove `.git`,
+`tee CLAUDE.m{d,}` writes `CLAUDE.md`): a sequence of numbers or single letters, either order,
+a step (bash 4's; `/bin/bash` 3.2 leaves it as it is) and a padded number giving both spellings.
+A quoted or backslashed brace stays as it is; a quoted or backslashed end of a sequence is still
+read as one, which only adds targets. A line whose forms would give past 4,096 words is refused
+unread where any list is in force at the call's folder, with a reason that says so, and is held
+by the outcome where none is. A write's or a removal's target that holds a pair with `..` that is
+no sequence (`{d..ee}`) is refused where a list is in force, with its own reason. A target with `$`,
 a backquote or a glob, and a line `shlex` cannot split, pass, and the gate holds its rule by
 the outcome (gc1): before such a line it reads each file a list in force in the call's folder
 names by a plain path, and those lists, into `sessions/<sid>/guard-open/<tool_use_id>.json`
@@ -169,8 +214,8 @@ and a `case` pattern's, is no subshell's edge), and `popd` returns to its `pushd
 passes the same way. A path matches by its absolute
 and its real spelling, in any case where the volume folds case.
 
-A second, loose reading (g6) reads the same line blind to quotes, comments and heredocs, split at
-every `;`, `&`, `|`, newline, paren, brace and backquote: a redirect's word and the targets of
+A second, loose reading (g6) reads the same line blind to quotes, comments and heredocs (its
+brace lists expanded first, a list in a quoted span left), split at every `;`, `&`, `|`, newline, paren, brace and backquote: a redirect's word and the targets of
 the commands above. A target of it the first reading did not resolve to the same path is tried
 in the call's folder, in the folder a plain line's `cd` moved to, and in each folder the first
 reading stood in; a gated one is refused with its own reason, which says the line was not read
@@ -178,16 +223,26 @@ with confidence, and its `guard.jsonl` line says `the loose reading`. So a line 
 reading cannot split, or a `cd "$T"` it cannot resolve, no longer passes when its target is
 gated where the call runs; and a line that only carries a write's text as data (a heredoc into a
 script, a quoted example, a commit message) is refused: keep the text in a file and name the file.
+What neither reading sees passes, the creation of a listed folder's `.git` entry included: a
+script file's own writes, a `python -c` or other interpreter's code that builds the path, a
+command neither knows writes (`dd`, `truncate`, `git worktree add` or `git submodule add` onto
+such a folder; `rsync -a src/ suite/`, and `tar -C src -cf - .git | tar -C suite -xf -`, which
+put a source's `.git` in a listed folder and take the folder lists below it out of force), and a
+name in a variable. These are open classes: the gate does not refuse them, and the outcome (gc1)
+holds only the files a list names.
 
 The lane's write: `agentik session gates write <file> --from <draft> --preview` prints the diff,
 the byte change and a hash and writes nothing; `--expect <hash>` writes the draft atomically,
 keeping the file's mode, and refuses a file or draft changed since, a changed line of a
-generated block, a `.json` draft that does not parse, and an ungated target. On a folder's
-list it also refuses a draft holding a line that would match nothing there (a line starting
-with `/` or `~`, or holding `..`); a checkout's list keeps the lane as it was.
+generated block, a `.json` draft that does not parse, an ungated target, and a list draft
+longer than 64 KiB. On a folder's list it also refuses a draft holding a line that would match
+nothing there (a line starting with `/` or `~`, or holding `..`). A draft gated only by a list
+past the cap is no gated draft, so the lane can bring that list to the cap or under.
 
-It has no knob: no profile key, session setting or variable opens a path. It fails open: an
-error lets the call through and writes an `open` line to the session's `guard.jsonl` (0600,
+It has no knob: no profile key, session setting or variable opens a path. It fails open, but
+for a list past the cap, a line past the brace bound and a target holding a brace form it
+cannot expand where a list is in force, which fail
+closed as above: an error lets the call through and writes an `open` line to the session's `guard.jsonl` (0600,
 64 KiB at most), the only `open` line it writes; each refusal and each `changed` line is logged
 there too, a helper's by its `agent_id`. It spawns no process and reads no launch line. The
 doctor's `guard` row, after the `instructions` rows, says it is on, how many lines are gated

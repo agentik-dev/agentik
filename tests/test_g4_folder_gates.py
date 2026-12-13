@@ -142,6 +142,12 @@ def test_4_a_list_inside_a_checkout_is_no_folder_list(fb):
     fx = fb.member / "tests" / "fx"
     (fx / ".claude").mkdir(parents=True)
     (fx / ".claude" / "edit-gates").write_text("CLAUDE.md\n")
+    # eg1 R8: a checkout with no list of its own takes no folder list out of force, so the
+    # fixture's list gates while the member has none; the member's own list governs it
+    assert _denied(fb, fx / "CLAUDE.md")
+    assert _denied(fb, fx / ".claude" / "edit-gates")
+    (fb.member / ".claude").mkdir(exist_ok=True)
+    (fb.member / ".claude" / "edit-gates").write_text("none.md\n")
     assert not _denied(fb, fx / "CLAUDE.md")
     assert not _denied(fb, fx / ".claude" / "edit-gates")
     assert instructionguard.check(_bash("rm -rf tests/fx/.claude", fb.member), fb.env) == {}
