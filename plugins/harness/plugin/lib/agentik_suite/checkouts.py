@@ -24,13 +24,15 @@ def state_sources_path(env):
 
 def _is_git_checkout(path):
     """A clone's top (it holds its own `.git`), or a component's folder that the `components.tsv`
-    at its work tree's top lists. A plain folder inside an outer repo is neither."""
+    at its work tree's top lists. A plain folder inside an outer repo is neither. The work tree
+    is sought from the path as spelled and from the path with its links resolved, so a listed
+    component that is a link, and a link to a listed component, are both found."""
     if not (isinstance(path, str) and bool(path) and os.path.isdir(path)):
         return False
     if os.path.exists(os.path.join(path, ".git")):
         return True
-    top = find_git_top(path)
-    return top is not None and any(folder and _same_folder(folder, path) for _, folder in _components(top))
+    tops = {find_git_top(path), find_git_top(os.path.realpath(path))} - {None}
+    return any(folder and _same_folder(folder, path) for top in tops for _, folder in _components(top))
 
 
 def _same_folder(a, b):
@@ -75,8 +77,9 @@ def _component_folder(top, names):
 
 def repo_key(path):
     """The identity of the git work tree holding `path` (its top folder's device and inode), so
-    two tools of one repo, however their paths are spelled, are known as one; None outside git."""
-    top = find_git_top(path) if isinstance(path, str) and path else None
+    two tools of one repo, however their paths are spelled, are known as one; None outside git.
+    The path's links are resolved first: a folder's repo is the repo git acts on there."""
+    top = find_git_top(os.path.realpath(path)) if isinstance(path, str) and path else None
     if top is None:
         return None
     try:
