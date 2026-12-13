@@ -9,6 +9,7 @@ import subprocess
 import pytest
 
 from claude_session import hooks, resolver
+from claude_session.yamlsubset import load
 from test_ak5_plug import S, SHIPPED, _env, repo_file, user_file
 
 SID = "ss3-sess-0000-1111"
@@ -166,7 +167,25 @@ def test_the_resolved_file_holds_no_ledger_section(box):
     doc = json.loads((sdir / "resolved.json").read_text())
     assert KEY not in doc and KEY not in doc["session"], list(doc)
     assert KEY not in resolver.SECTIONS and KEY not in resolver.DEPENDENT
-    assert KEY not in open(SHIPPED).read()
+    text = open(SHIPPED).read()
+    assert _section_keys(load(text)) == []
+    added = text.replace("\ndefaults:\n", f"\ndefaults:\n  {KEY}: {{dir: ledgers}}\n", 1)
+    assert _section_keys(load(added)) == [f"defaults.{KEY}"]
+
+
+def _section_keys(doc, at=""):
+    """Each key named KEY in the parsed file, at any depth. The subject is a section; the word
+    may stand in a value, as the `service` allowlist's `agentik decisions` entries do
+    (rs2-service-profile)."""
+    out = []
+    if isinstance(doc, dict):
+        for k, v in doc.items():
+            out += [at + k] if k == KEY else []
+            out += _section_keys(v, f"{at}{k}.")
+    elif isinstance(doc, list):
+        for v in doc:
+            out += _section_keys(v, at)
+    return out
 
 
 PIN_EXITS = {"profile": 0, "rules": 0, "status": 0, "doctor --json": 1,
