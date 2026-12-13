@@ -134,6 +134,27 @@ def git_top(cwd):
     return top if code == 0 and top else None
 
 
+def marked_top(cwd, marker, top):
+    """The folder of the repo the tool serves from `cwd`, given `top`, its git top
+    (`git_top(cwd)`): the nearest ancestor of `cwd` holding the file `marker`, stopping at
+    the git top, else the git top; None when `top` is None. A repo with several components
+    keeps one marker per component (design/57, R2); a repo with one at its top reads that
+    one, as before."""
+    if not top:
+        return None
+    here = os.path.realpath(cwd)
+    rel = os.path.relpath(here, os.path.realpath(top))
+    if rel == os.curdir or rel == os.pardir or rel.startswith(os.pardir + os.sep):
+        return top
+    while True:
+        if os.path.isfile(os.path.join(here, marker)):
+            return here
+        up = os.path.dirname(here)
+        if up == here or os.path.relpath(up, os.path.realpath(top)) == os.curdir:
+            return top
+        here = up
+
+
 # rr4 (hq design/28 §3 items 12, 18): where a repo's records are, from commons' one resolver,
 # `agentik_records`, beside this package in lib/. Each folder is resolved once a call: `main`
 # empties the cache, so a test's second call reads the key again.

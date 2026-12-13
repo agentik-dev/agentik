@@ -20,7 +20,7 @@ import os
 import re
 
 from . import answer, common, ledger, questions
-from .common import Refusal, git_top, records_of, records_prime, records_repo
+from .common import Refusal, git_top, marked_top, records_of, records_prime, records_repo
 from .common import _shown as shown
 
 __all__ = ["cmd_questions", "read_repo", "SCHEMA"]
@@ -222,7 +222,7 @@ def cmd_questions(args, out, err):
         names = list(getattr(args, "repos", None) or [])
         if not names:
             here = os.getcwd()
-            names = [git_top(here) or here]
+            names = [marked_top(here, ledger.NAME, git_top(here)) or here]
         repos, skipped = read_all(names)
     except Refusal as exc:
         if not as_json:

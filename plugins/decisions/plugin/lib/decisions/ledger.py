@@ -29,7 +29,7 @@ import os
 import re
 import shlex
 
-from .common import VERSION, Refusal, git_top, read_text, records_of
+from .common import VERSION, Refusal, git_top, marked_top, read_text, records_of
 from . import questions
 
 __all__ = ["Entry", "Area", "Ledger", "parse", "load", "locate", "where", "in_the_way", "display",
@@ -637,8 +637,9 @@ def parse(text, path=NAME):
 
 
 def where(ledger=None, cwd=None):
-    """The ledger's place, there or not: `ledger` when named, else DECISIONS.md at the git
-    top of `cwd`; outside a git work tree with none named, a refusal."""
+    """The ledger's place, there or not: `ledger` when named, else the nearest DECISIONS.md
+    from `cwd` up to the git top, else the git top's (design/57, R2); outside a git work
+    tree with none named, a refusal."""
     cwd = os.getcwd() if cwd is None else cwd
     if ledger:
         seps = tuple(filter(None, (os.sep, os.altsep)))
@@ -664,7 +665,7 @@ def where(ledger=None, cwd=None):
             raise Refusal("no ledger: --ledger %s names a folder; name the ledger's file, as %s"
                           % (shlex.quote(ledger), shlex.quote(ledger + NAME)))
         return full
-    top = git_top(cwd)
+    top = marked_top(cwd, NAME, git_top(cwd))
     if not top:
         raise Refusal("no ledger: %s is outside a git work tree; name one with --ledger" % cwd)
     return os.path.join(top, NAME)
