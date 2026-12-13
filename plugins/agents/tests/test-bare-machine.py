@@ -45,7 +45,7 @@ class BareMachine(unittest.TestCase):
     def setUpClass(cls):
         cls.t = os.path.realpath(tempfile.mkdtemp(prefix="agents-bare-"))
         cls.addClassCleanup(shutil.rmtree, cls.t, True)
-        cls.version = json.loads(git("show", "HEAD:plugin/.claude-plugin/plugin.json"))["version"]
+        cls.version = json.loads(git("show", "HEAD:./plugin/.claude-plugin/plugin.json"))["version"]
         cls.plugin = os.path.join(cls.t, ".claude", "plugins", "cache", "agentik", "agents",
                                   cls.version)
         os.makedirs(cls.plugin)
