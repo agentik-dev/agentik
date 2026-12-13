@@ -24,7 +24,9 @@ hygiene:
 	$(PY) scripts/root-hygiene
 
 # The repo's own commits of a range, RANGE=<a>..<b>: what gate land and gate publish run on a span.
-# An ancestor of a commit import.lock pins was scanned in its source and is not scanned again.
+# Each own commit whole: its root paths under the root .hygiene-allow, a component's paths from
+# that component's folder under its own, and a merge's own content. An ancestor of a commit
+# import.lock pins was scanned in its source and is not scanned again.
 hygiene-range:
 	@[ -n "$(RANGE)" ] || { echo "hygiene-range: RANGE=<a>..<b> names the span"; exit 2; }
 	$(PY) scripts/root-hygiene --require-private --range "$(RANGE)"

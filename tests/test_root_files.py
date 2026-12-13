@@ -1,5 +1,5 @@
-"""Tests of the root's own files that tools read at the git top (row mr3b-root, R2 and R3): the
-session config and the two workflows. No test runs a workflow."""
+"""Tests of the root's own files that tools read at the git top: the session config and the two
+workflows. No test runs a workflow."""
 
 import re
 import unittest
