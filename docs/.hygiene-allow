@@ -1,0 +1,19 @@
+# agentik-commons hygiene exceptions: `<path-glob>: <group>`, `*` inside one segment.
+# This repo is research about the agentik tools, so it names them throughout.
+*: sibling
+*/*: sibling
+*/*/*: sibling
+*/*/*/*: sibling
+LICENSE: person          # the copyright line names the owner, as in every agentik-dev repo
+scripts/check: home      # the check's own home-path pattern
+# Published authors (Wise and Sternadori; Liu et al.) who share the owner's first name.
+docs/field/telling-people.md: person
+docs/sources.md: person
+research/sources/liu-lost-in-the-middle.md: person
+research/sources/wise-sternadori-inverted-pyramid.md: person
+
+# Published authors whose first name is on the private list, in the sources data (Liu et al.; Wise and Sternadori), as on the pages above.
+docs/assets/data/sources.json: person
+
+# The fix-prompt audit cites the agents repo's bin/ files by their current names as evidence.
+research/prompts/AUDIT-2026-10-16.md: renamed
