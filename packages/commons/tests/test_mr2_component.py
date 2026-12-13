@@ -3,6 +3,7 @@ as it does run at a repo's top (design/57 section 2, rulings R2 and R3). Every r
 temp dir with git config isolated; nothing reads the network or the live home."""
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -291,3 +292,66 @@ class LocalMarketplaceOnComponents(unittest.TestCase):
                           for p in published["plugins"]})
         code, said, err = run([SCRIPTS / "marketplace-check", "--local", out], repo.top)
         self.assertEqual((code, err), (0, ""), said)
+
+
+def blind_to_case(folder):
+    """True where the file system holding `folder` finds a name typed in another letter case:
+    probed in the folder itself, never read from the platform's name."""
+    probe = Path(folder, "Case.Probe")
+    probe.mkdir()
+    try:
+        return os.path.isdir(str(Path(folder, "case.probe")))
+    finally:
+        probe.rmdir()
+
+
+def other_case(path, top):
+    """`path` with the letters of each name below `top` in the other case."""
+    return Path(top, str(Path(path).relative_to(top)).swapcase())
+
+
+class SyncKnowsCommonsByIdentity(unittest.TestCase):
+    """Fix 1 (review 1 F1): sync knows commons' own folder by the folder's identity, never by its
+    path's text. Commons typed in another letter case, reached through a link, or commons of
+    another checkout of the repo is refused with exit 2 and nothing written, under --check too;
+    a component the repo lists is still taken."""
+
+    def setUp(self):
+        self.mono = Repo(self, "packages/commons")
+        shutil.copytree(str(ROOT), str(self.mono.dir), dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("__pycache__", ".git"))
+        self.mono.write("components.tsv", "# name\tprefix\tsource\ncommons\tpackages/commons\tagentik-commons\n"
+                        "x\tplugins/x\tagentik-x\n", top=True)
+        self.mono.write("plugins/x/" + MANIFEST, json.dumps({"name": "x", "version": "1.0.0"}) + "\n", top=True)
+        (self.mono.top / "plugins" / "x" / "plugin" / "lib").mkdir()
+        self.mono.commit()
+        self.other = self.mono.top.parent / "another checkout"
+        subprocess.run(["git", "clone", "-q", str(self.mono.top), str(self.other)], env=ENV, check=True,
+                       capture_output=True)
+        self.sync = self.mono.dir / "scripts" / "sync"
+
+    def clean(self, top):
+        return subprocess.run(["git", "-C", str(top), "status", "--porcelain", "--untracked-files=all"],
+                              capture_output=True, text=True, env=ENV, check=True).stdout
+
+    def refused(self, target):
+        for args in (("--check", target), (target,)):
+            self.assertEqual(run([self.sync, *args], self.mono.top)[:2], (2, ""), args)
+        self.assertEqual((self.clean(self.mono.top), self.clean(self.other)), ("", ""))
+
+    def test_a_listed_component_is_still_taken(self):
+        self.assertEqual(run([self.sync, "--check", "plugins/x"], self.mono.top)[0], 1)
+
+    def test_commons_in_another_letter_case(self):
+        if not blind_to_case(self.mono.top.parent):
+            self.skipTest("the temporary folder's file system tells letter cases apart")
+        self.refused(other_case(self.mono.dir, self.mono.top))
+
+    def test_commons_through_a_link(self):
+        link = self.mono.top.parent / "link"
+        link.symlink_to(self.mono.dir)
+        self.refused(link)
+
+    def test_commons_of_another_checkout(self):
+        self.refused(self.other / "packages" / "commons")
+
