@@ -6,14 +6,18 @@ refuses, in the tree and in a range, a rule that sets `working-tree-encoding`, `
 a2); `merge=union`, which the tree's own attribute files set, stays green. scripts/root-gates
 --check is red where the list on disk is not strict UTF-8 without a byte-order mark, or, in a
 clean worktree, differs from HEAD's blob. Where the repository's own `info/attributes` holds a
-line that is neither blank nor a comment, both scripts are exit 2 before any scan (hq R34)."""
+line that is neither blank nor a comment, both scripts are exit 2 before any scan (hq R34). An
+attribute is read from the index alone, never from an untracked `.gitattributes`, and never from
+the system attributes file (hq R40)."""
 
+import os
 import subprocess
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from test_import import PY, git
-from test_root_gates import GatesBase, instructionguard
+from test_import import ENV, PY, git
+from test_root_gates import GATES, GatesBase, instructionguard, logged_overrides, root_gates
 import test_root_hygiene as th
 from test_root_hygiene import LIST, RootHygieneBase, commit
 
@@ -365,6 +369,177 @@ class InfoAttributesGatesTest(GatesBase):
             out = self.run_gates(*args)
             self.assertEqual((out.returncode, out.stdout), (was.returncode, was.stdout), args)
         self.assertEqual((self.repo / LIST).read_bytes(), self.before)
+
+
+class CommitAttributesTest(GatesBase):
+    """hq R40 (the probe of review 8's N5, its cases d1a to d1e): no decision about an attribute
+    reads a `.gitattributes` the index does not hold. A commit sets `text` or `eol` on a list; an
+    untracked `.gitattributes` beside it unsets it, ignored by a `.gitignore` of the commit, or in
+    d1d by the global excludes file alone (set here through XDG_CONFIG_HOME), so the status prints
+    nothing. The generator, --check, the tree scan and the range then give in that linked worktree
+    the exits of a clean clone of the same commit. Before R40 --check and the tree scan exit 0 in
+    the worktree and 1 in the clone."""
+
+    RUNS = (("generator", GATES, ()), ("--check", GATES, ("--check",)),
+            ("tree scan", th.ROOT_HYGIENE, ("--require-private",)),
+            ("range", th.ROOT_HYGIENE, ("--require-private", "--range", "main..HEAD")))
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = Path(self._tmp.name).resolve()
+        self.xdg = self.tmp / "xdg"
+        (self.xdg / "git").mkdir(parents=True)
+        private = self.tmp / "private.tsv"
+        private.write_text("person\t%s\nsibling\t%s\n" % (th.TERM, th.SIB))
+        self.env = dict(ENV, XDG_CONFIG_HOME=str(self.xdg), AGENTIK_HYGIENE_PRIVATE=str(private))
+        (self.repo / "README.md").write_text("readme\n")
+        # the list's ledger lines are words of the scan's sibling group: allowed, so the tree
+        # scan's exit is the attributes' alone
+        (self.repo / ".hygiene-allow").write_text(LIST + ": sibling\n")
+        self.stage()
+        out = self.run_gates()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.commit_all()
+
+    def git(self, cwd, *args):
+        out = subprocess.run(["git", *args], cwd=str(cwd), env=self.env, check=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return out.stdout.strip()
+
+    def write(self, root, files):
+        for name, text in files.items():
+            f = root / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+
+    def two_trees(self, tracked, untracked):
+        """side: tracked committed with its list; a linked worktree of side holding untracked,
+        and a clean clone of side holding none."""
+        git(self.repo, "checkout", "-q", "-b", "side")
+        self.write(self.repo, tracked)
+        git(self.repo, "add", "-f", "--", *tracked)
+        out = self.run_gates()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        git(self.repo, "add", "-f", "--", LIST)
+        git(self.repo, "commit", "-q", "-m", "the case's tracked files")
+        git(self.repo, "checkout", "-q", "main")
+        wt = self.tmp / "a" / "wt"
+        git(self.repo, "worktree", "add", "-q", "--detach", str(wt), "side")
+        self.write(wt, untracked)
+        clone = self.tmp / "b" / "clone"
+        git(self.tmp, "clone", "-q", "-b", "side", "--", str(self.repo), str(clone))
+        git(clone, "branch", "-q", "main", "origin/main")
+        self.assertTrue((wt / ".git").is_file())
+        return [("linked worktree", wt), ("clone", clone)]
+
+    def codes(self, tree, ignored=()):
+        """The four exits in tree, with no status line before or after; each of ignored shows
+        only as ignored."""
+        status = ("status", "--porcelain", "--untracked-files=all")
+        self.assertEqual(self.git(tree, *status), "", tree)
+        shown = self.git(tree, *status, "--ignored").splitlines()
+        for name in ignored:
+            self.assertIn("!! " + name, shown, tree)
+        got = {}
+        for what, script, args in self.RUNS:
+            out = subprocess.run([PY, str(script), *args], cwd=str(tree), env=self.env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            got[what] = (out.returncode, out.stdout + out.stderr)
+        self.assertEqual(self.git(tree, *status), "", tree)
+        return got
+
+    def same_as_the_clone(self, tracked, untracked, expected):
+        trees = self.two_trees(tracked, untracked)
+        got = {where: self.codes(tree, untracked if where == "linked worktree" else ())
+               for where, tree in trees}
+        for where, runs in got.items():
+            for what, code in expected.items():
+                self.assertEqual(runs[what][0], code, (where, what, runs[what][1]))
+        return got
+
+    REFUSED = {"generator": 0, "--check": 1, "tree scan": 1, "range": 1}
+
+    def test_d1a_an_ignored_file_beside_the_list_unsets_text(self):
+        self.same_as_the_clone({".gitattributes": LIST + " text\n",
+                                ".claude/.gitignore": ".gitattributes\n"},
+                               {".claude/.gitattributes": "edit-gates -text\n"}, self.REFUSED)
+
+    def test_d1b_an_ignored_file_in_a_component_unspecifies_eol(self):
+        self.same_as_the_clone({".gitattributes": "plugins/alpha/.claude/edit-gates eol=lf\n",
+                                ".gitignore": "/plugins/alpha/.gitattributes\n"},
+                               {"plugins/alpha/.gitattributes": ".claude/edit-gates !eol\n"},
+                               self.REFUSED)
+
+    def test_d1c_an_ignored_file_in_the_lists_own_folder(self):
+        self.same_as_the_clone({".gitattributes": "plugins/*/.claude/edit-gates text\n",
+                                ".gitignore": "/plugins/alpha/.claude/*\n"
+                                              "!/plugins/alpha/.claude/edit-gates\n"},
+                               {"plugins/alpha/.claude/.gitattributes": "edit-gates -text\n"},
+                               self.REFUSED)
+
+    def test_d1d_ignored_by_the_global_excludes_file_alone(self):
+        (self.xdg / "git" / "ignore").write_text(".gitattributes\n")
+        self.same_as_the_clone({".gitattributes": LIST + " text\n"},
+                               {".claude/.gitattributes": "edit-gates -text\n"}, self.REFUSED)
+
+    def test_d1e_a_macro_unset_by_an_ignored_file(self):
+        self.same_as_the_clone({".gitattributes": "[attr]listy text eol=lf\n%s listy\n" % LIST,
+                                ".claude/.gitignore": ".gitattributes\n"},
+                               {".claude/.gitattributes": "edit-gates -text -eol\n"},
+                               self.REFUSED)
+
+    def test_an_ignored_file_that_sets_ident_changes_no_exit(self):
+        """The other direction: the ignored file is not in the commit, so it sets nothing."""
+        self.same_as_the_clone({".claude/.gitignore": ".gitattributes\n"},
+                               {".claude/.gitattributes": "edit-gates ident\n"},
+                               {"generator": 0, "--check": 0, "tree scan": 0, "range": 0})
+
+    def test_a_tracked_file_that_sets_ident_is_refused_as_before(self):
+        got = self.same_as_the_clone({".gitattributes": LIST + " ident\n"}, {}, self.REFUSED)
+        for where, runs in got.items():
+            self.assertIn("git check-attr reads ident=set", runs["--check"][1], where)
+            self.assertIn("%s  edit-gates  git check-attr reads ident=set" % LIST,
+                          runs["tree scan"][1], where)
+
+
+class AttrNoSystemTest(GatesBase):
+    """hq R40: GIT_ATTR_NOSYSTEM unset in the caller's environment, both scripts run every git
+    call with it set, so the system attributes file is not read: in the environment each script
+    builds, and in each call a logging git sees."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp_root = self._tmp.name
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+
+    def test_root_gates_builds_it(self):
+        rg = root_gates()
+        self.assertEqual(rg.git_env({"PATH": os.defpath}).get("GIT_ATTR_NOSYSTEM"), "1")
+        self.assertEqual(rg.git_env({"GIT_ATTR_NOSYSTEM": "0"}).get("GIT_ATTR_NOSYSTEM"), "1")
+        with mock.patch.dict(os.environ), mock.patch.object(rg.importlock, "git"):
+            os.environ.pop("GIT_ATTR_NOSYSTEM", None)
+            rg.isolate()
+            self.assertEqual(os.environ.get("GIT_ATTR_NOSYSTEM"), "1")
+
+    def test_root_hygiene_builds_it(self):
+        rh = th.root_hygiene()
+        self.assertEqual(rh.scrub({"PATH": os.defpath}).get("GIT_ATTR_NOSYSTEM"), "1")
+        self.assertEqual(rh.SCRATCH_ENV.get("GIT_ATTR_NOSYSTEM"), "1")
+        self.assertEqual(rh.gates().git_env({}).get("GIT_ATTR_NOSYSTEM"), "1")
+
+    def test_every_git_call_sees_it(self):
+        self.assertNotIn("GIT_ATTR_NOSYSTEM", ENV)
+        for what, script, args in (("--check", GATES, ("--check",)),
+                                   ("the generator", GATES, ()),
+                                   ("the tree scan", th.ROOT_HYGIENE, ("--require-private",))):
+            with self.subTest(what=what):
+                (Path(self.tmp_root) / "override-git" / "log").unlink(missing_ok=True)
+                calls = logged_overrides(self, lambda extra: subprocess.run(
+                    [PY, str(script), *args], cwd=str(self.repo), env=dict(ENV, **extra),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+                self.assertTrue(calls, what)
+                self.assertEqual([c for c in calls if "GIT_ATTR_NOSYSTEM" not in c], [], what)
 
 
 if __name__ == "__main__":

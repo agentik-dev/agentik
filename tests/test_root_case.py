@@ -4,9 +4,11 @@ scripts/root-hygiene, in a range and in the tree, and scripts/root-gates --check
 holding two paths equal after str.casefold(), and any spelling of `.claude/edit-gates` that is
 not lowercase; the range screen reads a list's first parent by casefold() when it computes what
 a commit removed. Each tree is built in the index with `git update-index --cacheinfo`, so the
-tests run on a volume that folds case as on one that does not."""
+tests run on a volume that folds case as on one that does not. Two paths are compared as the
+volume compares them, Unicode normalization (NFD) and then casefold() (hq R40)."""
 
 import subprocess
+import unicodedata
 import unittest
 
 import test_root_hygiene as th
@@ -16,10 +18,18 @@ from test_root_hygiene import LIST, RootHygieneBase, commit, root_hygiene
 
 
 def put(repo, path, text):
-    """Stage text at path through the index alone, never the disk."""
+    """Stage text at path through the index alone, never the disk; the path as written, in its
+    own normalization form (git's precomposition of arguments off)."""
     blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=str(repo), env=ENV,
                           input=text, stdout=subprocess.PIPE, text=True, check=True).stdout
-    git(repo, "update-index", "--add", "--cacheinfo", "100644,%s,%s" % (blob.strip(), path))
+    git(repo, "-c", "core.precomposeunicode=false", "update-index", "--add", "--cacheinfo",
+        "100644,%s,%s" % (blob.strip(), path))
+
+
+# hq R40: one name in two Unicode normalization forms, which a volume that folds names (this
+# Mac's) holds as one file
+NFC = "notes/café.md"
+NFD = unicodedata.normalize("NFD", NFC)
 
 
 def commit_index(repo, message):
@@ -76,6 +86,21 @@ class CaseRangeTest(RootHygieneBase):
         self.assertIn("%s  plugins/one/.Claude/edit-gates  edit-gates  spells" % sha[:12],
                       out.stdout)
 
+    def test_two_paths_in_two_normalization_forms_are_red(self):
+        """hq R40: R22's fold is the volume's, NFD then casefold(), in the range and the tree."""
+        put(self.mono, NFC, "one\n")
+        put(self.mono, NFD, "two\n")
+        sha = commit_index(self.mono, "two normalization forms")
+        names = git(self.mono, "ls-tree", "-r", "-z", "--name-only", "HEAD").split("\0")
+        self.assertIn(NFC, names)
+        self.assertIn(NFD, names)
+        for out, lead in ((self.screen(), sha[:12] + "  "),
+                          (self.run_hygiene("--require-private"), "")):
+            self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+            for name, other in ((NFC, NFD), (NFD, NFC)):
+                self.assertIn("%s%s  edit-gates  differs from %r by case alone"
+                              % (lead, name, other), out.stdout)
+
     def test_the_tree_scan_is_red(self):
         put(self.mono, "notes/Plan.md", "one\n")
         put(self.mono, "notes/PLAN.md", "two\n")
@@ -115,6 +140,14 @@ class CaseCheckTest(GatesBase):
         put(self.repo, "packages/beta/.claude/Edit-Gates", "CLAUDE.md\n")
         commit_index(self.repo, "an own list in another spelling")
         self.assert_refused("packages/beta/.claude/Edit-Gates")
+
+    def test_two_paths_in_two_normalization_forms(self):
+        """hq R40: R22's fold is the volume's, NFD then casefold()."""
+        put(self.repo, "packages/beta/" + NFC, "one\n")
+        put(self.repo, "packages/beta/" + NFD, "two\n")
+        commit_index(self.repo, "two normalization forms")
+        self.assert_refused("packages/beta/" + NFD)
+        self.assert_refused("packages/beta/" + NFC)
 
 
 if __name__ == "__main__":
