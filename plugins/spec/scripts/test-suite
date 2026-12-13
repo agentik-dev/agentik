@@ -1,0 +1,238 @@
+#!/usr/bin/python3
+"""test-suite: the whole suite under each interpreter, its modules spread over processes.
+
+Usage: test-suite [--jobs N] [--alone MODULE]... [--times] [-s START] [-t TOP] -- PYTHON...
+
+Each test module that `unittest discover -s START -t TOP` finds (START/test*.py, and the same
+in each package below it) runs once under each PYTHON, as `PYTHON -m unittest <module>` from
+TOP in a process of its own, at most N processes at a time (default: TEST_JOBS, else the
+cores). A module never runs under two interpreters at once. A module named by --alone (one
+that asserts on elapsed time) runs after every other module has ended, with no other process
+of the suite running, under each PYTHON in turn. Before the modules, each PYTHON
+counts what discover finds; an interpreter whose modules ran a different number of tests is
+red, so no module is left out; the alone modules count with the rest.
+
+Output: a module that fails prints its whole output under
+`test: FAILED under <PYTHON>: <module> (exit <code>)` when it ends; then one line per
+interpreter, `test: <PYTHON>: Ran <n> of <n> discovered tests in <s> s over <m> modules:
+OK (skipped=<k>)` or `FAILED (...)`, and one line per failing test,
+`test: FAILED under <PYTHON>: FAIL: <test> (<id>)`. --times adds each module's seconds.
+
+Exits: 0 when every module passed under every PYTHON and the counts agree, 1 otherwise,
+2 on a usage error.
+"""
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+RAN = re.compile(r"^Ran (\d+) tests? in [\d.]+s$", re.M)
+STATUS = re.compile(r"^(OK|FAILED|NO TESTS RAN)(?: \((.*)\))?$", re.M)
+SKIPPED = re.compile(r"\bskipped=(\d+)")
+FAILURE = re.compile(r"^(FAIL|ERROR|UNEXPECTED SUCCESS): (.+)$", re.M)
+COUNT = ("import sys, unittest; print(unittest.defaultTestLoader.discover("
+         "sys.argv[1], top_level_dir=sys.argv[2]).countTestCases())")
+
+
+def usage(message):
+    sys.stderr.write("test-suite: %s\n" % message)
+    sys.exit(2)
+
+
+def parse(argv):
+    jobs = os.environ.get("TEST_JOBS") or str(os.cpu_count() or 2)
+    start, top, times, alone = "tests", ".", False, []
+    i = 0
+    while i < len(argv) and argv[i] != "--":
+        arg = argv[i]
+        if arg in ("--jobs", "--alone", "-s", "-t") and i + 1 < len(argv):
+            value = argv[i + 1]
+            if arg == "--alone":
+                if value not in alone:
+                    alone.append(value)
+            elif arg == "--jobs":
+                jobs = value
+            elif arg == "-s":
+                start = value
+            else:
+                top = value
+            i += 2
+        elif arg == "--times":
+            times, i = True, i + 1
+        else:
+            usage("unknown argument %r" % arg)
+    pythons = argv[i + 1:]
+    if not pythons:
+        usage("name at least one interpreter after --")
+    if not jobs.isdigit() or int(jobs) < 1:
+        usage("--jobs takes a whole number above 0, not %r" % jobs)
+    return int(jobs), start, top, times, alone, pythons
+
+
+def modules(start, top):
+    """The modules discover finds: test*.py in START and in each package below it."""
+    found = []
+    for here, dirs, files in os.walk(start):
+        if here != start and not os.path.isfile(os.path.join(here, "__init__.py")):
+            dirs[:] = []
+            continue
+        dirs.sort()
+        for name in sorted(files):
+            if name.startswith("test") and name.endswith(".py"):
+                path = os.path.join(here, name)
+                rel = os.path.relpath(path, top)[:-3]
+                found.append((os.path.getsize(path), rel.replace(os.sep, ".")))
+    # The largest first, so the long modules do not start last.
+    return [name for _, name in sorted(found, key=lambda pair: (-pair[0], pair[1]))]
+
+
+class Task(object):
+    def __init__(self, python, module):
+        self.python, self.module = python, module
+        self.proc = self.out = None
+        self.started = self.took = 0.0
+        self.code = None
+        self.text = ""
+
+    def start(self, start, top):
+        self.out = tempfile.TemporaryFile()
+        if self.module is None:
+            argv = [self.python, "-c", COUNT, start, top]
+        else:
+            argv = [self.python, "-m", "unittest", self.module]
+        self.started = time.monotonic()
+        self.proc = subprocess.Popen(argv, cwd=top, stdin=subprocess.DEVNULL, stdout=self.out,
+                                     stderr=subprocess.STDOUT)
+
+    def done(self):
+        code = self.proc.poll()
+        if code is None:
+            return False
+        self.took = time.monotonic() - self.started
+        self.code = code
+        self.out.seek(0)
+        self.text = self.out.read().decode("utf-8", "replace")
+        self.out.close()
+        return True
+
+
+def run(jobs, start, top, tasks):
+    pending, running, finished = list(tasks), [], []
+    try:
+        while pending or running:
+            busy = set(t.module for t in running if t.module is not None)
+            while len(running) < jobs:
+                pick = next((t for t in pending if t.module is None or t.module not in busy),
+                            None)
+                if pick is None:
+                    break
+                pending.remove(pick)
+                pick.start(start, top)
+                running.append(pick)
+                if pick.module is not None:
+                    busy.add(pick.module)
+            for task in list(running):
+                if task.done():
+                    running.remove(task)
+                    finished.append(task)
+                    report(task)
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        for task in running:
+            task.proc.terminate()
+        raise
+    return finished
+
+
+def ran(task):
+    """(tests run, tests skipped, passed) from one module's output."""
+    counts = RAN.findall(task.text)
+    status = STATUS.findall(task.text)
+    if not counts or not status:
+        return 0, 0, False
+    word, detail = status[-1]
+    skipped = SKIPPED.search(detail or "")
+    n = int(counts[-1])
+    # 3.12 exits 5 for a module that ran no test; 3.9 exits 0. Both read as zero tests.
+    passed = (task.code == 0 and word == "OK") or (task.code == 5 and n == 0)
+    return n, int(skipped.group(1)) if skipped else 0, passed
+
+
+def report(task):
+    if task.module is None:
+        if task.code != 0:
+            sys.stdout.write("test: FAILED under %s: the count of discovered tests (exit %d)\n%s"
+                             % (task.python, task.code, task.text))
+            sys.stdout.flush()
+        return
+    if not ran(task)[2]:
+        sys.stdout.write("test: FAILED under %s: %s (exit %d)\n%s\n"
+                         % (task.python, task.module, task.code, task.text.rstrip("\n")))
+        sys.stdout.flush()
+
+
+def main(argv):
+    jobs, start, top, times, alone, pythons = parse(argv)
+    if not os.path.isdir(start):
+        usage("no folder %r" % start)
+    names = modules(start, top)
+    if not names:
+        usage("no test module under %r" % start)
+    unknown = [m for m in alone if m not in names]
+    if unknown:
+        usage("--alone names no discovered module: %s" % ", ".join(unknown))
+    # Each interpreter's count first, then the modules interleaved by interpreter; then each
+    # alone module under each interpreter in turn, one process at a time.
+    tasks = [Task(p, None) for p in pythons] + [Task(p, m) for m in names if m not in alone
+                                                 for p in pythons]
+    began = time.monotonic()
+    finished = run(jobs, start, top, tasks)
+    finished += run(1, start, top, [Task(p, m) for m in alone for p in pythons])
+    wall = time.monotonic() - began
+    green = True
+    lines = []
+    for python in pythons:
+        mine = [t for t in finished if t.python == python]
+        count = [t for t in mine if t.module is None][0]
+        found = count.text.strip().splitlines()[-1:] if count.code == 0 else []
+        discovered = int(found[0]) if found and found[0].isdigit() else None
+        total = skipped = 0
+        failed = []
+        for task in (t for t in mine if t.module is not None):
+            n, k, passed = ran(task)
+            total, skipped = total + n, skipped + k
+            if not passed:
+                failed.append(task)
+        whole = discovered is not None and discovered == total
+        ok = whole and not failed
+        green = green and ok
+        if ok:
+            verdict = "OK (skipped=%d)" % skipped if skipped else "OK"
+        else:
+            why = []
+            if failed:
+                why.append("modules failed=%d" % len(failed))
+            if not whole:
+                why.append("ran %d of %s discovered" % (total, discovered))
+            verdict = "FAILED (%s)" % ", ".join(why)
+        lines.append("test: %s: Ran %d of %s discovered tests in %.0f s over %d modules: %s"
+                     % (python, total, discovered, wall, len(names), verdict))
+        for task in failed:
+            named = FAILURE.findall(task.text)
+            if not named:
+                lines.append("test: FAILED under %s: %s (exit %d)"
+                             % (python, task.module, task.code))
+            for kind, test in named:
+                lines.append("test: FAILED under %s: %s: %s" % (python, kind, test))
+        if times:
+            for task in sorted((t for t in mine if t.module), key=lambda t: -t.took):
+                lines.append("test: %s: %6.1f s %s%s" % (python, task.took, task.module,
+                                                         " (alone)" if task.module in alone else ""))
+    sys.stdout.write("\n".join(lines) + "\n")
+    return 0 if green else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -198,7 +198,9 @@ class Row2Describe(Home):
                        "top": False}],
             "reads": [{"kind": "doctor", "name": "doctor", "argv": ["doctor", "--json"]},
                       {"kind": "status", "name": "revisions",
-                       "argv": ["status", "--check", "--json"]}],
+                       "argv": ["status", "--check", "--json"]},
+                      {"kind": "config", "name": "settings",
+                       "argv": ["describe", "config", "--json"]}],
         })
         self.assertLess(len(got["summary"]), 80)
         new = self.files(self.tmp) - before

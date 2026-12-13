@@ -10,12 +10,13 @@ import (
 	"testing"
 )
 
-// TestAgentikR1_2_VendoredPinned (agentik-r1 §8.2, §7.3; packet P1): the ten
+// TestAgentikR1_2_VendoredPinned (agentik-r1 §8.2, §7.3; packet P1): the seventeen
 // files vendored from agentik-commons are the bytes scripts/vendored.sha256
-// pins, as `make hygiene` checks them: `shasum -a 256 -c` reads ten OK lines
+// pins, as `make hygiene` checks them: `shasum -a 256 -c` reads seventeen OK lines
 // (sy2-sync: commons' sync places scripts/readme-top too; it was six;
 // sy5-sync: and CONTRIBUTING.md and SECURITY.md at the root; it was seven;
-// lc3-relay-lines: and scripts/shell-lines.json, which this repo took up; it was nine).
+// lc3-relay-lines: and scripts/shell-lines.json, which this repo took up; it was nine;
+// rl1-serve R1: and the seven plugin/ files commons' sync places for the Python side; it was ten).
 func TestAgentikR1_2_VendoredPinned(t *testing.T) {
 	sum, err := exec.LookPath("shasum")
 	if err != nil {
@@ -34,13 +35,15 @@ func TestAgentikR1_2_VendoredPinned(t *testing.T) {
 	ok := 0
 	for _, name := range []string{"scripts/agentik", "scripts/hygiene", "scripts/recordlint", "scripts/readme-top",
 		"scripts/bounded", "scripts/plugin-version-check", "scripts/plugin-description-bytes", "CONTRIBUTING.md",
-		"SECURITY.md", "scripts/shell-lines.json"} {
+		"SECURITY.md", "scripts/shell-lines.json", "plugin/lib/agentik_install.py", "plugin/lib/agentik_records.py",
+		"plugin/lib/agentik_term/__init__.py", "plugin/lib/agentik_term/term.py", "plugin/lib/agentik_term/catalogue.py",
+		"plugin/bin/agentik-relay-serve", "plugin/bin/agentik"} {
 		if strings.Contains(string(out), name+": OK\n") {
 			ok++
 		}
 	}
-	if ok != 10 || strings.Count(string(out), "\n") != 10 {
-		t.Errorf("shasum -c read %d of 10 OK lines:\n%s", ok, out)
+	if ok != 17 || strings.Count(string(out), "\n") != 17 {
+		t.Errorf("shasum -c read %d of 17 OK lines:\n%s", ok, out)
 	}
 }
 
