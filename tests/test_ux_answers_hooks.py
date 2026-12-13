@@ -96,11 +96,11 @@ def test_r1_a_profile_that_keeps_them_outranks_off(tmp_path, profile):
         assert _denied(_opus_under_sonnet())
 
 
-def test_r1_the_six_profiles_state_keep_and_no_other_does():
+def test_r1_the_seven_profiles_state_keep_and_no_other_does():
     shipped = resolver._read_shipped([])["profiles"]
     keep = sorted(n for n, b in shipped.items() if (b or {}).get("house_rules") == "keep")
     assert keep == sorted(["orchestrator", "orchestrator-opus", "builder", "packets", "review",
-                           "security-review"])
+                           "security-review", "service"])
 
 
 def test_r1_on_is_the_same_as_no_setting(tmp_path):

@@ -2963,6 +2963,9 @@ def session_start(payload: dict, env=None) -> dict:
         out, raised = {}, e
     _process(payload, env)
     line = _left_line(payload, env)
+    refused = _service_refused(payload, env)            # rs2-service-profile R4
+    if refused:
+        line = refused if line is None else f"{line}\n{refused}"
     if line is None:
         if raised is not None:
             raise raised
@@ -2975,6 +2978,21 @@ def session_start(payload: dict, env=None) -> dict:
                additionalContext=(f"{ctx}\n\n" if ctx else "") + line)
     out["hookSpecificOutput"] = hso
     return out
+
+
+def _service_refused(payload: dict, env) -> str | None:
+    """rs2 R4: the refusal's text for a session whose mark names its own id and whose process
+    test fails (`lines.service_refusal`), said at SessionStart; None for a helper, an
+    interactive session, any other session, or a fault."""
+    if payload.get("agent_id") or env.get("CLAUDE_SESSION_HELPER") == "1":
+        return None
+    try:
+        from . import lines
+        if env.get("CLAUDE_CODE_ENTRYPOINT") not in lines.CHILD_ENTRYPOINTS:
+            return None
+        return lines.service_refusal(env, payload.get("session_id"))
+    except Exception:                                   # noqa: BLE001 - never a start's fault
+        return None
 
 
 def _start_said(payload: dict, env) -> dict:

@@ -1255,6 +1255,8 @@ def cmd_profile(args) -> int:
         defaults, profiles = resolver.load_profiles(os.environ)
     except resolver.ResolveError as e:
         _die(str(e), 2)
+    if getattr(args, "json", False) and not args.name:          # rs2-service-profile R2
+        _die("profile --json takes a profile's name", 2)
     if not args.name:
         up = defaults.get("profile")       # the user's: the shipped defaults name none
         user = up if isinstance(up, str) and up in profiles else None
@@ -1284,6 +1286,13 @@ def cmd_profile(args) -> int:
                              overlay={})
     except resolver.ResolveError as e:
         _die(str(e), 2)
+    if getattr(args, "json", False):    # rs2 R2: what a supervisor passes, read and not applied
+        s = r.sections["session"]
+        print(json.dumps({"profile": args.name, "permission_mode": s.get("permission_mode"),
+                          "allowed_tools": list(s.get("allowed_tools") or []),
+                          "disallowed_tools": list(s.get("disallowed_tools") or [])}),
+              flush=True)
+        return 0
     print(f"# tiers ({args.name}, resolved here): role, model, effort")   # mt1 R3
     for line in tiers.render(r.sections["session"]["tiers"]):
         print("#" + line[1:])
@@ -2712,12 +2721,14 @@ def cmd_gate(args) -> int:
                                      else [], root, env.get(gate.JOB_MARK))
         return publish.main(list(args.repos), root, env, dry=args.dry_run, install=args.install)
     if verb == "status" and args.chain is not None:
-        if args.json:                                  # brief 2, R5: as `wait --chain` refuses
-            _die("gate status --chain takes no --json", 2)
         name = args.chain or str(env.get(hooks.CHAIN_VAR) or "")
         if not hooks.CHAIN_RE.match(name):
             _die("gate status --chain: no chain is named, and $CLAUDE_SESSION_CHAIN names none",
                  2)
+        if args.json:                                  # rs2-service-profile R10: reads only
+            print(json.dumps(gate.chain_status(root, name, time.time()), allow_nan=False),
+                  flush=True)
+            return 0
         gate.spawn_serve(root)
         print("\n".join(gate.chain_status_lines(root, name, time.time())))
         return 0
@@ -3460,6 +3471,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     pf = sub.add_parser("profile", help="list the profiles, or show one resolved here")
     pf.add_argument("name", nargs="?")
+    pf.add_argument("--json", action="store_true",
+                    help="with a name: the permission mode, the allowlist and the tools turned "
+                         "off, as JSON, for a supervisor")
     pf.set_defaults(func=cmd_profile)
 
     su = sub.add_parser("setup", help="ask once whether to restart from a written plan in "

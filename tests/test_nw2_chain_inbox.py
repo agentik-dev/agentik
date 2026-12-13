@@ -581,11 +581,31 @@ def test_a_closed_sittings_wait_says_it_has_closed(root, repo, monkeypatch):
     assert len(box(root)) == 1
 
 
-def test_status_chain_refuses_json(root, monkeypatch):
+def test_status_chain_json_holds_its_open_and_ended_jobs(root, repo, monkeypatch):
+    """rs2-service-profile R10: one object; an open job and one ended inside 24 hours, each with
+    its id, repo, label and state, the ended one its exit code and end time; one ended more
+    than 24 hours ago is absent; an unknown chain has no jobs, exit 0."""
     monkeypatch.setattr(gate, "spawn_serve", lambda r, popen=None: True)
     chained(monkeypatch, A)
-    rc, out, err = run("gate", "status", "--chain", "--json")
-    assert rc == 2 and out == "" and "--json" in err
+    put(root, repo, cenv(), A, label="first")
+    gate.serve(root, Fx(rc=3).make())
+    put(root, repo, cenv(), A, label="second")
+    old = {"id": "20261101-070000-9", "repo": "/r/old", "exit": 0, "seconds": 6.0,
+           "ended": time.time() - 25 * 3600, "log": "/g/log", "chain": NAME, "label": "old",
+           "head": SHA, "dirty": {"start": 0, "end": 0}}
+    gate.result_path(root, old["id"]).parent.mkdir(parents=True)
+    gate.result_path(root, old["id"]).write_text(json.dumps(old))
+    rc, out, err = run("gate", "status", "--chain", NAME, "--json")
+    assert rc == 0, err
+    doc = json.loads(out)
+    assert doc["chain"] == NAME and [j["state"] for j in doc["jobs"]] == ["queued", "ended"]
+    q, e = doc["jobs"]
+    assert q["label"] == "second" and q["repo"] and q["id"] and "exit" not in q
+    assert e["label"] == "first" and e["exit"] == 3 and isinstance(e["ended"], (int, float))
+    assert e["repo"] == q["repo"] and e["id"] != q["id"]
+    assert old["id"] not in out
+    rc, out, err = run("gate", "status", "--chain", "c9", "--json")
+    assert rc == 0 and json.loads(out) == {"chain": "c9", "jobs": []}
     assert run("gate", "status", "--chain")[0] == 0
 
 

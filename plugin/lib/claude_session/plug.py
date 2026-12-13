@@ -32,7 +32,8 @@ SCHEMAS = {"meter": "agentik.session.meter/1", "gate": "agentik.session.gate/1",
            "sittings": "agentik.session.sittings/1", "guard": "agentik.guard/1"}
 TOP = ("guard",)                         # g9 R8: the first-level verbs claimed at the suite's top
 LAYERS = ("default", "user-defaults", "profile", "user", "repo", "local", "launch", "session")
-NOT_SETTINGS = ("description", "subagents", "ceilings_1m", "tiers")
+NOT_SETTINGS = ("description", "subagents", "ceilings_1m", "tiers",
+                "allowed_tools", "disallowed_tools")   # rs2 R1: a profile's lists
 MAPPINGS = ("admission", "reconcile")      # a row a leaf a layer sets, none when unset
 GATE_KEYS = ("ntfy_url", "ntfy_topic", "wall", "load_ceiling", "max_running",
              "check_drop", "check_links", "check_age",      # nw5 R9: the kept check's three

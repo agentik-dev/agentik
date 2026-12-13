@@ -390,6 +390,48 @@ def claude_process(ps=None, pid=None) -> int | None:
     return None if got is None else got[0]
 
 
+ABOVE_HOPS = 64             # rs2 R4: a walk to pid 1 from the session's claude; past it, unread
+
+
+def claude_above(pid, ps=None) -> bool | None:
+    """rs2-service-profile R4: whether a process named `claude` is among the ancestors of
+    `pid`, the session's own `claude`: True at the first met, False at pid 1 with none met,
+    None where the table cannot be read (ps cannot say, a loop, past ABOVE_HOPS or PS_WALL)."""
+    if ps is None and _WALK is not None:
+        key = ("above", pid)
+        if key not in _WALK:
+            _WALK[key] = _above(_ps, pid)
+        return _WALK[key]
+    return _above(ps or _ps, pid)
+
+
+def _above(ps, pid) -> bool | None:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return None
+    seen, began = {pid}, time.monotonic()
+    got = ps(pid)
+    if not got:
+        return None
+    pid = got[0]
+    for _ in range(ABOVE_HOPS):
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid < 0:
+            return None
+        if pid <= 1:
+            return False
+        if pid in seen or time.monotonic() - began > PS_WALL:
+            return None
+        seen.add(pid)
+        got = ps(pid)
+        if not got:
+            return None
+        ppid, args = got
+        argv = str(args).split()
+        if argv and os.path.basename(argv[0]) == "claude":
+            return True
+        pid = ppid
+    return None
+
+
 _WALK = None                # one hook run's memo: the walk under "claude", a start time by its pid
 
 

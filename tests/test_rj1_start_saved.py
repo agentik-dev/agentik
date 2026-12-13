@@ -275,6 +275,16 @@ PRINT = {"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}
 CHILD_ID = "99999999-2222-3333-4444-555555555555"
 
 
+@pytest.fixture
+def lone(monkeypatch):
+    """rs2-service-profile R4: the process table as a fixture: the session's `claude` (this
+    process, as the autouse fixture above has it) has a made-up supervisor above it and no
+    `claude` ancestor."""
+    tree = {os.getpid(): (900001, "/usr/bin/python3 -m pytest"),
+            900001: (1, "/usr/bin/python3 supervisor")}
+    monkeypatch.setattr(harness, "_ps", tree.get)
+
+
 @pytest.mark.parametrize("over,e,mark,want", [
     ({}, PRINT, SID, True), ({}, {"CLAUDE_CODE_ENTRYPOINT": "sdk-ts"}, SID, True),
     ({"agent_id": "a1"}, PRINT, SID, False),
@@ -282,7 +292,7 @@ CHILD_ID = "99999999-2222-3333-4444-555555555555"
     ({}, PRINT, CHILD_ID, False), ({}, PRINT, "", False)],
     ids=["print", "sdk", "agent", "helper", "child", "empty"])
 def test_a3_a_marked_print_mode_session_writes_and_removes_its_record(  # noqa: F811
-        fake, over, e, mark, want):
+        fake, lone, over, e, mark, want):
     """rs1 R5: with `CLAUDE_SESSION_SERVICE` its own id, a print-mode session's SessionStart
     writes its record and its SessionEnd removes it; a helper with the mark, and a child whose
     inherited mark is another session's id, write none, as beside it above."""
