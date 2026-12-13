@@ -1,0 +1,441 @@
+"""land: the landing's steps are `agentik_runner.land`; session keeps its check proof here.
+
+One check proves a landing (packet nw5-check-proof, design/31 items 21 to 24). The check step
+runs `run_check`, the one function `gate run <worktree> --check` runs too: `make check` without
+the eight names `main` drops, the fresh mark or a name a pattern of `gate.check_drop` matches
+(the job's mark kept), `PWD` the folder's real path, writing `check.json` in the job's folder at
+its start (`exit` null, `env` each name's value digest) and at its end; a skip-worktree or
+assume-unchanged index entry is dirt. Before it, after `require_no_overlap` has read main,
+`kept_check` reads the newest record of this repo's key for the head's tree under a job of the
+check's own form or a landing of the branch, and takes it when it is exit 0, clean and not cut,
+of the head (or of one the job's own trailed commits follow), in this worktree, with that main,
+the same links and the same environment, within `gate.check_age`, and no newer record or result
+of this worktree whose exit is not 0, whatever its job, newer red `make check` of that tree,
+red check job of this worktree or red result naming the branch (this plugin's own landing or
+train aside) follows it. The dirt is read with no fsmonitor. A kept record skips the run, says `check: kept
+<id>` and ends the land line, ok or red, with `, check <id>`, after every other ending. `gate
+land --fresh` (`CLAUDE_SESSION_LAND_FRESH=1` in the job's env) always runs; `--dry-run` prints
+`check: would take <id>[ if the stamp writes nothing]` or `check: would run its own (<why>)`.
+"""
+
+import os
+import signal
+
+from agentik_runner import land as _runner
+# The names session's modules and tests read through `land.<name>` and the check proof's
+# bodies use; none that a landing rebinds (r1-m5-land-train).
+from agentik_runner.land import (
+    CUT, DROPPED, FRESH, MAIN, MAKE_VARS, NO_FSMONITOR, STOPS, USAGE, has_target, job_steps,
+    log_size, note, on_cut, precedence, range_scan, read, read_z, Red, require_main, resolve_repo,
+    run, run_scan, tail_lines, tree_scan, unscanned, version_in, worktree_dirt, worktrees,
+)
+
+# ---- one check proves a landing (packet nw5-check-proof, design/31 items 21 to 24) ---------
+
+CHECK_FILE = "check.json"               # the check's record, beside its job's result (R2)
+
+
+def check_config():
+    """(check_drop, check_links, check_age): the gate section's user layer (R9)."""
+    from . import resolver
+    cfg = resolver.gate_config(os.environ, note)
+    return cfg["check_drop"], cfg["check_links"], cfg["check_age"]
+
+
+def dropped(name, drop):
+    """Whether `name` is one of `drop`, a name or a shell pattern, case kept (brief 2, R2)."""
+    import fnmatch
+    return any(fnmatch.fnmatchcase(name, p) for p in drop)
+
+
+def bare_env(drop=()):
+    """This process's environment less the eight names, the fresh mark, each name `drop`
+    matches and what an entry withholds (`gate.withheld`, gs1-gate-env), so a caller with a
+    token set reads what its job read; the gate's job mark is kept, since a check's own `gate
+    run` reads it."""
+    from . import gate
+    return {k: v for k, v in gate.split_env(os.environ)[0].items()
+            if k not in DROPPED and k != FRESH and (k == gate.JOB_MARK or not dropped(k, drop))}
+
+
+def check_env(tree, drop):
+    """The environment the one function runs `make check` with in `tree`: `bare_env(drop)`,
+    `PWD` the real path of the folder it runs in (brief 2, R2)."""
+    return {**bare_env(drop), "PWD": os.path.realpath(tree)}
+
+
+def env_digest(env):
+    """Each name of `env` but the job's mark and its grant (`gate.GRANT_ENV`, hw6 B5), mapped
+    to its value's SHA-256, 16 hex digits: the record holds no value (brief 2, R2)."""
+    import hashlib
+    from . import gate
+    return {k: hashlib.sha256(v.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+            for k, v in sorted(env.items()) if k != gate.JOB_MARK and k not in gate.GRANT_ENV}
+
+
+def held_digest():
+    """`env_digest` of what `bare_env` withholds from this process's environment, git's whole
+    counted group with a pair of it, for `env_differs` alone; no file is given it."""
+    from . import gate
+    out = gate.split_env(os.environ)[1]
+    if any(map(git_group, out)):
+        out += [k for k in os.environ if git_group(k) and k not in out]
+    return env_digest({k: os.environ[k] for k in out})
+
+
+def git_group(name):
+    """Whether `name` is of git's counted config group, whose pairs `gate.split_env` renumbers."""
+    from . import gate
+    return name == gate.GIT_COUNT or gate.GIT_PAIR.fullmatch(name) is not None
+
+
+def env_differs(was, now, held=None):
+    """The first name, in sorted order, whose digest differs between two `env_digest`s, a
+    name set in one alone counted; None where they are equal. The grant's names are not
+    compared (hw6 B5), so a record written before them still proves its tree. Nor is what a
+    record from before gs1-gate-env (G3) holds of the withheld: a name withheld by its name,
+    or one that `held`, `held_digest()`, holds with the record's own digest; git's counted
+    group is one to that, held whole or not at all."""
+    from . import gate
+    held = held or {}
+    group = {k for k in {*was, *now, *held} if git_group(k)}
+    if any(k in held for k in group) and all(was.get(k) == held.get(k) for k in group):
+        now = {**{k: v for k, v in now.items() if k not in group}, **{k: was[k] for k in group
+                                                                      if k in was}}
+    held = {k: v for k, v in held.items() if k not in group}
+    return next((k for k in sorted(set(was) | set(now))
+                 if k not in gate.GRANT_ENV and not gate.withheld(k)
+                 and was.get(k) != now.get(k, held.get(k))), None)
+
+
+def index_marks(tree):
+    """The entries `git ls-files -v` marks skip-worktree (`S`) or assume-unchanged (a lower-
+    case tag), which status never shows (brief 2, R3); None where git cannot read them. Read
+    with no fsmonitor, as `worktree_dirt` reads (brief 3, R2)."""
+    code, out = read(tree, *NO_FSMONITOR, "ls-files", "-v", env=bare_env())
+    if code != 0:
+        return None
+    return [ln for ln in out.splitlines() if ln[:1] == "S" or ln[:1].islower()]
+
+
+def links_of(tree, names):
+    """Whether each name is there in the tree, a link counted (R2)."""
+    return {name: os.path.lexists(os.path.join(tree, name)) for name in names}
+
+
+def _dirt(tree):
+    """The status lines and the marked index entries; None where either cannot be read."""
+    try:
+        dirt = worktree_dirt(tree, env=bare_env())
+    except Red:
+        return None
+    marks = index_marks(tree)
+    return None if marks is None else dirt + marks
+
+
+def _rev(tree, rev):
+    code, out = read(tree, "rev-parse", "-q", "--verify", rev, env=bare_env())
+    return out if code == 0 and out else None
+
+
+def check_path(root, gid):
+    """The record's path, where `gid` is a gate id whose folder the runner made; else None,
+    and the check keeps no record."""
+    from . import gate
+    if root is None or not isinstance(gid, str) or not gate.ID.match(gid):
+        return None
+    d = gate.entry_dir(root, gid)
+    return d / CHECK_FILE if d.is_dir() else None
+
+
+def write_check(path, rec):
+    import json
+    from . import gate
+    try:
+        gate._write_private(path, json.dumps(rec, indent=1) + "\n")
+    except OSError as err:
+        note("check: the record %s was not written: %s" % (path, err))
+
+
+def run_check(tree, root=None, gid=None, log=None):
+    """R1, the one function: `make check` in `tree`, without the eight names `main` drops, the
+    fresh mark, or a name of `gate.check_drop`; its output on stderr, as every step's. With a
+    gate job's folder it writes `check.json` there at the start, `exit` null, and again at the
+    end (R2); the start is written before the start's dirt is read, which a cut ends too
+    (brief 3, R3). A cut writes 124 and the cut, then goes on as a cut. (code, the log's size
+    at the start), the size for `refused`."""
+    import time
+    from . import gate
+    drop, names, _ = check_config()
+    env = check_env(tree, drop)
+    path, rec, start_dirt = check_path(root, gid), None, None
+    if path is not None:
+        rec = {"id": gid, "key": gate.repo_key(tree), "started": time.time(), "ended": None,
+               "tree": _rev(tree, "HEAD^{tree}"), "head": _rev(tree, "HEAD"),
+               "main": _rev(tree, MAIN + "^{commit}"), "worktree": os.path.realpath(tree),
+               "links": links_of(tree, names), "exit": None, "cut": None, "clean": None,
+               "env": env_digest(env)}
+        write_check(path, rec)
+    note("check: make check in " + tree)
+    begin = log_size(log)
+    code, cut = None, None
+    try:
+        if rec is not None:
+            start_dirt = _dirt(tree)
+        code = run(tree, "make", "check", env=env)
+    except Red as red:
+        if red.step == "cut":
+            code = CUT
+            cut = gate.CUT_CALLER if root is not None and gate.ID.match(str(gid)) \
+                and gate.cancel_path(root, gid).exists() else gate.CUT_WALL
+        raise
+    finally:
+        if rec is not None and code is not None:
+            end_dirt = _dirt(tree)
+            rec.update(ended=time.time(), exit=code, cut=cut,
+                       clean=start_dirt == [] and end_dirt == [] and rec["head"] is not None
+                       and _rev(tree, "HEAD") == rec["head"])
+            write_check(path, rec)
+    return code, begin
+
+
+def check_main(argv, root, gid):
+    """`gate run --check --in-job <worktree>`, the job (R3): the one function there, the
+    gate's SIGTERM as a landing's (124, the record's end written); exit make's code."""
+    signal.signal(signal.SIGTERM, on_cut)
+    for name in DROPPED:
+        os.environ.pop(name, None)
+    try:
+        code, _ = run_check(os.path.realpath(argv[0]), root, gid)
+    except Red as red:
+        note("check: red %s exit %d" % (red.step, red.code))
+        return red.code
+    return code
+
+
+def check_records(root):
+    """(id, record) of each `check.json` under the gate, newest id first, the order
+    `publish.results` reads."""
+    from . import gate
+    try:
+        names = [n for n in os.listdir(gate.gate_dir(root)) if gate.ID.match(n)]
+    except OSError:
+        return
+    for n in sorted(names, key=lambda n: (n[:15], int(n[16:])), reverse=True):
+        rec = _regular_record(gate.entry_dir(root, n) / CHECK_FILE)
+        if rec is not None:
+            yield n, rec
+
+
+def _regular_record(path):
+    """A record read only where it is a regular file, opened so that a FIFO cannot block
+    (brief 2, R6), a symlink never followed (brief 3, R5): its mapping, or None, as for a
+    file that does not parse."""
+    import json
+    import stat
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except (OSError, ValueError):
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks = []
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            chunks.append(b)
+        d = json.loads(b"".join(chunks).decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    finally:
+        os.close(fd)
+    return d if isinstance(d, dict) else None
+
+
+def job_command(root, gid):
+    """The command of job `gid`, read from its result, else from its entry; None."""
+    from . import gate
+    doc = _regular_record(gate.result_path(root, gid))
+    if doc is not None and "command" in doc:
+        return doc.get("command")
+    return next((e.get("command") for e in gate.entries(root) if e.get("id") == gid), None)
+
+
+def own_job(root, gid, tree, branch):
+    """Whether job `gid` is the check job's own form for `tree` or this plugin's landing of
+    `branch` (brief 2, R5): a record under any other command is skipped."""
+    from . import gate
+    command = job_command(root, gid)
+    where = gate.check_worktree(command)
+    return (where is not None and gate.repo_path(where) == os.path.realpath(tree)) \
+        or gate.land_branch(command) == branch
+
+
+def _newer(a, b):
+    return (a[:15], int(a[16:])) > (b[:15], int(b[16:]))
+
+
+def _words(command):
+    return [w for c in command if isinstance(c, str) for w in c.split()] \
+        if isinstance(command, list) else []
+
+
+def _green(x):
+    return x == 0 and not isinstance(x, bool)
+
+
+def newer_red(root, gid, key, tree, want, branch):
+    """A red newer than the record that voids it (R4), its id, or None. Any record or result
+    of this key for this worktree whose exit is not 0, null counted, whatever its job's
+    command, read or not (brief 3, R1); a `make check` of today's form in that worktree on a
+    head of that tree; a check job's own form for that worktree, of this key, whatever its
+    record (brief 2, R4); or a result of this key whose command names the branch as a word,
+    this plugin's own landing or train aside. A train's red is of the joined tree in the
+    scratch worktree, which is no car's tree and no car's worktree, so it says nothing of a
+    car's own green record (sq2a R10)."""
+    from . import gate, publish
+    real = os.path.realpath(tree)
+    for n, rec in check_records(root):
+        if not _newer(n, gid):
+            break
+        if rec.get("key") == key and gate.repo_path(rec.get("worktree")) == real \
+                and not _green(rec.get("exit")):
+            return n
+    for n, doc in publish.results(root):
+        if not _newer(n, gid):
+            break
+        if _green(doc.get("exit")):
+            continue
+        if doc.get("key") == key and gate.repo_path(doc.get("repo")) == real:
+            return n
+        command, head = doc.get("command"), doc.get("head")
+        if gate.repo_path(doc.get("repo")) == real and publish.is_check_command(command) \
+                and isinstance(head, str) and _rev(tree, head + "^{tree}") == want:
+            return n
+        where = gate.check_worktree(command)
+        if doc.get("key") == key and where is not None and gate.repo_path(where) == real:
+            return n
+        if doc.get("key") == key and gate.land_branch(command) is None \
+                and gate.train_branches(command) is None and branch in _words(command):
+            return n
+    return None
+
+
+def kept_check(root, repo, tree, branch, given, head, ours, main=True):
+    """R4: (the kept record's id, "") or (None, the first test that failed). The newest record
+    of this key for the head's tree under its own job's form is the one taken; any newer red
+    of this worktree voids it, whatever its job (brief 3, R1). `main` False skips the one test
+    that is a landing's alone, main where it was (hw1 W3, for `gate run --check`)."""
+    import time
+    from . import gate
+    drop, names, age = check_config()
+    want = _rev(tree, head + "^{tree}")
+    key = gate.repo_key(tree)
+    found = next(((n, r) for n, r in check_records(root)
+                  if r.get("key") == key and want and r.get("tree") == want
+                  and own_job(root, n, tree, branch)), None)
+    if found is None:
+        return None, "no record of this tree"
+    gid, rec = found
+    x = rec.get("exit")
+    if x is None:
+        return None, "%s has no exit" % gid
+    if not (x == 0 and not isinstance(x, bool)):
+        return None, "%s exit %s" % (gid, x)
+    if rec.get("cut") is not None:
+        return None, "%s was cut" % gid
+    if rec.get("clean") is not True:
+        return None, "%s is not clean" % gid
+    seen = rec.get("head")
+    if seen != head and not (isinstance(seen, str) and seen
+                             and job_steps(repo, seen, head, given, say=False) is not None):
+        return None, "%s checked %s, not the landing's head" % (gid, str(seen)[:12])
+    if rec.get("worktree") != os.path.realpath(tree):
+        return None, "%s ran in another worktree" % gid
+    if main and rec.get("main") != ours:
+        return None, "%s ran with main at %s" % (gid, str(rec.get("main"))[:12])
+    if rec.get("links") != links_of(tree, names):
+        return None, "%s's links differ now" % gid
+    was = rec.get("env")
+    if not isinstance(was, dict):
+        return None, "%s holds no environment" % gid
+    name = env_differs(was, env_digest(check_env(tree, drop)), held_digest())
+    if name is not None:
+        return None, "environment: %s differs" % name
+    ended = rec.get("ended")
+    if not isinstance(ended, (int, float)) or isinstance(ended, bool) \
+            or time.time() - ended > age:
+        return None, "%s ended over gate.check_age ago" % gid
+    red = newer_red(root, gid, key, tree, want, branch)
+    if red:
+        return None, "%s is red after %s" % (red, gid)
+    return gid, ""
+
+
+def kept_for_run(root, tree):
+    """hw1 W3: `gate run <worktree> --check`'s look, (the kept record's id, "") or (None, why):
+    `kept_check`'s tests on the worktree's head, its branch and its own checkout, all but main
+    where it was. Never raises: a read that fails is no kept check."""
+    from . import gate
+    try:
+        real = os.path.realpath(tree)
+        head = _rev(real, "HEAD")
+        if head is None:
+            return None, "no head"
+        return kept_check(root, real, real, gate._branch(real) or "", head, head, None,
+                          main=False)
+    except Exception as err:                            # noqa: BLE001 - then the check runs
+        return None, "the look failed: %s" % err
+
+
+def dry_check(root, repo, tree, branch, given, head, fresh, stamp):
+    """R6: the line that says which check the landing would take; it claims no more than it
+    read."""
+    if fresh:
+        return "check: would run its own (--fresh)"
+    code, ours = read(repo, "rev-parse", "--verify", "-q", MAIN + "^{commit}")
+    if code != 0:
+        return "check: would run its own (cannot read %s)" % MAIN
+    if stamp and read(repo, "merge-base", "--is-ancestor", ours, head)[0] != 0:
+        return "check: would run its own (main merged)"
+    if root is None:
+        return "check: would run its own (no gate folder)"
+    gid, why = kept_check(root, repo, tree, branch, given, head, ours)
+    if gid:
+        return "check: would take %s%s" % (gid, " if the stamp writes nothing" if stamp else "")
+    return "check: would run its own (%s)" % why
+
+
+class SessionChecks:
+    """The landing's check seam (r1-m4-check-seam): `land` and `train` reach the check only
+    through an object with these four methods, each one call of session's check proof above
+    with the caller's arguments. `check_main` and `kept_for_run` call the functions directly."""
+
+    def links(self):
+        return check_config()[1]
+
+    def kept(self, root, repo, tree, branch, given, head, ours, main=True):
+        if main:    # kept_check's own default: the call stays the one M4's seam test pins
+            return kept_check(root, repo, tree, branch, given, head, ours)
+        return kept_check(root, repo, tree, branch, given, head, ours, main=False)
+
+    def run(self, tree, root=None, gid=None, log=None):
+        return run_check(tree, root, gid, log)
+
+    def dry(self, root, repo, tree, branch, given, head, fresh, stamp):
+        return dry_check(root, repo, tree, branch, given, head, fresh, stamp)
+
+
+def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, fresh=False,
+         checks=None):
+    """`agentik_runner.land.land`, its seam object session's check proof by default."""
+    return _runner.land(repo, branch, sha, message, log, dry, root, gid, fresh,
+                        checks=SessionChecks() if checks is None else checks)
+
+
+def main(argv, log=None, dry=False, root=None, gid=None, fresh=None, checks=None):
+    """`agentik_runner.land.main`, its seam object session's check proof by default."""
+    return _runner.main(argv, log, dry, root, gid, fresh,
+                        checks=SessionChecks() if checks is None else checks)

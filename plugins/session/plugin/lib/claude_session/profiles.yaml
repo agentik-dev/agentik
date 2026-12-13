@@ -1,0 +1,376 @@
+# The shipped profiles: the lowest layer of the resolution (overhaul-r1 §2.1).
+# A profile is a role. The engine's measured window decides the window, and with
+# no reading yet the model does (the `models:` table); the
+# role decides the ceilings within it: `ceilings` on a 200k window, `ceilings_1m`
+# on a 1M window. A user or project layer that sets `ceilings` sets them on both
+# windows and wins over the role (models.py, resolver.py).
+# `defaults` carries every field; a profile names only what it changes, except
+# frontier, which states its role's fields in one place; `lines` is stated by `defaults` alone.
+# `starter` runs when nothing names a profile (resolver.DEFAULT_PROFILE); frontier is
+# resolver.FULL_PROFILE, the base `agentik session settings` reads a default from.
+# `tiers` (packet mt1, hq design/13 §3) maps the five roles to {model, effort}: the
+# shipped table is in `defaults`; a profile names only the roles it changes, and the five
+# whose body said `subagents: opus` state `build` (mt1 R2-F2), so a start that names them
+# re-applies it above every file, as it re-applies their other fields. `subagents`
+# is read as `tiers.build`'s model one release more, and `start` exports that model as
+# CLAUDE_CODE_SUBAGENT_MODEL. `lane`, `plugins` and `notes` are `start`'s (the former
+# sessionconfig table, folded here).
+# `helpers.wait` (packet nw3-helper-wait) is what the PreToolUse hook does with a helper's
+# second `gate wait` on one job and its `sleep` of 60 seconds or more: `allow` (the shipped
+# default, entry 10: nothing asked of a first session), `say` (the rule is said, the call
+# passes) or `refuse`; the three coordinator profiles, frontier, orchestrator and
+# orchestrator-opus, state `refuse`; mw1 adds the main thread's foreground `gate run --wait`,
+# unbounded `gate wait` and long sleeps. Packet hw2 adds a helper's background shell, `gate run
+# --wait`, a `gate wait` over 100 s, sleeps of a minute, a loop's sleep, the rule at SubagentStart.
+# `helpers.heavy` (hw2), command patterns, told and logged; refused at `helpers.heavy_read` 20+ (hw9).
+# Strict YAML subset (D12): mappings, scalars, flat lists, one-level flow maps.
+
+# The window each model family runs on. A model string names its family
+# (`claude-opus-5-5` is opus); `<family>-1m` is the family under Claude Code's
+# 1M marker (`opus[1m]`), spelled so because a key holds no brackets.
+# The table answers only before the engine's first measure (a reading outranks it,
+# a user layer's entry included), and there 180k fits under either window. So it is
+# deliberately cautious: it keys on the family, not the version, and
+# reads 200k for a family unless every model this setup runs in it has 1M. As of
+# 2026-10-14 Anthropic's "Context windows" page gives 1M to Fable and Mythos, Opus 4.6
+# and later, Sonnet 4.6 and later, and Haiku 5.5, and 200k to Sonnet 4.5 and older; the
+# Claude Code "Model configuration" page says Claude Code runs Fable, Sonnet 5 and later,
+# Haiku 5.5 and Opus 4.7 and later on 1M by default, needs `[1m]` for Opus 4.6 and
+# Sonnet 4.6, and auto-compacts a 1M model at about 967K tokens. So a plain `opus`,
+# `sonnet` or `haiku` may run on 1M while this table reads 200k. A role's ceiling follows
+# the window (180k on 200k, 400k on 1M, sd1-opus-default); `builder`, what the relay
+# spawns, keeps 180k on both. So the cautious reading costs a session its 400k until the
+# first reading unless its model is named `fable` or carries `[1m]`, as the shipped
+# default `opus[1m]` does. Every family with a 1M model has its `-1m` key (sw1 F2); a
+# window under 1M read from this table is a guess, and holds the 80% and the burst's
+# CHECKPOINT until the engine's reading (sw1 W2, F1).
+models:
+  fable: 1000000
+  mythos: 1000000
+  opus: 200000
+  opus-1m: 1000000
+  sonnet: 200000
+  sonnet-1m: 1000000
+  haiku: 200000
+  haiku-1m: 1000000
+
+defaults:
+  description: ""
+  model: opus[1m]
+  effort: high
+  tiers:
+    design: {model: fable, effort: high}
+    build: {model: opus, effort: high}
+    words: {model: sonnet, effort: medium}
+    mend: {model: sonnet, effort: high}
+    lookup: {model: haiku, effort: low}
+  lane: seat
+  plugins: []
+  notes: ""
+  tools: null
+  # rs2-service-profile R1: the permission allowlist a supervisor passes as --allowedTools,
+  # and the tools it turns off as --disallowedTools; null in every profile but `service`,
+  # and a null one is left out of the resolved section.
+  allowed_tools: null
+  disallowed_tools: null
+  permission_mode: auto
+  posture: signal
+  ceilings: {context: 180000, turns: 400}
+  ceilings_1m: {context: 400000, turns: 400}
+  checkpoint_at: 0.8
+  # bs4b: past this share of the context, ALL IN under a launcher brings CHECKPOINT too, once no
+  # background call of the last 90 minutes, a gate wait aside, is still out (bs4c); half (bl1).
+  burst: {line: 0.5}
+  builders: {model: opus, max_concurrent: 3}
+  push: never
+  device: never
+  charter: {dir: history/sittings, required: true}
+  verify: null
+  respawn: {cap: 40, floor: 600, settle: 60, hold_max: 1800}
+  # What a bare `run`, and `akt`, sends (packet akt-run R1): the first prompt, and the
+  # --model where the line names none (null adds none, and the profile's model applies).
+  run:
+    prompt: "Read the newest charter under history/sittings and act from its Next act."
+    model: opus[1m]
+  # The priority and pacing every sitting meets (rules.py, `agentik session rules`).
+  # Each level text is quoted: it holds ": ". A layer replaces one level's text;
+  # the names S1 to S4 and their count are fixed.
+  priority:
+    enabled: true
+    levels:
+      S1: "harm: a reproduced bug that can do harm (a wrong write, data loss, a leaked secret, a safety path) or the repo's own gate red on main; it goes first, ahead of the current goal"
+      S2: "blocks the goal: an unmet acceptance criterion of the current goal, a defect in a new user's first run, or a dependency that holds the goal"
+      S3: "the build order: the goal's next slice, then the repo's pending list"
+      S4: "the rest: review notes, polish, refactors, docs; filed in NICE_TO_HAVE.md with its level, taken on an S3 slice's path, or while fill is on; never ahead of S3"
+  pacing: {enabled: true, fallback: 1800, waiting: 3, meter_line_minutes: 30}
+  respeak: {narrative: tech}
+  relay: {enabled: auto, queue: relay/queue.yaml, merge: merge-on-green}
+  helpers: {wait: allow}
+  # `lines.wake` (packet lr5-wake): `on`, a line wakes an idle session, at most four times an hour.
+  # Lowest first: this, the user's `defaults`, the user's profile, the repo's file, the local one.
+  # No shipped profile states it, so the user's `defaults` turn it off under each.
+  lines: {wake: "on"}
+  # `launch` (packet nw4-launch-room) is what the PreToolUse hook counts at a main thread's
+  # Agent or Task call in a session that keeps the discipline: `back`, the points of the context
+  # ceiling one hand-back costs, for a kind with under ten measured in the ledger; `narrow.points`,
+  # the room after the launch under which it is narrow; `narrow.alone`, the minutes a narrow
+  # launch may take with none out or all overdue; and `kinds`, each kind's median and ninth decile in
+  # minutes, seeded from the measured runs (hq design/29), which the ledger's own replace for a
+  # kind with ten runs or more. A kind with no row takes general-purpose's.
+  launch:
+    back: 2.5
+    narrow: {points: 10, alone: 15}
+    kinds:
+      build: {median: 29.1, p90: 55.4}
+      fix: {median: 26.2, p90: 57.6}
+      phase: {median: 16.9, p90: 48.0}
+      review: {median: 9.5, p90: 18.3}
+      refute: {median: 9.7, p90: 17.3}
+      general-purpose: {median: 14.9, p90: 64.3}
+      scribe: {median: 0.4, p90: 0.9}
+  # `house_rules` (packet ux-answers-hooks, hq entry 20): `on`; the user file's
+  # `defaults.house_rules: off` turns off the Workflow denial and the family rule. The six
+  # profiles the suite's own sittings, relay and helpers run state `keep`, which the
+  # setting cannot override.
+  house_rules: "on"
+
+profiles:
+  frontier:
+    description: Everything on the seat, full effort. For work that matters.
+    model: opus[1m]
+    effort: high
+    tiers:
+      build: {model: opus}
+    tools: null
+    permission_mode: auto
+    posture: signal
+    ceilings: {context: 180000, turns: 400}
+    ceilings_1m: {context: 400000, turns: 400}
+    checkpoint_at: 0.8
+    burst: {line: 0.5}
+    builders: {model: opus, max_concurrent: 3}
+    push: never
+    device: never
+    charter: {dir: history/sittings, required: true}
+    verify: null
+    respeak: {narrative: tech}
+    relay: {enabled: auto}
+    helpers: {wait: refuse}
+    launch:
+      back: 2.5
+      narrow: {points: 10, alone: 15}
+      kinds:
+        build: {median: 29.1, p90: 55.4}
+        fix: {median: 26.2, p90: 57.6}
+        phase: {median: 16.9, p90: 48.0}
+        review: {median: 9.5, p90: 18.3}
+        refute: {median: 9.7, p90: 17.3}
+        general-purpose: {median: 14.9, p90: 64.3}
+        scribe: {median: 0.4, p90: 0.9}
+    plugins: [respeak]
+    notes: "Frontier resources. Spend them on judgement, not bulk retrieval."
+  balanced:
+    description: Opus main thread, Sonnet subagents.
+    effort: high
+    tiers:
+      build: {model: sonnet}
+    plugins: [respeak]
+  local:
+    description: Seat main thread, local subagents (serialised) via `agentik-agents local`.
+    effort: high
+    lane: local
+    notes: "Subagent routing is the local lane's: Explore runs on the local 27B, broad-tool agents stay on the seat. The local backend runs at concurrency 1, so local subagents are SERIALISED; fanning out ten of them is ten sequential runs, not a parallel sweep. Send a small number of small-tool-list agents down for bulk retrieval and summarisation; keep judgement and any real parallelism on the seat."
+  local-only:
+    description: Main thread and subagents on the local model. Zero seat spend.
+    model: local/default
+    effort: medium
+    tiers:
+      design: {model: local/default}
+      build: {model: local/default}
+      words: {model: local/default}
+      mend: {model: local/default}
+      lookup: {model: local/default}
+    lane: local-only
+    posture: "off"
+    notes: "Everything is running on the local model, including agents with broad tool lists that are known to be slow there; that is the point of this configuration, not an oversight. Nothing touches the claude.ai seat, so the usage window is not the constraint; local latency is. The backend is concurrency 1, so subagents run one at a time. Prefer short turns and small tool lists, and expect effort to be capped at medium."
+  scratch:
+    description: A test project. Local, low ceremony, nothing enforced.
+    model: local/default
+    effort: low
+    tiers:
+      design: {model: local/default}
+      build: {model: local/default}
+      words: {model: local/default}
+      mend: {model: local/default}
+      lookup: {model: local/default}
+    lane: local-only
+    posture: "off"
+    charter: {required: false}
+  review:
+    description: Read-only review posture. Investigates, never edits.
+    house_rules: keep
+    tools: [Read, Glob, Grep]
+    permission_mode: plan
+    plugins: [respeak]
+    notes: "Read-only. Produce findings and a plan; do not edit files."
+  packets:
+    description: Writes packets and designs, never builds.
+    house_rules: keep
+    model: fable
+    effort: high
+    tiers:
+      build: {model: opus}
+    posture: signal
+  builder:
+    description: What the relay spawns.
+    house_rules: keep
+    model: opus
+    effort: high
+    tiers:
+      build: {model: opus}
+    posture: deny
+    ceilings_1m: {context: 180000, turns: 400}
+  orchestrator:
+    description: The orchestrator for large, complex work, Fable on its 1M window. A continuous loop; at the checkpoint it brings its charter current and, under its launcher (`agentik session run` or `start`), respawns.
+    house_rules: keep
+    model: fable
+    effort: high
+    builders: {model: opus, max_concurrent: 3}
+    tiers:
+      build: {model: opus}
+    posture: signal
+    charter: {required: true}
+    ceilings: {context: 180000, turns: 400}
+    ceilings_1m: {context: 400000, turns: 400}
+    helpers: {wait: refuse}
+  orchestrator-opus:
+    description: The orchestrator for small and medium projects, Opus on its 1M window. A continuous loop; at the checkpoint it brings its charter current and, under its launcher (`agentik session run` or `start`), respawns.
+    house_rules: keep
+    model: opus[1m]
+    effort: high
+    tiers:
+      design: {model: opus}
+      build: {model: opus}
+    builders: {model: opus, max_concurrent: 3}
+    posture: signal
+    charter: {required: true}
+    ceilings: {context: 180000, turns: 400}
+    ceilings_1m: {context: 400000, turns: 400}
+    helpers: {wait: refuse}
+  # What a supervisor holds detached (packet rs2-service-profile; hq design/53 §4 and §9):
+  # the orchestrator's fields, under `dontAsk` with the allowlist, never `auto`, which ran calls
+  # off the list. The list is what an hq session acts with: each `agentik` entry names its
+  # verb, `gate run` only in its `--check` form and as `. -- make check` (R11: a wildcard
+  # before `--` admits any command); each `git` entry names its subcommand, none `-c` or
+  # `config`. No `claude`, interpreter given a command string, `sudo` or network fetch. The
+  # profile is read by `agentik session profile service --json`; no code here starts it.
+  # It states `house_rules: keep`, as the orchestrator does (review 1, B1). The edit tools
+  # come only as `Edit(<relative pattern>)`, one rule for every file-editing tool, over the
+  # records an hq session writes by hand; no bare edit tool, which admits any path (R12, hq's
+  # probe 2 of this row). The deny forms in `disallowed_tools` win over an entry, and their
+  # `*` matches anywhere (R13): no option on `git add`, no `--output` or `--ext-diff` on any
+  # `git` entry; `git branch` and `git worktree` are entered only in their read forms.
+  service:
+    description: A session a supervisor holds detached, in print mode with streamed input. The orchestrator's fields, under dontAsk with the profile's allowlist; no prompt only a person at the keyboard answers.
+    model: fable
+    effort: high
+    builders: {model: opus, max_concurrent: 3}
+    tiers:
+      build: {model: opus}
+    posture: signal
+    charter: {required: true}
+    ceilings: {context: 180000, turns: 400}
+    ceilings_1m: {context: 400000, turns: 400}
+    helpers: {wait: refuse}
+    house_rules: keep
+    permission_mode: dontAsk
+    disallowed_tools:
+      - "AskUserQuestion"
+      - "Bash(git add -*)"
+      - "Bash(git add * -*)"
+      - "Bash(git * --output*)"
+      - "Bash(git * --ext-diff*)"
+    allowed_tools:
+      - "Read"
+      - "Glob"
+      - "Grep"
+      - "Edit(history/**)"
+      - "Edit(design/**)"
+      - "Edit(docs/**)"
+      - "Edit(repos/**)"
+      - "Edit(HANDOFF.md)"
+      - "Edit(NICE_TO_HAVE.md)"
+      - "Edit(OPEN-QUESTIONS.md)"
+      - "Agent"
+      - "Bash(git status)"
+      - "Bash(git status *)"
+      - "Bash(git diff)"
+      - "Bash(git diff *)"
+      - "Bash(git log)"
+      - "Bash(git log *)"
+      - "Bash(git show *)"
+      - "Bash(git rev-parse *)"
+      - "Bash(git merge-base *)"
+      - "Bash(git branch --show-current)"
+      - "Bash(git branch --list *)"
+      - "Bash(git worktree list)"
+      - "Bash(git worktree list *)"
+      - "Bash(git add *)"
+      - "Bash(git commit *)"
+      - "Bash(agentik session gate land *)"
+      - "Bash(agentik session gate train *)"
+      - "Bash(agentik session gate publish *)"
+      - "Bash(agentik session gate drop *)"
+      - "Bash(agentik session gate show *)"
+      - "Bash(agentik session gate status)"
+      - "Bash(agentik session gate status *)"
+      - "Bash(agentik session gate run --check *)"
+      - "Bash(agentik session gate run . -- make check)"
+      - "Bash(agentik session gate run . --within 100 -- make check)"
+      - "Bash(agentik session checkpoint *)"
+      - "Bash(agentik session charter *)"
+      - "Bash(agentik session line *)"
+      - "Bash(agentik session status)"
+      - "Bash(agentik session status *)"
+      - "Bash(agentik decisions rows)"
+      - "Bash(agentik decisions rows *)"
+      - "Bash(agentik decisions show *)"
+      - "Bash(agentik decisions accept *)"
+      - "Bash(agentik decisions propose *)"
+      - "Bash(agentik decisions render *)"
+      - "Bash(agentik spec intake *)"
+      - "Bash(agentik issues close *)"
+      - "Bash(agentik records)"
+      - "Bash(agentik records *)"
+      - "Bash(agentik update --yes *)"
+      - "Bash(scripts/hygiene *)"
+      - "Bash(scripts/doclint *)"
+  # What `agentik session security-review` starts (packet sr1a-review-profile A1): a
+  # defensive, read-only review of the repo it runs in. The coordinator is Opus 5.5, named
+  # in full since the alias moves; every helper runs on `helpers.model`, which the verb pins
+  # by the engine's own variables, and `tiers.build` names it so doctor holds the pin. No
+  # charter: the review writes nothing in the repo, and its run's index is its page.
+  security-review:
+    description: A defensive security review of this repo, at its owner's request. The profile names the coordinator's model and pins every helper to one model; the findings stay in a private folder outside the repo.
+    house_rules: keep
+    model: claude-opus-5-5
+    effort: high
+    tiers:
+      build: {model: claude-opus-4-8}
+    posture: signal
+    charter: {required: false}
+    ceilings: {context: 180000, turns: 400}
+    ceilings_1m: {context: 400000, turns: 400}
+    helpers: {wait: refuse, model: claude-opus-4-8}
+    run: {model: claude-opus-5-5}
+  # What runs when nothing names a profile, off a launcher (packet st1-starter, entry 10):
+  # the shipped defaults with the meter on, and the fields that would ask more of a session
+  # off. `charter.discipline` (the one new field; absent is true) is the waiver, set by this
+  # profile alone: plain meter, checkpoint and budget lines, and an automatic compaction
+  # runs. A person takes up the sitting discipline by naming `frontier` under
+  # `defaults.profile` in the user file.
+  starter:
+    description: The meter on, and nothing more asked of the session.
+    charter: {required: false, discipline: false}
+    priority: {enabled: false}
+    pacing: {enabled: false}

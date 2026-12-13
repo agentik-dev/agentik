@@ -1,0 +1,10 @@
+__pycache__/
+.pytest_cache/
+.venv
+.venv-floor
+*.egg-info/
+*.pyc
+dist/
+config.local.yaml
+.claude/*/config.local.yaml
+.check.lock
