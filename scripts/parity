@@ -8,7 +8,8 @@ The first form prints one line per runner block of the component,
 `<component> <runner> old <passed>/<skipped> new <passed>/<skipped>`, then
 `parity <component>: ok`, `red: <why>`, `unmeasured: <why>` or `unread: <why>`. The table is
 tab-separated: component, old log, new log; a `-` names a side with no log; blank lines and
-lines starting with `#` are skipped. It prints each row's result, then a count of rows by result.
+lines starting with `#` are skipped. It prints each row's result, then a count of rows by result;
+a table with no row is exit 2.
 
 The rule, summed over the component's runner blocks: the new log passes at least as many tests
 as the old, skips no more, no block of either side holds a failure (a failed or errored test, a
@@ -17,10 +18,11 @@ component holds no zero-target line the old log's does not hold too. A zero-targ
 sides hold is printed and counted on the result line, not red. A check that did not exit 0 is
 no measure: a gate end line with a non-zero exit makes the row red, `<side> check exited <n>`,
 for every component read from the log; a unittest block that ends `FAILED` is a failure whatever
-its clause names. Exit 0 when every row is ok, 1 when one is red, 2 on usage or a side with no log, and 2 on an unread log: one that cannot be
-read, one in which the component's patterns find no summary line, one that lacks a runner block
-the component's reader expects on its side or the old log holds, a unittest block with no end,
-and a log that does not end (no gate end line closes the section). The highest code wins.
+its clause names. Exit 0 when every row is ok, 1 when one is red, 2 on usage or a side with no
+log, and 2 on an unread log: one that cannot be read, one in which the component's patterns find
+no summary line, one that lacks a runner block the component's reader expects on its side or the
+old log holds, a unittest block with no end, and a log that does not end (no gate end line closes
+the section). The highest code wins.
 
 A side's expected runner blocks are its own: the old repo of site ran no `scripts/test-*` block,
 so on the old side site's reader expects `check` and `respeak-check` alone. A runner the new
@@ -508,6 +510,9 @@ def table_rows(path):
                              "with a known component\n" % (path, len(rows) + 1))
             raise SystemExit(2)
         rows.append([c if c == "-" else os.path.expanduser(c) for c in cols])
+    if not rows:
+        sys.stderr.write("parity: %s: no row, so nothing is measured\n" % path)
+        raise SystemExit(2)
     return rows
 
 
@@ -525,7 +530,7 @@ def main(argv):
         n = {k: results.count(k) for k in EXIT}
         print("parity table: %d rows: %d ok, %d red, %d unmeasured, %d unread"
               % (len(results), n["ok"], n["red"], n["unmeasured"], n["unread"]))
-        return max([EXIT[r] for r in results] or [0])
+        return max(EXIT[r] for r in results)
     if not (a.component and a.old and a.new):
         ap.error("give a component with --old and --new, or --table")
     return EXIT[compare(a.component, a.old, a.new)]
