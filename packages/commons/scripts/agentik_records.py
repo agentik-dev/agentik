@@ -29,6 +29,17 @@ so a replace ref moves no answer, as it moves none of the scanner's, with the re
 own environment variables dropped. `NoRepo` is raised where `start` is no folder, git is absent,
 or `start` stands in no git working tree. `values(start)` gives the key's values as the clone's
 config holds them, for a tool to name in its `broken` line. It writes nothing.
+
+The tree whose declaration counts is the nearest folder from `start` up to the git top that holds
+a `.hygiene-allow` on disk, else the top (row mr2-commons, design/57 section 2). Where that folder
+is below the top and is a prefix the top's `components.tsv` at HEAD lists (`name`, `prefix`,
+`source`, tab-separated), it is a component: the key names the folder that holds each component's
+records folder, that component's records are the folder named for its `source` in it, the name
+the check above requires, and a component that does not declare `out` is `own`. In a tree with
+that file, the key serves its components alone: the top and a folder it does not list answer as
+with no key. Elsewhere `own`
+answers that folder as `records`, `holder` the top and `prefix` the folder from the top, so a run
+in a repo with its declaration at its top answers as before.
 """
 import os
 import subprocess
@@ -36,6 +47,8 @@ import subprocess
 SCHEMA = "agentik.records/1"
 KEY = "agentik.records"
 DECLARED = ((".hygiene-allow", "records: out"),)
+MARKER = ".hygiene-allow"
+COMPONENTS = "components.tsv"
 # `git rev-parse --local-env-vars`, and the environment's config items: a hook's GIT_DIR would
 # answer for another repository than the folder named
 LOCAL_ENV = ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
@@ -78,7 +91,7 @@ def values(start):
 def _declares(top):
     """True where the tree at `top` declares `out` in a tracked file at HEAD."""
     for path, line in DECLARED:
-        code, text = _git(top, "cat-file", "-p", "HEAD:" + path)
+        code, text = _git(top, "cat-file", "-p", "HEAD:./" + path)
         if code == 0 and any(row.rstrip() == line for row in text.splitlines()):
             return True
     return False
@@ -126,6 +139,30 @@ def _name(path):
     return next((n for n in names if _same(os.path.join(parent, n), path)), name)
 
 
+def _base(start, top):
+    """The nearest folder from `start` up to `top` that holds the marker, else `top`."""
+    path = start
+    while path != top and os.path.dirname(path) != path:
+        if os.path.isfile(os.path.join(path, MARKER)):
+            return path
+        path = os.path.dirname(path)
+    return top
+
+
+def _source(top, base):
+    """The `source` the top's components.tsv at HEAD lists for the folder `base`; "" where the
+    file is there and lists no such folder (the top itself among them); None with no file."""
+    code, text = _git(top, "cat-file", "-p", "HEAD:" + COMPONENTS)
+    if code != 0:
+        return None
+    rel = os.path.relpath(base, top).replace(os.sep, "/")
+    for row in text.splitlines():
+        cells = row.split("\t")
+        if not row.startswith("#") and len(cells) == 3 and cells[1] == rel and cells[2]:
+            return cells[2]
+    return ""
+
+
 def _answer(repo, state, why=None, records=None, holder=None, prefix=None):
     return {"schema": SCHEMA, "repo": repo, "records": records, "holder": holder, "prefix": prefix,
             "state": state, "why": why}
@@ -147,11 +184,14 @@ def resolve(start):
         raise NoRepo(start)
     common = os.path.realpath(common)
     repo = trees[0]  # the main checkout, or the bare folder, as git names it
+    base = _base(start, top)
+    source = _source(top, base)
     code, held = _values(start)
-    if code == 1:
-        if _declares(top):
-            return _answer(repo, "unset", "no-key")
-        return _answer(repo, "own", records=top, holder=top, prefix=".")
+    if code == 1 or source == "" or (source and not _declares(base)):
+        if code == 1 or source == "":
+            if _declares(base):
+                return _answer(repo, "unset", "no-key")
+        return _answer(repo, "own", records=base, holder=top, prefix=os.path.relpath(base, top))
     if code != 0:
         return _answer(repo, "broken", "unread")
     if len(held) > 1:
@@ -161,12 +201,12 @@ def resolve(start):
         return _answer(repo, "broken", "unread")
     if not os.path.isabs(value):
         return _answer(repo, "broken", "relative")
-    records = os.path.realpath(value)
+    records = os.path.realpath(os.path.join(value, source) if source else value)
     if not os.path.isdir(records):
         return _answer(repo, "broken", "missing")
     if _inside(records, [repo, top] + trees):
         return _answer(repo, "broken", "inside")
-    if _name(records) != _name(repo):
+    if _name(records) != (source or _name(repo)):
         return _answer(repo, "broken", "name")
     code, holder = _git(records, "rev-parse", "--show-toplevel")
     if code != 0 or not holder:

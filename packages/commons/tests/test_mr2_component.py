@@ -108,3 +108,71 @@ class HygieneRangeInAComponent(unittest.TestCase):
         self.assertEqual(top[1]["files"], [{"path": "history/a.md", "group": "records", "lines": 1}])
         self.assertEqual(top[1]["groups"]["person"]["lines"], 1)
         self.assertEqual(self.answer("plugins/x"), top)
+
+
+def records_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("agentik_records_mr2", SCRIPTS / "agentik_records.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class RecordsInAComponent(unittest.TestCase):
+    """Item 3: the records declaration is read in the nearest folder from `start` up to the
+    git top that holds `.hygiene-allow`; a component listed in the top's components.tsv
+    resolves to the same holder folder as its own clone did, the clone's key naming the
+    folder that holds each component's records folder."""
+
+    def setUp(self):
+        self.r = records_module()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(os.path.realpath(tmp.name))
+        self.holder = self.base / "holder"
+        (self.holder / "repos" / "agentik-x").mkdir(parents=True)
+        (self.holder / "repos" / "agentik-y").mkdir(parents=True)
+        self.git(self.holder, "init", "-q", "-b", "main")
+
+    def git(self, folder, *args):
+        subprocess.run(["git", "-C", str(folder), *args], check=True, env=ENV, capture_output=True)
+
+    def repo(self, name, files, key):
+        top = self.base / name
+        top.mkdir()
+        self.git(top, "init", "-q", "-b", "main")
+        for rel, text in files.items():
+            (top / rel).parent.mkdir(parents=True, exist_ok=True)
+            (top / rel).write_text(text)
+        self.git(top, "add", "--", ".")
+        self.git(top, "commit", "-q", "-m", "a made-up repo")
+        if key:
+            self.git(top, "config", "--local", "agentik.records", str(key))
+        return top
+
+    def test_a_component_resolves_as_its_own_clone_did(self):
+        clone = self.repo("agentik-x", {".hygiene-allow": "records: out\n", "README.md": "x\n"},
+                          self.holder / "repos" / "agentik-x")
+        before = self.r.resolve(str(clone))
+        self.assertEqual(before["state"], "out", before)
+        top = self.repo("agentik", {
+            "components.tsv": "# name\tprefix\tsource\nx\tplugins/x\tagentik-x\ny\tplugins/y\tagentik-y\n",
+            "plugins/x/.hygiene-allow": "records: out\n", "plugins/x/lib/a.py": "a = 1\n",
+            "plugins/y/.hygiene-allow": "# no declaration\n"}, self.holder / "repos")
+        for start in (top / "plugins" / "x", top / "plugins" / "x" / "lib"):
+            now = self.r.resolve(str(start))
+            self.assertEqual({k: now[k] for k in ("records", "holder", "prefix", "state", "why")},
+                             {k: before[k] for k in ("records", "holder", "prefix", "state", "why")}, start)
+        own = self.r.resolve(str(top / "plugins" / "y"))
+        self.assertEqual((own["state"], own["records"], own["holder"], own["prefix"]),
+                         ("own", str(top / "plugins" / "y"), str(top), "plugins/y"))
+        at_top = self.r.resolve(str(top))  # the key serves the components alone
+        self.assertEqual((at_top["state"], at_top["records"], at_top["prefix"]), ("own", str(top), "."))
+
+    def test_a_component_without_the_key_is_unset_and_the_top_unchanged(self):
+        top = self.repo("agentik", {
+            "components.tsv": "x\tplugins/x\tagentik-x\n",
+            "plugins/x/.hygiene-allow": "records: out\n"}, None)
+        self.assertEqual(self.r.resolve(str(top / "plugins" / "x"))["state"], "unset")
+        at_top = self.r.resolve(str(top))
+        self.assertEqual((at_top["state"], at_top["records"], at_top["prefix"]), ("own", str(top), "."))
