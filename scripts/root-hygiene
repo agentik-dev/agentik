@@ -32,6 +32,14 @@ given to git as a literal path) finds a `sibling` match and every one is, case f
 components.tsv. The rule fails closed (hq R4d): a read that finds no match, a binary, oversized or
 unreadable file keeps the row.
 
+The edit gates of a range (hq R4, the owner's rule 4): the range is red where main's root list
+`.claude/edit-gates` holds an active pattern the range tip's lacks, and where a commit changes a
+list file (`.claude/edit-gates` at any depth) that a pattern of main's root list or the tip's
+matches, and the change is other than an addition: an active pattern of its first parent's blob
+that its own blob lacks (a removal, a narrowing, an edit, a move or a deletion). A path matches
+as named or after realpath, folding case where the volume folds it. Each is a row
+`<sha or main..tip>  <path>  edit-gates  removes '<pattern>'`.
+
 Prints the rows outside the allowlist (`<sha>  <path>  <group>  <lines>` in a range), then
 `commits: <n> scanned, <m> with a hit[: <shas>]`, or the tree's `hits outside allowlist: <n>`.
 Exit 0 with no such row, 1 with one, 2 where the scanner or git fails (its stderr passed on).
@@ -62,6 +70,9 @@ PROBE = 8192
 SCRATCH_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 SCRATCH_ID = ["-c", "user.name=root-hygiene", "-c", "user.email=scratch",
               "-c", "commit.gpgsign=false"]
+GATES = HERE / "root-gates"
+LIST = ".claude/edit-gates"
+GATE_GROUP = "edit-gates"
 
 
 class Failure(Exception):
@@ -350,6 +361,82 @@ def scan_merge_content(ctx, sha, content, tmp):
     return scan_commit(ctx, work, tip, False)
 
 
+_GATES = []
+
+
+def gates():
+    """scripts/root-gates as a module, loaded once: the edit gate's grammar and a list's active
+    patterns, one reading for the generator's check and this screen."""
+    if not _GATES:
+        loader = importlib.machinery.SourceFileLoader("root_gates", str(GATES))
+        spec = importlib.util.spec_from_loader("root_gates", loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        _GATES.append(module)
+    return _GATES[0]
+
+
+def folds(root):
+    """True where the volume under root folds case: its `.git` entry is reached in capitals."""
+    try:
+        return os.path.samefile(os.path.join(str(root), ".git"),
+                                os.path.join(str(root), ".GIT"))
+    except OSError:
+        return False
+
+
+def gated(root, rel, pats, fold):
+    """True where a pattern matches the path from the top, as named or after realpath, folding
+    case where the volume folds it (`decisions.md` against `DECISIONS.md`)."""
+    forms = {rel}
+    top_real = os.path.realpath(str(root))
+    real = os.path.realpath(os.path.join(str(root), rel))
+    if real.startswith(top_real + os.sep):
+        forms.add(os.path.relpath(real, top_real).replace(os.sep, "/"))
+    match = gates().matches
+    return any(match(f, p) or (fold and match(f.casefold(), p.casefold()))
+               for f in forms for p in pats)
+
+
+def is_list(rel, fold):
+    """True for an edit-gate list file: `.claude/edit-gates` at any depth (in any case where the
+    volume folds it)."""
+    tail = "/".join(rel.split("/")[-2:])
+    return tail == LIST or (fold and tail.casefold() == LIST)
+
+
+def list_patterns(root, rev, path):
+    """The active patterns of rev's blob at path, [] where there is none."""
+    out = subprocess.run(["git", "cat-file", "blob", "%s:%s" % (rev, path)], cwd=str(root),
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if out.returncode != 0:
+        return []
+    return gates().patterns(out.stdout.decode("utf-8", "surrogateescape"))
+
+
+def screen_gates(root, shas, tip):
+    """hq R4 (the owner's rule 4): rows (where, path, pattern) for each active pattern of main's
+    root list that the range tip's lacks, then, for each commit, each active pattern of a list
+    file it changes that its first parent's blob holds and its own does not: a removal, a
+    narrowing, an edit, a move or a deletion. A list file is screened where a pattern of main's
+    root list or the tip's matches it."""
+    has_main = git(root, "rev-parse", "--verify", "-q", "main^{commit}", check=False)[0] == 0
+    of_main = list_patterns(root, "main", LIST) if has_main else []
+    of_tip = list_patterns(root, tip, LIST)
+    union = list(dict.fromkeys(of_main + of_tip))
+    fold = folds(root)
+    rows = [("main.." + tip[:12], LIST, p) for p in of_main if p not in set(of_tip)]
+    for sha in shas:
+        parents = git(root, "rev-list", "--parents", "-n", "1", sha)[1].split()[1:]
+        for _, path in changed(root, sha, len(parents) > 1):
+            if not (is_list(path, fold) and gated(root, path, union, fold)):
+                continue
+            now = set(list_patterns(root, sha, path))
+            before = list_patterns(root, parents[0], path) if parents else []
+            rows += [(sha[:12], path, p) for p in dict.fromkeys(before) if p not in now]
+    return rows
+
+
 def run_range(root, rng, prefixes, private, names):
     tip = range_tip(root, rng)
     shas = own_commits(root, rng)
@@ -374,9 +461,14 @@ def run_range(root, rng, prefixes, private, names):
                 print("%s  %s  %s  %d" % (sha[:12], r["path"], r["group"], r["lines"]))
             if rows:
                 hits.append(sha[:12])
+    removed = screen_gates(root, shas, tip)
+    for where, path, pattern in removed:
+        print("%s  %s  %s  removes %r" % (where, path, GATE_GROUP, pattern))
+    hits = [s for s in shas if s[:12] in hits or any(w == s[:12] for w, _, _ in removed)]
+    hits = [s[:12] for s in hits]
     print("commits: %d scanned, %d with a hit%s"
           % (len(shas), len(hits), ": " + " ".join(hits) if hits else ""))
-    return 1 if hits else 0
+    return 1 if hits or removed else 0
 
 
 def run_tree(root, prefixes, private, names):

@@ -13,7 +13,8 @@ check:
 test:
 	$(PY) -m unittest discover -s tests
 
-# The root's own files: the edit-gate list is current (scripts/root-gates), then the root's scan.
+# The root's own files: the edit-gate list is current and holds every active line of main's
+# (scripts/root-gates), then the root's scan.
 root-lints:
 	$(PY) scripts/root-gates --check
 	$(MAKE) --no-print-directory hygiene
@@ -26,7 +27,8 @@ hygiene:
 # The repo's own commits of a range, RANGE=<a>..<b>: what gate land and gate publish run on a span.
 # Each own commit whole: its root paths under the root .hygiene-allow, a component's paths from
 # that component's folder under its own, and a merge's own content. An ancestor of a commit
-# import.lock pins was scanned in its source and is not scanned again.
+# import.lock pins was scanned in its source and is not scanned again. A change of an edit-gate
+# list that main's root list or the branch's gates is red unless it only adds (hq R4).
 hygiene-range:
 	@[ -n "$(RANGE)" ] || { echo "hygiene-range: RANGE=<a>..<b> names the span"; exit 2; }
 	$(PY) scripts/root-hygiene --require-private --range "$(RANGE)"

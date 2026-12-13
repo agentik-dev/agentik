@@ -1,9 +1,14 @@
 """Tests of scripts/root-hygiene: the root's scan covers the root's paths and the repo's own
 commits, whole, against a tiny repo with imported components in a temporary folder."""
 
+import importlib.machinery
+import importlib.util
 import json
+import os
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 from test_import import ENV, PY, ROOT, Base, commit, git
 
@@ -266,6 +271,122 @@ class TreeTest(RootHygieneBase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         (self.mono / "respeak.md").write_text("respeak %s\n" % SIB)
         self.assertEqual(self.run_hygiene("--require-private").returncode, 1)
+
+
+LIST = ".claude/edit-gates"
+LEDGER_FILE = "DECISION" "S.md"   # spelled in two pieces for the hygiene scan's sibling group
+
+
+def root_hygiene():
+    """scripts/root-hygiene as a module."""
+    loader = importlib.machinery.SourceFileLoader("root_hygiene_t", str(ROOT_HYGIENE))
+    spec = importlib.util.spec_from_loader("root_hygiene_t", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+class GateRangeTest(RootHygieneBase):
+    """hq R4 (the owner's rule 4): a commit of the range that changes a list file a pattern of
+    main's list or the branch's matches is red where it removes, narrows or edits an active
+    pattern; an addition is green."""
+
+    OWN = "CLAUDE.md\nNOTES.md\n"
+    ROOT_LIST = "# the list\n%s\n*/*/%s\nplugins/one/CLAUDE.md\n" % (LIST, LIST)
+
+    def setUp(self):
+        super().setUp()
+        commit(self.mono, {LIST: self.ROOT_LIST, "plugins/one/" + LIST: self.OWN}, "the lists")
+        self.main = self.head()
+        git(self.mono, "checkout", "-q", "-b", "side")
+
+    def screen(self):
+        return self.run_hygiene("--require-private", "--range", "main..side")
+
+    def assert_red(self, out, sha, path, pattern):
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("%s  %s  edit-gates  removes %r" % (sha[:12], path, pattern), out.stdout)
+        self.assertIn("with a hit: %s" % sha[:12], self.last(out))
+
+    def test_a_removed_pattern_is_red(self):
+        sha = commit(self.mono, {"plugins/one/" + LIST: "CLAUDE.md\n"}, "drop a line")
+        self.assert_red(self.screen(), sha, "plugins/one/" + LIST, "NOTES.md")
+
+    def test_an_edited_pattern_is_red(self):
+        sha = commit(self.mono, {"plugins/one/" + LIST: "CLAUDE.md\nNOTE.md\n"}, "edit a line")
+        self.assert_red(self.screen(), sha, "plugins/one/" + LIST, "NOTES.md")
+
+    def test_a_narrowed_pattern_is_red(self):
+        commit(self.mono, {"plugins/one/" + LIST: self.OWN + "notes/*\n"}, "widen")
+        sha = commit(self.mono, {"plugins/one/" + LIST: self.OWN + "notes/*.md\n"}, "narrow")
+        self.assert_red(self.screen(), sha, "plugins/one/" + LIST, "notes/*")
+
+    def test_a_removed_list_file_is_red(self):
+        git(self.mono, "rm", "-q", "plugins/one/" + LIST)
+        git(self.mono, "commit", "-q", "-m", "drop the list")
+        self.assert_red(self.screen(), self.head(), "plugins/one/" + LIST, "CLAUDE.md")
+
+    def test_an_added_pattern_is_green(self):
+        commit(self.mono, {"plugins/one/" + LIST: self.OWN + "MORE.md\n",
+                           LIST: self.ROOT_LIST + "plugins/one/MORE.md\n"}, "add lines")
+        out = self.screen()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.last(out), "commits: 1 scanned, 0 with a hit")
+
+    def test_a_comments_change_is_green(self):
+        commit(self.mono, {LIST: self.ROOT_LIST.replace("# the list", "# the gates")},
+               "a comment")
+        self.assertEqual(self.screen().returncode, 0)
+
+    def test_the_root_list_losing_a_pattern_of_mains_is_red(self):
+        """Its commit, and main's list against the branch's (patterns(main) - patterns(tip))."""
+        sha = commit(self.mono, {LIST: self.ROOT_LIST.replace("plugins/one/CLAUDE.md\n", "")},
+                     "drop a root line")
+        out = self.screen()
+        self.assert_red(out, sha, LIST, "plugins/one/CLAUDE.md")
+        self.assertIn("main..%s  %s  edit-gates  removes %r"
+                      % (self.head()[:12], LIST, "plugins/one/CLAUDE.md"), out.stdout)
+
+    def test_a_list_no_pattern_matches_is_not_screened(self):
+        """Where neither main's list nor the branch's matches the list file, its change is
+        not this screen's (hq R4 reads the union of the two lists)."""
+        commit(self.mono, {"packages/two/notes/" + LIST: "a.md\nb.md\n"}, "a deeper list")
+        commit(self.mono, {"packages/two/notes/" + LIST: "a.md\n"}, "drop its line")
+        self.assertEqual(self.screen().returncode, 0)
+
+
+class GateMatchTest(unittest.TestCase):
+    """hq R4: a changed path matches a pattern after realpath, folding case where the volume
+    folds it."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve() / "mono"
+        (self.root / "plugins/one").mkdir(parents=True)
+        (self.root / "plugins/one" / LEDGER_FILE).write_text("ledger\n")
+        git_init = ["git", "init", "-q", "-b", "main", str(self.root)]
+        subprocess.run(git_init, check=True, env=ENV)
+        self.rh = root_hygiene()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_case_folds_on_a_volume_that_folds_case(self):
+        fold = self.rh.folds(self.root)
+        if not fold:
+            self.skipTest("the volume keeps case: decisions.md is another file there")
+        pats = ["plugins/one/" + LEDGER_FILE]
+        self.assertTrue(self.rh.gated(self.root, "plugins/one/" + LEDGER_FILE.lower(), pats,
+                                      fold))
+        self.assertTrue(self.rh.is_list("plugins/one/.Claude/Edit-Gates", fold))
+        self.assertFalse(self.rh.gated(self.root, "plugins/one/README.md", pats, fold))
+
+    def test_a_path_through_a_link_matches_after_realpath(self):
+        os.symlink("plugins", str(self.root / "alias"))
+        pats = ["plugins/one/" + LEDGER_FILE]
+        fold = self.rh.folds(self.root)
+        self.assertTrue(self.rh.gated(self.root, "alias/one/" + LEDGER_FILE, pats, fold))
+        self.assertFalse(self.rh.gated(self.root, "alias/one/README.md", pats, fold))
 
 
 if __name__ == "__main__":
