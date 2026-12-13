@@ -14,8 +14,10 @@
 # --verify REF  For each file that differs from REF, also require the edit
 #               to be meaning-invariant (scripts/respeak-verify-edit.py):
 #               headings, block structure, links, fenced code, inline code,
-#               and numbers unchanged. Files absent from REF are new and are
-#               not verified. What the verifier may relax comes from each
+#               and numbers unchanged. Each path is read at REF from the
+#               current directory, so a project nested in a larger repo
+#               compares its own files. Files absent from REF are new and are
+#               not verified; each is named `unverified`. What the verifier may relax comes from each
 #               file's resolved configuration, `editorial_pass`:
 #               `restructure: apply` passes --allow-restructure,
 #               `verify.prose_keys` passes --prose-keys, `verify.allow_strings`
@@ -273,10 +275,15 @@ for x in d.get("dropped") or []:
   return 3
 }
 
-# Verify one file against REF when it exists there and differs.
+# Verify one file against REF when it exists there and differs. The path is
+# read at REF from the folder the run is in (`REF:./path`), as `git ls-files`
+# and a named FILE give it, so a project nested in a larger repo compares its
+# own files, never the repo top's file at the same relative path. A file REF
+# does not hold is said, never passed in silence.
 verify_one() {
-  git cat-file -e "$ref:$1" 2>/dev/null && ! git diff --quiet "$ref" -- "$1" 2>/dev/null || return 0
-  git show "$ref:$1" > "$tmp.before"
+  git cat-file -e "$ref:./$1" 2>/dev/null || { say "unverified $1 (not in $ref; nothing to verify against)"; return 0; }
+  git diff --quiet "$ref" -- "$1" 2>/dev/null && return 0
+  git show "$ref:./$1" > "$tmp.before"
   vargs=()
   while IFS= read -r a; do [ -n "$a" ] && vargs+=("$a"); done < <(verify_flags "$1")
   [ -n "$cli_keys" ] && vargs+=("--prose-keys=$cli_keys")
