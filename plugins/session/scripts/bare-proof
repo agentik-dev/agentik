@@ -242,10 +242,13 @@ class Proof:
         quiet = os.path.join(self.t, ".claude", "agentik", "profiles.yaml")
         os.makedirs(os.path.dirname(quiet))
         shutil.copyfile(QUIET_GATE, quiet)
-        self.top = self.git("rev-parse", "--show-toplevel")
+        # The source root is this script's folder's parent, which may sit below the git top.
+        self.top = os.path.dirname(HERE)
+        top = self.git("rev-parse", "--show-toplevel")
+        self.below = os.path.relpath(self.top, os.path.realpath(top))
         # Relative in a plain clone, to the folder git ran in.
         common = os.path.join(HERE, self.git("rev-parse", "--git-common-dir"))
-        self.clones = sorted({self.top, os.path.dirname(os.path.realpath(common))})
+        self.clones = sorted({top, os.path.dirname(os.path.realpath(common))})
         with open(os.path.join(self.top, "plugin", ".claude-plugin", "plugin.json")) as fh:
             self.version = json.load(fh)["version"]
         self.root = os.path.join(self.t, ".claude", "plugins", "cache", "agentik", "session", self.version)
@@ -456,7 +459,7 @@ class Proof:
             for pfx in prefixes:
                 if path.startswith(pfx + os.sep):
                     mirrored = path[len(pfx):]
-                    venvs = [c + os.sep + ".venv" for c in self.clones]
+                    venvs = [os.path.normpath(os.path.join(c, self.below, ".venv")) for c in self.clones]
                     return any(mirrored.startswith(v) or v.startswith(mirrored + os.sep) for v in venvs)
             return False
 
