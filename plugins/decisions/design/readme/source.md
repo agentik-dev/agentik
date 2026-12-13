@@ -69,7 +69,7 @@ Development runs under the pyenv virtualenv `agentik-decisions` on Python 3.12, 
 
 `decisions@agentik` runs `agentik-decisions`, stdlib Python.
 
-`agentik decisions [--ledger PATH] <verb>` (`decisions` is an alias until 2026-12-31); the ledger is `--ledger PATH`, before or after the verb, else `DECISIONS.md` at the git top level of the working directory.
+`agentik decisions [--ledger PATH] <verb>` (`decisions` is an alias until 2026-12-31); the ledger is `--ledger PATH`, before or after the verb, else `DECISIONS.md` at the git top level of the working directory, or in the deepest folder above it that a plugin's `source` in the top's `.claude-plugin/marketplace.json` registers and that holds both `DECISIONS.md` and `decisions/` (the bounded lookup); `backlog`, `expire`, `questions` and `audit` with no REPO named take the same folder.
 
 | verb | what it does |
 |---|---|
@@ -90,7 +90,7 @@ Development runs under the pyenv virtualenv `agentik-decisions` on Python 3.12, 
 | `analyze [churn] [REPO...] [--since Nd\|YYYY-MM-DD] [--until YYYY-MM-DD] [--json]` | churn from git, 14 days by default: the share of lines in charters, designs and the backlog, commits touching only those a landing, commits a charter, `NICE_TO_HAVE.md`'s rows filed and closed, the block's bytes; `not measured:` where it cannot; writes nothing |
 | `audit [REPO...] [--tree FILE] [--json]` | retire and rewrite candidates, every `Every session` entry first with its block bytes; writes nothing |
 | `audit --edits C [REPO]` | each commit after C that touches instruction text without an `instruct:` subject |
-| `--version` | `agentik-decisions 0.53.0`, the version `doctor` compares with the one on PATH |
+| `--version` | `agentik-decisions 0.53.4`, the version `doctor` compares with the one on PATH |
 
 Over a hand-kept `CLAUDE.md`, `init` and `render` say what its own lines load; `/decisions:audit-claude-md` audits them.
 
@@ -285,7 +285,7 @@ Or say it: "which decisions cover the relay?" reaches the skill.
 
 ## Configuration
 
-The tool reads no configuration file: the ledger is `--ledger` or `DECISIONS.md` at the git top level.
+The tool reads no configuration file of its own: the ledger is `--ledger`, or `DECISIONS.md` in the folder the bounded lookup finds from the git top level and its marketplace file.
 
 ## Design
 
@@ -348,7 +348,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.53.0`, rendered `2026-12-12`, `1985` unittest cases.
+Status: version `0.53.4`, rendered `2026-12-12`, `1985` unittest cases.
 
 | Surface | State |
 |---|---|

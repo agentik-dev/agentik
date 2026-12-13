@@ -32,9 +32,14 @@ class Install(unittest.TestCase):
     def setUp(self):
         self.t = os.path.realpath(tempfile.mkdtemp(prefix="decisions-install-"))
         self.addCleanup(shutil.rmtree, self.t, True)
-        self.clone = os.path.join(self.t, "clone")
-        subprocess.run(["git", "clone", "-q", REPO, self.clone], check=True, capture_output=True,
-                       timeout=60)
+        # mr2-decisions: REPO is a folder of a larger repo; clone its git top, then work in
+        # the clone's copy of this folder
+        top, prefix = subprocess.run(["git", "rev-parse", "--show-toplevel", "--show-prefix"],
+                                     cwd=REPO, check=True, capture_output=True, text=True,
+                                     timeout=60).stdout.split("\n")[:2]
+        subprocess.run(["git", "clone", "-q", top, os.path.join(self.t, "clone")], check=True,
+                       capture_output=True, timeout=60)
+        self.clone = os.path.join(self.t, "clone", prefix)
         self.home = os.path.join(self.t, "home")
         os.makedirs(self.home)
 
