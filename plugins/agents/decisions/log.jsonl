@@ -1,0 +1,4 @@
+{"event":"migrate","date":"2026-12-10","archive":{"DECISIONS.md":"sha256:56b44dd7b6c2d80c33ab9c2c77315f4ee9955f940d4ae4b6fa7ef4b7c429f3c5"},"next":9}
+{"event":"import","adr":1,"date":"2026-12-10","digest":"sha256:5c95620f7c4515eab78ac24c33ca6a76db872b00b6a0cc5bae87793cd4a65c89","adds":[],"retires":[]}
+{"event":"import","adr":2,"date":"2026-12-10","digest":"sha256:73ac747c30f7224c2562d8f736d97c373855942aefc82f5b10942cdd457c327d","adds":[],"retires":[]}
+{"event":"import","adr":8,"date":"2026-12-10","digest":"sha256:066e65ec0575ed67dbebfb79b72be533edbed31aa33db46e8fba85274c2d0123","adds":[],"retires":[]}
