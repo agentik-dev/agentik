@@ -4,9 +4,13 @@
 Usage: door-probe [--code DIR] [--rounds N] [--keep]
 
 Run by hand, never by `make check` (packet ak2 R6). Under a fresh temp dir T it
-clones, at main, each git checkout in DIR (--code, else AGENTIK_CODE, else the
-folder above this repo's main checkout) that holds a door writer, found by
-shape, never by name; this checkout is left out. A launcher writer: the clone
+clones, at main, each git checkout in DIR (--code, else AGENTIK_CODE) that holds
+a door writer, found by shape, never by name; this checkout is left out. With
+neither, the sources are the components of this repo's main checkout: each
+folder its `components.tsv` at main lists (`name`, `prefix`, `source`), this
+component left out, cloned at main and probed in `<prefix>` as a checkout is,
+named by its `name`; where main holds no such file, DIR is the folder above the
+main checkout (row mr2-commons). Below, a checkout is either. A launcher writer: the clone
 has `plugin/bin/agentik` and one executable `plugin/bin/agentik-*` beside it,
 run as `<that launcher> install-cli --prefix P`. Else a make writer: each line
 of `make -n install BINDIR=P/bin` whose last word is `P/bin/agentik`, run by
@@ -144,10 +148,12 @@ def has_main(p, src):
     return p.git("-C", str(src), "rev-parse", "-q", "--verify", "main^{commit}")[0]
 
 
-def shaped(p, src):
-    """Whether main holds either shape: a plugin/bin/agentik, or a makefile at the root."""
-    ok, out = p.git("-C", str(src), "ls-tree", "--name-only", "main", "plugin/bin/agentik",
-                    *MAKEFILES)
+def shaped(p, src, sub=""):
+    """Whether main holds either shape: a plugin/bin/agentik, or a makefile at the root (of
+    the component `sub`, a prefix, where one is named)."""
+    at = sub + "/" if sub else ""
+    ok, out = p.git("-C", str(src), "ls-tree", "--name-only", "main", at + "plugin/bin/agentik",
+                    *(at + name for name in MAKEFILES))
     return ok and bool(out.split())
 
 
@@ -365,11 +371,12 @@ def cases(p, name, w, twin):
         below, p.rounds, "; %d writers hung" % hung if hung else ""))
 
 
-def newer_twin(p, src, name, w):
+def newer_twin(p, src, name, w, sub=""):
     clone = p.t / "twin" / name
     ok, _ = p.git("clone", "-q", "--branch", "main", str(src), str(clone))
     if not ok:
         return None
+    clone = clone / sub if sub else clone
     for rel in ("scripts/agentik", "plugin/bin/agentik"):
         path = clone / rel
         if path.is_file():
@@ -383,29 +390,62 @@ def main_checkout():
     return Path(out).parent if out else ROOT
 
 
+def components(top):
+    """[(name, prefix)] of the components.tsv at main of the checkout `top`, this repo's own
+    component left out; None where main holds no such file."""
+    p = subprocess.run([GIT, "-C", str(top), "cat-file", "-p", "main:components.tsv"],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        return None
+    mine = subprocess.run([GIT, "-C", str(ROOT), "rev-parse", "--show-toplevel"], capture_output=True,
+                          text=True).stdout.strip()
+    rows = [row.split("\t") for row in p.stdout.splitlines() if not row.startswith("#")]
+    # this component is known by the folder's identity in its own work tree, never by its
+    # prefix's text (row mr2-commons fix 1)
+    return [(r[0], r[1]) for r in rows if len(r) == 3 and r[1]
+            and not (mine and same(os.path.join(mine, r[1]), str(ROOT)))]
+
+
+def same(a, b):
+    """Whether `a` and `b` are the same folder on disk (device and inode), however typed."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def sources(code):
+    """(name, checkout, prefix) to probe: each checkout in the folder `code`, its prefix "",
+    or, where `code` is a list of components, this repo's main checkout and each prefix."""
+    if isinstance(code, list):
+        return [(name, main_checkout(), sub) for name, sub in code]
+    own = str(main_checkout())
+    # os.path.exists is False for a folder it cannot read (review 1 F2), where Path.exists raises;
+    # this checkout is left out by its identity, never by its path's text (row mr2-commons fix 1)
+    return [(src.name, src, "") for src in sorted(code.iterdir())
+            if os.path.exists(str(src / ".git")) and not same(str(src), own)]
+
+
 def probe(p, code):
-    own = os.path.realpath(str(main_checkout()))
     (p.t / "code").mkdir()
     (p.t / "twin").mkdir()
     found = 0
-    for src in sorted(code.iterdir()):
-        # os.path.exists is False for a folder it cannot read (review 1 F2), where Path.exists raises
-        if not os.path.exists(str(src / ".git")) or os.path.realpath(str(src)) == own:
+    for name, src, sub in sources(code):
+        if not has_main(p, src) or not shaped(p, src, sub):
             continue
-        if not has_main(p, src) or not shaped(p, src):
-            continue
-        clone = p.t / "code" / src.name
+        clone = p.t / "code" / name
         if not p.git("clone", "-q", "--branch", "main", str(src), str(clone))[0]:
-            say(src.name, "-", "-", "note", "the clone at main failed; not probed")
+            say(name, "-", "-", "note", "the clone at main failed; not probed")
             continue
-        ws, note = writers(p, clone)
+        ws, note = writers(p, clone / sub if sub else clone)
         if note:
-            say(src.name, "make", "-", "note", note)
+            say(name, "make", "-", "note", note)
         for w in ws:
             found += 1
-            cases(p, src.name, w, newer_twin(p, src, src.name, w))
+            cases(p, name, w, newer_twin(p, src, name, w, sub))
     if not found:
-        print("door-probe: no door writer in %s" % code, flush=True)
+        print("door-probe: no door writer in %s" % (main_checkout() if isinstance(code, list) else code),
+              flush=True)
 
 
 def main(argv):
@@ -424,9 +464,11 @@ def main(argv):
         else:
             sys.stderr.write(USAGE + "\n")
             return 2
-    code = Path(code or os.environ.get("AGENTIK_CODE") or str(main_checkout().parent))
+    code = code or os.environ.get("AGENTIK_CODE")
+    rows = None if code else components(main_checkout())
+    code = Path(code) if code else (rows if rows is not None else main_checkout().parent)
     missing = [x for x in (GIT, MAKE, str(DOOR)) if not os.access(x, os.X_OK)]
-    if missing or not code.is_dir():
+    if missing or not (isinstance(code, list) or code.is_dir()):
         sys.stderr.write("door-probe: missing %s\n" % ", ".join(missing or [str(code)]))
         return 2
     t = Path(tempfile.mkdtemp(prefix="door-probe-")).resolve()
