@@ -30,7 +30,8 @@ every path), `extra <path>` for a file or folder in the folder the commit lacks;
 order, each sorted, on stdout, exit 1. When everything matches, one line and exit 0.
 
 Exit 2, with nothing written and nothing on stdout: usage; a consumer that is
-not a git checkout's top, or is this repository (any worktree of it); no
+no folder inside a git checkout (its top, or a component folder below it), or is
+this folder, a folder below it, or this folder in any worktree of its repository; no
 plugin/lib/ folder; a --rev that names no commit; a commit with no
 agentik_runner/__init__.py or no __version__ there; a link or other
 non-regular file where a file goes, or a link where a folder goes; for a copy, a
@@ -100,14 +101,31 @@ def common_dir(top):
     return os.path.realpath(r.stdout.decode().strip())
 
 
+def top_of(path):
+    r = git(path, "rev-parse", "--show-toplevel")
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    return os.path.realpath(r.stdout.decode().strip())
+
+
+def within(path, folder):
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
 def resolve_consumer(path, core):
+    """The consumer: a folder inside a git work tree, its top or a component below it. The
+    runner's own folder, or a folder below it, is refused by real path, and so is the same
+    folder in another worktree of the runner's repository."""
     if not os.path.isdir(path):
-        raise Refusal("vendor: %s is not a git checkout's top" % path)
+        raise Refusal("vendor: %s is not a folder inside a git checkout" % path)
     real = os.path.realpath(path)
-    r = git(real, "rev-parse", "--show-toplevel")
-    if r.returncode != 0 or os.path.realpath(r.stdout.decode().strip()) != real:
-        raise Refusal("vendor: %s is not a git checkout's top" % path)
-    if common_dir(real) == common_dir(core):
+    top = top_of(real)
+    if top is None or not within(real, top):
+        raise Refusal("vendor: %s is not a folder inside a git checkout" % path)
+    core_top = top_of(core)
+    if within(real, core) or (
+            core_top is not None and common_dir(real) == common_dir(core)
+            and os.path.relpath(real, top) == os.path.relpath(core, core_top)):
         raise Refusal("vendor: %s is agentik-runner itself, the source of the copy" % path)
     lib = os.path.join(real, "plugin", "lib")
     if os.path.islink(os.path.join(real, "plugin")) or os.path.islink(lib):
