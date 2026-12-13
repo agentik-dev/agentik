@@ -80,10 +80,12 @@ validate:
 readme-top:
 	PYTHONDONTWRITEBYTECODE=1 $(PY) scripts/readme-top
 
-# The ledger's rendered blocks are current (the decision-records design, section 6).
+# The ledger's rendered blocks are current (the decision-records design, section 6). A lint of
+# this component's one named ledger, so it names the file: with no flag the installed tool reads
+# the git top's, which holds none (hq ADR 142's ruling page, open points).
 ledger:
 	@command -v agentik >/dev/null 2>&1 || { echo "ledger: unrun, no agentik on PATH"; exit 2; }
-	agentik decisions render --check
+	agentik decisions render --check --ledger DECISIONS.md
 
 doctor:
 	plugin/bin/agentik-spec doctor
