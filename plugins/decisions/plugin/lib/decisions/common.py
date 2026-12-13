@@ -16,7 +16,7 @@ import time
 
 __all__ = ["Refusal", "bounded", "bounded_err", "git_top", "read_text", "write_text", "commit_texts", "held",
            "keeps_crlf", "disk_text", "on_disk", "records_of", "records_answer", "records_repo", "records_reset",
-           "records_prime", "git_memo", "read_only", "today",
+           "records_prime", "git_memo", "read_only", "today", "ledger_top",
            "RECORDS_KEY", "GIT_TIMEOUT", "VERSION"]
 
 def today():
@@ -134,97 +134,85 @@ def git_top(cwd):
     return top if code == 0 and top else None
 
 
-def marked_top(cwd, marker, top):
-    """The folder of the repo the tool serves from `cwd`, given `top`, its git top
-    (`git_top(cwd)`): the nearest ancestor of `cwd` holding the file `marker`, stopping at
-    the git top, else the git top; None when `top` is None. A repo with several components
-    keeps one marker per component (design/57, R2); a repo with one at its top reads that
-    one, as before.
+LEDGER_MARKS = ("DECISIONS.md", "decisions")  # ledger.NAME and format2.FOLDER, side by side
+MARKETPLACE = os.path.join(".claude-plugin", "marketplace.json")
 
-    The marker rule (hq 2026-12-12-10): a folder holds the marker only where its own
-    listing has the name byte for byte, never by a case-insensitive volume's answer for
-    another case (F1); a folder that is, or lies below, a folder named `decisions` whose
-    parent holds the marker is never a root, so the walk goes on to that parent, and a run
-    from `decisions/archive` meets the ledger it belongs to (F2). Each folder is judged by
-    its on-disk spelling, never by the letters a path was typed in (review 2's F1)."""
+
+def ledger_top(cwd, top, marks=LEDGER_MARKS):
+    """The folder of the repo the tool serves from `cwd` with no ledger named: the bounded
+    lookup (draft hq ADR 142; hq's reading of it, 2026-12-12-12). `top` is the git top of
+    `cwd` (`git_top(cwd)`, which each caller runs); the candidates are `top` and the folders
+    the top's marketplace file registers (each plugin's relative `source` and its ancestors
+    below `top`); the answer is the deepest
+    candidate whose own listing holds both `marks` and that is `cwd` or one of its ancestors,
+    else `top`. No other folder is ever tried. None outside a git work tree."""
     if not top:
         return None
-    here = as_listed(os.path.realpath(cwd))
-    real_top = as_listed(os.path.realpath(top))
-    rel = os.path.relpath(here, real_top)
-    if rel == os.curdir or rel == os.pardir or rel.startswith(os.pardir + os.sep):
-        return top
-    chain = []  # here, then each ancestor below the top
-    while os.path.relpath(here, real_top) != os.curdir:
-        chain.append(here)
-        up = os.path.dirname(here)
-        if up == here:
-            return top
-        here = up
-    for i, folder in enumerate(chain):
-        if holds(folder, marker) and not in_a_ledger_folder(chain[i:], marker):
+    within = folder_identities(cwd)
+    for rel in sorted(registered(top), key=lambda r: -len(r)):
+        folder = os.path.join(top, *rel)
+        if holds_marks(folder, marks) and identity(folder) in within:
             return folder
     return top
 
 
-LEDGER_NAME = "DECISIONS.md"  # ledger.NAME, the marker of the repo the verbs serve
-LEDGER_FOLDER = "decisions"  # a format-2 ledger's folder beside it (format2.FOLDER)
-
-
-def as_listed(path):
-    """The absolute `path` with each name spelled as its folder's listing spells it, so a
-    volume blind to case gives one spelling for one folder (review 2's F1); a name no
-    listing shows, or under a folder that cannot be listed, stays as typed."""
-    names = []
-    head = path
-    while True:
-        up, name = os.path.split(head)
-        if not name:
-            break
-        names.append(name)
-        head = up
-    out = head
-    for name in reversed(names):
-        out = os.path.join(out, listed_name(out, name))
-    return out
-
-
-def listed_name(folder, name):
-    """The name `folder`'s listing gives the entry `name` reaches: `name` itself where the
-    listing has it byte for byte, else the one entry that is the same file."""
+def registered(top):
+    """The registered paths of `top`, each a tuple of names: every plugin of
+    `<top>/.claude-plugin/marketplace.json` whose `source` is a relative path inside the repo
+    (a leading `./` dropped; no `..` segment), with each of its ancestors strictly below
+    `top`. An object source, a path that leaves the repo, no file or one that does not parse
+    registers nothing."""
     try:
-        names = os.listdir(folder)
-    except OSError:
-        return name
-    if name in names:
-        return name
-    try:
-        typed = os.lstat(os.path.join(folder, name))
-    except OSError:
-        return name
-    for other in names:
-        try:
-            if os.path.samestat(typed, os.lstat(os.path.join(folder, other))):
-                return other
-        except OSError:
+        with open(os.path.join(top, MARKETPLACE), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return set()
+    plugins = data.get("plugins") if isinstance(data, dict) else None
+    paths = set()
+    for entry in plugins if isinstance(plugins, list) else ():
+        source = entry.get("source") if isinstance(entry, dict) else None
+        if not isinstance(source, str) or os.path.isabs(source):
             continue
-    return name
+        names = [n for n in source.split("/") if n not in ("", ".")]
+        if ".." in names:
+            continue
+        for depth in range(1, len(names) + 1):
+            paths.add(tuple(names[:depth]))
+    return paths
 
 
-def holds(folder, marker):
-    """True where `folder`'s own listing has the file `marker` by its exact name."""
+def holds_marks(folder, marks):
+    """True where `folder`'s own listing holds every name of `marks`, compared byte for byte,
+    never by a volume blind to case answering for another spelling."""
     try:
         names = os.listdir(folder)
     except OSError:
         return False
-    return marker in names and os.path.isfile(os.path.join(folder, marker))
+    return all(mark in names for mark in marks)
 
 
-def in_a_ledger_folder(chain, marker):
-    """True where the first of `chain` (a folder, then its ancestors below the top) is, or
-    lies below, a folder named `decisions` whose parent holds `marker`."""
-    return any(os.path.basename(f) == LEDGER_FOLDER and holds(os.path.dirname(f), marker)
-               for f in chain)
+def identity(path):
+    """(device, inode) of `path` resolved, or None where it cannot be read."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def folder_identities(cwd):
+    """The identities of `cwd` resolved and of each folder above it: the containment of the
+    lookup's answer, by the folder itself, never by the letters a path was typed in."""
+    here = os.path.realpath(cwd)
+    seen = set()
+    while True:
+        seen.add(identity(here))
+        up = os.path.dirname(here)
+        if up == here:
+            break
+        here = up
+    seen.discard(None)
+    return seen
 
 
 # rr4 (hq design/28 §3 items 12, 18): where a repo's records are, from commons' one resolver,

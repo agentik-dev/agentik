@@ -1,5 +1,6 @@
-"""The nearest ledger by the folder's identity, never by a typed path's letters (row
-mr2-decisions, review 2's F1, hq 2026-12-12-11): on a volume blind to case, `audit --ledger`
+"""The ledger's folder by its identity, never by a typed path's letters (row mr2-decisions,
+review 2's F1, hq 2026-12-12-11; the bounded lookup's containment since draft hq ADR 142):
+on a volume blind to case, `audit --ledger`
 given one file under any letter case of its path audits the tree its on-disk spelling audits,
 whether the other case is in the `decisions` folder of a ledger or in the top's own folder.
 Each test probes its temporary folder and skips on a volume that tells the cases apart."""
@@ -9,7 +10,7 @@ import json
 import os
 
 import decisions
-from tests.test_mr2_marker_rule import TempRepo, case_insensitive, git, put
+from tests.test_mr2_marker_rule import TempRepo, case_insensitive, git, mark, put, register
 
 
 class CaseIdentity(TempRepo):
@@ -19,7 +20,8 @@ class CaseIdentity(TempRepo):
         if not case_insensitive(self.top):
             self.skipTest("the volume tells letter cases apart")
         self.comp = self.at("plugins", "comp")
-        put(os.path.join(self.comp, "DECISIONS.md"))
+        register(self.top, "./plugins/comp/plugin")
+        mark(self.comp)
 
     def tree(self, ledger_path, cwd):
         """The `tree` of `audit --json --ledger ledger_path` run from `cwd`."""

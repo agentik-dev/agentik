@@ -6,7 +6,7 @@ import io
 import os
 
 from decisions import audit, backlog, expire
-from tests.test_mr2_marker_rule import TempRepo, put
+from tests.test_mr2_marker_rule import TempRepo, mark, put, register
 
 
 class Stop(Exception):
@@ -17,7 +17,8 @@ class DefaultRepo(TempRepo):
 
     def component(self):
         comp = self.at("plugins", "comp")
-        put(os.path.join(comp, "DECISIONS.md"))
+        register(self.top, "./plugins/comp/plugin")
+        mark(comp)
         put(os.path.join(comp, "NICE_TO_HAVE.md"),
             "# Nice to have\n\n| id | row | added |\n|---|---|---|\n"
             "| n1 | a component row | 2026-12-01 |\n")

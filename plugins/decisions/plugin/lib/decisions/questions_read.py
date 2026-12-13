@@ -2,7 +2,8 @@
 
     agentik-decisions questions [REPO...] [--json]
 
-A REPO is a directory, by default the git top of the working directory, else the
+A REPO is a directory, by default the git top of the working directory or the
+registered plugin folder above it that holds a ledger (`common.ledger_top`), else the
 working directory; its file is REPO/OPEN-QUESTIONS.md. A REPO that is no directory,
 holds no such file, or whose file is not UTF-8 is skipped with its reason and the
 read goes on. Each question is read from `questions.parse`'s block and judged in the
@@ -20,7 +21,7 @@ import os
 import re
 
 from . import answer, common, ledger, questions
-from .common import Refusal, git_top, marked_top, records_of, records_prime, records_repo
+from .common import Refusal, git_top, ledger_top, records_of, records_prime, records_repo
 from .common import _shown as shown
 
 __all__ = ["cmd_questions", "read_repo", "SCHEMA"]
@@ -222,7 +223,7 @@ def cmd_questions(args, out, err):
         names = list(getattr(args, "repos", None) or [])
         if not names:
             here = os.getcwd()
-            names = [marked_top(here, ledger.NAME, git_top(here)) or here]
+            names = [ledger_top(here, git_top(here)) or here]  # the bounded lookup (draft hq ADR 142)
         repos, skipped = read_all(names)
     except Refusal as exc:
         if not as_json:

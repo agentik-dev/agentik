@@ -1,11 +1,11 @@
-"""The marker rule of a nearest ledger (row mr2-decisions, review 1's F1 to F3, hq
-2026-12-12-10): a folder holds the marker only where its own listing has `DECISIONS.md` byte
-for byte, never by a case-insensitive volume's answer for `decisions.md`; a folder that is, or
-lies below, a `decisions` folder whose parent holds the marker is never a ledger's root, so
-a run from `decisions/archive` acts on the ledger it belongs to."""
+"""The marks of a ledger (row mr2-decisions, review 1's F1 to F3, hq 2026-12-12-10; the
+bounded lookup of draft hq ADR 142 since): a folder holds a ledger only where its own listing
+has `DECISIONS.md` and `decisions` byte for byte, never by a case-insensitive volume's answer
+for `decisions.md`; a run from a ledger's `decisions/archive` acts on that ledger."""
 
 import hashlib
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -32,6 +32,22 @@ def put(path, text=None):
     else:
         with open(path, "w") as f:
             f.write(text)
+
+
+def mark(folder):
+    """`folder` holds a ledger's marks: `DECISIONS.md` and a `decisions` folder."""
+    put(os.path.join(folder, "DECISIONS.md"))
+    os.makedirs(os.path.join(folder, "decisions", "proposed"), exist_ok=True)
+
+
+def register(top, *sources):
+    """`top`'s marketplace file, each of `sources` a plugin's `source` (the bounded lookup's
+    registered paths, draft hq ADR 142)."""
+    os.makedirs(os.path.join(top, ".claude-plugin"), exist_ok=True)
+    with open(os.path.join(top, ".claude-plugin", "marketplace.json"), "w") as f:
+        json.dump({"name": "fixture-market", "owner": {"name": "fixture"},
+                   "plugins": [{"name": "p%d" % i, "source": s}
+                               for i, s in enumerate(sources)]}, f)
 
 
 def case_insensitive(folder):
@@ -102,7 +118,8 @@ class MarkerRule(TempRepo):
         self.assertEqual(ledger.where(cwd=self.at("docs", "tools")), self.at("DECISIONS.md"))
 
     def test_a_component_ledger_passes_over_a_decisions_md_below_it(self):
-        put(self.at("plugins", "comp", "DECISIONS.md"))
+        register(self.top, "./plugins/comp/plugin")
+        mark(self.at("plugins", "comp"))
         put(self.at("plugins", "comp", "docs", "decisions.md"), "# A page\n")
         self.assertEqual(ledger.where(cwd=self.at("plugins", "comp", "docs")),
                          self.at("plugins", "comp", "DECISIONS.md"))
@@ -130,6 +147,7 @@ class MarkerRule(TempRepo):
 
     def test_a_component_archive_belongs_to_the_component(self):
         comp = self.at("plugins", "comp")
+        register(self.top, "./plugins/comp/plugin")
         put(os.path.join(comp, "DECISIONS.md"))
         put(os.path.join(comp, "decisions", "archive", "DECISIONS.md"))
         self.assertEqual(ledger.where(cwd=os.path.join(comp, "decisions", "archive")),

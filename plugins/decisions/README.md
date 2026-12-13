@@ -69,7 +69,7 @@ Development runs under the pyenv virtualenv `agentik-decisions` on Python 3.12, 
 
 `decisions@agentik` runs `agentik-decisions`, stdlib Python.
 
-`agentik decisions [--ledger PATH] <verb>` (`decisions` is an alias until 2026-12-31); the ledger is `--ledger PATH`, before or after the verb, else `DECISIONS.md` at the git top level of the working directory.
+`agentik decisions [--ledger PATH] <verb>` (`decisions` is an alias until 2026-12-31); the ledger is `--ledger PATH`, before or after the verb, else `DECISIONS.md` at the git top level of the working directory, or in the deepest folder above it that a plugin's `source` in the top's `.claude-plugin/marketplace.json` registers and that holds both `DECISIONS.md` and `decisions/` (the bounded lookup); `backlog`, `expire`, `questions` and `audit` with no REPO named take the same folder.
 
 | verb | what it does |
 |---|---|
@@ -285,7 +285,7 @@ Or say it: "which decisions cover the relay?" reaches the skill.
 
 ## Configuration
 
-The tool reads no configuration file: the ledger is `--ledger` or `DECISIONS.md` at the git top level.
+The tool reads no configuration file of its own: the ledger is `--ledger`, or `DECISIONS.md` in the folder the bounded lookup finds from the git top level and its marketplace file.
 
 ## Design
 

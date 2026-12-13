@@ -1,6 +1,7 @@
 """The default ledger in a repo that holds several components (design/57, row mr2-decisions,
-R2): with no --ledger, the ledger is the nearest DECISIONS.md from the cwd up to the git top,
-else the git top's; a repo with one ledger at its top reads it as before. `questions` with no
+R2, the bounded lookup of draft hq ADR 142): with no --ledger, the ledger is the one of the
+registered plugin folder above the cwd that holds DECISIONS.md and decisions/, else the git
+top's; a repo with one ledger at its top reads it as before. `questions` with no
 repo named takes the same folder."""
 
 import io
@@ -12,6 +13,7 @@ import tempfile
 import decisions
 from decisions import ledger, questions_read
 from tests.hermetic import SAMPLE, Hermetic
+from tests.test_mr2_marker_rule import mark, register
 
 
 class LedgerBesideTheCwd(Hermetic):
@@ -24,7 +26,8 @@ class LedgerBesideTheCwd(Hermetic):
         self.sub = os.path.join(self.top, "plugins", "sub")
         self.deep = os.path.join(self.sub, "a", "b")
         os.makedirs(self.deep)
-        shutil.copy(SAMPLE, os.path.join(self.sub, "DECISIONS.md"))
+        register(self.top, "./plugins/sub/plugin")
+        mark(self.sub)
         self.cwd = os.getcwd()
         self.addCleanup(os.chdir, self.cwd)
 

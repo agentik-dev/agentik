@@ -15,8 +15,8 @@ not detected.
 
 The tree is each REPO directory, plus the repos of `--tree FILE`, a file of the shape
 `{"repos": [{"name": N, "path": P}]}` (a relative path, or a name without one,
-resolves against the directory above the file's); with neither, the folder of the nearest
-DECISIONS.md at or above the ledger's, else the ledger's git top.
+resolves against the directory above the file's); with neither, the ledger's git top, or
+the folder at or above the ledger's that the bounded lookup finds (`common.ledger_top`).
 A repo absent or that git cannot read prints `not read: <name>`, the tree row's name;
 with no repo read, no entry is marked P5 and P5 is named not detected. P5's files are
 those git grep finds holding the word `entry`, `entries` or an alias, so a citation
@@ -66,7 +66,7 @@ import re
 import subprocess
 
 from . import adrlog, common, format2, render
-from .common import LEDGER_NAME, Refusal, git_top, keeps_crlf, marked_top, on_disk, read_text
+from .common import Refusal, git_top, keeps_crlf, ledger_top, on_disk, read_text
 from .ledger import (EVERY_SESSION, IN_FORCE, IN_FORCE_CAP, TREE_SESSION, amended, display,
                      final_parenthetical, format_of, is_tree, load)
 from .ledger import is_every as in_every
@@ -228,7 +228,7 @@ def tree_of(args, ledger_path):
                 shown[path] = name
     if not names and tree is None:
         here = os.path.dirname(os.path.realpath(ledger_path))
-        repos = [os.path.realpath(marked_top(here, LEDGER_NAME, git_top(here)) or here)]
+        repos = [os.path.realpath(ledger_top(here, git_top(here)) or here)]
         shown = {repos[0]: os.path.basename(repos[0])}
     return repos, missing, shown
 
