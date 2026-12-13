@@ -8,14 +8,17 @@ here="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$here/.." && pwd)"
 RESPEAK_PLUGIN="${RESPEAK_ROOT:-}"
 if [ -z "$RESPEAK_PLUGIN" ]; then
-  if [ -d "$REPO/../agentik-respeak/.claude/worktrees/ag1-vocabulary/plugin" ]; then
-    RESPEAK_PLUGIN="$REPO/../agentik-respeak/.claude/worktrees/ag1-vocabulary/plugin"
-  elif [ -d "$REPO/../agentik-respeak/plugin" ]; then
-    RESPEAK_PLUGIN="$REPO/../agentik-respeak/plugin"
+  # respeak is a folder of this repository: its prefix is the `respeak` row of components.tsv.
+  TOP="$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [ -n "$TOP" ] && [ -f "$TOP/components.tsv" ]; then
+    prefix="$(awk -F'\t' '$1 == "respeak" { print $2; exit }' "$TOP/components.tsv")"
+    if [ -n "$prefix" ] && [ -d "$TOP/$prefix/plugin" ]; then
+      RESPEAK_PLUGIN="$TOP/$prefix/plugin"
+    fi
   fi
 fi
 [ -n "$RESPEAK_PLUGIN" ] && [ -f "$RESPEAK_PLUGIN/scripts/respeak-render.sh" ] || {
-  echo "readme-render: set RESPEAK_ROOT to an agentik-respeak plugin directory" >&2
+  echo "readme-render: set RESPEAK_ROOT to a respeak plugin directory, or run inside a repository whose components.tsv names respeak" >&2
   exit 2
 }
 

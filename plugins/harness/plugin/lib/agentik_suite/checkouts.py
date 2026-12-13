@@ -23,7 +23,70 @@ def state_sources_path(env):
 
 
 def _is_git_checkout(path):
-    return isinstance(path, str) and bool(path) and os.path.isdir(path) and os.path.exists(os.path.join(path, ".git"))
+    """A clone's top (it holds its own `.git`), or a component's folder that the `components.tsv`
+    at its work tree's top lists. A plain folder inside an outer repo is neither. The work tree
+    is sought from the path as spelled and from the path with its links resolved, so a listed
+    component that is a link, and a link to a listed component, are both found."""
+    if not (isinstance(path, str) and bool(path) and os.path.isdir(path)):
+        return False
+    if os.path.exists(os.path.join(path, ".git")):
+        return True
+    tops = {find_git_top(path), find_git_top(os.path.realpath(path))} - {None}
+    return any(folder and _same_folder(folder, path) for top in tops for _, folder in _components(top))
+
+
+def _same_folder(a, b):
+    """True where `a` and `b` are one folder on disk, whatever their spelling."""
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        return False
+
+
+def _components(top):
+    """`(names, <top>/<prefix>)` for each row of the `components.tsv` at `top`; `names` holds the
+    row's name and source, and the folder is None where the prefix leaves the top. Empty where
+    the repo has no such file."""
+    try:
+        with open(os.path.join(top, "components.tsv"), encoding="utf-8") as fh:
+            rows = fh.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    out = []
+    for raw in rows:
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        cols = raw.split("\t")
+        if len(cols) < 2 or not cols[1].strip():
+            continue
+        prefix = cols[1].strip()
+        names = {cols[0].strip()} | ({cols[2].strip()} if len(cols) > 2 else set())
+        unsafe = os.path.isabs(prefix) or ".." in prefix.split("/")
+        out.append((names, None if unsafe else os.path.abspath(os.path.join(top, prefix))))
+    return out
+
+
+def _component_folder(top, names):
+    """The folder `<top>/<prefix>` of the first `components.tsv` row whose name or source is in
+    `names`, or None where the repo has no such file or row."""
+    for row_names, folder in _components(top):
+        if row_names & set(names):
+            return folder
+    return None
+
+
+def repo_key(path):
+    """The identity of the git work tree holding `path` (its top folder's device and inode), so
+    two tools of one repo, however their paths are spelled, are known as one; None outside git.
+    The path's links are resolved first: a folder's repo is the repo git acts on there."""
+    top = find_git_top(os.path.realpath(path)) if isinstance(path, str) and path else None
+    if top is None:
+        return None
+    try:
+        st = os.stat(top)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
 
 
 def _is_harness_checkout(path):
@@ -68,7 +131,8 @@ def _expand_path(raw, home):
 
 
 def detect_checkouts(lib, env, cwd=None):
-    """Detect local `agentik-harness` and sibling `agentik-observer` git checkouts."""
+    """Detect local `agentik-harness` and `agentik-observer` git checkouts: two clones side by
+    side, or two folders of one repository that `components.tsv` names."""
     home = env.get("HOME") or ""
     harness_root = None
     if lib and not agentik_install.is_frozen(lib):
@@ -79,6 +143,10 @@ def detect_checkouts(lib, env, cwd=None):
         top = find_git_top(cwd)
         if top and _is_harness_checkout(top):
             harness_root = os.path.abspath(top)
+        elif top:
+            comp = _component_folder(top, ("harness", "agentik-harness"))
+            if comp and _is_harness_checkout(comp):
+                harness_root = comp
     if harness_root is None and home:
         launcher = os.path.join(home, ".local", "bin", "agentik-harness")
         kept = agentik_install.checkout_of(lib, env, launcher) if lib else None
@@ -86,15 +154,24 @@ def detect_checkouts(lib, env, cwd=None):
             harness_root = os.path.abspath(kept)
 
     observer_root = None
+    observer_names = ("observer", "agentik-observer")
     if harness_root:
         sibling = os.path.join(os.path.dirname(harness_root), "agentik-observer")
         if _is_observer_checkout(sibling):
             observer_root = os.path.abspath(sibling)
+        else:
+            top = find_git_top(harness_root)
+            comp = _component_folder(top, observer_names) if top else None
+            if comp and _is_observer_checkout(comp):
+                observer_root = comp
     if observer_root is None and cwd:
         top = find_git_top(cwd)
         if top:
+            comp = _component_folder(top, observer_names)
             if os.path.basename(os.path.normpath(top)) == "agentik-observer" and _is_observer_checkout(top):
                 observer_root = os.path.abspath(top)
+            elif comp and _is_observer_checkout(comp):
+                observer_root = comp
             else:
                 sibling = os.path.join(os.path.dirname(top), "agentik-observer")
                 if _is_observer_checkout(sibling):

@@ -336,14 +336,17 @@ class Update:
         return any(n in ("agentik-observer", "observer") for n in self.nouns)
 
     def source_steps(self):
-        steps = []
+        steps, planned = [], set()  # a repo two tools share is pulled once (mr2-harness N3)
         for name, repo_path in self.selected_sources():
             clean, _ = checkouts.git_clean_and_upstream(repo_path, self.env)
             if not clean:
                 continue
-            steps.append(plan._step(4, "source", "todo", plan.shown(repo_path, self.home),
-                                    "update.source.pull",
-                                    "git -C %s pull --ff-only" % shlex.quote(repo_path), name=name))
+            key = checkouts.repo_key(repo_path)
+            if key is None or key not in planned:
+                planned.add(key)
+                steps.append(plan._step(4, "source", "todo", plan.shown(repo_path, self.home),
+                                        "update.source.pull",
+                                        "git -C %s pull --ff-only" % shlex.quote(repo_path), name=name))
             if name == "agentik-observer":
                 if shutil.which("uv", path=self.env.get("PATH", "")) and checkouts.observer_installed(self.env):
                     steps.append(plan._step(4, "source", "todo", "agentik-observer",
@@ -631,26 +634,38 @@ class Update:
             return False
         return True
 
+    def _pull_source(self, repo_path, ran):
+        """Pull one checkout, fast-forward only, and log the command in `ran`; `(rc, why)`."""
+        pull_cmd = "git -C %s pull --ff-only" % shlex.quote(repo_path)
+        region = None
+        if not self.t.quiet and not self.o["json"]:
+            region = term.LiveRegion(
+                stream=self.t.err, mode=self.t.err.mode, cursor=True, install_signals=True
+            )
+            region.update("source", state="active", detail=pull_cmd)
+        try:
+            rc, why = checkouts.pull_ff_only(repo_path, self.env, timeout=30)
+        finally:
+            if region is not None:
+                region.clear() if apply.drawn(self.cmd) else region.close()
+        ran.append({"n": 4, "command": pull_cmd, "exit": rc})
+        return rc, why
+
     def _refresh_sources(self, ran, wrote):
         """Pull clean source-backed checkouts with upstreams and reinstall observer/harness."""
         did_any = False
+        pulled = {}  # a repo's identity -> its pull's (rc, why): two tools of one repo, one pull (N3)
         for name, repo_path in self.selected_sources():
             clean, _ = checkouts.git_clean_and_upstream(repo_path, self.env)
             if not clean:
                 continue
-            pull_cmd = "git -C %s pull --ff-only" % shlex.quote(repo_path)
-            region = None
-            if not self.t.quiet and not self.o["json"]:
-                region = term.LiveRegion(
-                    stream=self.t.err, mode=self.t.err.mode, cursor=True, install_signals=True
-                )
-                region.update("source", state="active", detail=pull_cmd)
-            try:
-                rc, why = checkouts.pull_ff_only(repo_path, self.env, timeout=30)
-            finally:
-                if region is not None:
-                    region.clear() if apply.drawn(self.cmd) else region.close()
-            ran.append({"n": 4, "command": pull_cmd, "exit": rc})
+            key = checkouts.repo_key(repo_path)
+            if key is not None and key in pulled:
+                rc, why = pulled[key]
+            else:
+                rc, why = self._pull_source(repo_path, ran)
+                if key is not None:
+                    pulled[key] = (rc, why)
             if rc != 0:
                 if not self.t.quiet:
                     self.t.line("update.source.warn", err=True, style="hint",
