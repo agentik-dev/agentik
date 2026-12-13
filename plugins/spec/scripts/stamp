@@ -8,7 +8,9 @@ kept (pyproject.toml reads it through the package, `dynamic`), so the landing's 
 reads a change to that one line. With --version, that version, which must be above the
 base's. Without it: a version already above the base's is kept; else the base's with its last
 number raised by one (0.1.0 to 0.1.1, 1.0.0-alpha.3 to 1.0.0-alpha.4). A base with no
-plugin.json reads below any version, so the working version is kept. --base defaults to
+plugin.json reads below any version, so the working version is kept. The base's manifest is
+read at the same path from the folder the stamp runs in; where a base older than the import
+has none there, at the old repo's top, where its `"name"` is the working one. --base defaults to
 `main`; an empty value means `main`. A second run writes nothing.
 
 Exit 0 done (one line: `stamp: plugin <version>`, `kept` where nothing moved); 2 usage, a
@@ -45,17 +47,30 @@ def next_of(version):
     return version[:m.start()] + str(int(m.group()) + 1) + version.split("+", 1)[0][m.end():]
 
 
-def base_version(base):
-    # `./`: the path from the folder the stamp runs in, so a plugin below the git top reads
-    show = subprocess.run(["git", "show", "%s:./%s" % (base, MANIFEST)], stdin=subprocess.DEVNULL,
+def manifest_at(base, path):
+    """The parsed manifest at `<base>:<path>`, or None."""
+    show = subprocess.run(["git", "show", "%s:%s" % (base, path)], stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if show.returncode != 0:
         return None
     try:
-        found = json.loads(show.stdout.decode("utf-8"))["version"]
-    except (ValueError, KeyError, TypeError, UnicodeError):
+        found = json.loads(show.stdout.decode("utf-8"))
+    except (ValueError, UnicodeError, RecursionError):
         return None
-    return found if isinstance(found, str) and SEMVER.match(found) else None
+    return found if isinstance(found, dict) else None
+
+
+def base_version(base, name):
+    # `./`: the path from the folder the stamp runs in, so a plugin below the git top reads
+    found = manifest_at(base, "./" + MANIFEST)
+    if found is None:
+        # A base older than the import keeps the manifest at the old repo's top; the
+        # imported histories of other plugins keep theirs there too, so the name must match.
+        found = manifest_at(base, MANIFEST)
+        if found is not None and found.get("name") != name:
+            found = None
+    version = found.get("version") if found is not None else None
+    return version if isinstance(version, str) and SEMVER.match(version) else None
 
 
 def main(argv):
@@ -82,12 +97,13 @@ def main(argv):
     try:
         with open(MANIFEST, encoding="utf-8", newline="") as fh:
             text = fh.read()
-        current = json.loads(text)["version"]
+        working = json.loads(text)
+        current = working["version"]
         precedence(current)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print("stamp: %s: %s" % (MANIFEST, exc), file=sys.stderr)
         return 2
-    was = base_version(base)
+    was = base_version(base, working.get("name"))
     if given is not None:
         try:
             above = was is None or precedence(given) > precedence(was)

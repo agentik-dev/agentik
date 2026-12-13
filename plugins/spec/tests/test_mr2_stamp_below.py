@@ -70,6 +70,39 @@ class StampBelowTheTop(unittest.TestCase):
         self.assertEqual((p.returncode, self.manifest()), (2, "0.4.1"))
         self.assertIn("0.4.0 is not above 0.4.0 at main", p.stderr)
 
+    def old_layout_base(self, name, version):
+        """A first commit with the manifest at the top (the old repo's layout), then the import
+        that moves it below; returns the first commit's sha."""
+        top = os.path.join(self.repo, "plugin", ".claude-plugin")
+        os.makedirs(top)
+        with open(os.path.join(top, "plugin.json"), "w") as fh:
+            fh.write('{\n  "name": "%s",\n  "version": "%s"\n}\n' % (name, version))
+        self.commit("old layout")
+        base = self.git("rev-parse", "HEAD").strip()
+        shutil.rmtree(os.path.join(self.repo, "plugin"))
+        self.git("rm", "-q", "-r", "--cached", "plugin")
+        self.manifest("0.4.0")
+        self.commit("import")
+        self.git("checkout", "-q", "-b", "row")
+        return base
+
+    def test_a_base_older_than_the_import_reads_the_old_layout(self):
+        # review 1's F1: a base that predates the import holds the manifest at the top
+        base = self.old_layout_base("spec", "0.4.0")
+        p = self.stamp("STAMP_BASE=" + base)
+        self.assertEqual((p.returncode, p.stdout, self.manifest()),
+                         (0, "stamp: plugin 0.4.1\n", "0.4.1"), p.stderr)
+        p = self.stamp("STAMP_BASE=" + base, "STAMP_VERSION=0.4.0")
+        self.assertEqual((p.returncode, self.manifest()), (2, "0.4.1"))
+        self.assertIn("0.4.0 is not above 0.4.0 at %s" % base, p.stderr)
+
+    def test_the_old_layout_of_another_plugin_is_no_base(self):
+        # a base from another imported repo's history holds its own manifest at the top
+        base = self.old_layout_base("other", "0.9.0")
+        p = self.stamp("STAMP_BASE=" + base)
+        self.assertEqual((p.returncode, p.stdout, self.manifest()),
+                         (0, "stamp: plugin 0.4.0, kept\n", "0.4.0"), p.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
