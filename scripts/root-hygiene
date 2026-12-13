@@ -55,7 +55,13 @@ Git attributes cannot change what a list's file holds (hq R21): in the tree, eac
 sets `working-tree-encoding`, `filter`, `diff` or `ident`, `eol=crlf`, or a `merge` driver
 other than git's built-in ones (`text`, `binary`, `union`); a `[attr]` macro's definition is read
 as a rule, and an attribute unset (`-`) or unspecified (`!`) sets nothing. A row a rule:
-`[<sha>  ]<path>  edit-gates  line <n> '<line>' sets <attribute>, ...`.
+`[<sha>  ]<path>  edit-gates  line <n> '<line>' sets <attribute>, ...`. On a list file itself
+(`.claude/edit-gates` and every tracked `<prefix>/.claude/edit-gates`), `ident`, `eol`, `text`,
+`working-tree-encoding` and `filter`, as `git check-attr` reads them (in the tree from the working
+tree, in a range from each commit that changes a `.gitattributes` or a list file, with
+`--source`), are red unless unset or unspecified (hq R28): `[<sha>  ]<path>  edit-gates  git
+check-attr reads <attribute>=<value> ...`. The range reads every commit of the range for this,
+an imported one included, and the tree every tracked `.gitattributes`, a component's included.
 
 No path differs from another by case alone (hq R22): the tree's index, and each commit's tree in a
 range, is red where two paths or folders are equal after str.casefold(), a row for each spelling
@@ -473,7 +479,7 @@ def tip_sizes(root, tip, fold):
     return rows
 
 
-def screen_gates(root, shas, tip):
+def screen_gates(root, shas, tip, every=None):
     """hq R4 (the owner's rule 4): rows (where, path, note) for each active pattern of main's
     root list that the range tip's lacks, then, for each commit, each active pattern of a list
     file it changes that its first parent's blob holds and its own does not: a removal, a
@@ -504,10 +510,16 @@ def screen_gates(root, shas, tip):
                      if p not in now]
             rows += [(sha[:12], path, g.refusal_note(*b)) for b in g.refusals(text)]
         rows += [(sha[:12], path, note) for path, note in case_rows(tree_names(root, sha))]
-        for status, path in changed(root, sha, len(parents) > 1):
-            if is_attributes(path) and not status.startswith("D"):   # hq R21
+    for sha in (every if every is not None else shas):   # hq R21, R28: imported ones too
+        parents = git(root, "rev-list", "--parents", "-n", "1", sha)[1].split()[1:]
+        moved = changed(root, sha, len(parents) > 1)
+        for status, path in moved:
+            if is_attributes(path) and not status.startswith("D"):
                 rows += [(sha[:12], path, attribute_note(*r))
                          for r in attribute_rules(list_text(root, sha, path))]
+        if any(is_attributes(p) or is_list(p, False) for _, p in moved):
+            rows += [(sha[:12], path, note) for path, note
+                     in list_attribute_rows(root, list_paths(tree_names(root, sha)), sha)]
     return rows
 
 
@@ -537,6 +549,32 @@ def attribute_rules(text):
                 out.append((n, line, name))
                 break
     return out
+
+
+# hq R28 on R21: the attributes that can change a list's bytes on checkout, on a list file
+LIST_ATTRS = ("ident", "eol", "text", "working-tree-encoding", "filter")
+
+
+def list_attribute_rows(root, paths, rev=None):
+    """hq R28 on R21: (path, note) for each attribute of LIST_ATTRS that git check-attr reads as
+    set on one of paths (from rev's tree with --source, else the working tree's attributes);
+    the user's own attributes file is not read."""
+    args = ["-c", "core.attributesFile=" + os.devnull, "check-attr", "-z"]
+    if rev:
+        args += ["--source", rev]
+    out = raw(root, *args, *LIST_ATTRS, "--", *paths).decode("utf-8", "surrogateescape")
+    fields = out.split("\0")
+    rows = []
+    for path, attr, value in zip(fields[0::3], fields[1::3], fields[2::3]):
+        if value not in ("unspecified", "unset"):
+            rows.append((path, "git check-attr reads %s=%s on it, which can change the list's "
+                               "bytes on checkout (hq R21, R28)" % (attr, value)))
+    return rows
+
+
+def list_paths(paths):
+    """The root list and every list file of paths."""
+    return list(dict.fromkeys([LIST] + [p for p in paths if "/".join(p.split("/")[-2:]) == LIST]))
 
 
 def attribute_note(n, line, name):
@@ -635,7 +673,8 @@ def tree_gate_rows(root):
         if item and is_attributes(path) and full.is_file() and not full.is_symlink():
             text = full.read_bytes().decode("utf-8", "surrogateescape")
             rows += [(path, attribute_note(*r)) for r in attribute_rules(text)]
-    return rows
+    names = [i.decode("utf-8", "surrogateescape") for i in items if i]
+    return rows + list_attribute_rows(root, list_paths(names))
 
 
 def run_range(root, rng, prefixes, private, names):
@@ -670,7 +709,10 @@ def run_range(root, rng, prefixes, private, names):
                 print("%s  %s  %s  %d" % (sha[:12], r["path"], r["group"], r["lines"]))
             if rows:
                 hits.append(sha[:12])
-    removed = screen_gates(root, shas, tip)
+    code, every = git(root, "rev-list", "--reverse", "--end-of-options", rng, check=False)
+    if code != 0:
+        raise Failure("git rev-list of the range %s failed" % rng)
+    removed = screen_gates(root, shas, tip, every.split())
     for where, path, note in removed:
         print("%s  %s  %s  %s" % (where, path, GATE_GROUP, note))
     hits = [s for s in shas if s[:12] in hits or any(w == s[:12] for w, _, _ in removed)]

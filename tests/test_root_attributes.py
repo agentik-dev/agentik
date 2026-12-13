@@ -87,6 +87,53 @@ class AttributeRangeTest(RootHygieneBase):
                 git(self.mono, "reset", "-q", "--hard", "main")
 
 
+# hq R28 on R21: an attribute that can change a list's bytes on checkout, set on a list file
+# alone, read with git check-attr (the attribute's name the row gives)
+ON_LISTS = [(LIST + " text\n", "text"), ("plugins/*/.claude/edit-gates eol=lf\n", "eol"),
+            ("edit-gates text=auto\n", "text")]
+
+
+class ListAttributeTest(RootHygieneBase):
+    """hq R28 (on R21): text, eol or ident set on .claude/edit-gates or a component's list, as
+    git check-attr reads it, is red in the range and the tree; the same attributes on other
+    files are not; a .gitattributes an imported commit brings is screened too."""
+
+    def setUp(self):
+        super().setUp()
+        commit(self.mono, {LIST: th.GateRangeTest.ROOT_LIST,
+                           "plugins/one/" + LIST: th.GateRangeTest.OWN}, "the lists")
+        git(self.mono, "checkout", "-q", "-b", "side")
+
+    def test_an_attribute_set_on_a_list_is_red(self):
+        for rule, attr in ON_LISTS:
+            with self.subTest(rule=rule):
+                sha = commit(self.mono, {".gitattributes": rule}, "an attribute on a list")
+                path = LIST if rule.startswith(LIST) else "plugins/one/" + LIST
+                try:
+                    for out, lead in ((self.run_hygiene("--require-private", "--range",
+                                                        "main..side"), sha[:12] + "  "),
+                                      (self.run_hygiene("--require-private"), "")):
+                        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                        self.assertIn("%s%s  edit-gates  git check-attr reads %s="
+                                      % (lead, path, attr), out.stdout)
+                finally:
+                    git(self.mono, "reset", "-q", "--hard", "main")
+
+    def test_the_same_attributes_on_other_files_are_green(self):
+        commit(self.mono, {".gitattributes": "*.md text eol=lf\n*.txt text\n"}, "text files")
+        out = self.run_hygiene("--require-private", "--range", "main..side")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.run_hygiene("--require-private").returncode, 0)
+
+    def test_an_imported_commits_attributes_are_screened(self):
+        commit(self.one, {".gitattributes": "*.txt filter=sneak\n"}, "a source's attribute")
+        self.assertEqual(self.imp().returncode, 0)
+        out = self.run_hygiene("--require-private", "--range", "main..side")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("plugins/one/.gitattributes  edit-gates  line 1 '*.txt filter=sneak' sets "
+                      "filter", out.stdout)
+
+
 class AttributeLinesTest(GatesBase):
     """The generator writes `.gitattributes` and `**/.gitattributes`, and the session
     component's reader gates an attribute file at the top and at any depth by them."""
@@ -147,6 +194,18 @@ class ListBytesTest(GatesBase):
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         out = self.check()
         self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_an_attribute_set_on_the_list_is_red(self):
+        """hq R28 on R21: --check reads git check-attr on the lists."""
+        for rule, attr in ON_LISTS[:1] + [(LIST + " ident\n", "ident"),
+                                          ("plugins/alpha/.claude/edit-gates eol=lf\n", "eol")]:
+            with self.subTest(rule=rule):
+                (self.repo / ".gitattributes").write_text(rule)
+                git(self.repo, "add", "--", ".gitattributes")
+                git(self.repo, "commit", "-q", "-m", "an attribute on a list")
+                out = self.check()
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertIn("git check-attr reads %s=" % attr, out.stdout)
 
     def test_the_committed_list_is_green(self):
         out = self.check()
