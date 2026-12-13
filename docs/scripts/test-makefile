@@ -8,7 +8,11 @@
 #              scripts/sources makes run, as before the move, and make writes no stderr.
 # The Makefile tested is the site's own, or the file the first argument names.
 # Exit 0 when every case passes, 1 otherwise.
+# Every git command and make here runs without the caller's GIT_DIR and its kin, which git
+# exports to a hook in a linked work tree; with them, `git init` would reinitialise the
+# caller's repository and mark it bare (scripts/test-git-env proves it does not).
 set -u
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 site="$(cd "$(dirname "$0")/.." && pwd -P)"
 makefile="$(cd "$(dirname "${1:-$site/Makefile}")" && pwd -P)/$(basename "${1:-$site/Makefile}")"
 tmp="$(mktemp -d)"

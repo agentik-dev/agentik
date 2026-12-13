@@ -53,9 +53,11 @@ check: structure paths style hygiene site a11y links
 structure:
 	$(PY) scripts/check
 
-# Where style and hygiene find respeak and commons, at docs/ and at a repo's top.
+# Where style and hygiene find respeak and commons, at docs/ and at a repo's top; and that
+# test, run from a hook in a linked work tree, leaves the caller's repository as it was.
 paths:
 	bash scripts/test-makefile
+	bash scripts/test-git-env
 
 style:
 	RESPEAK_PYTHON="$$(command -v $(PY))" bash "$(RESPEAK)/respeak-check.sh"

@@ -11,7 +11,7 @@ Every claim carries a footnote to a source opened when its page was written. Eve
 ```sh
 make venv    # once, with pyenv: the virtualenv .python-version names, with requirements.txt
 make setup   # .sources/: the agentik-dev repos, read-only; the Python and npm packages
-make check   # structure, the Makefile's path test, respeak's style gate, the hygiene scan, mkdocs --strict, a11y, links
+make check   # structure, the Makefile's path tests, respeak's style gate, the hygiene scan, mkdocs --strict, a11y, links
 make serve   # http://127.0.0.1:8000
 make shots   # every page at 390, 768, 1280 and 1680 px, light and dark, into .cache/shots/
 ```
