@@ -1,0 +1,277 @@
+"""hq R42 (review 9's F1, F2 and F3): an input file of a decision is read from the index.
+
+`components.tsv`, `.hygiene-allow`, `import.lock`, each component's own list, the root list and
+a tracked `.gitattributes` are read from the index's blobs (nothing where the index does not
+hold the path), never from the working tree. A commit takes such a file out of the index; a
+linked worktree keeps an untracked copy that a `.gitignore` of the commit, or the global excludes
+file alone, ignores, so the status prints nothing: the generator, --check, the tree scan and the
+range give there the exits of a clean clone of the commit. Where the index holds the file and the
+disk's bytes differ, the status prints a line and the exits are the index's.
+
+A glob part of a line is compared with a tracked link's path exactly and under the one fold (NFD,
+then casefold()), as a literal part is (hq R40): a link the hook's folded match reaches is
+refused, named as the index spells it. root-hygiene's `gated` and `folded_patterns` use that
+fold as well."""
+
+import subprocess
+import unicodedata
+import unittest
+from pathlib import Path
+
+from test_import import ENV, PY, git
+from test_root_gates import GATES, GatesBase
+import test_root_hygiene as th
+from test_root_hygiene import LIST, root_hygiene
+
+STATUS = ("status", "--porcelain", "--untracked-files=all")
+OWN = "plugins/alpha/.claude/edit-gates"
+REFUSED = {"--check": 1, "tree scan": 1}
+
+
+class IndexInputBase(GatesBase):
+    """The fixture of test_root_attributes.CommitAttributesTest: a scratch XDG_CONFIG_HOME for the
+    global excludes file, a private list, and a committed tree whose list is current."""
+
+    RUNS = (("--check", GATES, ("--check",)),
+            ("tree scan", th.ROOT_HYGIENE, ("--require-private",)),
+            ("range", th.ROOT_HYGIENE, ("--require-private", "--range", "main..HEAD")),
+            ("generator", GATES, ()))
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = Path(self._tmp.name).resolve()
+        self.xdg = self.tmp / "xdg"
+        (self.xdg / "git").mkdir(parents=True)
+        private = self.tmp / "private.tsv"
+        private.write_text("person\t%s\nsibling\t%s\n" % (th.TERM, th.SIB))
+        self.env = dict(ENV, XDG_CONFIG_HOME=str(self.xdg), AGENTIK_HYGIENE_PRIVATE=str(private))
+        (self.repo / "README.md").write_text("readme\n")
+        # the list's ledger lines are words of the scan's sibling group: allowed
+        (self.repo / ".hygiene-allow").write_text(LIST + ": sibling\n")
+        self.stage()
+        out = self.run_gates()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.commit_all()
+
+    def git(self, cwd, *args):
+        out = subprocess.run(["git", *args], cwd=str(cwd), env=self.env, check=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return out.stdout.strip()
+
+    def write(self, root, files):
+        for name, text in files.items():
+            f = root / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+
+    def side(self, branch="side", files=None, untrack=(), links=None):
+        """A commit on branch in the main checkout: files written and added, links made in the
+        index alone (each name as written, git's precomposition off), untrack taken out of the
+        index; the list regenerated and added unless it is itself taken out. Then a linked
+        worktree of branch and a clean clone of it, each with no status line."""
+        g = self.git
+        g(self.repo, "checkout", "-q", "-b", branch)
+        files = dict(files or {})
+        if files:
+            self.write(self.repo, files)
+            g(self.repo, "add", "-f", "--", *files)
+        for name, target in (links or {}).items():
+            blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=str(self.repo),
+                                  input=target, stdout=subprocess.PIPE, text=True, env=self.env,
+                                  check=True).stdout.strip()
+            g(self.repo, "-c", "core.precomposeunicode=false", "update-index", "--add",
+              "--cacheinfo", "120000,%s,%s" % (blob, name))
+        for name in untrack:
+            g(self.repo, "rm", "-q", "--cached", "--", name)
+        if LIST not in untrack:
+            subprocess.run([PY, str(GATES)], cwd=str(self.repo), env=self.env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            g(self.repo, "add", "-f", "--", LIST)
+        g(self.repo, "commit", "-q", "--allow-empty", "-m", "the case's commit")
+        g(self.repo, "checkout", "-q", "-f", "main")
+        wt = self.tmp / branch / "wt"
+        g(self.repo, "worktree", "add", "-q", "--detach", str(wt), branch)
+        clone = self.tmp / branch / "clone"
+        g(self.tmp, "clone", "-q", "-b", branch, "--", str(self.repo), str(clone))
+        g(clone, "branch", "-q", "main", "origin/main")
+        self.assertTrue((wt / ".git").is_file())
+        return wt, clone
+
+    def codes(self, tree, ignored=(), status=""):
+        """The four exits in tree, the generator's last since it writes the list. The status is
+        asserted equal to status (empty unless a case names its line) before and after the three
+        that only read; each of ignored shows only as ignored."""
+        self.assertEqual(self.git(tree, *STATUS), status, tree)
+        shown = self.git(tree, *STATUS, "--ignored").splitlines()
+        for name in ignored:
+            self.assertIn("!! " + name, shown, tree)
+        got = {}
+        for what, script, args in self.RUNS:
+            if what == "generator":
+                self.assertEqual(self.git(tree, *STATUS), status, tree)
+            out = subprocess.run([PY, str(script), *args], cwd=str(tree), env=self.env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            got[what] = (out.returncode, out.stdout + out.stderr)
+        return got
+
+    def same_as_the_clone(self, wt, clone, ignored=(), status=""):
+        """The four exits of the linked worktree, which holds ignored untracked (or status's
+        line), equal the clean clone's; the clone's are returned."""
+        mine = self.codes(wt, ignored, status)
+        theirs = self.codes(clone)
+        for what in theirs:
+            self.assertEqual(mine[what][0], theirs[what][0],
+                             (what, "linked worktree", mine[what][1], "clone", theirs[what][1]))
+        return {what: code for what, (code, _) in theirs.items()}
+
+
+class IndexInputTest(IndexInputBase):
+    """hq R42, F1 and F3: an input file out of the index, an untracked ignored copy beside it."""
+
+    def former(self, name):
+        return (self.repo / name).read_text()
+
+    def test_a1_components_out_of_the_index_ignored_by_the_commit(self):
+        """review 9's a1: before R42 --check and the tree scan exit 0 in the worktree."""
+        text = self.former("components.tsv")
+        wt, clone = self.side(files={".gitignore": "/components.tsv\n",
+                                     "plugins/alpha/notes.md": "a %s note\n" % th.TERM},
+                              untrack=("components.tsv",))
+        self.write(wt, {"components.tsv": text})
+        got = self.same_as_the_clone(wt, clone, ignored=("components.tsv",))
+        self.assertEqual({k: got[k] for k in REFUSED}, REFUSED)
+
+    def test_a2_components_out_of_the_index_ignored_by_the_global_excludes_file(self):
+        """review 9's a2: the ignore rule is the global excludes file's alone."""
+        text = self.former("components.tsv")
+        (self.xdg / "git" / "ignore").write_text("/components.tsv\n")
+        wt, clone = self.side(files={"plugins/alpha/notes.md": "a %s note\n" % th.TERM},
+                              untrack=("components.tsv",))
+        self.write(wt, {"components.tsv": text})
+        got = self.same_as_the_clone(wt, clone, ignored=("components.tsv",))
+        self.assertEqual({k: got[k] for k in REFUSED}, REFUSED)
+
+    def test_e1_hygiene_allow_out_of_the_index_ignored_by_the_global_excludes_file(self):
+        """review 9's e1 (F3): the tree scan takes the index's allowlist, an empty one where the
+        index holds none; before R42 it exits 0 in the worktree."""
+        allow = self.former(".hygiene-allow") + "notes.md: person\n"
+        (self.xdg / "git" / "ignore").write_text("/.hygiene-allow\n")
+        wt, clone = self.side(files={"notes.md": "a %s note\n" % th.TERM},
+                              untrack=(".hygiene-allow",))
+        self.write(wt, {".hygiene-allow": allow})
+        got = self.same_as_the_clone(wt, clone, ignored=(".hygiene-allow",))
+        self.assertEqual(got["tree scan"], 1)
+
+    # each input file of the table in test_root_disk_reads: whether main's commit holds it, the
+    # files the case's commit adds, and the untracked copy's text (main's bytes, or new ones)
+    INPUTS = (
+        ("components.tsv", True, {"plugins/alpha/notes.md": "a %s note\n" % th.TERM}, None),
+        (".hygiene-allow", True, {"notes.md": "a %s note\n" % th.TERM}, "notes.md: person\n"),
+        (OWN, True, {}, None),
+        (LIST, True, {}, None),
+        (".gitattributes", False, {}, "*.md ident\n%s text eol=crlf\n" % LIST),
+        ("import.lock", False, {}, "# name\tprefix\tcommit\ttree\nalpha\tplugins/alpha\t%s\t%s\n"
+         % ("0" * 40, "0" * 40)),
+    )
+
+    def test_every_input_file_out_of_the_index(self):
+        """hq R42: for each input file, out of the index and an untracked copy in a linked
+        worktree that the global excludes file alone ignores: the four exits are the clean
+        clone's, and the status is empty."""
+        rules = "".join("/%s\n" % name for name, _, _, _ in self.INPUTS)
+        (self.xdg / "git" / "ignore").write_text(rules)
+        for n, (name, held, files, extra) in enumerate(self.INPUTS):
+            with self.subTest(name=name):
+                text = (self.former(name) if held else "") + (extra or "")
+                wt, clone = self.side("side%d" % n, files=files,
+                                      untrack=(name,) if held else ())
+                self.write(wt, {name: text})
+                self.same_as_the_clone(wt, clone, ignored=(name,))
+
+    def test_the_other_direction_the_index_holds_the_file(self):
+        """hq R42: an untracked ignored copy beside a tracked file is not possible on one path;
+        where the index holds the file and the disk's bytes differ, the status prints a line,
+        and the exits are the index's (a clean clone's): the disk's components.tsv drops alpha,
+        whose notes the index's keeps under its prefix; the disk's allowlist allows a hit the
+        index's does not."""
+        cases = (("components.tsv", {"plugins/alpha/notes.md": "a %s note\n" % th.TERM},
+                  "# name\tprefix\tsource\nbeta\tpackages/beta\tsrc-beta\n",
+                  {"--check": 0, "tree scan": 0}),
+                 (".hygiene-allow", {"notes.md": "a %s note\n" % th.TERM},
+                  self.former(".hygiene-allow") + "notes.md: person\n", {"tree scan": 1}))
+        for n, (name, files, disk, expected) in enumerate(cases):
+            with self.subTest(name=name):
+                wt, clone = self.side("other%d" % n, files=files)
+                self.write(wt, {name: disk})
+                got = self.same_as_the_clone(wt, clone, status="M " + name)
+                self.assertEqual({k: got[k] for k in expected}, expected)
+
+
+class FoldedGlobTest(IndexInputBase):
+    """hq R42, F2: a glob part reaches a tracked link exactly and under the fold."""
+
+    def two_exits(self, wt, clone, words, status=""):
+        for tree in (wt, clone):
+            got = self.codes(tree, status=status)
+            for what in ("generator", "--check"):
+                code, out = got[what]
+                self.assertEqual(code, 2, (tree, what, out))
+                for w in words:
+                    self.assertIn(w, out, (tree, what))
+
+    def test_b1_a_structural_glob_and_a_link_in_upper_case(self):
+        """review 9's b1: `packages/beta/features/two.FEATURE` under the structural line
+        `packages/beta/features/*.feature`; before R42 every run exits 0."""
+        link = "packages/beta/features/two.FEATURE"
+        wt, clone = self.side(links={link: "../../../README.md"})
+        self.two_exits(wt, clone, ["'packages/beta/features/*.feature' names a symbolic link, "
+                                   "%r" % link])
+
+    def test_b0_the_same_link_in_lower_case(self):
+        """review 9's b0, the control: refused before R42 as after."""
+        link = "packages/beta/features/two.feature"
+        wt, clone = self.side(links={link: "../../../README.md"})
+        self.two_exits(wt, clone, ["'packages/beta/features/*.feature' names a symbolic link, "
+                                   "%r" % link])
+
+    def test_a_glob_part_in_another_normalization_form(self):
+        """An own line whose glob part is in NFC, a tracked link in NFD: refused, the link named
+        as the index spells it; a .gitignore of the commit names the NFC spelling, so the status
+        is empty (review 9's N1)."""
+        nfc = unicodedata.normalize("NFC", "café-x.md")
+        nfd = unicodedata.normalize("NFD", nfc)
+        line = unicodedata.normalize("NFC", "café*.md")
+        own = (self.repo / OWN).read_text() + line + "\n"
+        wt, clone = self.side(files={OWN: own, ".gitignore": "/plugins/alpha/%s\n" % nfc},
+                              links={"plugins/alpha/" + nfd: "../../README.md"})
+        names = self.git(clone, "-c", "core.quotepath=false", "ls-files", "--", "plugins/alpha")
+        self.assertIn("plugins/alpha/" + nfd, names.splitlines())
+        self.two_exits(wt, clone, ["the line %r names a symbolic link, %r"
+                                   % (line, "plugins/alpha/" + nfd)])
+
+
+class OneFoldTest(GatesBase):
+    """hq R42 (review 9's N2): root-hygiene's `gated` and `folded_patterns` match a path and a
+    pattern that differ by normalization form alone, on a volume that folds names."""
+
+    def test_gated_and_folded_patterns(self):
+        rh = root_hygiene()
+        if not rh.folds(self.repo):
+            self.skipTest("the volume does not fold names")
+        nfc = unicodedata.normalize("NFC", "plugins/café")
+        nfd = unicodedata.normalize("NFD", nfc)
+        self.assertTrue(rh.gated(self.repo, nfd + "/notes.md", [nfc + "/*.md"], True))
+        self.assertTrue(rh.gated(self.repo, nfc + "/notes.md", [nfd + "/*.md"], True))
+        self.assertFalse(rh.gated(self.repo, nfd + "/notes.md", [nfc + "/*.md"], False))
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=str(self.repo),
+                              env=ENV, input="notes.md\n", stdout=subprocess.PIPE, text=True,
+                              check=True).stdout.strip()
+        git(self.repo, "-c", "core.precomposeunicode=false", "update-index", "--add",
+            "--cacheinfo", "100644,%s,%s/%s" % (blob, nfd, LIST))
+        git(self.repo, "commit", "-q", "-m", "a list in NFD")
+        self.assertEqual(rh.folded_patterns(self.repo, "HEAD", "%s/%s" % (nfc, LIST)),
+                         ["notes.md"])
+
+
+if __name__ == "__main__":
+    unittest.main()
