@@ -30,16 +30,20 @@ reqlint-sum:
 reqlint-sum-write:
 	shasum -a 256 plugin/lib/reqlint.py > plugin/lib/reqlint.sha256
 
+# The whole suite under $(PY) and under the floor, each test module in a process of its own,
+# TEST_JOBS (else the cores) at a time, so the two runs fit the check's wall (scripts/test-suite).
+# The modules that assert on elapsed time run after the rest, alone, one interpreter at a time.
+TEST_ALONE = tests.test_s1a_skeleton tests.test_s2_intake tests.test_s4a_allocation_line \
+	tests.test_s4c_intake_closes tests.test_sb1_store tests.test_sb2_gherkin_and_results \
+	tests.test_sb2_trace
 test:
-	@echo "test: $(PY)"
-	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(PY) -m unittest discover -s tests -t .
 	@[ -x "$(FLOOR)" ] || { echo "test: the floor unrun, no $(FLOOR)" >&2; exit 2; }
-	@echo "test: the floor, $(FLOOR)"
-	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(FLOOR) -m unittest discover -s tests -t .
+	@echo "test: $(PY) and the floor, $(FLOOR)"
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(PY) scripts/test-suite $(foreach m,$(TEST_ALONE),--alone $(m)) -s tests -t . -- $(PY) $(FLOOR)
 
 # The syntax of every file, compiled in memory so no bytecode is written, then pyflakes over this repo's own code where the interpreter has it.
 lint:
-	PYTHONDONTWRITEBYTECODE=1 $(PY) -c 'import ast, sys; [ast.parse(open(f, encoding="utf-8").read(), f) for f in sys.argv[1:]]' plugin/lib/agentik-spec scripts/stamp
+	PYTHONDONTWRITEBYTECODE=1 $(PY) -c 'import ast, sys; [ast.parse(open(f, encoding="utf-8").read(), f) for f in sys.argv[1:]]' plugin/lib/agentik-spec scripts/stamp scripts/test-suite
 	PYTHONDONTWRITEBYTECODE=1 $(PY) -c 'import os, sys; [compile(open(os.path.join(d, f), encoding="utf-8").read(), os.path.join(d, f), "exec") for top in sys.argv[1:] for d, _, fs in os.walk(top) for f in fs if f.endswith(".py")]' plugin/lib tests
 	@if $(PY) -m pyflakes --version >/dev/null 2>&1; then \
 	echo "lint: pyflakes"; $(PY) -m pyflakes plugin/lib/spec plugin/lib/reqlint.py tests; \
