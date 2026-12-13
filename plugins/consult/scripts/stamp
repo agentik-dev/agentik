@@ -46,7 +46,9 @@ def next_of(version):
 
 
 def base_version(base):
-    show = subprocess.run(["git", "show", "%s:%s" % (base, MANIFEST)], stdin=subprocess.DEVNULL,
+    # `./` reads the path from the current folder, not the git top, so a plugin one folder or
+    # more below the top reads its own manifest at the base.
+    show = subprocess.run(["git", "show", "%s:./%s" % (base, MANIFEST)], stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     if show.returncode != 0:
         return None

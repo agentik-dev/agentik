@@ -101,10 +101,11 @@ validate:
 readme-top:
 	PYTHONDONTWRITEBYTECODE=1 $(PY) scripts/readme-top
 
-# The ledger's rendered blocks are current (the decision-records design, section 6).
+# The ledger's rendered blocks are current (the decision-records design, section 6). The ledger is
+# this component's own, named, since the git top above it is the whole repository's.
 ledger:
 	@command -v agentik >/dev/null 2>&1 || { echo "ledger: unrun, no agentik on PATH"; exit 2; }
-	agentik decisions render --check
+	agentik decisions render --check --ledger DECISIONS.md
 
 doctor:
 	plugin/bin/agentik-consult doctor

@@ -310,5 +310,64 @@ class Stamp(Home):
         self.assertEqual(self.git("status", "--porcelain"), "")
 
 
+class StampBelowTheTop(Home):
+    """`make stamp` where the plugin's folder is one folder below the git top, as a component
+    of a larger repository: the base's manifest is the component's, read from its folder."""
+
+    git, commit, changed_lines = Stamp.git, Stamp.commit, Stamp.changed_lines
+
+    def setUp(self):
+        super().setUp()
+        if not shutil.which("make") or not shutil.which("git"):
+            self.skipTest("no make or git")
+        self.repo = os.path.join(self.tmp, "repo")
+        self.comp = os.path.join(self.repo, "plugins", "consult")
+        os.makedirs(os.path.join(self.comp, "plugin", ".claude-plugin"))
+        os.makedirs(os.path.join(self.comp, "scripts"))
+        shutil.copy(os.path.join(ROOT, "Makefile"), self.comp)
+        shutil.copy(os.path.join(ROOT, "scripts", "stamp"), os.path.join(self.comp, "scripts"))
+        self.genv = dict(self.env, GIT_AUTHOR_NAME="test", GIT_COMMITTER_NAME="test",
+                         GIT_AUTHOR_EMAIL="test", GIT_COMMITTER_EMAIL="test",
+                         GIT_CONFIG_NOSYSTEM="1")
+        self.git("init", "-q")
+        self.git("checkout", "-q", "-b", "main")
+
+    def manifest(self, version=None, folder=None):
+        path = os.path.join(folder or self.comp, "plugin", ".claude-plugin", "plugin.json")
+        if version is not None:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as fh:
+                fh.write('{\n  "name": "consult",\n  "version": "%s",\n  "license": "MIT"\n}\n'
+                         % version)
+        with open(path) as fh:
+            return json.load(fh)["version"]
+
+    def stamp(self, *more):
+        return subprocess.run(["make", "-s", "stamp", "PY=" + sys.executable] + list(more),
+                              cwd=self.comp, env=self.genv, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=60)
+
+    def test_the_next_patch_above_the_components_version_at_the_base(self):
+        self.manifest("0.1.0")
+        self.commit("main")
+        self.git("checkout", "-q", "-b", "row")
+        p = self.stamp("STAMP_BASE=main")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.manifest(), "0.1.1")
+        self.assertEqual(self.changed_lines(), ['-  "version": "0.1.0",', '+  "version": "0.1.1",'])
+        self.assertEqual(self.git("status", "--porcelain"),
+                         " M plugins/consult/plugin/.claude-plugin/plugin.json\n")
+
+    def test_a_manifest_at_the_top_is_not_the_components(self):
+        self.manifest("0.1.0")
+        self.manifest("5.0.0", folder=self.repo)
+        self.commit("main")
+        self.git("checkout", "-q", "-b", "row")
+        p = self.stamp("STAMP_BASE=main")
+        self.assertEqual((p.returncode, self.manifest()), (0, "0.1.1"), p.stderr)
+        self.assertEqual(self.manifest(folder=self.repo), "5.0.0")
+
+
 if __name__ == "__main__":
     unittest.main()

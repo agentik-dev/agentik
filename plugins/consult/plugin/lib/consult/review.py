@@ -453,8 +453,8 @@ def targets(paths, env, left=None):
             top = discover.top_of(os.path.dirname(here), env)
             if not top:
                 raise Usage("usage.review_path", {"path": path})
-            rel = os.path.relpath(here, os.path.realpath(top)).replace(os.sep, "/")
-            if rel == ".." or rel.startswith("../"):
+            rel = discover.rel_of(here, top)
+            if rel is None:
                 raise Usage("usage.review_path", {"path": "%s (its real path %s)" % (path, here)})
             kind = discover.kind_of(rel, store=discover.holds_store(top))
             if kind == "ledger":
