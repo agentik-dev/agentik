@@ -53,6 +53,49 @@ def components(root):
     return result
 
 
+def read_depends(root, comps=None):
+    """depends.tsv as {name: (the names it depends on, ...)} in components.tsv order.
+
+    A row is a name, then the names it depends on, comma separated (none for a component that
+    depends on nothing). Raise ValueError where the table is missing, a component has no row, a
+    name has two rows, a name is not a component of components.tsv, or the rows make a cycle."""
+    comps = components(root) if comps is None else comps
+    names = [c[0] for c in comps]
+    path = root / "depends.tsv"
+    if not path.exists():
+        raise ValueError("depends.tsv is missing")
+    table = {}
+    for row in rows(path):
+        if len(row) > 2:
+            raise ValueError("depends.tsv: a row has a name and one list: %r" % "\t".join(row))
+        name = row[0].strip()
+        deps = tuple(d.strip() for d in (row[1] if len(row) == 2 else "").split(",") if d.strip())
+        if name in table:
+            raise ValueError("depends.tsv: %s has a row twice" % name)
+        for n in (name,) + deps:
+            if n not in names:
+                raise ValueError("depends.tsv: %s is not a component of components.tsv" % n)
+        table[name] = deps
+    missing = [n for n in names if n not in table]
+    if missing:
+        raise ValueError("depends.tsv: no row for %s" % ", ".join(missing))
+    state = {}
+
+    def visit(name, path):
+        if state.get(name) == "done":
+            return
+        if state.get(name) == "open":
+            raise ValueError("depends.tsv: a cycle: %s" % " -> ".join(path + [name]))
+        state[name] = "open"
+        for dep in table[name]:
+            visit(dep, path + [name])
+        state[name] = "done"
+
+    for name in names:
+        visit(name, [])
+    return {n: table[n] for n in names}
+
+
 def read_lock(root):
     """import.lock as {name: (prefix, commit, tree)}."""
     lock = {}
