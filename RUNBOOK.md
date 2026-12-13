@@ -149,7 +149,17 @@ with `/` or `~`, or holding a `..` part, matches nothing. A line is the real pat
 tracked link's name, in every layer: a listed link guards only its own spelling (the user's
 list also matches the real path of a line with no glob). Every list file in force is gated
 with no line, its removal included, and so is moving or removing the `.git` entry of a folder holding a
-list (removing the whole folder is not refused). A list longer than 64 KiB has none of its
+list (removing the whole folder is not refused). Creating that entry is refused too, where the
+folder holding a list holds none yet: a `.git` there would make the folder a governed top and take
+the folder lists below it out of force, so the reason names the list and says the owner places
+the entry by hand. The `Write` and `Edit` tools, a Bash write (a redirection, `tee`, `cp`, `mv`,
+`ln`, `install`), `touch`, `mkdir` and `install -d`, onto that `.git` or a path below it
+(`mkdir -p suite/.git/objects`), are refused, and so are `git init` and `git clone` where the
+folder they write the entry in is the call's folder, their folder argument or a `-C` folder (a
+`clone` with no folder argument, the name it takes from the source; a `--bare` or `--mirror`
+writes no entry). A folder that already holds a `.git` entry is untouched by this rule, so a
+checkout's own git use is never refused by it. Whether a folder holding a list is a governed top
+so changes under no helper's hand. A list longer than 64 KiB has none of its
 lines read and fails closed: a checkout's or a folder's gates every file under its folder (a
 member's, not its worktrees', whose walk ends at their own top), the user's every file under the
 home folder (`/dev/null` and a file outside it stay writable), and
@@ -164,7 +174,7 @@ every permission mode and every run, a helper's included; it never asks, since t
 approved a hook's ask with no dialog. The reason names the path and sends the change through
 the `decisions:instruct` skill, whose question reaches the owner. A Bash line is read too (g3):
 a line holding none of `>`, `tee`, `sed`, `perl`, `cp`, `mv`, `install`, `python`, `rm`,
-`unlink` or `git` costs one regex search and opens no file; otherwise `shlex` splits it, and a
+`unlink`, `git`, `touch` or `mkdir` costs one regex search and opens no file; otherwise `shlex` splits it, and a
 redirection (a heredoc's own included), `tee`, `sed -i`, `perl -i`, `cp`, `mv` or `install` onto
 a gated file, one level of `bash -c`, a literal `cd`, a `python -c` literal or a
 `python3 - <<EOF` body beside `open(` or `write_`, are refused, as is removing a list file
@@ -199,6 +209,11 @@ with confidence, and its `guard.jsonl` line says `the loose reading`. So a line 
 reading cannot split, or a `cd "$T"` it cannot resolve, no longer passes when its target is
 gated where the call runs; and a line that only carries a write's text as data (a heredoc into a
 script, a quoted example, a commit message) is refused: keep the text in a file and name the file.
+What neither reading sees passes, the creation of a listed folder's `.git` entry included: a
+script file's own writes, a `python -c` or other interpreter's code that builds the path, a
+command neither knows writes (`dd`, `truncate`, `rsync`, `tar`, `git worktree add` or
+`git submodule add` onto such a folder), and a name in a variable. These are open classes: the gate
+does not refuse them, and the outcome (gc1) holds only the files a list names.
 
 The lane's write: `agentik session gates write <file> --from <draft> --preview` prints the diff,
 the byte change and a hash and writes nothing; `--expect <hash>` writes the draft atomically,
