@@ -1,6 +1,7 @@
 """What scripts/import and scripts/check-affected share: git, components.tsv and import.lock."""
 
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 
 LOCK_HEADER = "# name\tprefix\tcommit\ttree\n"
@@ -133,9 +134,60 @@ def commit_tree(root, commit):
     return out if code == 0 and out else None
 
 
+@lru_cache(maxsize=None)
+def _merges(root, head):
+    """The merges reachable from head: ({second parent: [(merge, first parent)]},
+    {subtree dir: [(merge, first parent, second parent)]}) for those whose message names a
+    `git-subtree-dir:`, as git subtree add writes it."""
+    by_second = {}
+    for line in git(root, "rev-list", "--merges", "--parents", head)[1].splitlines():
+        ids = line.split()
+        by_second.setdefault(ids[2], []).append((ids[0], ids[1]))
+    by_dir = {}
+    out = git(root, "log", "--merges", "-F", "--grep=git-subtree-dir:", "--format=%H %P%n%B%x00",
+              head)[1]
+    for entry in out.split("\0"):
+        lines = entry.strip().splitlines()
+        if not lines:
+            continue
+        ids = lines[0].split()
+        for line in lines[1:]:
+            if line.startswith("git-subtree-dir:"):
+                folder = line.split(":", 1)[1].strip().rstrip("/")
+                by_dir.setdefault(folder, []).append((ids[0], ids[1], ids[2]))
+    return by_second, by_dir
+
+
+def import_fault(root, prefix, commit):
+    """Why HEAD's history does not hold the import of commit at prefix, or None where it does.
+
+    It holds it where a merge reachable from HEAD added prefix from a commit (its message names
+    prefix as `git-subtree-dir`, prefix is absent at its first parent and holds its second
+    parent's tree), and commit is that second parent, or descends from it and is the second
+    parent of a merge that changed the tree at prefix, as git subtree pull writes it. A
+    hand-made commit and an `-s ours` merge do not pass."""
+    head = git(root, "rev-parse", "HEAD")[1]
+    by_second, by_dir = _merges(str(root), head)
+    folder = prefix.rstrip("/")
+    added = [second for merge, first, second in by_dir.get(folder, [])
+             if tree_at(root, first, folder) is None
+             and tree_at(root, merge, folder) == commit_tree(root, second)]
+    if not added:
+        return "no git subtree add of %s in HEAD's history" % folder
+    if commit in added:
+        return None
+    if not any(is_ancestor(root, a, commit) for a in added):
+        return "%s does not descend from the commit added at %s" % (commit[:12], folder)
+    for merge, first in by_second.get(commit, []):
+        if tree_at(root, merge, folder) != tree_at(root, first, folder):
+            return None
+    return "no merge brought %s into %s" % (commit[:12], folder)
+
+
 def lock_fault(root, prefix, row):
     """Why a lock row cannot vouch for prefix, or None where it can: the row exists, names the
-    prefix, its commit is an ancestor of HEAD and its tree is that commit's tree."""
+    prefix, its commit is an ancestor of HEAD, its tree is that commit's tree, and HEAD's
+    history holds that commit's import at the prefix (import_fault)."""
     if row is None:
         return "no row in import.lock"
     lprefix, commit, tree = row
@@ -145,4 +197,4 @@ def lock_fault(root, prefix, row):
         return "%s is not an ancestor of HEAD" % commit[:12]
     if commit_tree(root, commit) != tree:
         return "the locked tree %s is not the tree of %s" % (tree[:12], commit[:12])
-    return None
+    return import_fault(root, prefix, commit)
