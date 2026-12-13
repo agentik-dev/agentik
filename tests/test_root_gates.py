@@ -571,10 +571,18 @@ class CapTest(GatesBase):
 
     CAP = 64 * 1024
     MANY = "".join("notes/n%05d-a-long-enough-name.md\n" % i for i in range(2200))
+    HALF = "".join("notes/n%05d-a-long-enough-name.md\n" % i for i in range(1100))
+
+    def grow_two_lists(self):
+        """Two own lists each under the cap (R15) whose lines make a root list over it."""
+        (self.repo / "plugins/alpha/.claude/edit-gates").write_text(OWN_ALPHA + self.HALF)
+        beta = self.repo / "packages/beta/.claude/edit-gates"
+        beta.parent.mkdir(parents=True, exist_ok=True)
+        beta.write_text(self.HALF)
+        self.stage()
 
     def test_the_generator_writes_no_list_at_the_cap(self):
-        own = self.repo / "plugins/alpha/.claude/edit-gates"
-        own.write_text(OWN_ALPHA + self.MANY)
+        self.grow_two_lists()
         out = self.run_gates()
         self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
         self.assertIn("bytes", out.stderr)
@@ -596,11 +604,43 @@ class CapTest(GatesBase):
     def test_check_is_red_where_the_generated_list_is_at_the_cap(self):
         self.assertEqual(self.run_gates().returncode, 0)
         self.commit_all()
-        own = self.repo / "plugins/alpha/.claude/edit-gates"
-        own.write_text(OWN_ALPHA + self.MANY)
+        self.grow_two_lists()
         out = self.run_gates("--check")
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
         self.assertIn(str(self.CAP), out.stdout)
+
+    def test_an_own_list_padded_past_the_cap_with_comments_is_refused(self):
+        """hq R15 (review 2's F3): an own list of 64 KiB or more, comments counted, is refused
+        by the generator and by --check, each naming the component; nothing is written."""
+        pad = "".join("# a comment that pads the list past the cap, number %05d\n" % i
+                      for i in range(1300))
+        own = self.repo / "plugins/alpha/.claude/edit-gates"
+        own.write_text(pad + OWN_ALPHA)
+        size = len(own.read_bytes())
+        self.assertGreaterEqual(size, self.CAP)
+        out = self.run_gates()
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("alpha (plugins/alpha/.claude/edit-gates)", out.stderr)
+        self.assertIn("%d bytes" % size, out.stderr)
+        self.assertIn(str(self.CAP), out.stderr)
+        self.assertFalse((self.repo / ".claude" / "edit-gates").exists())
+        own.write_text(OWN_ALPHA)
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        own.write_text(pad + OWN_ALPHA)
+        self.commit_all()
+        out = self.run_gates("--check")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("alpha (plugins/alpha/.claude/edit-gates)", out.stderr)
+        self.assertIn(str(self.CAP), out.stderr)
+
+    def test_an_own_list_one_byte_under_the_cap_is_read(self):
+        own = self.repo / "plugins/alpha/.claude/edit-gates"
+        head = OWN_ALPHA + "#"
+        own.write_text(head + "x" * (self.CAP - 1 - len(head) - 1) + "\n")
+        self.assertEqual(len(own.read_bytes()), self.CAP - 1)
+        out = self.run_gates()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
     def test_the_bound(self):
         rg = root_gates()

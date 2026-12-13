@@ -229,8 +229,12 @@ def own_lines(root, prefix, where):
                              "(hq R10)" % (where, part.as_posix()))
     if (rel.as_posix() not in set(tracked(root))) or not path.is_file():
         return []   # hq R11: a list the index does not hold is no list
+    data = path.read_bytes()
+    too_big = size_refusal(data, "its list")   # hq R15: comments counted
+    if too_big:
+        raise ValueError("%s: %s" % (where, too_big))
     names, lines = None, []
-    for line in list_lines(path.read_bytes(), where):
+    for line in list_lines(data, where):
         s = line.strip()
         if s and not s.startswith("#"):
             n = normal(s, where)
@@ -434,12 +438,13 @@ def root_refusals(root, text):
 
 def size_refusal(text, what="the list"):
     """hq R12: why a list of text is refused for its size, or None: one of CAP bytes or more,
-    of which the hook's reader would read the first CAP alone."""
-    size = len(text.encode("utf-8", "surrogateescape"))
+    of which the hook's reader would read the first CAP alone; text is a str, bytes or a size."""
+    size = (text if isinstance(text, int)
+            else len(text if isinstance(text, bytes) else text.encode("utf-8", "surrogateescape")))
     if size < CAP:
         return None
     return ("%s is %d bytes, at or over the cap of %d bytes the hook's reader reads, past which "
-            "its lines would stop gating (hq R12)" % (what, size, CAP))
+            "its lines would stop gating (hq R12, R15)" % (what, size, CAP))
 
 
 def render(root):

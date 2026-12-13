@@ -428,6 +428,24 @@ def list_patterns(root, rev, path):
     return gates().patterns(list_text(root, rev, path))
 
 
+def tip_sizes(root, tip, fold):
+    """hq R15: a row for each list file of the tip's tree, root or own, of the cap's size or
+    more, comments counted, which the hook's reader would read the first 64 KiB of alone."""
+    g, rows = gates(), []
+    for item in raw(root, "ls-tree", "-r", "-z", "--long", "--full-tree", tip).split(b"\0"):
+        if not item:
+            continue
+        meta, _, name = item.partition(b"\t")
+        path = name.decode("utf-8", "surrogateescape")
+        fields = meta.split()
+        if len(fields) < 4 or fields[1] != b"blob" or not is_list(path, fold):
+            continue
+        note = g.size_refusal(int(fields[3]), "the list")
+        if note:
+            rows.append(("main.." + tip[:12], path, note))
+    return rows
+
+
 def screen_gates(root, shas, tip):
     """hq R4 (the owner's rule 4): rows (where, path, note) for each active pattern of main's
     root list that the range tip's lacks, then, for each commit, each active pattern of a list
@@ -446,6 +464,7 @@ def screen_gates(root, shas, tip):
     fold = folds(root)
     rows = [("main.." + tip[:12], LIST, "removes %r" % p) for p in of_main
             if p not in set(of_tip)]
+    rows += tip_sizes(root, tip, fold)
     for sha in shas:
         parents = git(root, "rev-list", "--parents", "-n", "1", sha)[1].split()[1:]
         for _, path in changed(root, sha, len(parents) > 1):

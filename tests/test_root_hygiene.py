@@ -470,6 +470,21 @@ class GateReadTest(RootHygieneBase):
         self.assertEqual({c[0] for c in calls}, {"1"})
         self.assertEqual({c[1] for c in own}, {"--no-replace-objects"})
 
+    def test_a_tip_holding_a_list_at_the_cap_is_red(self):
+        """hq R15 (review 2's F3): comment lines pad a list past 64 KiB, an addition alone."""
+        pad = "".join("# a comment that pads the list past the cap, number %05d\n" % i
+                      for i in range(1300))
+        commit(self.mono, {"plugins/one/" + LIST: pad + self.OWN}, "pad the own list")
+        commit(self.mono, {LIST: pad + self.ROOT_LIST}, "pad the root list")
+        tip = self.head()
+        out = self.run_hygiene("--require-private", "--range", "main..side")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        for path, text in ((LIST, pad + self.ROOT_LIST),
+                           ("plugins/one/" + LIST, pad + self.OWN)):
+            self.assertIn("main..%s  %s  edit-gates  the list is %d bytes"
+                          % (tip[:12], path, len(text.encode("utf-8"))), out.stdout)
+        self.assertIn(str(64 * 1024), out.stdout)
+
 
 def logged_git_calls(test, run):
     """Each git call a run makes, through a logging git first on PATH: (GIT_NO_REPLACE_OBJECTS,
