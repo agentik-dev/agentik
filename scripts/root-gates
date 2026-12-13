@@ -36,7 +36,9 @@ from what it would write, where a line of the working list is of another kind th
 where an active pattern of `main:.claude/edit-gates` (on main itself, of HEAD's first parent) is
 not in the working list verbatim, naming each (hq R3, the owner's rule 2 until the session tool's
 `gates write` holds it); an error (no components.tsv, a nested prefix, a refused own line) exits 2
-and writes nothing.
+and writes nothing. main is the branch, read as `refs/heads/main`, never the bare word a tag of
+that name would shadow (hq R8): with no such branch, or a list its tree names and git cannot read,
+--check exits 2 and says so, but at a repository's first commit, which has no base.
 """
 
 import fnmatch
@@ -50,6 +52,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from importlock import components, git, top  # noqa: E402
 
 LIST = Path(".claude") / "edit-gates"
+MAIN = "refs/heads/main"   # hq R8: main by its full name, never the bare word a tag can shadow
 LEDGER_DIR = "decision" "s"   # spelled in two pieces for the hygiene scan's sibling group
 LEDGER_FILE = "DECISION" "S.md"
 LEDGER = [LEDGER_FILE, LEDGER_DIR + "/log.jsonl", LEDGER_DIR + "/answered.md",
@@ -249,29 +252,53 @@ def patterns(text):
             if s and not s.startswith("#")]
 
 
+def rev_of(root, name):
+    """The commit name resolves to, or None."""
+    code, out = git(root, "rev-parse", "--verify", "-q", name + "^{commit}", check=False)
+    return out if code == 0 else None
+
+
 def base(root):
-    """hq R3: the revision whose list the working list must hold, `main`, or `HEAD^1` where HEAD
-    is main's commit; None where there is no such commit."""
-    def rev(name):
-        code, out = git(root, "rev-parse", "--verify", "-q", name + "^{commit}", check=False)
-        return out if code == 0 else None
-    main = rev("main")
+    """hq R3 and R8: (shown name, revision) whose list the working list must hold: the branch
+    main, read by its full name `refs/heads/main` (a tag named main never stands in for it), or
+    HEAD's first parent where HEAD is main's commit; None at a repository's first commit, or
+    with no commit. A RuntimeError where refs/heads/main cannot be read elsewhere."""
+    main, head = rev_of(root, MAIN), rev_of(root, "HEAD")
+    first = head is None or rev_of(root, "HEAD^1") is None
     if main is None:
-        return None
-    if main == rev("HEAD"):
-        return "HEAD^1" if rev("HEAD^1") else None
-    return "main"
+        if first:
+            return None
+        raise RuntimeError("%s cannot be read, so main's list cannot be compared (hq R8): "
+                           "fetch main as a local branch" % MAIN)
+    if main == head:
+        return None if first else ("HEAD^1", "HEAD^1")
+    return ("main", MAIN)
+
+
+def base_list(root, rev):
+    """The list's text as rev holds it, "" where rev's tree holds no list; a RuntimeError where
+    the tree names the list and its blob cannot be read (hq R8)."""
+    code, out = git(root, "ls-tree", "--name-only", rev, "--", LIST.as_posix(), check=False)
+    if code != 0:
+        raise RuntimeError("the tree of %s cannot be read (hq R8)" % rev)
+    if not out:
+        return ""
+    text = committed(root, rev)
+    if text is None:
+        raise RuntimeError("%s:%s cannot be read (hq R8)" % (rev, LIST))
+    return text
 
 
 def removed(root, current):
     """hq R3 (the owner's rule 2, its interim half): each active pattern of the base's list that
     the working list does not hold verbatim, with the base's name: a removal, a narrowing or an
     edit; a comment's change and an addition are none."""
-    rev = base(root)
-    if rev is None:
+    found = base(root)
+    if found is None:
         return None, []
+    name, rev = found
     have = set(patterns(current))
-    return rev, [s for s in dict.fromkeys(patterns(committed(root, rev))) if s not in have]
+    return name, [s for s in dict.fromkeys(patterns(base_list(root, rev))) if s not in have]
 
 
 def root_refusals(root, text):
@@ -345,7 +372,11 @@ def main(argv):
         bad = root_refusals(root, current or "")
         for m in bad:
             print("root-gates: %s: %s" % (LIST, m))
-        rev, gone = removed(root, current)
+        try:
+            rev, gone = removed(root, current)
+        except RuntimeError as exc:
+            sys.stderr.write("root-gates: %s\n" % exc)
+            return 2
         for s in gone:
             print("root-gates: the pattern %r of %s:%s is not in %s: a removal, a narrowing or "
                   "an edit waits for the owner" % (s, rev, LIST, LIST))

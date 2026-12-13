@@ -38,7 +38,9 @@ list file (`.claude/edit-gates` at any depth) that a pattern of main's root list
 matches, and the change is other than an addition: an active pattern of its first parent's blob
 that its own blob lacks (a removal, a narrowing, an edit, a move or a deletion). A path matches
 as named or after realpath, folding case where the volume folds it. Each is a row
-`<sha or main..tip>  <path>  edit-gates  removes '<pattern>'`.
+`<sha or main..tip>  <path>  edit-gates  removes '<pattern>'`. main is the branch, read as
+`refs/heads/main` (hq R8): with no such branch, or a list its tree names and git cannot read,
+the screen exits 2, but at a repository's first commit.
 
 Prints the rows outside the allowlist (`<sha>  <path>  <group>  <lines>` in a range), then
 `commits: <n> scanned, <m> with a hit[: <shas>]`, or the tree's `hits outside allowlist: <n>`.
@@ -420,8 +422,14 @@ def screen_gates(root, shas, tip):
     file it changes that its first parent's blob holds and its own does not: a removal, a
     narrowing, an edit, a move or a deletion. A list file is screened where a pattern of main's
     root list or the tip's matches it."""
-    has_main = git(root, "rev-parse", "--verify", "-q", "main^{commit}", check=False)[0] == 0
-    of_main = list_patterns(root, "main", LIST) if has_main else []
+    g = gates()
+    # hq R8: main by its full name; with no refs/heads/main, base() raises (exit 2) but at a
+    # repository's first commit, where main's side is empty
+    if g.rev_of(root, g.MAIN) is None:
+        g.base(root)
+        of_main = []
+    else:
+        of_main = g.patterns(g.base_list(root, g.MAIN))
     of_tip = list_patterns(root, tip, LIST)
     union = list(dict.fromkeys(of_main + of_tip))
     fold = folds(root)

@@ -327,6 +327,59 @@ class SubsetTest(GatesBase):
         self.assert_red(out, "plugins/alpha/notes/*", "HEAD^1")
 
 
+class MainRefTest(GatesBase):
+    """hq R8 (review 1's F1): main is read by its full name, refs/heads/main; a tag named main
+    does not replace it, and where the branch is absent --check exits 2 and says so, but at a
+    repository's first commit."""
+
+    def setUp(self):
+        super().setUp()
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "first")
+        self.first = git(self.repo, "rev-parse", "HEAD")
+        self.own = self.repo / "plugins/alpha/.claude/edit-gates"
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        git(self.repo, "checkout", "-q", "-b", "side")
+        self.own.write_text(OWN_ALPHA.replace("PREFERENCES.md\n", ""))
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+
+    def test_a_tag_named_main_does_not_replace_the_branch(self):
+        git(self.repo, "tag", "main", self.first)
+        out = self.run_gates("--check")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("%r of main:" % "plugins/alpha/PREFERENCES.md", out.stdout)
+
+    def test_no_branch_main_exits_2_and_says_so(self):
+        git(self.repo, "branch", "-q", "-D", "main")
+        out = self.run_gates("--check")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("refs/heads/main", out.stderr)
+
+    def test_no_branch_main_with_a_tag_named_main_exits_2(self):
+        git(self.repo, "branch", "-q", "-D", "main")
+        git(self.repo, "tag", "main", self.first)
+        out = self.run_gates("--check")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("refs/heads/main", out.stderr)
+
+
+class FirstCommitTest(GatesBase):
+    """hq R8: at a repository's first commit there is no base, and --check is green, the branch
+    named main or not."""
+
+    def test_at_the_first_commit_check_is_green(self):
+        for branch in ("main", "trunk"):
+            if branch != "main":
+                self.tearDown()
+                self.setUp()
+                git(self.repo, "checkout", "-q", "-b", branch)
+            self.assertEqual(self.run_gates().returncode, 0)
+            self.commit_all()
+            out = self.run_gates("--check")
+            self.assertEqual(out.returncode, 0, (branch, out.stdout + out.stderr))
+
+
 class StructuralTest(unittest.TestCase):
     """hq R2 (the owner's rule 3) on a scratch tree: the structural patterns at the git top and
     for every folder under plugins/, packages/ and docs, a component's or not, and the three

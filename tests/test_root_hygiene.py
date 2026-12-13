@@ -347,6 +347,27 @@ class GateRangeTest(RootHygieneBase):
         self.assertIn("main..%s  %s  edit-gates  removes %r"
                       % (self.head()[:12], LIST, "plugins/one/CLAUDE.md"), out.stdout)
 
+    def test_a_tag_named_main_does_not_replace_the_branch(self):
+        """hq R8 (review 1's F1): main's side of the screen reads refs/heads/main; a tag named
+        main at an older commit, whose tree holds no list, changes nothing."""
+        sha = commit(self.mono, {LIST: self.ROOT_LIST.replace("plugins/one/CLAUDE.md\n", "")},
+                     "drop a root line")
+        git(self.mono, "tag", "main", self.base)
+        out = self.run_hygiene("--require-private", "--range", "%s..side" % self.main)
+        self.assert_red(out, sha, LIST, "plugins/one/CLAUDE.md")
+        self.assertIn("main..%s  %s  edit-gates  removes %r"
+                      % (self.head()[:12], LIST, "plugins/one/CLAUDE.md"), out.stdout)
+
+    def test_no_branch_main_exits_2_and_says_so(self):
+        commit(self.mono, {"plugins/one/" + LIST: "CLAUDE.md\n"}, "drop a line")
+        git(self.mono, "branch", "-q", "-D", "main")
+        for tag in (False, True):
+            if tag:
+                git(self.mono, "tag", "main", self.main)
+            out = self.run_hygiene("--require-private", "--range", "%s..side" % self.main)
+            self.assertEqual(out.returncode, 2, (tag, out.stdout + out.stderr))
+            self.assertIn("refs/heads/main", out.stderr)
+
     def test_a_list_no_pattern_matches_is_not_screened(self):
         """Where neither main's list nor the branch's matches the list file, its change is
         not this screen's (hq R4 reads the union of the two lists)."""
