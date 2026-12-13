@@ -2,7 +2,6 @@
 log under tests/fixtures/parity/, and each parity rule red when broken (fewer passed, more
 skipped, a zero-target line, a log with no summary line, a side with no log)."""
 
-import os
 import shutil
 import subprocess
 import sys
@@ -246,6 +245,21 @@ class ReviewOneTest(unittest.TestCase):
         self.assertTrue(out[-1].startswith("parity agents: unread: "), out)
         self.assertIn("no section of agents", out[-1])
         self.assertFalse([l for l in out if l.startswith("agents unittest ") and "new -/-" not in l])
+
+    def test_f1_a_section_whose_next_start_is_not_seen_is_exit_2(self):
+        lines = self.two().read_text().splitlines()
+        lines.remove("scripts/bounded --lock .check.lock --wall 840 -- make check-unlocked")
+        log = self.write(lines, "two-unmarked.log")
+        code, out, _ = run("commons", "--old", FIXTURES / "commons-old.log", "--new", log)
+        self.assertEqual(code, 2, out)
+        self.assertIn("agents is named after it", out[-1])
+
+    def test_f1_a_check_that_failed_ends_its_section(self):
+        lines = self.two(second_runs=False).read_text().splitlines()
+        lines[-1:-1] = ["check-affected: commons's check exited 2"]
+        log = self.write(lines, "two-failed.log")
+        code, out, _ = run("commons", "--old", FIXTURES / "commons-old.log", "--new", log)
+        self.assertEqual((code, out[-1]), (0, "parity commons: ok"))
 
     # F2, R7: a log that does not end, or lacks an expected block, is unread.
 

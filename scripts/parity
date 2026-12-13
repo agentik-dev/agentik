@@ -11,14 +11,22 @@ tab-separated: component, old log, new log; a `-` names a side with no log; blan
 lines starting with `#` are skipped. It prints each row's result, then a count of rows by result.
 
 The rule, summed over the component's runner blocks: the new log passes at least as many tests
-as the old, skips no more, and its section of the component holds no zero-target line. Exit 0
-when every row is ok, 1 when one is red, 2 on usage, an unreadable log, a log in which the
-component's patterns find no summary line, or a side with no log; the highest code wins.
+as the old, skips no more, no block of either side holds a failure (a failed or errored test, a
+lint's error hit, a site's failure, a blocked or errored respeak-check), and its section of the
+component holds no zero-target line the old log's does not hold too. A zero-target line both
+sides hold is printed and counted on the result line, not red. Exit 0 when every row is ok, 1
+when one is red, 2 on usage or a side with no log, and 2 on an unread log: one that cannot be
+read, one in which the component's patterns find no summary line, one that lacks a runner block
+the component's reader expects or the old log holds, a unittest block with no end, and a log
+that does not end (no gate end line closes the section). The highest code wins.
 
 A log holding a `scripts/check-affected --run` line is a new repo's: the root's own block before
-it is skipped, and the component's section starts after the line that names the component and
-ends at a line that names another. A figure the log does not print is printed as `-` and counts
-as 0 in the sums. Go's figure is packages (`ok` lines), not tests.
+it is never a component's. check-affected prints the names, then runs each check in that order,
+so the first named component's section starts after the names, and each later one's at its
+check's first line (the bounded wrapper's line, or the component's own first line); a section
+ends where the next one starts. A new log with no check-affected line, or any log with the root's
+`scripts/import --verify` and no such line, holds no section. A figure the log does not print is
+printed as `-` and counts as 0 in the sums. Go's figure is packages (`ok` lines), not tests.
 """
 
 import argparse
@@ -30,6 +38,9 @@ NAMES = ("commons", "runner", "session", "relay", "decisions", "spec", "agents",
          "observer", "harness", "respeak", "site")
 
 CHECK_AFFECTED = re.compile(r"(^|\s)scripts/check-affected --run$")
+ROOT_MARK = re.compile(r"(^|\s)scripts/import --verify$")
+GATE_END = re.compile(r"^gate \S+: exit \d+ in \d+ s$")
+BOUNDED = re.compile(r"(^|\s)scripts/bounded --lock |^bounded: ")
 ZERO_TARGET = [re.compile(p) for p in (
     r"^Ran 0 tests in ", r"collected 0 items", r"(?i)no tests ran", r"\b0 scenarios\b",
     r": skip: no such file$", r"pyflakes (unrun|absent)", r": skipped, node_modules absent")]
@@ -40,12 +51,15 @@ PYTEST = re.compile(r"^(?:(\d+) failed, )?(\d+) passed(?:, (\d+) skipped)?(?:, (
                     r".* in [\d.]+s")
 BUN_PASS = re.compile(r"^ (\d+) pass$")
 BUN_SKIP = re.compile(r"^ (\d+) skip$")
+BUN_FAIL = re.compile(r"^ (\d+) fail$")
 GO_OK = re.compile(r"^ok\s+(\S+)\s+(\(cached\)|[\d.]+s)(\s|$)")
+GO_FAIL = re.compile(r"^FAIL\s+\S+")
+PYTEST_ERRORS = re.compile(r"\b(\d+) errors?\b")
 SPEC = re.compile(r"^test: (\S+): Ran (\d+) of (\d+) discovered tests in \d+ s over (\d+) modules:"
                   r" (OK|FAILED)(?: \((.*)\))?$")
 SHELL = re.compile(r"^(?:[\w-]+: )?(\d+) passed, (\d+) failed$")
 GHERKIN = re.compile(r"^(features/\S+\.feature):(\d+) (passed|failed|skipped) ")
-RESPEAK_CHECK = re.compile(r"^respeak-check: (\d+) passed, (\d+) skipped, ")
+RESPEAK_CHECK = re.compile(r"^respeak-check: (\d+) passed, (\d+) skipped, (\d+) blocked, (\d+) errors")
 COMMONS_LINT = re.compile(r"^check: (\d+) lines in (\d+) files?, (\d+) error hits, (\d+) warn hits$")
 SITE_CHECK = re.compile(r"^check: (\d+) pages, (\d+) source notes, (\d+) failures$")
 SITE_RUN = re.compile(r"^bash scripts/(test-[\w-]+)$")
@@ -75,11 +89,12 @@ def counts(text):
 
 
 def ut_passed(ran, clause):
-    """(passed, skipped) of a unittest summary: ran less skipped, expected failures and faults."""
+    """(passed, skipped, failed) of a unittest summary: passed is ran less skipped, expected
+    failures, failures and errors; failed is failures and errors."""
     c = counts(clause)
     skipped = c.get("skipped", 0)
-    bad = c.get("expected failures", 0) + c.get("failures", 0) + c.get("errors", 0)
-    return ran - skipped - bad, skipped
+    failed = c.get("failures", 0) + c.get("errors", 0)
+    return ran - skipped - c.get("expected failures", 0) - failed, skipped, failed
 
 
 # Each component: headers, in order, as (pattern, tag function); a header sets the tag that
@@ -111,43 +126,126 @@ READERS = {
     "site": ([], ("site-check", "ok-lines", "respeak-check")),
 }
 
+# Each component's expected runner blocks, as (pattern on the runner's name, how it is named in
+# an unread line): a section that lacks one did not run it (R7).
+ANY_PY = r"-(?!floor$).+"
+EXPECT = {
+    "commons": [("unittest", "unittest"), ("unittest-voice", "unittest-voice"), ("lint", "lint")],
+    "runner": [("unittest-floor", "unittest-floor"), ("unittest" + ANY_PY, "unittest-<python>")],
+    "session": [("pytest", "pytest"), ("pytest-floor", "pytest-floor"), ("bun", "bun")],
+    "relay": [("go-packages", "go-packages"), ("unittest-floor", "unittest-floor"),
+              ("unittest" + ANY_PY, "unittest-<python>")],
+    "decisions": [("unittest", "unittest"), ("unittest-floor", "unittest-floor")],
+    "spec": [("test-suite-floor", "test-suite-floor"), ("test-suite" + ANY_PY, "test-suite-<python>")],
+    "agents": [("shell", "shell"), ("unittest", "unittest"), ("shell-floor", "shell-floor"),
+               ("unittest-floor", "unittest-floor")],
+    "consult": [("unittest-floor", "unittest-floor"), ("unittest" + ANY_PY, "unittest-<python>"),
+                ("gherkin-floor", "gherkin-floor"), ("gherkin" + ANY_PY, "gherkin-<python>")],
+    "observer": [("unittest", "unittest"), ("bun", "bun")],
+    "harness": [("unittest-floor", "unittest-floor"), ("unittest" + ANY_PY, "unittest-<python>")],
+    "respeak": [("unittest", "unittest"), ("shell", "shell"), ("respeak-check", "respeak-check")],
+    "site": [("check", "check"), ("test-makefile", "test-makefile"), ("test-git-env", "test-git-env"),
+             ("respeak-check", "respeak-check")],
+}
 
-def section(lines, name):
-    """(start, end) of the component's lines: the whole log, or in a new repo's log the lines
-    after the check-affected line's naming of it, up to a line naming another component."""
-    for i, line in enumerate(lines):
-        if CHECK_AFFECTED.search(line):
-            for j in range(i + 1, len(lines)):
-                if lines[j].strip() == name:
-                    for k in range(j + 1, len(lines)):
-                        if lines[k].strip() in NAMES and lines[k].strip() != name:
-                            return j + 1, k
-                    return j + 1, len(lines)
-            raise Unread("check-affected names no %s" % name)
-    return 0, len(lines)
+# A check's first line, beside the bounded wrapper's, where a component's check runs unwrapped.
+START = {
+    "commons": re.compile(r"^python3 -m unittest discover -s tests$"),
+    "site": re.compile(r"(^|/)python3 scripts/check$"),
+}
+
+
+def starts(name, line):
+    """Whether the line is a first line of the component's check."""
+    return bool(BOUNDED.search(line) or (name in START and START[name].search(line)))
+
+
+def ended(lines, name):
+    """None where a gate end line closes the lines, else why the section of the component is open."""
+    if any(GATE_END.match(l) for l in lines):
+        return None
+    return "the log does not end: no gate end line closes the section of %s" % name
+
+
+def sections(lines):
+    """None where the log holds no check-affected line; else (the names it lists, and per
+    component whose check started, [start, end, why it is open or None]). A section ends where
+    the next named component's check starts, or at the log's end, which a gate end line closes.
+    Where a named component's check did not start, the section before it ends only at
+    check-affected's line that its check exited: else the next one's start was not seen."""
+    at = next((i for i, line in enumerate(lines) if CHECK_AFFECTED.search(line)), None)
+    if at is None:
+        return None
+    order = []
+    cur = at + 1
+    while cur < len(lines) and lines[cur].strip() in NAMES + ("root",):
+        order.append(lines[cur].strip())
+        cur += 1
+    out = {}
+    prev = None
+    for name in order:
+        if name == "root":
+            continue
+        if prev is None:
+            s = cur
+        else:
+            s = next((i for i in range(cur, len(lines)) if starts(name, lines[i])), None)
+            if s is None:
+                failed = "check-affected: %s's check exited " % prev
+                if not any(l.startswith(failed) for l in lines[out[prev][0]:]):
+                    out[prev][2] = ("its end is not seen: %s is named after it and its check's "
+                                    "start is not" % name)
+                break
+            out[prev][1:] = [s, None]
+        out[name] = [s, len(lines), ended(lines[s:], name)]
+        cur = s
+        while cur < len(lines) and starts(name, lines[cur]):
+            cur += 1
+        cur = max(cur, s + 1)
+        prev = name
+    return order, out
+
+
+def section(lines, name, side):
+    """(start, end, why it is open or None) of the component's lines (R6, R8): the whole log of
+    an old repo, or the component's own section of a new repo's log."""
+    found = sections(lines)
+    if found is None:
+        if side == "new" or any(ROOT_MARK.search(l) for l in lines):
+            raise Unread("no `scripts/check-affected --run` line, so no section of %s: the "
+                         "root's block is never a component's" % name)
+        return 0, len(lines), ended(lines, name)
+    order, out = found
+    if name not in order:
+        raise Unread("check-affected names no %s" % name)
+    if name not in out:
+        raise Unread("no section of %s: check-affected names it, its check did not start" % name)
+    return tuple(out[name])
 
 
 def blocks(lines, start, end, name):
-    """The runner blocks of the section, as (runner, passed, skipped or None) in log order."""
+    """The runner blocks of the section, as (runner, passed, skipped or None, failed) in log
+    order. A unittest `Ran` line with no OK or FAILED line before the next `Ran` is unread."""
     headers, kinds = READERS[name]
     headers = [(re.compile(p), f) for p, f in headers]
     out = []
     tag = None
-    run = None  # the site's open `bash scripts/test-*` block: [name, passed]
+    run = None  # the site's open `bash scripts/test-*` block: [name, passed, failed]
 
-    def add(kind, passed, skipped, tagged=True):
-        out.append((kind + ("-" + tag if tagged and tag else ""), passed, skipped))
+    def add(kind, passed, skipped, failed=0, tagged=True):
+        out.append((kind + ("-" + tag if tagged and tag else ""), passed, skipped, failed))
 
     for i in range(start, end):
         line = lines[i]
         if run is not None:
-            m = OK_LINE.match(line)
-            if m:
+            if OK_LINE.match(line):
                 run[1] += 1
                 continue
-            if not line.startswith("not ok "):
-                add(run[0], run[1], None, False)
-                run = None
+            if line.startswith("not ok "):
+                run[2] += 1
+                continue
+            add(run[0], run[1], None, run[2], False)
+            run = None
         for pat, f in headers:
             m = pat.search(line)
             if m:
@@ -156,94 +254,127 @@ def blocks(lines, start, end, name):
         if "unittest" in kinds:
             m = UT_RAN.match(line)
             if m:
-                for nxt in lines[i + 1:min(i + 4, end)]:
+                for nxt in lines[i + 1:end]:
                     e = UT_END.match(nxt)
                     if e:
                         add("unittest", *ut_passed(int(m.group(1)), e.group(2)))
                         break
+                    if UT_RAN.match(nxt):
+                        e = None
+                        break
+                else:
+                    e = None
+                if e is None:
+                    raise Unread("L%d: `%s` with no OK or FAILED line after it" % (i + 1, line))
                 continue
         if "pytest" in kinds:
             m = PYTEST.match(line)
             if m:
-                add("pytest", int(m.group(2)), int(m.group(3) or 0))
+                errors = PYTEST_ERRORS.search(line)
+                add("pytest", int(m.group(2)), int(m.group(3) or 0),
+                    int(m.group(1) or 0) + int(errors.group(1) if errors else 0))
                 continue
         if "bun" in kinds:
             m = BUN_PASS.match(line)
             if m:
-                skipped = None
+                skipped, failed = None, 0
                 for nxt in lines[i + 1:min(i + 4, end)]:
                     s = BUN_SKIP.match(nxt)
                     if s:
                         skipped = int(s.group(1))
-                add("bun", int(m.group(1)), skipped, False)
+                    f = BUN_FAIL.match(nxt)
+                    if f:
+                        failed = int(f.group(1))
+                add("bun", int(m.group(1)), skipped, failed, False)
                 continue
         if "go" in kinds and GO_OK.match(line):
-            add("go-packages", 1, None, False)
+            add("go-packages", 1, None, 0, False)
+            continue
+        if "go" in kinds and GO_FAIL.match(line):
+            add("go-packages", 0, None, 1, False)
             continue
         if "spec" in kinds:
             m = SPEC.match(line)
             if m:
                 c = counts(m.group(6))
                 skipped = c.get("skipped", 0)
-                bad = c.get("failures", 0) + c.get("errors", 0) + c.get("expected failures", 0)
-                out.append(("test-suite-" + py_tag(m.group(1)), int(m.group(2)) - skipped - bad,
-                            skipped))
+                failed = c.get("failures", 0) + c.get("errors", 0)
+                out.append(("test-suite-" + py_tag(m.group(1)),
+                            int(m.group(2)) - skipped - failed - c.get("expected failures", 0),
+                            skipped, failed))
                 continue
         if "shell" in kinds:
             m = SHELL.match(line)
             if m:
-                add("shell", int(m.group(1)), None)
+                add("shell", int(m.group(1)), None, int(m.group(2)))
                 continue
         if "gherkin" in kinds:
             m = GHERKIN.match(line)
             if m:
-                add("gherkin", int(m.group(3) == "passed"), int(m.group(3) == "skipped"))
+                add("gherkin", int(m.group(3) == "passed"), int(m.group(3) == "skipped"),
+                    int(m.group(3) == "failed"))
                 continue
         if "respeak-check" in kinds:
             m = RESPEAK_CHECK.match(line)
             if m:
-                add("respeak-check", int(m.group(1)), int(m.group(2)), False)
+                add("respeak-check", int(m.group(1)), int(m.group(2)),
+                    int(m.group(3)) + int(m.group(4)), False)
                 continue
         if "commons-lint" in kinds:
             m = COMMONS_LINT.match(line)
             if m:
-                add("lint", int(m.group(1)), None, False)
+                add("lint", int(m.group(1)), None, int(m.group(3)), False)
                 continue
         if "site-check" in kinds:
             m = SITE_CHECK.match(line)
             if m:
-                add("check", int(m.group(1)), None, False)
+                add("check", int(m.group(1)), None, int(m.group(3)), False)
                 continue
         if "ok-lines" in kinds:
             m = SITE_RUN.match(line)
             if m:
-                run = [m.group(1), 0]
+                run = [m.group(1), 0, 0]
     if run is not None:
-        add(run[0], run[1], None, False)
+        add(run[0], run[1], None, run[2], False)
     return out
 
 
-def read(path, name):
-    """(runner sums in log order, zero-target lines of the section) of one log.
-    A runner's sum is [passed, skipped or None]; a zero-target line is `L<n>: <text>`."""
+def read(path, name, side):
+    """(runner sums in log order, zero-target lines of the section) of one log. A runner's sum
+    is [passed, skipped or None, failed]; a zero-target line is (line number, text)."""
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             lines = fh.read().splitlines()
     except OSError as e:
         raise Unread("%s: %s" % (path, e.strerror or e))
-    start, end = section(lines, name)
-    found = blocks(lines, start, end, name)
+    try:
+        start, end, open_why = section(lines, name, side)
+        found = blocks(lines, start, end, name)
+    except Unread as e:
+        raise Unread("%s: %s" % (path, e))
     if not found:
         raise Unread("%s: no summary line of %s" % (path, name))
     sums = {}
-    for runner, passed, skipped in found:
-        s = sums.setdefault(runner, [0, None])
+    for runner, passed, skipped, failed in found:
+        s = sums.setdefault(runner, [0, None, 0])
         s[0] += passed
         if skipped is not None:
             s[1] = (s[1] or 0) + skipped
-    zero = ["L%d: %s" % (i + 1, lines[i].strip()) for i in range(start, end)
+        s[2] += failed
+    why = ["no %s block of %s" % (label, name) for pat, label in EXPECT[name]
+           if not any(re.fullmatch(pat, r) for r in sums)]
+    if open_why:
+        why.append(open_why)
+    if why:
+        raise Unread("%s: %s" % (path, ", ".join(why)))
+    zero = [(i + 1, lines[i].strip()) for i in range(start, end)
             if any(p.search(lines[i]) for p in ZERO_TARGET)]
     return sums, zero
+
+
+def same(text):
+    """A zero-target line's text with its timings blanked, to match it across two logs."""
+    return re.sub(r"\b\d+\.\d+s\b", "<t>", text)
 
 
 def fig(s):
@@ -260,13 +391,15 @@ def compare(name, old, new):
         if path == "-":
             continue
         try:
-            sides[side] = read(path, name)
+            sides[side] = read(path, name, side)
         except Unread as e:
             why.append(str(e))
     o = sides.get("old", ({}, []))[0]
     n = sides.get("new", ({}, []))[0]
     for runner in list(o) + [r for r in n if r not in o]:
         print("%s %s old %s new %s" % (name, runner, fig(o.get(runner)), fig(n.get(runner))))
+    if not why and o and n:
+        why += ["%s: no %s block, the old log holds one" % (new, r) for r in o if r not in n]
     if why:
         print("parity %s: unread: %s" % (name, "; ".join(why)))
         return "unread"
@@ -274,17 +407,29 @@ def compare(name, old, new):
     if missing:
         print("parity %s: unmeasured: no %s log" % (name, " or ".join(missing)))
         return "unmeasured"
+    for side, d in (("old", o), ("new", n)):
+        why += ["failed %s %s %d" % (side, r, s[2]) for r, s in d.items() if s[2]]
     op, nps = sum(s[0] for s in o.values()), sum(s[0] for s in n.values())
     osk, nsk = (sum(s[1] or 0 for s in d.values()) for d in (o, n))
     if nps < op:
         why.append("passed %d < %d" % (nps, op))
     if nsk > osk:
         why.append("skipped %d > %d" % (nsk, osk))
-    why += ["zero-target " + z for z in sides["new"][1]]
+    olds = list(sides["old"][1])
+    both = 0
+    for at, text in sides["new"][1]:
+        match = next((z for z in olds if same(z[1]) == same(text)), None)
+        if match is None:
+            why.append("zero-target L%d: %s" % (at, text))
+            continue
+        olds.remove(match)
+        both += 1
+        print("%s zero-target both sides: new L%d old L%d: %s" % (name, at, match[0], text))
     if why:
         print("parity %s: red: %s" % (name, "; ".join(why)))
         return "red"
-    print("parity %s: ok" % name)
+    print("parity %s: ok%s" % (name, ", %d zero-target line%s both sides hold"
+                               % (both, "" if both == 1 else "s") if both else ""))
     return "ok"
 
 
