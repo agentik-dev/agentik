@@ -63,6 +63,51 @@ class NestedRoot(Base):
         self.assertFalse(os.path.exists(self.r.path(OUT_REL)))
 
 
+class NotAConfigBelowTheTop(Base):
+    """An entry named config.yaml that is not a regular file, after a link is
+    followed, is no project config: the search goes on to the parent, and
+    with none below the top the top is the root, as on a repo of one config."""
+
+    def setUp(self):
+        super().setUp()
+        self.r.commit()
+        self.entry = self.r.path(os.path.join(NESTED, CFG_REL))
+        os.makedirs(os.path.dirname(self.entry))
+
+    def assertServedByTheTop(self, cwd):
+        p = self.r.run("write", cwd=cwd)
+        self.assertExit(p, 0)
+        self.assertEqual(p.stderr, "")
+        self.assertIn("in technical mode", flat(self.r.read()))
+        self.assertFalse(os.path.exists(self.r.path(os.path.join(NESTED, OUT_REL))))
+
+    def test_a_dangling_link_is_not_a_config(self):
+        os.symlink("no-such-config.yaml", self.entry)
+        self.assertServedByTheTop(self.r.path(NESTED))
+
+    def test_a_folder_named_config_yaml_is_not_a_config(self):
+        os.makedirs(self.entry)
+        self.assertServedByTheTop(self.r.path(NESTED))
+
+    def test_a_link_to_a_folder_is_not_a_config(self):
+        os.makedirs(self.r.path("somedir"))
+        os.symlink(self.r.path("somedir"), self.entry)
+        self.assertServedByTheTop(self.r.path(NESTED))
+
+    def test_the_search_goes_on_past_a_dangling_link_to_a_real_config(self):
+        with open(self.entry, "w") as f:
+            f.write("version: 3\nnarrative: { default_mode: bluf }\n")
+        self.r.git("add", os.path.join(NESTED, CFG_REL))
+        deeper = os.path.join(NESTED, "deeper")
+        os.makedirs(self.r.path(os.path.join(deeper, os.path.dirname(CFG_REL))))
+        os.symlink("no-such-config.yaml", self.r.path(os.path.join(deeper, CFG_REL)))
+        p = self.r.run("write", cwd=self.r.path(deeper))
+        self.assertExit(p, 0)
+        self.assertIn("in bluf mode", flat(self.r.read(os.path.join(NESTED, OUT_REL))))
+        self.assertFalse(os.path.exists(self.r.path(os.path.join(deeper, OUT_REL))))
+        self.assertFalse(os.path.exists(self.r.path(OUT_REL)))
+
+
 class NoProjectBelowTheTop(Base):
     def test_search_stops_at_the_git_top(self):
         # a project config above the repo is never the root

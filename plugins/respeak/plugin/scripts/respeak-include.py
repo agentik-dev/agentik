@@ -93,14 +93,16 @@ def git_root(cwd):
 
 def project_root(cwd):
     """The root the include serves: the nearest folder from cwd up to the
-    git top that holds .claude/respeak/config.yaml, else the git top. A
-    repo with one project config at its top is served from its top."""
+    git top that holds .claude/respeak/config.yaml as a regular file (a link
+    is followed; a dangling link or a folder of that name is no config),
+    else the git top. A repo with one project config at its top is served
+    from its top."""
     top = git_root(cwd)
     here = os.path.realpath(cwd)
     if not under(here, top):
         return top
     while here != top:
-        if os.path.lexists(os.path.join(here, PROJECT_REL)):
+        if os.path.isfile(os.path.join(here, PROJECT_REL)):
             return here
         here = os.path.dirname(here)
     return top
