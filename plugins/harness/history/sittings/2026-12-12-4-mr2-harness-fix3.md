@@ -15,16 +15,18 @@
 - [x] the override flags, four added lines in `tests/test_mr2_ledger_root.py`: the two `render --check --repo` and the `ask --repo` now run with no flag, started in the component's folder (the fixture's temp folder resolved); the stub's expected `render --ledger <file> --check` is the bridge's own call to the decisions tool, left
 - [x] the Makefile's ledger step runs `render --check --ledger DECISIONS.md`; `render` gains `--ledger FILE`, taken as named, and prints `render: read <file> (agentik-decisions exit <n>)`; 3 tests, red without the change
 - [x] the version, 0.5.3, one step above 0.5.2, in its own commit
-- [ ] the check through the gate, once, on a branch that holds main with row mr3c-marketplace
+- [x] main merged at `b37002223` (row mr3c-marketplace's merge); on the merged tree the lookup from `decisions/archive`, `plugin/lib/scaffold/hq` and `plugin/lib` answers the component's folder; 307 tests green under both interpreters
+- [ ] the check through the gate, queued once after this commit
 
 ## Handover
-- none yet
+- decide, owner: the coordinator, consumer the landing: the range scan's two `email` hits in `c38ce818d` (`tests/test_mr2_linked_component.py`, the two made-up `GIT_*_EMAIL` fixture lines), an allow row or none; the tree scan is clean
+- needs from commons: this component's `scripts/hygiene` copy reads no component allow file under `--commits`, so its range scan counts every path; commons' copy does (stage 1c's convergence)
 
 ## Waits on the owner
 - none
 
 ## Next act
-Merge main once it holds row mr3c-marketplace, then the check through the gate, once.
+The check's result, at the coordinator.
 
 ## Exit
-open
+closed: every item of brief 5 built and committed; the check queued through the gate after this commit
