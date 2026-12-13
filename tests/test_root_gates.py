@@ -92,9 +92,14 @@ class GatesBase(unittest.TestCase):
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(text)
         git(self.repo, "init", "-q", "-b", "main")
+        self.stage()
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    def stage(self):
+        """hq R11: the generator reads what the index holds, so a test stages what it writes."""
+        git(self.repo, "add", "-f", "--", ".")
 
     def run_gates(self, *args):
         return subprocess.run([PY, str(GATES), *args], cwd=str(self.repo), env=ENV,
@@ -177,6 +182,7 @@ class RootGatesTest(GatesBase):
         fixture = self.repo / "packages/beta/tests/fixtures/two.feature"
         fixture.parent.mkdir(parents=True)
         fixture.write_text("Feature: two\n")
+        self.stage()
         self.assertEqual(self.run_gates().returncode, 0)
         lines = (self.repo / ".claude" / "edit-gates").read_text().splitlines()
         self.assertIn("packages/beta/features/*.feature", lines)
@@ -219,6 +225,7 @@ class RootGatesTest(GatesBase):
         (folder / "real").mkdir()
         os.symlink("real", str(folder / "linked"))
         os.symlink("CLAUDE.md", str(folder / "LINK.md"))
+        self.stage()
         own = folder / ".claude" / "edit-gates"
         for line in ("!CLAUDE.md", "/etc/x", "notes/../x.md", "note\x07.md", "a\x0bb.md",
                      "tab\there.md", "# fine\x1b[2K", "LINK.md", "linked/x.md", "linked/*.md",
@@ -249,6 +256,7 @@ class RootGatesTest(GatesBase):
         folder = self.repo / "plugins/alpha"
         (folder / "real").mkdir()
         os.symlink("real", str(folder / "linked"))
+        self.stage()
         own = folder / ".claude" / "edit-gates"
         own.write_text(OWN_ALPHA + "NOTES.md\nnotes/*.md\nreal/[0-9]*.md\n")
         out = self.run_gates()
@@ -510,6 +518,7 @@ class StructuralTest(unittest.TestCase):
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(text)
         git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "add", "-f", "--", ".")
         out = subprocess.run([PY, str(GATES)], cwd=str(self.repo), env=ENV,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -563,6 +572,44 @@ class StructuralTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         lines = (self.repo / ".claude" / "edit-gates").read_text().splitlines()
         self.assertNotIn("plugins/cache/CLAUDE.md", lines)
+
+    def run_in(self, where, *args):
+        return subprocess.run([PY, str(GATES), *args], cwd=str(where), env=ENV,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def test_untracked_files_and_empty_folders_change_nothing(self):
+        """hq R11 (review 1's F4): which folders and files exist comes from the index: an
+        untracked file under a new folder of plugins/, an untracked own list and empty `spec`
+        and ledger folders change nothing in the output."""
+        new = self.repo / "plugins/newfolder/x.txt"
+        new.parent.mkdir()
+        new.write_text("untracked\n")
+        (self.repo / "plugins/loose/spec").mkdir()
+        (self.repo / "plugins/loose" / LEDGER).mkdir()
+        (self.repo / "docs/.claude").mkdir()
+        (self.repo / "docs/.claude/edit-gates").write_text("UNTRACKED.md\n")
+        (self.repo / "plugins/loose/CLAUDE.md").write_text("untracked\n")
+        out = self.run_in(self.repo)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual((self.repo / ".claude" / "edit-gates").read_text(), self.text)
+
+    def test_a_clean_clone_and_its_worktree_give_one_list(self):
+        git(self.repo, "add", "-f", "--", ".")
+        git(self.repo, "commit", "-q", "-m", "the tree")
+        new = self.repo / "plugins/newfolder/x.txt"
+        new.parent.mkdir()
+        new.write_text("untracked\n")
+        (self.repo / "packages/specfile/spec").mkdir()
+        (self.repo / "plugins/loose/spec").mkdir()
+        clone = Path(self._tmp.name).resolve() / "clone"
+        git(Path(self._tmp.name), "clone", "-q", str(self.repo), str(clone))
+        results = [self.run_in(where, "--check") for where in (self.repo, clone)]
+        self.assertEqual([r.returncode for r in results], [0, 0],
+                         [r.stdout + r.stderr for r in results])
+        for where in (self.repo, clone):
+            self.assertEqual(self.run_in(where).returncode, 0)
+        self.assertEqual((self.repo / ".claude" / "edit-gates").read_text(),
+                         (clone / ".claude" / "edit-gates").read_text())
 
 
 if __name__ == "__main__":

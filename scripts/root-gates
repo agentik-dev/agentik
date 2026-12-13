@@ -35,6 +35,11 @@ character, U+2028, U+2029) or U+FEFF is refused (hq R9). An own list that is a s
 or sits in a `.claude` folder or below a folder that is one, is an error naming the component
 (hq R10): a link is never followed to a list.
 
+Which folders and files exist, an own list among them, comes from the index alone (`git ls-files
+--cached`, hq R11), never from an untracked entry or a listing of the disk: an empty folder or one
+of untracked files adds nothing, so a clean clone of a commit and its worktree give one list. An
+own list's lines are read from the working file.
+
 --check exits 1, naming the file, where the list committed at HEAD or the working file differs
 from what it would write, where a line of the working list is of another kind than the above, or
 where an active pattern of `main:.claude/edit-gates` (on main itself, of HEAD's first parent) is
@@ -179,8 +184,8 @@ def own_lines(root, prefix, where):
         if os.path.islink(str(root / part)):
             raise ValueError("%s: %s is a symbolic link, and an own list is read through none "
                              "(hq R10)" % (where, part.as_posix()))
-    if not path.is_file():
-        return []
+    if (rel.as_posix() not in set(tracked(root))) or not path.is_file():
+        return []   # hq R11: a list the index does not hold is no list
     names, lines = None, []
     for line in list_lines(path.read_bytes(), where):
         s = line.strip()
@@ -209,57 +214,72 @@ def matches(rel, pattern):
     return at(0, 0)
 
 
+_TRACKED = {}
+
+
+def tracked(root):
+    """hq R11: the files the index holds (`git ls-files --cached`), from the top, read once: which
+    folders and files exist comes from them alone, never from an untracked entry or a listing of
+    the disk, so a clean clone of a commit and its worktree give one list."""
+    key = str(root)
+    if key not in _TRACKED:
+        out = git(root, "ls-files", "-z", "--cached", "--", ".")[1]
+        _TRACKED[key] = [f for f in out.split("\0") if f]
+    return _TRACKED[key]
+
+
 def files_of(root, prefix):
-    """The component's files, from its folder: tracked, and untracked but not ignored."""
-    out = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-              prefix or ".")[1]
+    """The component's files, from its folder, as the index holds them (hq R11)."""
     p = prefix.rstrip("/") + "/" if prefix else ""
-    return [f[len(p):] for f in out.split("\0") if f.startswith(p)]
+    return [f[len(p):] for f in tracked(root) if f.startswith(p)]
 
 
-def structural(folder):
+def entries(root, rel):
+    """The names directly in the folder rel (from the top; "" is the top) that the index holds a
+    file at or below (hq R11): an empty folder, or one of untracked files alone, is none."""
+    return {f.split("/", 1)[0] for f in files_of(root, rel)}
+
+
+def structural(root, rel):
     """hq R2 (the owner's rule 3): a folder's structural lines, its files present or not:
     `CLAUDE.md` and `AGENTS.md`; the ledger's set where its file or its folder is an entry of the
     folder; the store's lines, `spec/*` and the feature files where `SPEC.md` or `spec` is."""
-    entries = set(os.listdir(folder)) if folder.is_dir() else set()
+    entries_ = entries(root, rel)
     lines = list(INSTRUCTIONS)
-    if LEDGER_FILE in entries or LEDGER_DIR in entries:
+    if LEDGER_FILE in entries_ or LEDGER_DIR in entries_:
         lines.extend(LEDGER)
-    if "SPEC.md" in entries or "spec" in entries:
+    if "SPEC.md" in entries_ or "spec" in entries_:
         lines.extend(STORE_WIDE)
     return lines
 
 
 def structural_folders(root):
     """The folders rule 3 names below the top: each folder under plugins/ and packages/ that
-    holds a file git lists (tracked, or untracked and not ignored), then docs where it is one."""
+    holds a file the index holds (hq R11), then docs where it holds one."""
     found = set()
-    out = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-              *PARENTS)[1]
-    for name in out.split("\0"):
+    for name in tracked(root):
         parts = name.split("/")
         if len(parts) > 2 and parts[0] in PARENTS:
             found.add(parts[0] + "/" + parts[1])
-    return sorted(found) + ([SITE] if (root / SITE).is_dir() else [])
+    return sorted(found) + ([SITE] if entries(root, SITE) else [])
 
 
 def standard(root, prefix, feature_lines, wide):
     """The standard set's lines that the component's files call for, in the set's order: the
     structural set where the component's folder is one rule 3 names (`wide`), else row
     mr3b-root's R1a set; then the feature-file lines of R1b."""
-    folder = root / prefix
-    entries = set(os.listdir(folder)) if folder.is_dir() else set()
-    if wide:
-        lines = structural(folder)
-    else:
-        lines = []
-        if (folder / "CLAUDE.md").is_file():
-            lines.append("CLAUDE.md")
-        if LEDGER_FILE in entries and LEDGER_DIR in entries:
-            lines.extend(LEDGER)
-        if "SPEC.md" in entries and "spec" in entries:
-            lines.extend(STORE)
     names = files_of(root, prefix)
+    if wide:
+        lines = structural(root, prefix.rstrip("/"))
+    else:
+        found = entries(root, prefix)
+        lines = []
+        if "CLAUDE.md" in names:
+            lines.append("CLAUDE.md")
+        if LEDGER_FILE in found and LEDGER_DIR in found:
+            lines.extend(LEDGER)
+        if "SPEC.md" in found and "spec" in found:
+            lines.extend(STORE)
     lines.extend(f for f in dict.fromkeys([FEATURES] + feature_lines)
                  if any(matches(n, f) for n in names))
     return lines
@@ -363,7 +383,7 @@ def render(root):
     out = [HEADER, "# the repository's top: the self-gating lines\n"]
     out.extend(s + "\n" for s in SELF_GATING)
     out.append("# the repository's top: the structural set\n")
-    out.extend(s + "\n" for s in structural(root) if s not in SELF_GATING)
+    out.extend(s + "\n" for s in structural(root, "") if s not in SELF_GATING)
     for name, prefix, _ in comps:
         p = prefix.rstrip("/") + "/"
         own = owns[name]
@@ -377,7 +397,7 @@ def render(root):
     for folder in folders:
         if folder not in prefixes:
             out.append("# %s: the structural set\n" % folder)
-            out.extend("%s/%s\n" % (folder, s) for s in structural(root / folder))
+            out.extend("%s/%s\n" % (folder, s) for s in structural(root, folder))
     return "".join(out)
 
 
