@@ -7,10 +7,17 @@ one runs the tool's own lookup with no flag, through `ledger.where` and the defa
 `backlog`, `expire`, `questions` and `audit`."""
 
 import io
+import json
 import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
 
 from decisions import audit, backlog, common, expire, ledger, questions_read
-from tests.test_mr2_marker_rule import TempRepo, git, mark, put, register
+from tests.hermetic import REPO
+from tests.test_mr2_marker_rule import TempRepo, case_insensitive, git, mark, put, register
 
 
 class Stop(Exception):
@@ -139,3 +146,103 @@ class BoundedLookup(TempRepo):
     def test_case_12_the_top_itself(self):
         mark(self.top)
         self.assertEqual(self.served(self.top), self.top)
+
+    # Rule 2a and rule 5a of the ruling page (after review 3 of this row, F1, F2 and N3; after
+    # review 3 of row mr2-consult, F1): cases 13 to 18, then the two tests that hold rule 4's
+    # exact marks and rule 5's deepest candidate red when broken (review 3, N1 and N2).
+
+    def market(self, raw):
+        """`top`'s marketplace file, written as the bytes `raw`."""
+        with open(self.at(".claude-plugin", "marketplace.json"), "wb") as f:
+            f.write(raw)
+
+    def entries(self, *entries):
+        self.market(json.dumps({"name": "fixture-market", "plugins": list(entries)}).encode())
+
+    def quiet(self, start):
+        """Every default verb from `start`, each its own process: none prints a traceback."""
+        env = dict(os.environ, PYTHONPATH=os.path.join(REPO, "plugin", "lib"))
+        for argv in (["show", "1"], ["questions"], ["backlog"], ["audit"]):
+            run = subprocess.run([sys.executable, "-m", "decisions"] + argv, cwd=start, env=env,
+                                 capture_output=True, text=True, timeout=60)
+            self.assertNotIn("Traceback", run.stdout + run.stderr, argv)
+
+    def test_case_13_a_marketplace_file_nested_too_deep(self):
+        self.market(b"[" * 100000 + b"]" * 100000)
+        self.assertEqual(common.registered(self.top), set())
+        self.assertEqual(self.served(self.at("plugins", "a")), self.top)
+        self.quiet(self.at("plugins", "a"))
+
+    def test_case_14_a_source_holding_a_nul_character(self):
+        self.entries({"name": "bad", "source": "./plugins/a/plugin/x\u0000y"},
+                     {"name": "a", "source": "./plugins/a/plugin"})
+        self.assertEqual(self.served(self.at("plugins", "a")), self.at("plugins", "a"))
+        self.assertEqual(common.registered(self.top), {
+            ("plugins",), ("plugins", "a"), ("plugins", "a", "plugin")})
+        self.quiet(self.at("plugins", "a"))
+
+    def test_case_15_a_marketplace_file_over_the_bound(self):
+        body = json.dumps({"plugins": [{"name": "a", "source": "./plugins/a/plugin"}]})
+        self.market(body.encode() + b" " * (1048576 + 1 - len(body)))
+        self.assertGreater(os.path.getsize(self.at(".claude-plugin", "marketplace.json")),
+                           1048576)
+        began = time.monotonic()
+        self.assertEqual(self.served(self.at("plugins", "a")), self.top)
+        self.assertLess(time.monotonic() - began, 1.0)
+
+    def test_case_15_a_file_at_the_bound_is_read(self):
+        body = json.dumps({"plugins": [{"name": "a", "source": "./plugins/a/plugin"}]})
+        self.market(body.encode() + b" " * (1048576 - len(body)))
+        self.assertEqual(self.served(self.at("plugins", "a")), self.at("plugins", "a"))
+
+    def test_case_16_plugins_not_a_list_then_bad_entries(self):
+        self.market(json.dumps({"plugins": "./plugins/a/plugin"}).encode())
+        self.assertEqual(self.served(self.at("plugins", "a")), self.top)
+        self.entries(7, {"name": "a", "source": "./plugins/a/plugin"},
+                     {"name": "a2", "source": "./plugins/a/plugin"},
+                     {"name": "f", "source": "./plugins/a/DECISIONS.md"})
+        self.assertEqual(self.served(self.at("plugins", "a")), self.at("plugins", "a"))
+        self.quiet(self.at("plugins", "a"))
+
+    def test_case_17_a_start_folder_typed_in_another_case(self):
+        if not case_insensitive(self.top):
+            self.skipTest("the temporary volume keeps letter case")
+        self.assertEqual(self.served(self.at("Plugins", "A")), self.at("plugins", "a"))
+
+    def test_case_18_a_marketplace_file_that_is_a_named_pipe(self):
+        path = self.at(".claude-plugin", "marketplace.json")
+        os.remove(path)
+        os.mkfifo(path)
+        done = threading.Event()
+        self.addCleanup(done.set)
+
+        def release():
+            # Code that opens the pipe blocks in open(): from 3 s on, a writer opens and
+            # closes it for each reader that waits, so a red run ends instead of hanging.
+            if done.wait(3):
+                return
+            while not done.is_set():
+                try:
+                    os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+                except OSError:
+                    pass
+                done.wait(0.05)
+
+        threading.Thread(target=release, daemon=True).start()
+        began = time.monotonic()
+        self.assertEqual(self.served(self.at("plugins", "a")), self.top)
+        self.assertLess(time.monotonic() - began, 1.0)
+
+    def test_the_marks_are_compared_exactly(self):
+        folder = self.at("plugins", "a")
+        shutil.rmtree(folder)
+        os.makedirs(os.path.join(folder, "Decisions"))
+        put(os.path.join(folder, "decisions.md"))
+        self.assertFalse(common.holds_marks(folder, common.LEDGER_MARKS))
+        self.assertEqual(self.served(folder), self.top)
+
+    def test_the_deepest_candidate_is_chosen(self):
+        mark(self.at("plugins"))
+        self.assertEqual(self.served(self.at("plugins", "a", "plugin", "lib")),
+                         self.at("plugins", "a"))
+        self.assertEqual(self.served(self.at("plugins")), self.at("plugins"))
