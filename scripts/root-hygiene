@@ -584,8 +584,10 @@ LIST_ATTRS = ("ident", "eol", "text", "working-tree-encoding", "filter")
 def list_attribute_rows(root, paths, rev=None):
     """hq R28 on R21: (path, note) for each attribute of LIST_ATTRS that git check-attr reads as
     set on one of paths (from rev's tree with --source, else the working tree's attributes);
-    the user's own attributes file is not read."""
-    args = ["-c", "core.attributesFile=" + os.devnull, "check-attr", "-z"]
+    the user's own attributes file is not read, and an attr.tree setting of the repository's own
+    configuration is cleared (hq R32: git ignores an attr.tree it cannot resolve, so the empty
+    value reads the working tree's attributes, and --source still wins in a range)."""
+    args = ["-c", "core.attributesFile=" + os.devnull, "-c", "attr.tree=", "check-attr", "-z"]
     if rev:
         args += ["--source", rev]
     out = raw(root, *args, *LIST_ATTRS, "--", *paths).decode("utf-8", "surrogateescape")
