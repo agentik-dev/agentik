@@ -27,6 +27,7 @@ import fnmatch
 import os
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -39,6 +40,7 @@ LEDGER = [LEDGER_FILE, LEDGER_DIR + "/log.jsonl", LEDGER_DIR + "/answered.md",
           LEDGER_DIR + "/[0-9]*.md", LEDGER_DIR + "/archive/*"]
 STORE = ["SPEC.md", "spec/log.jsonl", "spec/[0-9]*.md"]
 FEATURES = "features/*.feature"
+GLOB = set("*?[")
 HEADER = """\
 # The edit gates of this repository: the files below are refused to an edit tool and a shell
 # write; change one through the instruct skill. A path or glob a line, from the repository's top.
@@ -48,32 +50,96 @@ HEADER = """\
 """
 
 
+def control(line):
+    """True where the line holds a control character (Unicode's Cc: tab, CR, VT, ESC and the
+    rest), which a reader that splits on more than a newline reads as two lines."""
+    return any(unicodedata.category(c) == "Cc" for c in line)
+
+
+def refusal(line):
+    """Why a stripped active line is no positive path or glob below its folder, or None (hq R1,
+    the owner's rule 1): a negation, a line starting `/` or `~`, or one holding a `..` part."""
+    if line.startswith("!"):
+        return "is a negation"
+    if line.startswith(("/", "~")) or ".." in line.split("/"):
+        return "leaves its prefix"
+    return None
+
+
 def normal(line, where):
     """A component's own line as the session component's reader matches it in the component's
-    own repo: a leading `./` goes; None where nothing is left. A line starting `/` or `~`, or
-    holding a `..` part, would leave the prefix once prefixed: a ValueError."""
-    while line.startswith("./"):
-        line = line[2:]
-    if not line:
-        return None
-    if line.startswith(("/", "~")) or ".." in line.split("/"):
-        raise ValueError("%s: the line %r leaves its prefix" % (where, line))
-    return line
+    own repo, normalised: a leading `./` goes, then every other `.` or empty part; None where
+    nothing is left. A negation, or a line starting `/` or `~` or holding a `..` part (one that
+    would leave the prefix once prefixed), is a ValueError naming where and the line."""
+    s = line
+    while s.startswith("./"):
+        s = s[2:]
+    why = refusal(s)
+    if why:
+        raise ValueError("%s: the line %r %s" % (where, line, why))
+    return parts(s) or None
 
 
-def own_lines(folder, where):
+def parts(line):
+    """The line with its `.` and empty parts gone."""
+    return "/".join(p for p in line.split("/") if p not in ("", "."))
+
+
+def names_link(folder, line, names):
+    """True where the line names a symbolic link of the folder: a literal leading part of it is
+    one, or a link among the folder's files (`names`, relative to it) matches the line or is a
+    folder the line goes through."""
+    parts = line.split("/")
+    path = folder
+    for part in parts:
+        if GLOB & set(part):
+            break
+        path = path / part
+        if os.path.islink(str(path)):
+            return True
+    for name in names:
+        f = folder / name
+        if not os.path.islink(str(f)):
+            continue
+        if matches(name, line):
+            return True
+        if os.path.isdir(str(f)) and any(matches(name, "/".join(parts[:k]))
+                                         for k in range(1, len(parts))):
+            return True
+    return False
+
+
+def list_lines(data, where):
+    """A list's lines, split on a newline alone, each checked for a control character first,
+    comments and blanks included: a ValueError naming where and the line."""
+    lines = data.decode("utf-8").split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    for line in lines:
+        if control(line):
+            raise ValueError("%s: the line %r holds a control character" % (where, line))
+    return lines
+
+
+def own_lines(root, prefix, where):
     """A component's own list: its lines, stripped and normalised, without blanks and `#`
-    comments."""
+    comments; a line naming a symbolic link is a ValueError naming where and the line."""
+    folder = root / prefix
     path = folder / LIST
     if not path.is_file():
         return []
-    lines = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    names, lines = None, []
+    for line in list_lines(path.read_bytes(), where):
         s = line.strip()
         if s and not s.startswith("#"):
-            s = normal(s, where)
-            if s is not None:
-                lines.append(s)
+            n = normal(s, where)
+            if n is None:
+                continue
+            if names is None:
+                names = files_of(root, prefix)
+            if names_link(folder, n, names):
+                raise ValueError("%s: the line %r names a symbolic link" % (where, s))
+            lines.append(n)
     return lines
 
 
@@ -93,8 +159,8 @@ def matches(rel, pattern):
 def files_of(root, prefix):
     """The component's files, from its folder: tracked, and untracked but not ignored."""
     out = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-              prefix)[1]
-    p = prefix.rstrip("/") + "/"
+              prefix or ".")[1]
+    p = prefix.rstrip("/") + "/" if prefix else ""
     return [f[len(p):] for f in out.split("\0") if f.startswith(p)]
 
 
@@ -122,9 +188,31 @@ def committed(root):
     return out.stdout.decode("utf-8", "surrogateescape") if out.returncode == 0 else None
 
 
+def root_refusals(root, text):
+    """hq R1 in --check: each line of the root list that is no blank, no `#` comment and no
+    normalised positive path or glob from the git top, named with its number and reason."""
+    out, names = [], None
+    for n, line in enumerate(text.split("\n"), 1):
+        s = line.strip()
+        if control(line):
+            why = "holds a control character"
+        elif not s or s.startswith("#"):
+            continue
+        else:
+            why = refusal(s) or (None if parts(s) == s else "is not normalised")
+        if why is None:
+            if names is None:
+                names = files_of(root, "")
+            if names_link(root, s, names):
+                why = "names a symbolic link"
+        if why:
+            out.append("line %d %r %s" % (n, line, why))
+    return out
+
+
 def render(root):
     comps = components(root)
-    owns = {name: own_lines(root / prefix, "%s/%s" % (prefix.rstrip("/"), LIST))
+    owns = {name: own_lines(root, prefix, "%s (%s/%s)" % (name, prefix.rstrip("/"), LIST))
             for name, prefix, _ in comps}
     feature_lines = list(dict.fromkeys(
         line for name, _, _ in comps for line in owns[name]
@@ -157,7 +245,10 @@ def main(argv):
         # bytes that are not UTF-8 make a list that is not current, never a traceback
         current = (path.read_bytes().decode("utf-8", "surrogateescape") if path.is_file()
                    else None)
-        if current != text or committed(root) != text:
+        bad = root_refusals(root, current or "")
+        for m in bad:
+            print("root-gates: %s: %s" % (LIST, m))
+        if bad or current != text or committed(root) != text:
             print("root-gates: %s is not current: run scripts/root-gates and commit it" % LIST)
             return 1
         return 0

@@ -189,6 +189,53 @@ class RootGatesTest(unittest.TestCase):
                 self.assertIn("leaves its prefix", out.stderr)
             self.assertFalse((self.repo / ".claude" / "edit-gates").exists(), line)
 
+    def test_an_own_line_of_another_kind_is_red(self):
+        """hq R1 (the owner's rule 1): a list holds blank lines, `#` comments and normalised
+        positive paths or globs alone. A negation, a leading `/`, a `..` part, a control character
+        or a line naming a symbolic link is exit 2, naming the component and the line, from the
+        generator and from --check, and nothing is written."""
+        folder = self.repo / "plugins/alpha"
+        (folder / "real").mkdir()
+        os.symlink("real", str(folder / "linked"))
+        os.symlink("CLAUDE.md", str(folder / "LINK.md"))
+        own = folder / ".claude" / "edit-gates"
+        for line in ("!CLAUDE.md", "/etc/x", "notes/../x.md", "note\x07.md", "a\x0bb.md",
+                     "tab\there.md", "# fine\x1b[2K", "LINK.md", "linked/x.md", "linked/*.md",
+                     "*/x.md"):
+            own.write_text(OWN_ALPHA + line + "\n")
+            for args in ((), ("--check",)):
+                out = self.run_gates(*args)
+                self.assertEqual(out.returncode, 2, (line, args, out.stdout + out.stderr))
+                self.assertIn("alpha", out.stderr)
+                self.assertIn(repr(line), out.stderr, line)
+            self.assertFalse((self.repo / ".claude" / "edit-gates").exists(), line)
+
+    def test_check_names_a_root_line_of_another_kind(self):
+        """hq R1: --check accepts only blank lines, comments and normalised positive lines in
+        the root list itself, and names each other line."""
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        root = self.repo / ".claude" / "edit-gates"
+        text = root.read_text()
+        for line in ("!plugins/alpha/CLAUDE.md", "/plugins/x", "plugins/../x", "./x.md",
+                     "plugins//x.md", "x\x0b.md"):
+            root.write_text(text + line + "\n")
+            out = self.run_gates("--check")
+            self.assertEqual(out.returncode, 1, (line, out.stdout + out.stderr))
+            self.assertIn(repr(line), out.stdout, line)
+
+    def test_a_plain_path_and_a_glob_pass(self):
+        folder = self.repo / "plugins/alpha"
+        (folder / "real").mkdir()
+        os.symlink("real", str(folder / "linked"))
+        own = folder / ".claude" / "edit-gates"
+        own.write_text(OWN_ALPHA + "NOTES.md\nnotes/*.md\nreal/[0-9]*.md\n")
+        out = self.run_gates()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = (self.repo / ".claude" / "edit-gates").read_text().splitlines()
+        for line in ("NOTES.md", "notes/*.md", "real/[0-9]*.md"):
+            self.assertIn("plugins/alpha/" + line, lines)
+
     def test_a_prefixed_line_refuses_its_path(self):
         """Through the session component's own reader of the list (instructionguard.gated)."""
         self.assertEqual(self.run_gates().returncode, 0)
