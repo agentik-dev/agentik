@@ -54,8 +54,14 @@ class ShippedConf(unittest.TestCase):
             plugin = json.load(f)["name"]
         remedy = self.ai.names(LIB)["remedy"]
         self.assertEqual(remedy, "/%s:install-cli" % plugin)
+        # The command runs the plugin's own launcher, never one on PATH (review 1, N5): the whole
+        # line, so ~/.local/bin/agentik-relay-serve, the launcher it repairs, does not pass.
+        tool = self.ai.names(LIB)["tool_name"]
         with open(os.path.join(ROOT, "plugin", "commands", "install-cli.md"), encoding="utf-8") as f:
-            self.assertIn("/bin/agentik-relay-serve install-cli $ARGUMENTS", f.read())
+            lines = f.read().splitlines()
+        self.assertIn("!`${CLAUDE_PLUGIN_ROOT}/bin/%s install-cli $ARGUMENTS`" % tool, lines)
+        self.assertEqual([l for l in lines if "/bin/%s install-cli" % tool in l and "allowed-tools" not in l],
+                         ["!`${CLAUDE_PLUGIN_ROOT}/bin/%s install-cli $ARGUMENTS`" % tool])
 
 
 if __name__ == "__main__":
