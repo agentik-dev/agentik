@@ -1,6 +1,7 @@
 """Tests of scripts/root-hygiene: the root's scan covers the root's paths and the repo's own
 commits, whole, against a tiny repo with imported components in a temporary folder."""
 
+import json
 import subprocess
 import unittest
 
@@ -151,6 +152,96 @@ class RangeTest(RootHygieneBase):
         out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertEqual(self.last(out), "commits: 2 scanned, 0 with a hit")
+
+
+class FailClosedTest(RootHygieneBase):
+    """hq R4d: the component-name rule drops a sibling row only where its own read of the file
+    finds the hit and every word of it is a component's name; a read that finds no match, or
+    reads another file than the scan did, keeps the row (review 2's F1, its reproductions)."""
+
+    def add_rm(self, name, data):
+        """The tree scan with name present, then the range scan of its add and its removal."""
+        (self.mono / name).write_bytes(data)
+        tree = self.run_hygiene("--require-private")
+        git(self.mono, "--literal-pathspecs", "add", "--", name)
+        git(self.mono, "commit", "-q", "-m", "add")
+        sha = self.head()
+        git(self.mono, "--literal-pathspecs", "rm", "-q", "--", name)
+        git(self.mono, "commit", "-q", "-m", "gone")
+        return tree, self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base), sha
+
+    def assert_red(self, out, row):
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn(row, out.stdout)
+
+    def test_a_plain_name_is_red(self):
+        tree, rng, sha = self.add_rm("plain.md", ("the %s tool\n" % SIB).encode())
+        self.assert_red(tree, "plain.md  sibling  1")
+        self.assert_red(rng, "%s  plain.md  sibling  1" % sha[:12])
+
+    def test_a_name_with_pathspec_magic_is_red(self):
+        tree, rng, sha = self.add_rm(":(top)notes.md", ("the %s tool\n" % SIB).encode())
+        self.assert_red(tree, ":(top)notes.md  sibling  1")
+        self.assert_red(rng, "%s  :(top)notes.md  sibling  1" % sha[:12])
+
+    def test_a_utf16_file_with_a_byte_order_mark_is_red(self):
+        """No NUL in its first 8 KB, so git diffs it as text and a UTF-8 read sees no word."""
+        data = ("中" * 4200 + "\nthe %s tool\n" % SIB).encode("utf-16")
+        tree, rng, sha = self.add_rm("wide.txt", data)
+        self.assert_red(tree, "wide.txt  sibling  1")
+        # in a range the row is the scanner's to give (its added lines are read as UTF-8): the
+        # wrapper keeps every sibling row the scanner gives on the commit
+        out = subprocess.run([PY, str(COMMONS), "--json", "--require-private", "--repo",
+                              str(self.mono), "--commits", sha + "^!"], env=self.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for r in json.loads(out.stdout)["files"]:
+            if r["group"] == "sibling":
+                self.assert_red(rng, "%s  %s  sibling  %d" % (sha[:12], r["path"], r["lines"]))
+
+    def test_a_utf16_file_with_a_name_alone_is_dropped(self):
+        """The rule decodes a UTF-16 file as the scanner does: a component's name passes."""
+        table = (self.mono / "components.tsv").read_text()
+        commit(self.mono, {"components.tsv": table + "respeak\tplugins/respeak\tsrc-respeak\n"},
+               "a third component")
+        data = ("中" * 4200 + "\nthe respeak component\n").encode("utf-16")
+        tree, rng, sha = self.add_rm("wide.txt", data)
+        self.assertNotIn("sibling", tree.stdout)
+        self.assertNotIn("sibling", rng.stdout)
+
+    def test_a_root_path_that_is_not_utf8_is_red_with_its_row(self):
+        """A commit's path holding a byte that is not UTF-8 (made in the index alone: some file
+        systems refuse the name) keeps its row, printed with git's bytes, and exits 1, not 2."""
+        name = b"caf\xe9 notes.md"
+        oid = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=str(self.mono),
+                             input=("the %s tool\n" % SIB).encode(), stdout=subprocess.PIPE,
+                             check=True).stdout.decode().strip()
+        subprocess.run([b"git", b"update-index", b"--add", b"--cacheinfo",
+                        b"100644," + oid.encode() + b"," + name], cwd=str(self.mono), check=True)
+        git(self.mono, "commit", "-q", "-m", "a name that is not UTF-8")
+        sha = self.head()
+        subprocess.run([b"git", b"rm", b"-q", b"--cached", b"--", name], cwd=str(self.mono),
+                       check=True)
+        git(self.mono, "commit", "-q", "-m", "gone")
+        out = subprocess.run([PY, str(ROOT_HYGIENE), "--require-private", "--range",
+                              "%s..HEAD" % self.base], cwd=str(self.mono), env=self.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn(sha[:12].encode() + b"  " + name + b"  sibling  1", out.stdout)
+
+
+class SharedHistoryTest(RootHygieneBase):
+    def test_a_source_sharing_anothers_history_is_read_at_its_own_prefix(self):
+        """A source cloned from another: its import merge's parent is the other's locked commit
+        too, and the merge brings that source's files alone (hq R4: not scanned again)."""
+        subprocess.run(["git", "clone", "-q", str(self.one), str(self.tmp / "src-three")],
+                       check=True)
+        table = (self.mono / "components.tsv").read_text()
+        commit(self.mono, {"components.tsv": table + "three\tplugins/three\tsrc-three\n"},
+               "a third component, sharing one's history")
+        self.assertEqual(self.imp().returncode, 0)
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn("plugins/three/leak.txt", out.stdout)
 
 
 class TreeTest(RootHygieneBase):

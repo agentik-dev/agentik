@@ -26,9 +26,11 @@ A merge's `records` row on `.hygiene-allow` is dropped where the merge's first p
 declare its records out: a merged-in source that declares is no switch-off of the root's own.
 
 A component's name is allowed at the root by rule: a `sibling` row on a root path is dropped where
-every `sibling` match on its scanned lines (the file's lines and its path in the tree; a commit's
-added lines, and its path where the commit adds the file) is, case folded, a name of
-components.tsv. A row on a binary or oversized file is kept.
+the rule's own read of its scanned lines (the file's lines and its path in the tree, decoded as the
+scanner decodes them; a commit's added lines, and its path where the commit adds the file, the path
+given to git as a literal path) finds a `sibling` match and every one is, case folded, a name of
+components.tsv. The rule fails closed (hq R4d): a read that finds no match, a binary, oversized or
+unreadable file keeps the row.
 
 Prints the rows outside the allowlist (`<sha>  <path>  <group>  <lines>` in a range), then
 `commits: <n> scanned, <m> with a hit[: <shas>]`, or the tree's `hits outside allowlist: <n>`.
@@ -107,6 +109,19 @@ def blob(root, rev, path):
     return out if code == 0 else None
 
 
+_SCANNER = []
+
+
+def scanner():
+    """commons' scanner as a module, loaded once: its patterns and its codec test."""
+    if not _SCANNER:
+        loader = importlib.machinery.SourceFileLoader("commons_hygiene", str(SCANNER))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        _SCANNER.append(mod)
+    return _SCANNER[0]
+
+
 class Names:
     """The sibling group's patterns (the scanner's own and the private list's rows of the group)
     and the component names that are allowed words of it at the root."""
@@ -117,31 +132,37 @@ class Names:
 
     def rxs(self):
         if self._rxs is None:
-            loader = importlib.machinery.SourceFileLoader("commons_hygiene", str(SCANNER))
-            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name,
-                                                                                  loader))
-            loader.exec_module(mod)
+            mod = scanner()
             with contextlib.redirect_stderr(io.StringIO()):
                 private = mod.load_private(mod.private_path(), False)
             self._rxs = [rx for name, rx in list(mod.COMPILED) + private if name == SIBLING]
         return self._rxs
 
-    def foreign(self, lines):
-        """True where a line holds a sibling match that is no component's name."""
+    def only_names(self, lines):
+        """True where the lines hold a sibling match and every one is a component's name; a read
+        that finds no match is no proof (hq R4d: the rule fails closed)."""
+        found = False
         for line in lines:
             for rx in self.rxs():
                 for m in rx.finditer(line):
-                    if m.group() and m.group().casefold() not in self.names:
-                        return True
-        return False
+                    if not m.group():
+                        continue
+                    if m.group().casefold() not in self.names:
+                        return False
+                    found = True
+        return found
 
 
 def textual(data):
-    return data is not None and len(data) <= READ_CAP and b"\0" not in data[:PROBE]
+    """A blob read as UTF-8 lines: no NUL in its probe, not over the cap, and no UTF-16 file by
+    the scanner's own test (a byte-order mark, or NULs on one byte of two)."""
+    return (data is not None and len(data) <= READ_CAP and b"\0" not in data[:PROBE]
+            and not scanner().utf16(data))
 
 
 def tree_lines(root, path):
-    """A root file's scanned lines for the sibling rule, or None where it is kept as is."""
+    """A root file's scanned lines for the sibling rule, decoded as the scanner decodes it, or
+    None where it is kept as is (binary, oversized, unreadable)."""
     full = os.path.join(str(root), path)
     if os.path.islink(full):
         return [path, os.readlink(full)]
@@ -150,15 +171,20 @@ def tree_lines(root, path):
             data = fh.read(READ_CAP + 1)
     except OSError:
         return None
-    if not textual(data):
+    if data is None or len(data) > READ_CAP:
+        return None
+    codec = scanner().utf16(data)
+    if codec:
+        return [path] + data.decode(codec, "replace").splitlines()
+    if b"\0" in data[:PROBE]:
         return None
     return [path] + data.decode("utf-8", "replace").splitlines()
 
 
 def commit_lines(repo, sha, path):
     """A commit's added lines on path (and the path where the commit adds the file), or None."""
-    out = raw(repo, "diff-tree", "-p", "-U0", "--root", "--no-renames", "--no-color",
-              "--no-ext-diff", "--no-textconv", sha, "--", path)
+    out = raw(repo, "--literal-pathspecs", "diff-tree", "-p", "-U0", "--root", "--no-renames",
+              "--no-color", "--no-ext-diff", "--no-textconv", sha, "--", path)
     lines, body = [], False
     for line in out.decode("utf-8", "replace").splitlines():
         if line.startswith("@@"):
@@ -173,12 +199,13 @@ def commit_lines(repo, sha, path):
 
 
 def by_rule(rows, names, lines_of):
-    """The rows less each sibling row whose every sibling match is a component's name."""
+    """The rows less each sibling row where the rule's own read finds a sibling match and every
+    one is a component's name; a read that finds none, or cannot read the file, keeps it."""
     kept = []
     for r in rows:
         if r["group"] == SIBLING and r["path"] != MESSAGE:
             lines = lines_of(r["path"])
-            if lines is not None and not names.foreign(lines):
+            if lines is not None and names.only_names(lines):
                 continue
         kept.append(r)
     return kept
@@ -251,12 +278,25 @@ def scan_commit(ctx, repo, sha, merge):
     return rows
 
 
-def source_prefix(root, parent, lock):
-    """The prefix an imported source commit was merged under, or "" for an own commit."""
-    for prefix, commit, _ in lock.values():
-        if git(root, "merge-base", "--is-ancestor", parent, commit, check=False)[0] == 0:
-            return prefix.rstrip("/") + "/"
-    return ""
+def tree_at(root, rev, prefix=""):
+    code, out = git(root, "rev-parse", "--verify", "-q",
+                    "%s:%s" % (rev, prefix.rstrip("/")) if prefix else rev + "^{tree}", check=False)
+    return out if code == 0 else None
+
+
+def source_prefix(root, sha, parents, parent, lock):
+    """The prefix an imported source commit was merged under, or "" for an own commit. Where
+    sources share history the parent descends into several locked commits: the prefix the merge
+    brings the parent's own tree to (its tree there in the merge, not in the first parent) is
+    taken, else the first, as before."""
+    found = [prefix.rstrip("/") + "/" for prefix, commit, _ in lock.values()
+             if git(root, "merge-base", "--is-ancestor", parent, commit, check=False)[0] == 0]
+    if len(found) > 1:
+        want = tree_at(root, parent)
+        for prefix in found:
+            if want and tree_at(root, sha, prefix) == want != tree_at(root, parents[0], prefix):
+                return prefix
+    return found[0] if found else ""
 
 
 def merge_content(root, sha, parents, lock):
@@ -265,7 +305,7 @@ def merge_content(root, sha, parents, lock):
     at = entries(root, sha)
     views = [entries(root, parents[0])]
     for parent in parents[1:]:
-        prefix = source_prefix(root, parent, lock)
+        prefix = source_prefix(root, sha, parents, parent, lock)
         views.append({prefix + p: b for p, b in entries(root, parent).items()})
     found = {}
     for status, path in changed(root, sha, True):
@@ -358,6 +398,8 @@ def main(argv):
             rng = args.pop(0)
         else:
             return usage()
+    # a path is git's bytes: one that is not UTF-8 prints as git holds it, never a traceback
+    sys.stdout.reconfigure(errors="surrogateescape")
     try:
         root = top()
         comps = components(root)
