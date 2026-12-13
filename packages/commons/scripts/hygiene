@@ -101,7 +101,10 @@ no allowlist row covers them. `renamed` reads live files and is not scanned on
 history. The allowlist is the range tip's `.hygiene-allow` blob (none when the tip
 has none), never the working tree's, unless `--allow` names a file: one policy for
 every commit, so a row added and dropped inside the range blesses nothing; a range
-naming more than one tip exits 2. A merge's message is scanned, never its diff:
+naming more than one tip exits 2. Where `--repo` is a folder below its work tree's
+top (a component), the allowlist and the declaration are that folder's blobs, the
+diffs are that folder's alone and each path is named from it, as at a repo's top;
+every commit's message is still scanned. A merge's message is scanned, never its diff:
 what it brings is in the range or behind it. `commits` gives the number scanned,
 the 12-hex shas with a hit outside the allowlist and, when any, in
 `allowlist_changed` and one text line, those touching `.hygiene-allow`. Git runs
@@ -386,10 +389,23 @@ def range_ends(repo, rng):
     return tips[0], [b[1:] for b in revs if b.startswith("^")]
 
 
+_PREFIX = {}
+
+
+def prefix(repo):
+    """`repo`'s folder from its work tree's top, `/`-ended, or "" at the top: the range scan
+    reads the allowlist and declaration of the folder scanned, a repo's top or a component
+    below it, and names its paths from that folder (row mr2-commons)."""
+    if repo not in _PREFIX:
+        out = git_out(repo, ["rev-parse", "--show-prefix"], "git rev-parse of the folder failed")
+        _PREFIX[repo] = out.decode("utf-8", "surrogateescape").rstrip("\n")
+    return _PREFIX[repo]
+
+
 def allow_blob(repo, rev):
     """(text, label) of `.hygiene-allow` in commit `rev`, or (None, label) with no such path."""
-    label = "%s:%s" % (rev[:SHORT], ALLOW_FILE)
-    entry = git_out(repo, ["ls-tree", "-z", "--full-tree", rev, "--", ALLOW_FILE],
+    label = "%s:%s%s" % (rev[:SHORT], prefix(repo), ALLOW_FILE)
+    entry = git_out(repo, ["ls-tree", "-z", "--full-tree", rev, "--", prefix(repo) + ALLOW_FILE],
                     "git ls-tree of the range's tip failed").split(b"\0")[0]
     if not entry:
         return None, label
@@ -442,8 +458,8 @@ def declared_blob(repo, rev):
     """Whether `.hygiene-allow` in commit `rev` declares, read for the declaration alone:
     no such path, an entry that is no regular file, or git failing declares nothing."""
     try:
-        entry = git_out(repo, ["ls-tree", "-z", "--full-tree", rev, "--", ALLOW_FILE],
-                        "git ls-tree failed").split(b"\0")[0]
+        entry = git_out(repo, ["ls-tree", "-z", "--full-tree", rev, "--",
+                               prefix(repo) + ALLOW_FILE], "git ls-tree failed").split(b"\0")[0]
         meta = entry.split(b"\t")[0].split()
         if meta[:2] not in ([b"100644", b"blob"], [b"100755", b"blob"]):
             return False
@@ -478,8 +494,9 @@ def merge_records(repo, rng):
     found = []
     for merge in out.decode("ascii", "replace").split():
         names = git_out(repo, ["diff-tree", "-z", "-r", "--no-renames", "--no-ext-diff",
-                               "--no-textconv", "--name-status", "--no-commit-id",
-                               merge + "^1", merge], "git diff-tree of a merge failed")
+                               "--no-textconv", "--name-status", "--no-commit-id"]
+                        + (["--relative"] if prefix(repo) else [])
+                        + [merge + "^1", merge], "git diff-tree of a merge failed")
         parts = names.split(b"\0")
         for status, path in zip(parts[0::2], parts[1::2]):
             path = path.decode("utf-8", "surrogateescape")
@@ -868,7 +885,9 @@ def scan_commits(repo, rng, entries, compiled, declared=False, switched_off=None
     cont, kind, where, rxs, found = False, None, None, None, set()
     trailer, found_t, blank = False, set(), True
     try:
-        proc = subprocess.Popen(list(GIT) + [repo] + list(LOG)
+        # below the top, the diff is the folder's, its paths from it (`--relative`)
+        log = [("--relative" if prefix(repo) and a == "--no-relative" else a) for a in LOG]
+        proc = subprocess.Popen(list(GIT) + [repo] + log
                                 + ["--end-of-options", rng, "--"],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 env=git_env())
