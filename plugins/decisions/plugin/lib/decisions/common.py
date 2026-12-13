@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -136,6 +137,7 @@ def git_top(cwd):
 
 LEDGER_MARKS = ("DECISIONS.md", "decisions")  # ledger.NAME and format2.FOLDER, side by side
 MARKETPLACE = os.path.join(".claude-plugin", "marketplace.json")
+MARKETPLACE_BOUND = 1048576  # rule 2a: a larger marketplace file registers nothing
 
 
 def ledger_top(cwd, top, marks=LEDGER_MARKS):
@@ -143,35 +145,52 @@ def ledger_top(cwd, top, marks=LEDGER_MARKS):
     lookup (draft hq ADR 142; hq's reading of it, 2026-12-12-12). `top` is the git top of
     `cwd` (`git_top(cwd)`, which each caller runs); the candidates are `top` and the folders
     the top's marketplace file registers (each plugin's relative `source` and its ancestors
-    below `top`); the answer is the deepest
-    candidate whose own listing holds both `marks` and that is `cwd` or one of its ancestors,
-    else `top`. No other folder is ever tried. None outside a git work tree."""
+    below `top`); the answer is the deepest candidate that is `cwd` or one of its ancestors,
+    by the folder's identity (rule 5a), and whose own listing holds both `marks`, else `top`.
+    Containment is tested before a candidate's listing is read. No other folder is ever
+    tried. None outside a git work tree."""
     if not top:
         return None
-    within = folder_identities(cwd)
-    for rel in sorted(registered(top), key=lambda r: -len(r)):
+    within = folder_identities(cwd, top)
+    for rel in sorted(registered(top), key=lambda r: (-len(r), r)):
         folder = os.path.join(top, *rel)
-        if holds_marks(folder, marks) and identity(folder) in within:
+        if identity(folder) in within and holds_marks(folder, marks):
             return folder
     return top
 
 
+def marketplace(top):
+    """The parsed marketplace file of `top`, or None (rule 2a): it is read only where it is
+    a regular file of at most MARKETPLACE_BOUND bytes, so a named pipe is never opened, and
+    any error while reading or parsing it (a decode error, a JSON error, a recursion limit)
+    is no file."""
+    path = os.path.join(top, MARKETPLACE)
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MARKETPLACE_BOUND:
+            return None
+        with open(path, "rb") as f:
+            raw = f.read(MARKETPLACE_BOUND + 1)
+        if len(raw) > MARKETPLACE_BOUND:
+            return None
+        return json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+
+
 def registered(top):
     """The registered paths of `top`, each a tuple of names: every plugin of
-    `<top>/.claude-plugin/marketplace.json` whose `source` is a relative path inside the repo
-    (a leading `./` dropped; no `..` segment), with each of its ancestors strictly below
-    `top`. An object source, a path that leaves the repo, no file or one that does not parse
-    registers nothing."""
-    try:
-        with open(os.path.join(top, MARKETPLACE), encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return set()
+    `<top>/.claude-plugin/marketplace.json` whose `source` is a string with no NUL character
+    naming a relative path inside the repo (a leading `./` dropped; no `..` segment), with
+    each of its ancestors strictly below `top`. An entry that is not an object, an object
+    source, a path that leaves the repo, `plugins` that is not a list, and a file that is
+    absent, not regular, over the bound or does not parse register nothing (rule 2a)."""
+    data = marketplace(top)
     plugins = data.get("plugins") if isinstance(data, dict) else None
     paths = set()
     for entry in plugins if isinstance(plugins, list) else ():
         source = entry.get("source") if isinstance(entry, dict) else None
-        if not isinstance(source, str) or os.path.isabs(source):
+        if not isinstance(source, str) or "\0" in source or os.path.isabs(source):
             continue
         names = [n for n in source.split("/") if n not in ("", ".")]
         if ".." in names:
@@ -183,10 +202,11 @@ def registered(top):
 
 def holds_marks(folder, marks):
     """True where `folder`'s own listing holds every name of `marks`, compared byte for byte,
-    never by a volume blind to case answering for another spelling."""
+    never by a volume blind to case answering for another spelling; a listing that cannot be
+    read holds no marks."""
     try:
         names = os.listdir(folder)
-    except OSError:
+    except (OSError, ValueError):
         return False
     return all(mark in names for mark in marks)
 
@@ -195,20 +215,23 @@ def identity(path):
     """(device, inode) of `path` resolved, or None where it cannot be read."""
     try:
         st = os.stat(path)
-    except OSError:
+    except (OSError, ValueError):
         return None
     return (st.st_dev, st.st_ino)
 
 
-def folder_identities(cwd):
-    """The identities of `cwd` resolved and of each folder above it: the containment of the
-    lookup's answer, by the folder itself, never by the letters a path was typed in."""
+def folder_identities(cwd, top=None):
+    """The identities of `cwd` resolved and of each folder above it, up to `top` and no
+    further (rule 5a): the containment of the lookup's answer, by the folder itself, never
+    by the letters a path was typed in."""
     here = os.path.realpath(cwd)
+    last = identity(top) if top else None
     seen = set()
     while True:
-        seen.add(identity(here))
+        own = identity(here)
+        seen.add(own)
         up = os.path.dirname(here)
-        if up == here:
+        if up == here or (last is not None and own == last):
             break
         here = up
     seen.discard(None)
