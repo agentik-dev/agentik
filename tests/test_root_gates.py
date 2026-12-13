@@ -24,6 +24,7 @@ EXPECTED = [
     "plugins/alpha/PREFERENCES.md",
     "plugins/alpha/features/*.feature",
     "# alpha (plugins/alpha): the standard set",
+    "plugins/alpha/AGENTS.md",
     "plugins/alpha/%s/log.jsonl" % LEDGER,
     "plugins/alpha/%s/answered.md" % LEDGER,
     "plugins/alpha/%s/[0-9]*.md" % LEDGER,
@@ -31,11 +32,22 @@ EXPECTED = [
     "plugins/alpha/SPEC.md",
     "plugins/alpha/spec/log.jsonl",
     "plugins/alpha/spec/[0-9]*.md",
+    "plugins/alpha/spec/*",
     "# beta (packages/beta): its own list",
     "# beta (packages/beta): the standard set",
     "packages/beta/CLAUDE.md",
+    "packages/beta/AGENTS.md",
+    "packages/beta/SPEC.md",
+    "packages/beta/spec/log.jsonl",
+    "packages/beta/spec/[0-9]*.md",
+    "packages/beta/spec/*",
     "packages/beta/features/*.feature",
 ]
+
+SELF = [".claude/edit-gates", "*/*/.claude/edit-gates", "scripts/root-gates"]
+LEDGER_SET = [LEDGER_FILE, LEDGER + "/log.jsonl", LEDGER + "/answered.md",
+              LEDGER + "/[0-9]*.md", LEDGER + "/archive/*"]
+STORE_SET = ["SPEC.md", "spec/log.jsonl", "spec/[0-9]*.md", "spec/*", "features/*.feature"]
 
 
 def instructionguard():
@@ -153,6 +165,11 @@ class RootGatesTest(unittest.TestCase):
         a feature file elsewhere in it (a test's fixture) stays writable."""
         own = self.repo / "plugins/alpha/.claude/edit-gates"
         own.write_text(OWN_ALPHA.replace("features/*.feature\n", ""))
+        # with no store in either folder, the feature line comes from R1b alone
+        (self.repo / "plugins/alpha/SPEC.md").unlink()
+        (self.repo / "plugins/alpha/spec/log.jsonl").unlink()
+        (self.repo / "plugins/alpha/spec").rmdir()
+        (self.repo / "packages/beta/SPEC.md").unlink()
         fixture = self.repo / "packages/beta/tests/fixtures/two.feature"
         fixture.parent.mkdir(parents=True)
         fixture.write_text("Feature: two\n")
@@ -243,11 +260,97 @@ class RootGatesTest(unittest.TestCase):
         env = self.guard_env()
         for rel in ("plugins/alpha/" + LEDGER_FILE, "plugins/alpha/%s/12-x.md" % LEDGER,
                     "plugins/alpha/spec/log.jsonl", "packages/beta/CLAUDE.md",
-                    "packages/beta/features/one.feature"):
+                    "packages/beta/features/one.feature", "packages/beta/SPEC.md", "CLAUDE.md",
+                    "AGENTS.md", "plugins/alpha/AGENTS.md", "scripts/root-gates",
+                    "plugins/alpha/.claude/edit-gates"):
             self.assertTrue(instructionguard_.gated(str(self.repo / rel), env, {}), rel)
-        for rel in ("plugins/alpha/README.md", "packages/beta/SPEC.md",
-                    "packages/beta/%s/log.jsonl" % LEDGER, "CLAUDE.md"):
+        for rel in ("plugins/alpha/README.md", "packages/beta/%s/log.jsonl" % LEDGER,
+                    "README.md"):
             self.assertFalse(instructionguard_.gated(str(self.repo / rel), env, {}), rel)
+
+
+class StructuralTest(unittest.TestCase):
+    """hq R2 (the owner's rule 3) on a scratch tree: the structural patterns at the git top and
+    for every folder under plugins/, packages/ and docs, a component's or not, and the three
+    self-gating lines."""
+
+    FILES = {
+        "components.tsv": "# name\tprefix\tsource\nalpha\tplugins/alpha\tsrc-alpha\n"
+                          "beta\tpackages/beta\tsrc-beta\nsite\tdocs\tsrc-site\n",
+        "README.md": "top\n",
+        # a component with the ledger's file alone
+        "plugins/alpha/" + LEDGER_FILE: "ledger\n",
+        # a component with the store's folder alone
+        "packages/beta/spec/log.jsonl": "",
+        # folders under plugins/ and packages/ that are no component
+        "plugins/loose/README.md": "no instructions yet\n",
+        "plugins/ledgerdir/%s/log.jsonl" % LEDGER: "",
+        "packages/specfile/SPEC.md": "store\n",
+        # the site component: nothing of the sets
+        "docs/index.md": "site\n",
+    }
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self._tmp.name).resolve() / "mono"
+        for name, text in self.FILES.items():
+            f = self.repo / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+        git(self.repo, "init", "-q", "-b", "main")
+        out = subprocess.run([PY, str(GATES)], cwd=str(self.repo), env=ENV,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.text = (self.repo / ".claude" / "edit-gates").read_text()
+        self.lines = self.text.splitlines()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def has(self, folder, names):
+        p = folder + "/" if folder else ""
+        for name in names:
+            self.assertIn(p + name, self.lines, (folder, name))
+
+    def has_not(self, folder, names):
+        p = folder + "/" if folder else ""
+        for name in names:
+            self.assertNotIn(p + name, self.lines, (folder, name))
+
+    def test_the_self_gating_lines(self):
+        self.has("", SELF)
+
+    def test_instructions_lines_everywhere_file_or_not(self):
+        for folder in ("", "plugins/alpha", "packages/beta", "plugins/loose", "plugins/ledgerdir",
+                       "packages/specfile", "docs"):
+            self.has(folder, ["CLAUDE.md", "AGENTS.md"])
+
+    def test_the_ledger_set_where_either_entry_is(self):
+        self.has("plugins/alpha", LEDGER_SET)       # the file alone
+        self.has("plugins/ledgerdir", LEDGER_SET)   # the folder alone
+        for folder in ("", "packages/beta", "plugins/loose", "packages/specfile", "docs"):
+            self.has_not(folder, LEDGER_SET)
+
+    def test_the_store_lines_where_either_entry_is(self):
+        self.has("packages/specfile", STORE_SET)    # SPEC.md alone
+        self.has("packages/beta", STORE_SET)        # spec/ alone
+        for folder in ("", "plugins/alpha", "plugins/loose", "plugins/ledgerdir", "docs"):
+            self.has_not(folder, STORE_SET)
+
+    def test_no_line_twice_and_a_line_per_its_folder(self):
+        active = [x for x in self.lines if x and not x.startswith("#")]
+        self.assertEqual(len(active), len(set(active)))
+        self.has_not("", ["plugins/" + LEDGER_FILE, "packages/CLAUDE.md"])
+
+    def test_an_ignored_folder_adds_nothing(self):
+        (self.repo / ".gitignore").write_text("cache/\n")
+        (self.repo / "plugins/cache").mkdir()
+        (self.repo / "plugins/cache/x.txt").write_text("x\n")
+        out = subprocess.run([PY, str(GATES)], cwd=str(self.repo), env=ENV,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = (self.repo / ".claude" / "edit-gates").read_text().splitlines()
+        self.assertNotIn("plugins/cache/CLAUDE.md", lines)
 
 
 if __name__ == "__main__":
