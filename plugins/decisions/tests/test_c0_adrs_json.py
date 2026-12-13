@@ -147,7 +147,11 @@ class Own(Json, Hermetic):
         self.repo = os.path.join(self.tmp, "own")
         os.makedirs(self.repo)
         tar = os.path.join(self.tmp, "own.tar")
-        subprocess.run(["git", "-C", TOP, "archive", "-o", tar, PIN, "decisions",
+        # mr2-decisions: PIN is a commit of the repo before the import, its paths at its own
+        # root, so the archive runs at the git top, where `git archive` does not narrow them
+        top = subprocess.run(["git", "-C", TOP, "rev-parse", "--show-toplevel"], check=True,
+                             capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "-C", top, "archive", "-o", tar, PIN, "decisions",
                         "DECISIONS.md"], check=True)
         subprocess.run(["tar", "-xf", tar, "-C", self.repo], check=True)
         subprocess.run(["git", "-C", self.repo, "init", "-q"], check=True)
