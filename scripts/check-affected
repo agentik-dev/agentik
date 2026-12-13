@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from importlock import components, git, read_lock, top, tree_at  # noqa: E402
+from importlock import components, git, lock_fault, read_lock, top, tree_at  # noqa: E402
 
 
 def owner(path, comps):
@@ -42,10 +42,21 @@ def affected(root, base):
         if name not in touched:
             continue
         row = lock.get(name)
-        if row is not None and row[0] == prefix and tree_at(root, "HEAD", prefix) == row[2]:
+        if lock_fault(root, prefix, row) is None and tree_at(root, "HEAD", prefix) == row[2]:
             continue
         result.append((name, prefix))
     return result, at_root
+
+
+def default_base(root):
+    """The merge base of HEAD with main, else with origin/main; else a one-line error."""
+    for ref in ("refs/heads/main", "refs/remotes/origin/main"):
+        if git(root, "rev-parse", "-q", "--verify", ref, check=False)[0] == 0:
+            code, base = git(root, "merge-base", "HEAD", ref, check=False)
+            if code != 0:
+                raise RuntimeError("HEAD and %s have no merge base: give --base" % ref)
+            return base
+    raise RuntimeError("no main and no origin/main: give --base")
 
 
 def main(argv):
@@ -54,8 +65,12 @@ def main(argv):
     p.add_argument("--run", action="store_true", help="run each printed component's check")
     args = p.parse_args(argv)
     root = top()
-    base = args.base or git(root, "merge-base", "HEAD", "main")[1]
-    result, at_root = affected(root, base)
+    try:
+        base = args.base or default_base(root)
+        result, at_root = affected(root, base)
+    except (RuntimeError, ValueError) as e:
+        print("check-affected: %s" % e, file=sys.stderr)
+        return 2
     for name, _prefix in result:
         print(name, flush=True)
     if at_root:
