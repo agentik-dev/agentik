@@ -33,6 +33,7 @@ FLOOR_PYTHON ?= /usr/bin/python3
 RUNNER ?= pytest-xdist>=3
 venv-floor:  ## build .venv-floor under /usr/bin/python3 in the main checkout (pytest and pytest-xdist from pip), add pytest-xdist where it holds pytest alone, and link it from a worktree
 	@set -e; main=$$(git worktree list --porcelain | sed -n '1s/^worktree //p'); \
+	pre=$$(git rev-parse --show-prefix); main=$$main$${pre:+/$${pre%/}}; \
 	if [ ! -x "$$main/.venv-floor/bin/pytest" ]; then \
 	  $(FLOOR_PYTHON) -m venv "$$main/.venv-floor"; \
 	  "$$main/.venv-floor/bin/python" -m pip install -q --disable-pip-version-check 'pytest>=8' '$(RUNNER)'; \
@@ -44,6 +45,7 @@ venv-floor:  ## build .venv-floor under /usr/bin/python3 in the main checkout (p
 VENV_PYTHON ?= python3.12
 venv:  ## build .venv under $(VENV_PYTHON) in the main checkout (pytest and pytest-xdist from pip), add pytest-xdist where it holds pytest alone, and link it from a worktree
 	@set -e; main=$$(git worktree list --porcelain | sed -n '1s/^worktree //p'); \
+	pre=$$(git rev-parse --show-prefix); main=$$main$${pre:+/$${pre%/}}; \
 	if [ ! -x "$$main/.venv/bin/pytest" ]; then \
 	  $(VENV_PYTHON) -m venv "$$main/.venv"; \
 	  "$$main/.venv/bin/python" -m pip install -q --disable-pip-version-check 'pytest>=8' '$(RUNNER)'; \
