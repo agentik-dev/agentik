@@ -280,14 +280,17 @@ def candidates(top):
 
 def _registered(path):
     """The `plugins` list of the marketplace file `path`, or [] where it is no regular file,
-    is larger than `MARKETPLACE_MOST` bytes, cannot be read or parsed, or holds no list."""
+    is larger than `MARKETPLACE_MOST` bytes, cannot be read or parsed, or holds no list. A
+    symbolic link is no regular file: it is read with lstat and opened with O_NOFOLLOW, as
+    harness reads it (row mr3e-converge R6)."""
     try:
-        info = os.stat(path)
+        info = os.lstat(path)
         if not stat.S_ISREG(info.st_mode) or info.st_size > MARKETPLACE_MOST:
             return []
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
         with os.fdopen(fd, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MARKETPLACE_MOST:
                 return []
             data = handle.read(MARKETPLACE_MOST + 1)
         if len(data) > MARKETPLACE_MOST:

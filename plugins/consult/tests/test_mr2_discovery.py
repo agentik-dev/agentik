@@ -310,6 +310,17 @@ class TheBoundedLookupOfALedger(Cases, Base):
         self.assertEqual(got, [top])
         self.assertNotIn(pipe, [os.fsdecode(p) if isinstance(p, bytes) else p for p in opened])
 
+    def test_a_marketplace_file_that_is_a_symbolic_link_registers_nothing(self):
+        # Row mr3e-converge R6 (review 4 of row mr2-harness, N2): "a regular file", read with
+        # lstat and O_NOFOLLOW as harness reads it; a link to a valid file registers nothing.
+        top = self.fixture()
+        path = os.path.join(top, MARKET)
+        target = os.path.join(os.path.dirname(path), "elsewhere.json")
+        os.rename(path, target)
+        os.symlink(target, path)
+        self.assertEqual(discover.registered(top), [])
+        self.answer(top, "plugins/a", "")
+
     def test_the_marks_are_compared_exactly(self):
         self.exact_marks()
 

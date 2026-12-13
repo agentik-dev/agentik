@@ -248,6 +248,14 @@ class BoundedLookupTest(unittest.TestCase):
         self.assertEqual(answer, self.r)
         self.assertLess(took, 1.0)
 
+    def test_a_marketplace_file_that_is_a_symbolic_link_registers_nothing(self):
+        # Row mr3e-converge R6 (review 4 of this row, N2): the reading the other three take.
+        mp = self.path(".claude-plugin", "marketplace.json")
+        target = self.path(".claude-plugin", "elsewhere.json")
+        os.rename(mp, target)
+        os.symlink(target, mp)
+        self.assertEqual(find_ledger_top(self.path("plugins", "a")), self.r)
+
     def test_the_marks_are_compared_exactly(self):
         a = self.path("plugins", "a")
         os.remove(os.path.join(a, "DECISIONS.md"))

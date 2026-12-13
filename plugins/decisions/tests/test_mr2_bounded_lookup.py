@@ -233,6 +233,16 @@ class BoundedLookup(TempRepo):
         self.assertEqual(self.served(self.at("plugins", "a")), self.top)
         self.assertLess(time.monotonic() - began, 1.0)
 
+    def test_a_marketplace_file_that_is_a_symbolic_link_registers_nothing(self):
+        # Row mr3e-converge R6 (review 4 of row mr2-harness, N2): "a regular file", read with
+        # lstat and O_NOFOLLOW as harness reads it; a link to a valid file registers nothing.
+        path = self.at(".claude-plugin", "marketplace.json")
+        target = self.at(".claude-plugin", "elsewhere.json")
+        os.rename(path, target)
+        os.symlink(target, path)
+        self.assertEqual(common.registered(self.top), set())
+        self.assertEqual(self.served(self.at("plugins", "a")), self.top)
+
     def test_the_marks_are_compared_exactly(self):
         folder = self.at("plugins", "a")
         shutil.rmtree(folder)

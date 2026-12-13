@@ -163,13 +163,18 @@ def marketplace(top):
     """The parsed marketplace file of `top`, or None (rule 2a): it is read only where it is
     a regular file of at most MARKETPLACE_BOUND bytes, so a named pipe is never opened, and
     any error while reading or parsing it (a decode error, a JSON error, a recursion limit)
-    is no file."""
+    is no file. A symbolic link is no regular file: it is read with lstat and opened with
+    O_NOFOLLOW, as harness reads it (row mr3e-converge R6)."""
     path = os.path.join(top, MARKETPLACE)
     try:
-        st = os.stat(path)
+        st = os.lstat(path)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MARKETPLACE_BOUND:
             return None
-        with open(path, "rb") as f:
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags), "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MARKETPLACE_BOUND:
+                return None
             raw = f.read(MARKETPLACE_BOUND + 1)
         if len(raw) > MARKETPLACE_BOUND:
             return None
