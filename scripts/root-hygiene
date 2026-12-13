@@ -81,7 +81,8 @@ equal to its own after casefold().
 
 A gitlink is refused, not read (hq R24): a `160000` entry of the index, in the tree, or of a
 commit's tree or the tip's, in a range, prints `[<sha>  ]<path>  edit-gates  a gitlink ...` and
-exits 1 before any blob is read or any commit scanned.
+exits 1 before any blob is read or any commit scanned, and before the repository's own attribute
+file is read (hq R37, review 7's N3).
 
 Prints the rows outside the allowlist (`<sha>  <path>  <group>  <lines>` in a range), then
 `commits: <n> scanned, <m> with a hit[: <shas>]`, or the tree's `hits outside allowlist: <n>`.
@@ -744,6 +745,7 @@ def run_range(root, rng, prefixes, private, names):
         hit = list(dict.fromkeys(w for w, _, _ in links))
         print("commits: %d scanned, %d with a hit: %s" % (len(shas), len(hit), " ".join(hit)))
         return 1
+    info_attributes_refusal(root)   # hq R34, R37: after the gitlinks, before any scan
     lock = read_lock(root)
     hits = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -785,6 +787,7 @@ def run_tree(root, prefixes, private, names):
             print("%s  %s  %s" % (path, GATE_GROUP, GITLINK_NOTE))
         print("hits outside allowlist: 0")
         return 1
+    info_attributes_refusal(root)   # hq R34, R37: after the gitlinks, before any scan
     rows = by_rule(root_rows(scan(root, private), prefixes), names,
                    lambda path: tree_lines(root, path))
     for r in rows:
@@ -812,7 +815,6 @@ def main(argv):
     gates().isolate()   # hq R14: replacement off for every git call, the scanner's too
     try:
         root = top()
-        info_attributes_refusal(root)   # hq R34: before any scan, the tree's and a range's
         comps = components(root)
         prefixes = [p.rstrip("/") + "/" for _, p, _ in comps]
         names = Names(name for name, _, _ in comps)
