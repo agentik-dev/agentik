@@ -6,7 +6,9 @@ a substitution's and a first-level shell's script's included, and the parts it d
 `commands` gives them (`Cmd`, `Unread`; `git_words` sets git's options apart); `bash_targets`
 and `_strict` judge them for the paths a line writes: packets g3, g5, g8a. The loose reading,
 blind to quotes, comments and heredocs, lists every target a line might have (`_loose`,
-`loose_targets`): packet g6. It knows no list, no log and no payload, and imports nothing of the
+`loose_targets`): packet g6. eg1 R7: both expand an unquoted comma brace list in a word as bash
+does (`braces`, `_loose_braces`) before a word is judged, and past `BRACE_BOUND` words raise
+`_Braces`. It knows no list, no log and no payload, and imports nothing of the
 package: the edit gates (`instructionguard.py`) and the loop's make rule (`unattended.py`) read a
 line through it.
 """

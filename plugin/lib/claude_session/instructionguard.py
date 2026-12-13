@@ -4,18 +4,19 @@ R1: a file is gated when a list names it, in three layers: each of its tops' tra
 `.claude/edit-gates` (a path or glob a line, relative to that top; `#` a comment), where eg1 R1
 makes every folder above the target holding a `.git` entry a top, nearest first, and a folder
 spelled `<member>/.claude/worktrees/<n>` a top by its spelling, `.git` or none, which ends the
-walk, so a `.git` planted below a top ungates nothing and a member's list does not reach its
-worktree; a top whose list file is the user's list is none (`_tops`, the one walk the gate,
-the listing, the count, gc1's files in force and the list-removal check take); g4, each folder's
-`<folder>/.claude/edit-gates` above the outermost top the walk reached (or above the file, in no
-checkout) and strictly inside the home folder, its lines relative to its folder, a folder inside
-a checkout holding none, a path in `<member>/.claude/worktrees/<n>/` matched as
+walk, so a `.git` planted below a top takes no top's list out of force and a member's list does
+not reach its worktree; a top whose list file is the user's list is none (`_tops`, the one walk
+the gate, the listing, the count, gc1's files in force and the list-removal check take); g4,
+each folder's `<folder>/.claude/edit-gates` from the target's folder up and strictly inside the
+home folder, its lines relative to its folder, less the folders at or below a governed top
+(eg1 R8: one holding a list, or a worktree's top), so a `.git` holder with no list of its own
+takes no folder list out of force, a path in `<member>/.claude/worktrees/<n>/` matched as
 `<member>/<rel>`; and the user's `edit-gates` in `CLAUDE_CONFIG_DIR`, else `~/.claude` (its
 lines absolute or `~/`). eg1 R4: a list longer than 64 KiB has no line read and fails closed:
-a top's or a folder's gates every file under its folder, the user's every file under the home
-folder (and nothing outside it), and the refusal names the list and its size. In a
+a top's or a folder's gates every file under its folder (a member's, not its worktrees'), the
+user's every file under the home folder (and nothing outside it), and the refusal names the list and its size. In a
 checkout's or a folder's list a line starting with `/` or `~`, or holding a `..` part, matches
-nothing. Every list file is always gated. One grammar in every layer (g4, F8): `*`, `?` and a
+nothing. Every list file in force is always gated. One grammar in every layer (g4, F8): `*`, `?` and a
 bracket match within one path segment; a segment that is `**` matches any depth, none included;
 a line with no glob is one file. A target's absolute and real paths are both matched, case
 folded where the volume folds case. Every other file passes in silence, with no log line.
@@ -34,8 +35,12 @@ R3, g3: a Bash line holding no write word costs one regex search and opens no fi
 of `bash -c` or `sh -c`, after a literal `cd`, and string literals in `python -c` code, or a
 `python -` heredoc body, that also holds `open(` or `write_`. A list file's removal (`rm`,
 `unlink`, `git rm`, `git checkout --`, `git restore`, `mv` from it) is refused too, and (eg1
-R2) removing or moving the `.git` entry of a folder holding a `.claude/edit-gates`. A target
-with `$`, a backquote or a glob, and a line `shlex` cannot split, pass: the gate fails open.
+R2) removing or moving the `.git` entry of a folder holding a `.claude/edit-gates`. eg1 R7:
+both readings expand an unquoted comma brace list in a word as bash does (`shellreader.braces`)
+and judge each word; a quoted brace and a sequence stay; a line whose lists give past
+`BRACE_BOUND` words is refused where a list is in force at the call's folder (`_brace_bound`),
+else held as an unread line. A target with `$`, a backquote or a glob, and a line `shlex`
+cannot split, pass: the gate fails open.
 g6: a second, loose reading blind to quotes, comments and heredocs (`loose_targets`) lists every
 target a line might have; one the strict reading did not resolve to the same path is resolved
 against the call's folder, its own (moved by a `cd` only on a plain line) and each folder the

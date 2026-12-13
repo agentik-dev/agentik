@@ -125,17 +125,20 @@ A file is gated when a list names it. The lists are layered as the instruction f
   top, and a folder spelled `<member>/.claude/worktrees/<n>` is one by its spelling, `.git` or
   none; the target is gated where any top's list names it. The walk up ends at a worktree's top,
   so a worktree's own list applies and its member's does not, while a nested clone that is no
-  worktree takes the outer list too. A `.git` planted in a subfolder, or a worktree's `.git`
-  moved aside, ungates nothing. When the home folder holds a `.git`, its list is the user's and
-  never a checkout's. The listing, the count, the outcome's files (gc1) and the list-removal
-  check read the same tops;
+  worktree takes the outer list too. A `.git` planted below a top, or a worktree's `.git` moved
+  aside, takes no top's list out of force. A top whose list file is the user's list (the home
+  folder holding a `.git`, while `CLAUDE_CONFIG_DIR` is unset) is no checkout's. The listing,
+  the count, the outcome's files (gc1) and the list-removal check read the same tops;
 - a folder's `<folder>/.claude/edit-gates`, which covers every repo under that folder: each one
-  in a folder above the outermost checkout (above the file, for a file in no checkout, such as a folder's
-  own `CLAUDE.md`) and strictly inside the home folder, its lines relative to its folder. A
-  folder inside a checkout holds no folder list, the home folder's own list is the user's, and
-  a path outside the home folder reads none. A path in `<member>/.claude/worktrees/<n>/` is
-  matched as `<member>/<rel>`, so `*/CLAUDE.md` gates a worktree's `CLAUDE.md` as it gates the
-  member's;
+  in a folder from the target's own up and strictly inside the home folder, its lines relative
+  to its folder, less the folders at or below a governed top, one that holds its own list or is
+  a worktree's top. So a `.git` with no list beside it (an empty file, a `git init`) takes no
+  folder list out of force, and a folder's list inside a checkout that has no list of its own
+  gates there. A folder's list file is gated wherever it lies inside the home folder and inside
+  no governed top, so a `.git` holder placed above a folder's list cannot be given a list of
+  its own: creating it is refused before the placing and after. The home folder's own list is the user's, and a path outside the home folder reads
+  none. A path in `<member>/.claude/worktrees/<n>/` is matched as `<member>/<rel>`, so
+  `*/CLAUDE.md` gates a worktree's `CLAUDE.md` as it gates the member's;
 - the user's `edit-gates` in `CLAUDE_CONFIG_DIR`, else `~/.claude` (its lines absolute or `~/`).
 
 A line is a path or a glob, `#` a comment. One grammar holds in every layer: `*`, `?` and a
@@ -144,11 +147,12 @@ depth, none included (`**/x.md` gates `x.md` and `a/b/x.md`, `hooks/**` everythi
 `hooks`); a line with no glob is one file. In a checkout's or a folder's list a line starting
 with `/` or `~`, or holding a `..` part, matches nothing. A line is the real path, never a
 tracked link's name, in every layer: a listed link guards only its own spelling (the user's
-list also matches the real path of a line with no glob). Every list file is gated with no
-line, its removal included, and so is moving or removing the `.git` entry of a folder holding a
+list also matches the real path of a line with no glob). Every list file in force is gated
+with no line, its removal included, and so is moving or removing the `.git` entry of a folder holding a
 list (removing the whole folder is not refused). A list longer than 64 KiB has none of its
-lines read and fails closed: a checkout's or a folder's gates every file under its folder, the
-user's every file under the home folder (`/dev/null` and a file outside it stay writable), and
+lines read and fails closed: a checkout's or a folder's gates every file under its folder (a
+member's, not its worktrees', whose walk ends at their own top), the user's every file under the
+home folder (`/dev/null` and a file outside it stay writable), and
 the refusal names the list and its size. `agentik decisions render` and `answer` add the files they write to
 their scope's list; any other line is one the owner approves through the lane.
 `agentik session gates` prints the lists as they apply where it runs: each enclosing
@@ -164,7 +168,12 @@ a line holding none of `>`, `tee`, `sed`, `perl`, `cp`, `mv`, `install`, `python
 redirection (a heredoc's own included), `tee`, `sed -i`, `perl -i`, `cp`, `mv` or `install` onto
 a gated file, one level of `bash -c`, a literal `cd`, a `python -c` literal or a
 `python3 - <<EOF` body beside `open(` or `write_`, are refused, as is removing a list file
-(`rm`, `unlink`, `git rm`, `git checkout --`, `git restore`, `mv` from it). A target with `$`,
+(`rm`, `unlink`, `git rm`, `git checkout --`, `git restore`, `mv` from it). Both readings
+expand an unquoted comma brace list in a word as bash does, nested lists too, and judge each
+word it gives (`rm -rf {.git,}` removes `.git`, `tee CLAUDE.m{d,}` writes `CLAUDE.md`); a quoted
+or backslashed brace and a sequence (`{1..9}`) stay as they are. A line whose lists would give
+past 4,096 words is refused unread where any list is in force at the call's folder, with a
+reason that says so, and is held by the outcome where none is. A target with `$`,
 a backquote or a glob, and a line `shlex` cannot split, pass, and the gate holds its rule by
 the outcome (gc1): before such a line it reads each file a list in force in the call's folder
 names by a plain path, and those lists, into `sessions/<sid>/guard-open/<tool_use_id>.json`
@@ -181,8 +190,8 @@ and a `case` pattern's, is no subshell's edge), and `popd` returns to its `pushd
 passes the same way. A path matches by its absolute
 and its real spelling, in any case where the volume folds case.
 
-A second, loose reading (g6) reads the same line blind to quotes, comments and heredocs, split at
-every `;`, `&`, `|`, newline, paren, brace and backquote: a redirect's word and the targets of
+A second, loose reading (g6) reads the same line blind to quotes, comments and heredocs (its
+brace lists expanded first, a list in a quoted span left), split at every `;`, `&`, `|`, newline, paren, brace and backquote: a redirect's word and the targets of
 the commands above. A target of it the first reading did not resolve to the same path is tried
 in the call's folder, in the folder a plain line's `cd` moved to, and in each folder the first
 reading stood in; a gated one is refused with its own reason, which says the line was not read
@@ -200,7 +209,8 @@ nothing there (a line starting with `/` or `~`, or holding `..`). A draft gated 
 past the cap is no gated draft, so the lane can bring that list to the cap or under.
 
 It has no knob: no profile key, session setting or variable opens a path. It fails open, but
-for a list past the cap, which fails closed as above: an error lets the call through and writes an `open` line to the session's `guard.jsonl` (0600,
+for a list past the cap and a line past the brace bound where a list is in force, which fail
+closed as above: an error lets the call through and writes an `open` line to the session's `guard.jsonl` (0600,
 64 KiB at most), the only `open` line it writes; each refusal and each `changed` line is logged
 there too, a helper's by its `agent_id`. It spawns no process and reads no launch line. The
 doctor's `guard` row, after the `instructions` rows, says it is on, how many lines are gated
