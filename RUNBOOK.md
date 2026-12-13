@@ -156,10 +156,20 @@ the entry by hand. The `Write` and `Edit` tools, a Bash write (a redirection, `t
 `ln`, `install`), `touch`, `mkdir` and `install -d`, onto that `.git` or a path below it
 (`mkdir -p suite/.git/objects`), are refused, and so are `git init` and `git clone` where the
 folder they write the entry in is the call's folder, their folder argument or a `-C` folder (a
-`clone` with no folder argument, the name it takes from the source; a `--bare` or `--mirror`
-writes no entry). A folder that already holds a `.git` entry is untouched by this rule, so a
-checkout's own git use is never refused by it. Whether a folder holding a list is a governed top
-so changes under no helper's hand. A list longer than 64 KiB has none of its
+`clone` with no folder argument, the name it takes from the source). With `git init --bare` or
+`git clone --bare` or `--mirror` the folder argument is itself the repository, and a leading
+`GIT_DIR=` or `git --git-dir` names it: each is judged as that entry. A copy or move of a
+folder's contents (`cp -R src/. suite`, a BSD `src/`, a glob such as `src/.*` that can match a
+dot entry) is judged as creating each `.git` and `.claude/edit-gates` the source holds there,
+and every one of them where the source cannot be read. A folder that already holds a `.git`
+entry is untouched by this rule, so it refuses none of a checkout's own git use. What `touch`,
+`mkdir` and `install -d` make is judged as a write: `touch`, `mkdir -p` or `install -d` of a
+`.claude/edit-gates` is refused wherever the `Write` tool on that path is, and a copy, move or
+link onto a `.claude` entry is judged as creating its `edit-gates`, refused where that path is
+gated and the source holds an `edit-gates` or cannot be read; `mkdir .claude` alone passes. So a
+`.git` holder placed above a folder's list cannot be made governed by these forms. The forms
+these rules name keep whether a folder holding a list is a governed top as it was; the open
+classes below do not. A list longer than 64 KiB has none of its
 lines read and fails closed: a checkout's or a folder's gates every file under its folder (a
 member's, not its worktrees', whose walk ends at their own top), the user's every file under the
 home folder (`/dev/null` and a file outside it stay writable), and
@@ -179,11 +189,15 @@ redirection (a heredoc's own included), `tee`, `sed -i`, `perl -i`, `cp`, `mv` o
 a gated file, one level of `bash -c`, a literal `cd`, a `python -c` literal or a
 `python3 - <<EOF` body beside `open(` or `write_`, are refused, as is removing a list file
 (`rm`, `unlink`, `git rm`, `git checkout --`, `git restore`, `mv` from it). Both readings
-expand an unquoted comma brace list in a word as bash does, nested lists too, and judge each
-word it gives (`rm -rf {.git,}` removes `.git`, `tee CLAUDE.m{d,}` writes `CLAUDE.md`); a quoted
-or backslashed brace and a sequence (`{1..9}`) stay as they are. A line whose lists would give
-past 4,096 words is refused unread where any list is in force at the call's folder, with a
-reason that says so, and is held by the outcome where none is. A target with `$`,
+expand an unquoted comma brace list and a sequence in a word as bash does, nested forms too,
+and judge each word it gives (`rm -rf {.git,}` and `rm -rf .gi{t..t}` remove `.git`,
+`tee CLAUDE.m{d,}` writes `CLAUDE.md`): a sequence of numbers or single letters, either order,
+a step (bash 4's; `/bin/bash` 3.2 leaves it as it is) and a padded number giving both spellings.
+A quoted or backslashed brace stays as it is; a quoted or backslashed end of a sequence is still
+read as one, which only adds targets. A line whose forms would give past 4,096 words is refused
+unread where any list is in force at the call's folder, with a reason that says so, and is held
+by the outcome where none is. A write's or a removal's target that holds a pair with `..` that is
+no sequence (`{d..ee}`) is refused where a list is in force, with its own reason. A target with `$`,
 a backquote or a glob, and a line `shlex` cannot split, pass, and the gate holds its rule by
 the outcome (gc1): before such a line it reads each file a list in force in the call's folder
 names by a plain path, and those lists, into `sessions/<sid>/guard-open/<tool_use_id>.json`
@@ -211,9 +225,11 @@ gated where the call runs; and a line that only carries a write's text as data (
 script, a quoted example, a commit message) is refused: keep the text in a file and name the file.
 What neither reading sees passes, the creation of a listed folder's `.git` entry included: a
 script file's own writes, a `python -c` or other interpreter's code that builds the path, a
-command neither knows writes (`dd`, `truncate`, `rsync`, `tar`, `git worktree add` or
-`git submodule add` onto such a folder), and a name in a variable. These are open classes: the gate
-does not refuse them, and the outcome (gc1) holds only the files a list names.
+command neither knows writes (`dd`, `truncate`, `git worktree add` or `git submodule add` onto
+such a folder; `rsync -a src/ suite/`, and `tar -C src -cf - .git | tar -C suite -xf -`, which
+put a source's `.git` in a listed folder and take the folder lists below it out of force), and a
+name in a variable. These are open classes: the gate does not refuse them, and the outcome (gc1)
+holds only the files a list names.
 
 The lane's write: `agentik session gates write <file> --from <draft> --preview` prints the diff,
 the byte change and a hash and writes nothing; `--expect <hash>` writes the draft atomically,
@@ -224,7 +240,8 @@ nothing there (a line starting with `/` or `~`, or holding `..`). A draft gated 
 past the cap is no gated draft, so the lane can bring that list to the cap or under.
 
 It has no knob: no profile key, session setting or variable opens a path. It fails open, but
-for a list past the cap and a line past the brace bound where a list is in force, which fail
+for a list past the cap, a line past the brace bound and a target holding a brace form it
+cannot expand where a list is in force, which fail
 closed as above: an error lets the call through and writes an `open` line to the session's `guard.jsonl` (0600,
 64 KiB at most), the only `open` line it writes; each refusal and each `changed` line is logged
 there too, a helper's by its `agent_id`. It spawns no process and reads no launch line. The
