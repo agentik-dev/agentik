@@ -134,6 +134,57 @@ class ListAttributeTest(RootHygieneBase):
                       "filter", out.stdout)
 
 
+class AttrTreeHygieneTest(RootHygieneBase):
+    """hq R32 (review 5's N1): attr.tree in the repository's own configuration, naming a
+    commit without the .gitattributes file, changes nothing the tree scan's check-attr reads."""
+
+    def setUp(self):
+        super().setUp()
+        commit(self.mono, {LIST: th.GateRangeTest.ROOT_LIST}, "the list")
+        self.plain = git(self.mono, "rev-parse", "HEAD")
+        git(self.mono, "checkout", "-q", "-b", "side")
+
+    def test_text_then_ident_set_on_the_list_under_attr_tree(self):
+        for attr in ("text", "ident"):
+            with self.subTest(attr=attr):
+                commit(self.mono, {".gitattributes": "%s %s\n" % (LIST, attr)},
+                       "an attribute on the list")
+                git(self.mono, "config", "attr.tree", self.plain)
+                try:
+                    out = self.run_hygiene("--require-private")
+                    self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                    self.assertIn("%s  edit-gates  git check-attr reads %s=" % (LIST, attr),
+                                  out.stdout)
+                finally:
+                    git(self.mono, "config", "--unset", "attr.tree")
+                    git(self.mono, "reset", "-q", "--hard", "main")
+
+
+class AttrTreeCheckTest(GatesBase):
+    """hq R32 (review 5's N1): the same for scripts/root-gates --check."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        self.plain = git(self.repo, "rev-parse", "HEAD")
+
+    def test_text_then_ident_set_on_the_list_under_attr_tree(self):
+        for attr in ("text", "ident"):
+            with self.subTest(attr=attr):
+                (self.repo / ".gitattributes").write_text("%s %s\n" % (LIST, attr))
+                git(self.repo, "add", "--", ".gitattributes")
+                git(self.repo, "commit", "-q", "-m", "an attribute on the list")
+                git(self.repo, "config", "attr.tree", self.plain)
+                try:
+                    out = self.run_gates("--check")
+                    self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                    self.assertIn("git check-attr reads %s=" % attr, out.stdout)
+                finally:
+                    git(self.repo, "config", "--unset", "attr.tree")
+                    git(self.repo, "reset", "-q", "--hard", self.plain)
+
+
 class AttributeLinesTest(GatesBase):
     """The generator writes `.gitattributes` and `**/.gitattributes`, and the session
     component's reader gates an attribute file at the top and at any depth by them."""

@@ -57,6 +57,50 @@ class GitlinkGatesTest(GatesBase):
         self.assertEqual((self.repo / LIST).read_bytes(), before)
 
 
+class UnmergedStagesTest(GatesBase):
+    """hq R32 (review 5's N6): a path counts as a gitlink or a symbolic link where any stage of
+    the index gives it that mode; an unmerged path is built with update-index --index-info, its
+    first stages regular files and its third the other mode."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        self.before = (self.repo / LIST).read_bytes()
+
+    def blob(self, text):
+        return subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=str(self.repo),
+                              env=ENV, input=text, stdout=subprocess.PIPE, text=True,
+                              check=True).stdout.strip()
+
+    def unmerged(self, path, third):
+        plain = self.blob("one side\n")
+        rows = ["0 %s\t%s" % ("0" * 40, path)] + ["100644 %s %d\t%s" % (plain, n, path)
+                                                  for n in (1, 2)] + [third + " 3\t" + path]
+        subprocess.run(["git", "update-index", "--index-info"], cwd=str(self.repo), env=ENV,
+                       input="".join(r + "\n" for r in rows), text=True, check=True)
+        stages = git(self.repo, "ls-files", "--stage", "--", path).splitlines()
+        self.assertEqual([s.split()[2] for s in stages], ["1", "2", "3"], stages)
+
+    def test_a_third_stage_gitlink_is_exit_1_naming_it(self):
+        self.unmerged("plugins/submod", "160000 " + SHA3)
+        for args in ((), ("--check",)):
+            out = self.run_gates(*args)
+            self.assertEqual(out.returncode, 1, (args, out.stdout + out.stderr))
+            self.assertIn("'plugins/submod' is a gitlink", out.stdout + out.stderr, args)
+        self.assertEqual((self.repo / LIST).read_bytes(), self.before)
+
+    def test_a_third_stage_link_at_a_gated_path_is_refused_as_a_link(self):
+        path = "packages/beta/CLAUDE.md"
+        self.unmerged(path, "120000 " + self.blob("../../elsewhere"))
+        self.assertFalse(os.path.islink(str(self.repo / path)))
+        for args in ((), ("--check",)):
+            out = self.run_gates(*args)
+            self.assertEqual(out.returncode, 2, (args, out.stdout + out.stderr))
+            self.assertIn("names a symbolic link, %r" % path, out.stdout + out.stderr, args)
+        self.assertEqual((self.repo / LIST).read_bytes(), self.before)
+
+
 class GitlinkRangeTest(RootHygieneBase):
     def setUp(self):
         super().setUp()
