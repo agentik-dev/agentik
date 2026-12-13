@@ -1,0 +1,8 @@
+.DS_Store
+.claude/worktrees/
+__pycache__/
+.venv/
+.check.lock
+*.egg-info/
+dist/
+build/

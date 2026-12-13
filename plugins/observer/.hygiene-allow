@@ -1,0 +1,54 @@
+# .hygiene-allow: <path-glob>: <group>[,<group>]; `*` stays inside one path segment.
+# The groups `person` and `env` come from the private list outside the repo (scripts/hygiene's docstring);
+# without that list these entries match nothing.
+
+# The copyright line keeps the owner's name.
+LICENSE: person
+
+# A suite repo names its sibling tools (agentik-decisions' verbs, agentik-respeak) by design.
+README.md: sibling
+CLAUDE.md: sibling
+DECISION[S].md: sibling
+OPEN-QUESTIONS.md: sibling
+history/sessions/*.md: sibling
+.hygiene-allow: sibling
+
+# The format-2 ledger, written by `agentik decisions migrate --import`, names the ledger tool and its verbs.
+decisions/*.md: sibling
+decisions/archive/*: sibling
+decisions/log.jsonl: sibling
+decisions/proposed/*: sibling  # draft ADRs
+.gitattributes: sibling
+.claude/edit-gates: sibling
+
+# The spec store, written by `agentik spec adopt` from the ledger's statements, holds the statement text the ledger held.
+SPEC.md: sibling
+spec/*.md: sibling
+spec/log.jsonl: sibling
+
+# The generated block's first line, written by `agentik decisions render`, names the tool by its old short name.
+CLAUDE.md: renamed
+
+# The design records and the design pointer name the sibling tools whose state they read.
+design/*.md: sibling
+design/packets/*.md: sibling
+DESIGN.md: sibling
+NICE_TO_HAVE.md: sibling
+
+# The fixture repos' OPEN-QUESTIONS.md keep the ledger tool's own heading and preamble, which name the tool.
+tests/fixtures/repos/*/OPEN-QUESTIONS.md: sibling
+
+# scripts/doclint stays byte-identical across the repos (pinned by sha256 until r2); it names the relay's old packet stems.
+scripts/doclint: renamed
+
+# The You line names the ledger tool's ask command for an open question (observer-r1 section 3.5).
+observer/verdict.py: sibling
+
+# The roots resolver falls back to the session and relay state folders' names before agentik-r1, aliases until 2026-12-31.
+observer/roots.py: renamed,sibling
+
+# The Makefile names the sibling tools whose steps it runs: the ledger check and the README renderer.
+Makefile: sibling
+
+# The README's source names the renderer it is written for.
+design/readme/*.md: sibling

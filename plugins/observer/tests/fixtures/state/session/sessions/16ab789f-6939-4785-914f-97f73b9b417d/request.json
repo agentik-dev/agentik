@@ -1,0 +1,7 @@
+{
+  "cwd": "/opt/work/alpha",
+  "profile": "builder",
+  "transcript_path": "/opt/work/.claude/projects/-opt-work-alpha/16ab789f-6939-4785-914f-97f73b9b417d.jsonl",
+  "model": "claude-opus-5-5",
+  "model_source": "payload"
+}

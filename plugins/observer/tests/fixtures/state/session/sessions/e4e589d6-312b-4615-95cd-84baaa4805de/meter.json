@@ -1,0 +1,42 @@
+{
+  "session_id": "e4e589d6-312b-4615-95cd-84baaa4805de",
+  "turns": 300,
+  "sidechain_turns": 0,
+  "tokens": 39000000,
+  "context": 316000,
+  "max_context": 316000,
+  "median_context": 210666,
+  "model": "claude-fable-5-1",
+  "started": "2026-10-16T09:20:04.512Z",
+  "ceilings": {
+    "context": 400000,
+    "turns": 400
+  },
+  "window": 1000000,
+  "checkpoint_at": 0.8,
+  "pct_context": 79.0,
+  "pct_turns": 75.0,
+  "zone": "clear",
+  "ts": "2026-10-16T11:20:03+00:00",
+  "transcript": {
+    "path": "/opt/work/.claude/projects/-opt-work-alpha/e4e589d6-312b-4615-95cd-84baaa4805de.jsonl",
+    "inode": 400300019,
+    "size": 12300000,
+    "offset": 12300000
+  },
+  "signal": {
+    "crossed": false,
+    "tools_since": 0
+  },
+  "builders": [],
+  "total": {
+    "turns": 300,
+    "sidechain_turns": 0,
+    "tokens": 39000000,
+    "max_context": 316000,
+    "median_context": 158000
+  },
+  "builders_source": "none",
+  "window_source": "model:claude-fable-5-1",
+  "limits_source": "role:orchestrator window:1000000"
+}

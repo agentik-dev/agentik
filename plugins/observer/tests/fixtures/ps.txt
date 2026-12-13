@@ -1,0 +1,36 @@
+  PID  PPID     ELAPSED COMMAND
+    1     0 15-22:51:12 /sbin/launchd
+  110     1 15-22:51:02 /usr/sbin/syslogd
+  388     1 15-22:50:40 /usr/bin/ssh-agent -l
+  902     1  2-04:10:33 tmux new-session -d -s work
+  903   902  2-04:10:33 -zsh
+  904   902  1-02:15:09 -zsh
+  905   902    06:12:44 -zsh
+  906   902    05:40:02 -zsh
+  907   902    03:20:51 -zsh
+  908   902    02:55:30 -zsh
+  909   902    01:31:10 -zsh
+  910   902    01:02:00 -zsh
+  911   902    02:00:20 -zsh
+  912   902    02:30:20 -zsh
+  913   902    03:20:20 -zsh
+ 1964     1 15-22:51:12 /opt/tools/bin/claude --chrome-native-host
+ 4410   906    05:39:58 vim history/sittings/2026-10-16-1-orient.md
+ 4521   905    06:01:17 less /opt/work/beacon/README.md
+ 4630     1  3-11:02:45 /opt/tools/bin/node /opt/tools/lib/preview/server.js --port 8080
+ 5120   903    07:42:10 /opt/tools/agentik-session/.venv/bin/python -P -m claude_session run --chain alpha-orchestrator -- --model fable /loop Continue from the Next act of the newest history/sittings/*-orient.md charter. With no such charter, or if this session has not read it yet, read history/sessions/PROMPT-2026-10-16-orient.md by section: How this runs, The boundary, and the act named.
+ 5121  5120    03:00:00 /opt/tools/bin/claude --session-id 7f58567f-a995-432d-9840-ac3d9aa9966c --model fable /loop Continue from the Next act of the newest history/sittings/*-orient.md charter. With no such charter, or if this session has not read it yet, read history/sessions/PROMPT-2026-10-16-orient.md by section: How this runs, The boundary, and the act named.
+ 5230   904    05:12:40 /opt/tools/agentik-session/.venv/bin/python -P -m claude_session run --chain beacon -- --model opus /loop Continue from the Next act of the newest history/sittings/*-beacon.md charter. With no such charter, or if this session has not read it yet, read history/sessions/PROMPT-2026-10-16-beacon.md by section: How this runs, The boundary, and the act named.
+ 5231  5230    01:10:00 /opt/tools/bin/claude --session-id f8520364-6c30-4b6c-ae6b-34ec0796f73d --model opus /loop Continue from the Next act of the newest history/sittings/*-beacon.md charter. With no such charter, or if this session has not read it yet, read history/sessions/PROMPT-2026-10-16-beacon.md by section: How this runs, The boundary, and the act named.
+ 5340   905       45:02 /opt/tools/agentik-session/.venv/bin/python -P -m claude_session run -- --model sonnet /loop Continue from the Next act of the newest history/sittings/*-docs.md charter. With no such charter, or if this session has not read it yet, read history/sessions/PROMPT-2026-10-16-docs.md by section: How this runs, The boundary, and the act named.
+ 5341  5340       45:00 /opt/tools/bin/claude --session-id 15f05168-6b7b-46f7-bb6a-6a20372f9f4a --model sonnet /loop Continue from the Next act of the newest history/sittings/*-docs.md charter. With no such charter, or if this session has not read it yet, read history/sessions/PROMPT-2026-10-16-docs.md by section: How this runs, The boundary, and the act named.
+ 5450   906       32:10 claude
+ 5560   907    02:10:00 claude --session-id 62a565e4-0a56-4ee4-9904-3a84b3f542c1 --model opus
+ 5669   908    02:40:10 /opt/tools/agentik-session/.venv/bin/python -P -m claude_session run --chain alpha-orchestrator -- --model fable /loop Continue from the Next act of the newest history/sittings/*-orient.md charter. With no such charter, or if this session has not read it yet, read history/sessions/PROMPT-2026-10-16-orient.md by section: How this runs, The boundary, and the act named.
+ 5670  5669    02:40:00 claude --session-id e4e589d6-312b-4615-95cd-84baaa4805de --model fable /loop Continue from the Next act of the newest history/sittings/*-orient.md charter. With no such charter, or if this session has not read it yet, read history/sessions/PROMPT-2026-10-16-orient.md by section: How this runs, The boundary, and the act named.
+ 5780   909    01:20:00 claude --resume fca18e93-89b0-44f5-8ad0-528e6494b9be
+ 5890   911    02:00:00 claude --session-id 460de640-55a3-46b0-9eef-10308ff8ed5f --model fable
+ 5891   912    02:30:00 claude --session-id fd599371-3791-4889-85da-effe270fc354 --model sonnet
+ 5892   913    03:20:00 claude --session-id 7c140b88-b687-4052-af7d-33824c540cb2 --model fable
+ 6001   910    01:00:00 /opt/tools/bin/agentik-relay run
+ 6230   907       00:00 /bin/zsh -c grep -n 'claude --session-id 16ab789f-6939-4785-914f-97f73b9b417d' /opt/work/alpha/notes.txt

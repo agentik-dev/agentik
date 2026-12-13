@@ -1,0 +1,42 @@
+{
+  "session_id": "62a565e4-0a56-4ee4-9904-3a84b3f542c1",
+  "turns": 110,
+  "sidechain_turns": 0,
+  "tokens": 14300000,
+  "context": 150000,
+  "max_context": 150000,
+  "median_context": 100000,
+  "model": "claude-opus-5-5",
+  "started": "2026-10-16T09:50:04.512Z",
+  "ceilings": {
+    "context": 400000,
+    "turns": 400
+  },
+  "window": 1000000,
+  "checkpoint_at": 0.8,
+  "pct_context": 37.5,
+  "pct_turns": 27.5,
+  "zone": "clear",
+  "ts": "2026-10-16T10:25:00+00:00",
+  "transcript": {
+    "path": "/opt/work/.claude/projects/-opt-work-alpha/62a565e4-0a56-4ee4-9904-3a84b3f542c1.jsonl",
+    "inode": 400110015,
+    "size": 4510000,
+    "offset": 4510000
+  },
+  "signal": {
+    "crossed": false,
+    "tools_since": 0
+  },
+  "builders": [],
+  "total": {
+    "turns": 110,
+    "sidechain_turns": 0,
+    "tokens": 14300000,
+    "max_context": 150000,
+    "median_context": 75000
+  },
+  "builders_source": "none",
+  "window_source": "model:claude-opus-5-5",
+  "limits_source": "role:orchestrator-opus window:1000000"
+}

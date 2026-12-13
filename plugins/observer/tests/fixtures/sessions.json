@@ -1,0 +1,118 @@
+{
+  "now": "2026-10-16T12:00:00Z",
+  "now_epoch": 1792152000,
+  "sessions": {
+    "busy": {
+      "sid": "7f58567f-a995-432d-9840-ac3d9aa9966c",
+      "repo": "alpha",
+      "verdict": "busy",
+      "rule": "a main stamp within the quiet window",
+      "verdict_relay_stopped": "stuck"
+    },
+    "idle": {
+      "sid": "15f05168-6b7b-46f7-bb6a-6a20372f9f4a",
+      "repo": "beacon",
+      "verdict": "idle",
+      "rule": "the last tool ScheduleWakeup, the turn ended, the wake still due",
+      "verdict_relay_stopped": "idle"
+    },
+    "waiting-helper": {
+      "sid": "f8090714-024a-4d01-8379-9db09c6c8415",
+      "repo": "alpha",
+      "verdict": "waiting on a helper",
+      "rule": "a file in calls/ and helper-activity newer than activity",
+      "verdict_relay_stopped": "waiting on a helper"
+    },
+    "waiting-you-waiting3": {
+      "sid": "f8520364-6c30-4b6c-ae6b-34ec0796f73d",
+      "repo": "beacon",
+      "verdict": "waiting on you",
+      "rule": "the Next act opens WAITING 3",
+      "verdict_relay_stopped": "waiting on you"
+    },
+    "waiting-you-question": {
+      "sid": "4b132fb9-b3e9-415f-820a-e5725af27613",
+      "repo": "beacon",
+      "verdict": "busy",
+      "rule": "a main stamp within the quiet window; the open question is a move",
+      "verdict_relay_stopped": "busy"
+    },
+    "waiting-you-noloop": {
+      "sid": "460de640-55a3-46b0-9eef-10308ff8ed5f",
+      "repo": "alpha",
+      "verdict": "waiting on you",
+      "rule": "the turn ended, the last tool not ScheduleWakeup, nothing for the quiet window",
+      "verdict_relay_stopped": "stuck"
+    },
+    "waiting-you-respawn-stop": {
+      "sid": "35bb716b-d850-49a0-a243-d9df68d2eb78",
+      "repo": "beacon",
+      "verdict": "waiting on you",
+      "rule": "the Next act opens RESPAWN: and a STOP file holds the chain",
+      "verdict_relay_stopped": "waiting on you"
+    },
+    "stuck-respawn-stall": {
+      "sid": "e4e589d6-312b-4615-95cd-84baaa4805de",
+      "repo": "alpha",
+      "verdict": "stuck",
+      "rule": "(a)",
+      "verdict_relay_stopped": "stuck"
+    },
+    "stuck-open-call": {
+      "sid": "62a565e4-0a56-4ee4-9904-3a84b3f542c1",
+      "repo": "alpha",
+      "verdict": "stuck",
+      "rule": "(b)",
+      "verdict_relay_stopped": "stuck"
+    },
+    "stuck-winddown": {
+      "sid": "fd599371-3791-4889-85da-effe270fc354",
+      "repo": "beacon",
+      "verdict": "stuck",
+      "rule": "(c)",
+      "verdict_relay_stopped": "stuck"
+    },
+    "stuck-nowake": {
+      "sid": "7c140b88-b687-4052-af7d-33824c540cb2",
+      "repo": "alpha",
+      "verdict": "stuck",
+      "rule": "(d)",
+      "verdict_relay_stopped": "stuck"
+    },
+    "gone": {
+      "sid": "16ab789f-6939-4785-914f-97f73b9b417d",
+      "repo": "alpha",
+      "verdict": "gone",
+      "rule": "a ledger row whose ended is newer than every stamp",
+      "verdict_relay_stopped": "gone"
+    },
+    "nostamps": {
+      "sid": "92cd321b-8da9-4ce7-b15a-e0723c5c649e",
+      "repo": "beacon",
+      "verdict": "busy",
+      "rule": "the transcript tail's last assistant line; gone without the tail",
+      "verdict_relay_stopped": "busy"
+    },
+    "resumed": {
+      "sid": "fca18e93-89b0-44f5-8ad0-528e6494b9be",
+      "repo": "alpha",
+      "verdict": "busy",
+      "rule": "a main stamp within the quiet window; its ledger row is older than its stamps",
+      "verdict_relay_stopped": "stuck"
+    },
+    "limited": {
+      "sid": "9f8e7a6e-4ac3-4fb1-86ad-a984dbd118a4",
+      "repo": "beacon",
+      "verdict": "limited",
+      "rule": "limited.json newer than turn-ended and every stamp",
+      "verdict_relay_stopped": "limited"
+    }
+  },
+  "mtimes": {
+    "state/relay/nights/2026-10-16-1/status.json": "2026-10-16T11:59:00+00:00",
+    "state/relay/nights/2026-10-15-9/status.json": "2026-10-16T10:20:00+00:00",
+    "state/relay-stopped/nights/2026-10-15-9/status.json": "2026-10-16T10:20:00+00:00",
+    "state/relay/nights/2026-10-14-2/status.json": "2026-10-15T01:40:00+00:00",
+    "state/session/respawn/beacon/STOP": "2026-10-16T11:40:00+00:00"
+  }
+}
