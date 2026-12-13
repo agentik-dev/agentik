@@ -43,7 +43,12 @@ a character a list may not hold (hq R9: a control character, U+2028, U+2029 or U
 too, an addition or not: `<sha>  <path>  edit-gates  line <n> '<line>' holds U+<code>, ...`. A
 list's lines are split as str.splitlines() splits them. main is the branch, read as
 `refs/heads/main` (hq R8): with no such branch, or a list its tree names and git cannot read,
-the screen exits 2, but at a repository's first commit.
+the screen exits 2, but at a repository's first commit, refs/heads/main with no parent; a shallow
+repository and one holding a graft file are exit 2 before any scan, each named (hq R13). A list
+file of the range tip's tree, root or own, of 64 KiB or more, comments counted, is red (hq R15):
+`main..<tip>  <path>  edit-gates  the list is <n> bytes, ...`. Every git call runs with
+replacement off, GIT_NO_REPLACE_OBJECTS=1 in the environment (commons' scanner inherits it) and
+--no-replace-objects, so no replace ref changes what is read (hq R14).
 
 Prints the rows outside the allowlist (`<sha>  <path>  <group>  <lines>` in a range), then
 `commits: <n> scanned, <m> with a hit[: <shas>]`, or the tree's `hits outside allowlist: <n>`.

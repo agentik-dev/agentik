@@ -40,7 +40,11 @@ or sits in a `.claude` folder or below a folder that is one, is an error naming 
 Which folders and files exist, an own list among them, comes from the index alone (`git ls-files
 --cached`, hq R11), never from an untracked entry or a listing of the disk: an empty folder or one
 of untracked files adds nothing, so a clean clone of a commit and its worktree give one list. An
-own list's lines are read from the working file.
+own list's lines are read from the working file. The index's paths are read NUL-separated, as
+bytes; a folder under plugins/ or packages/ whose name holds a character a list may not hold (hq
+R9's set) is an error naming it, and the generator never writes a list holding such a character
+(hq R16). An own list of 64 KiB or more, comments counted, is an error naming the component (hq
+R15).
 
 --check exits 1, naming the file, where the list committed at HEAD or the working file differs
 from what it would write, where a line of the working list is of another kind than the above, or
@@ -51,7 +55,11 @@ and writes nothing. A list of 64 KiB or more, which the hook's reader would read
 of alone, is refused (hq R12): the generator writes none and exits 2, and --check is red, each
 naming the size and the cap. main is the branch, read as `refs/heads/main`, never the bare word
 a tag of that name would shadow (hq R8): with no such branch, or a list its tree names and git
-cannot read, --check exits 2 and says so, but at a repository's first commit, which has no base.
+cannot read, --check exits 2 and says so, but at a repository's first commit, which has no base:
+refs/heads/main that is HEAD and has no parent (hq R13). A shallow repository and one holding a
+graft file are exit 2, each named. Every git call runs with replacement off,
+GIT_NO_REPLACE_OBJECTS=1 in the environment and --no-replace-objects, so no replace ref changes
+what is read (hq R14).
 """
 
 import fnmatch
@@ -270,8 +278,12 @@ def tracked(root):
     the disk, so a clean clone of a commit and its worktree give one list."""
     key = str(root)
     if key not in _TRACKED:
-        out = git(root, "ls-files", "-z", "--cached", "--", ".")[1]
-        _TRACKED[key] = [f for f in out.split("\0") if f]
+        # hq R16: NUL-separated bytes, never text, so a carriage return in a name stays one
+        out = git_bytes(root, "ls-files", "-z", "--cached", "--", ".")
+        if out.returncode != 0:
+            raise RuntimeError("git ls-files: %s" % out.stderr.decode("utf-8", "replace").strip())
+        _TRACKED[key] = [f.decode("utf-8", "surrogateescape")
+                         for f in out.stdout.split(b"\0") if f]
     return _TRACKED[key]
 
 
@@ -302,12 +314,20 @@ def structural(root, rel):
 
 def structural_folders(root):
     """The folders rule 3 names below the top: each folder under plugins/ and packages/ that
-    holds a file the index holds (hq R11), then docs where it holds one."""
+    holds a file the index holds (hq R11), then docs where it holds one. A folder whose name
+    holds a character a list may not hold is a ValueError naming it (hq R16): its lines could
+    not be written, and it would stand ungated in silence."""
     found = set()
     for name in tracked(root):
         parts = name.split("/")
         if len(parts) > 2 and parts[0] in PARENTS:
-            found.add(parts[0] + "/" + parts[1])
+            folder = parts[0] + "/" + parts[1]
+            c = refused(folder)
+            if c is not None:
+                raise ValueError("the tracked folder %r holds U+%04X, which a list may not hold, "
+                                 "so its structural set cannot be written (hq R16): rename it"
+                                 % (folder, ord(c)))
+            found.add(folder)
     return sorted(found) + ([SITE] if entries(root, SITE) else [])
 
 
@@ -447,6 +467,15 @@ def size_refusal(text, what="the list"):
             "its lines would stop gating (hq R12, R15)" % (what, size, CAP))
 
 
+def refuse_output(text):
+    """hq R16: the generator never writes a list its own check refuses: a ValueError naming the
+    first line of text holding a character a list may not hold, else None."""
+    for n, line, c in refusals(text):
+        raise ValueError("the list it would write: %s, so nothing is written (hq R16)"
+                         % refusal_note(n, line, c))
+    return None
+
+
 def render(root):
     comps = components(root)
     owns = {name: own_lines(root, prefix, "%s (%s/%s)" % (name, prefix.rstrip("/"), LIST))
@@ -474,7 +503,9 @@ def render(root):
         if folder not in prefixes:
             out.append("# %s: the structural set\n" % folder)
             out.extend("%s/%s\n" % (folder, s) for s in structural(root, folder))
-    return "".join(out)
+    text = "".join(out)
+    refuse_output(text)
+    return text
 
 
 def main(argv):

@@ -706,6 +706,35 @@ class SplitTest(GatesBase):
             self.assertEqual(len(rg.root_refusals(self.repo, "a\nb%sc\n" % c)), 1, repr(c))
 
 
+class TrackedNameTest(GatesBase):
+    """hq R16 (review 2's F4): tracked paths are read NUL-separated, and a folder of the
+    structural set whose name holds a character of R9's set (a line feed, a carriage return,
+    U+2028) makes the generator and --check exit 2 naming it; nothing is written."""
+
+    def test_a_folder_name_holding_a_break_is_refused(self):
+        for c in ("\n", "\r", "\u2028"):
+            if c != "\n":
+                self.tearDown()
+                self.setUp()
+            folder = "plugins/x%sy" % c
+            f = self.repo / folder / "CLAUDE.md"
+            f.parent.mkdir(parents=True)
+            f.write_text("rules\n")
+            self.stage()
+            for args in ((), ("--check",)):
+                out = self.run_gates(*args)
+                self.assertEqual(out.returncode, 2, (c, args, out.stdout + out.stderr))
+                self.assertIn(repr(folder), out.stderr, (c, args))
+            self.assertFalse((self.repo / ".claude" / "edit-gates").exists(), repr(c))
+
+    def test_the_generator_never_writes_a_list_its_check_refuses(self):
+        rg = root_gates()
+        with self.assertRaises(ValueError) as caught:
+            rg.refuse_output("a\nplugins/x\u2028y/CLAUDE.md\n")
+        self.assertIn("U+2028", str(caught.exception))
+        self.assertIsNone(rg.refuse_output("a\n# b\n"))
+
+
 class StructuralTest(unittest.TestCase):
     """hq R2 (the owner's rule 3) on a scratch tree: the structural patterns at the git top and
     for every folder under plugins/, packages/ and docs, a component's or not, and the three
