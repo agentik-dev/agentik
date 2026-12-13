@@ -9,7 +9,7 @@ clean worktree, differs from HEAD's blob."""
 
 import unittest
 
-from test_import import ENV, git
+from test_import import git
 from test_root_gates import GatesBase, instructionguard
 import test_root_hygiene as th
 from test_root_hygiene import LIST, RootHygieneBase, commit
