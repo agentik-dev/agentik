@@ -23,30 +23,67 @@ def state_sources_path(env):
 
 
 def _is_git_checkout(path):
-    """A folder of a git work tree: a clone's top, or a component's folder inside one."""
-    return isinstance(path, str) and bool(path) and os.path.isdir(path) and find_git_top(path) is not None
+    """A clone's top (it holds its own `.git`), or a component's folder that the `components.tsv`
+    at its work tree's top lists. A plain folder inside an outer repo is neither."""
+    if not (isinstance(path, str) and bool(path) and os.path.isdir(path)):
+        return False
+    if os.path.exists(os.path.join(path, ".git")):
+        return True
+    top = find_git_top(path)
+    return top is not None and any(folder and _same_folder(folder, path) for _, folder in _components(top))
 
 
-def _component_folder(top, names):
-    """The folder `<top>/<prefix>` of the first `components.tsv` row whose name or source is in
-    `names`, or None where the repo has no such file or row."""
+def _same_folder(a, b):
+    """True where `a` and `b` are one folder on disk, whatever their spelling."""
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        return False
+
+
+def _components(top):
+    """`(names, <top>/<prefix>)` for each row of the `components.tsv` at `top`; `names` holds the
+    row's name and source, and the folder is None where the prefix leaves the top. Empty where
+    the repo has no such file."""
     try:
         with open(os.path.join(top, "components.tsv"), encoding="utf-8") as fh:
             rows = fh.read().splitlines()
     except (OSError, UnicodeDecodeError):
-        return None
+        return []
+    out = []
     for raw in rows:
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         cols = raw.split("\t")
         if len(cols) < 2 or not cols[1].strip():
             continue
-        if cols[0].strip() in names or (len(cols) > 2 and cols[2].strip() in names):
-            prefix = cols[1].strip()
-            if os.path.isabs(prefix) or ".." in prefix.split("/"):
-                return None
-            return os.path.abspath(os.path.join(top, prefix))
+        prefix = cols[1].strip()
+        names = {cols[0].strip()} | ({cols[2].strip()} if len(cols) > 2 else set())
+        unsafe = os.path.isabs(prefix) or ".." in prefix.split("/")
+        out.append((names, None if unsafe else os.path.abspath(os.path.join(top, prefix))))
+    return out
+
+
+def _component_folder(top, names):
+    """The folder `<top>/<prefix>` of the first `components.tsv` row whose name or source is in
+    `names`, or None where the repo has no such file or row."""
+    for row_names, folder in _components(top):
+        if row_names & set(names):
+            return folder
     return None
+
+
+def repo_key(path):
+    """The identity of the git work tree holding `path` (its top folder's device and inode), so
+    two tools of one repo, however their paths are spelled, are known as one; None outside git."""
+    top = find_git_top(path) if isinstance(path, str) and path else None
+    if top is None:
+        return None
+    try:
+        st = os.stat(top)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
 
 
 def _is_harness_checkout(path):
