@@ -360,7 +360,8 @@ class Line5Surface(Repo):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(json.loads(p.stdout)["reads"], [
             {"kind": "doctor", "name": "doctor", "argv": ["doctor", "--json"]},
-            {"kind": "status", "name": "revisions", "argv": ["status", "--check", "--json"]}])
+            {"kind": "status", "name": "revisions", "argv": ["status", "--check", "--json"]},
+            {"kind": "config", "name": "settings", "argv": ["describe", "config", "--json"]}])
 
 
 def no_features(top):
