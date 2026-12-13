@@ -15,7 +15,7 @@
 - [x] R11: `render --ledger` and `sync_agents_md`'s `ledger_dir=` removed; the Makefile step runs `render --check`; the log line `render: read <file> (agentik-decisions exit <n>)` under default discovery; 3 tests red without the change. Run in `plugins/harness`: `render: read <wt>/plugins/harness/DECISIONS.md (agentik-decisions exit 0)`
 - [x] R11: the allow row for `c38ce818d`'s two hits (`.hygiene-allow`, `tests/test_mr2_linked_component.py: email`, with its reason); commons' copy on `main..HEAD` from the component's folder: 21 commits, 0 hits outside the allowlist, exit 0
 - [x] the version, 0.5.4, one step above 0.5.3, in its own commit
-- [ ] the check through the gate, queued once after the last commit
+- [ ] the check through the gate, queued once after this commit (`main` at `b37002223`, already merged); single tests 321 OK under both interpreters, doclint and recordlint clean
 
 ## Handover
 - decide, owner: hq, consumer the review: the status bar's question count takes its top from the walk over the resolved start folder (`find_git_top(realpath(cwd))`), not from `git rev-parse`, since an existing test forbids any subprocess on the status bar's path; an empty `.git` folder below the ledger's folder would make the count 0 there
@@ -24,7 +24,7 @@
 - none
 
 ## Next act
-The check through the gate, after `main` is merged where it moved.
+The check's result, at the coordinator.
 
 ## Exit
-open
+closed: every item of brief 6 built and committed; the check queued through the gate after this commit
