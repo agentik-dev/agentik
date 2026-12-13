@@ -85,7 +85,11 @@ REPO_LIST = ".claude/" + LIST
 LOG = "guard.jsonl"
 LOG_CAP = 64 * 1024                       # past this a session's guard log takes no more lines
 TEXT_CAP = 1024
-LIST_CAP = 64 * 1024                      # a list's bytes read, at most
+LIST_CAP = 64 * 1024                      # eg1 R4: a longer list gates every file under its folder
+OVER = ("_over",)                         # eg1 R4: the cache's {a list past the cap: its size}
+OVER_NOTE = (" The list `{list}` is {size} B, past the lists' cap of {cap} B, so it gates every "
+             "file under `{under}` until `agentik session gates write` brings it to the cap or "
+             "under.")
 _PC_CASE_SENSITIVE = 11                   # darwin's pathconf name; Python's table lacks it
 _SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 _GLOB = frozenset("*?[")
@@ -110,16 +114,29 @@ def _lines_of(raw: bytes) -> list:
 
 
 def _read_list(path: str, cache: dict) -> list:
+    """A list's lines. eg1 R4: a list longer than LIST_CAP gives none and is kept, with its
+    size, under OVER in `cache`; its readers gate every file under its folder instead."""
     if path not in cache:
         lines = []
         try:
             with open(path, "rb", opener=lambda p, n: os.open(p, n | os.O_NONBLOCK)) as f:
-                if stat.S_ISREG(os.fstat(f.fileno()).st_mode):      # lp4: a pipe holds no line
-                    lines = _lines_of(f.read(LIST_CAP))
+                st = os.fstat(f.fileno())
+                if stat.S_ISREG(st.st_mode):                        # lp4: a pipe holds no line
+                    raw = f.read(LIST_CAP + 1)
+                    if len(raw) > LIST_CAP:
+                        cache.setdefault(OVER, {})[path] = max(st.st_size, len(raw))
+                    else:
+                        lines = _lines_of(raw)
         except OSError:
             pass
         cache[path] = lines
     return cache[path]
+
+
+def past_cap(path: str, cache: dict) -> int | None:
+    """eg1 R4: the size of the list file `path` where it is longer than LIST_CAP, else None."""
+    _read_list(path, cache)
+    return cache.get(OVER, {}).get(path)
 
 
 def _relative(s: str) -> str | None:
@@ -173,6 +190,51 @@ def _top(p: str, itself: bool = False, cache: dict | None = None) -> str | None:
     for f in seen:
         memo[f] = top
     return top
+
+
+def _worktree_top(d: str, fold: bool) -> bool:
+    """True for a folder spelled `<member>/.claude/worktrees/<n>` (g4 R2; eg1 R1)."""
+    up = os.path.dirname(d)
+    return (up != d and _same(os.path.basename(up), "worktrees", fold)
+            and _same(os.path.basename(os.path.dirname(up)), ".claude", fold))
+
+
+def _walk(d: str, cache: dict, fold: bool) -> tuple:
+    """eg1 R1: the tops from the folder `d` up, `d` included, nearest first: each folder holding
+    a `.git` entry, and a worktree's top by its spelling, which ends the walk. Each folder's
+    answer is kept in `cache`, so one line's deep folders cost one look each (n185)."""
+    memo = cache.setdefault(("_tops", fold), {})
+    chain, tail = [], ()
+    while True:
+        if d in memo:
+            tail = memo[d]
+            break
+        end = _worktree_top(d, fold)
+        chain.append((d, end or os.path.lexists(os.path.join(d, ".git"))))
+        up = os.path.dirname(d)
+        if end or up == d:
+            break
+        d = up
+    for f, top in reversed(chain):
+        tail = (f,) + tail if top else tail
+        memo[f] = tail
+    return tail
+
+
+def _tops(p: str, env, cache: dict, fold: bool = False, itself: bool = False) -> list:
+    """eg1 R1, R3: the tops of `p` (of the folder `p`, with `itself`), nearest first, the one
+    function every reader of a checkout's list takes them from. A worktree's top, where the walk
+    ended at one, is the last. A top whose list file is the user's list is left out (B3)."""
+    tops = _walk(p if itself else os.path.dirname(p), cache, fold)
+    if not tops:
+        return []
+    users = cache.get(("_users",))
+    if users is None:
+        ud = user_dir(env)
+        users = cache[("_users",)] = {os.path.join(u, LIST)
+                                      for u in (os.path.abspath(ud), os.path.realpath(ud))}
+    return [t for t in tops
+            if not any(_same(os.path.join(t, ".claude", LIST), u, fold) for u in users)]
 
 
 def _real(path: str, cache: dict) -> str:
@@ -251,14 +313,13 @@ def folder_lists(p: str, env, cache: dict, fold: bool = False, itself: bool = Fa
     if not _in_home(p, homes, fold):
         return []
     start, vp = (p if itself else os.path.dirname(p)), p
-    top = _top(p, itself, cache)
-    if top is not None and _in_home(top, homes, fold):
-        start = os.path.dirname(top)
-        up = start
-        if (_same(os.path.basename(up), "worktrees", fold)
-                and _same(os.path.basename(os.path.dirname(up)), ".claude", fold)):
-            member = os.path.dirname(os.path.dirname(up))        # g4 R2: by its spelling
-            start, vp = os.path.dirname(member), member + p[len(top):]
+    tops = [t for t in _tops(p, env, cache, fold, itself) if _in_home(t, homes, fold)]
+    if tops:                              # eg1 R1, R3: above the outermost top the walk reached
+        last = tops[-1]
+        start = os.path.dirname(last)
+        if _worktree_top(last, fold):
+            member = os.path.dirname(os.path.dirname(start))     # g4 R2: by its spelling
+            start, vp = os.path.dirname(member), member + p[len(last):]
     dirs = []
     d = start
     while _in_home(d, homes, fold):
@@ -307,16 +368,29 @@ def _folder_list_of(path: str, env) -> str | None:
     return None
 
 
-def _gated_form(p: str, env, cache: dict, fold: bool) -> bool:
-    top = _top(p, cache=cache)
-    if top is not None:
+def _gated_form(p: str, env, cache: dict, fold: bool, over: bool = True):
+    """False, True, or `(a list past the cap, its size)` where that list's overflow gates `p`
+    (eg1 R4); with `over` False an overflow gates nothing."""
+    for top in _tops(p, env, cache, fold):            # eg1 R1: every top's list, from its top
         rel = p[len(top):].lstrip("/")
-        if _match(rel, REPO_LIST, fold) or any(_match(rel, pat, fold)
-                                               for pat in repo_lines(top, cache)):
+        if _match(rel, REPO_LIST, fold):
+            return True
+        lines, lf = repo_lines(top, cache), os.path.join(top, ".claude", LIST)
+        size = past_cap(lf, cache)
+        if size is not None:
+            if over:
+                return lf, size
+        elif any(_match(rel, pat, fold) for pat in lines):
             return True
     if _folder_list_at(p, env, fold) is not None:
         return True
     for d, lines, vp in folder_lists(p, env, cache, fold):
+        lf = os.path.join(d, ".claude", LIST)
+        size = past_cap(lf, cache)
+        if size is not None:
+            if over:
+                return lf, size
+            continue
         rel = vp[len(d):].lstrip("/")
         if any(_match(rel, pat, fold) for pat in lines):
             return True
@@ -324,7 +398,11 @@ def _gated_form(p: str, env, cache: dict, fold: bool) -> bool:
     for u in {os.path.abspath(ud), os.path.realpath(ud)}:
         if _match(p, os.path.join(u, LIST), fold):
             return True
-    for pat in user_lines(env, cache):
+    lines, lf = user_lines(env, cache), os.path.join(ud, LIST)
+    size = past_cap(lf, cache)
+    if size is not None:                  # B5: the home folder alone, never `/dev/null`
+        return (lf, size) if over and _in_home(p, _homes(env), fold) else False
+    for pat in lines:
         pats = {pat} if _GLOB & set(pat) else {pat, os.path.realpath(pat)}
         if any(_match(p, q, fold) for q in pats):
             return True
@@ -359,14 +437,37 @@ def _case_blind(path: str) -> bool:
         probe = up
 
 
-def gated(path: str, env, cache: dict | None = None) -> bool:
+def _gate(path: str, env, cache: dict, over: bool = True):
+    """What gates `path`: False, True, or `(a list past the cap, its size)` (eg1 R4)."""
+    forms = sorted({os.path.abspath(path), _real(path, cache)})
+    for p in forms:
+        got = _gated_form(p, env, cache, False, over)
+        if got:
+            return got
+    for p in forms:
+        got = _gated_form(p, env, cache, True, over)
+        if got and _case_blind(p):
+            return got
+    return False
+
+
+def gated(path: str, env, cache: dict | None = None, over: bool = True) -> bool:
     """True for a file a list names, or a list file itself, by its absolute spelling or its
-    real path; a spelling that differs only in case where the volume folds case."""
-    cache = {} if cache is None else cache
-    forms = {os.path.abspath(path), _real(path, cache)}
-    if any(_gated_form(p, env, cache, False) for p in forms):
-        return True
-    return any(_gated_form(p, env, cache, True) and _case_blind(p) for p in forms)
+    real path; a spelling that differs only in case where the volume folds case. eg1 R4: a list
+    past the cap gates every file under its folder, unless `over` is False."""
+    return bool(_gate(path, env, {} if cache is None else cache, over))
+
+
+def _over_note(path: str, env) -> str:
+    """eg1 R4: the refusal's sentence naming the list past the cap that gates `path` and its
+    size, or "" where no overflow gates it."""
+    got = _gate(path, env, {})
+    if not isinstance(got, tuple):
+        return ""
+    lf, size = got
+    ud = os.path.join(user_dir(env), LIST)
+    under = _home(env) if lf == ud else os.path.dirname(os.path.dirname(lf))
+    return OVER_NOTE.format(list=lf, size=size, cap=LIST_CAP, under=under)
 
 
 def _under(a: str, b: str, fold: bool) -> bool:
@@ -377,17 +478,22 @@ def _under(a: str, b: str, fold: bool) -> bool:
 
 
 def _removes_list(t: str, env, cache: dict) -> str | None:
-    """The list file that removing or moving `t` takes away, if any: its checkout's list (`t`
-    inside that checkout, never the checkout itself), or the user's."""
+    """The list file that removing or moving `t` takes away, if any: a top's list (`t` inside
+    that checkout, never the checkout itself), or the user's; eg1 R2: or `t` itself, the `.git`
+    entry of a folder holding a list."""
     for p in {os.path.abspath(t), _real(t, cache)}:
         for fold in (False, True):
             if fold and not _case_blind(p):
                 continue
-            top = _top(p, itself=True)
-            if top is not None and not _under(top, p, fold):
+            for top in _tops(p, env, cache, fold, itself=True):      # eg1 R3: every top
+                if _under(top, p, fold):
+                    continue
                 lf = os.path.join(top, ".claude", LIST)
                 if _under(lf, p, fold):
                     return lf
+            if (_same(os.path.basename(p), ".git", fold)              # eg1 R2
+                    and os.path.lexists(os.path.join(os.path.dirname(p), ".claude", LIST))):
+                return p
             ud = user_dir(env)
             for u in {os.path.abspath(ud), os.path.realpath(ud)}:
                 lf = os.path.join(u, LIST)
@@ -620,19 +726,20 @@ def _in_force(cwd, env) -> list:
     cache: dict = {}
     lists, named = [], []
     here = os.path.abspath(cwd) if cwd else None
-    top = _top(here, itself=True) if here else None
-    if top is not None:
+    tops = _tops(here, env, cache, itself=True) if here else []
+    for top in tops:                      # eg1 R3: every top's list, as `gated` reads them
         lists.append(os.path.join(top, ".claude", LIST))
         named += [os.path.join(top, r) for r in repo_lines(top, cache)]
+    last = tops[-1] if tops else None
     for d, lines, vp in (folder_lists(here, env, cache, itself=True) if here else []):
         lists.append(os.path.join(d, ".claude", LIST))
-        member = (vp[:len(vp) - (len(here) - len(top))]
-                  if top is not None and vp != here else None)
+        member = (vp[:len(vp) - (len(here) - len(last))]
+                  if last is not None and vp != here else None)
         for r in lines:
             p = os.path.join(d, r)
             named.append(p)
             if member is not None and p.startswith(member.rstrip("/") + "/"):
-                named.append(top + p[len(member):])
+                named.append(last + p[len(member):])
     lists.append(os.path.join(user_dir(env), LIST))
     named += user_lines(env, cache)
     out = [os.path.normpath(p) for p in lists if os.path.lexists(p)]
@@ -1032,7 +1139,8 @@ def check(payload: dict, env) -> dict:
         log(payload, env, "deny", path, why=why)
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                        "permissionDecision": "deny",
-                                       "permissionDecisionReason": reason.format(path=path)}}
+                                       "permissionDecisionReason": reason.format(path=path)
+                                       + _over_note(path, env)}}
     except Exception as e:                              # noqa: BLE001 - R4: fail open
         log(payload, env, "open", path, why=type(e).__name__)
         return {}
@@ -1068,6 +1176,21 @@ def _blocks(text: str) -> list:
     return out
 
 
+def _is_list(t: str, env) -> bool:
+    """eg1 R4: True where `t` is a list file: a checkout's or a folder's `.claude/edit-gates`,
+    or the user's, by its spelling or its real path."""
+    fold = _case_blind(t)
+    ud = user_dir(env)
+    users = {os.path.join(u, LIST) for u in (os.path.abspath(ud), os.path.realpath(ud))}
+    for p in {t, os.path.realpath(t)}:
+        if (_same(os.path.basename(p), LIST, fold)
+                and _same(os.path.basename(os.path.dirname(p)), ".claude", fold)):
+            return True
+        if any(_same(p, u, fold) for u in users):
+            return True
+    return False
+
+
 def gates_write(file: str, draft: str, expect, env, cwd: str, out, err) -> int:
     """Preview (no `expect`): the diff, the byte change and the hash, nothing written. With
     `expect`: the draft written atomically, the file's mode kept, when nothing changed since."""
@@ -1079,7 +1202,7 @@ def gates_write(file: str, draft: str, expect, env, cwd: str, out, err) -> int:
     if not gated(t, env):
         err.write(f"{say}{t} is not gated, so it takes an ordinary edit; nothing written\n")
         return 1
-    if gated(d, env):
+    if gated(d, env, over=False):         # eg1 R4, B5: an overflow alone gates no draft
         err.write(f"{say}the draft {d} is gated; a draft is an ungated file; nothing written\n")
         return 1
     try:
@@ -1087,6 +1210,10 @@ def gates_write(file: str, draft: str, expect, env, cwd: str, out, err) -> int:
             new = f.read()
     except OSError as e:
         err.write(f"{say}the draft cannot be read ({e.strerror}); nothing written\n")
+        return 1
+    if len(new) > LIST_CAP and _is_list(t, env):      # eg1 R4: a list fits under the cap
+        err.write(f"{say}the draft is {len(new)} B, past the lists' cap of {LIST_CAP} B: a list "
+                  f"longer than that gates every file under its folder; nothing written\n")
         return 1
     d_list = _folder_list_of(t, env)
     if d_list is not None and not os.path.lexists(os.path.join(d_list, ".git")):
@@ -1157,36 +1284,48 @@ def listing(env, cwd: str) -> list:
     cache: dict = {}
     rows = []
     here = os.path.abspath(cwd)
-    top = _top(here, itself=True)
+    tops = _tops(here, env, cache, itself=True)        # eg1 R3: every top, as `gated` reads
     folders = folder_lists(here, env, cache, itself=True)
-    if top is not None:
+
+    def over(lf, under):
+        size = past_cap(lf, cache)
+        return ("" if size is None else
+                f", {size} B, past the cap of {LIST_CAP} B: every file under {under} gated")
+    for i, top in enumerate(tops):
         lf = os.path.join(top, ".claude", LIST)
         lines = repo_lines(top, cache)
-        state = "" if os.path.exists(lf) else ", absent"
-        rows.append(f"{lf} (this checkout's list, itself gated{state}): {len(lines)} lines")
+        state = ("" if os.path.exists(lf) else ", absent") + over(lf, top)
+        kind = ("this checkout's list" if i == 0 else
+                f"an enclosing checkout's list, its lines relative to {top}")
+        rows.append(f"{lf} ({kind}, itself gated{state}): {len(lines)} lines")
         rows += [f"  {s}" for s in lines]
-    elif folders:
-        rows.append("no checkout here: the folders' lists and the user's apply")
-    else:
-        rows.append("no checkout here: only the user's list applies")
+    if not tops:
+        rows.append("no checkout here: the folders' lists and the user's apply" if folders else
+                    "no checkout here: only the user's list applies")
     for d, lines, _ in folders:
-        rows.append(f"{os.path.join(d, '.claude', LIST)} (a folder's list, its lines relative to "
-                    f"{d}, itself gated): {len(lines)} lines")
+        lf = os.path.join(d, ".claude", LIST)
+        rows.append(f"{lf} (a folder's list, its lines relative to {d}, itself gated"
+                    f"{over(lf, d)}): {len(lines)} lines")
         rows += [f"  {s}" for s in lines]
     lf = os.path.join(user_dir(env), LIST)
     lines = _user_raw(env, cache)
-    state = "" if os.path.exists(lf) else ", absent"
+    state = ("" if os.path.exists(lf) else ", absent") + over(lf, _home(env))
     rows.append(f"{lf} (the user's list, itself gated{state}): {len(lines)} lines")
     rows += [f"  {s}" for s in lines]
     return rows
 
 
 def count_here(env, cwd) -> int:
+    """The lines gated where `cwd` is, in every list in force (eg1 R3); a list past the cap
+    counts one (eg1 R4)."""
     cache: dict = {}
     here = os.path.abspath(str(cwd))
-    top = _top(here, itself=True)
-    folders = sum(len(lines) for _, lines, _ in folder_lists(here, env, cache, itself=True))
-    return (len(repo_lines(top, cache)) if top else 0) + folders + len(user_lines(env, cache))
+    lists = [(os.path.join(t, ".claude", LIST), len(repo_lines(t, cache)))
+             for t in _tops(here, env, cache, itself=True)]
+    lists += [(os.path.join(d, ".claude", LIST), len(lines))
+              for d, lines, _ in folder_lists(here, env, cache, itself=True)]
+    lists.append((os.path.join(user_dir(env), LIST), len(user_lines(env, cache))))
+    return sum(1 if past_cap(lf, cache) is not None else n for lf, n in lists)
 
 
 # ---- R4: the doctor's line --------------------------------------------------------------
