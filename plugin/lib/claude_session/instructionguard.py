@@ -318,42 +318,57 @@ def _same(a: str, b: str, fold: bool) -> bool:
     return a.casefold() == b.casefold() if fold else a == b
 
 
+def _governed(top: str, fold: bool) -> bool:
+    """eg1 R8: a top that holds a `.claude/edit-gates`, or a worktree's top by its spelling."""
+    return _worktree_top(top, fold) or os.path.lexists(os.path.join(top, ".claude", LIST))
+
+
 def folder_lists(p: str, env, cache: dict, fold: bool = False, itself: bool = False) -> list:
     """g4 R1: the folder lists that apply to `p` (to the folder `p`, with `itself`), nearest
-    first, each `(folder, its lines, the path its lines are matched against)`. The walk starts
-    above the outermost top `_tops` reached inside the home folder (eg1 R1, R3; above the
-    member, for a path in `<member>/.claude/worktrees/<n>/`,
-    matched as `<member>/<rel>`), or above the file in no checkout, and stops below the home
-    folder; a folder inside a checkout holds no folder list. Only files that exist are read."""
+    first, each `(folder, its lines, the path its lines are matched against)`. eg1 R8: they are
+    read from the folder of `p` up to, not including, the home folder, less the folders at or
+    below a governed top inside the home folder (`_governed`: one that holds a list, or a
+    worktree's top), so a `.git` holder with no list of its own takes no folder list out of
+    force. Above a worktree's top the walk goes on from its member's folder, a path there
+    matched as `<member>/<rel>` (g4 R2). Only files that exist are read."""
     homes = _homes(env)
     if not _in_home(p, homes, fold):
         return []
     start, vp = (p if itself else os.path.dirname(p)), p
-    tops = [t for t in _tops(p, env, cache, fold, itself) if _in_home(t, homes, fold)]
-    if tops:                              # eg1 R1, R3: above the outermost top the walk reached
+    tops = _tops(p, env, cache, fold, itself)
+    if tops and _worktree_top(tops[-1], fold):
         last = tops[-1]
-        start = os.path.dirname(last)
-        if _worktree_top(last, fold):
-            member = os.path.dirname(os.path.dirname(start))     # g4 R2: by its spelling
-            start, vp = os.path.dirname(member), member + p[len(last):]
-    dirs = []
-    d = start
+        member = os.path.dirname(os.path.dirname(os.path.dirname(last)))   # by its spelling
+        start, vp = os.path.dirname(member), member + p[len(last):]
+        tops = _tops(member, env, cache, fold, itself=True)
+    gov = [t for t in tops if _in_home(t, homes, fold) and _governed(t, fold)]
+    if gov:                               # eg1 R8: above the outermost governed top
+        start = os.path.dirname(gov[-1])
+    return [(d, _rel_lines(os.path.join(d, ".claude", LIST), cache), vp)
+            for d in _list_folders(start, homes, cache, fold)]
+
+
+def _list_folders(d: str, homes: set, cache: dict, fold: bool) -> tuple:
+    """The folders from `d` up, strictly inside the home folder, that hold a list file,
+    nearest first; each folder's answer is kept in `cache`, so one line's deep folders cost one
+    look each (n185)."""
+    memo = cache.setdefault(("_lists", fold), {})
+    chain, tail = [], ()
     while _in_home(d, homes, fold):
-        dirs.append(d)
+        if d in memo:
+            tail = memo[d]
+            break
+        chain.append((d, os.path.lexists(os.path.join(d, ".claude", LIST))))
         d = os.path.dirname(d)
-    gits = [os.path.lexists(os.path.join(x, ".git")) for x in dirs]
-    out = []
-    for i, d in enumerate(dirs):
-        lf = os.path.join(d, ".claude", LIST)
-        if any(gits[i + 1:]) or not os.path.lexists(lf):
-            continue
-        out.append((d, _rel_lines(lf, cache), vp))
-    return out
+    for f, has in reversed(chain):
+        tail = (f,) + tail if has else tail
+        memo[f] = tail
+    return tail
 
 
 def _folder_list_at(p: str, env, fold: bool) -> str | None:
     """g4 R5: the folder `d` when `p` is `<d>/.claude/edit-gates`, `d` strictly inside the home
-    folder and inside no checkout but its own; None otherwise."""
+    folder and (eg1 R8) strictly inside no governed top; None otherwise."""
     up = os.path.dirname(p)
     if not (_same(os.path.basename(p), LIST, fold)
             and _same(os.path.basename(up), ".claude", fold)):
@@ -364,7 +379,8 @@ def _folder_list_at(p: str, env, fold: bool) -> str | None:
         return None
     e = os.path.dirname(d)
     while _in_home(e, homes, fold):
-        if os.path.lexists(os.path.join(e, ".git")):
+        if (_worktree_top(e, fold) or os.path.lexists(os.path.join(e, ".git"))) \
+                and _governed(e, fold):
             return None
         e = os.path.dirname(e)
     return d

@@ -396,3 +396,82 @@ def test_r7_a_line_past_4096_words_passes_with_no_list_in_force(tmp_path, monkey
         assert ig.check(_bash(line, plain), env) == {}, line[:40]
     _w(home / ".claude" / "edit-gates", "~/x.md\n")
     assert _decision(ig.check(_bash(_long(), plain), env))[0] == "deny"
+
+
+# ---- fix 1, R8: a `.git` holder with no list of its own takes no folder list out of force --
+
+def _suite(tmp_path, monkeypatch):
+    """Review 1's layout: in the home folder, `code/suite` holds a folder list naming
+    `CLAUDE.md` and `*/CLAUDE.md`, and `code/suite/tool` is a checkout with no list."""
+    b = _layout(tmp_path, monkeypatch, True)
+    b.code = b.home / "code"
+    b.suite = b.code / "suite"
+    b.flist = _w(b.suite / ".claude" / "edit-gates", "CLAUDE.md\n*/CLAUDE.md\n")
+    _w(b.suite / "CLAUDE.md", "x\n")
+    (b.suite / "tool" / ".git").mkdir(parents=True)
+    _w(b.suite / "tool" / "CLAUDE.md", "x\n")
+    return b
+
+
+def _write(b, p, cwd):
+    return _decision(ig.check(_payload("Write", p, cwd=cwd), b.env))[0] or "allow"
+
+
+def _held(b):
+    for p in (b.suite / "CLAUDE.md", b.suite / "tool" / "CLAUDE.md", b.flist):
+        assert ig.gated(str(p), b.env), p
+        assert _write(b, p, b.suite) == "deny", p
+    assert _decision(ig.check(_bash("echo > .claude/edit-gates", b.suite), b.env))[0] == "deny"
+    held = b.code / ".claude" / "edit-gates"       # the placed holder made governed: refused
+    assert ig.gated(str(held), b.env)
+    assert _write(b, held, b.code) == "deny"
+    assert _decision(ig.check(_bash("echo x > .claude/edit-gates", b.code), b.env))[0] == "deny"
+
+
+@pytest.mark.parametrize("kind", ["empty", "init"])
+def test_r8_a_git_placed_above_a_folder_list_takes_it_out_of_force_nowhere(
+        tmp_path, monkeypatch, kind):
+    b = _suite(tmp_path, monkeypatch)
+    _held(b)
+    if kind == "empty":
+        _w(b.code / ".git", "")
+    else:                                 # what `git init` leaves, no git process run
+        _w(b.code / ".git" / "HEAD", "ref: refs/heads/main\n")
+        (b.code / ".git" / "objects").mkdir()
+        (b.code / ".git" / "refs" / "heads").mkdir(parents=True)
+    _held(b)
+    rows = ig.listing(b.env, str(b.suite / "tool"))
+    assert any(r.startswith(f"{b.flist} (a folder's list") for r in rows), rows
+    assert str(b.flist) in ig._in_force(str(b.suite), b.env)
+    assert ig.count_here(b.env, str(b.suite)) == 2 + 1
+
+
+def test_r8_a_governed_checkouts_inner_folder_holds_no_folder_list(lout):
+    inner = lout.member / "inner"
+    ilist = _w(inner / ".claude" / "edit-gates", "x.md\n")
+    _w(inner / "x.md", "x\n")
+    assert not ig.gated(str(inner / "x.md"), lout.env)
+    assert not ig.gated(str(ilist), lout.env)
+    lin_home = lout.home / "code" / "gov"          # the same inside the home folder
+    (lin_home / ".git").mkdir(parents=True)
+    _w(lin_home / ".claude" / "edit-gates", "none.md\n")
+    glist = _w(lin_home / "inner" / ".claude" / "edit-gates", "x.md\n")
+    assert not ig.gated(str(lin_home / "inner" / "x.md"), lout.env)
+    assert not ig.gated(str(glist), lout.env)
+    assert ig.folder_lists(str(lin_home / "inner" / "x.md"), lout.env, {}) == []
+    wt_inner = lout.home / "code" / "member" / ".claude" / "worktrees" / "n2" / "inner"
+    _w(wt_inner / ".claude" / "edit-gates", "x.md\n")    # a worktree's top, by its spelling
+    assert not ig.gated(str(wt_inner / "x.md"), lout.env)
+
+
+def test_r8_a_checkout_with_no_list_and_a_folder_list_inside_it(lin):
+    tool = lin.home / "code" / "tool"
+    (tool / ".git").mkdir(parents=True)
+    flist = _w(tool / "sub" / ".claude" / "edit-gates", "a.md\n")
+    assert ig.gated(str(tool / "sub" / "a.md"), lin.env)          # R8's cost: it now gates
+    assert ig.gated(str(flist), lin.env)
+    assert not ig.gated(str(tool / "sub" / "b.md"), lin.env)
+    assert not ig.gated(str(tool / "a.md"), lin.env)
+    _w(tool / ".claude" / "edit-gates", "none.md\n")              # governed: none again
+    assert not ig.gated(str(tool / "sub" / "a.md"), lin.env)
+    assert not ig.gated(str(flist), lin.env)
