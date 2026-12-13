@@ -1,2 +1,3 @@
 # name	prefix	commit	tree
 commons	packages/commons	dab7fe4d1760da5a46c1985012abc13497679e23	03f36c710252b2207e293ac9b1e3d3fc6b820728
+runner	packages/agentik_runner	6d65a60326f4e0146b02cdf3c3a4f07ac8393641	1835576442d963944ce4a477678e0d4b8fad461f
