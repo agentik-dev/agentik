@@ -1,9 +1,4 @@
 check: 5 pages, 20 source notes, 0 failures
-bash scripts/test-makefile
-ok component
-ok top
-bash scripts/test-git-env
-ok hook
 mkdocs build --strict
 respeak-check: 2 passed, 9 skipped, 0 blocked, 0 errors; 0 suggestions in 0 files
 gate demo-1: exit 0 in 9 s

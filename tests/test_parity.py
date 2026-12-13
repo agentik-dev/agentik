@@ -100,9 +100,9 @@ class FormatTest(unittest.TestCase):
     def test_site(self):
         self.check("site", [
             "site check old 5/- new 6/-",
-            "site test-makefile old 2/- new 2/-",
-            "site test-git-env old 1/- new 1/-",
-            "site respeak-check old 2/9 new 2/9"])
+            "site respeak-check old 2/9 new 2/9",
+            "site test-makefile old -/- new 2/-",
+            "site test-git-env old -/- new 1/-"])
 
 
 class RuleTest(unittest.TestCase):
@@ -384,6 +384,90 @@ class ReviewOneTest(unittest.TestCase):
                       out)
 
 
+class ReviewTwoTest(unittest.TestCase):
+    """The block of review 2 and its notes: R11 to R13."""
+
+    GATE = ReviewOneTest.GATE
+    setUp = ReviewOneTest.setUp
+    write = ReviewOneTest.write
+    fixture = ReviewOneTest.fixture
+    two = ReviewOneTest.two
+    red_on = ReviewOneTest.red_on
+
+    # R11 (F5): a side's expected runner blocks are its own.
+
+    def test_r11_the_old_site_runs_no_test_scripts_and_reads_ok(self):
+        self.assertNotIn("bash scripts/test-", (FIXTURES / "site-old.log").read_text())
+        code, out, err = run("site", *pair("site"))
+        self.assertEqual((code, out[-1]), (0, "parity site: ok"), out)
+        self.assertIn("site test-makefile old -/- new 2/-", out)
+        self.assertIn("site test-git-env old -/- new 1/-", out)
+
+    def test_r11_the_new_site_still_runs_its_test_scripts(self):
+        lines = (FIXTURES / "site-new.log").read_text().splitlines()
+        at = lines.index("bash scripts/test-git-env")
+        new = self.write(lines[:at] + lines[at + 2:])
+        code, out, _ = run("site", "--old", FIXTURES / "site-old.log", "--new", new)
+        self.assertEqual(code, 2, out)
+        self.assertIn("no test-git-env block of site", out[-1])
+
+    # R12 (N10): a component's check run by itself is its section.
+
+    def test_r12_a_check_run_by_itself_is_its_section_on_either_side(self):
+        code, out, err = run("observer", "--old", FIXTURES / "observer-solo-old.log",
+                             "--new", FIXTURES / "observer-solo-new.log")
+        self.assertEqual(out, ["observer unittest old 7/0 new 9/0", "observer bun old 3/- new 3/-",
+                               "parity observer: ok"], err)
+        self.assertEqual(code, 0)
+
+    def test_r12_the_prefix_is_read_from_components_tsv(self):
+        new = self.fixture("observer-solo", "make -C plugins/observer check", "make -C docs check")
+        code, out, _ = run("observer", "--old", FIXTURES / "observer-old.log", "--new", new)
+        self.assertEqual(code, 2, out)
+        self.assertIn("the check of site alone", out[-1])
+
+    def test_r12_another_component_asked_of_it_is_exit_2(self):
+        for side in ("old", "new"):
+            log = FIXTURES / ("observer-solo-%s.log" % side)
+            args = {"old": FIXTURES / "harness-old.log", "new": FIXTURES / "harness-new.log", side: log}
+            code, out, _ = run("harness", "--old", args["old"], "--new", args["new"])
+            self.assertEqual(code, 2, (side, out))
+            self.assertTrue(out[-1].startswith("parity harness: unread: "), out)
+            self.assertIn("the check of observer alone", out[-1])
+
+    def test_r12_a_check_run_by_itself_is_read_under_r7(self):
+        lines = (FIXTURES / "observer-solo-new.log").read_text().splitlines()[:-1]
+        code, out, _ = run("observer", "--old", FIXTURES / "observer-solo-old.log",
+                           "--new", self.write(lines))
+        self.assertEqual(code, 2, out)
+        self.assertIn("does not end", out[-1])
+
+    # R13 (N7, N11): a check that did not exit 0 is no measure.
+
+    def test_r13_a_nonzero_exit_on_either_side_is_red(self):
+        new = self.fixture("runner", "exit 0 in 9 s", "exit 124 in 9 s")
+        self.red_on("runner", new, "new check exited 124")
+        old = self.write((FIXTURES / "runner-old.log").read_text().replace(
+            "exit 0 in", "exit 2 in").splitlines(), "old.log")
+        code, out, _ = run("runner", "--old", old, "--new", FIXTURES / "runner-new.log")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out[-1], "parity runner: red: old check exited 2")
+
+    def test_r13_a_nonzero_exit_makes_every_component_of_the_log_red(self):
+        lines = self.two().read_text().splitlines()
+        lines[-1] = "gate demo-2: exit 2 in 9 s"
+        log = self.write(lines, "two-red.log")
+        for component in ("commons", "agents"):
+            code, out, _ = run(component, "--old", FIXTURES / ("%s-old.log" % component), "--new", log)
+            self.assertEqual(code, 1, out)
+            self.assertEqual(out[-1], "parity %s: red: new check exited 2" % component)
+
+    def test_r13_a_unittest_block_ending_failed_is_a_failure_whatever_its_clause(self):
+        new = self.fixture("runner", "Ran 6 tests in 0.100s\n\nOK",
+                           "Ran 6 tests in 0.100s\n\nFAILED (unexpected successes=1)")
+        self.red_on("runner", new, "failed new unittest-floor 1")
+
+
 class TableTest(unittest.TestCase):
     """--table reads component, old log and new log per row and counts rows by result."""
 
@@ -434,6 +518,12 @@ class TableTest(unittest.TestCase):
         code, _, err = run("--table", self.table([("runner", "only-one-log")]))
         self.assertEqual(code, 2)
         self.assertIn("row 1", err)
+
+    def test_r14_a_table_with_no_row_is_exit_2(self):
+        for rows in ([], [("# component", "old", "new")]):
+            code, out, err = run("--table", self.table(rows))
+            self.assertEqual(code, 2, (rows, out))
+            self.assertIn("no row", err)
 
 
 if __name__ == "__main__":
