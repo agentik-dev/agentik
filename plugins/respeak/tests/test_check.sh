@@ -406,5 +406,8 @@ check_out "n20: the same from a folder below the project" 'parked behind: "The h
 out="$(cd "$proj" && bash "$CHECK" describe --json)"; rc=$?
 check "ux15: describe --json exits 0" 0 "$rc"
 check_out "ux15: describe --json names tool" '"tool": "respeak-check"' "$out"
+out="$(bash "$CHECK" --help)"; rc=$?
+check "--help exits 0" 0 "$rc"
+check_out "--help prints the header to the exit-code paragraph's end" 'per-file counts do not add up to the files named' "$out"
 
 echo; echo "$pass passed, $fail failed"; [ "$fail" -eq 0 ]
