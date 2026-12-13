@@ -30,16 +30,17 @@ func p1Body(t *testing.T, path string) (string, string) {
 // disable-model-invocation: true, and its body is the pin's byte for byte.
 func TestP1_1_CommandsHidden(t *testing.T) {
 	bodies := map[string]string{ // sha256 of each body at a3c501d; IR1: the not-on-PATH line names the README's go install
-		"doctor": "de95be1ef39110926d22121dd7cec87aa980a1ffad02c517656ba49fd0a9e019", // AK8 R10: its last sentence; RV1 review 1, F2: --plugin-root
-		"gate":   "8ada68533e1b7990d5c447f386415ace8a0a94e473b53b3ff03569532b12487f",
-		"plan":   "d91bcdadc466bf338c734ba5d48a881be2671bc96f54b869c9dff4bfffaac509",
-		"report": "3403cb291e67a5b6a99daf2707f5fc6a8bc27e29dfae673bfe63c6c26af1a570",
-		"resume": "0c10271b792a9069fa7d493608b06fd0810c0f08f2927223846e461fda63c7cf",
-		"status": "e86b3d239c92ed12231b21d2ee873c2663a1f62708b0f93b86624c73a6ae5af3",
+		"doctor":      "de95be1ef39110926d22121dd7cec87aa980a1ffad02c517656ba49fd0a9e019", // AK8 R10: its last sentence; RV1 review 1, F2: --plugin-root
+		"gate":        "8ada68533e1b7990d5c447f386415ace8a0a94e473b53b3ff03569532b12487f",
+		"install-cli": "f512b1ee89d6ee749ffa08ae85837703a0479aa95117eeddf343fc4f090ef6d6", // rl1b-install-conf: the conf's remedy, the plugin's own launcher
+		"plan":        "d91bcdadc466bf338c734ba5d48a881be2671bc96f54b869c9dff4bfffaac509",
+		"report":      "3403cb291e67a5b6a99daf2707f5fc6a8bc27e29dfae673bfe63c6c26af1a570",
+		"resume":      "0c10271b792a9069fa7d493608b06fd0810c0f08f2927223846e461fda63c7cf",
+		"status":      "e86b3d239c92ed12231b21d2ee873c2663a1f62708b0f93b86624c73a6ae5af3",
 	}
 	cmds, _ := filepath.Glob(filepath.Join("..", "..", "plugin", "commands", "*.md"))
 	if len(cmds) != len(bodies) {
-		t.Fatalf("commands = %v, want the six", cmds)
+		t.Fatalf("commands = %v, want the seven", cmds)
 	}
 	for _, c := range cmds {
 		front, body := p1Body(t, c)
