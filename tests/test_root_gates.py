@@ -274,7 +274,8 @@ class RootGatesTest(GatesBase):
                     "plugins/alpha/spec/log.jsonl", "packages/beta/CLAUDE.md",
                     "packages/beta/features/one.feature", "packages/beta/SPEC.md", "CLAUDE.md",
                     "AGENTS.md", "plugins/alpha/AGENTS.md", "scripts/root-gates",
-                    "plugins/alpha/.claude/edit-gates"):
+                    "plugins/alpha/.claude/edit-gates", "components.tsv",
+                    "scripts/importlock.py", "docs/.claude/edit-gates"):
             self.assertTrue(instructionguard_.gated(str(self.repo / rel), env, {}), rel)
         for rel in ("plugins/alpha/README.md", "packages/beta/%s/log.jsonl" % LEDGER,
                     "README.md"):
@@ -586,6 +587,16 @@ class StructuralTest(unittest.TestCase):
 
     def test_the_self_gating_lines(self):
         self.has("", SELF)
+
+    def test_the_six_self_gating_lines_in_order(self):
+        """hq R6: R2's three, then the generator's input components.tsv, the code it imports,
+        scripts/importlock.py, and a component's list one level down (docs)."""
+        six = [".claude/edit-gates", "*/*/.claude/edit-gates", "scripts/root-gates",
+               "components.tsv", "scripts/importlock.py", "*/.claude/edit-gates"]
+        start = self.lines.index("# the repository's top: the self-gating lines")
+        self.assertEqual(self.lines[start + 1:start + 7], six)
+        for line in six:
+            self.assertEqual(self.lines.count(line), 1, line)
 
     def test_instructions_lines_everywhere_file_or_not(self):
         for folder in ("", "plugins/alpha", "packages/beta", "plugins/loose", "plugins/ledgerdir",

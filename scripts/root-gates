@@ -18,9 +18,11 @@ and its own list does not already hold:
   that a component's own list holds, where a file of the component matches it: feature files are
   gated wherever they exist, a test's fixture deeper in the tree not among them.
 
-Before them, at the top: the three self-gating lines (the list itself, each component's list,
-this script), then the top's structural set; after the components, the structural set of each
-folder under plugins/ and packages/ that is no component's (hq R2, the owner's rule 3). For a
+Before them, at the top: the six self-gating lines (the list itself, each component's list, this
+script; then, hq R6, its input components.tsv, the code it imports, scripts/importlock.py, and the
+list of a component one level down, docs), then the top's structural set; after the components,
+the structural set of each folder under plugins/ and packages/ that is no component's (hq R2, the
+owner's rule 3). For a
 component's folder under plugins/ or packages/, or docs, the structural set takes the place of the
 first three items above: CLAUDE.md and AGENTS.md whether or not the file exists, the ledger's
 lines where its file or its folder is an entry, the store's lines with `spec/*` and
@@ -47,9 +49,9 @@ not in the working list verbatim, naming each (hq R3, the owner's rule 2 until t
 `gates write` holds it); an error (no components.tsv, a nested prefix, a refused own line) exits 2
 and writes nothing. A list of 64 KiB or more, which the hook's reader would read the first 64 KiB
 of alone, is refused (hq R12): the generator writes none and exits 2, and --check is red, each
-naming the size and the cap. main is the branch, read as `refs/heads/main`, never the bare word a tag of
-that name would shadow (hq R8): with no such branch, or a list its tree names and git cannot read,
---check exits 2 and says so, but at a repository's first commit, which has no base.
+naming the size and the cap. main is the branch, read as `refs/heads/main`, never the bare word
+a tag of that name would shadow (hq R8): with no such branch, or a list its tree names and git
+cannot read, --check exits 2 and says so, but at a repository's first commit, which has no base.
 """
 
 import fnmatch
@@ -73,7 +75,10 @@ FEATURES = "features/*.feature"
 GLOB = set("*?[")
 UNSPLIT = frozenset("\u2028\u2029\ufeff")   # hq R9, beside every control character
 CAP = 64 * 1024   # hq R12: the hook's reader reads a list's first 64 KiB alone (its LIST_CAP)
-SELF_GATING = [LIST.as_posix(), "*/*/" + LIST.as_posix(), "scripts/root-gates"]
+# R2's three, then (hq R6) the generator's input, the code it imports, and the list of a component
+# one level down (docs)
+SELF_GATING = [LIST.as_posix(), "*/*/" + LIST.as_posix(), "scripts/root-gates", "components.tsv",
+               "scripts/importlock.py", "*/" + LIST.as_posix()]
 INSTRUCTIONS = ["CLAUDE.md", "AGENTS.md"]
 STORE_WIDE = STORE + ["spec/*", FEATURES]
 PARENTS = ("plugins", "packages")   # rule 3: every folder under these
