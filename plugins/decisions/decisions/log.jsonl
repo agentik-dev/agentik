@@ -1,0 +1,21 @@
+{"event":"accept","adr":1,"date":"2026-12-08","digest":"sha256:f461fde4fa541ba2262d5c9298572c40eab4648a22f21114623ba10cbbcfef20","adds":["1.1","1.2"],"retires":[]}
+{"event":"accept","adr":2,"date":"2026-12-08","digest":"sha256:f3e140ad16fa3e4ac755da3647767e89400adf9c3ac1d247c2665fe9997675f4","adds":["2.1","2.2"],"retires":[]}
+{"event":"accept","adr":3,"date":"2026-12-08","digest":"sha256:d4c3138e277d4b816d1a423cc7f57ff5855e775357f9b5877a08d5981c32d3bf","adds":["3.1"],"retires":[]}
+{"event":"accept","adr":4,"date":"2026-12-08","digest":"sha256:c69b4ec40e4e87ad5b48a88f885c6b748cd75c69179cd902b2ee555bc1a2150a","adds":["4.1","4.2"],"retires":[]}
+{"event":"accept","adr":5,"date":"2026-12-09","digest":"sha256:f78baa773a7c70ebcad5d27ce558f2e8b1d878c93b6186b6a374ba2f851c5669","adds":["5.1","5.2","5.3"],"retires":[]}
+{"event":"accept","adr":6,"date":"2026-12-09","digest":"sha256:d8c2afe2450808463c4d697882fb65d144a0fe86ca681d9a3aeca719329e100a","adds":["6.1","6.2","6.3"],"retires":[]}
+{"event":"accept","adr":7,"date":"2026-12-10","digest":"sha256:df2ffe25c8a662505399fd49220f3fbab16fb21298135126d53d398312fb9d4a","adds":["7.1"],"retires":["3.1"]}
+{"event":"accept","adr":8,"date":"2026-12-10","digest":"sha256:26c77668fd0922bc19e0e8195d353a21ea7d070aad15481f2fe6f05a24aea7da","adds":["8.1"],"retires":["1.2"]}
+{"event":"accept","adr":9,"date":"2026-12-10","digest":"sha256:35bf8cc649206d8c056fe7b33fd88648ef932e3be0833da212459521abdd38a9","adds":["9.1"],"retires":["8.1"]}
+{"event":"release","adr":1,"date":"2026-12-11","digest":"sha256:c052f20586b46dd1caef2e1dac69392fa30a4060377b7dbaa1eed799a7426968","status":"accepted","source":"the owner's batch, hq question 122 (abe390b3)"}
+{"event":"release","adr":2,"date":"2026-12-11","digest":"sha256:d36b5f42cde733e26514b01f3f4c1f9aaacd698b849cb2f2638882677a966bf8","status":"accepted","source":"the owner's batch, hq question 122 (abe390b3)"}
+{"event":"release","adr":3,"date":"2026-12-11","digest":"sha256:056402b22fe662f7dd4fd1ea53beb756d1fd69b23f119088e69f712f76f33035","status":"superseded","source":"the owner's batch, hq question 122 (abe390b3)"}
+{"event":"release","adr":4,"date":"2026-12-11","digest":"sha256:c2ce2f127492ebe07af5bf7377e4f9cdd358a95f627add9e37d95772788200a1","status":"accepted","source":"the owner's batch, hq question 122 (abe390b3)"}
+{"event":"release","adr":5,"date":"2026-12-11","digest":"sha256:63cc46595dc365cbbaaab6d8c9705b697699a9d39b5b2bf94193af9cb50e1697","status":"accepted","source":"the owner's batch, hq question 122 (abe390b3)"}
+{"event":"release","adr":6,"date":"2026-12-11","digest":"sha256:ebbc0998fe527fccddd305ec05ebff4828569068a379b2fe5f619315828851ac","status":"accepted","source":"the owner's batch, hq question 122 (abe390b3)"}
+{"event":"release","adr":7,"date":"2026-12-11","digest":"sha256:096b04da5111aa661805927202aa75b87395d3fba58b81a9d399dbb55fda73cf","status":"accepted","source":"the owner's batch, hq question 122 (abe390b3)"}
+{"event":"release","adr":8,"date":"2026-12-11","digest":"sha256:5b7c993b5b05885401272e360e9a6cf084f2c067fd0546856daac9392b8e92d0","status":"superseded","source":"the owner's batch, hq question 122 (abe390b3)"}
+{"event":"release","adr":9,"date":"2026-12-11","digest":"sha256:026059d1ccfb83dd288bd5c9d1dbd376f514141b75e9f91e92e8d5af71cda009","status":"accepted","source":"the owner's batch, hq question 122 (abe390b3)"}
+{"event":"accept","adr":10,"date":"2026-12-11","digest":"sha256:c8f85d0f46d59bbf9d9d44c2b2ce4f0395ebe5687125b9a5a2e10e95882bed2e","adds":[],"retires":[],"supersedes":[2,4]}
+{"event":"accept","adr":11,"date":"2026-12-11","digest":"sha256:c72658364d7c05e2a35813e4e7e3e94168cd15c0129516c3e4242ab32a09a8e6","adds":[],"retires":[],"supersedes":[7]}
+{"event":"accept","adr":12,"date":"2026-12-11","digest":"sha256:4ade706e4476f7a3676a0b9f67ff473f3e2a88991426c4eb0fefba651948c6f3","adds":[],"retires":[],"supersedes":[9]}

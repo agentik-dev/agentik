@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentik-decisions"
+version = "0.53.0"
+description = "Keeps a repo's decisions in one DECISIONS.md: show, find and add entries, ask the owner and record answers, and render them into each CLAUDE.md; the file stays in the repo, the plugin holds no data."
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+agentik-decisions = "decisions.cli:main"
+# The old name, an alias until 2026-12-31 (agentik-r1 section 4.3); r2 removes it.
+decisions = "decisions.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "plugin/lib"}
+packages = ["decisions"]

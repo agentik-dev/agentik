@@ -1,0 +1,9 @@
+{"event":"accept","adr":1,"date":"2026-12-08","digest":"sha256:f461fde4fa541ba2262d5c9298572c40eab4648a22f21114623ba10cbbcfef20","adds":["1.1","1.2"],"retires":[]}
+{"event":"accept","adr":2,"date":"2026-12-08","digest":"sha256:f3e140ad16fa3e4ac755da3647767e89400adf9c3ac1d247c2665fe9997675f4","adds":["2.1","2.2"],"retires":[]}
+{"event":"accept","adr":3,"date":"2026-12-08","digest":"sha256:d4c3138e277d4b816d1a423cc7f57ff5855e775357f9b5877a08d5981c32d3bf","adds":["3.1"],"retires":[]}
+{"event":"accept","adr":4,"date":"2026-12-08","digest":"sha256:c69b4ec40e4e87ad5b48a88f885c6b748cd75c69179cd902b2ee555bc1a2150a","adds":["4.1","4.2"],"retires":[]}
+{"event":"accept","adr":5,"date":"2026-12-09","digest":"sha256:f78baa773a7c70ebcad5d27ce558f2e8b1d878c93b6186b6a374ba2f851c5669","adds":["5.1","5.2","5.3"],"retires":[]}
+{"event":"accept","adr":6,"date":"2026-12-09","digest":"sha256:d8c2afe2450808463c4d697882fb65d144a0fe86ca681d9a3aeca719329e100a","adds":["6.1","6.2","6.3"],"retires":[]}
+{"event":"accept","adr":7,"date":"2026-12-10","digest":"sha256:df2ffe25c8a662505399fd49220f3fbab16fb21298135126d53d398312fb9d4a","adds":["7.1"],"retires":["3.1"]}
+{"event":"accept","adr":8,"date":"2026-12-10","digest":"sha256:26c77668fd0922bc19e0e8195d353a21ea7d070aad15481f2fe6f05a24aea7da","adds":["8.1"],"retires":["1.2"]}
+{"event":"accept","adr":9,"date":"2026-12-10","digest":"sha256:35bf8cc649206d8c056fe7b33fd88648ef932e3be0833da212459521abdd38a9","adds":["9.1"],"retires":["8.1"]}
