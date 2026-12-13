@@ -9,8 +9,12 @@ HAVE_PYENV := $(shell command -v pyenv 2>/dev/null)
 # The browser steps skip, with a line saying so, where node_modules is absent and CI is
 # unset or empty; in CI, or with node_modules present, they run, so a missing install is red.
 node_run = if [ ! -d node_modules ] && [ -z "$$CI" ]; then echo "$@: skipped, node_modules absent (run make npm)"; else node $(1); fi
-RESPEAK := .sources/agentik-respeak/plugin/scripts
-HYGIENE := .sources/agentik-commons/scripts/hygiene
+# respeak and commons are components of the repo this folder sits in: their folders are
+# the prefixes components.tsv, at the git top, names for them.
+TOP := $(shell git rev-parse --show-toplevel)
+prefix_of = $(shell awk -F'\t' '$$1 == "$(1)" { print $$2 }' "$(TOP)/components.tsv")
+RESPEAK := $(TOP)/$(call prefix_of,respeak)/plugin/scripts
+HYGIENE := $(TOP)/$(call prefix_of,commons)/scripts/hygiene
 
 .PHONY: setup venv sources deps npm check structure style hygiene site a11y links shots serve include
 
