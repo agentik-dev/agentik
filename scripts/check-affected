@@ -13,7 +13,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from importlock import components, git, lock_fault, read_lock, top, tree_at  # noqa: E402
+from importlock import (components, git, lock_fault, read_depends, read_lock,  # noqa: E402
+                        top, tree_at)
 
 
 def owner(path, comps):
@@ -26,25 +27,62 @@ def owner(path, comps):
     return best[0] if best else None
 
 
-def affected(root, base):
+# Root paths that decide what runs: a change to one selects every component.
+DECIDING_FILES = ("Makefile", "components.tsv", "depends.tsv")
+DECIDING_DIRS = ("scripts/", "tests/")
+EXEMPT = "exempt: its tree is the lock's"
+
+
+def decides(path):
+    """Whether a root path decides what runs."""
+    return path in DECIDING_FILES or path.startswith(DECIDING_DIRS)
+
+
+def changed_paths(root, base):
+    """The paths changed from base to HEAD."""
+    _, out = git(root, "diff", "--name-only", "--no-renames", "-z", base, "HEAD")
+    return sorted(p for p in out.split("\0") if p)
+
+
+def exempt(root, prefix, row):
+    """Whether a selected component is spared its check: its lock row is sound and its tree at
+    HEAD is the lock's. The one place the exemption is decided; --no-exempt bypasses it."""
+    return lock_fault(root, prefix, row) is None and tree_at(root, "HEAD", prefix) == row[2]
+
+
+def affected(root, base, use_exempt=True):
+    """Every component with why it runs or not, in components.tsv order, and whether a path
+    outside every prefix changed: ([(name, prefix, why, selected)], at_root)."""
     comps = components(root)
+    table = read_depends(root, comps)
     lock = read_lock(root)
-    _, names = git(root, "diff", "--name-only", "--no-renames", base, "HEAD")
-    touched, at_root = set(), False
-    for path in names.splitlines():
+    why, at_root, deciding = {}, False, None
+    for path in changed_paths(root, base):
         name = owner(path, comps)
         if name is None:
             at_root = True
+            if deciding is None and decides(path):
+                deciding = path
         else:
-            touched.add(name)
+            why[name] = "changed"
+    queue = [n for n, _p, _f in comps if n in why]
+    while queue:
+        done = queue.pop(0)
+        for name, _prefix, _folder in comps:
+            if name not in why and done in table[name]:
+                why[name] = "depends on " + done
+                queue.append(name)
     result = []
     for name, prefix, _folder in comps:
-        if name not in touched:
-            continue
-        row = lock.get(name)
-        if lock_fault(root, prefix, row) is None and tree_at(root, "HEAD", prefix) == row[2]:
-            continue
-        result.append((name, prefix))
+        reason = why.get(name)
+        if reason is None and deciding is not None:
+            reason = "root: " + deciding
+        if reason is None:
+            result.append((name, prefix, "unchanged", False))
+        elif use_exempt and exempt(root, prefix, lock.get(name)):
+            result.append((name, prefix, EXEMPT, False))
+        else:
+            result.append((name, prefix, reason, True))
     return result, at_root
 
 
@@ -63,20 +101,29 @@ def main(argv):
     p = argparse.ArgumentParser(prog="check-affected", description=__doc__.split("\n\n")[0])
     p.add_argument("--base", help="the range's base (default: the merge base with main)")
     p.add_argument("--run", action="store_true", help="run each printed component's check")
+    p.add_argument("--why", action="store_true",
+                   help="print one line per component: why its check runs or does not")
+    p.add_argument("--no-exempt", action="store_true",
+                   help="print and run every selected component, its tree the lock's or not")
     args = p.parse_args(argv)
     root = top()
     try:
         base = args.base or default_base(root)
-        result, at_root = affected(root, base)
+        result, at_root = affected(root, base, use_exempt=not args.no_exempt)
     except (RuntimeError, ValueError) as e:
         print("check-affected: %s" % e, file=sys.stderr)
         return 2
-    for name, _prefix in result:
-        print(name, flush=True)
-    if at_root:
-        print("root", flush=True)
+    selected = [(name, prefix) for name, prefix, _why, sel in result if sel]
+    if args.why:
+        for name, _prefix, why, _sel in result:
+            print("%s %s" % (name, why), flush=True)
+    else:
+        for name, _prefix in selected:
+            print(name, flush=True)
+        if at_root:
+            print("root", flush=True)
     if args.run:
-        for name, prefix in result:
+        for name, prefix in selected:
             code = subprocess.run(["make", "-C", str(root / prefix), "check"]).returncode
             if code != 0:
                 print("check-affected: %s's check exited %d" % (name, code), file=sys.stderr)
