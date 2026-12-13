@@ -14,8 +14,10 @@ The rule, summed over the component's runner blocks: the new log passes at least
 as the old, skips no more, no block of either side holds a failure (a failed or errored test, a
 lint's error hit, a site's failure, a blocked or errored respeak-check), and its section of the
 component holds no zero-target line the old log's does not hold too. A zero-target line both
-sides hold is printed and counted on the result line, not red. Exit 0 when every row is ok, 1
-when one is red, 2 on usage or a side with no log, and 2 on an unread log: one that cannot be
+sides hold is printed and counted on the result line, not red. A check that did not exit 0 is
+no measure: a gate end line with a non-zero exit makes the row red, `<side> check exited <n>`,
+for every component read from the log; a unittest block that ends `FAILED` is a failure whatever
+its clause names. Exit 0 when every row is ok, 1 when one is red, 2 on usage or a side with no log, and 2 on an unread log: one that cannot be
 read, one in which the component's patterns find no summary line, one that lacks a runner block
 the component's reader expects on its side or the old log holds, a unittest block with no end,
 and a log that does not end (no gate end line closes the section). The highest code wins.
@@ -50,7 +52,7 @@ NAMES = ("commons", "runner", "session", "relay", "decisions", "spec", "agents",
 
 CHECK_AFFECTED = re.compile(r"(^|\s)scripts/check-affected --run$")
 ROOT_MARK = re.compile(r"(^|\s)scripts/import --verify$")
-GATE_END = re.compile(r"^gate \S+: exit \d+ in \d+ s$")
+GATE_END = re.compile(r"^gate \S+: exit (\d+) in \d+ s$")
 SOLO = re.compile(r"^gate \S+: .*\smake (?:-C (\S+) check|check-([\w-]+))$")
 COMPONENTS = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
                           "components.tsv")
@@ -102,13 +104,17 @@ def counts(text):
     return out
 
 
-def ut_passed(ran, clause):
+def ut_passed(ran, word, clause):
     """(passed, skipped, failed) of a unittest summary: passed is ran less skipped, expected
-    failures, failures and errors; failed is failures and errors."""
+    failures and failed; failed is failures and errors, and where the summary's word is FAILED
+    its unexpected successes too, and at least 1 whatever its clause names (R13)."""
     c = counts(clause)
     skipped = c.get("skipped", 0)
     failed = c.get("failures", 0) + c.get("errors", 0)
-    return ran - skipped - c.get("expected failures", 0) - failed, skipped, failed
+    if word == "FAILED":
+        failed += c.get("unexpected successes", 0)
+    passed = ran - skipped - c.get("expected failures", 0) - failed
+    return passed, skipped, max(failed, 1) if word == "FAILED" else failed
 
 
 # Each component: headers, in order, as (pattern, tag function); a header sets the tag that
@@ -305,7 +311,7 @@ def blocks(lines, start, end, name):
                 for nxt in lines[i + 1:end]:
                     e = UT_END.match(nxt)
                     if e:
-                        add("unittest", *ut_passed(int(m.group(1)), e.group(2)))
+                        add("unittest", *ut_passed(int(m.group(1)), e.group(1), e.group(2)))
                         break
                     if UT_RAN.match(nxt):
                         e = None
@@ -344,12 +350,8 @@ def blocks(lines, start, end, name):
         if "spec" in kinds:
             m = SPEC.match(line)
             if m:
-                c = counts(m.group(6))
-                skipped = c.get("skipped", 0)
-                failed = c.get("failures", 0) + c.get("errors", 0)
-                out.append(("test-suite-" + py_tag(m.group(1)),
-                            int(m.group(2)) - skipped - failed - c.get("expected failures", 0),
-                            skipped, failed))
+                out.append(("test-suite-" + py_tag(m.group(1)),)
+                           + ut_passed(int(m.group(2)), m.group(5), m.group(6)))
                 continue
         if "shell" in kinds:
             m = SHELL.match(line)
@@ -388,8 +390,9 @@ def blocks(lines, start, end, name):
 
 
 def read(path, name, side):
-    """(runner sums in log order, zero-target lines of the section) of one log. A runner's sum
-    is [passed, skipped or None, failed]; a zero-target line is (line number, text)."""
+    """(runner sums in log order, zero-target lines of the section, the check's exit) of one
+    log. A runner's sum is [passed, skipped or None, failed]; a zero-target line is (line
+    number, text); the exit is the last gate end line's."""
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             lines = fh.read().splitlines()
@@ -418,7 +421,8 @@ def read(path, name, side):
         raise Unread("%s: %s" % (path, ", ".join(why)))
     zero = [(i + 1, lines[i].strip()) for i in range(start, end)
             if any(p.search(lines[i]) for p in ZERO_TARGET)]
-    return sums, zero
+    ends = [m for m in (GATE_END.match(l) for l in lines) if m]
+    return sums, zero, int(ends[-1].group(1)) if ends else 0
 
 
 def same(text):
@@ -456,6 +460,8 @@ def compare(name, old, new):
     if missing:
         print("parity %s: unmeasured: no %s log" % (name, " or ".join(missing)))
         return "unmeasured"
+    why += ["%s check exited %d" % (side, sides[side][2]) for side in ("old", "new")
+            if sides[side][2]]
     for side, d in (("old", o), ("new", n)):
         why += ["failed %s %s %d" % (side, r, s[2]) for r, s in d.items() if s[2]]
     op, nps = sum(s[0] for s in o.values()), sum(s[0] for s in n.values())
