@@ -26,7 +26,10 @@ writes one, are denied in every permission mode and every run, with one reason t
 model to the instruct skill. The gate never asks: the `auto` mode approved a hook's ask with no
 dialog (the owner's test of 2026-11-12). The lane writes a gated file with `gates write`, which
 (eg1 R4) refuses a list longer than the cap, tests its draft with no list's overflow counted,
-and so repairs a list past the cap.
+and so repairs a list past the cap; on a list file (eg2) it refuses a line outside the lists'
+grammar, a control character, a draft not UTF-8 and a list file that is a symbolic link, and
+writes a draft that drops or edits a pattern only on a code typed at a terminal
+(`gatesconfirm`).
 
 R3, g3: a Bash line holding no write word costs one regex search and opens no file. Otherwise
 `shlex` splits it into simple commands, in the reader both readings live in since g7
@@ -431,6 +434,41 @@ def _folder_list_of(path: str, env) -> str | None:
             if d is not None:
                 return d
     return None
+
+
+FORCE_WALL = 10.0                         # eg2 R16: seconds for the walk below a top
+
+
+def lists_out_of_force(t: str, env) -> tuple:
+    """eg2 R16: where `t` is the list of a top (a folder holding a `.git` entry, or a worktree's
+    top) and does not exist yet, the folder lists at or below that top that are in force now
+    and that its first write takes out of force (eg1 R8): ([(list path, its bytes)], None), or
+    (the lists read so far, why) where the walk or a read failed or ran past `FORCE_WALL`."""
+    if os.path.lexists(t):
+        return [], None
+    top = None
+    for p in dict.fromkeys((t, os.path.realpath(t))):
+        fold = _case_blind(p)
+        up, d = os.path.dirname(p), os.path.dirname(os.path.dirname(p))
+        if (_same(os.path.basename(p), LIST, fold) and _same(os.path.basename(up), ".claude", fold)
+                and (_worktree_top(d, fold) or os.path.lexists(os.path.join(d, ".git")))):
+            top = os.path.dirname(os.path.dirname(t))
+            break
+    if top is None or not _in_home(top, _homes(env), _case_blind(top)):
+        return [], None                   # folder lists are in force inside the home alone
+    found, end = [], time.monotonic() + FORCE_WALL
+    for root, _dirs, _files in os.walk(top):
+        if time.monotonic() > end:
+            return found, f"the folders below {top} could not all be read in {FORCE_WALL:.0f} s"
+        lf = os.path.join(root, ".claude", LIST)
+        if root == top or not os.path.lexists(lf) or _folder_list_of(lf, env) is None:
+            continue
+        try:
+            with open(lf, "rb") as f:
+                found.append((lf, f.read()))
+        except OSError as e:
+            return found, f"{lf} cannot be read ({e.strerror or e})"
+    return found, None
 
 
 def _gated_form(p: str, env, cache: dict, fold: bool, over: bool = True):
@@ -1341,9 +1379,117 @@ def _is_list(t: str, env) -> bool:
     return False
 
 
-def gates_write(file: str, draft: str, expect, env, cwd: str, out, err) -> int:
-    """Preview (no `expect`): the diff, the byte change and the hash, nothing written. With
-    `expect`: the draft written atomically, the file's mode kept, when nothing changed since."""
+_CONTROL = re.compile("[\x00-\x09\x0b-\x1f\x7f\x85\u2028\u2029\ufeff]")   # eg2 R6, R11
+
+
+def _placed(t: str, env) -> bool:
+    """eg2 R10: True where `t` is a checkout's or a folder's list by its place (`<top>/.claude/
+    edit-gates` of a top, or a folder's list), by its spelling or its real path, whatever the
+    caller's `CLAUDE_CONFIG_DIR` says."""
+    if _folder_list_of(t, env) is not None:
+        return True
+    for p in dict.fromkeys((t, os.path.realpath(t))):
+        fold = _case_blind(p)
+        up = os.path.dirname(p)
+        d = os.path.dirname(up)
+        if (_same(os.path.basename(p), LIST, fold) and _same(os.path.basename(up), ".claude", fold)
+                and (_worktree_top(d, fold) or os.path.lexists(os.path.join(d, ".git")))):
+            return True
+    return False
+
+
+def _list_kind(t: str, env) -> str | None:
+    """eg2 R1, R10: "user" for a list that is the user's alone, "relative" for a checkout's or a
+    folder's (by its place, first), None for a file that is no list."""
+    if not _is_list(t, env):
+        return None
+    if _placed(t, env):
+        return "relative"
+    fold = _case_blind(t)
+    ud = user_dir(env)
+    users = {os.path.join(u, LIST) for u in (os.path.abspath(ud), os.path.realpath(ud))}
+    if any(_same(p, u, fold) for p in {t, os.path.realpath(t)} for u in users):
+        return "user"
+    return "relative"
+
+
+def _linked_part(t: str) -> str | None:
+    """eg2 R1, R8: the first part of the list file `t`, from the file up, that is a symbolic
+    link: the file, its `.claude` folder, and every folder between them and the nearest top
+    above (a folder holding a `.git` entry, or a worktree's top), or None."""
+    d = os.path.dirname(os.path.dirname(t))
+    tops = _walk(d, {}, False)
+    stop, p = (tops[0] if tops else d), t
+    while True:
+        if os.path.islink(p):
+            return p
+        up = os.path.dirname(p)
+        if up == stop or up == p:
+            return None
+        p = up
+
+
+def _refused_line(s: str, user: bool) -> str | None:
+    """eg2 R1: why the stripped active line `s` is refused in a list, or None."""
+    parts = s.split("/")
+    if s.startswith("!"):
+        return "a negation (`!`) is no line of a list"
+    if ".." in parts:
+        return "a `..` part"
+    if user:                              # eg2 R11: what `_user_raw` reads, alone
+        if s.startswith("/") or s.startswith("~/"):
+            return None
+        return "neither absolute nor under `~/`, so it matches nothing in the user's list"
+    if s.startswith("/"):
+        return "an absolute path; a line is relative to the list's folder"
+    if s.startswith("~"):
+        return "a home path; a line is relative to the list's folder"
+    if s.startswith("./"):
+        return "a leading `./`"
+    if "" in parts:
+        return "an empty part"
+    if "." in parts:
+        return "a `.` part"
+    return None
+
+
+def _grammar(raw: bytes, user: bool) -> list:
+    """eg2 R1, R6, R11: each refused line of a list draft, named, judged on every line; [] where
+    the draft holds to the grammar. The user's list holds absolute and `~/` lines alone."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        return [f"the draft is not UTF-8 (byte {e.start} cannot be read)"]
+    bad = []
+    for n, line in enumerate(text.split("\n"), 1):
+        c = _CONTROL.search(line)
+        if c:
+            shown = line.encode("unicode_escape").decode("ascii")
+            bad.append(f"line {n} `{shown}`: a control character (U+{ord(c.group()):04X})")
+            continue
+        s = line.strip()
+        if s and not s.startswith("#"):
+            why = _refused_line(s, user)
+            if why:
+                bad.append(f"line {n} `{s}`: {why}")
+    return bad
+
+
+def _read_target(real: str):
+    try:
+        with open(real, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
+def gates_write(file: str, draft: str, expect, env, cwd: str, out, err, ancestors=None,
+                tty=None) -> int:
+    """Preview (no `expect`): the diff, the byte change and the hash, nothing written; for a
+    list, each pattern the draft removes and whether the write asks. With `expect`: the draft
+    written atomically, the file's mode kept, when nothing changed since. eg2: a list draft
+    holds to R1's grammar, and one that removes or changes a pattern is written only on a code
+    typed at the terminal (`gatesconfirm`); `ancestors` and `tty` stand in for the lookups."""
     import difflib
     import tempfile
     t = os.path.normpath(os.path.join(cwd, _tilde(file, env) or file))
@@ -1361,24 +1507,34 @@ def gates_write(file: str, draft: str, expect, env, cwd: str, out, err) -> int:
     except OSError as e:
         err.write(f"{say}the draft cannot be read ({e.strerror}); nothing written\n")
         return 1
-    if len(new) > LIST_CAP and _is_list(t, env):      # eg1 R4: a list fits under the cap
+    kind = _list_kind(t, env)
+    linked = _linked_part(t) if kind is not None else None
+    if linked is not None:                # eg2 R1, R8: never through a link
+        how = "is" if linked == t else f"is reached through ({linked})"
+        err.write(f"{say}the list file {t} {how} a symbolic link; a list is written in place, "
+                  "never through a link; nothing written\n")
+        return 1
+    if kind is not None and not os.path.isdir(os.path.dirname(t)):     # eg2 R13
+        err.write(f"{say}the folder {os.path.dirname(t)} does not exist; make the folder, then "
+                  "write the list; nothing written\n")
+        return 1
+    if len(new) > LIST_CAP and kind is not None:      # eg1 R4: a list fits under the cap
         err.write(f"{say}the draft is {len(new)} B, past the lists' cap of {LIST_CAP} B: a list "
                   f"longer than that gates every file under its folder; nothing written\n")
         return 1
-    d_list = _folder_list_of(t, env)
-    if d_list is not None and not os.path.lexists(os.path.join(d_list, ".git")):
-        for s in _lines_of(new[:LIST_CAP]):       # g4 R4: a folder list's refused line
-            if _relative(s) is None:
-                err.write(f"{say}the draft's line `{s}` would match nothing in a folder's list "
-                          "(a line starting with `/` or `~`, or holding `..`); nothing "
-                          "written\n")
-                return 1
+    if kind is not None:
+        bad = _grammar(new, kind == "user")
+        if bad:
+            err.write(f"{say}the draft of the list {t} holds lines a list may not hold:\n"
+                      + "".join(f"  the draft's {b}\n" for b in bad)
+                      + "a list holds blank lines, `#` comments and "
+                      + ("absolute or `~/` paths and globs" if kind == "user" else
+                         "normalized paths and globs relative to its folder")
+                      + "; nothing written\n")
+            return 1                      # eg2 R7: the preview too, on every list
     real = os.path.realpath(t)
     try:
-        with open(real, "rb") as f:
-            old = f.read()
-    except FileNotFoundError:
-        old = None
+        old = _read_target(real)
     except OSError as e:
         err.write(f"{say}{t} cannot be read ({e.strerror}); nothing written\n")
         return 1
@@ -1396,12 +1552,18 @@ def gates_write(file: str, draft: str, expect, env, cwd: str, out, err) -> int:
             return 1
     h = lane_hash(old, new)
     was = len(old or b"")
+    gone = None
+    if kind is not None:                  # eg2 R2, R6: what the draft removes, HEAD's included
+        from . import gatesconfirm
+        gone = gatesconfirm.removed(t, old, new, env)
     if expect is None:
         out.writelines(difflib.unified_diff(old_text.splitlines(keepends=True),
                                             new_text.splitlines(keepends=True), t,
                                             t + " (draft)"))
         out.write(f"bytes: {was} -> {len(new)} ({len(new) - was:+d})\n")
         out.write(f"hash: {h}\n")
+        if gone is not None:
+            out.writelines(gatesconfirm.preview_lines(*gone))
         out.write(f"on the owner's yes: agentik session gates write {shlex.quote(t)} --from "
                   f"{shlex.quote(d)} --expect {h}\n")
         return 0
@@ -1409,6 +1571,20 @@ def gates_write(file: str, draft: str, expect, env, cwd: str, out, err) -> int:
         err.write(f"{say}the file or the draft changed since the preview (now {h}, expected "
                   f"{expect}); preview again; nothing written\n")
         return 1
+    if gone is not None and (gone[0] or gone[1] is not None):
+        if not gatesconfirm.confirm(t, gone[0], gone[1], env, err, say, ancestors, tty):
+            return 1
+        try:                              # eg2 R5 (a): read both again after the answer
+            old2 = _read_target(real)
+            with open(d, "rb") as f:
+                new2 = f.read()
+        except OSError:
+            old2, new2 = b"", None
+        if (new2 is None or lane_hash(old2, new2) != expect
+                or gatesconfirm.removed(t, old2, new2, env) != gone):
+            err.write(f"{say}the file or the draft changed while the code was asked; preview "
+                      "again; nothing written\n")
+            return 1
     mode = (os.stat(real).st_mode & 0o7777) if old is not None else 0o644
     fd, tmp = tempfile.mkstemp(prefix=".gates-", dir=os.path.dirname(real))
     try:

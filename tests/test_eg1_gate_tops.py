@@ -280,13 +280,24 @@ def test_r4_b5_the_lane_refuses_a_list_draft_past_the_cap(lout):
 
 
 def test_r4_b5_the_lane_repairs_a_list_past_the_cap(lout):
+    """eg2 R6: the draft drops the overflowed list's `late.md`, so the preview names it and
+    the write goes through only on the code typed at the terminal."""
+    from test_eg2_gates_write import FakeTty, _no_tty
     lout.mlist.write_text(_big(LISTED))
     draft = _w(lout.member / "draft.txt", LISTED)
     assert ig.gated(str(draft), lout.env)
     rc, out, err = _lane(lout, lout.mlist, draft)
     assert rc == 0, err
-    rc, out, err = _lane(lout, lout.mlist, draft, _expect(out))
-    assert rc == 0, err
+    assert "removes: late.md\n" in out, out
+    errs = io.StringIO()
+    rc = ig.gates_write(str(lout.mlist), str(draft), _expect(out), lout.env, str(lout.tmp),
+                        io.StringIO(), errs, ancestors=lambda: [], tty=_no_tty)
+    assert rc == 1 and "`late.md`" in errs.getvalue(), errs.getvalue()
+    assert lout.mlist.read_text() == _big(LISTED)
+    errs = io.StringIO()
+    rc = ig.gates_write(str(lout.mlist), str(draft), _expect(out), lout.env, str(lout.tmp),
+                        io.StringIO(), errs, ancestors=lambda: [], tty=FakeTty())
+    assert rc == 0, errs.getvalue()
     assert lout.mlist.read_text() == LISTED
     assert not ig.gated(str(lout.member / "src" / "x.py"), lout.env)
 
@@ -306,7 +317,13 @@ def test_r4_b5_the_users_list_past_the_cap_is_repaired_from_a_draft_in_the_home(
     draft = _w(lin.home / "draft.txt", "~/.claude/settings.json\n")
     rc, out, err = _lane(lin, ulist, draft)
     assert rc == 0, err
-    assert _lane(lin, ulist, draft, _expect(out))[0] == 0
+    assert "removes: late.md\n" in out, out       # eg2 R6: the write takes the code
+    from test_eg2_gates_write import FakeTty, _no_tty
+    assert ig.gates_write(str(ulist), str(draft), _expect(out), lin.env, str(lin.tmp),
+                          io.StringIO(), io.StringIO(), ancestors=lambda: [], tty=_no_tty) == 1
+    rc = ig.gates_write(str(ulist), str(draft), _expect(out), lin.env, str(lin.tmp),
+                        io.StringIO(), io.StringIO(), ancestors=lambda: [], tty=FakeTty())
+    assert rc == 0
     assert not ig.gated(str(lin.home / "a.md"), lin.env)
 
 
