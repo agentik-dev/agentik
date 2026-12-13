@@ -136,6 +136,18 @@ class RootGatesTest(unittest.TestCase):
         self.commit_all()
         self.assertEqual(self.run_gates("--check").returncode, 0)
 
+    def test_check_on_a_list_that_is_not_utf8_says_not_current(self):
+        """A committed or working list holding a byte that is not UTF-8 is not current: exit 1
+        with the line, never a traceback (review 2's N4)."""
+        self.assertEqual(self.run_gates().returncode, 0)
+        root = self.repo / ".claude" / "edit-gates"
+        root.write_bytes(root.read_bytes() + b"caf\xe9\n")
+        self.commit_all()
+        out = self.run_gates("--check")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("is not current", out.stdout)
+        self.assertNotIn("Traceback", out.stderr)
+
     def test_feature_files_are_gated_with_no_list_naming_them(self):
         """A component holding features/*.feature gets that line though no own list names one;
         a feature file elsewhere in it (a test's fixture) stays writable."""

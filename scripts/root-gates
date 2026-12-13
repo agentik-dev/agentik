@@ -119,7 +119,7 @@ def committed(root):
     """The list's text as HEAD holds it, or None where HEAD or the file is absent."""
     out = subprocess.run(["git", "cat-file", "blob", "HEAD:" + LIST.as_posix()], cwd=str(root),
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    return out.stdout.decode("utf-8") if out.returncode == 0 else None
+    return out.stdout.decode("utf-8", "surrogateescape") if out.returncode == 0 else None
 
 
 def render(root):
@@ -154,7 +154,9 @@ def main(argv):
         return 2
     path = root / LIST
     if check:
-        current = path.read_text(encoding="utf-8") if path.is_file() else None
+        # bytes that are not UTF-8 make a list that is not current, never a traceback
+        current = (path.read_bytes().decode("utf-8", "surrogateescape") if path.is_file()
+                   else None)
         if current != text or committed(root) != text:
             print("root-gates: %s is not current: run scripts/root-gates and commit it" % LIST)
             return 1
