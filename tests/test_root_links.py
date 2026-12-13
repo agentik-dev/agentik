@@ -269,9 +269,18 @@ class IndexDiskAgreementTest(GatesBase):
             (self.repo / "plugins/alpha/scripts/run.sh").write_text("echo\n")
             git(self.repo, "add", "--", "plugins/alpha/scripts/run.sh")
             self.index_link("plugins/alpha/scripts/record", "run.sh", disk="run.sh")
-            self.index_link("tools/readme-link", "../plugins/alpha/CLAUDE.md",
-                            disk="../plugins/alpha/CLAUDE.md")
+            # hq R37: at tools/readme-link, which `*/*/.claude/edit-gates` reaches, it is now
+            # refused (the next test); one part deeper no line reaches it
+            self.index_link("tools/a/readme-link", "../../plugins/alpha/CLAUDE.md",
+                            disk="../../plugins/alpha/CLAUDE.md")
         self.assert_accepted_in_all_four(change)
+
+    def test_a_link_to_a_file_a_glob_part_reaches_is_refused(self):
+        """hq R37: `tools/readme-link`, a link to a tracked file that `*/*/.claude/edit-gates`
+        reaches by its two `*` parts, accepted before R37 and refused now, its target unread."""
+        self.assert_refused_in_all_four(
+            lambda: self.index_link("tools/readme-link", "../plugins/alpha/CLAUDE.md",
+                                    disk="../plugins/alpha/CLAUDE.md"), "tools/readme-link")
 
     def test_a_prefix_beside_the_ledger_folder_no_glob_line_reaches_is_accepted(self):
         """`plugins/alpha/dec` beside `plugins/alpha/decisions`: `dec` is no part of a line."""
