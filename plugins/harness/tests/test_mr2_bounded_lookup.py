@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from agentik_harness.yaml_lite import find_ledger_top
 
@@ -255,6 +256,28 @@ class BoundedLookupTest(unittest.TestCase):
         os.rename(mp, target)
         os.symlink(target, mp)
         self.assertEqual(find_ledger_top(self.path("plugins", "a")), self.r)
+
+    def test_containment_reads_each_identity_once_from_a_deep_start(self):
+        # Row mr3e-converge R6 (review 4 of this row, N3): the parents' identities are held in
+        # a set, as decisions holds them, so the stat calls grow with the start's depth plus
+        # the candidates, never with their product.
+        depth = 60
+        start = self.path("plugins", "a", "plugin", *["d%d" % i for i in range(depth)])
+        os.makedirs(start)
+        top = self.r
+        calls = []
+        real_stat = os.stat
+
+        def counted(path, *args, **kwargs):
+            calls.append(path)
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch("os.stat", counted):
+            answer = find_ledger_top(start, top=top)
+        self.assertEqual(answer, self.path("plugins", "a"))
+        parents = depth + 4  # the start, its parents up to and including the top
+        candidates = 6  # the top, plugins, plugins/a, plugins/a/plugin, plugins/b, plugins/b/plugin
+        self.assertLessEqual(len(calls), parents + candidates + 4, len(calls))
 
     def test_the_marks_are_compared_exactly(self):
         a = self.path("plugins", "a")
