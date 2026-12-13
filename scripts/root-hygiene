@@ -51,7 +51,10 @@ replacement off, GIT_NO_REPLACE_OBJECTS=1 in the environment (commons' scanner i
 --no-replace-objects, so no replace ref changes what is read (hq R14). The nine repository and
 object override variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY,
 GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_REPLACE_REF_BASE, GIT_SHALLOW_FILE, GIT_COMMON_DIR,
-GIT_NAMESPACE) are taken out of the environment at start, before any git call (hq R18, R25).
+GIT_NAMESPACE) are taken out of the environment at start, before any git call (hq R18, R25),
+with GIT_ATTR_SOURCE, GIT_CONFIG and every GIT_CONFIG_* variable; then GIT_CONFIG_NOSYSTEM=1 and
+GIT_CONFIG_GLOBAL=/dev/null are set, so no config or attribute source outside the repository
+changes what is read (hq R29).
 
 Git attributes cannot change what a list's file holds (hq R21): in the tree, each tracked
 `.gitattributes` at any depth, and in a range, each one a commit changes, is red where a rule
@@ -115,6 +118,21 @@ GATE_GROUP = "edit-gates"
 OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
              "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
              "GIT_COMMON_DIR", "GIT_NAMESPACE")
+# hq R29: the attribute source and every GIT_CONFIG* variable go too (config named in the
+# environment, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT with its keys and values), then no system
+# and no global config file is read, for every git call, the scanner's included
+DROPPED = ("GIT_ATTR_SOURCE", "GIT_CONFIG")
+CONFIG_SET = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+
+
+def scrub(env):
+    """hq R18, R25, R29: env without the override, attribute-source and config variables, with
+    no system and no global config; changed in place."""
+    for name in list(env):
+        if name in OVERRIDES or name in DROPPED or name.startswith("GIT_CONFIG_"):
+            del env[name]
+    env.update(CONFIG_SET)
+    return env
 ATTRIBUTES = ".gitattributes"
 # hq R21: the attributes that change the bytes a checkout writes, or what git shows of a file
 ATTR_REFUSED = ("working-tree-encoding", "filter", "diff", "ident")
@@ -760,8 +778,7 @@ def main(argv):
             return usage()
     # a path is git's bytes: one that is not UTF-8 prints as git holds it, never a traceback
     sys.stdout.reconfigure(errors="surrogateescape")
-    for name in OVERRIDES:   # hq R18, R25: before any git call, the scanner's included
-        os.environ.pop(name, None)
+    scrub(os.environ)   # hq R18, R25, R29: before any git call, the scanner's included
     gates().isolate()   # hq R14: replacement off for every git call, the scanner's too
     try:
         root = top()

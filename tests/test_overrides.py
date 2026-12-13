@@ -7,8 +7,13 @@ or ref of it, leaves what is read on the first, and a logging git sees none of t
 import subprocess
 import unittest
 
+import os
+import shutil
+from pathlib import Path
+
 from test_import import AFFECTED, ENV, IMPORT, PY, ROOT, Base, commit, git
-from test_root_gates import OVERRIDES, logged_overrides
+from test_root_gates import GATES, OVERRIDES, logged_overrides
+from test_root_hygiene import LIST, ROOT_HYGIENE
 
 LOCKLIB = ("import sys; sys.path.insert(0, sys.argv[1]); import importlock as l; "
            "root = l.top(); print(root, l.main_checkout(root)); "
@@ -64,6 +69,78 @@ class OverrideScriptsTest(Base):
         self.assertTrue(calls)
         for seen in calls:
             self.assertEqual(seen & set(OVERRIDES), set(), seen)
+
+
+class ConfigVariablesTest(Base):
+    """hq R29: GIT_ATTR_SOURCE and every GIT_CONFIG* variable are out of every git call of the
+    five scripts, and each call runs with GIT_CONFIG_NOSYSTEM=1 and GIT_CONFIG_GLOBAL=/dev/null:
+    a config the environment names (core.attributesFile naming an attributes file outside the
+    tree that sets text and eol on the list) and an attribute source change nothing read."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.imp().returncode, 0)
+        commit(self.mono, {LIST: "# the list\n%s\n" % LIST}, "a list")
+        git(self.mono, "checkout", "-q", "-b", "side")
+        commit(self.mono, {"notes.md": "a note\n"}, "a root change")
+        outside = self.tmp / "outside-attributes"
+        outside.write_text("%s text eol=crlf\n* filter=sneak\n" % LIST)
+        gitconfig = self.tmp / "outside-gitconfig"
+        gitconfig.write_text("[core]\n\tattributesFile = %s\n" % outside)
+        source = self.tmp / "attr-source"
+        git(self.tmp, "clone", "-q", "file://" + str(self.mono), str(source))
+        commit(source, {".gitattributes": "%s text ident\n" % LIST}, "attributes")
+        git(self.mono, "fetch", "-q", "file://" + str(source), "HEAD:refs/attr/source")
+        self.values = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.attributesFile",
+                       "GIT_CONFIG_VALUE_0": str(outside),
+                       "GIT_CONFIG_PARAMETERS": "'core.attributesfile'='%s'" % outside,
+                       "GIT_ATTR_SOURCE": "refs/attr/source",
+                       "GIT_CONFIG_GLOBAL": str(gitconfig), "GIT_CONFIG_NOSYSTEM": "0"}
+        private = self.tmp / "private.tsv"
+        private.write_text("person\tzorblax\n")
+        self.private = str(private)
+
+    def runs(self, extra):
+        env = dict(ENV, AGENTIK_HYGIENE_PRIVATE=self.private, **extra)
+        return [subprocess.run(cmd, cwd=str(self.mono), env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True)
+                for cmd in ([PY, str(IMPORT), "--verify"],
+                            [PY, str(AFFECTED), "--why", "--no-exempt", "--base", "HEAD~1"],
+                            [PY, "-c", LOCKLIB, str(ROOT / "scripts")],
+                            [PY, str(ROOT_HYGIENE), "--require-private"],
+                            [PY, str(ROOT_HYGIENE), "--require-private", "--range", "main..side"],
+                            [PY, str(GATES), "--check"])]
+
+    def test_the_variables_change_nothing_read(self):
+        clean = [(r.returncode, r.stdout, r.stderr) for r in self.runs({})]
+        names = ("import", "check-affected", "importlock", "root-hygiene", "root-hygiene range",
+                 "root-gates --check")
+        for extra in ({k: v for k, v in self.values.items() if k.startswith("GIT_CONFIG")},
+                      {"GIT_ATTR_SOURCE": self.values["GIT_ATTR_SOURCE"]}):
+            got = [(r.returncode, r.stdout, r.stderr) for r in self.runs(extra)]
+            for script, a, b in zip(names, got, clean):
+                with self.subTest(variables=sorted(extra), script=script):
+                    self.assertEqual(a, b)
+
+    def test_every_git_call_reads_no_system_or_global_config(self):
+        folder = Path(self.tmp) / "config-git"
+        folder.mkdir()
+        log = folder / "log"
+        fake = folder / "git"
+        fake.write_text(
+            "#!/bin/sh\n"
+            "printf '%%s|%%s|%%s\\n' \"${GIT_CONFIG_NOSYSTEM-unset}\" "
+            "\"${GIT_CONFIG_GLOBAL-unset}\" \"$(env | "
+            "grep -E '^(GIT_ATTR_SOURCE|GIT_CONFIG[A-Z0-9_]*)=' | sed 's/=.*//' | "
+            "grep -v -e '^GIT_CONFIG_NOSYSTEM$' -e '^GIT_CONFIG_GLOBAL$' | tr '\\n' ' ')\" "
+            ">> \"$FAKE_GIT_LOG\"\nexec %s \"$@\"\n" % shutil.which("git"))
+        fake.chmod(0o755)
+        self.runs(dict(self.values, PATH=str(folder) + os.pathsep + ENV.get("PATH", ""),
+                       FAKE_GIT_LOG=str(log)))
+        calls = log.read_text().splitlines()
+        self.assertTrue(calls)
+        for call in calls:
+            self.assertEqual(call.split("|"), ["1", os.devnull, ""], call)
 
 
 if __name__ == "__main__":
