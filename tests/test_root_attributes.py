@@ -5,11 +5,14 @@ refuses, in the tree and in a range, a rule that sets `working-tree-encoding`, `
 `merge` driver other than git's built-in ones, `eol=crlf` or `ident` (the review's probes a1 and
 a2); `merge=union`, which the tree's own attribute files set, stays green. scripts/root-gates
 --check is red where the list on disk is not strict UTF-8 without a byte-order mark, or, in a
-clean worktree, differs from HEAD's blob."""
+clean worktree, differs from HEAD's blob. Where the repository's own `info/attributes` holds a
+line that is neither blank nor a comment, both scripts are exit 2 before any scan (hq R34)."""
 
+import subprocess
 import unittest
+from pathlib import Path
 
-from test_import import git
+from test_import import PY, git
 from test_root_gates import GatesBase, instructionguard
 import test_root_hygiene as th
 from test_root_hygiene import LIST, RootHygieneBase, commit
@@ -261,6 +264,107 @@ class ListBytesTest(GatesBase):
     def test_the_committed_list_is_green(self):
         out = self.check()
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+
+# hq R34 (review 6's N1): the repository's own attribute file, which ranks above every tracked
+# .gitattributes; a file of blank lines and comments alone, as git's attribute reader splits it
+INFO_RULE = "%s -text\n" % LIST
+INFO_BLANK = "# a comment\n\n   \n\t# an indented comment\n \t\r\n"
+
+
+def info_attributes(repo):
+    """The repository's own attribute file, where `git rev-parse --git-path` puts it."""
+    return Path(git(repo, "rev-parse", "--path-format=absolute", "--git-path",
+                    "info/attributes"))
+
+
+def write_info(repo, text):
+    path = info_attributes(repo)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+class InfoAttributesHygieneTest(RootHygieneBase):
+    """hq R34: `.claude/edit-gates -text` in info/attributes, the tree setting `text` on the
+    list: the tree scan and the range are exit 2 before any scan, naming the file; a file of
+    blank lines and comments alone, and no file, change nothing. Before R34 the range was 0."""
+
+    def setUp(self):
+        super().setUp()
+        commit(self.mono, {LIST: th.GateRangeTest.ROOT_LIST}, "the list")
+        git(self.mono, "checkout", "-q", "-b", "side")
+        commit(self.mono, {".gitattributes": "%s text\n" % LIST}, "text on the list")
+        self.runs = (("the tree scan", ("--require-private",)),
+                     ("the range", ("--require-private", "--range", "main..side")))
+
+    def test_a_rule_there_is_exit_2_naming_the_file(self):
+        path = write_info(self.mono, INFO_RULE)
+        for what, args in self.runs:
+            out = self.run_hygiene(*args)
+            self.assertEqual(out.returncode, 2, (what, out.stdout + out.stderr))
+            self.assertIn(str(path), out.stderr, what)
+            self.assertIn("hq R34", out.stderr, what)
+            self.assertEqual(out.stdout, "", what)
+
+    def test_blank_lines_and_comments_alone_and_no_file_change_nothing(self):
+        bare = [self.run_hygiene(*args) for _, args in self.runs]
+        for (what, _), out in zip(self.runs, bare):
+            self.assertEqual(out.returncode, 1, (what, out.stdout + out.stderr))
+            self.assertIn("%s  edit-gates  git check-attr reads text=set" % LIST, out.stdout)
+        write_info(self.mono, INFO_BLANK)
+        for (what, args), was in zip(self.runs, bare):
+            out = self.run_hygiene(*args)
+            self.assertEqual((out.returncode, out.stdout), (was.returncode, was.stdout), what)
+
+    def test_a_linked_worktree_reads_the_common_file(self):
+        """A worktree of the repository (as the gate job's) shares its info/attributes."""
+        git(self.mono, "checkout", "-q", "main")
+        other = self.tmp / "other"
+        git(self.mono, "worktree", "add", "-q", str(other), "side")
+        path = write_info(self.mono, INFO_RULE)
+        self.assertEqual(info_attributes(other), path)
+        for what, args in self.runs:
+            out = subprocess.run([PY, str(th.ROOT_HYGIENE), *args], cwd=str(other),
+                                 env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True)
+            self.assertEqual(out.returncode, 2, (what, out.stdout + out.stderr))
+            self.assertIn(str(path), out.stderr, what)
+
+
+class InfoAttributesGatesTest(GatesBase):
+    """hq R34: the same for scripts/root-gates, --check and the generator; the generator
+    writes nothing. Before R34 --check was 0 and the generator wrote the list."""
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.run_gates().returncode, 0)
+        (self.repo / ".gitattributes").write_text("%s text\n" % LIST)
+        self.commit_all()
+        self.before = (self.repo / LIST).read_bytes()
+
+    def test_a_rule_there_is_exit_2_naming_the_file(self):
+        path = write_info(self.repo, INFO_RULE)
+        for args in (("--check",), ()):
+            if not args:   # the generator: with no list on disk, it writes none
+                (self.repo / LIST).unlink()
+            out = self.run_gates(*args)
+            self.assertEqual(out.returncode, 2, (args, out.stdout + out.stderr))
+            self.assertIn(str(path), out.stderr, args)
+            self.assertIn("hq R34", out.stderr, args)
+            self.assertEqual(out.stdout, "", args)
+        self.assertFalse((self.repo / LIST).exists())
+
+    def test_blank_lines_and_comments_alone_and_no_file_change_nothing(self):
+        bare = [self.run_gates(*args) for args in (("--check",), ())]
+        self.assertEqual(bare[0].returncode, 1, bare[0].stdout + bare[0].stderr)
+        self.assertIn("git check-attr reads text=set", bare[0].stdout)
+        self.assertEqual(bare[1].returncode, 0, bare[1].stdout + bare[1].stderr)
+        write_info(self.repo, INFO_BLANK)
+        for args, was in zip((("--check",), ()), bare):
+            out = self.run_gates(*args)
+            self.assertEqual((out.returncode, out.stdout), (was.returncode, was.stdout), args)
+        self.assertEqual((self.repo / LIST).read_bytes(), self.before)
 
 
 if __name__ == "__main__":
