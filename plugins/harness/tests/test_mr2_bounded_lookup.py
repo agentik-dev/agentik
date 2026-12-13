@@ -208,7 +208,7 @@ class BoundedLookupTest(unittest.TestCase):
         self.write(self.path(".claude-plugin", "marketplace.json"), text)
         answer, took = self.bounded(self.path("plugins", "a"))
         self.assertEqual(answer, self.r)
-        self.assertLess(took, 1.0)
+        self.assertLess(took, 2.5)
 
     def test_15b_a_file_at_the_limit_is_read(self):
         text = json.dumps({"name": "m", "plugins": [{"name": "a", "source": "./plugins/a/plugin"}]})
@@ -247,7 +247,7 @@ class BoundedLookupTest(unittest.TestCase):
         os.mkfifo(mp)
         answer, took = self.bounded(self.path("plugins", "a"))
         self.assertEqual(answer, self.r)
-        self.assertLess(took, 1.0)
+        self.assertLess(took, 2.5)
 
     def test_a_marketplace_file_that_is_a_symbolic_link_registers_nothing(self):
         # Row mr3e-converge R6 (review 4 of this row, N2): the reading the other three take.

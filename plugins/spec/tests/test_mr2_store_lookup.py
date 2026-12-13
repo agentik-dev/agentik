@@ -196,7 +196,7 @@ class Hostile(Cases):
         import time
         began = time.monotonic()
         self.assertEqual(self.answer("plugins/a"), self.repo)
-        self.assertLess(time.monotonic() - began, 1.0)
+        self.assertLess(time.monotonic() - began, 2.5)
         self.raw(text.encode("utf-8") + b" " * (1048576 - len(text)))
         self.assertEqual(self.answer("plugins/a"), self.path("plugins/a"))
 

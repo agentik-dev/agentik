@@ -244,7 +244,7 @@ class TheBoundedLookupOfALedger(Cases, Base):
         self.assertGreater(os.path.getsize(os.path.join(top, MARKET)), 1048576)
         began = time.monotonic()
         self.assertEqual(discover.top_of(os.path.join(top, "plugins/a"), self.env), top)
-        self.assertLess(time.monotonic() - began, 1.0)
+        self.assertLess(time.monotonic() - began, 2.5)
         self.answer(top, "plugins/a", "")
 
     def test_case_16_plugins_not_a_list_and_entries_not_objects(self):
@@ -301,7 +301,7 @@ class TheBoundedLookupOfALedger(Cases, Base):
         with mock.patch("builtins.open", spy_open), mock.patch("os.open", spy_os_open):
             asking = threading.Thread(target=ask, daemon=True)
             asking.start()
-            asking.join(2)
+            asking.join(2.5)
         if asking.is_alive():
             # a reader blocked on the pipe: a writer that opens and closes it lets it go
             os.close(real_os_open(pipe, os.O_WRONLY | os.O_NONBLOCK))

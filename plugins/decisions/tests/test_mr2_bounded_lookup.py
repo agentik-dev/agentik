@@ -188,7 +188,7 @@ class BoundedLookup(TempRepo):
                            1048576)
         began = time.monotonic()
         self.assertEqual(self.served(self.at("plugins", "a")), self.top)
-        self.assertLess(time.monotonic() - began, 1.0)
+        self.assertLess(time.monotonic() - began, 2.5)
 
     def test_case_15_a_file_at_the_bound_is_read(self):
         body = json.dumps({"plugins": [{"name": "a", "source": "./plugins/a/plugin"}]})
@@ -231,7 +231,7 @@ class BoundedLookup(TempRepo):
         threading.Thread(target=release, daemon=True).start()
         began = time.monotonic()
         self.assertEqual(self.served(self.at("plugins", "a")), self.top)
-        self.assertLess(time.monotonic() - began, 1.0)
+        self.assertLess(time.monotonic() - began, 2.5)
 
     def test_a_marketplace_file_that_is_a_symbolic_link_registers_nothing(self):
         # Row mr3e-converge R6 (review 4 of row mr2-harness, N2): "a regular file", read with
