@@ -30,7 +30,10 @@ every path), `extra <path>` for a file or folder in the folder the commit lacks;
 order, each sorted, on stdout, exit 1. When everything matches, one line and exit 0.
 
 Exit 2, with nothing written and nothing on stdout: usage; a consumer that is
-not a git checkout's top, or is this repository (any worktree of it); no
+no folder inside a git checkout (its top, or a component folder below it), or is
+this folder or a folder below it in any worktree of its repository (with this folder
+at its repository's top: any folder of any worktree of it), each folder known by
+identity on disk, never by its path's text (letter case, a link); no
 plugin/lib/ folder; a --rev that names no commit; a commit with no
 agentik_runner/__init__.py or no __version__ there; a link or other
 non-regular file where a file goes, or a link where a folder goes; for a copy, a
@@ -100,14 +103,58 @@ def common_dir(top):
     return os.path.realpath(r.stdout.decode().strip())
 
 
+def top_of(path):
+    r = git(path, "rev-parse", "--show-toplevel")
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    return os.path.realpath(r.stdout.decode().strip())
+
+
+def same(a, b):
+    """The same folder on disk, as stat reads it: a path's text is not a folder's identity (a
+    volume may take another letter case as the same name, and a link reaches it too)."""
+    if a is None or b is None:
+        return False
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def below(path, folder):
+    """The names that lead from folder down to path ('' for folder itself), or None when path
+    is not folder or below it; each of path's ancestors is compared with folder by identity.
+    path is a real path (no link, no '..'), so its ancestors are its own."""
+    names = []
+    while True:
+        if same(path, folder):
+            return os.path.join(*reversed(names)) if names else ""
+        up = os.path.dirname(path)
+        if up == path:
+            return None
+        names.append(os.path.basename(path))
+        path = up
+
+
 def resolve_consumer(path, core):
+    """The consumer: a folder inside a git work tree, its top or a component below it. Refused,
+    each folder known by identity (same, below), never by its path's text: the runner's own
+    folder and every folder below it, in any work tree of the runner's repository; with the
+    runner at its repository's top, that is every folder of every work tree of it."""
     if not os.path.isdir(path):
-        raise Refusal("vendor: %s is not a git checkout's top" % path)
+        raise Refusal("vendor: %s is not a folder inside a git checkout" % path)
     real = os.path.realpath(path)
-    r = git(real, "rev-parse", "--show-toplevel")
-    if r.returncode != 0 or os.path.realpath(r.stdout.decode().strip()) != real:
-        raise Refusal("vendor: %s is not a git checkout's top" % path)
-    if common_dir(real) == common_dir(core):
+    top = top_of(real)
+    if top is None or below(real, top) is None:
+        raise Refusal("vendor: %s is not a folder inside a git checkout" % path)
+    itself = below(real, core) is not None
+    core_top = top_of(core)
+    if not itself and core_top is not None and same(common_dir(real), common_dir(core)):
+        # the runner's folder in the consumer's work tree: its path from that tree's top is
+        # the runner's from its own (none found: the whole tree, as the base refused it)
+        rel = below(core, core_top) or ""
+        itself = below(real, os.path.join(top, rel) if rel else top) is not None
+    if itself:
         raise Refusal("vendor: %s is agentik-runner itself, the source of the copy" % path)
     lib = os.path.join(real, "plugin", "lib")
     if os.path.islink(os.path.join(real, "plugin")) or os.path.islink(lib):
