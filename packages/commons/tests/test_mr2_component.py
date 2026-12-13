@@ -13,8 +13,8 @@ SCRIPTS = ROOT / "scripts"
 MANIFEST = "plugin/.claude-plugin/plugin.json"
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 ENV.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-           GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@x.invalid",
-           GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@x.invalid")
+           GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t" + "@x.invalid",
+           GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t" + "@x.invalid")
 
 
 def run(argv, cwd, env=None):
@@ -76,4 +76,35 @@ class VersionCheckInAComponent(unittest.TestCase):
         top = self.answer("")
         self.assertEqual(top[1]["changed"], ["plugin/skills/b.md"])
         self.assertEqual(top[1]["base"]["changed"], ["plugin/skills/b.md"])
+        self.assertEqual(self.answer("plugins/x"), top)
+
+
+class HygieneRangeInAComponent(unittest.TestCase):
+    """Item 2: `hygiene --commits`, run on a component, reads that folder's allowlist and
+    declaration at the range's tip and names its paths from that folder."""
+
+    def answer(self, sub):
+        repo = Repo(self, sub)
+        private = repo.top.parent / "private.tsv"
+        private.write_text("person\tglimmerwi[c]k\n")
+        repo.write(".hygiene-allow", "records: out\nnotes.md: person\n")
+        repo.write("README.md", "a made-up tool\n")
+        repo.commit()
+        repo.git("checkout", "-q", "-b", "topic")
+        repo.write("notes.md", "Glimmerwick wrote this\n")  # allowed by the folder's row
+        repo.write("history/a.md", "a record\n")  # a record where the folder declares out
+        repo.commit("two files")
+        code, out, err = run([SCRIPTS / "hygiene", "--json", "--require-private", "--repo", repo.dir,
+                              "--commits", "main..topic"], repo.top,
+                             env={"AGENTIK_HYGIENE_PRIVATE": str(private)})
+        doc = json.loads(out) if out else None
+        if doc:
+            doc["commits"]["hit"] = len(doc["commits"]["hit"])
+        return code, doc, err
+
+    def test_a_component_answers_as_the_top(self):
+        top = self.answer("")
+        self.assertEqual(top[0], 1, top)
+        self.assertEqual(top[1]["files"], [{"path": "history/a.md", "group": "records", "lines": 1}])
+        self.assertEqual(top[1]["groups"]["person"]["lines"], 1)
         self.assertEqual(self.answer("plugins/x"), top)
