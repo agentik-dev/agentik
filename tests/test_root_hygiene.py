@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -395,6 +396,79 @@ class GateRangeTest(RootHygieneBase):
         commit(self.mono, {"packages/two/notes/" + LIST: "a.md\nb.md\n"}, "a deeper list")
         commit(self.mono, {"packages/two/notes/" + LIST: "a.md\n"}, "drop its line")
         self.assertEqual(self.screen().returncode, 0)
+
+
+class GateReadTest(RootHygieneBase):
+    """Review 2's blocks on the range screen: a shallow or grafted repository is exit 2, named
+    (hq R13); no replace ref changes what is read (R14); a tip holding a list of 64 KiB or more,
+    root or own, is red (R15). The branch side drops a root pattern and an own pattern of
+    main's lists."""
+
+    OWN = GateRangeTest.OWN
+    ROOT_LIST = GateRangeTest.ROOT_LIST
+
+    def setUp(self):
+        super().setUp()
+        commit(self.mono, {LIST: self.ROOT_LIST, "plugins/one/" + LIST: self.OWN}, "the lists")
+        self.main = self.head()
+        git(self.mono, "checkout", "-q", "-b", "side")
+
+    def drop(self):
+        return commit(self.mono, {LIST: self.ROOT_LIST.replace("plugins/one/CLAUDE.md\n", ""),
+                                  "plugins/one/" + LIST: "CLAUDE.md\n"}, "drop two lines")
+
+    def hygiene_in(self, where, rng, env=None):
+        return subprocess.run([PY, str(ROOT_HYGIENE), "--require-private", "--range", rng],
+                              cwd=str(where), env=env or self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True)
+
+    def clone(self, name, *args):
+        where = self.tmp / name
+        git(self.tmp, "clone", "-q", *args, "file://" + str(self.mono), str(where))
+        return where
+
+    def test_replace_refs_on_mains_lists_change_nothing(self):
+        sha = self.drop()
+        for path in (LIST, "plugins/one/" + LIST):
+            git(self.mono, "replace", git(self.mono, "rev-parse", "refs/heads/main:" + path),
+                git(self.mono, "rev-parse", "HEAD:" + path))
+        out = self.run_hygiene("--require-private", "--range", "main..side")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("main..%s  %s  edit-gates  removes %r"
+                      % (sha[:12], LIST, "plugins/one/CLAUDE.md"), out.stdout)
+        self.assertIn("%s  %s  edit-gates  removes %r"
+                      % (sha[:12], "plugins/one/" + LIST, "NOTES.md"), out.stdout)
+
+    def test_every_git_call_runs_with_replacement_off(self):
+        """Every git call has GIT_NO_REPLACE_OBJECTS=1; each of the script's own, from its own
+        process, also --no-replace-objects (commons' scanner, a child, inherits the first)."""
+        self.drop()
+        calls = logged_git_calls(self, lambda env: self.hygiene_in(
+            self.mono, "main..side", dict(self.env, PATH=env["PATH"],
+                                          FAKE_GIT_LOG=env["FAKE_GIT_LOG"])))
+        own = [c for c in calls if "root-hygiene" in c[2]]
+        self.assertTrue(own)
+        self.assertEqual({c[0] for c in calls}, {"1"})
+        self.assertEqual({c[1] for c in own}, {"--no-replace-objects"})
+
+
+def logged_git_calls(test, run):
+    """Each git call a run makes, through a logging git first on PATH: (GIT_NO_REPLACE_OBJECTS,
+    its first argument, the command line of the process that called it)."""
+    real = shutil.which("git")
+    folder = Path(test.tmp) / "fake-git"
+    folder.mkdir(exist_ok=True)
+    log = folder / "log"
+    fake = folder / "git"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "printf '%%s\\t%%s\\t%%s\\n' \"${GIT_NO_REPLACE_OBJECTS-unset}\" \"$1\" "
+        "\"$(ps -o command= -p $PPID)\" >> \"$FAKE_GIT_LOG\"\n"
+        "exec %s \"$@\"\n" % real)
+    fake.chmod(0o755)
+    env = dict(ENV, PATH=str(folder) + os.pathsep + ENV.get("PATH", ""), FAKE_GIT_LOG=str(log))
+    run(env)
+    return [tuple(line.split("\t", 2)) for line in log.read_text().splitlines()]
 
 
 class GateMatchTest(unittest.TestCase):

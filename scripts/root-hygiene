@@ -63,7 +63,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from importlock import components, git, read_lock, top  # noqa: E402
+from importlock import components, read_lock, top  # noqa: E402
 
 SCANNER = HERE.parent / "packages" / "commons" / "scripts" / "hygiene"
 ALLOW = ".hygiene-allow"
@@ -89,10 +89,17 @@ def usage():
     return 2
 
 
+def git(cwd, *args, check=True):
+    """importlock.git with replacement off (hq R14), as scripts/root-gates runs it."""
+    return gates().git(cwd, *args, check=check)
+
+
 def raw(root, *args, env=None):
-    """git's stdout as bytes, unstripped; a Failure where git fails."""
-    out = subprocess.run(["git", *args], cwd=str(root), stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, env=env)
+    """git's stdout as bytes, unstripped; a Failure where git fails. Replacement is off (hq R14)
+    in the given environment or this process's."""
+    g = gates()
+    out = subprocess.run([*g.GIT, *args], cwd=str(root), stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, env=g.git_env(env))
     if out.returncode != 0:
         raise Failure("git %s: %s" % (" ".join(args[:3]),
                                       out.stderr.decode("utf-8", "replace").strip()))
@@ -412,8 +419,7 @@ def is_list(rel, fold):
 
 def list_text(root, rev, path):
     """rev's blob at path as text, "" where there is none."""
-    out = subprocess.run(["git", "cat-file", "blob", "%s:%s" % (rev, path)], cwd=str(root),
-                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    out = gates().git_bytes(root, "cat-file", "blob", "%s:%s" % (rev, path))
     return out.stdout.decode("utf-8", "surrogateescape") if out.returncode == 0 else ""
 
 
@@ -511,6 +517,7 @@ def main(argv):
             return usage()
     # a path is git's bytes: one that is not UTF-8 prints as git holds it, never a traceback
     sys.stdout.reconfigure(errors="surrogateescape")
+    gates().isolate()   # hq R14: replacement off for every git call, the scanner's too
     try:
         root = top()
         comps = components(root)

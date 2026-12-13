@@ -4,6 +4,7 @@ the standard set, against a tiny repo in a temporary folder."""
 import importlib.machinery
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -389,6 +390,60 @@ class FirstCommitTest(GatesBase):
             self.commit_all()
             out = self.run_gates("--check")
             self.assertEqual(out.returncode, 0, (branch, out.stdout + out.stderr))
+
+
+class ReplaceTest(GatesBase):
+    """hq R14 (review 2's F2): no replace ref changes what the check reads: every git call runs
+    with GIT_NO_REPLACE_OBJECTS=1 in an environment the script builds, and with
+    --no-replace-objects."""
+
+    def setUp(self):
+        super().setUp()
+        self.own = self.repo / "plugins/alpha/.claude/edit-gates"
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+        git(self.repo, "checkout", "-q", "-b", "side")
+        self.own.write_text(OWN_ALPHA.replace("PREFERENCES.md\n", ""))
+        self.assertEqual(self.run_gates().returncode, 0)
+        self.commit_all()
+
+    def test_a_replace_ref_on_mains_list_changes_nothing(self):
+        main_blob = git(self.repo, "rev-parse", "refs/heads/main:.claude/edit-gates")
+        side_blob = git(self.repo, "rev-parse", "HEAD:.claude/edit-gates")
+        git(self.repo, "replace", main_blob, side_blob)
+        self.assertIn("PREFERENCES", git(self.repo, "--no-replace-objects", "cat-file", "blob",
+                                         main_blob))
+        out = self.run_gates("--check")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("%r of main:" % "plugins/alpha/PREFERENCES.md", out.stdout)
+
+    def test_every_git_call_runs_with_replacement_off(self):
+        calls = logged_git_calls(self, lambda env: [
+            subprocess.run([PY, str(GATES), *args], cwd=str(self.repo), env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for args in ((), ("--check",))])
+        self.assertTrue(calls)
+        for env_value, first, _ in calls:
+            self.assertEqual((env_value, first), ("1", "--no-replace-objects"))
+
+
+def logged_git_calls(test, run):
+    """Each git call a run makes, through a logging git first on PATH: (GIT_NO_REPLACE_OBJECTS,
+    its first argument, the command line of the process that called it)."""
+    real = shutil.which("git")
+    folder = Path(test._tmp.name).resolve() / "fake-git"
+    folder.mkdir(exist_ok=True)
+    log = folder / "log"
+    fake = folder / "git"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "printf '%%s\\t%%s\\t%%s\\n' \"${GIT_NO_REPLACE_OBJECTS-unset}\" \"$1\" "
+        "\"$(ps -o command= -p $PPID)\" >> \"$FAKE_GIT_LOG\"\n"
+        "exec %s \"$@\"\n" % real)
+    fake.chmod(0o755)
+    env = dict(ENV, PATH=str(folder) + os.pathsep + ENV.get("PATH", ""), FAKE_GIT_LOG=str(log))
+    run(env)
+    return [tuple(line.split("\t", 2)) for line in log.read_text().splitlines()]
 
 
 class LinkedListTest(GatesBase):

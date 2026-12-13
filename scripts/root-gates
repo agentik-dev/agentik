@@ -62,7 +62,42 @@ import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from importlock import components, git, top  # noqa: E402
+import importlock  # noqa: E402
+from importlock import components, top  # noqa: E402
+
+# hq R14: no replace ref changes what is read; every git call runs with replacement off, in an
+# environment the script builds and with the option
+NO_REPLACE = {"GIT_NO_REPLACE_OBJECTS": "1"}
+GIT = ["git", "--no-replace-objects"]
+
+
+def git_env(env=None):
+    """hq R14: the environment of a git call, the given one or this process's, with replacement
+    off."""
+    return dict(os.environ if env is None else env, **NO_REPLACE)
+
+
+def git_bytes(cwd, *args):
+    """hq R14: a git call with replacement off; its CompletedProcess, stdout and stderr bytes."""
+    return subprocess.run([*GIT, *args], cwd=str(cwd), env=git_env(), stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE)
+
+
+def git(cwd, *args, check=True):
+    """importlock.git with replacement off (hq R14): (code, stdout stripped); a RuntimeError on a
+    failure where check is set."""
+    out = git_bytes(cwd, *args)
+    if check and out.returncode != 0:
+        raise RuntimeError("git %s: %s" % (" ".join(args),
+                                           out.stderr.decode("utf-8", "replace").strip()))
+    return out.returncode, out.stdout.decode("utf-8", "surrogateescape").strip()
+
+
+def isolate():
+    """hq R14, at a script's start: this process's environment holds replacement off, for every
+    git a child runs, and importlock's own calls (top, components) go through git above."""
+    os.environ.update(NO_REPLACE)
+    importlock.git = git
 
 LIST = Path(".claude") / "edit-gates"
 MAIN = "refs/heads/main"   # hq R8: main by its full name, never the bare word a tag can shadow
@@ -295,8 +330,7 @@ def standard(root, prefix, feature_lines, wide):
 
 def committed(root, rev="HEAD"):
     """The list's text as rev holds it, or None where rev or the file is absent."""
-    out = subprocess.run(["git", "cat-file", "blob", rev + ":" + LIST.as_posix()], cwd=str(root),
-                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    out = git_bytes(root, "cat-file", "blob", rev + ":" + LIST.as_posix())
     return out.stdout.decode("utf-8", "surrogateescape") if out.returncode == 0 else None
 
 
@@ -424,6 +458,7 @@ def main(argv):
     if argv[1:] and not check:
         sys.stderr.write("usage: root-gates [--check]\n")
         return 2
+    isolate()
     try:
         root = top()
         text = render(root)
