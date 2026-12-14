@@ -12,9 +12,12 @@ scripts/root-gates
 components.tsv
 scripts/importlock.py
 */.claude/edit-gates
+scripts/root-hygiene
 # the repository's top: the structural set
 CLAUDE.md
 AGENTS.md
+.gitattributes
+**/.gitattributes
 # commons (packages/commons): its own list
 # commons (packages/commons): the standard set
 packages/commons/CLAUDE.md
@@ -137,3 +140,21 @@ plugins/respeak/AGENTS.md
 # site (docs): the standard set
 docs/CLAUDE.md
 docs/AGENTS.md
+# the structural set at any depth: each tracked file no line above gates
+plugins/consult/tests/fixtures/review/CLAUDE.md
+plugins/decisions/tests/fixtures/own-ledger/CLAUDE.md
+plugins/decisions/tests/fixtures/own-ledger/DECISIONS.md
+plugins/decisions/tests/fixtures/own-ledger/decisions/0001-a-format-2-ledger-is-a-generated-live-vi.md
+plugins/decisions/tests/fixtures/own-ledger/decisions/0002-what-accept-refuses.md
+plugins/decisions/tests/fixtures/own-ledger/decisions/0003-the-lint-proves-each-adr-against-its-log.md
+plugins/decisions/tests/fixtures/own-ledger/decisions/0004-the-tool-reads-acceptance-tests-and-neve.md
+plugins/decisions/tests/fixtures/own-ledger/decisions/0005-a-pick-of-the-first-option-accepts-its-d.md
+plugins/decisions/tests/fixtures/own-ledger/decisions/0006-a-preference-guides-a-design-and-binds-n.md
+plugins/decisions/tests/fixtures/own-ledger/decisions/0007-the-lint-proves-each-adr-against-the-dig.md
+plugins/decisions/tests/fixtures/own-ledger/decisions/0008-a-reproduced-bug-fix-may-change-a-format.md
+plugins/decisions/tests/fixtures/own-ledger/decisions/0009-format-1-changes-for-a-bug-fix-or-a-pros.md
+plugins/decisions/tests/fixtures/own-ledger/decisions/log.jsonl
+plugins/decisions/tests/fixtures/sectioned/DECISIONS.md
+plugins/harness/plugin/lib/scaffold/hq/CLAUDE.md
+plugins/harness/plugin/lib/scaffold/hq/DECISIONS.md
+plugins/spec/tests/fixtures/sb2/diag.feature
