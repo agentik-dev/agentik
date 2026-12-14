@@ -17,6 +17,7 @@ hq R44 (review 10's F1 and F2): a diff of a commit of the range reads that commi
 never a `.gitattributes` of the working tree, and import.lock is read from the working tree only
 where the index holds a regular file at that path."""
 
+import re
 import subprocess
 import unicodedata
 import unittest
@@ -405,6 +406,23 @@ class OneFoldTest(GatesBase):
         git(self.repo, "commit", "-q", "-m", "a list in NFD")
         self.assertEqual(rh.folded_patterns(self.repo, "HEAD", "%s/%s" % (nfc, LIST)),
                          ["notes.md"])
+
+    def test_only_names_drops_a_name_in_either_form(self):
+        """hq R44 (review 10's N1): `Names.only_names` compares a sibling match with the
+        component names under the one fold, so a name in another normalization form (or letter
+        case) is dropped as its NFC form is; another word is kept. The sibling patterns are set
+        on the instance, so no private list of the machine is read."""
+        rh = root_hygiene()
+        nfc = unicodedata.normalize("NFC", "caf\u00e9")
+        nfd = unicodedata.normalize("NFD", nfc)
+        self.assertNotEqual(nfc, nfd)
+        names = rh.Names([nfc])
+        names._rxs = [re.compile("|".join(re.escape(w) for w in (nfc, nfd, nfc.upper(), "cafe")))]
+        for word in (nfc, nfd, nfc.upper()):
+            with self.subTest(word=ascii(word)):
+                self.assertTrue(names.only_names(["the %s tool" % word]))
+        self.assertFalse(names.only_names(["the cafe tool"]))
+        self.assertTrue(rh.Names([nfd]).names == names.names)
 
 
 if __name__ == "__main__":
