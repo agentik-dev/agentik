@@ -15,7 +15,11 @@ fold as well.
 
 hq R44 (review 10's F1 and F2): a diff of a commit of the range reads that commit's attributes,
 never a `.gitattributes` of the working tree, and import.lock is read from the working tree only
-where the index holds a regular file at that path."""
+where the index holds a regular file at that path.
+
+review 11's F1 (the owner's ruling 1 on it): commons' scanner, run by the range for one commit,
+reads no attribute file in its `git log -p` (the empty tree is the attribute source and
+core.attributesFile is /dev/null), and still finds the private list at XDG_CONFIG_HOME."""
 
 import re
 import subprocess
@@ -311,6 +315,70 @@ class RangeInputTest(IndexInputBase):
             self.assertEqual(code, 1, out)
             self.assertTrue(any(line.split()[1:3] == ["notes/x.bin", "sibling"]
                                 for line in out.splitlines() if len(line.split()) > 2), out)
+
+    def xdg_private(self):
+        """The private list at the scratch XDG_CONFIG_HOME's default path, named by no variable,
+        so a row of it is found only where the scanner keeps XDG_CONFIG_HOME."""
+        listed = self.xdg / "agentik" / "hygiene-private.tsv"
+        listed.parent.mkdir(parents=True, exist_ok=True)
+        listed.write_text(Path(self.env.pop("AGENTIK_HYGIENE_PRIVATE")).read_text())
+
+    def person_in_both(self, wt, clone, path, ignored=()):
+        """The four exits of the linked worktree equal the clean clone's, both statuses empty;
+        the range is 1 in each, on path's private term, read from the XDG list."""
+        got = self.same_as_the_clone(wt, clone, ignored=ignored)
+        self.assertEqual(got["range"], 1)
+        for tree in (wt, clone):
+            code, out = self.range_out(tree)
+            self.assertEqual(code, 1, out)
+            self.assertTrue(any(line.split()[1:3] == [path, "person"]
+                                for line in out.splitlines() if len(line.split()) > 2), out)
+
+    def scanner_binary(self, branch, where, text):
+        """review 11's F1 (its test_s1 and test_s2): main holds a binary file whose one text line
+        holds the private term; the range appends a line, then removes the file. The linked
+        worktree holds an untracked `.gitattributes` that the global excludes file alone ignores
+        and that makes the file's diff text, so commons' scanner, reading only `+` lines, missed
+        the term there: range 0 against the clone's 1."""
+        self.xdg_private()
+        (self.xdg / "git" / "ignore").write_text(".gitattributes\n")
+        body = b"\0\nthe " + th.TERM.encode() + b" tool\n"
+        (self.repo / "notes").mkdir()
+        (self.repo / "notes" / "x.bin").write_bytes(body)
+        self.git(self.repo, "add", "-f", "--", "notes/x.bin")
+        self.git(self.repo, "commit", "-q", "-m", "a binary file on main")
+        wt, clone = self.steps(branch, [(None, {"notes/x.bin": body + b"more\n"}, None, None,
+                                         None),
+                                        (None, None, None, None, ("notes/x.bin",))])
+        self.write(wt, {where: text})
+        self.person_in_both(wt, clone, "notes/x.bin", ignored=(where,))
+
+    def test_s1_the_scanners_diff_and_an_untracked_diff_attribute_at_the_top(self):
+        self.scanner_binary("s1", ".gitattributes", "* diff\n")
+
+    def test_s2_the_scanners_diff_and_an_untracked_diff_attribute_at_depth(self):
+        self.scanner_binary("s2", "notes/.gitattributes", "x.bin diff\n")
+
+    def scanner_text(self, branch):
+        """The owner's case: a commit of the range adds a text file holding the private term and
+        a later one removes it."""
+        self.xdg_private()
+        return self.steps(branch, [({"notes/x.txt": "the %s tool\n" % th.TERM}, None, None, None,
+                                    None),
+                                   (None, None, None, None, ("notes/x.txt",))])
+
+    def test_an_untracked_minus_diff_attribute_beside_a_text_file(self):
+        (self.xdg / "git" / "ignore").write_text(".gitattributes\n")
+        wt, clone = self.scanner_text("o1")
+        self.write(wt, {".gitattributes": "* -diff\n"})
+        self.person_in_both(wt, clone, "notes/x.txt", ignored=(".gitattributes",))
+
+    def test_a_global_attributes_file_with_minus_diff(self):
+        """The global attributes file under the scratch XDG_CONFIG_HOME, read by every tree of
+        this machine: the scanner's diff of a commit reads no attribute file."""
+        (self.xdg / "git" / "attributes").write_text("* -diff\n")
+        wt, clone = self.scanner_text("o2")
+        self.person_in_both(wt, clone, "notes/x.txt")
 
     def test_f2_import_lock_a_tracked_link_out_of_the_repository(self):
         """review 10's F2: the index holds import.lock as a 120000 entry whose target leaves the

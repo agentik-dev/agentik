@@ -162,7 +162,9 @@ A = "two clean trees of one commit are one machine's: "
 TMP = "a scratch file or folder the script writes and removes; no decision reads the machine's"
 SCAN = ("commons' scanner (code of the commit) reads the tracked files, which a clean tree holds "
         "as the index does, and untracked ones git does not ignore, which print a status line; "
-        "its allowlist is the index's (hq R42), its private list the machine's (one machine)")
+        "its allowlist is the index's (hq R42), its private list the machine's (one machine); for "
+        "a commit of the range (scan_commit's environment) its git log -p reads no attribute "
+        "file, so no untracked or ignored .gitattributes either (review 11's F1)")
 NO_CALLER = "not called by root-gates or root-hygiene"
 GIT = ("root-gates' git runner (hq R44: a call into the loaded module): git at the repository, "
        "in git_env's environment (root-gates' rows); what each argv reads of the working tree is "
@@ -266,6 +268,12 @@ TABLE = [
      "entry) or untracked and not ignored (a status line); a read that fails keeps the row"),
     ("root-hygiene", "tree_lines", "os.readlink", 1, "as islink above"),
     ("root-hygiene", "tree_lines", "open", 1, "as islink above"),
+    ("root-hygiene", "scan_commit", "os.environ", 1,
+     A + "the scanner's environment for one commit: this process's, scrubbed at start (main's "
+     "row), with GIT_ATTR_SOURCE the empty tree and core.attributesFile /dev/null (review 11's "
+     "F1), so its git log -p reads no .gitattributes of the working tree and no global "
+     "attributes file; HOME and XDG_CONFIG_HOME stay, so its private list is the machine's; "
+     "os.environ itself is not changed"),
     ("root-hygiene", "scan_commit", "folder.is_dir", 1,
      "a component's folder, read only where the index holds a file under it (hq R42); a "
      "missing one is exit 2, the safe side; in a scratch repository, the script's own"),
