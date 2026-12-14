@@ -334,12 +334,12 @@ class RangeInputTest(IndexInputBase):
             self.assertTrue(any(line.split()[1:3] == [path, "person"]
                                 for line in out.splitlines() if len(line.split()) > 2), out)
 
-    def scanner_binary(self, branch, where, text):
+    def scanner_binary(self, branch, where=None, text=None):
         """review 11's F1 (its test_s1 and test_s2): main holds a binary file whose one text line
         holds the private term; the range appends a line, then removes the file. The linked
-        worktree holds an untracked `.gitattributes` that the global excludes file alone ignores
-        and that makes the file's diff text, so commons' scanner, reading only `+` lines, missed
-        the term there: range 0 against the clone's 1."""
+        worktree holds an untracked `.gitattributes` (at where, unless None) that the global
+        excludes file alone ignores and that makes the file's diff text, so commons' scanner,
+        reading only `+` lines, missed the term there: range 0 against the clone's 1."""
         self.xdg_private()
         (self.xdg / "git" / "ignore").write_text(".gitattributes\n")
         body = b"\0\nthe " + th.TERM.encode() + b" tool\n"
@@ -350,8 +350,9 @@ class RangeInputTest(IndexInputBase):
         wt, clone = self.steps(branch, [(None, {"notes/x.bin": body + b"more\n"}, None, None,
                                          None),
                                         (None, None, None, None, ("notes/x.bin",))])
-        self.write(wt, {where: text})
-        self.person_in_both(wt, clone, "notes/x.bin", ignored=(where,))
+        if where:
+            self.write(wt, {where: text})
+        self.person_in_both(wt, clone, "notes/x.bin", ignored=(where,) if where else ())
 
     def test_s1_the_scanners_diff_and_an_untracked_diff_attribute_at_the_top(self):
         self.scanner_binary("s1", ".gitattributes", "* diff\n")
@@ -359,26 +360,35 @@ class RangeInputTest(IndexInputBase):
     def test_s2_the_scanners_diff_and_an_untracked_diff_attribute_at_depth(self):
         self.scanner_binary("s2", "notes/.gitattributes", "x.bin diff\n")
 
-    def scanner_text(self, branch):
-        """The owner's case: a commit of the range adds a text file holding the private term and
-        a later one removes it."""
+    def test_an_untracked_minus_diff_attribute_reads_no_term_of_main_into_the_range(self):
+        """The owner's case in review 11's N2 form (review 13's F1): main holds a text file with
+        the private term; the range changes another line of it, then removes it. The linked
+        worktree holds an untracked `* -diff` `.gitattributes` that the global excludes file
+        alone ignores; it made the file's diff binary, so the scanner read the whole new blob,
+        term and all: range 1 there against the clean clone's 0. Both are 0 now, both statuses
+        empty."""
         self.xdg_private()
-        return self.steps(branch, [({"notes/x.txt": "the %s tool\n" % th.TERM}, None, None, None,
-                                    None),
-                                   (None, None, None, None, ("notes/x.txt",))])
-
-    def test_an_untracked_minus_diff_attribute_beside_a_text_file(self):
         (self.xdg / "git" / "ignore").write_text(".gitattributes\n")
-        wt, clone = self.scanner_text("o1")
+        body = "the %s tool\n" % th.TERM
+        self.write(self.repo, {"notes/x.txt": body})
+        self.git(self.repo, "add", "-f", "--", "notes/x.txt")
+        self.git(self.repo, "commit", "-q", "-m", "a text file on main")
+        wt, clone = self.steps("o1", [({"notes/x.txt": body + "more\n"}, None, None, None, None),
+                                      (None, None, None, None, ("notes/x.txt",))])
         self.write(wt, {".gitattributes": "* -diff\n"})
-        self.person_in_both(wt, clone, "notes/x.txt", ignored=(".gitattributes",))
+        got = self.same_as_the_clone(wt, clone, ignored=(".gitattributes",))
+        self.assertEqual(got["range"], 0)
+        for tree in (wt, clone):
+            code, out = self.range_out(tree)
+            self.assertEqual(code, 0, out)
 
-    def test_a_global_attributes_file_with_minus_diff(self):
-        """The global attributes file under the scratch XDG_CONFIG_HOME, read by every tree of
-        this machine: the scanner's diff of a commit reads no attribute file."""
-        (self.xdg / "git" / "attributes").write_text("* -diff\n")
-        wt, clone = self.scanner_text("o2")
-        self.person_in_both(wt, clone, "notes/x.txt")
+    def test_a_global_diff_attribute_hides_no_term_of_a_binary_file(self):
+        """review 13's N2: the global attributes file under the scratch XDG_CONFIG_HOME, read by
+        every tree of this machine, holds `* diff`; it made the binary file of review 11's F1
+        text in both trees, so the scanner missed the term in each (0 and 0). The scanner's diff
+        of a commit reads no attribute file (core.attributesFile=/dev/null): 1 in both."""
+        (self.xdg / "git" / "attributes").write_text("* diff\n")
+        self.scanner_binary("o2")
 
     def test_f2_import_lock_a_tracked_link_out_of_the_repository(self):
         """review 10's F2: the index holds import.lock as a 120000 entry whose target leaves the

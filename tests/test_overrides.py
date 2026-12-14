@@ -102,16 +102,20 @@ class ConfigVariablesTest(Base):
         private.write_text("person\tzorblax\n")
         self.private = str(private)
 
-    def runs(self, extra):
+    def runs(self, extra, logs=None):
+        """The six runs; where logs is a folder, run i's FAKE_GIT_LOG is the file logs/<i>."""
         env = dict(ENV, AGENTIK_HYGIENE_PRIVATE=self.private, **extra)
-        return [subprocess.run(cmd, cwd=str(self.mono), env=env, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True)
-                for cmd in ([PY, str(IMPORT), "--verify"],
-                            [PY, str(AFFECTED), "--why", "--no-exempt", "--base", "HEAD~1"],
-                            [PY, "-c", LOCKLIB, str(ROOT / "scripts")],
-                            [PY, str(ROOT_HYGIENE), "--require-private"],
-                            [PY, str(ROOT_HYGIENE), "--require-private", "--range", "main..side"],
-                            [PY, str(GATES), "--check"])]
+        cmds = ([PY, str(IMPORT), "--verify"],
+                [PY, str(AFFECTED), "--why", "--no-exempt", "--base", "HEAD~1"],
+                [PY, "-c", LOCKLIB, str(ROOT / "scripts")],
+                [PY, str(ROOT_HYGIENE), "--require-private"],
+                [PY, str(ROOT_HYGIENE), "--require-private", "--range", "main..side"],
+                [PY, str(GATES), "--check"])
+        return [subprocess.run(cmd, cwd=str(self.mono), stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True,
+                               env=env if logs is None else
+                               dict(env, FAKE_GIT_LOG=str(logs / str(i))))
+                for i, cmd in enumerate(cmds)]
 
     def test_the_variables_change_nothing_read(self):
         clean = [(r.returncode, r.stdout, r.stderr) for r in self.runs({})]
@@ -125,31 +129,44 @@ class ConfigVariablesTest(Base):
                     self.assertEqual(a, b)
 
     def test_every_git_call_reads_no_system_or_global_config(self):
+        """review 13's N1: the script's four variables (review 11's F1) may be on the git calls
+        of the range's scanner alone, all four with the script's values, and are on no other
+        call: none of the tree scan's run (its scanner's included), none of the other runs."""
         folder = Path(self.tmp) / "config-git"
         folder.mkdir()
-        log = folder / "log"
+        logs = folder / "logs"
+        logs.mkdir()
         fake = folder / "git"
+        # each line: GIT_CONFIG_NOSYSTEM|GIT_CONFIG_GLOBAL|the other variables|whether the caller
+        # is commons' scanner on one commit (its command line holds --commits)
         fake.write_text(
             "#!/bin/sh\n"
-            "printf '%%s|%%s|%%s\\n' \"${GIT_CONFIG_NOSYSTEM-unset}\" "
+            "case \"$(ps -o command= -p $PPID)\" in\n"
+            "  *' --commits '*) by=scanner;;\n  *) by=other;;\nesac\n"
+            "printf '%%s|%%s|%%s|%%s\\n' \"${GIT_CONFIG_NOSYSTEM-unset}\" "
             "\"${GIT_CONFIG_GLOBAL-unset}\" \"$(env | "
             "grep -E '^(GIT_ATTR_SOURCE|GIT_CONFIG[A-Z0-9_]*)=' | "
             "grep -v -e '^GIT_CONFIG_NOSYSTEM=' -e '^GIT_CONFIG_GLOBAL=' | tr '\\n' ' ')\" "
-            ">> \"$FAKE_GIT_LOG\"\nexec %s \"$@\"\n" % shutil.which("git"))
+            "\"$by\" >> \"$FAKE_GIT_LOG\"\nexec %s \"$@\"\n" % shutil.which("git"))
         fake.chmod(0o755)
-        self.runs(dict(self.values, PATH=str(folder) + os.pathsep + ENV.get("PATH", ""),
-                       FAKE_GIT_LOG=str(log)))
-        calls = log.read_text().splitlines()
-        self.assertTrue(calls)
-        # review 11's F1: the scanner's calls for one commit of the range hold the script's own
-        # attribute source (the empty tree) and core.attributesFile=/dev/null, never the caller's
+        self.runs(dict(self.values, PATH=str(folder) + os.pathsep + ENV.get("PATH", "")), logs)
+        names = ("import", "check-affected", "importlock", "tree scan", "range", "root-gates")
+        calls = {name: (logs / str(i)).read_text().splitlines() if (logs / str(i)).exists()
+                 else [] for i, name in enumerate(names)}
+        self.assertTrue(calls["tree scan"])
+        self.assertTrue(calls["range"])
         commit_attrs = {"GIT_ATTR_SOURCE=" + EMPTY_TREE, "GIT_CONFIG_COUNT=1",
                         "GIT_CONFIG_KEY_0=core.attributesFile", "GIT_CONFIG_VALUE_0=" + os.devnull}
-        for call in calls:
-            nosystem, glob, rest = call.split("|")
-            self.assertEqual([nosystem, glob], ["1", os.devnull], call)
-            self.assertIn(set(rest.split()), (set(), commit_attrs), call)
-        self.assertIn(commit_attrs, [set(c.split("|")[2].split()) for c in calls])
+        for name, lines in calls.items():
+            for call in lines:
+                nosystem, glob, rest, by = call.split("|")
+                self.assertEqual([nosystem, glob], ["1", os.devnull], (name, call))
+                scanner = name == "range" and by == "scanner"
+                allowed = (set(), commit_attrs) if scanner else (set(),)
+                self.assertIn(set(rest.split()), allowed, (name, call))
+        # the range's scanner ran and was told apart; that its calls do get the four is proved
+        # by what they change (RangeInputTest's s1, s2 and global attributes tests)
+        self.assertIn("scanner", [c.split("|")[3] for c in calls["range"]])
 
 
 if __name__ == "__main__":
