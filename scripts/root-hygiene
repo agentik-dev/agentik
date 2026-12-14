@@ -65,7 +65,9 @@ GIT_NAMESPACE) are taken out of the environment at start, before any git call (h
 with GIT_ATTR_SOURCE, GIT_CONFIG and every GIT_CONFIG_* variable; then GIT_CONFIG_NOSYSTEM=1 and
 GIT_CONFIG_GLOBAL=/dev/null are set, so no config or attribute source outside the repository
 changes what is read (hq R29), and GIT_ATTR_NOSYSTEM=1, so the system attributes file is not
-read either (hq R40).
+read either (hq R40). For one commit of a range the scanner runs with GIT_ATTR_SOURCE set to the
+empty tree and core.attributesFile=/dev/null (GIT_CONFIG_COUNT), so its diff reads no attribute
+file of the working tree or the machine (review 11's F1).
 
 Git attributes cannot change what a list's file holds (hq R21): in the tree, each tracked
 `.gitattributes` at any depth, and in a range, each one a commit changes, is red where a rule
@@ -141,6 +143,12 @@ DROPPED = ("GIT_ATTR_SOURCE", "GIT_CONFIG")
 # hq R40: and no system attributes file is read
 CONFIG_SET = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
               "GIT_ATTR_NOSYSTEM": "1"}
+# review 11's F1: the scanner's `git log -p` of one commit of a range reads no attribute file:
+# the empty tree is the attribute source, core.attributesFile is /dev/null; HOME and
+# XDG_CONFIG_HOME stay, so it still finds the machine's private list
+COMMIT_ATTRS = {"GIT_ATTR_SOURCE": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+                "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.attributesFile",
+                "GIT_CONFIG_VALUE_0": os.devnull}
 
 
 def scrub(env):
@@ -208,10 +216,11 @@ def raw(root, *args, env=None):
     return out.stdout
 
 
-def scan(repo, args):
-    """The scanner's JSON result for args, run at repo; a Failure where it exits 2."""
+def scan(repo, args, env=None):
+    """The scanner's JSON result for args, run at repo in env (this process's where None); a
+    Failure where it exits 2."""
     out = subprocess.run([sys.executable, str(SCANNER), "--json", "--repo", str(repo), *args],
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     if out.returncode not in (0, 1):
         raise Failure(out.stderr.strip() or "the scanner exited %d" % out.returncode)
     if out.stderr.strip():
@@ -429,9 +438,11 @@ class Ctx:
 
 def scan_commit(ctx, repo, sha, merge):
     """The rows outside the allowlists of one commit: its message and root paths under the root
-    allowlist, then each component's paths it changes, from that component's folder."""
+    allowlist, then each component's paths it changes, from that component's folder. The
+    scanner runs in a copy of this process's environment with COMMIT_ATTRS (review 11's F1)."""
+    env = dict(os.environ, **COMMIT_ATTRS)
     rows = root_rows(scan(repo, ctx.private + ["--allow", ctx.allows[""],
-                                               "--commits", sha + "^!"]), ctx.prefixes)
+                                               "--commits", sha + "^!"], env), ctx.prefixes)
     if merge:
         parents = git(repo, "rev-list", "--parents", "-n", "1", sha)[1].split()[1:]
         if not declares(blob(repo, parents[0], ALLOW)):
@@ -446,7 +457,7 @@ def scan_commit(ctx, repo, sha, merge):
         if not any(t.startswith(prefix) for t in index_modes(repo)) or not folder.is_dir():
             raise Failure("the component folder %s is not in the work tree" % prefix)
         result = scan(folder, ctx.private + ["--allow", ctx.allows[prefix],
-                                             "--commits", sha + "^!"])
+                                             "--commits", sha + "^!"], env)
         rows += [dict(r, path=prefix + r["path"]) for r in result["files"]
                  if r["path"] != MESSAGE]
     return rows
