@@ -325,7 +325,7 @@ class IndexDiskAgreementTest(GatesBase):
 
     def test_only_a_link_entrys_blob_is_read_and_a_gitlink_is_exit_1_first(self):
         """hq R34 with R24: the agreement test reads each 120000 entry's blob by cat-file and
-        no other blob; with a 160000 entry in the index the exit is 1, as before, and no blob is
+        no other blob but the index's components.tsv (R43); with a 160000 entry in the index the exit is 1, as before, and no blob is
         read."""
         from test_root_gitlinks import SHA3, blob_reads, gitlink, logged_argv
         (self.repo / "plugins/alpha/scripts").mkdir()
@@ -339,7 +339,12 @@ class IndexDiskAgreementTest(GatesBase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         reads = blob_reads(calls)
         self.assertTrue(reads, calls)
-        self.assertEqual([c.split()[-1] for c in reads], [oid] * len(reads))
+        # hq R43 (D3): a generator run reads only the blobs of links and the index's
+        # components.tsv, named exactly as `:components.tsv`; any other `:<path>` read, or any
+        # other object, fails.
+        names = [c.split()[-1] for c in reads]
+        self.assertIn(oid, names, calls)
+        self.assertEqual([n for n in names if n not in (oid, ":components.tsv")], [], calls)
         self.assertEqual([c for c in calls if "cat-file" in c.split()], reads)
         gitlink(self.repo, "plugins/submod", SHA3)
         for args in ((), ("--check",)):
