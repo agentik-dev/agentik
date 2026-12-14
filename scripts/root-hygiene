@@ -240,6 +240,17 @@ def index_blob(root, path):
     return out.stdout if out.returncode == 0 else None
 
 
+def index_modes(root):
+    """hq R42: {path: the set of its modes, one for each stage} of the index."""
+    modes = {}
+    for item in raw(root, "ls-files", "-z", "--stage", "--", ".").split(b"\0"):
+        if item:
+            meta, _, name = item.partition(b"\t")
+            modes.setdefault(name.decode("utf-8", "surrogateescape"),
+                             set()).add(meta.split()[0].decode("ascii"))
+    return modes
+
+
 def from_index(root, name, read):
     """hq R42: read(folder) on a scratch folder that holds, at name, the index's blob of name
     (nothing where the index holds none), so importlock's parser reads the commit's file and
@@ -413,7 +424,7 @@ def scan_commit(ctx, repo, sha, merge):
             continue
         folder = Path(repo) / prefix
         # hq R42: the folder is the index's, so a clean tree holds it; an untracked one is none
-        if not any(t.startswith(prefix) for t in gates().tracked(repo)) or not folder.is_dir():
+        if not any(t.startswith(prefix) for t in index_modes(repo)) or not folder.is_dir():
             raise Failure("the component folder %s is not in the work tree" % prefix)
         result = scan(folder, ctx.private + ["--allow", ctx.allows[prefix],
                                              "--commits", sha + "^!"])
@@ -772,7 +783,7 @@ def tree_gate_rows(root):
     rows = []
     items = raw(root, "ls-files", "-z", "--cached", "--", ".").split(b"\0")
     rows += case_rows(dict.fromkeys(i.decode("utf-8", "surrogateescape") for i in items if i))
-    held = gates().modes(root)
+    held = index_modes(root)
     for item in items:
         path = item.decode("utf-8", "surrogateescape")
         if item and is_attributes(path) and held.get(path) in ({"100644"}, {"100755"}):
