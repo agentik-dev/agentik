@@ -281,7 +281,7 @@ class Names:
     and the component names that are allowed words of it at the root."""
 
     def __init__(self, names):
-        self.names = {n.casefold() for n in names}
+        self.names = {fold(n) for n in names}   # hq R44, review 10's N1: the one fold
         self._rxs = None
 
     def rxs(self):
@@ -301,7 +301,7 @@ class Names:
                 for m in rx.finditer(line):
                     if not m.group():
                         continue
-                    if m.group().casefold() not in self.names:
+                    if fold(m.group()) not in self.names:
                         return False
                     found = True
         return found
