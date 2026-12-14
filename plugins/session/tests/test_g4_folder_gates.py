@@ -142,6 +142,12 @@ def test_4_a_list_inside_a_checkout_is_no_folder_list(fb):
     fx = fb.member / "tests" / "fx"
     (fx / ".claude").mkdir(parents=True)
     (fx / ".claude" / "edit-gates").write_text("CLAUDE.md\n")
+    # eg1 R8: a checkout with no list of its own takes no folder list out of force, so the
+    # fixture's list gates while the member has none; the member's own list governs it
+    assert _denied(fb, fx / "CLAUDE.md")
+    assert _denied(fb, fx / ".claude" / "edit-gates")
+    (fb.member / ".claude").mkdir(exist_ok=True)
+    (fb.member / ".claude" / "edit-gates").write_text("none.md\n")
     assert not _denied(fb, fx / "CLAUDE.md")
     assert not _denied(fb, fx / ".claude" / "edit-gates")
     assert instructionguard.check(_bash("rm -rf tests/fx/.claude", fb.member), fb.env) == {}
@@ -261,7 +267,9 @@ def test_7_a_checkout_list_keeps_todays_lane(fb, capsys, monkeypatch):
     draft.write_text("CLAUDE.md\n/abs.md\n")
     monkeypatch.chdir(fb.member)
     code, out, err = _cli(capsys, "gates", "write", str(lf), "--from", str(draft))
-    assert code == 0, err
+    # eg2 R7: a preview of a refused draft exits 1 on a checkout's list too, no hash printed
+    assert code == 1 and "`/abs.md`" in err and "hash:" not in out, (out, err)
+    assert lf.read_text() == "CLAUDE.md\n"
 
 
 def _refused_by_every_mode(b, capsys, spelling):
