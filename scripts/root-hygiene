@@ -369,11 +369,15 @@ def by_rule(rows, names, lines_of):
 
 
 def indexed_lock(root):
-    """hq R43 (D2): import.lock from the working tree only where the index holds that path, so
-    R35's premise gives the index's bytes there; {} where it holds none, as a clean clone of
-    the commit has no file. The test is ls-files, no blob read, so it may run before the
-    gitlink test (hq R24)."""
-    if raw(root, "ls-files", "-z", "--cached", "--", "import.lock") != b"import.lock\0":
+    """hq R43 (D2), R44: import.lock from the working tree only where the index holds a regular
+    file at that path (stage 0, mode 100644 or 100755), so R35's premise gives the index's bytes
+    there; {} otherwise, as for no file: a link (120000) is not followed and a gitlink (160000)
+    is not read, as a clean clone of the commit has no file there to read. The test is
+    ls-files, no blob read, so it may run before the gitlink test (hq R24)."""
+    out = raw(root, "ls-files", "-z", "--stage", "--", "import.lock")
+    meta, _, name = out.partition(b"\t")
+    if name != b"import.lock\0" or meta.split()[0::2] not in ([b"100644", b"0"],
+                                                              [b"100755", b"0"]):
         return {}
     return read_lock(root)
 

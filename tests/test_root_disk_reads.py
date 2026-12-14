@@ -292,8 +292,9 @@ TABLE = [
      "R25, R29)"),
     ("importlock.py", "rows", "path.exists", 1,
      "components.tsv: a scratch copy of the index's blob (hq R42); import.lock in a range: "
-     "read from the working tree only where the index holds the path (R43); D2 of R43, hq "
-     "R24: no blob before the gitlink test"),
+     "read from the working tree only where the index holds a regular file at the path, "
+     "stage 0, mode 100644 or 100755 (R43, R44), never a link (120000) or a gitlink (160000); "
+     "D2 of R43, hq R24: no blob before the gitlink test"),
     ("importlock.py", "rows", "path.read_text", 1, "as exists above"),
     ("importlock.py", "read_depends", "path.exists", 1, NO_CALLER),
     ("importlock.py", "_merges", "git log", 1,
