@@ -336,9 +336,12 @@ def tree_lines(root, path):
 
 
 def commit_lines(repo, sha, path):
-    """A commit's added lines on path (and the path where the commit adds the file), or None."""
-    out = raw(repo, "--literal-pathspecs", "diff-tree", "-p", "-U0", "--root", "--no-renames",
-              "--no-color", "--no-ext-diff", "--no-textconv", sha, "--", path)
+    """A commit's added lines on path (and the path where the commit adds the file), or None.
+    hq R44: the commit is the source of attributes, so its own `diff` attribute decides whether
+    the file is binary, never a `.gitattributes` of the working tree."""
+    out = raw(repo, "--attr-source", sha, "--literal-pathspecs", "diff-tree", "-p", "-U0",
+              "--root", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", sha, "--",
+              path)
     lines, body = [], False
     for line in out.decode("utf-8", "replace").splitlines():
         if line.startswith("@@"):
@@ -395,8 +398,10 @@ def range_tip(root, rng):
 
 
 def changed(repo, sha, merge):
-    """[(status, path)] of sha against its first parent (its empty tree for a root commit)."""
-    args = ["diff-tree", "-r", "-z", "--no-renames", "--name-status", "--no-commit-id"]
+    """[(status, path)] of sha against its first parent (its empty tree for a root commit); the
+    commit is the source of attributes (hq R44)."""
+    args = ["--attr-source", sha, "diff-tree", "-r", "-z", "--no-renames", "--name-status",
+            "--no-commit-id"]
     args += [sha + "^1", sha] if merge else ["--root", sha]
     parts = raw(repo, *args).decode("utf-8", "surrogateescape").split("\0")
     return list(zip(parts[0::2], parts[1::2]))
