@@ -11,7 +11,11 @@ disk's bytes differ, the status prints a line and the exits are the index's.
 A glob part of a line is compared with a tracked link's path exactly and under the one fold (NFD,
 then casefold()), as a literal part is (hq R40): a link the hook's folded match reaches is
 refused, named as the index spells it. root-hygiene's `gated` and `folded_patterns` use that
-fold as well."""
+fold as well.
+
+hq R44 (review 10's F1 and F2): a diff of a commit of the range reads that commit's attributes,
+never a `.gitattributes` of the working tree, and import.lock is read from the working tree only
+where the index holds a regular file at that path."""
 
 import subprocess
 import unicodedata
@@ -220,6 +224,121 @@ class IndexInputTest(IndexInputBase):
                 self.write(wt, {name: disk})
                 got = self.same_as_the_clone(wt, clone, status="M " + name)
                 self.assertEqual({k: got[k] for k in expected}, expected)
+
+
+class RangeInputTest(IndexInputBase):
+    """hq R44 (review 10's F1 and F2): the range reads no attribute and no input of the working
+    tree that a clean clone of the commit lacks. A diff of a commit takes the commit's own
+    attributes (--attr-source); import.lock is read from the working tree only where the index
+    holds a regular file there (mode 100644 or 100755)."""
+
+    def steps(self, branch, steps):
+        """Commits on branch in the main checkout, one per step (files, raw bytes, links made in
+        the index alone, gitlinks made in the index alone, paths removed), the list regenerated
+        and added; then a linked worktree of branch and a clean clone of it, under two different
+        folders, so a relative link out of one reaches a file the other's does not."""
+        g = self.git
+        g(self.repo, "checkout", "-q", "-b", branch)
+        for files, data, links, gitlinks, remove in steps:
+            if files:
+                self.write(self.repo, files)
+                g(self.repo, "add", "-f", "--", *files)
+            for name, blob in (data or {}).items():
+                f = self.repo / name
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_bytes(blob)
+                g(self.repo, "add", "-f", "--", name)
+            for name, target in (links or {}).items():
+                oid = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=str(self.repo),
+                                     input=target, stdout=subprocess.PIPE, text=True,
+                                     env=self.env, check=True).stdout.strip()
+                g(self.repo, "update-index", "--add", "--cacheinfo",
+                  "120000,%s,%s" % (oid, name))
+            for name in gitlinks or ():
+                g(self.repo, "update-index", "--add", "--cacheinfo",
+                  "160000,%s,%s" % (g(self.repo, "rev-parse", "HEAD"), name))
+            for name in remove or ():
+                g(self.repo, "rm", "-q", "--", name)
+            subprocess.run([PY, str(GATES)], cwd=str(self.repo), env=self.env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            g(self.repo, "add", "-f", "--", LIST)
+            g(self.repo, "commit", "-q", "--allow-empty", "-m", "a step of the case")
+        g(self.repo, "checkout", "-q", "-f", "main")
+        wt = self.tmp / branch / "a" / "wt"
+        g(self.repo, "worktree", "add", "-q", "--detach", str(wt), branch)
+        clone = self.tmp / branch / "b" / "clone"
+        g(self.tmp, "clone", "-q", "-b", branch, "--", str(self.repo), str(clone))
+        g(clone, "branch", "-q", "main", "origin/main")
+        self.assertTrue((wt / ".git").is_file())
+        return wt, clone
+
+    def binary_steps(self, last=None):
+        """review 10's F1 tree: a component named by the sibling term, then a binary file whose
+        one text line names it, then that file removed (with last's files)."""
+        comps = (self.repo / "components.tsv").read_text()
+        return [({"components.tsv": comps + "%s\tplugins/%s\tsrc-%s\n" % (th.SIB, th.SIB, th.SIB),
+                  "plugins/%s/README.md" % th.SIB: "a component\n"}, None, None, None, None),
+                (None, {"notes/x.bin": b"\0\nthe " + th.SIB.encode() + b" tool\n"},
+                 None, None, None),
+                (last, None, None, None, ("notes/x.bin",))]
+
+    def range_out(self, tree):
+        out = subprocess.run([PY, str(th.ROOT_HYGIENE), "--require-private", "--range",
+                              "main..HEAD"], cwd=str(tree), env=self.env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return out.returncode, out.stdout + out.stderr
+
+    def test_f1_an_untracked_diff_attribute_ignored_by_the_global_excludes_file(self):
+        """review 10's F1: an untracked `.gitattributes` holding `* diff`, which the global
+        excludes file alone ignores, made the binary file's diff text in the linked worktree, and
+        the sibling rule dropped its row there: range 0 against the clone's 1. The commit's own
+        attributes decide, so both are 1, and the status is empty."""
+        (self.xdg / "git" / "ignore").write_text("/.gitattributes\n")
+        wt, clone = self.steps("f1", self.binary_steps())
+        self.write(wt, {".gitattributes": "* diff\n"})
+        got = self.same_as_the_clone(wt, clone, ignored=(".gitattributes",))
+        self.assertEqual(got["range"], 1)
+
+    def test_f1_a_tracked_diff_attribute_of_the_tip_that_the_commit_lacks(self):
+        """The tip tracks a `.gitattributes` holding `* diff` (refused by R21 on its own); the
+        commit that adds the binary file holds none, so its diff stays binary and the sibling
+        rule keeps the file's row, in both trees."""
+        wt, clone = self.steps("f1b", self.binary_steps({".gitattributes": "* diff\n"}))
+        self.same_as_the_clone(wt, clone)
+        for tree in (wt, clone):
+            code, out = self.range_out(tree)
+            self.assertEqual(code, 1, out)
+            self.assertTrue(any(line.split()[1:3] == ["notes/x.bin", "sibling"]
+                                for line in out.splitlines() if len(line.split()) > 2), out)
+
+    def test_f2_import_lock_a_tracked_link_out_of_the_repository(self):
+        """review 10's F2: the index holds import.lock as a 120000 entry whose target leaves the
+        repository; a file at that target beside the linked worktree pins the tip. The read
+        follows no link: the range is the clean clone's (1, on the first commit's hit), the
+        status empty."""
+        wt, clone = self.steps("f2", [
+            ({"notes.md": "a %s note\n" % th.TERM}, None, None, None, None),
+            (None, None, {"import.lock": "../lock"}, None, ("notes.md",))])
+        tip = self.git(wt, "rev-parse", "HEAD")
+        tree = self.git(wt, "rev-parse", "HEAD^{tree}")
+        (wt.parent / "lock").write_text("# name\tprefix\tcommit\ttree\nalpha\tplugins/alpha\t%s"
+                                        "\t%s\n" % (tip, tree))
+        self.assertEqual(self.git(clone, "ls-files", "-s", "--", "import.lock").split()[0],
+                         "120000")
+        got = self.same_as_the_clone(wt, clone)
+        self.assertEqual(got["range"], 1)
+
+    def test_f2_import_lock_a_gitlink(self):
+        """A 160000 entry at import.lock is read as no file: no read of the folder git makes for
+        it, and the range ends on R24's gitlink row, exit 1 in both trees."""
+        wt, clone = self.steps("f2g", [
+            ({"notes.md": "a note\n"}, None, None, ("import.lock",), None)])
+        self.same_as_the_clone(wt, clone)
+        for tree in (wt, clone):
+            code, out = self.range_out(tree)
+            self.assertEqual(code, 1, out)
+            self.assertNotIn("Traceback", out)
+            self.assertIn("import.lock  edit-gates  a gitlink (mode 160000)", out)
 
 
 class FoldedGlobTest(IndexInputBase):

@@ -4,7 +4,10 @@ scripts/root-hygiene and scripts/importlock.py is a row of TABLE.
 The test parses the three scripts with `ast` and finds each call that reads the disk or the
 machine: a call named in READS, a read of `os.environ` or `sys.executable`, a subprocess that is
 not git, and a git call that reads the working tree or a configuration value (`status`,
-`check-attr` without `--cached`, `ls-files` without `--stage` or `--cached`, `config`, `diff`).
+`check-attr` without `--cached`, `ls-files` without `--stage` or `--cached`, `config`, `diff`,
+and, since a diff reads attributes, `diff-tree`, `log` and `show`), and each reference to a
+function of the module that root-hygiene's `scanner()` or `gates()` returns (hq R44, review 10's
+F3) that is not on PURE, the list of that module's functions that read nothing.
 Each is keyed by its script, its function and the call's text, with the number of times it
 occurs there. A call with no row fails, and so does a row with no call: a new way for a decision
 to depend on the disk fails here before it reaches a review. A row's reason says why two clean
@@ -23,9 +26,27 @@ SCRIPTS = {name: ROOT / "scripts" / name for name in ("root-gates", "root-hygien
 READS = {"open", "read_text", "read_bytes", "exists", "lexists", "is_file", "is_dir", "isdir",
          "islink", "is_symlink", "lstat", "stat", "realpath", "resolve", "readlink", "listdir",
          "scandir", "walk", "glob", "samefile", "getcwd", "cwd", "SourceFileLoader",
-         "TemporaryDirectory", "mkdtemp", "mkstemp", "NamedTemporaryFile", "expanduser"}
+         "TemporaryDirectory", "mkdtemp", "mkstemp", "NamedTemporaryFile", "expanduser",
+         # hq R44, review 10's N3
+         "isfile", "getenv", "access", "getsize", "iterdir", "rglob"}
 SUBPROCESS = {"run", "Popen", "call", "check_call", "check_output"}
-GIT_READS = {"status", "check-attr", "ls-files", "config", "diff", "diff-index", "diff-files"}
+GIT_READS = {"status", "check-attr", "ls-files", "config", "diff", "diff-index", "diff-files",
+             # hq R44, review 10's F1: a diff reads the diff attribute
+             "diff-tree", "log", "show"}
+# hq R44, review 10's F3: the functions of root-hygiene that return a loaded module (commons'
+# scanner, scripts/root-gates)
+LOADERS = {"scanner", "gates"}
+# the functions of those modules that read nothing: a reference to any other is a row of TABLE
+PURE = {
+    "matches": "root-gates: the edit gate's glob grammar on two strings (fnmatchcase)",
+    "patterns": "root-gates: a list's text in hand split into its active lines",
+    "refusals": "root-gates: the lines of a text in hand that hold a refused character",
+    "refusal_note": "root-gates: a message built from its arguments",
+    "size_refusal": "root-gates: a size, or the length of a text in hand, against the cap",
+    "utf16": "commons' scanner: a codec test on bytes in hand",
+}
+# the attribute source each git argv that prints a diff names (hq R44, review 10's F1)
+ATTR_SOURCE = "--attr-source"
 
 
 def constants(node):
@@ -47,14 +68,47 @@ def is_git(first):
     return False
 
 
-def found(path):
+def is_loader(node):
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id in LOADERS and not node.args and not node.keywords)
+
+
+def bound_modules(func):
+    """The names a function binds to a loader's result (`mod = scanner()`, `g, rows = gates(),
+    []`)."""
+    names = set()
+    for node in ast.walk(func):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                pairs = ([(target, node.value)] if not isinstance(target, ast.Tuple) else
+                         list(zip(target.elts, node.value.elts))
+                         if isinstance(node.value, ast.Tuple) else [])
+                names.update(t.id for t, v in pairs
+                             if isinstance(t, ast.Name) and is_loader(v))
+    return names
+
+
+def module_refs(path):
+    """Counter of (function, attribute) for each reference to a function of a loaded module in
+    the script, PURE's included."""
+    return Counter({key: n for key, n in found(path, pure=True).items()
+                    if key[1].split(".")[-1] in PURE})
+
+
+def found(path, pure=False):
     """Counter of (function, call) for each read of the disk or the machine in the script."""
     tree = ast.parse(Path(path).read_text(encoding="utf-8"))
     hits = Counter()
 
-    def visit(node, where):
+    def visit(node, where, mods=frozenset()):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             where = node.name if where == "<module>" else where + "." + node.name
+            mods = mods | bound_modules(node)
+        if isinstance(node, ast.Attribute) and not node.attr.isupper() and (
+                is_loader(node.value) or (isinstance(node.value, ast.Name)
+                                          and node.value.id in mods)):
+            if pure or node.attr not in PURE:
+                hits[(where, ast.unparse(node))] += 1
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and (
                 (node.value.id, node.attr) in (("os", "environ"), ("sys", "executable"))):
             hits[(where, "%s.%s" % (node.value.id, node.attr))] += 1
@@ -81,7 +135,7 @@ def found(path):
                     continue
                 hits[(where, "git %s" % sub)] += 1
         for child in ast.iter_child_nodes(node):
-            visit(child, where)
+            visit(child, where, mods)
 
     visit(tree, "<module>")
     return hits
@@ -110,6 +164,12 @@ SCAN = ("commons' scanner (code of the commit) reads the tracked files, which a 
         "as the index does, and untracked ones git does not ignore, which print a status line; "
         "its allowlist is the index's (hq R42), its private list the machine's (one machine)")
 NO_CALLER = "not called by root-gates or root-hygiene"
+GIT = ("root-gates' git runner (hq R44: a call into the loaded module): git at the repository, "
+       "in git_env's environment (root-gates' rows); what each argv reads of the working tree is "
+       "keyed where root-hygiene builds it")
+ATTRS = ("hq R44 (review 10's F1): --attr-source names the commit, so its own attributes decide "
+         "and no .gitattributes of the working tree is read; the machine's attributes file is "
+         "one machine's")
 
 # (script, function, call, count, why two clean trees of one commit agree / the ruling)
 TABLE = [
@@ -166,6 +226,30 @@ TABLE = [
     ("root-hygiene", "main", "os.environ", 1,
      A + "scrub takes the override and config variables out and sets the rest (hq R18, R25, R29, "
      "R40)"),
+    ("root-hygiene", "git", "gates().git", 1, GIT),
+    ("root-hygiene", "raw", "g.git_env", 1,
+     "hq R44: root-gates' environment for git, its own rows (git_env): " + A + "the override, "
+     "attribute-source and config variables are dropped and set"),
+    ("root-hygiene", "index_blob", "gates().git_bytes", 1, GIT + ": the index's blob"),
+    ("root-hygiene", "list_text", "gates().git_bytes", 1, GIT + ": a commit's blob"),
+    ("root-hygiene", "Names.rxs", "mod.private_path", 1,
+     "hq R44 (review 10's F3): commons' scanner names the machine's private list from "
+     "AGENTIK_HYGIENE_PRIVATE, XDG_CONFIG_HOME and the home folder: " + A + "the scanner, run "
+     "as a process, reads the same list"),
+    ("root-hygiene", "Names.rxs", "mod.load_private", 1,
+     "hq R44 (review 10's F3): the machine's private list, read from its file: as "
+     "private_path above"),
+    ("root-hygiene", "commit_lines", "git diff-tree", 1, ATTRS),
+    ("root-hygiene", "changed", "git diff-tree", 1,
+     ATTRS + "; --name-status prints the changed paths of two trees of the commit"),
+    ("root-hygiene", "screen_gates", "g.base", 1,
+     "hq R44: root-gates' base (hq R13): refs, the shallow file and a graft file, the safe side "
+     "(root-gates' rows)"),
+    ("root-hygiene", "screen_gates", "g.rev_of", 1, GIT + ": refs/heads/main's commit"),
+    ("root-hygiene", "screen_gates", "g.base_list", 1, GIT + ": main's list, from its blob"),
+    ("root-hygiene", "run_range", "gates().base", 1, "as screen_gates' g.base"),
+    ("root-hygiene", "main", "gates().isolate", 1,
+     "hq R44: root-gates' isolate (its own rows): the same variables as git_env, in place"),
     ("root-hygiene", "info_attributes_refusal", "os.path.lexists", 1,
      "hq R34: a rule in info/attributes is refused in either tree, the safe side"),
     ("root-hygiene", "info_attributes_refusal", "open", 1, "hq R34, as above"),
@@ -212,6 +296,8 @@ TABLE = [
      "R24: no blob before the gitlink test"),
     ("importlock.py", "rows", "path.read_text", 1, "as exists above"),
     ("importlock.py", "read_depends", "path.exists", 1, NO_CALLER),
+    ("importlock.py", "_merges", "git log", 1,
+     "hq R44: --format of messages and parents, no patch, so no attribute is read"),
 ]
 
 
@@ -225,6 +311,60 @@ class DiskReadTableTest(unittest.TestCase):
     def test_each_row_has_a_reason(self):
         for row in TABLE:
             self.assertTrue(row[4].strip(), row)
+
+    def test_each_pure_name_is_referenced_and_reads_nothing(self):
+        """hq R44: PURE holds no stale name, and each has its line of why it reads nothing."""
+        used = {key[1].split(".")[-1] for key in module_refs(SCRIPTS["root-hygiene"])}
+        self.assertEqual(sorted(set(PURE) - used), [])
+        for name, why in PURE.items():
+            self.assertTrue(why.strip(), name)
+
+    def test_a_diff_of_root_hygiene_names_its_attribute_source(self):
+        """hq R44 (review 10's F1): each git argv of scripts/root-hygiene that runs diff-tree,
+        log or show names --attr-source in the same call or literal."""
+        tree = ast.parse(SCRIPTS["root-hygiene"].read_text(encoding="utf-8"))
+        seen, missing = 0, []
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Call, ast.List, ast.Tuple)):
+                words = constants(node)
+                if {"diff-tree", "log", "show"} & set(words) and any(
+                        w.startswith("-") for w in words):
+                    seen += 1
+                    if ATTR_SOURCE not in words:
+                        missing.append(ast.unparse(node)[:80])
+        self.assertGreaterEqual(seen, 2)
+        self.assertEqual(missing, [])
+
+    def red_copy(self, line):
+        """compare() of a copy of scripts/root-hygiene with one function probe_r44 added that
+        holds line."""
+        with tempfile.TemporaryDirectory() as tmp:
+            copy = Path(tmp) / "root-hygiene"
+            shutil.copyfile(str(SCRIPTS["root-hygiene"]), str(copy))
+            with open(str(copy), "a", encoding="utf-8") as fh:
+                fh.write("\n\ndef probe_r44():\n    %s\n" % line)
+            return compare("root-hygiene", copy, TABLE)
+
+    def test_a_call_into_the_scanners_module_on_no_list_is_red(self):
+        """hq R44 (review 10's F3): a call into the scanner's module that neither PURE nor TABLE
+        holds is red, named; through a bound name as well; a PURE one is not."""
+        self.assertEqual(self.red_copy("return scanner().load_ignores('x')"),
+                         ["scripts/root-hygiene: probe_r44: scanner().load_ignores, a call with "
+                          "no row"])
+        self.assertEqual(self.red_copy("mod = scanner(); return mod.private_path()"),
+                         ["scripts/root-hygiene: probe_r44: mod.private_path, a call with no row"])
+        self.assertEqual(self.red_copy("g, x = gates(), 1; return g.top(x)"),
+                         ["scripts/root-hygiene: probe_r44: g.top, a call with no row"])
+        self.assertEqual(self.red_copy("return scanner().utf16(b'x')"), [])
+
+    def test_os_getenv_is_red(self):
+        """hq R44 (review 10's N3): os.getenv and the other five names of N3 are reads."""
+        for call in ("os.getenv('X')", "os.path.isfile('x')", "os.access('x', 0)",
+                     "os.path.getsize('x')", "Path('x').iterdir()", "Path('x').rglob('*')"):
+            with self.subTest(call=call):
+                self.assertEqual(self.red_copy("return " + call),
+                                 ["scripts/root-hygiene: probe_r44: %s, a call with no row"
+                                  % call.rsplit("(", 1)[0]])
 
     def test_one_more_read_is_red_naming_it(self):
         """A copy of each script with one os.path.exists call added: red, naming the call."""
