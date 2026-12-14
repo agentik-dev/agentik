@@ -188,6 +188,21 @@ class IndexInputTest(IndexInputBase):
                 self.write(wt, {name: text})
                 self.same_as_the_clone(wt, clone, ignored=(name,))
 
+    def test_d2_import_lock_out_of_the_index_in_a_range(self):
+        """hq R43 (D2): the range reads import.lock from the working tree only where the index
+        holds the path. Here the index holds none; an untracked copy that the global excludes
+        file alone ignores pins the range's own commit, which a read of it would drop from the
+        range. The four exits are the clean clone's, the range 1 on the commit's hit, and the
+        status is empty."""
+        (self.xdg / "git" / "ignore").write_text("/import.lock\n")
+        wt, clone = self.side("lock", files={"notes.md": "a %s note\n" % th.TERM})
+        tip = self.git(wt, "rev-parse", "HEAD")
+        tree = self.git(wt, "rev-parse", "HEAD^{tree}")
+        lock = "# name\tprefix\tcommit\ttree\nalpha\tplugins/alpha\t%s\t%s\n" % (tip, tree)
+        self.write(wt, {"import.lock": lock})
+        got = self.same_as_the_clone(wt, clone, ignored=("import.lock",))
+        self.assertEqual(got["range"], 1)
+
     def test_the_other_direction_the_index_holds_the_file(self):
         """hq R42: an untracked ignored copy beside a tracked file is not possible on one path;
         where the index holds the file and the disk's bytes differ, the status prints a line,

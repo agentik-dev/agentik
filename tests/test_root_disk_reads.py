@@ -135,8 +135,8 @@ TABLE = [
     ("root-gates", "own_lines", "os.path.islink", 1,
      "hq R10, R37, R40: after the exact and folded index tests; it only refuses more"),
     ("root-gates", "own_lines", "path.is_file", 1,
-     "an own list the index holds (hq R11): a clean tree holds the index's bytes; R42's blob "
-     "read is decide D1 of build 12"),
+     "an own list: read from the working tree only where the index holds the path (R43); "
+     "a clean tree holds the index's bytes (hq R11, R43's D1)"),
     ("root-gates", "own_lines", "path.read_bytes", 1, "as is_file above"),
     ("root-gates", "links_of", "os.path.islink", 1,
      "hq R23, R37: a tracked non-link name below no tracked link; it only refuses more"),
@@ -155,8 +155,9 @@ TABLE = [
     ("root-gates", "byte_refusals", "path.read_bytes", 1,
      "hq R21's comparison: the list on disk against HEAD's blob in a clean tree"),
     ("root-gates", "main", "path.is_file", 1,
-     "--check's working list, the file the hook reads, only where the index holds it (hq R21, "
-     "R42): a clean tree holds the index's bytes"),
+     "the root list in --check: read from the working tree only where the index holds the "
+     "path (R43); the file the hook reads, a clean tree holds the index's bytes (hq R21, "
+     "R43's D4)"),
     ("root-gates", "main", "path.read_bytes", 1, "as is_file above"),
     ("root-gates", "main", "p.is_symlink", 1,
      "hq R23: a link at .claude or the list before the write; it only refuses"),
@@ -206,8 +207,9 @@ TABLE = [
      A + "the override, attribute-source and config variables are dropped and set (hq R18, "
      "R25, R29)"),
     ("importlock.py", "rows", "path.exists", 1,
-     "components.tsv: a scratch copy of the index's blob (hq R42); import.lock in a range: the "
-     "working tree's, decide D2 of build 12 (hq R24: no blob before the gitlink test)"),
+     "components.tsv: a scratch copy of the index's blob (hq R42); import.lock in a range: "
+     "read from the working tree only where the index holds the path (R43); D2 of R43, hq "
+     "R24: no blob before the gitlink test"),
     ("importlock.py", "rows", "path.read_text", 1, "as exists above"),
     ("importlock.py", "read_depends", "path.exists", 1, NO_CALLER),
 ]
