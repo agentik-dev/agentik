@@ -365,9 +365,19 @@ def by_rule(rows, names, lines_of):
     return kept
 
 
+def indexed_lock(root):
+    """hq R43 (D2): import.lock from the working tree only where the index holds that path, so
+    R35's premise gives the index's bytes there; {} where it holds none, as a clean clone of
+    the commit has no file. The test is ls-files, no blob read, so it may run before the
+    gitlink test (hq R24)."""
+    if raw(root, "ls-files", "-z", "--cached", "--", "import.lock") != b"import.lock\0":
+        return {}
+    return read_lock(root)
+
+
 def own_commits(root, rng):
     """The commits of rng, oldest first, less the ancestors of every locked commit here."""
-    locked = [row[1] for row in read_lock(root).values()]
+    locked = [row[1] for row in indexed_lock(root).values()]
     locked = [c for c in locked if git(root, "cat-file", "-e", c + "^{commit}", check=False)[0] == 0]
     code, out = git(root, "rev-list", "--reverse", "--end-of-options", rng,
                     *("^" + c for c in locked), check=False)
@@ -814,7 +824,7 @@ def run_range(root, rng, private):
         return 1
     info_attributes_refusal(root)   # hq R34, R37: after the gitlinks, before any scan
     prefixes, names = scope(root)   # hq R42
-    lock = read_lock(root)
+    lock = indexed_lock(root)   # hq R43
     hits = []
     with tempfile.TemporaryDirectory() as tmp:
         allows = {}
