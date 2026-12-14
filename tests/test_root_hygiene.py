@@ -263,11 +263,13 @@ class TreeTest(RootHygieneBase):
         self.assertIn("notes.md  person  1", out.stdout)
         self.assertNotIn("plugins/one", out.stdout)
         (self.mono / ".hygiene-allow").write_text("notes.md: person\n")
+        git(self.mono, "add", "-f", "--", ".hygiene-allow")   # hq R42: the index's allowlist
         self.assertEqual(self.run_hygiene().returncode, 0)
 
     def test_a_components_name_in_a_path_is_allowed_by_rule(self):
         table = (self.mono / "components.tsv").read_text()
         (self.mono / "components.tsv").write_text(table + "respeak\tplugins/respeak\tsrc\n")
+        git(self.mono, "add", "-f", "--", "components.tsv")   # hq R42: the index's table
         (self.mono / "respeak.md").write_text("respeak\n")
         out = self.run_hygiene("--require-private")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
