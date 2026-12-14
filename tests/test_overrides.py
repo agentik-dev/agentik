@@ -15,6 +15,8 @@ from test_import import AFFECTED, ENV, IMPORT, PY, ROOT, Base, commit, git
 from test_root_gates import GATES, OVERRIDES, logged_overrides
 from test_root_hygiene import LIST, ROOT_HYGIENE
 
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"   # git's empty tree
+
 LOCKLIB = ("import sys; sys.path.insert(0, sys.argv[1]); import importlock as l; "
            "root = l.top(); print(root, l.main_checkout(root)); "
            "print(sorted(l.read_lock(root).items())); "
@@ -131,16 +133,23 @@ class ConfigVariablesTest(Base):
             "#!/bin/sh\n"
             "printf '%%s|%%s|%%s\\n' \"${GIT_CONFIG_NOSYSTEM-unset}\" "
             "\"${GIT_CONFIG_GLOBAL-unset}\" \"$(env | "
-            "grep -E '^(GIT_ATTR_SOURCE|GIT_CONFIG[A-Z0-9_]*)=' | sed 's/=.*//' | "
-            "grep -v -e '^GIT_CONFIG_NOSYSTEM$' -e '^GIT_CONFIG_GLOBAL$' | tr '\\n' ' ')\" "
+            "grep -E '^(GIT_ATTR_SOURCE|GIT_CONFIG[A-Z0-9_]*)=' | "
+            "grep -v -e '^GIT_CONFIG_NOSYSTEM=' -e '^GIT_CONFIG_GLOBAL=' | tr '\\n' ' ')\" "
             ">> \"$FAKE_GIT_LOG\"\nexec %s \"$@\"\n" % shutil.which("git"))
         fake.chmod(0o755)
         self.runs(dict(self.values, PATH=str(folder) + os.pathsep + ENV.get("PATH", ""),
                        FAKE_GIT_LOG=str(log)))
         calls = log.read_text().splitlines()
         self.assertTrue(calls)
+        # review 11's F1: the scanner's calls for one commit of the range hold the script's own
+        # attribute source (the empty tree) and core.attributesFile=/dev/null, never the caller's
+        commit_attrs = {"GIT_ATTR_SOURCE=" + EMPTY_TREE, "GIT_CONFIG_COUNT=1",
+                        "GIT_CONFIG_KEY_0=core.attributesFile", "GIT_CONFIG_VALUE_0=" + os.devnull}
         for call in calls:
-            self.assertEqual(call.split("|"), ["1", os.devnull, ""], call)
+            nosystem, glob, rest = call.split("|")
+            self.assertEqual([nosystem, glob], ["1", os.devnull], call)
+            self.assertIn(set(rest.split()), (set(), commit_attrs), call)
+        self.assertIn(commit_attrs, [set(c.split("|")[2].split()) for c in calls])
 
 
 if __name__ == "__main__":
