@@ -286,14 +286,15 @@ class CheckAffectedTest(Base):
     def affected(self, *args):
         return self.run_script(AFFECTED, *args)
 
-    def test_untouched_import_prints_nothing(self):
+    def test_untouched_import_prints_nothing_and_the_import_runs_every_check(self):
+        """No change since the import prints nothing; the import itself (its root import.lock and
+        components.tsv) selects every component, its tree the lock's or not (row mr4-gate)."""
         out = self.affected()
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(self.lines(out), [])
         out = self.affected("--base", self.pre)
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertNotIn("one", self.lines(out))
-        self.assertNotIn("two", self.lines(out))
+        self.assertEqual(self.lines(out), ["one", "two", "root"])
 
     def test_change_under_a_prefix_prints_that_component(self):
         commit(self.mono, {"plugins/one/a.txt": "edited\n"}, "edit one")
@@ -304,7 +305,7 @@ class CheckAffectedTest(Base):
     def test_change_at_the_root_prints_root(self):
         commit(self.mono, {"notes.txt": "root file\n"}, "root edit")
         out = self.affected()
-        self.assertEqual(self.lines(out), ["root"])
+        self.assertEqual(self.lines(out), ["one", "two", "root"])
 
     def test_explicit_base(self):
         commit(self.mono, {"plugins/one/a.txt": "edited\n"}, "edit one")
