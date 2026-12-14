@@ -5,9 +5,15 @@
     root-hygiene [--require-private] --range RANGE   the repo's own commits of RANGE, whole
 
 A wrapper, since packages/commons/scripts/hygiene can restrict a scan neither to the paths outside
-the components nor to a list of commits. Tree: the scanner reads the whole tree under the root
-`.hygiene-allow` (`--json`), and the rows under a component's prefix are dropped: a component's
-files are its own tree scan's, under its own allowlist.
+the components nor to a list of commits. Tree: the scanner reads the whole tree under the
+index's root `.hygiene-allow` (an empty allowlist where the index holds none: hq R42), and the
+rows under a component's prefix are dropped: a component's files are its own tree scan's, under
+its own allowlist.
+
+An input file of a decision is read from the index, never from the working tree (hq R42):
+`components.tsv`, `.hygiene-allow` and each tracked `.gitattributes`, nothing where the index
+does not hold the path, so an untracked copy, ignored or not, decides nothing; components.tsv is
+read after the gitlink test, so a gitlink is still refused before any blob is read (hq R24).
 
 Range: the commits `git rev-list RANGE` names, less every ancestor of a commit import.lock pins
 (scanned and public in its source repository), are scanned one at a time (`--commits <sha>^!`),
@@ -32,6 +38,64 @@ given to git as a literal path) finds a `sibling` match and every one is, case f
 components.tsv. The rule fails closed (hq R4d): a read that finds no match, a binary, oversized or
 unreadable file keeps the row.
 
+The edit gates of a range (hq R4, the owner's rule 4): the range is red where main's root list
+`.claude/edit-gates` holds an active pattern the range tip's lacks, and where a commit changes a
+list file (`.claude/edit-gates` at any depth) that a pattern of main's root list or the tip's
+matches, and the change is other than an addition: an active pattern of its first parent's blob
+that its own blob lacks (a removal, a narrowing, an edit, a move or a deletion). A path matches
+as named or after realpath, under the volume's fold (NFD, then casefold(): hq R40, R42) where
+the volume folds names. Each is a row
+`<sha or main..tip>  <path>  edit-gates  removes '<pattern>'`. A changed list file's line holding
+a character a list may not hold (hq R9: a control character, U+2028, U+2029 or U+FEFF) is red
+too, an addition or not: `<sha>  <path>  edit-gates  line <n> '<line>' holds U+<code>, ...`. A
+list's lines are split as str.splitlines() splits them. main is the branch, read as
+`refs/heads/main` (hq R8): with no such branch, or a list its tree names and git cannot read,
+the screen exits 2, but at a repository's first commit, refs/heads/main with no parent; a shallow
+repository and one holding a graft file are exit 2 before any scan, each named (hq R13). So is a
+repository whose own attribute file (`info/attributes`, where `git rev-parse --git-path` puts
+it), which ranks above every tracked `.gitattributes`, holds a line that is neither blank nor a
+`#` comment, in the tree scan and in a range (hq R34). A list
+file of the range tip's tree, root or own, of 64 KiB or more, comments counted, is red (hq R15):
+`main..<tip>  <path>  edit-gates  the list is <n> bytes, ...`. Every git call runs with
+replacement off, GIT_NO_REPLACE_OBJECTS=1 in the environment (commons' scanner inherits it) and
+--no-replace-objects, so no replace ref changes what is read (hq R14). The nine repository and
+object override variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY,
+GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_REPLACE_REF_BASE, GIT_SHALLOW_FILE, GIT_COMMON_DIR,
+GIT_NAMESPACE) are taken out of the environment at start, before any git call (hq R18, R25),
+with GIT_ATTR_SOURCE, GIT_CONFIG and every GIT_CONFIG_* variable; then GIT_CONFIG_NOSYSTEM=1 and
+GIT_CONFIG_GLOBAL=/dev/null are set, so no config or attribute source outside the repository
+changes what is read (hq R29), and GIT_ATTR_NOSYSTEM=1, so the system attributes file is not
+read either (hq R40). For one commit of a range the scanner runs with GIT_ATTR_SOURCE set to the
+empty tree and core.attributesFile=/dev/null (GIT_CONFIG_COUNT), so its diff reads no attribute
+file of the working tree or the machine (review 11's F1).
+
+Git attributes cannot change what a list's file holds (hq R21): in the tree, each tracked
+`.gitattributes` at any depth, and in a range, each one a commit changes, is red where a rule
+sets `working-tree-encoding`, `filter`, `diff` or `ident`, `eol=crlf`, or a `merge` driver
+other than git's built-in ones (`text`, `binary`, `union`); a `[attr]` macro's definition is read
+as a rule, and an attribute unset (`-`) or unspecified (`!`) sets nothing. A row a rule:
+`[<sha>  ]<path>  edit-gates  line <n> '<line>' sets <attribute>, ...`. On a list file itself
+(`.claude/edit-gates` and every tracked `<prefix>/.claude/edit-gates`), `ident`, `eol`, `text`,
+`working-tree-encoding` and `filter`, as `git check-attr` reads them (in the tree from the index
+with `--cached`, never from a `.gitattributes` the index does not hold, hq R40; in a range from
+each commit that changes a `.gitattributes` or a list file, with `--source`), are red unless
+unset or unspecified (hq R28): `[<sha>  ]<path>  edit-gates  git check-attr reads
+<attribute>=<value> ...`. The range reads every commit of the range for this,
+an imported one included, and the tree every tracked `.gitattributes`, a component's included.
+
+No path differs from another by case alone (hq R22): the tree's index, and each commit's tree in a
+range, is red where two paths or folders are equal as a volume that folds names compares them,
+Unicode normalization (NFD) and then str.casefold() (hq R40), a row for each spelling
+(`... differs from '<other>' by case alone (letter case or normalization form), ...`), and
+where a list file is spelled otherwise than `.claude/edit-gates` in lowercase (`... spells
+.claude/edit-gates otherwise than in lowercase, ...`); what a commit removes from a list is read
+against every first-parent path equal to its own under that fold (hq R42).
+
+A gitlink is refused, not read (hq R24): a `160000` entry of the index, in the tree, or of a
+commit's tree or the tip's, in a range, prints `[<sha>  ]<path>  edit-gates  a gitlink ...` and
+exits 1 before any blob is read or any commit scanned, and before the repository's own attribute
+file is read (hq R37, review 7's N3).
+
 Prints the rows outside the allowlist (`<sha>  <path>  <group>  <lines>` in a range), then
 `commits: <n> scanned, <m> with a hit[: <shas>]`, or the tree's `hits outside allowlist: <n>`.
 Exit 0 with no such row, 1 with one, 2 where the scanner or git fails (its stderr passed on).
@@ -46,11 +110,12 @@ import os
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from importlock import components, git, read_lock, top  # noqa: E402
+from importlock import components, read_lock, top  # noqa: E402
 
 SCANNER = HERE.parent / "packages" / "commons" / "scripts" / "hygiene"
 ALLOW = ".hygiene-allow"
@@ -59,9 +124,45 @@ MESSAGE = "(commit message)"
 SIBLING = "sibling"
 READ_CAP = 4 * 1024 * 1024
 PROBE = 8192
-SCRATCH_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+SCRATCH_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_ATTR_NOSYSTEM": "1"}   # hq R40
 SCRATCH_ID = ["-c", "user.name=root-hygiene", "-c", "user.email=scratch",
               "-c", "commit.gpgsign=false"]
+GATES = HERE / "root-gates"
+LIST = ".claude/edit-gates"
+GATE_GROUP = "edit-gates"
+# hq R18, R25: the repository and object override variables, taken out of the environment at
+# start, before any git call, the script's own and a child's
+OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
+             "GIT_COMMON_DIR", "GIT_NAMESPACE")
+# hq R29: the attribute source and every GIT_CONFIG* variable go too (config named in the
+# environment, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT with its keys and values), then no system
+# and no global config file is read, for every git call, the scanner's included
+DROPPED = ("GIT_ATTR_SOURCE", "GIT_CONFIG")
+# hq R40: and no system attributes file is read
+CONFIG_SET = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+              "GIT_ATTR_NOSYSTEM": "1"}
+# review 11's F1: the scanner's `git log -p` of one commit of a range reads no attribute file:
+# the empty tree is the attribute source, core.attributesFile is /dev/null; HOME and
+# XDG_CONFIG_HOME stay, so it still finds the machine's private list
+COMMIT_ATTRS = {"GIT_ATTR_SOURCE": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+                "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.attributesFile",
+                "GIT_CONFIG_VALUE_0": os.devnull}
+
+
+def scrub(env):
+    """hq R18, R25, R29, R40: env without the override, attribute-source and config variables,
+    with no system and no global config and no system attributes file; changed in place."""
+    for name in list(env):
+        if name in OVERRIDES or name in DROPPED or name.startswith("GIT_CONFIG_"):
+            del env[name]
+    env.update(CONFIG_SET)
+    return env
+ATTRIBUTES = ".gitattributes"
+# hq R21: the attributes that change the bytes a checkout writes, or what git shows of a file
+ATTR_REFUSED = ("working-tree-encoding", "filter", "diff", "ident")
+MERGE_BUILT_IN = ("text", "binary", "union")
 
 
 class Failure(Exception):
@@ -73,20 +174,53 @@ def usage():
     return 2
 
 
+def info_attributes_refusal(root):
+    """hq R34 (review 6's N1): a Failure naming the repository's own attribute file where it
+    holds a line that is neither blank nor a `#` comment, as git's attribute reader splits a
+    line (blanks are space, tab, carriage return and newline), else None: that file ranks above
+    every tracked `.gitattributes`, so a rule in it can hide an attribute set on a list from the
+    check-attr reads. A file that cannot be read is refused too."""
+    path = git(root, "rev-parse", "--path-format=absolute", "--git-path", "info/attributes")[1]
+    if not path or not os.path.lexists(path):
+        return None
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as exc:
+        raise Failure("the repository's own attribute file, %s, cannot be read (%s), and a rule "
+                      "in it would rank above every tracked .gitattributes (hq R34): remove it"
+                      % (path, exc.strerror))
+    if any(line.lstrip(b" \t\r\n") and not line.lstrip(b" \t\r\n").startswith(b"#")
+           for line in data.split(b"\n")):
+        raise Failure("the repository's own attribute file, %s, holds a rule, which ranks above "
+                      "every tracked .gitattributes and can hide an attribute set on a list from "
+                      "this screen (hq R34): remove it, or leave in it only blank lines and "
+                      "comments" % path)
+    return None
+
+
+def git(cwd, *args, check=True):
+    """importlock.git with replacement off (hq R14), as scripts/root-gates runs it."""
+    return gates().git(cwd, *args, check=check)
+
+
 def raw(root, *args, env=None):
-    """git's stdout as bytes, unstripped; a Failure where git fails."""
-    out = subprocess.run(["git", *args], cwd=str(root), stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, env=env)
+    """git's stdout as bytes, unstripped; a Failure where git fails. Replacement is off (hq R14)
+    in the given environment or this process's."""
+    g = gates()
+    out = subprocess.run([*g.GIT, *args], cwd=str(root), stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, env=g.git_env(env))
     if out.returncode != 0:
         raise Failure("git %s: %s" % (" ".join(args[:3]),
                                       out.stderr.decode("utf-8", "replace").strip()))
     return out.stdout
 
 
-def scan(repo, args):
-    """The scanner's JSON result for args, run at repo; a Failure where it exits 2."""
+def scan(repo, args, env=None):
+    """The scanner's JSON result for args, run at repo in env (this process's where None); a
+    Failure where it exits 2."""
     out = subprocess.run([sys.executable, str(SCANNER), "--json", "--repo", str(repo), *args],
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     if out.returncode not in (0, 1):
         raise Failure(out.stderr.strip() or "the scanner exited %d" % out.returncode)
     if out.stderr.strip():
@@ -109,6 +243,35 @@ def blob(root, rev, path):
     return out if code == 0 else None
 
 
+def index_blob(root, path):
+    """hq R42: the index's blob at path (stage 0) as bytes, None where the index holds none."""
+    out = gates().git_bytes(root, "cat-file", "blob", ":" + path)
+    return out.stdout if out.returncode == 0 else None
+
+
+def index_modes(root):
+    """hq R42: {path: the set of its modes, one for each stage} of the index."""
+    modes = {}
+    for item in raw(root, "ls-files", "-z", "--stage", "--", ".").split(b"\0"):
+        if item:
+            meta, _, name = item.partition(b"\t")
+            modes.setdefault(name.decode("utf-8", "surrogateescape"),
+                             set()).add(meta.split()[0].decode("ascii"))
+    return modes
+
+
+def from_index(root, name, read):
+    """hq R42: read(folder) on a scratch folder that holds, at name, the index's blob of name
+    (nothing where the index holds none), so importlock's parser reads the commit's file and
+    never the working tree's; the folder is removed after."""
+    with tempfile.TemporaryDirectory() as tmp:
+        data = index_blob(root, name)
+        if data is not None:
+            with open(os.path.join(tmp, name), "wb") as fh:
+                fh.write(data)
+        return read(Path(tmp))
+
+
 _SCANNER = []
 
 
@@ -127,7 +290,7 @@ class Names:
     and the component names that are allowed words of it at the root."""
 
     def __init__(self, names):
-        self.names = {n.casefold() for n in names}
+        self.names = {fold(n) for n in names}   # hq R44, review 10's N1: the one fold
         self._rxs = None
 
     def rxs(self):
@@ -147,7 +310,7 @@ class Names:
                 for m in rx.finditer(line):
                     if not m.group():
                         continue
-                    if m.group().casefold() not in self.names:
+                    if fold(m.group()) not in self.names:
                         return False
                     found = True
         return found
@@ -182,9 +345,12 @@ def tree_lines(root, path):
 
 
 def commit_lines(repo, sha, path):
-    """A commit's added lines on path (and the path where the commit adds the file), or None."""
-    out = raw(repo, "--literal-pathspecs", "diff-tree", "-p", "-U0", "--root", "--no-renames",
-              "--no-color", "--no-ext-diff", "--no-textconv", sha, "--", path)
+    """A commit's added lines on path (and the path where the commit adds the file), or None.
+    hq R44: the commit is the source of attributes, so its own `diff` attribute decides whether
+    the file is binary, never a `.gitattributes` of the working tree."""
+    out = raw(repo, "--attr-source", sha, "--literal-pathspecs", "diff-tree", "-p", "-U0",
+              "--root", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", sha, "--",
+              path)
     lines, body = [], False
     for line in out.decode("utf-8", "replace").splitlines():
         if line.startswith("@@"):
@@ -211,9 +377,23 @@ def by_rule(rows, names, lines_of):
     return kept
 
 
+def indexed_lock(root):
+    """hq R43 (D2), R44: import.lock from the working tree only where the index holds a regular
+    file at that path (stage 0, mode 100644 or 100755), so R35's premise gives the index's bytes
+    there; {} otherwise, as for no file: a link (120000) is not followed and a gitlink (160000)
+    is not read, as a clean clone of the commit has no file there to read. The test is
+    ls-files, no blob read, so it may run before the gitlink test (hq R24)."""
+    out = raw(root, "ls-files", "-z", "--stage", "--", "import.lock")
+    meta, _, name = out.partition(b"\t")
+    if name != b"import.lock\0" or meta.split()[0::2] not in ([b"100644", b"0"],
+                                                              [b"100755", b"0"]):
+        return {}
+    return read_lock(root)
+
+
 def own_commits(root, rng):
     """The commits of rng, oldest first, less the ancestors of every locked commit here."""
-    locked = [row[1] for row in read_lock(root).values()]
+    locked = [row[1] for row in indexed_lock(root).values()]
     locked = [c for c in locked if git(root, "cat-file", "-e", c + "^{commit}", check=False)[0] == 0]
     code, out = git(root, "rev-list", "--reverse", "--end-of-options", rng,
                     *("^" + c for c in locked), check=False)
@@ -231,8 +411,10 @@ def range_tip(root, rng):
 
 
 def changed(repo, sha, merge):
-    """[(status, path)] of sha against its first parent (its empty tree for a root commit)."""
-    args = ["diff-tree", "-r", "-z", "--no-renames", "--name-status", "--no-commit-id"]
+    """[(status, path)] of sha against its first parent (its empty tree for a root commit); the
+    commit is the source of attributes (hq R44)."""
+    args = ["--attr-source", sha, "diff-tree", "-r", "-z", "--no-renames", "--name-status",
+            "--no-commit-id"]
     args += [sha + "^1", sha] if merge else ["--root", sha]
     parts = raw(repo, *args).decode("utf-8", "surrogateescape").split("\0")
     return list(zip(parts[0::2], parts[1::2]))
@@ -256,9 +438,11 @@ class Ctx:
 
 def scan_commit(ctx, repo, sha, merge):
     """The rows outside the allowlists of one commit: its message and root paths under the root
-    allowlist, then each component's paths it changes, from that component's folder."""
+    allowlist, then each component's paths it changes, from that component's folder. The
+    scanner runs in a copy of this process's environment with COMMIT_ATTRS (review 11's F1)."""
+    env = dict(os.environ, **COMMIT_ATTRS)
     rows = root_rows(scan(repo, ctx.private + ["--allow", ctx.allows[""],
-                                               "--commits", sha + "^!"]), ctx.prefixes)
+                                               "--commits", sha + "^!"], env), ctx.prefixes)
     if merge:
         parents = git(repo, "rev-list", "--parents", "-n", "1", sha)[1].split()[1:]
         if not declares(blob(repo, parents[0], ALLOW)):
@@ -269,10 +453,11 @@ def scan_commit(ctx, repo, sha, merge):
         if not any(p.startswith(prefix) for p in paths):
             continue
         folder = Path(repo) / prefix
-        if not folder.is_dir():
+        # hq R42: the folder is the index's, so a clean tree holds it; an untracked one is none
+        if not any(t.startswith(prefix) for t in index_modes(repo)) or not folder.is_dir():
             raise Failure("the component folder %s is not in the work tree" % prefix)
         result = scan(folder, ctx.private + ["--allow", ctx.allows[prefix],
-                                             "--commits", sha + "^!"])
+                                             "--commits", sha + "^!"], env)
         rows += [dict(r, path=prefix + r["path"]) for r in result["files"]
                  if r["path"] != MESSAGE]
     return rows
@@ -350,10 +535,316 @@ def scan_merge_content(ctx, sha, content, tmp):
     return scan_commit(ctx, work, tip, False)
 
 
-def run_range(root, rng, prefixes, private, names):
+_GATES = []
+
+
+def gates():
+    """scripts/root-gates as a module, loaded once: the edit gate's grammar and a list's active
+    patterns, one reading for the generator's check and this screen."""
+    if not _GATES:
+        loader = importlib.machinery.SourceFileLoader("root_gates", str(GATES))
+        spec = importlib.util.spec_from_loader("root_gates", loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        _GATES.append(module)
+    return _GATES[0]
+
+
+def folds(root):
+    """True where the volume under root folds case: its `.git` entry is reached in capitals."""
+    try:
+        return os.path.samefile(os.path.join(str(root), ".git"),
+                                os.path.join(str(root), ".GIT"))
+    except OSError:
+        return False
+
+
+def gated(root, rel, pats, fold):
+    """True where a pattern matches the path from the top, as named or after realpath, and,
+    where the volume folds names, under the one fold (`decisions.md` against `DECISIONS.md`, and
+    two normalization forms: hq R42)."""
+    forms = {rel}
+    top_real = os.path.realpath(str(root))
+    real = os.path.realpath(os.path.join(str(root), rel))
+    if real.startswith(top_real + os.sep):
+        forms.add(os.path.relpath(real, top_real).replace(os.sep, "/"))
+    match = gates().matches
+    return any(match(f, p) or (fold and match(fold_name(f), fold_name(p)))
+               for f in forms for p in pats)
+
+
+def is_list(rel, fold):
+    """True for an edit-gate list file: `.claude/edit-gates` at any depth (under the one fold
+    where the volume folds names: hq R42)."""
+    tail = "/".join(rel.split("/")[-2:])
+    return tail == LIST or (fold and fold_name(tail) == LIST)
+
+
+def list_text(root, rev, path):
+    """rev's blob at path as text, "" where there is none. The path is given as the tree spells
+    it, git's precomposition of arguments off, so a list in NFD is read (hq R42)."""
+    out = gates().git_bytes(root, "-c", "core.precomposeunicode=false", "cat-file", "blob",
+                            "%s:%s" % (rev, path))
+    return out.stdout.decode("utf-8", "surrogateescape") if out.returncode == 0 else ""
+
+
+def list_patterns(root, rev, path):
+    """The active patterns of rev's blob at path, [] where there is none."""
+    return gates().patterns(list_text(root, rev, path))
+
+
+def tip_sizes(root, tip, fold):
+    """hq R15: a row for each list file of the tip's tree, root or own, of the cap's size or
+    more, comments counted, which the hook's reader would read the first 64 KiB of alone."""
+    g, rows = gates(), []
+    for item in raw(root, "ls-tree", "-r", "-z", "--long", "--full-tree", tip).split(b"\0"):
+        if not item:
+            continue
+        meta, _, name = item.partition(b"\t")
+        path = name.decode("utf-8", "surrogateescape")
+        fields = meta.split()
+        if len(fields) < 4 or fields[1] != b"blob" or not is_list(path, fold):
+            continue
+        note = g.size_refusal(int(fields[3]), "the list")
+        if note:
+            rows.append(("main.." + tip[:12], path, note))
+    return rows
+
+
+def screen_gates(root, shas, tip, every=None):
+    """hq R4 (the owner's rule 4): rows (where, path, note) for each active pattern of main's
+    root list that the range tip's lacks, then, for each commit, each active pattern of a list
+    file it changes that its first parent's blob holds and its own does not: a removal, a
+    narrowing, an edit, a move or a deletion; and each line of the commit's blob that holds a
+    character a list may not hold (hq R9), though the change only adds. A list file is screened
+    where a pattern of main's root list or the tip's matches it."""
+    g = gates()
+    # hq R8 and R13: main by its full name; base() raises (exit 2) on a shallow or grafted
+    # repository and on a missing refs/heads/main, but at a repository's first commit
+    g.base(root)
+    of_main = (g.patterns(g.base_list(root, g.MAIN)) if g.rev_of(root, g.MAIN) is not None
+               else [])
+    of_tip = list_patterns(root, tip, LIST)
+    union = list(dict.fromkeys(of_main + of_tip))
+    fold = folds(root)
+    rows = [("main.." + tip[:12], LIST, "removes %r" % p) for p in of_main
+            if p not in set(of_tip)]
+    rows += tip_sizes(root, tip, fold)
+    for sha in shas:
+        parents = git(root, "rev-list", "--parents", "-n", "1", sha)[1].split()[1:]
+        for _, path in changed(root, sha, len(parents) > 1):
+            if not (is_list(path, fold) and gated(root, path, union, fold)):
+                continue
+            text = list_text(root, sha, path)
+            now = set(g.patterns(text))
+            before = folded_patterns(root, parents[0], path) if parents else []   # hq R22
+            rows += [(sha[:12], path, "removes %r" % p) for p in dict.fromkeys(before)
+                     if p not in now]
+            rows += [(sha[:12], path, g.refusal_note(*b)) for b in g.refusals(text)]
+        rows += [(sha[:12], path, note) for path, note in case_rows(tree_names(root, sha))]
+    for sha in (every if every is not None else shas):   # hq R21, R28: imported ones too
+        parents = git(root, "rev-list", "--parents", "-n", "1", sha)[1].split()[1:]
+        moved = changed(root, sha, len(parents) > 1)
+        for status, path in moved:
+            if is_attributes(path) and not status.startswith("D"):
+                rows += [(sha[:12], path, attribute_note(*r))
+                         for r in attribute_rules(list_text(root, sha, path))]
+        if any(is_attributes(p) or is_list(p, False) for _, p in moved):
+            rows += [(sha[:12], path, note) for path, note
+                     in list_attribute_rows(root, list_paths(tree_names(root, sha)), sha)]
+    return rows
+
+
+def attribute_rules(text):
+    """hq R21: (number, line, attribute) for each rule of a `.gitattributes` text that sets an
+    attribute of ATTR_REFUSED, `eol=crlf`, or a merge driver other than git's built-in ones; a
+    `[attr]` macro's definition is a rule; `-name` and `!name` set nothing."""
+    out = []
+    for n, line in enumerate(text.splitlines(), 1):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith('"'):   # a quoted pattern, its backslash escapes kept whole
+            i, esc = 1, False
+            while i < len(s) and (esc or s[i] != '"'):
+                esc = not esc and s[i] == "\\"
+                i += 1
+            rest = s[i + 1:]
+        else:
+            rest = s.split(None, 1)[1] if len(s.split(None, 1)) > 1 else ""
+        for attr in rest.split():
+            if attr[0] in "-!":
+                continue
+            name, eq, value = attr.partition("=")
+            if (name in ATTR_REFUSED or (name == "merge" and eq and value not in MERGE_BUILT_IN)
+                    or (name == "eol" and value == "crlf")):
+                out.append((n, line, name))
+                break
+    return out
+
+
+# hq R28 on R21: the attributes that can change a list's bytes on checkout, on a list file
+LIST_ATTRS = ("ident", "eol", "text", "working-tree-encoding", "filter")
+
+
+def list_attribute_rows(root, paths, rev=None):
+    """hq R28 on R21: (path, note) for each attribute of LIST_ATTRS that git check-attr reads as
+    set on one of paths (from rev's tree with --source, else the index's attributes with
+    --cached, never a `.gitattributes` the index does not hold, hq R40); the user's own
+    attributes file is not read, nor the system's (GIT_ATTR_NOSYSTEM, hq R40), and an attr.tree
+    setting of the repository's own configuration is cleared (hq R32: git ignores an attr.tree
+    it cannot resolve, and --source or --cached still wins)."""
+    args = ["-c", "core.attributesFile=" + os.devnull, "-c", "attr.tree=", "check-attr", "-z"]
+    args += ["--source", rev] if rev else ["--cached"]
+    out = raw(root, *args, *LIST_ATTRS, "--", *paths).decode("utf-8", "surrogateescape")
+    fields = out.split("\0")
+    rows = []
+    for path, attr, value in zip(fields[0::3], fields[1::3], fields[2::3]):
+        if value not in ("unspecified", "unset"):
+            rows.append((path, "git check-attr reads %s=%s on it, which can change the list's "
+                               "bytes on checkout (hq R21, R28)" % (attr, value)))
+    return rows
+
+
+def list_paths(paths):
+    """The root list and every list file of paths."""
+    return list(dict.fromkeys([LIST] + [p for p in paths if "/".join(p.split("/")[-2:]) == LIST]))
+
+
+def attribute_note(n, line, name):
+    return ("line %d %r sets %s, which can change what a list's file holds or how git shows "
+            "it (hq R21)" % (n, line, name))
+
+
+def fold(name):
+    """hq R40: a name as a volume that folds names compares it (this Mac's): Unicode
+    normalization (NFD), then str.casefold()."""
+    return unicodedata.normalize("NFD", name).casefold()
+
+
+fold_name = fold   # the one fold, where a parameter named fold says whether the volume folds
+
+
+def case_rows(paths):
+    """hq R22: (path, note) for each path or folder of paths equal to another after the
+    volume's fold (NFD, then casefold(): hq R40), and for each list file spelled otherwise than
+    `.claude/edit-gates` in lowercase."""
+    groups, rows = {}, []
+    for path in paths:
+        parts = path.split("/")
+        tail = "/".join(parts[-2:])
+        if tail != LIST and fold(tail) == LIST:
+            rows.append((path, "spells %s otherwise than in lowercase, and the hook's reader "
+                               "reads the lowercase file alone (hq R22)" % LIST))
+        for k in range(1, len(parts) + 1):
+            sub = "/".join(parts[:k])
+            groups.setdefault(fold(sub), {})[sub] = None
+    for spellings in groups.values():
+        if len(spellings) > 1:
+            names = list(spellings)
+            for name in names:
+                other = next(n for n in names if n != name)
+                rows.append((name, "differs from %r by case alone (letter case or normalization "
+                                   "form), which a volume that folds names holds as one file "
+                                   "(hq R22, R40)" % other))
+    return rows
+
+
+_ITEMS = {}
+GITLINK = "160000"
+GITLINK_NOTE = ("a gitlink (mode 160000), whose content no list or scan can read: refused "
+                "before any blob is read (hq R24)")
+
+
+def tree_items(root, rev):
+    """[(mode, path)] of rev's tree, read once."""
+    if rev not in _ITEMS:
+        found = []
+        for item in raw(root, "ls-tree", "-r", "-z", "--full-tree", rev).split(b"\0"):
+            if item:
+                meta, _, path = item.partition(b"\t")
+                found.append((meta.split()[0].decode("ascii"),
+                              path.decode("utf-8", "surrogateescape")))
+        _ITEMS[rev] = found
+    return _ITEMS[rev]
+
+
+def tree_names(root, rev):
+    """The paths of rev's tree."""
+    return [p for _, p in tree_items(root, rev)]
+
+
+def gitlink_rows(root, revs):
+    """hq R24: (rev, path, note) for each 160000 entry of each rev's tree, from git's listing
+    alone, no blob read."""
+    return [(rev[:12], path, GITLINK_NOTE) for rev in dict.fromkeys(revs)
+            for mode, path in tree_items(root, rev) if mode == GITLINK]
+
+
+def index_gitlinks(root):
+    """hq R24: the paths of the index's 160000 entries."""
+    found = []
+    for item in raw(root, "ls-files", "-s", "-z", "--", ".").split(b"\0"):
+        meta, _, path = item.partition(b"\t")
+        if item and meta.split()[0].decode("ascii") == GITLINK:
+            found.append(path.decode("utf-8", "surrogateescape"))
+    return list(dict.fromkeys(found))
+
+
+def folded_patterns(root, rev, path):
+    """hq R22: the active patterns of every list of rev's tree whose path equals path under the
+    one fold (NFD, then casefold(): hq R42), [] where there is none."""
+    key, out = fold(path), []
+    for name in tree_names(root, rev):
+        if fold(name) == key:
+            out += list_patterns(root, rev, name)
+    return out
+
+
+def is_attributes(path):
+    return path.rsplit("/", 1)[-1] == ATTRIBUTES
+
+
+def tree_gate_rows(root):
+    """The tree's gate rows (path, note): hq R22, two paths of the index equal under the one fold
+    and a list spelled otherwise than in lowercase; hq R21, each rule of a tracked `.gitattributes`
+    file, a regular file of the index read from its blob (hq R42), that attribute_rules
+    refuses."""
+    rows = []
+    items = raw(root, "ls-files", "-z", "--cached", "--", ".").split(b"\0")
+    rows += case_rows(dict.fromkeys(i.decode("utf-8", "surrogateescape") for i in items if i))
+    held = index_modes(root)
+    for item in items:
+        path = item.decode("utf-8", "surrogateescape")
+        if item and is_attributes(path) and held.get(path) in ({"100644"}, {"100755"}):
+            data = index_blob(root, path)
+            text = (data or b"").decode("utf-8", "surrogateescape")
+            rows += [(path, attribute_note(*r)) for r in attribute_rules(text)]
+    names = [i.decode("utf-8", "surrogateescape") for i in items if i]
+    return rows + list_attribute_rows(root, list_paths(names))
+
+
+def scope(root):
+    """hq R42: (the components' prefixes, their names) from the index's components.tsv, read
+    after the gitlink test (hq R24)."""
+    comps = from_index(root, "components.tsv", components)
+    return [p.rstrip("/") + "/" for _, p, _ in comps], Names(name for name, _, _ in comps)
+
+
+def run_range(root, rng, private):
+    gates().base(root)   # hq R13: a shallow or grafted repository, or no main, is exit 2 first
     tip = range_tip(root, rng)
     shas = own_commits(root, rng)
-    lock = read_lock(root)
+    links = gitlink_rows(root, shas + [tip])   # hq R24: before any blob is read
+    if links:
+        for where, path, note in links:
+            print("%s  %s  %s  %s" % (where, path, GATE_GROUP, note))
+        hit = list(dict.fromkeys(w for w, _, _ in links))
+        print("commits: %d scanned, %d with a hit: %s" % (len(shas), len(hit), " ".join(hit)))
+        return 1
+    info_attributes_refusal(root)   # hq R34, R37: after the gitlinks, before any scan
+    prefixes, names = scope(root)   # hq R42
+    lock = indexed_lock(root)   # hq R43
     hits = []
     with tempfile.TemporaryDirectory() as tmp:
         allows = {}
@@ -374,18 +865,42 @@ def run_range(root, rng, prefixes, private, names):
                 print("%s  %s  %s  %d" % (sha[:12], r["path"], r["group"], r["lines"]))
             if rows:
                 hits.append(sha[:12])
+    code, every = git(root, "rev-list", "--reverse", "--end-of-options", rng, check=False)
+    if code != 0:
+        raise Failure("git rev-list of the range %s failed" % rng)
+    removed = screen_gates(root, shas, tip, every.split())
+    for where, path, note in removed:
+        print("%s  %s  %s  %s" % (where, path, GATE_GROUP, note))
+    hits = [s for s in shas if s[:12] in hits or any(w == s[:12] for w, _, _ in removed)]
+    hits = [s[:12] for s in hits]
     print("commits: %d scanned, %d with a hit%s"
           % (len(shas), len(hits), ": " + " ".join(hits) if hits else ""))
-    return 1 if hits else 0
+    return 1 if hits or removed else 0
 
 
-def run_tree(root, prefixes, private, names):
-    rows = by_rule(root_rows(scan(root, private), prefixes), names,
-                   lambda path: tree_lines(root, path))
+def run_tree(root, private):
+    links = index_gitlinks(root)   # hq R24: before any scan
+    if links:
+        for path in links:
+            print("%s  %s  %s" % (path, GATE_GROUP, GITLINK_NOTE))
+        print("hits outside allowlist: 0")
+        return 1
+    info_attributes_refusal(root)   # hq R34, R37: after the gitlinks, before any scan
+    prefixes, names = scope(root)   # hq R42
+    with tempfile.TemporaryDirectory() as tmp:
+        # hq R42: the index's allowlist, an empty one where the index holds none
+        allow = os.path.join(tmp, "allow")
+        with open(allow, "wb") as fh:
+            fh.write(index_blob(root, ALLOW) or b"")
+        result = scan(root, private + ["--allow", allow])
+    rows = by_rule(root_rows(result, prefixes), names, lambda path: tree_lines(root, path))
     for r in rows:
         print("%s  %s  %d" % (r["path"], r["group"], r["lines"]))
+    gate_rows = tree_gate_rows(root)
+    for path, note in gate_rows:
+        print("%s  %s  %s" % (path, GATE_GROUP, note))
     print("hits outside allowlist: %d" % sum(r["lines"] for r in rows))
-    return 1 if rows else 0
+    return 1 if rows or gate_rows else 0
 
 
 def main(argv):
@@ -400,14 +915,13 @@ def main(argv):
             return usage()
     # a path is git's bytes: one that is not UTF-8 prints as git holds it, never a traceback
     sys.stdout.reconfigure(errors="surrogateescape")
+    scrub(os.environ)   # hq R18, R25, R29: before any git call, the scanner's included
+    gates().isolate()   # hq R14: replacement off for every git call, the scanner's too
     try:
         root = top()
-        comps = components(root)
-        prefixes = [p.rstrip("/") + "/" for _, p, _ in comps]
-        names = Names(name for name, _, _ in comps)
         if rng is None:
-            return run_tree(root, prefixes, private, names)
-        return run_range(root, rng, prefixes, private, names)
+            return run_tree(root, private)
+        return run_range(root, rng, private)
     except (Failure, RuntimeError, ValueError, OSError) as exc:
         sys.stderr.write("root-hygiene: %s\n" % exc)
         return 2

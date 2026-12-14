@@ -2,16 +2,37 @@
 import.lock, and whether a lock row is sound: its commit and tree agree, and HEAD's history
 holds that commit's import at its prefix, by git subtree add and pull (lock_fault)."""
 
+import os
 import subprocess
 from functools import lru_cache
 from pathlib import Path
 
 LOCK_HEADER = "# name\tprefix\tcommit\ttree\n"
+# hq R18, R25: the repository and object override variables, never in the environment of a git
+# call of this module (git and _trees_at), which would point it at another repository
+OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
+             "GIT_COMMON_DIR", "GIT_NAMESPACE")
+
+
+# hq R29: the attribute source and every GIT_CONFIG* variable go too, then no system and no
+# global config file is read
+DROPPED = ("GIT_ATTR_SOURCE", "GIT_CONFIG")
+CONFIG_SET = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+
+
+def git_env():
+    """hq R18, R25, R29: this process's environment without the override, attribute-source
+    and config variables, with no system and no global config."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in OVERRIDES and k not in DROPPED and not k.startswith("GIT_CONFIG_")}
+    env.update(CONFIG_SET)
+    return env
 
 
 def git(cwd, *args, check=True):
     """Run git in cwd; return (code, stdout stripped). Raise on a failure when check is set."""
-    out = subprocess.run(["git", *args], cwd=str(cwd), stdout=subprocess.PIPE,
+    out = subprocess.run(["git", *args], cwd=str(cwd), env=git_env(), stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True)
     if check and out.returncode != 0:
         raise RuntimeError("git %s: %s" % (" ".join(args), out.stderr.strip()))
@@ -162,7 +183,10 @@ def _merges(root, head):
 
 def _trees_at(root, revs, folder):
     """The tree id of folder at each of revs, None where it is absent, in one git call."""
-    out = subprocess.run(["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+    # hq R19: replacement off by the option, as every git call of the root's gate scripts; hq
+    # R25: no override variable
+    out = subprocess.run(["git", "--no-replace-objects", "cat-file",
+                          "--batch-check=%(objectname) %(objecttype)"], env=git_env(),
                          cwd=str(root), input="".join("%s:%s\n" % (r, folder) for r in revs),
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
     result = []

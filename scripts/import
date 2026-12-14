@@ -16,11 +16,16 @@ tree equals the locked tree (ok pure) or differs (ok history). Anything else is 
 
 Refusals, all before any change (one line, exit 2): a dirty tree; nested prefixes; a source
 that is missing, not a repository's top, off main or dirty; a source whose main does not
-descend from the locked commit; untracked files at an absent prefix. A pull that conflicts is
+descend from the locked commit; untracked files at an absent prefix; where a row will change,
+no identity for the import.lock commit. That commit takes the four GIT_AUTHOR_* and
+GIT_COMMITTER_* variables where all four are set, else user.name and user.email from the
+caller's configuration, and runs with user.useConfigOnly, so git never derives an identity
+from the machine (hq R31). A pull that conflicts is
 aborted, the tree left clean, and the line names the conflicting paths (exit 1).
 """
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -73,12 +78,56 @@ def preflight(root, sources, comps):
                               "the locked commit %s (rewound or rewritten)"
                               % (name, short(commit), short(locked)))
         found[name] = (src, commit, tree)
-    return found
+    if any(tree_at(root, "HEAD", prefix) is None or not is_ancestor(root, found[name][1])
+           for name, prefix, _folder in comps):
+        return found, identity(root)
+    return found, None
+
+
+# hq R31: the identity of the import.lock commit, never one git derives from the machine
+IDENTITY = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
+
+
+def identity(root):
+    """hq R31, R32: the four identity variables for the import.lock commit: the environment's,
+    where it holds all four; else user.name and user.email as `git config --get` reads them in
+    the environment git subtree runs in (the caller's configuration, never importlock.git's,
+    which reads no global file). Refused, naming the missing key, where neither gives both."""
+    if all(os.environ.get(k) for k in IDENTITY):
+        return {k: os.environ[k] for k in IDENTITY}
+    found = {}
+    for key in ("user.name", "user.email"):
+        out = subprocess.run(["git", "config", "--get", key], cwd=str(root),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        found[key] = out.stdout.strip() if out.returncode == 0 else ""
+    missing = [k for k, v in found.items() if not v]
+    if missing:
+        raise Refused("import: refused, no %s for the import.lock commit: set the four "
+                      "GIT_AUTHOR_* and GIT_COMMITTER_* variables, or user.name and user.email "
+                      "in git's configuration (hq R31)" % " and no ".join(missing))
+    name, email = found["user.name"], found["user.email"]
+    return dict(zip(IDENTITY, (name, email, name, email)))
+
+
+def commit_lock(root, ident, message):
+    """hq R31: the import.lock commit with the resolved identity as the four variables and
+    user.useConfigOnly, so git never derives one; the variables are set for this call alone."""
+    saved = {k: os.environ.get(k) for k in IDENTITY}
+    os.environ.update(ident)
+    try:
+        git(root, "-c", "user.useConfigOnly=true", "commit", "-q", "-m", message,
+            "--", "import.lock")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def run_import(root, sources):
     comps = components(root)
-    found = preflight(root, sources, comps)
+    found, ident = preflight(root, sources, comps)
     order = [c[0] for c in comps]
     for name, prefix, _folder in comps:
         src, commit, tree = found[name]
@@ -107,8 +156,7 @@ def run_import(root, sources):
         lock[name] = (prefix, commit, tree)
         write_lock(root, lock, order)
         git(root, "add", "--", "import.lock")
-        git(root, "commit", "-q", "-m", "import.lock: %s %s at %s" % (name, verb, short(commit)),
-            "--", "import.lock")
+        commit_lock(root, ident, "import.lock: %s %s at %s" % (name, verb, short(commit)))
         print("%s %s %s" % (verb, name, short(commit)), flush=True)
     return 0
 
@@ -135,7 +183,16 @@ def verify(root):
     return 1 if red else 0
 
 
+# hq R18, R25: the repository and object override variables, taken out of the environment at
+# start, before any git call, the script's own and a child's
+OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
+             "GIT_COMMON_DIR", "GIT_NAMESPACE")
+
+
 def main(argv):
+    for name in OVERRIDES:   # hq R18, R25: before any git call
+        os.environ.pop(name, None)
     p = argparse.ArgumentParser(prog="import", description=__doc__.split("\n\n")[0])
     p.add_argument("--sources", help="the folder of the source checkouts "
                    "(default: the parent of the repo's top)")

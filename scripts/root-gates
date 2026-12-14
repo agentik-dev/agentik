@@ -18,62 +18,410 @@ and its own list does not already hold:
   that a component's own list holds, where a file of the component matches it: feature files are
   gated wherever they exist, a test's fixture deeper in the tree not among them.
 
+Before them, at the top: the six self-gating lines (the list itself, each component's list, this
+script; then, hq R6, its input components.tsv, the code it imports, scripts/importlock.py, and the
+list of a component one level down, docs), then the top's structural set; after the components,
+the structural set of each folder under plugins/ and packages/ that is no component's (hq R2, the
+owner's rule 3). For a
+component's folder under plugins/ or packages/, or docs, the structural set takes the place of the
+first three items above: CLAUDE.md and AGENTS.md whether or not the file exists, the ledger's
+lines where its file or its folder is an entry, the store's lines with `spec/*` and
+`features/*.feature` where `SPEC.md` or `spec` is.
+
+A list holds blank lines, `#` comments and normalised positive paths or globs alone (hq R1, the
+owner's rule 1): a component's own line that is a negation (`!`), starts `/` or `~`, holds a `..`
+part, or names a symbolic link is an error naming the component and the line. A list's lines are
+split where str.splitlines() splits them, as the hook's reader does, and a line of an own list or
+of the root list, comment or not, holding a character it breaks on but the line feed (a control
+character, U+2028, U+2029) or U+FEFF is refused (hq R9). An own list that is a symbolic link,
+or sits in a `.claude` folder or below a folder that is one, is an error naming the component
+(hq R10): a link is never followed to a list.
+
+Which folders and files exist, an own list among them, comes from the index alone (`git ls-files
+--cached`, hq R11), never from an untracked entry or a listing of the disk: an empty folder or one
+of untracked files adds nothing, so a clean clone of a commit and its worktree give one list. An
+own list's lines are read from the working file. The index's paths are read NUL-separated, as
+bytes; a folder under plugins/ or packages/ whose name holds a character a list may not hold (hq
+R9's set) is an error naming it, and the generator never writes a list holding such a character
+(hq R16). An own list of 64 KiB or more, comments counted, is an error naming the component (hq
+R15).
+
 --check exits 1, naming the file, where the list committed at HEAD or the working file differs
-from what it would write; an error (no components.tsv, a nested prefix, a line that leaves its
-prefix) exits 2 and writes nothing.
+from what it would write, where a line of the working list is of another kind than the above, or
+where an active pattern of `main:.claude/edit-gates` (on main itself, of HEAD's first parent) is
+not in the working list verbatim, naming each (hq R3, the owner's rule 2 until the session tool's
+`gates write` holds it); an error (no components.tsv, a nested prefix, a refused own line) exits 2
+and writes nothing. A list of 64 KiB or more, which the hook's reader would read the first 64 KiB
+of alone, is refused (hq R12): the generator writes none and exits 2, and --check is red, each
+naming the size and the cap. main is the branch, read as `refs/heads/main`, never the bare word
+a tag of that name would shadow (hq R8): with no such branch, or a list its tree names and git
+cannot read, --check exits 2 and says so, but at a repository's first commit, which has no base:
+refs/heads/main that is HEAD and has no parent (hq R13). A shallow repository and one holding a
+graft file are exit 2, each named. Every git call runs with replacement off,
+GIT_NO_REPLACE_OBJECTS=1 in the environment and --no-replace-objects, so no replace ref changes
+what is read (hq R14). GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY,
+GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_REPLACE_REF_BASE, GIT_SHALLOW_FILE, GIT_COMMON_DIR and
+GIT_NAMESPACE are taken out of the environment at start, before any git call, so neither the
+script's own calls nor a child's read another repository than the one the folder is in (hq R18,
+R25); with them GIT_ATTR_SOURCE, GIT_CONFIG and every GIT_CONFIG_* variable, then
+GIT_CONFIG_NOSYSTEM=1 and GIT_CONFIG_GLOBAL=/dev/null are set, so no config or attribute source
+outside the repository changes what is read (hq R29), and GIT_ATTR_NOSYSTEM=1, so the system
+attributes file is not read either (hq R40).
+
+The self-gating lines also name scripts/root-hygiene, and the top's structural set
+`.gitattributes` and `**/.gitattributes` (hq R21, R25). Last, the structural set at any depth
+(hq R25, widening R17): each tracked file no line above gates that is a CLAUDE.md or an AGENTS.md,
+a feature file (`*.feature`), a ledger's file (its file and the four under its folder) in a
+folder that holds the ledger's file, or a store's file (`SPEC.md`, `spec/*`, `features/*.feature`)
+in a folder that holds `SPEC.md`, each written as its path; a test's fixture is among them. A
+folder named like a ledger's or a store's with no such file beside it adds nothing.
+
+Refusals before anything is written (exit 2, the generator and --check alike): two tracked paths
+or folders equal as a volume that folds names compares them, Unicode normalization (NFD) and then
+str.casefold() (hq R22, R40), or a list spelled otherwise than `.claude/edit-gates` in lowercase
+(hq R22); a line of the list it would write that names a symbolic link, one the index
+holds (`120000`) or one on disk, at the line's path, at a folder the line goes through, or matched
+by its glob, `.claude` and `.claude/edit-gates` among them (hq R23); `.claude` or the list on
+disk a symbolic link before the write (hq R23). A link the index holds is judged from the index
+alone, never by a read of the disk (hq R37): a line reaches it where its path, part by part,
+equals the line's first parts (a literal part by equality, a part with `*`, `?` or a bracket set
+by a match inside that one part; as a folder on the way, only the parts before the first `**`),
+or where the whole line matches its whole path, whatever its target is and whatever lies on
+disk, and so for a component's own lines. A literal leading part of a line also reaches a link
+whose path it equals under that fold, and so does a part of the path to a component's list; the
+link is named as the index spells it, and the disk is read only for a path no tracked link equals
+under the fold (hq R40, review 8's F1). A glob part, and a whole line, reach a tracked link
+exactly and under the same fold as well, so a link the edit-gate hook's folded match reaches is
+refused (hq R42, review 9's F2). An input file of a decision is read from the index, never from
+the working tree (hq R42): components.tsv and each component's own list are the index's blobs,
+nothing where the index does not hold the path, so an untracked copy, ignored or not, decides
+nothing; --check reads the working root list, the file the hook reads, only where the index holds
+it. A gitlink (`160000`) in the index is exit 1, naming its
+path, before any blob is read and before the attribute file below is read (hq R24, R37).
+Before any line is read, each `120000` entry of the index, at any stage, whose path on disk is
+not a symbolic link with the entry's own target (its blob, the one blob read for it) is exit 2,
+naming it, so a worktree and a clean clone of its commit give one result for every link (hq
+R34); and before any scan, the repository's own attribute file (`info/attributes`) holding a
+line that is neither blank nor a `#` comment is exit 2, naming it, since it ranks above every
+tracked `.gitattributes` (hq R34).
+
+--check is also red where the list on disk is not strict UTF-8 text (a NUL byte counted against
+it) or begins with a byte-order mark, where in a clean worktree its bytes differ from
+HEAD:.claude/edit-gates, and where `git check-attr --cached` reads `ident`, `eol`, `text`,
+`working-tree-encoding` or `filter` as set on `.claude/edit-gates` or a tracked
+`<prefix>/.claude/edit-gates` (hq R21, R28): from the index alone, never from a `.gitattributes`
+the index does not hold (hq R40).
 """
 
 import fnmatch
 import os
 import subprocess
 import sys
+import tempfile
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from importlock import components, git, top  # noqa: E402
+import importlock  # noqa: E402
+from importlock import components, top  # noqa: E402
+
+# hq R14: no replace ref changes what is read; every git call runs with replacement off, in an
+# environment the script builds and with the option
+NO_REPLACE = {"GIT_NO_REPLACE_OBJECTS": "1"}
+GIT = ["git", "--no-replace-objects"]
+# hq R18, R25: the repository and object override variables, which would point a git call at
+# another repository, index, object store, ref namespace or shallow file; never in a git call's
+# environment, this script's own or a child's
+OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
+             "GIT_COMMON_DIR", "GIT_NAMESPACE")
+# hq R29: the attribute source and every GIT_CONFIG* variable go too, then no system and no
+# global config file is read, for every git call, this script's own and a child's; hq R40: nor
+# the system attributes file
+DROPPED = ("GIT_ATTR_SOURCE", "GIT_CONFIG")
+CONFIG_SET = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+              "GIT_ATTR_NOSYSTEM": "1"}
+
+
+def dropped(name):
+    """hq R18, R25, R29: True for a variable no git call of this script sees."""
+    return name in OVERRIDES or name in DROPPED or name.startswith("GIT_CONFIG_")
+
+
+def git_env(env=None):
+    """hq R14, R18, R29, R40: the environment of a git call, the given one or this process's,
+    with replacement off, no override, attribute-source or config variable, no system or global
+    config, and no system attributes file."""
+    out = {k: v for k, v in (os.environ if env is None else env).items() if not dropped(k)}
+    out.update(CONFIG_SET)   # hq R29
+    out.update(NO_REPLACE)
+    return out
+
+
+def git_bytes(cwd, *args):
+    """hq R14: a git call with replacement off; its CompletedProcess, stdout and stderr bytes."""
+    return subprocess.run([*GIT, *args], cwd=str(cwd), env=git_env(), stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE)
+
+
+def git(cwd, *args, check=True):
+    """importlock.git with replacement off (hq R14): (code, stdout stripped); a RuntimeError on a
+    failure where check is set."""
+    out = git_bytes(cwd, *args)
+    if check and out.returncode != 0:
+        raise RuntimeError("git %s: %s" % (" ".join(args),
+                                           out.stderr.decode("utf-8", "replace").strip()))
+    return out.returncode, out.stdout.decode("utf-8", "surrogateescape").strip()
+
+
+def isolate():
+    """hq R14, R18, at a script's start, before any git call: this process's environment holds
+    replacement off and no override variable, for every git a child runs, and importlock's own
+    calls (top, components) go through git above."""
+    for name in list(os.environ):
+        if dropped(name):
+            del os.environ[name]
+    os.environ.update(CONFIG_SET)   # hq R29
+    os.environ.update(NO_REPLACE)
+    importlock.git = git
 
 LIST = Path(".claude") / "edit-gates"
+MAIN = "refs/heads/main"   # hq R8: main by its full name, never the bare word a tag can shadow
 LEDGER_DIR = "decision" "s"   # spelled in two pieces for the hygiene scan's sibling group
 LEDGER_FILE = "DECISION" "S.md"
 LEDGER = [LEDGER_FILE, LEDGER_DIR + "/log.jsonl", LEDGER_DIR + "/answered.md",
           LEDGER_DIR + "/[0-9]*.md", LEDGER_DIR + "/archive/*"]
 STORE = ["SPEC.md", "spec/log.jsonl", "spec/[0-9]*.md"]
 FEATURES = "features/*.feature"
+GLOB = set("*?[")
+UNSPLIT = frozenset("\u2028\u2029\ufeff")   # hq R9, beside every control character
+CAP = 64 * 1024   # hq R12: the hook's reader reads a list's first 64 KiB alone (its LIST_CAP)
+# R2's three, then (hq R6) the generator's input, the code it imports, and the list of a component
+# one level down (docs)
+SELF_GATING = [LIST.as_posix(), "*/*/" + LIST.as_posix(), "scripts/root-gates", "components.tsv",
+               "scripts/importlock.py", "*/" + LIST.as_posix(), "scripts/root-hygiene"]
+# hq R21: the attribute files, at the top and at any depth, which can change a list's bytes
+ATTRIBUTE_LINES = [".gitattributes", "**/.gitattributes"]
+GITLINK, SYMLINK = "160000", "120000"
+BOM = b"\xef\xbb\xbf"
+# hq R21, R28: the attributes --check refuses on a list file, as git check-attr reads them
+LIST_ATTRS = ("ident", "eol", "text", "working-tree-encoding", "filter")
+INSTRUCTIONS = ["CLAUDE.md", "AGENTS.md"]
+STORE_WIDE = STORE + ["spec/*", FEATURES]
+PARENTS = ("plugins", "packages")   # rule 3: every folder under these
+SITE = "docs"                      # rule 3: this folder itself
 HEADER = """\
 # The edit gates of this repository: the files below are refused to an edit tool and a shell
 # write; change one through the instruct skill. A path or glob a line, from the repository's top.
-# Generated by scripts/root-gates from each component's own list and the standard set (its
-# CLAUDE.md, ledger, spec store and feature files); never edit it by hand: run
-# `scripts/root-gates` and commit the result. `make root-lints` holds it current.
+# Generated by scripts/root-gates from the self-gating lines, the structural set of the top and
+# of each folder under plugins/ and packages/ and docs (its CLAUDE.md and AGENTS.md, ledger, spec
+# store and feature files), and each component's own list; never edit it by hand: run
+# `scripts/root-gates` and commit the result. `make root-lints` holds it current, and holds every
+# active line of main's copy in it.
 """
+
+
+def refused(line):
+    """hq R9: the first character of the line that a list may not hold, or None: a control
+    character (Unicode's Cc, which holds U+0000 to U+001F, U+007F and U+0085: tab, CR, VT, ESC and
+    the rest), U+2028 and U+2029, on which the hook's reader (str.splitlines()) also breaks a
+    line, and U+FEFF, which it never strips."""
+    return next((c for c in line if c in UNSPLIT or unicodedata.category(c) == "Cc"), None)
+
+
+def refusals(text):
+    """hq R9: (number, line, character) for each line of a list's text, split on a line feed,
+    that holds a refused character. Where there is none, that split is str.splitlines()'s."""
+    out = []
+    for n, line in enumerate(text.split("\n"), 1):
+        c = refused(line)
+        if c is not None:
+            out.append((n, line, c))
+    return out
+
+
+def refusal_note(n, line, c):
+    return "line %d %r holds U+%04X, which a list may not hold (hq R9)" % (n, line, ord(c))
+
+
+def refusal(line):
+    """Why a stripped active line is no positive path or glob below its folder, or None (hq R1,
+    the owner's rule 1): a negation, a line starting `/` or `~`, or one holding a `..` part."""
+    if line.startswith("!"):
+        return "is a negation"
+    if line.startswith(("/", "~")) or ".." in line.split("/"):
+        return "leaves its prefix"
+    return None
 
 
 def normal(line, where):
     """A component's own line as the session component's reader matches it in the component's
-    own repo: a leading `./` goes; None where nothing is left. A line starting `/` or `~`, or
-    holding a `..` part, would leave the prefix once prefixed: a ValueError."""
-    while line.startswith("./"):
-        line = line[2:]
-    if not line:
-        return None
-    if line.startswith(("/", "~")) or ".." in line.split("/"):
-        raise ValueError("%s: the line %r leaves its prefix" % (where, line))
-    return line
+    own repo, normalised: a leading `./` goes, then every other `.` or empty part; None where
+    nothing is left. A negation, or a line starting `/` or `~` or holding a `..` part (one that
+    would leave the prefix once prefixed), is a ValueError naming where and the line."""
+    s = line
+    while s.startswith("./"):
+        s = s[2:]
+    why = refusal(s)
+    if why:
+        raise ValueError("%s: the line %r %s" % (where, line, why))
+    return parts(s) or None
 
 
-def own_lines(folder, where):
+def parts(line):
+    """The line with its `.` and empty parts gone."""
+    return "/".join(p for p in line.split("/") if p not in ("", "."))
+
+
+def reaches(line, link):
+    """hq R37: whether the line reaches the link, from the two paths alone (the disk is never
+    read): the link's path, part by part, equals the line's first k parts for some k from 1 to
+    the line's length (a literal part by equality, a part with `*`, `?` or a bracket set by a
+    match inside that one part), none of them `**`; or the whole line matches the whole path, a
+    `**` part included. Each match is made exactly and under the fold (hq R42: review 9's F2),
+    so a link whose path differs from the line's by letter case or normalization form alone is
+    reached, as the edit-gate hook's folded match reaches it."""
+    if link_matches(link, line):
+        return True
+    name, pat = link.split("/"), line.split("/")
+    return (len(name) < len(pat) and "**" not in pat[:len(name)]
+            and all(fnmatch.fnmatchcase(n, p) or fnmatch.fnmatchcase(fold(n), fold(p))
+                    for n, p in zip(name, pat)))
+
+
+def fold(name):
+    """hq R40: a name as a volume that folds names compares it (this Mac's): Unicode
+    normalization (NFD), then str.casefold()."""
+    return unicodedata.normalize("NFD", name).casefold()
+
+
+def link_matches(rel, pattern):
+    """hq R42: the edit gate's grammar against a link's path, exactly or under the fold."""
+    return matches(rel, pattern) or matches(fold(rel), fold(pattern))
+
+
+def index_blob(root, path):
+    """hq R42: the index's blob at path (stage 0) as bytes, None where the index holds none."""
+    out = git_bytes(root, "cat-file", "blob", ":" + path)
+    return out.stdout if out.returncode == 0 else None
+
+
+def index_components(root):
+    """hq R42 (review 9's F1): components.tsv as the index holds it, read by importlock's parser
+    from a scratch folder that holds the index's blob (removed after); no component where the
+    index holds none, whatever lies on disk."""
+    with tempfile.TemporaryDirectory() as tmp:
+        data = index_blob(root, "components.tsv")
+        if data is not None:
+            with open(os.path.join(tmp, "components.tsv"), "wb") as fh:
+                fh.write(data)
+        return components(Path(tmp))
+
+
+def folded_links(index):
+    """hq R40 (review 8's F1): {fold(path): path} of the index's `120000` entries, so a literal
+    walk finds a tracked link from the index alone where a part differs from its path by letter
+    case or normalization form only, which a volume that folds names holds as one file."""
+    return {fold(n): n for n, m in index.items() if SYMLINK in m}
+
+
+def names_link(root, prefix, line, names):
+    """The symbolic link (its path from the top) a component's own line names, or None: a
+    `120000` entry of the index under the prefix the line reaches, judged from the index alone
+    (hq R37), a literal leading part among them equal to one under the fold, named as the index
+    spells it (hq R40); else a literal leading part of the line that is a link on disk, or a link
+    on disk alone among the component's files (`names`, relative to its folder) that matches the
+    line or is a folder the line goes through. No path the index holds as a link, under the
+    fold, and none below one, is read on disk."""
+    index = modes(root)
+    folded = folded_links(index)
+    p = prefix.rstrip("/") + "/" if prefix.rstrip("/") else ""
+    parts = line.split("/")
+    path = root / prefix
+    for part in parts:
+        if GLOB & set(part):
+            break
+        path = path / part
+        rel = path.relative_to(root).as_posix()
+        if SYMLINK in index.get(rel, ()):   # hq R37: the index alone
+            return rel
+        if fold(rel) in folded:   # hq R40: under the fold, as the index spells it
+            return folded[fold(rel)]
+        if os.path.islink(str(path)):   # no 120000 entry here or above: the disk's own link
+            return rel
+    for name in names:
+        rel = p + name
+        if SYMLINK in index.get(rel, ()):
+            if reaches(line, name):   # hq R37: the index alone, whatever its target
+                return rel
+            continue
+        f = root / rel
+        if not (below_no_link(root, rel) and os.path.islink(str(f))):
+            continue
+        if link_matches(name, line):   # hq R42: exactly and under the fold
+            return rel
+        if os.path.isdir(str(f)) and any(link_matches(name, "/".join(parts[:k]))
+                                         for k in range(1, len(parts))):
+            return rel
+    return None
+
+
+def below_no_link(root, rel):
+    """hq R37: True where no folder above rel is a `120000` entry of the index (at any stage):
+    only then is rel, itself no such entry, read on disk, so no read of the disk goes through a
+    link the index holds."""
+    index, parts = modes(root), rel.split("/")
+    return not any(SYMLINK in index.get("/".join(parts[:k]), ()) for k in range(1, len(parts)))
+
+
+def list_lines(data, where):
+    """A list's lines as str.splitlines() splits them, the hook reader's split (hq R9); a line
+    holding a refused character, comments and blanks included, is first a ValueError naming
+    where and the line."""
+    text = data.decode("utf-8")
+    for n, line, c in refusals(text):
+        raise ValueError("%s: the %s" % (where, refusal_note(n, line, c)))
+    return text.splitlines()
+
+
+def own_lines(root, prefix, where):
     """A component's own list: its lines, stripped and normalised, without blanks and `#`
-    comments."""
+    comments; a line naming a symbolic link is a ValueError naming where and the line, and so is
+    a list, its `.claude` folder or a folder on its path from the top that is one (hq R10)."""
+    folder = root / prefix
     path = folder / LIST
-    if not path.is_file():
-        return []
-    lines = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    rel = Path(prefix.rstrip("/")) / LIST
+    index = modes(root)
+    folded = folded_links(index)
+    for k in range(1, len(rel.parts) + 1):   # hq R10: a link is never followed to a list
+        part = Path(*rel.parts[:k])
+        # hq R37: a link the index holds from the index alone; the disk only where neither this
+        # part nor one above it is such a link (the loop stops at the first that is one); hq
+        # R40: under the fold, named as the index spells it
+        link = (part.as_posix() if SYMLINK in index.get(part.as_posix(), ())
+                else folded.get(fold(part.as_posix())))
+        if link is not None or os.path.islink(str(root / part)):
+            raise ValueError("%s: %s is a symbolic link, and an own list is read through none "
+                             "(hq R10)" % (where, link or part.as_posix()))
+    if (rel.as_posix() not in set(tracked(root))) or not path.is_file():
+        return []   # hq R11: a list the index does not hold is no list
+    data = path.read_bytes()
+    too_big = size_refusal(data, "its list")   # hq R15: comments counted
+    if too_big:
+        raise ValueError("%s: %s" % (where, too_big))
+    names, lines = None, []
+    for line in list_lines(data, where):
         s = line.strip()
         if s and not s.startswith("#"):
-            s = normal(s, where)
-            if s is not None:
-                lines.append(s)
+            n = normal(s, where)
+            if n is None:
+                continue
+            if names is None:
+                names = files_of(root, prefix)
+            link = names_link(root, prefix, n, names)
+            if link is not None:   # hq R37: the link named after the line
+                raise ValueError("%s: the line %r names a symbolic link, %r" % (where, s, link))
+            lines.append(n)
     return lines
 
 
@@ -90,55 +438,482 @@ def matches(rel, pattern):
     return at(0, 0)
 
 
+_TRACKED = {}
+_MODES = {}
+
+
+def tracked(root):
+    """hq R11: the files the index holds (`git ls-files --cached`), from the top, read once: which
+    folders and files exist comes from them alone, never from an untracked entry or a listing of
+    the disk, so a clean clone of a commit and its worktree give one list."""
+    key = str(root)
+    if key not in _TRACKED:
+        # hq R16: NUL-separated bytes, never text, so a carriage return in a name stays one; with
+        # each entry's modes, one for each stage of an unmerged path (hq R23, R24, R32)
+        out = git_bytes(root, "ls-files", "-z", "--stage", "--", ".")
+        if out.returncode != 0:
+            raise RuntimeError("git ls-files: %s" % out.stderr.decode("utf-8", "replace").strip())
+        modes = {}
+        for item in out.stdout.split(b"\0"):
+            if item:
+                meta, _, name = item.partition(b"\t")
+                modes.setdefault(name.decode("utf-8", "surrogateescape"),
+                                 set()).add(meta.split()[0].decode("ascii"))
+        _MODES[key] = modes
+        _TRACKED[key] = list(modes)
+    return _TRACKED[key]
+
+
+def modes(root):
+    """{path: the set of its modes, one for each stage} of the index (hq R23, R24, R32)."""
+    tracked(root)
+    return _MODES[str(root)]
+
+
+def gitlinks(root):
+    """hq R24: the index's 160000 entries, from git's listing alone, no blob read; a path counts
+    where any stage gives it that mode (hq R32)."""
+    return [p for p, m in modes(root).items() if GITLINK in m]
+
+
+def case_refusal(root):
+    """hq R22: a ValueError naming each set of tracked paths or folders equal under the
+    volume's fold (NFD, then casefold(): hq R40), and each list spelled otherwise than
+    `.claude/edit-gates` in lowercase; None where none."""
+    groups, notes = {}, []
+    for name in tracked(root):
+        parts = name.split("/")
+        tail = "/".join(parts[-2:])
+        if tail != LIST.as_posix() and fold(tail) == LIST.as_posix():
+            notes.append("%r spells %s otherwise than in lowercase" % (name, LIST))
+        for k in range(1, len(parts) + 1):
+            sub = "/".join(parts[:k])
+            groups.setdefault(fold(sub), {})[sub] = None
+    for spellings in groups.values():
+        if len(spellings) > 1:
+            notes.append("the tracked paths %s differ by case alone (letter case or "
+                         "normalization form), which a volume that folds names holds as one file"
+                         % " and ".join(repr(n) for n in spellings))
+    if notes:
+        raise ValueError("%s (hq R22): rename them" % "; ".join(notes))
+    return None
+
+
+def links_of(root):
+    """hq R23: the tracked paths that are symbolic links, in the index (120000, in any stage, hq
+    R32) or on disk; a path the index holds as a link, or one below such a link, is never read on
+    disk (hq R37)."""
+    return [n for n, m in modes(root).items()
+            if SYMLINK in m or (below_no_link(root, n) and os.path.islink(str(root / n)))]
+
+
+def link_refusal(root):
+    """hq R34 (review 6's F1), before any line is read and after R24's gitlink test: a
+    ValueError naming each 120000 entry of the index, at any stage, whose path on disk is not a
+    symbolic link with the entry's own target (its blob, read by cat-file: a 120000 entry's
+    alone, never a 160000 one's), else None. A worktree then holds each tracked link as a clean
+    clone of the commit does, so the two give one result for every line, literal or glob, root
+    or own, and for a component's `.claude` folder."""
+    out = git_bytes(root, "ls-files", "-z", "--stage", "--", ".")
+    if out.returncode != 0:
+        raise RuntimeError("git ls-files: %s" % out.stderr.decode("utf-8", "replace").strip())
+    bad = {}
+    for item in out.stdout.split(b"\0"):
+        if not item:
+            continue
+        meta, _, name = item.partition(b"\t")
+        fields = meta.split()
+        if fields[0].decode("ascii") != SYMLINK:
+            continue
+        blob = git_bytes(root, "cat-file", "blob", fields[1].decode("ascii"))
+        disk = os.path.join(os.fsencode(str(root)), name)
+        held = os.readlink(disk) if os.path.islink(disk) else None
+        if blob.returncode != 0 or held != blob.stdout:
+            bad[name.decode("utf-8", "surrogateescape")] = None
+    if bad:
+        raise ValueError("%s, so a worktree and a clean clone of the commit would read different "
+                         "files, and no list is read or written (hq R34): check each out, or "
+                         "stage what the disk holds"
+                         % "; ".join("the index names a symbolic link, %r, that the disk does "
+                                     "not hold with the same target" % n for n in bad))
+    return None
+
+
+def line_links(root, line, links):
+    """hq R23, R37: the symbolic link a line from the top names, or None: a literal leading part
+    of it, before its first glob part, that is a 120000 entry of the index, or equals one under
+    the fold, named as the index spells it (no test of the disk, hq R32, R40) or, where it is
+    none under the fold, a link on disk; a 120000 entry of links the line reaches
+    (`reaches`, from the two paths alone, whatever its target: hq R37); or a link on disk alone
+    of links the line matches, or a link to a folder the line goes through before any `**` part
+    (a `**` reaches every folder, a link's among them, and names none)."""
+    index = modes(root)
+    folded = folded_links(index)
+    parts_ = line.split("/")
+    path = root
+    for part in parts_:
+        if GLOB & set(part):
+            break
+        path = path / part
+        rel = path.relative_to(root).as_posix()
+        if SYMLINK in index.get(rel, ()):   # hq R37: the index alone
+            return rel
+        if fold(rel) in folded:   # hq R40: under the fold, as the index spells it
+            return folded[fold(rel)]
+        if os.path.islink(str(path)):   # no 120000 entry here or above: the disk's own link
+            return rel
+    for link in links:
+        if SYMLINK in index.get(link, ()):
+            if reaches(line, link):   # hq R37: the index alone, whatever its target
+                return link
+        elif (link_matches(link, line)   # a link on disk alone: its disk test kept (hq R42)
+              or (os.path.isdir(str(root / link))
+                  and any(link_matches(link, "/".join(parts_[:k]))
+                          for k in range(1, len(parts_)) if "**" not in parts_[:k]))):
+            return link
+    return None
+
+
 def files_of(root, prefix):
-    """The component's files, from its folder: tracked, and untracked but not ignored."""
-    out = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-              prefix)[1]
-    p = prefix.rstrip("/") + "/"
-    return [f[len(p):] for f in out.split("\0") if f.startswith(p)]
+    """The component's files, from its folder, as the index holds them (hq R11)."""
+    p = prefix.rstrip("/") + "/" if prefix else ""
+    return [f[len(p):] for f in tracked(root) if f.startswith(p)]
 
 
-def standard(root, prefix, feature_lines):
-    """The standard set's lines that the component's files call for, in the set's order."""
-    folder = root / prefix
-    entries = set(os.listdir(folder)) if folder.is_dir() else set()
-    lines = []
-    if (folder / "CLAUDE.md").is_file():
-        lines.append("CLAUDE.md")
-    if LEDGER_FILE in entries and LEDGER_DIR in entries:
+def entries(root, rel):
+    """The names directly in the folder rel (from the top; "" is the top) that the index holds a
+    file at or below (hq R11): an empty folder, or one of untracked files alone, is none."""
+    return {f.split("/", 1)[0] for f in files_of(root, rel)}
+
+
+def structural(root, rel):
+    """hq R2 (the owner's rule 3): a folder's structural lines, its files present or not:
+    `CLAUDE.md` and `AGENTS.md`; the ledger's set where its file or its folder is an entry of the
+    folder; the store's lines, `spec/*` and the feature files where `SPEC.md` or `spec` is."""
+    entries_ = entries(root, rel)
+    lines = list(INSTRUCTIONS)
+    if LEDGER_FILE in entries_ or LEDGER_DIR in entries_:
         lines.extend(LEDGER)
-    if "SPEC.md" in entries and "spec" in entries:
-        lines.extend(STORE)
+    if "SPEC.md" in entries_ or "spec" in entries_:
+        lines.extend(STORE_WIDE)
+    return lines
+
+
+def structural_folders(root):
+    """The folders rule 3 names below the top: each folder under plugins/ and packages/ that
+    holds a file the index holds (hq R11), then docs where it holds one. A folder whose name
+    holds a character a list may not hold is a ValueError naming it (hq R16): its lines could
+    not be written, and it would stand ungated in silence."""
+    found = set()
+    for name in tracked(root):
+        parts = name.split("/")
+        if len(parts) > 2 and parts[0] in PARENTS:
+            folder = parts[0] + "/" + parts[1]
+            c = refused(folder)
+            if c is not None:
+                raise ValueError("the tracked folder %r holds U+%04X, which a list may not hold, "
+                                 "so its structural set cannot be written (hq R16): rename it"
+                                 % (folder, ord(c)))
+            found.add(folder)
+    return sorted(found) + ([SITE] if entries(root, SITE) else [])
+
+
+def deeper(root, written):
+    """hq R25 (widening R17; the owner's rule 3): each tracked file of the structural set, at any
+    depth, that no pattern of written gates, in the index's order: a CLAUDE.md or AGENTS.md, a
+    feature file, a ledger's file in a folder holding the ledger's file, a store's file in a
+    folder holding SPEC.md. A path holding a character a list may not hold is a ValueError
+    naming its folder (hq R16)."""
+    names = tracked(root)
+    have = set(names)
+    out = []
+    for name in names:
+        parts_ = name.split("/")
+        hit = parts_[-1] in INSTRUCTIONS or parts_[-1].endswith(".feature")
+        for k in range(len(parts_) - 1, -1, -1):
+            if hit:
+                break
+            p = "/".join(parts_[:k]) + "/" if k else ""
+            rest = "/".join(parts_[k:])
+            hit = ((p + LEDGER_FILE in have and any(matches(rest, x) for x in LEDGER))
+                   or (p + "SPEC.md" in have and any(matches(rest, x) for x in STORE_WIDE)))
+        if not hit or any(matches(name, w) for w in written):
+            continue
+        folder = "/".join(parts_[:-1])
+        for what in (folder, name):
+            c = refused(what)
+            if c is not None:
+                raise ValueError("the tracked folder %r holds U+%04X, which a list may not hold, "
+                                 "so the line of its %s cannot be written (hq R16, R25): rename it"
+                                 % (folder, ord(c), parts_[-1]))
+        out.append(name)
+    return out
+
+
+def standard(root, prefix, feature_lines, wide):
+    """The standard set's lines that the component's files call for, in the set's order: the
+    structural set where the component's folder is one rule 3 names (`wide`), else row
+    mr3b-root's R1a set; then the feature-file lines of R1b."""
     names = files_of(root, prefix)
+    if wide:
+        lines = structural(root, prefix.rstrip("/"))
+    else:
+        found = entries(root, prefix)
+        lines = []
+        if "CLAUDE.md" in names:
+            lines.append("CLAUDE.md")
+        if LEDGER_FILE in found and LEDGER_DIR in found:
+            lines.extend(LEDGER)
+        if "SPEC.md" in found and "spec" in found:
+            lines.extend(STORE)
     lines.extend(f for f in dict.fromkeys([FEATURES] + feature_lines)
                  if any(matches(n, f) for n in names))
     return lines
 
 
-def committed(root):
-    """The list's text as HEAD holds it, or None where HEAD or the file is absent."""
-    out = subprocess.run(["git", "cat-file", "blob", "HEAD:" + LIST.as_posix()], cwd=str(root),
-                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+def committed(root, rev="HEAD"):
+    """The list's text as rev holds it, or None where rev or the file is absent."""
+    out = git_bytes(root, "cat-file", "blob", rev + ":" + LIST.as_posix())
     return out.stdout.decode("utf-8", "surrogateescape") if out.returncode == 0 else None
 
 
+def patterns(text):
+    """A list's active patterns as the session component's reader takes them: each line
+    stripped, less blanks and `#` comments."""
+    return [s for s in (line.strip() for line in (text or "").splitlines())
+            if s and not s.startswith("#")]
+
+
+def rev_of(root, name):
+    """The commit name resolves to, or None."""
+    code, out = git(root, "rev-parse", "--verify", "-q", name + "^{commit}", check=False)
+    return out if code == 0 else None
+
+
+def base(root):
+    """hq R3, R8 and R13: (shown name, revision) whose list the working list must hold: the
+    branch main, read by its full name `refs/heads/main` (a tag named main never stands in for
+    it), or HEAD's first parent where HEAD is main's commit. None at a repository's first commit
+    alone: where refs/heads/main is HEAD and has no parent, in a repository that is neither
+    shallow nor grafted; and with no commit at all, where nothing is committed for --check to
+    pass. A RuntimeError for a shallow repository, one with a graft file, and a missing
+    refs/heads/main anywhere else."""
+    head = rev_of(root, "HEAD")
+    shallow = git(root, "rev-parse", "--is-shallow-repository")[1]
+    if shallow != "false":
+        raise RuntimeError("the repository is shallow, so a commit's parents cannot be read and "
+                           "main's list cannot be compared (hq R13): fetch it whole")
+    grafts = grafts_file(root)
+    if grafts is not None:
+        raise RuntimeError("the repository holds a graft file, %s, which rewrites a commit's "
+                           "parents, so main's list cannot be compared (hq R13): remove it"
+                           % grafts)
+    main = rev_of(root, MAIN)
+    if head is None:
+        return None if main is None else ("main", MAIN)
+    if main is None:
+        raise RuntimeError("%s cannot be read, so main's list cannot be compared (hq R8, R13): "
+                           "fetch main as a local branch" % MAIN)
+    if main == head:
+        return None if rev_of(root, "HEAD^1") is None else ("HEAD^1", "HEAD^1")
+    return ("main", MAIN)
+
+
+def grafts_file(root):
+    """hq R13: the repository's graft file (`info/grafts`, or where GIT_GRAFT_FILE points) where
+    it exists, else None."""
+    out = git(root, "rev-parse", "--path-format=absolute", "--git-path", "info/grafts")[1]
+    return out if out and os.path.lexists(out) else None
+
+
+def info_attributes_refusal(root):
+    """hq R34 (review 6's N1): a ValueError naming the repository's own attribute file
+    (`info/attributes`, where `git rev-parse --git-path` puts it) where it holds a line that is
+    neither blank nor a `#` comment, as git's attribute reader splits a line (blanks are space,
+    tab, carriage return and newline), else None: that file ranks above every tracked
+    `.gitattributes`, so a rule in it can hide an attribute set on a list from check-attr. A file
+    that cannot be read is refused too."""
+    path = git(root, "rev-parse", "--path-format=absolute", "--git-path", "info/attributes")[1]
+    if not path or not os.path.lexists(path):
+        return None
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        raise ValueError("the repository's own attribute file, %s, cannot be read (%s), and a "
+                         "rule in it would rank above every tracked .gitattributes (hq R34): "
+                         "remove it" % (path, exc.strerror))
+    if any(line.lstrip(b" \t\r\n") and not line.lstrip(b" \t\r\n").startswith(b"#")
+           for line in data.split(b"\n")):
+        raise ValueError("the repository's own attribute file, %s, holds a rule, which ranks "
+                         "above every tracked .gitattributes and can hide an attribute set on a "
+                         "list from this check (hq R34): remove it, or leave in it only blank "
+                         "lines and comments" % path)
+    return None
+
+
+def base_list(root, rev):
+    """The list's text as rev holds it, "" where rev's tree holds no list; a RuntimeError where
+    the tree names the list and its blob cannot be read (hq R8)."""
+    code, out = git(root, "ls-tree", "--name-only", rev, "--", LIST.as_posix(), check=False)
+    if code != 0:
+        raise RuntimeError("the tree of %s cannot be read (hq R8)" % rev)
+    if not out:
+        return ""
+    text = committed(root, rev)
+    if text is None:
+        raise RuntimeError("%s:%s cannot be read (hq R8)" % (rev, LIST))
+    return text
+
+
+def removed(root, current):
+    """hq R3 (the owner's rule 2, its interim half): each active pattern of the base's list that
+    the working list does not hold verbatim, with the base's name: a removal, a narrowing or an
+    edit; a comment's change and an addition are none."""
+    found = base(root)
+    if found is None:
+        return None, []
+    name, rev = found
+    have = set(patterns(current))
+    return name, [s for s in dict.fromkeys(patterns(base_list(root, rev))) if s not in have]
+
+
+def root_refusals(root, text):
+    """hq R1 in --check: each line of the root list that is no blank, no `#` comment and no
+    normalised positive path or glob from the git top, named with its number and reason."""
+    bad = refusals(text)
+    out, links = [refusal_note(*b) for b in bad], None
+    # hq R9: with no refused character the two splits are one, str.splitlines()'s
+    lines = text.split("\n") if bad else text.splitlines()
+    skip = {n for n, _, _ in bad}
+    for n, line in enumerate(lines, 1):
+        s = line.strip()
+        if n in skip or not s or s.startswith("#"):
+            continue
+        why = refusal(s) or (None if parts(s) == s else "is not normalised")
+        if why is None:
+            if links is None:
+                links = links_of(root)   # hq R23: the index's links and the disk's
+            link = line_links(root, s, links)
+            if link is not None:
+                why = "names a symbolic link, %r" % link
+        if why:
+            out.append("line %d %r %s" % (n, line, why))
+    return out
+
+
+def size_refusal(text, what="the list"):
+    """hq R12: why a list of text is refused for its size, or None: one of CAP bytes or more,
+    of which the hook's reader would read the first CAP alone; text is a str, bytes or a size."""
+    size = (text if isinstance(text, int)
+            else len(text if isinstance(text, bytes) else text.encode("utf-8", "surrogateescape")))
+    if size < CAP:
+        return None
+    return ("%s is %d bytes, at or over the cap of %d bytes the hook's reader reads, past which "
+            "its lines would stop gating (hq R12, R15)" % (what, size, CAP))
+
+
+def refuse_output(text):
+    """hq R16: the generator never writes a list its own check refuses: a ValueError naming the
+    first line of text holding a character a list may not hold, else None."""
+    for n, line, c in refusals(text):
+        raise ValueError("the list it would write: %s, so nothing is written (hq R16)"
+                         % refusal_note(n, line, c))
+    return None
+
+
 def render(root):
-    comps = components(root)
-    owns = {name: own_lines(root / prefix, "%s/%s" % (prefix.rstrip("/"), LIST))
+    case_refusal(root)   # hq R22
+    comps = index_components(root)   # hq R42
+    owns = {name: own_lines(root, prefix, "%s (%s/%s)" % (name, prefix.rstrip("/"), LIST))
             for name, prefix, _ in comps}
     feature_lines = list(dict.fromkeys(
         line for name, _, _ in comps for line in owns[name]
         if line.split("/")[-1].endswith(".feature")))
-    out = [HEADER]
+    folders = structural_folders(root)
+    prefixes = {prefix.rstrip("/") for _, prefix, _ in comps}
+    out = [HEADER, "# the repository's top: the self-gating lines\n"]
+    out.extend(s + "\n" for s in SELF_GATING)
+    out.append("# the repository's top: the structural set\n")
+    out.extend(s + "\n" for s in structural(root, "") if s not in SELF_GATING)
+    out.extend(s + "\n" for s in ATTRIBUTE_LINES)   # hq R21
     for name, prefix, _ in comps:
         p = prefix.rstrip("/") + "/"
         own = owns[name]
-        added = [s for s in dict.fromkeys(standard(root, prefix, feature_lines)) if s not in own]
+        wide = prefix.rstrip("/") in folders
+        added = [s for s in dict.fromkeys(standard(root, prefix, feature_lines, wide))
+                 if s not in own]
         out.append("# %s (%s): its own list\n" % (name, prefix))
         out.extend(p + s + "\n" for s in own)
         out.append("# %s (%s): the standard set\n" % (name, prefix))
         out.extend(p + s + "\n" for s in added)
-    return "".join(out)
+    for folder in folders:
+        if folder not in prefixes:
+            out.append("# %s: the structural set\n" % folder)
+            out.extend("%s/%s\n" % (folder, s) for s in structural(root, folder))
+    # hq R25: the structural set at any depth, each tracked file no line above gates
+    deep = deeper(root, patterns("".join(out)))
+    if deep:
+        out.append("# the structural set at any depth: each tracked file no line above gates\n")
+        out.extend(name + "\n" for name in deep)
+    text = "".join(out)
+    refuse_output(text)
+    linked = [m for m in root_refusals(root, text) if " names a symbolic link, " in m]
+    if linked:   # hq R23: never a list its own --check refuses
+        raise ValueError("the list it would write: %s, so nothing is written (hq R16, R23)"
+                         % "; ".join(linked))
+    return text
+
+
+def clean(root):
+    """True where the worktree holds no change to a tracked file."""
+    out = git_bytes(root, "--no-optional-locks", "status", "--porcelain", "-z",
+                    "--untracked-files=no")
+    return out.returncode == 0 and not out.stdout
+
+
+def byte_refusals(root, path):
+    """hq R21: why the list on disk is red for its bytes: a link, not strict UTF-8 text (a NUL
+    counted), a byte-order mark, or, in a clean worktree, other bytes than HEAD's blob."""
+    if path.is_symlink():
+        return ["%s is a symbolic link (hq R23)" % LIST]
+    if not path.is_file():
+        return []
+    data, out = path.read_bytes(), []
+    if data.startswith(BOM):
+        out.append("%s begins with a byte-order mark (hq R21)" % LIST)
+    try:
+        data.decode("utf-8")
+        if b"\0" in data:
+            raise UnicodeError("a NUL byte")
+    except UnicodeError as exc:
+        out.append("%s is not strict UTF-8 text (%s), as a working-tree-encoding would make it "
+                   "(hq R21)" % (LIST, exc))
+    if clean(root):
+        head = git_bytes(root, "cat-file", "blob", "HEAD:" + LIST.as_posix())
+        if head.returncode == 0 and head.stdout != data:
+            out.append("%s differs from HEAD:%s, byte for byte, in a clean worktree (hq R21)"
+                       % (LIST, LIST))
+    return out
+
+
+def attribute_refusals(root):
+    """hq R21, R28: each attribute of LIST_ATTRS git check-attr reads as set on the root list or
+    a tracked component's list, from the index alone (--cached: never a `.gitattributes` the
+    index does not hold, hq R40; the user's own attributes file not read, nor the system's, and
+    an attr.tree of the repository's own configuration cleared: git ignores one it cannot
+    resolve, hq R32)."""
+    lists = [LIST.as_posix()] + [n for n in tracked(root)
+                                 if n != LIST.as_posix()
+                                 and "/".join(n.split("/")[-2:]) == LIST.as_posix()]
+    out = git_bytes(root, "-c", "core.attributesFile=" + os.devnull, "-c", "attr.tree=",
+                    "check-attr", "--cached", "-z", *LIST_ATTRS, "--", *lists)
+    if out.returncode != 0:
+        raise RuntimeError("git check-attr: %s" % out.stderr.decode("utf-8", "replace").strip())
+    f = out.stdout.decode("utf-8", "surrogateescape").split("\0")
+    return ["%s: git check-attr reads %s=%s on it, which can change the list's bytes on checkout "
+            "(hq R21, R28)" % (p, a, v) for p, a, v in zip(f[0::3], f[1::3], f[2::3])
+            if v not in ("unspecified", "unset")]
 
 
 def main(argv):
@@ -146,8 +921,17 @@ def main(argv):
     if argv[1:] and not check:
         sys.stderr.write("usage: root-gates [--check]\n")
         return 2
+    isolate()
     try:
         root = top()
+        links = gitlinks(root)   # hq R24: before any blob is read
+        if links:
+            for p in links:
+                print("root-gates: %r is a gitlink (mode 160000), whose content no list can "
+                      "read: refused (hq R24)" % p)
+            return 1
+        info_attributes_refusal(root)   # hq R34, R37: after the gitlinks, before any scan
+        link_refusal(root)   # hq R34: before any line is read
         text = render(root)
     except (OSError, RuntimeError, ValueError) as exc:
         sys.stderr.write("root-gates: %s\n" % exc)
@@ -155,12 +939,47 @@ def main(argv):
     path = root / LIST
     if check:
         # bytes that are not UTF-8 make a list that is not current, never a traceback
-        current = (path.read_bytes().decode("utf-8", "surrogateescape") if path.is_file()
-                   else None)
-        if current != text or committed(root) != text:
+        # hq R42: the working list, which the hook reads, only where the index holds it
+        held = LIST.as_posix() in set(tracked(root))
+        current = (path.read_bytes().decode("utf-8", "surrogateescape")
+                   if held and path.is_file() else None)
+        bad = root_refusals(root, current or "")
+        for m in bad:
+            print("root-gates: %s: %s" % (LIST, m))
+        try:
+            held = byte_refusals(root, path) + attribute_refusals(root)   # hq R21, R28
+        except RuntimeError as exc:
+            sys.stderr.write("root-gates: %s\n" % exc)
+            return 2
+        for m in held:
+            print("root-gates: %s" % m)
+        try:
+            rev, gone = removed(root, current)
+        except RuntimeError as exc:
+            sys.stderr.write("root-gates: %s\n" % exc)
+            return 2
+        for s in gone:
+            print("root-gates: the pattern %r of %s:%s is not in %s: a removal, a narrowing or "
+                  "an edit waits for the owner" % (s, rev, LIST, LIST))
+        sized = [m for m in (size_refusal(current or "", "the working %s" % LIST),
+                             size_refusal(text, "the %s it would write" % LIST)) if m]
+        for m in sized:
+            print("root-gates: %s" % m)
+        if sized:
+            return 1
+        if bad or held or current != text or committed(root) != text:
             print("root-gates: %s is not current: run scripts/root-gates and commit it" % LIST)
             return 1
-        return 0
+        return 1 if gone else 0
+    too_big = size_refusal(text, "the %s it would write" % LIST)
+    if too_big:
+        sys.stderr.write("root-gates: %s; nothing written\n" % too_big)
+        return 2
+    for p in (path.parent, path):   # hq R23: a link is never followed out of the repository
+        if p.is_symlink():
+            sys.stderr.write("root-gates: %s is a symbolic link; nothing written (hq R23)\n"
+                             % p.relative_to(root).as_posix())
+            return 2
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return 0

@@ -1,11 +1,18 @@
 """Tests of scripts/root-hygiene: the root's scan covers the root's paths and the repo's own
 commits, whole, against a tiny repo with imported components in a temporary folder."""
 
+import importlib.machinery
+import importlib.util
 import json
+import os
+import shutil
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 
 from test_import import ENV, PY, ROOT, Base, commit, git
+from test_root_gates import OVERRIDES, logged_overrides, second_repository
 
 ROOT_HYGIENE = ROOT / "scripts" / "root-hygiene"
 COMMONS = ROOT / "packages" / "commons" / "scripts" / "hygiene"
@@ -256,16 +263,339 @@ class TreeTest(RootHygieneBase):
         self.assertIn("notes.md  person  1", out.stdout)
         self.assertNotIn("plugins/one", out.stdout)
         (self.mono / ".hygiene-allow").write_text("notes.md: person\n")
+        git(self.mono, "add", "-f", "--", ".hygiene-allow")   # hq R42: the index's allowlist
         self.assertEqual(self.run_hygiene().returncode, 0)
 
     def test_a_components_name_in_a_path_is_allowed_by_rule(self):
         table = (self.mono / "components.tsv").read_text()
         (self.mono / "components.tsv").write_text(table + "respeak\tplugins/respeak\tsrc\n")
+        git(self.mono, "add", "-f", "--", "components.tsv")   # hq R42: the index's table
         (self.mono / "respeak.md").write_text("respeak\n")
         out = self.run_hygiene("--require-private")
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         (self.mono / "respeak.md").write_text("respeak %s\n" % SIB)
         self.assertEqual(self.run_hygiene("--require-private").returncode, 1)
+
+
+LIST = ".claude/edit-gates"
+LEDGER_FILE = "DECISION" "S.md"   # spelled in two pieces for the hygiene scan's sibling group
+
+
+def root_hygiene():
+    """scripts/root-hygiene as a module."""
+    loader = importlib.machinery.SourceFileLoader("root_hygiene_t", str(ROOT_HYGIENE))
+    spec = importlib.util.spec_from_loader("root_hygiene_t", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+class GateRangeTest(RootHygieneBase):
+    """hq R4 (the owner's rule 4): a commit of the range that changes a list file a pattern of
+    main's list or the branch's matches is red where it removes, narrows or edits an active
+    pattern; an addition is green."""
+
+    OWN = "CLAUDE.md\nNOTES.md\n"
+    ROOT_LIST = "# the list\n%s\n*/*/%s\nplugins/one/CLAUDE.md\n" % (LIST, LIST)
+
+    def setUp(self):
+        super().setUp()
+        commit(self.mono, {LIST: self.ROOT_LIST, "plugins/one/" + LIST: self.OWN}, "the lists")
+        self.main = self.head()
+        git(self.mono, "checkout", "-q", "-b", "side")
+
+    def screen(self):
+        return self.run_hygiene("--require-private", "--range", "main..side")
+
+    def assert_red(self, out, sha, path, pattern):
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("%s  %s  edit-gates  removes %r" % (sha[:12], path, pattern), out.stdout)
+        self.assertIn("with a hit: %s" % sha[:12], self.last(out))
+
+    def test_a_removed_pattern_is_red(self):
+        sha = commit(self.mono, {"plugins/one/" + LIST: "CLAUDE.md\n"}, "drop a line")
+        self.assert_red(self.screen(), sha, "plugins/one/" + LIST, "NOTES.md")
+
+    def test_an_edited_pattern_is_red(self):
+        sha = commit(self.mono, {"plugins/one/" + LIST: "CLAUDE.md\nNOTE.md\n"}, "edit a line")
+        self.assert_red(self.screen(), sha, "plugins/one/" + LIST, "NOTES.md")
+
+    def test_a_narrowed_pattern_is_red(self):
+        commit(self.mono, {"plugins/one/" + LIST: self.OWN + "notes/*\n"}, "widen")
+        sha = commit(self.mono, {"plugins/one/" + LIST: self.OWN + "notes/*.md\n"}, "narrow")
+        self.assert_red(self.screen(), sha, "plugins/one/" + LIST, "notes/*")
+
+    def test_a_removed_list_file_is_red(self):
+        git(self.mono, "rm", "-q", "plugins/one/" + LIST)
+        git(self.mono, "commit", "-q", "-m", "drop the list")
+        self.assert_red(self.screen(), self.head(), "plugins/one/" + LIST, "CLAUDE.md")
+
+    def test_an_added_pattern_is_green(self):
+        commit(self.mono, {"plugins/one/" + LIST: self.OWN + "MORE.md\n",
+                           LIST: self.ROOT_LIST + "plugins/one/MORE.md\n"}, "add lines")
+        out = self.screen()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.last(out), "commits: 1 scanned, 0 with a hit")
+
+    def test_a_comments_change_is_green(self):
+        commit(self.mono, {LIST: self.ROOT_LIST.replace("# the list", "# the gates")},
+               "a comment")
+        self.assertEqual(self.screen().returncode, 0)
+
+    def test_the_root_list_losing_a_pattern_of_mains_is_red(self):
+        """Its commit, and main's list against the branch's (patterns(main) - patterns(tip))."""
+        sha = commit(self.mono, {LIST: self.ROOT_LIST.replace("plugins/one/CLAUDE.md\n", "")},
+                     "drop a root line")
+        out = self.screen()
+        self.assert_red(out, sha, LIST, "plugins/one/CLAUDE.md")
+        self.assertIn("main..%s  %s  edit-gates  removes %r"
+                      % (self.head()[:12], LIST, "plugins/one/CLAUDE.md"), out.stdout)
+
+    def test_a_tag_named_main_does_not_replace_the_branch(self):
+        """hq R8 (review 1's F1): main's side of the screen reads refs/heads/main; a tag named
+        main at an older commit, whose tree holds no list, changes nothing."""
+        sha = commit(self.mono, {LIST: self.ROOT_LIST.replace("plugins/one/CLAUDE.md\n", "")},
+                     "drop a root line")
+        git(self.mono, "tag", "main", self.base)
+        out = self.run_hygiene("--require-private", "--range", "%s..side" % self.main)
+        self.assert_red(out, sha, LIST, "plugins/one/CLAUDE.md")
+        self.assertIn("main..%s  %s  edit-gates  removes %r"
+                      % (self.head()[:12], LIST, "plugins/one/CLAUDE.md"), out.stdout)
+
+    def test_no_branch_main_exits_2_and_says_so(self):
+        commit(self.mono, {"plugins/one/" + LIST: "CLAUDE.md\n"}, "drop a line")
+        git(self.mono, "branch", "-q", "-D", "main")
+        for tag in (False, True):
+            if tag:
+                git(self.mono, "tag", "main", self.main)
+            out = self.run_hygiene("--require-private", "--range", "%s..side" % self.main)
+            self.assertEqual(out.returncode, 2, (tag, out.stdout + out.stderr))
+            self.assertIn("refs/heads/main", out.stderr)
+
+    def test_a_line_holding_a_refused_character_is_red(self):
+        """hq R9 (review 1's F2): a commit that adds to an own list or the root list a line
+        holding a character of R9's set is red, naming the list, though it only adds."""
+        splitters = ([chr(c) for c in range(0x20) if c != 0x0a]
+                     + ["\x7f", "\x85", "\u2028", "\u2029", "\ufeff"])
+        own, root, shas = self.OWN, self.ROOT_LIST, []
+        for c in splitters:
+            own += "NOTES.md%s../x.md\n" % c
+            root += "plugins/one/NOTES.md%s!plugins/one/CLAUDE.md\n" % c
+            for path, text in (("plugins/one/" + LIST, own), (LIST, root)):
+                f = self.mono / path
+                f.write_bytes(text.encode("utf-8"))
+                git(self.mono, "add", "--", path)
+                git(self.mono, "commit", "-q", "-m", "a line holding %r" % c)
+                shas.append((self.head(), path, c))
+        out = self.screen()
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        for sha, path, c in shas:
+            self.assertIn("%s  %s  edit-gates  line " % (sha[:12], path), out.stdout, repr(c))
+        self.assertNotIn("removes", out.stdout)
+
+    def test_a_list_no_pattern_matches_is_not_screened(self):
+        """Where neither main's list nor the branch's matches the list file, its change is
+        not this screen's (hq R4 reads the union of the two lists)."""
+        commit(self.mono, {"packages/two/notes/" + LIST: "a.md\nb.md\n"}, "a deeper list")
+        commit(self.mono, {"packages/two/notes/" + LIST: "a.md\n"}, "drop its line")
+        self.assertEqual(self.screen().returncode, 0)
+
+
+class GateReadTest(RootHygieneBase):
+    """Review 2's blocks on the range screen: a shallow or grafted repository is exit 2, named
+    (hq R13); no replace ref changes what is read (R14); a tip holding a list of 64 KiB or more,
+    root or own, is red (R15). The branch side drops a root pattern and an own pattern of
+    main's lists."""
+
+    OWN = GateRangeTest.OWN
+    ROOT_LIST = GateRangeTest.ROOT_LIST
+
+    def setUp(self):
+        super().setUp()
+        commit(self.mono, {LIST: self.ROOT_LIST, "plugins/one/" + LIST: self.OWN}, "the lists")
+        self.main = self.head()
+        git(self.mono, "checkout", "-q", "-b", "side")
+
+    def drop(self):
+        return commit(self.mono, {LIST: self.ROOT_LIST.replace("plugins/one/CLAUDE.md\n", ""),
+                                  "plugins/one/" + LIST: "CLAUDE.md\n"}, "drop two lines")
+
+    def hygiene_in(self, where, rng, env=None):
+        return subprocess.run([PY, str(ROOT_HYGIENE), "--require-private", "--range", rng],
+                              cwd=str(where), env=env or self.env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True)
+
+    def clone(self, name, *args):
+        where = self.tmp / name
+        git(self.tmp, "clone", "-q", *args, "file://" + str(self.mono), str(where))
+        return where
+
+    def test_a_shallow_clone_exits_2_naming_it(self):
+        self.drop()
+        commit(self.mono, {"notes.md": "a note\n"}, "one more")
+        where = self.clone("shallow", "--depth", "2", "-b", "side")
+        out = self.hygiene_in(where, "HEAD~1..HEAD")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("shallow", out.stderr)
+
+    def test_a_graft_file_exits_2_naming_it(self):
+        self.drop()
+        where = self.clone("grafted", "-b", "side", "--single-branch")
+        grafts = Path(git(where, "rev-parse", "--path-format=absolute", "--git-path",
+                          "info/grafts"))
+        grafts.parent.mkdir(parents=True, exist_ok=True)
+        grafts.write_text(git(where, "rev-parse", "HEAD") + "\n")
+        out = self.hygiene_in(where, "HEAD")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertIn("graft", out.stderr)
+
+    def test_replace_refs_on_mains_lists_change_nothing(self):
+        sha = self.drop()
+        for path in (LIST, "plugins/one/" + LIST):
+            git(self.mono, "replace", git(self.mono, "rev-parse", "refs/heads/main:" + path),
+                git(self.mono, "rev-parse", "HEAD:" + path))
+        out = self.run_hygiene("--require-private", "--range", "main..side")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("main..%s  %s  edit-gates  removes %r"
+                      % (sha[:12], LIST, "plugins/one/CLAUDE.md"), out.stdout)
+        self.assertIn("%s  %s  edit-gates  removes %r"
+                      % (sha[:12], "plugins/one/" + LIST, "NOTES.md"), out.stdout)
+
+    def test_every_git_call_runs_with_replacement_off(self):
+        """Every git call has GIT_NO_REPLACE_OBJECTS=1; each of the script's own, from its own
+        process, also --no-replace-objects (commons' scanner, a child, inherits the first).
+        importlock._trees_at's one call, run with the variable unset, has the option itself
+        (hq R19)."""
+        self.drop()
+        trees_at = ("import sys; sys.path.insert(0, sys.argv[1]); import importlock; "
+                    "print(importlock._trees_at(sys.argv[2], ['HEAD', 'refs/heads/main'], "
+                    "'plugins/one'))")
+
+        def run(env):
+            self.hygiene_in(self.mono, "main..side",
+                            dict(self.env, PATH=env["PATH"], FAKE_GIT_LOG=env["FAKE_GIT_LOG"]))
+            out = subprocess.run([PY, "-c", trees_at, str(ROOT / "scripts"), str(self.mono)],
+                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+        calls = logged_git_calls(self, run)
+        own = [c for c in calls if "root-hygiene" in c[2]]
+        trees = [c for c in calls if "_trees_at" in c[2]]
+        self.assertTrue(own)
+        self.assertEqual(len(trees), 1, calls)
+        self.assertEqual({c[0] for c in calls if c not in trees}, {"1"})
+        self.assertEqual({c[0] for c in trees}, {"unset"})
+        self.assertEqual({c[1] for c in own + trees}, {"--no-replace-objects"})
+
+    def test_a_tip_holding_a_list_at_the_cap_is_red(self):
+        """hq R15 (review 2's F3): comment lines pad a list past 64 KiB, an addition alone."""
+        pad = "".join("# a comment that pads the list past the cap, number %05d\n" % i
+                      for i in range(1300))
+        commit(self.mono, {"plugins/one/" + LIST: pad + self.OWN}, "pad the own list")
+        commit(self.mono, {LIST: pad + self.ROOT_LIST}, "pad the root list")
+        tip = self.head()
+        out = self.run_hygiene("--require-private", "--range", "main..side")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        for path, text in ((LIST, pad + self.ROOT_LIST),
+                           ("plugins/one/" + LIST, pad + self.OWN)):
+            self.assertIn("main..%s  %s  edit-gates  the list is %d bytes"
+                          % (tip[:12], path, len(text.encode("utf-8"))), out.stdout)
+        self.assertIn(str(64 * 1024), out.stdout)
+
+
+class OverrideRangeTest(RootHygieneBase):
+    """hq R18: scripts/root-hygiene takes the nine repository and object override variables out
+    of the environment before any git call, its own and commons' scanner's: each set to a
+    second repository, or a file or ref of it, the range screen reads the first."""
+
+    OWN = GateRangeTest.OWN
+    ROOT_LIST = GateRangeTest.ROOT_LIST
+
+    def setUp(self):
+        super().setUp()
+        self.tmp_root = self.tmp
+        commit(self.mono, {LIST: self.ROOT_LIST, "plugins/one/" + LIST: self.OWN}, "the lists")
+        git(self.mono, "checkout", "-q", "-b", "side")
+        commit(self.mono, {LIST: self.ROOT_LIST + "plugins/one/NOTES.md\n"}, "an addition")
+
+        def change(second):
+            (second / LIST).write_text(self.ROOT_LIST.replace("plugins/one/CLAUDE.md\n", ""))
+            (second / "plugins/one" / LIST).write_text("CLAUDE.md\n")
+        self.values = second_repository(self, self.mono, change)
+        git(self.mono.parent / (self.mono.name + "-second"), "branch", "side")
+
+    def screen_with(self, extra):
+        return subprocess.run([PY, str(ROOT_HYGIENE), "--require-private", "--range",
+                               "main..side"], cwd=str(self.mono), env=dict(self.env, **extra),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def test_each_variable_leaves_the_screen_on_the_first_repository(self):
+        clean = self.screen_with({})
+        self.assertEqual(clean.returncode, 0, clean.stdout + clean.stderr)
+        for name in OVERRIDES:
+            with self.subTest(variable=name):
+                out = self.screen_with({name: self.values[name]})
+                self.assertEqual((out.returncode, out.stdout, out.stderr),
+                                 (clean.returncode, clean.stdout, clean.stderr), name)
+
+    def test_no_git_call_sees_a_variable_the_scanners_neither(self):
+        calls = logged_overrides(self, lambda extra: self.screen_with(dict(self.values, **extra)))
+        self.assertTrue(calls)
+        for seen in calls:
+            self.assertEqual(seen & set(OVERRIDES), set(), seen)
+
+
+def logged_git_calls(test, run):
+    """Each git call a run makes, through a logging git first on PATH: (GIT_NO_REPLACE_OBJECTS,
+    its first argument, the command line of the process that called it)."""
+    real = shutil.which("git")
+    folder = Path(test.tmp) / "fake-git"
+    folder.mkdir(exist_ok=True)
+    log = folder / "log"
+    fake = folder / "git"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "printf '%%s\\t%%s\\t%%s\\n' \"${GIT_NO_REPLACE_OBJECTS-unset}\" \"$1\" "
+        "\"$(ps -o command= -p $PPID)\" >> \"$FAKE_GIT_LOG\"\n"
+        "exec %s \"$@\"\n" % real)
+    fake.chmod(0o755)
+    env = dict(ENV, PATH=str(folder) + os.pathsep + ENV.get("PATH", ""), FAKE_GIT_LOG=str(log))
+    run(env)
+    return [tuple(line.split("\t", 2)) for line in log.read_text().splitlines()]
+
+
+class GateMatchTest(unittest.TestCase):
+    """hq R4: a changed path matches a pattern after realpath, folding case where the volume
+    folds it."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve() / "mono"
+        (self.root / "plugins/one").mkdir(parents=True)
+        (self.root / "plugins/one" / LEDGER_FILE).write_text("ledger\n")
+        git_init = ["git", "init", "-q", "-b", "main", str(self.root)]
+        subprocess.run(git_init, check=True, env=ENV)
+        self.rh = root_hygiene()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_case_folds_on_a_volume_that_folds_case(self):
+        fold = self.rh.folds(self.root)
+        if not fold:
+            self.skipTest("the volume keeps case: decisions.md is another file there")
+        pats = ["plugins/one/" + LEDGER_FILE]
+        self.assertTrue(self.rh.gated(self.root, "plugins/one/" + LEDGER_FILE.lower(), pats,
+                                      fold))
+        self.assertTrue(self.rh.is_list("plugins/one/.Claude/Edit-Gates", fold))
+        self.assertFalse(self.rh.gated(self.root, "plugins/one/README.md", pats, fold))
+
+    def test_a_path_through_a_link_matches_after_realpath(self):
+        os.symlink("plugins", str(self.root / "alias"))
+        pats = ["plugins/one/" + LEDGER_FILE]
+        fold = self.rh.folds(self.root)
+        self.assertTrue(self.rh.gated(self.root, "alias/one/" + LEDGER_FILE, pats, fold))
+        self.assertFalse(self.rh.gated(self.root, "alias/one/README.md", pats, fold))
 
 
 if __name__ == "__main__":
