@@ -9,17 +9,16 @@ depends.tsv, to any depth. A change to a root path selects every component, unle
 on the closed inert list (README.md, LICENSE, .gitignore), which selects none: an unknown root
 path may change what runs.
 
-A selected component whose lock row is sound (scripts/import --verify), whose tree at HEAD
-equals its import.lock tree and which has no uncommitted work is exempt and not printed: its
-source's own check proved that tree. This exemption is a staging mechanic, until every
-component's row has landed; --no-exempt prints and runs as if no component were exempt.
+Every selected component is printed and run, its tree at HEAD its import.lock tree or not
+(hq ADR 135: a change to the root Makefile or scripts/ runs every check). Row mr3a-affected's
+staging exemption ended in row mr4-gate, before the first push.
 
 Lines come in components.tsv's order. --run runs `make -C <prefix> check` for each printed
 component in turn and exits with the first failure's code; `root` runs nothing here, since the
 root's Makefile runs its proofs. --why prints instead one line per component of
-components.tsv: `<name> changed`, `depends on <name>`, `root: <path>`, `exempt: its tree is the
-lock's` or `unchanged`. A bad, missing or empty components.tsv, a bad or missing depends.tsv,
-or no base, is one line and exit 2: zero components never pass as zero checks run.
+components.tsv: `<name> changed`, `depends on <name>`, `root: <path>` or `unchanged`. A bad,
+missing or empty components.tsv, a bad or missing depends.tsv, or no base, is one line and exit
+2: zero components never pass as zero checks run.
 """
 
 import argparse
@@ -29,8 +28,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from importlock import (components, git, lock_fault, read_depends, read_lock,  # noqa: E402
-                        top, tree_at)
+from importlock import components, git, read_depends, top  # noqa: E402
 
 
 def owner(path, comps):
@@ -47,7 +45,6 @@ def owner(path, comps):
 # every component, so a file make or python reads before the root's own (a GNUmakefile, a
 # makefile, a root unittest.py) is never a change that runs no check.
 INERT = ("README.md", "LICENSE", ".gitignore")
-EXEMPT = "exempt: its tree is the lock's"
 
 
 def decides(path):
@@ -70,29 +67,17 @@ def changed_paths(root, base):
     return sorted(committed | uncommitted), uncommitted
 
 
-def exempt(root, prefix, row, dirty=False):
-    """Whether a selected component is spared its check: its lock row is sound, its tree at HEAD
-    is the lock's and nothing under it is uncommitted. The one place the exemption is decided;
-    --no-exempt bypasses it."""
-    if dirty:
-        return False
-    return lock_fault(root, prefix, row) is None and tree_at(root, "HEAD", prefix) == row[2]
-
-
-def affected(root, base, use_exempt=True):
+def affected(root, base):
     """Every component with why it runs or not, in components.tsv order, and whether a path
     outside every prefix changed: ([(name, prefix, why, selected)], at_root)."""
     comps = components(root)
     if not comps:
         raise ValueError("components.tsv is missing or has no row: no check would run")
     table = read_depends(root, comps)
-    lock = read_lock(root)
-    why, at_root, deciding, dirty = {}, False, None, set()
-    paths, uncommitted = changed_paths(root, base)
+    why, at_root, deciding = {}, False, None
+    paths, _uncommitted = changed_paths(root, base)
     for path in paths:
         name = owner(path, comps)
-        if name is not None and path in uncommitted:
-            dirty.add(name)
         if name is None:
             at_root = True
             if deciding is None and decides(path):
@@ -113,8 +98,6 @@ def affected(root, base, use_exempt=True):
             reason = "root: " + deciding
         if reason is None:
             result.append((name, prefix, "unchanged", False))
-        elif use_exempt and exempt(root, prefix, lock.get(name), name in dirty):
-            result.append((name, prefix, EXEMPT, False))
         else:
             result.append((name, prefix, reason, True))
     return result, at_root
@@ -146,13 +129,11 @@ def main(argv):
     p.add_argument("--run", action="store_true", help="run each printed component's check")
     p.add_argument("--why", action="store_true",
                    help="print one line per component: why its check runs or does not")
-    p.add_argument("--no-exempt", action="store_true",
-                   help="print and run every selected component, its tree the lock's or not")
     args = p.parse_args(argv)
     root = top()
     try:
         base = args.base or default_base(root)
-        result, at_root = affected(root, base, use_exempt=not args.no_exempt)
+        result, at_root = affected(root, base)
     except (RuntimeError, ValueError) as e:
         print("check-affected: %s" % e, file=sys.stderr)
         return 2

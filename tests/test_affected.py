@@ -1,5 +1,6 @@
 """Tests of check-affected's selection: dependents through depends.tsv, the root paths that
-decide what runs, the exemption of a component whose tree is its lock's, --no-exempt and --why."""
+decide what runs, --why, and no exemption: a selected component runs even where its tree is its
+lock's (hq ADR 135; row mr4-gate ends row mr3a-affected's R3a staging exemption)."""
 
 import unittest
 from importlib.machinery import SourceFileLoader
@@ -60,8 +61,8 @@ class Graph(Base):
 class DependentsTest(Graph):
     def test_a_change_selects_its_dependents_to_depth_two(self):
         self.edit("a")
-        self.assertEqual(self.printed("--no-exempt"), ["a", "b", "c"])
-        self.assertEqual(self.why("--no-exempt"),
+        self.assertEqual(self.printed(), ["a", "b", "c"])
+        self.assertEqual(self.why(),
                          {"a": "changed", "b": "depends on a", "c": "depends on b",
                           "d": "unchanged"})
 
@@ -70,14 +71,15 @@ class DependentsTest(Graph):
         self.edit("a")
         self.assertEqual(self.printed("--base", mid), ["a", "b", "c"])
 
-    def test_a_dependent_whose_tree_is_its_locks_is_exempt(self):
+    def test_a_dependent_whose_tree_is_its_locks_is_printed(self):
+        """b and c are as imported; a's change selects them, and they run."""
         self.edit("a")
-        self.assertEqual(self.printed(), ["a"])
-        self.assertEqual(self.why()["b"], "exempt: its tree is the lock's")
+        self.assertEqual(self.printed(), ["a", "b", "c"])
+        self.assertEqual(self.why()["b"], "depends on a")
 
     def test_a_change_to_a_leaf_selects_it_alone(self):
         self.edit("c")
-        self.assertEqual(self.printed("--no-exempt"), ["c"])
+        self.assertEqual(self.printed(), ["c"])
 
 
 class RootTest(Graph):
@@ -90,21 +92,20 @@ class RootTest(Graph):
             else:
                 text = "x\n"
             commit(self.mono, {path: text}, "root " + path)
-            self.assertEqual(self.printed("--base", base, "--no-exempt"),
+            self.assertEqual(self.printed("--base", base),
                              ["a", "b", "c", "d", "root"], path)
-            self.assertEqual(self.why("--base", base, "--no-exempt")["d"], "root: " + path)
+            self.assertEqual(self.why("--base", base)["d"], "root: " + path)
 
-    def test_a_root_change_prints_the_components_that_are_not_exempt(self):
+    def test_a_root_change_prints_every_component_its_tree_the_locks_or_not(self):
         base = self.edit("b")
         commit(self.mono, {"scripts/x": "x\n"}, "root")
-        self.assertEqual(self.printed("--base", base), ["b", "root"])
+        self.assertEqual(self.printed("--base", base), ["a", "b", "c", "d", "root"])
 
     def test_an_inert_root_path_selects_none(self):
         for path in INERT:
             base = self.head()
             commit(self.mono, {path: "changed\n"}, "root " + path)
             self.assertEqual(self.printed("--base", base), ["root"], path)
-            self.assertEqual(self.printed("--base", base, "--no-exempt"), ["root"], path)
             self.assertEqual(set(self.why("--base", base).values()), {"unchanged"}, path)
 
     def test_the_inert_list_is_closed(self):
@@ -117,29 +118,40 @@ class RootTest(Graph):
                      "new/x.json", "docs.md"):
             base = self.head()
             commit(self.mono, {path: "x\n"}, "root " + path)
-            self.assertEqual(self.printed("--base", base, "--no-exempt"),
+            self.assertEqual(self.printed("--base", base),
                              ["a", "b", "c", "d", "root"], path)
-            self.assertEqual(self.why("--base", base, "--no-exempt")["d"], "root: " + path)
+            self.assertEqual(self.why("--base", base)["d"], "root: " + path)
 
 
-class ExemptionTest(Graph):
-    def test_a_selected_component_whose_tree_is_its_locks_is_not_run(self):
+class NoExemptionTest(Graph):
+    """hq ADR 135: a change to the root Makefile or scripts/ runs every check. Row mr3a-affected's
+    R3a exemption (a component whose tree is its import.lock tree is not run) ends in row
+    mr4-gate, before the first push."""
+
+    def test_a_selected_component_whose_tree_is_its_locks_is_run(self):
         commit(self.mono, {"scripts/x": "x\n"}, "root")
         out = self.affected("--run")
-        self.assertEqual(self.lines(out), ["root"])
-        self.assertNotIn("-check", out.stdout)
-
-    def test_no_exempt_prints_and_runs_every_selected_component(self):
-        commit(self.mono, {"scripts/x": "x\n"}, "root")
-        out = self.affected("--run", "--no-exempt")
         for n in NAMES:
             self.assertIn(n + "-check", out.stdout)
         self.assertEqual([l for l in self.lines(out) if not l.endswith("-check")],
                          ["a", "b", "c", "d", "root"])
 
+    def test_no_line_of_why_says_exempt(self):
+        commit(self.mono, {"scripts/x": "x\n"}, "root")
+        for args in ((), ("--base", self.head() + "~1")):
+            self.assertNotIn("exempt", " ".join(self.why(*args).values()), args)
+
+    def test_the_staging_flag_is_gone(self):
+        """--no-exempt was the staging mechanic's switch; with no exemption it names nothing,
+        and an unknown option is exit 2, never a silent pass."""
+        out = self.run_script(AFFECTED, "--no-exempt")
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+        self.assertEqual(out.stdout, "")
+        self.assertFalse(hasattr(SCRIPT, "exempt") or hasattr(SCRIPT, "EXEMPT"))
+
 
 class WhyTest(Graph):
-    def test_the_five_answers(self):
+    def test_the_four_answers(self):
         mid = self.edit("b", "c")
         self.edit("a")
         self.assertEqual(self.why("--base", mid),
@@ -148,9 +160,7 @@ class WhyTest(Graph):
         base = self.head()
         commit(self.mono, {"scripts/x": "x\n"}, "root")
         self.assertEqual(self.why("--base", base),
-                         {"a": "root: scripts/x", "b": "root: scripts/x", "c": "root: scripts/x",
-                          "d": "exempt: its tree is the lock's"})
-        self.assertEqual(self.why("--base", base, "--no-exempt")["d"], "root: scripts/x")
+                         {n: "root: scripts/x" for n in NAMES})
 
 
 class UncommittedTest(Base):
@@ -188,7 +198,7 @@ class UncommittedTest(Base):
     def test_an_untracked_deciding_root_path_selects_every_component(self):
         (self.mono / "scripts").mkdir()
         (self.mono / "scripts/new").write_text("new\n")
-        self.assertEqual(self.printed("--no-exempt"), ["one", "two", "root"])
+        self.assertEqual(self.printed(), ["one", "two", "root"])
 
 
 class TableFaultTest(Graph):
@@ -208,7 +218,7 @@ class TableFaultTest(Graph):
             if state == "missing":
                 git(self.mono, "rm", "-q", "components.tsv")
                 git(self.mono, "commit", "-q", "-m", "no components.tsv")
-            for args in ((), ("--run",), ("--why",), ("--no-exempt",)):
+            for args in ((), ("--run",), ("--why",)):
                 out = self.run_script(AFFECTED, *args)
                 self.assertEqual(out.returncode, 2, (state, args, out.stdout + out.stderr))
                 self.assertEqual(out.stdout, "", (state, args))

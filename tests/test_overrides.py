@@ -54,7 +54,7 @@ class OverrideScriptsTest(Base):
         return [subprocess.run(cmd, cwd=str(self.mono), env=env, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True)
                 for cmd in ([PY, str(IMPORT), "--verify"],
-                            [PY, str(AFFECTED), "--why", "--no-exempt", "--base", "HEAD~1"],
+                            [PY, str(AFFECTED), "--why", "--base", "HEAD~1"],
                             [PY, "-c", LOCKLIB, str(ROOT / "scripts")])]
 
     def test_each_variable_leaves_each_script_on_the_first_repository(self):
@@ -106,7 +106,7 @@ class ConfigVariablesTest(Base):
         """The six runs; where logs is a folder, run i's FAKE_GIT_LOG is the file logs/<i>."""
         env = dict(ENV, AGENTIK_HYGIENE_PRIVATE=self.private, **extra)
         cmds = ([PY, str(IMPORT), "--verify"],
-                [PY, str(AFFECTED), "--why", "--no-exempt", "--base", "HEAD~1"],
+                [PY, str(AFFECTED), "--why", "--base", "HEAD~1"],
                 [PY, "-c", LOCKLIB, str(ROOT / "scripts")],
                 [PY, str(ROOT_HYGIENE), "--require-private"],
                 [PY, str(ROOT_HYGIENE), "--require-private", "--range", "main..side"],
