@@ -11,8 +11,8 @@ The ADRs in force, one line each; `agentik decisions show N` reads one.
 - 13 A gate job's result follows the chain (The gate)
 - 15 A helper is never the wait (The refusals)
 - 16 A sitting is told its room at each launch (The helpers)
-- 17 One check proves a landing (The gate)
 - 18 A held respawn has a ceiling (The helpers)
 - 23 A session with no model named runs Opus on its 1M window (The profiles)
 - 28 Whether a line wakes an idle session (The lines)
+- 30 One check of the affected targets proves a landing (The gate)
 <!-- END GENERATED: decisions -->

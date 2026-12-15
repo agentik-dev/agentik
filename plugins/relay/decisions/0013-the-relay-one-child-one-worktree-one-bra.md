@@ -1,7 +1,7 @@
 ---
 adr: 13
 title: The relay: one child, one worktree, one branch
-status: accepted
+status: superseded
 area: The night
 date: 2026-09-22
 source: the owner's acceptance of 2026-12-10, hq sitting 2026-12-10-8

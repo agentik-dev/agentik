@@ -1,7 +1,7 @@
 ---
 adr: 14
 title: A packet is a slice that fits one sitting
-status: accepted
+status: superseded
 area: Packets
 date: 2026-09-24
 source: the owner's acceptance of 2026-12-10, hq sitting 2026-12-10-8

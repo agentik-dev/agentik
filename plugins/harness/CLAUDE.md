@@ -9,7 +9,7 @@ This repository compiles declarative Agentik preferences (`preferences.yaml`, `.
 <!-- BEGIN GENERATED: decisions -->
 Generated from `decisions/` by `agentik decisions render`; change a rule with `agentik decisions propose`, never by editing this block or `DECISIONS.md`.
 
-1. **Commit by explicit path.** Stage and commit named files only, never `git add -A`, `git add -u`, `git commit -a`, or `--amend`, and never push without the owner's word.
+9. **Commit by explicit path, and the suite's rule for a push.** Stage and commit named files only: never `git add -A`, `git add -u`, `git commit -a` or `--amend`. A push of this repository's `main` follows the suite's push rule, hq ADR 5 until the landing of Step 2 and hq ADR 136 from then on: it follows a green check, the required review and a clean hygiene scan, and a worker never pushes.
 
 The other ADRs in force, one line each; `agentik decisions show N` reads one.
 

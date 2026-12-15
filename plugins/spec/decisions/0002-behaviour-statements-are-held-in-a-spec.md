@@ -1,7 +1,7 @@
 ---
 adr: 2
 title: Behaviour statements are held in a spec store in the repository they describe
-status: accepted
+status: superseded
 area: Store
 date: 2026-12-10
 source: the owner's answer to hq question 120

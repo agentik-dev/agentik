@@ -20,9 +20,9 @@ When a packets source is configured, the gate compares the packet committed unde
 
 A packet is written before its row runs, by the sitting that cuts it or by a helper agent that sitting spawns; no row gets a packet-writer sitting, since those sittings took 58 of run 13's 183 sittings and $261 of its $653. The Go queue's `packet` lies inside the repository (relay-r1 §3), so the cutting sitting commits the packet at `design/packets/<row>.md` on main, with its queue row, before the night. Act 0 comes before any other act: a packet that lies outside the repository is copied verbatim into `design/packets/<row>.md` and committed alone, so the history shows what each row was asked. `internal/prompt/rules.txt` carries act 0 and the headless sentences, and the CONTEXT line names the packet. A packet that needs the target repository's toolchain before it can be written keeps its packet-writer sitting. Every packet follows relay-r1 §2, its writer's appended notes included: under 9,216 bytes, six sections, and acceptance on the allowlist.
 
-#### ADR 14: A packet is a slice that fits one sitting
+#### ADR 21: A packet is a slice that fits one session
 
-A packet is a small, finishable slice with an acceptance table; about four acts fit one builder. Each target repo is the home of its own queue and its own packets, as the Go relay is designed. The builder's copy-in at its first act, the skipped copy-in a row may declare, and the one packet-writer sitting left, for a packet that needs the target repo's toolchain first, are entries 2 and 1.
+A packet is a small, finishable slice with an acceptance table; about four acts fit one builder. A target repository keeps one queue and one packet folder at its top; in this repository they serve every component, and a commit to either selects every component's check. The builder's copy-in at its first act, the skipped copy-in a row may declare, and the one packet-writer session left, for a packet that needs the target repository's toolchain first, are relay ADRs 2 and 1.
 
 ### The gate
 
@@ -46,13 +46,13 @@ The owner writes the table of about twenty zsh-only spellings, each shown read o
 
 ### The night
 
-#### ADR 13: The relay: one child, one worktree, one branch
-
-The relay runs unattended, headless Claude Code sittings from a program of rows, one child at a time. Each row runs in its own worktree on a branch named for the row, cut from main, or from an earlier row's branch when rows form a chain the owner merges in order. A row id is one word. The child never pushes (entry 4); the driver reads its ledger line, never its transcript. The driver must show a live view: the rows, the acts as commits land, the live line. The Go relay of this repo, run as `agentik relay`, is the only driver.
-
 #### ADR 16: How a row and a night stop
 
 A classifier refusal is final for the run. When the auto-mode classifier refuses an act, such as a merge, the orchestrator never retries or routes around it. The act becomes the owner's, and dependent rows chain from the refused row's branch as their base. The ceiling kill is for runaway tasks. A relay child is asked to stop at 90% of its row's context ceiling, so it lands the act in flight. The hard kill comes at 120% of the ceiling or later. Each exit records what would tune the kill; it is tuned from those records, never made more rigid. A night's stops and questions go to its log, and the owner reads them in the morning. An ntfy topic is optional, and the owner is not notified overnight (entry 7).
+
+#### ADR 20: The relay in one repository: one child, one worktree, one branch
+
+The relay runs unattended, headless Claude Code sessions from a queue of rows, one child at a time. Each row runs in its own worktree on a branch named for the row, cut from main, or from an earlier row's branch when rows form a chain the owner merges in order. A row id is one word. The child never pushes (relay ADR 4); the driver reads its ledger line, never its transcript, and must show a live view: the rows, the acts as commits land, and the live line. In this repository two drivers read that queue: the Go relay (`plugins/relay`, run as `agentik relay`) and `agentik session unattended` (`plugins/session`), as hq ADR 14 rules.
 
 ### The orchestrator row
 
