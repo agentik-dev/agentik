@@ -191,6 +191,37 @@ class Jobs(Gate):
         run, pids = self.records()
         self.assertEqual(len(pids), 2, run.stdout + run.stderr)
 
+    def test_one_cpu_of_the_gate_is_one_process_per_pass(self):
+        # p1a R5: unset, the count follows the gate's AGENTIK_CPUS
+        os.environ["AGENTIK_CPUS"] = "1"
+        run, pids = self.records()
+        self.assertEqual(len(pids), 2, run.stdout + run.stderr)
+
+    def jobs(self, *argv):
+        """The count the Makefile exports, read by a second makefile's goal."""
+        self.write("show.mk", "show-jobs:\n\t@echo \"jobs=$$DECISIONS_TEST_JOBS\"\n")
+        run = self.make("-f", "Makefile", "-f", "show.mk", "show-jobs", *argv)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        return run.stdout.strip()
+
+    def test_the_count_follows_the_gates_cpus(self):
+        # p1a R5: min(8, max(1, int(AGENTIK_CPUS))) when DECISIONS_TEST_JOBS is unset;
+        # a value int() refuses keeps the default
+        for cpus, want in ((None, 8), ("4", 4), ("1", 1), ("8", 8), ("64", 8), ("0", 1),
+                           ("-2", 1), (" 3 ", 3), ("", 8), ("many", 8)):
+            with self.subTest(cpus=cpus):
+                os.environ.pop("AGENTIK_CPUS", None)
+                if cpus is not None:
+                    os.environ["AGENTIK_CPUS"] = cpus
+                self.assertEqual(self.jobs(), "jobs=%d" % want)
+        self.assertEqual(self.jobs("AGENTIK_CPUS=2"), "jobs=2")
+
+    def test_a_set_count_wins_over_the_gates_cpus(self):
+        os.environ["AGENTIK_CPUS"] = "4"
+        self.assertEqual(self.jobs("DECISIONS_TEST_JOBS=3"), "jobs=3")
+        os.environ["DECISIONS_TEST_JOBS"] = "5"
+        self.assertEqual(self.jobs(), "jobs=5")
+
 
 class OverrideIgnored(Gate):
 

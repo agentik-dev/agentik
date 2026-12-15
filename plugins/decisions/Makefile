@@ -43,6 +43,14 @@ gates:
 # p1a: tests/run.py runs each test module in its own process, DECISIONS_TEST_JOBS at a time
 # in each run (so twice that while both runs go); 1 is the one serial process. main's
 # tests/run.py reads it, so a branch's check keeps its base's runner (ADV11-1).
+# p1a R5: unset, it follows the gate's AGENTIK_CPUS, min(8, max(1, int(AGENTIK_CPUS)));
+# a value int() refuses, or no AGENTIK_CPUS, keeps the default of 8.
+ifeq ($(origin DECISIONS_TEST_JOBS),undefined)
+ifneq ($(strip $(AGENTIK_CPUS)),)
+DECISIONS_TEST_JOBS := $(or $(shell $(PY) -c 'import sys; a = sys.argv[1].strip(); \
+	print(min(8, max(1, int(a))) if a.lstrip("+-").isdigit() else 8)' "$(AGENTIK_CPUS)" 2>/dev/null),8)
+endif
+endif
 DECISIONS_TEST_JOBS ?= 8
 export DECISIONS_TEST_JOBS
 FLOOR ?= /usr/bin/python3
