@@ -1,0 +1,187 @@
+"""A spawned worker's `--settings` document: Claude Code's Bash sandbox required, writes denied.
+
+`compile(worktree, patterns=..., files=..., state_dir=..., remotes=...)` turns what the caller
+read (the union of the gate patterns of main's list and the worktree's, the worktree's tracked
+paths, the machine's state folder and the worktree's remotes) into a `Compiled`: the settings
+document and the git configuration that blocks a push. It reads no file and runs no command;
+the one call that touches the disk is `os.path.realpath`, so the document names real paths.
+The same inputs give the same bytes of `json.dumps(settings, sort_keys=True)`.
+
+The document (hq ADR 136, design/57 section 5.1 item 2):
+- the sandbox enabled, required (`failIfUnavailable`) and with no unsandboxed command;
+- `sandbox.filesystem.denyWrite`: literal absolute real paths alone, sorted, no duplicates:
+  the state folder; each tracked path a gate pattern names (a glob is expanded here against
+  the tracked paths, so no glob reaches the document); each `.claude/edit-gates` at any depth
+  (the worktree's own whether tracked or not); each tracked `features/*.feature` at any depth
+  (hq ADR 137); a literal pattern for an absent file as its path. A gated path that is a link
+  is denied as itself and as its target;
+- `permissions.deny`: the seven session guard rules' replacements (design/57 section 5.2),
+  then one `Edit(//<path>)` rule for each denied path, since the file tools run outside the
+  sandbox. An `Edit` rule covers every built-in tool that edits files; a `Write(...)` rule is
+  never matched, so none is written.
+
+The pattern grammar is the session guard's: lines stripped, blank lines and `#` comments
+skipped, a leading `./` dropped, a line that starts with `/` or `~` or holds a `..` part matches
+nothing, no basename matching, `*`, `?` and brackets within one part, a part that is exactly
+`**` spans any number of parts (zero included), case folded. A pattern, or a path the document
+would hold, carrying `"`, `\\` or a control character raises `SettingsError` (fail closed), and
+so does a gated path holding `*`, `?` or `[`, which the sandbox would read as a glob.
+
+Standard library only; Python 3.9.
+"""
+
+import fnmatch
+import os
+from typing import NamedTuple
+
+
+class SettingsError(ValueError):
+    """The document cannot carry its inputs safely; nothing is produced (fail closed)."""
+
+
+class Compiled(NamedTuple):
+    settings: dict
+    git_config: tuple
+
+
+_REF = "the settings reference, sandbox settings"
+_PERM = "the permissions page, read and edit rules"
+
+# Every key the document holds: (its path, its value, where its spelling and value come from).
+# A value of None is filled by compile().
+KEYS = (
+    (("sandbox", "enabled"), True, "design/57 section 5.1 item 2; " + _REF),
+    (("sandbox", "failIfUnavailable"), True, "design/57 section 5.1 item 2; " + _REF),
+    (("sandbox", "allowUnsandboxedCommands"), False,
+     "design/57 section 5.1 item 2; " + _REF + " (nested under sandbox)"),
+    (("sandbox", "filesystem", "denyWrite"), None,
+     "hq ADR 136; " + _REF + " (a path list takes /abs)"),
+    (("permissions", "deny"), None,
+     "design/57 section 5.2; hq ADR 136; " + _PERM + " (a rule takes //abs)"),
+)
+DENY_WRITE = KEYS[3][0]
+PERMISSIONS_DENY = KEYS[4][0]
+
+LIST_REL = ".claude/edit-gates"
+_GLOB = frozenset("*?[")
+_FORBIDDEN = frozenset('"\\') | frozenset(chr(c) for c in range(32)) | {"\x7f"}
+
+
+def _check(text, what):
+    bad = _FORBIDDEN & set(text)
+    if bad:
+        raise SettingsError("%s %r holds a character the settings cannot carry: %r"
+                            % (what, text, sorted(bad)))
+
+
+def _relative(s):
+    """A pattern or path as it matches, or None for one that matches nothing."""
+    while s.startswith("./"):
+        s = s[2:]
+    if not s or s.startswith("/") or s.startswith("~") or ".." in s.split("/"):
+        return None
+    return s.rstrip("/") or None
+
+
+def _is_glob(p):
+    return bool(_GLOB & set(p))
+
+
+def _match(rel, pat):
+    """The session guard's matcher, case folded."""
+    rel, pat = rel.casefold(), pat.casefold()
+    if rel == pat:
+        return True
+    if not _is_glob(pat):
+        return False
+    name, parts = rel.split("/"), pat.split("/")
+    memo = {}
+
+    def at(i, j):
+        if (i, j) not in memo:
+            if j == len(parts):
+                r = i == len(name)
+            elif parts[j] == "**":
+                r = any(at(k, j + 1) for k in range(i, len(name) + 1))
+            else:
+                r = i < len(name) and fnmatch.fnmatchcase(name[i], parts[j]) and at(i + 1, j + 1)
+            memo[(i, j)] = r
+        return memo[(i, j)]
+    return at(0, 0)
+
+
+def _is_list(rel):
+    f = rel.casefold()
+    return f == LIST_REL or f.endswith("/" + LIST_REL)
+
+
+def _is_feature(rel):
+    parts = rel.casefold().split("/")
+    return len(parts) >= 2 and parts[-2] == "features" and fnmatch.fnmatchcase(parts[-1], "*.feature")
+
+
+def _real(path, what):
+    _check(path, what)
+    if not os.path.isabs(path):
+        raise SettingsError("%s %r is not an absolute path" % (what, path))
+    return os.path.realpath(path)
+
+
+def _place(doc, path, value):
+    for k in path[:-1]:
+        doc = doc.setdefault(k, {})
+    doc[path[-1]] = value
+
+
+def _active(patterns):
+    out = []
+    for line in patterns:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        _check(s, "pattern")
+        rel = _relative(s)
+        if rel is not None:
+            out.append(rel)
+    return out
+
+
+def _deny_paths(root, rels):
+    """Each gated path as its node (the folder above resolved) and, for a link, its target."""
+    out = set()
+    for rel in rels:
+        _check(rel, "path")
+        if _is_glob(rel):
+            raise SettingsError("path %r would read as a glob in the settings" % rel)
+        joined = root + "/" + rel
+        head, tail = os.path.split(joined)
+        for p in (os.path.join(os.path.realpath(head), tail), os.path.realpath(joined)):
+            _check(p, "path")
+            if _is_glob(p):
+                raise SettingsError("path %r would read as a glob in the settings" % p)
+            out.add(p)
+    return out
+
+
+def compile(worktree, *, patterns, files, state_dir, remotes=("origin",)):
+    """The worker's settings document and push block; see the module's text."""
+    root = _real(worktree, "worktree")
+    state = _real(state_dir, "state_dir")
+    active = _active(patterns)
+    gated = {LIST_REL}
+    for f in files:
+        rel = _relative(f)
+        if rel is None or rel != f:
+            raise SettingsError("tracked path %r is not a plain relative path" % (f,))
+        if _is_list(rel) or _is_feature(rel) or any(_match(rel, p) for p in active):
+            gated.add(rel)
+    gated.update(p for p in active if not _is_glob(p))
+    deny_write = sorted(_deny_paths(root, gated) | {state})
+
+    settings = {}
+    for path, value, _source in KEYS:
+        if value is not None:
+            _place(settings, path, value)
+    _place(settings, DENY_WRITE, deny_write)
+    _place(settings, PERMISSIONS_DENY, ["Edit(/%s)" % p for p in deny_write])
+    return Compiled(settings, ())

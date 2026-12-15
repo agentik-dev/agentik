@@ -143,6 +143,15 @@ class R3DenyWrite(Base):
         self.assertIn(self.at("scripts/build"), dw)
         self.assertFalse([p for p in dw if p.startswith(self.wt_link + os.sep)], dw)
 
+    def test_r3_a_link_inside_the_worktree_denies_its_target_and_itself(self):
+        os.makedirs(self.at("tools"))
+        os.symlink("tools", self.at("scripts"))          # a linked folder above a gated file
+        os.symlink("docs/guide.md", self.at("GUIDE"))    # a tracked link
+        dw = self.deny_write(self.compile(patterns=["scripts/build", "GUIDE"]))
+        self.assertIn(self.at("tools/build"), dw)
+        self.assertIn(self.at("docs/guide.md"), dw)
+        self.assertIn(self.at("GUIDE"), dw)
+
     def test_r3_globs_are_expanded_and_none_reaches_the_document(self):
         dw = self.deny_write(self.compile(patterns=["scripts/**", "docs/*.md", "*.MD"]))
         for rel in ("scripts/build", "scripts/lib/helper.sh", "docs/guide.md", "README.md"):
