@@ -481,9 +481,11 @@ class TestCommittedSelection(unittest.TestCase):
         for text in ("style: {packs: [core-clarity]}\n", "style: {packs: []}\n",
                      "style: {packs: null}\n"):
             write(local, text)
-            r, files = self.check()
-            self.assert_baseline(r, files)
-            self.assertIn("style.packs", r.stdout + r.stderr, text)
+            self.assert_baseline(*self.check())
+            # a blocked file's lines name the key the committed verdict dropped
+            r = subprocess.run(["bash", CHECK], capture_output=True, text=True, env=self.env,
+                               cwd=self.proj, timeout=60)
+            self.assertRegex(r.stdout, r"ignored \S*config\.local\.yaml\S* style\.packs \(committed\)", text)
 
     def test_a_user_layers_extra_corpora_moves_no_verdict(self):
         mine = os.path.join(self.tmp, "mine")
