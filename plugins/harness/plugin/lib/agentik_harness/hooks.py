@@ -457,6 +457,16 @@ def _latest_input(transcript_path):
     return None, None, None, None
 
 
+def _invocation_num(payload):
+    """The host's `invocationNum` (0 at a turn's first model call), or `None` when the payload
+    has none or it is not a whole number: an older host sends none.
+    """
+    val = (payload or {}).get("invocationNum")
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    return val
+
+
 def _is_swarm_worker(cid, transcript_path, meter, env=None):
     """True for a `/swarm` worker conversation: board wakeups but no roster of its own.
 
@@ -619,9 +629,12 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
         key = [step, created]
         seen = [list(k) if isinstance(k, (list, tuple)) else [k, None]
                 for k in (ctx_info.get("stale_wakeup_steps") or [])]
+        invocation = _invocation_num(payload)
         if (
             event == "PreInvocation"
             and kind == "system"
+            # Only a turn's first model call: a later one follows the turn's own tool round.
+            and invocation in (None, 0)
             and not _is_board_message(content)
             and created is not None
             and created >= handed_at
