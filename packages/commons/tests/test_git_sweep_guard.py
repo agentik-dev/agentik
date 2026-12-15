@@ -154,6 +154,23 @@ CASES = {
     # R11: an unescaped newline and a lone & are no separators until the owner answers
     "a newline before add -A": ("git status\ngit add -A", None),
     "a lone & before add -A": ("git status & git add -A", None),
+    # R12: a heredoc's body is never read; its end line ends the command
+    "a heredoc body that says --all": (
+        "git commit -F - <<'EOF'\nTeach log to take --all\nEOF", None),
+    "a heredoc body line that starts -a": (
+        "git commit -F - <<'EOF'\nFix the parser\n\n-a was read as a flag\nEOF", None),
+    "a heredoc in a substitution says -A": (
+        "git commit -m \"$(cat <<'EOF'\nfix: don't add -A\nEOF\n)\"", None),
+    "commit -a before a heredoc with an apostrophe": (
+        "git commit -a -F - <<'EOF'\nDon't sweep\nEOF", COMMIT_A),
+    "add -A before a heredoc with an apostrophe": (
+        "git add -A && cat > notes.txt <<EOF\nit's done\nEOF", ADD_A),
+    "commit -am with a heredoc holding one quote": (
+        "git commit -am \"$(cat <<'EOF'\nQuote \" once, don't\nEOF\n)\"", COMMIT_A),
+    "add -A after a <<- heredoc with tabs": ("cat <<-EOF\n\tx\n\tEOF\ngit add -A", ADD_A),
+    "add -A after two heredocs on one line": ("cat <<A <<B\na\nA\nb\nB\ngit add -A", ADD_A),
+    "a heredoc with no end line": ("cat <<EOF\nno end line", None),
+    "a here-string after add -A": ("git add -A <<<\"x\"", ADD_A),
 }
 
 
