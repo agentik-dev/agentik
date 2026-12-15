@@ -131,17 +131,32 @@ then pass it to every `agentik decisions` command with `--ledger`:
      `edit-gates` list itself: write the whole new text to an ungated draft, run
      `agentik session gates write <file> --from <draft> --preview` and put its diff and
      byte change in step 6's question; on yes, run it again with `--expect <hash>`. Never
-     an edit tool or a shell write: the gate refuses both;
+     an edit tool or a shell write: the gate refuses both. A draft of a checkout's or a
+     folder's `edit-gates` list holds only blank lines, `#` comments and positive paths or
+     globs relative to its folder; a line starting `!`, `/` or `~`, a `..` part, a control
+     character and a list file reached through a symbolic link are refused, each named
+     (the user's list keeps absolute and `~/` lines). A list only grows without a yes: a
+     draft that keeps every active pattern of the list, and of `HEAD`'s copy where it is
+     tracked, is written with `--expect` as before; one that removes or changes a pattern
+     is refused unless the owner types the code the write prints at a terminal, and a
+     top's first list asks where a folder list at or below it holds an active pattern (an
+     empty list or one of comments alone asks nothing). Read the
+     preview's `asks:` line, never predict it: on `asks: nothing` run `--expect` yourself;
+     on any other `asks:` line, since the session cannot type it and no flag or variable
+     stands in, hand the owner the `--expect <hash>` line to run in a terminal of their
+     own, and wait;
    - a hand line or a page no list names: an ordinary edit in the main thread;
    - an instruction file (`CLAUDE.md`, `AGENTS.md`) no list names, a first `CLAUDE.md`
      among them: the list first, since auto mode refuses an ordinary edit of it.
      With `<repo>` the repo's top level (`git rev-parse --show-toplevel`), make its
      `.claude/` folder when it is missing (`mkdir -p <repo>/.claude`). Write the repo's
-     list with the file's line added to an ungated draft, and run `agentik session
-     gates write <repo>/.claude/edit-gates --from <list draft> --preview`; step 6's
-     question holds the list's diff and the file's draft text, since the file's own
-     preview is refused until the list names it. On yes, run the list's write again
-     with `--expect <hash>`, then write the file: `agentik session gates write <file>
+     list with the file's line, a path relative to `<repo>`, added to an ungated draft,
+     and run `agentik session gates write <repo>/.claude/edit-gates --from <list draft>
+     --preview`; step 6's question holds the list's diff and the file's draft text, since
+     the file's own preview is refused until the list names it. On yes, run the list's
+     write again with `--expect <hash>` where its preview said `asks: nothing`; on any
+     other `asks:` line the owner runs that line in a terminal of their own, as above.
+     Then write the file: `agentik session gates write <file>
      --from <draft> --preview`, then `--expect <hash>`.
 8. **Check, commit and say when it takes effect.** `agentik decisions render --check`
    and the repo's own check are green. Commit by explicit path with the subject
