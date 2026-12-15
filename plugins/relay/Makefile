@@ -35,10 +35,11 @@ check-unlocked: test py-test vet fmt doclint hygiene plugin-version-check binary
 	@if [ ! -f design/readme/source.md ]; then echo "readme: skipped, absent design/readme/source.md"; \
 	elif shasum -c --status design/readme/rendered.sha256; then echo "readme: fresh"; \
 	else echo "readme: stale, run make readme"; exit 2; fi
-test:  ## go test (no network, no quota): every package but internal/night in one go test, beside one go test of internal/night per line of its testdata/shards.txt, all at once, non-zero when any is (AR84); the 15 min package timeout a ceiling
-	test -s internal/night/testdata/shards.txt || { echo "test: internal/night/testdata/shards.txt is missing or empty, so no night test would run"; exit 2; }; \
-	pids=; $(GOTEST) $$(go list ./... | grep -v '/internal/night$$') & pids=$$!; \
+test:  ## go test (no network, no quota): every package but internal/night and internal/gate in one go test, beside one go test of each of those per line of its testdata/shards.txt, all at once, non-zero when any is (AR84, rl3 R2); -p from AGENTIK_CPUS, 1 to 8 (rl3 R1); the 15 min package timeout a ceiling
+	for s in internal/night/testdata/shards.txt internal/gate/testdata/shards.txt; do test -s $$s || { echo "test: $$s is missing or empty, so no test of its package would run"; exit 2; }; done; \
+	pids=; $(GOTEST) $$(go list ./... | grep -vE '/internal/(night|gate)$$') & pids=$$!; \
 	while read -r p; do $(GOTEST) -run "$$p" ./internal/night & pids="$$pids $$!"; done < internal/night/testdata/shards.txt; \
+	while read -r p; do $(GOTEST) -run "$$p" ./internal/gate & pids="$$pids $$!"; done < internal/gate/testdata/shards.txt; \
 	rc=0; for p in $$pids; do wait $$p || rc=$$?; done; exit $$rc
 py-test:  ## the Python side's tests (rl1-serve R11) under the floor, then under python3.12 where one runs (each says which ran)
 	$(FLOOR) -B -m unittest discover -s tests/serve
