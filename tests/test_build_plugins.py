@@ -581,6 +581,123 @@ class CommitJudgedTest(Fixture):
                 self.assertTrue((cache / "mod.cpython-312.pyc").exists())
         self.red(("extra", "k/__pycache__"), ("extra", "k/__pycache__/shadow.py"))
 
+    # R12 (review 2's note 5): the two parts of R9 no test held, each killing one mutant.
+
+    def test_r12_check_picks_its_plugins_from_head_not_the_disk(self):
+        # m_sel: a bundle HEAD holds for a plugin with no row is extra, though the disk lacks it.
+        self.built()
+        qv = "plugins/q/plugin/lib/_vendor"
+        (self.root / qv).mkdir()
+        (self.root / qv / "left.py").write_text("L = 1\n")
+        git(self.root, "add", "-f", qv)
+        git(self.root, "commit", "-q", "-m", "a bundle for q, which has no row")
+        shutil.rmtree(str(self.root / qv))
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("q: extra " + qv, r.stdout.splitlines())
+
+    def test_r12_check_finds_plugin_lib_at_head_not_on_the_disk(self):
+        # m_lib: plugin/lib/ gone from the disk, then a link to nowhere there; HEAD holds it.
+        self.built()
+        shutil.rmtree(str(self.root / "plugins/p/plugin"))
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        os.symlink("nowhere", str(self.root / "plugins/p/plugin"))
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+class BytecodeTableTest(Fixture):
+    """Review 2's table (R11, its B1): the member (a plain file; one named __pycache__; one whose
+    source lies under a __pycache__ folder) x a real __pycache__ folder on disk in the bundle
+    (absent; present) x HEAD's bundle holding a __pycache__ entry (no; yes). A __pycache__ row is
+    refused, exit 2 naming the row, by a build and --check alike; with the plain row a build is
+    unchanged in all four states, and --check is red, naming the entry, where HEAD holds one."""
+
+    ROWS = {"plain": "p\tk\tpackages/k/k",
+            "named": "p\t__pycache__\tpackages/k/k",
+            "under": "p\tm\tpackages/k/__pycache__/m.py"}
+
+    def cell(self, member, disk, head):
+        self.assertEqual(self.run_it().returncode, 0)
+        self.commit_bundle()
+        cache = self.root / VENDOR / "k" / "__pycache__"
+        if head:
+            cache.mkdir()
+            (cache / "shadow.py").write_text("S = 1\n")
+            git(self.root, "add", "-f", VENDOR + "/k/__pycache__/shadow.py")
+            git(self.root, "commit", "-q", "-m", "HEAD's bundle holds a __pycache__ entry")
+        if member == "under":
+            (self.root / "packages/k/__pycache__").mkdir()
+            (self.root / "packages/k/__pycache__/m.py").write_text("M = 1\n")
+            git(self.root, "add", "-f", "packages/k/__pycache__/m.py")
+        if member != "plain":
+            (self.root / "bundles.tsv").write_text("# plugin\tmember\tsource\n%s\n"
+                                                   % self.ROWS[member])
+            git(self.root, "add", "--", "bundles.tsv")
+            git(self.root, "commit", "-q", "-m", "a %s row" % member)
+        if disk:
+            cache.mkdir(exist_ok=True)
+            (cache / "mod.cpython-312.pyc").write_bytes(b"\0")
+        elif cache.exists():
+            shutil.rmtree(str(cache))
+        if member != "plain":
+            before = self.digest(self.root)
+            for args in ((), ("--check",)):
+                r = self.run_it(*args)
+                self.assertEqual((r.returncode, r.stdout), (2, ""), (args, r.stdout, r.stderr))
+                self.assertIn(repr(self.ROWS[member]), r.stderr, args)
+                self.assertIn("__pycache__", r.stderr, args)
+            self.assertEqual(self.digest(self.root), before)
+            return
+        r = self.run_it()
+        self.assertEqual((r.returncode, r.stdout.strip()),
+                         (0, "build-plugins: p: %s unchanged, 4 files" % VENDOR), r.stderr)
+        r = self.run_it("--check")
+        if not head:
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["p: extra " + VENDOR + "/k/__pycache__",
+                                                 "p: extra " + VENDOR + "/k/__pycache__/shadow.py"])
+
+    def test_plain_member_disk_absent_head_none(self):
+        self.cell("plain", disk=False, head=False)
+
+    def test_plain_member_disk_absent_head_holds(self):
+        self.cell("plain", disk=False, head=True)
+
+    def test_plain_member_disk_present_head_none(self):
+        self.cell("plain", disk=True, head=False)
+
+    def test_plain_member_disk_present_head_holds(self):
+        self.cell("plain", disk=True, head=True)
+
+    def test_member_named_pycache_disk_absent_head_none(self):
+        self.cell("named", disk=False, head=False)
+
+    def test_member_named_pycache_disk_absent_head_holds(self):
+        self.cell("named", disk=False, head=True)
+
+    def test_member_named_pycache_disk_present_head_none(self):
+        self.cell("named", disk=True, head=False)
+
+    def test_member_named_pycache_disk_present_head_holds(self):
+        self.cell("named", disk=True, head=True)
+
+    def test_member_under_pycache_disk_absent_head_none(self):
+        self.cell("under", disk=False, head=False)
+
+    def test_member_under_pycache_disk_absent_head_holds(self):
+        self.cell("under", disk=False, head=True)
+
+    def test_member_under_pycache_disk_present_head_none(self):
+        self.cell("under", disk=True, head=False)
+
+    def test_member_under_pycache_disk_present_head_holds(self):
+        self.cell("under", disk=True, head=True)
+
+
 class TableFaultTest(Fixture):
     def fault(self, bundles, word):
         (self.root / "bundles.tsv").write_text("# plugin\tmember\tsource\n" + bundles)
