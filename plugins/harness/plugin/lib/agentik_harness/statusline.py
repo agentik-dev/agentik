@@ -504,6 +504,19 @@ def _finite(val):
     return out if math.isfinite(out) else None
 
 
+def _payload_fraction(val):
+    """A payload `used_percentage` as a fraction clamped to [0, 1]: a finite number, or a string
+    that reads as one; anything else (a word, a list, a bool, NaN, an infinity, an int too
+    large for a float) is no figure, so the line never raises on it (row hb1 L5)."""
+    if isinstance(val, str):
+        try:
+            val = float(val)
+        except ValueError:
+            return None
+    pct = _finite(val)
+    return None if pct is None else max(0.0, min(1.0, pct / 100.0))
+
+
 def _band_fraction(val):
     """A band.json percent (P, P7) as a fraction: finite and at least 0, else None (row hb1
     F2); above 100 shows 100, as before."""
@@ -802,12 +815,12 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
     rl = payload.get("rate_limits")
     if isinstance(rl, dict):
         rl5 = rl.get("five_hour")
-        if isinstance(rl5, dict) and rl5.get("used_percentage") is not None:
-            used_5h = max(0.0, min(1.0, float(rl5["used_percentage"]) / 100.0))
+        used_5h = _payload_fraction(rl5.get("used_percentage")) if isinstance(rl5, dict) else None
+        if used_5h is not None:
             ep_5h = _parse_reset_epoch(rl5.get("resets_at"))
         rl7 = rl.get("seven_day")
-        if isinstance(rl7, dict) and rl7.get("used_percentage") is not None:
-            used_7d = max(0.0, min(1.0, float(rl7["used_percentage"]) / 100.0))
+        used_7d = _payload_fraction(rl7.get("used_percentage")) if isinstance(rl7, dict) else None
+        if used_7d is not None:
             ep_7d = _parse_reset_epoch(rl7.get("resets_at"))
 
     sband = _select_claude_account_band(aband, sid)

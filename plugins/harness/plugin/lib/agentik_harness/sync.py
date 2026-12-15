@@ -168,7 +168,7 @@ def _sync_claude_statusline_locked(settings_path, launcher_cmd, dry_run, force, 
             if not isinstance(loaded, dict):
                 return "unreadable"
             doc = loaded
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):  # deep nesting raises (row hb1 L5)
             return "unreadable"
 
     cur = doc.get("statusLine")
@@ -193,9 +193,11 @@ def _sync_claude_statusline_locked(settings_path, launcher_cmd, dry_run, force, 
 
     updated = dict(doc)
     updated["statusLine"] = desired
-    return _write_if_changed(
-        settings_path, json.dumps(updated, indent=2) + "\n", dry_run=dry_run
-    )
+    try:
+        text = json.dumps(updated, indent=2) + "\n"
+    except RecursionError:  # a file deeper than the encoder goes (row hb1 L5)
+        return "unreadable"
+    return _write_if_changed(settings_path, text, dry_run=dry_run)
 
 
 def _upsert_auggie_event_hook(event_list, cmd_str, matcher=None):
@@ -248,10 +250,13 @@ def _sync_auggie_settings_locked(settings_path, launcher_cmd, dry_run, env):
             if not isinstance(loaded, dict):
                 return "unreadable"
             doc = loaded
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):  # deep nesting raises (row hb1 L5)
             return "unreadable"
 
-    updated = json.loads(json.dumps(doc))
+    try:
+        updated = json.loads(json.dumps(doc))
+    except RecursionError:  # a file deeper than the encoder goes (row hb1 L5)
+        return "unreadable"
     cur_sl = updated.get("statusLine")
     if (
         (isinstance(cur_sl, dict) and "agentik-harness" in str(cur_sl.get("command") or ""))
@@ -275,9 +280,11 @@ def _sync_auggie_settings_locked(settings_path, launcher_cmd, dry_run, env):
 
     if updated == doc and os.path.isfile(settings_path):
         return "fresh"
-    return _write_if_changed(
-        settings_path, json.dumps(updated, indent=2) + "\n", dry_run=dry_run
-    )
+    try:
+        text = json.dumps(updated, indent=2) + "\n"
+    except RecursionError:
+        return "unreadable"
+    return _write_if_changed(settings_path, text, dry_run=dry_run)
 
 
 def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=None, force=False):

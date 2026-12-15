@@ -97,9 +97,8 @@ class SyncWriteTest(HarnessBase):
         self.assertEqual(self.load(self.cset)["statusLine"]["refreshInterval"], 60)
 
 
-class BandLoginTest(HarnessBase):
-    """L3 (review B6): a band figure replaces the payload's only for this session's login, whose
-    identity is the seven-day reset (the writer's account key): both known and the same."""
+class _Band:
+    """A band.json entry and a Claude payload for the status line tests below."""
 
     def write_band(self, entry):
         adir = os.path.join(self.state, "-".join(("claude", "code", "session")), "admission")
@@ -122,6 +121,11 @@ class BandLoginTest(HarnessBase):
         }
         return render_statusline(payload, color=False, now=NOW)
 
+
+class BandLoginTest(_Band, HarnessBase):
+    """L3 (review B6): a band figure replaces the payload's only for this session's login, whose
+    identity is the seven-day reset (the writer's account key): both known and the same."""
+
     def test_mapped_login_without_a_week_reset_keeps_the_payload(self):
         # Probe r12: sessions[sid] names A, and A's entry has no seven-day reset.
         a = self.band_entry(P7=None, week=None)
@@ -142,3 +146,29 @@ class BandLoginTest(HarnessBase):
         # Both seven-day resets known and the same: the larger band figure of one window wins.
         self.write_band(self.band_entry())
         self.assertIn("(5h 80% · wk 60%, 3h00m)", self.render())
+
+
+class GuardTest(_Band, HarnessBase):
+    """L5 (wish n125): a payload percent that is no number is no figure, and `sync` reads a
+    deeply nested `settings.json` as unreadable; neither raises."""
+
+    def test_a_payload_percent_that_is_no_number_is_no_figure(self):
+        for bad in ("many", "", [50], {"v": 50}, True, float("nan"), float("inf"), float("-inf"),
+                    10 ** 400):
+            with self.subTest(bad=repr(bad)[:20]):
+                self.assertIn("band steady (wk 22%, 5d0h)", self.render(five=(bad, FIVE_RESET)))
+                line = self.render(week=(bad, WEEK_RESET))
+                self.assertIn("(5h 14%, 3h00m)", line)
+        # A number in a string is read as before.
+        self.assertIn("(5h 50% · wk 22%, 3h00m)", self.render(five=("50", FIVE_RESET)))
+
+    def test_a_deeply_nested_settings_file_is_unreadable(self):
+        from agentik_harness.sync import sync_targets
+        cset = os.path.join(self.tmp, "claude-settings.json")
+        deep = '{"a": ' * 100000 + "1" + "}" * 100000
+        self.write(cset, deep)
+        res = sync_targets(host="claude", repos=[self.repo],
+                           env=dict(os.environ, AGENTIK_CLAUDE_SETTINGS=cset))
+        self.assertEqual(res["actions"][0]["status"], "unreadable")
+        with open(cset, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), deep)
