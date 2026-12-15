@@ -303,28 +303,36 @@ def _interpreter(command: str) -> bool:
     return b in ("node", "bun", "deno") or b.startswith("python")
 
 
-def _script(words: list) -> str:
-    """The script an interpreter's words run: the first word after the interpreter that is no
-    option, or the module of `-m`; its base name, folded; "" for none."""
-    rest = words[1:]
+def _scripts(words: list) -> list:
+    """eg5 R22: the words of an interpreter's own command line that are no option, each by its
+    base name, folded: every one an option precedes (it may be that option's value, as in
+    `node -r <file> <path>/agy`), up to and with the first one no option precedes (the script),
+    the module of `-m`, or the word after `--`. The script's own words after it are not read."""
+    rest, out, after_option = words[1:], [], False
     for i, w in enumerate(rest):
+        if w == "--":
+            return out + ([_base(rest[i + 1])] if i + 1 < len(rest) else [])
         if w == "-m":
-            return _base(rest[i + 1]) if i + 1 < len(rest) else ""
-        if not w.startswith("-"):
-            return _base(w)
-    return ""
+            return out + ([_base(rest[i + 1])] if i + 1 < len(rest) else [])
+        if w.startswith("-") and w != "-":
+            after_option = True
+            continue
+        out.append(_base(w))
+        if not after_option:
+            break                          # the script: what follows is its own
+        after_option = False
+    return out
 
 
 def hosted(words: list, interpreter: bool | None = None) -> str | None:
     """eg5 R1 (1), R12 F3: the agent an interpreter hosts (`node .../agy`), by its script's
-    name, or None; checks (1) and (2) read it by this one rule. `interpreter` says whether the
+    name or, R22, by any word of its own options (`node -r <file> .../agy`), or None; checks (1) and (2) read it by this one rule. `interpreter` says whether the
     process is an interpreter where its executable says so (check 2); else its first word."""
     if not words:
         return None
     if not (_interpreter(words[0]) if interpreter is None else interpreter):
         return None
-    s = _script(words)
-    return s if s in AGENTS else None
+    return next((s for s in _scripts(words) if s in AGENTS), None)    # R22
 
 
 def ancestor_names() -> list | None:

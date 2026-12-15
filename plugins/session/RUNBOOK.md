@@ -299,7 +299,8 @@ the environment, or an
 ancestor process named `claude`, `agy`, `antigravity` or `auggie` in any case) it refuses
 before the terminal is opened; where a live `claude`, `agy`, `antigravity` or `auggie` process
 is attached to the terminal's device it refuses (named by its executable, by its first word,
-and, for an interpreter, by the script it runs, as in `node .../agy`; one whose executable
+and, for an interpreter, by the script it runs, as in `node .../agy`, read behind the
+interpreter's own options and their values, as in `node -r <file> .../agy`; one whose executable
 cannot be read refuses too); and where the device is not shown to be a person's terminal
 session it refuses: run the line in a terminal of your own. The device is a person's where a
 live `utmpx` login entry of the user on it has a process that sits on that device and whose

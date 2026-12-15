@@ -660,3 +660,30 @@ def test_r21_the_same_record_whose_process_sits_on_the_device_counts(lw):
     rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty,
                       host=fake_host(procs=procs, sid=200, utmp=[("tester", DEV, 300)]))
     assert rc == 0 and tty.asked == 1, err
+
+
+# ---- R22 (review 2 N2): an agent an interpreter hosts, behind the interpreter's own options ----
+
+BEHIND = ["node -r /opt/x/pre.js /opt/x/bin/agy", "node --require /opt/x/pre.js /opt/x/bin/agy",
+          "node -r /opt/x/pre.js --no-warnings /opt/x/claude --serve",
+          "node --import /opt/x/a.mjs -r /opt/x/b.js /opt/x/auggie",
+          "python3 -X dev /opt/x/antigravity", "python3 -W ignore -m claude",
+          "bun --preload /opt/x/p.ts /opt/x/agy"]
+
+
+@pytest.mark.parametrize("args", BEHIND)
+def test_r22_check_2_reads_a_hosted_agent_behind_an_option_that_takes_a_value(lw, args):
+    """The review's case: `node -r <file> <path>/agy` on the device, as `node <path>/agy`."""
+    exe = PY if args.startswith("python3") else NODE
+    table = fake_host()["procs"]() + [(777, 1, DEV, args)]
+    err = _refused(lw, fake_host(procs=table, exe={777: exe}), says="attached to")
+    assert "777" in err, err
+
+
+def test_r22_check_1_reads_it_by_the_same_rule():
+    for args in BEHIND:
+        assert gatesconfirm.hosted(args.split()) in gatesconfirm.AGENTS, args
+    # the script's own words, after the first word no option precedes, are not the interpreter's
+    assert gatesconfirm.hosted("node -r /opt/x/pre.js /opt/x/build.js --name claude".split()) \
+        is None
+    assert gatesconfirm.hosted("node /opt/x/build.js /opt/x/agy".split()) is None
