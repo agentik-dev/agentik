@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 from unittest import mock
 
 from agentik_harness import hooks
@@ -78,10 +79,12 @@ class HookHandoverBase(HarnessBase):
             self.assertEqual(handle_hook_event("PostToolUse", post, host="agy"), {})
         return pre
 
-    def pre_invocation(self, cid=CID, tpath=None):
+    def pre_invocation(self, cid=CID, tpath=None, invocation=None):
         p = {"conversationId": cid, "cwd": self.repo}
         if tpath:
             p["transcriptPath"] = tpath
+        if invocation is not None:
+            p["invocationNum"] = invocation
         return handle_hook_event("PreInvocation", p, host="agy")
 
     def write_config(self, text):
@@ -557,8 +560,116 @@ class StaleWakeupTest(HookHandoverBase):
         self.write(path, "".join(json.dumps(r) + "\n" for r in records))
         return path
 
+    def live_successor(self, cid=SUCC):
+        """The successor's own meter, recording a client process that exists (this test's)."""
+        return patch_meter(cid, {"agy_pid": os.getpid()})
+
+    @staticmethod
+    def dead_pid():
+        child = subprocess.Popen(["/usr/bin/true"])
+        child.wait()
+        return child.pid
+
+    def handed_over(self):
+        self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+
+    def wakeup(self, step=5, stamp="2026-12-12T00:00:00Z"):
+        return self.transcript([
+            {"step_index": step - 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "input_tokens": 10},
+            {"step_index": step, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
+             "created_at": stamp, "content": "[scheduled] resume Next act"},
+        ])
+
+    def test_owner_turn_after_handover_runs_its_tool_rounds(self):
+        # hv1 R1, R3 (a): the records as the host writes them; the hook's own injected step
+        # (SYSTEM_MESSAGE from SYSTEM_SDK) and the tool's result follow the owner's prompt.
+        self.handed_over()
+        self.live_successor()
+        records = [
+            {"step_index": 20, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+             "created_at": "2026-12-12T00:00:00Z", "content": "one more question about the build"},
+        ]
+        resp = self.pre_invocation(tpath=self.transcript(records), invocation=0)
+        self.assertNotIn("terminationBehavior", resp)
+        self.assertIn("already handed over to `%s`" % SUCC,
+                      resp["injectSteps"][0]["systemMessage"]["systemMessage"])
+        records += [
+            {"step_index": 21, "type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "status": "DONE",
+             "created_at": "2026-12-12T00:00:01Z"},
+            {"step_index": 22, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+             "created_at": "2026-12-12T00:00:02Z", "input_tokens": 10, "output_tokens": 5,
+             "tool_calls": [{"name": "view_file", "args": {"path": "notes.md"}}]},
+            {"step_index": 23, "type": "GENERIC", "source": "MODEL", "status": "DONE",
+             "created_at": "2026-12-12T00:00:03Z", "content": "notes.md: three lines"},
+        ]
+        tpath = self.transcript(records)
+        for invocation in (1, 2):
+            resp = self.pre_invocation(tpath=tpath, invocation=invocation)
+            self.assertNotIn("terminationBehavior", resp, invocation)
+            self.assertIn("already handed over to `%s`" % SUCC,
+                          resp["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertFalse(read_meter(CID).get("stale_wakeup_steps"))
+
+    def test_system_wakeup_at_invocation_zero_terminates_once(self):
+        # hv1 R3 (b): a wakeup starts its own turn, at invocation 0.
+        self.handed_over()
+        self.live_successor()
+        tpath = self.wakeup()
+        resp = self.pre_invocation(tpath=tpath, invocation=0)
+        self.assertEqual(resp["terminationBehavior"], "terminate")
+        self.assertIn("stale scheduled or system wakeup",
+                      resp["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertNotIn("terminationBehavior", self.pre_invocation(tpath=tpath, invocation=0))
+
+    def test_wakeup_with_successor_absent_unattached_or_dead_is_not_terminated(self):
+        # hv1 R2, R3 (c): a pointer is followed only while its successor's process is alive.
+        self.handed_over()
+        cases = (
+            ("absent", None),
+            ("unattached", {"workspace": self.repo}),
+            ("no pid", {"agy_pid": None}),
+            ("dead", {"agy_pid": self.dead_pid()}),
+            ("bad pid", {"agy_pid": "x"}),
+        )
+        for n, (label, succ_meter) in enumerate(cases):
+            if succ_meter is not None:
+                patch_meter(SUCC, succ_meter)
+            tpath = self.wakeup(step=30 + n, stamp="2026-12-12T00:00:%02dZ" % n)
+            for invocation in (0, None):
+                resp = self.pre_invocation(tpath=tpath, invocation=invocation)
+                self.assertNotIn("terminationBehavior", resp, label)
+                self.assertIn("already handed over to `%s`" % SUCC,
+                              resp["injectSteps"][0]["systemMessage"]["systemMessage"], label)
+        self.assertFalse(read_meter(CID).get("stale_wakeup_steps"))
+        # The same wakeup is followed once the successor is alive.
+        self.live_successor()
+        resp = self.pre_invocation(tpath=self.wakeup(step=40), invocation=0)
+        self.assertEqual(resp.get("terminationBehavior"), "terminate")
+
+    def test_payload_without_invocation_keeps_todays_behaviour(self):
+        # hv1 R1, R3 (d): an older host sends no invocationNum; any system record newest after
+        # the handover terminates, as before.
+        self.handed_over()
+        self.live_successor()
+        tpath = self.transcript([
+            {"step_index": 20, "type": "USER_INPUT", "source": "USER_EXPLICIT",
+             "created_at": "2026-12-12T00:00:00Z", "content": "one more question"},
+            {"step_index": 21, "type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK",
+             "created_at": "2026-12-12T00:00:01Z"},
+            {"step_index": 23, "type": "GENERIC", "source": "MODEL",
+             "created_at": "2026-12-12T00:00:03Z", "content": "tool output"},
+        ])
+        self.assertEqual(self.pre_invocation(tpath=tpath).get("terminationBehavior"), "terminate")
+        self.assertNotIn("terminationBehavior", self.pre_invocation(tpath=tpath))
+        # A value that is not a whole number reads as no field.
+        for n, bad in enumerate(("1", True, 1.0)):
+            tpath = self.wakeup(step=50 + n, stamp="2026-12-12T01:00:%02dZ" % n)
+            self.assertEqual(self.pre_invocation(tpath=tpath, invocation=bad).get("terminationBehavior"),
+                             "terminate", repr(bad))
+
     def test_system_wakeup_after_handover_terminates_once(self):
         self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        self.live_successor()
         tpath = self.transcript([
             {"step_index": 4, "type": "PLANNER_RESPONSE", "source": "MODEL", "input_tokens": 10},
             {"step_index": 5, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
@@ -574,6 +685,7 @@ class StaleWakeupTest(HookHandoverBase):
 
     def test_wakeups_without_step_index_are_keyed_by_time(self):
         self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        self.live_successor()
         for stamp in ("2026-12-12T00:00:00Z", "2026-12-12T01:00:00Z"):
             tpath = self.transcript([{"type": "SYSTEM_MESSAGE", "source": "SYSTEM",
                                       "created_at": stamp, "content": "[scheduled] go"}])
@@ -582,6 +694,7 @@ class StaleWakeupTest(HookHandoverBase):
 
     def test_task_notification_quoting_board_text_is_still_stale(self):
         self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        self.live_successor()
         tpath = self.transcript([
             {"step_index": 11, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
              "created_at": "2026-12-12T00:00:00Z", "content": task_note_quoting_board()},
@@ -599,6 +712,7 @@ class StaleWakeupTest(HookHandoverBase):
 
     def test_board_wakeups_are_never_terminated(self):
         self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        self.live_successor()
         tpath = self.transcript([
             {"step_index": 9, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
              "created_at": "2026-12-12T00:00:00Z", "content": board_note(40)},
@@ -607,6 +721,7 @@ class StaleWakeupTest(HookHandoverBase):
 
     def test_owner_prompt_after_handover_is_kept_with_banner(self):
         self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        self.live_successor()
         tpath = self.transcript([
             {"step_index": 7, "type": "USER_INPUT", "source": "USER",
              "created_at": "2026-12-12T00:00:00Z", "content": "one more thing"},
@@ -620,6 +735,7 @@ class StaleWakeupTest(HookHandoverBase):
 
     def test_system_message_older_than_handover_is_not_stale(self):
         self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        self.live_successor()
         tpath = self.transcript([
             {"step_index": 2, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
              "created_at": "2026-01-01T00:00:00Z", "content": "old"},
