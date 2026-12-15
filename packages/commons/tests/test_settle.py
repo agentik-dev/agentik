@@ -173,7 +173,7 @@ def traced(repo, branch="side"):
     trace = []
     s = settle.Settle(str(repo.path), branch, env=repo.env, trace=trace)
     s.run()
-    return [(r.reason, r.path, r.detail) for r in s.refusals], trace
+    return [tuple(r) for r in s.refusals], trace
 
 
 def run_cli(repo, branch="side", extra_env=None, args=()):

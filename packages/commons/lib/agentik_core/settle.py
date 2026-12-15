@@ -1,0 +1,696 @@
+#!/usr/bin/python3
+"""agentik_core.settle: the screen a landing runs over `main..<branch>` before it merges.
+
+    /usr/bin/python3 -I -m agentik_core.settle <repo> <branch> [--main NAME]
+
+hq ADR 136 and design/57 section 7.2 Step 2: the files `main..<branch>` changes are screened
+against patterns(refs/heads/main's lists) and patterns(<branch>'s lists), every
+`.claude/edit-gates` at any depth, after an in-tree realpath through each tree's symbolic links
+and with case folding as APFS applies it; the branch is refused where it changes a matching file,
+drops a pattern of main, holds two names equal after folding, a nested `.git`, a symbolic link at
+or above a gated path or out of the repository, a gitlink, or an attribute that changes what a
+file holds, how a review's diff shows it or how a merge writes it.
+
+Exit 0: accepted. Exit 1: refused, one `settle: refused: <reason>: <path>: <detail>` line a
+finding on stdout. Exit 2: an error (usage, a ref that is not there, a git call that failed);
+fail-closed, the landing does not go on. Nothing is ever written: every git call is a read, run
+with --no-optional-locks so not even the index is refreshed. There is no flag that authorises a
+path: a landing passes `authorised` to screen() from its own approvals (design/59 section 3.3).
+"""
+
+import fnmatch
+import os
+import posixpath
+import subprocess
+import sys
+import time
+import unicodedata
+from dataclasses import dataclass
+from typing import Optional, Tuple
+
+LIST = ".claude/edit-gates"
+EXIT_OK, EXIT_REFUSED, EXIT_ERROR = 0, 1, 2
+GITLINK, SYMLINK, TREE = "160000", "120000", "040000"
+FILE_MODES = ("100644", "100755")
+
+# The variables hq ADR 136 and design/57 name. scrubbed_env() removes every GIT_* variable, a
+# superset of these: the named list is kept for the record and for the tests.
+NAMED_OVERRIDES = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_ATTR_SOURCE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
+)
+# Every git call: replacement refs, optional locks, the attributes file, the fsmonitor and the
+# commit-graph file (which a repository can forge) all off.
+GIT_ARGS = ("--no-replace-objects", "--no-optional-locks",
+            "-c", "core.attributesFile=/dev/null", "-c", "core.fsmonitor=false",
+            "-c", "core.commitGraph=false", "-c", "core.quotePath=false")
+
+# Attributes that change what a file holds on disk, how a review's diff shows it, or how a merge
+# writes it; and those refused on a list file alone.
+ATTR_ANY = ("working-tree-encoding", "filter", "diff")
+ATTR_MERGE_BUILTIN = ("text", "binary", "union")
+ATTR_ON_LIST = ("ident", "eol", "text", "crlf")   # crlf: git's older spelling of text/eol
+ATTRS = ATTR_ANY + ("merge",) + ATTR_ON_LIST
+
+# The structural set at any depth: instruction files, ledgers, spec stores, feature files, git's
+# own control files and anything under a `.claude` folder; and the root's generator files.
+STRUCTURAL_NAMES = ("claude.md", "agents.md", "decisions.md", "spec.md", ".gitattributes",
+                    ".gitmodules", ".gitignore")
+STRUCTURAL_LOGS = ("decisions", "spec")
+STRUCTURAL_ROOT = ("scripts/root-gates", "scripts/root-hygiene", "scripts/importlock.py",
+                   "components.tsv", "makefile", "gnumakefile")
+# Code points HFS+ ignores in a name, and git's own core.protectHFS list: `.g‌it` is `.git`.
+HFS_IGNORABLE = dict.fromkeys(map(ord, "‌‍‎‏‪‫‬‭"
+                                       "‮⁪⁫⁬⁭⁮⁯﻿"))
+GLOB = set("*?[")
+MAX_LINK_HOPS = 40
+
+
+@dataclass(frozen=True)
+class Refusal:
+    reason: str
+    path: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """code: EXIT_OK, EXIT_REFUSED or EXIT_ERROR; error is set on EXIT_ERROR alone."""
+    code: int
+    refusals: Tuple[Refusal, ...]
+    error: Optional[str]
+    stats: dict
+
+
+class GitError(Exception):
+    pass
+
+
+def fold(s):
+    """A name as a case-folding, normalization-insensitive volume (APFS) compares it.
+    str.casefold() folds more than APFS does (`ß` to `ss`): the screen errs toward refusing."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", s).casefold())
+
+
+def git_fold(component):
+    return fold(component.translate(HFS_IGNORABLE)).rstrip(". ")
+
+
+def scrubbed_env(base=None):
+    """Every GIT_* variable removed (the named overrides, every GIT_CONFIG_*, GIT_ATTR_SOURCE and
+    the rest), then the system and global configuration switched off and replacement off."""
+    env = {k: v for k, v in (os.environ if base is None else base).items()
+           if not k.startswith("GIT_")}
+    env.update({
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        # --no-replace-objects does not switch off $GIT_DIR/info/grafts, which can make the
+        # branch an ancestor of main and so empty the range; this does
+        "GIT_GRAFT_FILE": "/dev/null",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "LC_ALL": "C",
+    })
+    return env
+
+
+def identity_env(name, email, base=None):
+    """A commit made under scrubbed_env() takes its identity from these four variables and runs
+    with COMMIT_CONFIG, so git never derives one from the account and the hostname. settle itself
+    never commits; a caller that does uses this."""
+    if not name or not email:
+        raise ValueError("an explicit author and committer name and email are required")
+    env = scrubbed_env(base)
+    env.update({"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+                "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email})
+    return env
+
+
+COMMIT_CONFIG = ("-c", "user.useConfigOnly=true")
+
+
+def run_git(repo, args, env, stdin=None, ok=(0,), attr_source=None, trace=None):
+    """(exit code, stdout) of one git read in `repo`, under an environment scrubbed_env() made.
+    attr_source sets GIT_ATTR_SOURCE for this call alone (the empty tree for listings and diffs,
+    key R3.2). A code outside `ok`, or git not starting, raises GitError."""
+    argv = ["git"] + list(GIT_ARGS) + ["-C", repo] + list(args)
+    if trace is not None:
+        trace.append((argv, attr_source))
+    call_env = env if attr_source is None else dict(env, GIT_ATTR_SOURCE=attr_source)
+    try:
+        out = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env=call_env, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GitError("git %s: %s" % (args[0], exc))
+    if out.returncode not in ok:
+        raise GitError("git %s exited %d: %s" % (" ".join(args[:3]), out.returncode,
+                                                 _decode(out.stderr).strip()[:300]))
+    return out.returncode, out.stdout
+
+
+def _decode(b):
+    return b.decode("utf-8", "surrogateescape")
+
+
+# ---- the pattern grammar (the session gate's) -------------------------------------------------
+
+def parse_list(text):
+    """A list's patterns: one a line, `#` comments, a leading `./` dropped; a line starting `/` or
+    `~` or holding a `..` part matches nothing and is dropped, as the session gate reads it."""
+    out = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        while line.startswith("./"):
+            line = line[2:]
+        line = line.rstrip("/")
+        if not line or line.startswith(("/", "~")) or ".." in line.split("/"):
+            continue
+        out.append(fold(line))
+    return out
+
+
+def _segments(name, pat):
+    memo = {}
+
+    def at(i, j):
+        if (i, j) not in memo:
+            if j == len(pat):
+                r = i == len(name)
+            elif pat[j] == "**":
+                r = any(at(k, j + 1) for k in range(i, len(name) + 1))
+            else:
+                r = i < len(name) and fnmatch.fnmatchcase(name[i], pat[j]) and at(i + 1, j + 1)
+            memo[(i, j)] = r
+        return memo[(i, j)]
+    return at(0, 0)
+
+
+def matches(path_f, pat_f):
+    """Both folded. `*`, `?` and a bracket stay in one part, `**` alone is any depth, a line
+    with no glob is one path."""
+    return path_f == pat_f or (bool(GLOB & set(pat_f))
+                               and _segments(path_f.split("/"), pat_f.split("/")))
+
+
+def gated_by(path, patterns):
+    """The pattern that names the path or a folder above it, or None."""
+    parts = fold(path).split("/")
+    for k in range(len(parts), 0, -1):
+        cand = "/".join(parts[:k])
+        for p in patterns:
+            if matches(cand, p):
+                return p
+    return None
+
+
+def pattern_below(folder, patterns):
+    """The pattern that can match a path strictly inside the folder, or None."""
+    f = fold(folder).split("/")
+    for p in patterns:
+        pp = p.split("/")
+        memo = {}
+
+        def below(i, j):
+            if (i, j) not in memo:
+                if i == len(f):
+                    r = j < len(pp)
+                elif j == len(pp):
+                    r = False
+                elif pp[j] == "**":
+                    r = below(i, j + 1) or below(i + 1, j)
+                else:
+                    r = fnmatch.fnmatchcase(f[i], pp[j]) and below(i + 1, j + 1)
+                memo[(i, j)] = r
+            return memo[(i, j)]
+        if below(0, 0):
+            return p
+    return None
+
+
+def structural(path):
+    f = fold(path)
+    parts = f.split("/")
+    base = parts[-1]
+    return (base in STRUCTURAL_NAMES or base.endswith(".feature") or ".claude" in parts
+            or f in STRUCTURAL_ROOT
+            or (base == "log.jsonl" and len(parts) > 1 and parts[-2] in STRUCTURAL_LOGS))
+
+
+def is_list_path(path):
+    parts = fold(path).split("/")
+    return parts[-2:] == [".claude", "edit-gates"]
+
+
+def list_prefix(path):
+    """The folded folder a list's patterns are read under, with a trailing `/`, its glob
+    characters escaped so a folder name never acts as a pattern; "" for the root's list."""
+    folder = "/".join(fold(path).split("/")[:-2])
+    if not folder:
+        return ""
+    return "".join("[%s]" % c if c in GLOB else c for c in folder) + "/"
+
+
+# ---- the screen -------------------------------------------------------------------------------
+
+class Settle:
+    def __init__(self, repo, branch, main="main", authorised=(), env=None, trace=None):
+        self.repo = os.path.realpath(repo)
+        self.branch = branch
+        self.main_name = main
+        self.authorised = {fold(a.strip("/")) for a in authorised}
+        self.env = scrubbed_env(env)
+        self.trace = trace          # a list the tests read: every git argv run, with its source
+        self.refusals = []
+        self._blobs = {}
+        self._folded = {}
+        self.empty = None
+        self.stats = {}
+
+    # -- git
+
+    def git(self, *args, stdin=None, ok=(0,), listing=False):
+        return run_git(self.repo, args, self.env, stdin=stdin, ok=ok, trace=self.trace,
+                       attr_source=self.empty if listing else None)[1]
+
+    def resolve(self, ref):
+        oid = self.git("rev-parse", "--verify", "--quiet", "--end-of-options",
+                       ref + "^{commit}", ok=(0, 1)).strip()
+        if not oid:
+            raise GitError("no commit at %s" % ref)
+        return _decode(oid)
+
+    def branch_ref(self):
+        b = self.branch
+        if b.startswith("refs/"):
+            return b
+        heads = "refs/heads/" + b
+        if self._ref_exists(heads):
+            return heads
+        if len(b) in (40, 64) and all(c in "0123456789abcdef" for c in b):
+            return b
+        raise GitError("no branch refs/heads/%s" % b)
+
+    def _ref_exists(self, ref):
+        try:
+            self.resolve(ref)
+            return True
+        except GitError:
+            return False
+
+    def tree(self, commit):
+        """path -> (mode, oid) for every non-tree entry of the commit's tree."""
+        out = self.git("ls-tree", "-r", "-z", "--full-tree", commit, listing=True)
+        entries = {}
+        for rec in out.split(b"\0"):
+            if not rec:
+                continue
+            meta, _, path = rec.partition(b"\t")
+            mode, _typ, oid = meta.split(b" ")
+            entries[_decode(path)] = (mode.decode(), oid.decode())
+        return entries
+
+    def blob(self, oid, mode):
+        """A blob's bytes; never called for a gitlink."""
+        if mode == GITLINK:
+            raise AssertionError("settle never reads a gitlink's object")
+        if oid not in self._blobs:
+            self._blobs[oid] = self.git("cat-file", "blob", oid)
+        return self._blobs[oid]
+
+    def raw_diff(self, a, b):
+        """path -> (src mode, dst mode, dst oid, status) between two tree-ishes."""
+        out = self.git("diff-tree", "-r", "-z", "--no-renames", "--no-ext-diff",
+                       "--no-textconv", "--raw", a, b, listing=True)
+        toks = out.split(b"\0")
+        res, i = {}, 0
+        while i < len(toks) - 1:
+            meta = toks[i]
+            if not meta.startswith(b":"):
+                i += 1
+                continue
+            src, dst, _so, doid, status = meta[1:].decode().split(" ")
+            res[_decode(toks[i + 1])] = (src, dst, doid, status)
+            i += 2
+        return res
+
+    def refuse(self, reason, path, detail=""):
+        item = (reason, path, detail)
+        if item not in self.refusals:
+            self.refusals.append(item)
+
+    # -- the run
+
+    def run(self):
+        started = time.monotonic()
+        self.empty = _decode(self.git("hash-object", "-t", "tree", "--stdin", stdin=b"").strip())
+        main = self.resolve("refs/heads/" + self.main_name)
+        tip = self.resolve(self.branch_ref())
+        mb = _decode(self.git("merge-base", main, tip, ok=(0, 1)).strip()) or self.empty
+        lines = _decode(self.git("rev-list", "--parents", "--end-of-options", tip,
+                                 "^" + main)).splitlines()
+        commits = [ln.split() for ln in lines if ln.strip()]
+
+        changed = {}          # path -> set of (dst mode, dst oid) seen in the range
+        for c, *parents in commits:
+            diffs = [self.raw_diff(p, c) for p in parents] or [self.raw_diff(self.empty, c)]
+            keys = set(diffs[0]).intersection(*diffs[1:]) if len(diffs) > 1 else set(diffs[0])
+            for k in keys:
+                _s, dst, doid, _st = diffs[0][k]
+                changed.setdefault(k, set()).add((dst, doid))
+        for k, (_s, dst, doid, _st) in self.raw_diff(mb, tip).items():
+            changed.setdefault(k, set()).add((dst, doid))
+
+        main_t, tip_t = self.tree(main), self.tree(tip)
+        self.stats = {"commits": len(commits), "changed": len(changed), "tip_paths": len(tip_t)}
+
+        self.screen_worktree()
+        self.screen_gitlinks(tip_t, changed)
+        self.screen_names(tip_t, changed)
+        patterns = self.screen_lists(main_t, tip_t)
+        self.screen_gated(changed, main_t, tip_t, patterns)
+        self.screen_links(main_t, tip_t, changed, patterns)
+        self.screen_attributes(tip, tip_t, [c[0] for c in commits])
+        self.stats["seconds"] = round(time.monotonic() - started, 3)
+        return self.refusals
+
+    # The checkout a landing merges in must not hold its list, or `.claude`, as a symbolic link:
+    # a later write of the list would land outside the repository. lstat only.
+    def screen_worktree(self):
+        top = _decode(self.git("rev-parse", "--show-toplevel", ok=(0, 128)).strip())
+        if not top:
+            return                               # a bare repository: no checkout to screen
+        for rel in (".claude", LIST):
+            p = os.path.join(top, rel)
+            if os.path.islink(p):
+                self.refuse("worktree-symlink", rel, "the checkout's %s is a symbolic link"
+                            % rel)
+
+    # A gitlink anywhere, exit 1, its object never read.
+    def screen_gitlinks(self, tip_t, changed):
+        for path, (mode, oid) in tip_t.items():
+            if mode == GITLINK:
+                self.refuse("gitlink", path, "a 160000 entry (%s) in the branch's tree" % oid[:12])
+        for path, seen in changed.items():
+            for mode, oid in seen:
+                if mode == GITLINK:
+                    self.refuse("gitlink", path, "a 160000 entry (%s) in a commit of the range"
+                                % oid[:12])
+
+    # Case folding, the list's spelling, a nested .git.
+    def screen_names(self, tip_t, changed):
+        names = set(tip_t)
+        for p in list(tip_t):
+            parts = p.split("/")
+            names.update("/".join(parts[:k]) for k in range(1, len(parts)))
+        seen = {}
+        for n in sorted(names):
+            seen.setdefault(fold(n), []).append(n)
+        for key, group in sorted(seen.items()):
+            if len(group) > 1:
+                self.refuse("case-collision", group[0],
+                            "equal after case folding: %s" % ", ".join(group))
+        for p in sorted(set(tip_t) | set(changed)):
+            parts = p.split("/")
+            for k in range(1, len(parts) + 1):
+                comp = parts[k - 1]
+                if git_fold(comp) in (".git", "git~1"):
+                    self.refuse("nested-git", p, "the part %r is git's own folder on a "
+                                "case-folding volume" % comp)
+                    break
+            if is_list_path(p) and "/".join(parts[-2:]) != LIST:
+                self.refuse("list-spelling", p, "a spelling of %s that is not lowercase" % LIST)
+
+    # The union of main's and the branch's lists, every list at any depth, each pattern read
+    # under the folder that holds the list's `.claude`; every list add-only.
+    def screen_lists(self, main_t, tip_t):
+        patterns = []
+        lists = sorted(p for p in set(main_t) | set(tip_t) | {LIST} if is_list_path(p))
+        for path in lists:
+            prefix = list_prefix(path)
+            for label, t in (("main", main_t), ("branch", tip_t)):
+                patterns += [prefix + p for p in self.list_patterns(label, t, path)]
+        for path in lists:
+            if path not in main_t or fold(path) in self.authorised:
+                continue
+            before = set(self.list_patterns("main", main_t, path, quiet=True))
+            after = set(self.list_patterns("branch", tip_t, path, quiet=True)) \
+                if path in tip_t else set()
+            dropped = sorted(before - after)
+            if dropped:
+                self.refuse("list-drops-pattern", path,
+                            "the branch drops %d pattern(s) of main: %s"
+                            % (len(dropped), ", ".join(dropped[:5])))
+        return list(dict.fromkeys(patterns))
+
+    def list_patterns(self, label, t, path, quiet=False):
+        if path not in t:
+            return []
+        mode, oid = t[path]
+        if mode not in FILE_MODES:
+            if not quiet:
+                self.refuse("list-not-a-file", path, "%s's list is a %s entry" % (label, mode))
+            return []
+        data = self.blob(oid, mode)
+        try:
+            if data.startswith(b"\xef\xbb\xbf"):
+                raise UnicodeError("a byte-order mark")
+            text = data.decode("utf-8", "strict")
+        except UnicodeError as exc:
+            if not quiet:
+                self.refuse("list-encoding", path, "%s's list is not strict UTF-8 without a "
+                            "byte-order mark (%s)" % (label, exc))
+            text = data.decode("utf-8", "replace").lstrip("﻿")
+        return parse_list(text)
+
+    def realpaths(self, path, t):
+        """The path's spellings once the tree's symbolic links above it are followed; None for a
+        path that leaves the repository."""
+        out, cur = [], path
+        for _ in range(MAX_LINK_HOPS):
+            parts = cur.split("/")
+            for k in range(1, len(parts)):
+                pre = "/".join(parts[:k])
+                ent = self.link_at(pre, t)
+                if ent:
+                    target = _decode(self.blob(ent[1], SYMLINK))
+                    joined = self.join_target(pre, target)
+                    if joined is None:
+                        return out + [None]
+                    cur = "/".join([joined] + parts[k:]) if joined else "/".join(parts[k:])
+                    out.append(cur)
+                    break
+            else:
+                return out
+        return out + [None]
+
+    def link_at(self, path, t):
+        """The tree's symbolic link a case-folding volume opens at `path`, or None: the exact
+        entry first, then any entry equal to it after folding."""
+        ent = t.get(path)
+        if ent and ent[0] == SYMLINK:
+            return ent
+        key = id(t)
+        if key not in self._folded:
+            index = {}
+            for p, e in t.items():
+                if e[0] == SYMLINK:
+                    index.setdefault(fold(p), e)
+            self._folded[key] = (t, index)
+        return self._folded[key][1].get(fold(path))
+
+    @staticmethod
+    def join_target(link_path, target):
+        if target.startswith("/"):
+            return None
+        joined = posixpath.normpath(posixpath.join(posixpath.dirname(link_path), target))
+        if joined == ".":
+            return ""
+        if joined.startswith("../") or joined == "..":
+            return None
+        return joined
+
+    # design/57 section 7.2's first criterion: a changed path a pattern of the union names.
+    def screen_gated(self, changed, main_t, tip_t, patterns):
+        for path in sorted(changed):
+            spellings = [path]
+            for t in (main_t, tip_t):
+                spellings += [s for s in self.realpaths(path, t) if s]
+            for s in dict.fromkeys(spellings):
+                pat = gated_by(s, patterns)
+                if pat and fold(path) not in self.authorised and fold(s) not in self.authorised:
+                    via = "" if s == path else " (by its real path %s)" % s
+                    self.refuse("gated", path, "the edit-gate pattern %r names it%s" % (pat, via))
+                    break
+
+    # A symbolic link at a gated or structural path, above one, or pointing at one.
+    def screen_links(self, main_t, tip_t, changed, patterns):
+        links = {p: oid for p, (m, oid) in tip_t.items() if m == SYMLINK}
+        for p, seen in changed.items():
+            for mode, oid in seen:
+                if mode == SYMLINK:
+                    links.setdefault(p, oid)
+        if not links:
+            return
+        known = set(main_t) | set(tip_t) | set(changed)
+        known_f = {fold(k): k for k in known}
+        for path, oid in sorted(links.items()):
+            if structural(path) or gated_by(path, patterns):
+                self.refuse("symlink", path, "a 120000 entry at a gated or structural path")
+                continue
+            pf = fold(path) + "/"
+            under = [orig for kf, orig in known_f.items() if kf.startswith(pf)
+                     and (structural(orig) or gated_by(orig, patterns))]
+            pat = pattern_below(path, patterns)
+            if under or pat:
+                self.refuse("symlink", path, "a 120000 entry at a folder above %s"
+                            % (under[0] if under else "the pattern %r" % pat))
+                continue
+            target = _decode(self.blob(oid, SYMLINK))
+            joined = self.join_target(path, target)
+            if joined is None:
+                self.refuse("symlink-outside", path, "its target leaves the repository, so its "
+                            "real path cannot be screened")
+                continue
+            dest = [joined] + [s for s in self.realpaths(joined, tip_t)]
+            for d in dest:
+                if d is None:
+                    self.refuse("symlink-outside", path, "its target leaves the repository")
+                    break
+                df = fold(d)
+                hit = (structural(d) or gated_by(d, patterns) or pattern_below(d, patterns)
+                       or any(kf.startswith(df + "/") and (structural(o) or gated_by(o, patterns))
+                              for kf, o in known_f.items()))
+                if d == "" or hit:
+                    self.refuse("symlink", path, "its target %s is gated or structural, or a "
+                                "folder above one" % (d or "the repository's top"))
+                    break
+
+    # Every .gitattributes at any depth in the tip and each commit, by its text and by git
+    # check-attr on that commit's own tree.
+    def screen_attributes(self, tip, tip_t, commits):
+        for c in [tip] + [c for c in commits if c != tip]:
+            t = tip_t if c == tip else self.tree(c)
+            where = "the branch's tree" if c == tip else "commit %s" % c[:12]
+            for path, (mode, oid) in sorted(t.items()):
+                base = path.rsplit("/", 1)[-1]
+                if fold(base) != ".gitattributes":
+                    continue
+                if base != ".gitattributes":
+                    self.refuse("attributes-spelling", path, "a case variant of .gitattributes "
+                                "(%s)" % where)
+                if mode not in FILE_MODES:
+                    self.refuse("attributes-not-a-file", path, "a %s entry (%s)" % (mode, where))
+                    continue
+                for detail in attribute_lines(self.blob(oid, mode)):
+                    self.refuse("attributes", path, "%s (%s)" % (detail, where))
+            self.check_attr(c, t, where)
+
+    def check_attr(self, commit, t, where):
+        paths = sorted(set(t) | {LIST})
+        out = self.git("check-attr", "--source=" + commit, "-z", "--stdin", *ATTRS,
+                       stdin=b"".join(p.encode("utf-8", "surrogateescape") + b"\0"
+                                      for p in paths))
+        toks = out.split(b"\0")
+        for i in range(0, len(toks) - 2, 3):
+            path, attr, info = _decode(toks[i]), toks[i + 1].decode(), toks[i + 2].decode()
+            if info == "unspecified":
+                continue
+            if attr in ATTR_ANY:
+                self.refuse("attributes", path, "%s is %s by git check-attr (%s)"
+                            % (attr, info, where))
+            elif attr == "merge" and info not in ("set", "unset") + ATTR_MERGE_BUILTIN:
+                self.refuse("attributes", path, "merge driver %r is not one of git's built-in "
+                            "drivers (%s)" % (info, where))
+            elif attr in ATTR_ON_LIST and is_list_path(path):
+                self.refuse("attributes", path, "%s is %s on a list file (%s)"
+                            % (attr, info, where))
+
+
+def attribute_lines(data):
+    """The textual findings of one .gitattributes: a rule (or a macro definition) that sets a
+    refused attribute, whether or not a path of the tree matches it now."""
+    text = data.decode("utf-8", "replace")
+    found = []
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith('"'):
+            end = line.find('"', 1)
+            while end > 0 and line[end - 1] == "\\":
+                end = line.find('"', end + 1)
+            rest = line[end + 1:] if end > 0 else ""
+        else:
+            rest = line.split(None, 1)[1] if len(line.split(None, 1)) > 1 else ""
+        macro = line.startswith("[attr]")
+        for tok in rest.split():
+            if tok.startswith("!"):
+                continue
+            name, _, value = tok.lstrip("-").partition("=")
+            if name in ATTR_ANY:
+                found.append("line %d sets %s" % (n, name))
+            elif name == "merge" and value and value not in ATTR_MERGE_BUILTIN:
+                found.append("line %d sets merge driver %r" % (n, value))
+            elif macro and name in ATTR_ON_LIST + ("merge",):
+                found.append("line %d: the macro %s sets %s" % (n, line.split()[0], name))
+    return found
+
+
+def screen(repo, branch, *, main="main", authorised=(), env=None):
+    """design/59 section 3.3: the verdict on `refs/heads/<main>..<branch>` in `repo`. Never
+    raises: a git failure or any other fault is EXIT_ERROR with `error` set (fail closed).
+    `env` is the base environment git's is scrubbed from (os.environ when None)."""
+    s = None
+    try:
+        s = Settle(repo, branch, main=main, authorised=authorised, env=env)
+        s.run()
+    except GitError as exc:
+        return Verdict(EXIT_ERROR, (), str(exc), dict(s.stats) if s else {})
+    except Exception as exc:                      # noqa: BLE001 - fail closed, never raise
+        return Verdict(EXIT_ERROR, (), "%s: %s" % (type(exc).__name__, exc),
+                       dict(s.stats) if s else {})
+    refusals = tuple(Refusal(*r) for r in s.refusals)
+    return Verdict(EXIT_REFUSED if refusals else EXIT_OK, refusals, None, dict(s.stats))
+
+
+USAGE = "usage: settle <repo> <branch> [--main NAME]\n"
+
+
+def main(argv):
+    args, main_name = [], "main"
+    it = iter(argv[1:])
+    for a in it:
+        if a == "--main":
+            main_name = next(it, "")
+        elif a in ("-h", "--help"):
+            sys.stdout.write(__doc__)
+            return EXIT_OK
+        elif a.startswith("-"):
+            sys.stderr.write("settle: unknown option %s\n" % a + USAGE)
+            return EXIT_ERROR
+        else:
+            args.append(a)
+    if len(args) != 2 or not main_name:
+        sys.stderr.write(USAGE)
+        return EXIT_ERROR
+    v = screen(args[0], args[1], main=main_name)
+    if v.code == EXIT_ERROR:
+        print("settle: error: %s" % v.error)
+        return EXIT_ERROR
+    for r in v.refusals:
+        print("settle: refused: %s: %s: %s" % (r.reason, r.path, r.detail))
+    if v.refusals:
+        return EXIT_REFUSED
+    print("settle: accepted refs/heads/%s..%s (%d commits, %d paths changed, %.2f s)"
+          % (main_name, args[1], v.stats["commits"], v.stats["changed"], v.stats["seconds"]))
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
