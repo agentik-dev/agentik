@@ -62,11 +62,26 @@ SESSION_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AG
 AGENT_FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_")     # eg5 R1 (1): prefixes
 OWNER_NAMES = ("CLAUDE_CONFIG_DIR",)        # eg5 R8: the one CLAUDE_* name the owner's shell sets
 AGENTS = ("claude", "agy", "antigravity", "auggie")                       # eg5 R1: by base name
-LEADER_PARENTS = ("login", "sshd", "sshd-session")      # eg5 R1 (3), R11 D1: never tmux, screen
-TERMINAL_APPS = ("terminal", "iterm2", "itermserver", "ghostty", "alacritty", "kitty",
-                 "wezterm", "wezterm-gui", "warp", "hyper", "tabby", "rio", "gnome-terminal-server",
-                 "konsole", "xterm", "urxvt", "foot", "tilix", "terminator", "xfce4-terminal")
-NEVER_PARENTS = ("python", "node", "script") + AGENTS                     # eg5 R1 (3): refused
+# eg5 R1 (3), R11 D1, R12 F1: an accepted parent is named by its executable's path, which the
+# kernel gives (never argv[0], which its starter sets); never tmux, screen or an editor's panel
+LOGIN_EXES = ("/usr/bin/login", "/bin/login")
+SSHD_EXES = ("/usr/sbin/sshd", "/usr/libexec/sshd-session", "/usr/lib/openssh/sshd-session",
+             "/usr/lib/ssh/sshd-session")
+TERMINAL_EXES = (
+    "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+    "/Applications/iTerm.app/Contents/MacOS/iTerm2",
+    "/Applications/Ghostty.app/Contents/MacOS/ghostty",
+    "/Applications/WezTerm.app/Contents/MacOS/wezterm-gui",
+    "/Applications/Alacritty.app/Contents/MacOS/alacritty",
+    "/Applications/kitty.app/Contents/MacOS/kitty",
+    "/Applications/Warp.app/Contents/MacOS/stable",
+    "/Applications/Rio.app/Contents/MacOS/rio",
+    "/usr/libexec/gnome-terminal-server", "/usr/lib/gnome-terminal/gnome-terminal-server",
+    "/usr/bin/konsole", "/usr/bin/xterm", "/usr/bin/urxvt", "/usr/bin/foot", "/usr/bin/tilix",
+    "/usr/bin/xfce4-terminal", "/usr/bin/alacritty", "/usr/bin/kitty", "/usr/bin/wezterm-gui",
+    "/usr/bin/ghostty")
+ITERM_SERVERS = "Library/Application Support/iTerm2"    # under the user's home: parent must pass
+LIBPROC = "/usr/lib/libproc.dylib"
 USER_PROCESS = 7                                                          # utmpx.h, both hosts
 GITS = ("/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git")    # R9: by full path
 GIT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -288,10 +303,6 @@ def _interpreter(command: str) -> bool:
     return b in ("node", "bun", "deno") or b.startswith("python")
 
 
-def _is_agent(command: str) -> bool:
-    return _base(command) in AGENTS
-
-
 def ancestor_names() -> list | None:
     """The base names of this process's ancestors up to pid 1 (each one's command and its first
     word), or None where `ps` cannot say."""
@@ -346,22 +357,71 @@ def device_of(term) -> str | None:
 
 
 def process_table() -> list | None:
-    """eg5 R1 (2), (3): [(pid, ppid, tty, command)] of every process, from `ps -ax` with the
-    columns `pid`, `ppid`, `tty` and `comm`; None where `ps` cannot say."""
+    """eg5 R1 (2), (3): [(pid, ppid, tty, command line)] of every process, from `ps -ax` with
+    the columns `pid`, `ppid`, `tty` and `args`, less the `ps` that read it (it has ended when
+    its executable is asked for); None where `ps` cannot say. A row's words are its starter's,
+    so no check names a process by them alone (R12 F1): `process_exe` does."""
     try:
-        p = subprocess.run([PS, "-axww", "-o", "pid=", "-o", "ppid=", "-o", "tty=", "-o", "comm="],
-                           capture_output=True, text=True, timeout=WALL,
-                           stdin=subprocess.DEVNULL)
+        with subprocess.Popen([PS, "-axww", "-o", "pid=", "-o", "ppid=", "-o", "tty=",
+                               "-o", "args="], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                              text=True) as p:
+            try:
+                out, _ = p.communicate(timeout=WALL)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                return None
     except (OSError, subprocess.SubprocessError):
         return None
     if p.returncode != 0:
         return None
     rows = []
-    for line in p.stdout.splitlines():
+    for line in out.splitlines():
         parts = line.split(None, 3)
-        if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit():
-            rows.append((int(parts[0]), int(parts[1]), parts[2], parts[3]))
+        if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit() \
+                and int(parts[0]) != p.pid:
+            rows.append((int(parts[0]), int(parts[1]), parts[2],
+                         parts[3] if len(parts) > 3 else ""))
     return rows or None
+
+
+def process_exe(pid) -> str | None:
+    """eg5 R12 F1: the path of process `pid`'s executable as the kernel gives it
+    (`proc_pidpath` on macOS, `/proc/<pid>/exe` on Linux), never its argv[0]; None where the
+    platform gives none (a permission error, a process that has ended, a file deleted)."""
+    import sys
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    if sys.platform == "darwin":
+        import ctypes
+        try:
+            lib = ctypes.CDLL(LIBPROC)
+            buf = ctypes.create_string_buffer(4096)
+            n = lib.proc_pidpath(ctypes.c_int(pid), buf, ctypes.c_uint32(4096))
+        except (OSError, AttributeError, ValueError):
+            return None
+        path = buf.value.decode("utf-8", "surrogateescape") if n > 0 else ""
+    else:
+        try:
+            path = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            return None
+        if path.endswith(" (deleted)"):
+            return None
+    return path if path.startswith("/") else None
+
+
+def _home() -> str | None:
+    """The user's home folder from the user database (never `HOME`, which a caller sets)."""
+    import pwd
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return None
 
 
 def utmp_entries() -> list:
@@ -424,7 +484,8 @@ def _user_name() -> str | None:
 
 
 HOST = {"device": device_of, "procs": process_table, "utmp": utmp_entries,
-        "sid": lambda: os.getsid(0), "user": _user_name}     # eg5 R1: each faked by a test
+        "sid": lambda: os.getsid(0), "user": _user_name,     # eg5 R1: each faked by a test
+        "exe": process_exe, "home": _home}                   # R12 F1
 
 
 def agent_variable(env) -> str | None:
@@ -452,48 +513,83 @@ def in_session(env, ancestors) -> str | None:
     return None
 
 
-def agent_on(dev: str, table: list) -> str | None:
-    """eg5 R1 (2): a live agent process attached to the device `dev`, named, or None."""
+def _exe_names(exe: str) -> set:
+    """An executable's names: its base name, and for a versioned install
+    (`.../claude/versions/2.1.9`) the folder that holds the versions."""
+    names = {_base(exe)}
+    up = os.path.dirname(exe)
+    if os.path.basename(up) == "versions":
+        names.add(_base(os.path.dirname(up)))
+    return names - {""}
+
+
+def agent_on(dev: str, table: list, exe=None) -> str | None:
+    """eg5 R1 (2), R12 F1: a live agent process attached to the device `dev`, named, or None.
+    Each process on it is named by its executable's path (`exe(pid)`) and by its first word;
+    one whose executable the platform does not give is refused too."""
+    exe = process_exe if exe is None else exe
     for pid, _ppid, tty, cmd in table:
-        if _dev(tty) == dev and _is_agent(cmd):
-            return f"`{_base(cmd)}` (pid {pid})"
+        if _dev(tty) != dev:
+            continue
+        path = exe(pid)
+        if not path:
+            return f"the executable of pid {pid}, attached to that terminal, cannot be read"
+        words = cmd.split()
+        names = _exe_names(path) | ({_base(words[0])} if words else set())
+        hit = sorted(names & set(AGENTS))
+        if hit:
+            return f"an agent process, `{hit[0]}` (pid {pid}), is attached to that terminal"
     return None
 
 
-def _terminal_app(b: str) -> bool:
-    return b in TERMINAL_APPS or b.startswith("itermserver")
+def _iterm_server(path: str, home) -> bool:
+    """iTerm2's server, which iTerm2 copies under the user's home (`iTermServer-<version>`)."""
+    return bool(home) and os.path.dirname(path) == os.path.join(home, ITERM_SERVERS) \
+        and os.path.basename(path).startswith("iTermServer-")
 
 
-def _parent_passes(rows: dict, pid) -> tuple:
-    """eg5 R1 (3), R11 D1: the leader rule on process `pid`: (whether its parent is `login`,
-    `sshd`, `sshd-session` or a terminal application and never `python`, `node`, `script` or an
-    agent, the parent's base name). `tmux`, `screen` and an editor's terminal panel are no
-    listed parent, so they fail it."""
-    parent = rows.get(rows[pid][0], (None, ""))[1] if pid in rows else ""
-    b = _base(parent)
-    never = b in NEVER_PARENTS or b.startswith("python")
-    return (not never and (b in LEADER_PARENTS or _terminal_app(b))), b
+def _vouches(rows: dict, pid, host: dict, seen: frozenset = frozenset()) -> tuple:
+    """eg5 R1 (3), R11 D1, R12 F1: whether process `pid` is one a person's terminal session hangs
+    from, judged by its executable's path (`host["exe"]`), never by its argv[0]: a terminal
+    application's at its fixed path, `login`, `sshd` or `sshd-session` at their system paths;
+    iTerm2's server, under the user's home, only where its own parent passes. Never process 1,
+    one not listed, or one whose executable the platform does not give. (ok, its name)"""
+    if pid is None or pid not in rows or pid in seen:
+        return False, "unknown"
+    if pid <= 1:
+        return False, "process 1"
+    path = host["exe"](pid)
+    if not path:
+        return False, f"pid {pid}, whose executable cannot be read"
+    name = os.path.basename(path)
+    if path in TERMINAL_EXES or path in LOGIN_EXES or path in SSHD_EXES:
+        return True, name
+    if _iterm_server(path, host["home"]()):
+        return _vouches(rows, rows[pid][0], host, seen | {pid})[0], name
+    return False, name
 
 
-def user_session(dev: str, table: list, utmp: list, sid, user) -> str | None:
+def user_session(dev: str, table: list, utmp: list, sid, user, host=None) -> str | None:
     """eg5 R1 (3): None where `dev` belongs to a person's terminal session: a live
     `USER_PROCESS` entry `(user, line, pid)` of `user` on it whose process's parent passes the
-    leader rule (R11 D1), or a session leader `sid` whose parent passes it (`login`, `sshd`,
-    `sshd-session` or a terminal application; never `python`, `node`, `script`, an agent,
-    `tmux`, `screen` or an editor's terminal panel); else why not."""
+    leader rule (R11 D1), or a session leader `sid` whose parent passes it (`_vouches`: `login`,
+    `sshd`, `sshd-session` or a terminal application, by the executable's path; never
+    `python`, `node`, `script`, an agent, `tmux`, `screen` or an editor's terminal panel);
+    else why not."""
+    host = HOST if host is None else host
     rows = {pid: (ppid, cmd) for pid, ppid, _tty, cmd in table}
     if user and any(len(e) == 3 and e[0] == user and _dev(e[1]) == dev and e[2] in rows
-                    and _parent_passes(rows, e[2])[0] for e in utmp or ()):
+                    and _vouches(rows, rows[e[2]][0], host)[0] for e in utmp or ()):
         return None
     if sid not in rows:
         return (f"no utmpx entry of the user on it whose process's parent passes, and its "
                 f"session leader (pid {sid}) is not listed")
-    ok, b = _parent_passes(rows, sid)
+    ok, b = _vouches(rows, rows[sid][0], host)
     if ok:
         return None
     return (f"no utmpx entry of the user on it whose process's parent passes, and its session "
-            f"leader's parent is `{b or 'unknown'}`, not login, sshd, sshd-session or a terminal "
-            f"application")
+            f"leader's parent is `{b}`, not login, sshd or sshd-session at its system path or "
+            f"a terminal application's own executable")
 
 
 def terminal_refusal(term, host: dict) -> str | None:
@@ -507,10 +603,10 @@ def terminal_refusal(term, host: dict) -> str | None:
         dev = next((_dev(t) for pid, _pp, t, _c in table if pid == os.getpid()), None)
     if not dev:
         return "the terminal's device cannot be named"
-    who = agent_on(dev, table)
+    who = agent_on(dev, table, host["exe"])
     if who is not None:
-        return f"an agent process, {who}, is attached to that terminal ({dev})"
-    why = user_session(dev, table, host["utmp"](), host["sid"](), host["user"]())
+        return f"{who} ({dev})"
+    why = user_session(dev, table, host["utmp"](), host["sid"](), host["user"](), host)
     if why is not None:
         return f"the terminal {dev} is not shown to be a user's terminal session ({why})"
     return None

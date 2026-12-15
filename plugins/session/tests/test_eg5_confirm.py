@@ -153,7 +153,7 @@ def _leader(parent: str) -> list:
 
 @pytest.mark.parametrize("parent", ["login", "sshd", "sshd-session",
                                     "/Applications/iTerm.app/Contents/MacOS/iTerm2",
-                                    "iTermServer-3.5.0", "Terminal", "ghostty", "kitty"])
+                                    "Terminal", "ghostty", "kitty"])
 def test_r1_3_a_leader_under_a_login_or_a_terminal_application_passes(lw, parent):
     tty = FakeTty()
     rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty,
@@ -183,7 +183,7 @@ def _recorded(parent: str, pid: int = 300) -> list:
     return _leader("python3") + [(250, 1, "??", parent), (pid, 250, DEV, "login")]
 
 
-@pytest.mark.parametrize("parent", ["Terminal", "iTermServer-3.7.10", "sshd", "sshd-session",
+@pytest.mark.parametrize("parent", ["Terminal", "iTerm2", "sshd", "sshd-session",
                                     "/Applications/Ghostty.app/Contents/MacOS/ghostty"])
 def test_r1_3_a_live_utmpx_entry_of_the_user_on_the_device_passes(lw, parent):
     """R11 D1: the record counts where its process's parent passes the leader rule."""
@@ -257,6 +257,118 @@ def test_r1_3_a_leader_absent_from_the_table_refuses(lw):
     tty = FakeTty()
     rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=fake_host(sid=999))
     assert rc == 1 and "user's terminal session" in err, err
+
+
+# ---- R12 F1: a process is named by its executable's path, never by its argv[0] ---------------
+
+PY = "/opt/homebrew/bin/python3.12"
+
+
+def _refused(lw, host, says="user's terminal session"):
+    tty = FakeTty()
+    rc, pre, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=host)
+    assert rc == 1 and says in err, err
+    _no_code(tty, err, pre[1])
+    assert lw.clist.read_text() == CHECKOUT
+    return err
+
+
+@pytest.mark.parametrize("name", ["login", "sshd", "sshd-session", "Terminal", "iTerm2",
+                                  "/Applications/iTerm.app/Contents/MacOS/iTerm2", "ghostty"])
+def test_r12_f1_a_leaders_parent_that_only_wears_an_accepted_name_refuses(lw, name):
+    """The review's spoof: an interpreter started with argv[0] `login` (or a terminal's name),
+    the pty's session leader under it; its executable is the interpreter's."""
+    procs = [(140, 1, "??", "Terminal"), (150, 140, "??", name), (200, 150, DEV, "-zsh"),
+             (201, 200, DEV, "agentik")]
+    err = _refused(lw, fake_host(procs=procs, sid=200, exe={150: PY}))
+    assert "`python3.12`" in err, err
+
+
+def test_r12_f1_a_login_records_parent_that_only_wears_a_name_does_not_count(lw):
+    host = fake_host(procs=_recorded("Terminal"), sid=200, utmp=[("tester", DEV, 300)],
+                     exe={250: PY})
+    _refused(lw, host)
+
+
+@pytest.mark.parametrize("path", ["/Users/tester/Applications/Terminal.app/Contents/MacOS/Terminal",
+                                  "/tmp/x/Ghostty.app/Contents/MacOS/ghostty", "/tmp/login",
+                                  "/usr/local/sbin/sshd", "/opt/homebrew/bin/login"])
+def test_r12_f1_an_accepted_name_at_another_path_refuses(lw, path):
+    """Only the fixed system paths of `login`, `sshd` and `sshd-session`, and a terminal
+    application's own executable, pass."""
+    _refused(lw, fake_host(procs=_leader(path), sid=200))
+
+
+def test_r12_f1_a_parent_whose_executable_the_platform_does_not_give_refuses(lw):
+    """A permission error, or a process that has ended: the check cannot name it, so it refuses."""
+    err = _refused(lw, fake_host(procs=_leader("Terminal"), sid=200, exe={150: None}))
+    assert "cannot be read" in err, err
+    _refused(lw, fake_host(procs=_recorded("Terminal"), sid=200, utmp=[("tester", DEV, 300)],
+                           exe={250: None}))
+
+
+def _iterm(server_parent: str = "/Applications/iTerm.app/Contents/MacOS/iTerm2",
+           server: str = "iTermServer-3.7.10") -> list:
+    """iTerm2, its server (under the user's home), the session leader `login` under the server."""
+    return [(130, 1, "??", server_parent), (140, 130, "??", server), (200, 140, DEV, "login"),
+            (201, 200, DEV, "-zsh")]
+
+
+def test_r12_f1_iterm2s_server_passes_under_iterm2(lw):
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=fake_host(procs=_iterm(), sid=200))
+    assert rc == 0 and tty.asked == 1, err
+
+
+@pytest.mark.parametrize("parent", ["launchd", "python3", "agy", "/tmp/iTerm2"])
+def test_r12_f1_iterm2s_server_whose_parent_does_not_pass_refuses(lw, parent):
+    """The server sits under the user's home, where any process of the user can put a file of
+    that name, so it passes only where its own parent passes."""
+    _refused(lw, fake_host(procs=_iterm(parent), sid=200))
+
+
+@pytest.mark.parametrize("server", ["/tmp/iTermServer-3.7.10",
+                                    "/Users/tester/iTermServer-3.7.10"])
+def test_r12_f1_iterm2s_server_outside_its_folder_refuses(lw, server):
+    _refused(lw, fake_host(procs=_iterm(server=server), sid=200))
+
+
+@pytest.mark.parametrize("exe", ["/opt/x/agy", "/Users/tester/.local/share/claude/versions/2.1.9",
+                                 "/usr/local/bin/claude", "/opt/x/Antigravity"])
+def test_r12_f1_an_agent_on_the_device_is_named_by_its_executable(lw, exe):
+    """Check (2): an agent whose argv[0] says `zsh` is still the agent; a versioned install
+    (`claude/versions/<v>`) is named by its folder."""
+    table = fake_host()["procs"]() + [(300, 1, DEV, "zsh")]
+    _refused(lw, fake_host(procs=table, exe={300: exe}), says="attached to")
+
+
+def test_r12_f1_a_process_on_the_device_whose_executable_is_not_given_refuses(lw):
+    table = fake_host()["procs"]() + [(300, 101, DEV, "zsh")]
+    err = _refused(lw, fake_host(procs=table, exe={300: None}), says="cannot be read")
+    assert "300" in err, err
+
+
+def test_r12_f1_the_hosts_lookup_names_the_executable_not_argv0(lw):
+    """The review's reproduction on this host's own process table: an interpreter started with
+    argv[0] `login`; the lookup the check uses gives the interpreter's executable."""
+    import subprocess
+    import sys
+    p = subprocess.Popen(["login", "-c", "import time; time.sleep(60)"],
+                         executable=sys.executable, stdin=subprocess.DEVNULL)
+    try:
+        real = gatesconfirm.HOST.get("exe")
+        procs = [(140, 1, "??", "Terminal"), (p.pid, 140, "??", "login"),
+                 (200, p.pid, DEV, "-zsh"), (201, 200, DEV, "agentik")]
+        host = fake_host(procs=procs, sid=200)
+        if real is not None:
+            fake = host["exe"]
+            host["exe"] = lambda pid: real(pid) if pid == p.pid else fake(pid)
+            path = real(p.pid)
+            assert path and path not in gatesconfirm.LOGIN_EXES, path
+        _refused(lw, host)
+    finally:
+        p.kill()
+        p.wait()
 
 
 def test_r1_the_three_checks_run_in_order_and_each_refusal_prints_no_code(lw):

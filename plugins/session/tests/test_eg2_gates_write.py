@@ -104,17 +104,54 @@ def lw(tmp_path, monkeypatch):
     return b
 
 
-def fake_host(dev="ttys009", procs=None, utmp=(), sid=100, user="tester"):
+HOME = "/Users/tester"
+FAKE_EXE = {      # eg5 R12 F1: where each name's executable sits, as the kernel would say
+    "login": "/usr/bin/login", "sshd": "/usr/sbin/sshd",
+    "sshd-session": "/usr/libexec/sshd-session", "launchd": "/sbin/launchd",
+    "terminal": "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+    "iterm2": "/Applications/iTerm.app/Contents/MacOS/iTerm2",
+    "ghostty": "/Applications/Ghostty.app/Contents/MacOS/ghostty",
+    "kitty": "/Applications/kitty.app/Contents/MacOS/kitty"}
+ROOTS = ("login", "sshd", "sshd-session", "launchd")      # run as root on a real host
+
+
+def fake_exe(command: str) -> str:
+    """The executable a fake row's command names: a path as it is, iTerm2's server under the
+    user's home, a known name at its system path, anything else under `/fake/bin`."""
+    if command.startswith("/"):
+        return command
+    base = os.path.basename(command.split(" ")[0]).lstrip("-")
+    if base.casefold().startswith("itermserver"):
+        return f"{HOME}/Library/Application Support/iTerm2/{base}"
+    return FAKE_EXE.get(base.casefold(), f"/fake/bin/{base}")
+
+
+def fake_host(dev="ttys009", procs=None, utmp=(), sid=100, user="tester", exe=None, uid=None):
     """eg5 R1: the terminal's checks (2) and (3), faked: the device `term` resolves to, the
     process table `(pid, ppid, tty, command)`, the live `USER_PROCESS` entries
     `(user, line, pid)`,
     the session id and the user's name. By default a person's terminal: a session leader
-    `login` whose parent is a terminal application, no agent on the device."""
+    `login` whose parent is a terminal application, no agent on the device. eg5 R12: each
+    process's executable (`exe`, a dict by pid over `fake_exe` of its command; None for one
+    the platform does not give) and its user id (`uid`, root for `ROOTS`, else 501)."""
     table = procs if procs is not None else [
         (50, 1, "??", "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"),
         (100, 50, dev, "login"), (101, 100, dev, "-zsh")]
+    cmds = {r[0]: r[3] for r in table}
+    exe, uid = dict(exe or {}), dict(uid or {})
+
+    def exe_of(pid):
+        return exe[pid] if pid in exe else (fake_exe(cmds[pid]) if pid in cmds else None)
+
+    def uid_of(pid):
+        if pid in uid:
+            return uid[pid]
+        if pid not in cmds:
+            return None
+        return 0 if os.path.basename(exe_of(pid) or "").casefold() in ROOTS else 501
     return {"device": lambda term: dev, "procs": lambda: list(table),
-            "utmp": lambda: list(utmp), "sid": lambda: sid, "user": lambda: user}
+            "utmp": lambda: list(utmp), "sid": lambda: sid, "user": lambda: user,
+            "exe": exe_of, "uid": uid_of, "home": lambda: HOME}
 
 
 def _lane(b, target, draft, expect=None, env=None, ancestors=lambda: [], tty=_no_tty,
@@ -387,6 +424,10 @@ line = a["pty"][len("/dev/"):]                       # eg5 R1: the device resolv
 gatesconfirm.HOST["procs"] = lambda: [(os.getpid(), os.getppid(), line, "python"),
                                       (2, 1, "??", "Terminal"), (3, 2, line, "login")]
 gatesconfirm.HOST["utmp"] = lambda: [(gatesconfirm.HOST["user"](), line, 3)]  # the table faked
+gatesconfirm.HOST["exe"] = lambda pid: {                 # eg5 R12 F1: and each executable
+    2: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+    3: "/usr/bin/login"}.get(pid, sys.executable)
+gatesconfirm.HOST["uid"] = lambda pid: 0 if pid == 3 else os.getuid()
 sys.exit(instructionguard.gates_write(a["file"], a["draft"], a["expect"], a["env"], a["cwd"],
                                       sys.stdout, sys.stderr))
 """
