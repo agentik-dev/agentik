@@ -178,9 +178,10 @@ class BuildAndCheckTest(Fixture):
             "p: extra " + VENDOR + "/k/__pycache__/mod.cpython-312.pyc",
             "p: extra " + VENDOR + "/k/__pycache__/shadow.py"])
 
-    def test_a_rebuild_in_place_drops_a_tracked_bytecode_folder_as_one_from_nothing_does(self):
-        # B3, second reproduction: a build from nothing leaves no such file, so a build in place
-        # leaves none either, and the check is then green.
+    def test_a_committed_bytecode_folder_is_the_checks_to_report_and_a_build_passes_it_over(self):
+        # B3, second reproduction, as R10 rules it: a build passes over a real bytecode folder
+        # from the disk alone, so the committed one stays red in --check until its removal is
+        # committed; the check is then green.
         self.run_it()
         self.commit_bundle()   # R5: --check judges HEAD's tree
         cache = self.root / VENDOR / "k" / "__pycache__"
@@ -188,9 +189,16 @@ class BuildAndCheckTest(Fixture):
         (cache / "shadow.py").write_text("S = 1\n")
         git(self.root, "add", "-f", VENDOR + "/k/__pycache__/shadow.py")
         git(self.root, "commit", "-q", "-m", "a file the source does not hold")
-        self.assertEqual(self.run_it().returncode, 0)
-        self.assertFalse(cache.exists())
-        self.commit_bundle("the rebuild")
+        r = self.run_it()
+        self.assertEqual((r.returncode, r.stdout.strip()),
+                         (0, "build-plugins: p: %s unchanged, 4 files" % VENDOR), r.stderr)
+        self.assertTrue((cache / "shadow.py").exists())
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["p: extra " + VENDOR + "/k/__pycache__",
+                                                 "p: extra " + VENDOR + "/k/__pycache__/shadow.py"])
+        git(self.root, "rm", "-q", "-r", "--", VENDOR + "/k/__pycache__")
+        git(self.root, "commit", "-q", "-m", "the bytecode folder goes")
         self.assertEqual(self.run_it("--check").returncode, 0)
 
     def gitlink(self, rel, files):

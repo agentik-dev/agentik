@@ -20,7 +20,7 @@ A build writes only a bundle whose disk differs from the build's files, judged f
 those files alone, never from the index (row hp1-hygiene-docs-mr3b R5): it stages the new one
 beside the old in plugin/lib/, swaps it in and removes the old; a plugin with no row has its
 _vendor/ removed. A bytecode folder (__pycache__) of a bundle is passed over where it is a real
-folder and git tracks neither it nor a path below it; a tracked one is dropped. With plugin
+folder, whatever the index holds (R10); one a commit holds is --check's to report. With plugin
 names it builds those alone.
 
 --check judges the commit (mr3-build R39; row hp1-hygiene-docs-mr3b R5, R9): each file of the
@@ -63,7 +63,6 @@ VENDOR = "_vendor"
 MANIFEST = "MANIFEST.sha256"
 STAGE = ".build-plugins."
 BYTECODE = "__pycache__"
-GITLINK = "160000"                   # git's mode of a gitlink
 REGULAR = ("100644", "100755")       # git's modes of a regular file
 TREE = "040000"                      # git's mode of a folder
 USAGE = "usage: scripts/build-plugins [--check] [<plugin> ...]"
@@ -285,54 +284,32 @@ def write_tree(folder, files):
         os.chmod(p, 0o644)
 
 
-def tracked_below(root, folder):
-    """{path below folder, from folder: git's mode} of each entry git tracks there (a bundle's
-    committed files; a link is 120000, a gitlink 160000). The folder itself, where git tracks
-    it as one entry (a link or a gitlink), is the key "" (R30)."""
-    rel = os.path.relpath(str(folder), str(root))
-    _code, out = git(root, "ls-files", "-s", "-z", "--full-name", "--", rel)
-    kept = {}
-    for entry in out.split("\0"):
-        info, _tab, path = entry.partition("\t")
-        if path == rel:
-            kept[""] = info.split(" ")[0]
-        elif path.startswith(rel + "/"):
-            kept[path[len(rel) + 1:]] = info.split(" ")[0]
-    return kept
-
-
-def present(folder, kept=None):
-    """{path below folder: lstat} of every entry. A bytecode folder is passed over where it is a
-    real folder (no link) and `kept` ({path below folder that git tracks: mode}) holds neither it
-    nor a path below it; a tracked gitlink is one entry, never walked into."""
-    kept = kept or {}
+def present(folder):
+    """{path below folder: lstat} of every entry, from the disk alone (R10): a bytecode folder is
+    passed over where it is a real folder (no link), whatever the index holds."""
     found = {}
     if not os.path.lexists(folder):
         return found
     if os.path.islink(folder) or not os.path.isdir(folder):
         return {"": os.lstat(folder)}
 
-    def passed_over(here, rel, d):
-        return (d == BYTECODE and not os.path.islink(os.path.join(here, d))
-                and not any(k == rel or k.startswith(rel + "/") for k in kept))
+    def passed_over(here, d):
+        return d == BYTECODE and not os.path.islink(os.path.join(here, d))
 
     for here, dirs, names in os.walk(folder):
         rel_here = os.path.relpath(here, folder)
         rel_of = (lambda n: n) if rel_here == "." else (lambda n: rel_here + "/" + n)
-        dirs[:] = sorted(d for d in dirs if not passed_over(here, rel_of(d), d))
+        dirs[:] = sorted(d for d in dirs if not passed_over(here, d))
         for n in sorted(dirs + names):
             found[rel_of(n)] = os.lstat(os.path.join(here, n))
-        dirs[:] = [d for d in dirs if kept.get(rel_of(d)) != GITLINK]
     return found
 
 
-def findings(plugin, target, files, shown, kept=None):
+def findings(plugin, target, files, shown):
     """The ways one plugin's _vendor/ on disk differs from the files a build gives, the disk and
-    those files alone (R5, review 5's N1): `kept`, {path below _vendor/ that git tracks: mode},
-    decides only whether a real bytecode folder is passed over."""
-    kept = kept or {}
+    those files alone (R5, review 5's N1; R10: the index decides nothing)."""
     odd = set()
-    have = present(target, kept)
+    have = present(target)
     want_dirs = {"/".join(p.split("/")[:k]) for p in files for k in range(1, p.count("/") + 1)}
     out = []
     for rel in sorted(files):
@@ -459,7 +436,7 @@ def build(root, plugin, prefix, members):
             print("build-plugins: %s: no member; %s removed" % (plugin, shown))
         return
     files = bundle(root, plugin, members)
-    if not findings(plugin, target, files, shown, tracked_below(root, target)):
+    if not findings(plugin, target, files, shown):
         print("build-plugins: %s: %s unchanged, %d files" % (plugin, shown, len(files)))
         return
     stage = lib / (STAGE + "new-" + os.urandom(6).hex())
