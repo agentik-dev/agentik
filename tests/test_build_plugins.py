@@ -501,6 +501,74 @@ class CommitJudgedTest(Fixture):
         target.write_bytes(good)
         self.red(("differs", "k/mod.py"))
 
+    # R9 (review 1's B1): --check reads every input at HEAD, the sources and the three tables
+    # included; the disk and the index give it nothing.
+
+    def test_r9_p1_a_stale_bundle_of_head_is_red_with_the_source_put_back_on_disk(self):
+        self.built()
+        mod = self.root / "packages/k/k/mod.py"
+        mod.write_text("X = 2\n")
+        git(self.root, "commit", "-q", "-am", "the source changes, the bundle is not rebuilt")
+        mod.write_text("X = 1\n")
+        self.red(("differs", "MANIFEST.sha256"), ("differs", "k/mod.py"))
+
+    def test_r9_p2_a_committed_source_file_the_index_drops_is_still_a_member(self):
+        self.built()
+        new = self.root / "packages/k/k/new.py"
+        new.write_text("Z = 3\n")
+        git(self.root, "add", "--", "packages/k/k/new.py")
+        git(self.root, "commit", "-q", "-m", "a new source, the bundle is not rebuilt")
+        git(self.root, "rm", "-q", "--cached", "--", "packages/k/k/new.py")
+        self.red(("missing", "k/new.py"), ("differs", "MANIFEST.sha256"))
+
+    def test_r9_p3_an_uncommitted_edit_of_a_source_leaves_a_consistent_head_green(self):
+        self.built()
+        (self.root / "packages/k/k/mod.py").write_text("X = 9\n")
+        git(self.root, "add", "--", "packages/k/k/mod.py")
+        (self.root / "packages/k/k/sub/deep.py").write_text("Y = 9\n")
+        r = self.run_it("--check")
+        self.assertEqual((r.returncode, r.stdout.strip()),
+                         (0, "build-plugins: p: %s is the build, 4 files" % VENDOR), r.stderr)
+
+    def test_r9_the_tables_are_read_at_head(self):
+        self.built()
+        (self.root / "bundles.tsv").write_text("# plugin\tmember\tsource\n")
+        (self.root / "depends.tsv").write_text("garbage\n")
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        git(self.root, "add", "--", "bundles.tsv", "depends.tsv")
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_r9_a_source_gone_from_the_disk_alone_is_no_fault_of_the_check(self):
+        self.built()
+        (self.root / "packages/k/k/mod.py").unlink()
+        shutil.rmtree(str(self.root / VENDOR))
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    # R10 (review 1's B2): a build passes over a real bytecode folder from the disk alone,
+    # whatever the index holds; a committed one is --check's to report.
+
+    def test_r10_p4_a_bytecode_folder_is_passed_over_whatever_the_index_holds(self):
+        self.built()
+        cache = self.root / VENDOR / "k" / "__pycache__"
+        cache.mkdir()
+        (cache / "shadow.py").write_text("S = 1\n")
+        git(self.root, "add", "-f", VENDOR + "/k/__pycache__/shadow.py")
+        git(self.root, "commit", "-q", "-m", "a tracked file under __pycache__")
+        (cache / "mod.cpython-312.pyc").write_bytes(b"\0")
+        unchanged = "build-plugins: p: %s unchanged, 4 files" % VENDOR
+        for state in ("the index holds shadow.py", "the index does not"):
+            with self.subTest(state=state):
+                if state == "the index does not":
+                    git(self.root, "rm", "-q", "--cached", VENDOR + "/k/__pycache__/shadow.py")
+                r = self.run_it()
+                self.assertEqual((r.returncode, r.stdout.strip()), (0, unchanged), r.stderr)
+                self.assertTrue((cache / "shadow.py").exists())
+                self.assertTrue((cache / "mod.cpython-312.pyc").exists())
+        self.red(("extra", "k/__pycache__"), ("extra", "k/__pycache__/shadow.py"))
+
 class TableFaultTest(Fixture):
     def fault(self, bundles, word):
         (self.root / "bundles.tsv").write_text("# plugin\tmember\tsource\n" + bundles)
