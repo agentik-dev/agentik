@@ -713,13 +713,15 @@ class PhysicalLinks(Base):
                   "%s,%s,%s" % (mode, r.hash_blob(data), path))
         r.git("commit", "-q", "-m", msg)
 
-    def each(self, steps, expect, path=None, refused_as=("symlink",), before=(), variant=""):
+    def each(self, steps, expect, path=None, refused_as=("symlink",), before=(), variant="",
+             after=()):
         path = path or self.L
         for label, pattern in self.LISTS:
             with self.subTest(list=label, variant=variant):
                 r = self.start(label + variant, pattern, before)
                 for step in steps:
                     self.put(r, **step)
+                self.on_main(r, after)
                 if expect == "accepted":
                     v = verdict(r)
                     self.assertEqual((v.code, v.refusals), (settle.EXIT_OK, ()), v.error)
@@ -730,6 +732,18 @@ class PhysicalLinks(Base):
 
     def link(self, path, target):
         return (path, settle.SYMLINK, target.encode("utf-8"))
+
+    def on_main(self, r, steps):
+        """Commits on main after the branch's fork point (main moves past it), by plumbing; the
+        branch's HEAD is put back after."""
+        if not steps:
+            return
+        r.git("symbolic-ref", "HEAD", "refs/heads/main")
+        r.git("read-tree", "main")
+        for step in steps:
+            self.put(r, **step)
+        r.git("symbolic-ref", "HEAD", "refs/heads/side")
+        r.git("read-tree", "side")
 
     def test_row01_a_link_at_the_gated_path_itself_is_refused(self):
         self.each([dict(entries=[self.link(self.L + "/hooks.json", "../../../file")])],
@@ -828,6 +842,106 @@ class PhysicalLinks(Base):
 
     def test_row15_a_link_whose_case_differs_from_the_file_resolves_to_nothing(self):  # R16
         self.each([dict(entries=[self.link(self.L, "../../FILE")])], "refused")
+
+    # The second row's R1 and R2, review 4's F1 and F2: a tree that holds one path twice is
+    # refused `duplicate`, and the tree the merge with main would make is screened beside the
+    # tip and the range.
+
+    BRANCH = b'{"hooks": "branch"}\n'
+
+    def dup_commit(self, r, msg):
+        """A commit on side whose root holds `file` twice, a blob and a tree holding hooks.json
+        (git mktree --missing; git fsck's duplicateEntries), the parent side's tip."""
+        tip = r.git("rev-parse", "refs/heads/side")
+        root = r.git("ls-tree", tip).splitlines()
+        inner = r.git("mktree", "--missing", stdin=(
+            "100644 blob %s\thooks.json\n" % r.hash_blob(self.BRANCH)).encode())
+        body = "".join(ln + "\n" for ln in root) + "040000 tree %s\tfile\n" % inner
+        tree = r.git("mktree", "--missing", stdin=body.encode())
+        names = [ln.split("\t", 1)[1] for ln in r.git("ls-tree", tree).splitlines()]
+        self.assertEqual(names.count("file"), 2, names)
+        commit = r.git("commit-tree", tree, "-p", tip, "-m", msg)
+        r.git("update-ref", "refs/heads/side", commit)
+        return commit
+
+    def duplicate(self, clean_tip):
+        for label, pattern in self.LISTS:
+            with self.subTest(list=label):
+                r = self.start(label, pattern)
+                self.put(r, entries=[self.link(self.L, "../../file")], msg="A a link to file")
+                a = r.git("rev-parse", "side")
+                b = self.dup_commit(r, "B file twice")
+                if clean_tip:
+                    c = r.git("commit-tree", a + "^{tree}", "-p", b, "-m", "C clean")
+                    r.git("update-ref", "refs/heads/side", c)
+                v = verdict(r)
+                self.assertEqual(v.code, settle.EXIT_REFUSED, v.error)
+                self.assertIn(("duplicate", "file"), [(x.reason, x.path) for x in v.refusals])
+
+    def test_row16_a_tree_holding_one_path_twice_at_the_tip_is_refused(self):  # dup_tip
+        self.duplicate(clean_tip=False)
+
+    def test_row17_a_tree_holding_one_path_twice_in_a_middle_commit_is_refused(self):  # dup_mid
+        self.duplicate(clean_tip=True)
+
+    def test_row18_a_stale_base_is_screened_in_the_tree_the_merge_with_main_makes(self):
+        s1 = dict(remove=["file"], entries=[("file/hooks.json", "100644", self.BRANCH)],
+                  msg="S1 file is a folder")
+        m2 = dict(entries=[self.link(self.L, "../../file")], msg="M2 a link to file")
+        with self.subTest(case="stale base"):
+            self.each([s1], "refused", after=[m2], variant="-stale")
+        with self.subTest(case="rebased onto that main"):
+            self.each([s1], "refused", before=[m2], variant="-rebased")
+
+    def test_row19_a_conflicted_merge_is_screened_on_the_tree_it_wrote(self):
+        for label, pattern in self.LISTS:
+            with self.subTest(list=label):
+                r = self.start(label + "-conflict", pattern)
+                self.put(r, remove=["file"], entries=[
+                    ("file/hooks.json", "100644", self.BRANCH),
+                    ("README.md", "100644", b"the branch's line\n")], msg="S1")
+                self.on_main(r, [dict(entries=[self.link(self.L, "../../file"),
+                                               ("README.md", "100644", b"main's line\n")],
+                                      msg="M2")])
+                ref = run_settle(r)
+                self.assertIn(("symlink", self.L), [(why, p) for why, p, _d in ref])
+                mt = subprocess.run(["git", "-C", str(r.path), "merge-tree", "--write-tree",
+                                     "main", "side"], env=r.env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE)
+                self.assertEqual(mt.returncode, 1, mt.stdout)     # git calls it conflicted
+
+    def test_row20_main_an_ancestor_reads_one_tree_and_a_merge_writes_nothing(self):
+        r = self.start("ancestor", self.LISTS[0][1])
+        self.put(r, entries=[("plugins/x/new.txt", "100644", b"new\n")])
+        top = str(r.path.resolve())
+
+        def calls(name):
+            _ref, trace = traced(r)
+            return [(argv[argv.index(top) + 1:], src) for argv, src in trace
+                    if argv[argv.index(top) + 1] == name]
+
+        def snapshot():
+            return {str(p): (p.lstat().st_size, p.lstat().st_mtime_ns)
+                    for p in sorted((r.path / ".git").rglob("*"))}
+        with self.subTest(case="main an ancestor of the tip"):
+            tip = r.git("rev-parse", "side")
+            self.assertEqual(calls("merge-tree"), [])
+            self.assertEqual(len([a for a, _s in calls("ls-tree") if tip in a]), 1)
+        with self.subTest(case="main past the fork point"):
+            self.on_main(r, [dict(entries=[("plugins/x/main.txt", "100644", b"main\n")])])
+            before = snapshot()
+            merges = calls("merge-tree")
+            self.assertEqual(len(merges), 1, merges)
+            self.assertEqual(merges[0][1], EMPTY_TREE)          # no attribute of the repository
+            self.assertEqual(snapshot(), before)               # no object, ref or index written
+
+    def test_row21_a_merge_git_cannot_make_is_refused_naming_its_exit(self):
+        r = self.start("unrelated", self.LISTS[0][1])
+        root = r.git("commit-tree", r.git("rev-parse", "main^{tree}"), "-m", "an unrelated root")
+        r.git("update-ref", "refs/heads/side", root)
+        merge = [(p, d) for why, p, d in run_settle(r) if why == "merge"]
+        self.assertEqual(len(merge), 1, merge)
+        self.assertIn("exited 128", merge[0][1])
 
 
 class Gitlinks(Base):
