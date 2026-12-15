@@ -530,8 +530,6 @@ def _git_paths(args: list):
 
 GIT_WRITE, GIT_TREE, GIT_ALL = "git-write", "git-tree", "git-all"   # eg5 R6: the gate's kinds
 GIT_KINDS = frozenset({GIT_WRITE, GIT_TREE, GIT_ALL})
-_CHECKOUT_TAKES = frozenset({"-b", "-B", "--orphan", "--pathspec-from-file"})
-_RESTORE_TAKES = frozenset({"-s", "--source", "--pathspec-from-file"})
 _FORCED = frozenset({"-f", "--force", "--discard-changes", "-m", "--merge"})
 _STASH_READS = frozenset({"list", "show", "drop", "clear", "create", "store"})
 _HARD = frozenset({"--hard", "--merge", "--keep"})
@@ -548,33 +546,129 @@ def _pathspec(p: str) -> str:
     return "path"
 
 
-def _operands(rest: list, takes: frozenset) -> tuple:
-    """(the flags, the plain words, the words after `--`) of a git subcommand's words; an option
-    of `takes` not attached with `=` takes the next word."""
-    flags, plain, after, i = [], [], [], 0
+# eg5 R12 F4: each named verb's options as git's option parser knows them: its short flags that
+# take nothing, those that take an operand (attached or the next word), then its long ones, 0
+# for none, 1 for an operand attached or the next word, 2 for one attached alone
+_OPTS = {
+    "reset": ("qpN", "",
+              {"quiet": 0, "soft": 0, "mixed": 0, "hard": 0, "merge": 0, "keep": 0,
+               "recurse-submodules": 2, "patch": 0, "intent-to-add": 0, "refresh": 0,
+               "pathspec-from-file": 1, "pathspec-file-nul": 0}),
+    "checkout": ("qftldmp23", "bB",
+                 {"quiet": 0, "progress": 0, "force": 0, "ours": 0, "theirs": 0, "track": 2,
+                  "guess": 0, "detach": 0, "orphan": 1, "ignore-skip-worktree-bits": 0,
+                  "merge": 0, "conflict": 1, "patch": 0, "ignore-other-worktrees": 0,
+                  "overwrite-ignore": 0, "recurse-submodules": 2, "overlay": 0,
+                  "pathspec-from-file": 1, "pathspec-file-nul": 0}),
+    "switch": ("dfmqt", "cC",
+               {"create": 1, "force-create": 1, "detach": 0, "guess": 0, "force": 0,
+                "discard-changes": 0, "merge": 0, "conflict": 1, "quiet": 0, "progress": 0,
+                "track": 2, "orphan": 1, "ignore-other-worktrees": 0, "recurse-submodules": 2}),
+    "restore": ("pWSqm23", "s",
+                {"source": 1, "patch": 0, "worktree": 0, "staged": 0, "quiet": 0, "progress": 0,
+                 "ours": 0, "theirs": 0, "merge": 0, "conflict": 1, "ignore-unmerged": 0,
+                 "ignore-skip-worktree-bits": 0, "recurse-submodules": 2, "overlay": 0,
+                 "pathspec-from-file": 1, "pathspec-file-nul": 0}),
+}
+_ALIAS_DEPTH = 8
+
+
+def _long(name: str, longs: dict) -> tuple:
+    """(the long option `name` names, what it takes) as git resolves it: the exact name or its
+    one unique prefix, each option's `no-` form too; (None, 0) for none or several."""
+    table = {}
+    for k, t in longs.items():
+        table[k] = t
+        table.setdefault(k[3:] if k.startswith("no-") else "no-" + k, 0)
+    if name in table:
+        return name, table[name]
+    hits = [k for k in table if k.startswith(name)] if name else []
+    return (hits[0], table[hits[0]]) if len(hits) == 1 else (None, 0)
+
+
+def _operands(rest: list, bare: str, takes: str, longs: dict) -> tuple:
+    """eg5 R12 F4: (the flags, the plain words, the words after `--`, whether every option is
+    known) of a git subcommand's words, read as git reads them: bundled short flags (`-qf`)
+    split, an operand attached (`-bnew`, `--source=X`) or the next word taken, a long option's
+    unique prefix (`--har`) resolved. Each flag is named whole (`-q`, `--hard`)."""
+    shorts = dict.fromkeys(bare, 0)
+    shorts.update(dict.fromkeys(takes, 1))
+    flags, plain, after, known, i = [], [], [], True, 0
     while i < len(rest):
         a = rest[i]
         if a == "--":
             after = rest[i + 1:]
             break
-        if a.startswith("-") and a != "-":
-            flags.append(a.split("=", 1)[0])
-            if a in takes and i + 1 < len(rest):          # `--source=X`, `-sX`: attached
-                i += 1
+        if a == "--end-of-options":
+            plain += rest[i + 1:]
+            break
+        if a.startswith("--"):
+            name, eq, _ = a[2:].partition("=")
+            full, takes = _long(name, longs)
+            if full is None:
+                known = False
+            else:
+                flags.append("--" + full)
+                if takes == 1 and not eq:
+                    i += 1
+        elif a.startswith("-") and a != "-":
+            for j in range(1, len(a)):
+                c = a[j]
+                if c not in shorts:
+                    known = False
+                    break
+                flags.append("-" + c)
+                if shorts[c] == 1:
+                    if j + 1 == len(a):
+                        i += 1                    # its operand is the next word
+                    break
         else:
             plain.append(a)
         i += 1
-    return flags, plain, after
+    return flags, plain, after, known
 
 
-def git_overwrites(args: list) -> tuple:
+def _git_alias(globs: list, sub: str):
+    """eg5 R12 F4: the words of the alias a line's own `-c alias.<sub>=` defines for its
+    subcommand; None where the line defines none; False where the reader cannot read it (a
+    `--config-env` one, a `!` one run by the shell, one that does not split)."""
+    found = None
+    if not sub:
+        return None
+    for o, v in globs:
+        if o == "-c" and v is not None:
+            k, _, val = v.partition("=")
+            env = False
+        elif o == "--config-env" and v is not None:
+            k, val, env = v.partition("=")[0], "", True
+        elif o.startswith("--config-env="):
+            k, val, env = o[len("--config-env="):].partition("=")[0], "", True
+        else:
+            continue
+        if k.casefold() == "alias." + sub.casefold():
+            found = (env, val)
+    if found is None:
+        return None
+    env, val = found
+    if env or not val.strip() or val.lstrip().startswith("!"):
+        return False
+    try:
+        words = shlex.split(val)
+    except ValueError:
+        return False
+    return words or False
+
+
+def git_overwrites(args: list, depth: int = 0) -> tuple:
     """eg5 R6: (the `-C` words, the paths a `git checkout` or `git restore` writes, the
     pathspecs that name a folder's tree or a glob, whether the line writes trees the line does
     not name): `reset --hard`, `--merge`, `--keep`; `checkout` and `switch` with `-f`,
     `--force`, `--discard-changes`, `-m` or `--merge`; `checkout` and `restore` of paths (a
     `restore --staged` without `--worktree` writes none); `stash` but `list`, `show`, `drop`,
     `clear`, `create`, `store`; `revert` but `--quit`; a `--pathspec-from-file` and a magic
-    pathspec."""
+    pathspec. R12 F4: flags read as git reads them (bundled, abbreviated), an alias the line's
+    own `-c` defines expanded; where the reader cannot decide (an option of a named verb it does
+    not know, an alias it cannot read), the line writes trees it does not name."""
     globs, sub, rest = git_words(args)
     chdirs = [v for o, v in globs if o == "-C" and v is not None]
     for o, v in globs:                    # `--work-tree`: git writes that tree, not the folder's
@@ -582,22 +676,26 @@ def git_overwrites(args: list) -> tuple:
             chdirs.append(v)
         elif o.startswith("--work-tree="):
             chdirs.append(o.split("=", 1)[1])
+    alias = _git_alias(globs, sub)
+    if alias is not None:                 # R12 F4: `git -c alias.r='reset --hard' r`
+        if alias is False or depth >= _ALIAS_DEPTH:
+            return chdirs, [], [], True
+        flat = [w for o, v in globs for w in ((o,) if v is None else (o, v))]
+        return git_overwrites(flat + alias + rest, depth + 1)
     paths: list = []
     trees: list = []
     whole = False
-    if sub == "reset":
-        whole = any(a in _HARD for a in rest)
-    elif sub == "switch":
-        whole = any(a in _FORCED for a in rest)
+    if sub in ("reset", "switch"):
+        flags, _plain, _after, known = _operands(rest, *_OPTS[sub])
+        whole = not known or bool(set(flags) & (_HARD if sub == "reset" else _FORCED))
     elif sub == "stash":
         verb = rest[0] if rest and not rest[0].startswith("-") else "push"
         whole = verb not in _STASH_READS
     elif sub == "revert":
         whole = not rest or any(a != "--quit" for a in rest)
     elif sub in ("checkout", "restore"):
-        flags, plain, after = _operands(rest, _CHECKOUT_TAKES if sub == "checkout"
-                                        else _RESTORE_TAKES)
-        if "--pathspec-from-file" in flags:
+        flags, plain, after, known = _operands(rest, *_OPTS[sub])
+        if "--pathspec-from-file" in flags or not known:
             whole = True
         if sub == "restore":
             if ({"-S", "--staged"} & set(flags)) and not ({"-W", "--worktree"} & set(flags)):

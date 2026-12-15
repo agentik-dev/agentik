@@ -73,6 +73,56 @@ def test_r6_a_repository_with_no_list_passes(box):
         assert ig.check(_bash(line, plain), box.env) == {}, line
 
 
+# ---- R12 F4: bundled flags, a long flag's unique prefix, an alias of `-c`; else refused -------
+
+REFUSED_F4 = [
+    "git reset --har", "git reset --ha HEAD~1", "git reset --mer", "git reset --kee",
+    "git checkout -qf feat", "git checkout -fq feat", "git switch -qf feat", "git switch -fq feat",
+    "git checkout --forc feat", "git checkout --fo feat", "git switch --disc feat",
+    "git switch --dis feat", "git switch --forc feat", "git switch -qm feat",
+    "git restore --staged --worktre CLAUDE.md", "git restore --stag --work CLAUDE.md",
+    "git restore -qW CLAUDE.md", "git restore -Ss HEAD -W CLAUDE.md",
+    "git -c alias.r='reset --hard' r", "git -c alias.co='checkout -f' co feat",
+    "git -c Alias.R=stash r", "git -c alias.r='checkout --' r CLAUDE.md",
+    "git -c alias.a='-c x.y=z reset --hard' a", "git -c alias.b=a -c alias.a='reset --hard' b",
+    "git -c alias.r='!git reset --hard' r", "git -c alias.x=x x",
+    "git --config-env=alias.r=V r", "git --config-env alias.r=V r",
+    "git reset --frobnicate", "git checkout --frobnicate feat", "git switch --zzz feat",
+    "git restore --zzz CLAUDE.md", "git checkout -qz feat", "git reset --re",
+]
+PASSED_F4 = [
+    "git reset --sof HEAD~1", "git reset -q --soft", "git reset --mix", "git checkout -qb n5",
+    "git checkout -qbn6", "git switch -qc n7", "git switch --cre n8", "git switch --det main",
+    "git restore --stag CLAUDE.md", "git restore -qS CLAUDE.md", "git -c alias.st=status st",
+    "git -c alias.r='reset --hard' status",
+]   # `git -c alias.r='reset --soft' r` is refused: the loose reading cannot split the alias
+
+
+@pytest.mark.parametrize("line", REFUSED_F4)
+def test_r12_f4_a_bundled_abbreviated_or_aliased_verb_is_refused(box, line):
+    for cwd in (box.member, box.wt):
+        dec, why = _decision(ig.check(_bash(line, cwd), box.env))
+        assert dec == "deny", (line, cwd)
+
+
+@pytest.mark.parametrize("line", PASSED_F4)
+def test_r12_f4_the_same_spellings_that_write_no_gated_path_pass(box, line):
+    for cwd in (box.member, box.wt):
+        assert ig.check(_bash(line, cwd), box.env) == {}, (line, cwd)
+
+
+def test_r12_f4_the_reader_resolves_what_git_resolves():
+    over = shellreader.git_overwrites
+    assert over(["reset", "--har"])[3] and not over(["reset", "--sof"])[3]
+    assert over(["checkout", "-qf", "feat"]) == ([], ["feat"], [], True)
+    assert over(["restore", "--stag", "--worktre", "CLAUDE.md"]) == ([], ["CLAUDE.md"], [], False)
+    assert over(["restore", "--stag", "CLAUDE.md"]) == ([], [], [], False)
+    assert over(["checkout", "-qbn6"]) == ([], [], [], False)
+    assert over(["-c", "alias.r=reset --hard", "r"])[3]
+    assert over(["-C", "sub", "-c", "alias.r=reset --hard", "r"])[0] == ["sub"]
+    assert over(["reset", "--m"])[3]          # `--merge` or `--mixed`: git refuses, so does the reader
+
+
 def test_r6_the_readings_public_lists_are_unchanged():
     assert shellreader.loose_targets("git -C sub rm -q x; git checkout HEAD -- y") == [
         ("remove", "sub/x"), ("remove", "y")]
