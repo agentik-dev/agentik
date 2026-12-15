@@ -7,7 +7,10 @@ CODE is the repo's top where it holds `components.tsv` (row mr2-commons): an
 entry whose name is a row's `name` then reads `file://CODE` with `path`
 `<prefix>/plugin`, the row's prefix; an entry no row names reads
 `file://<CODE's parent>/agentik-<name>`, path as written. Otherwise CODE is the
-folder of the tools' checkouts, as below.
+folder of the tools' checkouts, as below. An entry whose `source` is the
+string `./<prefix>/plugin` (the root file's form, row mr3-build R25) is written
+as the object `{"source": "git-subdir", "url": ..., "path": "plugin"}` would
+be: the same url and path as above.
 
 Reads the published marketplace PUBLISHED (dropping any legacy `suite` entry
 if present), appends the entries of OVERLAY after the eight public
@@ -83,6 +86,9 @@ def merged(published, code, overlay):
     for plugin in data["plugins"]:
         if isinstance(plugin, dict):
             plugin.pop("version", None)  # an older overlay still passes --local
+            if isinstance(plugin.get("name"), str) and inside(plugin.get("source")):
+                # the root's form: written as the object form, its url and path set below
+                plugin["source"] = {"source": "git-subdir", "url": "", "path": "plugin"}
         if (isinstance(plugin, dict) and isinstance(plugin.get("source"), dict)
                 and isinstance(plugin.get("name"), str)):
             if rows is None:
@@ -94,6 +100,12 @@ def merged(published, code, overlay):
                 parent = os.path.dirname(os.path.abspath(code))
                 plugin["source"]["url"] = Path(parent, "agentik-" + plugin["name"]).as_uri()
     return data
+
+
+def inside(source):
+    """True where source is the root file's string form, `./<prefix>/plugin`."""
+    return (isinstance(source, str) and source.startswith("./") and source.endswith("/plugin")
+            and len(source) > len("./plugin"))
 
 
 def components(code):
