@@ -241,7 +241,7 @@ class SharedHistoryTest(RootHygieneBase):
         """A source cloned from another: its import merge's parent is the other's locked commit
         too, and the merge brings that source's files alone (hq R4: not scanned again)."""
         subprocess.run(["git", "clone", "-q", str(self.one), str(self.tmp / "src-three")],
-                       check=True)
+                       check=True, env=ENV)
         table = (self.mono / "components.tsv").read_text()
         commit(self.mono, {"components.tsv": table + "three\tplugins/three\tsrc-three\n"},
                "a third component, sharing one's history")

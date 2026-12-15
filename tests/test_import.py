@@ -14,6 +14,15 @@ AFFECTED = ROOT / "scripts" / "check-affected"
 PY = "/usr/bin/python3"
 
 
+# git's background work off in every scratch repository (ft1, n130, R10): a commit or a fetch
+# starts `git maintenance run --auto --detach`, whose daemon outlives the call, even at
+# gc.auto=0, and under load wrote in .git while tearDown's rmtree ran (gate job 7944). ENV
+# carries them as GIT_CONFIG_COUNT, so every git call a test makes with it has them, in any
+# repository and clone; make_repo also writes them in the repository's own config, since the
+# scripts under test take GIT_CONFIG* out of their own git calls.
+QUIET = (("core.fsmonitor", "false"), ("gc.auto", "0"), ("maintenance.auto", "false"))
+
+
 def _env():
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update({
@@ -23,7 +32,11 @@ def _env():
         "GIT_COMMITTER_EMAIL": "author@example.invalid",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_COUNT": str(len(QUIET)),
     })
+    for i, (key, value) in enumerate(QUIET):
+        env["GIT_CONFIG_KEY_%d" % i] = key
+        env["GIT_CONFIG_VALUE_%d" % i] = value
     return env
 
 
@@ -34,13 +47,6 @@ def git(cwd, *args):
     out = subprocess.run(["git", *args], cwd=str(cwd), env=ENV, check=True,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     return out.stdout.strip()
-
-
-# git's background work off in every scratch repository (ft1, n130): a commit starts
-# `git maintenance run --auto --detach`, whose daemon outlives the call, even at gc.auto=0, and
-# under load wrote in .git while tearDown's rmtree ran (gate job 7944). The repository's own
-# config holds them, so the scripts' git calls there carry them too.
-QUIET = (("core.fsmonitor", "false"), ("gc.auto", "0"), ("maintenance.auto", "false"))
 
 
 def make_repo(path, files):

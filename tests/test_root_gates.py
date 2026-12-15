@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_import import ENV, PY, git
 
@@ -1055,6 +1056,53 @@ class StructuralTest(unittest.TestCase):
             self.assertEqual(self.run_in(where).returncode, 0)
         self.assertEqual((self.repo / ".claude" / "edit-gates").read_text(),
                          (clone / ".claude" / "edit-gates").read_text())
+
+
+class BackgroundWorkTest(GatesBase):
+    """n130 (ft1 R10): a commit in each kind of scratch repository the root's tests make, the one
+    GatesBase makes, second_repository's, a bare `git init` with the tests' environment and a
+    clone, starts no `git maintenance run --detach`, whose daemon outlives the call and wrote in
+    .git while tearDown's rmtree ran (gate job 7944). The tests' git environment carries the
+    settings, so no test file needs a line of its own."""
+
+    def maintenance_starts(self, kind, act):
+        trace = Path(self._tmp.name).resolve() / ("trace-" + kind.replace(" ", "-"))
+        with mock.patch.dict(ENV, GIT_TRACE2=str(trace)):
+            act()
+        lines = trace.read_text().splitlines() if trace.exists() else []
+        return [line for line in lines if "child_start" in line and "maintenance" in line]
+
+    def test_no_commit_starts_gits_background_work(self):
+        tmp = Path(self._tmp.name).resolve()
+
+        def commit_in(where, name):
+            (where / name).write_text(name + "\n")
+            git(where, "add", "--", name)
+            git(where, "commit", "-q", "-m", name)
+
+        def bare():
+            where = tmp / "bare"
+            where.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(where)], check=True, env=ENV)
+            commit_in(where, "bare.txt")
+
+        def clone():
+            where = tmp / "clone"
+            git(tmp, "clone", "-q", "file://" + str(self.repo), str(where))
+            commit_in(where, "clone.txt")
+
+        def first():
+            self.assertEqual(self.run_gates().returncode, 0)
+            self.commit_all()
+
+        kinds = (("GatesBase", first),
+                 ("second_repository", lambda: second_repository(
+                     self, self.repo, lambda second: (second / "x.txt").write_text("x\n"))),
+                 ("bare git init", bare),
+                 ("clone", clone))
+        for kind, act in kinds:
+            with self.subTest(kind):
+                self.assertEqual(self.maintenance_starts(kind, act), [])
 
 
 if __name__ == "__main__":
