@@ -483,6 +483,50 @@ def test_r12_f3_checks_1_and_2_read_a_hosted_agent_by_one_rule():
     assert gatesconfirm.hosted(["zsh", "/opt/x/agy"]) is None
 
 
+# ---- R13: a `login` session leader passes only where `login`'s own parent passes ---------------
+
+def _login_under(chain: list, uid: dict | None = None):
+    """A session led by `login` (pid 200) on the device, under the processes of `chain` (the
+    first under process 1), its shell `-zsh` under it."""
+    procs, ppid = [], 1
+    for i, name in enumerate(chain):
+        procs.append((10 + i, ppid, "??", name))
+        ppid = 10 + i
+    procs += [(200, ppid, DEV, "login"), (201, 200, DEV, "-zsh")]
+    return fake_host(procs=procs, sid=200, uid=uid)
+
+
+@pytest.mark.parametrize("chain,exe", [
+    ([], None), (["python3"], None), (["/usr/bin/python3"], None), (["node"], None),
+    (["script"], None), (["/usr/bin/script"], None), (["agy"], None), (["claude"], None),
+    (["zsh"], {10: "/Users/tester/.local/share/claude/versions/2.1.9"}),
+    (["Terminal", "python3"], None), (["Terminal", "agy"], None)])
+def test_r13_a_login_leader_whose_parent_is_process_1_an_interpreter_or_an_agent_refuses(
+        lw, chain, exe):
+    """The owner's words: never `PID 1` or an interpreter/agent; refused before any code."""
+    host = _login_under(chain)
+    if exe:
+        host = fake_host(procs=host["procs"](), sid=200, exe=exe)
+    _refused(lw, host)
+
+
+def test_r13_process_1_never_passes_whatever_its_executable(lw):
+    procs = [(1, 0, "??", "Terminal"), (200, 1, DEV, "login"), (201, 200, DEV, "-zsh")]
+    _refused(lw, fake_host(procs=procs, sid=200))
+
+
+@pytest.mark.parametrize("chain,uid", [
+    (["Terminal"], None), (["/Applications/iTerm.app/Contents/MacOS/iTerm2"], None),
+    (["/Applications/iTerm.app/Contents/MacOS/iTerm2", "iTermServer-3.7.10"], None),
+    (["ghostty"], None), (["/Applications/WezTerm.app/Contents/MacOS/wezterm-gui"], None),
+    (["sshd"], None), (["sshd", "sshd-session"], None),
+    (["sshd", "sshd-session", "sshd-session"], {12: 501})])
+def test_r13_a_login_leader_under_a_terminal_application_or_sshd_passes(lw, chain, uid):
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=_login_under(chain, uid))
+    assert rc == 0 and tty.asked == 1, (chain, err)
+
+
 def test_r1_the_three_checks_run_in_order_and_each_refusal_prints_no_code(lw):
     order = []
     host = fake_host()
