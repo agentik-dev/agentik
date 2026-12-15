@@ -25,7 +25,8 @@ skipped, a leading `./` dropped, a line that starts with `/` or `~` or holds a `
 nothing, no basename matching, `*`, `?` and brackets within one part, a part that is exactly
 `**` spans any number of parts (zero included), case folded. A pattern, or a path the document
 would hold, carrying `"`, `\\` or a control character raises `SettingsError` (fail closed), and
-so does a gated path holding `*`, `?` or `[`, which the sandbox would read as a glob.
+so does a gated path or the state folder holding `*`, `?` or `[`, which the sandbox would read
+as a glob.
 
 Standard library only; Python 3.9.
 """
@@ -185,6 +186,8 @@ def compile(worktree, *, patterns, files, state_dir, remotes=("origin",)):
     """The worker's settings document and push block; see the module's text."""
     root = _real(worktree, "worktree")
     state = _real(state_dir, "state_dir")
+    if _is_glob(state):
+        raise SettingsError("state_dir %r would read as a glob in the settings" % state)
     active = _active(patterns)
     gated = {LIST_REL}
     for f in files:
