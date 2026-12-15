@@ -51,6 +51,9 @@ VERBS = (
     ("describe", "Print what the tool is, what it needs and what it reads, as JSON."),
     ("doctor", "Check the tool and what it needs."),
     ("config", "Explain, resolve, gate or validate the layered configuration."),
+    ("render", "Render a file for a reader through the narrator, then measure it."),
+    ("check", "Run the style gate over the project's gated files."),
+    ("measure", "Measure documents against the style corpus."),
 )
 
 # respeak-config.py's layer kinds, by the contract's names. `invocation` is no layer of a read.

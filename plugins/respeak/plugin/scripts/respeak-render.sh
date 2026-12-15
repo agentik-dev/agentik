@@ -189,8 +189,11 @@ PY
 
 # --- 1b. resolved configuration for the output path (layered; --mode on top) ---
 RESOLVED="$TMPDIR_R/resolved-config.yaml"
+# $RESPEAK_PACKS (agentik-respeak render --packs) replaces style.packs for the agent and the measure.
+packs_set=()
+[ -n "${RESPEAK_PACKS:-}" ] && packs_set=(--set "style.packs=[${RESPEAK_PACKS}]")
 if ! CLAUDE_PLUGIN_ROOT="$PLUGIN_ROOT" "$RESPEAK_PY" "$SCRIPT_DIR/respeak-config.py" resolve \
-      --for "$OUT" --mode "$MODE" --format yaml > "$RESOLVED" 2> "$TMPDIR_R/resolve.err"; then
+      --for "$OUT" --mode "$MODE" ${packs_set[@]+"${packs_set[@]}"} --format yaml > "$RESOLVED" 2> "$TMPDIR_R/resolve.err"; then
   echo "respeak-render: could not resolve the layered config for $OUT; rendering with the agent's own file reads" >&2
   cat "$TMPDIR_R/resolve.err" >&2
   RESOLVED=""

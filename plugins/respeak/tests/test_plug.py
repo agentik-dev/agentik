@@ -173,7 +173,7 @@ class Describe(Case):
         self.assertIn({"name": "PyYAML", "kind": "package", "optional": False},
                       [{k: n[k] for k in ("name", "kind", "optional")} for n in obj["needs"]])
         self.assertIn(("claude", "program", True), [(n["name"], n["kind"], n["optional"]) for n in obj["needs"]])
-        self.assertEqual([v["name"] for v in obj["verbs"]], ["describe", "doctor", "config"])
+        self.assertEqual([v["name"] for v in obj["verbs"]], ["describe", "doctor", "config", "render", "check", "measure"])
         self.assertFalse(any(v["top"] for v in obj["verbs"]))
         self.assertEqual(obj["reads"], [
             {"kind": "config", "name": "settings", "argv": ["describe", "config", "--json"]},
