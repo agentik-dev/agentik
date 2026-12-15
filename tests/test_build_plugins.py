@@ -345,6 +345,18 @@ class VendorRetiredTest(unittest.TestCase):
                      if call.search(line)]
         self.assertEqual(hits, [])
 
+    def test_the_runner_package_names_the_bundle_and_the_check_not_the_retired_script(self):
+        # Review 1's N9 (R18): the package's docstring, and each bundle's copy of it.
+        for p in ("packages/agentik_runner/agentik_runner/__init__.py",
+                  "plugins/session/plugin/lib/_vendor/agentik_runner/__init__.py",
+                  "plugins/relay/plugin/lib/_vendor/agentik_runner/__init__.py"):
+            doc = (ROOT / p).read_text().split('"""')[1]
+            with self.subTest(path=p):
+                for old in ("scripts/vendor", "PIN", "plugin/lib/agentik_runner/"):
+                    self.assertNotIn(old, doc)
+                for new in ("plugin/lib/_vendor/agentik_runner/", "build-plugins --check"):
+                    self.assertIn(new, " ".join(doc.split()))
+
 
 if __name__ == "__main__":
     unittest.main()
