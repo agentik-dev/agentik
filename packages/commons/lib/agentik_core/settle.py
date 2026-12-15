@@ -7,8 +7,9 @@ hq ADR 136 and design/57 section 7.2 Step 2: the files `main..<branch>` changes 
 against patterns(refs/heads/main's lists) and patterns(<branch>'s lists), every
 `.claude/edit-gates` at any depth, after an in-tree realpath through each tree's symbolic links
 and with case folding as APFS applies it; the branch is refused where it changes a matching file,
-drops a pattern of main, holds two names equal after folding, a nested `.git`, a symbolic link at
-or above a gated path or out of the repository, a gitlink, or an attribute that changes what a
+drops a pattern of main, holds two names equal after folding, one path twice in a tree (git
+fsck's duplicateEntries), a nested `.git`, a symbolic link at or above a gated path or out of the
+repository, a gitlink, or an attribute that changes what a
 file holds, how a review's diff shows it or how a merge writes it. A changed build recipe
 (design/57 section 5.1 item 3) is reported in Verdict.build_triggers and one
 `settle: build-trigger: <path>` line each; it refuses nothing.
@@ -287,6 +288,7 @@ class Settle:
         self._blobs = {}
         self._folded = {}
         self._trees = {}
+        self.duplicates = {}  # tree-ish -> the paths its tree lists twice (R1, second row)
         self.range = []       # every commit of the range, newest first
         self.empty = None
         self.stats = {}
@@ -323,15 +325,28 @@ class Settle:
             return False
 
     def tree(self, commit):
-        """path -> (mode, oid) for every non-tree entry of the commit's tree."""
-        out = self.git("ls-tree", "-r", "-z", "--full-tree", commit, listing=True)
-        entries = {}
+        """path -> (mode, oid) for every non-tree entry of the commit's tree. R1 (second row):
+        the listing holds the tree entries too (-t), and every path it lists more than once, or
+        that is a file, link or gitlink entry and also a folder of another entry, is kept in
+        self.duplicates[commit]: git's own duplicateEntries, which no checkout or merge checks."""
+        out = self.git("ls-tree", "-r", "-t", "-z", "--full-tree", commit, listing=True)
+        entries, seen, dups = {}, set(), set()
         for rec in out.split(b"\0"):
             if not rec:
                 continue
-            meta, _, path = rec.partition(b"\t")
+            meta, _, raw = rec.partition(b"\t")
             mode, _typ, oid = meta.split(b" ")
-            entries[_decode(path)] = (mode.decode(), oid.decode())
+            path = _decode(raw)
+            if path in seen:
+                dups.add(path)
+            seen.add(path)
+            if mode.decode() != TREE:
+                entries[path] = (mode.decode(), oid.decode())
+        for path in entries:
+            parts = path.split("/")
+            dups.update(p for p in ("/".join(parts[:k]) for k in range(1, len(parts)))
+                        if p in entries)
+        self.duplicates[commit] = sorted(dups)
         return entries
 
     def tree_of(self, commit):
@@ -651,6 +666,8 @@ class Settle:
         refused = set()
         for commit in [self.tip] + [c for c in self.range if c != self.tip]:
             t = self.tree_of(commit)
+            self.screen_duplicates(commit, "the branch's tree" if commit == self.tip
+                                   else "commit %s" % commit[:12])
             for path, (mode, oid) in sorted(t.items()):
                 if mode != SYMLINK or path in refused:
                     continue
@@ -661,6 +678,14 @@ class Settle:
                 self.screen_link(path, oid, t, known_f, patterns)
                 if len(self.refusals) > before:
                     refused.add(path)
+
+    def screen_duplicates(self, commit, where):
+        """R1 (second row): a tree that holds one path twice is refused before any link is
+        judged in it: which of the two entries a checkout or a lookup keeps is not git's to
+        promise, so a link's kind there cannot be read."""
+        for path in self.duplicates.get(commit, ()):
+            self.refuse("duplicate", path, "%s lists it twice, or as a file and a folder "
+                        "(git fsck's duplicateEntries)" % where)
 
     def screen_link(self, path, oid, t, known_f, patterns):
         if structural(path) or gated_by(path, patterns):
