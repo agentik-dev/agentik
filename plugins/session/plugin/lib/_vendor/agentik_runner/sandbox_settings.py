@@ -25,8 +25,9 @@ skipped, a leading `./` dropped, a line that starts with `/` or `~` or holds a `
 nothing, no basename matching, `*`, `?` and brackets within one part, a part that is exactly
 `**` spans any number of parts (zero included), case folded. A pattern, or a path the document
 would hold, carrying `"`, `\\` or a control character raises `SettingsError` (fail closed), and
-so does a gated path or the state folder holding `*`, `?` or `[`, which the sandbox would read
-as a glob.
+so does a gated path, the worktree root or the state folder holding `*`, `?` or `[`, which the
+sandbox would read as a glob. Each path the document carries is checked as given and on its
+real path, in `_real`, so a link cannot carry one of them in.
 
 Standard library only; Python 3.9.
 """
@@ -139,11 +140,22 @@ def _is_feature(rel):
     return len(parts) >= 2 and parts[-2] == "features" and fnmatch.fnmatchcase(parts[-1], "*.feature")
 
 
-def _real(path, what):
+def _refuse(path, what):
+    """A path that holds a character the settings cannot carry, or a glob one, fails closed."""
     _check(path, what)
+    if _is_glob(path):
+        raise SettingsError("%s %r would read as a glob in the settings" % (what, path))
+
+
+def _real(path, what):
+    """The real path of an absolute path; the path as given and its real path each pass
+    `_refuse`, so a refusal names the path that holds the character."""
+    _refuse(path, what)
     if not os.path.isabs(path):
         raise SettingsError("%s %r is not an absolute path" % (what, path))
-    return os.path.realpath(path)
+    real = os.path.realpath(path)
+    _refuse(real, what)
+    return real
 
 
 def _place(doc, path, value):
@@ -169,16 +181,12 @@ def _deny_paths(root, rels):
     """Each gated path as its node (the folder above resolved) and, for a link, its target."""
     out = set()
     for rel in rels:
-        _check(rel, "path")
-        if _is_glob(rel):
-            raise SettingsError("path %r would read as a glob in the settings" % rel)
-        joined = root + "/" + rel
-        head, tail = os.path.split(joined)
-        for p in (os.path.join(os.path.realpath(head), tail), os.path.realpath(joined)):
-            _check(p, "path")
-            if _is_glob(p):
-                raise SettingsError("path %r would read as a glob in the settings" % p)
-            out.add(p)
+        _refuse(rel, "path")
+        head, tail = os.path.split(root + "/" + rel)
+        # The folder above resolved, then the path's own target: both through `_real`; the
+        # node joins two checked strings, so it needs no check of its own.
+        out.add(os.path.join(_real(head, "path"), tail))
+        out.add(_real(root + "/" + rel, "path"))
     return out
 
 
@@ -186,8 +194,6 @@ def compile(worktree, *, patterns, files, state_dir, remotes=("origin",)):
     """The worker's settings document and push block; see the module's text."""
     root = _real(worktree, "worktree")
     state = _real(state_dir, "state_dir")
-    if _is_glob(state):
-        raise SettingsError("state_dir %r would read as a glob in the settings" % state)
     active = _active(patterns)
     gated = {LIST_REL}
     for f in files:
