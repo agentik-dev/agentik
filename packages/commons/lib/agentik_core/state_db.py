@@ -533,3 +533,238 @@ def due_artifacts(conn, now: float) -> list:
     return [r[0] for r in conn.execute(
         "SELECT path FROM review_artifacts WHERE keep_until IS NOT NULL AND keep_until <= ? "
         "ORDER BY id", (iso(now),))]
+
+
+# ---- R6: the snapshot in git, and the records importer -----------------------------------------
+
+def _rows(conn, sql: str) -> list:
+    cur = conn.execute(sql)
+    names = [d[0] for d in cur.description]
+    return [dict(zip(names, r)) for r in cur.fetchall()]
+
+
+def export_snapshot(conn, product_repo) -> str:
+    """Write the open work items and the parked S3 findings to
+    `<product_repo>/state/snapshot-open.json` (format `agentik.snapshot/1`) by an atomic
+    replace; its path. The `state` folder is made inside an existing product repo alone."""
+    product_repo = os.fspath(product_repo)
+    if not os.path.isdir(product_repo):
+        raise FileNotFoundError(product_repo)
+    items = _rows(conn, "SELECT * FROM work_items WHERE status = 'open' ORDER BY id")
+    for it in items:
+        it["owed"] = json.loads(it["owed"]) if it.get("owed") else []
+    findings = _rows(conn, "SELECT * FROM findings WHERE status = 'parked' AND level = 'S3' "
+                           "ORDER BY id")
+    body = {"schema": SNAPSHOT_SCHEMA, "work_items": items, "findings": findings}
+    path = os.path.join(product_repo, SNAPSHOT_FILE)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    data = json.dumps(body, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
+    _write_atomic(path, data.encode("utf-8"), 0o644)
+    return path
+
+
+ROW_TITLE = re.compile(r"^# Row (\S+?):?\s+(.*)$")
+DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+NICE_HEADER = ["id", "level", "area", "finding", "evidence", "from"]
+
+
+def split_cells(line: str) -> list:
+    """A table line's cells: `|` splits outside backticks unless escaped (the prototype's)."""
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith("\\|"):
+        s = s[:-1]
+    cells, cur, tick, i = [], [], False, 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s) and s[i + 1] == "|":
+            cur.append("|")
+            i += 2
+            continue
+        if c == "`":
+            tick = not tick
+        if c == "|" and not tick:
+            cells.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    cells.append("".join(cur).strip())
+    return cells
+
+
+def _is_rule(cells: list) -> bool:
+    return bool(cells) and all(re.fullmatch(r":?-{2,}:?", c) for c in cells)
+
+
+def _item_table(lines: list) -> dict | None:
+    """The first table as a dict when its header is `| item | value |`, else None."""
+    start = next((i for i, ln in enumerate(lines) if ln.lstrip().startswith("|")), None)
+    if start is None:
+        return None
+    head = [c.strip("`").strip().lower() for c in split_cells(lines[start])]
+    if head[:2] != ["item", "value"]:
+        return None
+    out = {}
+    for ln in lines[start + 1:]:
+        if not ln.lstrip().startswith("|"):
+            break
+        cells = split_cells(ln)
+        if _is_rule(cells) or len(cells) < 2:
+            continue
+        out.setdefault(cells[0].strip("`").strip().lower(), " | ".join(cells[1:]).strip())
+    return out
+
+
+def _status(done: str) -> tuple:
+    """(status, done date) from the `done` cell alone: empty is open."""
+    plain = done.replace("`", "").strip()
+    if not plain:
+        return "open", None
+    d = DATE.search(plain)
+    low = plain.lower()
+    kind = "withdrawn" if low.startswith("withdrawn") else (
+        "dropped" if low.startswith("dropped") else "closed")
+    return kind, d.group(1) if d else None
+
+
+def _parse_row(text: str, key: str) -> tuple:
+    """(record, None) or (None, why)."""
+    lines = text.splitlines()
+    first = next((ln for ln in lines if ln.strip()), "")
+    m = ROW_TITLE.match(first)
+    if not m:
+        return None, "row: title is not `# Row <key>: <title>`"
+    if m.group(1).rstrip(":") != key:
+        return None, "row: title names another row than its folder"
+    cells = _item_table(lines)
+    if cells is None:
+        return None, "row: no `| item | value |` table"
+    if "done" not in cells:
+        return None, "row: no done cell"
+    level_raw = cells.get("level", "").replace("`", "").strip()
+    status, done_date = _status(cells["done"])
+    owed, sec = [], None
+    for ln in lines:
+        if ln.startswith("## "):
+            sec = ln[3:].strip().lower()
+            continue
+        mm = re.match(r"^\s*- \[([ xX])\]\s*(.*)$", ln) if sec == "owed" else None
+        if mm:
+            owed.append({"done": mm.group(1) != " ", "text": mm.group(2).strip()})
+    return {"key": key, "title": m.group(2).strip(),
+            "level": level_raw if re.fullmatch(r"S[1-4]", level_raw) else None,
+            "level_raw": level_raw or None, "origin": cells.get("from"),
+            "base": cells.get("base"), "branch": cells.get("branch"),
+            "shape": cells.get("shape"), "ruling": cells.get("ruling"), "status": status,
+            "done_date": done_date, "done_raw": cells["done"] or None,
+            "owed": json.dumps(owed)}, None
+
+
+def _put_item(conn, repo: str, rec: dict, rel: str, digest: str, now: float) -> bool:
+    """Insert or refresh one work item; whether a row was added. An unchanged file is left."""
+    old = conn.execute("SELECT id, source_sha256 FROM work_items WHERE records_repo = ? "
+                       "AND key = ?", (repo, rec["key"])).fetchone()
+    if old and old[1] == digest:
+        return False
+    closed = None if rec["status"] == "open" else (rec["done_date"] or iso(now))
+    vals = (rec["title"], rec["level"], rec["level_raw"], rec["origin"], rec["base"],
+            rec["branch"], rec["shape"], rec["status"], rec["done_date"], rec["done_raw"],
+            rec["ruling"], rec["owed"], rel, digest, iso(now), closed)
+    if old:
+        conn.execute("UPDATE work_items SET title = ?, level = ?, level_raw = ?, origin = ?, "
+                     "base = ?, branch = ?, shape = ?, status = ?, done_date = ?, done_raw = ?, "
+                     "ruling = ?, owed = ?, source_path = ?, source_sha256 = ?, "
+                     "imported_at = ?, closed_at = ? WHERE id = ?", vals + (old[0],))
+        return False
+    conn.execute("INSERT INTO work_items (title, level, level_raw, origin, base, branch, shape, "
+                 "status, done_date, done_raw, ruling, owed, source_path, source_sha256, "
+                 "imported_at, closed_at, records_repo, key) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 vals + (repo, rec["key"]))
+    return True
+
+
+def _import_nice(conn, run_id: int, repo: str, root: str, now: float) -> int:
+    rel = "NICE_TO_HAVE.md"
+    path = os.path.join(root, rel)
+    if not os.path.isfile(path):
+        return 0
+    data = _read(path)
+    digest = _sha256(data)
+    added, seen, section, header = 0, set(), None, None
+    for i, ln in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+        if ln.startswith("## "):
+            section, header = ln[3:].strip(), None
+            continue
+        if not ln.lstrip().startswith("|"):
+            header = None if not ln.strip() else header
+            continue
+        cells = split_cells(ln)
+        if header is None:
+            header = [c.lower() for c in cells]
+            if header != NICE_HEADER:
+                _issue(conn, run_id, "nice: table header differs from the six columns",
+                       "%s:%d" % (rel, i))
+            continue
+        if header != NICE_HEADER or _is_rule(cells):
+            continue
+        where = "%s:%d" % (rel, i)
+        if len(cells) != 6:
+            _issue(conn, run_id, "nice: a row without six cells", where, str(len(cells)))
+            continue
+        fid, level, area, finding, evidence, origin = cells
+        if not re.fullmatch(r"n\d+", fid):
+            _issue(conn, run_id, "nice: id is not n<digits>", where, fid[:40])
+            continue
+        if level not in ("S1", "S2", "S3", "S4"):
+            _issue(conn, run_id, "nice: level is not S1 to S4", where, level[:40])
+            continue
+        if fid in seen:
+            _issue(conn, run_id, "nice: an id twice", where, fid)
+            continue
+        seen.add(fid)
+        new = conn.execute("SELECT 1 FROM findings WHERE records_repo = ? AND ext_id = ?",
+                           (repo, fid)).fetchone() is None
+        _park(conn, repo, fid, level, finding, now, area, section, evidence, origin, rel, i,
+              digest)
+        added += new
+    return added
+
+
+def import_hq(conn, root, now: float, *, records_repo: str | None = None) -> dict:
+    """Read `<root>/history/rows/*/row.md` into `work_items` and `<root>/NICE_TO_HAVE.md` into
+    parked `findings`, each with its path (relative to `root`) and SHA-256; the counts. Open
+    or closed comes from the `done` cell alone. A malformed record is an `import_issues` line;
+    a second run over unchanged files adds nothing. `records_repo` defaults to the root's
+    folder name."""
+    root = os.path.realpath(os.fspath(root))
+    repo = records_repo or os.path.basename(root)
+    counts = {"work_items_added": 0, "findings_added": 0, "rows_read": 0}
+    with _immediate(conn):
+        run_id = _run_start(conn, root, now)
+        rows = os.path.join(root, "history", "rows")
+        for key in sorted(os.listdir(rows)) if os.path.isdir(rows) else []:
+            if not os.path.isdir(os.path.join(rows, key)):
+                continue
+            rel = "history/rows/%s/row.md" % key
+            path = os.path.join(root, rel)
+            if not os.path.isfile(path):
+                _issue(conn, run_id, "row: no row.md", rel)
+                continue
+            data = _read(path)
+            counts["rows_read"] += 1
+            try:
+                rec, why = _parse_row(data.decode("utf-8"), key)
+            except UnicodeDecodeError:
+                rec, why = None, "row: not UTF-8"
+            if rec is None:
+                _issue(conn, run_id, why, rel)
+                continue
+            counts["work_items_added"] += _put_item(conn, repo, rec, rel, _sha256(data), now)
+        counts["findings_added"] = _import_nice(conn, run_id, repo, root, now)
+        counts["issues"] = conn.execute("SELECT count(*) FROM import_issues WHERE run_id = ?",
+                                        (run_id,)).fetchone()[0]
+        _run_end(conn, run_id, now, counts)
+    return counts

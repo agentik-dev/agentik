@@ -448,10 +448,9 @@ class TestImport(Base):
         self.assertEqual(f[0][1:6], ("S3", "One area", "parked", "NICE_TO_HAVE.md", 7))
         self.assertEqual(f[0][6], hashlib.sha256(NICE.encode()).hexdigest())
         self.assertEqual(f[2][7], "a second S3 finding, with `a|b`")
-        issues = c.execute("SELECT path FROM import_issues").fetchall()
-        paths = sorted(p for (p,) in issues)
-        self.assertEqual(paths, ["NICE_TO_HAVE.md:9", "NICE_TO_HAVE.md:16",
-                                 "history/rows/made-up-bad/row.md"])
+        issues = c.execute("SELECT path FROM import_issues ORDER BY id").fetchall()
+        self.assertEqual([p for (p,) in issues], ["history/rows/made-up-bad/row.md",
+                                                  "NICE_TO_HAVE.md:9", "NICE_TO_HAVE.md:16"])
 
     def test_r6_second_run_adds_nothing(self):
         c = self.open()
