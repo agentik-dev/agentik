@@ -374,6 +374,11 @@ def test_5_no_knob(box, monkeypatch):
 
 @pytest.fixture
 def lane(box, monkeypatch):
+    """A gated hand file that is no list. eg5 R9 (c): the lane's in-process CLI calls with
+    `--expect` never reach the real `/dev/tty`; a test that wants a terminal fakes one."""
+    from claude_session import gatesconfirm
+    from test_eg2_gates_write import _no_tty
+    monkeypatch.setattr(gatesconfirm, "open_tty", _no_tty)
     t = box.repo / "CLAUDE.md"
     t.write_text(f"# Repo\n\nA hand line.\n\n{BEGIN}\nrule one\n{END}\n")
     t.chmod(0o640)
@@ -478,6 +483,14 @@ def test_6_bad_json_writes_nothing(lane, capsys):
     code, _, err = _cli(capsys, "gates", "write", str(s), "--from", str(lane.draft),
                         "--expect", h)
     assert code != 0 and "JSON" in err and s.read_text() == "{}\n"
+
+
+def test_6_the_lane_never_opens_the_real_terminal(lane):
+    """eg5 R9 (c): the fixture's terminal is no terminal, so a confirmation the order of the
+    refusals let through would refuse, never show a code at the owner's terminal."""
+    from claude_session import gatesconfirm
+    with pytest.raises(OSError):
+        gatesconfirm.open_tty()
 
 
 def test_6_an_ungated_target_or_a_gated_draft_writes_nothing(lane, capsys):
