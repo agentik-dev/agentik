@@ -18,6 +18,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 LIB = str(ROOT / "lib")
@@ -157,6 +158,106 @@ class Postures(Tree):
         after = sorted((p, os.lstat(os.path.join(d, p)).st_mtime_ns)
                        for d, _ds, fs in os.walk(self.tmp) for p in fs)
         self.assertEqual(before, after)
+
+
+MANAGED = "schema: agentik.repo/1\nrole: managed\n"
+
+
+class TopCase(Tree):
+    """R9: the top's case is the disk's, so a link that stays inside reads its file
+    whatever case the caller typed (the cases of review 1's probe of B1)."""
+
+    def setUp(self):
+        super().setUp()
+        self.upper = os.path.join(self.tmp, "TOP")
+        if not os.path.isdir(self.upper):
+            self.skipTest("a case-sensitive disk: TOP names no folder")
+
+    def reads_managed(self, top):
+        rc = read(top)
+        self.assertEqual((rc.posture, rc.top, rc.path), ("managed", self.top, self.path()))
+
+    def test_relative_link_inside_top_named_in_another_case(self):
+        self.write(MANAGED, top=os.path.join(self.top, "store"), parts=("agentik", "config.yaml"))
+        os.symlink(os.path.join("..", "top", "store"), os.path.join(self.top, ".claude"))
+        self.reads_managed(self.upper)
+
+    def test_absolute_link_inside_top_named_in_another_case(self):
+        self.write(MANAGED, top=os.path.join(self.top, "store"), parts=("agentik", "config.yaml"))
+        os.symlink(os.path.join(self.top, "store"), os.path.join(self.top, ".claude"))
+        self.reads_managed(self.upper)
+
+    def test_plain_file_top_named_in_another_case_reads_the_disk_case(self):
+        self.write(MANAGED)
+        self.reads_managed(self.upper)
+
+    def test_link_text_in_another_case_stays_inside(self):
+        self.write(MANAGED, top=os.path.join(self.top, "store"), parts=("agentik", "config.yaml"))
+        os.symlink(os.path.join("..", "TOP", "store"), os.path.join(self.top, ".claude"))
+        self.reads_managed(self.top)
+
+    def test_main_prints_the_disk_case(self):
+        self.write(MANAGED)
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(main([self.upper]), 0)
+        self.assertEqual(json.loads(out.getvalue())["top"], self.top)
+
+
+class LinksOut(Tree):
+    """R10: each of `.claude`, `agentik` and `config.yaml` is tested in turn; one whose real
+    path leaves the top exits 2 naming that entry, and no folder outside it is listed."""
+
+    def setUp(self):
+        super().setUp()
+        self.outside = os.path.join(self.tmp, "outside")
+
+    def refused_naming(self, entry):
+        listed = []
+        listdir = os.listdir
+
+        def spy(p):
+            listed.append(os.path.realpath(p))
+            return listdir(p)
+
+        with mock.patch("os.listdir", spy), self.assertRaises(RepoConfigError) as cm:
+            read(self.top)
+        err = cm.exception
+        self.assertEqual((err.path, err.line), (self.path(), None))
+        self.assertTrue(err.reason.startswith(entry + " leaves the top"), err.reason)
+        inside = self.outside + os.sep
+        self.assertEqual([p for p in listed if p == self.outside or p.startswith(inside)], [])
+
+    def test_claude_link_out_with_no_file_there(self):
+        os.mkdir(self.outside)
+        os.symlink(self.outside, os.path.join(self.top, ".claude"))
+        self.refused_naming(".claude")
+
+    def test_claude_dangling_link_out(self):
+        os.symlink(os.path.join(self.tmp, "nowhere"), os.path.join(self.top, ".claude"))
+        self.refused_naming(".claude")
+
+    def test_claude_link_out_with_a_file_there_is_not_listed(self):
+        self.write(MANAGED, top=self.outside, parts=("agentik", "config.yaml"))
+        os.symlink(self.outside, os.path.join(self.top, ".claude"))
+        self.refused_naming(".claude")
+
+    def test_agentik_link_out_with_no_file_there(self):
+        os.mkdir(self.outside)
+        os.mkdir(os.path.join(self.top, ".claude"))
+        os.symlink(self.outside, os.path.join(self.top, ".claude", "agentik"))
+        self.refused_naming(".claude/agentik")
+
+    def test_agentik_link_out_with_a_file_there(self):
+        self.write(MANAGED, top=self.outside, parts=("config.yaml",))
+        os.mkdir(os.path.join(self.top, ".claude"))
+        os.symlink(self.outside, os.path.join(self.top, ".claude", "agentik"))
+        self.refused_naming(".claude/agentik")
+
+    def test_config_dangling_link_out_names_the_file(self):
+        os.makedirs(os.path.join(self.top, ".claude", "agentik"))
+        os.symlink(os.path.join(self.outside, "config.yaml"), self.path())
+        self.refused_naming(".claude/agentik/config.yaml")
 
 
 class FlowAndSyntax(Tree):
