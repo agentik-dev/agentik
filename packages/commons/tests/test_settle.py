@@ -638,6 +638,49 @@ class Links(Base):
         self.assertEqual(run_settle(r), [])
 
 
+class LinkKind(Base):
+    """R10: a tracked link's kind is read from git's mode, so a link to a file is that file and
+    no folder above a path a `**/` pattern gates; a link at a gated path is still refused."""
+
+    def repo_with_a_link_to_a_file(self):
+        files = dict(FILES, **{LIST: ROOT_LIST + "**/.gitattributes\n",
+                               "plugins/beta/run": "#!/bin/sh\n"})
+        r = Repo(self.id().rsplit(".", 1)[-1][5:60], files)
+        r.symlink("plugins/beta/scripts/record", "../run", msg="a link to a file on main")
+        return r
+
+    def test_main_to_main_with_a_link_to_a_file_under_a_starstar_list_is_accepted(self):
+        r = self.repo_with_a_link_to_a_file()
+        v = verdict(r, "main")
+        self.assertEqual((v.code, v.refusals), (settle.EXIT_OK, ()), v.error)
+
+    def test_a_branch_beside_a_link_to_a_file_under_a_starstar_list_is_accepted(self):
+        r = self.repo_with_a_link_to_a_file()
+        r.side()
+        r.change({"README.md": "fine\n"})
+        self.assertEqual(run_settle(r), [])
+        r.symlink("plugins/beta/alias.py", "code.py", msg="a second link to a file")
+        self.assertEqual(run_settle(r), [])
+
+    def test_a_branch_that_adds_a_link_at_a_gated_path_is_still_refused(self):
+        r = self.repo_with_a_link_to_a_file()
+        r.side()
+        r.symlink("plugins/beta/.gitattributes", "../../README.md")
+        self.assertIn("plugins/beta/.gitattributes", paths(run_settle(r), "symlink"))
+
+    def test_a_branch_that_points_the_link_at_a_gated_file_is_refused(self):
+        r = self.repo_with_a_link_to_a_file()
+        r.side()
+        r.symlink("plugins/beta/scripts/record", "../CLAUDE.md", msg="retarget")
+        self.assertIn("plugins/beta/scripts/record", paths(run_settle(r), "symlink"))
+
+    def test_a_link_to_a_folder_still_counts_as_a_folder_above(self):
+        r = self.repo_with_a_link_to_a_file()
+        r.side()
+        r.symlink("tools", "plugins/beta/scripts", msg="a link to a folder holding no gated path")
+        self.assertIn("tools", paths(run_settle(r), "symlink"))
+
+
 class Gitlinks(Base):
     def test_F4a_a_gitlink_on_a_plain_commit_exits_1_unread(self):
         r = self.repo()
@@ -874,6 +917,37 @@ class BuildTriggers(Base):
         for p in ("README.md", "makefile.md", "scripts", "a/scripts", "a/claude/x",
                   "a/gitignore", "x.git"):
             self.assertFalse(settle.build_trigger(p), p)
+
+
+class PathBytes(Base):
+    """R11: main() never fails on a path's bytes; a path that is not UTF-8 is printed as the
+    bytes git names it by."""
+
+    def run_cli_bytes(self, r):
+        out = subprocess.run([sys.executable, "-I", str(SETTLE), str(r.path), "side"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=r.env,
+                             cwd=str(r.path))
+        return out.returncode, out.stdout, out.stderr
+
+    def test_an_accepted_branch_with_a_non_utf8_path_exits_0(self):
+        r = self.repo()
+        r.side()
+        r.add_entry("100755", r.hash_blob(b"#!/bin/sh\n"), "scripts/caf\udce9.sh")
+        self.assertEqual(verdict(r).code, settle.EXIT_OK)
+        rc, out, err = self.run_cli_bytes(r)
+        self.assertEqual(rc, 0, err)
+        self.assertIn(b"settle: build-trigger: scripts/caf\xe9.sh\n", out)
+        self.assertIn(b"settle: accepted ", out)
+        self.assertNotIn(b"Traceback", err)
+
+    def test_a_refused_branch_with_a_non_utf8_path_names_it_and_exits_1(self):
+        r = self.repo()
+        r.side()
+        r.add_entry("100644", r.hash_blob(b"leaked\n"), "decisions/1caf\udce9.md")
+        rc, out, err = self.run_cli_bytes(r)
+        self.assertEqual(rc, 1, err)
+        self.assertIn(b"settle: refused: gated: decisions/1caf\xe9.md: ", out)
+        self.assertNotIn(b"Traceback", err)
 
 
 class Grammar(unittest.TestCase):
