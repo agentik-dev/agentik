@@ -85,11 +85,11 @@ class FreshestUsageTest(HarnessBase):
         # writer's account key, so a different one keeps the payload's five-hour figure too.
         self.write_band(self.band_entry(P=80.0, resets=FIVE_RESET, P7=60.0, week=WEEK_RESET + 2 * 86400))
         self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
-        # With no seven-day reset in the band, the five-hour reset alone decides.
+        # With no seven-day reset in the band, nothing ties it to this login (landing L3).
         entry = self.band_entry(P=80.0, resets=FIVE_RESET, P7=None)
         entry["week_resets"] = None
         self.write_band(entry)
-        self.assertIn("(5h 80% · wk 22%, 3h00m)", self.render())
+        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
 
     def test_stale_band_is_ignored(self):
         self.write_band(self.band_entry(at=NOW - 16 * 60))
@@ -153,8 +153,9 @@ class FreshestUsageTest(HarnessBase):
             (dict(resetsAt="9" * 400), "(5h 14% · wk 30%, 3h00m)"),
             (dict(resetsAt=float("inf")), "(5h 14% · wk 30%, 3h00m)"),
             (dict(resetsAt="9999-12-31T23:59:59-23:59"), "(5h 14% · wk 30%, 3h00m)"),
-            (dict(week_resets=huge), "(5h 40% · wk 22%, 3h00m)"),
-            (dict(week_resets="9" * 400), "(5h 40% · wk 22%, 3h00m)"),
+            # A seven-day reset that is no figure ties the entry to no login (landing L3).
+            (dict(week_resets=huge), "(5h 14% · wk 22%, 3h00m)"),
+            (dict(week_resets="9" * 400), "(5h 14% · wk 22%, 3h00m)"),
         ]
         for fields, want in cases:
             with self.subTest(fields=str(fields)[:40]):

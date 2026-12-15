@@ -8,7 +8,9 @@ import os
 import stat
 import threading
 
+from agentik_harness.statusline import render_statusline
 from tests.test_harness import HarnessBase
+from tests.test_hb1_banner_usage import FIVE_RESET, NOW, SID, WEEK_RESET, _iso
 
 
 class SyncWriteTest(HarnessBase):
@@ -93,3 +95,50 @@ class SyncWriteTest(HarnessBase):
             worker.join(10)
         self.assertEqual(got, ["wrote"])
         self.assertEqual(self.load(self.cset)["statusLine"]["refreshInterval"], 60)
+
+
+class BandLoginTest(HarnessBase):
+    """L3 (review B6): a band figure replaces the payload's only for this session's login, whose
+    identity is the seven-day reset (the writer's account key): both known and the same."""
+
+    def write_band(self, entry):
+        adir = os.path.join(self.state, "-".join(("claude", "code", "session")), "admission")
+        self.write(os.path.join(adir, "band.json"), json.dumps(entry))
+
+    def band_entry(self, P=80.0, resets=FIVE_RESET, P7=60.0, week=WEEK_RESET, at=NOW - 120):
+        return {"P": P, "resetsAt": _iso(resets), "until": _iso(resets), "bound": "five_hour",
+                "P7": P7, "week_resets": None if week is None else _iso(week),
+                "window": "five_hour", "at": _iso(at)}
+
+    def render(self, five=(14, FIVE_RESET), week=(22, WEEK_RESET)):
+        seven = {"used_percentage": week[0]}
+        if week[1] is not None:
+            seven["resets_at"] = week[1]
+        payload = {
+            "hook_event_name": "Status", "session_id": SID, "cwd": self.repo,
+            "model": {"id": "claude-opus-5-5", "display_name": "Opus"},
+            "rate_limits": {"five_hour": {"used_percentage": five[0], "resets_at": five[1]},
+                            "seven_day": seven},
+        }
+        return render_statusline(payload, color=False, now=NOW)
+
+    def test_mapped_login_without_a_week_reset_keeps_the_payload(self):
+        # Probe r12: sessions[sid] names A, and A's entry has no seven-day reset.
+        a = self.band_entry(P7=None, week=None)
+        self.write_band(dict(a, accounts={"a": a}, sessions={SID: "a"}))
+        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+
+    def test_band_without_a_week_reset_keeps_the_payload(self):
+        # Probe r13: no accounts map, and the band has no seven-day reset.
+        self.write_band(self.band_entry(P7=None, week=None))
+        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+
+    def test_payload_without_a_week_reset_keeps_its_figure(self):
+        # Probe r14: the payload's seven-day figure has no reset; the band is of another week.
+        self.write_band(self.band_entry(week=WEEK_RESET + 2 * 86400))
+        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render(week=(22, None)))
+
+    def test_the_same_login_still_replaces(self):
+        # Both seven-day resets known and the same: the larger band figure of one window wins.
+        self.write_band(self.band_entry())
+        self.assertIn("(5h 80% · wk 60%, 3h00m)", self.render())

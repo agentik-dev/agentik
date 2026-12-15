@@ -813,9 +813,10 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
     sband = _select_claude_account_band(aband, sid)
     if _band_is_own_and_fresh(aband, sband, sid, now):
         band_week = _band_week_epoch(sband)
-        # The seven-day reset is the writer's account key: a different one is another login
-        # (or another week), so neither window is replaced from this entry.
-        same_login = ep_7d is None or band_week is None or _same_reset(ep_7d, band_week)
+        # The seven-day reset is the writer's account key, the login's one identity both sides
+        # carry: a different one, or one missing on either side, may be another login (or
+        # another week), so neither window is replaced from this entry (row hb1 L3).
+        same_login = _same_reset(ep_7d, band_week)
         if same_login and sband.get("window") != "none":
             used_5h, ep_5h = _larger_in_same_window(
                 used_5h, ep_5h,
