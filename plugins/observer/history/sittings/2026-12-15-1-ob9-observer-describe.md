@@ -14,13 +14,14 @@
 - [x] R1 to R3 `describe` in `observer/cli.py`: `describe_answer`, `VERB_LINES` shared by help and the answer; 10 of 10 new tests and `tests.test_cli` green under 3.9
 - [x] R4 the wish list's table; `scripts/recordlint NICE_TO_HAVE.md`: at the pin `skip: no canonical header` over 21 bullets, now `held: 20 rows` (the recordlint row left), the longest row 397 characters
 - [x] R6 the README and its source alike (0.11.1, seven verbs with `inspect` and `describe`, the `doctor` sample, the vendored scripts' line, the status table), the sidecar rewritten by `shasum -a 256`; `scripts/doclint` prints nothing
-- [ ] gate: `make check` queued last
+- [x] `scripts/hygiene --require-private --commits main..HEAD` exits 0 (5 commits, 0 hits)
+- [ ] gate: `make check` queued last, after this commit; its id is in the round's record
 
 ## Handover
 - decide, owner: hq (consumer: the review): R6 asks the README to put `scripts/recordlint` in the gate, but R5, struck, leaves `make doclint` as it is, so the README says recordlint is run by hand
 
 ## Next act
-The gates: hygiene over `main..HEAD`, then `make check` queued once through the gate.
+The review of the branch, once the gate's `make check` reads.
 
 ## Choices
 - a row with no source in the list takes the date its line came in (`git blame`) as `from`
@@ -28,4 +29,4 @@ The gates: hygiene over `main..HEAD`, then `make check` queued once through the 
 - help's verb lines and the answer's summaries come from one tuple, so the two never differ
 
 ## Exit
-- open
+- every ruling built (R5 struck); the check queued after this commit
