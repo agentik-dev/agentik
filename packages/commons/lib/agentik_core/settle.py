@@ -286,6 +286,8 @@ class Settle:
         self.build_triggers = []
         self._blobs = {}
         self._folded = {}
+        self._trees = {}
+        self.held = {}        # (path, mode, oid) -> a commit of the range whose tree holds it
         self.empty = None
         self.stats = {}
 
@@ -331,6 +333,11 @@ class Settle:
             mode, _typ, oid = meta.split(b" ")
             entries[_decode(path)] = (mode.decode(), oid.decode())
         return entries
+
+    def tree_of(self, commit):
+        if commit not in self._trees:
+            self._trees[commit] = self.tree(commit)
+        return self._trees[commit]
 
     def blob(self, oid, mode):
         """A blob's bytes; never called for a gitlink."""
@@ -380,10 +387,14 @@ class Settle:
             for k in keys:
                 _s, dst, doid, _st = diffs[0][k]
                 changed.setdefault(k, set()).add((dst, doid))
+                self.held.setdefault((k, dst, doid), c)
         for k, (_s, dst, doid, _st) in self.raw_diff(mb, tip).items():
             changed.setdefault(k, set()).add((dst, doid))
+            self.held.setdefault((k, dst, doid), tip)
 
         main_t, tip_t = self.tree(main), self.tree(tip)
+        self._trees.update({main: main_t, tip: tip_t})
+        self.tip = tip
         self.stats = {"commits": len(commits), "changed": len(changed), "tip_paths": len(tip_t)}
         self.build_triggers = sorted(p for p in changed if build_trigger(p))
 
@@ -623,54 +634,66 @@ class Settle:
 
     # A symbolic link at a gated or structural path, above one, or pointing at one.
     def screen_links(self, main_t, tip_t, changed, patterns):
-        links = {p: oid for p, (m, oid) in tip_t.items() if m == SYMLINK}
-        for p, seen in changed.items():
-            for mode, oid in seen:
-                if mode == SYMLINK:
-                    links.setdefault(p, oid)
+        # R13: every (path, oid) link of the tip and of each commit of the range, each judged in
+        # the tree of a commit that holds that exact 120000 entry, so a path that is a link to a
+        # non-file in any commit keeps both checks whatever the tip holds there.
+        links = {(p, oid): self.tip for p, (m, oid) in tip_t.items() if m == SYMLINK}
+        for (p, mode, oid), commit in self.held.items():
+            if mode == SYMLINK:
+                links.setdefault((p, oid), commit)
         if not links:
             return
         known = set(main_t) | set(tip_t) | set(changed)
         known_f = {fold(k): k for k in known}
-        for path, oid in sorted(links.items()):
-            if structural(path) or gated_by(path, patterns):
-                self.refuse("symlink", path, "a 120000 entry at a gated or structural path")
+        refused = set()
+        for (path, oid), commit in sorted(links.items()):
+            if path in refused:
                 continue
-            pf = fold(path) + "/"
-            under = [orig for kf, orig in known_f.items() if kf.startswith(pf)
-                     and (structural(orig) or gated_by(orig, patterns))]
-            # R10: a link's kind is git's mode of what it resolves to. A link to a file is that
-            # file, never a folder a `**/` pattern can reach below; any other link may be one.
-            # R12: it resolves physically, so `sub/..` after a link `sub` is the link's parent.
-            kind, real = self.link_kind(path, tip_t)
-            to_file = kind == "file"
-            pat = None if to_file else pattern_below(path, patterns)
-            if under or pat:
-                self.refuse("symlink", path, "a 120000 entry at a folder above %s"
-                            % (under[0] if under else "the pattern %r" % pat))
-                continue
-            target = _decode(self.blob(oid, SYMLINK))
-            joined = self.physical_join(path, target, tip_t)
-            if joined is None or kind == "outside":
-                self.refuse("symlink-outside", path, "its target leaves the repository, so its "
-                            "real path cannot be screened")
-                continue
-            dest = [joined] + [s for s in self.realpaths(joined, tip_t)]
-            if real is not None and real not in dest:
-                dest.append(real)
-            for d in dest:
-                if d is None:
-                    self.refuse("symlink-outside", path, "its target leaves the repository")
-                    break
-                df = fold(d)
-                hit = (structural(d) or gated_by(d, patterns)
-                       or (not to_file and pattern_below(d, patterns))
-                       or any(kf.startswith(df + "/") and (structural(o) or gated_by(o, patterns))
-                              for kf, o in known_f.items()))
-                if d == "" or hit:
-                    self.refuse("symlink", path, "its target %s is gated or structural, or a "
-                                "folder above one" % (d or "the repository's top"))
-                    break
+            t = self.tree_of(commit)
+            before = len(self.refusals)
+            self.screen_link(path, oid, t, known_f, patterns)
+            if len(self.refusals) > before:
+                refused.add(path)
+
+    def screen_link(self, path, oid, t, known_f, patterns):
+        if structural(path) or gated_by(path, patterns):
+            self.refuse("symlink", path, "a 120000 entry at a gated or structural path")
+            return
+        pf = fold(path) + "/"
+        under = [orig for kf, orig in known_f.items() if kf.startswith(pf)
+                 and (structural(orig) or gated_by(orig, patterns))]
+        # R10: a link's kind is git's mode of what it resolves to. A link to a file is that
+        # file, never a folder a `**/` pattern can reach below; any other link may be one.
+        # R12: it resolves physically, so `sub/..` after a link `sub` is the link's parent.
+        kind, real = self.link_kind(path, t)
+        to_file = kind == "file"
+        pat = None if to_file else pattern_below(path, patterns)
+        if under or pat:
+            self.refuse("symlink", path, "a 120000 entry at a folder above %s"
+                        % (under[0] if under else "the pattern %r" % pat))
+            return
+        target = _decode(self.blob(oid, SYMLINK))
+        joined = self.physical_join(path, target, t)
+        if joined is None or kind == "outside":
+            self.refuse("symlink-outside", path, "its target leaves the repository, so its "
+                        "real path cannot be screened")
+            return
+        dest = [joined] + [s for s in self.realpaths(joined, t)]
+        if real is not None and real not in dest:
+            dest.append(real)
+        for d in dest:
+            if d is None:
+                self.refuse("symlink-outside", path, "its target leaves the repository")
+                break
+            df = fold(d)
+            hit = (structural(d) or gated_by(d, patterns)
+                   or (not to_file and pattern_below(d, patterns))
+                   or any(kf.startswith(df + "/") and (structural(o) or gated_by(o, patterns))
+                          for kf, o in known_f.items()))
+            if d == "" or hit:
+                self.refuse("symlink", path, "its target %s is gated or structural, or a "
+                            "folder above one" % (d or "the repository's top"))
+                break
 
     # Every .gitattributes at any depth in the tip and each commit, by its text and by git
     # check-attr on that commit's own tree.
