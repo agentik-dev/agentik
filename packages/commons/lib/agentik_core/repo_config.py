@@ -57,12 +57,55 @@ class RepoConfigError(ValueError):
 
 # --- R1: the file's lookup ----------------------------------------------------------------
 
+def disk_case(real: str) -> str:
+    """`real` (a resolved absolute path) spelled as the disk spells it: each component that
+    is not an exact entry of its parent's listing becomes the entry that names the same file
+    (equal `st_dev` and `st_ino`), so `.../TOP` on a case-blind disk reads `.../top`. A
+    component that cannot be listed or found is kept as written, and the rest with it."""
+    out = os.sep
+    rest = [c for c in real.split(os.sep) if c]
+    for i, name in enumerate(rest):
+        try:
+            names = os.listdir(out)
+            want = os.lstat(os.path.join(out, name))
+        except OSError:
+            return os.path.join(out, *rest[i:])
+        if name not in names:
+            fold = name.casefold()
+            for entry in sorted(names, key=lambda e: e.casefold() != fold):
+                try:
+                    if os.path.samestat(os.lstat(os.path.join(out, entry)), want):
+                        name = entry
+                        break
+                except OSError:
+                    continue
+        out = os.path.join(out, name)
+    return out
+
+
+def within(target: str, top: os.stat_result) -> bool:
+    """Whether the resolved path `target` is the top or under it, by the identity (device and
+    inode) of `target` or one of its ancestors, so a link's text in another case still counts."""
+    here = target
+    while True:
+        try:
+            if os.path.samestat(os.stat(here), top):
+                return True
+        except OSError:
+            pass
+        up = os.path.dirname(here)
+        if up == here:
+            return False
+        here = up
+
+
 def locate(top: str) -> Tuple[str, str, Optional[str]]:
     """(the top's real path, the file's path under it, its real path or None where absent).
 
-    Each of `.claude`, `agentik` and `config.yaml` must be an entry of its parent's listing
-    with that exact spelling; a file whose real path leaves the top's is refused."""
-    real = os.path.realpath(top)
+    The top's real path takes the disk's case. Each of `.claude`, `agentik` and
+    `config.yaml` must be an entry of its parent's listing with that exact spelling; a file
+    whose real path leaves the top's is refused."""
+    real = disk_case(os.path.realpath(top))
     path = os.path.join(real, *PARTS)
     here = real
     for name in PARTS:
@@ -76,8 +119,7 @@ def locate(top: str) -> Tuple[str, str, Optional[str]]:
             return real, path, None
         here = os.path.join(here, name)
     target = os.path.realpath(path)
-    inside = real if real.endswith(os.sep) else real + os.sep
-    if not target.startswith(inside):
+    if not within(target, os.stat(real)):
         raise RepoConfigError(path, None, f"its real path {target} leaves the top {real}")
     try:
         mode = os.stat(target).st_mode
