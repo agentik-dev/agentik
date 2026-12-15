@@ -642,3 +642,21 @@ def test_eg4_the_cap_is_the_readers_one_constant():
     assert gatesconfirm.LIST_CAP is ig.LIST_CAP
     from claude_session import mainlist  # noqa: F401 - main's copy is judged by ig.LIST_CAP
     assert "LIST_CAP" not in vars(mainlist)
+
+
+# ---- R21 (review 2 N1): a login record counts only where its process sits on the judged device --
+
+@pytest.mark.parametrize("tty_of_300", ["ttys001", "??", "-"])
+def test_r21_a_record_naming_the_device_whose_process_sits_elsewhere_does_not_count(lw, tty_of_300):
+    """The review's case: a record names ttys009, its process 300 is on ttys001 under Terminal;
+    the leader's own parent fails, so nothing else vouches for the device."""
+    procs = _leader("python3") + [(250, 1, "??", "Terminal"), (300, 250, tty_of_300, "login")]
+    _refused(lw, fake_host(procs=procs, sid=200, utmp=[("tester", DEV, 300)]))
+
+
+def test_r21_the_same_record_whose_process_sits_on_the_device_counts(lw):
+    procs = _leader("python3") + [(250, 1, "??", "Terminal"), (300, 250, f"/dev/{DEV}", "login")]
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty,
+                      host=fake_host(procs=procs, sid=200, utmp=[("tester", DEV, 300)]))
+    assert rc == 0 and tty.asked == 1, err

@@ -20,8 +20,8 @@ where a variable of an agent's families is set (`CLAUDE_*` less `CLAUDE_CONFIG_D
 ancestor is `claude`, `agy`, `antigravity` or `auggie`; (2) the open terminal's device
 (`os.ttyname`, or this process's row of the process table for `/dev/tty` itself) refused where
 a live agent process is attached to it (`ps -ax` with `tty` and `comm`); (3) the device shown to be a person's terminal session:
-a live `utmpx` `USER_PROCESS` entry of the user on it whose process's parent passes the leader
-rule (R11 D1), or a session leader whose parent is `login`, `sshd`, `sshd-session` or a terminal
+a live `utmpx` `USER_PROCESS` entry of the user on it whose process sits on that device (R21)
+and whose parent passes the leader rule (R11 D1), or a session leader whose parent is `login`, `sshd`, `sshd-session` or a terminal
 application, never `python`, `node`, `script`, an agent, `tmux`, `screen` or an editor's
 terminal panel (R11 D1: only the parents named pass).
 The lookups are `HOST`'s, each replaced by a test. eg5 R7: `gates write` asks for every gated
@@ -615,14 +615,16 @@ def _vouches(rows: dict, pid, host: dict, seen: frozenset = frozenset()) -> tupl
 
 def user_session(dev: str, table: list, utmp: list, sid, user, host=None) -> str | None:
     """eg5 R1 (3): None where `dev` belongs to a person's terminal session: a live
-    `USER_PROCESS` entry `(user, line, pid)` of `user` on it whose process's parent passes the
-    leader rule (R11 D1), or a session leader `sid` whose parent passes it (`_vouches`: `login`,
+    `USER_PROCESS` entry `(user, line, pid)` of `user` on it whose process sits on `dev` (R21)
+    and whose parent passes the leader rule (R11 D1), or a session leader `sid` whose parent passes it (`_vouches`: `login`,
     `sshd`, `sshd-session` or a terminal application, by the executable's path; never
     `python`, `node`, `script`, an agent, `tmux`, `screen` or an editor's terminal panel);
     else why not."""
     host = HOST if host is None else host
     rows = {pid: (ppid, cmd) for pid, ppid, _tty, cmd in table}
+    on = {pid: _dev(tty) for pid, _ppid, tty, _cmd in table}   # R21: each process's device
     if user and any(len(e) == 3 and e[0] == user and _dev(e[1]) == dev and e[2] in rows
+                    and on[e[2]] == dev
                     and _vouches(rows, rows[e[2]][0], host)[0] for e in utmp or ()):
         return None
     if sid not in rows:

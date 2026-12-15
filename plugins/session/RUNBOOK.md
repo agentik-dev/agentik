@@ -302,8 +302,9 @@ is attached to the terminal's device it refuses (named by its executable, by its
 and, for an interpreter, by the script it runs, as in `node .../agy`; one whose executable
 cannot be read refuses too); and where the device is not shown to be a person's terminal
 session it refuses: run the line in a terminal of your own. The device is a person's where a
-live `utmpx` login entry of the user on it has a process whose parent is an accepted parent,
-or where its session leader's parent is one (eg5 R11 D1, R12, R13). Each process is named by
+live `utmpx` login entry of the user on it has a process that sits on that device and whose
+parent is an accepted parent, or where its session leader's parent is one (eg5 R11 D1, R12,
+R13, R21). Each process is named by
 its executable's path as the kernel gives it (`proc_pidpath` on macOS, `/proc/<pid>/exe` on
 Linux), never by its `argv[0]`, which whoever starts it sets; where the platform gives no path
 (a permission error, a process that has ended) the check refuses. The accepted parents:
