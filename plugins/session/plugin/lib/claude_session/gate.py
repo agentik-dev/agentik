@@ -90,7 +90,9 @@ _SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")     # hooks._SID's pattern (a test
 WALL = 5400
 # p1b change 3: a --check job's default wall, from its own history: CHECK_WALL_FACTOR times the
 # median of its key's greens of its own command form, times 1 + the load per core at its start,
-# between CHECK_WALL_FLOOR and CHECK_WALL_CEILING; WALL where it has no estimate. The user layer's
+# between CHECK_WALL_FLOOR and CHECK_WALL_CEILING; where it has no estimate, the configured wall
+# but never below WALL, so a full check queued without --wall never gets less than WALL at any
+# length of history (row p1b-check-guards R8; --wall by hand still sets any wall). The user layer's
 # check_wall_factor, check_wall_floor and check_wall_ceiling replace the three, but the floor
 # never falls below WALL or the configured wall: a computed wall only ever raises a full check's
 # (row p1b-check-guards P9; a median of short checks once gave 1800 s), and a factor that makes
@@ -2697,8 +2699,8 @@ def check_wall(root, command, key: str, cfg: dict, load=None, cores=None) -> tup
     if not _check_form(command):
         return cfg.get("wall", WALL), "not a --check job: the configured wall"
     got = key_estimates(root, form=_check_form).get(key)
-    if got is None:
-        return cfg.get("wall", WALL), "no estimate: the configured wall"
+    if got is None:                      # R8: a configured wall below WALL never lowers a check
+        return max(WALL, cfg.get("wall", WALL)), "no estimate: the configured wall, at least WALL"
     factor = cfg.get("check_wall_factor", CHECK_WALL_FACTOR)
     floor = max(CHECK_WALL_FLOOR, cfg.get("check_wall_floor", CHECK_WALL_FLOOR),
                 cfg.get("wall", WALL))                    # P9: never below a full check's own

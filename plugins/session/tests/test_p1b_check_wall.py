@@ -276,3 +276,41 @@ def test_any_error_of_the_estimate_gives_a_full_checks_default(state, monkeypatc
         raise RuntimeError("an estimate that fails")
     monkeypatch.setattr(gate, "key_estimates", broken)
     assert cli._gate_wall(os.environ, state, job(repo), repo) == 5400
+
+
+# R8 (review 1's note 1): a full check queued without --wall never gets a wall below 5400 s, at
+# any length of history, none included; a gate.wall set below 5400 does not lower it.
+
+def test_a_configured_wall_below_5400_never_lowers_a_full_check(state):
+    """Probes 02 and 04: no history, and two greens, with a configured wall of 1800."""
+    low = {"wall": 1800}
+    assert gate.check_wall(state, job(), "none", low, 0.0, 16)[0] == 5400
+    greens(state, "two", 3120, 3120)
+    assert gate.check_wall(state, job(), "two", low, 0.0, 16)[0] == 5400
+    greens(state, "short", 60, 60, 60, at=210)     # mutant G1a: no constant 5400 in the floor
+    assert gate.check_wall(state, job(), "short", low, 0.0, 16)[0] == 5400
+    greens(state, "long", 3120, 3120, 3120, at=220)
+    assert gate.check_wall(state, job(), "long", low, 0.0, 16)[0] == 6240
+
+
+def test_a_configured_wall_above_5400_holds_with_or_without_history(state):
+    high = {"wall": 9000}
+    assert gate.check_wall(state, job(), "none", high, 0.0, 16)[0] == 9000
+    greens(state, "short", 60, 60, 60)
+    assert gate.check_wall(state, job(), "short", high, 0.0, 16)[0] == 9000
+
+
+def test_the_cli_default_for_a_check_is_never_below_5400(state, monkeypatch, tmp_path):
+    """Probe 50: gate.wall 1800 in the user layer, no history; a job that is no check keeps
+    the configured wall, as on main."""
+    monkeypatch.setattr(os, "cpu_count", lambda: 16)
+    (tmp_path / "repo").mkdir()
+    repo = str(tmp_path / "repo")
+    env = dict(os.environ, **user_gate(tmp_path, "  wall: 1800\n"))
+    assert cli._gate_wall(env, state, job(repo), repo) == 5400
+    assert cli._gate_wall(env) == 1800
+
+    def broken(*_a, **_k):
+        raise RuntimeError("an estimate that fails")
+    monkeypatch.setattr(gate, "key_estimates", broken)
+    assert cli._gate_wall(env, state, job(repo), repo) == 5400
