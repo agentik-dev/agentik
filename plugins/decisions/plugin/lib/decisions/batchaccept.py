@@ -228,6 +228,10 @@ def cmd_accept_batch(args, out, err):
     out.write("batch: sha256 %s\n" % previewed)
     if args.preview:
         return 0
+    if getattr(args, "_no_input", False):
+        # R10: as `reply` and `rows close` refuse, before a code is drawn or a lock taken
+        raise Refusal("accept: --no-input is set, so accept cannot ask for the code at the "
+                      "terminal; run it again without --no-input; nothing written")
     asked = authorizer()
     with contextlib.ExitStack() as stack:
         _lock_all(resolved, err, stack)
