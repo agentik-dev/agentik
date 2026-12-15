@@ -3,6 +3,10 @@
 
 Usage: local-marketplace PUBLISHED CODE OVERLAY OUT
 
+PUBLISHED is the repository's root `.claude-plugin/marketplace.json`, the suite's
+one marketplace file, with its nine plugins (row mr3-build R25); `make
+local-marketplace` passes it.
+
 CODE is the repo's top where it holds `components.tsv` (row mr2-commons): an
 entry whose name is a row's `name` then reads `file://CODE` with `path`
 `<prefix>/plugin`, the row's prefix; an entry no row names reads
@@ -13,8 +17,8 @@ as the object `{"source": "git-subdir", "url": ..., "path": "plugin"}` would
 be: the same url and path as above.
 
 Reads the published marketplace PUBLISHED (dropping any legacy `suite` entry
-if present), appends the entries of OVERLAY after the eight public
-tools' entries (session to spec), in the overlay's order, rewrites every url to
+if present), appends the entries of OVERLAY after the nine public
+tools' entries (session to respeak), in the overlay's order, rewrites every url to
 `file://CODE/agentik-<name>`, drops a `version` key from every entry, the
 overlay's included (plugin.json holds the one version), and writes the result
 to OUT. The overlay is the

@@ -61,7 +61,7 @@ surface-check:
 	@$(PYTHON) -I -c 'import json, pathlib, subprocess, sys, tempfile; sys.path.insert(0, "lib"); from agentik_term import term; vec = json.loads(pathlib.Path("tests/surface-vectors.json").read_text(encoding="utf-8")); rv = dict(vec["reading"]["input"]); w = rv.pop("width"); lines = term.format_reading(mode=term.Mode(surface=term.SURFACE_SCREEN, color=True, tier=term.ColorTrue), width=w, **rv); tf = tempfile.NamedTemporaryFile("w", suffix=".txt", encoding="utf-8", delete=False); tf.write("\n".join(lines) + "\n"); tf.close(); rc = subprocess.run([sys.executable, "-I", "scripts/screenlines", "check", "--corpus", "templates/screen.yaml", tf.name], check=False).returncode; pathlib.Path(tf.name).unlink(); raise SystemExit(rc)'
 	@$(PYTHON) -I -c 'import pathlib, sys; bad = [str(p) for p in [*pathlib.Path("lib/agentik_term").rglob("*.py"), pathlib.Path("tests/test_term.py"), pathlib.Path("tests/test_cli_style.py")] if "\u2014" in p.read_text(encoding="utf-8")]; sys.exit("em-dash found: " + ", ".join(bad) if bad else 0)'
 
-# The same marketplace with file:// urls, each tool's plugin in its component of
+# The root's marketplace, its nine plugins on file:// urls, each tool's plugin in its component of
 # $(AGENTIK_CODE), plus the entries of the owner's overlay, kept outside every
 # repo, for a plugin whose repo is not public (absent: none), written into
 # $(AGENTIK_MARKETPLACE_DIR) (agentik-r1 D1).
@@ -91,10 +91,10 @@ help:
 	@echo 'make lint               sh -n on the front door and sync, the feature runner parsed, the front door line bound, the README top'
 	@echo 'make hygiene            the hygiene scan of this repo'
 	@echo 'make recordlint         HANDOFF.md and NICE_TO_HAVE.md against their tables'
-	@echo 'make marketplace-check  the shape of .claude-plugin/marketplace.json'
+	@echo 'make marketplace-check  the shape of the root'"'"'s .claude-plugin/marketplace.json, the nine plugins'
 	@echo 'make voice              the base catalogue through the voice scanner, then its sidecar'
 	@echo 'make voice-check        the base catalogue against design/voice/checked.sha256 (in check)'
-	@echo 'make local-marketplace  the marketplace with file:// urls into AGENTIK_MARKETPLACE_DIR,'
-	@echo '                        plus the entries of AGENTIK_MARKETPLACE_OVERLAY when present'
+	@echo 'make local-marketplace  the root'"'"'s marketplace, its nine plugins on file:// urls, into'
+	@echo '                        AGENTIK_MARKETPLACE_DIR, plus the entries of AGENTIK_MARKETPLACE_OVERLAY when present'
 	@echo 'make install            the agentik front door (forward-only) and agentik-suite compatibility shim,'
 	@echo '                        under PREFIX (default ~/.local)'
