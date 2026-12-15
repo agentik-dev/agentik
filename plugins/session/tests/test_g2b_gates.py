@@ -408,13 +408,44 @@ def test_6_preview_leaves_the_bytes(lane, capsys):
     assert lane.target.read_bytes() == before
 
 
-def test_6_a_good_expect_writes_and_keeps_the_mode(lane, capsys):
+def _owners_terminal(monkeypatch, answer=None):
+    """eg5 R1, R7: the CLI run as from the owner's own terminal: no agent's variable or
+    ancestor, a faked `/dev/tty` that types `answer(code)`, a person's terminal session."""
+    from claude_session import gatesconfirm
+    from test_eg2_gates_write import FakeTty, fake_host
+    for k in list(os.environ):
+        if gatesconfirm.agent_variable({k: ""}):
+            monkeypatch.delenv(k)
+    tty = FakeTty() if answer is None else FakeTty(answer)
+    monkeypatch.setattr(gatesconfirm, "ancestor_names", lambda: ["zsh", "login"])
+    monkeypatch.setattr(gatesconfirm, "open_tty", tty)
+    monkeypatch.setattr(gatesconfirm, "HOST", fake_host())
+    return tty
+
+
+def test_6_a_good_expect_writes_on_the_owners_code_and_keeps_the_mode(lane, capsys,
+                                                                       monkeypatch):
+    """eg5 R7: a gated file that is no list is written only on the code typed at the owner's
+    terminal, never on the hash alone; the mode is kept as before."""
+    tty = _owners_terminal(monkeypatch)
     h = _hash(_cli(capsys, "gates", "write", "CLAUDE.md", "--from", str(lane.draft))[1])
     code, out, err = _cli(capsys, "gates", "write", "CLAUDE.md", "--from", str(lane.draft),
                           "--expect", h)
-    assert code == 0, err
+    assert code == 0 and tty.asked == 1, err
     assert lane.target.read_text() == lane.draft.read_text()
     assert stat.S_IMODE(lane.target.stat().st_mode) == 0o640
+
+
+def test_6_a_good_expect_alone_writes_nothing_on_a_gated_file_that_is_no_list(lane, capsys,
+                                                                              monkeypatch):
+    """eg5 R7: the hash alone, with no code typed back, writes nothing."""
+    before = lane.target.read_bytes()
+    tty = _owners_terminal(monkeypatch, answer=lambda c: b"\n")
+    h = _hash(_cli(capsys, "gates", "write", "CLAUDE.md", "--from", str(lane.draft))[1])
+    code, out, err = _cli(capsys, "gates", "write", "CLAUDE.md", "--from", str(lane.draft),
+                          "--expect", h)
+    assert code != 0 and tty.asked == 1 and "nothing written" in err, err
+    assert lane.target.read_bytes() == before
 
 
 def test_6_a_wrong_or_stale_expect_writes_nothing(lane, capsys):
