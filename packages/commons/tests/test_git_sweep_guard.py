@@ -164,8 +164,10 @@ def build_line(size):
     return head + paths[: size - len(head) - len(tail)] + tail
 
 
-# The review's dense-punctuation shapes (B6) and two more: quoted words and redirections.
-DENSE_UNITS = ("a;", "a|", "a|b>c ", "'a' ", "a>b ", "(a)")
+# The review's dense-punctuation shapes (B6) and more: quoted words, redirections, parentheses
+# and one-letter words, each repeated alone and after `git add -v`, whose words are all read.
+DENSE_UNITS = ("a;", "a|", "a|b>c ", "'a' ", "a>b ", "(a)", "(", "a ", "-a ")
+DENSE_HEADS = ("", "git add -v ")
 
 
 def median_ms(line, calls=200):
@@ -229,7 +231,7 @@ class LimitsTest(unittest.TestCase):
                 names.add((node.module or "").split(".")[0])
             elif isinstance(node, ast.Name):
                 self.assertNotIn(node.id, {"open", "eval", "exec", "__import__"})
-        self.assertLessEqual(names, {"__future__", "shlex", "typing"})
+        self.assertLessEqual(names, {"__future__", "re", "shlex", "typing"})
 
     def test_the_docstring_states_the_limits(self):
         doc = " ".join((git_sweep_guard.__doc__ or "").split())
@@ -257,10 +259,11 @@ class SpeedTest(unittest.TestCase):
     def test_dense_lines_at_max_bytes_answer_under_5_ms(self):
         """R11 (B6): the cost follows the tokens, so the densest shapes set MAX_BYTES."""
         size = git_sweep_guard.MAX_BYTES
-        for unit in DENSE_UNITS:
-            line = unit * (size // len(unit))
-            with self.subTest(unit):
-                self.assertLess(median_ms(line), 5.0)
+        for head in DENSE_HEADS:
+            for unit in DENSE_UNITS:
+                line = head + unit * ((size - len(head)) // len(unit))
+                with self.subTest(head + unit):
+                    self.assertLess(median_ms(line), 5.0)
 
     def test_max_bytes_is_a_power_of_two_that_reads_2000_bytes(self):
         size = git_sweep_guard.MAX_BYTES
