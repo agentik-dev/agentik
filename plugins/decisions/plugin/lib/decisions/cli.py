@@ -860,8 +860,21 @@ def build_parser(term_obj=None):
                       help="a format-2 ledger's drafts accepted, all or none")
     accept.add_argument("numbers", nargs="+", type=batchaccept.accept_arg,
                         metavar="N | LEDGER:N[,N...]",
-                        help="a draft's number, or (dc2) a target: a ledger's file, a colon "
-                        "and its drafts' numbers")
+                        help="a draft's number; or the batch form, `accept LEDGER:N[,N...]... "
+                        "[--preview]`, each target a format-2 ledger's file, as --ledger takes "
+                        "it, a colon and its drafts' numbers, with no bare N, --ledger or "
+                        "--source, each ledger and each folder its lock is in named once. Every "
+                        "ledger's batch is printed in the order given, then `batch: sha256 "
+                        "<hex>`, SHA-256 over, target by target in the order given, each named "
+                        "draft in the order named and then the ledger's decisions/log.jsonl, "
+                        "each part a line `<draft|log> <real path> <bytes>` (`-` for an absent "
+                        "log) followed by its bytes. Without --preview, every lock is taken, "
+                        "every check and the digest run again, and the batch is written, all "
+                        "ledgers or none, only on a code shown at /dev/tty and typed back there; "
+                        "refused in an agent's session, or where the digest changed; each ADR's "
+                        "source names the terminal and the digest's first 12 characters; exit 2 "
+                        "on a refusal, nothing written, and on a write that fails after a first "
+                        "ledger, naming those written and not")
     accept.add_argument("--source", default=None, metavar="S",
                         help="who accepted, and where: the owner's answer to question N")
     accept.add_argument("--preview", action="store_true",
