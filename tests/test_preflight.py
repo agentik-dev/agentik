@@ -77,6 +77,30 @@ class TableTest(unittest.TestCase):
             self.assertIn('"${PYENV_ROOT:-$HOME/.pyenv}/versions/$v/bin/python3"', expr)
             self.assertTrue(expr.endswith(fallback), expr)
 
+    def test_the_caller_table_holds_every_makefile_that_takes_a_callers_interpreter(self):
+        """R13: a Makefile that takes PY or PYTHON from the caller's environment (`ifndef PY`,
+        `PYTHON ?=`, `ifeq ($(origin PYTHON),undefined)`) is in CALLER with that name. Session's
+        `PYTHON ?=` aside: its test runs ./.venv/bin/python by path, which its row checks; and
+        commons' lint runs its scripts by `#!/usr/bin/env python3`, so keeps python3 on PATH."""
+        top = AFFECTED.parent.parent
+        guards = {"PY": (r"ifndef PY$", r"PY \?= "),
+                  "PYTHON": (r"ifndef PYTHON$", r"PYTHON \?= ",
+                             r"ifeq \(\$\(origin PYTHON\),undefined\)$")}
+        found = {}
+        for name, prefix in ROWS.items():
+            text = (top / prefix / "Makefile").read_text()
+            for var, words in guards.items():
+                if any(re.search("^" + w, text, re.M) for w in words):
+                    found[name] = var
+        self.assertEqual(found.pop("session"), "PYTHON")
+        self.assertIn("./.venv/bin/python -m pytest",
+                      (top / "plugins/session/Makefile").read_text())
+        self.assertEqual(len(found), 8, found)
+        self.assertEqual(SCRIPT.CALLER, found)
+        self.assertIn("#!/usr/bin/env python3",
+                      (top / "packages/commons/scripts/readme-top").read_text().splitlines()[0])
+        self.assertIn("python3", [n for n, _when, _fix in SCRIPT.NEEDS["commons"]])
+
     def test_each_makefile_that_resolves_python3_through_pyenv_is_in_the_table(self):
         """The resolved interpreter (row p1b-check-guards R2): every component whose Makefile
         takes `pyenv which python3` is listed, with the very expression its Makefile runs."""
@@ -314,6 +338,54 @@ class FunctionTest(Base):
         self.assertIn("preflight: commons runs python3 ", faults[0])
         self.assertIn("exits 127", faults[0])
         self.assertEqual(self.faults("session"), [])
+
+    # R13: the review's probes 11 and 11b; a caller's PY or PYTHON wins in the Makefile
+
+    def test_a_callers_interpreter_that_runs_is_checked_in_place_of_the_expressions(self):
+        """Probe 11: python3 on PATH is a shim whose version is gone, and the caller's PY or
+        PYTHON names one that runs; site and respeak are new in this slice, spec and decisions
+        older (decisions with a pin absent from pyenv). Relay's `PY :=` takes no caller's."""
+        good = _exe(self.tmp / "good/python3", PY3)
+        _exe(self.bin / "python3", GONE)
+        (self.pyenv / "versions/3.12.7/bin").mkdir(parents=True)
+        self.folders("decisions")
+        (self.root / "plugins/decisions/.python-version").write_text("agentik-decisions\n")
+        for name, var in (("site", "PY"), ("respeak", "PYTHON"), ("spec", "PY"),
+                          ("decisions", "PY")):
+            self.folders(name)
+            self.assertTrue(self.faults(name), name)   # the expression's, as before
+            self.assertEqual(self.faults(name, environ={var: str(good)}), [], name)
+        self.folders("relay")
+        self.assertTrue(self.faults("relay", environ={"PY": str(good)}))
+
+    def test_a_callers_interpreter_is_run_once_and_one_that_does_not_run_is_a_fault(self):
+        """Commons (new in this slice) and spec: the caller's PYTHON or PY is run once, and its
+        failure is named with the variable; commons still runs its python3 on PATH."""
+        log = self.tmp / "ran.log"
+        mine = _exe(self.tmp / "mine/python3", 'echo "$0" >> %s\nexit 0' % log)
+        names = (("commons", "PYTHON"), ("spec", "PY"))
+        self.folders(*(n for n, _v in names))
+        for name, var in names:
+            self.assertEqual(self.faults(name, environ={var: str(mine)}), [], name)
+        self.assertEqual(log.read_text().splitlines(), [str(mine)] * 2)
+        _exe(mine, GONE)
+        for name, var in names:
+            faults = self.faults(name, environ={var: str(mine)})
+            self.assertEqual(len(faults), 1, faults)
+            self.assertIn("preflight: %s runs %s=%s, which exits 127" % (name, var, mine),
+                          faults[0])
+            self.assertIn("fix: unset %s" % var, faults[0])
+
+    def test_a_callers_name_is_looked_up_on_path_and_an_empty_one_is_the_default(self):
+        self.folders("site")
+        _exe(self.bin / "python3.12", PY3)
+        _exe(self.bin / "python3", GONE)
+        self.assertEqual(self.faults("site", environ={"PY": "python3.12"}), [])
+        faults = self.faults("site", environ={"PY": "python9"})
+        self.assertEqual(len(faults), 1, faults)
+        self.assertIn("PY=python9", faults[0])
+        self.assertIn("not found", faults[0])
+        self.assertIn("not installed", " ".join(self.faults("site", environ={"PY": ""})))
 
     def test_site_and_respeak_pinned_interpreters_that_do_not_run_are_faults(self):
         """Probe 05: the pinned pyenv python3 is there, executable, and exits 127."""
