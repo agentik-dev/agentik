@@ -1,6 +1,8 @@
 """`review [PATH...] [--json] [--out DIR] [--dry-run] [--yes]`: a proposed rewrite a person asks
 for (packet c3-review R1 to R8; ADR 1.1, 1.5 and 1.6). A format-2 ledger is reviewed by
 `ledger.py` (packet c4-ledger-review), through this module's scope, harness run and reply reading.
+The top's SPEC.md, named as a file PATH, is the kind `spec`, reviewed by statement id with the
+rubric `rubrics/spec.md`; its proposals are the spec tool's to make (cn1-consult-inprocess-m2 R4).
 
 Each file of the four kinds review reads gets one prompt: its rubric (a file under `rubrics/`,
 read at run time), the file's path and kind, `check`'s rows for it, and its text whole. The
@@ -32,11 +34,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RUBRICS = os.path.join(HERE, "rubrics")
 # the kinds review reads, each with its rubric's file (R1, R3)
 RUBRIC_OF = {"claude-md": "claude-md.md", "agents-md": "claude-md.md", "skill": "skill.md",
-             "agent": "agent.md", "ledger": "ledger.md"}
+             "agent": "agent.md", "ledger": "ledger.md", "spec": "spec.md"}
 # the four kinds of file c3 reads; a format-2 ledger is the kind LEDGER (c4 R1)
 # and a ledger of another format is left out naming the ledger tool's MIGRATE
 KINDS = ("claude-md", "agents-md", "skill", "agent")
 LEDGER = "ledger"
+# the spec store's rendered file at the top, the kind SPEC when named as a file PATH
+# (cn1-consult-inprocess-m2 R4, n48); review starts no spec tool for it (NOT_RUN)
+SPEC = "spec"
 MIGRATE = "%s migrate --plan" % table.LEDGER_TOOL.replace("-", " ", 1)
 # the format review gives a ledger marked 2 with no records' folder beside it (N2 of review 1)
 NO_FOLDER = "2 with no %s/ folder" % table.LEDGER_FOLDER
@@ -459,6 +464,8 @@ def targets(paths, env, left=None):
             kind = discover.kind_of(rel, store=discover.holds_store(top))
             if kind == "ledger":
                 kind = ledger_target(top, rel, path)
+            elif kind == SPEC and rel == table.SPEC_FILE:
+                pass
             elif kind not in KINDS:
                 raise Usage("usage.review_kind", {"path": path, "kind": kind or "none"})
             items = [(top, rel, kind)]
