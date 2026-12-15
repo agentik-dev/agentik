@@ -1,0 +1,118 @@
+"""agentik_core.spools: heartbeat files and worker spool folders (hq ADRs 138, 147).
+
+One process, no thread, temp folders only. The heartbeat's 1 ms budget is printed as the median
+of 1,000 writes, never asserted. Python 3.9 floor.
+"""
+import ast
+import json
+import os
+import stat
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "lib") not in sys.path:
+    sys.path.insert(0, str(ROOT / "lib"))
+
+from agentik_core import spools  # noqa: E402
+
+PAYLOAD = {"session_id": "made-up-session", "agent_id": None, "event": "PreToolUse",
+           "tool": "Bash", "at": 1765620000.125, "pid": 4242, "cwd": "/made/up/path",
+           "run_id": None}
+KEYS = ["schema", "session_id", "agent_id", "event", "tool", "at", "pid", "cwd", "run_id"]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name).resolve()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+
+class TestHeartbeat(Base):
+    def test_r7_the_heartbeat_object(self):
+        p = self.tmp / "hb.json"
+        spools.write_heartbeat(str(p), PAYLOAD)
+        got = json.loads(p.read_text())
+        self.assertEqual(list(got), KEYS)
+        self.assertEqual(got["schema"], "agentik.heartbeat/1")
+        self.assertEqual({k: got[k] for k in PAYLOAD}, PAYLOAD)
+        self.assertEqual(spools.read_heartbeat(str(p)), got)
+        self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+
+    def test_r7_missing_fields_are_null(self):
+        p = self.tmp / "hb.json"
+        spools.write_heartbeat(str(p), {"session_id": "s", "event": "Stop"})
+        got = spools.read_heartbeat(str(p))
+        self.assertEqual(list(got), KEYS)
+        self.assertIsNone(got["tool"])
+
+    def test_r7_read_returns_none_for_bad_or_absent(self):
+        self.assertIsNone(spools.read_heartbeat(str(self.tmp / "absent.json")))
+        bad = self.tmp / "bad.json"
+        bad.write_text("{half")
+        self.assertIsNone(spools.read_heartbeat(str(bad)))
+        other = self.tmp / "other.json"
+        other.write_text(json.dumps({"schema": "something/1"}))
+        self.assertIsNone(spools.read_heartbeat(str(other)))
+
+    def test_r7_a_thousand_writes(self):
+        """Each read between writes parses; no temp file is left; the median is printed."""
+        p = self.tmp / "hb.json"
+        took = []
+        for i in range(1000):
+            payload = dict(PAYLOAD, at=1765620000.0 + i)
+            t0 = time.perf_counter()
+            spools.write_heartbeat(str(p), payload)
+            took.append(time.perf_counter() - t0)
+            got = spools.read_heartbeat(str(p))
+            self.assertIsNotNone(got)
+            self.assertEqual(got["at"], 1765620000.0 + i)
+        self.assertEqual(os.listdir(str(self.tmp)), ["hb.json"])
+        self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+        took.sort()
+        median = (took[499] + took[500]) / 2
+        sys.stderr.write("\nheartbeat write median of 1000: %.3f ms\n" % (median * 1000))
+
+    def test_r7_a_failed_write_leaves_no_temp(self):
+        p = self.tmp / "hb.json"
+        with self.assertRaises(TypeError):
+            spools.write_heartbeat(str(p), dict(PAYLOAD, tool=object()))
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+
+
+class TestSpool(Base):
+    def test_r7_spool_is_a_private_mkdtemp_folder(self):
+        a = spools.make_spool(str(self.tmp))
+        b = spools.make_spool(str(self.tmp))
+        self.assertNotEqual(a, b)
+        for d in (a, b):
+            st = os.stat(d)
+            self.assertEqual(os.path.dirname(d), str(self.tmp))
+            self.assertEqual(stat.S_IMODE(st.st_mode), 0o700)
+            self.assertEqual(st.st_uid, os.getuid())
+
+    def test_r7_spool_root_absent_is_not_made(self):
+        with self.assertRaises(OSError):
+            spools.make_spool(str(self.tmp / "absent"))
+        self.assertFalse((self.tmp / "absent").exists())
+
+    def test_r7_never_imports_state_db(self):
+        src = (ROOT / "lib" / "agentik_core" / "spools.py").read_text()
+        names = set()
+        for node in ast.walk(ast.parse(src)):
+            if isinstance(node, ast.Import):
+                names.update(a.name for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                names.add(node.module or "")
+                names.update(a.name for a in node.names)
+        self.assertFalse(any("state_db" in n or n == "sqlite3" for n in names), names)
+
+
+if __name__ == "__main__":
+    unittest.main()

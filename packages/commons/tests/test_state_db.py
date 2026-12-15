@@ -1,0 +1,490 @@
+"""agentik_core.state_db: the machine's operational store (hq ADR 138), on temp folders only.
+
+One process, no thread, an injected `now`, made-up rows; no test reads a real home or records
+repository. Python 3.9 floor.
+"""
+import hashlib
+import json
+import os
+import sqlite3
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "lib") not in sys.path:
+    sys.path.insert(0, str(ROOT / "lib"))
+
+from agentik_core import state_db  # noqa: E402
+
+NOW = 1765620000.0                      # 2025-12-13T10:00:00Z
+DAY = 86400.0
+
+TABLES = {"schema_version", "work_items", "findings", "gate_jobs", "checkout_leases",
+          "ask_batches", "review_artifacts", "import_runs", "import_issues", "search_docs",
+          "search"}
+FTS_SHADOWS = {"search_data", "search_idx", "search_config", "search_docsize", "search_content"}
+COLUMNS = {
+    "work_items": {"id", "records_repo", "key", "title", "level", "level_raw", "origin", "base",
+                   "branch", "shape", "status", "done_date", "done_raw", "ruling", "has_row_file",
+                   "source_path", "source_sha256", "imported_at", "closed_at"},
+    "findings": {"id", "records_repo", "ext_id", "level", "area", "section", "finding",
+                 "evidence", "origin", "status", "work_item_id", "source_path", "source_line",
+                 "parked_at", "expires_at"},
+    "gate_jobs": {"job_id", "repo_path", "head_sha", "label", "command", "state", "exit_code",
+                  "started_at", "ended_at", "seconds", "log_path", "result_json",
+                  "land_on_green", "caller"},
+    "checkout_leases": {"checkout_path", "session_id", "purpose", "acquired_at", "expires_at"},
+    "ask_batches": {"id", "nonce_sha256", "session_id", "created_at", "expires_at",
+                    "consumed_at", "questions"},
+    "review_artifacts": {"id", "work_item_id", "path", "sha256", "bytes", "keep_until",
+                         "created_at"},
+    "schema_version": {"version", "applied_at", "note"},
+    "import_runs": {"id", "started_at", "finished_at", "source_root", "dry_run", "counts"},
+    "import_issues": {"id", "run_id", "kind", "path", "detail"},
+    "search_docs": {"id", "kind", "ref_id"},
+}
+
+
+def iso(t):
+    import time
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name).resolve()
+        self.db = self.tmp / "state.db"
+        self.conns = []
+
+    def tearDown(self):
+        for c in self.conns:
+            try:
+                c.close()
+            except sqlite3.Error:
+                pass
+        self._tmp.cleanup()
+
+    def open(self, **kw):
+        c = state_db.open(str(self.db), **kw)
+        self.conns.append(c)
+        return c
+
+
+# ---- R1: open --------------------------------------------------------------------------------
+
+class TestOpen(Base):
+    def test_r1_pragmas_on_every_connection(self):
+        c = self.open()
+        self.assertEqual(c.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        self.assertEqual(c.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+        self.assertEqual(c.execute("PRAGMA busy_timeout").fetchone()[0], 1500)
+
+    def test_r1_creates_version_1_once(self):
+        self.open().close()
+        c = self.open()
+        rows = c.execute("SELECT version FROM schema_version").fetchall()
+        self.assertEqual(rows, [(1,)])
+        self.assertEqual(state_db.SCHEMA_VERSION, 1)
+
+    def test_r1_schema_in_one_transaction(self):
+        """A statement that fails part-way leaves no table: the version is made in one
+        BEGIN IMMEDIATE, never statement by statement."""
+        saved = state_db._V1
+        state_db._V1 = saved + ("CREATE TABLE broken (",)
+        try:
+            with self.assertRaises(sqlite3.Error):
+                self.open()
+        finally:
+            state_db._V1 = saved
+        c = sqlite3.connect(str(self.db))
+        try:
+            names = [r[0] for r in c.execute("SELECT name FROM sqlite_master")]
+        finally:
+            c.close()
+        self.assertEqual(names, [])
+
+    def test_r1_too_new_raises(self):
+        c = self.open()
+        c.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (2, 'x', 'y')")
+        c.close()
+        with self.assertRaises(state_db.TooNew):
+            self.open()
+        with self.assertRaises(state_db.TooNew):
+            self.open(readonly=True)
+        self.assertTrue(issubclass(state_db.TooNew, state_db.StateError))
+
+    def test_r1_readonly_never_migrates_and_refuses_writes(self):
+        sqlite3.connect(str(self.db)).close()              # an empty file: version 0
+        c = self.open(readonly=True)
+        names = [r[0] for r in c.execute("SELECT name FROM sqlite_master")]
+        self.assertEqual(names, [])
+        c.close()
+        self.open().close()
+        c = self.open(readonly=True)
+        self.assertEqual(c.execute("SELECT max(version) FROM schema_version").fetchone()[0], 1)
+        self.assertEqual(c.execute("PRAGMA busy_timeout").fetchone()[0], 1500)
+        with self.assertRaises(sqlite3.OperationalError):
+            c.execute("INSERT INTO import_runs (started_at, source_root, dry_run) "
+                      "VALUES ('x', 'y', 0)")
+
+    def test_r1_readonly_of_an_absent_file_creates_nothing(self):
+        with self.assertRaises(state_db.Unavailable):
+            self.open(readonly=True)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_r1_old_sqlite_refused_with_its_reason(self):
+        with self.assertRaises(state_db.Unavailable) as cm:
+            self.open(probe=lambda: ((3, 53, 9), True))
+        self.assertIn("3.53.9", cm.exception.reason)
+        self.assertIn("3.54.0", cm.exception.reason)
+        self.assertFalse(self.db.exists())
+
+    def test_r1_no_fts5_refused(self):
+        with self.assertRaises(state_db.Unavailable) as cm:
+            self.open(probe=lambda: ((3, 54, 0), False))
+        self.assertIn("FTS5", cm.exception.reason)
+        self.assertFalse(self.db.exists())
+
+    def test_r1_default_probe_reads_this_sqlite(self):
+        version, fts5 = state_db.probe()
+        self.assertEqual(version, sqlite3.sqlite_version_info)
+        self.assertIsInstance(fts5, bool)
+
+    def test_r1_no_folder_is_created(self):
+        deep = self.tmp / "absent" / "state.db"
+        with self.assertRaises(state_db.Unavailable):
+            state_db.open(str(deep))
+        self.assertFalse((self.tmp / "absent").exists())
+
+
+# ---- R2: version 1's tables -------------------------------------------------------------------
+
+class TestSchema(Base):
+    def test_r2_the_owners_tables_and_no_other(self):
+        c = self.open()
+        names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        self.assertEqual(names - FTS_SHADOWS, TABLES)
+
+    def test_r2_columns(self):
+        c = self.open()
+        for table, want in COLUMNS.items():
+            got = {r[1] for r in c.execute("PRAGMA table_info(%s)" % table)}
+            self.assertTrue(want <= got, "%s lacks %s" % (table, sorted(want - got)))
+
+    def test_r2_records_repo_is_text(self):
+        c = self.open()
+        for table in ("work_items", "findings"):
+            types = {r[1]: r[2] for r in c.execute("PRAGMA table_info(%s)" % table)}
+            self.assertEqual(types["records_repo"], "TEXT", table)
+
+    def test_r2_search_is_contentless_fts5(self):
+        c = self.open()
+        sql = c.execute("SELECT sql FROM sqlite_master WHERE name = 'search'").fetchone()[0]
+        self.assertIn("fts5", sql.lower())
+        c.execute("INSERT INTO search (rowid, title, body) VALUES (7, 'made up', 'a body')")
+        row = c.execute("SELECT rowid, title FROM search WHERE search MATCH 'body'").fetchone()
+        self.assertEqual(row, (7, None))
+
+
+# ---- R3: findings -----------------------------------------------------------------------------
+
+class TestFindings(Base):
+    def park(self, c, ext_id, level, now=NOW):
+        return state_db.park_finding(c, records_repo="made-up-hq", ext_id=ext_id, level=level,
+                                     finding="a made-up finding", now=now)
+
+    def test_r3_s4_alone_expires_30_days_on(self):
+        c = self.open()
+        self.park(c, "n1", "S4")
+        self.park(c, "n2", "S3")
+        rows = dict(c.execute("SELECT ext_id, expires_at FROM findings").fetchall())
+        self.assertEqual(rows["n1"], iso(NOW + 30 * DAY))
+        self.assertIsNone(rows["n2"])
+        parked = c.execute("SELECT parked_at FROM findings WHERE ext_id = 'n1'").fetchone()[0]
+        self.assertEqual(parked, iso(NOW))
+
+    def test_r3_expire_marks_and_keeps(self):
+        c = self.open()
+        a = self.park(c, "n1", "S4")
+        self.park(c, "n2", "S4", now=NOW + 10 * DAY)
+        self.park(c, "n3", "S3")
+        self.assertEqual(state_db.expire_findings(c, NOW + 29 * DAY), [])
+        self.assertEqual(state_db.expire_findings(c, NOW + 30 * DAY), [a])
+        self.assertEqual(state_db.expire_findings(c, NOW + 30 * DAY), [])
+        status = dict(c.execute("SELECT ext_id, status FROM findings").fetchall())
+        self.assertEqual(status, {"n1": "expired", "n2": "parked", "n3": "parked"})
+        self.assertEqual(c.execute("SELECT count(*) FROM findings").fetchone()[0], 3)
+
+
+# ---- R4: gate jobs, written twice ------------------------------------------------------------
+
+def result(gid="20251213-100000-4242", rc=0, cut=None):
+    """A result.json as the session's gate writes it (made-up values)."""
+    return {"id": gid, "repo": "/made/up/repo", "command": ["make", "check"], "exit": rc,
+            "started": NOW, "ended": NOW + 61.5, "seconds": 61.5, "log": "/made/up/log",
+            "caller": "made-up-session", "cut": cut, "head": "a" * 40, "key": None,
+            "make_env": {}, "label": "made-up-row"}
+
+
+class TestGate(Base):
+    def test_r4_file_then_row(self):
+        c = self.open()
+        d = self.tmp / "gate" / "j1"
+        d.mkdir(parents=True)
+        p = d / "result.json"
+        state_db.record_gate_result(c, result(), str(p))
+        self.assertEqual(json.loads(p.read_text()), result())
+        self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+        self.assertEqual(os.listdir(str(d)), ["result.json"])
+        row = c.execute("SELECT job_id, repo_path, head_sha, label, command, state, exit_code, "
+                        "started_at, ended_at, seconds, log_path, result_json, caller "
+                        "FROM gate_jobs").fetchall()
+        self.assertEqual(row, [("20251213-100000-4242", "/made/up/repo", "a" * 40,
+                                "made-up-row", '["make", "check"]', "exit", 0, iso(NOW),
+                                iso(NOW + 61.5), 61.5, "/made/up/log", str(p),
+                                "made-up-session")])
+
+    def test_r4_cut_state(self):
+        c = self.open()
+        p = self.tmp / "result.json"
+        state_db.record_gate_result(c, result(rc=125, cut="died"), str(p))
+        self.assertEqual(c.execute("SELECT state, exit_code FROM gate_jobs").fetchone(),
+                         ("cut", 125))
+
+    def test_r4_database_failure_raises_after_the_file(self):
+        c = self.open()
+        c.execute("DROP TABLE gate_jobs")
+        p = self.tmp / "result.json"
+        with self.assertRaises(sqlite3.Error):
+            state_db.record_gate_result(c, result(), str(p))
+        self.assertEqual(json.loads(p.read_text())["id"], "20251213-100000-4242")
+
+    def test_r4_import_results_twice_one_row_and_issues(self):
+        c = self.open()
+        root = self.tmp / "gate"
+        for gid in ("20251213-100000-1", "20251213-100000-2"):
+            (root / gid).mkdir(parents=True)
+            (root / gid / "result.json").write_text(json.dumps(result(gid)))
+        (root / "20251213-100000-3").mkdir()
+        (root / "20251213-100000-3" / "result.json").write_text("{not json")
+        (root / "20251213-100000-4").mkdir()                   # queued: no result yet
+        self.assertEqual(state_db.import_results(c, str(root), now=NOW), 2)
+        self.assertEqual(state_db.import_results(c, str(root), now=NOW), 2)
+        self.assertEqual(c.execute("SELECT count(*) FROM gate_jobs").fetchone()[0], 2)
+        issues = c.execute("SELECT kind, path FROM import_issues").fetchall()
+        bad = str(root / "20251213-100000-3" / "result.json")
+        self.assertEqual([p for _k, p in issues], [bad, bad])
+
+
+# ---- R5: leases, asks, review artifacts -------------------------------------------------------
+
+class TestLeases(Base):
+    def test_r5_one_holder_keyed_by_realpath(self):
+        c = self.open()
+        real = self.tmp / "checkout"
+        real.mkdir()
+        link = self.tmp / "link"
+        link.symlink_to(real)
+        self.assertTrue(state_db.take_lease(c, str(real), "s1", "land", 60, NOW))
+        self.assertFalse(state_db.take_lease(c, str(link), "s2", "land", 60, NOW + 1))
+        h = state_db.holder(c, str(link), NOW + 1)
+        self.assertEqual((h["session_id"], h["checkout_path"]), ("s1", os.path.realpath(real)))
+
+    def test_r5_expired_lease_taken_over(self):
+        c = self.open()
+        self.assertTrue(state_db.take_lease(c, str(self.tmp), "s1", "land", 60, NOW))
+        self.assertTrue(state_db.take_lease(c, str(self.tmp), "s2", "edit", 60, NOW + 60))
+        self.assertEqual(state_db.holder(c, str(self.tmp), NOW + 61)["session_id"], "s2")
+        self.assertIsNone(state_db.holder(c, str(self.tmp), NOW + 120))
+
+    def test_r5_release_by_its_holder_alone(self):
+        c = self.open()
+        state_db.take_lease(c, str(self.tmp), "s1", "land", 60, NOW)
+        self.assertFalse(state_db.release(c, str(self.tmp), "s2"))
+        self.assertTrue(state_db.release(c, str(self.tmp), "s1"))
+        self.assertIsNone(state_db.holder(c, str(self.tmp), NOW))
+        self.assertTrue(state_db.take_lease(c, str(self.tmp), "s2", "land", 60, NOW))
+
+
+class TestAsks(Base):
+    def test_r5_code_stored_as_its_digest_alone(self):
+        c = self.open()
+        aid, code = state_db.create_ask(c, "s1", ["made-up question?"], 600, NOW)
+        stored = c.execute("SELECT nonce_sha256, questions FROM ask_batches WHERE id = ?",
+                           (aid,)).fetchone()
+        self.assertEqual(stored[0], hashlib.sha256(code.encode()).hexdigest())
+        self.assertEqual(json.loads(stored[1]), ["made-up question?"])
+        dump = "\n".join(c.iterdump())
+        self.assertNotIn(code, dump)
+
+    def test_r5_redeem_single_use(self):
+        c = self.open()
+        aid, code = state_db.create_ask(c, "s1", ["q"], 600, NOW)
+        self.assertIsNone(state_db.redeem_ask(c, "WRONG", NOW + 1))
+        self.assertEqual(state_db.redeem_ask(c, code, NOW + 1), aid)
+        self.assertIsNone(state_db.redeem_ask(c, code, NOW + 2))
+
+    def test_r5_redeem_refuses_expired(self):
+        c = self.open()
+        _aid, code = state_db.create_ask(c, "s1", ["q"], 600, NOW)
+        self.assertIsNone(state_db.redeem_ask(c, code, NOW + 600))
+
+
+class TestArtifacts(Base):
+    def test_r5_real_path_digest_bytes_and_90_days(self):
+        c = self.open()
+        f = self.tmp / "review-1.md"
+        f.write_bytes(b"made-up review\n")
+        link = self.tmp / "via-link.md"
+        link.symlink_to(f)
+        aid = state_db.add_review_artifact(c, str(link), None, NOW)
+        row = c.execute("SELECT path, sha256, bytes, keep_until, created_at "
+                        "FROM review_artifacts WHERE id = ?", (aid,)).fetchone()
+        self.assertEqual(row, (os.path.realpath(f), hashlib.sha256(b"made-up review\n")
+                               .hexdigest(), 15, iso(NOW + 90 * DAY), iso(NOW)))
+
+    def test_r5_due_lists_and_deletes_nothing(self):
+        c = self.open()
+        f = self.tmp / "review-1.md"
+        f.write_bytes(b"x")
+        state_db.add_review_artifact(c, str(f), None, NOW)
+        self.assertEqual(state_db.due_artifacts(c, NOW + 89 * DAY), [])
+        self.assertEqual(state_db.due_artifacts(c, NOW + 90 * DAY), [os.path.realpath(f)])
+        self.assertTrue(f.exists())
+        self.assertEqual(c.execute("SELECT count(*) FROM review_artifacts").fetchone()[0], 1)
+
+
+# ---- R6: snapshot and importer ----------------------------------------------------------------
+
+ROW_OPEN = """# Row made-up-one: a made-up open row
+
+| item | value |
+|---|---|
+| repo | made-up-tool |
+| level | S2 |
+| from | a made-up message |
+| base | `abc1234` |
+| depends_on | none |
+| done | |
+
+## The need
+Made-up text.
+
+## Owed
+- [ ] build 1
+- [x] the cut
+"""
+
+ROW_CLOSED = """# Row made-up-two: a made-up landed row
+
+| item | value |
+|---|---|
+| repo | made-up-tool |
+| level | S3 |
+| from | a made-up review |
+| base | `abc1234` |
+| done | 2025-12-01 `def5678` |
+
+## Owed
+- [x] build 1
+"""
+
+ROW_BAD = """A row with no title and no table.
+"""
+
+NICE = """# Made-up wish list
+
+## One area
+
+| id | level | area | finding | evidence | from |
+|---|---|---|---|---|---|
+| n1 | S3 | tool | a made-up S3 finding | `a/b.py` l.1 | review 1 |
+| n2 | S4 | tool | a made-up S4 finding | none | review 1 |
+| n3 | S9 | tool | a bad level | none | review 1 |
+
+## Another area
+
+| id | level | area | finding | evidence | from |
+|---|---|---|---|---|---|
+| n4 | S3 | other | a second S3 finding, with `a|b` | none | review 2 |
+| n5 | S3 | short row |
+"""
+
+
+class TestImport(Base):
+    def make_root(self):
+        root = self.tmp / "made-up-hq"
+        for key, text in (("made-up-one", ROW_OPEN), ("made-up-two", ROW_CLOSED),
+                          ("made-up-bad", ROW_BAD)):
+            (root / "history" / "rows" / key).mkdir(parents=True)
+            (root / "history" / "rows" / key / "row.md").write_text(text)
+        (root / "NICE_TO_HAVE.md").write_text(NICE)
+        return root
+
+    def test_r6_rows_and_findings(self):
+        c = self.open()
+        root = self.make_root()
+        state_db.import_hq(c, str(root), NOW)
+        rows = c.execute("SELECT key, title, level, status, done_date, records_repo, "
+                         "source_path, source_sha256 FROM work_items ORDER BY key").fetchall()
+        one = (root / "history/rows/made-up-one/row.md").read_bytes()
+        self.assertEqual(rows[0][:4], ("made-up-one", "a made-up open row", "S2", "open"))
+        self.assertEqual(rows[1][:5], ("made-up-two", "a made-up landed row", "S3", "closed",
+                                       "2025-12-01"))
+        self.assertEqual(rows[0][5], "made-up-hq")
+        self.assertEqual(rows[0][6], "history/rows/made-up-one/row.md")
+        self.assertEqual(rows[0][7], hashlib.sha256(one).hexdigest())
+        self.assertEqual(len(rows), 2)
+        owed = c.execute("SELECT owed FROM work_items WHERE key = 'made-up-one'").fetchone()[0]
+        self.assertEqual(json.loads(owed), [{"done": False, "text": "build 1"},
+                                            {"done": True, "text": "the cut"}])
+        f = c.execute("SELECT ext_id, level, section, status, source_path, source_line, "
+                      "source_sha256, finding FROM findings ORDER BY ext_id").fetchall()
+        self.assertEqual([r[0] for r in f], ["n1", "n2", "n4"])
+        self.assertEqual(f[0][1:6], ("S3", "One area", "parked", "NICE_TO_HAVE.md", 7))
+        self.assertEqual(f[0][6], hashlib.sha256(NICE.encode()).hexdigest())
+        self.assertEqual(f[2][7], "a second S3 finding, with `a|b`")
+        issues = c.execute("SELECT path FROM import_issues").fetchall()
+        paths = sorted(p for (p,) in issues)
+        self.assertEqual(paths, ["NICE_TO_HAVE.md:9", "NICE_TO_HAVE.md:16",
+                                 "history/rows/made-up-bad/row.md"])
+
+    def test_r6_second_run_adds_nothing(self):
+        c = self.open()
+        root = self.make_root()
+        state_db.import_hq(c, str(root), NOW)
+        before = [c.execute("SELECT * FROM %s ORDER BY 1" % t).fetchall()
+                  for t in ("work_items", "findings")]
+        state_db.import_hq(c, str(root), NOW + DAY)
+        after = [c.execute("SELECT * FROM %s ORDER BY 1" % t).fetchall()
+                 for t in ("work_items", "findings")]
+        self.assertEqual(before, after)
+
+    def test_r6_snapshot_open_items_and_parked_s3(self):
+        c = self.open()
+        root = self.make_root()
+        state_db.import_hq(c, str(root), NOW)
+        product = self.tmp / "made-up-product"
+        product.mkdir()
+        path = state_db.export_snapshot(c, str(product))
+        snap = product / "state" / "snapshot-open.json"
+        self.assertEqual(path, str(snap))
+        first = snap.read_bytes()
+        state_db.export_snapshot(c, str(product))
+        self.assertEqual(snap.read_bytes(), first)
+        self.assertEqual(sorted(os.listdir(str(product / "state"))), ["snapshot-open.json"])
+        data = json.loads(first)
+        self.assertEqual(data["schema"], "agentik.snapshot/1")
+        self.assertEqual([w["key"] for w in data["work_items"]], ["made-up-one"])
+        self.assertEqual([f["ext_id"] for f in data["findings"]], ["n1", "n4"])
+        self.assertEqual(first.decode(), json.dumps(data, indent=1, sort_keys=True) + "\n")
+        ids = [f["id"] for f in data["findings"]]
+        self.assertEqual(ids, sorted(ids))
+
+
+if __name__ == "__main__":
+    unittest.main()
