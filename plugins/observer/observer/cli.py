@@ -877,31 +877,36 @@ def _subparser_map(parser):
     return {}
 
 
-def _refuse_describe_form(raw_argv):
-    """Refuse `describe` in any argv but `describe --json`, on one line; True when refused.
+def _describe_form(raw_argv):
+    """Judge `describe` on the raw argv; the exit code, or None where the verb is not `describe`
+    or the argv is `describe --json`.
 
-    The form is judged on the raw argv, before the global flags are taken out, so a global flag
-    before or after the verb is another word (the guide's 11.3, "the one fixed argv"). The help
-    forms (`describe --help`, `describe -h`) are left to the help path.
+    The form is judged before the global flags are taken out, so a global flag before or after
+    the verb is another word (the guide's 11.3, "the one fixed argv"). Help wins first: `--help`
+    or `-h` anywhere beside the verb prints the verb's help with exit 0, before any global-flag
+    conflict is judged; every other argv exits 2 on one line naming `describe --json`.
     """
     verb = next((word for word in raw_argv if not word.startswith("-")), None)
     if verb != "describe" or raw_argv == ["describe", "--json"]:
-        return False
-    if any(word in ("-h", "--help") for word in raw_argv):
-        return False
+        return None
     try:
         flags, _rest = term.parse_global_flags(raw_argv, env=os.environ)
         writer = make_term(flags=flags)
     except ValueError:
         writer = make_term()
+    if any(word in ("-h", "--help") for word in raw_argv):
+        writer.help_page(_subparser_map(build_parser())["describe"].format_help(),
+                         version=__version__, tool_name=PROG, command_openings=_COMMAND_OPENINGS)
+        return term.EXIT_OK
     refusal(label="usage", state="describe runs only as: %s describe --json" % PROG, t=writer)
-    return True
+    return term.EXIT_USAGE
 
 
 def main(argv=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if _refuse_describe_form(raw_argv):
-        return term.EXIT_USAGE
+    judged = _describe_form(raw_argv)
+    if judged is not None:
+        return judged
     try:
         flags, rest = term.parse_global_flags(raw_argv, env=os.environ)
     except ValueError as exc:

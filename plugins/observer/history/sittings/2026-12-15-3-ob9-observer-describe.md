@@ -11,17 +11,17 @@
 ## Done-ness
 - [x] page written at open: this file
 - [x] the table's tests in `tests/test_ob9_describe.py`: 20 cells new (7 proved by earlier tests), the `--color` sweep, review 2's B1 forms, help before the verb; at the pin 42 run, 10 failing (8 cells, the B1 forms, help before the verb)
-- [ ] R10 `observer/cli.py`: help judged on the raw argv before the global flags
+- [x] R10 `observer/cli.py`: `_describe_form` judges the raw argv; help anywhere beside `describe` prints the verb's help (exit 0) before any flag conflict; `tests.test_ob9_describe` 42 OK, `tests.test_cli` 17 OK under 3.9
 - [ ] gate: `make check` queued last, after the last commit
 
 ## Handover
-- none yet
+- decide, owner: hq (consumer: review 3): R10's "anywhere" is read literally, so `--help describe` and `-h describe --json` now print the verb's help where the base printed the top-level help
 
 ## Next act
-R10 in `observer/cli.py`.
+The check, queued last; then review 3 or the landing.
 
 ## Choices
 - a cell's argv: the flags before the verb (`--json`, then `--plain`), `describe`, the flags after it, the help word last
 
 ## Exit
-- open
+- R10 built; the check queued after this commit
