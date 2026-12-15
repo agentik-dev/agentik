@@ -13,11 +13,13 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import stat
 import tempfile
 
 SCHEMA = "agentik.heartbeat/1"
 FIELDS = ("session_id", "agent_id", "event", "tool", "at", "pid", "cwd", "run_id")
 SPOOL_PREFIX = "agentik-spool-"
+MAX_BYTES = 65536                       # a heartbeat is a few hundred bytes
 
 
 def heartbeat(payload: dict) -> dict:
@@ -50,11 +52,34 @@ def write_heartbeat(path, payload: dict) -> None:
 
 
 def read_heartbeat(path) -> dict | None:
-    """The heartbeat object at `path`, or None when it is absent, unreadable or another format."""
+    """The heartbeat object at `path`, or None when it is absent, unreadable, another format,
+    or not a regular file.
+
+    A sandboxed worker writes the spool its supervisor reads, so the read never blocks: a
+    FIFO, a socket, a device, a folder or a link (`os.lstat`) is no heartbeat and is not
+    opened; the open itself refuses a link and never waits (`O_NOFOLLOW|O_NONBLOCK`), a file
+    swapped in after the `lstat` is checked again by `fstat`, and at most `MAX_BYTES` are
+    read."""
+    path = os.fspath(path)
     try:
-        with open(os.fspath(path), "rb") as f:
-            obj = json.loads(f.read().decode("utf-8"))
-    except (OSError, ValueError):
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = os.read(fd, MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) > MAX_BYTES:
+        return None
+    try:
+        obj = json.loads(data.decode("utf-8"))
+    except ValueError:
         return None
     if not isinstance(obj, dict) or obj.get("schema") != SCHEMA:
         return None
