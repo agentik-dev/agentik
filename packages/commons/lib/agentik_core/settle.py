@@ -12,7 +12,8 @@ fsck's duplicateEntries), a nested `.git`, a symbolic link at or above a gated p
 repository, a gitlink, or an attribute that changes what a file holds, how a review's diff shows
 it or how a merge writes it. Links are judged, and trees checked for a path held twice, in the
 tip, each commit of the range and the tree the merge with main would make (`git merge-tree
---write-tree`); a merge git cannot make is refused. A changed build recipe
+--write-tree`, every directory rename made), whose paths that differ from main's are screened
+against the patterns as the range's are; a merge git cannot make is refused. A changed build recipe
 (design/57 section 5.1 item 3) is reported in Verdict.build_triggers and one
 `settle: build-trigger: <path>` line each; it refuses nothing.
 
@@ -148,12 +149,12 @@ def identity_env(name, email, base=None):
 COMMIT_CONFIG = ("-c", "user.useConfigOnly=true")
 
 
-def run_git(repo, args, env, stdin=None, ok=(0,), attr_source=None, trace=None):
+def run_git(repo, args, env, stdin=None, ok=(0,), attr_source=None, trace=None, config=()):
     """(exit code, stdout) of one git read in `repo`, under an environment scrubbed_env() made.
     attr_source sets GIT_ATTR_SOURCE for this call alone (the empty tree for listings and diffs,
-    key R3.2). A code outside `ok` (any code where `ok` is None), or git not starting, raises
-    GitError."""
-    argv = ["git"] + list(GIT_ARGS) + ["-C", repo] + list(args)
+    key R3.2); config is `-c` pairs for this call alone, before `-C`. A code outside `ok` (any
+    code where `ok` is None), or git not starting, raises GitError."""
+    argv = ["git"] + list(GIT_ARGS) + list(config) + ["-C", repo] + list(args)
     if trace is not None:
         trace.append((argv, attr_source))
     call_env = env if attr_source is None else dict(env, GIT_ATTR_SOURCE=attr_source)
@@ -435,6 +436,8 @@ class Settle:
         self.screen_names(tip_t, changed)
         patterns = self.screen_lists(main_t, tip_t)
         self.screen_gated(changed, main_t, tip_t, patterns)
+        if merge:
+            self.screen_merge_gated(main, merge, main_t, patterns)
         self.screen_links(main_t, tip_t, changed, patterns, merge)
         self.screen_attributes(tip, tip_t, [c[0] for c in commits])
         self.stats["seconds"] = round(time.monotonic() - started, 3)
@@ -446,7 +449,10 @@ class Settle:
         written, and its objects go to a temporary object folder that every later call of the run
         reads beside the repository's. Attributes are off (the empty tree is their source), so no
         merge driver or filter runs. A conflicted merge (exit 1) gives the tree it wrote; any
-        other exit is refused `merge`, and None is returned (fail closed)."""
+        other exit is refused `merge`, and None is returned (fail closed). R4 (second row): it
+        runs with merge.directoryRenames=true on its own command line, so every rename a
+        landing's merge could make is in the tree whatever the repository's configuration holds
+        (the global one is off here, and a landing's merge may read one that sets it)."""
         objects = _decode(self.git("rev-parse", "--path-format=absolute", "--git-path",
                                    "objects").strip())
         if ":" in objects or objects.startswith('"'):
@@ -455,7 +461,8 @@ class Settle:
         self.env = dict(self.env, GIT_OBJECT_DIRECTORY=self.quarantine,
                         GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
         code, out = run_git(self.repo, ("merge-tree", "--write-tree", "--no-messages", main, tip),
-                            self.env, ok=None, attr_source=self.empty, trace=self.trace)
+                            self.env, ok=None, attr_source=self.empty, trace=self.trace,
+                            config=("-c", "merge.directoryRenames=true"))
         oid = _decode(out).split("\n", 1)[0].strip()
         if code not in (0, 1) or len(oid) not in (40, 64) or oid.strip("0123456789abcdef"):
             self.refuse("merge", "%s..%s" % (self.main_name, self.branch),
@@ -695,6 +702,28 @@ class Settle:
                 if pat and fold(path) not in self.authorised and fold(s) not in self.authorised:
                     via = "" if s == path else " (by its real path %s)" % s
                     self.refuse("gated", path, "the edit-gate pattern %r names it%s" % (pat, via))
+                    break
+
+    def screen_merge_gated(self, main, merge, main_t, patterns):
+        """R4 (second row): each path whose entry in the tree of the merge with main differs from
+        main's tip's, or is absent there (or that the merge removes), is matched against the
+        patterns as screen_gated matches the range's paths: a rename on main after the fork point
+        can carry a file the branch adds, at a path no pattern names, into a gated folder. A path
+        screen_gated already refused is not named twice."""
+        merge_t = self.tree_of(merge)
+        done = {p for why, p, _d in self.refusals if why == "gated"}
+        for path in sorted(self.raw_diff(main, merge)):
+            if path in done:
+                continue
+            spellings = [path]
+            for t in (main_t, merge_t):
+                spellings += [s for s in self.realpaths(path, t) if s]
+            for s in dict.fromkeys(spellings):
+                pat = gated_by(s, patterns)
+                if pat and fold(path) not in self.authorised and fold(s) not in self.authorised:
+                    via = "" if s == path else " (by its real path %s)" % s
+                    self.refuse("gated", path, "the edit-gate pattern %r names it%s in the tree "
+                                "of the merge with %s" % (pat, via, self.main_name))
                     break
 
     # A symbolic link at a gated or structural path, above one, or pointing at one.
