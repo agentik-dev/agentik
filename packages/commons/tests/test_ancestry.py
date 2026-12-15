@@ -273,13 +273,15 @@ class Check(unittest.TestCase):
 
     def test_git_objects_at_the_ref_not_the_disk(self):
         t = self.top()
+        t.git("checkout", "-q", "-b", "no-ledger")
+        t.git("rm", "-q", "-r", "DECISIONS.md", "decisions")
+        t.git("commit", "-q", "-m", "the ledger removed on another branch")
+        t.git("checkout", "-q", "main")
         (t.path / "DECISIONS.md").write_text(LEDGER_1, encoding="utf-8")
         (t.path / ".claude-plugin" / "marketplace.json").write_text("not json", encoding="utf-8")
         self.assertEqual(run(t).code, 0)
-        t.git("branch", "older", t.tags["alpha"])      # before beta's import and the root files
-        v = run(t, ref="refs/heads/older")
+        v = run(t, ref="refs/heads/no-ledger")
         self.assertEqual(v.code, 1)
-        self.assertEqual(found(v, "final-tag-not-ancestor"), {"beta-final"})
         self.assertEqual(found(v, "root-ledger"), {"DECISIONS.md", "decisions"})
 
     def test_unreadable_input_exits_2(self):
