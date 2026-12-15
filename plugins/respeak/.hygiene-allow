@@ -38,6 +38,8 @@ scripts/*: sibling                                # the plugin's name and the pu
 plugin/scripts/*: sibling,email                   # the plugin's name; a comment's SSH URL form
 plugin/skills/*/*: sibling                        # the skills name the plugin
 tests/*: sibling,lan,email                        # fixture addresses at example domains; a `.local(` method
+tests/fixtures/corpus-48k/*: sibling           # the frozen corpus names the plugin
+tests/fixtures/corpus-48k/style/*: sibling     # the frozen style corpus names the plugin
 .hygiene-allow: sibling                           # this file names the plugin
 design/packets/*.md: sibling                      # the packets name the plugin and its public siblings
 design/packets/rows-*.json: sibling               # the rows name the plugin's repo and packets
