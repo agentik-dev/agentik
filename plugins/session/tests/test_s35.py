@@ -102,8 +102,13 @@ def test_s35_a_lone_account_is_unchanged():
     rows = [reading(at(30), SA, 60, A5, 80, A7), reading(at(20), SC, 64, A5, 80, A7),
             reading(at(10), SA, 70, A5, 81, A7), spawn(at(8), SA, "h1"),
             reading(at(6), SU, 71, A5)]                                  # an unkeyed one too
+    keyed = rows[:-1]
+    assert admission.bands(keyed, NOW, settings(), tz=UTC) == admission.band(keyed, NOW, settings(), tz=UTC)
     b = admission.bands(rows, NOW, settings(), tz=UTC)
-    assert b == admission.band(rows, NOW, settings(), tz=UTC) and "accounts" not in b
+    # row hb1 L11: SU's readings carry no seven-day reset, so SU is a login of its own and its
+    # 71 never becomes the lone account's figure; the top level is every other line's band
+    assert b == admission.band(keyed, NOW, settings(), tz=UTC) and "accounts" not in b
+    assert b["P"] == 70
     assert admission.session_band(b, SA) is b
     req = {"subagentType": "general-purpose", "rateLimits": []}
     assert admission.decide(rows, req, SA, NOW, settings())["P"] == 71

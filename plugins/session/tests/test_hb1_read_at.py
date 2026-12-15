@@ -71,3 +71,48 @@ def test_band_json_carries_read_at_as_a_json_integer():
     text = (config.state_dir(os.environ) / "admission" / "band.json").read_text()
     assert json.loads(text)["read_at"] == int(at(12, 1).timestamp())
     assert re.search(r'"read_at": \d+[,}]', text)
+
+
+# ---- L11 (review 3 B1): a session whose readings carry no seven-day reset is a login of its own
+
+A_SID, B_SID = "login-a-sess", "login-b-sess"
+
+
+def _mixed():
+    # Login A: 5h 14 and week 22, read 20 min ago. Login B: no seven-day part, 5h 80, its
+    # five-hour reset 20 s after A's, read 2 min ago (the newest five-hour reading).
+    return [reading(at(12, 33), 14, seven=22, sid=A_SID),
+            reading(at(12, 51), 80, resets=RESETS + timedelta(seconds=20), sid=B_SID)]
+
+
+def test_a_login_without_a_week_reset_never_lends_its_figure_to_another_login_s_week():
+    out = admission.bands(_mixed(), NOW, rules.admission({}), tz=UTC)
+    assert out["P"] == 14                     # A's own figure, never B's 80
+    assert out["read_at"] == int(at(12, 33).timestamp())
+    assert out["week_resets"] == iso(at(23) + timedelta(days=3))
+    assert "accounts" not in out and "sessions" not in out    # nothing else of the band changes
+
+
+def test_the_band_the_writer_writes_draws_a_s_own_figure_for_a_s_session():
+    env = dict(os.environ)
+    for sid, row, t in ((A_SID, _mixed()[0], at(12, 33)), (B_SID, _mixed()[1], at(12, 51))):
+        obj = {"kind": "reading", "rateLimits": row["rateLimits"]}
+        admission.record(sid, json.dumps(obj), env, t)
+    b = json.loads((config.state_dir(env) / "admission" / "band.json").read_text())
+    drawn = admission.session_band(b, A_SID)
+    assert (drawn["P"], drawn["P7"]) == (14, 22)
+    assert drawn["read_at"] == int(at(12, 33).timestamp())
+
+
+def test_with_no_keyed_login_the_band_is_every_line_s_as_before():
+    rows = [reading(at(12, 33), 14, sid=A_SID), reading(at(12, 51), 80, sid=B_SID)]
+    out = admission.bands(rows, NOW, rules.admission({}), tz=UTC)
+    assert out == admission.band(rows, NOW, rules.admission({}), tz=UTC)
+    assert out["P"] == 80
+
+
+def test_with_every_session_keyed_the_band_is_unchanged():
+    rows = [reading(at(12, 33), 14, seven=22, sid=A_SID), reading(at(12, 51), 30, seven=23, sid=B_SID)]
+    out = admission.bands(rows, NOW, rules.admission({}), tz=UTC)
+    assert out == admission.band(rows, NOW, rules.admission({}), tz=UTC)
+    assert out["P"] == 30

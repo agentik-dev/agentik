@@ -1648,7 +1648,12 @@ def bands(rows, now: datetime, settings: dict, tz=None) -> dict:
             newest[k] = max(t, newest.get(k, t))
     modes = {k: window(rows, k, now, settings) for k in newest}
     if len(newest) < 2 and NO_WINDOW not in modes.values():
-        return band(rows, now, settings, tz)
+        # row hb1 L11: a session with readings and no keyed one is a login of its own, so
+        # beside a keyed login its lines never make the top level's figure or read_at
+        alone = {s for r in rows if r.get("kind") == "reading" and (s := _sid(r)) is not None
+                 and s not in of} if newest else set()
+        return band([r for r in rows if _sid(r) not in alone] if alone else rows,
+                    now, settings, tz)
     current = _current(of)
     keep = sorted(newest, key=lambda k: (k == current, newest[k]), reverse=True)[:MAX_ACCOUNTS]
     split = _split(rows, own, of)
