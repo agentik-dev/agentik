@@ -410,20 +410,39 @@ def _run_end(conn, run_id: int, now: float, counts: dict) -> None:
                  (iso(now), json.dumps(counts, sort_keys=True), run_id))
 
 
-_BAD_RESULT = (OSError, ValueError, OverflowError, TypeError, sqlite3.Error)
+# What the store raises for one row's values alone (a constraint, a value it cannot bind or
+# hold); any other `sqlite3.Error` (`OperationalError`, `DatabaseError` and the like) is the
+# store's own and ends the run.
+_ROW_REFUSED = (sqlite3.IntegrityError, sqlite3.DataError, sqlite3.InterfaceError,
+                OverflowError, ValueError, TypeError)
+
+
+class _BadResult(Exception):
+    """One result file that does not read, parse or convert; `err` is the reason."""
+
+    def __init__(self, err: BaseException):
+        super().__init__(err)
+        self.err = err
 
 
 def _import_one(conn, p: str) -> None:
     """Read, convert and upsert one result file under its own SAVEPOINT, so a file that fails
-    at any step leaves the run's other rows standing."""
-    data = json.loads(_read(p).decode("utf-8"))
-    row = _gate_row(data if isinstance(data, dict) else {}, p)
+    at any step leaves the run's other rows standing. Any error of the read, the parse or the
+    conversion (`RecursionError` from a deep file among them), and the store's refusal of the
+    row's values, raise `_BadResult`; an error of the store itself raises as it is."""
+    try:
+        data = json.loads(_read(p).decode("utf-8"))
+        row = _gate_row(data if isinstance(data, dict) else {}, p)
+    except Exception as err:                    # noqa: BLE001 - one file's bytes, R13
+        raise _BadResult(err) from None
     conn.execute("SAVEPOINT gate_result")
     try:
         _upsert_gate(conn, row)
-    except BaseException:
+    except BaseException as err:
         conn.execute("ROLLBACK TO gate_result")
         conn.execute("RELEASE gate_result")
+        if isinstance(err, _ROW_REFUSED):
+            raise _BadResult(err) from None
         raise
     conn.execute("RELEASE gate_result")
 
@@ -431,8 +450,9 @@ def _import_one(conn, p: str) -> None:
 def import_results(conn, gate_root, *, now: float | None = None) -> int:
     """Upsert each `<gate_root>/<id>/result.json` into `gate_jobs`; the number read. A file
     that does not read, parse or convert (a number out of SQLite's or the clock's range among
-    them) is one `import_issues` line naming it, and every good file of the run is still
-    imported; a second run adds no row."""
+    them, and a file nested past the recursion limit) is one `import_issues` line naming it,
+    and every good file of the run is still imported; an error of the store itself ends the
+    run and rolls it back. A second run adds no row."""
     gate_root = os.fspath(gate_root)
     now = time.time() if now is None else now
     n = 0
@@ -444,9 +464,9 @@ def import_results(conn, gate_root, *, now: float | None = None) -> int:
                 continue
             try:
                 _import_one(conn, p)
-            except _BAD_RESULT as err:
+            except _BadResult as bad:
                 _issue(conn, run_id, "gate: unreadable result.json", p,
-                       ("%s: %s" % (type(err).__name__, err))[:200])
+                       ("%s: %s" % (type(bad.err).__name__, bad.err))[:200])
                 continue
             n += 1
         _run_end(conn, run_id, now, {"gate_jobs": n})
