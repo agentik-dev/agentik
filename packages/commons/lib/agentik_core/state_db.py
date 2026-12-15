@@ -19,6 +19,7 @@ Python 3.9 floor; standard library alone.
 """
 from __future__ import annotations
 
+import builtins
 import contextlib
 import hashlib
 import json
@@ -265,3 +266,270 @@ def _migrate(conn) -> None:
                 conn.execute(stmt)
             conn.execute("INSERT INTO schema_version (version, applied_at, note) "
                          "VALUES (?, ?, ?)", (n, iso(time.time()), _NOTES[n]))
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read(path: str) -> bytes:
+    """A file's bytes (`open` is this module's own name)."""
+    with builtins.open(path, "rb") as f:
+        return f.read()
+
+
+def _write_atomic(path: str, data: bytes, mode: int) -> None:
+    """`data` to `path` by a temp file in its folder and `os.replace`; the folder must exist."""
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + os.path.basename(path) + ".",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+# ---- R3: findings ---------------------------------------------------------------------------
+
+def park_finding(conn, *, records_repo: str, ext_id: str, level: str | None, finding: str,
+                 now: float, area: str | None = None, section: str | None = None,
+                 evidence: str | None = None, origin: str | None = None,
+                 source_path: str | None = None, source_line: int | None = None,
+                 source_sha256: str | None = None) -> int:
+    """A parked finding, keyed by (records_repo, ext_id); its id. An S4 expires 30 days after
+    it was first parked (hq ADR 137); a second park updates the text and keeps `parked_at`."""
+    with _immediate(conn):
+        return _park(conn, records_repo, ext_id, level, finding, now, area, section, evidence,
+                     origin, source_path, source_line, source_sha256)
+
+
+def _park(conn, records_repo, ext_id, level, finding, now, area, section, evidence, origin,
+          source_path, source_line, source_sha256) -> int:
+    expires = iso(now + S4_DAYS * DAY) if level == "S4" else None
+    conn.execute(
+        "INSERT INTO findings (records_repo, ext_id, level, area, section, finding, evidence, "
+        "origin, status, source_path, source_line, source_sha256, parked_at, expires_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'parked', ?, ?, ?, ?, ?) "
+        "ON CONFLICT (records_repo, ext_id) DO UPDATE SET level = excluded.level, "
+        "area = excluded.area, section = excluded.section, finding = excluded.finding, "
+        "evidence = excluded.evidence, origin = excluded.origin, "
+        "source_path = excluded.source_path, source_line = excluded.source_line, "
+        "source_sha256 = excluded.source_sha256, expires_at = CASE "
+        "WHEN excluded.level = 'S4' THEN coalesce(findings.expires_at, "
+        "strftime('%Y-%m-%dT%H:%M:%SZ', findings.parked_at, '+30 days')) ELSE NULL END",
+        (records_repo, ext_id, level, area, section, finding, evidence, origin, source_path,
+         source_line, source_sha256, iso(now), expires))
+    return conn.execute("SELECT id FROM findings WHERE records_repo = ? AND ext_id = ?",
+                        (records_repo, ext_id)).fetchone()[0]
+
+
+def expire_findings(conn, now: float) -> list:
+    """Mark each parked or open finding whose `expires_at` has come `expired`; their ids.
+    No row is deleted."""
+    with _immediate(conn):
+        ids = [r[0] for r in conn.execute(
+            "SELECT id FROM findings WHERE status IN ('parked', 'open') "
+            "AND expires_at IS NOT NULL AND expires_at <= ? ORDER BY id", (iso(now),))]
+        conn.executemany("UPDATE findings SET status = 'expired' WHERE id = ?",
+                         [(i,) for i in ids])
+    return ids
+
+
+# ---- R4: gate jobs, the file first ------------------------------------------------------------
+
+def _when(t):
+    if isinstance(t, bool):
+        return None
+    if isinstance(t, (int, float)):
+        return iso(t)
+    return t if isinstance(t, str) else None
+
+
+def _gate_row(result: dict, path: str) -> tuple:
+    gid = result.get("id")
+    if not isinstance(gid, str) or not gid:
+        raise ValueError("a gate result without a string id")
+    rc = result.get("exit")
+    rc = rc if isinstance(rc, int) and not isinstance(rc, bool) else None
+    state = "cut" if result.get("cut") else ("exit" if rc is not None else "lost")
+    command = result.get("command")
+    caller = result.get("caller")
+    if caller is not None and not isinstance(caller, str):
+        caller = json.dumps(caller, sort_keys=True)
+    seconds = result.get("seconds")
+    seconds = seconds if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) \
+        else None
+    text = lambda k: result.get(k) if isinstance(result.get(k), str) else None  # noqa: E731
+    return (gid, text("repo"), text("head"), text("label"),
+            json.dumps(command) if isinstance(command, list) else None, state, rc,
+            _when(result.get("started")), _when(result.get("ended")), seconds, text("log"),
+            path, 1 if result.get("land_on_green") is True else 0, caller)
+
+
+def _upsert_gate(conn, row: tuple) -> None:
+    conn.execute(
+        "INSERT INTO gate_jobs (job_id, repo_path, head_sha, label, command, state, exit_code, "
+        "started_at, ended_at, seconds, log_path, result_json, land_on_green, caller) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (job_id) DO UPDATE SET "
+        "repo_path = excluded.repo_path, head_sha = excluded.head_sha, label = excluded.label, "
+        "command = excluded.command, state = excluded.state, exit_code = excluded.exit_code, "
+        "started_at = excluded.started_at, ended_at = excluded.ended_at, "
+        "seconds = excluded.seconds, log_path = excluded.log_path, "
+        "result_json = excluded.result_json, land_on_green = excluded.land_on_green, "
+        "caller = excluded.caller", row)
+
+
+def record_gate_result(conn, result: dict, path) -> None:
+    """Write `result` to `path` (0600, a temp file in its folder, `os.replace`) as the gate
+    writes it, then upsert its `gate_jobs` row; a database failure raises after the file
+    stands (hq ADR 138: both forms)."""
+    path = os.fspath(path)
+    row = _gate_row(result, path)
+    _write_atomic(path, (json.dumps(result, indent=1) + "\n").encode("utf-8"), 0o600)
+    with _immediate(conn):
+        _upsert_gate(conn, row)
+
+
+def _run_start(conn, source_root: str, now: float) -> int:
+    return conn.execute("INSERT INTO import_runs (started_at, source_root, dry_run) "
+                        "VALUES (?, ?, 0)", (iso(now), source_root)).lastrowid
+
+
+def _issue(conn, run_id: int, kind: str, path: str, detail: str = "") -> None:
+    conn.execute("INSERT INTO import_issues (run_id, kind, path, detail) VALUES (?, ?, ?, ?)",
+                 (run_id, kind, path, detail or None))
+
+
+def _run_end(conn, run_id: int, now: float, counts: dict) -> None:
+    conn.execute("UPDATE import_runs SET finished_at = ?, counts = ? WHERE id = ?",
+                 (iso(now), json.dumps(counts, sort_keys=True), run_id))
+
+
+def import_results(conn, gate_root, *, now: float | None = None) -> int:
+    """Upsert each `<gate_root>/<id>/result.json` into `gate_jobs`; the number read. A file
+    that does not parse as a result is an `import_issues` line; a second run adds no row."""
+    gate_root = os.fspath(gate_root)
+    now = time.time() if now is None else now
+    n = 0
+    with _immediate(conn):
+        run_id = _run_start(conn, gate_root, now)
+        for name in sorted(os.listdir(gate_root)):
+            p = os.path.join(gate_root, name, "result.json")
+            if not os.path.isfile(p):
+                continue
+            try:
+                data = json.loads(_read(p).decode("utf-8"))
+                row = _gate_row(data if isinstance(data, dict) else {}, p)
+            except (OSError, ValueError) as err:
+                _issue(conn, run_id, "gate: unreadable result.json", p, str(err)[:200])
+                continue
+            _upsert_gate(conn, row)
+            n += 1
+        _run_end(conn, run_id, now, {"gate_jobs": n})
+    return n
+
+
+# ---- R5: checkout leases --------------------------------------------------------------------
+
+def _lease_key(checkout) -> str:
+    return os.path.realpath(os.fspath(checkout))
+
+
+def take_lease(conn, checkout, session_id: str, purpose: str | None, seconds: float,
+               now: float) -> bool:
+    """Hold the write lease on `checkout` (its real path) for `seconds`: True when it is free,
+    expired or already this session's (renewed), False while another session holds it."""
+    key = _lease_key(checkout)
+    with _immediate(conn):
+        row = conn.execute("SELECT session_id, expires_at FROM checkout_leases "
+                           "WHERE checkout_path = ?", (key,)).fetchone()
+        if row and row[0] != session_id and row[1] > iso(now):
+            return False
+        conn.execute("INSERT OR REPLACE INTO checkout_leases (checkout_path, session_id, "
+                     "purpose, acquired_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+                     (key, session_id, purpose, iso(now), iso(now + seconds)))
+    return True
+
+
+def release(conn, checkout, session_id: str) -> bool:
+    """Drop the lease on `checkout` when `session_id` holds it; whether one was dropped."""
+    with _immediate(conn):
+        cur = conn.execute("DELETE FROM checkout_leases WHERE checkout_path = ? "
+                           "AND session_id = ?", (_lease_key(checkout), session_id))
+    return cur.rowcount > 0
+
+
+def holder(conn, checkout, now: float | None = None) -> dict | None:
+    """The live lease on `checkout` as a dict, or None (none, or expired at `now`)."""
+    now = time.time() if now is None else now
+    row = conn.execute("SELECT checkout_path, session_id, purpose, acquired_at, expires_at "
+                       "FROM checkout_leases WHERE checkout_path = ? AND expires_at > ?",
+                       (_lease_key(checkout), iso(now))).fetchone()
+    if row is None:
+        return None
+    return dict(zip(("checkout_path", "session_id", "purpose", "acquired_at", "expires_at"),
+                    row))
+
+
+# ---- R5: the owner's question batches ----------------------------------------------------------
+
+def _code_digest(code: str) -> str:
+    return _sha256(code.strip().upper().encode("utf-8"))
+
+
+def create_ask(conn, session_id: str, questions, seconds: float, now: float) -> tuple:
+    """A batch of questions and its one-time code: (id, code). The code is returned here once;
+    the store keeps its SHA-256 alone."""
+    code = "".join(secrets.choice(ASK_ALPHABET) for _ in range(ASK_LENGTH))
+    with _immediate(conn):
+        aid = conn.execute(
+            "INSERT INTO ask_batches (nonce_sha256, session_id, created_at, expires_at, "
+            "questions) VALUES (?, ?, ?, ?, ?)",
+            (_code_digest(code), session_id, iso(now), iso(now + seconds),
+             json.dumps(questions, sort_keys=True))).lastrowid
+    return aid, code
+
+
+def redeem_ask(conn, code: str, now: float) -> int | None:
+    """The batch's id when `code` is its unexpired, unused code, which this spends; else None."""
+    if not isinstance(code, str) or not code.strip():
+        return None
+    with _immediate(conn):
+        row = conn.execute("SELECT id FROM ask_batches WHERE nonce_sha256 = ? "
+                           "AND consumed_at IS NULL AND expires_at > ?",
+                           (_code_digest(code), iso(now))).fetchone()
+        if row is None:
+            return None
+        conn.execute("UPDATE ask_batches SET consumed_at = ? WHERE id = ?", (iso(now), row[0]))
+    return row[0]
+
+
+# ---- R5: review reports, kept 90 days ----------------------------------------------------------
+
+def add_review_artifact(conn, path, work_item_id: int | None, now: float) -> int:
+    """Index a review's report by its real path, SHA-256 and size, kept 90 days (hq ADR 138);
+    its id. A second add of one path updates the digest and the term."""
+    real = os.path.realpath(os.fspath(path))
+    data = _read(real)
+    with _immediate(conn):
+        conn.execute(
+            "INSERT INTO review_artifacts (work_item_id, path, sha256, bytes, keep_until, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (path) DO UPDATE SET "
+            "work_item_id = excluded.work_item_id, sha256 = excluded.sha256, "
+            "bytes = excluded.bytes, keep_until = excluded.keep_until",
+            (work_item_id, real, _sha256(data), len(data), iso(now + ARTIFACT_DAYS * DAY),
+             iso(now)))
+        return conn.execute("SELECT id FROM review_artifacts WHERE path = ?",
+                            (real,)).fetchone()[0]
+
+
+def due_artifacts(conn, now: float) -> list:
+    """The paths whose term has come, by id; nothing is deleted."""
+    return [r[0] for r in conn.execute(
+        "SELECT path FROM review_artifacts WHERE keep_until IS NOT NULL AND keep_until <= ? "
+        "ORDER BY id", (iso(now),))]
