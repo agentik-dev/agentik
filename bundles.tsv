@@ -1,1 +1,3 @@
 # plugin	member (its name below plugin/lib/_vendor/)	source (a folder or file of this tree, in a component the plugin depends on)
+session	agentik_runner	packages/agentik_runner/agentik_runner
+relay	agentik_runner	packages/agentik_runner/agentik_runner
