@@ -484,7 +484,8 @@ def _recorded_pid(meter):
 
 def _successor_gone(successor_cid, env=None):
     """True only where the successor's own meter records a client process id and that process
-    is gone. A successor never attached (no meter, or no usable process id) is not gone.
+    is gone, or the caller may not signal it. A successor never attached (no meter, or no
+    usable process id) is not gone.
 
     A handover pointer is followed unless this holds; the state is what the harness already
     writes (`agy_pid` in `sessions/<cid>/meter.json`). It never raises.
@@ -494,10 +495,12 @@ def _successor_gone(successor_cid, env=None):
         return False
     try:
         os.kill(pid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
+        # A successor runs under the caller's own user, so a process the caller may not signal
+        # is another user's that took the id: gone (hv1 R8; build 1 had followed it).
         return True
     except (OSError, OverflowError):
-        # Not provably gone (a process the caller may not signal, among others): followed.
+        # Not provably gone: followed.
         return False
     return False
 

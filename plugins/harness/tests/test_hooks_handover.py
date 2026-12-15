@@ -678,6 +678,37 @@ class StaleWakeupTest(HookHandoverBase):
         self.live_successor()
         self.assert_wakeup_terminated_at_first_invocation_only(40, "live")
 
+    def assert_signal_error_reads_as_gone(self, error, step):
+        """A valid recorded process id whose signal call raises `error`: the wakeup at
+        invocation 0 is not terminated, and the notice is kept."""
+        self.handed_over()
+        pid = 4242
+        patch_meter(SUCC, {"agy_pid": pid})
+        real_kill = os.kill
+
+        def kill(target, sig):
+            if target == pid:
+                raise error(1, "mocked")
+            return real_kill(target, sig)
+
+        tpath = self.wakeup(step=step, stamp="2026-12-12T03:00:%02dZ" % (step % 60))
+        with mock.patch.object(hooks.os, "kill", side_effect=kill) as signal:
+            resp = self.pre_invocation(tpath=tpath, invocation=0)
+        self.assertIn(mock.call(pid, 0), signal.call_args_list)
+        self.assertNotIn("terminationBehavior", resp)
+        self.assertIn("already handed over to `%s`" % SUCC,
+                      resp["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertFalse(read_meter(CID).get("stale_wakeup_steps"))
+
+    def test_wakeup_with_successor_process_not_signallable_is_not_terminated(self):
+        # hv1 R8: a successor runs under the caller's own user, so a refused signal means the
+        # recorded id now belongs to another user's process: the successor is gone.
+        self.assert_signal_error_reads_as_gone(PermissionError, 70)
+
+    def test_wakeup_with_successor_process_lookup_error_is_not_terminated(self):
+        # hv1 R8: the signal call's other error, beside `PermissionError`.
+        self.assert_signal_error_reads_as_gone(ProcessLookupError, 72)
+
     @staticmethod
     def unusable_pids():
         """Recorded values outside `type(pid) is int and 1 < pid < 2**31` (review 1, F1 then F2,
