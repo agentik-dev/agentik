@@ -541,6 +541,35 @@ class FunctionTest(Base):
         for value in (" ", "\t\n", "  "):
             self.assertEqual(self.faults("spec", environ={"PY": value}), [], repr(value))
 
+    # R20 (review 4's note 5): the two guards no test held
+
+    def test_a_callers_value_with_a_make_reference_after_its_first_character_is_not_judged(self):
+        """N2: a `$` anywhere in the value, not only first, leaves it to make; respeak's
+        expression decides, so with python3 on PATH exiting 127 its fault is the expression's."""
+        self.folders("respeak")
+        (self.root / "plugins/respeak/.python-version").write_text(
+            "agentik-respeak\nold-respeak\n")
+        values = ("/opt/$(V)/bin/python3", "python3 $(FLAGS)")
+        for value in values:
+            self.assertEqual(self.faults("respeak", environ={"PYTHON": value}), [], value)
+        _exe(self.bin / "python3", GONE)
+        for value in values:
+            faults = self.faults("respeak", environ={"PYTHON": value})
+            self.assertEqual(len(faults), 1, (value, faults))
+            self.assertIn("preflight: respeak resolves ", faults[0])
+            self.assertNotIn("PYTHON=", faults[0])
+
+    def test_a_callers_value_is_run_with_an_empty_dash_c_after_it(self):
+        """N5: the value runs as `<value> -c ''`, two arguments; an interpreter that exits 0 on
+        those alone is no fault, and its arguments are logged as given."""
+        log = self.tmp / "args.log"
+        strict = _exe(self.tmp / "strict/python3",
+                      'echo "$#|$1|$2" >> %s\n[ $# -eq 2 ] && [ "$1" = -c ] && [ -z "$2" ] '
+                      '&& exit 0\necho "wrong arguments" >&2\nexit 2' % log)
+        self.folders("spec")
+        self.assertEqual(self.faults("spec", environ={"PY": str(strict)}), [])
+        self.assertEqual(log.read_text().splitlines(), ["2|-c|"])
+
     def test_site_and_respeak_pinned_interpreters_that_do_not_run_are_faults(self):
         """Probe 05: the pinned pyenv python3 is there, executable, and exits 127."""
         self.folders("site", "respeak")
