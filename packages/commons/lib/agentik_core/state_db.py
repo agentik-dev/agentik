@@ -455,14 +455,50 @@ def import_results(conn, gate_root, *, now: float | None = None) -> int:
 
 # ---- R5: checkout leases --------------------------------------------------------------------
 
+def _same_file(a: os.stat_result, b: os.stat_result) -> bool:
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def _disk_path(path) -> str:
+    """`os.path.realpath(path)` spelled as the disk spells it: each component replaced by the
+    entry of its parent's `os.listdir()` that names the same file (equal `st_dev` and
+    `st_ino`), so `.../Top` and `.../top` on a case-blind disk give one path. A component
+    that does not exist, or whose parent cannot be listed, is kept as given, and so is the
+    rest of the path after it."""
+    real = os.path.realpath(os.fspath(path))
+    out = os.sep
+    parts = [p for p in real.split(os.sep) if p]
+    for i, comp in enumerate(parts):
+        here = os.path.join(out, comp)
+        try:
+            names = os.listdir(out)
+            want = os.lstat(here)
+        except OSError:
+            return os.path.join(here, *parts[i + 1:])
+        if comp not in names:
+            folded = comp.casefold()
+            for name in sorted(names, key=lambda n: n.casefold() != folded):
+                try:
+                    if _same_file(os.lstat(os.path.join(out, name)), want):
+                        here = os.path.join(out, name)
+                        break
+                except OSError:
+                    continue
+        out = here
+    return out
+
+
 def _lease_key(checkout) -> str:
-    return os.path.realpath(os.fspath(checkout))
+    """The lease's key: the checkout's real path as the disk spells it (hq ADR 138, one
+    writer for one checkout however a caller spells it)."""
+    return _disk_path(checkout)
 
 
 def take_lease(conn, checkout, session_id: str, purpose: str | None, seconds: float,
                now: float) -> bool:
-    """Hold the write lease on `checkout` (its real path) for `seconds`: True when it is free,
-    expired or already this session's (renewed), False while another session holds it."""
+    """Hold the write lease on `checkout` (its real path, as the disk spells it) for
+    `seconds`: True when it is free, expired or already this session's (renewed), False while
+    another session holds it."""
     key = _lease_key(checkout)
     with _immediate(conn):
         row = conn.execute("SELECT session_id, expires_at FROM checkout_leases "
