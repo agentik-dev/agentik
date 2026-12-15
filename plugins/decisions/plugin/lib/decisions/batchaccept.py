@@ -7,11 +7,25 @@ each ledger's batch as `accept --preview` prints one, in the order given, then o
 `batch: sha256 <hex>` (`digest`); one ledger's refusal refuses the batch. Two targets that
 name one ledger, or two ledgers kept in one records folder, are refused before any lock is
 taken, since `_lock` is the records folder's lock (hq 2026-12-15-5).
+
+R3: without `--preview` the batch is written only on a code typed at the terminal device
+(`TerminalChallenge`): refused at once where an agent's variable is set or an ancestor process
+is an agent, as the session plugin's `gatesconfirm` defines them (its eg5 R1 check 1, copied
+here, since no plugin imports another's module; its checks 2 and 3 are not ported); else a
+code of six characters drawn fresh from `secrets` goes to `/dev/tty` alone, never stdout or
+stderr, and one typed line confirms. This guards against drift in a session an agent drives,
+not against a hostile process of the same user. R4: the write path calls one authorizer, once,
+with the digest computed again under every lock; `batch_code`, hq ADR 138's one-time code of a
+question batch, is the second authorizer, and refuses until Step 2's state store holds codes.
+No flag, variable or stdin stands in for either.
 """
 
 import argparse
+import contextlib
 import hashlib
 import os
+import secrets
+import subprocess
 
 from . import adrlog, format2
 from .common import Refusal, commit_texts, read_text, records_of
@@ -22,8 +36,17 @@ __all__ = ["Target", "accept_arg", "is_batch", "digest", "cmd_accept_batch"]
 VERB = "accept"
 SEP = ":"
 LOG_KIND, DRAFT_KIND = "log", "draft"
-# R3: the terminal's lookups, each replaced by a test
-HOST = {}
+# R3, from gatesconfirm (eg5 R1 check 1, R8, R13): an agent's variables and process names
+SESSION_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AGENTIK_ROLE")
+AGENT_FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_")
+OWNER_NAMES = ("CLAUDE_CONFIG_DIR",)       # the one CLAUDE_* name the owner's shell sets
+AGENTS = ("claude", "agy", "antigravity", "auggie")
+PS = "/bin/ps"                              # by full path: no PATH entry chooses it
+WALL = 10.0                                 # seconds for the one ps call
+CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"    # no 0, O, 1 or I to misread
+CODE_LEN = 6
+ANSWER_CAP = 1024
+SHOWN = 12                                  # R5: the digest's characters a source names
 
 
 class Target:
@@ -195,8 +218,198 @@ def cmd_accept_batch(args, out, err):
     out.write("batch: sha256 %s\n" % previewed)
     if args.preview:
         return 0
+    asked = authorizer()
+    with contextlib.ExitStack() as stack:
+        _lock_all(resolved, err, stack)
+        planned = _again(resolved, date, previewed)
+        asked(previewed, err)
+        planned = _again(resolved, date, previewed)
+        source = "%s, batch sha256 %s" % (asked.source, previewed[:SHOWN])
+        written = _write(planned, source, date, err)
+    _written(written, out, err)
+    return 0
+
+
+def _lock_all(resolved, err, stack):
+    """R5: every ledger's `_lock`, taken in the real-path order of the records folders."""
+    for _target, path, _home_ in sorted(resolved, key=lambda found: found[2]):
+        stack.enter_context(format2._lock(path, VERB, err))
+
+
+def _again(resolved, date, previewed):
+    """R4: every check and the digest once more, under every lock; a digest other than the
+    previewed one refuses."""
+    planned = _plan(resolved, date)
+    if digest(planned) != previewed:
+        raise Refusal("accept: a draft or a log of the batch changed after the preview "
+                      "(batch sha256 %s); preview it again; nothing written"
+                      % previewed[:SHOWN])
+    return planned
+
+
+def _write(planned, source, date, err):
     raise Refusal("accept: the batch form writes nothing yet")
 
 
-def _lock_all(resolved, err):
-    raise Refusal("accept: the batch form writes nothing yet")
+def _written(written, out, err):
+    pass
+
+
+def authorizer():
+    """R4: the authorizer the CLI's write path calls; the terminal's, and no flag picks
+    another."""
+    return TerminalChallenge()
+
+
+def batch_code(digest_, err):
+    """R4: hq ADR 138's one-time code of a question batch; refused until Step 2's state
+    store keeps the codes an interactive session issues."""
+    raise Refusal("accept: a batch code is checked against Step 2's state store, which is not "
+                  "built yet; confirm at the terminal; nothing written")
+
+
+batch_code.source = "a question batch's one-time code"
+
+
+class TerminalChallenge:
+    """R3: one code typed at `/dev/tty` confirms the batch; a Refusal otherwise."""
+
+    source = "accepted by a code typed at the terminal"
+
+    def __call__(self, digest_, err):
+        why = in_session(HOST["env"](), HOST["ancestors"])
+        rule = "accept: this batch is written only on a code typed at a terminal of your own"
+        if why is not None:
+            raise Refusal("%s, and this runs inside an agent's session (%s): run the line in a "
+                          "terminal of your own; nothing written" % (rule, why))
+        try:
+            term = HOST["tty"]()
+        except OSError as exc:
+            raise Refusal("%s, and there is no terminal to ask at (/dev/tty: %s): run the line "
+                          "in a terminal of your own; nothing written"
+                          % (rule, exc.strerror or exc))
+        try:
+            with term:
+                code = "".join(secrets.choice(CODE_CHARS) for _ in range(CODE_LEN))
+                term.write(("accept: to write the batch sha256 %s, type the code %s and press "
+                            "return (anything else writes nothing): "
+                            % (digest_[:SHOWN], code)).encode("utf-8", "replace"))
+                answer = term.readline(ANSWER_CAP)
+        except OSError as exc:
+            raise Refusal("accept: the terminal could not be read (%s); nothing written"
+                          % (exc.strerror or exc))
+        if not answer:
+            raise Refusal("accept: end of input at the terminal, and no code typed; nothing "
+                          "written")
+        if not secrets.compare_digest(answer.strip(), code.encode("ascii")):
+            raise Refusal("accept: the answer was not the code shown at the terminal; nothing "
+                          "written")
+
+
+def _base(command):
+    """A process's command as one name: its base name, a login shell's `-` dropped, folded."""
+    return os.path.basename(command.strip()).lstrip("-").casefold()
+
+
+def _interpreter(command):
+    found = _base(command)
+    return found in ("node", "bun", "deno") or found.startswith("python")
+
+
+def _scripts(words):
+    """gatesconfirm's eg5 R22, R25, R27: the words of an interpreter's command line that are
+    no option, each by its base name, folded, read up to and with the first word no option
+    comes right before; the module of `-m` ends the reading, and after `--` every word is
+    read."""
+    rest, out, after_option = words[1:], [], False
+    for i, word in enumerate(rest):
+        if word == "--":
+            return out + [_base(x) for x in rest[i + 1:]]
+        if word == "-m":
+            return out + ([_base(rest[i + 1])] if i + 1 < len(rest) else [])
+        if word.startswith("-"):
+            after_option = True
+            continue
+        out.append(_base(word))
+        if not after_option:
+            break
+        after_option = False
+    return out
+
+
+def hosted(words, interpreter=None):
+    """The agent an interpreter hosts (`node .../agy`), by its script's name or any word of
+    its own options, or None. `interpreter` says whether the process is an interpreter;
+    else its first word does."""
+    if not words:
+        return None
+    if not (_interpreter(words[0]) if interpreter is None else interpreter):
+        return None
+    return next((name for name in _scripts(words) if name in AGENTS), None)
+
+
+def ancestor_names():
+    """The base names of this process's ancestors up to pid 1 (each one's command and its
+    first word), or None where `ps` cannot say."""
+    try:
+        found = subprocess.run([PS, "-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "ucomm=",
+                                "-o", "args="], capture_output=True, text=True, timeout=WALL,
+                               stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if found.returncode != 0:
+        return None
+    rows = {}
+    for line in found.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+            words = parts[3].split() if len(parts) > 3 else []
+            own = {os.path.basename(parts[2])} | {os.path.basename(w) for w in words[:1]}
+            agent = hosted(words, _interpreter(parts[2]) or None)
+            if agent:
+                own.add(agent)
+            rows[int(parts[0])] = (int(parts[1]), own - {""})
+    names, pid, seen = [], os.getppid(), set()
+    while pid in rows and pid not in seen:
+        seen.add(pid)
+        ppid, own = rows[pid]
+        names.extend(sorted(own))
+        if pid <= 1:
+            break
+        pid = ppid
+    return names or None
+
+
+def open_tty():
+    """The controlling terminal, read and written unbuffered; OSError where there is none."""
+    return open("/dev/tty", "r+b", buffering=0)
+
+
+def agent_variable(env):
+    """The first variable of an agent's families set in `env`, or None; every `CLAUDE_*`
+    name counts, one a later release adds included, except `CLAUDE_CONFIG_DIR`."""
+    for key in sorted(env):
+        if key in OWNER_NAMES:
+            continue
+        if key in SESSION_MARKERS or key.startswith(AGENT_FAMILIES):
+            return key
+    return None
+
+
+def in_session(env, ancestors):
+    """Why this process runs inside an agent's session, or None; the variables first, so
+    an agent's variable refuses before `ps` is run."""
+    key = agent_variable(env)
+    if key is not None:
+        return "the environment holds %s" % key
+    names = ancestors()
+    if names is None:
+        return "this process's ancestors cannot be read"
+    for name in names:
+        if _base(name) in AGENTS:
+            return "an ancestor process is `%s`" % _base(name)
+    return None
+
+
+# R3: the terminal's lookups, each replaced by a test
+HOST = {"env": lambda: os.environ, "ancestors": ancestor_names, "tty": open_tty}

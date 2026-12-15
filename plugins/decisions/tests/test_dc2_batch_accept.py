@@ -344,7 +344,8 @@ class R4Seam(Batch):
         real = batchaccept._lock_all
 
         def changed(*argv, **kwargs):
-            self.draft(5, PROSE_ADR5.replace("at most", "no more than"))
+            self.write(os.path.join(self.north, "decisions", "proposed", "0005-draft.md"),
+                       PROSE_ADR5.replace("at most", "no more than"))
             return real(*argv, **kwargs)
 
         self.host(env={}, ancestors=PERSON, answer=typed)
