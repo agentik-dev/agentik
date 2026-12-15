@@ -32,7 +32,9 @@ summary (`Ran <n> tests in <s>s`, then `OK`, `FAILED (...)` or `NO TESTS RAN`)
 is the sum of the processes', as this interpreter's TextTestRunner writes it,
 and the skip and expected rules above
 read the sums.  A process that ends without its result is one error, and one
-`ERROR: <module>: its process ended <code> without a result` line.  INT,
+`ERROR: <module>: its process ended <code> without a result` line; one that
+ends with a code other than 0 after its result is one error, and one `ERROR:
+<module>: its process ended <code>` line.  INT,
 TERM or HUP ends every process, prints what each running one wrote so far,
 then ends this one with the signal; one that comes as a process starts waits
 until that process is recorded, so it is ended too.  With N of 1 the run is the one serial
@@ -341,6 +343,12 @@ def parallel(groups, local, jobs, found):
                 if part["loaded"] != loaded[name]:
                     lost = "%s: %d tests in its process, %d as this run loaded it" % (
                         name, part["loaded"], loaded[name])
+                    sys.stderr.write("ERROR: %s\n" % lost)
+                    sys.stderr.flush()
+                    sums.errors.append((Named(lost), ""))
+                if proc.returncode != 0:
+                    # the serial run exits with this code; never green on several (R9)
+                    lost = "%s: its process ended %s" % (name, proc.returncode)
                     sys.stderr.write("ERROR: %s\n" % lost)
                     sys.stderr.flush()
                     sums.errors.append((Named(lost), ""))

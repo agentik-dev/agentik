@@ -321,6 +321,12 @@ CASES = {
         "sub/__init__.py": RECIPE % "pattern or 'test*.py'",
         "sub/test_y.py": IDS,
         "test_ok.py": IDS},
+    # R9 (review 1 note 2): a passing test whose process then exits 7
+    "atexit": {
+        "test_ae.py": ("import atexit\nimport os\nimport unittest\n\n\n"
+                       "class A(unittest.TestCase):\n    def test_a(self):\n"
+                       "        atexit.register(os._exit, 7)\n"),
+        "test_ok.py": PASS},
 }
 
 
@@ -411,6 +417,16 @@ class Grouping(Hermetic):
                 par = self.same(case, (0, ["Ran 2 tests"], ["OK"], ["skips: 0 allowed"]))
                 self.assertEqual(self.seen(par)[5], ["id: tests.sub.test_y.Y.test_y",
                                                      "id: tests.test_ok.Y.test_y"])
+
+    def test_a_process_that_exits_other_than_0_makes_the_run_red(self):
+        # R9 (note 2): the serial run exits 7; the parallel run is red with one line
+        root = self.tree("atexit")
+        ser, par = self.run_(root, 1), self.run_(root, 2)
+        err = par.stderr.decode("utf-8", "replace")
+        self.assertEqual(ser.returncode, 7, ser.stderr)
+        self.assertEqual(self.seen(par)[:5],
+                         (1, ["Ran 2 tests"], ["FAILED (errors=1)"], ["skips: 0 allowed"],
+                          ["ERROR: tests.test_ae: its process ended 7"]), err)
 
 
 if __name__ == "__main__":
