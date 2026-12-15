@@ -24,8 +24,8 @@ process runs without DECISIONS_TEST_JOBS, so a test that runs this file runs it
 serially, and keeps the caller's TMPDIR: tempfile's names are unique across
 processes, and a private, longer TMPDIR moved a 160-character line of
 test_bs1b's past its cut.  Each process's stdout and stderr, its dots and its
-failures' tracebacks, are relayed whole as it ends.  `--outcomes FILE` writes
-one sorted `<test id>\t<outcome>` line per test, the parity proof's list.  The
+failures' tracebacks, are relayed whole as it ends, as bytes, so output that is
+not UTF-8 ends no run.  `--outcomes FILE` writes one sorted `<test id>\t<outcome>` line per test, the parity proof's list.  The
 summary (`Ran <n> tests in <s>s`, then `OK`, `FAILED (...)` or `NO TESTS RAN`)
 is the sum of the processes', as this interpreter's TextTestRunner writes it,
 and the skip and expected rules above
@@ -233,6 +233,21 @@ def worker(out, module):
     return 0
 
 
+def relay(fh, dest):
+    """A process's output file to this one's stream as bytes, so output that is not UTF-8
+    ends no run (R4); a stream with no buffer takes it decoded, each bad byte replaced."""
+    fh.seek(0)
+    data = fh.read()
+    dest.flush()
+    raw = getattr(dest, "buffer", None)
+    if raw is None:
+        dest.write(data.decode("utf-8", "replace"))
+    else:
+        raw.write(data)
+        raw.flush()
+    dest.flush()
+
+
 def parallel(groups, local, jobs):
     """Runs the parts the loader made without a module in this process, then each module
     in its own process, `jobs` at a time; a module whose process loads another count of
@@ -263,10 +278,7 @@ def parallel(groups, local, jobs):
             proc.wait()
             # what each running process wrote so far reaches the log (n275 N1)
             for fh, dest in zip(files, (sys.stdout, sys.stderr)):
-                fh.seek(0)
-                dest.write(fh.read())
-            sys.stderr.flush()
-            sys.stdout.flush()
+                relay(fh, dest)
         shutil.rmtree(top, True)
         signal.signal(signum, signal.SIG_DFL)
         os.kill(os.getpid(), signum)
@@ -282,7 +294,7 @@ def parallel(groups, local, jobs):
                 n += 1
                 own = os.path.join(top, str(n))
                 os.mkdir(own)
-                files = [open(os.path.join(own, x), "w+") for x in ("out", "err")]
+                files = [open(os.path.join(own, x), "w+b") for x in ("out", "err")]
                 # a signal waits until the process is in `running`, so stop() ends it;
                 # the worker unblocks the mask it inherits
                 mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
@@ -300,11 +312,8 @@ def parallel(groups, local, jobs):
             proc.returncode = os.waitstatus_to_exitcode(status) \
                 if hasattr(os, "waitstatus_to_exitcode") else status
             for fh, dest in zip(files, (sys.stdout, sys.stderr)):
-                fh.seek(0)
-                dest.write(fh.read())
+                relay(fh, dest)
                 fh.close()
-            sys.stderr.flush()
-            sys.stdout.flush()
             try:
                 with open(os.path.join(own, "part.json")) as fh:
                     part = json.load(fh)

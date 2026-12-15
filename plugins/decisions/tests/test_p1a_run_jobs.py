@@ -295,11 +295,17 @@ CASES = {
     "modskip": {
         "test_ms.py": "import unittest\n\nraise unittest.SkipTest('whole module')\n",
         "test_ok.py": PASS},
+    # R4 (review B3): a passing test that writes bytes that are not UTF-8 to fd 2
+    "bytes": {
+        "test_raw.py": ("import os\nimport unittest\n\n\nclass Raw(unittest.TestCase):\n"
+                        "    def test_bytes(self):\n"
+                        "        os.write(2, b'raw fd 2 line \\xff\\xfe\\n')\n"),
+        "test_ok.py": PASS},
 }
 
 
 class Grouping(Hermetic):
-    """The landing row's R2 and R3: the parallel run counts each case as the serial run does."""
+    """The landing row's R2 to R4: the parallel run counts each case as the serial run does."""
 
     def tree(self, case, allow=""):
         root = tempfile.mkdtemp(prefix="decisions-p1a-%s-" % case)
@@ -367,6 +373,10 @@ class Grouping(Hermetic):
     def test_a_module_skipped_at_import_is_a_skip(self):
         self.same("modskip", (0, ["Ran 2 tests"], ["OK (skipped=1)"], ["skips: 1 allowed"]),
                   allow="1 whole module\n")
+
+    def test_bytes_that_are_not_utf8_pass_through(self):
+        par = self.same("bytes", (0, ["Ran 2 tests"], ["OK"], ["skips: 0 allowed"]))
+        self.assertIn(b"raw fd 2 line \xff\xfe\n", par.stderr)
 
 
 if __name__ == "__main__":
