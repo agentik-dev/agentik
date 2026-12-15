@@ -280,5 +280,98 @@ class R5PushBlock(Base):
         self.assertNotIn("agentik-denies-push", json.dumps(self.compile().settings))
 
 
+# R7's table: three paths (the state folder, the worktree root, a gated tracked path) times
+# two ways of reaching them (as given; through a link whose own name is plain, for a tracked
+# path a linked folder above it) times seven values its real path holds. A plain cell compiles
+# and carries the real path; every other cell raises `SettingsError` naming the path, and no
+# document is returned. The cells an earlier test proves are not written twice:
+# state/link/plain is test_r3_state_dir_by_its_real_path, worktree/link/plain is
+# test_r3_worktree_paths_by_their_real_path, gated/link/plain is
+# test_r3_a_link_inside_the_worktree_denies_its_target_and_itself, and state/link/star,
+# question_mark and bracket are the three test_r6_* tests.
+R7_VALUES = (
+    ("plain", ""),
+    ("star", "*"),
+    ("question_mark", "?"),
+    ("bracket", "[1]"),
+    ("quote", '"'),
+    ("backslash", "\\"),
+    ("tab", "\t"),
+)
+R7_PROVEN = {
+    ("state", "link", "plain"), ("worktree", "link", "plain"), ("gated", "link", "plain"),
+    ("state", "link", "star"), ("state", "link", "question_mark"),
+    ("state", "link", "bracket"),
+}
+
+
+class R7Table(Base):
+    def cell(self, row, way, value):
+        """Build the cell's inputs; return (kwargs for compile, the real path, the named path)."""
+        name = "x%sy" % value
+        if row == "state":
+            real = os.path.join(self.tmp, name, "agentik")
+            os.makedirs(real)
+            given = real
+            if way == "link":
+                given = os.path.join(self.tmp, "plain-state")
+                os.symlink(real, given)
+            return dict(state_dir=given), real, real
+        if row == "worktree":
+            real = os.path.join(self.tmp, name)
+            os.makedirs(real)
+            given = real
+            if way == "link":
+                given = os.path.join(self.tmp, "plain-worktree")
+                os.symlink(real, given)
+            kw = dict(worktree=given, patterns=["Makefile"], files=["Makefile"])
+            return kw, os.path.join(real, "Makefile"), real
+        # A gated tracked path, under the real worktree.
+        if way == "given":
+            rel = "docs/%s.md" % name
+            real = self.at(rel)
+            os.makedirs(os.path.dirname(real))
+            named = rel
+        else:
+            folder = os.path.join(self.tmp, name)   # outside the worktree, reached by a link
+            os.makedirs(folder)
+            os.symlink(folder, self.at("docs"))
+            rel = "docs/guide.md"
+            real = os.path.join(folder, "guide.md")
+            named = folder
+        with open(real, "w"):
+            pass
+        return dict(worktree=self.wt, patterns=["docs/*"], files=[rel]), real, named
+
+    def check_cell(self, row, way, label, value):
+        kw, real, named = self.cell(row, way, value)
+        if label == "plain":
+            c = self.compile(**kw)
+            self.assertIn(real, self.deny_write(c))
+            self.assertIn("Edit(/%s)" % real, c.settings["permissions"]["deny"])
+            return
+        out = []
+        with self.assertRaises(ss.SettingsError) as caught:
+            out.append(self.compile(**kw))
+        self.assertEqual(out, [])
+        # The message carries the path through %r, so it is matched as repr spells it.
+        self.assertIn(repr(named)[1:-1], str(caught.exception))
+
+
+def _r7_test(row, way, label, value):
+    def test(self):
+        self.check_cell(row, way, label, value)
+    test.__name__ = "test_r7_%s_%s_%s" % (row, way, label)
+    return test
+
+
+for _row in ("state", "worktree", "gated"):
+    for _way in ("given", "link"):
+        for _label, _value in R7_VALUES:
+            if (_row, _way, _label) not in R7_PROVEN:
+                _t = _r7_test(_row, _way, _label, _value)
+                setattr(R7Table, _t.__name__, _t)
+
+
 if __name__ == "__main__":
     unittest.main()
