@@ -1,7 +1,11 @@
 """`sync`: compile declarative Agentik preferences into Antigravity, Claude Code, and Auggie targets."""
 
+import contextlib
+import fcntl
 import json
+import math
 import os
+import stat
 
 from agentik_term import term
 
@@ -19,6 +23,7 @@ __all__ = [
 ]
 
 DEFAULT_LAUNCHER = "~/.local/bin/agentik-harness"
+DEFAULT_REFRESH_INTERVAL = 60      # statusLine.refreshInterval, seconds (row hb1 R2)
 
 
 def default_agy_plugin_dir(env=None):
@@ -52,20 +57,58 @@ def default_auggie_settings_path(env=None):
 
 
 def _write_if_changed(path, content, dry_run=False):
+    """Write `content` to `path` when it differs (row hb1 L2: a link stays a link, since the file
+    it names is the one replaced, and a file keeps its mode, 0600 included)."""
+    real = os.path.realpath(path)
     old = None
-    if os.path.isfile(path):
-        with open(path, encoding="utf-8") as fh:
+    if os.path.isfile(real):
+        with open(real, encoding="utf-8") as fh:
             old = fh.read()
     if old == content:
         return "fresh"
     if dry_run:
         return "would_write"
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp.%d" % os.getpid()
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(content)
-    os.replace(tmp, path)
+    os.makedirs(os.path.dirname(real), exist_ok=True)
+    try:
+        mode = stat.S_IMODE(os.stat(real).st_mode)
+    except FileNotFoundError:
+        mode = None
+    tmp = real + ".tmp.%d" % os.getpid()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666 if mode is None else mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            if mode is not None:
+                os.fchmod(fh.fileno(), mode)
+            fh.write(content)
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return "wrote"
+
+
+@contextlib.contextmanager
+def _settings_lock(path, dry_run=False):
+    """Hold an exclusive advisory lock (`flock`) on the folder a settings file is replaced in, so
+    two syncs never interleave their read and their write (row hb1 L2). The folder, not a lock
+    file beside the settings, so that nothing new appears in the host's folder. A dry run reads
+    only and takes none; a folder not there yet is not locked."""
+    fd = None
+    if not dry_run:
+        try:
+            fd = os.open(os.path.dirname(os.path.realpath(path)) or ".", os.O_RDONLY)
+        except OSError:
+            fd = None
+    try:
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 _LEGACY_AGENTIK_TOKENS = (
@@ -98,13 +141,25 @@ def _is_agentik_command(cmd_str):
     return isinstance(cmd_str, str) and any(tok in cmd_str for tok in _LEGACY_AGENTIK_TOKENS)
 
 
+def _user_refresh_interval(val):
+    """`val` when it is a finite number of at least 1 (not a bool), else None (row hb1 R2, F4)."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        num = float(val)
+    except OverflowError:
+        return None
+    return val if math.isfinite(num) and num >= 1 else None
+
+
 def _sync_claude_statusline(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=False, force=False, env=None):
     """Ensure Claude Code `settings.json` configures the unified single-line `statusLine`."""
+    with _settings_lock(settings_path, dry_run=dry_run):
+        return _sync_claude_statusline_locked(settings_path, launcher_cmd, dry_run, force, env)
+
+
+def _sync_claude_statusline_locked(settings_path, launcher_cmd, dry_run, force, env):
     resolved_cmd = _resolve_launcher_cmd(launcher_cmd, env=env)
-    desired = {
-        "type": "command",
-        "command": "%s statusline --host claude" % resolved_cmd,
-    }
     doc = {}
     if os.path.isfile(settings_path):
         try:
@@ -113,10 +168,23 @@ def _sync_claude_statusline(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_ru
             if not isinstance(loaded, dict):
                 return "unreadable"
             doc = loaded
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):  # deep nesting raises (row hb1 L5)
             return "unreadable"
 
     cur = doc.get("statusLine")
+    # Row hb1 F4: every key of the user's statusLine besides type and command stays (padding,
+    # for one); only type, command and the interval are set.
+    desired = dict(cur) if isinstance(cur, dict) else {}
+    desired["type"] = "command"
+    desired["command"] = "%s statusline --host claude" % resolved_cmd
+    # Row hb1 R2: Claude Code re-runs the command on events alone unless `refreshInterval`
+    # (seconds) is set; 60 keeps an idle session's usage current, and a value the user set
+    # stays when it is a finite number of at least 1.
+    kept = _user_refresh_interval(cur.get("refreshInterval") if isinstance(cur, dict) else None)
+    if kept is not None:
+        desired["refreshInterval"] = kept
+    else:
+        desired["refreshInterval"] = DEFAULT_REFRESH_INTERVAL
     if isinstance(cur, dict):
         if cur == desired:
             return "fresh"
@@ -125,9 +193,11 @@ def _sync_claude_statusline(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_ru
 
     updated = dict(doc)
     updated["statusLine"] = desired
-    return _write_if_changed(
-        settings_path, json.dumps(updated, indent=2) + "\n", dry_run=dry_run
-    )
+    try:
+        text = json.dumps(updated, indent=2) + "\n"
+    except RecursionError:  # a file deeper than the encoder goes (row hb1 L5)
+        return "unreadable"
+    return _write_if_changed(settings_path, text, dry_run=dry_run)
 
 
 def _upsert_auggie_event_hook(event_list, cmd_str, matcher=None):
@@ -166,6 +236,11 @@ def _upsert_auggie_event_hook(event_list, cmd_str, matcher=None):
 
 def _sync_auggie_settings(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=False, env=None):
     """Configure Auggie `settings.json` with lifecycle guards (no unsupported `statusLine` key)."""
+    with _settings_lock(settings_path, dry_run=dry_run):
+        return _sync_auggie_settings_locked(settings_path, launcher_cmd, dry_run, env)
+
+
+def _sync_auggie_settings_locked(settings_path, launcher_cmd, dry_run, env):
     resolved_cmd = _resolve_launcher_cmd(launcher_cmd, env=env)
     doc = {}
     if os.path.isfile(settings_path):
@@ -175,10 +250,13 @@ def _sync_auggie_settings(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=
             if not isinstance(loaded, dict):
                 return "unreadable"
             doc = loaded
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):  # deep nesting raises (row hb1 L5)
             return "unreadable"
 
-    updated = json.loads(json.dumps(doc))
+    try:
+        updated = json.loads(json.dumps(doc))
+    except RecursionError:  # a file deeper than the encoder goes (row hb1 L5)
+        return "unreadable"
     cur_sl = updated.get("statusLine")
     if (
         (isinstance(cur_sl, dict) and "agentik-harness" in str(cur_sl.get("command") or ""))
@@ -202,9 +280,11 @@ def _sync_auggie_settings(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=
 
     if updated == doc and os.path.isfile(settings_path):
         return "fresh"
-    return _write_if_changed(
-        settings_path, json.dumps(updated, indent=2) + "\n", dry_run=dry_run
-    )
+    try:
+        text = json.dumps(updated, indent=2) + "\n"
+    except RecursionError:
+        return "unreadable"
+    return _write_if_changed(settings_path, text, dry_run=dry_run)
 
 
 def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=None, force=False):

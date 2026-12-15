@@ -575,13 +575,15 @@ def limits(lims, kind: str, t: datetime, sid) -> list:
     return out
 
 
-def readings(rows, kind: str = FIVE) -> list:
-    """Every reading line's `kind` window, oldest first."""
+def readings(rows, kind: str = FIVE, keys: bool = False) -> list:
+    """Every reading line's `kind` window, oldest first; with `keys`, each carries its own
+    row's `account` key as a fifth element, in the same order (row hb1 L21)."""
     out = []
     for r in rows:
         t = _when(r.get("ts"))
         if r.get("kind") == "reading" and t is not None:
-            out += limits(r.get("rateLimits"), kind, t, r.get("session"))
+            xs = limits(r.get("rateLimits"), kind, t, r.get("session"))
+            out += [x + (account(r.get("rateLimits")),) for x in xs] if keys else xs
     return sorted(out, key=lambda x: x[0])
 
 
@@ -1583,8 +1585,8 @@ def _band_none(rows, now: datetime, settings: dict, tz, out: dict) -> dict:
 
 
 def band(rows, now: datetime, settings: dict, tz=None, key=None, mode=None) -> dict:
-    """{P, peak, ceiling, resetsAt, until, bound, running, room, deferred, P7, week_resets, mode,
-    at, window, slot}, for `key` (else the rows' current login) at `mode` (else `window`'s reading):
+    """{P, peak, ceiling, resetsAt, until, bound, running, room, deferred, P7, week_resets,
+    read_at, read_keyed, week_read_at, mode, at, window, slot}, for `key` (else the rows' current login) at `mode` (else `window`'s reading):
     the newest five-hour reading not past its reset (resetsAt, where a meter wait wakes) and
     its peak with no new spawn, the reset its background term runs to (`horizon`'s: until,
     named by bound; fix round F3), the helpers in flight, the room for spawns of the
@@ -1593,17 +1595,23 @@ def band(rows, now: datetime, settings: dict, tz=None, key=None, mode=None) -> d
     the line closes with it; null with no seven-day reading ahead); with no such reading, `_band_none`'s week
     under this `window` (packet S51: P, peak and room None, P7 and the week's reset kept),
     as on a `none` login. The times are local (`tz` for tests), so every
-    reader draws the same HH:MM."""
+    reader draws the same HH:MM; `read_at` and `week_read_at` alone are UTC epoch seconds (row hb1 L8, L14);
+    `read_keyed` says whether the row of the reading behind `read_at` carried `key`'s
+    seven-day reset (L17, L21)."""
     key = key or _current(_keyed(rows)[1])
     mode = mode or window(rows, key, now, settings)
     out = {"mode": settings["mode"], "at": _ts(now), "window": mode, "slot": slot(key)}
     if mode == NO_WINDOW:
         return _with_mix(_band_none(rows, now, settings, tz, out), rows, now, settings, tz, key)
     reads = readings(rows, FIVE)
-    fresh = [x for x in reads if x[3] > now]
+    # row hb1 L21: each reading beside its own row's key, so the pick below names its own row
+    fresh = [x for x in readings(rows, FIVE, keys=True) if x[3] > now]
     if not fresh:                      # a new login's week before its first five-hour (S51)
         return _with_mix(_band_none(rows, now, settings, tz, out), rows, now, settings, tz, key)
-    _, _, P, resets = _newest(fresh)
+    read, _, P, resets, rkey = _newest(fresh)
+    # row hb1 L17, L21: the newest five-hour reading's own row carried the login's seven-day
+    # reset; one without it (a login with no week, after a switch inside one session) is no
+    # other's figure, even where a keyed reading shares its whole second
     seeds = settings["seeds"]
     seven = readings(rows, SEVEN)
     T, until, bound = horizon(resets, seven, now)
@@ -1625,16 +1633,33 @@ def band(rows, now: datetime, settings: dict, tz=None, key=None, mode=None) -> d
             "until": _local(until, tz).isoformat(timespec="seconds"), "bound": bound,
             "running": running, "room": _room(P + rise, each, T5, settings), "deferred": held,
             "P7": _round(_newest(seven)[2], 2) if seven else None,
-            "week_resets": _stamp(_newest(seven)[3], tz) if seven else None, **out},
+            "week_resets": _stamp(_newest(seven)[3], tz) if seven else None,
+            # row hb1 L7 (a), L8: the newest five-hour reading's time, whole UTC epoch seconds,
+            # which the harness's status line compares with its own sighting of a figure
+            "read_at": math.floor(read.timestamp()),
+            "read_keyed": bool(key) and rkey == key,
+            # row hb1 L14: the newest reading with a seven-day part, which gates the week's
+            # figure as read_at gates the five-hour one; null with no such reading ahead
+            "week_read_at": math.floor(_newest(seven)[0].timestamp()) if seven else None, **out},
                      rows, now, settings, tz, key)
+
+
+def _session_map(of: dict, keys) -> dict:
+    """band.json's `sessions` {sid: key}: the MAX_SESSIONS newest sessions whose login is
+    among `keys`, by their newest keyed reading."""
+    sids = sorted((s for s in of if of[s][1] in keys), key=lambda s: of[s][0],
+                  reverse=True)[:MAX_SESSIONS]
+    return {s: of[s][1] for s in sorted(sids)}
 
 
 def bands(rows, now: datetime, settings: dict, tz=None) -> dict:
     """band.json's object (packet S35 ruling 4): `band()` over every line, as before; with
     two or more account keys among the keyed readings (packet S51: not only the sessions'
     newest), or any `none` one (packet S42), also `accounts` {key: `band()`
-    over its lines} for the MAX_ACCOUNTS newest and `sessions` {sid: key} for the
-    MAX_SESSIONS newest of those, and the top level is the current login's entry."""
+    over its lines} for the MAX_ACCOUNTS newest, and the top level is the current login's
+    entry. Every band carries `sessions` {sid: key} for the MAX_SESSIONS newest sessions of
+    those logins (row hb1 L16: the single-login band too, so the status line fills only a
+    session the map names); a session with no keyed reading is in no map."""
     if isinstance(settings.get("mix"), dict) and "mix_rows" not in settings:
         settings = {**settings, "mix_rows": rows}          # spend on every login (S53 F4)
     own, of = _keyed(rows)
@@ -1645,16 +1670,19 @@ def bands(rows, now: datetime, settings: dict, tz=None) -> dict:
             newest[k] = max(t, newest.get(k, t))
     modes = {k: window(rows, k, now, settings) for k in newest}
     if len(newest) < 2 and NO_WINDOW not in modes.values():
-        return band(rows, now, settings, tz)
+        # row hb1 L11: a session with readings and no keyed one is a login of its own, so
+        # beside a keyed login its lines never make the top level's figure or read_at
+        alone = {s for r in rows if r.get("kind") == "reading" and (s := _sid(r)) is not None
+                 and s not in of} if newest else set()
+        one = band([r for r in rows if _sid(r) not in alone] if alone else rows,
+                   now, settings, tz)
+        return {**one, "sessions": _session_map(of, newest)}
     current = _current(of)
     keep = sorted(newest, key=lambda k: (k == current, newest[k]), reverse=True)[:MAX_ACCOUNTS]
     split = _split(rows, own, of)
     accounts = {k: band(split.get(k, []), now, settings, tz, key=k, mode=modes[k])
                 for k in sorted(keep)}
-    sids = sorted((s for s in of if of[s][1] in accounts), key=lambda s: of[s][0],
-                  reverse=True)[:MAX_SESSIONS]
-    return {**accounts[current], "accounts": accounts,
-            "sessions": {s: of[s][1] for s in sorted(sids)}}
+    return {**accounts[current], "accounts": accounts, "sessions": _session_map(of, accounts)}
 
 
 def session_band(b, sid):
