@@ -3226,7 +3226,10 @@ def _gate_wall(env, root=None, command=None, repo=None) -> int:
     if root is None or command is None or repo is None:
         return gate._config(env)["wall"]
     cfg = gate._config(env, log=lambda text: print(f"agentik-session: {text}", file=sys.stderr))
-    return gate.check_wall(root, command, gate.repo_key(os.path.realpath(repo)), cfg)[0]
+    try:
+        return gate.check_wall(root, command, gate.repo_key(os.path.realpath(repo)), cfg)[0]
+    except Exception:                    # R7: any error of the estimate, a full check's default
+        return max(gate.WALL, cfg.get("wall", gate.WALL))
 
 
 def _gate_wait_chain(root, args, env) -> int:

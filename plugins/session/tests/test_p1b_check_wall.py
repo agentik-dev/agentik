@@ -227,3 +227,52 @@ def test_the_resolver_bounds_the_factor(tmp_path):
     assert len(said) == 3 and all("check_wall_factor" in line for line in said), said
     assert resolver.gate_config(user_gate(tmp_path, "  check_wall_factor: 100\n"),
                                 said.append)["check_wall_factor"] == 100
+
+
+# R7 (review 1's B3 and note 11): no stored result makes `gate run --check` raise or lengthens
+# a limit; any error of the estimate gives a full check's default.
+
+def raw(state, n, text, key="k"):
+    """A green of the check's form whose `seconds` is the JSON text given (a number that
+    json.dumps cannot write: NaN, Infinity, a whole number too large for a float)."""
+    gid = plant(state, n, seconds=1.0, key=key, command=job())
+    p = gate.result_path(state, gid)
+    doc = p.read_text().replace('"seconds": 1.0', '"seconds": %s' % text)
+    assert text in doc
+    p.write_text(doc)
+
+
+def test_a_seconds_too_large_for_a_float_is_skipped_not_raised(state, monkeypatch, tmp_path):
+    """Probe 61: one result of another repo with seconds 10**400 raised OverflowError before
+    the job was queued; probes 31 and 32 the same through check_wall and key_estimates."""
+    (tmp_path / "repo").mkdir()
+    repo = str(tmp_path / "repo")
+    key = gate.repo_key(os.path.realpath(repo))
+    raw(state, 900, "1" + "0" * 400, key="some-other-repo")
+    assert cli._gate_wall(os.environ, state, job(repo), repo) == 5400
+    greens(state, key, 3120, 3120, 3120)
+    monkeypatch.setattr(os, "cpu_count", lambda: 16)
+    assert cli._gate_wall(os.environ, state, job(repo), repo) == 6240
+    assert gate.check_wall(state, job(), key, CFG, 0.0, 16)[0] == 6240
+    assert "some-other-repo" not in gate.key_estimates(state, job())
+
+
+@pytest.mark.parametrize("text", ["NaN", "Infinity", "-Infinity", "1e999"])
+def test_a_seconds_that_is_not_finite_is_skipped(state, text):
+    """Probe 20 (note 11): three greens of NaN or Infinity gave the ceiling, 14400 s."""
+    for n in range(3):
+        raw(state, 300 + n, text)
+    wall, why = gate.check_wall(state, job(), "k", CFG, 0.0, 16)
+    assert wall == 5400 and "no estimate" in why
+    greens(state, "k", 3120, 3120, 3120, at=310)
+    assert gate.check_wall(state, job(), "k", CFG, 0.0, 16)[0] == 6240
+
+
+def test_any_error_of_the_estimate_gives_a_full_checks_default(state, monkeypatch, tmp_path):
+    (tmp_path / "repo").mkdir()
+    repo = str(tmp_path / "repo")
+
+    def broken(*_a, **_k):
+        raise RuntimeError("an estimate that fails")
+    monkeypatch.setattr(gate, "key_estimates", broken)
+    assert cli._gate_wall(os.environ, state, job(repo), repo) == 5400

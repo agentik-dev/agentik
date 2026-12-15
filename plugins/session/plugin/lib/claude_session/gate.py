@@ -2614,8 +2614,9 @@ def _result_names(root, strict: bool = False) -> list[str]:
 
 def _greens(root, command=None, form=None) -> dict:
     """{key: [seconds]}: each key's newest greens, at most `EST_GREENS`, from at most
-    `EST_SCAN` results newest first. A green has `exit` 0, a null `cut`, a number of
-    `seconds` and a string `key`; a result older than FW2 has no key and is not counted.
+    `EST_SCAN` results newest first. A green has `exit` 0, a null `cut`, a finite number of
+    `seconds` (`_seconds`) and a string `key`; a result older than FW2 has no key and is not
+    counted.
     With `command`, only the greens of its `command_kind` (nw2 R7); with `form`, a predicate
     of a result's command, only the greens it accepts (p1b fix F4)."""
     kind = None if command is None else command_kind(command)
@@ -2628,16 +2629,28 @@ def _greens(root, command=None, form=None) -> dict:
         if r is None:
             continue
         read += 1
-        x, sec, k = r.get("exit"), r.get("seconds"), r.get("key")
+        x, sec, k = r.get("exit"), _seconds(r.get("seconds")), r.get("key")
         if (x == 0 and not isinstance(x, bool) and r.get("cut") is None
-                and isinstance(sec, (int, float)) and not isinstance(sec, bool)
-                and isinstance(k, str) and k
+                and sec is not None and isinstance(k, str) and k
                 and (kind is None or command_kind(r.get("command")) == kind)
                 and (form is None or form(r.get("command")))):
             got = out.setdefault(k, [])
             if len(got) < EST_GREENS:
-                got.append(float(sec))
+                got.append(sec)
     return out
+
+
+def _seconds(sec) -> float | None:
+    """A result's `seconds` as a finite float; None for a bool, a non-number, a whole number
+    `float()` refuses (too large) or a value that is not finite (row p1b-check-guards R7: no
+    stored result makes `gate run --check` raise or lengthens a wall)."""
+    if not isinstance(sec, (int, float)) or isinstance(sec, bool):
+        return None
+    try:
+        sec = float(sec)
+    except (OverflowError, ValueError):
+        return None
+    return sec if math.isfinite(sec) else None
 
 
 def key_estimates(root, command=None, form=None) -> dict:
