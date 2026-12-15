@@ -10,22 +10,27 @@ and with case folding as APFS applies it; the branch is refused where it changes
 drops a pattern of main, holds two names equal after folding, one path twice in a tree (git
 fsck's duplicateEntries), a nested `.git`, a symbolic link at or above a gated path or out of the
 repository, a gitlink, or an attribute that changes what a
-file holds, how a review's diff shows it or how a merge writes it. A changed build recipe
+file holds, how a review's diff shows it or how a merge writes it. Links are judged, and trees
+checked for a path held twice, in the tip, each commit of the range and the tree the merge with
+main would make (`git merge-tree --write-tree`); a merge git cannot make is refused. A changed build recipe
 (design/57 section 5.1 item 3) is reported in Verdict.build_triggers and one
 `settle: build-trigger: <path>` line each; it refuses nothing.
 
 Exit 0: accepted. Exit 1: refused, one `settle: refused: <reason>: <path>: <detail>` line a
 finding on stdout. Exit 2: an error (usage, a ref that is not there, a git call that failed);
 fail-closed, the landing does not go on. Nothing is ever written: every git call is a read, run
-with --no-optional-locks so not even the index is refreshed. There is no flag that authorises a
+with --no-optional-locks so not even the index is refreshed, and the merge's objects go to a
+temporary object folder (the repository's as its alternate), removed after the run. There is no flag that authorises a
 path: a landing passes `authorised` to screen() from its own approvals (design/59 section 3.3).
 """
 
 import fnmatch
 import os
 import posixpath
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -145,7 +150,8 @@ COMMIT_CONFIG = ("-c", "user.useConfigOnly=true")
 def run_git(repo, args, env, stdin=None, ok=(0,), attr_source=None, trace=None):
     """(exit code, stdout) of one git read in `repo`, under an environment scrubbed_env() made.
     attr_source sets GIT_ATTR_SOURCE for this call alone (the empty tree for listings and diffs,
-    key R3.2). A code outside `ok`, or git not starting, raises GitError."""
+    key R3.2). A code outside `ok` (any code where `ok` is None), or git not starting, raises
+    GitError."""
     argv = ["git"] + list(GIT_ARGS) + ["-C", repo] + list(args)
     if trace is not None:
         trace.append((argv, attr_source))
@@ -155,7 +161,7 @@ def run_git(repo, args, env, stdin=None, ok=(0,), attr_source=None, trace=None):
                              stderr=subprocess.PIPE, env=call_env, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise GitError("git %s: %s" % (args[0], exc))
-    if out.returncode not in ok:
+    if ok is not None and out.returncode not in ok:
         raise GitError("git %s exited %d: %s" % (" ".join(args[:3]), out.returncode,
                                                  _decode(out.stderr).strip()[:300]))
     return out.returncode, out.stdout
@@ -386,6 +392,15 @@ class Settle:
     # -- the run
 
     def run(self):
+        env, self.quarantine = self.env, None
+        try:
+            return self._run()
+        finally:
+            self.env = env
+            if self.quarantine:
+                shutil.rmtree(self.quarantine, ignore_errors=True)
+
+    def _run(self):
         started = time.monotonic()
         self.empty = _decode(self.git("hash-object", "-t", "tree", "--stdin", stdin=b"").strip())
         main = self.resolve("refs/heads/" + self.main_name)
@@ -411,16 +426,42 @@ class Settle:
         self.range = [c[0] for c in commits]
         self.stats = {"commits": len(commits), "changed": len(changed), "tip_paths": len(tip_t)}
         self.build_triggers = sorted(p for p in changed if build_trigger(p))
+        # R2 (second row): with main an ancestor of the tip the merge's tree is the tip's.
+        merge = None if mb == main else self.merge_tree(main, tip)
 
         self.screen_worktree()
         self.screen_gitlinks(tip_t, changed)
         self.screen_names(tip_t, changed)
         patterns = self.screen_lists(main_t, tip_t)
         self.screen_gated(changed, main_t, tip_t, patterns)
-        self.screen_links(main_t, tip_t, changed, patterns)
+        self.screen_links(main_t, tip_t, changed, patterns, merge)
         self.screen_attributes(tip, tip_t, [c[0] for c in commits])
         self.stats["seconds"] = round(time.monotonic() - started, 3)
         return self.refusals
+
+    def merge_tree(self, main, tip):
+        """R2 (second row): the tree `git merge-tree --write-tree` makes of main and the tip, as a
+        landing that merges a branch behind main would write it: no ref, index or worktree is
+        written, and its objects go to a temporary object folder that every later call of the run
+        reads beside the repository's. Attributes are off (the empty tree is their source), so no
+        merge driver or filter runs. A conflicted merge (exit 1) gives the tree it wrote; any
+        other exit is refused `merge`, and None is returned (fail closed)."""
+        objects = _decode(self.git("rev-parse", "--path-format=absolute", "--git-path",
+                                   "objects").strip())
+        if ":" in objects or objects.startswith('"'):
+            objects = '"%s"' % objects.replace("\\", "\\\\").replace('"', '\\"')
+        self.quarantine = tempfile.mkdtemp(prefix="settle-merge-")
+        self.env = dict(self.env, GIT_OBJECT_DIRECTORY=self.quarantine,
+                        GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
+        code, out = run_git(self.repo, ("merge-tree", "--write-tree", "--no-messages", main, tip),
+                            self.env, ok=None, attr_source=self.empty, trace=self.trace)
+        oid = _decode(out).split("\n", 1)[0].strip()
+        if code not in (0, 1) or len(oid) not in (40, 64) or oid.strip("0123456789abcdef"):
+            self.refuse("merge", "%s..%s" % (self.main_name, self.branch),
+                        "git merge-tree --write-tree exited %d, so the tree the merge with %s "
+                        "would make cannot be screened" % (code, self.main_name))
+            return None
+        return oid
 
     # The checkout a landing merges in must not hold its list, or `.claude`, as a symbolic link:
     # a later write of the list would land outside the repository. lstat only.
@@ -656,24 +697,34 @@ class Settle:
                     break
 
     # A symbolic link at a gated or structural path, above one, or pointing at one.
-    def screen_links(self, main_t, tip_t, changed, patterns):
+    def screen_links(self, main_t, tip_t, changed, patterns, merge=None):
         # R13, R15: every link is judged in the tree of every commit that holds it, the tip and
         # each commit of the range, a link carried unchanged from main included: what a link
         # resolves to depends on the whole tree, so a commit that changes only its target, or a
         # component of its path, can turn a link to a file into one to a folder. A path that is
         # a link to a non-file in any such commit keeps both checks whatever the tip holds.
-        known_f = None
+        # R2 (second row): and in `merge`, the tree the merge with main would make, where a link
+        # main gained after the branch's fork point meets the branch's tree; that tree's own
+        # paths are known there too. R1: each tree is checked for a path held twice first.
+        base_f = merge_f = None
         refused = set()
-        for commit in [self.tip] + [c for c in self.range if c != self.tip]:
+        trees = [(self.tip, "the branch's tree")]
+        trees += [(c, "commit %s" % c[:12]) for c in self.range if c != self.tip]
+        if merge:
+            trees.append((merge, "the tree of the merge with %s" % self.main_name))
+        for commit, where in trees:
             t = self.tree_of(commit)
-            self.screen_duplicates(commit, "the branch's tree" if commit == self.tip
-                                   else "commit %s" % commit[:12])
+            self.screen_duplicates(commit, where)
             for path, (mode, oid) in sorted(t.items()):
                 if mode != SYMLINK or path in refused:
                     continue
-                if known_f is None:
-                    known = set(main_t) | set(tip_t) | set(changed)
-                    known_f = {fold(k): k for k in known}
+                if base_f is None:
+                    base_f = {fold(k): k for k in set(main_t) | set(tip_t) | set(changed)}
+                if commit == merge and merge_f is None:
+                    merge_f = dict(base_f)
+                    for k in t:
+                        merge_f.setdefault(fold(k), k)
+                known_f = merge_f if commit == merge else base_f
                 before = len(self.refusals)
                 self.screen_link(path, oid, t, known_f, patterns)
                 if len(self.refusals) > before:
