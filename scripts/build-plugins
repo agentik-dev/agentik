@@ -38,7 +38,8 @@ is absent or holds no row, --check exits 1. Green: one line a plugin with a bund
 no bytecode, under any interpreter.
 
 Exit 2, nothing written: usage; components.tsv, depends.tsv or bundles.tsv at fault (a row
-without three fields, an unknown plugin, a member named twice or not a plain name, a source
+without three fields, an unknown plugin, a member named twice or not a plain name, a row whose
+member or source has a __pycache__ component (R11: a build passes such a folder over), a source
 outside every component or in one the plugin does not depend on); a source that git does not
 track (for --check, that HEAD does not hold) or, for a build, that is gone from the working tree
 (`<plugin>: <member>: <path> is gone`), or that holds a link, a submodule or another non-regular
@@ -178,6 +179,9 @@ def read_table(root):
         if any(m == member for m, _s in table.get(plugin, [])):
             raise Refusal("build-plugins: %s: %s has %s twice" % (TABLE, plugin, member))
         source = source.strip("/")
+        if BYTECODE in [member] + source.split("/"):   # R11: a build passes such a folder over
+            raise Refusal("build-plugins: %s: the row %r names a %s folder, which a build passes "
+                          "over, so it is no member" % (TABLE, "\t".join(row), BYTECODE))
         src_comp = owner(source, comps)
         if src_comp is None:
             raise Refusal("build-plugins: %s: %s lies in no component" % (TABLE, source))
