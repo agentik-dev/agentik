@@ -410,9 +410,29 @@ def _run_end(conn, run_id: int, now: float, counts: dict) -> None:
                  (iso(now), json.dumps(counts, sort_keys=True), run_id))
 
 
+_BAD_RESULT = (OSError, ValueError, OverflowError, TypeError, sqlite3.Error)
+
+
+def _import_one(conn, p: str) -> None:
+    """Read, convert and upsert one result file under its own SAVEPOINT, so a file that fails
+    at any step leaves the run's other rows standing."""
+    data = json.loads(_read(p).decode("utf-8"))
+    row = _gate_row(data if isinstance(data, dict) else {}, p)
+    conn.execute("SAVEPOINT gate_result")
+    try:
+        _upsert_gate(conn, row)
+    except BaseException:
+        conn.execute("ROLLBACK TO gate_result")
+        conn.execute("RELEASE gate_result")
+        raise
+    conn.execute("RELEASE gate_result")
+
+
 def import_results(conn, gate_root, *, now: float | None = None) -> int:
     """Upsert each `<gate_root>/<id>/result.json` into `gate_jobs`; the number read. A file
-    that does not parse as a result is an `import_issues` line; a second run adds no row."""
+    that does not read, parse or convert (a number out of SQLite's or the clock's range among
+    them) is one `import_issues` line naming it, and every good file of the run is still
+    imported; a second run adds no row."""
     gate_root = os.fspath(gate_root)
     now = time.time() if now is None else now
     n = 0
@@ -423,12 +443,11 @@ def import_results(conn, gate_root, *, now: float | None = None) -> int:
             if not os.path.isfile(p):
                 continue
             try:
-                data = json.loads(_read(p).decode("utf-8"))
-                row = _gate_row(data if isinstance(data, dict) else {}, p)
-            except (OSError, ValueError) as err:
-                _issue(conn, run_id, "gate: unreadable result.json", p, str(err)[:200])
+                _import_one(conn, p)
+            except _BAD_RESULT as err:
+                _issue(conn, run_id, "gate: unreadable result.json", p,
+                       ("%s: %s" % (type(err).__name__, err))[:200])
                 continue
-            _upsert_gate(conn, row)
             n += 1
         _run_end(conn, run_id, now, {"gate_jobs": n})
     return n
