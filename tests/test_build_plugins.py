@@ -231,6 +231,18 @@ class BuildAndCheckTest(Fixture):
                                stdout=subprocess.PIPE, text=True).stdout
         self.assertEqual(before, after)
 
+    def test_a_check_of_no_bundle_is_red_where_the_table_is_absent_or_holds_no_row(self):
+        # hq ADR 140: a check that passes on zero targets is no pass (review 1's N1).
+        for table in (None, "# plugin\tmember\tsource\n", ""):
+            with self.subTest(table=table):
+                if table is None:
+                    (self.root / "bundles.tsv").unlink()
+                else:
+                    (self.root / "bundles.tsv").write_text(table)
+                r = self.run_it("--check")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("bundles.tsv", r.stderr)
+
     def test_a_source_that_is_gone_is_red_and_names_the_plugin_and_the_source(self):
         self.run_it()
         git(self.root, "rm", "-q", "-r", "packages/k/k")
@@ -285,6 +297,13 @@ class TableFaultTest(Fixture):
 class RealTableTest(unittest.TestCase):
     """This repo's own bundles.tsv: every row's source in a component its plugin depends on, and
     each bundle is the build (what `make root-lints` runs)."""
+
+    def test_session_and_relay_each_have_their_row(self):
+        table = {tuple(f.strip() for f in line.split("\t")[:2])
+                 for line in (ROOT / "bundles.tsv").read_text().splitlines()
+                 if line.strip() and not line.startswith("#")}
+        for plugin in ("session", "relay"):
+            self.assertIn((plugin, "agentik_runner"), table)
 
     def test_the_tree_is_the_build(self):
         r = subprocess.run([sys.executable, str(SCRIPT), "--check"], cwd=str(ROOT),

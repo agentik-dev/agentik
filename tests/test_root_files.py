@@ -1,7 +1,11 @@
 """Tests of the root's own files that tools read at the git top: the session config and the two
 workflows. No test runs a workflow."""
 
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -91,6 +95,46 @@ class MakefileTest(unittest.TestCase):
         self.assertIn("packages/commons/scripts/sync --check", recipe)
         self.assertIn("exit 1", recipe)
         self.assertNotIn("vendor --check", recipe)
+
+
+    def test_sync_check_is_red_where_no_component_holds_a_pin_list(self):
+        # hq ADR 140: a check of zero components is no pass (review 1's N2). The root's Makefile in
+        # a scratch tree with a stand-in for commons' sync that passes every component.
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp)
+            shutil.copy(ROOT / "Makefile", top / "Makefile")
+            sync = top / "packages" / "commons" / "scripts" / "sync"
+            sync.parent.mkdir(parents=True)
+            sync.write_text("exit 0\n")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("MAKE")}
+
+            def run():
+                return subprocess.run(["make", "-s", "sync-check"], cwd=tmp, env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            r = run()
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            pins = top / "plugins" / "x" / "scripts" / "vendored.sha256"
+            pins.parent.mkdir(parents=True)
+            pins.write_text("")
+            r = run()
+            self.assertEqual(r.returncode, 0, r.stdout)
+            self.assertIn("sync-check: 1 components", r.stdout)
+
+
+class PinListTest(unittest.TestCase):
+    """The components that hold commons' copies, each with its pin list, scripts/vendored.sha256,
+    the list sync-check takes: a removed list is a red test, never a component the check skips."""
+
+    HOLDERS = ("packages/agentik_runner", "plugins/agents", "plugins/consult", "plugins/decisions",
+               "plugins/harness", "plugins/observer", "plugins/relay", "plugins/respeak",
+               "plugins/session", "plugins/spec")
+
+    def test_each_holder_has_its_pin_list_and_no_other_component_has_one(self):
+        found = sorted(str(p.parent.parent.relative_to(ROOT))
+                       for pattern in ("packages/*/scripts/vendored.sha256",
+                                       "plugins/*/scripts/vendored.sha256")
+                       for p in ROOT.glob(pattern))
+        self.assertEqual(found, sorted(self.HOLDERS))
 
 
 if __name__ == "__main__":
