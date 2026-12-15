@@ -3,11 +3,13 @@ whose manifest carries the entry's name, each plugin component of components.tsv
 in that file's order, and no source is absolute or leaves the repo."""
 
 import json
+import os
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MARKETPLACE = ROOT / ".claude-plugin" / "marketplace.json"
+# commons' copy, removed: the root's file is the suite's one marketplace file (row mr3-build R25)
 COMMONS = ROOT / "packages" / "commons" / ".claude-plugin" / "marketplace.json"
 MANIFEST = Path(".claude-plugin") / "plugin.json"
 
@@ -71,10 +73,12 @@ class MarketplaceTest(unittest.TestCase):
         self.assertEqual([e["name"] for e in self.data["plugins"]],
                          [name for name, _ in plugin_components(ROOT)])
 
-    def test_name_and_owner_are_commons(self):
-        commons = json.loads(COMMONS.read_text())
-        self.assertEqual(self.data["name"], commons["name"])
-        self.assertEqual(self.data["owner"], commons["owner"])
+    def test_name_and_owner(self):
+        self.assertEqual(self.data["name"], "agentik")
+        self.assertEqual(self.data["owner"], {"name": "agentik-dev"})
+
+    def test_commons_copy_is_absent(self):
+        self.assertFalse(os.path.lexists(COMMONS), "%s is back" % COMMONS.relative_to(ROOT))
 
     def test_descriptions_are_the_manifests(self):
         for entry in self.data["plugins"]:

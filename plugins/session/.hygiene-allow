@@ -15,7 +15,7 @@ bugs/*.md: sibling
 design/review-adv6.md: lan
 # The tool's own state path (its name) and the plugins it loads by id.
 plugin/lib/claude_session/config.py: sibling,renamed
-plugin/lib/agentik_runner/launch.py: sibling,renamed
+plugin/lib/_vendor/agentik_runner/launch.py: sibling,renamed
 # The conf's old names (GUIDE §10): the old launcher link and the old state folder the
 # canonical install-cli falls back on, as install.py's OLD_NAME and config's OLD_APP (s52 a2 F2).
 plugin/lib/agentik-tool.conf: sibling,renamed

@@ -13,4 +13,5 @@ Generated from `decisions/` by `agentik decisions render`; change a rule with `a
 The ADRs in force, one line each; `agentik decisions show N` reads one.
 
 - 1 The repository's layout and its ledgers (The repository)
+- 2 The bounded lookup also tries each ancestor of a registered folder below the git top (The repository)
 <!-- END GENERATED: decisions -->

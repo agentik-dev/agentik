@@ -31,7 +31,7 @@ def real(tmp_path):
     (tmp_path / "xdg" / config.APP).mkdir(parents=True)
     (tmp_path / "home").mkdir()
     _exe(tmp_path / "bin" / "agentik-session",
-         f'PYTHONPATH="{ROOT}/plugin/lib" exec "{sys.executable}" -B -m claude_session.cli "$@"\n')
+         f'PYTHONPATH="{ROOT}/plugin/lib:{ROOT}/plugin/lib/_vendor" exec "{sys.executable}" -B -m claude_session.cli "$@"\n')
     return tmp_path
 
 

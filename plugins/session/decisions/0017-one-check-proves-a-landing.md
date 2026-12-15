@@ -1,7 +1,7 @@
 ---
 adr: 17
 title: One check proves a landing
-status: accepted
+status: superseded
 area: The gate
 date: 2026-11-23
 source: the owner's acceptance of 2026-12-10, hq sitting 2026-12-10-8

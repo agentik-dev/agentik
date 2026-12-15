@@ -12,10 +12,10 @@ The ADRs in force, one line each; `agentik decisions show N` reads one.
 - 9 The guard's zsh test table (The guards)
 - 10 The gate's verify time limit (The gate)
 - 12 When one model's limit is hit, should only that model's rows pause (Usage limits)
-- 13 The relay: one child, one worktree, one branch (The night)
-- 14 A packet is a slice that fits one sitting (Packets)
 - 15 The gate, and what a red row does (The gate)
 - 16 How a row and a night stop (The night)
 - 17 Two repos at once (The orchestrator row)
 - 18 Writes to other repos (The orchestrator row)
+- 20 The relay in one repository: one child, one worktree, one branch (The night)
+- 21 A packet is a slice that fits one session (Packets)
 <!-- END GENERATED: decisions -->

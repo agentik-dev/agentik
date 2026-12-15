@@ -3,6 +3,27 @@ import json
 import os
 import re
 import stat
+import sys
+
+
+def _vendor() -> None:
+    """The bundle (row mr3-build, R22): the `_vendor` folder beside this package goes on the import
+    path right after the folder that holds the package, where the runner package stood before it
+    moved, so `python -m claude_session` run in `plugin/lib` finds `agentik_runner` as the
+    runners do. Nothing where it is already there or absent. Never raises."""
+    try:
+        lib = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        vendor = os.path.join(lib, "_vendor")
+        if not os.path.isdir(vendor) or any(os.path.abspath(p or os.curdir) == vendor for p in sys.path):
+            return
+        at = next((i + 1 for i, p in enumerate(sys.path) if os.path.abspath(p or os.curdir) == lib),
+                  len(sys.path))
+        sys.path.insert(at, vendor)
+    except Exception:    # an import that fails takes every hook with it
+        pass
+
+
+_vendor()
 
 
 def _pin() -> str:

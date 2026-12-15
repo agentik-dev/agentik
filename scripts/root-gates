@@ -22,7 +22,10 @@ Before them, at the top: the six self-gating lines (the list itself, each compon
 script; then, hq R6, its input components.tsv, the code it imports, scripts/importlock.py, and the
 list of a component one level down, docs), then the top's structural set; after the components,
 the structural set of each folder under plugins/ and packages/ that is no component's (hq R2, the
-owner's rule 3). For a
+owner's rule 3). The top's structural set also holds `PREFERENCES.md` and
+`preferences/log.jsonl`, the two lines `agentik decisions accept` appends for a format-2 ledger
+in its own checkout, where the top holds a format-2 ledger: the index holds the ledger's file at
+the top and its log, `log.jsonl` in the ledger's folder (row rg2 R1). For a
 component's folder under plugins/ or packages/, or docs, the structural set takes the place of the
 first three items above: CLAUDE.md and AGENTS.md whether or not the file exists, the ledger's
 lines where its file or its folder is an entry, the store's lines with `spec/*` and
@@ -193,6 +196,8 @@ LEDGER = [LEDGER_FILE, LEDGER_DIR + "/log.jsonl", LEDGER_DIR + "/answered.md",
           LEDGER_DIR + "/[0-9]*.md", LEDGER_DIR + "/archive/*"]
 STORE = ["SPEC.md", "spec/log.jsonl", "spec/[0-9]*.md"]
 FEATURES = "features/*.feature"
+# row rg2 R1: the preference file and its log, beside a format-2 ledger at the top
+PREFERENCES = ["PREFERENCES.md", "preferences/log.jsonl"]
 GLOB = set("*?[")
 UNSPLIT = frozenset("\u2028\u2029\ufeff")   # hq R9, beside every control character
 CAP = 64 * 1024   # hq R12: the hook's reader reads a list's first 64 KiB alone (its LIST_CAP)
@@ -599,6 +604,14 @@ def structural(root, rel):
     return lines
 
 
+def format_two(root):
+    """Row rg2 R1: True where the top holds a format-2 ledger: the index holds the ledger's file
+    at the top and its log, the one a format-2 ledger keeps (`agentik decisions init` writes it
+    empty). Paths of the index alone: no blob is read (hq R43)."""
+    have = set(tracked(root))
+    return LEDGER_FILE in have and LEDGER_DIR + "/log.jsonl" in have
+
+
 def structural_folders(root):
     """The folders rule 3 names below the top: each folder under plugins/ and packages/ that
     holds a file the index holds (hq R11), then docs where it holds one. A folder whose name
@@ -835,7 +848,8 @@ def render(root):
     out = [HEADER, "# the repository's top: the self-gating lines\n"]
     out.extend(s + "\n" for s in SELF_GATING)
     out.append("# the repository's top: the structural set\n")
-    out.extend(s + "\n" for s in structural(root, "") if s not in SELF_GATING)
+    top_set = structural(root, "") + (PREFERENCES if format_two(root) else [])   # row rg2 R1
+    out.extend(s + "\n" for s in top_set if s not in SELF_GATING)
     out.extend(s + "\n" for s in ATTRIBUTE_LINES)   # hq R21
     for name, prefix, _ in comps:
         p = prefix.rstrip("/") + "/"

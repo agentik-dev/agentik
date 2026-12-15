@@ -21,6 +21,8 @@ decisions/log.jsonl
 decisions/answered.md
 decisions/[0-9]*.md
 decisions/archive/*
+PREFERENCES.md
+preferences/log.jsonl
 .gitattributes
 **/.gitattributes
 # commons (packages/commons): its own list

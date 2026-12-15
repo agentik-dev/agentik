@@ -2,8 +2,8 @@
 # Every row sits under its reason (packet agentik-r1-commons, ruling 6).
 
 # agentik-commons exists to name its sibling agentik tools and plugins: the README,
-# the records and packets, the backlog, the sibling paragraph, the marketplace,
-# its check and that check's test, and the suite's manifest, whose dependencies
+# the records and packets, the backlog, the sibling paragraph, the marketplace's
+# check and that check's test, and the suite's manifest, whose dependencies
 # are three of them
 README.md: sibling
 NICE_TO_HAVE.md: sibling
@@ -12,8 +12,9 @@ history/NICE-2026-11-01.md: sibling
 history/NICE-overflow.md: sibling
 design/*.md: sibling
 docs/sibling.md: sibling
-.claude-plugin/marketplace.json: sibling
 scripts/marketplace-check: sibling
+# the local marketplace's writer names the marketplace's tools, as its check does (row mr3-build R34)
+scripts/local-marketplace: sibling
 tests/test_marketplace.py: sibling
 plugins/suite/.claude-plugin/plugin.json: sibling
 

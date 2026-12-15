@@ -11,6 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
+PUBLISHED = ROOT.parents[1] / ".claude-plugin" / "marketplace.json"  # the root's (row mr3-build R25)
 MANIFEST = "plugin/.claude-plugin/plugin.json"
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 ENV.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
@@ -274,7 +275,7 @@ class LocalMarketplaceOnComponents(unittest.TestCase):
         self.assertIn(' "%s" ' % os.path.realpath(top), p.stdout.splitlines()[0])
 
     def test_a_top_with_components_is_held_by_the_check(self):
-        published = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text())
+        published = json.loads(PUBLISHED.read_text())
         repo = Repo(self, "")
         rows = ["# name\tprefix\tsource"]
         for entry in published["plugins"]:
@@ -283,7 +284,7 @@ class LocalMarketplaceOnComponents(unittest.TestCase):
                        json.dumps({"name": entry["name"], "description": entry.get("description")}))
         repo.write("components.tsv", "\n".join(rows) + "\n")
         out = repo.top.parent / "market.json"
-        code, _, err = run([SCRIPTS / "local-marketplace", ROOT / ".claude-plugin" / "marketplace.json",
+        code, _, err = run([SCRIPTS / "local-marketplace", PUBLISHED,
                             repo.top, repo.top.parent / "none.json", out], repo.top)
         self.assertEqual((code, err), (0, ""))
         doc = json.loads(out.read_text())
