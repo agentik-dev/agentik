@@ -1,8 +1,11 @@
 """`sync`: compile declarative Agentik preferences into Antigravity, Claude Code, and Auggie targets."""
 
+import contextlib
+import fcntl
 import json
 import math
 import os
+import stat
 
 from agentik_term import term
 
@@ -54,20 +57,58 @@ def default_auggie_settings_path(env=None):
 
 
 def _write_if_changed(path, content, dry_run=False):
+    """Write `content` to `path` when it differs (row hb1 L2: a link stays a link, since the file
+    it names is the one replaced, and a file keeps its mode, 0600 included)."""
+    real = os.path.realpath(path)
     old = None
-    if os.path.isfile(path):
-        with open(path, encoding="utf-8") as fh:
+    if os.path.isfile(real):
+        with open(real, encoding="utf-8") as fh:
             old = fh.read()
     if old == content:
         return "fresh"
     if dry_run:
         return "would_write"
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp.%d" % os.getpid()
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(content)
-    os.replace(tmp, path)
+    os.makedirs(os.path.dirname(real), exist_ok=True)
+    try:
+        mode = stat.S_IMODE(os.stat(real).st_mode)
+    except FileNotFoundError:
+        mode = None
+    tmp = real + ".tmp.%d" % os.getpid()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666 if mode is None else mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            if mode is not None:
+                os.fchmod(fh.fileno(), mode)
+            fh.write(content)
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return "wrote"
+
+
+@contextlib.contextmanager
+def _settings_lock(path, dry_run=False):
+    """Hold an exclusive advisory lock (`flock`) on the folder a settings file is replaced in, so
+    two syncs never interleave their read and their write (row hb1 L2). The folder, not a lock
+    file beside the settings, so that nothing new appears in the host's folder. A dry run reads
+    only and takes none; a folder not there yet is not locked."""
+    fd = None
+    if not dry_run:
+        try:
+            fd = os.open(os.path.dirname(os.path.realpath(path)) or ".", os.O_RDONLY)
+        except OSError:
+            fd = None
+    try:
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 _LEGACY_AGENTIK_TOKENS = (
@@ -113,6 +154,11 @@ def _user_refresh_interval(val):
 
 def _sync_claude_statusline(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=False, force=False, env=None):
     """Ensure Claude Code `settings.json` configures the unified single-line `statusLine`."""
+    with _settings_lock(settings_path, dry_run=dry_run):
+        return _sync_claude_statusline_locked(settings_path, launcher_cmd, dry_run, force, env)
+
+
+def _sync_claude_statusline_locked(settings_path, launcher_cmd, dry_run, force, env):
     resolved_cmd = _resolve_launcher_cmd(launcher_cmd, env=env)
     doc = {}
     if os.path.isfile(settings_path):
@@ -188,6 +234,11 @@ def _upsert_auggie_event_hook(event_list, cmd_str, matcher=None):
 
 def _sync_auggie_settings(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=False, env=None):
     """Configure Auggie `settings.json` with lifecycle guards (no unsupported `statusLine` key)."""
+    with _settings_lock(settings_path, dry_run=dry_run):
+        return _sync_auggie_settings_locked(settings_path, launcher_cmd, dry_run, env)
+
+
+def _sync_auggie_settings_locked(settings_path, launcher_cmd, dry_run, env):
     resolved_cmd = _resolve_launcher_cmd(launcher_cmd, env=env)
     doc = {}
     if os.path.isfile(settings_path):
