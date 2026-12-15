@@ -11,7 +11,7 @@
 ## Done-ness
 - [x] page written at open: this file; the packet committed first
 - [x] R7 the tests in `tests/test_ob9_describe.py`, seen red at the pin (10 tests, 13 failures with subtests)
-- [ ] R1 to R3 `describe` in `observer/cli.py`
+- [x] R1 to R3 `describe` in `observer/cli.py`: `describe_answer`, `VERB_LINES` shared by help and the answer; 10 of 10 new tests and `tests.test_cli` green under 3.9
 - [ ] R4 the wish list's table; `scripts/recordlint` holds it
 - [ ] R6 the README and its source alike, the sidecar rewritten
 - [ ] gate: `make check` queued last
@@ -20,10 +20,11 @@
 - none yet
 
 ## Next act
-R1 to R3: `describe` in `observer/cli.py`, the new tests green.
+R4: the wish list's table, held by `scripts/recordlint`.
 
 ## Choices
-- none yet
+- `describe` is answered before argparse runs, so no state root is probed; `--json` may stand before the verb too, as every global flag
+- help's verb lines and the answer's summaries come from one tuple, so the two never differ
 
 ## Exit
 - open
