@@ -118,3 +118,9 @@ records: out
 # row mr2-commons: the component test's git fixture sets a made-up committer address under the
 # reserved .invalid domain, which the email group reads; no one's address (the coordinator's ruling)
 tests/test_mr2_component.py: email
+
+# row s2-prep-repo-config: the strict config reader's known keys include the respeak tool's
+# section key, `respeak:` (ruling R3), which the sibling group reads; the module names it in
+# its key set and docstring, the test in a fixture and its assertion (the coordinator's R11)
+lib/agentik_core/repo_config.py: sibling
+tests/test_repo_config.py: sibling
