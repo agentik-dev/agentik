@@ -8,6 +8,8 @@
 # nothing compares them.
 
 REPO := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+# the suite's one marketplace file, at the repository's root (row mr3-build R25)
+PUBLISHED := $(abspath $(REPO)/../..)/.claude-plugin/marketplace.json
 # the repo's top, whose components.tsv gives each tool's `<prefix>/plugin` (row mr2-commons);
 # a folder of one checkout per tool, set by hand, is read as before
 AGENTIK_CODE ?= $(shell git -C "$(REPO)" rev-parse --show-toplevel 2>/dev/null)
@@ -64,7 +66,7 @@ surface-check:
 # repo, for a plugin whose repo is not public (absent: none), written into
 # $(AGENTIK_MARKETPLACE_DIR) (agentik-r1 D1).
 local-marketplace:
-	$(PYTHON) scripts/local-marketplace .claude-plugin/marketplace.json "$(abspath $(AGENTIK_CODE))" \
+	$(PYTHON) scripts/local-marketplace "$(PUBLISHED)" "$(abspath $(AGENTIK_CODE))" \
 		"$(AGENTIK_MARKETPLACE_OVERLAY)" "$(AGENTIK_MARKETPLACE_DIR)/.claude-plugin/marketplace.json"
 	scripts/marketplace-check --local "$(AGENTIK_MARKETPLACE_DIR)/.claude-plugin/marketplace.json"
 

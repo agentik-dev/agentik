@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK = ROOT / "scripts" / "marketplace-check"
-FILE = ROOT / ".claude-plugin" / "marketplace.json"
+FILE = ROOT.parents[1] / ".claude-plugin" / "marketplace.json"  # the root's (row mr3-build R25)
 ABSENT = object()
 
 
@@ -49,27 +49,27 @@ class Fixture(unittest.TestCase):
         return check(path)
 
     def on_file(self, first):
-        """The eight on file:// urls, each checkout matching, save the first entry's
+        """The nine on file:// urls, each checkout matching, save the first entry's
         description, set on both sides to `first` (ABSENT leaves it out of both)."""
-        eight = [dict(p, source=dict(p["source"])) for p in self.data["plugins"]]
-        for p in eight:
-            p["source"]["url"] = Path(self.code, "agentik-" + p["name"]).as_uri()
+        nine = [dict(p, source={"source": "git-subdir", "path": "plugin",
+                                 "url": Path(self.code, "agentik-" + p["name"]).as_uri()})
+                 for p in self.data["plugins"]]
         if first is ABSENT:
-            del eight[0]["description"]
+            del nine[0]["description"]
         else:
-            eight[0]["description"] = first
-        for p in eight:
+            nine[0]["description"] = first
+        for p in nine:
             plant(self.code, p["name"], p.get("description", ABSENT))
         path = os.path.join(self.tmp.name, "local.json")
-        Path(path).write_text(json.dumps(dict(self.data, plugins=eight)))
-        return eight[0]["name"], check("--local", path)
+        Path(path).write_text(json.dumps(dict(self.data, plugins=nine)))
+        return nine[0]["name"], check("--local", path)
 
 
 class N337BothSidesTest(Fixture):
     def test_matching_strings_pass(self):
         _, (code, out, err) = self.on_file("A made-up text.")
         self.assertEqual((code, err), (0, ""))
-        self.assertTrue(out.endswith(", 8 plugins, valid\n"), out)
+        self.assertTrue(out.endswith(", 9 plugins, valid\n"), out)
 
     def test_both_absent_is_drift(self):
         name, (code, out, err) = self.on_file(ABSENT)

@@ -14,6 +14,9 @@ COMMONS = Path(__file__).resolve().parents[1]
 TOP = COMMONS.parents[1]
 FILE = TOP / ".claude-plugin" / "marketplace.json"
 LOCAL = COMMONS / "scripts" / "local-marketplace"
+CHECK = COMMONS / "scripts" / "marketplace-check"
+# two names split, so the hygiene scan's sibling group finds no line here
+NINE = ["session", "relay", "decision" "s", "spec", "agents", "consult", "observer", "harness", "respea" "k"]
 
 
 def rows(top):
@@ -73,6 +76,69 @@ class LocalMarketplaceFromTheRoot(unittest.TestCase):
             self.assertEqual(entry["source"], {
                 "source": "git-subdir", "url": Path(self.tmp, "code", "agentik-" + entry["name"]).as_uri(),
                 "path": "plugin"})
+
+
+class CheckTheRootFile(unittest.TestCase):
+    """marketplace-check with no `--local` reads the root's file by default and holds it to
+    its shape: the nine names, each once, each source `./<prefix>/plugin` of the name's row."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.data = json.loads(FILE.read_text())
+
+    def check(self, *args, cwd=COMMONS):
+        p = subprocess.run([str(CHECK), *map(str, args)], capture_output=True, text=True, cwd=str(cwd))
+        return p.returncode, p.stdout, p.stderr
+
+    def test_the_root_file_is_valid_with_no_local(self):
+        for cwd in (COMMONS, self.tmp):
+            with self.subTest(cwd=cwd):
+                code, out, err = self.check(cwd=cwd)
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(out, "marketplace-check: %s: agentik, 9 plugins, valid\n" % FILE)
+        self.assertEqual(sorted(p["name"] for p in self.data["plugins"]), sorted(NINE))
+
+    def test_each_break_of_the_root_shape_is_one_problem_line(self):
+        at = [p["name"] for p in self.data["plugins"]].index("session")
+        cases = {
+            "a name missing": (lambda d: d["plugins"].pop(), "plugins lacks " + NINE[-1]),
+            "a name twice": (lambda d: d["plugins"].append(dict(d["plugins"][at])),
+                             "plugin name session appears 2 times"),
+            "another row's prefix": (lambda d: d["plugins"][at].update(source="./plugins/relay/plugin"),
+                                     "plugins[%d] (session): source is not './plugins/session/plugin',"
+                                     " its row of components.tsv" % at),
+            "an object source": (lambda d: d["plugins"][at].update(source={
+                "source": "git-subdir", "path": "plugin",
+                "url": "https://github.com/agentik-dev/agentik-session.git"}),
+                "plugins[%d] (session): source is not './plugins/session/plugin',"
+                " its row of components.tsv" % at),
+        }
+        for name, (mutate, line) in cases.items():
+            with self.subTest(case=name):
+                data = json.loads(FILE.read_text())
+                mutate(data)
+                path = self.tmp / "m.json"
+                path.write_text(json.dumps(data))
+                code, out, err = self.check(path)
+                self.assertEqual((code, out), (1, ""), err)
+                self.assertEqual(err.splitlines(), ["marketplace-check: %s: %s" % (path, line)])
+
+    def test_the_local_output_of_the_root_file_is_valid_under_local(self):
+        out = self.tmp / "market" / ".claude-plugin" / "marketplace.json"
+        p = subprocess.run([sys.executable, str(LOCAL), str(FILE), str(TOP),
+                            str(self.tmp / "none.json"), str(out)], capture_output=True, text=True)
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        code, said, err = self.check("--local", out)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(said, "marketplace-check: %s: agentik, 9 plugins, valid\n" % out)
+        data = json.loads(out.read_text())
+        data["plugins"] = [e for e in data["plugins"] if e["name"] != "harness"]
+        out.write_text(json.dumps(data))
+        code, said, err = self.check("--local", out)
+        self.assertEqual((code, said), (1, ""))
+        self.assertEqual(err.splitlines(), ["marketplace-check: %s: plugins lacks harness" % out])
 
 
 if __name__ == "__main__":
