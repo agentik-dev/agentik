@@ -913,7 +913,12 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
         # carry: a different one, or one missing on either side, may be another login (or
         # another week), so neither window is replaced from this entry (row hb1 L3).
         same_login = _same_reset(ep_7d, band_week)
-        if same_login and sband.get("window") != "none" and read_at > seen.get("five_hour", now):
+        # Landing L17: only from a reading that carried the login's seven-day reset; a reading
+        # without it (a login with no week, after a switch inside one session) or an entry with
+        # no stamp (an older session component) never replaces the five-hour figure.
+        keyed = sband.get("read_keyed") is True
+        if (same_login and keyed and sband.get("window") != "none"
+                and read_at > seen.get("five_hour", now)):
             used_5h, ep_5h = _larger_in_same_window(
                 used_5h, ep_5h,
                 _band_fraction(sband.get("P")),

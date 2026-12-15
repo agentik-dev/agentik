@@ -189,3 +189,59 @@ def test_band_json_carries_week_read_at_as_a_json_integer():
     text = (config.state_dir(os.environ) / "admission" / "band.json").read_text()
     assert json.loads(text)["week_read_at"] == int(at(12, 1).timestamp())
     assert re.search(r'"week_read_at": \d+[,}]', text)
+
+
+# ---- L17 (review 4 B1): a five-hour figure from a reading with no seven-day reset never
+# replaces another session's figure; the writer stamps `read_keyed` beside `read_at`
+
+S_SID = "switch-sess"
+
+
+def _switch():
+    # Review 4's case `switch`. Login A's session reads 5h 14 and week 22 twenty minutes ago.
+    # Session S reads login A ten minutes ago, then, after a login switch to a login with no
+    # seven-day reset, 5h 80 two minutes ago, its five-hour reset 20 s after A's.
+    return [reading(at(12, 33), 14, seven=22, sid=A_SID),
+            reading(at(12, 43), 15, seven=22, sid=S_SID),
+            reading(at(12, 51), 80, resets=RESETS + timedelta(seconds=20), sid=S_SID)]
+
+
+def test_switch_the_writer_s_band_tells_login_a_s_session_its_five_hour_reading_had_no_week():
+    env = dict(os.environ)
+    for row in _switch():
+        obj = {"kind": "reading", "rateLimits": row["rateLimits"]}
+        admission.record(row["session"], json.dumps(obj), env, datetime.fromisoformat(row["ts"]))
+    b = json.loads((config.state_dir(env) / "admission" / "band.json").read_text())
+    drawn = admission.session_band(b, A_SID)
+    # the entry's newest five-hour reading is the switched login's, which carries no week
+    assert drawn["read_at"] == int(at(12, 51).timestamp())
+    assert drawn["read_keyed"] is False
+    assert re.search(r'"read_keyed": false[,}]', json.dumps(b))
+
+
+def test_read_keyed_is_true_where_the_newest_five_hour_reading_carries_the_login_s_week():
+    b = admission.band(_switch()[:2], NOW, rules.admission({}), tz=UTC)
+    assert (b["read_at"], b["read_keyed"]) == (int(at(12, 43).timestamp()), True)
+    # N3's case: the login's own newest reading drops its seven-day part
+    b = admission.band([reading(at(12, 3), 10, seven=70), reading(at(12, 52), 12)], NOW,
+                       rules.admission({}), tz=UTC)
+    assert b["read_keyed"] is False
+    # with no keyed login at all, no reading carries a week
+    b = admission.band([reading(at(12, 20), 72)], NOW, rules.admission({}), tz=UTC)
+    assert b["read_keyed"] is False
+
+
+def test_each_account_entry_stamps_its_own_reading_s_week():
+    a = reading(at(12, 10), 50, seven=30)
+    b = reading(at(12, 40), 20, seven=10, sid="other-sess")
+    b["rateLimits"][1]["resetsAt"] = iso(at(23) + timedelta(days=5))
+    switched = reading(at(12, 50), 80, resets=RESETS + timedelta(seconds=20))   # A's session
+    out = admission.bands([a, b, switched], NOW, rules.admission({}), tz=UTC)
+    stamps = {k: (e["read_at"], e["read_keyed"]) for k, e in out["accounts"].items()}
+    assert stamps == {admission.account(a["rateLimits"]): (int(at(12, 50).timestamp()), False),
+                      admission.account(b["rateLimits"]): (int(at(12, 40).timestamp()), True)}
+
+
+def test_an_entry_with_no_five_hour_reading_has_no_read_keyed():
+    b = admission.band([reading(at(9), 50, resets=at(10), seven=40)], NOW, rules.admission({}), tz=UTC)
+    assert "read_keyed" not in b

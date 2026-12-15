@@ -105,7 +105,7 @@ class _Band:
         self.write(os.path.join(adir, "band.json"), json.dumps(entry))
 
     def band_entry(self, P=80.0, resets=FIVE_RESET, P7=60.0, week=WEEK_RESET, at=NOW - 120,
-                   read_at=int(NOW) - 130, week_read_at="read_at"):
+                   read_at=int(NOW) - 130, week_read_at="read_at", read_keyed=True):
         entry = {"P": P, "resetsAt": _iso(resets), "until": _iso(resets), "bound": "five_hour",
                  "P7": P7, "week_resets": None if week is None else _iso(week),
                  "window": "five_hour", "at": _iso(at)}
@@ -115,6 +115,8 @@ class _Band:
             week_read_at = read_at
         if week_read_at is not None:
             entry["week_read_at"] = week_read_at
+        if read_keyed is not None:     # landing L17: that reading carried the login's week
+            entry["read_keyed"] = read_keyed
         return entry
 
     def payload(self, five=(14, FIVE_RESET), week=(22, WEEK_RESET)):
@@ -416,3 +418,41 @@ class WeekReadAtTest(_Band, HarnessBase):
         # L13 holds for the week's stamp too.
         self.write_band(self.band_entry(week_read_at=int(NOW) + 60))
         self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+
+
+class ReadKeyedTest(_Band, HarnessBase):
+    """Landing L17 (review 4 B1): a band's five-hour figure replaces the payload's only where
+    the writer stamped `read_keyed` true, so the reading behind `read_at` carried the login's
+    seven-day reset; never from an entry without the stamp."""
+
+    def test_switch_login_a_s_other_session_shows_its_own_figure(self):
+        # Review 4's case `switch`, the band the session's writer builds from its three ledger
+        # rows: session S read login A (5h 15, week 22) ten minutes ago, then, after a switch to
+        # a login with no seven-day reset, 5h 80 two minutes ago, its five-hour reset 20 s after
+        # A's. Both sessions are mapped to A. Login A's other session first saw its 14 twenty
+        # minutes ago.
+        key = "2026-12-11T05:00Z"
+        entry = self.band_entry(P=80.0, resets=FIVE_RESET + 20, P7=22.0, at=NOW,
+                                read_at=int(NOW) - 120, week_read_at=int(NOW) - 600,
+                                read_keyed=False)
+        self.write_band(dict(entry, sessions={SID: key, "cc-switch": key}))
+        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render(seen=NOW - 1200))
+
+    def test_an_entry_without_the_stamp_never_replaces_the_five_hour_figure(self):
+        for val in (None, False, 1, "true", [True], {"x": True}):
+            with self.subTest(read_keyed=str(val)):
+                entry = self.band_entry(read_keyed=val)
+                if val is None:
+                    entry.pop("read_keyed", None)        # an older session component's entry
+                self.write_band(entry)
+                # the week, gated by week_read_at alone, still replaces (L14)
+                self.assertIn("(5h 14% · wk 60%, 3h00m)", self.render())
+        self.write_band(self.band_entry(read_keyed=True))
+        self.assertIn("(5h 80% · wk 60%, 3h00m)", self.render(seen=None))
+
+    def test_the_fill_of_a_window_the_payload_lacks_is_unchanged(self):
+        entry = self.band_entry(P=40.0, P7=30.0, read_keyed=False)
+        self.write_band(dict(entry, sessions={SID: "2026-12-11T05:00Z"}))
+        line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
+                                 color=False, now=NOW)
+        self.assertIn("(5h 40% · wk 30%, 3h00m)", line)
