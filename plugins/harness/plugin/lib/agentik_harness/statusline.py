@@ -6,6 +6,7 @@ live telemetry where applicable, and renders one compact ANSI line across all ho
 """
 
 import json
+import math
 import os
 import re
 import sys
@@ -488,17 +489,44 @@ def _observer_alert(env=None, now=None):
         return None
 
 
-def _parse_reset_epoch(val):
-    if val is None:
+EPOCH_MAX = 253402300799.0         # 9999-12-31T23:59:59Z, the last second a datetime holds
+
+
+def _finite(val):
+    """A JSON number as a finite float, else None: a bool, an int too large for a float, NaN
+    and the infinities are no number (row hb1 F2)."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
-    if isinstance(val, (int, float)):
-        return float(val) if val > 0 else None
-    if isinstance(val, str):
-        s = val.strip()
-        if s.isdigit():
-            return float(int(s))
-        return parse_iso_epoch(s)
-    return None
+    try:
+        out = float(val)
+    except OverflowError:
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _band_fraction(val):
+    """A band.json percent (P, P7) as a fraction: finite and at least 0, else None (row hb1
+    F2); above 100 shows 100, as before."""
+    pct = _finite(val)
+    if pct is None or pct < 0:
+        return None
+    return min(1.0, pct / 100.0)
+
+
+def _parse_reset_epoch(val):
+    """An epoch from a number, a digit string or an ISO time; None unless it is finite and in
+    (0, EPOCH_MAX], so no content of band.json or the payload raises here (row hb1 F2)."""
+    try:
+        if isinstance(val, str):
+            s = val.strip()
+            ep = float(int(s)) if s.isdigit() else parse_iso_epoch(s)
+        else:
+            ep = _finite(val)
+    except (ValueError, OverflowError):
+        return None
+    if ep is None or not 0 < ep <= EPOCH_MAX:
+        return None
+    return ep
 
 
 def _classify_fractions(used_5h, used_7d, ep_5h, ep_7d, prefs, now):
@@ -539,7 +567,7 @@ def _read_json_quiet(path):
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # deep nesting raises on 3.9 (row hb1 F2)
         return None
 
 
@@ -548,7 +576,8 @@ def _select_claude_account_band(aband, sid):
         return {}
     sessions = aband.get("sessions")
     accounts = aband.get("accounts")
-    if isinstance(sessions, dict) and isinstance(accounts, dict) and sid and sid in sessions:
+    if (isinstance(sessions, dict) and isinstance(accounts, dict) and sid
+            and isinstance(sessions.get(sid), str)):
         acct = accounts.get(sessions[sid])
         if isinstance(acct, dict):
             return acct
@@ -653,6 +682,48 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
     }
 
 
+BAND_FRESH_SECONDS = 15 * 60      # a band.json entry older than this never overrides the payload
+SAME_RESET_SECONDS = 60           # two resets this close name the same window
+BAND_AHEAD_SECONDS = 60           # an `at` further ahead of the clock than this is no time
+
+
+def _band_is_own_and_fresh(aband, sband, sid, now):
+    """Whether band.json's entry `sband` may override this session's payload (row hb1 R1):
+    it is the session's login (no `accounts`, or `sid` mapped in `sessions`) and its `at` is
+    at most BAND_FRESH_SECONDS old."""
+    if not isinstance(aband, dict) or not isinstance(sband, dict):
+        return False
+    if isinstance(aband.get("accounts"), dict):
+        sessions = aband.get("sessions")
+        if not (isinstance(sessions, dict) and sid and sid in sessions):
+            return False
+    at = _parse_reset_epoch(sband.get("at"))
+    return at is not None and -BAND_AHEAD_SECONDS <= now - at <= BAND_FRESH_SECONDS
+
+
+def _same_reset(ep, band_ep):
+    """Whether two resets name the same window: both known and within SAME_RESET_SECONDS."""
+    return ep is not None and band_ep is not None and abs(band_ep - ep) <= SAME_RESET_SECONDS
+
+
+def _band_week_epoch(sband):
+    """The band entry's seven-day reset: `week_resets`, else `until` where `bound` is seven_day."""
+    week = sband.get("week_resets")
+    if week is None and sband.get("bound") == "seven_day":
+        week = sband.get("until")
+    return _parse_reset_epoch(week)
+
+
+def _larger_in_same_window(used, ep, band_used, band_ep):
+    """One window's (fraction, reset) from the payload's and a fresh band entry's (row hb1
+    R4): the band's figure replaces the payload's only where both resets name the same window
+    and the band's is larger, since usage inside one window only rises. A different reset may
+    be another login's window, so the payload's figure stands."""
+    if used is None or band_used is None or not _same_reset(ep, band_ep):
+        return used, ep
+    return (band_used, band_ep) if band_used > used else (used, ep)
+
+
 def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
     sid = str(
         payload.get("session_id")
@@ -740,10 +811,24 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
             ep_7d = _parse_reset_epoch(rl7.get("resets_at"))
 
     sband = _select_claude_account_band(aband, sid)
-    if used_5h is None and isinstance(sband.get("P"), (int, float)):
-        used_5h = max(0.0, min(1.0, float(sband["P"]) / 100.0))
-    if used_7d is None and isinstance(sband.get("P7"), (int, float)):
-        used_7d = max(0.0, min(1.0, float(sband["P7"]) / 100.0))
+    if _band_is_own_and_fresh(aband, sband, sid, now):
+        band_week = _band_week_epoch(sband)
+        # The seven-day reset is the writer's account key: a different one is another login
+        # (or another week), so neither window is replaced from this entry.
+        same_login = ep_7d is None or band_week is None or _same_reset(ep_7d, band_week)
+        if same_login and sband.get("window") != "none":
+            used_5h, ep_5h = _larger_in_same_window(
+                used_5h, ep_5h,
+                _band_fraction(sband.get("P")),
+                _parse_reset_epoch(sband.get("resetsAt")),
+            )
+        used_7d, ep_7d = _larger_in_same_window(
+            used_7d, ep_7d, _band_fraction(sband.get("P7")), band_week,
+        )
+    if used_5h is None:
+        used_5h = _band_fraction(sband.get("P"))
+    if used_7d is None:
+        used_7d = _band_fraction(sband.get("P7"))
     if ep_5h is None and sband.get("window") != "none":
         ep_5h = _parse_reset_epoch(sband.get("resetsAt"))
     if ep_7d is None:
@@ -776,8 +861,8 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
         subs_map = aband.get("subs")
         if isinstance(subs_map, dict) and sid in subs_map and isinstance(subs_map[sid], int):
             helpers_n = max(0, subs_map[sid])
-        elif isinstance(sband.get("running"), (int, float)):
-            helpers_n = max(0, int(sband["running"]))
+        elif _finite(sband.get("running")) is not None:
+            helpers_n = max(0, int(_finite(sband["running"])))
     elif smeter and isinstance(smeter.get("builders"), list):
         helpers_n = len(smeter["builders"])
     helpers_txt = ("helpers %d" % helpers_n) if helpers_n > 0 else None

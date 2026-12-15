@@ -1,6 +1,7 @@
 """`sync`: compile declarative Agentik preferences into Antigravity, Claude Code, and Auggie targets."""
 
 import json
+import math
 import os
 
 from agentik_term import term
@@ -19,6 +20,7 @@ __all__ = [
 ]
 
 DEFAULT_LAUNCHER = "~/.local/bin/agentik-harness"
+DEFAULT_REFRESH_INTERVAL = 60      # statusLine.refreshInterval, seconds (row hb1 R2)
 
 
 def default_agy_plugin_dir(env=None):
@@ -98,13 +100,20 @@ def _is_agentik_command(cmd_str):
     return isinstance(cmd_str, str) and any(tok in cmd_str for tok in _LEGACY_AGENTIK_TOKENS)
 
 
+def _user_refresh_interval(val):
+    """`val` when it is a finite number of at least 1 (not a bool), else None (row hb1 R2, F4)."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        num = float(val)
+    except OverflowError:
+        return None
+    return val if math.isfinite(num) and num >= 1 else None
+
+
 def _sync_claude_statusline(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=False, force=False, env=None):
     """Ensure Claude Code `settings.json` configures the unified single-line `statusLine`."""
     resolved_cmd = _resolve_launcher_cmd(launcher_cmd, env=env)
-    desired = {
-        "type": "command",
-        "command": "%s statusline --host claude" % resolved_cmd,
-    }
     doc = {}
     if os.path.isfile(settings_path):
         try:
@@ -117,6 +126,19 @@ def _sync_claude_statusline(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_ru
             return "unreadable"
 
     cur = doc.get("statusLine")
+    # Row hb1 F4: every key of the user's statusLine besides type and command stays (padding,
+    # for one); only type, command and the interval are set.
+    desired = dict(cur) if isinstance(cur, dict) else {}
+    desired["type"] = "command"
+    desired["command"] = "%s statusline --host claude" % resolved_cmd
+    # Row hb1 R2: Claude Code re-runs the command on events alone unless `refreshInterval`
+    # (seconds) is set; 60 keeps an idle session's usage current, and a value the user set
+    # stays when it is a finite number of at least 1.
+    kept = _user_refresh_interval(cur.get("refreshInterval") if isinstance(cur, dict) else None)
+    if kept is not None:
+        desired["refreshInterval"] = kept
+    else:
+        desired["refreshInterval"] = DEFAULT_REFRESH_INTERVAL
     if isinstance(cur, dict):
         if cur == desired:
             return "fresh"

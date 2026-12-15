@@ -997,7 +997,8 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         )
         self.assertEqual(
             cdoc["statusLine"],
-            {"type": "command", "command": "%s statusline --host claude" % expected_launcher},
+            {"type": "command", "command": "%s statusline --host claude" % expected_launcher,
+             "refreshInterval": 60},
         )
         # Second run is fresh; custom non-agentik statusLine is preserved
         res_c2 = sync_targets(host="claude", repos=[self.repo], env=env)
