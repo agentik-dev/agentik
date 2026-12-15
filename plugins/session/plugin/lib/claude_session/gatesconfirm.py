@@ -415,6 +415,18 @@ def process_exe(pid) -> str | None:
     return path if path.startswith("/") else None
 
 
+def process_uid(pid) -> int | None:
+    """eg5 R12 F2: the effective user id of process `pid` (`ps -o uid=`); None where `ps`
+    cannot say (a process that has ended)."""
+    try:
+        p = subprocess.run([PS, "-o", "uid=", "-p", str(int(pid))], capture_output=True,
+                           text=True, timeout=WALL, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError):
+        return None
+    out = p.stdout.strip()
+    return int(out) if p.returncode == 0 and out.isdigit() else None
+
+
 def _home() -> str | None:
     """The user's home folder from the user database (never `HOME`, which a caller sets)."""
     import pwd
@@ -485,7 +497,7 @@ def _user_name() -> str | None:
 
 HOST = {"device": device_of, "procs": process_table, "utmp": utmp_entries,
         "sid": lambda: os.getsid(0), "user": _user_name,     # eg5 R1: each faked by a test
-        "exe": process_exe, "home": _home}                   # R12 F1
+        "exe": process_exe, "home": _home, "uid": process_uid}   # R12 F1, F2
 
 
 def agent_variable(env) -> str | None:
@@ -551,9 +563,12 @@ def _iterm_server(path: str, home) -> bool:
 def _vouches(rows: dict, pid, host: dict, seen: frozenset = frozenset()) -> tuple:
     """eg5 R1 (3), R11 D1, R12 F1: whether process `pid` is one a person's terminal session hangs
     from, judged by its executable's path (`host["exe"]`), never by its argv[0]: a terminal
-    application's at its fixed path, `login`, `sshd` or `sshd-session` at their system paths;
-    iTerm2's server, under the user's home, only where its own parent passes. Never process 1,
-    one not listed, or one whose executable the platform does not give. (ok, its name)"""
+    application's at its fixed path; `login`, `sshd` or `sshd-session` at their system paths
+    only where its own parent passes (R12 F2: `login` is setuid, so any process can start it),
+    the chain rooted in the system's listener, an `sshd` or `sshd-session` of root
+    (`host["uid"]`) under process 1; iTerm2's server, under the user's home, only where its own
+    parent passes. Never process 1, one not listed, or one whose executable the platform does
+    not give. (ok, its name)"""
     if pid is None or pid not in rows or pid in seen:
         return False, "unknown"
     if pid <= 1:
@@ -562,10 +577,13 @@ def _vouches(rows: dict, pid, host: dict, seen: frozenset = frozenset()) -> tupl
     if not path:
         return False, f"pid {pid}, whose executable cannot be read"
     name = os.path.basename(path)
-    if path in TERMINAL_EXES or path in LOGIN_EXES or path in SSHD_EXES:
+    ppid = rows[pid][0]
+    if path in TERMINAL_EXES:
         return True, name
-    if _iterm_server(path, host["home"]()):
-        return _vouches(rows, rows[pid][0], host, seen | {pid})[0], name
+    if path in SSHD_EXES and ppid == 1 and host["uid"](pid) == 0:
+        return True, name                 # R12 F2: the system's listener, which no user starts
+    if path in LOGIN_EXES or path in SSHD_EXES or _iterm_server(path, host["home"]()):
+        return _vouches(rows, ppid, host, seen | {pid})[0], name     # R12 F2, R13
     return False, name
 
 

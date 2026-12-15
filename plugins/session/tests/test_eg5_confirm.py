@@ -151,7 +151,7 @@ def _leader(parent: str) -> list:
     return [(150, 1, "??", parent), (200, 150, DEV, "-zsh"), (201, 200, DEV, "agentik")]
 
 
-@pytest.mark.parametrize("parent", ["login", "sshd", "sshd-session",
+@pytest.mark.parametrize("parent", ["sshd", "sshd-session",
                                     "/Applications/iTerm.app/Contents/MacOS/iTerm2",
                                     "Terminal", "ghostty", "kitty"])
 def test_r1_3_a_leader_under_a_login_or_a_terminal_application_passes(lw, parent):
@@ -369,6 +369,84 @@ def test_r12_f1_the_hosts_lookup_names_the_executable_not_argv0(lw):
     finally:
         p.kill()
         p.wait()
+
+
+# ---- R12 F2: `login` or `sshd` counts only where its own parent passes ------------------------
+
+def test_r12_f2_the_reviews_setsid_and_new_pty_under_login_under_an_agent_refuses(lw):
+    """The review's `login1`: an agent's script runs `/usr/bin/login -pf <user> <python>` in a
+    pty it holds; login's child calls `setsid()`, opens a new pty and makes it its controlling
+    terminal, so the new session's leader has the real `login` as its parent."""
+    procs = [(10, 1, "??", "python3"), (20, 10, "ttys002", "login"),
+             (30, 20, DEV, "-python"), (31, 30, DEV, "agentik")]
+    err = _refused(lw, fake_host(procs=procs, sid=30))
+    assert "`login`" in err, err
+
+
+@pytest.mark.parametrize("parent", ["launchd", "python3", "node", "script", "agy", "tmux",
+                                    "/opt/homebrew/bin/login"])
+def test_r12_f2_a_leader_under_login_whose_parent_does_not_pass_refuses(lw, parent):
+    procs = [(10, 1, "??", parent), (20, 10, "??", "login"), (30, 20, DEV, "-zsh")]
+    _refused(lw, fake_host(procs=procs, sid=30))
+
+
+def test_r12_f2_a_leader_under_login_directly_under_process_1_refuses(lw):
+    _refused(lw, fake_host(procs=_leader("login"), sid=200))
+
+
+@pytest.mark.parametrize("chain", [["Terminal"], ["Terminal", "login"],
+                                   ["/Applications/iTerm.app/Contents/MacOS/iTerm2",
+                                    "iTermServer-3.7.10"]])
+def test_r12_f2_a_leader_under_login_whose_parent_passes_passes(lw, chain):
+    procs, ppid = [], 1
+    for i, name in enumerate(chain):
+        procs.append((10 + i, ppid, "??", name))
+        ppid = 10 + i
+    procs += [(20, ppid, "??", "login"), (30, 20, DEV, "-zsh")]
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=fake_host(procs=procs, sid=30))
+    assert rc == 0 and tty.asked == 1, (chain, err)
+
+
+def _ssh(listener_uid: int = 0, listener_parent: str | None = None) -> tuple:
+    """The listener `sshd`, its privileged `sshd-session` (root), the user's `sshd-session`,
+    the shell leading the session; the listener's parent is process 1, or `listener_parent`."""
+    procs = [(5, 1, "??", listener_parent)] if listener_parent else []
+    procs += [(40, 5 if listener_parent else 1, "??", "sshd"), (41, 40, "??", "sshd-session"),
+              (42, 41, "??", "sshd-session"), (43, 42, DEV, "-zsh")]
+    return procs, {40: listener_uid, 41: listener_uid, 42: 501}
+
+
+def test_r12_f2_a_session_under_the_systems_sshd_passes(lw):
+    procs, uid = _ssh()
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=fake_host(procs=procs, sid=43, uid=uid))
+    assert rc == 0 and tty.asked == 1, err
+
+
+@pytest.mark.parametrize("parent", [None, "python3", "agy"])
+def test_r12_f2_an_sshd_the_user_runs_refuses(lw, parent):
+    """An agent can run `/usr/sbin/sshd` as the user on a port of its own, under its script or
+    double-forked under process 1; only the system's listener (root, under process 1) roots a
+    chain of `sshd` and `sshd-session`."""
+    procs, uid = _ssh(listener_uid=501, listener_parent=parent)
+    _refused(lw, fake_host(procs=procs, sid=43, uid=uid))
+
+
+def test_r12_f2_a_root_sshd_under_another_parent_refuses(lw):
+    procs, uid = _ssh(listener_parent="python3")
+    _refused(lw, fake_host(procs=procs, sid=43, uid=uid))
+
+
+def test_r12_f2_an_sshd_whose_user_the_platform_does_not_give_refuses(lw):
+    procs, uid = _ssh()
+    _refused(lw, fake_host(procs=procs, sid=43, uid={**uid, 40: None}))
+
+
+def test_r12_f2_a_login_record_under_login_under_an_agent_does_not_count(lw):
+    procs = _leader("python3") + [(240, 1, "??", "python3"), (250, 240, "??", "login"),
+                                  (300, 250, DEV, "login")]
+    _refused(lw, fake_host(procs=procs, sid=200, utmp=[("tester", DEV, 300)]))
 
 
 def test_r1_the_three_checks_run_in_order_and_each_refusal_prints_no_code(lw):
