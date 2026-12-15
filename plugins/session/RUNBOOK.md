@@ -298,13 +298,37 @@ is made (eg5): inside an agent's session (a variable `CLAUDE_*` but `CLAUDE_CONF
 the environment, or an
 ancestor process named `claude`, `agy`, `antigravity` or `auggie` in any case) it refuses
 before the terminal is opened; where a live `claude`, `agy`, `antigravity` or `auggie` process
-is attached to the terminal's device it refuses; and where the device is not shown to be a
-person's terminal session (a live `utmpx` login entry of the user on it whose process's
-parent passes the same rule, or a session leader whose parent is `login`, `sshd`,
-`sshd-session` or a terminal application, never `python`, `node`, `script` or an agent) it
-refuses: run the line in a terminal of your own. `tmux`, `screen` and an editor's terminal
-panel are no accepted parent (eg5 R11 D1), so `gates write` does not ask inside them: run it in
-a window of the terminal application itself, or over `ssh`. Any other `CLAUDE_*`
+is attached to the terminal's device it refuses (named by its executable, by its first word,
+and, for an interpreter, by the script it runs, as in `node .../agy`; one whose executable
+cannot be read refuses too); and where the device is not shown to be a person's terminal
+session it refuses: run the line in a terminal of your own. The device is a person's where a
+live `utmpx` login entry of the user on it has a process whose parent is an accepted parent,
+or where its session leader's parent is one (eg5 R11 D1, R12, R13). Each process is named by
+its executable's path as the kernel gives it (`proc_pidpath` on macOS, `/proc/<pid>/exe` on
+Linux), never by its `argv[0]`, which whoever starts it sets; where the platform gives no path
+(a permission error, a process that has ended) the check refuses. The accepted parents:
+
+- a terminal application's own executable at its fixed path: Terminal
+  (`/System/Applications/Utilities/Terminal.app`), iTerm2, Ghostty, WezTerm, Alacritty, kitty,
+  Warp and Rio under `/Applications`, and on Linux `gnome-terminal-server`, `konsole`, `xterm`,
+  `urxvt`, `foot`, `tilix`, `xfce4-terminal`, `alacritty`, `kitty`, `wezterm-gui` and `ghostty`
+  under `/usr`;
+- iTerm2's server (`~/Library/Application Support/iTerm2/iTermServer-<version>`), only where
+  its own parent is accepted, since any process of the user can write a file there;
+- `/usr/bin/login`, only where its own parent is accepted, since it is setuid and any process
+  can start it (`login -pf` in a pseudo-terminal an agent holds);
+- `/usr/sbin/sshd` or `sshd-session` (`/usr/libexec`, `/usr/lib/openssh`, `/usr/lib/ssh`), only where its own
+  parent is accepted or it is the system's listener: run by root under process 1.
+
+Process 1 is never accepted, and neither is `python`, `node`, `script`, an agent, `tmux`,
+`screen` or an editor's terminal panel, so `gates write` does not ask inside a multiplexer: run
+it in a window of the terminal application itself, or over `ssh`. On Linux, where a root
+process's executable cannot be read by the user, a session over `ssh` or under `login` is
+refused. What stays open after these checks, and is a criterion of Step 2's sandbox row (eg5
+R12): `ssh localhost` with the user's own key, which passes through the system's listener; a
+terminal application an agent scripts or launches (AppleScript, `open -a`), whose window then
+shows the code to the agent; and a bundle an agent writes at a terminal application's path
+under `/Applications` where that application is not installed. Any other `CLAUDE_*`
 variable of your own shell, one a later release adds included, refuses too; `CLAUDE_CONFIG_DIR`
 alone says nothing about who runs the line and passes (eg5 R8). No flag, option or
 variable stands in for the code. A gated file that is no list (`CLAUDE.md`, `DECISIONS.md`,
@@ -319,7 +343,14 @@ gates every file under the top. A git line that overwrites a gated path is refus
 `git checkout` or `git restore` names is judged as a write, and `git reset --hard` (`--merge`,
 `--keep`), `git checkout -f`, `git switch -f`, `git stash` (but `list`, `show`, `drop`, `clear`,
 `create`, `store`), `git revert`, and a folder, `.`, glob or magic pathspec are refused where a
-list in force gates, or may gate, a file under the folder git writes. These refusals stand as
+list in force gates, or may gate, a file under the folder git writes. Each named verb's flags
+are read as git reads them: bundled (`-qf`), with an operand attached (`-bnew`), and a long
+flag's unique prefix (`--har`, `--forc`, `--worktre`); an alias the line's own `-c alias.<name>=`
+defines is expanded and judged. Where the reader cannot decide that the line writes no gated
+path (an option of a named verb it does not know, an ambiguous prefix, a `--config-env` or `!`
+alias, one the loose reading cannot split) it refuses (eg5 R12 F4). An alias from a
+configuration file or from `GIT_CONFIG_*` variables is not read: an open class, as is a verb
+in a variable. These refusals stand as
 built until Step 2's sandbox replaces the hook (eg5 R11 D3); the verbs `git merge`, `pull`,
 `rebase`, `cherry-pick`, `am`, `apply` and `read-tree -u`, and `main` moved by `git branch -f`
 or `update-ref`, are not covered: an open class, refused by no rule here.
