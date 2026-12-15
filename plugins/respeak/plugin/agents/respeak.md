@@ -5,8 +5,8 @@ description: >
   (ELI5, BLUF for a manager, technical). Use when the user asks to respeak,
   translate, explain to an audience or make something readable, or when a
   skill or command names this agent. Not for your own final report: write
-  that yourself. Each call reads about 48 KB of style corpus. Never edits the
-  work it renders.
+  that yourself. Each call reads 48,523 bytes of style corpus. Never edits
+  the work it renders.
 model: sonnet
 effort: medium
 tools: Read, Grep, Glob, Write
