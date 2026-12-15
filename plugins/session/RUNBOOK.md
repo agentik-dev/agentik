@@ -1283,7 +1283,13 @@ agentik session gate show <id>                    # one entry as JSON, its envir
   entries compare by its parent's nearest existing part's device and inode plus
   the rest of its path, in one case on a case-insensitive volume. A
   younger entry of another key with no lock may run first. `--wall SECONDS` cuts the command
-  (default `gate.wall`, 5400). `--wait` waits after queueing.
+  (default `gate.wall`, 5400). A `--check` job queued without `--wall` gets a
+  computed limit: `gate.check_wall_factor` (2) times the median of the last
+  greens of its repo's `--check` jobs (three to five), times 1 plus the load per
+  core when it is queued, between `gate.check_wall_floor` (5400, never set
+  lower) and `gate.check_wall_ceiling` (14400), and never below `gate.wall`; with
+  fewer than three greens, `gate.wall` but at least 5400. `--wall` given by hand
+  sets any limit. `--wait` waits after queueing.
 - The ceiling. With nothing running, the oldest free entry starts whatever the
   load. With one or more running, another starts only when all three hold:
   fewer than `gate.max_running` run (3); the 1-minute load average is under

@@ -2791,7 +2791,9 @@ def cmd_gate(args) -> int:
     try:
         caller = gate.resolve_caller(args, env)
         wall = args.wall if args.wall is not None else \
-            gate.LIGHT_WALL if args.light else _gate_wall(env)
+            gate.LIGHT_WALL if args.light else \
+            _gate_wall(env, root, command, args.repo) if args.check or args.in_job else \
+            _gate_wall(env)                          # p1b change 3: a check's own history
         e = gate.enqueue(root, args.repo, command, dict(env), args.lock or [], wall,
                          args.label or "", caller, time.time(),
                          named=args.session is not None, tree=tree,  # nw2 R1: a session, no chain
@@ -3217,10 +3219,17 @@ def _install_line(deliver, repo, root, env, dry=False) -> int:
     return code
 
 
-def _gate_wall(env) -> int:
-    """`run`'s default wall: the gate section's user layer, else 5400."""
+def _gate_wall(env, root=None, command=None, repo=None) -> int:
+    """`run`'s default wall: the gate section's user layer, else 5400; for a check (root,
+    command and repo given), p1b change 3's wall from the job's own history and the load."""
     from . import gate
-    return gate._config(env)["wall"]
+    if root is None or command is None or repo is None:
+        return gate._config(env)["wall"]
+    cfg = gate._config(env, log=lambda text: print(f"agentik-session: {text}", file=sys.stderr))
+    try:
+        return gate.check_wall(root, command, gate.repo_key(os.path.realpath(repo)), cfg)[0]
+    except Exception:                    # R7: any error of the estimate, a full check's default
+        return max(gate.WALL, cfg.get("wall", gate.WALL))
 
 
 def _gate_wait_chain(root, args, env) -> int:

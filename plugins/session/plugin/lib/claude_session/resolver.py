@@ -636,6 +636,7 @@ def gate_config(env, log=None) -> dict:
     w = g.get("wall")
     if isinstance(w, int) and not isinstance(w, bool) and w > 0:
         out["wall"] = w
+    _check_wall_keys(g, out, log)                     # p1b change 3
     c = g.get("load_ceiling")
     if isinstance(c, (int, float)) and not isinstance(c, bool) and 0 < c < float("inf"):
         out["load_ceiling"] = c
@@ -706,6 +707,47 @@ def _budget_keys(g: dict, out: dict, log) -> None:
             out[k] = g[k]
         elif k in g:
             say(f"{k} is no positive whole number of seconds")
+
+
+# gate.CHECK_WALL_FLOOR and gate.CHECK_WALL_CEILING, which a test pins equal: the bounds a
+# floor or a ceiling set alone is compared with; the floor is also the least a
+# configured floor may be (row p1b-check-guards P9), and CHECK_WALL_FACTOR_MAX the most a factor
+# may be (N3: a factor of 1e308 overflowed the wall's rounding)
+CHECK_WALL_BOUNDS = (5400, 14400)
+CHECK_WALL_FACTOR_MAX = 100
+
+
+def _check_wall_keys(g: dict, out: dict, log) -> None:
+    """p1b change 3: `check_wall_floor` and `check_wall_ceiling`, positive whole
+    seconds, and `check_wall_factor`, a positive number; each appears only where set well, a
+    bad one reads as its default, one line through `log`. A floor above the ceiling (either
+    one's default where it is unset) is a config error: both defaults stand, one line."""
+    for k in ("check_wall_floor", "check_wall_ceiling"):
+        v = g.get(k)
+        if k == "check_wall_floor" and isinstance(v, int) and not isinstance(v, bool) \
+                and 0 < v < CHECK_WALL_BOUNDS[0]:
+            if log:
+                log(f"gate: {k} {v} is below {CHECK_WALL_BOUNDS[0]} s, a full check's least "
+                    f"wall; the default stands")
+        elif isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            out[k] = v
+        elif k in g and log:
+            log(f"gate: {k} is no positive whole number of seconds; the default stands")
+    f = g.get("check_wall_factor")
+    if isinstance(f, (int, float)) and not isinstance(f, bool) \
+            and 0 < f <= CHECK_WALL_FACTOR_MAX:
+        out["check_wall_factor"] = f
+    elif "check_wall_factor" in g and log:
+        log(f"gate: check_wall_factor is no positive number up to {CHECK_WALL_FACTOR_MAX}; "
+            f"the default stands")
+    floor = out.get("check_wall_floor", CHECK_WALL_BOUNDS[0])
+    ceiling = out.get("check_wall_ceiling", CHECK_WALL_BOUNDS[1])
+    if floor > ceiling:
+        out.pop("check_wall_floor", None)
+        out.pop("check_wall_ceiling", None)
+        if log:
+            log(f"gate: check_wall_floor {floor} is above check_wall_ceiling {ceiling}; "
+                f"both defaults stand")
 
 
 def _check_keys(g: dict, out: dict, log) -> None:
