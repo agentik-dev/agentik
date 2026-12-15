@@ -12,6 +12,7 @@ agentik_runner); each command of hooks.json with `{}` on stdin; relay's hooks/ru
 that execs the relay binary, never Python, and is held to that shape and not run (no relay binary
 is run outside make's harness)."""
 
+import ast
 import json
 import os
 import re
@@ -89,9 +90,29 @@ def modules_of(plugin_dir):
             parts = list(p.relative_to(lib).with_suffix("").parts)
             if n == "__main__.py":
                 found.add(".".join(parts[:-1]))
-            elif re.search(r"""^if __name__ == ['"]__main__['"]""", p.read_text(), re.M):
+            elif main_guard(p.read_text()):
                 found.add(".".join(parts[:-1] if n == "__init__.py" else parts))
     return found
+
+
+def main_guard(text):
+    """True where the module's top level holds `if __name__ == "__main__":` in any spelling: the
+    sides either way round, any spacing, quotes or parentheses (review 3's N1). A module that does
+    not parse is read by a loose pattern of the same comparison."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return bool(re.search(r"""__name__\s*==\s*['"]__main__['"]|['"]__main__['"]\s*==\s*__name__""",
+                              text))
+    for node in tree.body:
+        test = node.test if isinstance(node, ast.If) else None
+        if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)):
+            continue
+        sides = (test.left, test.comparators[0])
+        if (any(isinstance(s, ast.Name) and s.id == "__name__" for s in sides)
+                and any(isinstance(s, ast.Constant) and s.value == "__main__" for s in sides)):
+            return True
+    return False
 
 
 def hook_commands(plugin_dir):
@@ -141,6 +162,23 @@ class EntryPointsTest(unittest.TestCase):
         for name, listed in MODULES.items():
             with self.subTest(plugin=name):
                 self.assertEqual(sorted(modules_of(ROOT / "plugins" / name / "plugin")), sorted(listed))
+
+    def test_a_main_guard_is_found_in_each_spelling(self):
+        # Review 3's N1 (R31): a guard with no spaces, its sides swapped, or in parentheses is a
+        # module entry point as the plain spelling is; a guard below another block is not.
+        lib = self.tmp / "p" / "lib"
+        (lib / "pkg").mkdir(parents=True)
+        (lib / "pkg" / "__init__.py").write_text("")
+        guards = {"plain": 'if __name__ == "__main__":',
+                  "single": "if __name__ == '__main__' :",
+                  "tight": 'if __name__=="__main__":',
+                  "swapped": 'if "__main__" == __name__:',
+                  "parens": 'if (__name__ == "__main__"):'}
+        for key, guard in guards.items():
+            (lib / "pkg" / (key + ".py")).write_text("import sys\n\n\n%s\n    sys.exit(0)\n" % guard)
+        (lib / "pkg" / "nested.py").write_text('def f():\n    if __name__ == "__main__":\n        pass\n')
+        (lib / "pkg" / "other.py").write_text('if __name__ != "__main__":\n    pass\n')
+        self.assertEqual(sorted(modules_of(self.tmp / "p")), sorted("pkg." + k for k in guards))
 
     def test_each_module_entry_runs_in_lib_of_a_copy_of_plugin_alone_with_no_pythonpath(self):
         for name, listed in MODULES.items():
