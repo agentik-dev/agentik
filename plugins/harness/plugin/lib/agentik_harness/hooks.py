@@ -467,6 +467,33 @@ def _invocation_num(payload):
     return val
 
 
+def _successor_alive(successor_cid, env=None):
+    """True while the successor's own meter records a client process id and that process exists.
+
+    A handover pointer is followed only while this holds; the state is what the harness
+    already writes (`agy_pid` in `sessions/<cid>/meter.json`).
+    """
+    meter = read_meter(successor_cid, env=env)
+    if not isinstance(meter, dict):
+        return False
+    pid = meter.get("agy_pid")
+    if isinstance(pid, bool):
+        return False
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _is_swarm_worker(cid, transcript_path, meter, env=None):
     """True for a `/swarm` worker conversation: board wakeups but no roster of its own.
 
@@ -639,6 +666,7 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
             and created is not None
             and created >= handed_at
             and key not in seen
+            and _successor_alive(succ, env=env)
         ):
             patch_meter(cid, {"stale_wakeup_steps": (seen + [key])[-20:]}, env=env, create=False)
             return {
