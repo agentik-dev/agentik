@@ -130,9 +130,11 @@ def test_the_bare_machine_proof_on_the_moved_tree(tmp_path):
     assert r.returncode == 0 and r.stdout.splitlines()[-1] == "bare-proof: go", r.stdout + r.stderr
 
 
-def test_the_shipped_runner_is_four_lines_and_the_archive_keeps_the_bits(box):
+def test_the_shipped_runner_is_five_lines_and_the_archive_keeps_the_bits(box):
+    # design/04 §2's four lines and the bundle's one (row mr3-build): lib/_vendor/ after lib/.
     lines = (box.plugin / "lib" / "agentik-session").read_text().splitlines()
-    assert len(lines) == 4 and "from claude_session.cli import main" in lines
+    assert len(lines) == 5 and "from claude_session.cli import main" in lines
+    assert lines[2].startswith('sys.path.insert(1, os.path.join(sys.path[0], "_vendor"))'), lines
     for rel in ("hooks/run", "bin/agentik-session", "bin/agentik", "scripts/record"):
         assert (box.plugin / rel).stat().st_mode & stat.S_IXUSR, rel
     assert (box.plugin / "bin" / "agentik").read_bytes() == (ROOT / "scripts" / "agentik").read_bytes()
