@@ -62,6 +62,24 @@ KEYS = (
 DENY_WRITE = KEYS[3][0]
 PERMISSIONS_DENY = KEYS[4][0]
 
+# The seven rules of the session guard (`lineguard.RULES`, in its order) and the Bash deny
+# rules that replace each one, verbatim from design/57 section 5.2. `reply` has none: its
+# replacement is the terminal-device check in the reply verbs.
+LINEGUARD_DENY = (
+    ("rm", ("Bash(rm -rf /*)", "Bash(rm -rf ~*)")),
+    ("init", ("Bash(git init*)",)),
+    ("identity", ("Bash(git config *user.*)",)),
+    ("sweep", ("Bash(git add -A*)", "Bash(git add -u*)", "Bash(git add --all*)",
+               "Bash(git commit -a*)", "Bash(git commit --all*)")),
+    ("push", ("Bash(git push*)",)),
+    ("issue", ("Bash(gh issue *)", "Bash(gh pr *)")),
+    ("reply", ()),
+)
+
+# design/57 section 5.2 rule 5: each remote's push URL is one no transport takes.
+PUSHURL_KEY = "remote.%s.pushurl"
+PUSHURL_VALUE = "agentik-denies-push"
+
 LIST_REL = ".claude/edit-gates"
 _GLOB = frozenset("*?[")
 _FORBIDDEN = frozenset('"\\') | frozenset(chr(c) for c in range(32)) | {"\x7f"}
@@ -183,5 +201,17 @@ def compile(worktree, *, patterns, files, state_dir, remotes=("origin",)):
         if value is not None:
             _place(settings, path, value)
     _place(settings, DENY_WRITE, deny_write)
-    _place(settings, PERMISSIONS_DENY, ["Edit(/%s)" % p for p in deny_write])
-    return Compiled(settings, ())
+    bash = [r for _rule, rules in LINEGUARD_DENY for r in rules]
+    _place(settings, PERMISSIONS_DENY, bash + ["Edit(/%s)" % p for p in deny_write])
+    return Compiled(settings, _push_block(remotes))
+
+
+def _push_block(remotes):
+    """(key, value) for each remote, sorted by name, no duplicates; a bad name fails closed."""
+    names = set()
+    for name in remotes:
+        _check(name, "remote")
+        if not name or any(c.isspace() for c in name):
+            raise SettingsError("remote name %r is empty or holds white space" % (name,))
+        names.add(name)
+    return tuple((PUSHURL_KEY % n, PUSHURL_VALUE) for n in sorted(names))
