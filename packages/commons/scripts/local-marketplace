@@ -18,7 +18,7 @@ be: the same url and path as above.
 
 Reads the published marketplace PUBLISHED (dropping any legacy `suite` entry
 if present), appends the entries of OVERLAY after the nine public
-tools' entries (session to respeak), in the overlay's order, rewrites every url to
+tools' entries, in the root file's order, then in the overlay's order, rewrites every url to
 `file://CODE/agentik-<name>`, drops a `version` key from every entry, the
 overlay's included (plugin.json holds the one version), and writes the result
 to OUT. The overlay is the
