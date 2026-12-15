@@ -36,9 +36,19 @@ def git(cwd, *args):
     return out.stdout.strip()
 
 
+# git's background work off in every scratch repository (ft1, n130): a commit starts
+# `git maintenance run --auto --detach`, whose daemon outlives the call, even at gc.auto=0, and
+# under load wrote in .git while tearDown's rmtree ran (gate job 7944). The repository's own
+# config holds them, so the scripts' git calls there carry them too.
+QUIET = (("core.fsmonitor", "false"), ("gc.auto", "0"), ("maintenance.auto", "false"))
+
+
 def make_repo(path, files):
     path.mkdir(parents=True)
-    git(path, "init", "-q", "-b", "main")
+    flags = [arg for key, value in QUIET for arg in ("-c", "%s=%s" % (key, value))]
+    git(path, *flags, "init", "-q", "-b", "main")
+    for key, value in QUIET:
+        git(path, "config", key, value)
     commit(path, files, "first")
     return path
 
