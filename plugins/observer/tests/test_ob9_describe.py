@@ -216,5 +216,139 @@ class DescribeUsage(unittest.TestCase):
         self.assertIn("--json", out)
 
 
+def cell(help_word, json_at, other_at, other="--plain"):
+    """One cell's argv: the flags before the verb (`--json`, then the other), `describe`, the
+    flags after it, the help word last. `json_at` and `other_at` are None, "before" or "after"."""
+    before = (["--json"] if json_at == "before" else []) + ([other] if other_at == "before" else [])
+    after = (["--json"] if json_at == "after" else []) + ([other] if other_at == "after" else [])
+    return before + ["describe"] + after + ([help_word] if help_word else [])
+
+
+def expected(help_word, json_at, other_at):
+    """The table of R10: help wins; `describe --json` alone answers; every other argv exits 2."""
+    if help_word:
+        return "help"
+    if json_at == "after" and other_at is None:
+        return "object"
+    return "refused"
+
+
+class DescribeTable(unittest.TestCase):
+    """R10's table: help (none, --help, -h) x --json (absent, before, after) x --plain (absent,
+    before, after). Seven cells are proved above: (none, absent, absent) by
+    test_describe_without_json_exits_2_on_one_line, (none, before, absent) by
+    test_json_before_describe_is_refused, (none, before, before) by
+    test_json_plain_before_describe_is_refused, (none, after, absent) by
+    test_the_answer_in_process_is_the_childs, (none, after, before) by
+    test_plain_before_describe_json_is_refused, (none, after, after) by
+    test_plain_after_describe_json_is_refused, (--help, absent, absent) by test_help_lists_describe."""
+
+    def assert_cell(self, argv, want):
+        code, out, err = call(*argv)
+        if want == "help":
+            self.assertEqual(code, 0, err)
+            self.assertIn("usage: agentik-observer describe", out)
+        elif want == "object":
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["schema"], "agentik.describe/1")
+        else:
+            self.assertEqual(code, 2, err)
+            self.assertEqual(out, "")
+            self.assertEqual(len(err.splitlines()), 1, err)
+            self.assertIn("describe --json", err)
+
+    def check(self, help_word, json_at, other_at):
+        self.assert_cell(cell(help_word, json_at, other_at), expected(help_word, json_at, other_at))
+
+    # no help word
+    def test_none_absent_plain_before(self):
+        self.check(None, None, "before")
+
+    def test_none_absent_plain_after(self):
+        self.check(None, None, "after")
+
+    def test_none_json_before_plain_after(self):
+        self.check(None, "before", "after")
+
+    # --help
+    def test_help_absent_plain_before(self):
+        self.check("--help", None, "before")
+
+    def test_help_absent_plain_after(self):
+        self.check("--help", None, "after")
+
+    def test_help_json_before_no_plain(self):
+        self.check("--help", "before", None)
+
+    def test_help_json_before_plain_before(self):
+        self.check("--help", "before", "before")
+
+    def test_help_json_before_plain_after(self):
+        self.check("--help", "before", "after")
+
+    def test_help_json_after_no_plain(self):
+        self.check("--help", "after", None)
+
+    def test_help_json_after_plain_before(self):
+        self.check("--help", "after", "before")
+
+    def test_help_json_after_plain_after(self):
+        self.check("--help", "after", "after")
+
+    # -h
+    def test_h_absent_no_plain(self):
+        self.check("-h", None, None)
+
+    def test_h_absent_plain_before(self):
+        self.check("-h", None, "before")
+
+    def test_h_absent_plain_after(self):
+        self.check("-h", None, "after")
+
+    def test_h_json_before_no_plain(self):
+        self.check("-h", "before", None)
+
+    def test_h_json_before_plain_before(self):
+        self.check("-h", "before", "before")
+
+    def test_h_json_before_plain_after(self):
+        self.check("-h", "before", "after")
+
+    def test_h_json_after_no_plain(self):
+        self.check("-h", "after", None)
+
+    def test_h_json_after_plain_before(self):
+        self.check("-h", "after", "before")
+
+    def test_h_json_after_plain_after(self):
+        self.check("-h", "after", "after")
+
+    def test_the_27_argv_with_color_for_plain_agree(self):
+        seen = 0
+        for help_word in (None, "--help", "-h"):
+            for json_at in (None, "before", "after"):
+                for other_at in (None, "before", "after"):
+                    argv = cell(help_word, json_at, other_at, other="--color")
+                    with self.subTest(argv=argv):
+                        self.assert_cell(argv, expected(help_word, json_at, other_at))
+                    seen += 1
+        self.assertEqual(seen, 27)
+
+    def test_review_2_b1_forms_print_the_verbs_help(self):
+        for argv in (("describe", "--json", "--help", "--plain"),
+                     ("--json", "--plain", "describe", "-h"),
+                     ("--plain", "describe", "--json", "--help"),
+                     ("describe", "-h", "--json", "--plain")):
+            with self.subTest(argv=argv):
+                self.assert_cell(argv, "help")
+
+    def test_help_before_the_verb_prints_the_verbs_help(self):
+        # R10: help anywhere in argv beside `describe`
+        for argv in (("--help", "describe"), ("-h", "describe", "--json"),
+                     ("--help", "--plain", "describe", "--json")):
+            with self.subTest(argv=argv):
+                self.assert_cell(argv, "help")
+
+
 if __name__ == "__main__":
     unittest.main()
