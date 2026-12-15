@@ -241,5 +241,40 @@ class RealTableTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
+class VendorRetiredTest(unittest.TestCase):
+    """hq ADR 145: build-plugins --check replaces the runner package's scripts/vendor, its PIN and
+    its runner.sha256 list; no Makefile and no script still calls it, and no check runs
+    `vendor --check`."""
+
+    def tracked(self):
+        out = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], stdout=subprocess.PIPE,
+                             check=True).stdout.decode("utf-8", "surrogateescape")
+        return [p for p in out.split("\0") if p]
+
+    def test_the_script_its_pin_its_list_and_its_tests_are_gone(self):
+        left = [p for p in self.tracked()
+                if p == "packages/agentik_runner/scripts/vendor"
+                or p.startswith("packages/agentik_runner/tests/test_vendor")
+                or p.endswith("/scripts/runner.sha256")
+                or (p.startswith("plugins/") and "/plugin/lib/" in p and p.endswith("/PIN"))]
+        self.assertEqual(left, [])
+
+    def test_no_makefile_and_no_script_calls_it(self):
+        import re
+        call = re.compile(r"scripts/vendor(?![\w.])|\bvendor --check")
+        hits = []
+        for p in self.tracked():
+            name = os.path.basename(p)
+            if not (name == "Makefile" or name.endswith(".mk") or "/scripts/" in "/" + p):
+                continue
+            path = ROOT / p
+            if os.path.islink(path) or not path.is_file():
+                continue
+            text = path.read_bytes().decode("utf-8", "replace")
+            hits += ["%s:%d" % (p, n) for n, line in enumerate(text.splitlines(), 1)
+                     if call.search(line)]
+        self.assertEqual(hits, [])
+
+
 if __name__ == "__main__":
     unittest.main()

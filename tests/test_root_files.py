@@ -82,7 +82,15 @@ class MakefileTest(unittest.TestCase):
     def test_root_lints_holds_the_gate_list_then_the_scan(self):
         self.assertEqual(self.recipe("root-lints"),
                          ["$(PY) scripts/root-gates --check",
+                          "$(PY) scripts/build-plugins --check",
+                          "$(MAKE) --no-print-directory sync-check",
                           "$(MAKE) --no-print-directory hygiene"])
+
+    def test_sync_check_runs_commons_sync_check_on_every_component_with_a_pin_list(self):
+        recipe = " ".join(self.recipe("sync-check"))
+        self.assertIn("packages/commons/scripts/sync --check", recipe)
+        self.assertIn("exit 1", recipe)
+        self.assertNotIn("vendor --check", recipe)
 
 
 if __name__ == "__main__":
