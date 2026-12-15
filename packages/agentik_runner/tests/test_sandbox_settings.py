@@ -1,0 +1,254 @@
+"""agentik_runner.sandbox_settings: a worker's `--settings` document, compiled from its inputs.
+
+Every test reads the returned document alone: nothing here starts a sandbox, a worker, git or
+`claude`, and nothing reads the account's home. The worktree and the state folder are made-up
+paths under a temp folder; one of each is reached through a symbolic link, so the real path is
+what the document must hold.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from agentik_runner import sandbox_settings as ss
+
+# The seven rules of the session guard, in its RULES order, and each one's replacement as
+# design/57 section 5.2 spells it (the row's R4).
+SEVEN = (
+    ("rm", ("Bash(rm -rf /*)", "Bash(rm -rf ~*)")),
+    ("init", ("Bash(git init*)",)),
+    ("identity", ("Bash(git config *user.*)",)),
+    ("sweep", ("Bash(git add -A*)", "Bash(git add -u*)", "Bash(git add --all*)",
+               "Bash(git commit -a*)", "Bash(git commit --all*)")),
+    ("push", ("Bash(git push*)",)),
+    ("issue", ("Bash(gh issue *)", "Bash(gh pr *)")),
+    ("reply", ()),
+)
+BASH_DENY = [r for _, rules in SEVEN for r in rules]
+
+FILES = (
+    "README.md",
+    "Makefile",
+    "scripts/build",
+    "scripts/lib/helper.sh",
+    "docs/guide.md",
+    ".claude/edit-gates",
+    "plugins/consult/.claude/edit-gates",
+    "plugins/consult/features/ask.feature",
+    "features/top.feature",
+    "features/sub/deep.feature",
+    "features/notes.md",
+    "src/app.py",
+)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="sandbox-settings-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.wt = os.path.join(self.tmp, "real-worktree")
+        self.state = os.path.join(self.tmp, "state", "agentik")
+        os.makedirs(self.wt)
+        os.makedirs(self.state)
+        # The links the caller may hand in: the document holds the real paths.
+        self.wt_link = os.path.join(self.tmp, "wt-link")
+        self.state_link = os.path.join(self.tmp, "state-link")
+        os.symlink(self.wt, self.wt_link)
+        os.symlink(self.state, self.state_link)
+
+    def compile(self, patterns=("Makefile", "scripts/**"), files=FILES, **kw):
+        kw.setdefault("state_dir", self.state_link)
+        return ss.compile(kw.pop("worktree", self.wt_link), patterns=list(patterns),
+                          files=list(files), **kw)
+
+    def deny_write(self, compiled):
+        return compiled.settings["sandbox"]["filesystem"]["denyWrite"]
+
+    def at(self, rel):
+        return os.path.join(self.wt, rel)
+
+
+class R1Compile(Base):
+    def test_r1_same_inputs_give_the_same_bytes(self):
+        a = self.compile()
+        b = self.compile(patterns=["scripts/**", "Makefile", "Makefile"], files=list(reversed(FILES)))
+        self.assertEqual(json.dumps(a.settings, sort_keys=True), json.dumps(b.settings, sort_keys=True))
+        self.assertEqual(a.git_config, b.git_config)
+
+    def test_r1_returns_compiled_with_settings_and_git_config(self):
+        c = self.compile()
+        self.assertIsInstance(c, ss.Compiled)
+        self.assertIsInstance(c.settings, dict)
+        self.assertIsInstance(c.git_config, tuple)
+        json.dumps(c.settings)  # the document is plain JSON
+
+    def test_r1_reads_nothing_and_runs_nothing(self):
+        def refuse(*a, **k):
+            raise AssertionError("compile read a file or ran a command")
+        with mock.patch("builtins.open", refuse), mock.patch.object(subprocess, "Popen", refuse), \
+                mock.patch.object(os, "listdir", refuse), mock.patch.object(os, "scandir", refuse), \
+                mock.patch.object(os, "walk", refuse), mock.patch.object(os, "system", refuse):
+            c = self.compile()
+        self.assertIn(self.at("Makefile"), self.deny_write(c))
+
+    def test_r1_state_dir_has_no_default(self):
+        with self.assertRaises(TypeError):
+            ss.compile(self.wt, patterns=[], files=[])
+
+    def test_r1_a_relative_worktree_or_state_dir_is_refused(self):
+        with self.assertRaises(ss.SettingsError):
+            self.compile(worktree="real-worktree")
+        with self.assertRaises(ss.SettingsError):
+            self.compile(state_dir="state/agentik")
+
+
+class R2SandboxBlock(Base):
+    def test_r2_the_sandbox_is_required_and_no_command_runs_outside(self):
+        sb = self.compile().settings["sandbox"]
+        self.assertIs(sb["enabled"], True)
+        self.assertIs(sb["failIfUnavailable"], True)
+        self.assertIs(sb["allowUnsandboxedCommands"], False)
+
+    def test_r2_one_table_places_each_key_and_names_its_source(self):
+        paths = {tuple(row[0]) for row in ss.KEYS}
+        for want in (("sandbox", "enabled"), ("sandbox", "failIfUnavailable"),
+                     ("sandbox", "allowUnsandboxedCommands"), ("sandbox", "filesystem", "denyWrite"),
+                     ("permissions", "deny")):
+            self.assertIn(want, paths)
+        for row in ss.KEYS:
+            self.assertTrue(row[2].strip(), "no source for %r" % (row[0],))
+        self.assertNotIn("allowUnsandboxedCommands", self.compile().settings)
+
+    def test_r2_the_document_holds_nothing_else(self):
+        s = self.compile().settings
+        self.assertEqual(sorted(s), ["permissions", "sandbox"])
+        self.assertEqual(sorted(s["sandbox"]),
+                         ["allowUnsandboxedCommands", "enabled", "failIfUnavailable", "filesystem"])
+        self.assertEqual(sorted(s["sandbox"]["filesystem"]), ["denyWrite"])
+        self.assertEqual(sorted(s["permissions"]), ["deny"])
+
+
+class R3DenyWrite(Base):
+    def test_r3_state_dir_by_its_real_path(self):
+        dw = self.deny_write(self.compile())
+        self.assertIn(self.state, dw)
+        self.assertNotIn(self.state_link, dw)
+
+    def test_r3_worktree_paths_by_their_real_path(self):
+        dw = self.deny_write(self.compile())
+        self.assertIn(self.at("scripts/build"), dw)
+        self.assertFalse([p for p in dw if p.startswith(self.wt_link + os.sep)], dw)
+
+    def test_r3_globs_are_expanded_and_none_reaches_the_document(self):
+        dw = self.deny_write(self.compile(patterns=["scripts/**", "docs/*.md", "*.MD"]))
+        for rel in ("scripts/build", "scripts/lib/helper.sh", "docs/guide.md", "README.md"):
+            self.assertIn(self.at(rel), dw)
+        self.assertNotIn(self.at("src/app.py"), dw)
+        self.assertFalse([p for p in dw if set("*?[") & set(p)], dw)
+
+    def test_r3_the_guard_grammar(self):
+        files = FILES + ("a/b/c.txt", "x1.txt", "xy.txt")
+        dw = self.deny_write(self.compile(
+            patterns=["  # a comment", "", "./src/app.py", "/Makefile", "~/x", "../README.md",
+                      "a/../README.md", "*.txt", "x?.txt", "a/**/c.txt", "  docs/GUIDE.md  "],
+            files=files))
+        self.assertIn(self.at("src/app.py"), dw)                   # ./ dropped
+        self.assertNotIn(self.at("Makefile"), dw)                  # / matches nothing
+        self.assertNotIn(self.at("README.md"), dw)                 # .. matches nothing
+        self.assertNotIn(self.at("a/b/c.txt"), self.deny_write(self.compile(patterns=["*.txt"], files=files)))
+        self.assertIn(self.at("x1.txt"), dw)                       # ? within one part
+        self.assertIn(self.at("a/b/c.txt"), dw)                    # ** spans parts
+        self.assertIn(self.at("docs/guide.md"), dw)                # case folded
+        self.assertFalse([p for p in dw if "#" in p or p.endswith("/x")], dw)
+
+    def test_r3_double_star_matches_zero_parts(self):
+        dw = self.deny_write(self.compile(patterns=["**/c.txt"], files=("c.txt", "a/c.txt")))
+        self.assertIn(self.at("c.txt"), dw)
+        self.assertIn(self.at("a/c.txt"), dw)
+
+    def test_r3_a_literal_for_an_absent_file_is_its_path(self):
+        dw = self.deny_write(self.compile(patterns=["scripts/new-tool", "Makefile"]))
+        self.assertIn(self.at("scripts/new-tool"), dw)
+        self.assertIn(self.at("Makefile"), dw)
+
+    def test_r3_edit_gates_at_any_depth(self):
+        dw = self.deny_write(self.compile(patterns=[]))
+        self.assertIn(self.at(".claude/edit-gates"), dw)
+        self.assertIn(self.at("plugins/consult/.claude/edit-gates"), dw)
+
+    def test_r3_feature_files_at_any_depth(self):
+        dw = self.deny_write(self.compile(patterns=[]))
+        self.assertIn(self.at("plugins/consult/features/ask.feature"), dw)
+        self.assertIn(self.at("features/top.feature"), dw)
+        self.assertNotIn(self.at("features/sub/deep.feature"), dw)
+        self.assertNotIn(self.at("features/notes.md"), dw)
+
+    def test_r3_sorted_with_no_duplicates(self):
+        dw = self.deny_write(self.compile(patterns=["Makefile", "makefile", "*", "Makefile"]))
+        self.assertEqual(dw, sorted(set(dw)))
+        self.assertTrue(all(os.path.isabs(p) for p in dw))
+
+    def test_r3_a_quote_backslash_or_control_character_fails_closed(self):
+        for bad in ('a"b', "a\\b", "a\nb", "a\x00b", "a\x7fb", "a\tb"):
+            with self.subTest(pattern=bad), self.assertRaises(ss.SettingsError):
+                self.compile(patterns=[bad])
+            with self.subTest(path=bad), self.assertRaises(ss.SettingsError):
+                self.compile(patterns=["*"], files=[bad])
+            with self.subTest(state=bad), self.assertRaises(ss.SettingsError):
+                self.compile(state_dir=os.path.join(self.tmp, bad))
+
+    def test_r3_a_gated_path_that_would_read_as_a_glob_fails_closed(self):
+        for name in ("a[1].txt", "a*b", "a?b"):
+            with self.subTest(name=name), self.assertRaises(ss.SettingsError):
+                self.compile(patterns=["*"], files=[name])
+
+    def test_r3_an_ungated_odd_path_is_left_alone(self):
+        dw = self.deny_write(self.compile(patterns=["Makefile"], files=["Makefile", "odd[1]\"name"]))
+        self.assertIn(self.at("Makefile"), dw)
+
+    def test_r3_sandbox_lists_take_one_slash_and_rules_two(self):
+        c = self.compile()
+        dw = self.deny_write(c)
+        self.assertFalse([p for p in dw if p.startswith("//")], dw)
+        edits = [r for r in c.settings["permissions"]["deny"] if r.startswith("Edit(")]
+        self.assertEqual(edits, ["Edit(/%s)" % p for p in dw])
+        self.assertTrue(all(r.startswith("Edit(//") for r in edits))
+        self.assertFalse([r for r in c.settings["permissions"]["deny"] if r.startswith("Write(")])
+
+
+class R4PermissionsDeny(Base):
+    def test_r4_the_seven_rules_in_the_guard_order(self):
+        self.assertEqual(tuple((n, tuple(r)) for n, r in ss.LINEGUARD_DENY), SEVEN)
+
+    def test_r4_the_document_lists_their_union_first(self):
+        deny = self.compile().settings["permissions"]["deny"]
+        self.assertEqual(deny[:len(BASH_DENY)], BASH_DENY)
+        self.assertEqual(len(deny), len(set(deny)))
+        self.assertTrue(all(r.startswith("Edit(") for r in deny[len(BASH_DENY):]))
+
+
+class R5PushBlock(Base):
+    def test_r5_origin_by_default(self):
+        self.assertEqual(self.compile().git_config,
+                         (("remote.origin.pushurl", "agentik-denies-push"),))
+
+    def test_r5_every_remote_passed(self):
+        c = self.compile(remotes=("origin", "fork", "origin"))
+        self.assertEqual(c.git_config, (("remote.fork.pushurl", "agentik-denies-push"),
+                                         ("remote.origin.pushurl", "agentik-denies-push")))
+
+    def test_r5_a_bad_remote_name_fails_closed(self):
+        for bad in ("", "a b", "a\nb", 'a"b', "a\\b"):
+            with self.subTest(remote=bad), self.assertRaises(ss.SettingsError):
+                self.compile(remotes=(bad,))
+
+    def test_r5_the_push_block_stays_out_of_the_document(self):
+        self.assertNotIn("agentik-denies-push", json.dumps(self.compile().settings))
+
+
+if __name__ == "__main__":
+    unittest.main()
