@@ -690,7 +690,7 @@ class PhysicalLinks(Base):
     LISTS = (("plain", "plugins/*/hooks/hooks.json\n"), ("starstar", "**/hooks/hooks.json\n"))
     L = "plugins/x/hooks"
 
-    def start(self, label, pattern):
+    def start(self, label, pattern, before=()):
         files = dict(FILES, **{LIST: ROOT_LIST + pattern,
                                "file": "a regular file\n",
                                "deep/inner/keep": "kept\n",
@@ -698,6 +698,8 @@ class PhysicalLinks(Base):
                                "deep/hooks.json": "{}\n",
                                "plugins/x/keep.txt": "kept\n"})
         r = Repo(self.id().rsplit(".", 1)[-1][5:50] + "-" + label, files)
+        for step in before:                      # commits on main, before the branch starts
+            self.put(r, **step)
         r.side()
         return r
 
@@ -711,11 +713,11 @@ class PhysicalLinks(Base):
                   "%s,%s,%s" % (mode, r.hash_blob(data), path))
         r.git("commit", "-q", "-m", msg)
 
-    def each(self, steps, expect, path=None, refused_as=("symlink",)):
+    def each(self, steps, expect, path=None, refused_as=("symlink",), before=(), variant=""):
         path = path or self.L
         for label, pattern in self.LISTS:
-            with self.subTest(list=label):
-                r = self.start(label, pattern)
+            with self.subTest(list=label, variant=variant):
+                r = self.start(label + variant, pattern, before)
                 for step in steps:
                     self.put(r, **step)
                 if expect == "accepted":
@@ -781,6 +783,51 @@ class PhysicalLinks(Base):
                                  self.link(self.L, "../../other")]),
                    dict(entries=[self.link(self.L, "../../file")]),
                    dict(remove=[self.L, "other"])], "accepted")
+
+
+    # R15 and R16, review 3's rows: every link is judged in every commit of the range whose
+    # tree holds it, one carried unchanged from main included; lookups match git's names
+    # exactly, and a case twin at any component of the link's path keeps both checks.
+
+    def unchanged(self, link_steps, middle, back, expect):
+        """The link on main and never touched by the branch, then the link added once in the
+        range; the branch's middle commit changes the target alone and its tip changes it back."""
+        with self.subTest(case="on main"):
+            self.each([middle, back], expect, before=link_steps, variant="-main")
+        with self.subTest(case="added once"):
+            self.each(link_steps + [middle, back], expect, variant="-once")
+
+    def test_row11_an_unchanged_link_whose_target_is_a_folder_in_a_middle_commit(self):  # R15
+        self.unchanged([dict(entries=[self.link(self.L, "../../file")])],
+                       dict(remove=["file"],
+                            entries=[("file/hooks.json", "100644", b'{"hooks": "branch"}\n')]),
+                       dict(remove=["file/hooks.json"],
+                            entries=[("file", "100644", b"a regular file\n")]),
+                       "refused")
+
+    def test_row12_an_unchanged_link_through_a_component_turned_folder_link(self):  # R15
+        self.unchanged([dict(entries=[("sub/file", "100644", b"a regular file under a folder\n"),
+                                      self.link(self.L, "../../sub/file")])],
+                       dict(remove=["sub/file"], entries=[self.link("sub", "deep")]),
+                       dict(remove=["sub"],
+                            entries=[("sub/file", "100644", b"a regular file under a folder\n")]),
+                       "refused")
+
+    def test_row13_a_link_beside_a_regular_file_and_a_folder_equal_but_for_case(self):  # R16
+        twins = [("File", "100644", b"a regular file\n"),
+                 ("file/hooks.json", "100644", b'{"hooks": "branch"}\n')]
+        for target in ("../../file", "../../File"):
+            with self.subTest(target=target):
+                self.each([dict(remove=["file"], entries=twins + [self.link(self.L, target)]),
+                           dict(remove=["File", "file/hooks.json", self.L],
+                                entries=[("file", "100644", b"a regular file\n")])],
+                          "refused", variant="-lower" if target.endswith("file") else "-title")
+
+    def test_row14_a_link_to_a_regular_file_of_exact_case_is_accepted(self):  # R16
+        self.each([dict(entries=[self.link(self.L, "../../file")])], "accepted")
+
+    def test_row15_a_link_whose_case_differs_from_the_file_resolves_to_nothing(self):  # R16
+        self.each([dict(entries=[self.link(self.L, "../../FILE")])], "refused")
 
 
 class Gitlinks(Base):
