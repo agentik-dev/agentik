@@ -724,6 +724,11 @@ def main(argv):
     if len(args) != 2 or not main_name:
         sys.stderr.write(USAGE)
         return EXIT_ERROR
+    # R11: a path git names in bytes that are not UTF-8 reaches here as surrogate escapes; it
+    # is written back as those bytes, so no line fails to print and the exit code stands.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(errors="surrogateescape")
     v = screen(args[0], args[1], main=main_name)
     if v.code == EXIT_ERROR:
         print("settle: error: %s" % v.error)
