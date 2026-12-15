@@ -681,6 +681,108 @@ class LinkKind(Base):
         self.assertIn("tools", paths(run_settle(r), "symlink"))
 
 
+class PhysicalLinks(Base):
+    """R12 and R13, review 2's closed table: a link is judged in the tree of each commit of the
+    range that holds that 120000 entry, resolved physically (one component at a time, a link at
+    any prefix followed before a `..` is applied, at most 40 links). Each row runs under a list
+    that gates `plugins/*/hooks/hooks.json` and again under a `**/` list."""
+
+    LISTS = (("plain", "plugins/*/hooks/hooks.json\n"), ("starstar", "**/hooks/hooks.json\n"))
+    L = "plugins/x/hooks"
+
+    def start(self, label, pattern):
+        files = dict(FILES, **{LIST: ROOT_LIST + pattern,
+                               "file": "a regular file\n",
+                               "deep/inner/keep": "kept\n",
+                               "deep/file/hooks.json": '{"hooks": "branch"}\n',
+                               "deep/hooks.json": "{}\n",
+                               "plugins/x/keep.txt": "kept\n"})
+        r = Repo(self.id().rsplit(".", 1)[-1][5:50] + "-" + label, files)
+        r.side()
+        return r
+
+    @staticmethod
+    def put(r, entries=(), remove=(), msg="a step"):
+        """One commit, by index plumbing: `remove` first, then each (path, mode, bytes)."""
+        for path in remove:
+            r.git("update-index", "--force-remove", "--", path)
+        for path, mode, data in entries:
+            r.git("update-index", "--add", "--replace", "--cacheinfo",
+                  "%s,%s,%s" % (mode, r.hash_blob(data), path))
+        r.git("commit", "-q", "-m", msg)
+
+    def each(self, steps, expect, path=None, refused_as=("symlink",)):
+        path = path or self.L
+        for label, pattern in self.LISTS:
+            with self.subTest(list=label):
+                r = self.start(label, pattern)
+                for step in steps:
+                    self.put(r, **step)
+                if expect == "accepted":
+                    v = verdict(r)
+                    self.assertEqual((v.code, v.refusals), (settle.EXIT_OK, ()), v.error)
+                else:
+                    ref = run_settle(r)
+                    self.assertTrue(any(p == path and why in refused_as for why, p, _d in ref),
+                                    ref)
+
+    def link(self, path, target):
+        return (path, settle.SYMLINK, target.encode("utf-8"))
+
+    def test_row01_a_link_at_the_gated_path_itself_is_refused(self):
+        self.each([dict(entries=[self.link(self.L + "/hooks.json", "../../../file")])],
+                  "refused", path=self.L + "/hooks.json")
+
+    def test_row02_a_link_to_a_regular_file_is_accepted(self):
+        self.each([dict(entries=[self.link(self.L, "../../file")])], "accepted")
+
+    def test_row03_a_dotdot_after_a_link_resolves_physically_to_a_folder(self):     # F1
+        self.each([dict(entries=[self.link("sub", "deep/inner"),
+                                 self.link(self.L, "../../sub/../file")])], "refused")
+
+    def test_row04_a_link_to_a_folder_is_refused(self):
+        self.each([dict(entries=[self.link(self.L, "../../deep")])], "refused")
+
+    def test_row05_a_link_to_a_link_to_a_regular_file_is_accepted(self):
+        self.each([dict(entries=[self.link("alias", "file"),
+                                 self.link(self.L, "../../alias")])], "accepted")
+
+    def test_row06_dangling_outside_or_over_40_links_is_refused(self):
+        outside = ("symlink", "symlink-outside")
+        with self.subTest(case="dangling"):
+            self.each([dict(entries=[self.link(self.L, "../../missing")])], "refused")
+        with self.subTest(case="outside"):
+            self.each([dict(entries=[self.link(self.L, "../../../elsewhere")])], "refused",
+                      refused_as=outside)
+        with self.subTest(case="outside through a link"):
+            self.each([dict(entries=[self.link("up", ".."),
+                                     self.link(self.L, "../../up/elsewhere")])], "refused",
+                      refused_as=outside)
+        with self.subTest(case="41 links"):
+            chain = [self.link("l%02d" % i, "l%02d" % (i + 1)) for i in range(39)]
+            chain.append(self.link("l39", "file"))           # l00 is 40 links from the file
+            self.each([dict(entries=chain + [self.link(self.L, "../../l00")])], "refused")
+
+    def test_row07_a_folder_link_in_a_middle_commit_then_a_file_at_the_tip(self):   # F2
+        self.each([dict(entries=[self.link(self.L, "../../deep")]),
+                   dict(entries=[(self.L, "100644", b"a file now\n")])], "refused")
+
+    def test_row08_a_folder_link_in_a_middle_commit_then_a_file_link_at_the_tip(self):  # F2
+        self.each([dict(entries=[self.link(self.L, "../../deep")]),
+                   dict(entries=[self.link(self.L, "../../file")])], "refused")
+
+    def test_row09_a_file_link_in_a_middle_commit_then_a_folder_link_at_the_tip(self):
+        self.each([dict(entries=[self.link(self.L, "../../file")]),
+                   dict(entries=[self.link(self.L, "../../deep")])], "refused")
+
+    def test_row10_a_file_link_in_every_commit_that_holds_the_path_is_accepted(self):
+        # The first target is gone at the tip, and so is the link: each is judged where held.
+        self.each([dict(entries=[("other", "100644", b"another file\n"),
+                                 self.link(self.L, "../../other")]),
+                   dict(entries=[self.link(self.L, "../../file")]),
+                   dict(remove=[self.L, "other"])], "accepted")
+
+
 class Gitlinks(Base):
     def test_F4a_a_gitlink_on_a_plain_commit_exits_1_unread(self):
         r = self.repo()
@@ -948,6 +1050,47 @@ class PathBytes(Base):
         self.assertEqual(rc, 1, err)
         self.assertIn(b"settle: refused: gated: decisions/1caf\xe9.md: ", out)
         self.assertNotIn(b"Traceback", err)
+
+
+class LocaleBytes(Base):
+    """R14: main() writes its lines as bytes, each path its git bytes and the rest UTF-8, so the
+    locale plays no part."""
+
+    LOCALES = ("C", "en_US.ISO8859-1", "en_US.UTF-8")
+
+    def cli(self, r, loc):
+        env = dict(r.env, LC_ALL=loc, LANG=loc)
+        out = subprocess.run([sys.executable, "-I", str(SETTLE), str(r.path), "side"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                             cwd=str(r.path))
+        return out.returncode, out.stdout, out.stderr
+
+    def test_an_accepted_branch_with_a_utf8_path_exits_0_in_every_locale(self):
+        r = self.repo()
+        r.side()
+        r.add_entry("100755", r.hash_blob(b"#!/bin/sh\n"), "scripts/日本.sh")
+        line = "settle: build-trigger: scripts/日本.sh\n".encode("utf-8")
+        for loc in self.LOCALES:
+            with self.subTest(locale=loc):
+                rc, out, err = self.cli(r, loc)
+                self.assertEqual(rc, 0, err)
+                self.assertIn(line, out)
+                self.assertIn(b"settle: accepted ", out)
+                self.assertNotIn(b"Traceback", err)
+
+    def test_a_refused_branch_prints_every_refusal_line_in_every_locale(self):
+        r = self.repo()
+        r.side()
+        names = ("decisions/1日本.md", "decisions/2café.md")
+        for i, name in enumerate(names):
+            r.add_entry("100644", r.hash_blob(b"leaked %d\n" % i), name)
+        for loc in self.LOCALES:
+            with self.subTest(locale=loc):
+                rc, out, err = self.cli(r, loc)
+                self.assertEqual(rc, 1, err)
+                for name in names:
+                    self.assertIn(("settle: refused: gated: %s: " % name).encode("utf-8"), out)
+                self.assertNotIn(b"Traceback", err)
 
 
 class Grammar(unittest.TestCase):
