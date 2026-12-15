@@ -118,13 +118,14 @@ def affected(root, base):
 # its second, as pyenv takes them) is a fault only where the expression resolves nothing that
 # runs, and is then named as the fix; for a component not in RESOLVES the pin is a fault wherever
 # pyenv has a versions folder. Respeak's Makefile skips its `claude` step without one, so it needs
-# none. A component not listed needs nothing here.
+# none. Session's Makefile puts .venv/bin first on PATH, so its lint's bare python3 is the venv's
+# and no python3 on PATH is needed. A component not listed needs nothing here.
 VENV_FIX = "make -C %s venv venv-floor (links the main checkout's virtualenvs into a worktree)"
 NEEDS = {
     "commons": (("/usr/bin/python3", None, None), ("python3", None, None)),
     "runner": (("/usr/bin/python3", None, None),),
     "session": ((".venv/bin/python", None, VENV_FIX), (".venv-floor/bin/python", None, VENV_FIX),
-                ("python3", None, None), ("claude", None, None)),
+                ("claude", None, None)),
     "relay": (("/usr/bin/python3", None, None), ("go", None, None), ("gofmt", None, None),
               ("claude", None, None)),
     "decisions": (("/usr/bin/python3", None, None), ("claude", None, None)),
@@ -168,7 +169,7 @@ def preflight(root, rows, path=None, pyenv=None, environ=None):
                                   "put it on the gate's PATH" % (name, need) + (
                                       " (%s)" % fix if fix else ""))
                 elif need == "python3" and name not in RESOLVES:
-                    # run once, as `make` will (commons' check, session's lint); a component
+                    # run once, as `make` will (commons' `PYTHON ?= python3`); a component
                     # in RESOLVES runs the python3 its expression names below
                     bad = _runs(found, folder, dict(environ, PATH=path, PYENV_ROOT=pyenv))
                     if bad:

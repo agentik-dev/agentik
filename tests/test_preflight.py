@@ -40,11 +40,14 @@ class TableTest(unittest.TestCase):
         self.assertIn(".venv/bin/python", needs)
         self.assertIn(".venv-floor/bin/python", needs)
 
-    def test_session_names_the_python3_on_path_its_lint_runs(self):
-        """R5: session's `lint` runs a bare `python3 -m compileall`."""
-        self.assertIn("python3 -m compileall",
-                      (AFFECTED.parent.parent / "plugins/session/Makefile").read_text())
-        self.assertIn("python3", [n for n, _when, _fix in SCRIPT.NEEDS["session"]])
+    def test_session_names_no_python3_on_path_since_its_makefile_puts_its_venv_first(self):
+        """R12 (it corrects R5): session's `lint` runs a bare `python3 -m compileall`, but its
+        Makefile exports PATH with .venv/bin first, so that python3 is the venv's, which the row
+        checks; the python3 on the gate's PATH is not named."""
+        text = (AFFECTED.parent.parent / "plugins/session/Makefile").read_text()
+        self.assertIn("python3 -m compileall", text)
+        self.assertEqual(text.splitlines()[2], "export PATH := $(CURDIR)/.venv/bin:$(PATH)")
+        self.assertNotIn("python3", [n for n, _when, _fix in SCRIPT.NEEDS["session"]])
 
     def test_the_table_holds_every_component_that_resolves_an_interpreter_by_an_expression(self):
         """R5: each Makefile whose PY or PYTHON is set from a $(shell ...) is in RESOLVES, nine
@@ -278,16 +281,25 @@ class FunctionTest(Base):
         for name in ("commons", "site", "observer", "spec"):
             self.assertIn("not installed", " ".join(self.faults(name)), name)
 
-    def test_session_needs_a_python3_on_path_for_its_lint(self):
-        """Probe 04: the venvs are there, no python3 on PATH; `make lint` runs one."""
-        _exe(self.root / "plugins/session/.venv/bin/python")
-        _exe(self.root / "plugins/session/.venv-floor/bin/python")
-        (self.bin / "python3").unlink()
-        faults = self.faults("session")
-        self.assertEqual(len(faults), 1, faults)
-        self.assertIn("preflight: session needs python3 on PATH", faults[0])
+    def test_session_with_its_venvs_sound_needs_no_python3_on_path(self):
+        """R12, the review's probes 10 and 10b: the venvs hold a running python and python3
+        (probe 10: .venv-floor its python alone); python3 on the gate's PATH is absent, or a pyenv
+        shim whose version is gone; session has no fault, as at 834ce9387."""
+        ses = self.root / "plugins/session"
+        for floor in (("python",), ("python", "python3")):
+            for n in ("python", "python3"):
+                _exe(ses / ".venv/bin" / n, PY3)
+            for n in floor:
+                _exe(ses / ".venv-floor/bin" / n, PY3)
+            if (self.bin / "python3").exists():
+                (self.bin / "python3").unlink()
+            self.assertEqual(self.faults("session"), [], floor)
+            _exe(self.bin / "python3", GONE)
+            self.assertEqual(self.faults("session"), [], floor)
 
-    def test_session_and_commons_run_the_python3_on_path_once(self):
+    def test_commons_runs_the_python3_on_path_once_and_session_does_not(self):
+        """R5 for commons, R12 for session: commons' `PYTHON ?= python3` runs the python3 on
+        PATH; session's lint runs its venv's."""
         _exe(self.root / "plugins/session/.venv/bin/python")
         _exe(self.root / "plugins/session/.venv-floor/bin/python")
         self.folders("commons")
@@ -295,14 +307,13 @@ class FunctionTest(Base):
         _exe(self.bin / "python3", 'echo "$PWD" >> %s\nexit 0' % log)
         self.assertEqual(self.faults("session", "commons"), [])
         ran = log.read_text().splitlines()
-        self.assertEqual(sorted(ran), sorted([str(self.root / "plugins/session"),
-                                              str(self.root / "packages/commons")]), ran)
+        self.assertEqual(ran, [str(self.root / "packages/commons")], ran)
         _exe(self.bin / "python3", GONE)
-        for name in ("session", "commons"):
-            faults = self.faults(name)
-            self.assertEqual(len(faults), 1, faults)
-            self.assertIn("preflight: %s runs python3 " % name, faults[0])
-            self.assertIn("exits 127", faults[0])
+        faults = self.faults("commons")
+        self.assertEqual(len(faults), 1, faults)
+        self.assertIn("preflight: commons runs python3 ", faults[0])
+        self.assertIn("exits 127", faults[0])
+        self.assertEqual(self.faults("session"), [])
 
     def test_site_and_respeak_pinned_interpreters_that_do_not_run_are_faults(self):
         """Probe 05: the pinned pyenv python3 is there, executable, and exits 127."""
