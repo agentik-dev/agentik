@@ -10,6 +10,7 @@ Versions follow `.claude-plugin/plugin.json`. Dates are commit dates.
 - `agentik-respeak render`, `check` and `measure` run the three scripts. Each takes `--packs a,b` in place of `style.packs`.
 - The committed check reads `style.packs` and `style.extra_corpora` from the plugin and the committed project file alone, as it reads `gate.*`. It ignores an inherited `RESPEAK_PACKS`, an ignored local file and the user's `extra_corpora`, and names each dropped key. `respeak-check.sh --packs a,b` changes the packs for one run.
 - A selection that names no pack is exit 2 in the launcher, the measure and the check: `--packs ''`, `--packs ,`, `style.packs: []` or `null` with no extra corpora. Before, the measure read no rules and passed.
+- `respeak-render.sh` loads the selected packs once before its first narrator round. An unknown pack, a selection of no pack or one entry in two packs is exit 2 with no runner started, never a style failure after two rounds.
 - The narrator's description states the default's size: 48,523 bytes.
 
 ## 0.18.5 (2026-12-12)
