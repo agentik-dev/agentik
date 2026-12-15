@@ -6,6 +6,8 @@ of 1,000 writes, never asserted. Python 3.9 floor.
 import ast
 import json
 import os
+import signal
+import socket
 import stat
 import sys
 import tempfile
@@ -23,6 +25,10 @@ PAYLOAD = {"session_id": "made-up-session", "agent_id": None, "event": "PreToolU
            "tool": "Bash", "at": 1765620000.125, "pid": 4242, "cwd": "/made/up/path",
            "run_id": None}
 KEYS = ["schema", "session_id", "agent_id", "event", "tool", "at", "pid", "cwd", "run_id"]
+
+
+class Stalled(BaseException):
+    """The alarm's exception: no `except OSError` in the code under test catches it."""
 
 
 class Base(unittest.TestCase):
@@ -60,6 +66,46 @@ class TestHeartbeat(Base):
         other = self.tmp / "other.json"
         other.write_text(json.dumps({"schema": "something/1"}))
         self.assertIsNone(spools.read_heartbeat(str(other)))
+
+    def test_r11_a_fifo_is_no_heartbeat_and_never_blocks(self):
+        spool = spools.make_spool(str(self.tmp))
+        p = os.path.join(spool, "hb.json")
+        os.mkfifo(p, 0o600)
+
+        def stalled(_sig, _frame):
+            raise Stalled()
+
+        old = signal.signal(signal.SIGALRM, stalled)
+        signal.alarm(1)
+        t0 = time.monotonic()
+        try:
+            got = spools.read_heartbeat(p)
+        except Stalled:
+            self.fail("read_heartbeat blocked on a FIFO for one second")
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+        self.assertIsNone(got)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+    def test_r11_a_link_a_folder_or_a_socket_is_no_heartbeat(self):
+        real = self.tmp / "real.json"
+        spools.write_heartbeat(str(real), PAYLOAD)
+        self.assertIsNotNone(spools.read_heartbeat(str(real)))
+        link = self.tmp / "hb.json"
+        link.symlink_to(real)
+        self.assertIsNone(spools.read_heartbeat(str(link)))
+        folder = self.tmp / "folder.json"
+        folder.mkdir()
+        self.assertIsNone(spools.read_heartbeat(str(folder)))
+        sock_path = str(self.tmp / "s.json")
+        if len(sock_path) < 100:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.bind(sock_path)
+                self.assertIsNone(spools.read_heartbeat(sock_path))
+            finally:
+                s.close()
 
     def test_r7_a_thousand_writes(self):
         """Each read between writes parses; no temp file is left; the median is printed."""

@@ -279,6 +279,32 @@ class TestGate(Base):
         bad = str(root / "20251213-100000-3" / "result.json")
         self.assertEqual([p for _k, p in issues], [bad, bad])
 
+    def test_r10_one_bad_number_never_rolls_back_the_others(self):
+        good_id = "20251213-100000-1"
+        cases = {"infinity": '"started": Infinity', "nan": '"started": NaN',
+                 "1e300": '"started": 1e300', "exit_beyond_64_bits":
+                 '"exit": 99999999999999999999999'}
+        for name, member in cases.items():
+            with self.subTest(name):
+                root = self.tmp / ("gate-" + name)
+                (root / good_id).mkdir(parents=True)
+                (root / good_id / "result.json").write_text(json.dumps(result(good_id)))
+                (root / "20251213-100000-2").mkdir()
+                bad = root / "20251213-100000-2" / "result.json"
+                bad.write_text('{"id": "20251213-100000-2", %s}' % member)
+                c = state_db.open(str(self.tmp / ("state-%s.db" % name)))
+                self.conns.append(c)
+                try:
+                    n = state_db.import_results(c, str(root), now=NOW)
+                except Exception as err:            # noqa: BLE001 - the red run's reason
+                    self.fail("import_results raised %r" % err)
+                self.assertEqual(n, 1)
+                self.assertEqual(c.execute("SELECT job_id FROM gate_jobs").fetchall(),
+                                 [(good_id,)])
+                issues = c.execute("SELECT path, detail FROM import_issues").fetchall()
+                self.assertEqual([p for p, _d in issues], [str(bad)])
+                self.assertTrue(issues[0][1])
+
 
 # ---- R5: leases, asks, review artifacts -------------------------------------------------------
 
@@ -293,6 +319,22 @@ class TestLeases(Base):
         self.assertFalse(state_db.take_lease(c, str(link), "s2", "land", 60, NOW + 1))
         h = state_db.holder(c, str(link), NOW + 1)
         self.assertEqual((h["session_id"], h["checkout_path"]), ("s1", os.path.realpath(real)))
+
+    def test_r12_the_key_is_the_disks_spelling(self):
+        (self.tmp / "Top").mkdir()
+        if not (self.tmp / "top").exists():
+            self.skipTest("this disk tells case apart: Top and top are two folders")
+        c = self.open()
+        self.assertTrue(state_db.take_lease(c, str(self.tmp / "Top"), "s1", "land", 60, NOW))
+        self.assertFalse(state_db.take_lease(c, str(self.tmp / "top"), "s2", "land", 60,
+                                             NOW + 1))
+        self.assertFalse(state_db.take_lease(c, str(self.tmp / "TOP"), "s2", "land", 60,
+                                             NOW + 1))
+        h = state_db.holder(c, str(self.tmp / "tOp"), NOW + 1)
+        self.assertEqual((h["session_id"], h["checkout_path"]), ("s1", str(self.tmp / "Top")))
+        self.assertEqual(c.execute("SELECT count(*) FROM checkout_leases").fetchone()[0], 1)
+        self.assertFalse(state_db.release(c, str(self.tmp / "top"), "s2"))
+        self.assertTrue(state_db.release(c, str(self.tmp / "top"), "s1"))
 
     def test_r5_expired_lease_taken_over(self):
         c = self.open()
