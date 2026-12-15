@@ -279,8 +279,11 @@ def main(argv):
         if args.preflight:
             print("preflight: ok, %d components" % len(selected), flush=True)
     if args.run:
-        for name, prefix in selected:
-            code = subprocess.run(["make", "-C", str(root / prefix), "check"]).returncode
+        for i, (name, prefix) in enumerate(selected, 1):
+            # the gate reads the last of these lines when its wall cuts the job (p1b change 3)
+            print("check-affected: run %d/%d %s" % (i, len(selected), name), file=sys.stderr,
+                  flush=True)
+            code =subprocess.run(["make", "-C", str(root / prefix), "check"]).returncode
             if code != 0:
                 print("check-affected: %s's check exited %d" % (name, code), file=sys.stderr)
                 return code

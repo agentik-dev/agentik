@@ -225,6 +225,16 @@ class RunTest(Base):
         self.assertIn("session-check", out.stdout, out.stderr)
         self.assertIn("other-check", out.stdout)
 
+    def test_each_component_is_announced_on_stderr_before_it_runs(self):
+        """p1b Change 3: the gate names the last of these lines when its wall cuts a job."""
+        _exe(self.mono / "plugins/session/.venv/bin/python")
+        _exe(self.mono / "plugins/session/.venv-floor/bin/python")
+        out = self.run_script(AFFECTED, "--run")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = [l for l in out.stderr.splitlines() if l.startswith("check-affected: run ")]
+        self.assertEqual(lines, ["check-affected: run 1/2 other", "check-affected: run 2/2 session"])
+        self.assertNotIn("check-affected: run", out.stdout)
+
     def test_preflight_alone_reports_and_runs_nothing(self):
         out = self.run_script(AFFECTED, "--preflight")
         self.assertEqual(out.returncode, 2)

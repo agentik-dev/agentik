@@ -1,0 +1,229 @@
+"""p1b change 3: a --check job's default wall follows its own history and the load at start (a
+multiple of the median green of the same repo key and command kind, scaled by the load per core,
+between a floor and a ceiling), an explicit --wall wins, and a job cut at its wall says in its
+result line how far check-affected got (jobs 7765 and 7784 of hq session 2026-12-13-9)."""
+import os
+
+import pytest
+
+from claude_session import cli, gate
+from test_fw2 import plant
+
+
+def job(where="/w"):
+    """A --check job's own command: the runner's argv, `gate run --check --in-job`, the
+    worktree (the form `check_worktree` reads, p1b fix F4)."""
+    return [*gate.self_argv(), *gate.CHECK_JOB, where]
+
+
+@pytest.fixture
+def state(tmp_path, monkeypatch):
+    from claude_session import resolver
+    monkeypatch.setattr(gate, "spawn_serve", lambda root, popen=None: False)
+    root = resolver.state_dir(os.environ)
+    assert str(root).startswith(str(tmp_path.parents[2])) or "/.local/state/" not in str(root), root
+    return root
+
+
+def greens(state, key, *seconds, at=200):
+    for n, s in enumerate(seconds, 1):
+        plant(state, at + n, seconds=float(s), key=key, command=job())
+
+
+CFG = {"wall": 5400}
+
+
+def test_no_history_is_the_configured_wall(state):
+    wall, why = gate.check_wall(state, job(), "k", CFG, load=0.0, cores=16)
+    assert wall == 5400 and "no estimate" in why
+
+
+def test_the_wall_is_a_multiple_of_the_median_green(state):
+    greens(state, "k", 3120, 3000, 4200)                      # median 3120 s, 52 min
+    wall, why = gate.check_wall(state, job(), "k", CFG, load=0.0, cores=16)
+    assert wall == 2 * 3120
+    assert "median" in why and "52.0 min" in why
+
+
+def test_the_load_at_start_scales_the_wall(state):
+    greens(state, "k", 3120, 3120, 3120)
+    idle, _ = gate.check_wall(state, job(), "k", CFG, load=0.0, cores=16)
+    busy, why = gate.check_wall(state, job(), "k", CFG, load=8.0, cores=16)
+    assert busy == round(idle * 1.5) and "load 8.0" in why
+
+
+def test_floor_and_ceiling_bound_it_and_are_configurable(state):
+    """Row p1b-check-guards P9: the floor is never below 5400 s or the configured wall; a
+    configured floor only raises it."""
+    greens(state, "k", 60, 60, 60)
+    assert gate.CHECK_WALL_FLOOR == gate.WALL == 5400
+    assert gate.check_wall(state, job(), "k", CFG, load=0.0, cores=16)[0] == 5400
+    greens(state, "j", 9000, 9000, 9000, at=210)
+    assert gate.check_wall(state, job(), "j", CFG, 0.0, 16)[0] == gate.CHECK_WALL_CEILING
+    cfg = dict(CFG, check_wall_floor=600, check_wall_ceiling=7200, check_wall_factor=3)
+    assert gate.check_wall(state, job(), "k", cfg, 0.0, 16)[0] == 5400
+    assert gate.check_wall(state, job(), "j", cfg, 0.0, 16)[0] == 7200
+    cfg = dict(cfg, check_wall_floor=6000)
+    assert gate.check_wall(state, job(), "k", cfg, 0.0, 16)[0] == 6000
+    assert gate.check_wall(state, job(), "k", dict(cfg, wall=6600), 0.0, 16)[0] == 6600
+
+
+def test_a_bimodal_history_never_computes_a_full_check_below_5400(state):
+    """Row p1b-check-guards P9 (review B9): three short checks after two full ones gave a
+    median of 300 s and a wall of 1800 s, which cut the next 52-minute check."""
+    greens(state, "k", 3120, 3120, 300, 300, 300)
+    wall, why = gate.check_wall(state, job(), "k", CFG, load=0.0, cores=16)
+    assert wall >= 5400 and wall == 5400, why
+    busy = gate.check_wall(state, job(), "k", CFG, load=32.0, cores=16)[0]
+    assert busy >= 5400
+
+
+def test_a_huge_factor_is_the_ceiling_not_an_overflow(state):
+    """Row p1b-check-guards N3: a factor of 1e308 raised OverflowError from round()."""
+    greens(state, "k", 3120, 3120, 3120)
+    for factor in (1e308, float("inf")):
+        wall, _why = gate.check_wall(state, job(), "k", dict(CFG, check_wall_factor=factor),
+                                     load=8.0, cores=16)
+        assert type(wall) is int and wall == gate.CHECK_WALL_CEILING
+
+
+def test_another_repos_or_another_commands_greens_do_not_count(state):
+    greens(state, "other", 3120, 3120, 3120)
+    for n in range(3):
+        plant(state, 300 + n, seconds=3120.0, key="k", command=["true"])
+    assert gate.check_wall(state, job(), "k", CFG, 0.0, 16)[0] == 5400
+
+
+def test_the_cli_default_for_a_check_follows_its_history(state, monkeypatch,
+                                                                      tmp_path):
+    monkeypatch.setattr(gate, "_load_avg", lambda: 0.0)
+    monkeypatch.setattr(os, "cpu_count", lambda: 16)
+    (tmp_path / "repo").mkdir()
+    repo = str(tmp_path / "repo")
+    key = gate.repo_key(os.path.realpath(repo))
+    greens(state, key, 3120, 3120, 3120)
+    assert gate.repo_key(os.path.realpath(repo)) == key
+    assert cli._gate_wall(os.environ, state, job(repo), repo) == 6240
+    assert cli._gate_wall(os.environ) == 5400                 # a job not a check: unchanged
+
+
+def test_a_wall_cut_says_how_far_check_affected_got(state):
+    gid = plant(state, 400, exit=124, cut=gate.CUT_WALL, seconds=5400.0)
+    log = gate.entry_dir(state, gid) / "log"
+    body = ["session", "check-affected: run 10/12 harness", "x" * 200]
+    body += ["check-affected: run 11/12 gamma"] + ["gamma test line %d" % i
+                                                     for i in range(5000)]
+    log.write_text("\n".join(body) + "\n")
+    import json
+    line = gate.wait_line(json.loads(gate.result_path(state, gid).read_text()))
+    assert "reached check-affected: run 11/12 gamma; " in line
+
+
+def test_a_green_or_a_red_not_cut_says_nothing_of_reach(state):
+    gid = plant(state, 401, exit=2, seconds=60.0)
+    (gate.entry_dir(state, gid) / "log").write_text("check-affected: run 1/12 commons\n")
+    import json
+    assert "reached" not in gate.wait_line(json.loads(gate.result_path(state, gid).read_text()))
+
+
+def test_only_greens_of_the_check_jobs_own_form_count(state):
+    """p1b fix F4: 3 full checks of 52 min and 5 greens each of two components' checks and a
+    hand `make check`, all of command kind `make check`: the wall follows the 3."""
+    greens(state, "k", 3120, 3120, 3120)
+    for n, command in enumerate((["make", "-C", "plugins/session", "check"],
+                                 ["make", "-C", "plugins/spec", "check"], ["make", "check"])):
+        for i in range(5):
+            plant(state, 300 + 10 * n + i, seconds=600.0, key="k", command=command)
+    wall, why = gate.check_wall(state, job(), "k", CFG, load=0.0, cores=16)
+    assert wall == 2 * 3120 and "3 greens" in why
+    assert gate.check_wall(state, ["make", "check"], "k", CFG, 0.0, 16)[0] == 5400
+
+
+def user_gate(tmp_path, text):
+    """An environment whose user layer's `gate:` section is `text`."""
+    f = tmp_path / "home" / ".claude" / "agentik" / "profiles.yaml"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("gate:\n" + text)
+    return {"HOME": str(tmp_path / "home")}
+
+
+def test_a_clamped_wall_is_an_int_that_enqueue_takes(state, tmp_path):
+    """p1b fix F5: a float bound gave a float wall, and enqueue refused every check at it."""
+    greens(state, "k", 60, 60, 60)
+    greens(state, "j", 9000, 9000, 9000, at=210)
+    cfg = dict(CFG, check_wall_floor=6000.0, check_wall_ceiling=7200.0, check_wall_factor=1.5)
+    for key, want in (("k", 6000), ("j", 7200)):
+        wall = gate.check_wall(state, job(), key, cfg, 0.0, 16)[0]
+        assert type(wall) is int and wall == want
+    (tmp_path / "repo").mkdir()
+    gate.enqueue(state, str(tmp_path / "repo"), ["true"], {}, [], wall, "", None, 0.0)
+
+
+def test_the_resolver_takes_whole_seconds_alone_and_says_so(tmp_path):
+    from claude_session import resolver
+    env = user_gate(tmp_path, "  check_wall_floor: 1800.0\n  check_wall_ceiling: 7200\n"
+                              "  check_wall_factor: 1.5\n")
+    said = []
+    cfg = resolver.gate_config(env, said.append)
+    assert "check_wall_floor" not in cfg and cfg["check_wall_ceiling"] == 7200
+    assert cfg["check_wall_factor"] == 1.5
+    assert said == ["gate: check_wall_floor is no positive whole number of seconds; "
+                    "the default stands"]
+    said.clear()
+    cfg = resolver.gate_config(user_gate(tmp_path, "  check_wall_ceiling: true\n"
+                                                   "  check_wall_factor: 0\n"), said.append)
+    assert not {"check_wall_ceiling", "check_wall_factor"} & set(cfg)
+    assert len(said) == 2 and "check_wall_ceiling is no positive whole number" in said[0]
+
+
+def test_a_floor_above_the_ceiling_is_a_config_error(tmp_path):
+    from claude_session import resolver
+    assert resolver.CHECK_WALL_BOUNDS == (gate.CHECK_WALL_FLOOR, gate.CHECK_WALL_CEILING)
+    said = []
+    cfg = resolver.gate_config(user_gate(tmp_path, "  check_wall_floor: 7200\n"
+                                                   "  check_wall_ceiling: 3600\n"), said.append)
+    assert not {"check_wall_floor", "check_wall_ceiling"} & set(cfg)
+    assert said == ["gate: check_wall_floor 7200 is above check_wall_ceiling 3600; "
+                    "both defaults stand"]
+    said.clear()
+    cfg = resolver.gate_config(user_gate(tmp_path, "  check_wall_ceiling: 900\n"), said.append)
+    assert "check_wall_ceiling" not in cfg and "above check_wall_ceiling 900" in said[0]
+
+
+def test_a_load_that_cannot_be_read_is_load_0(state, monkeypatch, tmp_path):
+    def unread():
+        raise OSError("getloadavg failed")
+    monkeypatch.setattr(gate, "_load_avg", unread)
+    monkeypatch.setattr(os, "cpu_count", lambda: 16)
+    (tmp_path / "repo").mkdir()
+    repo = str(tmp_path / "repo")
+    greens(state, gate.repo_key(os.path.realpath(repo)), 3120, 3120, 3120)
+    assert cli._gate_wall(os.environ, state, job(repo), repo) == 6240
+    assert "load 0.0 (unread)" in gate.check_wall(state, job(repo), gate.repo_key(
+        os.path.realpath(repo)), CFG)[1]
+
+
+def test_the_resolver_keeps_no_floor_below_5400(tmp_path):
+    """Row p1b-check-guards P9: a configured floor below a full check's least wall is refused."""
+    from claude_session import resolver
+    said = []
+    cfg = resolver.gate_config(user_gate(tmp_path, "  check_wall_floor: 1800\n"), said.append)
+    assert "check_wall_floor" not in cfg
+    assert said == ["gate: check_wall_floor 1800 is below 5400 s, a full check's least wall; "
+                    "the default stands"]
+    said.clear()
+    cfg = resolver.gate_config(user_gate(tmp_path, "  check_wall_floor: 6000\n"), said.append)
+    assert cfg["check_wall_floor"] == 6000 and said == []
+
+
+def test_the_resolver_bounds_the_factor(tmp_path):
+    """Row p1b-check-guards N3: a factor of 1e308 passed the resolver and overflowed."""
+    from claude_session import resolver
+    said = []
+    for text in ("1e308", "101", ".inf"):
+        cfg = resolver.gate_config(user_gate(tmp_path, "  check_wall_factor: %s\n" % text),
+                                   said.append)
+        assert "check_wall_factor" not in cfg, text
+    assert len(said) == 3 and all("check_wall_factor" in line for line in said), said
+    assert resolver.gate_config(user_gate(tmp_path, "  check_wall_factor: 100\n"),
+                                said.append)["check_wall_factor"] == 100

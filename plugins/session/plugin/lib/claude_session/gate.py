@@ -88,6 +88,18 @@ from . import state as statefile
 ID = re.compile(r"^\d{8}-\d{6}-[1-9]\d{0,11}\Z")
 _SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")     # hooks._SID's pattern (a test pins it)
 WALL = 5400
+# p1b change 3: a --check job's default wall, from its own history: CHECK_WALL_FACTOR times the
+# median of its key's greens of its own command form, times 1 + the load per core at its start,
+# between CHECK_WALL_FLOOR and CHECK_WALL_CEILING; WALL where it has no estimate. The user layer's
+# check_wall_factor, check_wall_floor and check_wall_ceiling replace the three, but the floor
+# never falls below WALL or the configured wall: a computed wall only ever raises a full check's
+# (row p1b-check-guards P9; a median of short checks once gave 1800 s), and a factor that makes
+# the product too big or not finite is the ceiling (N3).
+CHECK_WALL_FACTOR = 2
+CHECK_WALL_FLOOR = WALL
+CHECK_WALL_CEILING = 14400
+REACHED = "check-affected: run "      # the line check-affected writes before each component
+REACHED_CHUNK = 1 << 20
 IDLE = 60.0
 POLL = 1.0
 GRACE = 5.0
@@ -2427,6 +2439,8 @@ def wait_line(result: dict) -> str:
     fail = fail_text(result.get("log"), result.get("id")) if x != 0 or isinstance(x, bool) \
         else None
     head += f"fail {fail}; " if fail else ""                  # hw1 W5
+    reached = reached_text(result)                             # p1b change 3
+    head += f"reached {reached}; " if reached else ""
     return head + f"log {result.get('log')}"
 
 
@@ -2598,11 +2612,12 @@ def _result_names(root, strict: bool = False) -> list[str]:
                   key=_counter, reverse=True)
 
 
-def _greens(root, command=None) -> dict:
+def _greens(root, command=None, form=None) -> dict:
     """{key: [seconds]}: each key's newest greens, at most `EST_GREENS`, from at most
     `EST_SCAN` results newest first. A green has `exit` 0, a null `cut`, a number of
     `seconds` and a string `key`; a result older than FW2 has no key and is not counted.
-    With `command`, only the greens of its `command_kind` (nw2 R7)."""
+    With `command`, only the greens of its `command_kind` (nw2 R7); with `form`, a predicate
+    of a result's command, only the greens it accepts (p1b fix F4)."""
     kind = None if command is None else command_kind(command)
     out: dict = {}
     read = 0
@@ -2617,19 +2632,27 @@ def _greens(root, command=None) -> dict:
         if (x == 0 and not isinstance(x, bool) and r.get("cut") is None
                 and isinstance(sec, (int, float)) and not isinstance(sec, bool)
                 and isinstance(k, str) and k
-                and (kind is None or command_kind(r.get("command")) == kind)):
+                and (kind is None or command_kind(r.get("command")) == kind)
+                and (form is None or form(r.get("command")))):
             got = out.setdefault(k, [])
             if len(got) < EST_GREENS:
                 got.append(float(sec))
     return out
 
 
-def key_estimates(root, command=None) -> dict:
+def key_estimates(root, command=None, form=None) -> dict:
     """{key: (seconds, greens)} (packet FW2, R4): the median of a key's last `EST_LEAST` to
     `EST_GREENS` greens and how many it used; a key with fewer than `EST_LEAST` has none.
     The one source of an estimate: `estimates`, `entry_estimates` and `run`'s line read it."""
-    return {k: (statistics.median(v), len(v)) for k, v in _greens(root, command).items()
+    return {k: (statistics.median(v), len(v)) for k, v in _greens(root, command, form).items()
             if len(v) >= EST_LEAST}
+
+
+def _check_form(command) -> bool:
+    """p1b fix F4: whether a command is a --check job's own (`check_worktree`), the only
+    greens the wall's median takes: a component's `make -C <x> check` and a hand `make check`
+    share its command kind but not its length."""
+    return check_worktree(command) is not None
 
 
 def estimates(root) -> dict:
@@ -2652,6 +2675,57 @@ def entry_estimates(root) -> dict:
 
 def est_text(s) -> str:
     return f"{s / 60:.1f}"
+
+
+def check_wall(root, command, key: str, cfg: dict, load=None, cores=None) -> tuple[int, str]:
+    """p1b change 3: (seconds, why) of a --check job's default wall: see CHECK_WALL_FACTOR.
+    The median is of greens of the --check job's own command form alone (fix F4); a command
+    of another form gets the configured wall."""
+    if not _check_form(command):
+        return cfg.get("wall", WALL), "not a --check job: the configured wall"
+    got = key_estimates(root, form=_check_form).get(key)
+    if got is None:
+        return cfg.get("wall", WALL), "no estimate: the configured wall"
+    factor = cfg.get("check_wall_factor", CHECK_WALL_FACTOR)
+    floor = max(CHECK_WALL_FLOOR, cfg.get("check_wall_floor", CHECK_WALL_FLOOR),
+                cfg.get("wall", WALL))                    # P9: never below a full check's own
+    ceiling = cfg.get("check_wall_ceiling", CHECK_WALL_CEILING)
+    unread = ""
+    if load is None:
+        try:
+            load = _load_avg()
+        except OSError:                  # fix F5's ride-along: no load read is load 0
+            load, unread = 0.0, " (unread)"
+    cores = (os.cpu_count() or 1) if cores is None else cores
+    raw = factor * got[0] * (1 + max(0.0, load) / max(1, cores))
+    raw = round(raw) if math.isfinite(raw) and raw < ceiling else ceiling   # N3: no overflow
+    wall = int(max(floor, min(ceiling, raw)))        # fix F5: enqueue takes an int alone
+    return wall, (f"{factor} x the median of {got[1]} greens, {est_text(got[0])} min, at load "
+                  f"{load:.1f}{unread} on {cores} cores, between {floor} and {ceiling} s")
+
+
+def reached_text(result: dict) -> str | None:
+    """p1b change 3: a wall cut's last `check-affected: run i/n <name>` line in its log, read
+    backwards a MiB at a time; None for any other result, or with no such line."""
+    if result.get("cut") != CUT_WALL or not isinstance(result.get("log"), str):
+        return None
+    mark = b"\n" + REACHED.encode()
+    try:
+        with open(result["log"], "rb") as fh:
+            end = fh.seek(0, os.SEEK_END)
+            tail = b""
+            while end > 0:
+                start = max(0, end - REACHED_CHUNK)
+                fh.seek(start)
+                buf = fh.read(end - start) + tail
+                at = (b"\n" + buf).rfind(mark)
+                if at >= 0:
+                    line = buf[at:].split(b"\n", 1)[0]
+                    return line.decode(errors="replace").strip()[:120]
+                tail, end = buf[:len(mark)], start
+    except OSError:
+        return None
+    return None
 
 
 def followed(root, gid: str) -> str:
