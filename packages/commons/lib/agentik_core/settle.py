@@ -497,7 +497,7 @@ class Settle:
                 ent = self.link_at(pre, t)
                 if ent:
                     target = _decode(self.blob(ent[1], SYMLINK))
-                    joined = self.join_target(pre, target)
+                    joined = self.physical_join(pre, target, t)
                     if joined is None:
                         return out + [None]
                     cur = "/".join([joined] + parts[k:]) if joined else "/".join(parts[k:])
@@ -513,47 +513,100 @@ class Settle:
         ent = t.get(path)
         if ent and ent[0] == SYMLINK:
             return ent
+        return self._index(t)[0].get(fold(path))
+
+    def _index(self, t):
+        """(folded path -> link entry, folded path -> any entry, folded folder names) of a
+        tree, built once a tree."""
         key = id(t)
         if key not in self._folded:
-            index = {}
+            links, entries, folders = {}, {}, set()
             for p, e in t.items():
+                f = fold(p)
+                entries.setdefault(f, e)
                 if e[0] == SYMLINK:
-                    index.setdefault(fold(p), e)
-            self._folded[key] = (t, index)
-        return self._folded[key][1].get(fold(path))
+                    links.setdefault(f, e)
+                parts = f.split("/")
+                for k in range(1, len(parts)):
+                    folders.add("/".join(parts[:k]))
+            self._folded[key] = (t, links, entries, folders)
+        return self._folded[key][1:]
 
-    def resolves_to_file(self, path, t):
-        """True where the tree's link at `path`, followed through every link (above it and at
-        it), ends at a regular file entry of the tree; False for a folder, a gitlink, a dangling
-        or outside target, or more than MAX_LINK_HOPS links."""
-        cur = path
-        for _ in range(MAX_LINK_HOPS):
-            spellings = self.realpaths(cur, t)
-            if spellings and spellings[-1] is None:
-                return False
-            cur = spellings[-1] if spellings else cur
-            ent = t.get(cur)
-            if ent is None:
-                return False
-            if ent[0] in FILE_MODES:
-                return True
-            if ent[0] != SYMLINK:
-                return False
-            cur = self.join_target(cur, _decode(self.blob(ent[1], SYMLINK)))
-            if not cur:
-                return False
-        return False
+    def is_folder(self, path, t):
+        return path == "" or fold(path) in self._index(t)[2]
 
-    @staticmethod
-    def join_target(link_path, target):
+    def entry(self, path, t):
+        return t.get(path) or self._index(t)[1].get(fold(path))
+
+    def link_kind(self, path, t):
+        """R12: the kind of what `path` resolves to in the tree, resolved physically as the
+        kernel does: one component at a time, a link at any prefix (and at the path) followed
+        before a later `..` is applied, at most MAX_LINK_HOPS links. Returns (kind, real path):
+        kind is `file` (a regular file entry), `folder`, `other` (a gitlink), `dangling` (a
+        component missing, or a file where a folder is needed), `outside` or `loop`."""
+        done, pending, hops = [], path.split("/"), 0
+        while pending:
+            c = pending.pop(0)
+            if c in ("", "."):
+                continue
+            if c == "..":
+                if not done:
+                    return "outside", None
+                done.pop()
+                continue
+            cand = "/".join(done + [c])
+            ent = self.link_at(cand, t)
+            if ent:
+                hops += 1
+                if hops > MAX_LINK_HOPS:
+                    return "loop", None
+                target = _decode(self.blob(ent[1], SYMLINK))
+                if target.startswith("/"):
+                    return "outside", None
+                pending = target.split("/") + pending
+                continue
+            if pending and not self.is_folder(cand, t):
+                return "dangling", None
+            done.append(c)
+        real = "/".join(done)
+        ent = self.entry(real, t) if real else None
+        if ent and ent[0] in FILE_MODES:
+            return "file", real
+        if self.is_folder(real, t):
+            return "folder", real
+        return ("other", real) if ent else ("dangling", real)
+
+    def physical_join(self, link_path, target, t):
+        """R12: the path a link's target names, joined to the link's folder one component at a
+        time, a link met inside the target followed before a later `..` is applied; a component
+        the tree does not hold is kept as spelled. None where it leaves the repository or passes
+        more than MAX_LINK_HOPS links. The last component is not followed: realpaths and
+        link_kind follow it."""
         if target.startswith("/"):
             return None
-        joined = posixpath.normpath(posixpath.join(posixpath.dirname(link_path), target))
-        if joined == ".":
-            return ""
-        if joined.startswith("../") or joined == "..":
-            return None
-        return joined
+        head = posixpath.dirname(link_path)
+        done, pending, hops = head.split("/") if head else [], target.split("/"), 0
+        while pending:
+            c = pending.pop(0)
+            if c in ("", "."):
+                continue
+            if c == "..":
+                if not done:
+                    return None
+                done.pop()
+                continue
+            ent = self.link_at("/".join(done + [c]), t) if pending else None
+            if ent:
+                hops += 1
+                if hops > MAX_LINK_HOPS:
+                    return None
+                inner = _decode(self.blob(ent[1], SYMLINK))
+                if inner.startswith("/"):
+                    return None
+                pending = inner.split("/") + pending
+                continue
+            done.append(c)
+        return "/".join(done)
 
     # design/57 section 7.2's first criterion: a changed path a pattern of the union names.
     def screen_gated(self, changed, main_t, tip_t, patterns):
@@ -588,19 +641,23 @@ class Settle:
                      and (structural(orig) or gated_by(orig, patterns))]
             # R10: a link's kind is git's mode of what it resolves to. A link to a file is that
             # file, never a folder a `**/` pattern can reach below; any other link may be one.
-            to_file = self.resolves_to_file(path, tip_t)
+            # R12: it resolves physically, so `sub/..` after a link `sub` is the link's parent.
+            kind, real = self.link_kind(path, tip_t)
+            to_file = kind == "file"
             pat = None if to_file else pattern_below(path, patterns)
             if under or pat:
                 self.refuse("symlink", path, "a 120000 entry at a folder above %s"
                             % (under[0] if under else "the pattern %r" % pat))
                 continue
             target = _decode(self.blob(oid, SYMLINK))
-            joined = self.join_target(path, target)
-            if joined is None:
+            joined = self.physical_join(path, target, tip_t)
+            if joined is None or kind == "outside":
                 self.refuse("symlink-outside", path, "its target leaves the repository, so its "
                             "real path cannot be screened")
                 continue
             dest = [joined] + [s for s in self.realpaths(joined, tip_t)]
+            if real is not None and real not in dest:
+                dest.append(real)
             for d in dest:
                 if d is None:
                     self.refuse("symlink-outside", path, "its target leaves the repository")
