@@ -787,40 +787,49 @@ def screen(repo, branch, *, main="main", authorised=(), env=None):
 USAGE = "usage: settle <repo> <branch> [--main NAME]\n"
 
 
+def _write(stream, text):
+    """R14: a line as bytes: each path the bytes git names it by (a surrogate escape is written
+    back as its byte), the rest UTF-8, so the locale's encoding plays no part. A stream with no
+    byte buffer (a test's StringIO) takes the text."""
+    buf = getattr(stream, "buffer", None)
+    if buf is None:
+        stream.write(text)
+        return
+    stream.flush()
+    buf.write(text.encode("utf-8", "surrogateescape"))
+    buf.flush()
+
+
 def main(argv):
+    out, err = sys.stdout, sys.stderr
     args, main_name = [], "main"
     it = iter(argv[1:])
     for a in it:
         if a == "--main":
             main_name = next(it, "")
         elif a in ("-h", "--help"):
-            sys.stdout.write(__doc__)
+            _write(out, __doc__)
             return EXIT_OK
         elif a.startswith("-"):
-            sys.stderr.write("settle: unknown option %s\n" % a + USAGE)
+            _write(err, "settle: unknown option %s\n" % a + USAGE)
             return EXIT_ERROR
         else:
             args.append(a)
     if len(args) != 2 or not main_name:
-        sys.stderr.write(USAGE)
+        _write(err, USAGE)
         return EXIT_ERROR
-    # R11: a path git names in bytes that are not UTF-8 reaches here as surrogate escapes; it
-    # is written back as those bytes, so no line fails to print and the exit code stands.
-    reconfigure = getattr(sys.stdout, "reconfigure", None)
-    if reconfigure is not None:
-        reconfigure(errors="surrogateescape")
     v = screen(args[0], args[1], main=main_name)
     if v.code == EXIT_ERROR:
-        print("settle: error: %s" % v.error)
+        _write(out, "settle: error: %s\n" % v.error)
         return EXIT_ERROR
     for r in v.refusals:
-        print("settle: refused: %s: %s: %s" % (r.reason, r.path, r.detail))
+        _write(out, "settle: refused: %s: %s: %s\n" % (r.reason, r.path, r.detail))
     for p in v.build_triggers:
-        print("settle: build-trigger: %s" % p)
+        _write(out, "settle: build-trigger: %s\n" % p)
     if v.refusals:
         return EXIT_REFUSED
-    print("settle: accepted refs/heads/%s..%s (%d commits, %d paths changed, %.2f s)"
-          % (main_name, args[1], v.stats["commits"], v.stats["changed"], v.stats["seconds"]))
+    _write(out, "settle: accepted refs/heads/%s..%s (%d commits, %d paths changed, %.2f s)\n"
+           % (main_name, args[1], v.stats["commits"], v.stats["changed"], v.stats["seconds"]))
     return EXIT_OK
 
 
