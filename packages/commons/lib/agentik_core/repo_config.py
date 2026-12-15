@@ -1,0 +1,310 @@
+"""The one strict reader of a repository's `.claude/agentik/config.yaml` (`agentik.repo/1`).
+
+    python3 -I -m agentik_core.repo_config <top>
+
+prints the checkout's reading as JSON and exits 0, or prints `<path>:<line>: <reason>` on
+stderr and exits 2. The file is found by case-exact directory entries under the top's real
+path, and a file whose real path leaves the top is refused. It is block YAML alone:
+
+  accepted  block mappings by indentation; scalars (null, booleans, integers, floats, plain
+            and quoted strings); block lists of scalars (`- x`); `#` comments
+  refused   a `{` or `[` flow value, a tab, an anchor, alias or tag, a multi-line scalar, a
+            document marker or directive, a duplicate key, an unknown key
+
+The known top-level keys are `schema`, `role`, `edit_gates`, `structural`, `targets` (under
+`role: product` alone) and the tool sections `session`, `respeak`, `relay`, `gate` and
+`tiers`, whose inner keys are their tools' and are not judged here. Standard library only;
+the reader writes nothing and reads no environment variable.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import sys
+from typing import Any, Dict, List, Optional, Tuple
+
+SCHEMA = "agentik.repo/1"
+ROLES = ("product", "managed", "content")
+SECTIONS = ("session", "respeak", "relay", "gate", "tiers")
+KNOWN = ("schema", "role", "edit_gates", "structural") + SECTIONS
+PARTS = (".claude", "agentik", "config.yaml")
+
+_KEY = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*) *:(?: +(.*))?$")
+_INT = re.compile(r"^[-+]?[0-9]+$")
+_FLOAT = re.compile(r"^[-+]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?$")
+_INDICATOR = {"{": "a flow value (`{`): write it as a block mapping",
+              "[": "a flow value (`[`): write it as a block list",
+              "&": "an anchor", "*": "an alias", "!": "a tag",
+              "|": "a multi-line scalar", ">": "a multi-line scalar",
+              "%": "a reserved indicator (`%`)", "@": "a reserved indicator (`@`)",
+              "`": "a reserved indicator (a backquote)", "?": "a complex key"}
+
+KeyPath = Tuple[Any, ...]
+
+
+class RepoConfigError(ValueError):
+    """A refusal: the file, its line (None where no line is at fault) and the reason."""
+
+    def __init__(self, path: str, line: Optional[int], reason: str):
+        self.path, self.line, self.reason = path, line, reason
+        where = f"{path}:{line}" if line is not None else path
+        super().__init__(f"{where}: {reason}")
+
+
+# --- R1: the file's lookup ----------------------------------------------------------------
+
+def locate(top: str) -> Tuple[str, str, Optional[str]]:
+    """(the top's real path, the file's path under it, its real path or None where absent).
+
+    Each of `.claude`, `agentik` and `config.yaml` must be an entry of its parent's listing
+    with that exact spelling; a file whose real path leaves the top's is refused."""
+    real = os.path.realpath(top)
+    path = os.path.join(real, *PARTS)
+    here = real
+    for name in PARTS:
+        try:
+            names = os.listdir(here)
+        except (FileNotFoundError, NotADirectoryError):
+            return real, path, None
+        except OSError as e:
+            raise RepoConfigError(path, None, f"cannot list {here}: {e.strerror}") from None
+        if name not in names:
+            return real, path, None
+        here = os.path.join(here, name)
+    target = os.path.realpath(path)
+    inside = real if real.endswith(os.sep) else real + os.sep
+    if not target.startswith(inside):
+        raise RepoConfigError(path, None, f"its real path {target} leaves the top {real}")
+    try:
+        mode = os.stat(target).st_mode
+    except OSError as e:
+        raise RepoConfigError(path, None, f"cannot read: {e.strerror}") from None
+    if not stat.S_ISREG(mode):
+        raise RepoConfigError(path, None, "not a regular file")
+    return real, path, target
+
+
+# --- R2: the block reader -----------------------------------------------------------------
+
+def load(text: str, path: str) -> Tuple[Dict[str, Any], Dict[KeyPath, int]]:
+    """(the document, the line of each key and list item by its path of keys and indexes)."""
+    lines: List[Tuple[int, int, str]] = []          # (line, indent, text without indent)
+    for ln, raw in enumerate(text.split("\n"), 1):
+        if raw.endswith("\r"):
+            raw = raw[:-1]
+        if "\t" in raw:
+            raise RepoConfigError(path, ln, "a tab: indent with spaces")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+            raise RepoConfigError(path, ln, "a control character")
+        body = raw.lstrip(" ")
+        if not body or body.startswith("#"):
+            continue
+        if (body.startswith(("---", "...")) and body[3:4] in ("", " ")) or raw.startswith("%"):
+            raise RepoConfigError(path, ln, "a document marker or directive")
+        lines.append((ln, len(raw) - len(body), body.rstrip(" ")))
+
+    where: Dict[KeyPath, int] = {}
+    pos = 0
+
+    def fail(ln: int, reason: str):
+        raise RepoConfigError(path, ln, reason)
+
+    def is_item(body: str) -> bool:
+        return body == "-" or body.startswith("- ")
+
+    def value(tok: str, ln: int) -> Tuple[bool, Any]:
+        """(whether a value is on the line, the value)."""
+        if tok == "" or tok.startswith("#"):
+            return False, None
+        head = tok[0]
+        if head in _INDICATOR:
+            fail(ln, _INDICATOR[head])
+        if is_item(tok):
+            fail(ln, "a list on a key's line: put its items on the lines below")
+        if head in "\"'":
+            return True, quoted(tok, ln)
+        cut = tok.find(" #")
+        plain = tok[:cut].rstrip(" ") if cut >= 0 else tok
+        if ": " in plain or plain.endswith(":"):
+            fail(ln, "a mapping inside a scalar: quote the string")
+        return True, scalar(plain)
+
+    def quoted(tok: str, ln: int) -> str:
+        q, i, end = tok[0], 1, -1
+        while i < len(tok):
+            ch = tok[i]
+            if q == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == q:
+                if q == "'" and tok[i + 1:i + 2] == "'":
+                    i += 2
+                    continue
+                end = i
+                break
+            i += 1
+        if end < 0:
+            fail(ln, "an unterminated quote")
+        rest = tok[end + 1:]
+        if rest and not re.match(r"^ +#", rest):
+            fail(ln, "text after a quoted string")
+        inner = tok[:end + 1]
+        if q == "'":
+            return inner[1:-1].replace("''", "'")
+        try:
+            return json.loads(inner)
+        except ValueError:
+            fail(ln, "a bad double-quoted string")
+        return ""                                   # not reached
+
+    def scalar(tok: str) -> Any:
+        if tok in ("null", "Null", "NULL", "~"):
+            return None
+        if tok in ("true", "True", "TRUE"):
+            return True
+        if tok in ("false", "False", "FALSE"):
+            return False
+        if _INT.match(tok):
+            return int(tok)
+        if _FLOAT.match(tok):
+            return float(tok)
+        return tok
+
+    def continued(indent: int) -> None:
+        """A line deeper than a key or item that already holds its value is refused."""
+        if pos < len(lines) and lines[pos][1] > indent:
+            ln, _ind, body = lines[pos]
+            fail(ln, "bad indentation" if _KEY.match(body) or is_item(body)
+                 else "a multi-line scalar: keep the value on one line")
+
+    def block(key_path: KeyPath, indent: int) -> Any:
+        return seq(key_path, indent) if is_item(lines[pos][2]) else mapping(key_path, indent)
+
+    def seq(key_path: KeyPath, indent: int) -> List[Any]:
+        nonlocal pos
+        out: List[Any] = []
+        while pos < len(lines):
+            ln, ind, body = lines[pos]
+            if ind < indent or (ind == indent and not is_item(body)):
+                break
+            if ind > indent:
+                fail(ln, "bad indentation")
+            item = body[2:].strip(" ") if body != "-" else ""
+            if is_item(item):
+                fail(ln, "a nested list: a list holds scalars alone")
+            if item and item[0] not in "\"'" and _KEY.match(item):
+                fail(ln, "a mapping in a list: a list holds scalars alone")
+            present, v = value(item, ln)
+            if not present:
+                fail(ln, "an empty list item")
+            where[key_path + (len(out),)] = ln
+            out.append(v)
+            pos += 1
+            continued(indent)
+        return out
+
+    def mapping(key_path: KeyPath, indent: int) -> Dict[str, Any]:
+        nonlocal pos
+        out: Dict[str, Any] = {}
+        while pos < len(lines):
+            ln, ind, body = lines[pos]
+            if ind < indent:
+                break
+            if ind > indent:
+                fail(ln, "bad indentation")
+            if is_item(body):
+                fail(ln, "a list item inside a mapping")
+            m = _KEY.match(body)
+            if not m:
+                if body[0] in _INDICATOR:
+                    fail(ln, _INDICATOR[body[0]])
+                fail(ln, "not a `key: value` line")
+            key, rest = m.group(1), (m.group(2) or "").strip(" ")
+            if key in out:
+                fail(ln, f"a duplicate key {key!r}")
+            where[key_path + (key,)] = ln
+            pos += 1
+            present, v = value(rest, ln)
+            if present:
+                out[key] = v
+                continued(indent)
+            elif pos < len(lines) and lines[pos][1] > indent:
+                out[key] = block(key_path + (key,), lines[pos][1])
+            elif pos < len(lines) and lines[pos][1] == indent and is_item(lines[pos][2]):
+                out[key] = seq(key_path + (key,), indent)
+            else:
+                out[key] = None
+        return out
+
+    if not lines:
+        return {}, where
+    if lines[0][1] != 0:
+        fail(lines[0][0], "bad indentation")
+    if is_item(lines[0][2]):
+        fail(lines[0][0], "the top level must be a mapping")
+    doc = mapping((), 0)
+    if pos < len(lines):
+        fail(lines[pos][0], "bad indentation")
+    return doc, where
+
+
+# --- R3: the key set ----------------------------------------------------------------------
+
+def check(doc: Dict[str, Any], where: Dict[KeyPath, int], path: str) -> None:
+    """Refuse an unknown key or a known key's bad value, in the file's order."""
+    def fail(at: KeyPath, reason: str):
+        raise RepoConfigError(path, where.get(at), reason)
+
+    product = doc.get("role") == "product"
+    for key, v in doc.items():
+        at = (key,)
+        if key == "mode":
+            fail(at, "the old `mode:` key is retired: name the posture with `role:`")
+        elif key == "targets":
+            if not product:
+                fail(at, "an unknown key 'targets': it belongs to a `role: product` manifest")
+            if v is not None and not isinstance(v, dict):
+                fail(at, "`targets` must be a block mapping of name to block mapping")
+            for name, t in (v or {}).items():
+                if not isinstance(t, dict):
+                    fail(at + (name,), f"the target {name!r} must be a block mapping")
+        elif key not in KNOWN:
+            fail(at, f"an unknown key {key!r}")
+        elif key == "schema":
+            if v != SCHEMA:
+                fail(at, f"`schema` must be {SCHEMA}")
+        elif key == "role":
+            if "schema" not in doc:
+                fail(at, f"`role:` needs `schema: {SCHEMA}`")
+            if v == "unknown":
+                fail(at, "`role: unknown` is not a role: name product, managed or content")
+            if v not in ROLES:
+                fail(at, "`role` must be one of product, managed, content")
+        elif key == "edit_gates":
+            if v is not None and not isinstance(v, str):
+                fail(at, "`edit_gates` must be a string, the list file's path from the top")
+        elif key == "structural":
+            if v is not None and not isinstance(v, list):
+                fail(at, "`structural` must be a block list of strings")
+            for i, item in enumerate(v or ()):
+                if not isinstance(item, str):
+                    fail(at + (i,), "`structural` must be a block list of strings")
+        elif v is not None and not isinstance(v, dict):
+            fail(at, f"the section `{key}` must be a block mapping")
+
+
+# --- R4 to R6: built in the next commit ---------------------------------------------------
+
+class RepoConfig:
+    """Built with R4 to R6."""
+
+
+def read(top: str):
+    raise NotImplementedError("R4 to R6")
+
+
+def main(argv: List[str]) -> int:
+    raise NotImplementedError("R4 to R6")
