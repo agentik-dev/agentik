@@ -9,10 +9,10 @@ against patterns(refs/heads/main's lists) and patterns(<branch>'s lists), every
 and with case folding as APFS applies it; the branch is refused where it changes a matching file,
 drops a pattern of main, holds two names equal after folding, one path twice in a tree (git
 fsck's duplicateEntries), a nested `.git`, a symbolic link at or above a gated path or out of the
-repository, a gitlink, or an attribute that changes what a
-file holds, how a review's diff shows it or how a merge writes it. Links are judged, and trees
-checked for a path held twice, in the tip, each commit of the range and the tree the merge with
-main would make (`git merge-tree --write-tree`); a merge git cannot make is refused. A changed build recipe
+repository, a gitlink, or an attribute that changes what a file holds, how a review's diff shows
+it or how a merge writes it. Links are judged, and trees checked for a path held twice, in the
+tip, each commit of the range and the tree the merge with main would make (`git merge-tree
+--write-tree`); a merge git cannot make is refused. A changed build recipe
 (design/57 section 5.1 item 3) is reported in Verdict.build_triggers and one
 `settle: build-trigger: <path>` line each; it refuses nothing.
 
@@ -20,8 +20,9 @@ Exit 0: accepted. Exit 1: refused, one `settle: refused: <reason>: <path>: <deta
 finding on stdout. Exit 2: an error (usage, a ref that is not there, a git call that failed);
 fail-closed, the landing does not go on. Nothing is ever written: every git call is a read, run
 with --no-optional-locks so not even the index is refreshed, and the merge's objects go to a
-temporary object folder (the repository's as its alternate), removed after the run. There is no flag that authorises a
-path: a landing passes `authorised` to screen() from its own approvals (design/59 section 3.3).
+temporary object folder (the repository's as its alternate), removed after the run. There is
+no flag that authorises a path: a landing passes `authorised` to screen() from its own
+approvals (design/59 section 3.3).
 """
 
 import fnmatch
