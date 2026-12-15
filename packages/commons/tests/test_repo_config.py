@@ -113,10 +113,11 @@ class Postures(Tree):
         self.assertEqual(read(self.top).posture, "unconfigured")
 
     def test_wrong_case_folders_read_unconfigured(self):
-        for parts in ((".Claude", "agentik", "config.yaml"), (".claude", "Agentik", "config.yaml"),
-                      (".claude", "agentik", "Config.yaml")):
+        for n, parts in enumerate(((".Claude", "agentik", "config.yaml"),
+                                   (".claude", "Agentik", "config.yaml"),
+                                   (".claude", "agentik", "Config.yaml"))):
             with self.subTest(parts=parts):
-                top = os.path.join(self.tmp, "-".join(parts))
+                top = os.path.join(self.tmp, f"case-{n}")     # distinct on a case-blind disk
                 os.mkdir(top)
                 self.write("schema: agentik.repo/1\nrole: managed\n", top=top, parts=parts)
                 self.assertEqual(read(top).posture, "unconfigured")

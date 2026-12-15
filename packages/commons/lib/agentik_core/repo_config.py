@@ -19,6 +19,7 @@ the reader writes nothing and reads no environment variable.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -296,15 +297,67 @@ def check(doc: Dict[str, Any], where: Dict[KeyPath, int], path: str) -> None:
             fail(at, f"the section `{key}` must be a block mapping")
 
 
-# --- R4 to R6: built in the next commit ---------------------------------------------------
+# --- R4 to R6: the posture, the ceilings' source, the result and the entry point ----------
 
+@dataclasses.dataclass(frozen=True)
 class RepoConfig:
-    """Built with R4 to R6."""
+    top: str                          # the top's real path
+    path: Optional[str]               # the file's path under it; None where absent
+    posture: str                      # product | managed | content | unconfigured
+    role: Optional[str]               # the file's role; None where it names none
+    schema: Optional[str]
+    edit_gates: Optional[str]         # the list file's path from the top
+    structural: Tuple[str, ...]
+    targets: Optional[Dict[str, Dict[str, Any]]]     # under role: product alone
+    sections: Dict[str, Dict[str, Any]]              # session, respeak, relay, gate, tiers
+    ceilings_source: str              # config where session: sets ceilings, else profile
 
 
-def read(top: str):
-    raise NotImplementedError("R4 to R6")
+def read(top: str) -> RepoConfig:
+    """The checkout's reading; raises RepoConfigError on any refusal."""
+    real, path, target = locate(top)
+    doc: Dict[str, Any] = {}
+    if target is not None:
+        try:
+            with open(target, "rb") as f:
+                data = f.read()
+        except OSError as e:
+            raise RepoConfigError(path, None, f"cannot read: {e.strerror}") from None
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise RepoConfigError(path, data.count(b"\n", 0, e.start) + 1,
+                                  "not UTF-8") from None
+        doc, where = load(text, path)
+        check(doc, where, path)
+    role = doc.get("role")
+    sections = {k: doc[k] for k in SECTIONS if doc.get(k) is not None}
+    session = sections.get("session", {})
+    ceilings = any(session.get(k) is not None for k in ("ceilings", "ceilings_1m"))
+    targets = (doc["targets"] or {}) if "targets" in doc else None
+    return RepoConfig(top=real, path=path if target is not None else None,
+                      posture=role or "unconfigured", role=role, schema=doc.get("schema"),
+                      edit_gates=doc.get("edit_gates"),
+                      structural=tuple(doc.get("structural") or ()), targets=targets,
+                      sections=sections, ceilings_source="config" if ceilings else "profile")
 
 
 def main(argv: List[str]) -> int:
-    raise NotImplementedError("R4 to R6")
+    """`<top>`: print the reading as JSON and return 0, or one refusal line and return 2."""
+    if len(argv) != 1:
+        print("usage: python3 -I -m agentik_core.repo_config <top>", file=sys.stderr)
+        return 2
+    if not os.path.isdir(argv[0]):
+        print(f"{argv[0]}: not a directory", file=sys.stderr)
+        return 2
+    try:
+        rc = read(argv[0])
+    except RepoConfigError as e:
+        print(str(e).replace("\n", " "), file=sys.stderr)
+        return 2
+    print(json.dumps(dataclasses.asdict(rc), sort_keys=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
