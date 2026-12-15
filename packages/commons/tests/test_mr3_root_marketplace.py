@@ -78,6 +78,67 @@ class LocalMarketplaceFromTheRoot(unittest.TestCase):
                 "path": "plugin"})
 
 
+class OnlyTheRowsOwnStringIsConverted(unittest.TestCase):
+    """R29 (review 3's B1): local-marketplace converts a string source only where it equals
+    `./<prefix>/plugin`, `<prefix>` the row of components.tsv the entry's name holds. Any other
+    string, and a string on a name no row holds, is written through as a string, which
+    `marketplace-check --local` refuses, in the published file and in the overlay alike."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.data = json.loads(FILE.read_text())
+        self.at = [p["name"] for p in self.data["plugins"]].index("session")
+
+    def through(self, published, overlay=None):
+        """local-marketplace of published (and overlay) with CODE the top; the entries by name,
+        and the --local check of the output."""
+        src = self.tmp / "in.json"
+        src.write_text(json.dumps(published))
+        over = self.tmp / "none.json"
+        if overlay is not None:
+            over = self.tmp / "overlay.json"
+            over.write_text(json.dumps(overlay))
+        out = self.tmp / "market" / ".claude-plugin" / "marketplace.json"
+        p = subprocess.run([sys.executable, str(LOCAL), str(src), str(TOP), str(over), str(out)],
+                           capture_output=True, text=True)
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        doc = json.loads(out.read_text())
+        c = subprocess.run([str(CHECK), "--local", str(out)], capture_output=True, text=True)
+        return {e["name"]: e for e in doc["plugins"]}, c.returncode, c.stdout, c.stderr
+
+    def assert_written_through(self, name, source, published, overlay=None):
+        entries, code, out, err = self.through(published, overlay)
+        self.assertEqual(entries[name]["source"], source)
+        self.assertEqual((code, out), (1, ""))
+        self.assertRegex(err, r"\(%s\): source is not an object" % name)
+
+    def test_a_name_no_row_holds_keeps_its_string(self):
+        """lm.py `ghost`: the string is not read as a checkout beside CODE."""
+        data = dict(self.data, plugins=self.data["plugins"] + [
+            {"name": "ghost", "source": "./plugins/ghost/plugin", "description": "A ghost."}])
+        self.assert_written_through("ghost", "./plugins/ghost/plugin", data)
+
+    def test_an_overlays_string_keeps_its_string(self):
+        """lm.py `overlay string`: the overlay is held to the same rule."""
+        overlay = {"plugins": [{"name": "ghost", "source": "./anything/at/all/plugin",
+                                "description": "A ghost."}]}
+        self.assert_written_through("ghost", "./anything/at/all/plugin", self.data, overlay)
+
+    def test_a_string_that_is_not_the_rows_own_keeps_its_string(self):
+        """lm.py `dotdot`, `other-row`, `no-row-prefix`, `slashes`: a row's name with another
+        string is not written as its row."""
+        for key, source in (("dotdot", "./../elsewhere/plugin"),
+                            ("other-row", "./plugins/relay/plugin"),
+                            ("no-row-prefix", "./nowhere/plugin"),
+                            ("slashes", ".//plugin")):
+            with self.subTest(case=key):
+                data = json.loads(FILE.read_text())
+                data["plugins"][self.at]["source"] = source
+                self.assert_written_through("session", source, data)
+
+
 class CheckTheRootFile(unittest.TestCase):
     """marketplace-check with no `--local` reads the root's file by default and holds it to
     its shape: the nine names, each once, each source `./<prefix>/plugin` of the name's row."""
