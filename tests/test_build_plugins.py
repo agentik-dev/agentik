@@ -147,6 +147,57 @@ class BuildAndCheckTest(Fixture):
         (self.root / VENDOR / "k" / "__pycache__").mkdir()
         self.assertEqual(self.run_it("--check").returncode, 0)
 
+    def test_a_tracked_file_under_a_bundles_bytecode_folder_is_extra(self):
+        # Review 1's B3, first reproduction: a file the source does not hold, committed with -f
+        # under _vendor/**/__pycache__/, and a bytecode file beside it; each is named `extra`.
+        self.run_it()
+        cache = self.root / VENDOR / "k" / "__pycache__"
+        cache.mkdir()
+        (cache / "shadow.py").write_text("S = 1\n")
+        (cache / "mod.cpython-312.pyc").write_bytes(b"\0")
+        git(self.root, "add", "-f", VENDOR + "/k/__pycache__")
+        git(self.root, "commit", "-q", "-m", "a file the source does not hold")
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "p: extra " + VENDOR + "/k/__pycache__",
+            "p: extra " + VENDOR + "/k/__pycache__/mod.cpython-312.pyc",
+            "p: extra " + VENDOR + "/k/__pycache__/shadow.py"])
+
+    def test_a_rebuild_in_place_drops_a_tracked_bytecode_folder_as_one_from_nothing_does(self):
+        # B3, second reproduction: a build from nothing leaves no such file, so a build in place
+        # leaves none either, and the check is then green.
+        self.run_it()
+        cache = self.root / VENDOR / "k" / "__pycache__"
+        cache.mkdir()
+        (cache / "shadow.py").write_text("S = 1\n")
+        git(self.root, "add", "-f", VENDOR + "/k/__pycache__/shadow.py")
+        git(self.root, "commit", "-q", "-m", "a file the source does not hold")
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertFalse(cache.exists())
+        self.assertEqual(self.run_it("--check").returncode, 0)
+
+    def test_the_check_writes_no_bytecode_under_an_interpreter_with_no_prefix(self):
+        # Review 1's N3: under a python that keeps its bytecode beside the source (no prefix, no
+        # -B, no PYTHONDONTWRITEBYTECODE) the script's own import writes nothing in its tree.
+        for name in ("build-plugins", "importlock.py"):
+            shutil.copy(ROOT / "scripts" / name, self.root / "scripts" / name)
+        git(self.root, "add", "scripts")
+        git(self.root, "commit", "-q", "-m", "the script in the tree")
+        self.run_it()
+        git(self.root, "add", VENDOR)
+        git(self.root, "commit", "-q", "-m", "the bundle")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        code = ("import runpy, sys; sys.pycache_prefix = None; sys.dont_write_bytecode = False\n"
+                "sys.argv = [sys.argv[1], '--check']; runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        r = subprocess.run([sys.executable, "-c", code, str(self.root / "scripts" / "build-plugins")],
+                           cwd=str(self.root), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        left = subprocess.run(["git", "-C", str(self.root), "status", "--porcelain", "--ignored"],
+                              stdout=subprocess.PIPE, text=True).stdout
+        self.assertEqual(left, "")
+
     def test_an_untracked_source_file_is_not_a_member(self):
         (self.root / "packages/k/k/new.py").write_text("Z = 1\n")
         self.run_it()
