@@ -128,3 +128,29 @@ def test_r6_the_readings_public_lists_are_unchanged():
         ("remove", "sub/x"), ("remove", "y")]
     assert shellreader.bash_targets("git reset --hard; git checkout HEAD -- y", "/w", {}) == [
         ("remove", "/w/y")]
+
+
+
+# ---- R19 (review 2 G1): a forced checkout that makes a branch overwrites the tree too ----------
+
+REFUSED_R19 = [
+    "git checkout -f -b n9", "git checkout -fbn9", "git checkout -f -B n9",
+    "git checkout -f --orphan n9", "git checkout -f -b n9 main", "git checkout -b n9 -f",
+    "git checkout --force -B n9", "git checkout --forc -b n9", "git checkout -qfB n9",
+    "git checkout -f --orph n9", "git checkout --merge -b n9", "git checkout -m --orphan=n9",
+]
+
+
+@pytest.mark.parametrize("line", REFUSED_R19)
+def test_r19_a_forced_checkout_that_makes_a_branch_is_refused(box, line):
+    for cwd in (box.member, box.wt):
+        dec, why = _decision(ig.check(_bash(line, cwd), box.env))
+        assert dec == "deny", (line, cwd)
+
+
+def test_r19_the_reader_reads_it_as_a_whole_tree_write():
+    over = shellreader.git_overwrites
+    for line in REFUSED_R19:
+        assert over(line.split()[1:])[3], line
+    assert not over(["checkout", "-b", "n9"])[3] and not over(["checkout", "--orphan", "n9"])[3]
+    assert not over(["checkout", "-qB", "n9", "main"])[3]

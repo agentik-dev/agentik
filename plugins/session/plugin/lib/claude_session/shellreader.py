@@ -705,7 +705,7 @@ def git_overwrites(args: list, depth: int = 0) -> tuple:
             specs = after                      # `checkout [<tree-ish>] -- <paths>`
         elif {"-b", "-B", "--orphan"} & set(flags):
             specs = []                         # a new branch: its start point is no path
-            whole = whole or bool(_FORCED & set(flags)) and bool(plain)
+            whole = whole or bool(_FORCED & set(flags))   # R19: forced, with or without one
         else:
             specs = plain[1:] if len(plain) > 1 else plain   # one word: a branch or a path
             whole = whole or bool(_FORCED & set(flags))
