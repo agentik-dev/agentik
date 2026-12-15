@@ -348,7 +348,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.53.6`, rendered `2026-12-12`, `1985` unittest cases.
+Status: version `0.53.7`, rendered `2026-12-14`, `2037` unittest cases.
 
 | Surface | State |
 |---|---|
