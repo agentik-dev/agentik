@@ -636,7 +636,7 @@ def gate_config(env, log=None) -> dict:
     w = g.get("wall")
     if isinstance(w, int) and not isinstance(w, bool) and w > 0:
         out["wall"] = w
-    _check_wall_keys(g, out, log)                     # p1b change 3, fix F5
+    _check_wall_keys(g, out, log)                     # p1b change 3
     c = g.get("load_ceiling")
     if isinstance(c, (int, float)) and not isinstance(c, bool) and 0 < c < float("inf"):
         out["load_ceiling"] = c
@@ -710,7 +710,7 @@ def _budget_keys(g: dict, out: dict, log) -> None:
 
 
 # gate.CHECK_WALL_FLOOR and gate.CHECK_WALL_CEILING, which a test pins equal: the bounds a
-# floor or a ceiling set alone is compared with (p1b fix F5); the floor is also the least a
+# floor or a ceiling set alone is compared with; the floor is also the least a
 # configured floor may be (row p1b-check-guards P9), and CHECK_WALL_FACTOR_MAX the most a factor
 # may be (N3: a factor of 1e308 overflowed the wall's rounding)
 CHECK_WALL_BOUNDS = (5400, 14400)
@@ -718,7 +718,7 @@ CHECK_WALL_FACTOR_MAX = 100
 
 
 def _check_wall_keys(g: dict, out: dict, log) -> None:
-    """p1b change 3, fix F5: `check_wall_floor` and `check_wall_ceiling`, positive whole
+    """p1b change 3: `check_wall_floor` and `check_wall_ceiling`, positive whole
     seconds, and `check_wall_factor`, a positive number; each appears only where set well, a
     bad one reads as its default, one line through `log`. A floor above the ceiling (either
     one's default where it is unset) is a config error: both defaults stand, one line."""

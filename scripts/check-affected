@@ -310,7 +310,7 @@ def main(argv):
             # the gate reads the last of these lines when its wall cuts the job (p1b change 3)
             print("check-affected: run %d/%d %s" % (i, len(selected), name), file=sys.stderr,
                   flush=True)
-            code =subprocess.run(["make", "-C", str(root / prefix), "check"]).returncode
+            code = subprocess.run(["make", "-C", str(root / prefix), "check"]).returncode
             if code != 0:
                 print("check-affected: %s's check exited %d" % (name, code), file=sys.stderr)
                 return code

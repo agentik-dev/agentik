@@ -3,6 +3,7 @@ multiple of the median green of the same repo key and command kind, scaled by th
 between a floor and a ceiling), an explicit --wall wins, and a job cut at its wall says in its
 result line how far check-affected got (jobs 7765 and 7784 of hq session 2026-12-13-9)."""
 import os
+from pathlib import Path
 
 import pytest
 
@@ -12,7 +13,7 @@ from test_fw2 import plant
 
 def job(where="/w"):
     """A --check job's own command: the runner's argv, `gate run --check --in-job`, the
-    worktree (the form `check_worktree` reads, p1b fix F4)."""
+    worktree (the form `check_worktree` reads)."""
     return [*gate.self_argv(), *gate.CHECK_JOB, where]
 
 
@@ -127,7 +128,7 @@ def test_a_green_or_a_red_not_cut_says_nothing_of_reach(state):
 
 
 def test_only_greens_of_the_check_jobs_own_form_count(state):
-    """p1b fix F4: 3 full checks of 52 min and 5 greens each of two components' checks and a
+    """3 full checks of 52 min and 5 greens each of two components' checks and a
     hand `make check`, all of command kind `make check`: the wall follows the 3."""
     greens(state, "k", 3120, 3120, 3120)
     for n, command in enumerate((["make", "-C", "plugins/session", "check"],
@@ -148,7 +149,7 @@ def user_gate(tmp_path, text):
 
 
 def test_a_clamped_wall_is_an_int_that_enqueue_takes(state, tmp_path):
-    """p1b fix F5: a float bound gave a float wall, and enqueue refused every check at it."""
+    """A float bound gave a float wall, and enqueue refused every check at it."""
     greens(state, "k", 60, 60, 60)
     greens(state, "j", 9000, 9000, 9000, at=210)
     cfg = dict(CFG, check_wall_floor=6000.0, check_wall_ceiling=7200.0, check_wall_factor=1.5)
@@ -314,3 +315,78 @@ def test_the_cli_default_for_a_check_is_never_below_5400(state, monkeypatch, tmp
         raise RuntimeError("an estimate that fails")
     monkeypatch.setattr(gate, "key_estimates", broken)
     assert cli._gate_wall(env, state, job(repo), repo) == 5400
+
+
+# R9 (a), review 1's note 2, mutant G7: the wall a check gets through `gate run --check`'s own
+# path, read from the queued entry; no job runs.
+
+@pytest.fixture
+def queued(tmp_path, monkeypatch):
+    """test_nw5_check_proof's box, with no runner: a `gate run --check` only queues."""
+    from claude_session import land
+    from test_nw5_check_proof import DROP, EIGHT, Box
+    cfg = tmp_path / "gitconfig"
+    cfg.write_text("[user]\n\tname = t\n\temail = t@" + "example.invalid\n"
+                   "[commit]\n\tgpgsign = false\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    for name in EIGHT + (DROP, land.FRESH):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(gate, "spawn_serve", lambda root, popen=None: False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 16)
+    return Box(tmp_path)
+
+
+def queued_wall(box, *extra):
+    from test_nw5_check_proof import run
+    rc, out, err = run("gate", "run", str(box.tree), "--check", "--fresh", *extra)
+    assert rc == 0, err
+    gid = out.split()[1]
+    entry = [e for e in gate.entries(box.root) if e.get("id") == gid]
+    assert len(entry) == 1 and not gate.result_path(box.root, gid).exists(), (out, entry)
+    return entry[0]["wall"]
+
+
+def test_gate_run_check_queues_the_wall_its_history_gives(queued):
+    greens(queued.root, gate.repo_key(os.path.realpath(str(queued.tree))), 3120, 3120, 3120)
+    assert queued_wall(queued) == 6240
+
+
+def test_gate_run_check_under_a_low_gate_wall_queues_5400_and_a_hand_wall_wins(queued):
+    f = Path(os.environ["HOME"]) / ".claude" / "agentik" / "profiles.yaml"
+    assert f.read_text().splitlines()[0] == "gate:" or "\ngate:\n" in f.read_text()
+    f.write_text(f.read_text().rstrip("\n") + "\n  wall: 1800\n")
+    assert queued_wall(queued) == 5400
+    gate.drop(queued.root, gate.entries(queued.root)[0]["id"])
+    assert queued_wall(queued, "--wall", "1800") == 1800
+
+
+# R9 (b), review 1's note 9: how far the check got is the whole line wherever it falls against
+# a chunk boundary of the backwards read.
+
+@pytest.mark.parametrize("back", [-19, -2, -1, 0, 1, 2, 19, 20, 40])
+def test_reached_is_the_whole_line_across_a_chunk_boundary(state, back):
+    """Probe 70: a line starting 1 to about 19 bytes before a MiB boundary counted from the
+    log's end came back cut, `check-affected: run 11`."""
+    line = b"check-affected: run 11/12 gamma\n"
+    back += gate.REACHED_CHUNK
+    gid = plant(state, 1000, exit=124, cut=gate.CUT_WALL, seconds=5400.0)
+    log = gate.entry_dir(state, gid) / "log"
+    log.write_bytes(b"first line\n" + line + b"x" * (back - len(line) - 1) + b"\n")
+    import json
+    got = gate.reached_text(json.loads(gate.result_path(state, gid).read_text()))
+    assert got == "check-affected: run 11/12 gamma", back
+
+
+def test_reached_takes_no_mid_line_text_that_a_chunk_boundary_starts(state):
+    """A chunk starts at the reader's choice, not at a line's: text that only looks like the
+    line, in the middle of another, is not taken for it."""
+    gid = plant(state, 1001, exit=124, cut=gate.CUT_WALL, seconds=5400.0)
+    fake = b"check-affected: run 99/99 bogus\n"
+    last = fake + b"y" * (gate.REACHED_CHUNK - len(fake) - 1) + b"\n"
+    log = gate.entry_dir(state, gid) / "log"
+    log.write_bytes(b"first line\ncheck-affected: run 11/12 gamma\nnoise " + last)
+    import json
+    got = gate.reached_text(json.loads(gate.result_path(state, gid).read_text()))
+    assert got == "check-affected: run 11/12 gamma"

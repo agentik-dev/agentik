@@ -102,6 +102,7 @@ CHECK_WALL_FLOOR = WALL
 CHECK_WALL_CEILING = 14400
 REACHED = "check-affected: run "      # the line check-affected writes before each component
 REACHED_CHUNK = 1 << 20
+REACHED_LINE = 4096                   # the most of a line carried across a chunk's start
 IDLE = 60.0
 POLL = 1.0
 GRACE = 5.0
@@ -2620,7 +2621,7 @@ def _greens(root, command=None, form=None) -> dict:
     `seconds` (`_seconds`) and a string `key`; a result older than FW2 has no key and is not
     counted.
     With `command`, only the greens of its `command_kind` (nw2 R7); with `form`, a predicate
-    of a result's command, only the greens it accepts (p1b fix F4)."""
+    of a result's command, only the greens it accepts (`_check_form`)."""
     kind = None if command is None else command_kind(command)
     out: dict = {}
     read = 0
@@ -2664,7 +2665,7 @@ def key_estimates(root, command=None, form=None) -> dict:
 
 
 def _check_form(command) -> bool:
-    """p1b fix F4: whether a command is a --check job's own (`check_worktree`), the only
+    """Whether a command is a --check job's own (`check_worktree`), the only
     greens the wall's median takes: a component's `make -C <x> check` and a hand `make check`
     share its command kind but not its length."""
     return check_worktree(command) is not None
@@ -2694,7 +2695,7 @@ def est_text(s) -> str:
 
 def check_wall(root, command, key: str, cfg: dict, load=None, cores=None) -> tuple[int, str]:
     """p1b change 3: (seconds, why) of a --check job's default wall: see CHECK_WALL_FACTOR.
-    The median is of greens of the --check job's own command form alone (fix F4); a command
+    The median is of greens of the --check job's own command form alone; a command
     of another form gets the configured wall."""
     if not _check_form(command):
         return cfg.get("wall", WALL), "not a --check job: the configured wall"
@@ -2709,12 +2710,12 @@ def check_wall(root, command, key: str, cfg: dict, load=None, cores=None) -> tup
     if load is None:
         try:
             load = _load_avg()
-        except OSError:                  # fix F5's ride-along: no load read is load 0
+        except OSError:                  # no load read is load 0
             load, unread = 0.0, " (unread)"
     cores = (os.cpu_count() or 1) if cores is None else cores
     raw = factor * got[0] * (1 + max(0.0, load) / max(1, cores))
     raw = round(raw) if math.isfinite(raw) and raw < ceiling else ceiling   # N3: no overflow
-    wall = int(max(floor, min(ceiling, raw)))        # fix F5: enqueue takes an int alone
+    wall = int(max(floor, min(ceiling, raw)))        # enqueue takes an int alone
     return wall, (f"{factor} x the median of {got[1]} greens, {est_text(got[0])} min, at load "
                   f"{load:.1f}{unread} on {cores} cores, between {floor} and {ceiling} s")
 
@@ -2733,11 +2734,16 @@ def reached_text(result: dict) -> str | None:
                 start = max(0, end - REACHED_CHUNK)
                 fh.seek(start)
                 buf = fh.read(end - start) + tail
-                at = (b"\n" + buf).rfind(mark)
+                # a line starts after a newline, or at the log's start alone (R9 b)
+                hay = (b"\n" if start == 0 else b"") + buf
+                at = hay.rfind(mark)
                 if at >= 0:
-                    line = buf[at:].split(b"\n", 1)[0]
+                    line = hay[at + 1:].split(b"\n", 1)[0]
                     return line.decode(errors="replace").strip()[:120]
-                tail, end = buf[:len(mark)], start
+                # carry the line this chunk cut, up to REACHED_LINE bytes, so a line that
+                # starts in the next chunk read is whole (R9 b)
+                nl = buf.find(b"\n")
+                tail, end = buf[:nl if 0 <= nl < REACHED_LINE else REACHED_LINE], start
     except OSError:
         return None
     return None
