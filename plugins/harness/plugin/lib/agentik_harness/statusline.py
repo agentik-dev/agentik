@@ -714,6 +714,18 @@ def _band_is_own_and_fresh(aband, sband, sid, now):
     return at is not None and -BAND_AHEAD_SECONDS <= now - at <= BAND_FRESH_SECONDS
 
 
+def _band_ties_session(aband, sid):
+    """Whether band.json itself ties an entry to `sid` (landing L12): `sessions[sid]` names an
+    entry of its `accounts` map. A file with no such map ties no entry to any session."""
+    if not isinstance(aband, dict) or not sid:
+        return False
+    sessions, accounts = aband.get("sessions"), aband.get("accounts")
+    if not (isinstance(sessions, dict) and isinstance(accounts, dict)):
+        return False
+    key = sessions.get(sid)
+    return isinstance(key, str) and isinstance(accounts.get(key), dict)
+
+
 def _same_reset(ep, band_ep):
     """Whether two resets name the same window: both known and within SAME_RESET_SECONDS."""
     return ep is not None and band_ep is not None and abs(band_ep - ep) <= SAME_RESET_SECONDS
@@ -893,14 +905,17 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
             used_7d, ep_7d = _larger_in_same_window(
                 used_7d, ep_7d, _band_fraction(sband.get("P7")), band_week,
             )
+    # Landing L12: a window the payload lacks is filled only from an entry band.json itself
+    # ties to this session (its id in the file's `sessions` map); else it stays empty.
+    fill = sband if _band_ties_session(aband, sid) else {}
     if used_5h is None:
-        used_5h = _band_fraction(sband.get("P"))
+        used_5h = _band_fraction(fill.get("P"))
     if used_7d is None:
-        used_7d = _band_fraction(sband.get("P7"))
-    if ep_5h is None and sband.get("window") != "none":
-        ep_5h = _parse_reset_epoch(sband.get("resetsAt"))
+        used_7d = _band_fraction(fill.get("P7"))
+    if ep_5h is None and fill.get("window") != "none":
+        ep_5h = _parse_reset_epoch(fill.get("resetsAt"))
     if ep_7d is None:
-        ep_7d = _parse_reset_epoch(sband.get("until") or sband.get("resetsAt"))
+        ep_7d = _parse_reset_epoch(fill.get("until") or fill.get("resetsAt"))
 
     bname = _classify_fractions(used_5h, used_7d, ep_5h, ep_7d, prefs, now)
     if used_5h is not None and used_7d is not None:

@@ -848,17 +848,21 @@ class SyncDualRenderAndPlugTest(HarnessBase):
                 "model": "claude-opus-5-5",
             }),
         )
+        none_entry = {
+            "P": None,
+            "P7": 88.0,
+            "until": "2026-12-11T13:00:00Z",
+            "resetsAt": "2026-12-11T13:00:00Z",
+            "window": "none",
+            "running": 2,
+        }
+        # hb1 L12: the band fills the payload's missing windows only from an entry band.json
+        # ties to this session through its `sessions` map.
         self.write(
             os.path.join(adir, "band.json"),
-            json.dumps({
-                "P": None,
-                "P7": 88.0,
-                "until": "2026-12-11T13:00:00Z",
-                "resetsAt": "2026-12-11T13:00:00Z",
-                "window": "none",
-                "running": 2,
-                "subs": {"cc-sid-1": 2},
-            }),
+            json.dumps(dict(none_entry, subs={"cc-sid-1": 2},
+                            accounts={"2026-12-11T13:00Z": none_entry},
+                            sessions={"cc-sid-1": "2026-12-11T13:00Z"})),
         )
         # Non-waiting observer headline stays hidden so status remains one clean line
         obs_dir = os.path.join(self.state, "agentik-observer")

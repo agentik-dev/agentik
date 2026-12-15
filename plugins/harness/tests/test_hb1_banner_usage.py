@@ -123,7 +123,9 @@ class FreshestUsageTest(HarnessBase):
         self.assertIn("(5h 14% · wk 22%,", self.render())
 
     def test_band_still_fills_a_window_the_payload_lacks(self):
-        self.write_band(self.band_entry(P=40.0, P7=30.0))
+        # Landing L12: band.json ties the entry to this session, as only a tied entry fills.
+        entry = self.band_entry(P=40.0, P7=30.0)
+        self.write_band(dict(entry, accounts={"a": entry}, sessions={SID: "a"}))
         line = self.render(rate_limits=False)
         self.assertIn("(5h 40% · wk 30%,", line)
 

@@ -198,7 +198,9 @@ class BandGuardTest(_Band, HarnessBase):
 
     def test_a_negative_band_percent_is_no_figure(self):
         # With no payload figure the band fills the line: a negative percent is no figure.
-        self.write_band(self.band_entry(P=-5.0, P7=30.0))
+        # L12: the band ties its entry to this session, as only a tied entry fills.
+        entry = self.band_entry(P=-5.0, P7=30.0)
+        self.write_band(dict(entry, accounts={"a": entry}, sessions={SID: "a"}))
         line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
                                  color=False, now=NOW)
         self.assertIn("(wk 30%,", line)
@@ -242,8 +244,10 @@ class ReadAtTest(_Band, HarnessBase):
             with self.subTest(read_at=str(read_at)[:20]):
                 self.write_band(self.band_entry(read_at=read_at))
                 self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
-        # A window the payload lacks is still filled from such an entry (R4).
-        self.write_band(self.band_entry(read_at=None))
+        # A window the payload lacks is still filled from such an entry (R4) that band.json
+        # ties to this session (L12).
+        entry = self.band_entry(read_at=None)
+        self.write_band(dict(entry, accounts={"a": entry}, sessions={SID: "a"}))
         line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
                                  color=False, now=NOW)
         self.assertIn("(5h 80% · wk 60%, 3h00m)", line)
@@ -281,3 +285,49 @@ class ReadAtTest(_Band, HarnessBase):
         # An entry with no `read_at` reads as 0 too, and 0 is not later than 0.
         self.write_band(self.band_entry(read_at=None))
         self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render(seen=None))
+
+
+class FillTieTest(_Band, HarnessBase):
+    """Landing L12 (review 3 N1; L3 governs over R4's last clause): the band fills a window
+    the payload lacks only where band.json ties the entry to this session (its id in the
+    file's own `sessions` map); otherwise the window stays empty."""
+
+    def bare(self, five=None, week=None):
+        payload = {"hook_event_name": "Status", "session_id": SID, "cwd": self.repo,
+                   "model": {"id": "claude-opus-5-5", "display_name": "Opus"}}
+        rl = {}
+        if five is not None:
+            rl["five_hour"] = {"used_percentage": five[0], "resets_at": five[1]}
+        if week is not None:
+            rl["seven_day"] = {"used_percentage": week[0], "resets_at": week[1]}
+        if rl:
+            payload["rate_limits"] = rl
+        return render_statusline(payload, color=False, now=NOW)
+
+    def test_c1b_a_login_without_a_week_never_shows_another_login_s_week(self):
+        # The band the session's writer builds from review 3's two ledger rows (L11): login A's
+        # entry alone, with no `sessions` map. Login B's payload has no seven-day figure.
+        self.write_band(self.band_entry(P=14.0, P7=22.0, read_at=int(NOW) - 1200))
+        line = self.bare(five=(80, FIVE_RESET + 20))
+        self.assertIn("(5h 80%, 3h00m)", line)
+        self.assertNotIn("wk", line.rsplit("band", 1)[1])
+
+    def test_c7_an_untied_entry_fills_no_window(self):
+        self.write_band(self.band_entry(P=80.0, P7=60.0, read_at=int(NOW) - 60))
+        line = self.bare(five=(14, FIVE_RESET + 3600))
+        self.assertIn("(5h 14%, 4h00m)", line)
+        # With no payload figure at all, the untied entry fills neither window.
+        line = self.bare()
+        self.assertNotIn("5h", line.rsplit("band", 1)[1])
+        self.assertNotIn("wk", line.rsplit("band", 1)[1])
+
+    def test_an_entry_of_a_map_that_does_not_name_the_session_fills_nothing(self):
+        other = self.band_entry(P=80.0, P7=60.0)
+        self.write_band(dict(other, accounts={"a": other}, sessions={"cc-other": "a"}))
+        self.assertNotIn("wk", self.bare(five=(14, FIVE_RESET)).rsplit("band", 1)[1])
+
+    def test_the_session_s_own_mapped_entry_still_fills(self):
+        other, mine = self.band_entry(P=80.0, P7=60.0), self.band_entry(P=40.0, P7=30.0)
+        self.write_band(dict(other, accounts={"a": other, "b": mine}, sessions={SID: "b"}))
+        self.assertIn("(5h 14% · wk 30%, 3h00m)", self.bare(five=(14, FIVE_RESET)))
+        self.assertIn("(5h 40% · wk 30%, 3h00m)", self.bare())
