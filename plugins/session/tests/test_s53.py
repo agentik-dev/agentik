@@ -95,6 +95,7 @@ def test_s53_a_mix_off_band_json_and_line_unchanged():
                    "room": 18, "deferred": 0, "P7": 40, "week_resets": "2026-11-16T23:00:00+00:00",
                    "mode": "observe", "at": iso(NOW),
                    "read_at": int(at(11, 30).timestamp()),          # hb1 L7 (a)
+                   "week_read_at": int(at(11, 30).timestamp()),     # hb1 L14
                    "window": "five_hour", "slot": "Mon-2300Z"}
     assert admission.band_line(off, NOW) == GOLDEN_LINE
     on = admission.band(rows, NOW, settings(shares={"fable": 1, "opus": 1}), tz=UTC)

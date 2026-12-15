@@ -1584,7 +1584,7 @@ def _band_none(rows, now: datetime, settings: dict, tz, out: dict) -> dict:
 
 def band(rows, now: datetime, settings: dict, tz=None, key=None, mode=None) -> dict:
     """{P, peak, ceiling, resetsAt, until, bound, running, room, deferred, P7, week_resets,
-    read_at, mode, at, window, slot}, for `key` (else the rows' current login) at `mode` (else `window`'s reading):
+    read_at, week_read_at, mode, at, window, slot}, for `key` (else the rows' current login) at `mode` (else `window`'s reading):
     the newest five-hour reading not past its reset (resetsAt, where a meter wait wakes) and
     its peak with no new spawn, the reset its background term runs to (`horizon`'s: until,
     named by bound; fix round F3), the helpers in flight, the room for spawns of the
@@ -1593,7 +1593,7 @@ def band(rows, now: datetime, settings: dict, tz=None, key=None, mode=None) -> d
     the line closes with it; null with no seven-day reading ahead); with no such reading, `_band_none`'s week
     under this `window` (packet S51: P, peak and room None, P7 and the week's reset kept),
     as on a `none` login. The times are local (`tz` for tests), so every
-    reader draws the same HH:MM; `read_at` alone is UTC epoch seconds (row hb1 L8)."""
+    reader draws the same HH:MM; `read_at` and `week_read_at` alone are UTC epoch seconds (row hb1 L8, L14)."""
     key = key or _current(_keyed(rows)[1])
     mode = mode or window(rows, key, now, settings)
     out = {"mode": settings["mode"], "at": _ts(now), "window": mode, "slot": slot(key)}
@@ -1628,7 +1628,10 @@ def band(rows, now: datetime, settings: dict, tz=None, key=None, mode=None) -> d
             "week_resets": _stamp(_newest(seven)[3], tz) if seven else None,
             # row hb1 L7 (a), L8: the newest five-hour reading's time, whole UTC epoch seconds,
             # which the harness's status line compares with its own sighting of a figure
-            "read_at": math.floor(read.timestamp()), **out},
+            "read_at": math.floor(read.timestamp()),
+            # row hb1 L14: the newest reading with a seven-day part, which gates the week's
+            # figure as read_at gates the five-hour one; null with no such reading ahead
+            "week_read_at": math.floor(_newest(seven)[0].timestamp()) if seven else None, **out},
                      rows, now, settings, tz, key)
 
 

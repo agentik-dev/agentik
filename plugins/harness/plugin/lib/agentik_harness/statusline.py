@@ -715,12 +715,13 @@ def _band_is_own_and_fresh(aband, sband, sid, now):
 
 def _stamped_ahead(sband, now):
     """Whether a band entry carries a time later than the reader's own clock (landing L13): its
-    `at` or its `read_at`. After the clock is set back such an entry may hold an older figure
-    under a newer stamp, so it is not used at all."""
+    `at`, its `read_at` or its `week_read_at` (L14). After the clock is set back such an entry
+    may hold an older figure under a newer stamp, so it is not used at all."""
     if not isinstance(sband, dict):
         return False
     at = _parse_reset_epoch(sband.get("at"))
-    return (at is not None and at > now) or _epoch_or_zero(sband.get("read_at")) > now
+    return ((at is not None and at > now) or _epoch_or_zero(sband.get("read_at")) > now
+            or _epoch_or_zero(sband.get("week_read_at")) > now)
 
 
 def _band_ties_session(aband, sid):
@@ -763,8 +764,8 @@ SEEN_WINDOWS = ("five_hour", "seven_day")
 
 
 def _epoch_or_zero(val):
-    """A stamped time (a band entry's `read_at`, a sighting's `seen_at`) as epoch seconds; a
-    time missing on disk, or one that is no time, reads as 0 (row hb1 L8)."""
+    """A stamped time (a band entry's `read_at` or `week_read_at`, a sighting's `seen_at`) as
+    epoch seconds; a time missing on disk, or one that is no time, reads as 0 (row hb1 L8)."""
     ep = _parse_reset_epoch(val) if not isinstance(val, str) else None
     return ep if ep is not None else 0
 
@@ -891,8 +892,9 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
         if used_7d is not None:
             ep_7d = _parse_reset_epoch(rl7.get("resets_at"))
 
-    # Landing L7 (b): the time this session first saw each window's payload figure; a band
-    # figure replaces it only where the entry's newest reading (`read_at`) is later.
+    # Landing L7 (b), L14: the time this session first saw each window's payload figure; a band
+    # figure replaces it only where the entry's newest reading of that window (`read_at` for
+    # the five-hour, `week_read_at` for the week) is later.
     pairs = {w: (u, e) for w, u, e in (("five_hour", used_5h, ep_5h), ("seven_day", used_7d, ep_7d))
              if u is not None}
     seen = _first_seen(sid, pairs, now, env)
@@ -911,7 +913,8 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
                 _band_fraction(sband.get("P")),
                 _parse_reset_epoch(sband.get("resetsAt")),
             )
-        if read_at > seen.get("seven_day", now):
+        # Landing L14: the week's figure is gated by the newest reading with a seven-day part.
+        if _epoch_or_zero(sband.get("week_read_at")) > seen.get("seven_day", now):
             used_7d, ep_7d = _larger_in_same_window(
                 used_7d, ep_7d, _band_fraction(sband.get("P7")), band_week,
             )

@@ -26,7 +26,7 @@ class FreshestUsageTest(HarnessBase):
         self.write(os.path.join(adir, "band.json"), json.dumps(entry))
 
     def band_entry(self, P=40.0, resets=FIVE_RESET + 30, P7=30.0, week=WEEK_RESET, at=NOW - 120,
-                   read_at=NOW - 130):
+                   read_at=NOW - 130, week_read_at="read_at"):
         # `read_at` (landing L7): the entry's newest reading, later than the session's first
         # sighting of its payload (`render`'s `seen`), so the band may replace as R1 rules.
         entry = {
@@ -41,6 +41,10 @@ class FreshestUsageTest(HarnessBase):
         }
         if read_at is not None:
             entry["read_at"] = int(read_at)
+        if week_read_at == "read_at":  # landing L14: by default the week's reading is the same
+            week_read_at = read_at
+        if week_read_at is not None:
+            entry["week_read_at"] = int(week_read_at)
         return entry
 
     def render(self, five=(14, FIVE_RESET), week=(22, WEEK_RESET), rate_limits=True, seen=NOW - 600):

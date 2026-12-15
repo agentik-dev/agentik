@@ -105,12 +105,16 @@ class _Band:
         self.write(os.path.join(adir, "band.json"), json.dumps(entry))
 
     def band_entry(self, P=80.0, resets=FIVE_RESET, P7=60.0, week=WEEK_RESET, at=NOW - 120,
-                   read_at=int(NOW) - 130):
+                   read_at=int(NOW) - 130, week_read_at="read_at"):
         entry = {"P": P, "resetsAt": _iso(resets), "until": _iso(resets), "bound": "five_hour",
                  "P7": P7, "week_resets": None if week is None else _iso(week),
                  "window": "five_hour", "at": _iso(at)}
         if read_at is not None:        # landing L7: the entry's newest reading's time
             entry["read_at"] = read_at
+        if week_read_at == "read_at":  # landing L14: by default the week's reading is the same
+            week_read_at = read_at
+        if week_read_at is not None:
+            entry["week_read_at"] = week_read_at
         return entry
 
     def payload(self, five=(14, FIVE_RESET), week=(22, WEEK_RESET)):
@@ -358,3 +362,35 @@ class ClockTest(_Band, HarnessBase):
                                  color=False, now=NOW)
         self.assertNotIn("5h", line.rsplit("band", 1)[1])
         self.assertNotIn("wk", line.rsplit("band", 1)[1])
+
+
+class WeekReadAtTest(_Band, HarnessBase):
+    """Landing L14 (review 3 N3; L4 holds for the week too): a band's week figure replaces the
+    payload's only where the entry's `week_read_at`, the time of its newest reading with a
+    seven-day part, is later than this session's first sighting of its week; never without it."""
+
+    def test_c8_a_week_from_an_older_reading_never_replaces_a_newer_lower_one(self):
+        # The band the writer builds when the newest reading carries no seven-day part: its
+        # five-hour reading is a minute old, its week's 70 fifty minutes old. The session first
+        # saw its week fall to 30 ten minutes ago.
+        self.write_band(self.band_entry(P=12.0, P7=70.0, read_at=int(NOW) - 60,
+                                        week_read_at=int(NOW) - 3000))
+        line = self.render(five=(12, FIVE_RESET), week=(30, WEEK_RESET), seen=NOW - 600)
+        self.assertIn("(5h 12% · wk 30%, 3h00m)", line)
+        # A week's reading after that sighting is newer than the payload's, so it replaces.
+        self.write_band(self.band_entry(P=12.0, P7=70.0, read_at=int(NOW) - 60,
+                                        week_read_at=int(NOW) - 300))
+        line = self.render(five=(12, FIVE_RESET), week=(30, WEEK_RESET), seen=None)
+        self.assertIn("(5h 12% · wk 70%, 3h00m)", line)
+
+    def test_an_entry_without_week_read_at_never_replaces_the_week(self):
+        for val in (None, 0, "soon", True, 10 ** 400):
+            with self.subTest(week_read_at=str(val)[:20]):
+                self.write_band(self.band_entry(week_read_at=val))
+                # the five-hour figure, gated by read_at, still replaces
+                self.assertIn("(5h 80% · wk 22%, 3h00m)", self.render())
+
+    def test_a_week_read_at_ahead_of_the_clock_is_not_used(self):
+        # L13 holds for the week's stamp too.
+        self.write_band(self.band_entry(week_read_at=int(NOW) + 60))
+        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())

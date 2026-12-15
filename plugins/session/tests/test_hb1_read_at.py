@@ -116,3 +116,39 @@ def test_with_every_session_keyed_the_band_is_unchanged():
     out = admission.bands(rows, NOW, rules.admission({}), tz=UTC)
     assert out == admission.band(rows, NOW, rules.admission({}), tz=UTC)
     assert out["P"] == 30
+
+
+# ---- L14 (review 3 N3): the week's figure is gated by its own reading's time
+
+def test_week_read_at_is_the_newest_seven_day_reading_s_time():
+    # The newest five-hour reading carries no seven-day part; the week's 70 is 50 min older.
+    rows = [reading(at(12, 3, 40, 500000), 10, seven=70), reading(at(12, 52), 12)]
+    b = admission.band(rows, NOW, rules.admission({}), tz=timezone(timedelta(hours=-5)))
+    assert b["read_at"] == int(at(12, 52).timestamp())
+    assert type(b["week_read_at"]) is int
+    assert b["week_read_at"] == int(at(12, 3, 40).timestamp())
+    assert b["P7"] == 70                      # the same reading's figure
+
+
+def test_week_read_at_follows_the_week_s_own_newest_reading():
+    rows = [reading(at(12, 3), 10, seven=70), reading(at(12, 40), 12, seven=71)]
+    b = admission.band(rows, NOW, rules.admission({}), tz=UTC)
+    assert b["week_read_at"] == b["read_at"] == int(at(12, 40).timestamp())
+
+
+def test_an_entry_with_no_week_reading_has_no_week_time():
+    b = admission.band([reading(at(12, 20), 72)], NOW, rules.admission({}), tz=UTC)
+    assert b["P7"] is None and b["week_read_at"] is None
+    # `_band_none`'s entry carries neither stamp, so neither window is replaced from it.
+    b = admission.band([reading(at(9), 50, resets=at(10), seven=40)], NOW, rules.admission({}), tz=UTC)
+    assert "read_at" not in b and "week_read_at" not in b
+
+
+def test_band_json_carries_week_read_at_as_a_json_integer():
+    admission.record(SID, json.dumps({"kind": "reading", "rateLimits": [
+        {"kind": "five_hour", "percentUsed": 72, "resetsAt": iso(RESETS)},
+        {"kind": "seven_day", "percentUsed": 30, "resetsAt": iso(at(23) + timedelta(days=3))}]}),
+        dict(os.environ), at(12, 1, 0, 400000))
+    text = (config.state_dir(os.environ) / "admission" / "band.json").read_text()
+    assert json.loads(text)["week_read_at"] == int(at(12, 1).timestamp())
+    assert re.search(r'"week_read_at": \d+[,}]', text)
