@@ -14,8 +14,8 @@ from __future__ import annotations
 import pytest
 
 from claude_session import gatesconfirm, instructionguard as ig
-from test_eg2_gates_write import (CHECKOUT, CODE, FakeTty, _git, _lane, _no_ask, _no_tty, _try,
-                                  fake_host, lw)  # noqa: F401 - the fixture
+from test_eg2_gates_write import (CHECKOUT, CODE, HOME, FakeTty, _git, _lane, _no_ask, _no_tty,
+                                  _try, fake_host, lw)  # noqa: F401 - the fixture
 
 DEV = "ttys009"
 REMOVAL = "CLAUDE.md\n"                   # the checkout's list less `docs/**`
@@ -290,7 +290,7 @@ def test_r12_f1_a_login_records_parent_that_only_wears_a_name_does_not_count(lw)
     _refused(lw, host)
 
 
-@pytest.mark.parametrize("path", ["/Users/tester/Applications/Terminal.app/Contents/MacOS/Terminal",
+@pytest.mark.parametrize("path", [f"{HOME}/Applications/Terminal.app/Contents/MacOS/Terminal",
                                   "/tmp/x/Ghostty.app/Contents/MacOS/ghostty", "/tmp/login",
                                   "/usr/local/sbin/sshd", "/opt/homebrew/bin/login"])
 def test_r12_f1_an_accepted_name_at_another_path_refuses(lw, path):
@@ -328,12 +328,12 @@ def test_r12_f1_iterm2s_server_whose_parent_does_not_pass_refuses(lw, parent):
 
 
 @pytest.mark.parametrize("server", ["/tmp/iTermServer-3.7.10",
-                                    "/Users/tester/iTermServer-3.7.10"])
+                                    f"{HOME}/iTermServer-3.7.10"])
 def test_r12_f1_iterm2s_server_outside_its_folder_refuses(lw, server):
     _refused(lw, fake_host(procs=_iterm(server=server), sid=200))
 
 
-@pytest.mark.parametrize("exe", ["/opt/x/agy", "/Users/tester/.local/share/claude/versions/2.1.9",
+@pytest.mark.parametrize("exe", ["/opt/x/agy", f"{HOME}/.local/share/claude/versions/2.1.9",
                                  "/usr/local/bin/claude", "/opt/x/Antigravity"])
 def test_r12_f1_an_agent_on_the_device_is_named_by_its_executable(lw, exe):
     """Check (2): an agent whose argv[0] says `zsh` is still the agent; a versioned install
@@ -499,7 +499,7 @@ def _login_under(chain: list, uid: dict | None = None):
 @pytest.mark.parametrize("chain,exe", [
     ([], None), (["python3"], None), (["/usr/bin/python3"], None), (["node"], None),
     (["script"], None), (["/usr/bin/script"], None), (["agy"], None), (["claude"], None),
-    (["zsh"], {10: "/Users/tester/.local/share/claude/versions/2.1.9"}),
+    (["zsh"], {10: f"{HOME}/.local/share/claude/versions/2.1.9"}),
     (["Terminal", "python3"], None), (["Terminal", "agy"], None)])
 def test_r13_a_login_leader_whose_parent_is_process_1_an_interpreter_or_an_agent_refuses(
         lw, chain, exe):
