@@ -1,0 +1,245 @@
+"""Tests of scripts/build-plugins: each plugin's committed bundle, plugin/lib/_vendor/, from bundles.tsv.
+
+A fixture repo: a package component k (packages/k, its package k/), a plugin p that depends on k,
+a plugin q that depends on nothing, a component r under plugins/ that depends on k and has no
+plugin/lib/; bundles.tsv gives p the member k. Each line --check prints names the plugin, then
+what it found and the file's path from the tree's top. The script runs with the
+fixture as its working directory and finds the tree's top there."""
+
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "build-plugins"
+COMPONENTS = ("# name\tprefix\tsource\nk\tpackages/k\tsrc-k\np\tplugins/p\tsrc-p\nq\tplugins/q\tsrc-q\n"
+              "r\tplugins/r\tsrc-r\n")
+DEPENDS = "# name\tdepends on\nk\np\tk\nq\nr\tk\n"
+BUNDLES = "# plugin\tmember\tsource\np\tk\tpackages/k/k\n"
+VENDOR = "plugins/p/plugin/lib/_vendor"
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_import import ENV  # noqa: E402  (a fixed author and no global git config)
+
+
+def git(root, *args):
+    subprocess.run(["git", "-C", str(root)] + list(args), check=True, env=ENV,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(os.path.realpath(self._tmp.name)) / "repo"
+        self.make(self.root)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def make(self, root, bundles=BUNDLES):
+        root.mkdir(parents=True)
+        (root / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts" / "importlock.py", root / "scripts" / "importlock.py")
+        (root / "components.tsv").write_text(COMPONENTS)
+        (root / "depends.tsv").write_text(DEPENDS)
+        (root / "bundles.tsv").write_text(bundles)
+        pkg = root / "packages" / "k" / "k"
+        (pkg / "sub").mkdir(parents=True)
+        (pkg / "__init__.py").write_text('__version__ = "1.0"\n')
+        (pkg / "mod.py").write_text("X = 1\n")
+        (pkg / "sub" / "deep.py").write_text("Y = 2\n")
+        for name in ("p", "q"):
+            (root / "plugins" / name / "plugin" / "lib").mkdir(parents=True)
+            (root / "plugins" / name / "plugin" / "lib" / "own.py").write_text("# own\n")
+        (root / "plugins" / "r").mkdir()
+        (root / "plugins" / "r" / "README.md").write_text("# r has no plugin/lib/\n")
+        git(root, "init", "-q", "-b", "main")
+        git(root, "add", ".")
+        git(root, "commit", "-q", "-m", "fixture")
+
+    def run_it(self, *args, root=None):
+        return subprocess.run([sys.executable, str(SCRIPT)] + list(args), cwd=str(root or self.root),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def digest(self, root):
+        h = hashlib.sha256()
+        base = root / VENDOR
+        for here, dirs, names in os.walk(base):
+            dirs.sort()
+            for n in sorted(names):
+                p = Path(here) / n
+                h.update(str(p.relative_to(base)).encode() + b"\0")
+                h.update(oct(os.lstat(p).st_mode).encode() + b"\0" + p.read_bytes())
+        return h.hexdigest()
+
+
+class BuildAndCheckTest(Fixture):
+    def test_no_bundle_yet_is_red_with_each_path_named(self):
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("p: missing %s/k/mod.py" % VENDOR, r.stdout.splitlines())
+        self.assertIn("p: missing %s/MANIFEST.sha256" % VENDOR, r.stdout.splitlines())
+
+    def test_a_rebuild_leaves_no_diff_and_the_check_is_green(self):
+        self.assertEqual(self.run_it().returncode, 0)
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-q", "-m", "bundle")
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("unchanged", r.stdout)
+        status = subprocess.run(["git", "-C", str(self.root), "status", "--porcelain"],
+                                stdout=subprocess.PIPE, text=True).stdout
+        self.assertEqual(status, "")
+        r = self.run_it("--check")
+        self.assertEqual((r.returncode, r.stdout.strip()),
+                         (0, "build-plugins: p: %s is the build, 4 files" % VENDOR))
+
+    def test_the_bundle_holds_the_package_and_a_manifest_and_no_other_plugin_gets_one(self):
+        self.run_it()
+        names = sorted(str(p.relative_to(self.root / VENDOR)) for p in (self.root / VENDOR).rglob("*")
+                       if p.is_file())
+        self.assertEqual(names, ["MANIFEST.sha256", "k/__init__.py", "k/mod.py", "k/sub/deep.py"])
+        manifest = (self.root / VENDOR / "MANIFEST.sha256").read_text().splitlines()
+        self.assertEqual(manifest[0], "# k packages/k/k")
+        self.assertEqual(manifest[2], "%s  k/mod.py" % hashlib.sha256(b"X = 1\n").hexdigest())
+        self.assertFalse((self.root / "plugins/q/plugin/lib/_vendor").exists())
+        for p in (self.root / VENDOR).rglob("*"):
+            self.assertEqual(os.lstat(p).st_mode & 0o777, 0o755 if p.is_dir() else 0o644, p)
+
+    def test_an_edit_of_a_bundle_member_is_red_and_named(self):
+        self.run_it()
+        (self.root / VENDOR / "k" / "mod.py").write_text("X = 2\n")
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout.splitlines(), ["p: differs %s/k/mod.py" % VENDOR])
+
+    def test_an_edit_of_a_source_without_a_rebuild_is_red(self):
+        self.run_it()
+        (self.root / "packages/k/k/sub/deep.py").write_text("Y = 3\n")
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout.splitlines(), ["p: differs %s/MANIFEST.sha256" % VENDOR,
+                                                 "p: differs %s/k/sub/deep.py" % VENDOR])
+        self.run_it()
+        self.assertEqual(self.run_it("--check").returncode, 0)
+
+    def test_an_extra_file_a_lost_file_and_an_executable_bit_are_each_red(self):
+        self.run_it()
+        (self.root / VENDOR / "k" / "stray.py").write_text("")
+        (self.root / VENDOR / "k" / "__init__.py").unlink()
+        os.chmod(self.root / VENDOR / "k" / "mod.py", 0o755)
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout.splitlines(), ["p: missing %s/k/__init__.py" % VENDOR,
+                                                 "p: mode %s/k/mod.py" % VENDOR,
+                                                 "p: extra %s/k/stray.py" % VENDOR])
+
+    def test_bytecode_is_neither_copied_nor_red(self):
+        (self.root / "packages/k/k/__pycache__").mkdir()
+        (self.root / "packages/k/k/__pycache__/mod.cpython-39.pyc").write_bytes(b"\0")
+        self.run_it()
+        (self.root / VENDOR / "k" / "__pycache__").mkdir()
+        self.assertEqual(self.run_it("--check").returncode, 0)
+
+    def test_an_untracked_source_file_is_not_a_member(self):
+        (self.root / "packages/k/k/new.py").write_text("Z = 1\n")
+        self.run_it()
+        self.assertFalse((self.root / VENDOR / "k" / "new.py").exists())
+
+    def test_two_builds_in_two_trees_are_equal_bytes(self):
+        other = Path(self._tmp.name) / "other"
+        self.make(other)
+        self.run_it()
+        os.utime(other / "packages/k/k/mod.py", (1, 1))   # a time differs; the bytes may not
+        old = os.umask(0o002)
+        try:
+            self.run_it(root=other)
+        finally:
+            os.umask(old)
+        self.assertEqual(self.digest(self.root), self.digest(other))
+
+    def test_a_dropped_row_removes_the_bundle_and_check_finds_one_left(self):
+        self.run_it()
+        (self.root / "bundles.tsv").write_text("# plugin\tmember\tsource\n")
+        r = self.run_it("--check")
+        self.assertEqual(r.stdout.splitlines(), ["p: extra " + VENDOR])
+        self.run_it()
+        self.assertFalse((self.root / VENDOR).exists())
+
+    def test_the_check_writes_nothing_in_the_tree(self):
+        before = subprocess.run(["git", "-C", str(self.root), "status", "--porcelain", "--ignored"],
+                                stdout=subprocess.PIPE, text=True).stdout
+        self.run_it("--check")
+        after = subprocess.run(["git", "-C", str(self.root), "status", "--porcelain", "--ignored"],
+                               stdout=subprocess.PIPE, text=True).stdout
+        self.assertEqual(before, after)
+
+    def test_a_source_that_is_gone_is_red_and_names_the_plugin_and_the_source(self):
+        self.run_it()
+        git(self.root, "rm", "-q", "-r", "packages/k/k")
+        git(self.root, "commit", "-q", "-m", "the source goes")
+        r = self.run_it("--check")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("p: k: packages/k/k is gone", r.stderr)
+        self.assertTrue((self.root / VENDOR / "k" / "mod.py").exists())   # the check wrote nothing
+
+    def test_a_tracked_source_file_absent_from_the_tree_is_red_and_named(self):
+        self.run_it()
+        (self.root / "packages/k/k/mod.py").unlink()
+        r = self.run_it("--check")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("p: k: packages/k/k/mod.py is gone", r.stderr)
+
+
+class TableFaultTest(Fixture):
+    def fault(self, bundles, word):
+        (self.root / "bundles.tsv").write_text("# plugin\tmember\tsource\n" + bundles)
+        for args in ((), ("--check",)):
+            r = self.run_it(*args)
+            self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
+            self.assertIn(word, r.stderr)
+            self.assertEqual(r.stdout, "")
+        self.assertFalse((self.root / VENDOR).exists())
+
+    def test_a_source_in_a_component_the_plugin_does_not_depend_on(self):
+        self.fault("q\tk\tpackages/k/k\n", "does not make it depend on")
+
+    def test_an_unknown_plugin_and_a_bad_member_and_a_twice_named_member(self):
+        self.fault("x\tk\tpackages/k/k\n", "x is not a component")
+        self.fault("p\t../k\tpackages/k/k\n", "plain name")
+        self.fault("p\tk\tpackages/k/k\np\tk\tpackages/k/k/mod.py\n", "has k twice")
+
+    def test_an_untracked_or_absent_source(self):
+        self.fault("p\tk\tpackages/k/none\n", "git tracks no file there")
+
+    def test_a_plugin_with_no_plugin_lib_is_refused(self):
+        self.fault("r\tk\tpackages/k/k\n", "r: plugins/r has no plugin/lib/ folder")
+        for args in (("r",), ("--check", "r")):
+            r = self.run_it(*args)
+            self.assertEqual((r.returncode, r.stdout), (2, ""), args)
+        self.assertFalse((self.root / "plugins/r/plugin").exists())
+
+    def test_a_tracked_link_in_a_source(self):
+        os.symlink("mod.py", self.root / "packages/k/k/link.py")
+        git(self.root, "add", "packages/k/k/link.py")
+        self.fault(BUNDLES.split("\n", 1)[1], "not a regular file")
+
+
+class RealTableTest(unittest.TestCase):
+    """This repo's own bundles.tsv: every row's source in a component its plugin depends on, and
+    each bundle is the build (what `make root-lints` runs)."""
+
+    def test_the_tree_is_the_build(self):
+        r = subprocess.run([sys.executable, str(SCRIPT), "--check"], cwd=str(ROOT),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
