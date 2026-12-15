@@ -943,6 +943,54 @@ class PhysicalLinks(Base):
         self.assertEqual(len(merge), 1, merge)
         self.assertIn("exited 128", merge[0][1])
 
+    def test_row22_a_rename_on_main_carrying_a_branch_file_to_a_gated_path_is_refused(self):
+        """R4 (review 1's F1): main moves `foo/` to `plugins/y/hooks/` after the fork point and the
+        branch adds `foo/hooks.json`, a path no pattern names; the merge with main holds the
+        branch's bytes at a gated path. Refused `gated` whatever the merge configuration holds:
+        git's default named in the repository, `merge.directoryRenames=true` there, the same in
+        a global file (GIT_CONFIG_GLOBAL at a temp file, which settle never reads but a
+        landing's merge does), and nothing set."""
+        gated = "plugins/y/hooks/hooks.json"
+        before = [dict(entries=[("foo/a.txt", "100644", b"a\n"), ("foo/b.txt", "100644", b"b\n")],
+                       msg="M1 foo")]
+        rename = dict(remove=["foo/a.txt", "foo/b.txt"],
+                      entries=[("plugins/y/hooks/a.txt", "100644", b"a\n"),
+                               ("plugins/y/hooks/b.txt", "100644", b"b\n")],
+                      msg="M2 foo renamed to plugins/y/hooks")
+        glob = WORK / "global-directory-renames"
+        glob.write_text("[merge]\n\tdirectoryRenames = true\n", encoding="utf-8")
+        configs = (("default", "conflict", None, 1), ("true", "true", None, 0),
+                   ("global", None, str(glob), 0), ("none", None, None, 1))
+        for cfg, local, global_file, landing_rc in configs:
+            for label, pattern in self.LISTS:
+                with self.subTest(config=cfg, list=label):
+                    r = self.start("%s-rename-%s" % (label, cfg), pattern, before)
+                    self.put(r, entries=[("foo/hooks.json", "100644", self.BRANCH)], msg="S1")
+                    self.on_main(r, [rename])
+                    if local:
+                        r.git("config", "merge.directoryRenames", local)
+                    env = dict(r.env, GIT_CONFIG_GLOBAL=global_file or "/dev/null")
+                    mt = subprocess.run(["git", "-C", str(r.path), "merge-tree", "--write-tree",
+                                         "main", "side"], env=env, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE)
+                    self.assertEqual(mt.returncode, landing_rc, mt.stdout)   # as a landing sees it
+                    v = settle.screen(str(r.path), "side", env=env)
+                    self.assertEqual(v.code, settle.EXIT_REFUSED, v.error)
+                    self.assertIn(("gated", gated), [(x.reason, x.path) for x in v.refusals])
+        with self.subTest(case="a non-gated file carried into the folder is accepted"):
+            r = self.start("plain-rename-control", self.LISTS[0][1], before)
+            self.put(r, entries=[("foo/notes.txt", "100644", b"notes\n")], msg="S1")
+            self.on_main(r, [rename])
+            v = verdict(r)
+            self.assertEqual((v.code, v.refusals), (settle.EXIT_OK, ()), v.error)
+        with self.subTest(case="a branch behind main's change to a gated file is accepted"):
+            r = self.start("plain-behind-control", self.LISTS[0][1])
+            self.put(r, entries=[("plugins/x/notes.txt", "100644", b"notes\n")], msg="S1")
+            self.on_main(r, [dict(entries=[("plugins/x/hooks/hooks.json", "100644", b"{}\n")],
+                                  msg="M2 main changes a gated file")])
+            v = verdict(r, authorised=())
+            self.assertEqual((v.code, v.refusals), (settle.EXIT_OK, ()), v.error)
+
 
 class Gitlinks(Base):
     def test_F4a_a_gitlink_on_a_plain_commit_exits_1_unread(self):
