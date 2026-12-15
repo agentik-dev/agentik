@@ -13,6 +13,7 @@ import re
 import subprocess
 from unittest import mock
 
+import decisions
 from decisions import batchaccept, common
 from decisions.common import Refusal
 from tests.test_d45_format_guard import snapshot
@@ -76,6 +77,14 @@ class Batch(Base):
         patch.start()
         self.addCleanup(patch.stop)
 
+    def run_cli(self, *argv, no_input=False):
+        """d48's harness, but the global `--no-input` only where a test asks for it (R10):
+        under it the batch never reads the terminal."""
+        out, err = io.StringIO(), io.StringIO()
+        code = decisions.main((["--no-input"] if no_input else []) + list(argv), out=out,
+                              err=err)
+        return code, out.getvalue(), err.getvalue()
+
     def two(self, north=None, south=None):
         """Two ledgers below the temp folder, the cwd left there, outside either repo."""
         self.north = self.repo("north", drafts=north or {3: PROSE_ADR3, 5: PROSE_ADR5})
@@ -86,9 +95,9 @@ class Batch(Base):
     def everything(self):
         return snapshot(self.tmp)
 
-    def refused_all(self, *argv):
+    def refused_all(self, *argv, no_input=False):
         before = self.everything()
-        code, out, err = self.run_cli(*argv)
+        code, out, err = self.run_cli(*argv, no_input=no_input)
         self.assertEqual(code, 2, out + err)
         self.assertEqual(self.everything(), before)
         return out, " ".join(err.split())
@@ -150,6 +159,49 @@ class R1Form(Batch):
                                          "north/OTHER.md:5")
         self.assertIn("north/DECISIONS.md:3", err)
         self.assertIn("north/OTHER.md:5", err)
+
+    def case_blind(self):
+        """Whether the temp folder's disk finds `NORTH` where `north` is."""
+        return os.path.exists(os.path.join(self.tmp, "NORTH", "DECISIONS.md"))
+
+    def test_r9_one_ledger_named_in_two_letter_cases_exits_2_naming_both(self):
+        self.two()
+        if not self.case_blind():
+            self.skipTest("the temp folder's disk tells letter case apart")
+        for extra in (["--preview"], []):
+            with self.subTest(extra=extra):
+                with mock.patch.object(batchaccept, "_lock_all",
+                                       side_effect=AssertionError("a lock taken")):
+                    out, err = self.refused_all("accept", "north/DECISIONS.md:3",
+                                                "NORTH/DECISIONS.md:5", *extra)
+                self.assertIn("name one ledger", err)
+                self.assertIn("north/DECISIONS.md:3", err)
+                self.assertIn("NORTH/DECISIONS.md:5", err)
+                self.assertNotIn("batch: sha256", out)
+
+    def test_r9_one_records_folder_named_in_two_letter_cases_exits_2_naming_both(self):
+        self.two()
+        if not self.case_blind():
+            self.skipTest("the temp folder's disk tells letter case apart")
+        other = os.path.join(self.north, "OTHER.md")
+        self.write(other, self.read(os.path.join(self.north, "DECISIONS.md")))
+        for extra in (["--preview"], []):
+            with self.subTest(extra=extra):
+                with mock.patch.object(batchaccept, "_lock_all",
+                                       side_effect=AssertionError("a lock taken")):
+                    out, err = self.refused_all("accept", "north/DECISIONS.md:3",
+                                                "NORTH/OTHER.md:5", *extra)
+                self.assertIn("one records folder", err)
+                self.assertIn("NORTH/OTHER.md:5", err)
+                self.assertNotIn("batch: sha256", out)
+
+    def test_r9_one_ledger_through_a_hard_link_is_one_ledger(self):
+        self.two()
+        os.link(os.path.join(self.north, "DECISIONS.md"), os.path.join(self.north, "LINK.md"))
+        _out, err = self.refused_all("accept", "north/DECISIONS.md:3", "north/LINK.md:5",
+                                     "--preview")
+        self.assertIn("name one ledger", err)
+        self.assertIn("north/LINK.md:5", err)
 
     def test_r1_no_flag_reaches_the_batch_code(self):
         targets = self.two()
@@ -317,6 +369,26 @@ class R3Terminal(Batch):
                     _out, err = self.refused_all("accept", *targets)
                 self.assertIn("agent", err)
                 self.assertEqual(self.terminal.written, b"")
+
+    def test_r10_no_input_refuses_before_the_terminal_is_read(self):
+        targets = self.two()
+        self.host(env={}, ancestors=PERSON, answer=typed)
+        with mock.patch.object(batchaccept.secrets, "choice",
+                               side_effect=AssertionError("a code drawn")):
+            with mock.patch.object(batchaccept, "_lock_all",
+                                   side_effect=AssertionError("a lock taken")):
+                out, err = self.refused_all("accept", *targets, no_input=True)
+        self.assertIn("--no-input is set, so accept cannot ask", err)
+        self.assertIn("nothing written", err)
+        self.assertEqual(self.terminal.reads, 0)
+        self.assertEqual(self.terminal.written, b"")
+        self.assertEqual(len(DIGEST.findall(out)), 1)
+
+    def test_r10_no_input_keeps_the_preview(self):
+        targets = self.two()
+        code, out, err = self.run_cli("accept", *targets, "--preview", no_input=True)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(DIGEST.findall(out)), 1)
 
     def test_r3_ancestors_reads_an_agent_an_interpreter_hosts(self):
         self.assertEqual(batchaccept.hosted(["node", "/opt/x/bin/agy"]), "agy")
