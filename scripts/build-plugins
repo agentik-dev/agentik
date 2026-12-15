@@ -23,8 +23,10 @@ names it builds those alone.
 --check builds every bundle into a temporary folder outside the tree, writes nothing in the
 tree, and prints `<plugin>: missing <path>`, `<plugin>: differs <path>` (bytes), `<plugin>: mode
 <path>` (an executable bit, the one bit git keeps), `<plugin>: extra <path>` (a file, folder or
-link the build lacks), each sorted, paths from the tree's top; exit 1. Bytecode folders
-(__pycache__) are never read. Green: one line a plugin with a bundle, exit 0.
+link the build lacks), each sorted, paths from the tree's top; exit 1. A bytecode folder
+(__pycache__) of a bundle is passed over where git tracks no path below it; a tracked one is
+`extra`, and a build drops it. Green: one line a plugin with a bundle, exit 0. The script writes
+no bytecode, under any interpreter.
 
 Exit 2, nothing written: usage; components.tsv, depends.tsv or bundles.tsv at fault (a row
 without three fields, an unknown plugin, a member named twice or not a plain name, a source
@@ -42,6 +44,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.dont_write_bytecode = True   # nothing beside the scripts, whatever the interpreter's prefix
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from importlock import components, git, read_depends, rows, top  # noqa: E402
 
@@ -185,25 +188,35 @@ def write_tree(folder, files):
         os.chmod(p, 0o644)
 
 
-def present(folder):
-    """{path below folder: lstat} of every entry, bytecode folders skipped."""
+def tracked_below(root, folder):
+    """The paths below folder that git tracks, each from folder (a bundle's committed files)."""
+    rel = os.path.relpath(str(folder), str(root))
+    _code, out = git(root, "ls-files", "-z", "--full-name", "--", rel)
+    return {p[len(rel) + 1:] for p in out.split("\0") if p.startswith(rel + "/")}
+
+
+def present(folder, kept=()):
+    """{path below folder: lstat} of every entry; a bytecode folder is skipped unless a path of
+    `kept` (paths below folder that git tracks) lies below it."""
     found = {}
     if not os.path.lexists(folder):
         return found
     if os.path.islink(folder) or not os.path.isdir(folder):
         return {"": os.lstat(folder)}
     for here, dirs, names in os.walk(folder):
-        dirs[:] = sorted(d for d in dirs if d != BYTECODE)
         rel_here = os.path.relpath(here, folder)
+        dirs[:] = sorted(d for d in dirs if d != BYTECODE or any(
+            k.startswith((d if rel_here == "." else rel_here + "/" + d) + "/") for k in kept))
         for n in sorted(dirs + names):
             rel = n if rel_here == "." else rel_here + "/" + n
             found[rel] = os.lstat(os.path.join(here, n))
     return found
 
 
-def findings(plugin, target, files, shown):
-    """The lines --check prints for one plugin's _vendor/ against the files a build gives."""
-    have = present(target)
+def findings(plugin, target, files, shown, kept=()):
+    """The lines --check prints for one plugin's _vendor/ against the files a build gives;
+    `kept`, the paths below _vendor/ that git tracks."""
+    have = present(target, kept)
     want_dirs = {"/".join(p.split("/")[:k]) for p in files for k in range(1, p.count("/") + 1)}
     out = []
     for rel in sorted(files):
@@ -257,7 +270,7 @@ def build(root, plugin, prefix, members):
             print("build-plugins: %s: no member; %s removed" % (plugin, shown))
         return
     files = bundle(root, plugin, members)
-    if not findings(plugin, target, files, shown):
+    if not findings(plugin, target, files, shown, tracked_below(root, target)):
         print("build-plugins: %s: %s unchanged, %d files" % (plugin, shown, len(files)))
         return
     stage = lib / (STAGE + "new-" + os.urandom(6).hex())
@@ -287,7 +300,7 @@ def check(root, plugin, prefix, members, scratch):
     write_tree(fresh, files)   # the rebuild, outside the tree; compared from disk
     built = {rel: open(os.path.join(fresh, rel), "rb").read()
              for rel, st in present(fresh).items() if stat.S_ISREG(st.st_mode)}
-    lines += findings(plugin, str(target), built, shown)
+    lines += findings(plugin, str(target), built, shown, tracked_below(root, target))
     if not lines:
         print("build-plugins: %s: %s is the build, %d files" % (plugin, shown, len(files)))
     return lines
