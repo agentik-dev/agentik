@@ -136,8 +136,9 @@ def test_record_rewrites_band_json_atomically_and_0600():
     assert f == {
         "P": None, "peak": None, "room": None, "P7": None, "ceiling_7d": 97, "resetsAt": None,
         "until": None, "bound": "seven_day", "running": 0,
-        "mode": "observe", "at": iso(at(12)), "window": "five_hour", "slot": None}
-    ino = (adir() / "band.json").stat().st_ino
+        "mode": "observe", "at": iso(at(12)), "window": "five_hour", "slot": None,
+        "sessions": {}}                # row hb1 L16: the map in every band, here naming none
+    ino =(adir() / "band.json").stat().st_ino
     record({"kind": "reading", "rateLimits": lim(72)}, at(12, 1))
     b = band_file()
     assert (b["P"], b["at"], b["running"], b["deferred"]) == (72, iso(at(12, 1)), 0, 0)

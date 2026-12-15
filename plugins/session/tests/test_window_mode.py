@@ -472,7 +472,8 @@ def test_two_accounts_one_none_one_five_hour():
 
 def test_a_lone_five_hour_login_writes_no_accounts():
     b = admission.bands([reading(at(10), L5(40, 50))], NOW, settings(), tz=UTC)
-    assert "accounts" not in b and "sessions" not in b
+    # row hb1 L16: the map of sessions is in every band, so it names the lone login's session
+    assert "accounts" not in b and b["sessions"] == {SID: admission.account(L5(40, 50))}
 
 
 # ---- Packet S43: the lines on a `none` login: one fixture pins both twins -----------------------

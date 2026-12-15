@@ -726,14 +726,20 @@ def _stamped_ahead(sband, now):
 
 def _band_ties_session(aband, sid):
     """Whether band.json itself ties an entry to `sid` (landing L12): `sessions[sid]` names an
-    entry of its `accounts` map. A file with no such map ties no entry to any session."""
+    entry of its `accounts` map, or, in a band of one login (no `accounts`, landing L16), names
+    a login at all, whose entry is the top level. A file with no `sessions` map, or one that
+    does not name `sid`, ties no entry to it."""
     if not isinstance(aband, dict) or not sid:
         return False
     sessions, accounts = aband.get("sessions"), aband.get("accounts")
-    if not (isinstance(sessions, dict) and isinstance(accounts, dict)):
+    if not isinstance(sessions, dict):
         return False
     key = sessions.get(sid)
-    return isinstance(key, str) and isinstance(accounts.get(key), dict)
+    if not (isinstance(key, str) and key):
+        return False
+    if "accounts" not in aband:
+        return True
+    return isinstance(accounts, dict) and isinstance(accounts.get(key), dict)
 
 
 def _same_reset(ep, band_ep):

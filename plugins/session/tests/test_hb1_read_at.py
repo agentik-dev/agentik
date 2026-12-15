@@ -90,7 +90,9 @@ def test_a_login_without_a_week_reset_never_lends_its_figure_to_another_login_s_
     assert out["P"] == 14                     # A's own figure, never B's 80
     assert out["read_at"] == int(at(12, 33).timestamp())
     assert out["week_resets"] == iso(at(23) + timedelta(days=3))
-    assert "accounts" not in out and "sessions" not in out    # nothing else of the band changes
+    # nothing else of the band changes; L16: its map names A's session alone, never B's
+    assert "accounts" not in out
+    assert out["sessions"] == {A_SID: admission.account(_mixed()[0]["rateLimits"])}
 
 
 def test_the_band_the_writer_writes_draws_a_s_own_figure_for_a_s_session():
@@ -107,15 +109,50 @@ def test_the_band_the_writer_writes_draws_a_s_own_figure_for_a_s_session():
 def test_with_no_keyed_login_the_band_is_every_line_s_as_before():
     rows = [reading(at(12, 33), 14, sid=A_SID), reading(at(12, 51), 80, sid=B_SID)]
     out = admission.bands(rows, NOW, rules.admission({}), tz=UTC)
-    assert out == admission.band(rows, NOW, rules.admission({}), tz=UTC)
+    # L16: the band gains its map alone, which names no session, since none has a login
+    assert out == {**admission.band(rows, NOW, rules.admission({}), tz=UTC), "sessions": {}}
     assert out["P"] == 80
 
 
 def test_with_every_session_keyed_the_band_is_unchanged():
     rows = [reading(at(12, 33), 14, seven=22, sid=A_SID), reading(at(12, 51), 30, seven=23, sid=B_SID)]
     out = admission.bands(rows, NOW, rules.admission({}), tz=UTC)
-    assert out == admission.band(rows, NOW, rules.admission({}), tz=UTC)
+    key = admission.account(rows[0]["rateLimits"])
+    # L16: the band gains its map alone, each session tied to the one login
+    assert out == {**admission.band(rows, NOW, rules.admission({}), tz=UTC),
+                   "sessions": {A_SID: key, B_SID: key}}
     assert out["P"] == 30
+
+
+# ---- L16 (build 5's decide; it completes L12): the map of sessions in every band
+
+def test_a_single_login_band_maps_each_of_its_sessions_to_its_login():
+    rows = [reading(at(12, 33), 14, seven=22, sid=A_SID), reading(at(12, 51), 30, seven=23, sid=B_SID)]
+    out = admission.bands(rows, NOW, rules.admission({}), tz=UTC)
+    key = admission.account(rows[0]["rateLimits"])
+    assert key is not None and "accounts" not in out
+    assert out["sessions"] == {A_SID: key, B_SID: key}
+    # every other key is the single login's entry, as before
+    assert {k: v for k, v in out.items() if k != "sessions"} == admission.band(
+        rows, NOW, rules.admission({}), tz=UTC)
+
+
+def test_the_single_login_map_keeps_the_newest_sessions(monkeypatch):
+    monkeypatch.setattr(admission, "MAX_SESSIONS", 2)
+    rows = [reading(at(12, m), 14, seven=22, sid=f"s-{m}") for m in (10, 30, 20)]
+    out = admission.bands(rows, NOW, rules.admission({}), tz=UTC)
+    assert sorted(out["sessions"]) == ["s-20", "s-30"]
+
+
+def test_band_json_of_one_login_names_the_writer_s_session():
+    env = dict(os.environ)
+    row = reading(at(12, 33), 14, seven=22)
+    admission.record(SID, json.dumps({"kind": "reading", "rateLimits": row["rateLimits"]}),
+                     env, at(12, 33))
+    b = json.loads((config.state_dir(env) / "admission" / "band.json").read_text())
+    assert "accounts" not in b
+    assert b["sessions"] == {SID: admission.account(row["rateLimits"])}
+    assert admission.session_band(b, SID) is b         # the top level, as before
 
 
 # ---- L14 (review 3 N3): the week's figure is gated by its own reading's time

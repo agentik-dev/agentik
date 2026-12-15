@@ -1635,12 +1635,22 @@ def band(rows, now: datetime, settings: dict, tz=None, key=None, mode=None) -> d
                      rows, now, settings, tz, key)
 
 
+def _session_map(of: dict, keys) -> dict:
+    """band.json's `sessions` {sid: key}: the MAX_SESSIONS newest sessions whose login is
+    among `keys`, by their newest keyed reading."""
+    sids = sorted((s for s in of if of[s][1] in keys), key=lambda s: of[s][0],
+                  reverse=True)[:MAX_SESSIONS]
+    return {s: of[s][1] for s in sorted(sids)}
+
+
 def bands(rows, now: datetime, settings: dict, tz=None) -> dict:
     """band.json's object (packet S35 ruling 4): `band()` over every line, as before; with
     two or more account keys among the keyed readings (packet S51: not only the sessions'
     newest), or any `none` one (packet S42), also `accounts` {key: `band()`
-    over its lines} for the MAX_ACCOUNTS newest and `sessions` {sid: key} for the
-    MAX_SESSIONS newest of those, and the top level is the current login's entry."""
+    over its lines} for the MAX_ACCOUNTS newest, and the top level is the current login's
+    entry. Every band carries `sessions` {sid: key} for the MAX_SESSIONS newest sessions of
+    those logins (row hb1 L16: the single-login band too, so the status line fills only a
+    session the map names); a session with no keyed reading is in no map."""
     if isinstance(settings.get("mix"), dict) and "mix_rows" not in settings:
         settings = {**settings, "mix_rows": rows}          # spend on every login (S53 F4)
     own, of = _keyed(rows)
@@ -1655,17 +1665,15 @@ def bands(rows, now: datetime, settings: dict, tz=None) -> dict:
         # beside a keyed login its lines never make the top level's figure or read_at
         alone = {s for r in rows if r.get("kind") == "reading" and (s := _sid(r)) is not None
                  and s not in of} if newest else set()
-        return band([r for r in rows if _sid(r) not in alone] if alone else rows,
-                    now, settings, tz)
+        one = band([r for r in rows if _sid(r) not in alone] if alone else rows,
+                   now, settings, tz)
+        return {**one, "sessions": _session_map(of, newest)}
     current = _current(of)
     keep = sorted(newest, key=lambda k: (k == current, newest[k]), reverse=True)[:MAX_ACCOUNTS]
     split = _split(rows, own, of)
     accounts = {k: band(split.get(k, []), now, settings, tz, key=k, mode=modes[k])
                 for k in sorted(keep)}
-    sids = sorted((s for s in of if of[s][1] in accounts), key=lambda s: of[s][0],
-                  reverse=True)[:MAX_SESSIONS]
-    return {**accounts[current], "accounts": accounts,
-            "sessions": {s: of[s][1] for s in sorted(sids)}}
+    return {**accounts[current], "accounts": accounts, "sessions": _session_map(of, accounts)}
 
 
 def session_band(b, sid):

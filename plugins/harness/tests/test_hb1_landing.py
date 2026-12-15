@@ -336,6 +336,28 @@ class FillTieTest(_Band, HarnessBase):
         self.assertIn("(5h 14% · wk 30%, 3h00m)", self.bare(five=(14, FIVE_RESET)))
         self.assertIn("(5h 40% · wk 30%, 3h00m)", self.bare())
 
+    # Landing L16 (it completes L12): the writer maps its sessions in a single-login band too.
+    # The band below is the shape the session's writer builds for one login: its entry at the
+    # top level, no `accounts`, and `sessions` {sid: the login's key}.
+
+    def test_l16_a_session_a_single_login_band_names_is_filled(self):
+        self.write_band(dict(self.band_entry(P=40.0, P7=30.0),
+                             sessions={SID: "2026-12-11T05:00Z"}))
+        self.assertIn("(5h 40% · wk 30%, 3h00m)", self.bare())
+        self.assertIn("(5h 14% · wk 30%, 3h00m)", self.bare(five=(14, FIVE_RESET)))
+
+    def test_l16_a_session_a_single_login_band_does_not_name_is_not_filled(self):
+        self.write_band(dict(self.band_entry(P=40.0, P7=30.0),
+                             sessions={"cc-other": "2026-12-11T05:00Z"}))
+        self.assertNotIn("5h", self.bare().rsplit("band", 1)[1])
+        self.assertNotIn("wk", self.bare(five=(14, FIVE_RESET)).rsplit("band", 1)[1])
+
+    def test_l16_a_map_value_that_is_no_key_ties_nothing(self):
+        for value in (None, 7, "", ["2026-12-11T05:00Z"]):
+            with self.subTest(value=value):
+                self.write_band(dict(self.band_entry(P=40.0, P7=30.0), sessions={SID: value}))
+                self.assertNotIn("wk", self.bare().rsplit("band", 1)[1])
+
 
 class ClockTest(_Band, HarnessBase):
     """Landing L13 (review 3 N2): a band entry stamped later than the reader's own clock is
