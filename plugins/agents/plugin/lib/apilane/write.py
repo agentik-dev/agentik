@@ -42,6 +42,7 @@ MAKE_NAMES = ("Makefile", "makefile", "GNUmakefile")
 GLOB = frozenset("*?[")
 TIMEOUT_SEC = 120
 LOCK_RETRY_SEC = 30      # al21b R10: a writing git call waits this long on git's held lock
+ADD_TRIES = 3            # ag3: a held branch's `worktree add` refused leaving no folder, at most
 LOCK_WORDS = (b"index.lock", b".lock': File exists", b"Unable to create", b"cannot lock ref")
 # `update-ref <ref> <new> <old>` refused since the ref is gone or moved, said with the lock's words
 MOVED_WORDS = (b"but expected", b"unable to resolve reference", b"reference is missing")
@@ -370,8 +371,14 @@ def make(w, check_dirs=None, home=None, lock=None, held=False):
     """The worktree step, at the shard's start (B6, al20 R5): None when made, else its reason.
     `held`: the branch `hold` made is checked out; else it is made here, from `from`."""
     where = [w["branch"]] if held else ["-b", w["branch"], w["from"]]
-    with _held(lock):
-        rc, _out, err = git(w["repo"], "worktree", "add", w["worktree"], *where)
+    for _try in range(ADD_TRIES if held else 1):
+        with _held(lock):
+            rc, _out, err = git(w["repo"], "worktree", "add", w["worktree"], *where)
+        # ag3: a helper's `worktree remove`, which no lock of the lane holds, deletes an emptied
+        # `.git/worktrees` under this add; a refusal that left no folder is tried again. Unheld,
+        # `-b` may have made the branch, and a second try would only say so.
+        if rc == 0 or os.path.lexists(w["worktree"]):
+            break
     if rc != 0:
         return "worktree:" + (_fatal(err) or "git exit %d" % rc)
     try:   # a worktree's .git is a file; a linked one the wall holds by its end (aw1's R2)

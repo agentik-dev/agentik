@@ -497,6 +497,47 @@ class GitTest(Checks):
         self.assertEqual((res.shards[1].state, ws[1]["verify"]["proof"]), ("ok", "verified"))
         self.assertEqual(res.rc, 1)
 
+    # ag3: a helper's `worktree remove` empties `.git/worktrees` and git deletes that folder; a
+    # lane's `worktree add` for another shard between git making it and making the shard's own
+    # folder in it is refused and leaves nothing (check 7840's red, 1 run in 240). Forced here:
+    # shard 2's add gets the refusal git gave in that race, `refusals` times.
+    RACE = ("Preparing worktree (checking out 'c1-02')\nfatal: could not create directory of "
+            "'.git/worktrees/c1-02': Invalid argument\n")
+
+    def raced(self, refusals):
+        real, refused = W.git, []
+
+        def git(path, *args, **k):
+            if args[:2] == ("worktree", "add") and os.path.basename(args[2]) == "c1-02" and (
+                    len(refused) < refusals):
+                refused.append(args)
+                return 128, b"", self.RACE
+            return real(path, *args, **k)
+
+        def writes(tree, n, k):
+            put(tree, "f%d.txt" % n)
+            if n == 1:
+                self.git("worktree", "remove", "--force", tree)
+        with mock.patch.object(W, "git", git):
+            res = self.fan(self.cjob({"commands": [["true"]]}, shards=2), writes=writes)
+        return res, self.writes_of(res), refused
+
+    def test_a_sibling_removal_racing_a_helpers_worktree_add_never_skips_it(self):
+        res, ws, refused = self.raced(1)
+        self.assertEqual(len(refused), 1)
+        self.assertEqual((res.shards[0].state, ws[0]["commit"]), ("failed", "refused:git"), ws[0])
+        self.assertEqual((res.shards[1].state, ws[1]["verify"]["proof"]), ("ok", "verified"),
+                         ws[1])
+        self.assertEqual(res.rc, 1)
+
+    def test_an_add_refused_at_every_try_is_still_the_shards_reason(self):
+        res, ws, refused = self.raced(99)
+        self.assertEqual(len(refused), W.ADD_TRIES)
+        self.assertEqual((res.shards[1].state, res.shards[1].reason),
+                         ("skipped", "worktree"))
+        self.assertEqual(ws[1]["error"], "worktree:fatal: could not create directory of "
+                                         "'.git/worktrees/c1-02': Invalid argument", ws[1])
+
 
 # -- 12: what does not move -----------------------------------------------------------------------
 

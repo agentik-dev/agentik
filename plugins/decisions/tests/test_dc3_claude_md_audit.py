@@ -37,7 +37,8 @@ PAGE = os.path.join(PLUGIN, "skills", "audit-claude-md", "SKILL.md")
 # c7 r1 B1 and N6: `--json`, the findings on its `output` page, the draft from `proposed`
 # e4 R2: step 6 writes the edit-gates list first for a file no list names
 # e4 r1: the folder first, the list at the repo's top level, the never line narrowed
-PAGE_SHA = "96a6b6a78ff444d62e6e12192af512b519a932d1019a73ae5be9a2b43201badb"
+# eg5 R9 (a): step 6 reads the list preview's last line whole; a hand file goes to the owner
+PAGE_SHA = "1e1109d357f8d6b1465b88e9742591a438f7a6a47de1472338819df38a7a5dcc"
 NAMES = ("rule", "twice", "stale", "one act", "in the repo", "for people", "import", "keeps")
 DRAFTED = re.compile(r"(?m)^render: as drafted in (\S+), (\S+) would load ([\d,]+) B, comments "
                      r"aside and imports included; the ceiling for a repo's file is 3,072 B$")

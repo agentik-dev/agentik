@@ -1,7 +1,9 @@
 """`cx2-stop-handover`: Stop predicates, at-most-once latch, /swarm wave guard, stale wakeups, thin guards."""
 
+import io
 import json
 import os
+import subprocess
 from unittest import mock
 
 from agentik_harness import hooks
@@ -78,10 +80,12 @@ class HookHandoverBase(HarnessBase):
             self.assertEqual(handle_hook_event("PostToolUse", post, host="agy"), {})
         return pre
 
-    def pre_invocation(self, cid=CID, tpath=None):
+    def pre_invocation(self, cid=CID, tpath=None, invocation=None):
         p = {"conversationId": cid, "cwd": self.repo}
         if tpath:
             p["transcriptPath"] = tpath
+        if invocation is not None:
+            p["invocationNum"] = invocation
         return handle_hook_event("PreInvocation", p, host="agy")
 
     def write_config(self, text):
@@ -557,8 +561,210 @@ class StaleWakeupTest(HookHandoverBase):
         self.write(path, "".join(json.dumps(r) + "\n" for r in records))
         return path
 
+    def live_successor(self, cid=SUCC):
+        """The successor's own meter, recording a client process that exists (this test's)."""
+        return patch_meter(cid, {"agy_pid": os.getpid()})
+
+    @staticmethod
+    def dead_pid():
+        child = subprocess.Popen(["/usr/bin/true"])
+        child.wait()
+        return child.pid
+
+    def handed_over(self):
+        self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+
+    def wakeup(self, step=5, stamp="2026-12-12T00:00:00Z"):
+        return self.transcript([
+            {"step_index": step - 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "input_tokens": 10},
+            {"step_index": step, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
+             "created_at": stamp, "content": "[scheduled] resume Next act"},
+        ])
+
+    def test_owner_turn_after_handover_runs_its_tool_rounds(self):
+        # hv1 R1, R3 (a): the records as the host writes them; the hook's own injected step
+        # (SYSTEM_MESSAGE from SYSTEM_SDK) and the tool's result follow the owner's prompt.
+        self.handed_over()
+        self.live_successor()
+        records = [
+            {"step_index": 20, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE",
+             "created_at": "2026-12-12T00:00:00Z", "content": "one more question about the build"},
+        ]
+        resp = self.pre_invocation(tpath=self.transcript(records), invocation=0)
+        self.assertNotIn("terminationBehavior", resp)
+        self.assertIn("already handed over to `%s`" % SUCC,
+                      resp["injectSteps"][0]["systemMessage"]["systemMessage"])
+        records += [
+            {"step_index": 21, "type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "status": "DONE",
+             "created_at": "2026-12-12T00:00:01Z"},
+            {"step_index": 22, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+             "created_at": "2026-12-12T00:00:02Z", "input_tokens": 10, "output_tokens": 5,
+             "tool_calls": [{"name": "view_file", "args": {"path": "notes.md"}}]},
+            {"step_index": 23, "type": "GENERIC", "source": "MODEL", "status": "DONE",
+             "created_at": "2026-12-12T00:00:03Z", "content": "notes.md: three lines"},
+        ]
+        tpath = self.transcript(records)
+        for invocation in (1, 2):
+            resp = self.pre_invocation(tpath=tpath, invocation=invocation)
+            self.assertNotIn("terminationBehavior", resp, invocation)
+            self.assertIn("already handed over to `%s`" % SUCC,
+                          resp["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertFalse(read_meter(CID).get("stale_wakeup_steps"))
+
+    def test_system_wakeup_at_invocation_zero_terminates_once(self):
+        # hv1 R3 (b): a wakeup starts its own turn, at invocation 0.
+        self.handed_over()
+        self.live_successor()
+        tpath = self.wakeup()
+        resp = self.pre_invocation(tpath=tpath, invocation=0)
+        self.assertEqual(resp["terminationBehavior"], "terminate")
+        self.assertIn("stale scheduled or system wakeup",
+                      resp["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertNotIn("terminationBehavior", self.pre_invocation(tpath=tpath, invocation=0))
+
+    def assert_wakeup_terminated_at_first_invocation_only(self, step, label):
+        """One wakeup record: invocation 1 passes; invocation 0 terminates once; no field terminates."""
+        tpath = self.wakeup(step=step, stamp="2026-12-12T00:%02d:00Z" % (step % 60))
+        resp = self.pre_invocation(tpath=tpath, invocation=1)
+        self.assertNotIn("terminationBehavior", resp, label)
+        self.assertIn("already handed over to `%s`" % SUCC,
+                      resp["injectSteps"][0]["systemMessage"]["systemMessage"], label)
+        resp = self.pre_invocation(tpath=tpath, invocation=0)
+        self.assertEqual(resp.get("terminationBehavior"), "terminate", label)
+        self.assertIn("handed over to `%s`; Agentik terminated a stale" % SUCC,
+                      resp["injectSteps"][0]["systemMessage"]["systemMessage"], label)
+        self.assertNotIn("terminationBehavior", self.pre_invocation(tpath=tpath, invocation=0), label)
+        tpath = self.wakeup(step=step + 1, stamp="2026-12-12T00:%02d:01Z" % (step % 60))
+        self.assertEqual(self.pre_invocation(tpath=tpath).get("terminationBehavior"), "terminate", label)
+
+    def test_wakeup_with_successor_never_recorded_is_terminated(self):
+        # hv1 R5 (split from build 1's R3 (c) test): no meter, or a meter with no usable process
+        # id (R6), is followed: the wakeup would make two conversations write the same work.
+        self.handed_over()
+        cases = [
+            ("absent", None),
+            ("unattached", {"workspace": self.repo}),
+            ("no pid", {"agy_pid": None}),
+            ("bad pid", {"agy_pid": "x"}),
+            ("zero", {"agy_pid": 0}),
+            ("negative", {"agy_pid": -5}),
+        ] +[(label, {"agy_pid": pid}) for label, pid in self.unusable_pids()]
+        for n, (label, succ_meter) in enumerate(cases):
+            with self.subTest(successor=label):
+                if succ_meter is None:
+                    meter = os.path.join(session_dir(SUCC), "meter.json")
+                    if os.path.exists(meter):
+                        os.unlink(meter)
+                    self.assertFalse(read_meter(SUCC))
+                else:
+                    patch_meter(SUCC, succ_meter)
+                self.assert_wakeup_terminated_at_first_invocation_only(10 + 2 * n, label)
+
+    def test_wakeup_with_successor_process_gone_is_not_terminated(self):
+        # hv1 R5 (split from build 1's R3 (c) test): only a recorded process that is gone is
+        # not followed; the notice is kept.
+        self.handed_over()
+        for n, (label, pid) in enumerate((("dead", self.dead_pid()), ("no such pid", 2 ** 31 - 1))):
+            with self.subTest(successor=label):
+                patch_meter(SUCC, {"agy_pid": pid})
+                tpath = self.wakeup(step=30 + n, stamp="2026-12-12T00:00:%02dZ" % n)
+                for invocation in (1, 0, None):
+                    resp = self.pre_invocation(tpath=tpath, invocation=invocation)
+                    self.assertNotIn("terminationBehavior", resp)
+                    self.assertIn("already handed over to `%s`" % SUCC,
+                                  resp["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertFalse(read_meter(CID).get("stale_wakeup_steps"))
+        # The same wakeup is followed once the successor is alive, at its first invocation only.
+        self.live_successor()
+        self.assert_wakeup_terminated_at_first_invocation_only(40, "live")
+
+    def assert_signal_error_reads_as_gone(self, error, step):
+        """A valid recorded process id whose signal call raises `error`: the wakeup at
+        invocation 0 is not terminated, and the notice is kept."""
+        self.handed_over()
+        pid = 4242
+        patch_meter(SUCC, {"agy_pid": pid})
+        real_kill = os.kill
+
+        def kill(target, sig):
+            if target == pid:
+                raise error(1, "mocked")
+            return real_kill(target, sig)
+
+        tpath = self.wakeup(step=step, stamp="2026-12-12T03:00:%02dZ" % (step % 60))
+        with mock.patch.object(hooks.os, "kill", side_effect=kill) as signal:
+            resp = self.pre_invocation(tpath=tpath, invocation=0)
+        self.assertIn(mock.call(pid, 0), signal.call_args_list)
+        self.assertNotIn("terminationBehavior", resp)
+        self.assertIn("already handed over to `%s`" % SUCC,
+                      resp["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertFalse(read_meter(CID).get("stale_wakeup_steps"))
+
+    def test_wakeup_with_successor_process_not_signallable_is_not_terminated(self):
+        # hv1 R8: a successor runs under the caller's own user, so a refused signal means the
+        # recorded id now belongs to another user's process: the successor is gone.
+        self.assert_signal_error_reads_as_gone(PermissionError, 70)
+
+    def test_wakeup_with_successor_process_lookup_error_is_not_terminated(self):
+        # hv1 R8: the signal call's other error, beside `PermissionError`.
+        self.assert_signal_error_reads_as_gone(ProcessLookupError, 72)
+
+    @staticmethod
+    def unusable_pids():
+        """Recorded values outside `type(pid) is int and 1 < pid < 2**31` (review 1, F1 then F2,
+        then `True` and process 1, which always exists and is never a client's)."""
+        live = os.getpid()
+        return (
+            ("2**31", 2 ** 31), ("2**63", 2 ** 63), ("1e300", 1e300), ("Infinity", float("inf")),
+            ("str live", str(live)), ("1.5", 1.5), ("live+0.9", live + 0.9),
+            ("True", True), ("1", 1),
+        )
+
+    def hook_cli(self, tpath, invocation=0):
+        payload = {"conversationId": CID, "cwd": self.repo, "transcriptPath": tpath,
+                   "invocationNum": invocation}
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+            return self.run_cli("hook", "--host", "agy", "PreInvocation")
+
+    def test_unusable_pid_never_raises_and_is_never_signalled(self):
+        # hv1 R6: such a value reads as never recorded; the hook exits 0 with the notice.
+        self.handed_over()
+        real_kill = os.kill
+        for n, (label, pid) in enumerate(self.unusable_pids()):
+            with self.subTest(pid=label):
+                patch_meter(SUCC, {"agy_pid": pid})
+                tpath = self.wakeup(step=60 + n, stamp="2026-12-12T02:00:%02dZ" % n)
+                with mock.patch.object(hooks.os, "kill", side_effect=real_kill) as kill:
+                    rc, out, _ = self.hook_cli(tpath)
+                self.assertEqual(rc, 0)
+                self.assertEqual(kill.call_args_list, [])
+                msg = json.loads(out)["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("handed over to `%s`" % SUCC, msg)
+
+    def test_payload_without_invocation_keeps_todays_behaviour(self):
+        # hv1 R1, R3 (d): an older host sends no invocationNum; any system record newest after
+        # the handover terminates, as before.
+        self.handed_over()
+        self.live_successor()
+        tpath = self.transcript([
+            {"step_index": 20, "type": "USER_INPUT", "source": "USER_EXPLICIT",
+             "created_at": "2026-12-12T00:00:00Z", "content": "one more question"},
+            {"step_index": 21, "type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK",
+             "created_at": "2026-12-12T00:00:01Z"},
+            {"step_index": 23, "type": "GENERIC", "source": "MODEL",
+             "created_at": "2026-12-12T00:00:03Z", "content": "tool output"},
+        ])
+        self.assertEqual(self.pre_invocation(tpath=tpath).get("terminationBehavior"), "terminate")
+        self.assertNotIn("terminationBehavior", self.pre_invocation(tpath=tpath))
+        # A value that is not a whole number reads as no field.
+        for n, bad in enumerate(("1", True, 1.0)):
+            tpath = self.wakeup(step=50 + n, stamp="2026-12-12T01:00:%02dZ" % n)
+            self.assertEqual(self.pre_invocation(tpath=tpath, invocation=bad).get("terminationBehavior"),
+                             "terminate", repr(bad))
+
     def test_system_wakeup_after_handover_terminates_once(self):
         self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        self.live_successor()
         tpath = self.transcript([
             {"step_index": 4, "type": "PLANNER_RESPONSE", "source": "MODEL", "input_tokens": 10},
             {"step_index": 5, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
@@ -574,6 +780,7 @@ class StaleWakeupTest(HookHandoverBase):
 
     def test_wakeups_without_step_index_are_keyed_by_time(self):
         self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        self.live_successor()
         for stamp in ("2026-12-12T00:00:00Z", "2026-12-12T01:00:00Z"):
             tpath = self.transcript([{"type": "SYSTEM_MESSAGE", "source": "SYSTEM",
                                       "created_at": stamp, "content": "[scheduled] go"}])
@@ -582,6 +789,7 @@ class StaleWakeupTest(HookHandoverBase):
 
     def test_task_notification_quoting_board_text_is_still_stale(self):
         self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        self.live_successor()
         tpath = self.transcript([
             {"step_index": 11, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
              "created_at": "2026-12-12T00:00:00Z", "content": task_note_quoting_board()},
@@ -599,6 +807,7 @@ class StaleWakeupTest(HookHandoverBase):
 
     def test_board_wakeups_are_never_terminated(self):
         self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        self.live_successor()
         tpath = self.transcript([
             {"step_index": 9, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
              "created_at": "2026-12-12T00:00:00Z", "content": board_note(40)},
@@ -607,6 +816,7 @@ class StaleWakeupTest(HookHandoverBase):
 
     def test_owner_prompt_after_handover_is_kept_with_banner(self):
         self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        self.live_successor()
         tpath = self.transcript([
             {"step_index": 7, "type": "USER_INPUT", "source": "USER",
              "created_at": "2026-12-12T00:00:00Z", "content": "one more thing"},
@@ -620,6 +830,7 @@ class StaleWakeupTest(HookHandoverBase):
 
     def test_system_message_older_than_handover_is_not_stale(self):
         self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        self.live_successor()
         tpath = self.transcript([
             {"step_index": 2, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
              "created_at": "2026-01-01T00:00:00Z", "content": "old"},
