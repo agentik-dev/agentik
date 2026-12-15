@@ -222,10 +222,11 @@ RESOLVES["respeak"] = ('n=0; while [ $n -lt 2 ] && read -r v _; do n=$((n + 1));
 # test holds each to its Makefile). Where the environment sets it, non-empty, the preflight runs
 # that interpreter once in place of the expression's (a bare name found on PATH, a relative path
 # under the component), and no pin applies. Commons' lint and hygiene run its scripts by their
-# `#!/usr/bin/env python3`, so its python3 on PATH is still run. Session's `PYTHON ?=` is not
-# here: its test runs ./.venv/bin/python by path, which its row checks.
+# `#!/usr/bin/env python3`, so its python3 on PATH is still run. Session's `PYTHON ?=` runs its
+# plugin-version-check and descriptions (its test runs ./.venv/bin/python by path, which its row
+# checks), so a caller's PYTHON is run for it too (hq R15).
 CALLER = dict.fromkeys(("site", "spec", "consult", "decisions", "harness", "observer"), "PY")
-CALLER.update(commons="PYTHON", respeak="PYTHON")
+CALLER.update(commons="PYTHON", respeak="PYTHON", session="PYTHON")
 RESOLVE_FIX = ("fix: pyenv install the version its .python-version names (or make -C %s venv), "
                "or put a working python3 on the gate's PATH")
 

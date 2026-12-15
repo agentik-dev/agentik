@@ -79,9 +79,10 @@ class TableTest(unittest.TestCase):
 
     def test_the_caller_table_holds_every_makefile_that_takes_a_callers_interpreter(self):
         """R13: a Makefile that takes PY or PYTHON from the caller's environment (`ifndef PY`,
-        `PYTHON ?=`, `ifeq ($(origin PYTHON),undefined)`) is in CALLER with that name. Session's
-        `PYTHON ?=` aside: its test runs ./.venv/bin/python by path, which its row checks; and
-        commons' lint runs its scripts by `#!/usr/bin/env python3`, so keeps python3 on PATH."""
+        `PYTHON ?=`, `ifeq ($(origin PYTHON),undefined)`) is in CALLER with that name. Session
+        too (R15): its test runs ./.venv/bin/python by path, which its row checks, and its
+        plugin-version-check and descriptions run $(PYTHON); commons' lint runs its scripts by
+        `#!/usr/bin/env python3`, so keeps python3 on PATH."""
         top = AFFECTED.parent.parent
         guards = {"PY": (r"ifndef PY$", r"PY \?= "),
                   "PYTHON": (r"ifndef PYTHON$", r"PYTHON \?= ",
@@ -92,10 +93,11 @@ class TableTest(unittest.TestCase):
             for var, words in guards.items():
                 if any(re.search("^" + w, text, re.M) for w in words):
                     found[name] = var
-        self.assertEqual(found.pop("session"), "PYTHON")
-        self.assertIn("./.venv/bin/python -m pytest",
-                      (top / "plugins/session/Makefile").read_text())
-        self.assertEqual(len(found), 8, found)
+        self.assertEqual(found["session"], "PYTHON")
+        session = (top / "plugins/session/Makefile").read_text()
+        self.assertIn("./.venv/bin/python -m pytest", session)
+        self.assertIn("\t$(PYTHON) scripts/plugin-version-check", session)
+        self.assertEqual(len(found), 9, found)
         self.assertEqual(SCRIPT.CALLER, found)
         self.assertIn("#!/usr/bin/env python3",
                       (top / "packages/commons/scripts/readme-top").read_text().splitlines()[0])
@@ -386,6 +388,33 @@ class FunctionTest(Base):
         self.assertIn("PY=python9", faults[0])
         self.assertIn("not found", faults[0])
         self.assertIn("not installed", " ".join(self.faults("site", environ={"PY": ""})))
+
+    # R15 (review 3's B1): session's `PYTHON ?=` runs its plugin-version-check and descriptions
+
+    def test_session_runs_a_callers_python_and_one_that_does_not_run_is_a_fault(self):
+        """The review's probes 14 and 19: session's venvs sound; a caller's PYTHON that exits 127
+        or names no file is one fault that names it; a running one, and none, are no fault, and
+        with none a python3 on PATH that exits 127 is still none (R12)."""
+        ses = self.root / "plugins/session"
+        for n in ("python", "python3"):
+            _exe(ses / ".venv/bin" / n, PY3)
+            _exe(ses / ".venv-floor/bin" / n, PY3)
+        gone = _exe(self.tmp / "x/gone-python3", GONE)
+        good = _exe(self.tmp / "good/python3", PY3)
+        for value in (str(gone), str(self.tmp / "x/missing-python3")):
+            faults = self.faults("session", environ={"PYTHON": value})
+            self.assertEqual(len(faults), 1, faults)
+            self.assertIn("preflight: session ", faults[0])
+            self.assertIn("PYTHON=%s" % value, faults[0])
+            self.assertIn("fix: unset PYTHON", faults[0])
+        self.assertIn("session runs PYTHON=%s, which exits 127" % gone,
+                      self.faults("session", environ={"PYTHON": str(gone)})[0])
+        self.assertEqual(self.faults("session", environ={"PYTHON": str(good)}), [])
+        self.assertEqual(self.faults("session"), [])
+        self.assertEqual(self.faults("session", environ={"PY": str(gone)}), [])
+        _exe(self.bin / "python3", GONE)
+        self.assertEqual(self.faults("session"), [])
+        self.assertEqual(self.faults("session", environ={"PYTHON": str(good)}), [])
 
     def test_site_and_respeak_pinned_interpreters_that_do_not_run_are_faults(self):
         """Probe 05: the pinned pyenv python3 is there, executable, and exits 127."""
