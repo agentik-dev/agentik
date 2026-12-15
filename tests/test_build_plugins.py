@@ -63,6 +63,11 @@ class Fixture(unittest.TestCase):
         git(root, "add", ".")
         git(root, "commit", "-q", "-m", "fixture")
 
+    def commit_bundle(self, message="the bundle"):
+        """Commit what _vendor/ holds on disk, its removals and modes included."""
+        git(self.root, "add", "-A", "-f", "--", VENDOR)
+        git(self.root, "commit", "-q", "-m", message)
+
     def run_it(self, *args, root=None):
         return subprocess.run([sys.executable, str(SCRIPT)] + list(args), cwd=str(root or self.root),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -114,26 +119,32 @@ class BuildAndCheckTest(Fixture):
 
     def test_an_edit_of_a_bundle_member_is_red_and_named(self):
         self.run_it()
+        self.commit_bundle()   # R5: --check judges HEAD's tree
         (self.root / VENDOR / "k" / "mod.py").write_text("X = 2\n")
+        self.commit_bundle("an edit of a member")
         r = self.run_it("--check")
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout.splitlines(), ["p: differs %s/k/mod.py" % VENDOR])
 
     def test_an_edit_of_a_source_without_a_rebuild_is_red(self):
         self.run_it()
+        self.commit_bundle()   # R5: --check judges HEAD's tree
         (self.root / "packages/k/k/sub/deep.py").write_text("Y = 3\n")
         r = self.run_it("--check")
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout.splitlines(), ["p: differs %s/MANIFEST.sha256" % VENDOR,
                                                  "p: differs %s/k/sub/deep.py" % VENDOR])
         self.run_it()
+        self.commit_bundle("the rebuild")
         self.assertEqual(self.run_it("--check").returncode, 0)
 
     def test_an_extra_file_a_lost_file_and_an_executable_bit_are_each_red(self):
         self.run_it()
+        self.commit_bundle()   # R5: --check judges HEAD's tree
         (self.root / VENDOR / "k" / "stray.py").write_text("")
         (self.root / VENDOR / "k" / "__init__.py").unlink()
         os.chmod(self.root / VENDOR / "k" / "mod.py", 0o755)
+        self.commit_bundle("a stray, a loss and a bit")
         r = self.run_it("--check")
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout.splitlines(), ["p: missing %s/k/__init__.py" % VENDOR,
@@ -144,6 +155,7 @@ class BuildAndCheckTest(Fixture):
         (self.root / "packages/k/k/__pycache__").mkdir()
         (self.root / "packages/k/k/__pycache__/mod.cpython-39.pyc").write_bytes(b"\0")
         self.run_it()
+        self.commit_bundle()   # R5: --check judges HEAD's tree
         (self.root / VENDOR / "k" / "__pycache__").mkdir()
         self.assertEqual(self.run_it("--check").returncode, 0)
 
@@ -151,6 +163,7 @@ class BuildAndCheckTest(Fixture):
         # Review 1's B3, first reproduction: a file the source does not hold, committed with -f
         # under _vendor/**/__pycache__/, and a bytecode file beside it; each is named `extra`.
         self.run_it()
+        self.commit_bundle()   # R5: --check judges HEAD's tree
         cache = self.root / VENDOR / "k" / "__pycache__"
         cache.mkdir()
         (cache / "shadow.py").write_text("S = 1\n")
@@ -168,6 +181,7 @@ class BuildAndCheckTest(Fixture):
         # B3, second reproduction: a build from nothing leaves no such file, so a build in place
         # leaves none either, and the check is then green.
         self.run_it()
+        self.commit_bundle()   # R5: --check judges HEAD's tree
         cache = self.root / VENDOR / "k" / "__pycache__"
         cache.mkdir()
         (cache / "shadow.py").write_text("S = 1\n")
@@ -175,6 +189,7 @@ class BuildAndCheckTest(Fixture):
         git(self.root, "commit", "-q", "-m", "a file the source does not hold")
         self.assertEqual(self.run_it().returncode, 0)
         self.assertFalse(cache.exists())
+        self.commit_bundle("the rebuild")
         self.assertEqual(self.run_it("--check").returncode, 0)
 
     def gitlink(self, rel, files):
@@ -196,6 +211,7 @@ class BuildAndCheckTest(Fixture):
         # Review 2's B2, A1 and A2: a tracked link to a folder, named __pycache__, has no tracked
         # path below it, and is still no file the source holds (R23).
         self.run_it()
+        self.commit_bundle()   # R5: --check judges HEAD's tree
         os.symlink("sub", str(self.root / VENDOR / "k" / "__pycache__"))   # a folder the build holds
         git(self.root, "add", "-f", VENDOR + "/k/__pycache__")
         git(self.root, "commit", "-q", "-m", "a link named __pycache__")
@@ -204,7 +220,7 @@ class BuildAndCheckTest(Fixture):
         self.assertEqual(r.stdout.splitlines(), ["p: extra " + VENDOR + "/k/__pycache__"])
         self.assertEqual(self.run_it().returncode, 0)
         self.assertFalse(os.path.lexists(str(self.root / VENDOR / "k" / "__pycache__")))
-        # R37: the link is still tracked, so the check stays red until the drop is committed.
+        # R37, R5: HEAD still holds the link, so the check stays red until the drop is committed.
         r = self.run_it("--check")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual(r.stdout.splitlines(), ["p: extra " + VENDOR + "/k/__pycache__"])
@@ -215,6 +231,7 @@ class BuildAndCheckTest(Fixture):
     def test_a_tracked_gitlink_named_like_a_bytecode_folder_is_extra(self):
         # Review 2's B2, C1.
         self.run_it()
+        self.commit_bundle()   # R5: --check judges HEAD's tree
         self.gitlink(VENDOR + "/k/__pycache__", {"x.py": "X = 1\n"})
         r = self.run_it("--check")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -224,7 +241,9 @@ class BuildAndCheckTest(Fixture):
         # R23: a gitlink is extra whatever its name, even where its files are the build's bytes;
         # it is never walked into, so the files the build puts below it are missing from the tree.
         self.run_it()
+        self.commit_bundle()   # R5: --check judges HEAD's tree
         shutil.rmtree(str(self.root / VENDOR / "k" / "sub"))
+        git(self.root, "rm", "-r", "-q", "--cached", VENDOR + "/k/sub")
         self.gitlink(VENDOR + "/k/sub", {"deep.py": "Y = 2\n"})
         r = self.run_it("--check")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -334,6 +353,7 @@ class BuildAndCheckTest(Fixture):
 
     def test_a_dropped_row_removes_the_bundle_and_check_finds_one_left(self):
         self.run_it()
+        self.commit_bundle()   # R5: --check judges HEAD's tree
         (self.root / "bundles.tsv").write_text("# plugin\tmember\tsource\n")
         r = self.run_it("--check")
         self.assertEqual(r.stdout.splitlines(), ["p: extra " + VENDOR])
