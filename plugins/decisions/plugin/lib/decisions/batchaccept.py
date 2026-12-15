@@ -248,11 +248,41 @@ def _again(resolved, date, previewed):
 
 
 def _write(planned, source, date, err):
-    raise Refusal("accept: the batch form writes nothing yet")
+    """R5: every ledger's texts made before the first write; then each ledger written as
+    `accept` writes one, all its texts or none, and its drafts removed. A failure after a
+    first ledger names those written and those not. [(path, batch, staged, warnings)]."""
+    made = []
+    for target, path, batch in planned:
+        warnings = format2.preference_warnings(path, format2._batch_adrs(batch), VERB)
+        texts, staged = format2.accepted_texts(path, batch, source, date)
+        made.append((target, path, batch, texts, staged, warnings))
+    written = []
+    for k, (target, path, batch, texts, staged, warnings) in enumerate(made):
+        try:
+            commit_texts(texts)
+        except (Refusal, OSError) as exc:
+            said = str(exc)
+            said = said[len(VERB) + 2:] if said.startswith(VERB + ": ") else said
+            if not written:
+                raise Refusal("accept: %s: %s; nothing written" % (target.ledger, said))
+            raise Refusal("accept: wrote %s; not written: %s (%s: %s)" % (
+                ", ".join(t.ledger for t, _p, _b, _s, _w in written),
+                ", ".join(found[0].ledger for found in made[k:]), target.ledger, said))
+        for _number, draft, _text, _parsed in batch.items:
+            format2._unlink(draft, VERB, err)
+        written.append((target, path, batch, staged, warnings))
+    return written
 
 
 def _written(written, out, err):
-    pass
+    """Each ledger's lines as `accept` prints them: the files written, the ADRs recorded,
+    its warnings and the gate lists that hold its files."""
+    from .render import gate_said
+    for _target, path, batch, staged, warnings in written:
+        format2._said(out, VERB, path, staged)
+        format2.recorded(out, batch)
+        format2._warn(err, VERB, warnings)
+        gate_said(out, VERB, format2.list_gates(path, err, VERB, preferences=True))
 
 
 def authorizer():
