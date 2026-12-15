@@ -204,6 +204,12 @@ class BuildAndCheckTest(Fixture):
         self.assertEqual(r.stdout.splitlines(), ["p: extra " + VENDOR + "/k/__pycache__"])
         self.assertEqual(self.run_it().returncode, 0)
         self.assertFalse(os.path.lexists(str(self.root / VENDOR / "k" / "__pycache__")))
+        # R37: the link is still tracked, so the check stays red until the drop is committed.
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["p: extra " + VENDOR + "/k/__pycache__"])
+        git(self.root, "rm", "-q", "--cached", VENDOR + "/k/__pycache__")
+        git(self.root, "commit", "-q", "-m", "the build dropped the link")
         self.assertEqual(self.run_it("--check").returncode, 0)
 
     def test_a_tracked_gitlink_named_like_a_bytecode_folder_is_extra(self):
@@ -253,6 +259,39 @@ class BuildAndCheckTest(Fixture):
                 git(self.root, "rm", "-q", "--cached", VENDOR)
                 git(self.root, "add", "-f", VENDOR)
                 git(self.root, "commit", "-q", "-m", "the bundle again")
+                self.assertEqual(self.run_it("--check").returncode, 0)
+
+    def test_a_file_of_the_build_tracked_as_a_link_or_a_gitlink_is_extra_whatever_the_tree_holds(self):
+        # Review 4's N1 (R37): the commit holds a file of the build as a link or a gitlink while
+        # the working tree keeps the build's plain file there; each is red, as a fresh clone is.
+        self.run_it()
+        git(self.root, "add", "-f", VENDOR)
+        git(self.root, "commit", "-q", "-m", "the bundle")
+        self.assertEqual(self.run_it("--check").returncode, 0)
+
+        def out(*args):
+            return subprocess.run(["git", "-C", str(self.root)] + list(args), env=ENV, input="elsewhere",
+                                  stdout=subprocess.PIPE, text=True, check=True).stdout
+        head = out("rev-parse", "HEAD").strip()
+        blob = out("hash-object", "-w", "--stdin").strip()
+        for mode, sha, name in (("120000", blob, "k/mod.py"), ("160000", head, "k/mod.py"),
+                                ("120000", blob, "MANIFEST.sha256")):
+            with self.subTest(mode=mode, name=name):
+                path = VENDOR + "/" + name
+                was = out("ls-files", "-s", "--", path).split(" ")
+                self.assertEqual(was[0], "100644")
+                git(self.root, "update-index", "--cacheinfo", "%s,%s,%s" % (mode, sha, path))
+                git(self.root, "commit", "-q", "-m", "%s is mode %s" % (name, mode))
+                try:
+                    self.assertEqual(out("ls-files", "-s", "--", path).split(" ")[0], mode)
+                    self.assertTrue(os.path.isfile(str(self.root / path)))
+                    self.assertFalse(os.path.islink(str(self.root / path)))
+                    r = self.run_it("--check")
+                    self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                    self.assertEqual(r.stdout.splitlines(), ["p: extra " + path])
+                finally:
+                    git(self.root, "update-index", "--cacheinfo", "100644,%s,%s" % (was[1], path))
+                    git(self.root, "commit", "-q", "-m", "%s a file again" % name)
                 self.assertEqual(self.run_it("--check").returncode, 0)
 
     def test_the_check_writes_no_bytecode_under_an_interpreter_with_no_prefix(self):

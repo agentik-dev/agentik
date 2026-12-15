@@ -26,7 +26,7 @@ tree, and prints `<plugin>: missing <path>`, `<plugin>: differs <path>` (bytes),
 link the build lacks), each sorted, paths from the tree's top; exit 1. A bytecode folder
 (__pycache__) of a bundle is passed over where it is a real folder and git tracks neither it nor
 a path below it; a tracked one is `extra`, and a build drops it. A tracked link or gitlink is
-`extra` whatever its name, _vendor/ itself included, whatever the
+`extra` whatever its name, _vendor/ itself and a file of the build included, whatever the
 working tree holds there. A check of no bundle is no pass (hq ADR 140): where bundles.tsv
 is absent or holds no row, --check exits 1. Green: one line a plugin with a bundle, exit 0. The script writes
 no bytecode, under any interpreter.
@@ -56,7 +56,8 @@ VENDOR = "_vendor"
 MANIFEST = "MANIFEST.sha256"
 STAGE = ".build-plugins."
 BYTECODE = "__pycache__"
-LINK, GITLINK = "120000", "160000"   # git's modes of a symbolic link and a gitlink
+GITLINK = "160000"                   # git's mode of a gitlink
+REGULAR = ("100644", "100755")       # git's modes of a regular file
 USAGE = "usage: scripts/build-plugins [--check] [<plugin> ...]"
 OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
              "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
@@ -237,9 +238,9 @@ def findings(plugin, target, files, shown, kept=None):
     """The lines --check prints for one plugin's _vendor/ against the files a build gives;
     `kept`, {path below _vendor/ that git tracks: mode}. A tracked entry that is no regular file
     (a link or a gitlink) is `extra`, whatever its name (R23), the folder itself included,
-    whatever the working tree holds (R30)."""
+    whatever the working tree holds (R30), a file of the build included (R37)."""
     kept = kept or {}
-    odd = {rel for rel, mode in kept.items() if mode in (LINK, GITLINK)}
+    odd = {rel for rel, mode in kept.items() if mode not in REGULAR}
     have = present(target, kept)
     want_dirs = {"/".join(p.split("/")[:k]) for p in files for k in range(1, p.count("/") + 1)}
     out = []
@@ -254,19 +255,17 @@ def findings(plugin, target, files, shown, kept=None):
                 continue
         if st.st_mode & 0o100:
             out.append(("mode", rel))
+    extra = set(odd)   # every tracked entry that is no regular file, whatever the disk holds there
     for rel, st in sorted(have.items()):
         if rel in odd:
-            if rel not in files:
-                out.append(("extra", rel))
             continue
         if rel in files and stat.S_ISREG(st.st_mode):
             continue
         if rel in want_dirs and stat.S_ISDIR(st.st_mode) and not os.path.islink(os.path.join(target, rel)):
             continue
         if rel not in files:
-            out.append(("extra", rel))
-    if "" in odd and "" not in have:
-        out.append(("extra", ""))   # _vendor itself tracked as a link or gitlink, a folder on disk
+            extra.add(rel)
+    out += [("extra", rel) for rel in extra]
     order = {"missing": 0, "differs": 1, "mode": 2, "extra": 3}
     return ["%s: %s %s" % (plugin, k, (shown + "/" + r) if r else shown)
             for k, r in sorted(out, key=lambda kr: (order[kr[0]], kr[1]))]
