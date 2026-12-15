@@ -1057,5 +1057,88 @@ class StructuralTest(unittest.TestCase):
                          (clone / ".claude" / "edit-gates").read_text())
 
 
+PREFERENCE_LINES = ["PREFERENCES.md", "preferences/log.jsonl"]
+
+
+class TopPreferencesTest(unittest.TestCase):
+    """Row rg2 R1 (the owner's P2): the preference file and its log, the two lines `agentik
+    decisions accept` appends for a format-2 ledger in its own checkout, are in the top's
+    structural set wherever the top holds a format-2 ledger; R4: --check is green on a list an
+    accept appended to and the generator then rewrote."""
+
+    def make(self, ledger_text):
+        repo = Path(self._tmp.name).resolve() / "mono"
+        files = {
+            "components.tsv": "# name\tprefix\tsource\nalpha\tplugins/alpha\tsrc-alpha\n",
+            "plugins/alpha/CLAUDE.md": "rules\n",
+            LEDGER_FILE: ledger_text,
+            LEDGER + "/log.jsonl": "",
+        }
+        for name, text in files.items():
+            f = repo / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "add", "-f", "--", ".")
+        return repo
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_in(self, repo, *args):
+        return subprocess.run([PY, str(GATES), *args], cwd=str(repo), env=ENV,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def top_set(self, repo):
+        lines = (repo / ".claude" / "edit-gates").read_text().splitlines()
+        start = lines.index("# the repository's top: the structural set")
+        end = next(i for i in range(start + 1, len(lines)) if lines[i].startswith("# alpha "))
+        return lines, lines[start + 1:end]
+
+    def test_a_format_2_ledger_at_the_top_gates_its_preference_files(self):
+        repo = self.make("---\nformat: 2\n---\n# Decisions\n")
+        out = self.run_in(repo)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines, top = self.top_set(repo)
+        for line in PREFERENCE_LINES:
+            self.assertIn(line, top)
+            self.assertEqual(lines.count(line), 1, line)
+        self.assertNotIn("plugins/alpha/PREFERENCES.md", lines)   # R6: a component's set is not
+        self.assertNotIn("plugins/alpha/preferences/log.jsonl", lines)   # this row's
+
+    def test_a_format_1_ledger_at_the_top_adds_neither(self):
+        repo = self.make("# Decisions\n")
+        out = self.run_in(repo)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines, _ = self.top_set(repo)
+        for line in PREFERENCE_LINES:
+            self.assertNotIn(line, lines)
+
+    def test_check_is_green_after_an_accept_appended_and_the_generator_rewrote(self):
+        repo = self.make("---\nformat: 2\n---\n# Decisions\n")
+        listed = repo / ".claude" / "edit-gates"
+        self.assertEqual(self.run_in(repo).returncode, 0)
+        git(repo, "add", "-f", "--", ".")
+        git(repo, "commit", "-q", "-m", "the tree")
+        # the accept appends a line for each file it gates that the list does not hold
+        text = listed.read_text()
+        missing = [x for x in PREFERENCE_LINES if x not in text.splitlines()]
+        listed.write_text(text + "".join(x + "\n" for x in missing))
+        git(repo, "add", "-f", "--", ".")
+        git(repo, "commit", "-q", "-m", "an accept")
+        out = self.run_in(repo)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = listed.read_text().splitlines()
+        for line in PREFERENCE_LINES:
+            self.assertIn(line, lines)
+        git(repo, "add", "-f", "--", ".")
+        git(repo, "commit", "-q", "-m", "the list rewritten")
+        out = self.run_in(repo, "--check")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
