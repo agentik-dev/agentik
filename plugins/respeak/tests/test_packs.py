@@ -408,5 +408,209 @@ class TestReaders(unittest.TestCase):
         self.assertIn("{:,} bytes".format(total), head)
 
 
+
+CHECK = os.path.join(PLUGIN, "scripts", "respeak-check.sh")
+
+
+def fake_runner(tmp):
+    """A fake RESPEAK_RENDER_CMD that echoes the source back and logs each
+    prompt it is given, so no test runs `claude`."""
+    fake = write(os.path.join(tmp, "bin", "claude"),
+                 "#!%s\nimport json, os, sys\nt = sys.stdin.read()\n"
+                 "open(os.environ['FAKE_PROMPTS'], 'a').write(t)\n"
+                 "i = t.index('--- source material')\n"
+                 "print(json.dumps({'result': t[t.index(chr(10), i) + 1:]}))\n" % sys.executable)
+    os.chmod(fake, 0o755)
+    return fake
+
+
+class TestCommittedSelection(unittest.TestCase):
+    """R9 (review 1, F1 F2 F5): the committed verdict reads style.packs and
+    style.extra_corpora from the plugin and the committed project file alone;
+    an inherited RESPEAK_PACKS is unset unless the check's own --packs set it."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.user = os.path.join(self.tmp, "userhome")
+        self.env = env_for_scripts(XDG_CACHE_HOME=os.path.join(self.tmp, "cache"),
+                                   XDG_CONFIG_HOME=os.path.join(self.tmp, "xdg"),
+                                   CLAUDE_CONFIG_DIR=self.user, RESPEAK_LOAD_MAX="100000")
+        self.proj = os.path.join(self.tmp, "proj")
+        write(os.path.join(self.proj, ".claude", "respeak", "config.yaml"),
+              'version: 3\ngate: {enabled: true, include: ["**/*.md"], fail_on: error}\n')
+        write(os.path.join(self.proj, "docs", "a.md"), "# A\n\nWe delve into the release.\n")
+        write(os.path.join(self.proj, "docs", "b.md"), "# B\n\nThe zebra fixture is ready.\n")
+        subprocess.run(["git", "init", "-q"], cwd=self.proj, check=True)
+        subprocess.run(["git", "add", "docs", ".claude"], cwd=self.proj, check=True)
+        subprocess.run(["git", "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q",
+                        "-m", "init"], cwd=self.proj, check=True)
+
+    def check(self, *args, **env):
+        e = dict(self.env)
+        e.update(env)
+        r = subprocess.run(["bash", CHECK, "--json"] + list(args), capture_output=True, text=True,
+                           env=e, cwd=self.proj, timeout=60)
+        try:
+            files = {f["path"]: f["status"] for f in json.loads(r.stdout)["files"]}
+        except ValueError:
+            files = None
+        return r, files
+
+    def assert_baseline(self, r, files):
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(files, {"docs/a.md": "blocked", "docs/b.md": "pass"}, r.stdout + r.stderr)
+
+    def test_the_baseline_blocks_delve(self):
+        self.assert_baseline(*self.check())
+
+    def test_an_inherited_respeak_packs_moves_no_verdict(self):
+        self.assert_baseline(*self.check(RESPEAK_PACKS="core-clarity"))
+        self.assert_baseline(*self.check(RESPEAK_PACKS="core-clarity,"))
+
+    def test_the_checks_own_packs_flag_holds(self):
+        r, files = self.check("--packs", "core-clarity")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(files, {"docs/a.md": "pass", "docs/b.md": "pass"})
+        r = subprocess.run([LAUNCHER, "check", "--packs", "core-clarity"], capture_output=True,
+                           text=True, env=self.env, cwd=self.proj, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_an_untracked_local_file_sets_no_packs(self):
+        local = os.path.join(self.proj, ".claude", "respeak", "config.local.yaml")
+        for text in ("style: {packs: [core-clarity]}\n", "style: {packs: []}\n",
+                     "style: {packs: null}\n"):
+            write(local, text)
+            r, files = self.check()
+            self.assert_baseline(r, files)
+            self.assertIn("style.packs", r.stdout + r.stderr, text)
+
+    def test_a_user_layers_extra_corpora_moves_no_verdict(self):
+        mine = os.path.join(self.tmp, "mine")
+        write(os.path.join(mine, "banned-phrases.yaml"),
+              "version: 1\ncategories:\n  mine:\n    entries:\n"
+              "      - { phrase: zebra fixture, severity: error }\n")
+        write(os.path.join(self.user, "respeak", "config.yaml"),
+              "style: {extra_corpora: [%s]}\n" % mine)
+        self.assert_baseline(*self.check())
+        write(os.path.join(self.user, "respeak", "config.yaml"),
+              "style: {extra_corpora: [%s]}\n" % os.path.join(self.tmp, "no-such-pack"))
+        self.assert_baseline(*self.check())
+
+    def test_the_committed_project_file_still_sets_the_packs(self):
+        cfg = os.path.join(self.proj, ".claude", "respeak", "config.yaml")
+        mine = os.path.join(self.tmp, "mine")
+        write(os.path.join(mine, "banned-phrases.yaml"),
+              "version: 1\ncategories:\n  mine:\n    entries:\n"
+              "      - { phrase: zebra fixture, severity: error }\n")
+        with open(cfg, "a", encoding="utf-8") as f:
+            f.write("style: {packs: [core-clarity], extra_corpora: [%s]}\n" % mine)
+        subprocess.run(["git", "add", cfg], cwd=self.proj, check=True)
+        r, files = self.check()
+        self.assertEqual(files, {"docs/a.md": "pass", "docs/b.md": "blocked"}, r.stdout + r.stderr)
+
+
+class TestEmptySelection(unittest.TestCase):
+    """R10 (review 1, F3): a selection that resolves to no pack is exit 2, in
+    the launcher and the script alike."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.doc = write(os.path.join(self.tmp, "doc.md"), "# Doc\n\nWe delve into it. Feel free to ask.\n")
+        self.env = env_for_scripts(XDG_CACHE_HOME=os.path.join(self.tmp, "cache"),
+                                   XDG_CONFIG_HOME=os.path.join(self.tmp, "xdg"),
+                                   CLAUDE_CONFIG_DIR=os.path.join(self.tmp, "no-user-config"),
+                                   RESPEAK_LOAD_MAX="100000")
+
+    def test_the_script_refuses_an_empty_packs_flag(self):
+        for val in ("", ",", " ", " , "):
+            r = measure([self.doc, "--json", "--packs", val])
+            self.assertEqual(r.returncode, 2, "%r: %s" % (val, r.stdout + r.stderr))
+            self.assertIn("no pack", r.stderr)
+
+    def test_the_script_refuses_an_empty_environment_list(self):
+        for val in (",", " "):
+            r = measure([self.doc, "--json"], env=env_for_scripts(RESPEAK_PACKS=val))
+            self.assertEqual(r.returncode, 2, "%r: %s" % (val, r.stdout + r.stderr))
+
+    def test_the_script_refuses_an_empty_configured_list(self):
+        for text in ("style:\n  packs: []\n", "style:\n  packs: null\n", "style:\n  packs: ''\n"):
+            cfg = write(os.path.join(self.tmp, "cfg.yaml"), text)
+            r = measure([self.doc, "--json", "--fail-on", "error", "--config", cfg])
+            self.assertEqual(r.returncode, 2, "%r: %s" % (text, r.stdout + r.stderr))
+            self.assertIn("no pack", r.stderr)
+
+    def test_the_launcher_refuses_an_empty_packs_flag(self):
+        for verb in ("measure", "check"):
+            for val in ("", ",", " "):
+                for form in (["--packs", val], ["--packs=" + val]):
+                    args = [verb] + form + ([self.doc] if verb == "measure" else [])
+                    r = subprocess.run([LAUNCHER] + args, capture_output=True, text=True,
+                                       env=self.env, cwd=self.tmp, timeout=60)
+                    self.assertEqual(r.returncode, 2, "%r: %s" % (args, r.stdout + r.stderr))
+                    self.assertIn("no pack", r.stderr)
+
+    def test_the_check_script_refuses_an_empty_packs_flag(self):
+        for val in ("", ","):
+            r = subprocess.run(["bash", CHECK, "--packs", val], capture_output=True, text=True,
+                               env=self.env, cwd=self.tmp, timeout=60)
+            self.assertEqual(r.returncode, 2, "%r: %s" % (val, r.stdout + r.stderr))
+
+
+class TestRenderSetup(unittest.TestCase):
+    """R11 (review 1, F4): render loads the selected packs once before its
+    first narrator round and exits 2 on a setup error, with no runner started."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.prompts = os.path.join(self.tmp, "prompts.txt")
+        self.user = os.path.join(self.tmp, "userhome")
+        self.env = env_for_scripts(XDG_CACHE_HOME=os.path.join(self.tmp, "cache"),
+                                   XDG_CONFIG_HOME=os.path.join(self.tmp, "xdg"),
+                                   CLAUDE_CONFIG_DIR=self.user, RESPEAK_LOAD_MAX="100000",
+                                   RESPEAK_RENDER_CMD=fake_runner(self.tmp),
+                                   FAKE_PROMPTS=self.prompts, CLAUDE_PROJECT_DIR=self.tmp)
+        self.src = write(os.path.join(self.tmp, "src.md"), "# Src\n\nWe delve into the release.\n")
+
+    def render(self, *packs):
+        out = os.path.join(self.tmp, "out.md")
+        r = subprocess.run([LAUNCHER, "render"] + list(packs) +
+                           ["--mode", "technical", "--source", self.src, "--out", out],
+                           capture_output=True, text=True, env=self.env, cwd=self.tmp, timeout=60)
+        return r
+
+    def assert_refused(self, r):
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(self.prompts), "a runner was started")
+        self.assertNotIn("style gate", r.stderr)
+
+    def test_an_unknown_pack_is_exit_2_before_the_runner(self):
+        r = self.render("--packs", "no-such-pack")
+        self.assert_refused(r)
+        self.assertIn("no-such-pack", r.stderr)
+
+    def test_an_empty_selection_is_exit_2_before_the_runner(self):
+        self.assert_refused(self.render("--packs", ","))
+
+    def test_a_repeated_identity_is_exit_2_before_the_runner(self):
+        dupe = os.path.join(self.tmp, "dupe")
+        write(os.path.join(dupe, "banned-phrases.yaml"),
+              "version: 1\ncategories:\n  pleasantries:\n    entries:\n"
+              "      - { pattern: '\\bfeel free to\\b', severity: warn }\n")
+        self.assert_refused(self.render("--packs", "core-clarity," + dupe))
+
+    def test_a_user_extra_corpus_that_is_missing_is_exit_2_before_the_runner(self):
+        write(os.path.join(self.user, "respeak", "config.yaml"),
+              "style: {extra_corpora: [%s]}\n" % os.path.join(self.tmp, "no-such-folder"))
+        self.assert_refused(self.render())
+
+    def test_a_good_selection_still_renders(self):
+        r = self.render("--packs", "core-clarity")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(os.path.exists(self.prompts))
+
+
 if __name__ == "__main__":
     unittest.main()
