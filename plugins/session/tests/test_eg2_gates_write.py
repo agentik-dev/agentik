@@ -474,7 +474,9 @@ def test_the_preview_names_each_removal_and_whether_it_asks(lw):
     rows = out.splitlines()
     i = next(n for n, r in enumerate(rows) if r.startswith("hash: "))
     assert rows[i - 1].startswith("bytes: ") and "+AGENTS.md" in rows
-    assert rows[i + 1] == "removes: docs/**" and rows[i + 2].startswith("asks: the write")
+    assert rows[i + 1].startswith("on the owner's yes: ")              # eg5 R2: verdict last
+    assert rows[i + 2] == "removes: docs/**" and rows[i + 3].startswith("asks: the write")
+    assert rows[-1] == rows[i + 3]
     assert lw.clist.read_bytes() == before
 
 

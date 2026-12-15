@@ -241,7 +241,7 @@ def test_r7_an_add_only_list_write_takes_the_hash_alone_even_from_an_agent(lw):
     rc, pre, err = _try(lw, lw.clist, CHECKOUT + "SPEC.md\n", env=env,
                         ancestors=lambda: ["claude"], tty=_no_ask)
     assert rc == 0, err
-    assert pre[1].splitlines()[-2] == "asks: nothing; the draft only adds to the list"
+    assert pre[1].splitlines()[-1] == "asks: nothing; the draft only adds to the list"  # R2
     assert lw.clist.read_text() == CHECKOUT + "SPEC.md\n"
 
 

@@ -1465,6 +1465,16 @@ _BEGIN = "<!-- BEGIN GENERATED:"
 _END = "<!-- END GENERATED:"
 
 
+_LINE_ENDS = "\r\x0b\x0c\x1c\x1d\x1e\x85  "    # str.splitlines' ends but "\n"
+
+
+def _control(path: str) -> bool:
+    """eg5 R2: whether `path` holds a character `gatesconfirm.visible` escapes (categories Cc
+    and Cf, U+2028, U+2029); such a name could start a line of the preview at column 0."""
+    import unicodedata
+    return any(ch in "  " or unicodedata.category(ch) in ("Cc", "Cf") for ch in path)
+
+
 def lane_hash(current: bytes | None, draft: bytes) -> str:
     """The hash the preview prints and `--expect` checks: the file as it stands and the draft."""
     h = hashlib.sha256(b"agentik-session gates write\0")
@@ -1620,6 +1630,11 @@ def gates_write(file: str, draft: str, expect, env, cwd: str, out, err, ancestor
     t = os.path.normpath(os.path.join(cwd, _tilde(file, env) or file))
     d = os.path.normpath(os.path.join(cwd, _tilde(draft, env) or draft))
     say = "agentik-session: gates write: "
+    for p, what in ((t, "the target"), (d, "the draft")):
+        if _control(p):                   # eg5 R2: no name starts a line of the preview
+            err.write(f"{say}{what}'s path holds a control character "
+                      f"({ascii(p)}); nothing written\n")
+            return 1
     if not gated(t, env):
         err.write(f"{say}{t} is not gated, so it takes an ordinary edit; nothing written\n")
         return 1
@@ -1682,18 +1697,20 @@ def gates_write(file: str, draft: str, expect, env, cwd: str, out, err, ancestor
         from . import gatesconfirm
         gone = gatesconfirm.removed(t, old, new, env)
     if expect is None:
-        out.writelines(difflib.unified_diff(old_text.splitlines(keepends=True),
-                                            new_text.splitlines(keepends=True), t,
-                                            t + " (draft)"))
+        for row in difflib.unified_diff(old_text.splitlines(keepends=True),
+                                        new_text.splitlines(keepends=True), t, t + " (draft)"):
+            if not row.endswith("\n"):        # eg5 R2: the footer starts on a line of its own
+                row += "\n" if row[-1:] in _LINE_ENDS else "\n\\ No newline at end of file\n"
+            out.write(row)
         out.write(f"bytes: {was} -> {len(new)} ({len(new) - was:+d})\n")
         out.write(f"hash: {h}\n")
-        if gone is not None:
+        out.write(f"on the owner's yes: agentik session gates write {shlex.quote(t)} --from "
+                  f"{shlex.quote(d)} --expect {h}\n")
+        if gone is not None:              # eg5 R2: the verdict, an `asks:` line, comes last
             out.writelines(gatesconfirm.preview_lines(*gone))
         else:                             # eg5 R7: a gated file that is no list asks
             from . import gatesconfirm
             out.write(gatesconfirm.NO_LIST_ASKS)
-        out.write(f"on the owner's yes: agentik session gates write {shlex.quote(t)} --from "
-                  f"{shlex.quote(d)} --expect {h}\n")
         return 0
     if expect != h:
         err.write(f"{say}the file or the draft changed since the preview (now {h}, expected "

@@ -240,7 +240,13 @@ the byte change and a hash and writes nothing; `--expect <hash>` writes the draf
 keeping the file's mode, and refuses a file or draft changed since, a changed line of a
 generated block, a `.json` draft that does not parse, an ungated target, and a list draft
 longer than 64 KiB. A draft gated only by a list past the cap is no gated draft, so the lane can
-bring that list to the cap or under.
+bring that list to the cap or under. The preview's last line is its verdict, an `asks:` line at
+column 0 (eg5 R2): `asks: nothing; the draft only adds to the list`, and only that whole line,
+means the hash alone writes it; any other `asks:` line means the owner's code. No line of the
+diff above it can equal it, since each starts with `---`, `+++`, `@@`, `+`, `-`, a space or
+`\`, and a draft's last line without a newline is closed with `\ No newline at end of file`;
+a target or draft path holding a control character is refused. Read the last line whole, never
+a substring of the preview: a draft's comment `# asks: nothing` shows as `+# asks: nothing`.
 
 On a list file the lane holds the owner's rules (eg2). First, the lines a list may hold: a
 checkout's or a folder's list holds only blank lines, `#` comments and normalized paths and
