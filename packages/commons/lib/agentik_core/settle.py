@@ -287,7 +287,7 @@ class Settle:
         self._blobs = {}
         self._folded = {}
         self._trees = {}
-        self.held = {}        # (path, mode, oid) -> a commit of the range whose tree holds it
+        self.range = []       # every commit of the range, newest first
         self.empty = None
         self.stats = {}
 
@@ -387,14 +387,13 @@ class Settle:
             for k in keys:
                 _s, dst, doid, _st = diffs[0][k]
                 changed.setdefault(k, set()).add((dst, doid))
-                self.held.setdefault((k, dst, doid), c)
         for k, (_s, dst, doid, _st) in self.raw_diff(mb, tip).items():
             changed.setdefault(k, set()).add((dst, doid))
-            self.held.setdefault((k, dst, doid), tip)
 
         main_t, tip_t = self.tree(main), self.tree(tip)
         self._trees.update({main: main_t, tip: tip_t})
         self.tip = tip
+        self.range = [c[0] for c in commits]
         self.stats = {"commits": len(commits), "changed": len(changed), "tip_paths": len(tip_t)}
         self.build_triggers = sorted(p for p in changed if build_trigger(p))
 
@@ -634,26 +633,25 @@ class Settle:
 
     # A symbolic link at a gated or structural path, above one, or pointing at one.
     def screen_links(self, main_t, tip_t, changed, patterns):
-        # R13: every (path, oid) link of the tip and of each commit of the range, each judged in
-        # the tree of a commit that holds that exact 120000 entry, so a path that is a link to a
-        # non-file in any commit keeps both checks whatever the tip holds there.
-        links = {(p, oid): self.tip for p, (m, oid) in tip_t.items() if m == SYMLINK}
-        for (p, mode, oid), commit in self.held.items():
-            if mode == SYMLINK:
-                links.setdefault((p, oid), commit)
-        if not links:
-            return
-        known = set(main_t) | set(tip_t) | set(changed)
-        known_f = {fold(k): k for k in known}
+        # R13, R15: every link is judged in the tree of every commit that holds it, the tip and
+        # each commit of the range, a link carried unchanged from main included: what a link
+        # resolves to depends on the whole tree, so a commit that changes only its target, or a
+        # component of its path, can turn a link to a file into one to a folder. A path that is
+        # a link to a non-file in any such commit keeps both checks whatever the tip holds.
+        known_f = None
         refused = set()
-        for (path, oid), commit in sorted(links.items()):
-            if path in refused:
-                continue
+        for commit in [self.tip] + [c for c in self.range if c != self.tip]:
             t = self.tree_of(commit)
-            before = len(self.refusals)
-            self.screen_link(path, oid, t, known_f, patterns)
-            if len(self.refusals) > before:
-                refused.add(path)
+            for path, (mode, oid) in sorted(t.items()):
+                if mode != SYMLINK or path in refused:
+                    continue
+                if known_f is None:
+                    known = set(main_t) | set(tip_t) | set(changed)
+                    known_f = {fold(k): k for k in known}
+                before = len(self.refusals)
+                self.screen_link(path, oid, t, known_f, patterns)
+                if len(self.refusals) > before:
+                    refused.add(path)
 
     def screen_link(self, path, oid, t, known_f, patterns):
         if structural(path) or gated_by(path, patterns):
