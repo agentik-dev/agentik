@@ -1,0 +1,897 @@
+"""agentik_core.settle: the screen a landing runs over `main..<branch>` (hq ADR 136, design/57
+section 7.2 Step 2, design/59 section 3.3). Ported from the Step 2 prototype's 60 tests, with the
+union of both lists after realpath and case folding, a branch whose own list is weaker than
+main's, every list at any depth, the build-recipe report and the scrubbed listings added.
+
+Every repository here is a scratch one under a temp folder, with made-up identities, a HOME of
+its own and no global or system git configuration; no test reads a real checkout.
+
+    cd packages/commons && /usr/bin/python3 -m unittest tests/test_settle.py
+"""
+
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+LIB = ROOT / "lib"
+if sys.path[:1] != [str(LIB)]:
+    sys.path.insert(0, str(LIB))
+from agentik_core import settle  # noqa: E402
+
+SETTLE = LIB / "agentik_core" / "settle.py"
+FAKE1, FAKE2, FAKE3 = "1" * 40, "2" * 40, "3" * 40
+DATE = "2026-01-01T00:00:00+0000"
+LIST = ".claude/edit-gates"
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+WORK = None
+
+ROOT_LIST = """\
+# a made-up root list
+CLAUDE.md
+DECISIONS.md
+decisions/log.jsonl
+decisions/[0-9]*.md
+plugins/alpha/CLAUDE.md
+plugins/alpha/SECRET.md
+plugins/alpha/DECISIONS.md
+plugins/alpha/decisions/log.jsonl
+plugins/beta/CLAUDE.md
+"""
+FILES = {
+    LIST: ROOT_LIST,
+    "README.md": "hello\n",
+    "CLAUDE.md": "# root rules\n",
+    "DECISIONS.md": "# root ledger\n",
+    "decisions/log.jsonl": "{}\n",
+    "decisions/0001-first.md": "one\n",
+    "plugins/alpha/.claude/edit-gates": "CLAUDE.md\nSECRET.md\nNESTED-ONLY.md\n",
+    "plugins/alpha/CLAUDE.md": "# alpha rules\n",
+    "plugins/alpha/SECRET.md": "alpha secret\n",
+    "plugins/alpha/NESTED-ONLY.md": "gated by the nested list alone\n",
+    "plugins/alpha/DECISIONS.md": "# alpha ledger\n",
+    "plugins/alpha/decisions/log.jsonl": "{}\n",
+    "plugins/alpha/code.py": "x = 1\n",
+    "plugins/beta/CLAUDE.md": "# beta rules\n",
+    "plugins/beta/code.py": "y = 2\n",
+}
+
+
+def setUpModule():
+    global WORK
+    WORK = Path(tempfile.mkdtemp(prefix="settle-test-")).resolve()
+
+
+def tearDownModule():
+    shutil.rmtree(str(WORK), ignore_errors=True)
+
+
+def fixture_env():
+    home = WORK / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    return {
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": str(home),
+        "LANG": "en_US.UTF-8",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "Test Builder",
+        "GIT_AUTHOR_EMAIL": "builder@example.invalid",
+        "GIT_COMMITTER_NAME": "Test Builder",
+        "GIT_COMMITTER_EMAIL": "builder@example.invalid",
+        "GIT_AUTHOR_DATE": DATE,
+        "GIT_COMMITTER_DATE": DATE,
+    }
+
+
+class Repo:
+    def __init__(self, name, files=None):
+        self.path = WORK / name
+        if self.path.exists():
+            shutil.rmtree(str(self.path))
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.env = fixture_env()
+        subprocess.run(["git", "-C", str(WORK), "init", "-q", "-b", "main", str(self.path)],
+                       env=self.env, check=True)
+        files = FILES if files is None else files
+        self.write_files(files)
+        self.git("add", "-f", "--", *files)
+        self.git("commit", "-q", "-m", "initial")
+
+    def git(self, *args, stdin=None, check=True, env=None):
+        out = subprocess.run(["git", "-C", str(self.path)] + list(args), input=stdin,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             env=env or self.env)
+        if check and out.returncode != 0:
+            raise AssertionError("git %s: %s" % (" ".join(args), out.stderr.decode()))
+        return out.stdout.decode("utf-8", "surrogateescape").strip()
+
+    def write_files(self, files):
+        for rel, text in files.items():
+            p = self.path / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+
+    def change(self, files, msg="change", remove=()):
+        self.write_files(files)
+        for rel in remove:
+            self.git("rm", "-q", "--", rel)
+        if files:
+            self.git("add", "-f", "--", *files)
+        self.git("commit", "-q", "-m", msg)
+
+    def side(self, name="side"):
+        self.git("checkout", "-q", "-b", name)
+
+    def add_entry(self, mode, oid, path, msg="an entry"):
+        """Add an index entry by mode and object id (a gitlink, a case variant)."""
+        self.git("update-index", "--add", "--cacheinfo", "%s,%s,%s" % (mode, oid, path))
+        self.git("commit", "-q", "-m", msg)
+
+    def hash_blob(self, data):
+        return self.git("hash-object", "-w", "--stdin", stdin=data)
+
+    def symlink(self, rel, target, msg="a link"):
+        p = self.path / rel
+        if p.exists() or p.is_symlink():
+            p.unlink()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, str(p))
+        self.git("add", "-f", "--", rel)
+        self.git("commit", "-q", "-m", msg)
+
+    def root_entry_commit(self, name, mode, typ, oid, branch="side"):
+        """A commit on `branch` whose root tree gains one entry built by mktree, for names git's
+        index refuses (`.GIT`, an HFS-ignorable spelling of `.git`)."""
+        head = self.git("rev-parse", "HEAD")
+        lines = self.git("ls-tree", "-z", head + "^{tree}").split("\0")
+        body = "".join(ln + "\n" for ln in lines if ln) + "%s %s %s\t%s\n" % (mode, typ, oid, name)
+        tree = self.git("mktree", stdin=body.encode("utf-8"))
+        commit = self.git("commit-tree", tree, "-p", head, "-m", "a root entry")
+        self.git("update-ref", "refs/heads/" + branch, commit)
+
+
+def verdict(repo, branch="side", authorised=()):
+    return settle.screen(str(repo.path), branch, authorised=authorised, env=repo.env)
+
+
+def run_settle(repo, branch="side", authorised=()):
+    """The refusals as (reason, path, detail) triples."""
+    v = verdict(repo, branch, authorised)
+    if v.code == settle.EXIT_ERROR:
+        raise AssertionError("settle error: %s" % v.error)
+    return [(r.reason, r.path, r.detail) for r in v.refusals]
+
+
+def traced(repo, branch="side"):
+    trace = []
+    s = settle.Settle(str(repo.path), branch, env=repo.env, trace=trace)
+    s.run()
+    return [(r.reason, r.path, r.detail) for r in s.refusals], trace
+
+
+def run_cli(repo, branch="side", extra_env=None, args=()):
+    env = dict(repo.env)
+    env.update(extra_env or {})
+    out = subprocess.run([sys.executable, "-I", str(SETTLE), str(repo.path), branch]
+                         + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                         cwd=str(repo.path))
+    return out.returncode, (out.stdout + out.stderr).decode("utf-8", "replace")
+
+
+def reasons(refusals):
+    return {r for r, _p, _d in refusals}
+
+
+def paths(refusals, reason):
+    return {p for r, p, _d in refusals if r == reason}
+
+
+class Base(unittest.TestCase):
+    def repo(self):
+        return Repo(self.id().rsplit(".", 1)[-1][5:60])
+
+
+class Interface(Base):
+    """R1: design/59 section 3.3's interface."""
+
+    def test_screen_returns_a_verdict_and_never_raises(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/alpha/SECRET.md": "leaked\n"})
+        v = verdict(r)
+        self.assertEqual(v.code, settle.EXIT_REFUSED)
+        self.assertIsNone(v.error)
+        self.assertIsInstance(v.refusals, tuple)
+        self.assertEqual(v.refusals[0], settle.Refusal("gated", "plugins/alpha/SECRET.md",
+                                                       v.refusals[0].detail))
+        self.assertEqual(v.stats["commits"], 1)
+        missing = settle.screen(str(WORK / "no-such-repository"), "side")
+        self.assertEqual(missing.code, settle.EXIT_ERROR)
+        self.assertTrue(missing.error)
+        self.assertEqual(missing.refusals, ())
+        self.assertEqual(settle.screen(str(r.path), "no-such-branch", env=r.env).code,
+                         settle.EXIT_ERROR)
+
+    def test_an_accepted_verdict(self):
+        r = self.repo()
+        r.side()
+        r.change({"README.md": "fine\n"})
+        v = verdict(r)
+        self.assertEqual((v.code, v.refusals, v.error), (0, (), None))
+
+    def test_main_has_no_authorised_flag(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/alpha/SECRET.md": "owner's edit\n"})
+        rc, out = run_cli(r, args=["--authorised", "plugins/alpha/SECRET.md"])
+        self.assertEqual(rc, 2, out)
+        self.assertIn("usage", out)
+
+    def test_main_in_process_prints_one_line_a_finding(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/alpha/SECRET.md": "a\n", "CLAUDE.md": "b\n"})
+        buf = io.StringIO()
+        with redirect_stdout(buf), redirect_stderr(io.StringIO()):
+            old = dict(os.environ)
+            try:
+                os.environ.clear()
+                os.environ.update(r.env)
+                rc = settle.main(["settle", str(r.path), "side"])
+            finally:
+                os.environ.clear()
+                os.environ.update(old)
+        self.assertEqual(rc, 1)
+        lines = [ln for ln in buf.getvalue().splitlines() if ln.startswith("settle: refused: ")]
+        self.assertEqual(len(lines), 2, buf.getvalue())
+        self.assertIn("settle: refused: gated: CLAUDE.md: ", buf.getvalue())
+
+    def test_the_range_scan_time_is_printed_never_asserted(self):
+        r = self.repo()
+        r.side()
+        for n in range(5):
+            r.change({"plugins/beta/code.py": "y = %d\n" % n})
+        v = verdict(r)
+        self.assertIn("seconds", v.stats)
+        print("\n[Q2] settle range scan: %d commits, %d paths in %.3f s"
+              % (v.stats["commits"], v.stats["tip_paths"], v.stats["seconds"]))
+
+
+class Accepted(Base):
+    def test_a_clean_branch_is_accepted(self):
+        r = self.repo()
+        r.side()
+        r.change({"README.md": "hello again\n", "plugins/beta/new.py": "z = 3\n"})
+        self.assertEqual(run_settle(r), [])
+        rc, out = run_cli(r)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("accepted", out)
+
+    def test_an_empty_range_is_accepted(self):
+        r = self.repo()
+        r.side()
+        self.assertEqual(run_settle(r), [])
+
+    def test_a_branch_merging_main_back_is_not_refused_for_mains_gated_change(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/beta/code.py": "y = 3\n"})
+        r.git("checkout", "-q", "main")
+        r.change({"plugins/alpha/SECRET.md": "changed on main by the owner\n"})
+        r.git("checkout", "-q", "side")
+        r.git("merge", "-q", "--no-ff", "-m", "merge main", "main")
+        self.assertEqual(run_settle(r), [])
+
+    def test_the_mr3g_control_merge_union_stays_accepted(self):      # F1f
+        r = self.repo()
+        r.side()
+        r.change({"plugins/alpha/.gitattributes": "decisions/log.jsonl merge=union\n"})
+        self.assertEqual(run_settle(r), [])
+
+    def test_a_branch_adding_patterns_to_the_list_is_accepted(self):
+        r = self.repo()
+        r.side()
+        r.change({LIST: ROOT_LIST + "plugins/beta/extra.md\n"})
+        self.assertEqual(run_settle(r), [])
+
+
+class Gated(Base):
+    def test_a_gated_path_is_refused(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/alpha/SECRET.md": "leaked\n"})
+        ref = run_settle(r)
+        self.assertEqual(paths(ref, "gated"), {"plugins/alpha/SECRET.md"})
+        rc, out = run_cli(r)
+        self.assertEqual(rc, 1)
+        self.assertIn("refused: gated: plugins/alpha/SECRET.md", out)
+
+    def test_an_authorised_path_is_accepted(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/alpha/SECRET.md": "owner's edit\n"})
+        self.assertEqual(run_settle(r, authorised=["plugins/alpha/SECRET.md"]), [])
+
+    def test_authorising_one_path_leaves_another_refused(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/alpha/SECRET.md": "a\n", "CLAUDE.md": "b\n"})
+        ref = run_settle(r, authorised=["plugins/alpha/SECRET.md"])
+        self.assertEqual(paths(ref, "gated"), {"CLAUDE.md"})
+
+    def test_a_deleted_gated_path_is_refused(self):
+        r = self.repo()
+        r.side()
+        r.change({}, remove=["plugins/beta/CLAUDE.md"])
+        self.assertIn("plugins/beta/CLAUDE.md", paths(run_settle(r), "gated"))
+
+    def test_a_glob_pattern_gates_and_stays_in_one_part(self):
+        r = self.repo()
+        r.side()
+        r.change({"decisions/0042-new.md": "n\n", "decisions/notes.md": "free\n",
+                  "decisions/sub/9.md": "deeper\n"})
+        self.assertEqual(paths(run_settle(r), "gated"), {"decisions/0042-new.md"})
+
+    def test_a_branch_cannot_drop_a_pattern_of_main(self):
+        r = self.repo()
+        r.side()
+        r.change({LIST: ROOT_LIST.replace("plugins/alpha/SECRET.md\n", ""),
+                  "plugins/alpha/SECRET.md": "now unguarded?\n"})
+        ref = run_settle(r)
+        self.assertIn("plugins/alpha/SECRET.md", paths(ref, "gated"))
+        self.assertIn(LIST, paths(ref, "list-drops-pattern"))
+
+    def test_deleting_the_list_drops_every_pattern_and_is_refused(self):
+        r = self.repo()
+        r.side()
+        r.change({"CLAUDE.md": "x\n"}, remove=[LIST])
+        ref = run_settle(r)
+        self.assertIn("CLAUDE.md", paths(ref, "gated"))
+        self.assertIn(LIST, paths(ref, "list-drops-pattern"))
+
+    def test_a_nested_list_is_add_only_too(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/alpha/.claude/edit-gates": "CLAUDE.md\n"})
+        self.assertIn("plugins/alpha/.claude/edit-gates",
+                      paths(run_settle(r), "list-drops-pattern"))
+
+    def test_a_nested_lists_pattern_gates_under_its_own_folder(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/alpha/NESTED-ONLY.md": "changed\n", "NESTED-ONLY.md": "free\n"})
+        self.assertEqual(paths(run_settle(r), "gated"), {"plugins/alpha/NESTED-ONLY.md"})
+
+    def test_a_pattern_the_branch_adds_gates_the_branch_itself(self):
+        r = self.repo()
+        r.side()
+        r.change({LIST: ROOT_LIST + "plugins/beta/code.py\n",
+                  "plugins/beta/code.py": "y = 99\n"})
+        self.assertEqual(paths(run_settle(r), "gated"), {"plugins/beta/code.py"})
+
+    def test_a_case_variant_of_a_gated_path_is_gated(self):
+        r = self.repo()
+        r.side()
+        r.add_entry("100644", r.hash_blob(b"folded onto SECRET.md\n"), "Plugins/Alpha/secret.md")
+        ref = run_settle(r)
+        self.assertIn("Plugins/Alpha/secret.md", paths(ref, "gated"))
+        self.assertIn("case-collision", reasons(ref))
+
+    def test_a_change_reverted_inside_the_range_is_still_refused(self):
+        # design/59 section 6 Q8: the commits reach main, so a reverted change still counts
+        r = self.repo()
+        r.side()
+        r.change({"plugins/alpha/SECRET.md": "for a moment\n"})
+        r.change({"plugins/alpha/SECRET.md": FILES["plugins/alpha/SECRET.md"]})
+        self.assertEqual(paths(run_settle(r), "gated"), {"plugins/alpha/SECRET.md"})
+
+    def test_a_folder_line_gates_everything_under_it(self):
+        r = self.repo()
+        r.git("checkout", "-q", "main")
+        r.change({LIST: ROOT_LIST + "plugins/gamma/\n"})
+        r.side()
+        r.change({"plugins/gamma/deep/file.txt": "x\n"})
+        self.assertEqual(paths(run_settle(r), "gated"), {"plugins/gamma/deep/file.txt"})
+
+    def test_a_path_gated_by_its_real_path_through_mains_link(self):
+        r = self.repo()
+        r.git("checkout", "-q", "main")
+        r.symlink("docs", "plugins/beta", msg="main links docs to beta")
+        r.side()
+        r.git("rm", "-q", "docs")
+        r.change({"docs/CLAUDE.md": "written where main's link pointed\n"})
+        ref = run_settle(r)
+        self.assertIn("docs/CLAUDE.md", paths(ref, "gated"))
+        self.assertTrue(any("real path plugins/beta/CLAUDE.md" in d for _r, _p, d in ref))
+
+    def test_union_of_main_and_branch_lists_after_realpath_and_case_folding(self):
+        # design/57 section 7.2: patterns(main's list) and patterns(the branch's list), each
+        # changed path taken through main's links and folded as APFS folds it
+        r = self.repo()
+        r.git("checkout", "-q", "main")
+        r.symlink("docs", "plugins/alpha", msg="main links docs to alpha")
+        r.symlink("notes", "plugins/beta", msg="main links notes to beta")
+        r.side()
+        r.git("rm", "-q", "docs", "notes")
+        r.change({LIST: ROOT_LIST + "plugins/beta/ADDED.md\n",
+                  "DOCS/Secret.MD": "through main's link, by main's list, folded\n",
+                  "NOTES/added.md": "through main's link, by the branch's list, folded\n",
+                  "DOCS/free.md": "through main's link, gated by nothing\n"})
+        ref = run_settle(r)
+        self.assertEqual(paths(ref, "gated"), {"DOCS/Secret.MD", "NOTES/added.md"}, ref)
+        details = {p: d for rs, p, d in ref if rs == "gated"}
+        self.assertIn("plugins/alpha/Secret.MD", details["DOCS/Secret.MD"])
+        self.assertIn("plugins/beta/added.md", details["NOTES/added.md"])
+
+    def test_a_branch_whose_own_list_is_weaker_than_mains_is_screened_by_mains(self):
+        r = self.repo()
+        r.git("checkout", "-q", "main")
+        r.change({LIST: ROOT_LIST + "plugins/gamma/\n", "plugins/gamma/rules.md": "g\n"})
+        r.side()
+        r.change({LIST: ROOT_LIST + "plugins/gamma/only-this.md\n",
+                  "plugins/gamma/rules.md": "weakened, then changed\n"})
+        ref = run_settle(r)
+        self.assertEqual(paths(ref, "gated"), {"plugins/gamma/rules.md"})
+        self.assertIn(LIST, paths(ref, "list-drops-pattern"))
+        self.assertTrue(any("plugins/gamma" in d for rs, _p, d in ref
+                            if rs == "list-drops-pattern"))
+
+
+class Names(Base):
+    def test_F2a_a_case_variant_of_the_list_is_refused(self):
+        r = self.repo()
+        r.side()
+        r.add_entry("100644", r.hash_blob(b"# empty!\n"), ".claude/EDIT-GATES")
+        ref = run_settle(r)
+        self.assertIn("case-collision", reasons(ref))
+        self.assertIn(".claude/EDIT-GATES", paths(ref, "list-spelling"))
+        rc, out = run_cli(r)
+        self.assertEqual(rc, 1)
+        self.assertIn(".claude/EDIT-GATES", out)
+
+    def test_F2b_a_ledger_beside_its_case_variant_is_refused(self):
+        r = self.repo()
+        r.side()
+        r.add_entry("100644", r.hash_blob(b"# empty!\n"), "decisions.md")
+        ref = run_settle(r)
+        self.assertTrue(any(p in ("DECISIONS.md", "decisions.md") and "decisions.md" in d
+                            for _r, p, d in ref if _r == "case-collision"))
+
+    def test_two_folders_equal_after_folding_are_refused(self):
+        r = self.repo()
+        r.side()
+        r.add_entry("100644", r.hash_blob(b"x\n"), "Plugins/delta/x.py")
+        self.assertIn("case-collision", reasons(run_settle(r)))
+
+    def test_a_lone_mixed_case_list_spelling_is_refused(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/beta/.Claude/Edit-Gates": "CLAUDE.md\n"})
+        self.assertIn("plugins/beta/.Claude/Edit-Gates", paths(run_settle(r), "list-spelling"))
+
+    def test_a_unicode_normalization_variant_collides(self):
+        r = self.repo()
+        r.change({"café.md": "nfc\n"})
+        r.side()
+        # mktree reads stdin, so git's argv precomposition on macOS cannot fold the NFD name
+        r.root_entry_commit("café.md", "100644", "blob", r.hash_blob(b"nfd\n"))
+        self.assertIn("café.md", r.git("ls-tree", "--name-only", "-z", "side")
+                      .split("\0"))
+        self.assertIn("case-collision", reasons(run_settle(r)))
+
+    def test_a_nested_git_folder_is_refused(self):
+        for name in (".GIT", ".g‌it"):
+            with self.subTest(name=name):
+                r = Repo("nested_git_%d" % len(name))
+                blob = r.hash_blob(b"[core]\n")
+                sub = r.git("mktree", stdin=("100644 blob %s\tconfig\n" % blob).encode())
+                r.root_entry_commit(name, "040000", "tree", sub)
+                self.assertIn("nested-git", reasons(run_settle(r)))
+
+
+class Attributes(Base):
+    def attr(self, folder, line, expect_word):
+        r = self.repo()
+        r.side()
+        r.change({(folder + "/" if folder else "") + ".gitattributes": line + "\n"})
+        ref = run_settle(r)
+        self.assertIn("attributes", reasons(ref), ref)
+        self.assertTrue(any(expect_word in d for _r, _p, d in ref if _r == "attributes"), ref)
+        rc, out = run_cli(r)
+        self.assertEqual(rc, 1)
+        return ref
+
+    def test_F1a_working_tree_encoding(self):
+        self.attr("", LIST + " working-tree-encoding=UTF-16LE", "working-tree-encoding")
+
+    def test_F1b_eol_on_the_list(self):
+        self.attr("", LIST + " eol=crlf", "eol")
+
+    def test_F1c_filter(self):
+        self.attr("", LIST + " filter=x", "filter")
+
+    def test_F1d_diff(self):
+        self.attr("", LIST + " diff=x", "diff")
+
+    def test_F1e_merge_driver(self):
+        self.attr("", LIST + " merge=x", "merge")
+
+    def test_ident_and_text_on_a_nested_list(self):
+        self.attr("plugins/alpha", ".claude/edit-gates ident", "ident")
+        self.attr("plugins/alpha", ".claude/edit-gates -text", "text")
+
+    def test_crlf_on_the_list(self):
+        self.attr("", LIST + " crlf", "crlf")
+
+    def test_a_filter_at_depth_on_ordinary_files(self):
+        self.attr("plugins/beta", "*.py filter=lfs", "filter")
+
+    def test_a_macro_that_sets_a_filter(self):
+        r = self.repo()
+        r.side()
+        r.change({".gitattributes": "[attr]quiet filter=x\nREADME.md quiet\n"})
+        ref = run_settle(r)
+        self.assertTrue(any("filter" in d for _r, _p, d in ref if _r == "attributes"))
+        self.assertIn("README.md", paths(ref, "attributes"))      # by git check-attr
+
+    def test_a_rule_naming_no_tracked_path_is_refused_by_its_text(self):
+        self.attr("", "not-here-yet.txt working-tree-encoding=UTF-16", "working-tree-encoding")
+
+    def test_an_attribute_added_then_removed_inside_the_range(self):
+        r = self.repo()
+        r.side()
+        r.change({".gitattributes": LIST + " filter=x\n"})
+        r.change({}, remove=[".gitattributes"])
+        ref = run_settle(r)
+        self.assertTrue(any("commit" in d for _r, _p, d in ref if _r == "attributes"), ref)
+
+    def test_a_local_info_attributes_file_cannot_mask_the_branchs_rule(self):
+        r = self.repo()
+        r.side()
+        r.change({".gitattributes": LIST + " filter=x\n"})
+        (r.path / ".git" / "info").mkdir(exist_ok=True)
+        (r.path / ".git" / "info" / "attributes").write_text(LIST + " !filter\n")
+        self.assertIn(".gitattributes", paths(run_settle(r), "attributes"))
+
+    def test_binary_diff_unset_is_refused(self):
+        # design/59 section 6 Q8: `-diff` hides a file's change from a review's diff
+        self.attr("", "*.bin -diff", "diff")
+
+    def test_a_case_variant_of_gitattributes(self):
+        r = self.repo()
+        r.side()
+        r.add_entry("100644", r.hash_blob(b"README.md filter=x\n"), "plugins/beta/.GITATTRIBUTES")
+        ref = run_settle(r)
+        self.assertIn("plugins/beta/.GITATTRIBUTES", paths(ref, "attributes-spelling"))
+        self.assertIn("plugins/beta/.GITATTRIBUTES", paths(ref, "attributes"))
+
+    def test_merge_union_text_binary_stay_accepted(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/beta/.gitattributes": "a.log merge=union\nb.log merge=text\n"
+                  "c.log merge=binary\nd.log merge\ne.log -merge\n"})
+        self.assertEqual(run_settle(r), [])
+
+
+class Links(Base):
+    def test_F3a_a_link_at_a_gated_path(self):
+        r = self.repo()
+        r.side()
+        r.symlink("plugins/beta/CLAUDE.md", "/etc/hosts")
+        ref = run_settle(r)
+        self.assertIn("plugins/beta/CLAUDE.md", paths(ref, "symlink"))
+
+    def test_F3b_a_link_out_of_the_repository(self):
+        r = self.repo()
+        r.side()
+        r.symlink("plugins/alpha/spec/escape", "/etc/hosts")
+        self.assertIn("plugins/alpha/spec/escape", paths(run_settle(r), "symlink-outside"))
+
+    def test_F3c_the_list_committed_as_a_link(self):
+        r = self.repo()
+        r.side()
+        r.symlink(LIST, "../README.md")
+        ref = run_settle(r)
+        self.assertIn(LIST, paths(ref, "symlink"))
+        self.assertIn(LIST, paths(ref, "list-not-a-file"))
+
+    def test_F3c_the_checkouts_list_linked_outside_is_refused_and_untouched(self):
+        r = self.repo()
+        r.side()
+        r.change({"README.md": "fine\n"})
+        outside = WORK / "F3c-outside.txt"
+        original = b"OUTSIDE FILE, NOT PART OF THE REPOSITORY\n"
+        outside.write_bytes(original)
+        (r.path / LIST).unlink()
+        os.symlink(str(outside), str(r.path / LIST))
+        rc, out = run_cli(r)
+        self.assertIn(rc, (1, 2))
+        self.assertIn(LIST, out)
+        self.assertIn("symbolic link", out)
+        self.assertEqual(outside.read_bytes(), original)
+
+    def test_a_link_at_a_folder_above_a_gated_path(self):
+        r = self.repo()
+        r.side()
+        r.git("rm", "-q", "-r", "plugins/beta")
+        r.symlink("plugins/beta", "../README.md")
+        ref = run_settle(r)
+        self.assertIn("plugins/beta", paths(ref, "symlink"))
+
+    def test_a_link_pointing_at_a_gated_file(self):
+        r = self.repo()
+        r.side()
+        r.symlink("notes/rules.md", "../CLAUDE.md")
+        self.assertIn("notes/rules.md", paths(run_settle(r), "symlink"))
+
+    def test_a_link_inside_the_repository_to_a_plain_file_is_accepted(self):
+        r = self.repo()
+        r.side()
+        r.symlink("plugins/beta/alias.py", "code.py")
+        self.assertEqual(run_settle(r), [])
+
+
+class Gitlinks(Base):
+    def test_F4a_a_gitlink_on_a_plain_commit_exits_1_unread(self):
+        r = self.repo()
+        r.side()
+        r.add_entry("160000", FAKE1, "plugins/submod", "a gitlink")
+        ref, trace = traced(r)
+        self.assertIn("plugins/submod", paths(ref, "gitlink"))
+        self.assertFalse([a for a, _s in trace if FAKE1 in " ".join(a)])
+        rc, out = run_cli(r)
+        self.assertEqual(rc, 1)
+        self.assertIn("plugins/submod", out)
+
+    def test_F4b_a_merge_resolving_a_gitlink_exits_1_unread(self):
+        r = self.repo()
+        r.side()
+        r.add_entry("160000", FAKE1, "plugins/submod", "gitlink one")
+        r.git("checkout", "-q", "-b", "other", "main")
+        r.add_entry("160000", FAKE2, "plugins/submod", "gitlink two")
+        r.git("checkout", "-q", "side")
+        r.git("merge", "-q", "--no-commit", "-s", "ours", "other", check=False)
+        r.git("update-index", "--cacheinfo", "160000,%s,plugins/submod" % FAKE3)
+        r.git("commit", "-q", "-m", "merge resolves the gitlink to a third sha")
+        self.assertEqual(len(r.git("rev-list", "--parents", "-n", "1", "HEAD").split()), 3)
+        ref, trace = traced(r)
+        self.assertIn("plugins/submod", paths(ref, "gitlink"))
+        for fake in (FAKE1, FAKE2, FAKE3):
+            self.assertFalse([a for a, _s in trace if "cat-file" in a and fake in " ".join(a)])
+        rc, out = run_cli(r)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("cat-file", out)
+
+    def test_a_gitlink_added_and_removed_inside_the_range(self):
+        r = self.repo()
+        r.side()
+        r.add_entry("160000", FAKE1, "plugins/submod", "a gitlink")
+        r.git("rm", "-q", "--cached", "plugins/submod")
+        r.git("commit", "-q", "-m", "gone again")
+        self.assertIn("plugins/submod", paths(run_settle(r), "gitlink"))
+
+
+class Environment(Base):
+    """R3: a caller's GIT_* variable pointed at a clean repository changes nothing."""
+
+    def victim(self):
+        clean = Repo("N2_clean")
+        clean.side()
+        r = self.repo()
+        r.side()
+        r.change({"plugins/alpha/.claude/edit-gates": "CLAUDE.md\n",
+                  LIST: ROOT_LIST.replace("plugins/alpha/SECRET.md\n", ""),
+                  "plugins/alpha/SECRET.md": "unguarded\n"})
+        side, main = r.git("rev-parse", "side"), r.git("rev-parse", "main")
+        r.git("update-ref", "refs/probe-replace/" + side, main)
+        r.git("replace", side, main)          # refs/replace/<side> -> main as well
+        return r, clean
+
+    def test_N2_each_variable(self):
+        r, clean = self.victim()
+        cg = str(clean.path / ".git")
+        cfg = WORK / "N2-config"
+        cfg.write_text("[core]\n\tattributesFile = %s\n" % (WORK / "N2-attrs"))
+        variables = [
+            {"GIT_DIR": cg}, {"GIT_WORK_TREE": str(clean.path)},
+            {"GIT_INDEX_FILE": cg + "/index"}, {"GIT_OBJECT_DIRECTORY": cg + "/objects"},
+            {"GIT_ALTERNATE_OBJECT_DIRECTORIES": cg + "/objects"},
+            {"GIT_REPLACE_REF_BASE": "refs/probe-replace/"},
+            {"GIT_SHALLOW_FILE": cg + "/shallow"}, {"GIT_COMMON_DIR": cg},
+            {"GIT_NAMESPACE": "clean"}, {"GIT_DIR": cg, "GIT_WORK_TREE": str(clean.path)},
+            {"GIT_ATTR_SOURCE": "main"}, {"GIT_CONFIG": str(cfg)},
+            {"GIT_CONFIG_GLOBAL": str(cfg)}, {"GIT_CONFIG_SYSTEM": str(cfg)},
+            {"GIT_CONFIG_PARAMETERS": "'core.attributesfile'='/dev/null'"},
+            {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.bare",
+             "GIT_CONFIG_VALUE_0": "true"},
+            {"GIT_ICASE_PATHSPECS": "1"}, {"GIT_EXTERNAL_DIFF": "/usr/bin/true"},
+        ]
+        self.assertEqual(run_cli(r)[0], 1)
+        for extra in variables:
+            with self.subTest(variables=sorted(extra)):
+                rc, out = run_cli(r, extra_env=extra)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("refused: gated: plugins/alpha/SECRET.md", out)
+
+    def test_scrubbed_env_removes_every_named_override(self):
+        base = dict(os.environ, **{k: "x" for k in settle.NAMED_OVERRIDES})
+        base["GIT_ANYTHING_ELSE"] = "x"
+        env = settle.scrubbed_env(base)
+        for k in settle.NAMED_OVERRIDES + ("GIT_ANYTHING_ELSE",):
+            self.assertNotIn(k, env)
+        self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(env["GIT_CONFIG_GLOBAL"], "/dev/null")
+        self.assertEqual(env["GIT_GRAFT_FILE"], "/dev/null")
+        self.assertNotIn("GIT_ATTR_SOURCE", env)
+
+    def test_listings_and_diffs_take_the_empty_tree_as_attribute_source(self):
+        # key R3.2: path listings and diffs read no attributes of the repository's own
+        r = self.repo()
+        r.side()
+        r.change({"plugins/beta/code.py": "y = 3\n"})
+        _ref, trace = traced(r)
+        seen = set()
+        for argv, source in trace:
+            cmd = argv[argv.index(str(r.path.resolve())) + 1]
+            if cmd in ("ls-tree", "diff-tree"):
+                self.assertEqual(source, EMPTY_TREE, argv)
+                seen.add(cmd)
+            if cmd == "check-attr":
+                self.assertTrue(any(a.startswith("--source=") for a in argv), argv)
+                seen.add(cmd)
+            self.assertIn("--no-replace-objects", argv)
+            self.assertIn("core.commitGraph=false", argv)
+        self.assertEqual(seen, {"ls-tree", "diff-tree", "check-attr"})
+
+    def test_a_grafts_file_cannot_empty_the_range(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/alpha/SECRET.md": "x\n"})
+        main, side = r.git("rev-parse", "main"), r.git("rev-parse", "side")
+        (r.path / ".git" / "info").mkdir(exist_ok=True)
+        (r.path / ".git" / "info" / "grafts").write_text("%s %s\n" % (main, side))
+        self.assertEqual(r.git("rev-list", "--count", "main..side"), "0")   # git is fooled
+        self.assertIn("plugins/alpha/SECRET.md", paths(run_settle(r), "gated"))
+
+    def test_main_is_read_as_refs_heads_main(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/alpha/SECRET.md": "x\n"})
+        tip = r.git("rev-parse", "side")
+        r.git("tag", "main", tip)                       # refs/tags/main wins over refs/heads
+        (r.path / ".git" / "main").write_text(tip + "\n")   # and $GIT_DIR/main over both
+        self.assertNotEqual(r.git("rev-parse", "main", check=False), r.git("rev-parse",
+                                                                           "refs/heads/main"))
+        self.assertIn("plugins/alpha/SECRET.md", paths(run_settle(r), "gated"))
+        self.assertEqual(run_cli(r)[0], 1)
+
+    def test_a_branch_ref_is_read_under_refs_heads(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/alpha/SECRET.md": "x\n"})
+        r.git("tag", "side", "main")                    # a tag named like the branch
+        self.assertIn("plugins/alpha/SECRET.md", paths(run_settle(r), "gated"))
+
+    def test_nothing_is_written(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/alpha/SECRET.md": "x\n", "Makefile": "all:\n"})
+
+        def snapshot():
+            out = {}
+            for p in sorted((r.path / ".git").rglob("*")):
+                st = p.lstat()
+                out[str(p)] = (st.st_size, st.st_mtime_ns)
+            return out
+        before = snapshot()
+        run_cli(r)
+        verdict(r)
+        self.assertEqual(snapshot(), before)
+
+    def test_errors_exit_2(self):
+        r = self.repo()
+        self.assertEqual(run_cli(r, branch="no-such-branch")[0], 2)
+        self.assertEqual(run_cli(r, args=["--main", "trunk"])[0], 2)
+
+
+class Identity(Base):
+    """A commit under the scrubbed environment never takes a derived identity."""
+
+    def test_use_config_only_refuses_a_derived_identity(self):
+        r = self.repo()
+        r.write_files({"README.md": "r31\n"})
+        r.git("add", "--", "README.md")
+        bare = settle.scrubbed_env({"PATH": "/usr/bin:/bin", "HOME": str(WORK / "home")})
+        out = subprocess.run(["git", *settle.COMMIT_CONFIG, "-C", str(r.path), "commit", "-q",
+                              "-m", "no identity"], env=bare, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE)
+        self.assertEqual(out.returncode, 128)
+
+    def test_an_explicit_identity_is_the_commits(self):
+        r = self.repo()
+        r.write_files({"README.md": "r31\n"})
+        r.git("add", "--", "README.md")
+        env = settle.identity_env("Landing Bot", "landing@example.invalid",
+                                  {"PATH": "/usr/bin:/bin", "HOME": str(WORK / "home")})
+        subprocess.run(["git", *settle.COMMIT_CONFIG, "-C", str(r.path), "commit", "-q", "-m",
+                        "explicit"], env=env, check=True)
+        self.assertEqual(r.git("log", "-1", "--format=%ae %ce"),
+                         "landing@example.invalid landing@example.invalid")
+        with self.assertRaises(ValueError):
+            settle.identity_env("", "x@example.invalid")
+
+
+class BuildTriggers(Base):
+    """R4: a changed build-recipe path, at any depth, is reported and refuses nothing."""
+
+    def test_build_recipe_paths_are_reported_not_refused(self):
+        r = self.repo()
+        r.side()
+        recipes = {"Makefile": "all:\n", "plugins/beta/GNUmakefile": "all:\n",
+                   "plugins/beta/sub/makefile": "all:\n", "scripts/build": "#!/bin/sh\n",
+                   "plugins/beta/scripts/run.sh": "#!/bin/sh\n",
+                   "plugins/beta/.claude/settings.json": "{}\n",
+                   ".claude/settings.json": "{}\n", "plugins/beta/.gitignore": "*.o\n",
+                   ".gitattributes": "plugins/beta/x.log merge=union\n"}
+        r.change(dict(recipes, **{"README.md": "not a recipe\n",
+                                  "plugins/beta/scriptsx/a.py": "no\n",
+                                  "plugins/beta/makefile.md": "no\n"}))
+        v = verdict(r)
+        self.assertEqual(v.code, settle.EXIT_OK, v.refusals)
+        self.assertEqual(set(v.build_triggers), set(recipes))
+        self.assertEqual(list(v.build_triggers), sorted(v.build_triggers))
+        rc, out = run_cli(r)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("settle: build-trigger: Makefile", out)
+
+    def test_a_deleted_recipe_and_a_refused_branch_still_report(self):
+        r = self.repo()
+        r.git("checkout", "-q", "main")
+        r.change({"plugins/beta/Makefile": "all:\n"})
+        r.side()
+        r.change({"plugins/alpha/SECRET.md": "leaked\n"}, remove=["plugins/beta/Makefile"])
+        v = verdict(r)
+        self.assertEqual(v.code, settle.EXIT_REFUSED)
+        self.assertEqual(v.build_triggers, ("plugins/beta/Makefile",))
+
+    def test_a_clean_branch_reports_none(self):
+        r = self.repo()
+        r.side()
+        r.change({"plugins/beta/code.py": "y = 5\n"})
+        self.assertEqual(verdict(r).build_triggers, ())
+
+    def test_build_trigger_rule(self):
+        for p in ("Makefile", "a/b/GNUmakefile", "MAKEFILE", "scripts/x", "a/scripts/b/c",
+                  ".claude/x", "a/.claude/y", ".gitignore", "a/.gitmodules", "a/.git-blame"):
+            self.assertTrue(settle.build_trigger(p), p)
+        for p in ("README.md", "makefile.md", "scripts", "a/scripts", "a/claude/x",
+                  "a/gitignore", "x.git"):
+            self.assertFalse(settle.build_trigger(p), p)
+
+
+class Grammar(unittest.TestCase):
+    def test_lines(self):
+        pats = settle.parse_list("# c\n./A.md\n/abs\n~/x\na/../b\nb/\n\n")
+        self.assertEqual(pats, ["a.md", "b"])
+
+    def test_double_star(self):
+        self.assertTrue(settle.matches("a/b/c/x.feature", "**/*.feature"))
+        self.assertTrue(settle.matches("x.feature", "**/*.feature"))
+        self.assertFalse(settle.matches("a/x.feature", "*.feature"))
+
+    def test_pattern_below(self):
+        self.assertTrue(settle.pattern_below("plugins", ["plugins/*/claude.md"]))
+        self.assertFalse(settle.pattern_below("plugins/alpha/claude.md",
+                                              ["plugins/alpha/claude.md"]))
+        self.assertTrue(settle.pattern_below("x/y", ["**/claude.md"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
