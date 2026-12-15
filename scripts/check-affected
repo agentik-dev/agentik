@@ -277,8 +277,11 @@ def _given(name, folder, var, value, path, environ, pyenv):
     line. make puts the value into the recipe's `$(var) ...` and hands the line to /bin/sh in
     the component's folder, so the preflight runs `<value> -c ''` the same way (hq R16): quotes,
     a leading assignment, a bare name on PATH and a path relative to the folder as the shell
-    takes them. A value with `$` never comes here: only make expands it."""
+    takes them. A value with `$` never comes here: only make expands it. Session's Makefile
+    exports PATH with its .venv/bin first, so its recipe finds a bare name there first (hq R19)."""
     fix = "fix: unset %s, or point it at a python3 that runs" % var
+    if name == "session":
+        path = "%s:%s" % (Path(folder) / ".venv/bin", path)
     bad = _runs(None, folder, dict(environ, PATH=path, PYENV_ROOT=pyenv),
                 command=["/bin/sh", "-c", "%s -c ''" % value])
     if bad:

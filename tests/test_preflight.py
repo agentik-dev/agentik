@@ -416,6 +416,36 @@ class FunctionTest(Base):
         self.assertEqual(self.faults("session"), [])
         self.assertEqual(self.faults("session", environ={"PYTHON": str(good)}), [])
 
+    def test_session_looks_a_callers_bare_name_up_in_its_venv_first_as_its_makefile_does(self):
+        """R19, review 4's probe 20: session's Makefile exports PATH with .venv/bin first, so a
+        caller's PYTHON=python3 or python is the venv's; with the venvs sound, the gate's copy
+        absent, exiting 127 or running is no fault. A name in neither place and a value that exits
+        127 stay one fault each; commons, whose Makefile sets no PATH, still takes the gate's."""
+        ses = self.root / "plugins/session"
+        for n in ("python", "python3"):
+            _exe(ses / ".venv/bin" / n, PY3)
+            _exe(ses / ".venv-floor/bin" / n, PY3)
+        for value, gate in (("python3", GONE), ("python3", None), ("python", None),
+                            ("python", GONE), ("python3", PY3)):
+            for n in ("python", "python3"):
+                if (self.bin / n).exists():
+                    (self.bin / n).unlink()
+            if gate:
+                _exe(self.bin / value, gate)
+            self.assertEqual(self.faults("session", environ={"PYTHON": value}), [],
+                             (value, gate is GONE))
+        faults = self.faults("session", environ={"PYTHON": "python9"})
+        self.assertEqual(len(faults), 1, faults)
+        self.assertIn("preflight: session runs PYTHON=python9, which exits 127", faults[0])
+        gone = _exe(self.tmp / "x/gone-python3", GONE)
+        faults = self.faults("session", environ={"PYTHON": str(gone)})
+        self.assertEqual(len(faults), 1, faults)
+        self.assertIn("preflight: session runs PYTHON=%s, which exits 127" % gone, faults[0])
+        _exe(self.bin / "python3", GONE)
+        self.folders("commons")
+        self.assertIn("preflight: commons runs PYTHON=python3, which exits 127",
+                      " ".join(self.faults("commons", environ={"PYTHON": "python3"})))
+
     # R16 (review 3's B2): the caller's value runs as the recipe's `$(PY) ...` runs it, through
     # /bin/sh in the component's folder, never split on white space
 
