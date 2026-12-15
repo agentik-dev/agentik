@@ -125,6 +125,16 @@ def _home(path):
                                        write=True))
 
 
+def _one_file(first, second):
+    """R9: whether two paths are one file, by its identity rather than its spelling, so
+    `north` and `NORTH` on a disk blind to letter case, a symlink and a hard link are one;
+    paths that cannot be read compare by their real paths."""
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return os.path.realpath(first) == os.path.realpath(second)
+
+
 def _resolved(targets, cwd):
     """[(target, path, home)], or a Refusal naming both targets where two name one ledger
     or two ledgers share a records folder; no lock is taken."""
@@ -133,11 +143,11 @@ def _resolved(targets, cwd):
         path = _ledger(target, cwd)
         home = _home(path)
         for other, other_path, other_home in found:
-            if os.path.realpath(other_path) == os.path.realpath(path):
+            if _one_file(other_path, path):
                 raise Refusal("accept: %s and %s name one ledger; name each ledger once, its "
                               "numbers joined by commas; nothing written"
                               % (other.word, target.word))
-            if other_home == home:
+            if _one_file(other_home, home):
                 raise Refusal("accept: %s and %s are ledgers kept in one records folder, "
                               "whose lock a batch takes once; accept them in two batches; "
                               "nothing written" % (other.word, target.word))
