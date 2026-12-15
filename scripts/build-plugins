@@ -24,8 +24,9 @@ names it builds those alone.
 tree, and prints `<plugin>: missing <path>`, `<plugin>: differs <path>` (bytes), `<plugin>: mode
 <path>` (an executable bit, the one bit git keeps), `<plugin>: extra <path>` (a file, folder or
 link the build lacks), each sorted, paths from the tree's top; exit 1. A bytecode folder
-(__pycache__) of a bundle is passed over where git tracks no path below it; a tracked one is
-`extra`, and a build drops it. A check of no bundle is no pass (hq ADR 140): where bundles.tsv
+(__pycache__) of a bundle is passed over where it is a real folder and git tracks neither it nor
+a path below it; a tracked one is `extra`, and a build drops it. A tracked link or gitlink is
+`extra` whatever its name. A check of no bundle is no pass (hq ADR 140): where bundles.tsv
 is absent or holds no row, --check exits 1. Green: one line a plugin with a bundle, exit 0. The script writes
 no bytecode, under any interpreter.
 
@@ -54,6 +55,7 @@ VENDOR = "_vendor"
 MANIFEST = "MANIFEST.sha256"
 STAGE = ".build-plugins."
 BYTECODE = "__pycache__"
+LINK, GITLINK = "120000", "160000"   # git's modes of a symbolic link and a gitlink
 USAGE = "usage: scripts/build-plugins [--check] [<plugin> ...]"
 OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
              "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
@@ -190,33 +192,49 @@ def write_tree(folder, files):
 
 
 def tracked_below(root, folder):
-    """The paths below folder that git tracks, each from folder (a bundle's committed files)."""
+    """{path below folder, from folder: git's mode} of each entry git tracks there (a bundle's
+    committed files; a link is 120000, a gitlink 160000)."""
     rel = os.path.relpath(str(folder), str(root))
-    _code, out = git(root, "ls-files", "-z", "--full-name", "--", rel)
-    return {p[len(rel) + 1:] for p in out.split("\0") if p.startswith(rel + "/")}
+    _code, out = git(root, "ls-files", "-s", "-z", "--full-name", "--", rel)
+    kept = {}
+    for entry in out.split("\0"):
+        info, _tab, path = entry.partition("\t")
+        if path.startswith(rel + "/"):
+            kept[path[len(rel) + 1:]] = info.split(" ")[0]
+    return kept
 
 
-def present(folder, kept=()):
-    """{path below folder: lstat} of every entry; a bytecode folder is skipped unless a path of
-    `kept` (paths below folder that git tracks) lies below it."""
+def present(folder, kept=None):
+    """{path below folder: lstat} of every entry. A bytecode folder is passed over where it is a
+    real folder (no link) and `kept` ({path below folder that git tracks: mode}) holds neither it
+    nor a path below it; a tracked gitlink is one entry, never walked into."""
+    kept = kept or {}
     found = {}
     if not os.path.lexists(folder):
         return found
     if os.path.islink(folder) or not os.path.isdir(folder):
         return {"": os.lstat(folder)}
+
+    def passed_over(here, rel, d):
+        return (d == BYTECODE and not os.path.islink(os.path.join(here, d))
+                and not any(k == rel or k.startswith(rel + "/") for k in kept))
+
     for here, dirs, names in os.walk(folder):
         rel_here = os.path.relpath(here, folder)
-        dirs[:] = sorted(d for d in dirs if d != BYTECODE or any(
-            k.startswith((d if rel_here == "." else rel_here + "/" + d) + "/") for k in kept))
+        rel_of = (lambda n: n) if rel_here == "." else (lambda n: rel_here + "/" + n)
+        dirs[:] = sorted(d for d in dirs if not passed_over(here, rel_of(d), d))
         for n in sorted(dirs + names):
-            rel = n if rel_here == "." else rel_here + "/" + n
-            found[rel] = os.lstat(os.path.join(here, n))
+            found[rel_of(n)] = os.lstat(os.path.join(here, n))
+        dirs[:] = [d for d in dirs if kept.get(rel_of(d)) != GITLINK]
     return found
 
 
-def findings(plugin, target, files, shown, kept=()):
+def findings(plugin, target, files, shown, kept=None):
     """The lines --check prints for one plugin's _vendor/ against the files a build gives;
-    `kept`, the paths below _vendor/ that git tracks."""
+    `kept`, {path below _vendor/ that git tracks: mode}. A tracked entry that is no regular file
+    (a link or a gitlink) is `extra`, whatever its name (R23)."""
+    kept = kept or {}
+    odd = {rel for rel, mode in kept.items() if mode in (LINK, GITLINK)}
     have = present(target, kept)
     want_dirs = {"/".join(p.split("/")[:k]) for p in files for k in range(1, p.count("/") + 1)}
     out = []
@@ -232,6 +250,10 @@ def findings(plugin, target, files, shown, kept=()):
         if st.st_mode & 0o100:
             out.append(("mode", rel))
     for rel, st in sorted(have.items()):
+        if rel in odd:
+            if rel not in files:
+                out.append(("extra", rel))
+            continue
         if rel in files and stat.S_ISREG(st.st_mode):
             continue
         if rel in want_dirs and stat.S_ISDIR(st.st_mode) and not os.path.islink(os.path.join(target, rel)):

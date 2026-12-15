@@ -177,6 +177,54 @@ class BuildAndCheckTest(Fixture):
         self.assertFalse(cache.exists())
         self.assertEqual(self.run_it("--check").returncode, 0)
 
+    def gitlink(self, rel, files):
+        """A nested repository at rel below the tree's top, holding files, committed as a gitlink."""
+        nest = self.root / rel
+        nest.mkdir(parents=True, exist_ok=True)
+        git(nest, "init", "-q", ".")
+        for name, text in files.items():
+            (nest / name).write_text(text)
+        git(nest, "add", "-f", ".")
+        git(nest, "commit", "-q", "-m", "inner")
+        git(self.root, "add", "-f", rel)
+        git(self.root, "commit", "-q", "-m", "a gitlink in the bundle")
+        mode = subprocess.run(["git", "-C", str(self.root), "ls-files", "-s", "--", rel],
+                              stdout=subprocess.PIPE, text=True).stdout.split(" ")[0]
+        self.assertEqual(mode, "160000")
+
+    def test_a_tracked_link_named_like_a_bytecode_folder_is_extra_and_a_build_drops_it(self):
+        # Review 2's B2, A1 and A2: a tracked link to a folder, named __pycache__, has no tracked
+        # path below it, and is still no file the source holds (R23).
+        self.run_it()
+        os.symlink("sub", str(self.root / VENDOR / "k" / "__pycache__"))   # a folder the build holds
+        git(self.root, "add", "-f", VENDOR + "/k/__pycache__")
+        git(self.root, "commit", "-q", "-m", "a link named __pycache__")
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["p: extra " + VENDOR + "/k/__pycache__"])
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertFalse(os.path.lexists(str(self.root / VENDOR / "k" / "__pycache__")))
+        self.assertEqual(self.run_it("--check").returncode, 0)
+
+    def test_a_tracked_gitlink_named_like_a_bytecode_folder_is_extra(self):
+        # Review 2's B2, C1.
+        self.run_it()
+        self.gitlink(VENDOR + "/k/__pycache__", {"x.py": "X = 1\n"})
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["p: extra " + VENDOR + "/k/__pycache__"])
+
+    def test_a_tracked_gitlink_at_a_folder_the_build_holds_is_extra_whatever_its_name(self):
+        # R23: a gitlink is extra whatever its name, even where its files are the build's bytes;
+        # it is never walked into, so the files the build puts below it are missing from the tree.
+        self.run_it()
+        shutil.rmtree(str(self.root / VENDOR / "k" / "sub"))
+        self.gitlink(VENDOR + "/k/sub", {"deep.py": "Y = 2\n"})
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["p: missing " + VENDOR + "/k/sub/deep.py",
+                                                 "p: extra " + VENDOR + "/k/sub"])
+
     def test_the_check_writes_no_bytecode_under_an_interpreter_with_no_prefix(self):
         # Review 1's N3: under a python that keeps its bytecode beside the source (no prefix, no
         # -B, no PYTHONDONTWRITEBYTECODE) the script's own import writes nothing in its tree.
