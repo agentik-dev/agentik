@@ -48,7 +48,8 @@ scripts/readme-render: sibling
 tests/test_readme.py: sibling
 # The respeak config's path names the plugin; this file names it on the line above.
 .claude/respeak/config.yaml: sibling
-.hygiene-allow: sibling
+# eg5-expect-hosts: `home` here covers only the made-up literals quoted in the eg5 comments of this file; no real account or machine.
+.hygiene-allow: sibling,home
 # The review's open items name the repo in the title.
 NICE_TO_HAVE.md: sibling
 history/NICE-2026-11-01.md: sibling
@@ -194,3 +195,7 @@ decisions/proposed/*: sibling  # draft ADRs
 .gitattributes: sibling
 # rs2-service-profile: the R12 test named the ledger's folder and file, three lines in 1f323df1; 4304b2b6 builds the word from parts (the coordinator's ruling).
 tests/test_rs2_service_profile.py: sibling
+# eg5-expect-hosts: R13's test named a made-up host's executables in three lines of 0af2f4601 and one of 9b684ab8e, reworded in edd6660f4 and 2c1a4e2bb: `/Users/tester/Applications/Terminal.app/Contents/MacOS/Terminal`, `/Users/tester/iTermServer-3.7.10`, `/Users/tester/.local/share/claude/versions/2.1.9`; no real account or machine.
+tests/test_eg5_confirm.py: home
+# eg5-expect-hosts: the fake host's home, one line of 0af2f4601 reworded in 2c1a4e2bb: `HOME = "/Users/tester"`; no real account or machine.
+tests/test_eg2_gates_write.py: home

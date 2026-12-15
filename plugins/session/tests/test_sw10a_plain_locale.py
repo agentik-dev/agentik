@@ -111,26 +111,39 @@ def test_gates_write_preview_latin1(tmp_path):
     assert (repo / "CLAUDE.md").read_bytes() == before
 
 
+def _list_draft(repo):
+    """eg5 R7: a gated file that is no list is written only on the owner's code at a terminal,
+    so the write's path is shown by an add-only draft of the checkout's list, which the hash
+    alone writes and which opens no terminal."""
+    _gated(repo)
+    draft = repo / "list-draft.txt"
+    draft.write_text("CLAUDE.md\nmore.md\n", encoding="utf-8")
+    return draft
+
+
 def test_gates_write_expect_latin1(tmp_path):
     _, repo = _tree(tmp_path)
-    draft = _gated(repo)
-    h = _hash(_run(tmp_path, repo, UTF8, "gates", "write", "CLAUDE.md", "--from", "draft.md"))
-    text = _latin(_run(tmp_path, repo, LATIN, "gates", "write", "CLAUDE.md", "--from",
-                       "draft.md", "--expect", h))
-    assert text.startswith("gates: wrote ") and "CLAUDE.md: " in text, text
-    assert (repo / "CLAUDE.md").read_bytes() == draft.read_bytes()
+    draft = _list_draft(repo)
+    h = _hash(_run(tmp_path, repo, UTF8, "gates", "write", ".claude/edit-gates", "--from",
+                   "list-draft.txt"))
+    text = _latin(_run(tmp_path, repo, LATIN, "gates", "write", ".claude/edit-gates", "--from",
+                       "list-draft.txt", "--expect", h))
+    assert text.startswith("gates: wrote ") and "edit-gates: " in text, text
+    assert (repo / ".claude" / "edit-gates").read_bytes() == draft.read_bytes()
 
 
 def test_gates_write_utf8_keeps(tmp_path):
     _, repo = _tree(tmp_path)
-    draft = _gated(repo)
-    pre = _run(tmp_path, repo, UTF8, "gates", "write", "CLAUDE.md", "--from", "draft.md")
+    draft = _list_draft(repo)
+    pre = _run(tmp_path, repo, UTF8, "gates", "write", ".claude/edit-gates", "--from",
+               "list-draft.txt")
     text = _utf8(pre)
-    assert text.endswith(f"--expect {_hash(pre)}\n"), text
-    text = _utf8(_run(tmp_path, repo, UTF8, "gates", "write", "CLAUDE.md", "--from",
-                      "draft.md", "--expect", _hash(pre)))
-    assert text.startswith(f"gates: wrote {repo / 'CLAUDE.md'}: "), text
-    assert (repo / "CLAUDE.md").read_bytes() == draft.read_bytes()
+    assert text.splitlines()[-2].endswith(f"--expect {_hash(pre)}"), text
+    assert text.endswith("\nasks: nothing; the draft only adds to the list\n"), text   # R2
+    text = _utf8(_run(tmp_path, repo, UTF8, "gates", "write", ".claude/edit-gates", "--from",
+                      "list-draft.txt", "--expect", _hash(pre)))
+    assert text.startswith(f"gates: wrote {repo / '.claude' / 'edit-gates'}: "), text
+    assert (repo / ".claude" / "edit-gates").read_bytes() == draft.read_bytes()
 
 
 class _Out(io.StringIO):
