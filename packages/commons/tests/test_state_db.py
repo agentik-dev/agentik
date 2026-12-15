@@ -305,6 +305,40 @@ class TestGate(Base):
                 self.assertEqual([p for p, _d in issues], [str(bad)])
                 self.assertTrue(issues[0][1])
 
+    def test_r13_a_deep_file_is_its_own_issue_line(self):
+        good_id = "20251213-100000-1"
+        root = self.tmp / "gate"
+        (root / good_id).mkdir(parents=True)
+        (root / good_id / "result.json").write_text(json.dumps(result(good_id)))
+        (root / "20251213-100000-2").mkdir()
+        bad = root / "20251213-100000-2" / "result.json"
+        depth = 100000                                  # past the recursion limit on every 3.x
+        bad.write_text('{"id": "20251213-100000-2", "a": %s%s}' % ("[" * depth, "]" * depth))
+        c = self.open()
+        try:
+            n = state_db.import_results(c, str(root), now=NOW)
+        except BaseException as err:                    # noqa: BLE001 - the red run's reason
+            self.fail("import_results raised %r" % err)
+        self.assertEqual(n, 1)
+        self.assertEqual(c.execute("SELECT job_id FROM gate_jobs").fetchall(), [(good_id,)])
+        issues = c.execute("SELECT path, detail FROM import_issues").fetchall()
+        self.assertEqual([p for p, _d in issues], [str(bad)])
+        self.assertTrue(issues[0][1].startswith("RecursionError"), issues[0][1])
+        self.assertEqual(c.execute("SELECT count(*) FROM import_runs WHERE finished_at "
+                                   "IS NOT NULL").fetchone()[0], 1)
+
+    def test_r13_an_error_of_the_store_still_ends_the_run(self):
+        root = self.tmp / "gate"
+        (root / "20251213-100000-1").mkdir(parents=True)
+        (root / "20251213-100000-1" / "result.json").write_text(
+            json.dumps(result("20251213-100000-1")))
+        c = self.open()
+        c.execute("DROP TABLE gate_jobs")
+        with self.assertRaises(sqlite3.OperationalError):
+            state_db.import_results(c, str(root), now=NOW)
+        self.assertEqual(c.execute("SELECT count(*) FROM import_runs").fetchone()[0], 0)
+        self.assertEqual(c.execute("SELECT count(*) FROM import_issues").fetchone()[0], 0)
+
 
 # ---- R5: leases, asks, review artifacts -------------------------------------------------------
 
