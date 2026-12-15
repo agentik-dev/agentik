@@ -215,6 +215,27 @@ class R3DenyWrite(Base):
             with self.subTest(name=name), self.assertRaises(ss.SettingsError):
                 self.compile(patterns=["*"], files=[name])
 
+    def refused_state(self, name):
+        """A state folder whose real path holds `name`, handed in through a plain link."""
+        real = os.path.join(self.tmp, name, "agentik")
+        os.makedirs(real)
+        link = os.path.join(self.tmp, "plain-state-link")
+        os.symlink(real, link)
+        out = []
+        with self.assertRaises(ss.SettingsError) as caught:
+            out.append(self.compile(state_dir=link))
+        self.assertEqual(out, [])
+        self.assertIn(real, str(caught.exception))
+
+    def test_r6_a_state_dir_holding_a_star_fails_closed(self):
+        self.refused_state("st*x")
+
+    def test_r6_a_state_dir_holding_a_question_mark_fails_closed(self):
+        self.refused_state("st?x")
+
+    def test_r6_a_state_dir_holding_a_bracket_fails_closed(self):
+        self.refused_state("st[ab]")
+
     def test_r3_an_ungated_odd_path_is_left_alone(self):
         dw = self.deny_write(self.compile(patterns=["Makefile"], files=["Makefile", "odd[1]\"name"]))
         self.assertIn(self.at("Makefile"), dw)
