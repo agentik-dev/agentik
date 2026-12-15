@@ -746,15 +746,57 @@ def slug(title):
 
 
 def repo_name(store):
-    """The base name of the main checkout's folder, as the records resolver names it, else
-    the top's own."""
+    """The store's id, the one every verb prints and takes before `/N.K`: `<repo>`, the base
+    name of the main checkout's folder as the records resolver names it, else the top's own;
+    for a component store (`component`), `<repo>-<name>` (hq ADR 142)."""
     import agentik_records
     try:
         answer = agentik_records.resolve(store.top)
     except agentik_records.NoRepo:
         answer = {}
     repo = answer.get("repo") or store.top
-    return os.path.basename(repo.rstrip(os.sep)) or repo
+    repo = os.path.basename(repo.rstrip(os.sep)) or repo
+    name = component(store)
+    return repo if name is None else "%s-%s" % (repo, name)
+
+
+COMPONENTS = "plugins"
+
+
+def component(store):
+    """The name `<name>` of a store found at `<git-top>/plugins/<name>/` whose `./plugins/
+    <name>/...` source the git top's marketplace file registers, as the listing of
+    `<git-top>/plugins` gives it, its letter case kept; None for a store at the top, in a
+    repository with no marketplace file, or anywhere else. The folders are compared by their
+    identity, so a source typed in another letter case names the folder it opens."""
+    here = _identity(store.top)
+    top = store.checkout
+    folder = os.path.join(top, COMPONENTS)
+    if here is None or here == _identity(top) \
+            or _identity(os.path.dirname(store.top)) != _identity(folder):
+        return None
+    registered = False
+    for entry in _registered(os.path.join(top, MARKETPLACE)):
+        source = entry.get("source") if isinstance(entry, dict) else None
+        if not isinstance(source, str) or "\x00" in source:
+            continue
+        parts = [part for part in source.split("/") if part not in ("", ".")]
+        if len(parts) >= 2 and not source.startswith("/") and ".." not in parts \
+                and _identity(os.path.join(top, parts[0])) == _identity(folder) \
+                and _identity(os.path.join(top, parts[0], parts[1])) == here:
+            registered = True
+            break
+    if not registered:
+        return None
+    try:
+        names = sorted(os.listdir(folder))
+    except (OSError, ValueError):
+        return None
+    for name in names:
+        path = os.path.join(folder, name)
+        if not os.path.islink(path) and _identity(path) == here:
+            return name
+    return None
 
 
 CHECK_LINE = "accept: allocation: %s; agentik spec allocation --check\n"

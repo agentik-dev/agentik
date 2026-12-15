@@ -152,22 +152,24 @@ class TheAllocation(Stores):
         p = self.run_tool(self.path("plugins/a"), "allocation", "--check", "area", *self.given)
         self.assertEqual((p.returncode, p.stderr), (0, b""), p.stdout)
         self.assertEqual(p.stdout.decode("utf-8"),
-                         "unallocated: R-b/2: 2.1\n"
+                         "unallocated: R-b/2: R-b/2.1\n"
                          "allocation: area revision 1: 1 allocated, 0 by choices alone, "
                          "0 deferred, 0 to a proposal, 0 held, 0 owed\n")
         got = json.loads(self.ok(self.path("plugins/b"), "allocation", "--check", "area",
                                  "--json", *self.given))
         self.assertEqual(got["lists"], ["R-a", "R-b"])
         self.assertEqual(got["unallocated"], [{"repo": "R-b", "record": 2,
-                                               "statements": ["2.1"]}])
+                                               "statements": ["R-b/2.1"]}])
 
     def test_status_reads_both_lists_and_names_a_component_store_with_no_list(self):
         self.allocate()
         out = self.ok(self.path("plugins/a"), "status", "area", *self.given)
         self.assertIn("| R1.1 | specified | R-a/1.1 (not read), R-b/1.1 (not read) |\n", out)
-        for rel, other in (("plugins/a", "R-b"), ("plugins/b", "R-a")):
+        for rel, own, other in (("plugins/a", "R-a", "R-b"), ("plugins/b", "R-b", "R-a")):
             with self.subTest(rel=rel):
-                p = self.run_tool(self.path(rel), "status", "area")
+                got = json.loads(self.ok(self.path(rel), "status", "area", "--json"))
+                self.assertEqual((got["lists"], got["unread"]), ([own], [other]))
+                p = self.run_tool(self.path(rel), "status", "area", "--write")
                 self.assertEqual((p.returncode, p.stdout), (2, b""))
                 self.assertEqual(p.stderr.decode("utf-8"),
                                  "status: key `area`: a line in force names the repo `%s`, and "
