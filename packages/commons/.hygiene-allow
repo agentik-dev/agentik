@@ -13,6 +13,8 @@ history/NICE-overflow.md: sibling
 design/*.md: sibling
 docs/sibling.md: sibling
 scripts/marketplace-check: sibling
+# the local marketplace's writer names the marketplace's tools, as its check does (row mr3-build R34)
+scripts/local-marketplace: sibling
 tests/test_marketplace.py: sibling
 plugins/suite/.claude-plugin/plugin.json: sibling
 
