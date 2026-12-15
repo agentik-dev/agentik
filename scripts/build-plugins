@@ -25,7 +25,8 @@ tree, and prints `<plugin>: missing <path>`, `<plugin>: differs <path>` (bytes),
 <path>` (an executable bit, the one bit git keeps), `<plugin>: extra <path>` (a file, folder or
 link the build lacks), each sorted, paths from the tree's top; exit 1. A bytecode folder
 (__pycache__) of a bundle is passed over where git tracks no path below it; a tracked one is
-`extra`, and a build drops it. Green: one line a plugin with a bundle, exit 0. The script writes
+`extra`, and a build drops it. A check of no bundle is no pass (hq ADR 140): where bundles.tsv
+is absent or holds no row, --check exits 1. Green: one line a plugin with a bundle, exit 0. The script writes
 no bytecode, under any interpreter.
 
 Exit 2, nothing written: usage; components.tsv, depends.tsv or bundles.tsv at fault (a row
@@ -328,6 +329,12 @@ def main(argv):
             with tempfile.TemporaryDirectory(prefix="build-plugins-") as scratch:
                 for n in chosen:
                     lines += check(root, n, prefixes[n], table.get(n, []), scratch)
+            if not table:
+                if lines:
+                    print("\n".join(lines))
+                print("build-plugins: %s is absent or holds no row: a check of no bundle is no "
+                      "pass" % TABLE, file=sys.stderr)
+                return 1
             if lines:
                 print("\n".join(lines))
                 print("build-plugins: a bundle is not the build; run `make build-plugins` and "
