@@ -164,6 +164,43 @@ class DescribeUsage(unittest.TestCase):
                 self.assertEqual(len(err.splitlines()), 1, err)
                 self.assertIn("describe --json", err)
 
+    def assert_refused(self, *argv):
+        """`describe` with any argv but `describe --json` exits 2 on one line naming it (R9)."""
+        code, out, err = call(*argv)
+        self.assertEqual(code, 2, err)
+        self.assertEqual(out, "")
+        self.assertEqual(len(err.splitlines()), 1, err)
+        self.assertIn("describe --json", err)
+
+    # B1: --plain with --json, where the global flags' own refusal came first
+    def test_plain_before_describe_json_is_refused(self):
+        self.assert_refused("--plain", "describe", "--json")
+
+    def test_plain_after_describe_json_is_refused(self):
+        self.assert_refused("describe", "--json", "--plain")
+
+    def test_json_plain_before_describe_is_refused(self):
+        self.assert_refused("--json", "--plain", "describe")
+
+    # B2: another global flag with `describe --json`, where the object was printed
+    def test_no_input_after_describe_json_is_refused(self):
+        self.assert_refused("describe", "--json", "--no-input")
+
+    def test_ascii_after_describe_json_is_refused(self):
+        self.assert_refused("describe", "--json", "--ascii")
+
+    def test_color_after_describe_json_is_refused(self):
+        self.assert_refused("describe", "--json", "--color")
+
+    def test_color_before_describe_json_is_refused(self):
+        self.assert_refused("--color", "describe", "--json")
+
+    def test_json_equals_true_is_refused(self):
+        self.assert_refused("describe", "--json=true")
+
+    def test_json_before_describe_is_refused(self):
+        self.assert_refused("--json", "describe")
+
     def test_the_answer_in_process_is_the_childs(self):
         code, out, err = call("describe", "--json")
         self.assertEqual(code, 0, err)
