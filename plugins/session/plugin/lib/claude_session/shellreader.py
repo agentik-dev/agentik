@@ -533,6 +533,7 @@ GIT_KINDS = frozenset({GIT_WRITE, GIT_TREE, GIT_ALL})
 _FORCED = frozenset({"-f", "--force", "--discard-changes", "-m", "--merge"})
 _STASH_READS = frozenset({"list", "show", "drop", "clear", "create", "store"})
 _HARD = frozenset({"--hard", "--merge", "--keep"})
+_ORPHAN = frozenset({"--orphan"})   # eg5 R20: `switch --orphan` removes every tracked file
 
 
 def _pathspec(p: str) -> str:
@@ -663,7 +664,8 @@ def git_overwrites(args: list, depth: int = 0) -> tuple:
     """eg5 R6: (the `-C` words, the paths a `git checkout` or `git restore` writes, the
     pathspecs that name a folder's tree or a glob, whether the line writes trees the line does
     not name): `reset --hard`, `--merge`, `--keep`; `checkout` and `switch` with `-f`,
-    `--force`, `--discard-changes`, `-m` or `--merge`; `checkout` and `restore` of paths (a
+    `--force`, `--discard-changes`, `-m` or `--merge`, a forced one that makes a branch (R19),
+    `switch --orphan` (R20); `checkout` and `restore` of paths (a
     `restore --staged` without `--worktree` writes none); `stash` but `list`, `show`, `drop`,
     `clear`, `create`, `store`; `revert` but `--quit`; a `--pathspec-from-file` and a magic
     pathspec. R12 F4: flags read as git reads them (bundled, abbreviated), an alias the line's
@@ -687,7 +689,7 @@ def git_overwrites(args: list, depth: int = 0) -> tuple:
     whole = False
     if sub in ("reset", "switch"):
         flags, _plain, _after, known = _operands(rest, *_OPTS[sub])
-        whole = not known or bool(set(flags) & (_HARD if sub == "reset" else _FORCED))
+        whole = not known or bool(set(flags) & (_HARD if sub == "reset" else _FORCED | _ORPHAN))
     elif sub == "stash":
         verb = rest[0] if rest and not rest[0].startswith("-") else "push"
         whole = verb not in _STASH_READS

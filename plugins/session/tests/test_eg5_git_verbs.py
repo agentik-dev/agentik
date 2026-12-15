@@ -154,3 +154,22 @@ def test_r19_the_reader_reads_it_as_a_whole_tree_write():
         assert over(line.split()[1:])[3], line
     assert not over(["checkout", "-b", "n9"])[3] and not over(["checkout", "--orphan", "n9"])[3]
     assert not over(["checkout", "-qB", "n9", "main"])[3]
+
+
+# ---- R20 (review 2 N5): `git switch --orphan` empties the tree, the gated files with it --------
+
+REFUSED_R20 = ["git switch --orphan n9", "git switch --orph n9", "git switch -q --orphan=n9"]
+
+
+@pytest.mark.parametrize("line", REFUSED_R20)
+def test_r20_an_orphan_switch_is_refused(box, line):
+    for cwd in (box.member, box.wt):
+        dec, why = _decision(ig.check(_bash(line, cwd), box.env))
+        assert dec == "deny", (line, cwd)
+
+
+def test_r20_the_reader_reads_it_as_a_whole_tree_write():
+    over = shellreader.git_overwrites
+    for line in REFUSED_R20:
+        assert over(line.split()[1:])[3], line
+    assert not over(["switch", "-c", "n9"])[3] and not over(["switch", "--no-orphan", "main"])[3]
