@@ -97,21 +97,26 @@ def modules_of(plugin_dir):
 
 def main_guard(text):
     """True where the module's top level holds `if __name__ == "__main__":` in any spelling: the
-    sides either way round, any spacing, quotes or parentheses (review 3's N1). A module that does
-    not parse is read by a loose pattern of the same comparison."""
+    sides either way round, any spacing, quotes or parentheses (review 3's N1), and anywhere in the
+    `if`'s test, with `and`, `or` or chained (review 4's B1). A module that does not parse is read
+    by a loose pattern of the same comparison."""
     try:
         tree = ast.parse(text)
     except SyntaxError:
         return bool(re.search(r"""__name__\s*==\s*['"]__main__['"]|['"]__main__['"]\s*==\s*__name__""",
                               text))
     for node in tree.body:
-        test = node.test if isinstance(node, ast.If) else None
-        if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)):
+        if not isinstance(node, ast.If):
             continue
-        sides = (test.left, test.comparators[0])
-        if (any(isinstance(s, ast.Name) and s.id == "__name__" for s in sides)
-                and any(isinstance(s, ast.Constant) and s.value == "__main__" for s in sides)):
-            return True
+        for test in ast.walk(node.test):
+            if not isinstance(test, ast.Compare):
+                continue
+            operands = [test.left] + list(test.comparators)
+            for op, pair in zip(test.ops, zip(operands, operands[1:])):
+                if (isinstance(op, ast.Eq)
+                        and any(isinstance(s, ast.Name) and s.id == "__name__" for s in pair)
+                        and any(isinstance(s, ast.Constant) and s.value == "__main__" for s in pair)):
+                    return True
     return False
 
 
@@ -166,6 +171,8 @@ class EntryPointsTest(unittest.TestCase):
     def test_a_main_guard_is_found_in_each_spelling(self):
         # Review 3's N1 (R31): a guard with no spaces, its sides swapped, or in parentheses is a
         # module entry point as the plain spelling is; a guard below another block is not.
+        # Review 4's B1 (R36): the comparison anywhere in the `if`'s test, with `and`, `or` or
+        # chained, is one too.
         lib = self.tmp / "p" / "lib"
         (lib / "pkg").mkdir(parents=True)
         (lib / "pkg" / "__init__.py").write_text("")
@@ -173,7 +180,10 @@ class EntryPointsTest(unittest.TestCase):
                   "single": "if __name__ == '__main__' :",
                   "tight": 'if __name__=="__main__":',
                   "swapped": 'if "__main__" == __name__:',
-                  "parens": 'if (__name__ == "__main__"):'}
+                  "parens": 'if (__name__ == "__main__"):',
+                  "with_and": 'if __name__ == "__main__" and len(sys.argv) >= 1:',
+                  "with_or": 'if __name__ == "__main__" or False:',
+                  "chained": 'if __name__ == "__main__" == __name__:'}
         for key, guard in guards.items():
             (lib / "pkg" / (key + ".py")).write_text("import sys\n\n\n%s\n    sys.exit(0)\n" % guard)
         (lib / "pkg" / "nested.py").write_text('def f():\n    if __name__ == "__main__":\n        pass\n')
