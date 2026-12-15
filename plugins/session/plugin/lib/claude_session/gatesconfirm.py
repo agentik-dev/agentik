@@ -308,11 +308,11 @@ def _scripts(words: list) -> list:
     script's own words are read too, up to and with the first that no option of the script's
     comes right before (`node --no-warnings <script> claude` reads `claude`): the reader cannot
     tell an option's value from the script and refuses where it cannot decide (R12 F4). The module
-    of `-m` or the word after `--` ends the reading."""
+    of `-m` ends the reading; after `--`, R27, every later word is read."""
     rest, out, after_option = words[1:], [], False
     for i, w in enumerate(rest):
         if w == "--":
-            return out + ([_base(rest[i + 1])] if i + 1 < len(rest) else [])
+            return out + [_base(x) for x in rest[i + 1:]]           # R27
         if w == "-m":
             return out + ([_base(rest[i + 1])] if i + 1 < len(rest) else [])
         if w.startswith("-"):                    # R25: a lone `-` stands as an option does

@@ -728,6 +728,33 @@ def test_r25_no_option_before_the_script_reads_the_script_alone(lw):
     assert rc == 0 and tty.asked == 1, err
 
 
+# ---- R27 (review 4 B1): after `--`, every later word is read -----------------------------------
+
+DASHDASH = ["node -- - /opt/x/agy", "node -- /opt/x/build.js /opt/x/agy"]
+
+
+@pytest.mark.parametrize("args", DASHDASH)
+def test_r27_check_2_reads_every_word_after_dashdash(lw, args):
+    """B1: `node -- - <path>/agy` was refused at `02c35e03c` and passed at `2ca555c83`."""
+    table = fake_host()["procs"]() + [(777, 1, DEV, args)]
+    err = _refused(lw, fake_host(procs=table, exe={777: NODE}), says="attached to")
+    assert "777" in err, err
+
+
+def test_r27_check_1_reads_them_by_the_same_rule():
+    for args in DASHDASH:
+        assert gatesconfirm.hosted(args.split()) == "agy", args
+
+
+def test_r27_dashdash_and_a_script_with_no_agents_name_passes(lw):
+    args = "node -- /opt/x/build.js --name x"
+    assert gatesconfirm.hosted(args.split()) is None
+    table = fake_host()["procs"]() + [(777, 101, DEV, args)]
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=fake_host(procs=table, exe={777: NODE}))
+    assert rc == 0 and tty.asked == 1, err
+
+
 # ---- R23 (review 2 N3): on macOS the terminal applications are R13's four and no other --------
 
 def test_r23_the_macos_terminal_applications_are_r13s_four():
