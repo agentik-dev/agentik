@@ -1,0 +1,260 @@
+"""p1a: `tests/run.py --jobs N`, N over 1, on tiny fake modules in a temp folder.
+
+The summed summary is TextTestRunner's form and agrees with the serial run's; `--outcomes
+FILE` writes one sorted `<test id>\\t<outcome>` line per test; a module whose process ends
+without its result counts as one error; INT, TERM or HUP stops every module's process,
+prints what each wrote so far and ends the parent with the signal.
+"""
+
+import io
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from tests.hermetic import REPO, Hermetic
+
+RUN = os.path.join(REPO, "tests", "run.py")
+
+OK = ("import unittest\n\n\nclass T(unittest.TestCase):\n"
+      "    def test_one(self):\n        pass\n\n"
+      "    def test_two(self):\n        pass\n")
+SKIP = ("import unittest\n\n\nclass S(unittest.TestCase):\n"
+        "    @unittest.skip('probe')\n    def test_skips(self):\n        pass\n")
+FAIL = ("import unittest\n\n\nclass F(unittest.TestCase):\n"
+        "    def test_fails(self):\n        self.fail('forged')\n")
+EMPTY = "import unittest\n"
+# the process ends inside a test, before it writes its result
+EXIT = ("import os\nimport unittest\n\n\nclass E(unittest.TestCase):\n"
+        "    def test_exits(self):\n        os._exit(3)\n")
+# the process is killed inside a test
+KILL = ("import os\nimport signal\nimport unittest\n\n\nclass K(unittest.TestCase):\n"
+        "    def test_killed(self):\n        os.kill(os.getpid(), signal.SIGKILL)\n")
+# writes a line to each stream, marks `<module>-<pid>` in P1A_MARKS, then hangs
+HANG = ("import os\nimport sys\nimport time\nimport unittest\n\n\n"
+        "class H(unittest.TestCase):\n"
+        "    def test_hangs(self):\n"
+        "        sys.stdout.write('partial out %s\\n' % __name__)\n"
+        "        sys.stderr.write('partial err %s\\n' % __name__)\n"
+        "        sys.stdout.flush()\n        sys.stderr.flush()\n"
+        "        open(os.path.join(os.environ['P1A_MARKS'], '%s-%d' % (__name__, os.getpid())),\n"
+        "             'w').close()\n"
+        "        time.sleep(40)\n")
+
+# the parent with INT at its default, as a terminal starts it, though this suite may run
+# under a recipe's `&`, which ignores INT
+DEFAULT_INT = ("import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); "
+               "os.execv(sys.argv[1], sys.argv[1:])")
+
+# run.py's main with each module's process made by a Popen that, once the process exists,
+# marks `popen-<pid>` and signals its own parent: the signal lands between the process's
+# start and its record in the running list, the window review 1 named in stop()
+LATE = ("import os, signal, subprocess, sys\n"
+        "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+        "sys.path.insert(0, os.path.dirname(sys.argv[1]))\n"
+        "import run\n"
+        "class Late(subprocess.Popen):\n"
+        "    def __init__(self, *args, **kwargs):\n"
+        "        super().__init__(*args, **kwargs)\n"
+        "        open(os.path.join(os.environ['P1A_MARKS'], 'popen-%d' % self.pid),\n"
+        "             'w').close()\n"
+        "        os.kill(os.getpid(), int(os.environ['P1A_SIGNAL']))\n"
+        "        for _ in range(3):\n"
+        "            pass\n"
+        "subprocess.Popen = Late\n"
+        "sys.exit(run.main(sys.argv[2:]))\n")
+
+
+class Jobs(Hermetic):
+
+    def setUp(self):
+        super().setUp()
+        self.root = tempfile.mkdtemp(prefix="decisions-p1a-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        os.mkdir(os.path.join(self.root, "fake"))
+        self.write("__init__.py", "")
+        for name, text in (("test_ok", OK), ("test_skip", SKIP), ("test_fail", FAIL),
+                           ("test_exit", EXIT), ("test_kill", KILL), ("test_empty", EMPTY), ("test_hang_a", HANG), ("test_hang_b", HANG),
+                           ("test_hang_c", HANG), ("test_hang_d", HANG)):
+            self.write(name + ".py", text)
+        self.allow = os.path.join(self.root, "skips.allow")
+        with open(self.allow, "w", encoding="utf-8") as handle:
+            handle.write("1 probe\n")
+        self.marks = os.path.join(self.root, "marks")
+        os.mkdir(self.marks)
+        self.addCleanup(self.reap)
+
+    def write(self, name, text):
+        with open(os.path.join(self.root, "fake", name), "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def argv(self, jobs, *modules, **kw):
+        argv = [sys.executable, RUN, "--skips-allow", self.allow, "--jobs", str(jobs)]
+        if kw.get("outcomes"):
+            argv += ["--outcomes", kw["outcomes"]]
+        return argv + ["fake." + m for m in modules]
+
+    def run_(self, jobs, *modules, **kw):
+        return subprocess.run(self.argv(jobs, *modules, **kw), cwd=self.root,
+                              capture_output=True, text=True, timeout=60,
+                              env=dict(os.environ, P1A_MARKS=self.marks))
+
+    def closing(self, run):
+        """The summary's two lines and the skip line, the time cut."""
+        lines = run.stderr.splitlines()
+        ran = [line.split(" in ")[0] for line in lines if line.startswith("Ran ")]
+        verdict = [line for line in lines if line.startswith(("OK", "FAILED", "NO TESTS"))]
+        return ran, verdict, run.stdout.splitlines()[-1:], run.returncode
+
+    def marked(self):
+        return {name.rsplit("-", 1)[0]: int(name.rsplit("-", 1)[1])
+                for name in os.listdir(self.marks)}
+
+    def reap(self):
+        for pid in self.marked().values():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def test_the_summed_summary_is_the_serial_runs(self):
+        for modules, verdict, code in (
+                (("test_ok", "test_skip", "test_fail"), "FAILED (failures=1, skipped=1)", 1),
+                (("test_ok", "test_skip"), "OK (skipped=1)", 0)):
+            par, ser = self.run_(3, *modules), self.run_(1, *modules)
+            self.assertEqual(self.closing(par), self.closing(ser), par.stderr + ser.stderr)
+            ran = sum(2 if m == "test_ok" else 1 for m in modules)
+            self.assertEqual(self.closing(par),
+                             (["Ran %d tests" % ran], [verdict], ["skips: 1 allowed"], code),
+                             par.stdout + par.stderr)
+
+    def test_a_name_not_a_whole_module_or_named_twice_runs_serially(self):
+        # F1: the parallel path widens a test id or a class to its module and runs a
+        # module named twice once; such a run takes the serial path, N=1's meaning
+        for modules in (("test_ok.T.test_one",), ("test_ok.T",),
+                        ("test_ok", "test_skip.S"), ("test_ok", "test_ok"),
+                        ("test_ok", "test_skip", "test_ok")):
+            with self.subTest(modules=modules):
+                out = os.path.join(self.root, "outcomes.tsv")
+                par, ser = self.run_(3, *modules, outcomes=out), self.run_(1, *modules)
+                self.assertEqual(self.closing(par), self.closing(ser), par.stderr + ser.stderr)
+                # the serial path, as at N of 1, writes no outcomes list
+                self.assertFalse(os.path.exists(out), par.stderr)
+
+    def test_no_test_ends_as_this_interpreters_runner_ends(self):
+        # F2: 3.12's runner prints `NO TESTS RAN` for no test, 3.9's `OK`
+        stream = io.StringIO()
+        unittest.TextTestRunner(stream=stream).run(unittest.TestSuite())
+        own = stream.getvalue().splitlines()[-1]
+        par, ser = self.run_(3, "test_empty"), self.run_(1, "test_empty")
+        self.assertEqual(self.closing(par), self.closing(ser), par.stderr + ser.stderr)
+        self.assertEqual(self.closing(par), (["Ran 0 tests"], [own], ["skips: 0 allowed"], 0),
+                         par.stdout + par.stderr)
+        self.assertEqual(par.stderr.splitlines()[-1], own, par.stderr)
+
+    def test_outcomes_lists_each_test_sorted(self):
+        out = os.path.join(self.root, "outcomes.tsv")
+        run = self.run_(2, "test_fail", "test_ok", "test_skip", outcomes=out)
+        self.assertEqual(run.returncode, 1, run.stderr)
+        with open(out, encoding="utf-8") as handle:
+            self.assertEqual(handle.read(),
+                             "fake.test_fail.F.test_fails\tfail\n"
+                             "fake.test_ok.T.test_one\tok\n"
+                             "fake.test_ok.T.test_two\tok\n"
+                             "fake.test_skip.S.test_skips\tskip\n")
+
+    def test_a_process_without_its_result_is_one_error(self):
+        run = self.run_(2, "test_ok", "test_exit", "test_kill")
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual(self.closing(run)[:2], (["Ran 2 tests"], ["FAILED (errors=2)"]),
+                         run.stderr)
+        # one stderr line names each such module and how its process ended
+        self.assertEqual(sorted(line for line in run.stderr.splitlines()
+                                if line.startswith("ERROR: ")),
+                         ["ERROR: fake.test_exit: its process ended 3 without a result",
+                          "ERROR: fake.test_kill: its process ended -%d without a result"
+                          % signal.SIGKILL], run.stderr)
+
+    def test_a_signal_stops_every_process_and_prints_what_each_wrote(self):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig):
+                for name in os.listdir(self.marks):
+                    os.remove(os.path.join(self.marks, name))
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", DEFAULT_INT] + self.argv(2, "test_hang_a",
+                                                                    "test_hang_b"),
+                    cwd=self.root, env=dict(os.environ, P1A_MARKS=self.marks),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    start_new_session=True)
+                deadline = time.monotonic() + 30
+                while len(os.listdir(self.marks)) < 2 and proc.poll() is None:
+                    self.assertLess(time.monotonic(), deadline, "the modules never started")
+                    time.sleep(0.05)
+                started = time.monotonic()
+                os.kill(proc.pid, sig)
+                out, err = proc.communicate(timeout=30)
+                self.assertLess(time.monotonic() - started, 20)
+                self.assertEqual(proc.returncode, -sig, out + err)
+                for module in ("fake.test_hang_a", "fake.test_hang_b"):
+                    self.assertIn("partial out %s\n" % module, out)
+                    self.assertIn("partial err %s\n" % module, err)
+                for module, pid in sorted(self.marked().items()):
+                    with self.assertRaises(ProcessLookupError, msg=module):
+                        os.kill(pid, 0)
+
+    def test_a_signal_as_a_process_starts_leaves_no_process(self):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig):
+                self.reap()  # a red subtest's orphan
+                for name in os.listdir(self.marks):
+                    os.remove(os.path.join(self.marks, name))
+                run = subprocess.run(
+                    [sys.executable, "-c", LATE] + self.argv(2, "test_hang_a")[1:],
+                    cwd=self.root, capture_output=True, text=True, timeout=30,
+                    env=dict(os.environ, P1A_MARKS=self.marks, P1A_SIGNAL=str(int(sig))),
+                    start_new_session=True)
+                self.assertEqual(run.returncode, -sig, run.stdout + run.stderr)
+                made = [int(name.split("-", 1)[1]) for name in os.listdir(self.marks)
+                        if name.startswith("popen-")]
+                self.assertEqual(len(made), 1, run.stderr)
+                with self.assertRaises(ProcessLookupError, msg="an orphan worker"):
+                    os.kill(made[0], 0)
+
+    def test_a_signal_starts_none_of_the_modules_still_queued(self):
+        # two workers, four modules: two run, two wait in the queue when the signal comes
+        hangs = ["test_hang_%s" % x for x in "abcd"]
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig):
+                self.reap()  # a red subtest's orphan
+                for name in os.listdir(self.marks):
+                    os.remove(os.path.join(self.marks, name))
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", DEFAULT_INT] + self.argv(2, *hangs),
+                    cwd=self.root, env=dict(os.environ, P1A_MARKS=self.marks),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    start_new_session=True)
+                deadline = time.monotonic() + 30
+                while len(os.listdir(self.marks)) < 2 and proc.poll() is None:
+                    self.assertLess(time.monotonic(), deadline, "the modules never started")
+                    time.sleep(0.05)
+                os.kill(proc.pid, sig)
+                out, err = proc.communicate(timeout=30)
+                self.assertEqual(proc.returncode, -sig, out + err)
+                time.sleep(0.5)
+                started = sorted(self.marked())
+                self.assertEqual(len(started), 2, started)
+                for module in ["fake." + m for m in hangs]:
+                    ran = module in started
+                    self.assertEqual("partial out %s\n" % module in out, ran, module + out)
+                    self.assertEqual("partial err %s\n" % module in err, ran, module + err)
+                for module, pid in sorted(self.marked().items()):
+                    with self.assertRaises(ProcessLookupError, msg=module):
+                        os.kill(pid, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
