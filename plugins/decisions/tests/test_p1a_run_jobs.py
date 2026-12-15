@@ -257,6 +257,16 @@ class Jobs(Hermetic):
 
 
 PASS = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_x(self):\n        pass\n"
+# a passing test that writes its own id to stdout, where no runner's dot lands
+IDS = ("import sys\nimport unittest\n\n\nclass Y(unittest.TestCase):\n"
+       "    def test_y(self):\n        sys.stdout.write('id: %s\\n' % self.id())\n"
+       "        sys.stdout.flush()\n")
+# unittest's load_tests recipe for a test package, its discover's pattern given
+RECIPE = ("import os\n\n\ndef load_tests(loader, standard_tests, pattern):\n"
+          "    this_dir = os.path.dirname(__file__)\n"
+          "    package_tests = loader.discover(start_dir=this_dir, pattern=%s)\n"
+          "    standard_tests.addTests(package_tests)\n"
+          "    return standard_tests\n")
 
 # the landing row's cases: each a `tests` package, run by discovery or by the names given
 CASES = {
@@ -301,6 +311,16 @@ CASES = {
                         "    def test_bytes(self):\n"
                         "        os.write(2, b'raw fd 2 line \\xff\\xfe\\n')\n"),
         "test_ok.py": PASS},
+    # R8 (review 1 B1): a test subpackage whose load_tests is unittest's documented recipe
+    "recipe": {
+        "sub/__init__.py": RECIPE % "pattern",
+        "sub/test_y.py": IDS,
+        "test_ok.py": IDS},
+    # R8 (review 1 note 3): the recipe with a pattern of its own when none is given
+    "recipe-default": {
+        "sub/__init__.py": RECIPE % "pattern or 'test*.py'",
+        "sub/test_y.py": IDS,
+        "test_ok.py": IDS},
 }
 
 
@@ -312,7 +332,10 @@ class Grouping(Hermetic):
         self.addCleanup(shutil.rmtree, root, True)
         os.mkdir(os.path.join(root, "tests"))
         for name, text in dict(CASES[case], **{"__init__.py": ""}).items():
-            with open(os.path.join(root, "tests", name), "w", encoding="utf-8") as handle:
+            path = os.path.join(root, "tests", *name.split("/"))
+            if not os.path.isdir(os.path.dirname(path)):
+                os.makedirs(os.path.dirname(path))
+            with open(path, "w", encoding="utf-8") as handle:
                 handle.write(text)
         with open(os.path.join(root, "skips.allow"), "w", encoding="utf-8") as handle:
             handle.write(allow)
@@ -325,14 +348,16 @@ class Grouping(Hermetic):
                               env=dict(os.environ))
 
     def seen(self, run):
-        """The exit, the summary, the skip line and each failure's heading, the time cut."""
+        """The exit, the summary, the skip line, each failure's heading and each test id a
+        test wrote, the time cut."""
         err = run.stderr.decode("utf-8", "replace").splitlines()
         out = run.stdout.decode("utf-8", "replace").splitlines()
         return (run.returncode,
                 [line.split(" in ")[0] for line in err if line.startswith("Ran ")],
                 [line for line in err if line.startswith(("OK", "FAILED", "NO TESTS"))],
                 out[-1:],
-                sorted(line for line in err if line.startswith(("ERROR: ", "FAIL: "))))
+                sorted(line for line in err if line.startswith(("ERROR: ", "FAIL: "))),
+                sorted(line for line in out if line.startswith("id: ")))
 
     def same(self, case, want, *names, **kw):
         root = self.tree(case, kw.get("allow", ""))
@@ -377,6 +402,15 @@ class Grouping(Hermetic):
     def test_bytes_that_are_not_utf8_pass_through(self):
         par = self.same("bytes", (0, ["Ran 2 tests"], ["OK"], ["skips: 0 allowed"]))
         self.assertIn(b"raw fd 2 line \xff\xfe\n", par.stderr)
+
+    def test_a_package_with_the_load_tests_recipe_runs_as_discovery_loaded_it(self):
+        # R8: a worker loads its module with discovery's pattern and top-level folder, so
+        # the recipe's discover runs (B1) and each test keeps the serial run's id (note 3)
+        for case in ("recipe", "recipe-default"):
+            with self.subTest(case=case):
+                par = self.same(case, (0, ["Ran 2 tests"], ["OK"], ["skips: 0 allowed"]))
+                self.assertEqual(self.seen(par)[5], ["id: tests.sub.test_y.Y.test_y",
+                                                     "id: tests.test_ok.Y.test_y"])
 
 
 if __name__ == "__main__":

@@ -16,7 +16,9 @@ p1a: `--jobs N` (default `DECISIONS_TEST_JOBS`, else 1) above 1 runs each test
 module in its own process, at most N at a time, the longest file first; a name
 that is not a whole module, or a name given twice, makes the run serial.  A
 module is the discovered or requested top-level one whose load found the test,
-never its class's module; a module that failed to import or skipped itself at
+never its class's module, and its process loads it as this run did: a discovered
+one with discovery's pattern and top-level folder, so a package's `load_tests`
+recipe runs and each test keeps its id; a module that failed to import or skipped itself at
 import runs in this process, as the serial run runs it; a module whose process
 loads another count of tests than this run did is one error and one `ERROR:
 <module>: <n> tests in its process, <m> as this run loaded it` line.  Each
@@ -56,6 +58,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gates import PYFLAKES_ABSENT, SKIPS_ALLOW, AllowError, read_allow
 
 JOBS_ENV = "DECISIONS_TEST_JOBS"
+PATTERN = "test*.py"  # discovery's, as main() discovers
 STOPS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 
 
@@ -225,9 +228,24 @@ def run_suite(suite):
             "outcomes": sorted(result.outcome.items())}
 
 
-def worker(out, module):
-    """One module, in its own process."""
-    part = run_suite(unittest.TestLoader().loadTestsFromName(module))
+def discovered(name):
+    """A module's tests as discovery loaded them (R8): with discovery's pattern, from a
+    loader whose top-level folder is this one, and a package marked as being loaded, as
+    discovery marks it, so unittest's `load_tests` recipe for a package runs and each test
+    keeps the serial run's id."""
+    loader = unittest.TestLoader()
+    loader._top_level_dir = os.path.abspath(os.getcwd())
+    module = importlib.import_module(name)
+    if hasattr(module, "__path__"):
+        loader._loading_packages.add(name)
+    return loader.loadTestsFromModule(module, pattern=PATTERN)
+
+
+def worker(out, module, found):
+    """One module, in its own process: as discovery loaded it when `found`, else as a
+    requested name loads."""
+    suite = discovered(module) if found else unittest.TestLoader().loadTestsFromName(module)
+    part = run_suite(suite)
     with open(out, "w") as fh:
         json.dump(part, fh)
     return 0
@@ -248,10 +266,11 @@ def relay(fh, dest):
     dest.flush()
 
 
-def parallel(groups, local, jobs):
+def parallel(groups, local, jobs, found):
     """Runs the parts the loader made without a module in this process, then each module
     in its own process, `jobs` at a time; a module whose process loads another count of
-    tests than this run did is one error (R2). Returns the Sums."""
+    tests than this run did is one error (R2); `found` when discovery found the modules
+    (R8). Returns the Sums."""
     sums = Sums()
     if local:
         sums.add(run_suite(unittest.TestSuite(local)))
@@ -300,8 +319,9 @@ def parallel(groups, local, jobs):
                 mask = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
                 try:
                     proc = subprocess.Popen(
-                        [sys.executable, here, "--worker", os.path.join(own, "part.json"),
-                         name], env=env, stdout=files[0], stderr=files[1])
+                        [sys.executable, here, "--worker", os.path.join(own, "part.json")]
+                        + (["--found"] if found else []) + [name],
+                        env=env, stdout=files[0], stderr=files[1])
                     running[proc.pid] = (proc, (name, own, files))
                 finally:
                     signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -371,6 +391,7 @@ def main(argv=None):
     parser.add_argument("--skips-allow", dest="skips_allow", default=SKIPS_ALLOW)
     parser.add_argument("--jobs", type=int, default=None)
     parser.add_argument("--worker", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--found", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--outcomes", default=None, help=argparse.SUPPRESS)
     parser.add_argument("modules", nargs="*")
     args = parser.parse_args(argv)
@@ -378,7 +399,7 @@ def main(argv=None):
     sys.path.insert(0, os.getcwd())
     if args.worker:
         signal.pthread_sigmask(signal.SIG_UNBLOCK, STOPS)  # blocked as parallel() started it
-        return worker(args.worker, args.modules[0])
+        return worker(args.worker, args.modules[0], args.found)
     jobs = args.jobs
     if jobs is None:
         try:
@@ -389,11 +410,11 @@ def main(argv=None):
     if args.modules:
         suite = loader.loadTestsFromNames(args.modules)
     else:
-        suite = loader.discover("tests", top_level_dir=".")
+        suite = loader.discover("tests", pattern=PATTERN, top_level_dir=".")
     planned = plan(suite, args.modules) if jobs > 1 and whole_modules(args.modules) else None
     if planned is not None:
         start = time.perf_counter()
-        result = parallel(planned[0], planned[1], jobs)
+        result = parallel(planned[0], planned[1], jobs, not args.modules)
         summary(result, time.perf_counter() - start)
         if args.outcomes:
             with open(args.outcomes, "w") as fh:
