@@ -10,9 +10,9 @@ This ledger was released at `decisions/log.jsonl:18`; its statements are in agen
 
 ### Every session
 
-#### ADR 1: Commit by explicit path
+#### ADR 9: Commit by explicit path, and the suite's rule for a push
 
-Stage and commit named files only, never `git add -A`, `git add -u`, `git commit -a`, or `--amend`, and never push without the owner's word.
+Stage and commit named files only: never `git add -A`, `git add -u`, `git commit -a` or `--amend`. A push of this repository's `main` follows the suite's push rule, hq ADR 5 until the landing of Step 2 and hq ADR 136 from then on: it follows a green check, the required review and a clean hygiene scan, and a worker never pushes.
 
 ### Architecture
 

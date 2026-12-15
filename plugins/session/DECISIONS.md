@@ -14,9 +14,9 @@ This ledger was released at `decisions/log.jsonl:26`; its statements are in agen
 
 A job queued by a chain's sitting or by its helper, through any verb, is addressed to the chain. Its line is taken by a sitting of that chain that has not closed, so a result that lands at or after a close reaches the successor. A job queued outside a chain is addressed to the session that queued it. A respawn never waits for a gate job. A helper's own wait on one holds a restart no longer than the ceiling.
 
-#### ADR 17: One check proves a landing
+#### ADR 30: One check of the affected targets proves a landing
 
-A landing is proved by one green `make check` of the tree that lands, run by the gate's check function in that branch's worktree with main where the landing reads it: the landing's own run, or one kept for the same tree with no commit since but the landing's own. A train's landings are proved together: one green `make check` of the last merge's tree, run by the same function in a scratch worktree at main's head, proves each merge under it, though each was tested only as part of that tree; a red train voids no car's own kept check.
+A landing is proved by one green `make check` of the merged tree that lands, run by the gate's check function in that branch's worktree with main where the landing reads it: the landing's own run, or one kept for the same tree with no commit since but the landing's own. In a repository of several components that check runs the targets the change affects, on the exact merged tree. A batch-merge of several branches is proved by one green check of the targets the merged changes affect, on the last merge's tree, run by the same function in a scratch worktree at main's head; it proves each merge under it, though each was tested only as part of that tree, and a red batch-merge voids no branch's own kept check.
 
 ### The helpers
 

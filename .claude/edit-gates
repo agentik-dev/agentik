@@ -163,3 +163,5 @@ plugins/decisions/tests/fixtures/sectioned/DECISIONS.md
 plugins/harness/plugin/lib/scaffold/hq/CLAUDE.md
 plugins/harness/plugin/lib/scaffold/hq/DECISIONS.md
 plugins/spec/tests/fixtures/sb2/diag.feature
+PREFERENCES.md
+preferences/log.jsonl

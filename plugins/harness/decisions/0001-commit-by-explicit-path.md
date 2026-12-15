@@ -1,7 +1,7 @@
 ---
 adr: 1
 title: Commit by explicit path
-status: accepted
+status: superseded
 area: Every session
 date: 2026-12-05
 source: the owner's acceptance of 2026-12-10, hq sitting 2026-12-10-4
