@@ -478,6 +478,39 @@ class FunctionTest(Base):
             self.assertIn("fix: unset %s" % var, faults[0])
         self.assertIn("unknown option -X", self.faults("spec", environ={"PY": "%s -X" % strict})[0])
 
+    # R17 (review 3's note 5): the guards no test held
+
+    def test_a_pin_is_not_named_beside_a_callers_value_that_does_not_run(self):
+        """M6, the review's probe 16: decisions' pin is absent from pyenv's versions; a caller's
+        PY that exits 127 is one fault, the caller's, and one that runs is none."""
+        (self.pyenv / "versions/3.12.7/bin").mkdir(parents=True)
+        self.folders("decisions")
+        (self.root / "plugins/decisions/.python-version").write_text("agentik-decisions\n")
+        gone = _exe(self.tmp / "x/gone-python3", GONE)
+        good = _exe(self.tmp / "good/python3", PY3)
+        faults = self.faults("decisions", environ={"PY": str(gone)})
+        self.assertEqual(len(faults), 1, faults)
+        self.assertIn("preflight: decisions runs PY=%s, which exits 127" % gone, faults[0])
+        self.assertEqual(self.faults("decisions", environ={"PY": str(good)}), [])
+
+    def test_commons_runs_its_python3_on_path_where_a_callers_python_is_given(self):
+        """M7, the review's note 1: commons' lint runs its scripts by `#!/usr/bin/env python3`,
+        so a caller's PYTHON that runs leaves a python3 on PATH that exits 127 a fault."""
+        self.folders("commons")
+        good = _exe(self.tmp / "good/python3", PY3)
+        _exe(self.bin / "python3", GONE)
+        faults = self.faults("commons", environ={"PYTHON": str(good)})
+        self.assertEqual(len(faults), 1, faults)
+        self.assertIn("preflight: commons runs python3 %s, which exits 127" % (self.bin / "python3"),
+                      faults[0])
+
+    def test_a_callers_value_of_white_space_alone_is_the_default(self):
+        """M12, review 3's note 6: an all-white-space PY is taken as unset, as built in review
+        2's fix round; the expression's python3 on PATH runs, so no fault."""
+        self.folders("spec")
+        for value in (" ", "\t\n", "  "):
+            self.assertEqual(self.faults("spec", environ={"PY": value}), [], repr(value))
+
     def test_site_and_respeak_pinned_interpreters_that_do_not_run_are_faults(self):
         """Probe 05: the pinned pyenv python3 is there, executable, and exits 127."""
         self.folders("site", "respeak")
