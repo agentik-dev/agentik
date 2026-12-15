@@ -124,3 +124,7 @@ tests/test_mr2_component.py: email
 # its key set and docstring, the test in a fixture and its assertion (the coordinator's R11)
 lib/agentik_core/repo_config.py: sibling
 tests/test_repo_config.py: sibling
+
+# row s2-prep-repo-config: this file's own comments name the keys its rows allow, so the comment
+# above spells the section key the sibling group reads (the coordinator's R13)
+.hygiene-allow: sibling
