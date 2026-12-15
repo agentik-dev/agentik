@@ -15,11 +15,11 @@ session's process tree and environment that makes a terminal or drives one a per
 can still answer itself (RUNBOOK's open classes).
 
 eg5 R1 (the owner's three checks, before any code is made or printed): (1) refused at once
-where a variable of an agent's families is set (`CLAUDE_*`, `ANTIGRAVITY_*`, `GEMINI_*`,
-`AUGMENT_*`, `AGENTIK_DRIVER`, `AGENTIK_ROLE`, `CLAUDECODE`) or an ancestor is `claude`, `agy`,
-`antigravity` or `auggie`; (2) the open terminal's device (`os.ttyname`, or this process's
-row of the process table for `/dev/tty` itself) refused where a live agent process is attached
-to it (`ps -ax` with `tty` and `comm`); (3) the device shown to be a person's terminal session:
+where a variable of an agent's families is set (`CLAUDE_*` less `CLAUDE_CONFIG_DIR` (R8),
+`ANTIGRAVITY_*`, `GEMINI_*`, `AUGMENT_*`, `AGENTIK_DRIVER`, `AGENTIK_ROLE`, `CLAUDECODE`) or an
+ancestor is `claude`, `agy`, `antigravity` or `auggie`; (2) the open terminal's device
+(`os.ttyname`, or this process's row of the process table for `/dev/tty` itself) refused where
+a live agent process is attached to it (`ps -ax` with `tty` and `comm`); (3) the device shown to be a person's terminal session:
 a live `utmpx` `USER_PROCESS` entry of the user on it, or a session leader whose parent is
 `login`, `sshd`, `tmux` or a terminal application, never `python`, `node`, `script` or an agent.
 The lookups are `HOST`'s, each replaced by a test. eg5 R7: `gates write` asks for every gated
@@ -58,6 +58,7 @@ import unicodedata
 
 SESSION_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AGENTIK_ROLE")
 AGENT_FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_")     # eg5 R1 (1): prefixes
+OWNER_NAMES = ("CLAUDE_CONFIG_DIR",)        # eg5 R8: the one CLAUDE_* name the owner's shell sets
 AGENTS = ("claude", "agy", "antigravity", "auggie")                       # eg5 R1: by base name
 LEADER_PARENTS = ("login", "sshd", "sshd-session", "tmux")                # eg5 R1 (3)
 TERMINAL_APPS = ("terminal", "iterm2", "itermserver", "ghostty", "alacritty", "kitty",
@@ -424,8 +425,11 @@ HOST = {"device": device_of, "procs": process_table, "utmp": utmp_entries,
 
 
 def agent_variable(env) -> str | None:
-    """eg5 R1 (1): the first variable of an agent's families set in `env`, or None."""
+    """eg5 R1 (1), R8: the first variable of an agent's families set in `env`, or None; every
+    `CLAUDE_*` name counts, one a later release adds included, except `CLAUDE_CONFIG_DIR`."""
     for k in sorted(env):
+        if k in OWNER_NAMES:
+            continue
         if k in SESSION_MARKERS or k.startswith(AGENT_FAMILIES):
             return k
     return None

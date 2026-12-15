@@ -286,15 +286,17 @@ or in a refusal has each character of Unicode categories Cc and Cf (the C0 and C
 the bidirectional and zero-width marks) and U+2028 and U+2029 escaped (`\x1b`, `\x9b`,
 `\u202e`), so an old line cannot hide another; other letters are printed as they are.
 With no terminal it refuses and names each pattern removed. Three checks come before any code
-is made (eg5): inside an agent's session (a variable `CLAUDE_*`, `ANTIGRAVITY_*`, `GEMINI_*`,
-`AUGMENT_*`, `AGENTIK_DRIVER`, `AGENTIK_ROLE` or `CLAUDECODE` in the environment, or an
+is made (eg5): inside an agent's session (a variable `CLAUDE_*` but `CLAUDE_CONFIG_DIR`,
+`ANTIGRAVITY_*`, `GEMINI_*`, `AUGMENT_*`, `AGENTIK_DRIVER`, `AGENTIK_ROLE` or `CLAUDECODE` in
+the environment, or an
 ancestor process named `claude`, `agy`, `antigravity` or `auggie` in any case) it refuses
 before the terminal is opened; where a live `claude`, `agy`, `antigravity` or `auggie` process
 is attached to the terminal's device it refuses; and where the device is not shown to be a
 person's terminal session (a live `utmpx` login entry of the user on it, or a session leader
 whose parent is `login`, `sshd`, `tmux` or a terminal application, never `python`, `node`,
-`script` or an agent) it refuses: run the line in a terminal of your own. A `CLAUDE_*`
-variable of your own shell, `CLAUDE_CONFIG_DIR` among them, refuses too. No flag, option or
+`script` or an agent) it refuses: run the line in a terminal of your own. Any other `CLAUDE_*`
+variable of your own shell, one a later release adds included, refuses too; `CLAUDE_CONFIG_DIR`
+alone says nothing about who runs the line and passes (eg5 R8). No flag, option or
 variable stands in for the code. A gated file that is no list (`CLAUDE.md`, `DECISIONS.md`,
 `SPEC.md`, a script a list names) is written the same way, only on the code: the preview's
 `asks:` line says so, and the hash alone writes nothing (eg5 R7).

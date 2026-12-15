@@ -27,14 +27,59 @@ def _no_code(tty, err, out=""):
 
 # ---- R1 (1): an agent's variable or ancestor, before the terminal is opened -------------------
 
-@pytest.mark.parametrize("var", ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR",
-                                 "CLAUDE_ANYTHING", "ANTIGRAVITY_SESSION", "GEMINI_CLI",
-                                 "AUGMENT_AGENT", "AGENTIK_DRIVER", "AGENTIK_ROLE"])
+@pytest.mark.parametrize("var", ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_ANYTHING",
+                                 "ANTIGRAVITY_SESSION", "GEMINI_CLI", "AUGMENT_AGENT",
+                                 "AGENTIK_DRIVER", "AGENTIK_ROLE"])
 def test_r1_1_an_agents_variable_refuses_before_the_terminal_opens(lw, var):
     rc, pre, err = _try(lw, lw.clist, REMOVAL, env=dict(lw.env, **{var: "x"}), tty=_no_ask)
     assert rc == 1 and var in err and "terminal of your own" in err, err
     _no_code(None, err, pre[1])
     assert lw.clist.read_text() == CHECKOUT
+
+
+# ---- R8: the whole CLAUDE_* family and CLAUDECODE, less CLAUDE_CONFIG_DIR ----------------------
+
+def test_r8_claude_config_dir_alone_passes_check_1(lw, tmp_path):
+    """The owner's shell exports it for the second account; it says nothing about who runs."""
+    cfg = tmp_path / "second-account"
+    cfg.mkdir()
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, env=dict(lw.env, CLAUDE_CONFIG_DIR=str(cfg)),
+                      tty=tty)
+    assert rc == 0 and tty.asked == 1, err
+    assert gatesconfirm.agent_variable({"CLAUDE_CONFIG_DIR": str(cfg)}) is None
+    assert lw.clist.read_text() == REMOVAL
+
+
+@pytest.mark.parametrize("var", ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT",
+                                 "CLAUDE_PROJECT_DIR", "CLAUDE_ANYTHING"])
+def test_r8_claude_config_dir_beside_another_claude_name_is_refused(lw, tmp_path, var):
+    env = dict(lw.env, CLAUDE_CONFIG_DIR=str(tmp_path), **{var: "x"})
+    rc, pre, err = _try(lw, lw.clist, REMOVAL, env=env, tty=_no_ask)
+    assert rc == 1 and var in err and "terminal of your own" in err, err
+    assert "CLAUDE_CONFIG_DIR" not in err.split("environment holds", 1)[1].split(")")[0], err
+    _no_code(None, err, pre[1])
+    assert lw.clist.read_text() == CHECKOUT
+
+
+@pytest.mark.parametrize("var", ["CLAUDE_ZQX_NEW_IN_A_LATER_RELEASE", "CLAUDE_", "CLAUDE_CONFIG",
+                                 "CLAUDE_CONFIG_DIRS", "CLAUDE_CONFIG_DIR_X"])
+def test_r8_a_made_up_claude_name_is_refused(lw, var):
+    """A name a later release adds is refused; only the exact name CLAUDE_CONFIG_DIR passes."""
+    rc, pre, err = _try(lw, lw.clist, REMOVAL, env=dict(lw.env, **{var: "x"}), tty=_no_ask)
+    assert rc == 1 and var in err and "terminal of your own" in err, err
+    _no_code(None, err, pre[1])
+    assert lw.clist.read_text() == CHECKOUT
+
+
+def test_r8_the_other_markers_stay_beside_claude_config_dir(lw, tmp_path):
+    for var in ("ANTIGRAVITY_X", "GEMINI_X", "AUGMENT_X", "AGENTIK_DRIVER", "AGENTIK_ROLE"):
+        env = dict(lw.env, CLAUDE_CONFIG_DIR=str(tmp_path), **{var: "x"})
+        rc, _, err = _try(lw, lw.clist, REMOVAL, env=env, tty=_no_ask)
+        assert rc == 1 and var in err, (var, err)
+    rc, _, err = _try(lw, lw.clist, REMOVAL, env=dict(lw.env, CLAUDE_CONFIG_DIR=str(tmp_path)),
+                      ancestors=lambda: ["zsh", "claude", "launchd"], tty=_no_ask)
+    assert rc == 1 and "ancestor" in err, err
 
 
 @pytest.mark.parametrize("name", ["claude", "agy", "antigravity", "auggie", "Claude", "AGY"])
