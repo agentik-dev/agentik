@@ -300,17 +300,22 @@ def _interpreter(command: str) -> bool:
 
 
 def _scripts(words: list) -> list:
-    """eg5 R22: the words of an interpreter's own command line that are no option, each by its
-    base name, folded: every one an option precedes (it may be that option's value, as in
-    `node -r <file> <path>/agy`), up to and with the first one no option precedes (the script),
-    the module of `-m`, or the word after `--`. The script's own words after it are not read."""
+    """eg5 R22, R25: the words of an interpreter's command line that are no option, each by its
+    base name, folded. A word an option or a lone `-` (the script from stdin) comes right before
+    is read and the reading goes on, since it may be that option's value (`node -r <file>
+    <path>/agy`) or the script; the first word no option comes right before is read and ends it.
+    So with no option before the script, the script alone is read; with one before it, the
+    script's own words are read too, up to and with the first that no option of the script's
+    comes right before (`node --no-warnings <script> claude` reads `claude`): the reader cannot
+    tell an option's value from the script and refuses where it cannot decide (R12 F4). The module
+    of `-m` or the word after `--` ends the reading."""
     rest, out, after_option = words[1:], [], False
     for i, w in enumerate(rest):
         if w == "--":
             return out + ([_base(rest[i + 1])] if i + 1 < len(rest) else [])
         if w == "-m":
             return out + ([_base(rest[i + 1])] if i + 1 < len(rest) else [])
-        if w.startswith("-") and w != "-":
+        if w.startswith("-"):                    # R25: a lone `-` stands as an option does
             after_option = True
             continue
         out.append(_base(w))

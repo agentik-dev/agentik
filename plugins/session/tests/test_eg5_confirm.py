@@ -690,6 +690,44 @@ def test_r22_check_1_reads_it_by_the_same_rule():
     assert gatesconfirm.hosted("node /opt/x/build.js /opt/x/agy".split()) is None
 
 
+# ---- R25 (review 3 H1, H2): where an option or a lone `-` stands before the script ------------
+
+STDIN = ["node - /opt/x/agy", "python3 - /opt/x/claude"]
+
+
+@pytest.mark.parametrize("args", STDIN)
+def test_r25_h2_check_2_reads_the_words_after_a_lone_dash(lw, args):
+    """A lone `-` stands as an option does: the words after it are read, as at `02c35e03c`."""
+    exe = PY if args.startswith("python3") else NODE
+    table = fake_host()["procs"]() + [(777, 1, DEV, args)]
+    err = _refused(lw, fake_host(procs=table, exe={777: exe}), says="attached to")
+    assert "777" in err, err
+
+
+def test_r25_h2_check_1_reads_them_by_the_same_rule():
+    for args in STDIN:
+        assert gatesconfirm.hosted(args.split()) in gatesconfirm.AGENTS, args
+
+
+def test_r25_h1_an_option_before_the_script_has_the_scripts_next_word_read(lw):
+    """H1 stands as built: the reader cannot tell an option's value from the script, so it
+    refuses where it cannot decide (R12 F4)."""
+    args = "node --no-warnings /opt/x/build.js claude"
+    assert gatesconfirm.hosted(args.split()) == "claude"
+    table = fake_host()["procs"]() + [(777, 1, DEV, args)]
+    err = _refused(lw, fake_host(procs=table, exe={777: NODE}), says="attached to")
+    assert "777" in err, err
+
+
+def test_r25_no_option_before_the_script_reads_the_script_alone(lw):
+    args = "node /opt/x/build.js --name claude"
+    assert gatesconfirm.hosted(args.split()) is None
+    table = fake_host()["procs"]() + [(777, 101, DEV, args)]
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=fake_host(procs=table, exe={777: NODE}))
+    assert rc == 0 and tty.asked == 1, err
+
+
 # ---- R23 (review 2 N3): on macOS the terminal applications are R13's four and no other --------
 
 def test_r23_the_macos_terminal_applications_are_r13s_four():
