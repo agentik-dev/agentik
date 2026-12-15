@@ -291,11 +291,15 @@ CASES = {
                             "    class More(unittest.TestCase):\n"
                             "        def test_more(self):\n            pass\n"),
         "test_ok.py": PASS},
+    # R3 (review B2): a module that skips itself at import, its skip pinned
+    "modskip": {
+        "test_ms.py": "import unittest\n\nraise unittest.SkipTest('whole module')\n",
+        "test_ok.py": PASS},
 }
 
 
 class Grouping(Hermetic):
-    """The landing row's R2: the parallel run counts each case as the serial run does."""
+    """The landing row's R2 and R3: the parallel run counts each case as the serial run does."""
 
     def tree(self, case, allow=""):
         root = tempfile.mkdtemp(prefix="decisions-p1a-%s-" % case)
@@ -359,6 +363,10 @@ class Grouping(Hermetic):
         self.assertIn("ERROR: tests.test_counted: 2 tests in its process, 1 as this run "
                       "loaded it\n", err)
         self.assertTrue(err.splitlines()[-1].startswith("FAILED (errors=1"), err)
+
+    def test_a_module_skipped_at_import_is_a_skip(self):
+        self.same("modskip", (0, ["Ran 2 tests"], ["OK (skipped=1)"], ["skips: 1 allowed"]),
+                  allow="1 whole module\n")
 
 
 if __name__ == "__main__":
