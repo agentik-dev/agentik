@@ -648,8 +648,7 @@ class StaleWakeupTest(HookHandoverBase):
             ("bad pid", {"agy_pid": "x"}),
             ("zero", {"agy_pid": 0}),
             ("negative", {"agy_pid": -5}),
-            ("true", {"agy_pid": True}),
-        ] + [(label, {"agy_pid": pid}) for label, pid in self.unusable_pids()]
+        ] +[(label, {"agy_pid": pid}) for label, pid in self.unusable_pids()]
         for n, (label, succ_meter) in enumerate(cases):
             with self.subTest(successor=label):
                 if succ_meter is None:
@@ -681,11 +680,13 @@ class StaleWakeupTest(HookHandoverBase):
 
     @staticmethod
     def unusable_pids():
-        """Recorded values that are not a whole number a `pid_t` holds (review 1, F1 then F2)."""
+        """Recorded values outside `type(pid) is int and 1 < pid < 2**31` (review 1, F1 then F2,
+        then `True` and process 1, which always exists and is never a client's)."""
         live = os.getpid()
         return (
             ("2**31", 2 ** 31), ("2**63", 2 ** 63), ("1e300", 1e300), ("Infinity", float("inf")),
             ("str live", str(live)), ("1.5", 1.5), ("live+0.9", live + 0.9),
+            ("True", True), ("1", 1),
         )
 
     def hook_cli(self, tpath, invocation=0):

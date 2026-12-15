@@ -467,20 +467,17 @@ def _invocation_num(payload):
     return val
 
 
-# The largest value a `pid_t` holds: a signed 32-bit integer on macOS and Linux.
-_PID_MAX = 2 ** 31 - 1
-
-
 def _recorded_pid(meter):
     """The client process id a meter records (`agy_pid`), or `None` where none is recorded.
 
-    Only a whole number above 0 that a `pid_t` holds counts; any other value (a string, a
-    fraction, a boolean, a number out of range, infinity) reads as never recorded.
+    Only `type(pid) is int and 1 < pid < 2**31` counts: a `pid_t` is a signed 32-bit integer
+    on macOS and Linux, and process 1 always exists and is never a client's. Any other value
+    (a string, a fraction, a boolean, a number out of range, infinity) reads as never recorded.
     """
     if not isinstance(meter, dict):
         return None
     pid = meter.get("agy_pid")
-    if type(pid) is not int or not 0 < pid <= _PID_MAX:
+    if type(pid) is not int or not 1 < pid < 2 ** 31:
         return None
     return pid
 
