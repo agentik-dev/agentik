@@ -256,5 +256,110 @@ class Jobs(Hermetic):
                         os.kill(pid, 0)
 
 
+PASS = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_x(self):\n        pass\n"
+
+# the landing row's cases: each a `tests` package, run by discovery or by the names given
+CASES = {
+    # R2 (review B1): a failing test of a class a helper module makes
+    "factory": {
+        "helper.py": ("import unittest\n\n\ndef make(value):\n"
+                      "    class Made(unittest.TestCase):\n"
+                      "        def test_value(self):\n"
+                      "            self.assertEqual(value, 1)\n"
+                      "    return Made\n"),
+        "test_f.py": "from tests.helper import make\n\nTwo = make(2)\n"},
+    # R2 (review B1, D57): a module that only re-exports another module's class
+    "reexport": {
+        "test_a.py": PASS,
+        "test_b.py": "from tests.test_a import T  # noqa: F401\n"},
+    # R2 (review B1): a base class with a failing test, subclassed in a test module
+    "basecase": {
+        "base.py": ("import unittest\n\n\nclass Base(unittest.TestCase):\n"
+                    "    want = 1\n\n    def test_want(self):\n"
+                    "        self.assertEqual(self.want, 1)\n"),
+        "test_g.py": ("from tests.base import Base\n\n\nclass Sub(Base):\n    want = 1\n\n\n"
+                      "Base.want = 2\n")},
+    # R2 (review B4): a module that fails to import, beside one that passes
+    "import": {
+        "test_imp.py": "import no_such_module_anywhere  # noqa: F401\n",
+        "test_ok.py": PASS},
+    # R2: a module that loads another count of tests in its own process than in the parent
+    "counted": {
+        "test_counted.py": ("import sys\nimport unittest\n\n\nclass C(unittest.TestCase):\n"
+                            "    def test_one(self):\n        pass\n\n\n"
+                            "if '--worker' in sys.argv:\n"
+                            "    class More(unittest.TestCase):\n"
+                            "        def test_more(self):\n            pass\n"),
+        "test_ok.py": PASS},
+}
+
+
+class Grouping(Hermetic):
+    """The landing row's R2: the parallel run counts each case as the serial run does."""
+
+    def tree(self, case, allow=""):
+        root = tempfile.mkdtemp(prefix="decisions-p1a-%s-" % case)
+        self.addCleanup(shutil.rmtree, root, True)
+        os.mkdir(os.path.join(root, "tests"))
+        for name, text in dict(CASES[case], **{"__init__.py": ""}).items():
+            with open(os.path.join(root, "tests", name), "w", encoding="utf-8") as handle:
+                handle.write(text)
+        with open(os.path.join(root, "skips.allow"), "w", encoding="utf-8") as handle:
+            handle.write(allow)
+        return root
+
+    def run_(self, root, jobs, *names):
+        argv = [sys.executable, RUN, "--skips-allow", os.path.join(root, "skips.allow"),
+                "--jobs", str(jobs)] + list(names)
+        return subprocess.run(argv, cwd=root, capture_output=True, timeout=60,
+                              env=dict(os.environ))
+
+    def seen(self, run):
+        """The exit, the summary, the skip line and each failure's heading, the time cut."""
+        err = run.stderr.decode("utf-8", "replace").splitlines()
+        out = run.stdout.decode("utf-8", "replace").splitlines()
+        return (run.returncode,
+                [line.split(" in ")[0] for line in err if line.startswith("Ran ")],
+                [line for line in err if line.startswith(("OK", "FAILED", "NO TESTS"))],
+                out[-1:],
+                sorted(line for line in err if line.startswith(("ERROR: ", "FAIL: "))))
+
+    def same(self, case, want, *names, **kw):
+        root = self.tree(case, kw.get("allow", ""))
+        ser, par = self.run_(root, 1, *names), self.run_(root, 2, *names)
+        text = (par.stderr + par.stdout).decode("utf-8", "replace")
+        self.assertEqual(self.seen(par), self.seen(ser), text)
+        self.assertEqual(self.seen(par)[:4], want, text)
+        return par
+
+    def test_a_failing_test_of_a_made_class_fails(self):
+        for names in ((), ("tests.test_f",)):
+            with self.subTest(names=names):
+                self.same("factory", (1, ["Ran 1 test"], ["FAILED (failures=1)"],
+                                      ["skips: 0 allowed"]), *names)
+
+    def test_a_reexported_test_runs_in_each_module(self):
+        self.same("reexport", (0, ["Ran 2 tests"], ["OK"], ["skips: 0 allowed"]))
+
+    def test_a_base_class_runs_where_it_is_loaded(self):
+        self.same("basecase", (1, ["Ran 2 tests"], ["FAILED (failures=1)"],
+                               ["skips: 0 allowed"]))
+
+    def test_a_module_that_fails_to_import_is_an_error(self):
+        for names in ((), ("tests.test_imp", "tests.test_ok")):
+            with self.subTest(names=names):
+                self.same("import", (1, ["Ran 2 tests"], ["FAILED (errors=1)"],
+                                     ["skips: 0 allowed"]), *names)
+
+    def test_a_count_that_differs_in_its_process_is_an_error(self):
+        root = self.tree("counted")
+        run = self.run_(root, 2)
+        err = run.stderr.decode("utf-8", "replace")
+        self.assertEqual(run.returncode, 1, err)
+        self.assertIn("ERROR: tests.test_counted: 2 tests in its process, 1 as this run "
+                      "loaded it\n", err)
+        self.assertTrue(err.splitlines()[-1].startswith("FAILED (errors=1"), err)
+
+
 if __name__ == "__main__":
     unittest.main()

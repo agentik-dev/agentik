@@ -14,7 +14,12 @@ is an expected failure|an unexpected success` line and exits 1 (ADV11-5).
 
 p1a: `--jobs N` (default `DECISIONS_TEST_JOBS`, else 1) above 1 runs each test
 module in its own process, at most N at a time, the longest file first; a name
-that is not a whole module, or a name given twice, makes the run serial.  Each
+that is not a whole module, or a name given twice, makes the run serial.  A
+module is the discovered or requested top-level one whose load found the test,
+never its class's module; a module that failed to import or skipped itself at
+import runs in this process, as the serial run runs it; a module whose process
+loads another count of tests than this run did is one error and one `ERROR:
+<module>: <n> tests in its process, <m> as this run loaded it` line.  Each
 process runs without DECISIONS_TEST_JOBS, so a test that runs this file runs it
 serially, and keeps the caller's TMPDIR: tempfile's names are unique across
 processes, and a private, longer TMPDIR moved a 160-character line of
@@ -101,18 +106,50 @@ def whole_modules(names):
     return True
 
 
-def modules_of(suite, out):
-    """The module names of the suite's tests, in the suite's order, each once."""
+class Grouping(unittest.TestLoader):
+    """A loader that marks each suite `loadTestsFromModule` returns with its module's name,
+    so a test is placed by the module whose load found it, never by its class's module
+    (p1a R2)."""
+
+    def loadTestsFromModule(self, module, *args, **kwargs):
+        suite = super(Grouping, self).loadTestsFromModule(module, *args, **kwargs)
+        try:
+            suite.p1a_module = module.__name__
+        except AttributeError:
+            pass
+        return suite
+
+
+def flat(suite):
     for test in suite:
         if isinstance(test, unittest.TestSuite):
-            modules_of(test, out)
+            for each in flat(test):
+                yield each
+        else:
+            yield test
+
+
+def plan(suite, names):
+    """The discovered or requested top-level modules (R2): `(groups, here)`, each group a
+    module's name and the count of tests this run loaded from it, `here` the parts the
+    loader made without a module, a module that failed to import or skipped itself at
+    import, which this process runs as the serial run does (R3); None when a part has
+    neither, or a module comes twice, and the run is then serial."""
+    groups, here, seen = [], [], set()
+    parts = list(suite)
+    for at, part in enumerate(parts):
+        tests = list(flat(part)) if isinstance(part, unittest.TestSuite) else [part]
+        if tests and all(type(test).__module__ == "unittest.loader" for test in tests):
+            here.append(part)
             continue
-        name = type(test).__module__
-        if name == "unittest.loader":  # a _FailedTest: the module failed to import
-            name = test.id().split("_FailedTest.", 1)[-1]
-        if name not in out:
-            out.append(name)
-    return out
+        if not tests:
+            continue
+        name = names[at] if names else getattr(part, "p1a_module", None)
+        if name is None or name in seen:
+            return None
+        seen.add(name)
+        groups.append((name, len(tests)))
+    return groups, here
 
 
 class Outcomes(unittest.TextTestResult):
@@ -160,11 +197,11 @@ class Outcomes(unittest.TextTestResult):
             self.mark(test, "fail" if issubclass(err[0], test.failureException) else "error")
 
 
-def worker(out, module):
-    """One module, as TextTestRunner runs it, its summary left to the parent."""
+def run_suite(suite):
+    """A suite, as TextTestRunner runs it, its errors printed, its summary left to the
+    parent; returns its part of the sums."""
     stream = unittest.runner._WritelnDecorator(sys.stderr)
     result = Outcomes(stream, True, 1)
-    suite = unittest.TestLoader().loadTestsFromName(module)
     with warnings.catch_warnings():
         if not sys.warnoptions:
             warnings.simplefilter("default")
@@ -178,20 +215,33 @@ def worker(out, module):
     result.printErrors()
     sys.stderr.flush()
     sys.stdout.flush()
-    part = {"run": result.testsRun,
+    return {"loaded": suite.countTestCases(),
+            "run": result.testsRun,
             "skipped": [[t.id(), r] for t, r in result.skipped],
             "failures": [t.id() for t, _ in result.failures],
             "errors": [t.id() for t, _ in result.errors],
             "expected": [t.id() for t, _ in result.expectedFailures],
             "unexpected": [t.id() for t in result.unexpectedSuccesses],
             "outcomes": sorted(result.outcome.items())}
+
+
+def worker(out, module):
+    """One module, in its own process."""
+    part = run_suite(unittest.TestLoader().loadTestsFromName(module))
     with open(out, "w") as fh:
         json.dump(part, fh)
     return 0
 
 
-def parallel(modules, jobs):
-    """Runs each module in its own process, `jobs` at a time; returns the Sums."""
+def parallel(groups, local, jobs):
+    """Runs the parts the loader made without a module in this process, then each module
+    in its own process, `jobs` at a time; a module whose process loads another count of
+    tests than this run did is one error (R2). Returns the Sums."""
+    sums = Sums()
+    if local:
+        sums.add(run_suite(unittest.TestSuite(local)))
+    loaded = dict(groups)
+    modules = [name for name, _ in groups]
     top = tempfile.mkdtemp(prefix="decisions-run-")
     env = dict(os.environ)
     env.pop(JOBS_ENV, None)
@@ -202,7 +252,6 @@ def parallel(modules, jobs):
         size[name] = os.path.getsize(path) if os.path.exists(path) else 0
     queue = sorted(modules, key=lambda n: -size[n])
     running = {}
-    sums = Sums()
 
     def stop(signum, _frame):
         for proc, _ in running.values():
@@ -258,7 +307,14 @@ def parallel(modules, jobs):
             sys.stdout.flush()
             try:
                 with open(os.path.join(own, "part.json")) as fh:
-                    sums.add(json.load(fh))
+                    part = json.load(fh)
+                sums.add(part)
+                if part["loaded"] != loaded[name]:
+                    lost = "%s: %d tests in its process, %d as this run loaded it" % (
+                        name, part["loaded"], loaded[name])
+                    sys.stderr.write("ERROR: %s\n" % lost)
+                    sys.stderr.flush()
+                    sums.errors.append((Named(lost), ""))
             except (OSError, ValueError):
                 lost = "%s: its process ended %s without a result" % (name, proc.returncode)
                 sys.stderr.write("ERROR: %s\n" % lost)
@@ -320,14 +376,15 @@ def main(argv=None):
             jobs = int(os.environ.get(JOBS_ENV) or 1)
         except ValueError:
             jobs = 1
-    loader = unittest.TestLoader()
+    loader = Grouping()
     if args.modules:
         suite = loader.loadTestsFromNames(args.modules)
     else:
         suite = loader.discover("tests", top_level_dir=".")
-    if jobs > 1 and whole_modules(args.modules):
+    planned = plan(suite, args.modules) if jobs > 1 and whole_modules(args.modules) else None
+    if planned is not None:
         start = time.perf_counter()
-        result = parallel(modules_of(suite, []), jobs)
+        result = parallel(planned[0], planned[1], jobs)
         summary(result, time.perf_counter() - start)
         if args.outcomes:
             with open(args.outcomes, "w") as fh:
