@@ -67,15 +67,11 @@ AGENTS = ("claude", "agy", "antigravity", "auggie")                       # eg5 
 LOGIN_EXES = ("/usr/bin/login", "/bin/login")
 SSHD_EXES = ("/usr/sbin/sshd", "/usr/libexec/sshd-session", "/usr/lib/openssh/sshd-session",
              "/usr/lib/ssh/sshd-session")
-TERMINAL_EXES = (
+TERMINAL_EXES = (    # R23: on macOS R13's four and no other (iTerm2's server: ITERM_SERVERS)
     "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
     "/Applications/iTerm.app/Contents/MacOS/iTerm2",
     "/Applications/Ghostty.app/Contents/MacOS/ghostty",
     "/Applications/WezTerm.app/Contents/MacOS/wezterm-gui",
-    "/Applications/Alacritty.app/Contents/MacOS/alacritty",
-    "/Applications/kitty.app/Contents/MacOS/kitty",
-    "/Applications/Warp.app/Contents/MacOS/stable",
-    "/Applications/Rio.app/Contents/MacOS/rio",
     "/usr/libexec/gnome-terminal-server", "/usr/lib/gnome-terminal/gnome-terminal-server",
     "/usr/bin/konsole", "/usr/bin/xterm", "/usr/bin/urxvt", "/usr/bin/foot", "/usr/bin/tilix",
     "/usr/bin/xfce4-terminal", "/usr/bin/alacritty", "/usr/bin/kitty", "/usr/bin/wezterm-gui",

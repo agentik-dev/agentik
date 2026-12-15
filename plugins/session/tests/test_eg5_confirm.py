@@ -153,7 +153,8 @@ def _leader(parent: str) -> list:
 
 @pytest.mark.parametrize("parent", ["sshd", "sshd-session",
                                     "/Applications/iTerm.app/Contents/MacOS/iTerm2",
-                                    "Terminal", "ghostty", "kitty"])
+                                    "Terminal", "ghostty",
+                                    "/Applications/WezTerm.app/Contents/MacOS/wezterm-gui"])
 def test_r1_3_a_leader_under_a_login_or_a_terminal_application_passes(lw, parent):
     tty = FakeTty()
     rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty,
@@ -687,3 +688,25 @@ def test_r22_check_1_reads_it_by_the_same_rule():
     assert gatesconfirm.hosted("node -r /opt/x/pre.js /opt/x/build.js --name claude".split()) \
         is None
     assert gatesconfirm.hosted("node /opt/x/build.js /opt/x/agy".split()) is None
+
+
+# ---- R23 (review 2 N3): on macOS the terminal applications are R13's four and no other --------
+
+def test_r23_the_macos_terminal_applications_are_r13s_four():
+    mac = {p for p in gatesconfirm.TERMINAL_EXES if not p.startswith("/usr/")}
+    assert mac == {"/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+                   "/Applications/iTerm.app/Contents/MacOS/iTerm2",
+                   "/Applications/Ghostty.app/Contents/MacOS/ghostty",
+                   "/Applications/WezTerm.app/Contents/MacOS/wezterm-gui"}
+    assert gatesconfirm.ITERM_SERVERS == "Library/Application Support/iTerm2"   # its server
+
+
+@pytest.mark.parametrize("parent", ["kitty", "/Applications/Alacritty.app/Contents/MacOS/alacritty",
+                                    "/Applications/Warp.app/Contents/MacOS/stable",
+                                    "/Applications/Rio.app/Contents/MacOS/rio"])
+@pytest.mark.parametrize("where", ["leader", "login", "record"])
+def test_r23_a_session_under_a_terminal_r13_does_not_name_refuses_with_no_code(lw, parent, where):
+    host = (fake_host(procs=_leader(parent), sid=200) if where == "leader" else
+            _login_under([parent]) if where == "login" else
+            fake_host(procs=_recorded(parent), sid=200, utmp=[("tester", DEV, 300)]))
+    _refused(lw, host)

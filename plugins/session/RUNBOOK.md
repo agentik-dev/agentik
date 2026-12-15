@@ -311,10 +311,10 @@ Linux), never by its `argv[0]`, which whoever starts it sets; where the platform
 (a permission error, a process that has ended) the check refuses. The accepted parents:
 
 - a terminal application's own executable at its fixed path: Terminal
-  (`/System/Applications/Utilities/Terminal.app`), iTerm2, Ghostty, WezTerm, Alacritty, kitty,
-  Warp and Rio under `/Applications`, and on Linux `gnome-terminal-server`, `konsole`, `xterm`,
-  `urxvt`, `foot`, `tilix`, `xfce4-terminal`, `alacritty`, `kitty`, `wezterm-gui` and `ghostty`
-  under `/usr`;
+  (`/System/Applications/Utilities/Terminal.app`), iTerm2, Ghostty and WezTerm under
+  `/Applications` and no other on macOS (eg5 R23), and on Linux `gnome-terminal-server`,
+  `konsole`, `xterm`, `urxvt`, `foot`, `tilix`, `xfce4-terminal`, `alacritty`, `kitty`,
+  `wezterm-gui` and `ghostty` under `/usr`;
 - iTerm2's server (`~/Library/Application Support/iTerm2/iTermServer-<version>`), only where
   its own parent is accepted, since any process of the user can write a file there;
 - `/usr/bin/login`, only where its own parent is accepted, since it is setuid and any process
