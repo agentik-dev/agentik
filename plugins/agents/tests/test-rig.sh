@@ -343,6 +343,8 @@ chmod +x "$TMP/decoy/bin/agentroute"
 "$TMP/decoy/bin/agentroute" --serve & DECOY_PID=$!
 disown "$DECOY_PID"
 for _ in $(seq 1 600); do [ -e "$TMP/decoy/bin/agentroute.ready" ] && break; sleep 0.05; done
+check "$( [ -e "$TMP/decoy/bin/agentroute.ready" ] && echo 0 || echo 1 )" \
+  "the decoy router runs its script (its .ready file, inside 30 s)" "no $TMP/decoy/bin/agentroute.ready"
 before="$(pgrep -f '/agentroute --serve' | sort)"
 : > "$FAKE_CLAUDE_LOG"
 out="$(CLAUDE_LOCAL_NO_PREFLIGHT=1 AGENTROUTE_LISTEN=127.0.0.1:$DEAD "$CLAUDE_LOCAL" --not-a-real-flag 2>&1)"; rc=$?
