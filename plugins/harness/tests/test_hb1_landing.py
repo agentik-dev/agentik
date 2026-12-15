@@ -172,3 +172,30 @@ class GuardTest(_Band, HarnessBase):
         self.assertEqual(res["actions"][0]["status"], "unreadable")
         with open(cset, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), deep)
+
+
+class BandGuardTest(_Band, HarnessBase):
+    """Row R6 (review 2 F1, F2): the guards whose code was present get tests that a mutation of
+    each turns red."""
+
+    def test_a_band_figure_wins_only_when_it_is_larger(self):
+        # The same login and the same windows: a lower band figure never replaces the payload's.
+        self.write_band(self.band_entry(P=10.0, P7=5.0))
+        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+        self.write_band(self.band_entry(P=14.0, P7=22.0))
+        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+
+    def test_a_negative_band_percent_is_no_figure(self):
+        # With no payload figure the band fills the line: a negative percent is no figure.
+        self.write_band(self.band_entry(P=-5.0, P7=30.0))
+        line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
+                                 color=False, now=NOW)
+        self.assertIn("(wk 30%,", line)
+        self.assertNotIn("5h", line.rsplit("band", 1)[1])
+
+    def test_an_epoch_past_the_upper_bound_is_no_time(self):
+        from agentik_harness.statusline import EPOCH_MAX, _parse_reset_epoch
+        self.assertEqual(_parse_reset_epoch(EPOCH_MAX), EPOCH_MAX)
+        for val in (EPOCH_MAX + 1, str(int(EPOCH_MAX) + 1), "9999-12-31T23:59:59-23:59"):
+            with self.subTest(val=val):
+                self.assertIsNone(_parse_reset_epoch(val))
