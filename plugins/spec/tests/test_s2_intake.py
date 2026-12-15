@@ -8,6 +8,7 @@ this repository's own configuration or a requirements folder outside its temp fo
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -117,6 +118,14 @@ def revised(text, revision, *changes):
         assert text.count(old) == 1, old
         text = text.replace(old, new)
     return text
+
+
+def unanswered(text):
+    """`text`, bytes or str, with the lines of its `## Answered` section cut: a key with no
+    proposals log answers nothing (row sp1 R3), and the examples of the pages answer P3."""
+    cut = re.sub(r"(?m)^- P[0-9]+: .*\n", "", text if isinstance(text, str) else
+                 text.decode("utf-8"))
+    return cut if isinstance(text, str) else cut.encode("utf-8")
 
 
 # revision 2 of the desk with no answer line: a key with no proposals log answers nothing

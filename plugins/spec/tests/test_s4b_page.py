@@ -8,7 +8,7 @@ import json
 import os
 import shlex
 
-from tests.test_s2_intake import ROOT, Checkout
+from tests.test_s2_intake import ROOT, Checkout, unanswered
 
 PAGE = os.path.join(ROOT, "docs", "spec-proposals.md")
 QUEUE = os.path.join(ROOT, "docs", "examples", "queue.md")
@@ -39,7 +39,7 @@ class TheWorkedExample(Checkout):
         self.live = os.path.join(self.req, "queue.md")
         self.lives = [self.live]
         with open(QUEUE, "rb") as fh:
-            self.write(self.live, fh.read())
+            self.write(self.live, unanswered(fh.read()))
         p = self.run_tool("intake", "requirements/queue.md")
         self.assertEqual((p.returncode, p.stderr), (0, b""), p.stdout)
         runs = example()

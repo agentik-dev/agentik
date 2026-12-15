@@ -8,7 +8,7 @@ import json
 import os
 import shlex
 
-from tests.test_s2_intake import ROOT, Checkout
+from tests.test_s2_intake import ROOT, Checkout, unanswered
 from tests.test_s4b_page import QUEUE, example, page
 
 DOCS = os.path.join(ROOT, "docs")
@@ -46,7 +46,8 @@ class TheClosesExample(Checkout):
         self.lives = [self.live]
         with open(QUEUE, "rb") as fh:
             first = fh.read().decode("utf-8")
-        self.write(self.live, first)
+        # the first revision's answer names P3, which no log holds yet (row sp1 R3)
+        self.write(self.live, unanswered(first))
         p = self.run_tool("intake", "requirements/queue.md")
         self.assertEqual(p.returncode, 0, p.stderr)
         for argv, _printed in example():
