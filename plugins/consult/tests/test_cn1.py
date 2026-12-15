@@ -95,12 +95,17 @@ class N7Mutations(c1.Base):
         self.assertEqual(c1.check.child_env(self.env).get("PYTHONDONTWRITEBYTECODE"), "1")
 
     def test_n7_a_script_checker_runs_under_dash_b(self):
+        # cn1-consult-inprocess-m2 R1: a script checker runs in this process, compiled in
+        # memory; its row's command is its own argv, and no bytecode is written beside it
         top = self.repo()
         _, got = self.in_process([top], {})
         scripts = [r for r in got["checks"] if r["checker"] in ("doclint", "hygiene")]
         self.assertTrue(scripts, got["checks"])
         for r in scripts:
-            self.assertEqual(r["command"][:2], [sys.executable, "-B"], r)
+            self.assertEqual(r["command"][0], r["checker"], r)
+        folder = os.path.join(c1.LIB, "consult", "checkers")
+        self.assertEqual(sorted(os.listdir(folder)), sorted(
+            ["hygiene", "recordlint", "readme-top", "plugin-description-bytes", "doclint"]))
 
 
 class N8Machine(c1.Base):
