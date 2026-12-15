@@ -1,5 +1,6 @@
 """`cx2-stop-handover`: Stop predicates, at-most-once latch, /swarm wave guard, stale wakeups, thin guards."""
 
+import io
 import json
 import os
 import subprocess
@@ -645,6 +646,36 @@ class StaleWakeupTest(HookHandoverBase):
         self.live_successor()
         resp = self.pre_invocation(tpath=self.wakeup(step=40), invocation=0)
         self.assertEqual(resp.get("terminationBehavior"), "terminate")
+
+    @staticmethod
+    def unusable_pids():
+        """Recorded values that are not a whole number a `pid_t` holds (review 1, F1 then F2)."""
+        live = os.getpid()
+        return (
+            ("2**31", 2 ** 31), ("2**63", 2 ** 63), ("1e300", 1e300), ("Infinity", float("inf")),
+            ("str live", str(live)), ("1.5", 1.5), ("live+0.9", live + 0.9),
+        )
+
+    def hook_cli(self, tpath, invocation=0):
+        payload = {"conversationId": CID, "cwd": self.repo, "transcriptPath": tpath,
+                   "invocationNum": invocation}
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+            return self.run_cli("hook", "--host", "agy", "PreInvocation")
+
+    def test_unusable_pid_never_raises_and_is_never_signalled(self):
+        # hv1 R6: such a value reads as never recorded; the hook exits 0 with the notice.
+        self.handed_over()
+        real_kill = os.kill
+        for n, (label, pid) in enumerate(self.unusable_pids()):
+            with self.subTest(pid=label):
+                patch_meter(SUCC, {"agy_pid": pid})
+                tpath = self.wakeup(step=60 + n, stamp="2026-12-12T02:00:%02dZ" % n)
+                with mock.patch.object(hooks.os, "kill", side_effect=real_kill) as kill:
+                    rc, out, _ = self.hook_cli(tpath)
+                self.assertEqual(rc, 0)
+                self.assertEqual(kill.call_args_list, [])
+                msg = json.loads(out)["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("handed over to `%s`" % SUCC, msg)
 
     def test_payload_without_invocation_keeps_todays_behaviour(self):
         # hv1 R1, R3 (d): an older host sends no invocationNum; any system record newest after

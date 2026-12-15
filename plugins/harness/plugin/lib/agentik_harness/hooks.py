@@ -467,29 +467,38 @@ def _invocation_num(payload):
     return val
 
 
+# The largest value a `pid_t` holds: a signed 32-bit integer on macOS and Linux.
+_PID_MAX = 2 ** 31 - 1
+
+
+def _recorded_pid(meter):
+    """The client process id a meter records (`agy_pid`), or `None` where none is recorded.
+
+    Only a whole number above 0 that a `pid_t` holds counts; any other value (a string, a
+    fraction, a boolean, a number out of range, infinity) reads as never recorded.
+    """
+    if not isinstance(meter, dict):
+        return None
+    pid = meter.get("agy_pid")
+    if type(pid) is not int or not 0 < pid <= _PID_MAX:
+        return None
+    return pid
+
+
 def _successor_alive(successor_cid, env=None):
     """True while the successor's own meter records a client process id and that process exists.
 
     A handover pointer is followed only while this holds; the state is what the harness
-    already writes (`agy_pid` in `sessions/<cid>/meter.json`).
+    already writes (`agy_pid` in `sessions/<cid>/meter.json`). It never raises.
     """
-    meter = read_meter(successor_cid, env=env)
-    if not isinstance(meter, dict):
-        return False
-    pid = meter.get("agy_pid")
-    if isinstance(pid, bool):
-        return False
-    try:
-        pid = int(pid)
-    except (TypeError, ValueError):
-        return False
-    if pid <= 0:
+    pid = _recorded_pid(read_meter(successor_cid, env=env))
+    if pid is None:
         return False
     try:
         os.kill(pid, 0)
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, OverflowError):
         return False
     return True
 
