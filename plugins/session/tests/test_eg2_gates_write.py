@@ -106,7 +106,8 @@ def lw(tmp_path, monkeypatch):
 
 def fake_host(dev="ttys009", procs=None, utmp=(), sid=100, user="tester"):
     """eg5 R1: the terminal's checks (2) and (3), faked: the device `term` resolves to, the
-    process table `(pid, ppid, tty, command)`, the live `USER_PROCESS` entries `(user, line)`,
+    process table `(pid, ppid, tty, command)`, the live `USER_PROCESS` entries
+    `(user, line, pid)`,
     the session id and the user's name. By default a person's terminal: a session leader
     `login` whose parent is a terminal application, no agent on the device."""
     table = procs if procs is not None else [
@@ -383,8 +384,9 @@ os.close(fd)
 from claude_session import gatesconfirm, instructionguard
 gatesconfirm.ancestor_names = lambda: a["ancestors"]
 line = a["pty"][len("/dev/"):]                       # eg5 R1: the device resolved for real;
-gatesconfirm.HOST["procs"] = lambda: [(os.getpid(), os.getppid(), line, "python")]
-gatesconfirm.HOST["utmp"] = lambda: [(gatesconfirm.HOST["user"](), line)]   # the table faked
+gatesconfirm.HOST["procs"] = lambda: [(os.getpid(), os.getppid(), line, "python"),
+                                      (2, 1, "??", "Terminal"), (3, 2, line, "login")]
+gatesconfirm.HOST["utmp"] = lambda: [(gatesconfirm.HOST["user"](), line, 3)]  # the table faked
 sys.exit(instructionguard.gates_write(a["file"], a["draft"], a["expect"], a["env"], a["cwd"],
                                       sys.stdout, sys.stderr))
 """

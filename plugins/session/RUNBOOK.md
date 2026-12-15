@@ -170,7 +170,8 @@ gated and the source holds an `edit-gates` or cannot be read; `mkdir .claude` al
 `.git` holder placed above a folder's list cannot be made governed by these forms. The forms
 these rules name keep whether a folder holding a list is a governed top as it was; the open
 classes below do not. A list longer than 64 KiB has none of its
-lines read and fails closed: a checkout's or a folder's gates every file under its folder (a
+lines read and fails closed (eg5 R11 D4: a list of 65,536 bytes or fewer is read as a list;
+one of 65,537 bytes or more is past the cap and matches everything under its folder): a checkout's or a folder's gates every file under its folder (a
 member's, not its worktrees', whose walk ends at their own top), the user's every file under the
 home folder (`/dev/null` and a file outside it stay writable), and
 the refusal names the list and its size. `agentik decisions render` and `answer` add the files they write to
@@ -298,9 +299,12 @@ the environment, or an
 ancestor process named `claude`, `agy`, `antigravity` or `auggie` in any case) it refuses
 before the terminal is opened; where a live `claude`, `agy`, `antigravity` or `auggie` process
 is attached to the terminal's device it refuses; and where the device is not shown to be a
-person's terminal session (a live `utmpx` login entry of the user on it, or a session leader
-whose parent is `login`, `sshd`, `tmux` or a terminal application, never `python`, `node`,
-`script` or an agent) it refuses: run the line in a terminal of your own. Any other `CLAUDE_*`
+person's terminal session (a live `utmpx` login entry of the user on it whose process's
+parent passes the same rule, or a session leader whose parent is `login`, `sshd`,
+`sshd-session` or a terminal application, never `python`, `node`, `script` or an agent) it
+refuses: run the line in a terminal of your own. `tmux`, `screen` and an editor's terminal
+panel are no accepted parent (eg5 R11 D1), so `gates write` does not ask inside them: run it in
+a window of the terminal application itself, or over `ssh`. Any other `CLAUDE_*`
 variable of your own shell, one a later release adds included, refuses too; `CLAUDE_CONFIG_DIR`
 alone says nothing about who runs the line and passes (eg5 R8). No flag, option or
 variable stands in for the code. A gated file that is no list (`CLAUDE.md`, `DECISIONS.md`,
@@ -315,7 +319,10 @@ gates every file under the top. A git line that overwrites a gated path is refus
 `git checkout` or `git restore` names is judged as a write, and `git reset --hard` (`--merge`,
 `--keep`), `git checkout -f`, `git switch -f`, `git stash` (but `list`, `show`, `drop`, `clear`,
 `create`, `store`), `git revert`, and a folder, `.`, glob or magic pathspec are refused where a
-list in force gates, or may gate, a file under the folder git writes.
+list in force gates, or may gate, a file under the folder git writes. These refusals stand as
+built until Step 2's sandbox replaces the hook (eg5 R11 D3); the verbs `git merge`, `pull`,
+`rebase`, `cherry-pick`, `am`, `apply` and `read-tree -u`, and `main` moved by `git branch -f`
+or `update-ref`, are not covered: an open class, refused by no rule here.
 
 It has no knob: no profile key, session setting or variable opens a path. It fails open, but
 for a list past the cap, a line past the brace bound and a target holding a brace form it

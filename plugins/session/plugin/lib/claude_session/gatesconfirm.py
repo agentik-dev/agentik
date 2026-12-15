@@ -20,8 +20,10 @@ where a variable of an agent's families is set (`CLAUDE_*` less `CLAUDE_CONFIG_D
 ancestor is `claude`, `agy`, `antigravity` or `auggie`; (2) the open terminal's device
 (`os.ttyname`, or this process's row of the process table for `/dev/tty` itself) refused where
 a live agent process is attached to it (`ps -ax` with `tty` and `comm`); (3) the device shown to be a person's terminal session:
-a live `utmpx` `USER_PROCESS` entry of the user on it, or a session leader whose parent is
-`login`, `sshd`, `tmux` or a terminal application, never `python`, `node`, `script` or an agent.
+a live `utmpx` `USER_PROCESS` entry of the user on it whose process's parent passes the leader
+rule (R11 D1), or a session leader whose parent is `login`, `sshd`, `sshd-session` or a terminal
+application, never `python`, `node`, `script`, an agent, `tmux`, `screen` or an editor's
+terminal panel (R11 D1: only the parents named pass).
 The lookups are `HOST`'s, each replaced by a test. eg5 R7: `gates write` asks for every gated
 file that is no list (`NO_LIST_ASKS`) and for a list write that removes or changes a pattern.
 eg4 R1: a list past LIST_CAP (as it stands, `HEAD`'s copy, or a folder list R16 takes out of
@@ -60,7 +62,7 @@ SESSION_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AG
 AGENT_FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_")     # eg5 R1 (1): prefixes
 OWNER_NAMES = ("CLAUDE_CONFIG_DIR",)        # eg5 R8: the one CLAUDE_* name the owner's shell sets
 AGENTS = ("claude", "agy", "antigravity", "auggie")                       # eg5 R1: by base name
-LEADER_PARENTS = ("login", "sshd", "sshd-session", "tmux")                # eg5 R1 (3)
+LEADER_PARENTS = ("login", "sshd", "sshd-session")      # eg5 R1 (3), R11 D1: never tmux, screen
 TERMINAL_APPS = ("terminal", "iterm2", "itermserver", "ghostty", "alacritty", "kitty",
                  "wezterm", "wezterm-gui", "warp", "hyper", "tabby", "rio", "gnome-terminal-server",
                  "konsole", "xterm", "urxvt", "foot", "tilix", "terminator", "xfce4-terminal")
@@ -363,8 +365,8 @@ def process_table() -> list | None:
 
 
 def utmp_entries() -> list:
-    """eg5 R1 (3): [(user, line)] of each `USER_PROCESS` entry of `utmpx` whose process is
-    alive, read through the C library (`getutxent`); [] where it cannot be read."""
+    """eg5 R1 (3), R11 D1: [(user, line, pid)] of each `USER_PROCESS` entry of `utmpx` whose
+    process is alive, read through the C library (`getutxent`); [] where it cannot be read."""
     import ctypes
     import ctypes.util
     import sys
@@ -405,7 +407,8 @@ def utmp_entries() -> list:
                 continue
             except PermissionError:
                 pass
-            out.append((u.user.decode("utf-8", "replace"), u.line.decode("utf-8", "replace")))
+            out.append((u.user.decode("utf-8", "replace"), u.line.decode("utf-8", "replace"),
+                        int(u.pid)))
         libc.endutxent()
         return out
     except (AttributeError, OSError, ValueError):
@@ -461,23 +464,36 @@ def _terminal_app(b: str) -> bool:
     return b in TERMINAL_APPS or b.startswith("itermserver")
 
 
-def user_session(dev: str, table: list, utmp: list, sid, user) -> str | None:
-    """eg5 R1 (3): None where `dev` belongs to a person's terminal session: a live
-    `USER_PROCESS` entry of `user` on it, or a session leader `sid` whose parent is `login`,
-    `sshd`, `tmux` or a terminal application (never `python`, `node`, `script` or an agent);
-    else why not."""
-    if user and any(u == user and _dev(line) == dev for u, line in utmp or ()):
-        return None
-    rows = {pid: (ppid, cmd) for pid, ppid, _tty, cmd in table}
-    if sid not in rows:
-        return f"no utmpx entry of the user on it, and its session leader (pid {sid}) is not listed"
-    parent = rows.get(rows[sid][0], (None, ""))[1]
+def _parent_passes(rows: dict, pid) -> tuple:
+    """eg5 R1 (3), R11 D1: the leader rule on process `pid`: (whether its parent is `login`,
+    `sshd`, `sshd-session` or a terminal application and never `python`, `node`, `script` or an
+    agent, the parent's base name). `tmux`, `screen` and an editor's terminal panel are no
+    listed parent, so they fail it."""
+    parent = rows.get(rows[pid][0], (None, ""))[1] if pid in rows else ""
     b = _base(parent)
     never = b in NEVER_PARENTS or b.startswith("python")
-    if not never and (b in LEADER_PARENTS or _terminal_app(b)):
+    return (not never and (b in LEADER_PARENTS or _terminal_app(b))), b
+
+
+def user_session(dev: str, table: list, utmp: list, sid, user) -> str | None:
+    """eg5 R1 (3): None where `dev` belongs to a person's terminal session: a live
+    `USER_PROCESS` entry `(user, line, pid)` of `user` on it whose process's parent passes the
+    leader rule (R11 D1), or a session leader `sid` whose parent passes it (`login`, `sshd`,
+    `sshd-session` or a terminal application; never `python`, `node`, `script`, an agent,
+    `tmux`, `screen` or an editor's terminal panel); else why not."""
+    rows = {pid: (ppid, cmd) for pid, ppid, _tty, cmd in table}
+    if user and any(len(e) == 3 and e[0] == user and _dev(e[1]) == dev and e[2] in rows
+                    and _parent_passes(rows, e[2])[0] for e in utmp or ()):
         return None
-    return (f"no utmpx entry of the user on it, and its session leader's parent is "
-            f"`{b or 'unknown'}`, not login, sshd, tmux or a terminal application")
+    if sid not in rows:
+        return (f"no utmpx entry of the user on it whose process's parent passes, and its "
+                f"session leader (pid {sid}) is not listed")
+    ok, b = _parent_passes(rows, sid)
+    if ok:
+        return None
+    return (f"no utmpx entry of the user on it whose process's parent passes, and its session "
+            f"leader's parent is `{b or 'unknown'}`, not login, sshd, sshd-session or a terminal "
+            f"application")
 
 
 def terminal_refusal(term, host: dict) -> str | None:

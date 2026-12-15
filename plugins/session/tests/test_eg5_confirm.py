@@ -3,8 +3,9 @@
 R1, the owner's three checks before any confirmation code exists: (1) an agent's variable or an
 agent ancestor refuses at once; (2) a live agent process attached to the terminal's device
 refuses; (3) the device must belong to a person's terminal session (a live `USER_PROCESS` entry
-of the user on it, or a session leader whose parent is `login`, `sshd`, `tmux` or a terminal
-application). R7: the code is asked for every gated file that is no list and for every list
+of the user on it whose process's parent passes the leader rule, or a session leader whose
+parent is `login`, `sshd`, `sshd-session` or a terminal application; R11: never `tmux`, `screen`
+or an editor's terminal panel). R7: the code is asked for every gated file that is no list and for every list
 write that removes or changes a pattern; an add-only list write takes the hash alone, even from
 an agent. eg4: a list past the cap counts as a pattern matching every file under its folder.
 The terminal, the process table, the `utmpx` entries and the parent chain are all faked."""
@@ -150,7 +151,7 @@ def _leader(parent: str) -> list:
     return [(150, 1, "??", parent), (200, 150, DEV, "-zsh"), (201, 200, DEV, "agentik")]
 
 
-@pytest.mark.parametrize("parent", ["login", "sshd", "sshd-session", "tmux",
+@pytest.mark.parametrize("parent", ["login", "sshd", "sshd-session",
                                     "/Applications/iTerm.app/Contents/MacOS/iTerm2",
                                     "iTermServer-3.5.0", "Terminal", "ghostty", "kitty"])
 def test_r1_3_a_leader_under_a_login_or_a_terminal_application_passes(lw, parent):
@@ -161,7 +162,11 @@ def test_r1_3_a_leader_under_a_login_or_a_terminal_application_passes(lw, parent
 
 
 @pytest.mark.parametrize("parent", ["python3", "python3.12", "/usr/bin/python3", "node",
-                                    "script", "agy", "claude", "launchd", "bash", "make"])
+                                    "script", "agy", "claude", "launchd", "bash", "make",
+                                    # R11 D1: a multiplexer and an editor's terminal panel
+                                    "tmux", "tmux: server", "/opt/homebrew/bin/tmux", "screen",
+                                    "SCREEN", "Code Helper (Plugin)", "Code", "Electron",
+                                    "Cursor Helper (Plugin)", "zed"])
 def test_r1_3_a_leader_under_anything_else_refuses_with_no_code(lw, parent):
     """`setsid()` and `pty.fork()` from a script: the leader's parent is the script."""
     tty = FakeTty()
@@ -172,19 +177,78 @@ def test_r1_3_a_leader_under_anything_else_refuses_with_no_code(lw, parent):
     assert lw.clist.read_text() == CHECKOUT
 
 
-def test_r1_3_a_live_utmpx_entry_of_the_user_on_the_device_passes(lw):
+def _recorded(parent: str, pid: int = 300) -> list:
+    """A leader under `python3` (fails the leader rule) and a login record's process `pid` on
+    the device whose parent (250) is `parent`."""
+    return _leader("python3") + [(250, 1, "??", parent), (pid, 250, DEV, "login")]
+
+
+@pytest.mark.parametrize("parent", ["Terminal", "iTermServer-3.7.10", "sshd", "sshd-session",
+                                    "/Applications/Ghostty.app/Contents/MacOS/ghostty"])
+def test_r1_3_a_live_utmpx_entry_of_the_user_on_the_device_passes(lw, parent):
+    """R11 D1: the record counts where its process's parent passes the leader rule."""
     tty = FakeTty()
     rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty,
-                      host=fake_host(procs=_leader("python3"), sid=200,
-                                     utmp=[("tester", DEV)]))
-    assert rc == 0 and tty.asked == 1, err
+                      host=fake_host(procs=_recorded(parent), sid=200,
+                                     utmp=[("tester", DEV, 300)]))
+    assert rc == 0 and tty.asked == 1, (parent, err)
 
 
-@pytest.mark.parametrize("entry", [("someone", DEV), ("tester", "ttys004")])
+@pytest.mark.parametrize("parent", ["python3", "/usr/bin/python3", "node", "script", "agy",
+                                    "tmux", "screen", "Code Helper (Plugin)", "launchd"])
+def test_r11_a_utmpx_entry_whose_process_has_a_parent_the_rule_refuses_does_not_count(lw, parent):
+    """`login -pf` in a pseudo-terminal an agent holds writes a real login record; its parent
+    is the agent's script, so the record does not count and no code is shown."""
+    tty = FakeTty()
+    rc, pre, err = _try(lw, lw.clist, REMOVAL, tty=tty,
+                        host=fake_host(procs=_recorded(parent), sid=200,
+                                       utmp=[("tester", DEV, 300)]))
+    assert rc == 1 and "user's terminal session" in err, (parent, err)
+    _no_code(tty, err, pre[1])
+    assert lw.clist.read_text() == CHECKOUT
+
+
+def test_r11_a_utmpx_entry_whose_process_is_not_in_the_table_does_not_count(lw):
+    tty = FakeTty()
+    rc, pre, err = _try(lw, lw.clist, REMOVAL, tty=tty,
+                        host=fake_host(procs=_recorded("Terminal"), sid=200,
+                                       utmp=[("tester", DEV, 999)]))
+    assert rc == 1 and "user's terminal session" in err, err
+    _no_code(tty, err, pre[1])
+
+
+def test_r11_a_tmux_servers_pane_refuses_with_no_code(lw):
+    """A detached `tmux` server an agent starts: the pane's shell leads its session under the
+    server, and no login record names the pane."""
+    procs = [(140, 1, "??", "tmux"), (200, 140, DEV, "-zsh"), (201, 200, DEV, "agentik")]
+    tty = FakeTty()
+    rc, pre, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=fake_host(procs=procs, sid=200))
+    assert rc == 1 and "user's terminal session" in err and "`tmux`" in err, err
+    _no_code(tty, err, pre[1])
+    assert lw.clist.read_text() == CHECKOUT
+
+
+@pytest.mark.parametrize("where", ["leader", "record"])
+def test_r11_sshd_session_is_accepted_beside_sshd(lw, where):
+    """OpenSSH 9.8 splits the per-connection process out as `sshd-session`."""
+    host = (fake_host(procs=_leader("sshd-session"), sid=200) if where == "leader" else
+            fake_host(procs=_recorded("sshd-session"), sid=200, utmp=[("tester", DEV, 300)]))
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=host)
+    assert rc == 0 and tty.asked == 1, (where, err)
+
+
+def test_r11_the_hosts_login_records_carry_their_process(lw):
+    """The C library's records are read as (user, line, pid); read only, never written."""
+    for e in gatesconfirm.utmp_entries():
+        assert len(e) == 3 and isinstance(e[2], int) and e[2] > 0, e
+
+
+@pytest.mark.parametrize("entry", [("someone", DEV, 300), ("tester", "ttys004", 300)])
 def test_r1_3_a_utmpx_entry_of_another_user_or_device_does_not(lw, entry):
     tty = FakeTty()
     rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty,
-                      host=fake_host(procs=_leader("python3"), sid=200, utmp=[entry]))
+                      host=fake_host(procs=_recorded("Terminal"), sid=200, utmp=[entry]))
     assert rc == 1 and "user's terminal session" in err, err
     _no_code(tty, err)
 
