@@ -148,6 +148,8 @@ class QueueTest(Reader):
         self.assertEqual(seen, [False])
         self.assertEqual((box["lines"], box["bad"]), (200001, 0))
         self.assertIsNotNone(box["envelope"])
+        # ft1 R11: the read ended at stdout's end, not at its 300 s cap
+        self.assertFalse(box["timed_out"])
 
 
 class HeldTest(Reader):
