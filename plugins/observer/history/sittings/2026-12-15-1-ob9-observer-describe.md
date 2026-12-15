@@ -10,7 +10,7 @@
 
 ## Done-ness
 - [x] page written at open: this file; the packet committed first
-- [ ] R7 the tests in `tests/test_ob9_describe.py`, seen red at the pin
+- [x] R7 the tests in `tests/test_ob9_describe.py`, seen red at the pin (10 tests, 13 failures with subtests)
 - [ ] R1 to R3 `describe` in `observer/cli.py`
 - [ ] R4 the wish list's table; `scripts/recordlint` holds it
 - [ ] R6 the README and its source alike, the sidecar rewritten
@@ -20,7 +20,7 @@
 - none yet
 
 ## Next act
-R7's tests, committed red, then `describe`.
+R1 to R3: `describe` in `observer/cli.py`, the new tests green.
 
 ## Choices
 - none yet
