@@ -84,6 +84,9 @@ class Gate(Hermetic):
 
     def setUp(self):
         super().setUp()
+        # p1a: the recipe under test runs its fake suite in one process, as these tests
+        # (n275's pids and partial output among them) read it; Hermetic restores the variable
+        os.environ["DECISIONS_TEST_JOBS"] = "1"
         self.root = tempfile.mkdtemp(prefix="decisions-makefile-")
         self.addCleanup(shutil.rmtree, self.root, True)
         shutil.copy(os.path.join(REPO, "Makefile"), self.root)
@@ -143,6 +146,81 @@ class OnMain(Gate):
         run = self.make("test")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("test: tests/run.py at %s" % self.git("rev-parse", "HEAD"), run.stdout)
+
+
+# p1a: each module appends `<module> <pid>` to the file P1A_PIDS names
+PID_MODULE = ("import os\nimport unittest\n\n\nclass P(unittest.TestCase):\n"
+              "    def test_pid(self):\n"
+              "        with open(os.environ['P1A_PIDS'], 'a') as handle:\n"
+              "            handle.write('%s %d\\n' % (__name__, os.getpid()))\n")
+
+
+class Jobs(Gate):
+    """p1a: `make test` exports DECISIONS_TEST_JOBS, 8 unless set, so each pass runs each
+    module in its own process; DECISIONS_TEST_JOBS=1 keeps each pass one process."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("test_pa", "test_pb"):
+            self.write(os.path.join("tests", name + ".py"), PID_MODULE)
+        self.commit("pid modules")
+        self.pids = os.path.join(self.root, "pids")
+        del os.environ["DECISIONS_TEST_JOBS"]
+
+    def records(self, *argv):
+        run = self.make("test", *argv, env={"P1A_PIDS": self.pids})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        with open(self.pids, encoding="utf-8") as handle:
+            lines = [line.split() for line in handle.read().splitlines()]
+        # the venv pass and the floor pass, each module once in each
+        self.assertEqual(sorted(name for name, _ in lines),
+                         ["tests.test_pa", "tests.test_pa", "tests.test_pb", "tests.test_pb"])
+        return run, {pid for _, pid in lines}
+
+    def test_the_default_is_one_process_per_module(self):
+        run, pids = self.records()
+        self.assertEqual(len(pids), 4, run.stdout + run.stderr)
+        self.assertIn("Ran 3 tests in", run.stderr)
+
+    def test_one_on_the_command_line_is_one_process_per_pass(self):
+        run, pids = self.records("DECISIONS_TEST_JOBS=1")
+        self.assertEqual(len(pids), 2, run.stdout + run.stderr)
+
+    def test_one_in_the_environment_is_one_process_per_pass(self):
+        os.environ["DECISIONS_TEST_JOBS"] = "1"
+        run, pids = self.records()
+        self.assertEqual(len(pids), 2, run.stdout + run.stderr)
+
+    def test_one_cpu_of_the_gate_is_one_process_per_pass(self):
+        # p1a R5: unset, the count follows the gate's AGENTIK_CPUS
+        os.environ["AGENTIK_CPUS"] = "1"
+        run, pids = self.records()
+        self.assertEqual(len(pids), 2, run.stdout + run.stderr)
+
+    def jobs(self, *argv):
+        """The count the Makefile exports, read by a second makefile's goal."""
+        self.write("show.mk", "show-jobs:\n\t@echo \"jobs=$$DECISIONS_TEST_JOBS\"\n")
+        run = self.make("-f", "Makefile", "-f", "show.mk", "show-jobs", *argv)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        return run.stdout.strip()
+
+    def test_the_count_follows_the_gates_cpus(self):
+        # p1a R5: min(8, max(1, int(AGENTIK_CPUS))) when DECISIONS_TEST_JOBS is unset;
+        # a value int() refuses keeps the default
+        for cpus, want in ((None, 8), ("4", 4), ("1", 1), ("8", 8), ("64", 8), ("0", 1),
+                           ("-2", 1), (" 3 ", 3), ("", 8), ("many", 8)):
+            with self.subTest(cpus=cpus):
+                os.environ.pop("AGENTIK_CPUS", None)
+                if cpus is not None:
+                    os.environ["AGENTIK_CPUS"] = cpus
+                self.assertEqual(self.jobs(), "jobs=%d" % want)
+        self.assertEqual(self.jobs("AGENTIK_CPUS=2"), "jobs=2")
+
+    def test_a_set_count_wins_over_the_gates_cpus(self):
+        os.environ["AGENTIK_CPUS"] = "4"
+        self.assertEqual(self.jobs("DECISIONS_TEST_JOBS=3"), "jobs=3")
+        os.environ["DECISIONS_TEST_JOBS"] = "5"
+        self.assertEqual(self.jobs(), "jobs=5")
 
 
 class OverrideIgnored(Gate):
