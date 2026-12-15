@@ -104,10 +104,62 @@ def lw(tmp_path, monkeypatch):
     return b
 
 
-def _lane(b, target, draft, expect=None, env=None, ancestors=lambda: [], tty=_no_tty):
+HOME = "/home/tester"            # made up: no real home folder
+FAKE_EXE = {      # eg5 R12 F1: where each name's executable sits, as the kernel would say
+    "login": "/usr/bin/login", "sshd": "/usr/sbin/sshd",
+    "sshd-session": "/usr/libexec/sshd-session", "launchd": "/sbin/launchd",
+    "terminal": "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+    "iterm2": "/Applications/iTerm.app/Contents/MacOS/iTerm2",
+    "ghostty": "/Applications/Ghostty.app/Contents/MacOS/ghostty",
+    "kitty": "/Applications/kitty.app/Contents/MacOS/kitty"}
+ROOTS = ("login", "sshd", "sshd-session", "launchd")      # run as root on a real host
+
+
+def fake_exe(command: str) -> str:
+    """The executable a fake row's command names: a path as it is, iTerm2's server under the
+    user's home, a known name at its system path, anything else under `/fake/bin`."""
+    if command.startswith("/"):
+        return command
+    base = os.path.basename(command.split(" ")[0]).lstrip("-")
+    if base.casefold().startswith("itermserver"):
+        return f"{HOME}/Library/Application Support/iTerm2/{base}"
+    return FAKE_EXE.get(base.casefold(), f"/fake/bin/{base}")
+
+
+def fake_host(dev="ttys009", procs=None, utmp=(), sid=100, user="tester", exe=None, uid=None):
+    """eg5 R1: the terminal's checks (2) and (3), faked: the device `term` resolves to, the
+    process table `(pid, ppid, tty, command)`, the live `USER_PROCESS` entries
+    `(user, line, pid)`,
+    the session id and the user's name. By default a person's terminal: a session leader
+    `login` whose parent is a terminal application, no agent on the device. eg5 R12: each
+    process's executable (`exe`, a dict by pid over `fake_exe` of its command; None for one
+    the platform does not give) and its user id (`uid`, root for `ROOTS`, else 501)."""
+    table = procs if procs is not None else [
+        (50, 1, "??", "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"),
+        (100, 50, dev, "login"), (101, 100, dev, "-zsh")]
+    cmds = {r[0]: r[3] for r in table}
+    exe, uid = dict(exe or {}), dict(uid or {})
+
+    def exe_of(pid):
+        return exe[pid] if pid in exe else (fake_exe(cmds[pid]) if pid in cmds else None)
+
+    def uid_of(pid):
+        if pid in uid:
+            return uid[pid]
+        if pid not in cmds:
+            return None
+        return 0 if os.path.basename(exe_of(pid) or "").casefold() in ROOTS else 501
+    return {"device": lambda term: dev, "procs": lambda: list(table),
+            "utmp": lambda: list(utmp), "sid": lambda: sid, "user": lambda: user,
+            "exe": exe_of, "uid": uid_of, "home": lambda: HOME}
+
+
+def _lane(b, target, draft, expect=None, env=None, ancestors=lambda: [], tty=_no_tty,
+          host=None):
     out, err = io.StringIO(), io.StringIO()
     rc = ig.gates_write(str(target), str(draft), expect, b.env if env is None else env,
-                        str(b.tmp), out, err, ancestors=ancestors, tty=tty)
+                        str(b.tmp), out, err, ancestors=ancestors, tty=tty,
+                        host=fake_host() if host is None else host)
     return rc, out.getvalue(), err.getvalue()
 
 
@@ -301,13 +353,15 @@ def test_r2_no_variable_stands_in(lw, var):
     assert rc == 1 and "nothing written" in err and lw.clist.read_bytes() == before
 
 
-def test_r2_a_target_that_is_no_list_writes_as_before(lw):
+def test_r2_a_target_that_is_no_list_now_asks(lw):
+    """eg5 R7 replaces eg2's rule here: a gated file that is no list is written only on the
+    code typed at the owner's terminal, never on the hash alone."""
     t = lw.repo / "CLAUDE.md"
     t.write_text("one\ntwo\n")
     rc, pre, err = _try(lw, t, "one\n", tty=_no_ask, ancestors=lambda: ["claude"])
-    assert rc == 0, err
-    assert "asks:" not in pre[1] and "removes:" not in pre[1]
-    assert t.read_text() == "one\n"
+    assert rc == 1 and "terminal of your own" in err, err
+    assert "removes:" not in pre[1] and "\nasks: the file is gated" in pre[1]
+    assert t.read_text() == "one\ntwo\n"
 
 
 # ---- R2 with R5: the code at a terminal ------------------------------------------------------
@@ -366,6 +420,14 @@ except OSError:
 os.close(fd)
 from claude_session import gatesconfirm, instructionguard
 gatesconfirm.ancestor_names = lambda: a["ancestors"]
+line = a["pty"][len("/dev/"):]                       # eg5 R1: the device resolved for real;
+gatesconfirm.HOST["procs"] = lambda: [(os.getpid(), os.getppid(), line, "python"),
+                                      (2, 1, "??", "Terminal"), (3, 2, line, "login")]
+gatesconfirm.HOST["utmp"] = lambda: [(gatesconfirm.HOST["user"](), line, 3)]  # the table faked
+gatesconfirm.HOST["exe"] = lambda pid: {                 # eg5 R12 F1: and each executable
+    2: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+    3: "/usr/bin/login"}.get(pid, sys.executable)
+gatesconfirm.HOST["uid"] = lambda pid: 0 if pid == 3 else os.getuid()
 sys.exit(instructionguard.gates_write(a["file"], a["draft"], a["expect"], a["env"], a["cwd"],
                                       sys.stdout, sys.stderr))
 """
@@ -455,7 +517,9 @@ def test_the_preview_names_each_removal_and_whether_it_asks(lw):
     rows = out.splitlines()
     i = next(n for n, r in enumerate(rows) if r.startswith("hash: "))
     assert rows[i - 1].startswith("bytes: ") and "+AGENTS.md" in rows
-    assert rows[i + 1] == "removes: docs/**" and rows[i + 2].startswith("asks: the write")
+    assert rows[i + 1].startswith("on the owner's yes: ")              # eg5 R2: verdict last
+    assert rows[i + 2] == "removes: docs/**" and rows[i + 3].startswith("asks: the write")
+    assert rows[-1] == rows[i + 3]
     assert lw.clist.read_bytes() == before
 
 
