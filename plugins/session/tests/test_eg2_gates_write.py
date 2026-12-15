@@ -104,7 +104,7 @@ def lw(tmp_path, monkeypatch):
     return b
 
 
-HOME = "/Users/tester"
+HOME = "/home/tester"            # made up: no real home folder
 FAKE_EXE = {      # eg5 R12 F1: where each name's executable sits, as the kernel would say
     "login": "/usr/bin/login", "sshd": "/usr/sbin/sshd",
     "sshd-session": "/usr/libexec/sshd-session", "launchd": "/sbin/launchd",
