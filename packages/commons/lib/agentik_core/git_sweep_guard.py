@@ -1,8 +1,10 @@
 """Say whether a shell line holds a sweeping `git add` or `git commit`.
 
-`check(line)` returns None to pass the line, or one line naming the refused form: `git add -A`,
-`git add -u`, `git add --all`, `git commit -a` or `git commit --all`, alone or inside a cluster of
-short flags such as `-am`. It reads no file and no environment variable and starts no process.
+`check(line)` returns None to pass the line, or one line naming the refused form: `git add` (or
+`git stage`) with `-A`, `-u`, `--all`, `--update` or `--no-ignore-removal`, and `git commit` with
+`-a` or `--all`; a long name also as a prefix git accepts (`--al`), a short letter also inside a
+cluster of short flags read from its start (`-am`), where `m` or `F` ends the cluster. It reads no
+file and no environment variable and starts no process.
 
 Its limits are the point. It is a cooperative guard against a typing mistake in a session a person
 drives, and it is not a security boundary: `agentik_core.settle`, a worker's sandbox and its
@@ -27,7 +29,11 @@ _GLOBAL_WITH_VALUE = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--
                       "--config-env")
 # Inside add and commit, options whose next word is data, never a flag.
 _DATA_OPTIONS = ("-m", "-F", "--message", "--file", "--author", "--date", "--pathspec-from-file")
-_REFUSED_LETTERS = {"add": "Au", "commit": "a"}
+# Per subcommand: the name it is read as, its refused short letters, and its refused long names,
+# each also refused as a prefix, since git takes an unambiguous prefix of a long option.
+_SWEEPS = {"add": ("add", "Au", ("all", "update", "no-ignore-removal")),
+           "commit": ("commit", "a", ("all",))}
+_SWEEPS["stage"] = _SWEEPS["add"]
 
 
 def check(line: str) -> Optional[str]:
@@ -58,9 +64,9 @@ def _read_git(words: List[str]) -> Optional[str]:
     i = 1
     while i < len(words) and words[i].startswith("-"):
         i += 2 if words[i] in _GLOBAL_WITH_VALUE else 1
-    if i >= len(words) or words[i] not in _REFUSED_LETTERS:
+    if i >= len(words) or words[i] not in _SWEEPS:
         return None
-    sub, letters = words[i], _REFUSED_LETTERS[words[i]]
+    sub, letters, names = _SWEEPS[words[i]]
     skip = False
     for word in words[i + 1:]:
         if skip:
@@ -69,9 +75,11 @@ def _read_git(words: List[str]) -> Optional[str]:
             return None
         elif word in _DATA_OPTIONS:
             skip = True
-        elif word == "--all":
-            return "git %s --all" % sub
-        elif word.startswith("-") and not word.startswith("--"):
+        elif word.startswith("--"):
+            for name in names:
+                if name.startswith(word[2:]):
+                    return "git %s --%s" % (sub, name)
+        elif word.startswith("-"):
             for n, letter in enumerate(word[1:], 2):
                 if letter in "mF":
                     skip = n == len(word)
