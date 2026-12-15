@@ -14,6 +14,22 @@ session a person drives, not against a hostile process of the same user: one out
 session's process tree and environment that makes a terminal or drives one a person has open
 can still answer itself (RUNBOOK's open classes).
 
+eg5 R1 (the owner's three checks, before any code is made or printed): (1) refused at once
+where a variable of an agent's families is set (`CLAUDE_*` less `CLAUDE_CONFIG_DIR` (R8),
+`ANTIGRAVITY_*`, `GEMINI_*`, `AUGMENT_*`, `AGENTIK_DRIVER`, `AGENTIK_ROLE`, `CLAUDECODE`) or an
+ancestor is `claude`, `agy`, `antigravity` or `auggie`; (2) the open terminal's device
+(`os.ttyname`, or this process's row of the process table for `/dev/tty` itself) refused where
+a live agent process is attached to it (`ps -ax` with `tty` and `comm`); (3) the device shown to be a person's terminal session:
+a live `utmpx` `USER_PROCESS` entry of the user on it whose process sits on that device (R21)
+and whose parent passes the leader rule (R11 D1), or a session leader whose parent is `login`, `sshd`, `sshd-session` or a terminal
+application, never `python`, `node`, `script`, an agent, `tmux`, `screen` or an editor's
+terminal panel (R11 D1: only the parents named pass).
+The lookups are `HOST`'s, each replaced by a test. eg5 R7: `gates write` asks for every gated
+file that is no list (`NO_LIST_ASKS`) and for a list write that removes or changes a pattern.
+eg4 R1: a list past LIST_CAP (as it stands, `HEAD`'s copy, or a folder list R16 takes out of
+force) counts as a pattern matching every file under its folder (`Cap`); the asks line names
+the cap and the size.
+
 R6, R8, R9: `HEAD`'s copy is looked for in every checkout the list is in, from its path as typed
 and from its real path (each folder above it holding a `.git` entry, git kept from looking above
 that folder); in each, the copy is the entry `HEAD`'s tree holds at the list's path from that
@@ -42,7 +58,27 @@ import secrets
 import subprocess
 import unicodedata
 
-SESSION_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID")
+SESSION_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AGENTIK_ROLE")
+AGENT_FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_")     # eg5 R1 (1): prefixes
+OWNER_NAMES = ("CLAUDE_CONFIG_DIR",)        # eg5 R8: the one CLAUDE_* name the owner's shell sets
+AGENTS = ("claude", "agy", "antigravity", "auggie")                       # eg5 R1: by base name
+# eg5 R1 (3), R11 D1, R12 F1: an accepted parent is named by its executable's path, which the
+# kernel gives (never argv[0], which its starter sets); never tmux, screen or an editor's panel
+LOGIN_EXES = ("/usr/bin/login", "/bin/login")
+SSHD_EXES = ("/usr/sbin/sshd", "/usr/libexec/sshd-session", "/usr/lib/openssh/sshd-session",
+             "/usr/lib/ssh/sshd-session")
+TERMINAL_EXES = (    # R23: on macOS R13's four and no other (iTerm2's server: ITERM_SERVERS)
+    "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+    "/Applications/iTerm.app/Contents/MacOS/iTerm2",
+    "/Applications/Ghostty.app/Contents/MacOS/ghostty",
+    "/Applications/WezTerm.app/Contents/MacOS/wezterm-gui",
+    "/usr/libexec/gnome-terminal-server", "/usr/lib/gnome-terminal/gnome-terminal-server",
+    "/usr/bin/konsole", "/usr/bin/xterm", "/usr/bin/urxvt", "/usr/bin/foot", "/usr/bin/tilix",
+    "/usr/bin/xfce4-terminal", "/usr/bin/alacritty", "/usr/bin/kitty", "/usr/bin/wezterm-gui",
+    "/usr/bin/ghostty")
+ITERM_SERVERS = "Library/Application Support/iTerm2"    # under the user's home: parent must pass
+LIBPROC = "/usr/lib/libproc.dylib"
+USER_PROCESS = 7                                                          # utmpx.h, both hosts
 GITS = ("/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git")    # R9: by full path
 GIT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 GIT_OWN = ("GIT_CEILING_DIRECTORIES", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL",
@@ -55,9 +91,35 @@ PS = "/bin/ps"                                     # by full path: no PATH entry
 WALL = 10.0                                        # seconds for one git or ps call
 
 
+from .instructionguard import LIST_CAP                    # eg4 R1: the reader's one constant
+
+
 def _lines(raw: bytes) -> set:
     from .instructionguard import _lines_of
     return set(_lines_of(raw))
+
+
+class Cap:
+    """eg4 R1: a list past LIST_CAP, which the reader reads as one pattern matching every file
+    under its folder; a draft under the cap over it removes that pattern. `where` is the list as
+    it stands, `HEAD`'s copy, or a folder list's path (R16)."""
+    __slots__ = ("where", "size")
+
+    def __init__(self, where: str, size: int):
+        self.where, self.size = where, size
+
+    def __eq__(self, other):
+        return isinstance(other, Cap) and (self.where, self.size) == (other.where, other.size)
+
+    def __hash__(self):
+        return hash((self.where, self.size))
+
+    def __repr__(self):
+        return f"Cap({self.where!r}, {self.size})"
+
+    def words(self) -> str:
+        return (f"every file under its folder: {self.where} is {self.size} B, past the lists' "
+                f"cap of {LIST_CAP} B")
 
 
 def _shown(ch: str) -> str:
@@ -190,14 +252,22 @@ def removed(path: str, old, new: bytes, env) -> tuple:
     from .instructionguard import lists_out_of_force
     have = _lines(old or b"")
     heads, failed = head_copies(path, env)
+    caps = []                             # eg4 R1: a source past the cap, which gates all
+    if old is not None and len(old) > LIST_CAP:
+        caps.append(Cap("the list as it stands", len(old)))
     for head in heads or ():
         have |= _lines(head)
+        if len(head) > LIST_CAP:
+            caps.append(Cap("HEAD's copy", len(head)))
     out = sorted(have - _lines(new))
     if old is None:
         lists, why = lists_out_of_force(path, env)
         out += sorted({(g, lf) for lf, raw in lists for g in _lines(raw)}, key=lambda x: x[::-1])
+        caps += [Cap(lf, len(raw)) for lf, raw in lists if len(raw) > LIST_CAP]
         if failed is None and why is not None:
             failed = ("lists", why)
+    if len(new) <= LIST_CAP:              # a draft past the cap is refused before this
+        out += list(dict.fromkeys(caps))
     return out, failed
 
 
@@ -210,10 +280,60 @@ def _failure(failed) -> str:
 
 
 def _of(g) -> tuple:
-    """A removed item's pattern and, for a folder list's (R16), the words that name its list."""
+    """A removed item's pattern and, for a folder list's (R16), the words that name its list;
+    eg4 R1: for a list past the cap, the words that name it, its size and the cap."""
+    if isinstance(g, Cap):
+        return g.words(), ""
     if isinstance(g, tuple):
         return g[0], f" (the list {visible(g[1])}, out of force once this list exists)"
     return g, ""
+
+
+def _base(command: str) -> str:
+    """A process's command as one name: its base name, a login shell's `-` dropped, folded."""
+    return os.path.basename(command.strip()).lstrip("-").casefold()
+
+
+def _interpreter(command: str) -> bool:
+    b = _base(command)
+    return b in ("node", "bun", "deno") or b.startswith("python")
+
+
+def _scripts(words: list) -> list:
+    """eg5 R22, R25: the words of an interpreter's command line that are no option, each by its
+    base name, folded. A word an option or a lone `-` (the script from stdin) comes right before
+    is read and the reading goes on, since it may be that option's value (`node -r <file>
+    <path>/agy`) or the script; the first word no option comes right before is read and ends it.
+    So with no option before the script, the script alone is read; with one before it, the
+    script's own words are read too, up to and with the first that no option of the script's
+    comes right before (`node --no-warnings <script> claude` reads `claude`): the reader cannot
+    tell an option's value from the script and refuses where it cannot decide (R12 F4). The module
+    of `-m` ends the reading; after `--`, R27, every later word is read."""
+    rest, out, after_option = words[1:], [], False
+    for i, w in enumerate(rest):
+        if w == "--":
+            return out + [_base(x) for x in rest[i + 1:]]           # R27
+        if w == "-m":
+            return out + ([_base(rest[i + 1])] if i + 1 < len(rest) else [])
+        if w.startswith("-"):                    # R25: a lone `-` stands as an option does
+            after_option = True
+            continue
+        out.append(_base(w))
+        if not after_option:
+            break                          # the script: what follows is its own
+        after_option = False
+    return out
+
+
+def hosted(words: list, interpreter: bool | None = None) -> str | None:
+    """eg5 R1 (1), R12 F3: the agent an interpreter hosts (`node .../agy`), by its script's
+    name or, R22, by any word of its own options (`node -r <file> .../agy`), or None; checks (1) and (2) read it by this one rule. `interpreter` says whether the
+    process is an interpreter where its executable says so (check 2); else its first word."""
+    if not words:
+        return None
+    if not (_interpreter(words[0]) if interpreter is None else interpreter):
+        return None
+    return next((s for s in _scripts(words) if s in AGENTS), None)    # R22
 
 
 def ancestor_names() -> list | None:
@@ -231,9 +351,12 @@ def ancestor_names() -> list | None:
     for line in p.stdout.splitlines():
         parts = line.split(None, 3)
         if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
-            first = parts[3].split()[0] if len(parts) > 3 and parts[3].split() else ""
-            rows[int(parts[0])] = (int(parts[1]), {os.path.basename(parts[2]),
-                                                  os.path.basename(first)} - {""})
+            words = parts[3].split() if len(parts) > 3 else []
+            own = {os.path.basename(parts[2])} | {os.path.basename(w) for w in words[:1]}
+            agent = hosted(words, _interpreter(parts[2]) or None)
+            if agent:
+                own.add(agent)                            # eg5 R1, R12 F3: `node .../agy`
+            rows[int(parts[0])] = (int(parts[1]), own - {""})
     names, pid, seen = [], os.getppid(), set()
     while pid in rows and pid not in seen:
         seen.add(pid)
@@ -252,16 +375,295 @@ def open_tty():
     return open("/dev/tty", "r+b", buffering=0)
 
 
+def _dev(name) -> str | None:
+    """A terminal device's name as `ps` prints it (`ttys003`, `pts/3`); None for none."""
+    if not name or name in ("?", "??"):
+        return None
+    return name[len("/dev/"):] if name.startswith("/dev/") else name
+
+
+def device_of(term) -> str | None:
+    """eg5 R1 (2): the device of the open terminal (`os.ttyname` of its descriptor)."""
+    try:
+        return _dev(os.ttyname(term.fileno()))
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def process_table() -> list | None:
+    """eg5 R1 (2), (3): [(pid, ppid, tty, command line)] of every process, from `ps -ax` with
+    the columns `pid`, `ppid`, `tty` and `args`, less the `ps` that read it (it has ended when
+    its executable is asked for); None where `ps` cannot say. A row's words are its starter's,
+    so no check names a process by them alone (R12 F1): `process_exe` does."""
+    try:
+        with subprocess.Popen([PS, "-axww", "-o", "pid=", "-o", "ppid=", "-o", "tty=",
+                               "-o", "args="], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                              text=True) as p:
+            try:
+                out, _ = p.communicate(timeout=WALL)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode != 0:
+        return None
+    rows = []
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit() \
+                and int(parts[0]) != p.pid:
+            rows.append((int(parts[0]), int(parts[1]), parts[2],
+                         parts[3] if len(parts) > 3 else ""))
+    return rows or None
+
+
+def process_exe(pid) -> str | None:
+    """eg5 R12 F1: the path of process `pid`'s executable as the kernel gives it
+    (`proc_pidpath` on macOS, `/proc/<pid>/exe` on Linux), never its argv[0]; None where the
+    platform gives none (a permission error, a process that has ended, a file deleted)."""
+    import sys
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    if sys.platform == "darwin":
+        import ctypes
+        try:
+            lib = ctypes.CDLL(LIBPROC)
+            buf = ctypes.create_string_buffer(4096)
+            n = lib.proc_pidpath(ctypes.c_int(pid), buf, ctypes.c_uint32(4096))
+        except (OSError, AttributeError, ValueError):
+            return None
+        path = buf.value.decode("utf-8", "surrogateescape") if n > 0 else ""
+    else:
+        try:
+            path = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            return None
+        if path.endswith(" (deleted)"):
+            return None
+    return path if path.startswith("/") else None
+
+
+def process_uid(pid) -> int | None:
+    """eg5 R12 F2: the effective user id of process `pid` (`ps -o uid=`); None where `ps`
+    cannot say (a process that has ended)."""
+    try:
+        p = subprocess.run([PS, "-o", "uid=", "-p", str(int(pid))], capture_output=True,
+                           text=True, timeout=WALL, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError):
+        return None
+    out = p.stdout.strip()
+    return int(out) if p.returncode == 0 and out.isdigit() else None
+
+
+def _home() -> str | None:
+    """The user's home folder from the user database (never `HOME`, which a caller sets)."""
+    import pwd
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return None
+
+
+def utmp_entries() -> list:
+    """eg5 R1 (3), R11 D1: [(user, line, pid)] of each `USER_PROCESS` entry of `utmpx` whose
+    process is alive, read through the C library (`getutxent`); [] where it cannot be read."""
+    import ctypes
+    import ctypes.util
+    import sys
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c"))
+    except OSError:
+        return []
+
+    class TV(ctypes.Structure):
+        _fields_ = [("sec", ctypes.c_long), ("usec", ctypes.c_int32)]
+    if sys.platform == "darwin":
+        class U(ctypes.Structure):
+            _fields_ = [("user", ctypes.c_char * 256), ("id", ctypes.c_char * 4),
+                        ("line", ctypes.c_char * 32), ("pid", ctypes.c_int32),
+                        ("type", ctypes.c_short), ("tv", TV), ("host", ctypes.c_char * 256),
+                        ("pad", ctypes.c_uint32 * 16)]
+    elif sys.platform.startswith("linux"):
+        class U(ctypes.Structure):    # glibc: the fields read, in their order
+            _fields_ = [("type", ctypes.c_short), ("pid", ctypes.c_int32),
+                        ("line", ctypes.c_char * 32), ("id", ctypes.c_char * 4),
+                        ("user", ctypes.c_char * 32), ("host", ctypes.c_char * 256)]
+    else:
+        return []
+    try:
+        libc.getutxent.restype = ctypes.POINTER(U)
+        libc.setutxent()
+        out = []
+        while True:
+            e = libc.getutxent()
+            if not e:
+                break
+            u = e.contents
+            if u.type != USER_PROCESS or u.pid <= 0:
+                continue
+            try:
+                os.kill(u.pid, 0)
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                pass
+            out.append((u.user.decode("utf-8", "replace"), u.line.decode("utf-8", "replace"),
+                        int(u.pid)))
+        libc.endutxent()
+        return out
+    except (AttributeError, OSError, ValueError):
+        return []
+
+
+def _user_name() -> str | None:
+    import pwd
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return None
+
+
+HOST = {"device": device_of, "procs": process_table, "utmp": utmp_entries,
+        "sid": lambda: os.getsid(0), "user": _user_name,     # eg5 R1: each faked by a test
+        "exe": process_exe, "home": _home, "uid": process_uid}   # R12 F1, F2
+
+
+def agent_variable(env) -> str | None:
+    """eg5 R1 (1), R8: the first variable of an agent's families set in `env`, or None; every
+    `CLAUDE_*` name counts, one a later release adds included, except `CLAUDE_CONFIG_DIR`."""
+    for k in sorted(env):
+        if k in OWNER_NAMES:
+            continue
+        if k in SESSION_MARKERS or k.startswith(AGENT_FAMILIES):
+            return k
+    return None
+
+
 def in_session(env, ancestors) -> str | None:
-    """R5 (b): why this process runs inside a Claude Code session, or None."""
-    for k in SESSION_MARKERS:
-        if k in env:
-            return f"the environment holds {k}"
+    """R5 (b), eg5 R1 (1): why this process runs inside an agent's session, or None."""
+    k = agent_variable(env)
+    if k is not None:
+        return f"the environment holds {k}"
     names = ancestors()
     if names is None:
         return "this process's ancestors cannot be read"
-    if any(n.casefold() == "claude" for n in names):         # R13: folded
-        return "an ancestor process is `claude`"
+    for n in names:
+        if _base(n) in AGENTS:                               # R13: folded
+            return f"an ancestor process is `{_base(n)}`"
+    return None
+
+
+def _exe_names(exe: str) -> set:
+    """An executable's names: its base name, and for a versioned install
+    (`.../claude/versions/2.1.9`) the folder that holds the versions."""
+    names = {_base(exe)}
+    up = os.path.dirname(exe)
+    if os.path.basename(up) == "versions":
+        names.add(_base(os.path.dirname(up)))
+    return names - {""}
+
+
+def agent_on(dev: str, table: list, exe=None) -> str | None:
+    """eg5 R1 (2), R12 F1: a live agent process attached to the device `dev`, named, or None.
+    Each process on it is named by its executable's path (`exe(pid)`) and by its first word;
+    one whose executable the platform does not give is refused too."""
+    exe = process_exe if exe is None else exe
+    for pid, _ppid, tty, cmd in table:
+        if _dev(tty) != dev:
+            continue
+        path = exe(pid)
+        if not path:
+            return f"the executable of pid {pid}, attached to that terminal, cannot be read"
+        words = cmd.split()
+        names = _exe_names(path) | ({_base(words[0])} if words else set())
+        agent = hosted(words, any(_interpreter(n) for n in names) or None)    # R12 F3
+        hit = sorted((names | {agent}) & set(AGENTS))
+        if hit:
+            return f"an agent process, `{hit[0]}` (pid {pid}), is attached to that terminal"
+    return None
+
+
+def _iterm_server(path: str, home) -> bool:
+    """iTerm2's server, which iTerm2 copies under the user's home (`iTermServer-<version>`)."""
+    return bool(home) and os.path.dirname(path) == os.path.join(home, ITERM_SERVERS) \
+        and os.path.basename(path).startswith("iTermServer-")
+
+
+def _vouches(rows: dict, pid, host: dict, seen: frozenset = frozenset()) -> tuple:
+    """eg5 R1 (3), R11 D1, R12 F1: whether process `pid` is one a person's terminal session hangs
+    from, judged by its executable's path (`host["exe"]`), never by its argv[0]: a terminal
+    application's at its fixed path; `login`, `sshd` or `sshd-session` at their system paths
+    only where its own parent passes (R12 F2: `login` is setuid, so any process can start it),
+    the chain rooted in the system's listener, an `sshd` or `sshd-session` of root
+    (`host["uid"]`) under process 1; iTerm2's server, under the user's home, only where its own
+    parent passes. Never process 1, one not listed, or one whose executable the platform does
+    not give. (ok, its name)"""
+    if pid is None or pid not in rows or pid in seen:
+        return False, "unknown"
+    if pid <= 1:
+        return False, "process 1"
+    path = host["exe"](pid)
+    if not path:
+        return False, f"pid {pid}, whose executable cannot be read"
+    name = os.path.basename(path)
+    ppid = rows[pid][0]
+    if path in TERMINAL_EXES:
+        return True, name
+    if path in SSHD_EXES and ppid == 1 and host["uid"](pid) == 0:
+        return True, name                 # R12 F2: the system's listener, which no user starts
+    if path in LOGIN_EXES or path in SSHD_EXES or _iterm_server(path, host["home"]()):
+        return _vouches(rows, ppid, host, seen | {pid})[0], name     # R12 F2, R13
+    return False, name
+
+
+def user_session(dev: str, table: list, utmp: list, sid, user, host=None) -> str | None:
+    """eg5 R1 (3): None where `dev` belongs to a person's terminal session: a live
+    `USER_PROCESS` entry `(user, line, pid)` of `user` on it whose process sits on `dev` (R21)
+    and whose parent passes the leader rule (R11 D1), or a session leader `sid` whose parent passes it (`_vouches`: `login`,
+    `sshd`, `sshd-session` or a terminal application, by the executable's path; never
+    `python`, `node`, `script`, an agent, `tmux`, `screen` or an editor's terminal panel);
+    else why not."""
+    host = HOST if host is None else host
+    rows = {pid: (ppid, cmd) for pid, ppid, _tty, cmd in table}
+    on = {pid: _dev(tty) for pid, _ppid, tty, _cmd in table}   # R21: each process's device
+    if user and any(len(e) == 3 and e[0] == user and _dev(e[1]) == dev and e[2] in rows
+                    and on[e[2]] == dev
+                    and _vouches(rows, rows[e[2]][0], host)[0] for e in utmp or ()):
+        return None
+    if sid not in rows:
+        return (f"no utmpx entry of the user on it whose process's parent passes, and its "
+                f"session leader (pid {sid}) is not listed")
+    ok, b = _vouches(rows, rows[sid][0], host)
+    if ok:
+        return None
+    return (f"no utmpx entry of the user on it whose process's parent passes, and its session "
+            f"leader's parent is `{b}`, not login, sshd or sshd-session at its system path or "
+            f"a terminal application's own executable")
+
+
+def terminal_refusal(term, host: dict) -> str | None:
+    """eg5 R1 (2), (3): why the open terminal `term` is no terminal of a person's own, or None;
+    asked before any code is made."""
+    dev = host["device"](term)
+    table = host["procs"]()
+    if table is None:
+        return "the process table cannot be read, so the terminal cannot be judged"
+    if dev in (None, "", "tty"):          # `/dev/tty` itself: this process's row names it
+        dev = next((_dev(t) for pid, _pp, t, _c in table if pid == os.getpid()), None)
+    if not dev:
+        return "the terminal's device cannot be named"
+    who = agent_on(dev, table, host["exe"])
+    if who is not None:
+        return f"{who} ({dev})"
+    why = user_session(dev, table, host["utmp"](), host["sid"](), host["user"](), host)
+    if why is not None:
+        return f"the terminal {dev} is not shown to be a user's terminal session ({why})"
     return None
 
 
@@ -277,7 +679,13 @@ def preview_lines(gone: list, failed) -> list:
     rows = [f"removes: {visible(p)}{w}\n" for p, w in map(_of, gone)]
     if failed is not None:
         rows.append(f"removes: {_failure(failed)}\n")
-    if gone or failed is not None:
+    caps = [g for g in gone if isinstance(g, Cap)]
+    if caps:                              # eg4 R1: the asks line names the cap and the size
+        rows.append(f"asks: {caps[0].where} is {caps[0].size} B, past the lists' cap of "
+                    f"{LIST_CAP} B, so it gates every file under its folder, and the draft "
+                    "under the cap removes that; the write asks for a code typed at a terminal "
+                    "of your own (/dev/tty); no flag or variable stands in\n")
+    elif gone or failed is not None:
         rows.append("asks: the write removes or changes a pattern, so it asks for a code typed "
                     "at a terminal of your own (/dev/tty); no flag or variable stands in\n")
     else:
@@ -285,29 +693,44 @@ def preview_lines(gone: list, failed) -> list:
     return rows
 
 
-def confirm(t: str, gone: list, failed, env, err, say: str, ancestors=None, tty=None) -> bool:
-    """R2, R5: True where the owner typed the code at the terminal; else the refusal is
-    written to `err` and False."""
+NO_LIST_ASKS = ("asks: the file is gated and is no list, so the write asks for a code typed at "
+                "a terminal of your own (/dev/tty); no flag, variable or hash stands in\n")
+
+
+def confirm(t: str, gone: list, failed, env, err, say: str, ancestors=None, tty=None,
+            host=None, head=None) -> bool:
+    """R2, R5; eg5 R1, R7: True where the owner typed the code at the terminal; else the
+    refusal is written to `err` and False. Before a code is made: an agent's variable or
+    ancestor refuses before the terminal is opened (1); then the terminal's device, an agent
+    attached to it (2), and whether it is a person's terminal session (3). `head` names what
+    is written, a list's removed patterns by default."""
     ancestors = ancestor_names if ancestors is None else ancestors
     tty = open_tty if tty is None else tty
-    head = (f"{say}the draft removes or changes these patterns of {visible(t)}:\n"
-            f"{_listed(gone, failed)}")
+    hk = dict(HOST, **(host or {}))
+    if head is None:
+        head = (f"{say}the draft removes or changes these patterns of {visible(t)}:\n"
+                f"{_listed(gone, failed)}")
+    rule = "this write is made only on a code typed at a terminal of your own"
     why = in_session(env, ancestors)
     if why is not None:
-        err.write(f"{head}a removal is written only on a code typed at a terminal, and this "
-                  f"runs inside a Claude Code session ({why}): run the line in a terminal of "
-                  "your own; nothing written\n")
+        err.write(f"{head}{rule}, and this runs inside an agent's session ({why}): run the line "
+                  "in a terminal of your own; nothing written\n")
         return False
     try:
         term = tty()
     except OSError as e:
-        err.write(f"{head}a removal is written only on a code typed at a terminal, and there is "
-                  f"no terminal to ask at (/dev/tty: {e.strerror or e}): run the line in a "
-                  "terminal of your own; nothing written\n")
+        err.write(f"{head}{rule}, and there is no terminal to ask at (/dev/tty: "
+                  f"{e.strerror or e}): run the line in a terminal of your own; nothing "
+                  "written\n")
         return False
-    code = "".join(secrets.choice(CODE_CHARS) for _ in range(CODE_LEN))
     try:
         with term:
+            why = terminal_refusal(term, hk)
+            if why is not None:
+                err.write(f"{head}{rule}, and {why}: run the line in a terminal of your own; "
+                          "nothing written\n")
+                return False
+            code = "".join(secrets.choice(CODE_CHARS) for _ in range(CODE_LEN))
             term.write((f"{head}To write it, type the code {code} and press return "
                         "(anything else writes nothing): ").encode("utf-8", "replace"))
             answer = term.readline(ANSWER_CAP)

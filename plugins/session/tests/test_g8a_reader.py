@@ -9,6 +9,7 @@ a shell's `-c` text behind a runner and a heredoc's body are texts not read, a s
 glued to the command word is read as empty, and the walk returns early on a plain line.
 """
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -545,14 +546,34 @@ def _words(r, line):
     return {t[:2] for t in r._loose(line) if t[3:] != (-1,)}
 
 
+GIT_VERBS = re.compile(r"\bgit\b.*\b(checkout|restore|reset|switch|stash|revert)\b", re.S)
+
+
+def _git_kind(t) -> bool:
+    """eg5 R6: a git verb's overwrite (`git-write`, `git-tree`, `git-all`), new since the pin."""
+    return isinstance(t, tuple) and bool(t) and t[0] in getattr(shellreader, "GIT_KINDS", ())
+
+
 def _loose_reading(r, line):
     out = []
     for f in (r._loose, r.loose_targets, r._heredocs):
         try:                              # sw2a n176: the `cd`-joined targets are new
-            out.append([t for t in f(line) if t[3:] != (-1,)] if f is r._loose else f(line))
+            got = [t for t in f(line) if t[3:] != (-1,)] if f is r._loose else f(line)
+            if isinstance(got, list):     # eg5 R6: the pin has no git overwrite kinds
+                got = [t for t in got if not _git_kind(t)]
+            out.append(got)
         except Exception as e:            # noqa: BLE001 - an error is an answer too
             out.append(("raise", type(e).__name__))
     return out
+
+
+def test_13_the_git_overwrite_kinds_come_only_from_a_git_verb_that_writes():
+    """eg5 R6: what `_loose_reading` sets aside above is read only on a line naming such a verb,
+    and the verbs PIECES holds are read."""
+    lines = [p for p in PIECES if p.startswith("git ")]
+    kinds = {ln: [t for t in shellreader._loose(ln) if _git_kind(t)] for ln in lines}
+    assert all(GIT_VERBS.search(ln) for ln, ks in kinds.items() if ks), kinds
+    assert kinds["git checkout -- y"] and kinds["git restore y"], kinds
 
 
 def test_13_the_loose_reading_is_the_pins(monkeypatch):
