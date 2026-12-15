@@ -104,12 +104,16 @@ class _Band:
         adir = os.path.join(self.state, "-".join(("claude", "code", "session")), "admission")
         self.write(os.path.join(adir, "band.json"), json.dumps(entry))
 
-    def band_entry(self, P=80.0, resets=FIVE_RESET, P7=60.0, week=WEEK_RESET, at=NOW - 120):
-        return {"P": P, "resetsAt": _iso(resets), "until": _iso(resets), "bound": "five_hour",
-                "P7": P7, "week_resets": None if week is None else _iso(week),
-                "window": "five_hour", "at": _iso(at)}
+    def band_entry(self, P=80.0, resets=FIVE_RESET, P7=60.0, week=WEEK_RESET, at=NOW - 120,
+                   read_at=int(NOW) - 130):
+        entry = {"P": P, "resetsAt": _iso(resets), "until": _iso(resets), "bound": "five_hour",
+                 "P7": P7, "week_resets": None if week is None else _iso(week),
+                 "window": "five_hour", "at": _iso(at)}
+        if read_at is not None:        # landing L7: the entry's newest reading's time
+            entry["read_at"] = read_at
+        return entry
 
-    def render(self, five=(14, FIVE_RESET), week=(22, WEEK_RESET)):
+    def payload(self, five=(14, FIVE_RESET), week=(22, WEEK_RESET)):
         seven = {"used_percentage": week[0]}
         if week[1] is not None:
             seven["resets_at"] = week[1]
@@ -119,7 +123,14 @@ class _Band:
             "rate_limits": {"five_hour": {"used_percentage": five[0], "resets_at": five[1]},
                             "seven_day": seven},
         }
-        return render_statusline(payload, color=False, now=NOW)
+        return payload
+
+    def render(self, five=(14, FIVE_RESET), week=(22, WEEK_RESET), seen=NOW - 600, now=NOW):
+        """The line at `now`, the session having first seen this payload at `seen` (L7)."""
+        payload = self.payload(five, week)
+        if seen is not None:
+            render_statusline(payload, color=False, now=seen)
+        return render_statusline(payload, color=False, now=now)
 
 
 class BandLoginTest(_Band, HarnessBase):
@@ -199,3 +210,74 @@ class BandGuardTest(_Band, HarnessBase):
         for val in (EPOCH_MAX + 1, str(int(EPOCH_MAX) + 1), "9999-12-31T23:59:59-23:59"):
             with self.subTest(val=val):
                 self.assertIsNone(_parse_reset_epoch(val))
+
+
+class ReadAtTest(_Band, HarnessBase):
+    """Landing L7 (b) and L8: a band figure replaces the payload's only where the entry's
+    `read_at` is later than the time this session first saw its payload's (percent, reset)
+    pair; each time is whole UTC epoch seconds, and one missing on disk reads as 0."""
+
+    def seen_file(self):
+        return os.path.join(self.state, "agentik-harness", "statusline", SID + ".json")
+
+    def test_b7_an_older_higher_band_figure_never_replaces_a_newer_lower_one(self):
+        # Review B7, probe r20: usage fell inside the window (payload 5, seen after the band's
+        # newest reading); the band still holds the older 60 with the same resets.
+        self.write_band(self.band_entry(P=40.0, P7=60.0, read_at=int(NOW) - 300))
+        line = self.render(five=(40, FIVE_RESET), week=(5, WEEK_RESET), seen=NOW - 200)
+        self.assertIn("band steady (5h 40% · wk 5%, 3h00m)", line)
+        # A reading after that sighting is newer than the payload's, so it replaces.
+        self.write_band(self.band_entry(P=40.0, P7=60.0, read_at=int(NOW) - 100))
+        line = self.render(five=(40, FIVE_RESET), week=(5, WEEK_RESET), seen=None)
+        self.assertIn("(5h 40% · wk 60%, 3h00m)", line)
+
+    def test_a_reading_at_the_sighting_s_own_second_is_not_later(self):
+        self.write_band(self.band_entry(read_at=int(NOW) - 300))
+        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render(seen=NOW - 300))
+        self.write_band(self.band_entry(read_at=int(NOW) - 299))
+        self.assertIn("(5h 80% · wk 60%, 3h00m)", self.render(seen=None))
+
+    def test_an_entry_with_no_read_at_never_replaces(self):
+        for read_at in (None, 0, -5, "soon", True, [1], 10 ** 400):
+            with self.subTest(read_at=str(read_at)[:20]):
+                self.write_band(self.band_entry(read_at=read_at))
+                self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+        # A window the payload lacks is still filled from such an entry (R4).
+        self.write_band(self.band_entry(read_at=None))
+        line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
+                                 color=False, now=NOW)
+        self.assertIn("(5h 80% · wk 60%, 3h00m)", line)
+
+    def test_the_sighting_is_written_only_when_its_pair_changes(self):
+        self.render(seen=None, now=NOW - 600)
+        self.render(seen=None, now=NOW - 150)           # the same pair: no new sighting
+        self.write_band(self.band_entry(read_at=int(NOW) - 200))
+        self.assertIn("(5h 80% · wk 60%, 3h00m)", self.render(seen=None))
+        # The five-hour pair changes after the band's reading; the week's does not.
+        self.render(five=(20, FIVE_RESET), seen=None, now=NOW - 50)
+        self.assertIn("(5h 20% · wk 60%, 3h00m)", self.render(five=(20, FIVE_RESET), seen=None))
+
+    def test_the_sighting_is_whole_utc_epoch_seconds(self):
+        # L8: never a float, a local time or a formatted one.
+        self.render(seen=None, now=NOW + 0.75)
+        with open(self.seen_file(), encoding="utf-8") as fh:
+            doc = json.load(fh)
+        for window in ("five_hour", "seven_day"):
+            with self.subTest(window=window):
+                seen_at = doc[window]["seen_at"]
+                self.assertIs(type(seen_at), int)
+                self.assertEqual(seen_at, int(NOW))
+
+    def test_a_sighting_with_no_time_on_disk_reads_as_0(self):
+        # L8: a record with the same pair and no `seen_at` is a sighting at 0, so the first
+        # stamped band reading wins, and the record is not rewritten for it.
+        body = json.dumps({"five_hour": {"used": 0.14, "resets": FIVE_RESET},
+                           "seven_day": {"used": 0.22, "resets": WEEK_RESET}})
+        self.write(self.seen_file(), body)
+        self.write_band(self.band_entry(read_at=1700000000))
+        self.assertIn("(5h 80% · wk 60%, 3h00m)", self.render(seen=None))
+        with open(self.seen_file(), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), body)
+        # An entry with no `read_at` reads as 0 too, and 0 is not later than 0.
+        self.write_band(self.band_entry(read_at=None))
+        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render(seen=None))

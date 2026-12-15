@@ -25,8 +25,11 @@ class FreshestUsageTest(HarnessBase):
         adir = os.path.join(self.state, "-".join(("claude", "code", "session")), "admission")
         self.write(os.path.join(adir, "band.json"), json.dumps(entry))
 
-    def band_entry(self, P=40.0, resets=FIVE_RESET + 30, P7=30.0, week=WEEK_RESET, at=NOW - 120):
-        return {
+    def band_entry(self, P=40.0, resets=FIVE_RESET + 30, P7=30.0, week=WEEK_RESET, at=NOW - 120,
+                   read_at=NOW - 130):
+        # `read_at` (landing L7): the entry's newest reading, later than the session's first
+        # sighting of its payload (`render`'s `seen`), so the band may replace as R1 rules.
+        entry = {
             "P": P,
             "resetsAt": _iso(resets),
             "until": _iso(resets),
@@ -36,8 +39,11 @@ class FreshestUsageTest(HarnessBase):
             "window": "five_hour",
             "at": _iso(at),
         }
+        if read_at is not None:
+            entry["read_at"] = int(read_at)
+        return entry
 
-    def render(self, five=(14, FIVE_RESET), week=(22, WEEK_RESET), rate_limits=True):
+    def render(self, five=(14, FIVE_RESET), week=(22, WEEK_RESET), rate_limits=True, seen=NOW - 600):
         payload = {
             "hook_event_name": "Status",
             "session_id": SID,
@@ -49,6 +55,8 @@ class FreshestUsageTest(HarnessBase):
                 "five_hour": {"used_percentage": five[0], "resets_at": five[1]},
                 "seven_day": {"used_percentage": week[0], "resets_at": week[1]},
             }
+        if seen is not None:           # the session first sees its payload's figures (L7)
+            render_statusline(payload, color=False, now=seen)
         return render_statusline(payload, color=False, now=NOW)
 
     def test_idle_session_lower_payload_loses_to_band_for_same_reset(self):

@@ -737,6 +737,53 @@ def _larger_in_same_window(used, ep, band_used, band_ep):
     return (band_used, band_ep) if band_used > used else (used, ep)
 
 
+SEEN_DIR = "statusline"           # under the harness's state folder: one file per session
+SEEN_WINDOWS = ("five_hour", "seven_day")
+
+
+def _epoch_or_zero(val):
+    """A stamped time (a band entry's `read_at`, a sighting's `seen_at`) as epoch seconds; a
+    time missing on disk, or one that is no time, reads as 0 (row hb1 L8)."""
+    ep = _parse_reset_epoch(val) if not isinstance(val, str) else None
+    return ep if ep is not None else 0
+
+
+def _first_seen(sid, pairs, now, env):
+    """Per window, the time this session first saw its payload's (fraction, reset) pair (row
+    hb1 L7 (b)): the record's `seen_at` where its pair is the same, else `now` as whole UTC
+    epoch seconds (L8), and the record is rewritten only when a pair changed. A record's pair
+    with no `seen_at` reads as 0. With no session id, or a record that cannot be written, the
+    sighting is now."""
+    stamp = int(now)
+    seen = {w: stamp for w in pairs}
+    if not sid or not valid_conversation_id(sid) or not pairs:
+        return seen
+    path = os.path.join(state_dir(env), SEEN_DIR, sid + ".json")
+    doc = _read_json_quiet(path) or {}
+    out = {}
+    changed = False
+    for window, (used, ep) in pairs.items():
+        prev = doc.get(window)
+        if (isinstance(prev, dict) and _finite(prev.get("used")) == used
+                and _finite(prev.get("resets")) == ep):
+            seen_at = prev.get("seen_at")
+            seen[window] = _epoch_or_zero(seen_at)
+            out[window] = prev
+        else:
+            out[window] = {"used": used, "resets": ep, "seen_at": stamp}
+            changed = True
+    if changed:
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = "%s.tmp.%d" % (path, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(out, fh, allow_nan=False)
+            os.replace(tmp, path)
+        except (OSError, ValueError):
+            return {w: stamp for w in pairs}
+    return seen
+
+
 def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
     sid = str(
         payload.get("session_id")
@@ -823,22 +870,29 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
         if used_7d is not None:
             ep_7d = _parse_reset_epoch(rl7.get("resets_at"))
 
+    # Landing L7 (b): the time this session first saw each window's payload figure; a band
+    # figure replaces it only where the entry's newest reading (`read_at`) is later.
+    pairs = {w: (u, e) for w, u, e in (("five_hour", used_5h, ep_5h), ("seven_day", used_7d, ep_7d))
+             if u is not None}
+    seen = _first_seen(sid, pairs, now, env)
     sband = _select_claude_account_band(aband, sid)
     if _band_is_own_and_fresh(aband, sband, sid, now):
         band_week = _band_week_epoch(sband)
+        read_at = _epoch_or_zero(sband.get("read_at"))
         # The seven-day reset is the writer's account key, the login's one identity both sides
         # carry: a different one, or one missing on either side, may be another login (or
         # another week), so neither window is replaced from this entry (row hb1 L3).
         same_login = _same_reset(ep_7d, band_week)
-        if same_login and sband.get("window") != "none":
+        if same_login and sband.get("window") != "none" and read_at > seen.get("five_hour", now):
             used_5h, ep_5h = _larger_in_same_window(
                 used_5h, ep_5h,
                 _band_fraction(sband.get("P")),
                 _parse_reset_epoch(sband.get("resetsAt")),
             )
-        used_7d, ep_7d = _larger_in_same_window(
-            used_7d, ep_7d, _band_fraction(sband.get("P7")), band_week,
-        )
+        if read_at > seen.get("seven_day", now):
+            used_7d, ep_7d = _larger_in_same_window(
+                used_7d, ep_7d, _band_fraction(sband.get("P7")), band_week,
+            )
     if used_5h is None:
         used_5h = _band_fraction(sband.get("P"))
     if used_7d is None:
