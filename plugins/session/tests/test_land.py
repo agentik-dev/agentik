@@ -22,7 +22,7 @@ from conftest import quiet_gate
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNNER = os.path.join(ROOT, "plugin", "lib", "agentik-session")
-LAND_PY = os.path.join(ROOT, "plugin", "lib", "agentik_runner", "land.py")
+LAND_PY = os.path.join(ROOT, "plugin", "lib", "_vendor", "agentik_runner", "land.py")
 LAND = [sys.executable, RUNNER, "gate", "land", "--in-job"]
 MARK = "CLAUDE_SESSION_GATE_JOB"
 

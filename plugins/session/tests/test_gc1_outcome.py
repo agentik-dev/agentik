@@ -644,7 +644,7 @@ def test_h2_eight_processes_of_25_posts_say_every_change(gb):
             d.mkdir(parents=True)
             (d / "CLAUDE.md").write_text("x\n")
             every.add(os.path.realpath(d / "CLAUDE.md"))
-    env = {**gb.env, "CLAUDE_CODE_SESSION_ID": SID, "PYTHONPATH": LIB}
+    env = {**gb.env, "CLAUDE_CODE_SESSION_ID": SID, "PYTHONPATH": LIB + os.pathsep + os.path.join(LIB, "_vendor")}
     procs = [subprocess.Popen([sys.executable, "-c", STRESS, json.dumps(env), str(k), SID,
                                str(root)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               env=env, text=True) for k in range(8)]

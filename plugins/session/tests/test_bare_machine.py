@@ -314,7 +314,7 @@ def test_switch_on_the_target_is_the_fixed_path_never_one_on_path(box):
 
 def _doctor_reads(box):
     r = subprocess.run(["/usr/bin/python3", "-I", "-c",
-                        "import sys; sys.path.insert(0, sys.argv[1])\n"
+                        "import sys; sys.path.insert(0, sys.argv[1]); sys.path.insert(1, sys.argv[1] + '/_vendor')\n"
                         "from claude_session import hooks\n"
                         "print(hooks.follow_launcher_on({'HOME': sys.argv[2]}))",
                         str(box.plugin / "lib"), str(box.t)], capture_output=True, text=True,

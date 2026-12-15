@@ -138,7 +138,7 @@ def box(tmp_path):
         subprocess.run(["git", "init", "-q", str(d)], check=True, capture_output=True)
     (crate / "history" / "sittings").mkdir(parents=True)
     env = {"HOME": str(home), "XDG_STATE_HOME": str(tmp_path / "state"),
-           "PATH": f"{stubs}{os.pathsep}{BARE}", "PYTHONPATH": str(ROOT / "plugin" / "lib"),
+           "PATH": f"{stubs}{os.pathsep}{BARE}", "PYTHONPATH": str(ROOT / "plugin" / "lib") + os.pathsep + str(ROOT / "plugin" / "lib" / "_vendor"),
            "PYTHONDONTWRITEBYTECODE": "1", "GIT_CEILING_DIRECTORIES": str(tmp_path)}
     return {"env": env, "crate": crate, "fresh": fresh, "loose": loose, "home": home,
             "tmp": tmp_path}

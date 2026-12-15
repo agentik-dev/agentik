@@ -251,7 +251,7 @@ def test_r1_the_package_imports_no_model_client():
             "print(sorted(m for m in sys.modules if m.split('.')[0] in %r "
             "or m in ('http.client', 'urllib.request', 'socket', 'ssl')))" % (MODEL,))
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
-                       env={**os.environ, "PYTHONPATH": str(ROOT / "plugin" / "lib")})
+                       env={**os.environ, "PYTHONPATH": str(ROOT / "plugin" / "lib") + os.pathsep + str(ROOT / "plugin" / "lib" / "_vendor")})
     assert (r.returncode, r.stdout.strip()) == (0, "[]"), r.stderr
 
 

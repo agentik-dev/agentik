@@ -36,7 +36,7 @@ def _tool(box: Path, body: str, deadline=None, after="", before="") -> Path:
 def _env(box: Path, t0=True) -> dict:
     """`t0` True is a measured start now; a str is that start as the shim exported it."""
     env = {"PATH": "/usr/bin:/bin", "HOME": str(box / "home"),
-           "XDG_STATE_HOME": str(box / "xdg"), "PYTHONPATH": str(ROOT / "plugin" / "lib")}
+           "XDG_STATE_HOME": str(box / "xdg"), "PYTHONPATH": str(ROOT / "plugin" / "lib") + os.pathsep + str(ROOT / "plugin" / "lib" / "_vendor")}
     if t0 is True:
         env[harness.HOOK_T0] = str(time.time_ns())
     elif isinstance(t0, str):

@@ -412,6 +412,7 @@ CHILD = r"""
 import fcntl, json, os, sys, termios
 a = json.loads(sys.argv[1])
 sys.path.insert(0, a["lib"])
+sys.path.insert(1, a["lib"] + "/_vendor")  # the vendored bundle (make build-plugins)
 fd = os.open(a["pty"], os.O_RDWR)
 try:
     fcntl.ioctl(fd, termios.TIOCSCTTY, 0)

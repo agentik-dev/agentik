@@ -16,6 +16,8 @@ import pytest
 from claude_session import cli, doctor, gate, hooks, install, resolver
 
 ROOT = Path(__file__).resolve().parents[1]
+# A child's PYTHONPATH: the plugin's lib, then its vendored bundle (make build-plugins).
+LIB_PATH = str(ROOT / "plugin" / "lib") + os.pathsep + str(ROOT / "plugin" / "lib" / "_vendor")
 S = ROOT / "plugin" / "bin" / "agentik-session"
 SHIPPED = str(ROOT / "plugin" / "lib" / "claude_session" / "profiles.yaml")
 SID = "ak5-sess-0000-1111"
@@ -503,7 +505,7 @@ def test_a_secret_in_any_broken_shape_is_in_no_output(box, where):
             repo_file(cwd, "session:\n" + "".join("  " + ln + "\n" for ln in text.rstrip("\n").split("\n")))
         for extra in ({}, {"CLAUDE_CODE_SESSION_ID": SID}):
             p = subprocess.run([sys.executable, "-c", _DRIVER, *VERBS], cwd=str(cwd),
-                               env=_env(home, PYTHONPATH=str(ROOT / "plugin" / "lib"), **extra),
+                               env=_env(home, PYTHONPATH=LIB_PATH, **extra),
                                capture_output=True, timeout=120)
             both = p.stdout.decode(errors="replace") + p.stderr.decode(errors="replace")
             assert "s3cr3t" not in both, (where, shape, extra, both)
