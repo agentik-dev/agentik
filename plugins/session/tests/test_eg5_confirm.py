@@ -449,6 +449,40 @@ def test_r12_f2_a_login_record_under_login_under_an_agent_does_not_count(lw):
     _refused(lw, fake_host(procs=procs, sid=200, utmp=[("tester", DEV, 300)]))
 
 
+# ---- R12 F3: check (2) reads an agent an interpreter hosts, as check (1) does -----------------
+
+NODE = "/opt/homebrew/Cellar/node/22.1.0/bin/node"
+
+
+@pytest.mark.parametrize("args,exe", [
+    ("node /opt/x/lib/node_modules/agy/bin/agy", NODE),
+    ("node --no-warnings /opt/x/bin/agy --serve", NODE),
+    ("/usr/local/bin/node /opt/x/bin/claude", NODE),
+    ("zsh /opt/x/bin/auggie", NODE),
+    ("python3 /opt/x/antigravity", "/usr/bin/python3"),
+    ("python3.12 -m claude", PY),
+    ("bun /opt/x/agy", "/opt/homebrew/bin/bun")])
+def test_r12_f3_an_agent_an_interpreter_hosts_on_the_device_refuses(lw, args, exe):
+    """The review's table: `(777, 1, ttys042, node)` on the device, `node .../agy` its line."""
+    table = fake_host()["procs"]() + [(777, 1, DEV, args)]
+    err = _refused(lw, fake_host(procs=table, exe={777: exe}), says="attached to")
+    assert "777" in err, err
+
+
+def test_r12_f3_an_interpreter_hosting_another_script_on_the_device_passes(lw):
+    table = fake_host()["procs"]() + [(777, 101, DEV, "node /opt/x/build.js --name claude")]
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=fake_host(procs=table, exe={777: NODE}))
+    assert rc == 0 and tty.asked == 1, err
+
+
+def test_r12_f3_checks_1_and_2_read_a_hosted_agent_by_one_rule():
+    for words in (["node", "/opt/x/agy"], ["node", "--no-warnings", "/opt/x/agy"],
+                  ["python3", "-m", "claude"]):
+        assert gatesconfirm.hosted(words) in gatesconfirm.AGENTS, words
+    assert gatesconfirm.hosted(["zsh", "/opt/x/agy"]) is None
+
+
 def test_r1_the_three_checks_run_in_order_and_each_refusal_prints_no_code(lw):
     order = []
     host = fake_host()

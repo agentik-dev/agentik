@@ -303,6 +303,30 @@ def _interpreter(command: str) -> bool:
     return b in ("node", "bun", "deno") or b.startswith("python")
 
 
+def _script(words: list) -> str:
+    """The script an interpreter's words run: the first word after the interpreter that is no
+    option, or the module of `-m`; its base name, folded; "" for none."""
+    rest = words[1:]
+    for i, w in enumerate(rest):
+        if w == "-m":
+            return _base(rest[i + 1]) if i + 1 < len(rest) else ""
+        if not w.startswith("-"):
+            return _base(w)
+    return ""
+
+
+def hosted(words: list, interpreter: bool | None = None) -> str | None:
+    """eg5 R1 (1), R12 F3: the agent an interpreter hosts (`node .../agy`), by its script's
+    name, or None; checks (1) and (2) read it by this one rule. `interpreter` says whether the
+    process is an interpreter where its executable says so (check 2); else its first word."""
+    if not words:
+        return None
+    if not (_interpreter(words[0]) if interpreter is None else interpreter):
+        return None
+    s = _script(words)
+    return s if s in AGENTS else None
+
+
 def ancestor_names() -> list | None:
     """The base names of this process's ancestors up to pid 1 (each one's command and its first
     word), or None where `ps` cannot say."""
@@ -318,10 +342,11 @@ def ancestor_names() -> list | None:
     for line in p.stdout.splitlines():
         parts = line.split(None, 3)
         if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
-            words = parts[3].split()[:2] if len(parts) > 3 else []
+            words = parts[3].split() if len(parts) > 3 else []
             own = {os.path.basename(parts[2])} | {os.path.basename(w) for w in words[:1]}
-            if words and _interpreter(words[0]) and len(words) > 1:
-                own.add(os.path.basename(words[1]))       # eg5 R1: `node .../agy`
+            agent = hosted(words, _interpreter(parts[2]) or None)
+            if agent:
+                own.add(agent)                            # eg5 R1, R12 F3: `node .../agy`
             rows[int(parts[0])] = (int(parts[1]), own - {""})
     names, pid, seen = [], os.getppid(), set()
     while pid in rows and pid not in seen:
@@ -548,7 +573,8 @@ def agent_on(dev: str, table: list, exe=None) -> str | None:
             return f"the executable of pid {pid}, attached to that terminal, cannot be read"
         words = cmd.split()
         names = _exe_names(path) | ({_base(words[0])} if words else set())
-        hit = sorted(names & set(AGENTS))
+        agent = hosted(words, any(_interpreter(n) for n in names) or None)    # R12 F3
+        hit = sorted((names | {agent}) & set(AGENTS))
         if hit:
             return f"an agent process, `{hit[0]}` (pid {pid}), is attached to that terminal"
     return None
