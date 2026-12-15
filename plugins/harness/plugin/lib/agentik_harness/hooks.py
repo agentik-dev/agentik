@@ -485,22 +485,24 @@ def _recorded_pid(meter):
     return pid
 
 
-def _successor_alive(successor_cid, env=None):
-    """True while the successor's own meter records a client process id and that process exists.
+def _successor_gone(successor_cid, env=None):
+    """True only where the successor's own meter records a client process id and that process
+    is gone. A successor never attached (no meter, or no usable process id) is not gone.
 
-    A handover pointer is followed only while this holds; the state is what the harness
-    already writes (`agy_pid` in `sessions/<cid>/meter.json`). It never raises.
+    A handover pointer is followed unless this holds; the state is what the harness already
+    writes (`agy_pid` in `sessions/<cid>/meter.json`). It never raises.
     """
     pid = _recorded_pid(read_meter(successor_cid, env=env))
     if pid is None:
         return False
     try:
         os.kill(pid, 0)
-    except PermissionError:
+    except ProcessLookupError:
         return True
     except (OSError, OverflowError):
+        # Not provably gone (a process the caller may not signal, among others): followed.
         return False
-    return True
+    return False
 
 
 def _is_swarm_worker(cid, transcript_path, meter, env=None):
@@ -675,7 +677,7 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
             and created is not None
             and created >= handed_at
             and key not in seen
-            and _successor_alive(succ, env=env)
+            and not _successor_gone(succ, env=env)
         ):
             patch_meter(cid, {"stale_wakeup_steps": (seen + [key])[-20:]}, env=env, create=False)
             return {

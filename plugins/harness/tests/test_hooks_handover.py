@@ -622,30 +622,62 @@ class StaleWakeupTest(HookHandoverBase):
                       resp["injectSteps"][0]["systemMessage"]["systemMessage"])
         self.assertNotIn("terminationBehavior", self.pre_invocation(tpath=tpath, invocation=0))
 
-    def test_wakeup_with_successor_absent_unattached_or_dead_is_not_terminated(self):
-        # hv1 R2, R3 (c): a pointer is followed only while its successor's process is alive.
+    def assert_wakeup_terminated_at_first_invocation_only(self, step, label):
+        """One wakeup record: invocation 1 passes; invocation 0 terminates once; no field terminates."""
+        tpath = self.wakeup(step=step, stamp="2026-12-12T00:%02d:00Z" % (step % 60))
+        resp = self.pre_invocation(tpath=tpath, invocation=1)
+        self.assertNotIn("terminationBehavior", resp, label)
+        self.assertIn("already handed over to `%s`" % SUCC,
+                      resp["injectSteps"][0]["systemMessage"]["systemMessage"], label)
+        resp = self.pre_invocation(tpath=tpath, invocation=0)
+        self.assertEqual(resp.get("terminationBehavior"), "terminate", label)
+        self.assertIn("handed over to `%s`; Agentik terminated a stale" % SUCC,
+                      resp["injectSteps"][0]["systemMessage"]["systemMessage"], label)
+        self.assertNotIn("terminationBehavior", self.pre_invocation(tpath=tpath, invocation=0), label)
+        tpath = self.wakeup(step=step + 1, stamp="2026-12-12T00:%02d:01Z" % (step % 60))
+        self.assertEqual(self.pre_invocation(tpath=tpath).get("terminationBehavior"), "terminate", label)
+
+    def test_wakeup_with_successor_never_recorded_is_terminated(self):
+        # hv1 R5 (split from build 1's R3 (c) test): no meter, or a meter with no usable process
+        # id (R6), is followed: the wakeup would make two conversations write the same work.
         self.handed_over()
-        cases = (
+        cases = [
             ("absent", None),
             ("unattached", {"workspace": self.repo}),
             ("no pid", {"agy_pid": None}),
-            ("dead", {"agy_pid": self.dead_pid()}),
             ("bad pid", {"agy_pid": "x"}),
-        )
+            ("zero", {"agy_pid": 0}),
+            ("negative", {"agy_pid": -5}),
+            ("true", {"agy_pid": True}),
+        ] + [(label, {"agy_pid": pid}) for label, pid in self.unusable_pids()]
         for n, (label, succ_meter) in enumerate(cases):
-            if succ_meter is not None:
-                patch_meter(SUCC, succ_meter)
-            tpath = self.wakeup(step=30 + n, stamp="2026-12-12T00:00:%02dZ" % n)
-            for invocation in (0, None):
-                resp = self.pre_invocation(tpath=tpath, invocation=invocation)
-                self.assertNotIn("terminationBehavior", resp, label)
-                self.assertIn("already handed over to `%s`" % SUCC,
-                              resp["injectSteps"][0]["systemMessage"]["systemMessage"], label)
+            with self.subTest(successor=label):
+                if succ_meter is None:
+                    meter = os.path.join(session_dir(SUCC), "meter.json")
+                    if os.path.exists(meter):
+                        os.unlink(meter)
+                    self.assertFalse(read_meter(SUCC))
+                else:
+                    patch_meter(SUCC, succ_meter)
+                self.assert_wakeup_terminated_at_first_invocation_only(10 + 2 * n, label)
+
+    def test_wakeup_with_successor_process_gone_is_not_terminated(self):
+        # hv1 R5 (split from build 1's R3 (c) test): only a recorded process that is gone is
+        # not followed; the notice is kept.
+        self.handed_over()
+        for n, (label, pid) in enumerate((("dead", self.dead_pid()), ("no such pid", 2 ** 31 - 1))):
+            with self.subTest(successor=label):
+                patch_meter(SUCC, {"agy_pid": pid})
+                tpath = self.wakeup(step=30 + n, stamp="2026-12-12T00:00:%02dZ" % n)
+                for invocation in (1, 0, None):
+                    resp = self.pre_invocation(tpath=tpath, invocation=invocation)
+                    self.assertNotIn("terminationBehavior", resp)
+                    self.assertIn("already handed over to `%s`" % SUCC,
+                                  resp["injectSteps"][0]["systemMessage"]["systemMessage"])
         self.assertFalse(read_meter(CID).get("stale_wakeup_steps"))
-        # The same wakeup is followed once the successor is alive.
+        # The same wakeup is followed once the successor is alive, at its first invocation only.
         self.live_successor()
-        resp = self.pre_invocation(tpath=self.wakeup(step=40), invocation=0)
-        self.assertEqual(resp.get("terminationBehavior"), "terminate")
+        self.assert_wakeup_terminated_at_first_invocation_only(40, "live")
 
     @staticmethod
     def unusable_pids():
