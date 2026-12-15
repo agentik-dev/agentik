@@ -225,6 +225,36 @@ class BuildAndCheckTest(Fixture):
         self.assertEqual(r.stdout.splitlines(), ["p: missing " + VENDOR + "/k/sub/deep.py",
                                                  "p: extra " + VENDOR + "/k/sub"])
 
+    def test_vendor_itself_tracked_as_a_gitlink_or_a_link_is_extra_whatever_the_tree_holds(self):
+        # Review 3's B2, F1 (R30): the commit holds `_vendor` itself as a gitlink (or a link) and
+        # no file of the bundle, while the working tree keeps the plain folder of the build.
+        self.run_it()
+        git(self.root, "add", "-f", VENDOR)
+        git(self.root, "commit", "-q", "-m", "the bundle")
+        self.assertEqual(self.run_it("--check").returncode, 0)
+        head = subprocess.run(["git", "-C", str(self.root), "rev-parse", "HEAD"], env=ENV,
+                              stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+        blob = subprocess.run(["git", "-C", str(self.root), "hash-object", "-w", "--stdin"], env=ENV,
+                              input="elsewhere", stdout=subprocess.PIPE, text=True,
+                              check=True).stdout.strip()
+        for mode, sha in (("160000", head), ("120000", blob)):
+            with self.subTest(mode=mode):
+                git(self.root, "rm", "-r", "-q", "--cached", VENDOR)
+                git(self.root, "update-index", "--add", "--cacheinfo", "%s,%s,%s" % (mode, sha, VENDOR))
+                git(self.root, "commit", "-q", "-m", "_vendor is mode " + mode)
+                listed = subprocess.run(["git", "-C", str(self.root), "ls-files", "-s", "--", VENDOR],
+                                        env=ENV, stdout=subprocess.PIPE, text=True).stdout
+                self.assertEqual([line.split(" ")[0] for line in listed.splitlines()], [mode])
+                self.assertTrue(os.path.isdir(str(self.root / VENDOR)))
+                self.assertFalse(os.path.islink(str(self.root / VENDOR)))
+                r = self.run_it("--check")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertEqual(r.stdout.splitlines(), ["p: extra " + VENDOR])
+                git(self.root, "rm", "-q", "--cached", VENDOR)
+                git(self.root, "add", "-f", VENDOR)
+                git(self.root, "commit", "-q", "-m", "the bundle again")
+                self.assertEqual(self.run_it("--check").returncode, 0)
+
     def test_the_check_writes_no_bytecode_under_an_interpreter_with_no_prefix(self):
         # Review 1's N3: under a python that keeps its bytecode beside the source (no prefix, no
         # -B, no PYTHONDONTWRITEBYTECODE) the script's own import writes nothing in its tree.

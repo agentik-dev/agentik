@@ -26,7 +26,8 @@ tree, and prints `<plugin>: missing <path>`, `<plugin>: differs <path>` (bytes),
 link the build lacks), each sorted, paths from the tree's top; exit 1. A bytecode folder
 (__pycache__) of a bundle is passed over where it is a real folder and git tracks neither it nor
 a path below it; a tracked one is `extra`, and a build drops it. A tracked link or gitlink is
-`extra` whatever its name. A check of no bundle is no pass (hq ADR 140): where bundles.tsv
+`extra` whatever its name, _vendor/ itself included, whatever the
+working tree holds there. A check of no bundle is no pass (hq ADR 140): where bundles.tsv
 is absent or holds no row, --check exits 1. Green: one line a plugin with a bundle, exit 0. The script writes
 no bytecode, under any interpreter.
 
@@ -193,13 +194,16 @@ def write_tree(folder, files):
 
 def tracked_below(root, folder):
     """{path below folder, from folder: git's mode} of each entry git tracks there (a bundle's
-    committed files; a link is 120000, a gitlink 160000)."""
+    committed files; a link is 120000, a gitlink 160000). The folder itself, where git tracks
+    it as one entry (a link or a gitlink), is the key "" (R30)."""
     rel = os.path.relpath(str(folder), str(root))
     _code, out = git(root, "ls-files", "-s", "-z", "--full-name", "--", rel)
     kept = {}
     for entry in out.split("\0"):
         info, _tab, path = entry.partition("\t")
-        if path.startswith(rel + "/"):
+        if path == rel:
+            kept[""] = info.split(" ")[0]
+        elif path.startswith(rel + "/"):
             kept[path[len(rel) + 1:]] = info.split(" ")[0]
     return kept
 
@@ -232,7 +236,8 @@ def present(folder, kept=None):
 def findings(plugin, target, files, shown, kept=None):
     """The lines --check prints for one plugin's _vendor/ against the files a build gives;
     `kept`, {path below _vendor/ that git tracks: mode}. A tracked entry that is no regular file
-    (a link or a gitlink) is `extra`, whatever its name (R23)."""
+    (a link or a gitlink) is `extra`, whatever its name (R23), the folder itself included,
+    whatever the working tree holds (R30)."""
     kept = kept or {}
     odd = {rel for rel, mode in kept.items() if mode in (LINK, GITLINK)}
     have = present(target, kept)
@@ -260,6 +265,8 @@ def findings(plugin, target, files, shown, kept=None):
             continue
         if rel not in files:
             out.append(("extra", rel))
+    if "" in odd and "" not in have:
+        out.append(("extra", ""))   # _vendor itself tracked as a link or gitlink, a folder on disk
     order = {"missing": 0, "differs": 1, "mode": 2, "extra": 3}
     return ["%s: %s %s" % (plugin, k, (shown + "/" + r) if r else shown)
             for k, r in sorted(out, key=lambda kr: (order[kr[0]], kr[1]))]
