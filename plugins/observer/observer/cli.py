@@ -877,8 +877,31 @@ def _subparser_map(parser):
     return {}
 
 
+def _refuse_describe_form(raw_argv):
+    """Refuse `describe` in any argv but `describe --json`, on one line; True when refused.
+
+    The form is judged on the raw argv, before the global flags are taken out, so a global flag
+    before or after the verb is another word (the guide's 11.3, "the one fixed argv"). The help
+    forms (`describe --help`, `describe -h`) are left to the help path.
+    """
+    verb = next((word for word in raw_argv if not word.startswith("-")), None)
+    if verb != "describe" or raw_argv == ["describe", "--json"]:
+        return False
+    if any(word in ("-h", "--help") for word in raw_argv):
+        return False
+    try:
+        flags, _rest = term.parse_global_flags(raw_argv, env=os.environ)
+        writer = make_term(flags=flags)
+    except ValueError:
+        writer = make_term()
+    refusal(label="usage", state="describe runs only as: %s describe --json" % PROG, t=writer)
+    return True
+
+
 def main(argv=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if _refuse_describe_form(raw_argv):
+        return term.EXIT_USAGE
     try:
         flags, rest = term.parse_global_flags(raw_argv, env=os.environ)
     except ValueError as exc:

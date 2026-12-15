@@ -11,17 +11,18 @@
 ## Done-ness
 - [x] page written at open: this file
 - [x] R9 the tests in `tests/test_ob9_describe.py`, one for each form review 1 names (B1: 3, B2: 6), seen red at the pin (9 failures)
-- [ ] R9 `observer/cli.py`: the describe form read on the raw argv before the global flags
+- [x] R9 `observer/cli.py`: `_refuse_describe_form` judges the raw argv before the global flags; `tests.test_ob9_describe` 19 OK, `tests.test_cli` 17 OK under 3.9; compileall clean (pyflakes absent); `scripts/doclint` prints nothing
 - [ ] gate: `make check` queued last, after the last commit
 
 ## Handover
-- none yet
+- decide, owner: hq (consumer: review 2): `describe --help` and `describe -h` still print the verb's help (exit 0), as build 1's test asserts; R9's "any other flag" is read as the global flags, so `describe --json --help` also prints help
 
 ## Next act
-R9 in `observer/cli.py`, then the check.
+Review 2 of the branch, once the gate's `make check` reads.
 
 ## Choices
-- none yet
+- the verb is the first raw word not starting with `-`; any argv with that verb `describe` other than exactly `describe --json` is refused, `-- describe` included
+- the refusal honours the global flags it can parse (`--ascii`, `--color`), and falls back to the plain writer where `--json` and `--plain` clash
 
 ## Exit
-- in flight
+- R9 built; the check queued after this commit
