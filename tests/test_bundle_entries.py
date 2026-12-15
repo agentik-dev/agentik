@@ -2,7 +2,10 @@
 its own plugin/lib/_vendor/ (row mr3-build, R16): each is run from a copy of the plugin's plugin/
 folder alone, outside the repository, with PYTHONPATH unset, so no checkout's packages/ and no
 test's import path can serve it. ENTRIES is the list; a new entry point is a red test until it is
-named here, and run.
+named here, and run. MODULES is the same for the module forms (`python3 -m <module>`, run in
+plugin/lib, the form a package's own help and the session Makefile's doctor print): each module of
+a package of lib/ that holds a `__main__` guard, and each package with a `__main__.py`; the package
+puts its own _vendor/ on the path (review 2's B1, R22).
 
 How each is run: a launcher or runner with the verb that imports the CLI (and with it
 agentik_runner); each command of hooks.json with `{}` on stdin; relay's hooks/run is a shell shim
@@ -11,6 +14,7 @@ is run outside make's harness)."""
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -35,6 +39,16 @@ ENTRIES = {
         "lib/agentik-relay-serve": ["--version"],
     },
 }
+# plugin: {module run with -m in plugin/lib: the arguments it is run with}
+MODULES = {
+    "session": {
+        "claude_session": ["--version"],
+        "claude_session.cli": ["--version"],
+        "claude_session.prune": ["--help"],
+        "claude_session.reconcile.idle": ["--help"],
+    },
+    "relay": {},
+}
 RUNNERS = {"session": "lib/agentik-session", "relay": "lib/agentik-relay-serve"}
 BOOT = 'sys.path.insert(1, os.path.join(sys.path[0], "_vendor"))'
 
@@ -58,6 +72,25 @@ def entries_of(plugin_dir):
         for group in groups:
             for h in group["hooks"]:
                 found.add(h["command"].split()[0].strip('"').replace("${CLAUDE_PLUGIN_ROOT}/", ""))
+    return found
+
+
+def modules_of(plugin_dir):
+    """The module entry points lib/ holds outside _vendor/ and bytecode folders: each package with a
+    __main__.py (by the package's name), each module with a `__main__` guard (by its dotted name)."""
+    lib = plugin_dir / "lib"
+    found = set()
+    for here, dirs, names in os.walk(lib):
+        dirs[:] = [d for d in dirs if d not in ("_vendor", "__pycache__", "node_modules")]
+        for n in names:
+            if not n.endswith(".py"):
+                continue
+            p = Path(here) / n
+            parts = list(p.relative_to(lib).with_suffix("").parts)
+            if n == "__main__.py":
+                found.add(".".join(parts[:-1]))
+            elif re.search(r"""^if __name__ == ['"]__main__['"]""", p.read_text(), re.M):
+                found.add(".".join(parts[:-1] if n == "__init__.py" else parts))
     return found
 
 
@@ -103,6 +136,23 @@ class EntryPointsTest(unittest.TestCase):
         for name, listed in ENTRIES.items():
             with self.subTest(plugin=name):
                 self.assertEqual(sorted(entries_of(ROOT / "plugins" / name / "plugin")), sorted(listed))
+
+    def test_the_module_list_is_every_module_entry_point_each_plugin_holds(self):
+        for name, listed in MODULES.items():
+            with self.subTest(plugin=name):
+                self.assertEqual(sorted(modules_of(ROOT / "plugins" / name / "plugin")), sorted(listed))
+
+    def test_each_module_entry_runs_in_lib_of_a_copy_of_plugin_alone_with_no_pythonpath(self):
+        for name, listed in MODULES.items():
+            plugin_dir = self.copy(name)
+            for module, args in sorted(listed.items()):
+                with self.subTest(plugin=name, module=module):
+                    r = subprocess.run(["/usr/bin/python3", "-B", "-m", module] + args,
+                                       cwd=str(plugin_dir / "lib"),
+                                       env=dict(self.env, CLAUDE_PLUGIN_ROOT=str(plugin_dir)),
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                       timeout=60)
+                    self.assert_ran(r, "%s -m %s" % (name, module))
 
     def test_each_runner_puts_its_own_vendor_folder_on_the_import_path(self):
         for name, rel in RUNNERS.items():
