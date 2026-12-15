@@ -522,6 +522,28 @@ class Settle:
             self._folded[key] = (t, index)
         return self._folded[key][1].get(fold(path))
 
+    def resolves_to_file(self, path, t):
+        """True where the tree's link at `path`, followed through every link (above it and at
+        it), ends at a regular file entry of the tree; False for a folder, a gitlink, a dangling
+        or outside target, or more than MAX_LINK_HOPS links."""
+        cur = path
+        for _ in range(MAX_LINK_HOPS):
+            spellings = self.realpaths(cur, t)
+            if spellings and spellings[-1] is None:
+                return False
+            cur = spellings[-1] if spellings else cur
+            ent = t.get(cur)
+            if ent is None:
+                return False
+            if ent[0] in FILE_MODES:
+                return True
+            if ent[0] != SYMLINK:
+                return False
+            cur = self.join_target(cur, _decode(self.blob(ent[1], SYMLINK)))
+            if not cur:
+                return False
+        return False
+
     @staticmethod
     def join_target(link_path, target):
         if target.startswith("/"):
@@ -564,7 +586,10 @@ class Settle:
             pf = fold(path) + "/"
             under = [orig for kf, orig in known_f.items() if kf.startswith(pf)
                      and (structural(orig) or gated_by(orig, patterns))]
-            pat = pattern_below(path, patterns)
+            # R10: a link's kind is git's mode of what it resolves to. A link to a file is that
+            # file, never a folder a `**/` pattern can reach below; any other link may be one.
+            to_file = self.resolves_to_file(path, tip_t)
+            pat = None if to_file else pattern_below(path, patterns)
             if under or pat:
                 self.refuse("symlink", path, "a 120000 entry at a folder above %s"
                             % (under[0] if under else "the pattern %r" % pat))
@@ -581,7 +606,8 @@ class Settle:
                     self.refuse("symlink-outside", path, "its target leaves the repository")
                     break
                 df = fold(d)
-                hit = (structural(d) or gated_by(d, patterns) or pattern_below(d, patterns)
+                hit = (structural(d) or gated_by(d, patterns)
+                       or (not to_file and pattern_below(d, patterns))
                        or any(kf.startswith(df + "/") and (structural(o) or gated_by(o, patterns))
                               for kf, o in known_f.items()))
                 if d == "" or hit:
