@@ -416,6 +416,68 @@ class FunctionTest(Base):
         self.assertEqual(self.faults("session"), [])
         self.assertEqual(self.faults("session", environ={"PYTHON": str(good)}), [])
 
+    # R16 (review 3's B2): the caller's value runs as the recipe's `$(PY) ...` runs it, through
+    # /bin/sh in the component's folder, never split on white space
+
+    def test_a_callers_value_in_quotes_or_after_an_assignment_runs_as_the_recipe_runs_it(self):
+        """Probe 18, python3 on PATH a shim whose version is gone: a quoted path with a space
+        (site's PY) and a leading assignment (spec's PY) naming one that runs are no fault; the
+        same forms naming one that exits 127 are one fault each, that names the value."""
+        _exe(self.bin / "python3", GONE)
+        spaced = _exe(self.tmp / "my tools/python3", PY3)
+        plain = _exe(self.tmp / "plain/python3", 'echo "$PYTHONUTF8" >> %s/utf8.log\n%s'
+                     % (self.tmp, PY3))
+        self.folders("site", "spec")
+        forms = (("site", '"%s"' % spaced), ("spec", "PYTHONUTF8=1 %s" % plain))
+        for name, value in forms:
+            self.assertEqual(self.faults(name, environ={"PY": value}), [], name)
+        self.assertEqual((self.tmp / "utf8.log").read_text(), "1\n")
+        _exe(spaced, GONE)
+        _exe(plain, GONE)
+        for name, value in forms:
+            faults = self.faults(name, environ={"PY": value})
+            self.assertEqual(len(faults), 1, faults)
+            self.assertIn("preflight: %s runs PY=%s, which exits 127" % (name, value), faults[0])
+
+    def test_a_callers_value_with_a_make_reference_is_not_judged(self):
+        """Probe 18: only make expands `$(CURDIR)`, so respeak's PYTHON holding one is passed
+        over as at a830ce3a6, and its expression decides (the builder's choice, R16)."""
+        self.folders("respeak")
+        (self.root / "plugins/respeak/.python-version").write_text(
+            "agentik-respeak\nold-respeak\n")
+        for value in ("$(CURDIR)/.venv/bin/python", "${HOME}/python3", "$$x"):
+            self.assertEqual(self.faults("respeak", environ={"PYTHON": value}), [], value)
+        _exe(self.bin / "python3", GONE)
+        faults = self.faults("respeak", environ={"PYTHON": "$(CURDIR)/.venv/bin/python"})
+        self.assertEqual(len(faults), 1, faults)
+        self.assertIn("preflight: respeak resolves ", faults[0])
+
+    def test_the_plain_forms_of_a_callers_value_keep_their_verdicts(self):
+        """Review 3's command P `forms`, each for one component: a bare name on PATH (consult), a
+        path relative to the component (decisions), an interpreter with a flag it takes (harness)
+        run; a folder (observer), a file that is not executable (commons) and a flag the
+        interpreter refuses (spec) are one fault each, that names the variable and the value."""
+        _exe(self.bin / "python3.12", PY3)
+        _exe(self.root / "plugins/decisions/tools/python3", PY3)
+        strict = _exe(self.tmp / "strict/python3",
+                      'case "$1" in -I|-c) exit 0;; esac\necho "unknown option $1" >&2\nexit 2')
+        (self.tmp / "loose").mkdir()
+        (self.tmp / "loose/python3").write_text("#!/bin/sh\nexit 0\n")
+        self.folders("consult", "harness", "observer", "commons", "spec")
+        for name, var, value in (("consult", "PY", "python3.12"),
+                                 ("decisions", "PY", "tools/python3"),
+                                 ("harness", "PY", "%s -I" % strict)):
+            self.assertEqual(self.faults(name, environ={var: value}), [], name)
+        for name, var, value in (("observer", "PY", str(self.tmp / "strict")),
+                                 ("commons", "PYTHON", str(self.tmp / "loose/python3")),
+                                 ("spec", "PY", "%s -X" % strict)):
+            faults = self.faults(name, environ={var: value})
+            self.assertEqual(len(faults), 1, (name, faults))
+            self.assertIn("preflight: %s " % name, faults[0])
+            self.assertIn("%s=%s" % (var, value), faults[0])
+            self.assertIn("fix: unset %s" % var, faults[0])
+        self.assertIn("unknown option -X", self.faults("spec", environ={"PY": "%s -X" % strict})[0])
+
     def test_site_and_respeak_pinned_interpreters_that_do_not_run_are_faults(self):
         """Probe 05: the pinned pyenv python3 is there, executable, and exits 127."""
         self.folders("site", "respeak")
