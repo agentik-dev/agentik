@@ -11,7 +11,10 @@ drives, and it is not a security boundary: `agentik_core.settle`, a worker's san
 `denyWrite` list, and the server's ruleset on `main` are the boundaries. It cuts the line into
 words as the shell does (quotes, a backslash, a backslash before a newline, `#` at the start of a
 word, the operators) and into simple commands at `;`, `&&` and `||`; it skips a redirection and
-its target, reads only a command whose first word is `git` and stops at a pipe or a lone `&`. It
+its target, reads only a command whose first word is `git` and stops at a pipe or a lone `&`. A
+heredoc's body is never read: the lines after a `<<` or `<<-` up to its delimiter go first, with
+quoting ignored, so a `<<` inside a quoted word passes more, never less, and the line that opens a
+heredoc ends its command. It
 passes every line it cannot read that way: an open quote, an environment assignment, `sudo`,
 `command`, `eval`, `sh -c`, a script, a subshell, a group, the right side of a pipe. A sweep
 written through shell indirection is therefore not refused here, and no later change extends this
@@ -44,13 +47,16 @@ _DATA_OPTIONS = ("-m", "-F", "--message", "--file", "--author", "--date", "--pat
 _SWEEPS = {"add": ("add", "Au", ("all", "update", "no-ignore-removal")),
            "commit": ("commit", "a", ("all",))}
 _SWEEPS["stage"] = _SWEEPS["add"]
+# A heredoc's `<<` or `<<-` (not `<<<`) and its delimiter word, bare, '…' or "…".
+_HEREDOC = re.compile(r"""(?<!<)<<(?!<)(-?)\s*(?:'([^']*)'|"([^"]*)"|\\?([^\s;&|<>()'"\\]+))""")
 
 
 def check(line: str) -> Optional[str]:
     """None to pass `line`, or one line naming the sweeping form it holds."""
     if len(line.encode("utf-8", "surrogatepass")) > MAX_BYTES:
         return None
-    tokens = [(m.lastgroup, m.group()) for m in _TOKENS.finditer(line.replace("\\\n", "") + "\n;")
+    text = _without_heredoc_bodies(line) if "<<" in line else line
+    tokens = [(m.lastgroup, m.group()) for m in _TOKENS.finditer(text.replace("\\\n", "") + "\n;")
               if m.lastgroup not in ("space", "comment")]
     if any(kind == "bad" for kind, _ in tokens):
         return None
@@ -68,6 +74,21 @@ def check(line: str) -> Optional[str]:
             command.append(_QUOTED.sub(r"\1\2\3", text) if _QUOTING.search(text) else text)
         drop = kind == "redirect"
     return None
+
+
+def _without_heredoc_bodies(text: str) -> str:
+    """`text` with each heredoc's body and end line removed, quoting ignored; where a line opens a
+    heredoc, a `;` line takes the body's place, since the shell ends the command at that line."""
+    lines, kept = text.split("\n")[::-1], []
+    while lines:
+        kept.append(lines.pop())
+        opened = _HEREDOC.findall(kept[-1])
+        for dash, *end in opened:
+            while lines and (lines.pop().lstrip("\t") if dash else lines.pop()) != "".join(end):
+                pass
+        if opened:
+            kept.append(";")
+    return "\n".join(kept)
 
 
 def _read_git(words: List[str]) -> Optional[str]:
