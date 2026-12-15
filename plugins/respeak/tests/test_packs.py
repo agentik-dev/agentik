@@ -280,6 +280,36 @@ class TestSelection(unittest.TestCase):
         self.assertEqual(sug, {"zebra fixture"})
 
 
+class TestSelectionLayers(unittest.TestCase):
+    """R4 in the resolver: style.packs is a project key; style.extra_corpora
+    comes from the user and the project layers, the user's first."""
+
+    def setUp(self):
+        sys.path.insert(0, HERE)
+        try:
+            import test_config_layers
+        finally:
+            sys.path.remove(HERE)
+        self.layers = test_config_layers
+        self.fx = test_config_layers.Fixture()
+        self.addCleanup(self.fx.cleanup)
+
+    def test_extra_corpora_append_user_then_project(self):
+        self.fx.user("style: {extra_corpora: [/packs/mine]}\n")
+        self.fx.proj("style: {extra_corpora: [/packs/team]}\n")
+        res = self.fx.resolve()
+        self.assertEqual(self.layers.rc.get_dotted(res.config, "style.extra_corpora"), ["/packs/mine", "/packs/team"])
+        self.assertEqual(self.layers.rc.get_dotted(res.config, "style.packs"), list(PACKS))
+
+    def test_a_user_layer_cannot_set_the_packs(self):
+        self.fx.user("style: {packs: [core-clarity]}\n")
+        res = self.fx.resolve()
+        self.assertEqual(self.layers.rc.get_dotted(res.config, "style.packs"), list(PACKS))
+        self.fx.proj("style: {packs: [core-clarity]}\n")
+        res = self.fx.resolve()
+        self.assertEqual(self.layers.rc.get_dotted(res.config, "style.packs"), ["core-clarity"])
+
+
 class TestVerbs(unittest.TestCase):
     """R5: agentik-respeak render|check|measure, each with --packs."""
 

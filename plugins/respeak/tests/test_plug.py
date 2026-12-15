@@ -219,7 +219,7 @@ class Config(Case):
             res = rc.resolve(target=self.box.proj)
         want = [k for k, _ in leaves(res.config) if k not in ("version", "schema")]
         self.assertEqual(sorted(s["key"] for s in obj["settings"]), sorted(want))
-        self.assertEqual(len(obj["settings"]), 121)  # four leaves per shipped profile
+        self.assertEqual(len(obj["settings"]), 120)  # four leaves per shipped profile; three corpus pointers became style.packs and style.extra_corpora
         for s in obj["settings"]:
             self.assertEqual(s["value"], s["default"], s["key"])
             self.assertEqual(s["source"]["layer"], "default", s["key"])
@@ -337,7 +337,7 @@ class Dotted(Case):
     """R1-F2: a file key spelt with a dot is unknown: no second setting, the real one sourced where
     its value comes from, and one `unknown` warning at the dotted key's own line."""
 
-    COUNT = 121  # four leaves per shipped profile
+    COUNT = 120  # four leaves per shipped profile; three corpus pointers became two pack keys
 
     def dotted(self, files, key, value, source, warning):
         for name, text in files.items():

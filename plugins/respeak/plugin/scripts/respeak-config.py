@@ -31,7 +31,7 @@ The contract, with worked examples, is docs/config-layers.md. In one screen:
 Nearest to the target wins. Maps deep-merge and scalars replace; lists
 replace, except gate.allow and gate.exclude, which append. Project-only keys
 (gate.enabled, gate.include, gate.exclude, never_compress, the style.* corpus
-pointers, version, schema) are dropped with a warning when a user, ancestor,
+pointers and style.packs, version, schema) are dropped with a warning when a user, ancestor,
 folder, or scope layer sets them. `narrative.profile: NAME` in a layer expands
 that profile's fields underneath the layer's own explicit keys.
 
@@ -98,6 +98,7 @@ PROJECT_ONLY = (
     "gate.enabled", "gate.include", "gate.exclude",
     "never_compress",
     "style.banned_phrases", "style.replacements", "style.rules", "style.vocabulary",
+    "style.packs",
 )
 PROJECT_KINDS = {"plugin", "project", "project-local", "env", "invocation"}
 CANONICAL_KINDS = ("plugin", "userconfig", "user", "project", "project-local", "invocation")
@@ -117,7 +118,8 @@ class SetupError(Exception):
     """A request the resolver cannot answer (exit 2), never a verdict."""
 
 # Lists that accumulate across layers instead of replacing.
-APPEND_LISTS = ("gate.allow", "gate.exclude")
+# style.extra_corpora: a user's packs, then a project's, read after style.packs.
+APPEND_LISTS = ("gate.allow", "gate.exclude", "style.extra_corpora")
 
 # Fields a profile contributes when a layer says `narrative.profile: NAME`.
 PROFILE_KEYS = ("tech_level", "default_mode",
