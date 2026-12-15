@@ -16,8 +16,9 @@ extends this module to read shell indirection; it stays at most 80 lines of code
 import shlex
 from typing import List, Optional
 
-# A line longer than this many bytes passes unread (the row's record holds the measurements).
-MAX_BYTES = 2048
+# A line longer than this many bytes passes unread: the largest power of two at which the
+# median of 200 calls stayed under 5 ms (3.8 ms at 8,192 bytes, 7.7 ms at 16,384, Python 3.9).
+MAX_BYTES = 8192
 
 _SEPARATORS = (";", "&&", "||")
 _PUNCTUATION = set("();<>|&")
