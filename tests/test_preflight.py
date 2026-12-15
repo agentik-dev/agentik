@@ -3,6 +3,7 @@ component's interpreters and tools resolve, and a missing one stops the run at o
 component, the path and the fix (hq session 2026-12-13-9, job 7764)."""
 
 import os
+import re
 import stat
 import subprocess
 import time
@@ -12,11 +13,20 @@ from test_affected import SCRIPT
 from test_import import AFFECTED, ENV, IMPORT, PY, Base, commit, git, make_repo
 
 
-def _exe(path):
+def _exe(path, body="exit 0"):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("#!/bin/sh\nexit 0\n")
+    path.write_text("#!/bin/sh\n%s\n" % body)
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return path
+
+
+# a fake python3 that runs: `-c ''` exits 0, and a non-empty `-c` prints its own path, as
+# respeak's `python3 -c 'import sys; print(sys.executable)'` does
+PY3 = '[ "$1" = -c ] && [ -n "$2" ] && echo "$0"\nexit 0'
+# a pyenv shim whose version is gone
+GONE = "echo \"pyenv: version '3.11.9' is not installed\" >&2\nexit 127"
+ROWS = dict(l.split("\t")[:2] for l in (AFFECTED.parent.parent / "components.tsv").read_text()
+            .splitlines() if l[:1].isalpha())
 
 
 class TableTest(unittest.TestCase):
@@ -30,6 +40,40 @@ class TableTest(unittest.TestCase):
         self.assertIn(".venv/bin/python", needs)
         self.assertIn(".venv-floor/bin/python", needs)
 
+    def test_session_names_the_python3_on_path_its_lint_runs(self):
+        """R5: session's `lint` runs a bare `python3 -m compileall`."""
+        self.assertIn("python3 -m compileall",
+                      (AFFECTED.parent.parent / "plugins/session/Makefile").read_text())
+        self.assertIn("python3", [n for n, _when, _fix in SCRIPT.NEEDS["session"]])
+
+    def test_the_table_holds_every_component_that_resolves_an_interpreter_by_an_expression(self):
+        """R5: each Makefile whose PY or PYTHON is set from a $(shell ...) is in RESOLVES, nine
+        today, and each expression is the one its Makefile runs (respeak's in its parts)."""
+        top = AFFECTED.parent.parent
+        texts = {name: (top / prefix / "Makefile").read_text() for name, prefix in ROWS.items()}
+        by_shell = {name for name, text in texts.items()
+                    if re.search(r"^(PY|PYTHON) *:?=.*\$\(shell ", text, re.M)}
+        self.assertEqual(len(by_shell), 9, sorted(by_shell))
+        self.assertEqual(set(SCRIPT.RESOLVES), by_shell)
+        for name, expr in SCRIPT.RESOLVES.items():
+            text = texts[name]
+            if name != "respeak":
+                self.assertIn("$(shell %s)" % expr.replace("$", "$$"), text, name)
+                continue
+            venv = re.search(r"^VENV = (\S+)$", text, re.M).group(1)
+            old = re.search(r"^VENV_OLD = (\S+)$", text, re.M).group(1)
+            fallback = "python3 -c 'import sys; print(sys.executable)'"
+            for words in ("PYENV_ROOT ?= $(HOME)/.pyenv",
+                          "$(foreach v,$(VENV) $(VENV_OLD),$(PYENV_ROOT)/versions/$(v)/bin/python3)",
+                          "PYTHON := $(or $(VENV_PYTHON),$(shell %s))" % fallback):
+                self.assertIn(words, text)
+            pins = (top / ROWS[name] / ".python-version").read_text().splitlines()[:2]
+            self.assertEqual(pins, [venv, old])
+            self.assertIn("while [ $n -lt 2 ] && read -r v _;", expr)
+            self.assertIn("done < .python-version;", expr)
+            self.assertIn('"${PYENV_ROOT:-$HOME/.pyenv}/versions/$v/bin/python3"', expr)
+            self.assertTrue(expr.endswith(fallback), expr)
+
     def test_each_makefile_that_resolves_python3_through_pyenv_is_in_the_table(self):
         """The resolved interpreter (row p1b-check-guards R2): every component whose Makefile
         takes `pyenv which python3` is listed, with the very expression its Makefile runs."""
@@ -41,8 +85,8 @@ class TableTest(unittest.TestCase):
         self.assertGreaterEqual(len(by_pyenv), 5, by_pyenv)
         self.assertLessEqual(by_pyenv, set(SCRIPT.RESOLVES))
         prefixes = dict(rows)
-        for name, expr in SCRIPT.RESOLVES.items():
-            self.assertIn("$(shell %s)" % expr,
+        for name in by_pyenv:   # each expression held to its Makefile: the test above, all nine
+            self.assertIn("$(shell %s)" % SCRIPT.RESOLVES[name],
                           (top / prefixes[name] / "Makefile").read_text(), name)
 
 
@@ -53,17 +97,20 @@ class FunctionTest(Base):
         super().setUp()
         self.root = self.tmp / "wt"
         self.bin = self.tmp / "bin"
-        for tool in ("claude", "go", "gofmt", "python3", "bash", "node"):
+        for tool in ("claude", "go", "gofmt", "bash", "node"):
             _exe(self.bin / tool)
+        _exe(self.bin / "python3", PY3)
         self.pyenv = self.tmp / "pyenv"
 
     def faults(self, *names, **kw):
-        prefix = {"session": "plugins/session", "relay": "plugins/relay",
-                  "decisions": "plugins/decisions", "site": "docs", "spec": "plugins/spec"}
         kw.setdefault("path", str(self.bin))
         kw.setdefault("pyenv", str(self.pyenv))
         kw.setdefault("environ", {})
-        return SCRIPT.preflight(self.root, [(n, prefix[n]) for n in names], **kw)
+        return SCRIPT.preflight(self.root, [(n, ROWS[n]) for n in names], **kw)
+
+    def folders(self, *names):
+        for name in names:
+            (self.root / ROWS[name]).mkdir(parents=True, exist_ok=True)
 
     def test_a_missing_venv_is_a_fault_with_the_component_the_path_and_the_fix(self):
         (self.root / "plugins/session").mkdir(parents=True)
@@ -176,6 +223,84 @@ class FunctionTest(Base):
         p = _exe(self.bin / "pyenv")
         p.write_text("#!/bin/sh\nexit 1\n")
         self.assertEqual(self.faults("spec"), [])
+
+    # R5: the review's probes 01, 03, 04 and 05
+
+    def test_site_and_respeak_resolving_nothing_is_a_fault(self):
+        """Probe 01: no pyenv and no python3 on PATH; each Makefile's expression prints nothing."""
+        self.folders("site", "respeak")
+        (self.bin / "python3").unlink()
+        for name in ("site", "respeak"):
+            faults = self.faults(name)
+            self.assertEqual(len(faults), 1, (name, faults))
+            self.assertIn("preflight: %s resolves no python3" % name, faults[0])
+            self.assertIn("fix:", faults[0])
+
+    def test_a_python3_on_path_that_does_not_run_is_a_fault_for_each_component_taking_it(self):
+        """Probe 03: python3 on PATH is a pyenv shim whose version is gone."""
+        names = ("commons", "site", "respeak", "observer", "spec")
+        self.folders(*names)
+        _exe(self.bin / "python3", GONE)
+        for name in names:
+            faults = self.faults(name)
+            self.assertTrue(faults, name)
+            self.assertTrue(all(("preflight: %s " % name) in f for f in faults), faults)
+        for name in ("commons", "site", "observer", "spec"):
+            self.assertIn("not installed", " ".join(self.faults(name)), name)
+
+    def test_session_needs_a_python3_on_path_for_its_lint(self):
+        """Probe 04: the venvs are there, no python3 on PATH; `make lint` runs one."""
+        _exe(self.root / "plugins/session/.venv/bin/python")
+        _exe(self.root / "plugins/session/.venv-floor/bin/python")
+        (self.bin / "python3").unlink()
+        faults = self.faults("session")
+        self.assertEqual(len(faults), 1, faults)
+        self.assertIn("preflight: session needs python3 on PATH", faults[0])
+
+    def test_session_and_commons_run_the_python3_on_path_once(self):
+        _exe(self.root / "plugins/session/.venv/bin/python")
+        _exe(self.root / "plugins/session/.venv-floor/bin/python")
+        self.folders("commons")
+        log = self.tmp / "ran.log"
+        _exe(self.bin / "python3", 'echo "$PWD" >> %s\nexit 0' % log)
+        self.assertEqual(self.faults("session", "commons"), [])
+        ran = log.read_text().splitlines()
+        self.assertEqual(sorted(ran), sorted([str(self.root / "plugins/session"),
+                                              str(self.root / "packages/commons")]), ran)
+        _exe(self.bin / "python3", GONE)
+        for name in ("session", "commons"):
+            faults = self.faults(name)
+            self.assertEqual(len(faults), 1, faults)
+            self.assertIn("preflight: %s runs python3 " % name, faults[0])
+            self.assertIn("exits 127", faults[0])
+
+    def test_site_and_respeak_pinned_interpreters_that_do_not_run_are_faults(self):
+        """Probe 05: the pinned pyenv python3 is there, executable, and exits 127."""
+        self.folders("site", "respeak")
+        (self.root / "docs/.python-version").write_text("agentik-site\n")
+        (self.root / "plugins/respeak/.python-version").write_text(
+            "agentik-respeak\nold-respeak\n")
+        site = _exe(self.pyenv / "versions/agentik-site/bin/python3", GONE)
+        respeak = _exe(self.pyenv / "versions/agentik-respeak/bin/python3", GONE)
+        # pyenv as the Makefile calls it: `pyenv prefix agentik-site` prints the version's folder
+        _exe(self.bin / "pyenv", '[ "$1" = prefix ] && echo "%s/versions/$2"\nexit 0' % self.pyenv)
+        for name, py in (("site", site), ("respeak", respeak)):
+            faults = self.faults(name)
+            self.assertEqual(len(faults), 1, (name, faults))
+            self.assertIn("preflight: %s resolves python3 to %s" % (name, py), faults[0])
+            self.assertIn("exits 127", faults[0])
+
+    def test_respeak_takes_its_old_venv_by_path_and_site_its_pyenv_prefix(self):
+        self.folders("site", "respeak")
+        (self.root / "plugins/respeak/.python-version").write_text(
+            "agentik-respeak\nold-respeak\n")
+        (self.bin / "python3").unlink()
+        _exe(self.pyenv / "versions/old-respeak/bin/python3")
+        _exe(self.pyenv / "versions/agentik-site/bin/python3")
+        self.assertEqual(len(self.faults("site")), 1)
+        _exe(self.bin / "pyenv", '[ "$1" = prefix ] && echo "%s/versions/$2"\nexit 0' % self.pyenv)
+        self.assertEqual(self.faults("site"), [])
+        self.assertEqual(self.faults("respeak"), [])
 
     def test_twelve_components_resolve_in_under_a_second(self):
         rows = [l.split("\t")[:2] for l in (AFFECTED.parent.parent / "components.tsv")

@@ -120,7 +120,7 @@ NEEDS = {
     "commons": (("/usr/bin/python3", None, None), ("python3", None, None)),
     "runner": (("/usr/bin/python3", None, None),),
     "session": ((".venv/bin/python", None, VENV_FIX), (".venv-floor/bin/python", None, VENV_FIX),
-                ("claude", None, None)),
+                ("python3", None, None), ("claude", None, None)),
     "relay": (("/usr/bin/python3", None, None), ("go", None, None), ("gofmt", None, None),
               ("claude", None, None)),
     "decisions": (("/usr/bin/python3", None, None), ("claude", None, None)),
@@ -158,10 +158,18 @@ def preflight(root, rows, path=None, pyenv=None, environ=None):
                 continue
             fix = fix % prefix if fix else None
             if "/" not in need:
-                if shutil.which(need, path=path) is None:
+                found = shutil.which(need, path=path)
+                if found is None:
                     faults.append("preflight: %s needs %s on PATH, not found; fix: install it or "
                                   "put it on the gate's PATH" % (name, need) + (
                                       " (%s)" % fix if fix else ""))
+                elif need == "python3" and name not in RESOLVES:
+                    # run once, as `make` will (commons' check, session's lint); a component
+                    # in RESOLVES runs the python3 its expression names below
+                    bad = _runs(found, folder, dict(environ, PATH=path, PYENV_ROOT=pyenv))
+                    if bad:
+                        faults.append("preflight: %s runs python3 %s, which %s; %s" % (
+                            name, found, bad, RESOLVE_FIX % prefix))
                 continue
             full = need if need.startswith("/") else str(folder / need)
             if not os.access(full, os.X_OK):
@@ -174,31 +182,55 @@ def preflight(root, rows, path=None, pyenv=None, environ=None):
                           "make -C %s venv, or pyenv install it" % (
                               name, pins[0], ".python-version", versions, prefix))
     for name, prefix in rows:
-        fault = _resolved(name, Path(root) / prefix, prefix, path, environ)
+        fault = _resolved(name, Path(root) / prefix, prefix, path, environ, pyenv)
         if fault:
             faults.append(fault)
     return faults
 
 
-# The interpreter each component's Makefile resolves at its start, as the shell expression its
-# `PY := $(shell ...)` line runs (a test holds each to its Makefile): `pyenv which python3` in the
-# component's folder, else python3 on PATH. The preflight runs the same expression there and then
-# the interpreter it names once, with `-c ''`, so a pyenv shim whose version is gone is a miss.
+# The interpreter each component's Makefile resolves when make reads it, as the shell expression
+# of its `PY := $(shell ...)` line (`$$` there is `$` here; a test holds each to its Makefile):
+# `pyenv which python3` in the component's folder, else python3 on PATH; site's the python3 of
+# `pyenv prefix agentik-site`, else python3 on PATH; respeak's the first of its two pyenv venvs'
+# python3 that exists, found by path with no pyenv, else what python3 on PATH names as
+# sys.executable (the two venvs are its Makefile's VENV and VENV_OLD, which a test holds to the
+# two lines of its .python-version). The preflight runs the same expression there and then the interpreter it names
+# once, with `-c ''`, so a pyenv shim whose version is gone is a miss.
 RESOLVES = {
     name: "pyenv which python3 2>/dev/null || command -v python3"
     for name in ("relay", "decisions", "spec", "agents", "consult", "harness")
 }
 RESOLVES["observer"] = "command -v python3"
+RESOLVES["site"] = ('p="$(pyenv prefix agentik-site 2>/dev/null)" && [ -x "$p/bin/python3" ] && '
+                    'echo "$p/bin/python3" || command -v python3')
+RESOLVES["respeak"] = ('n=0; while [ $n -lt 2 ] && read -r v _; do n=$((n + 1)); '
+                       'p="${PYENV_ROOT:-$HOME/.pyenv}/versions/$v/bin/python3"; '
+                       '[ -e "$p" ] && echo "$p" && exit 0; done < .python-version; '
+                       "python3 -c 'import sys; print(sys.executable)'")
 RESOLVE_FIX = ("fix: pyenv install the version its .python-version names (or make -C %s venv), "
                "or put a working python3 on the gate's PATH")
 
 
-def _resolved(name, folder, prefix, path, environ):
+def _runs(py, folder, env):
+    """None when `py -c ''` exits 0 in folder; else what it did, for a fault's line."""
+    try:
+        ran = subprocess.run([py, "-c", ""], cwd=str(folder), env=env, timeout=20,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.PIPE, text=True, errors="replace")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "does not run (%s)" % e.__class__.__name__
+    if ran.returncode != 0:
+        said = (ran.stderr.strip().splitlines() or ["no message"])[-1]
+        return "exits %d: %s" % (ran.returncode, said)
+    return None
+
+
+def _resolved(name, folder, prefix, path, environ, pyenv):
     """None when the interpreter name's Makefile resolves runs; else the fault's line."""
     expr = RESOLVES.get(name)
     if expr is None:
         return None
-    env = dict(environ, PATH=path)
+    env = dict(environ, PATH=path, PYENV_ROOT=pyenv)
     fix = RESOLVE_FIX % prefix
     try:
         out = subprocess.run(["/bin/sh", "-c", expr], cwd=str(folder), env=env, timeout=20,
@@ -211,17 +243,9 @@ def _resolved(name, folder, prefix, path, environ):
     py = lines[-1] if lines else ""
     if not py:
         return "preflight: %s resolves no python3 (%s); %s" % (name, expr, fix)
-    try:
-        ran = subprocess.run([py, "-c", ""], cwd=str(folder), env=env, timeout=20,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.PIPE, text=True, errors="replace")
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return "preflight: %s resolves python3 to %s, which does not run (%s); %s" % (
-            name, py, e.__class__.__name__, fix)
-    if ran.returncode != 0:
-        said = (ran.stderr.strip().splitlines() or ["no message"])[-1]
-        return "preflight: %s resolves python3 to %s, which exits %d: %s; %s" % (
-            name, py, ran.returncode, said, fix)
+    bad = _runs(py, folder, env)
+    if bad:
+        return "preflight: %s resolves python3 to %s, which %s; %s" % (name, py, bad, fix)
     return None
 
 
