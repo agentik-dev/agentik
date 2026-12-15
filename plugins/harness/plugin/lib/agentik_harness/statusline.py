@@ -697,7 +697,6 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
 
 BAND_FRESH_SECONDS = 15 * 60      # a band.json entry older than this never overrides the payload
 SAME_RESET_SECONDS = 60           # two resets this close name the same window
-BAND_AHEAD_SECONDS = 60           # an `at` further ahead of the clock than this is no time
 
 
 def _band_is_own_and_fresh(aband, sband, sid, now):
@@ -711,7 +710,17 @@ def _band_is_own_and_fresh(aband, sband, sid, now):
         if not (isinstance(sessions, dict) and sid and sid in sessions):
             return False
     at = _parse_reset_epoch(sband.get("at"))
-    return at is not None and -BAND_AHEAD_SECONDS <= now - at <= BAND_FRESH_SECONDS
+    return at is not None and 0 <= now - at <= BAND_FRESH_SECONDS
+
+
+def _stamped_ahead(sband, now):
+    """Whether a band entry carries a time later than the reader's own clock (landing L13): its
+    `at` or its `read_at`. After the clock is set back such an entry may hold an older figure
+    under a newer stamp, so it is not used at all."""
+    if not isinstance(sband, dict):
+        return False
+    at = _parse_reset_epoch(sband.get("at"))
+    return (at is not None and at > now) or _epoch_or_zero(sband.get("read_at")) > now
 
 
 def _band_ties_session(aband, sid):
@@ -888,7 +897,8 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
              if u is not None}
     seen = _first_seen(sid, pairs, now, env)
     sband = _select_claude_account_band(aband, sid)
-    if _band_is_own_and_fresh(aband, sband, sid, now):
+    ahead = _stamped_ahead(sband, now)
+    if not ahead and _band_is_own_and_fresh(aband, sband, sid, now):
         band_week = _band_week_epoch(sband)
         read_at = _epoch_or_zero(sband.get("read_at"))
         # The seven-day reset is the writer's account key, the login's one identity both sides
@@ -907,7 +917,7 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
             )
     # Landing L12: a window the payload lacks is filled only from an entry band.json itself
     # ties to this session (its id in the file's `sessions` map); else it stays empty.
-    fill = sband if _band_ties_session(aband, sid) else {}
+    fill = sband if _band_ties_session(aband, sid) and not ahead else {}
     if used_5h is None:
         used_5h = _band_fraction(fill.get("P"))
     if used_7d is None:

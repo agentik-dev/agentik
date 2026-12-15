@@ -331,3 +331,30 @@ class FillTieTest(_Band, HarnessBase):
         self.write_band(dict(other, accounts={"a": other, "b": mine}, sessions={SID: "b"}))
         self.assertIn("(5h 14% · wk 30%, 3h00m)", self.bare(five=(14, FIVE_RESET)))
         self.assertIn("(5h 40% · wk 30%, 3h00m)", self.bare())
+
+
+class ClockTest(_Band, HarnessBase):
+    """Landing L13 (review 3 N2): a band entry stamped later than the reader's own clock is
+    not used, so after the clock is set back an older, higher figure never replaces."""
+
+    def test_c6_after_a_clock_set_back_the_older_higher_figure_is_not_used(self):
+        # A reading of 60 stamped NOW-100; the clock goes back 300 s; the session first sees its
+        # fallen 5 at NOW-300; a rebuild after the set-back stamps `at` NOW-290.
+        self.write_band(self.band_entry(P=60.0, P7=30.0, at=NOW - 290, read_at=int(NOW) - 100))
+        line = self.render(five=(5, FIVE_RESET), seen=NOW - 300, now=NOW - 280)
+        self.assertIn("(5h 5% · wk 22%,", line)
+
+    def test_an_at_ahead_of_the_clock_is_not_used(self):
+        self.write_band(self.band_entry(at=NOW + 30))
+        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+        # Stamped at the reader's own second, the entry is used.
+        self.write_band(self.band_entry(at=NOW))
+        self.assertIn("(5h 80% · wk 60%, 3h00m)", self.render(seen=None))
+
+    def test_a_tied_entry_stamped_ahead_fills_nothing(self):
+        entry = self.band_entry(read_at=int(NOW) + 100)
+        self.write_band(dict(entry, accounts={"a": entry}, sessions={SID: "a"}))
+        line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
+                                 color=False, now=NOW)
+        self.assertNotIn("5h", line.rsplit("band", 1)[1])
+        self.assertNotIn("wk", line.rsplit("band", 1)[1])
