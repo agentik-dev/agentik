@@ -377,6 +377,110 @@ class BuildAndCheckTest(Fixture):
         self.assertIn("p: k: packages/k/k/mod.py is gone", r.stderr)
 
 
+
+def case_blind(folder):
+    """True where the volume holding folder takes a name that differs only in case as the same."""
+    probe = Path(folder) / "Case-Probe"
+    probe.write_text("")
+    try:
+        return os.path.exists(str(Path(folder) / "case-probe"))
+    finally:
+        probe.unlink()
+
+
+class CommitJudgedTest(Fixture):
+    """Row hp1-hygiene-docs-mr3b, R5 (mr3-build's R39; review 5's N1 to N3): a build decides
+    `unchanged` from the disk and the build's files alone, and --check judges each file of the
+    build as HEAD's tree holds it, never the index or the working tree."""
+
+    def out(self, *args, data=None):
+        return subprocess.run(["git", "-C", str(self.root)] + list(args), env=ENV, input=data,
+                              stdout=subprocess.PIPE, text=True, check=True).stdout
+
+    def built(self):
+        self.assertEqual(self.run_it().returncode, 0)
+        git(self.root, "add", "-f", VENDOR)
+        git(self.root, "commit", "-q", "-m", "the bundle")
+        self.assertEqual(self.run_it("--check").returncode, 0)
+
+    def red(self, *lines):
+        r = self.run_it("--check")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["p: %s %s/%s" % (k, VENDOR, rel) if rel else
+                                                 "p: %s %s" % (k, VENDOR) for k, rel in lines])
+
+    def twice(self):
+        first = self.run_it()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        inode = os.lstat(str(self.root / VENDOR)).st_ino
+        second = self.run_it()
+        self.assertEqual(second.stdout.strip(),
+                         "build-plugins: p: %s unchanged, 4 files" % VENDOR, first.stdout)
+        self.assertEqual(os.lstat(str(self.root / VENDOR)).st_ino, inode)
+
+    def test_n1_a_second_build_is_unchanged_with_a_tracked_link_gone_from_the_disk(self):
+        self.built()
+        os.symlink("sub", str(self.root / VENDOR / "k" / "__pycache__"))
+        git(self.root, "add", "-f", VENDOR + "/k/__pycache__")
+        git(self.root, "commit", "-q", "-m", "a link named __pycache__")
+        self.twice()
+        self.assertFalse(os.path.lexists(str(self.root / VENDOR / "k" / "__pycache__")))
+
+    def test_n1_a_second_build_is_unchanged_with_vendor_itself_tracked_as_a_link(self):
+        self.built()
+        blob = self.out("hash-object", "-w", "--stdin", data="elsewhere").strip()
+        git(self.root, "rm", "-r", "-q", "--cached", VENDOR)
+        git(self.root, "update-index", "--add", "--cacheinfo", "120000,%s,%s" % (blob, VENDOR))
+        git(self.root, "commit", "-q", "-m", "_vendor is a link")
+        self.twice()
+
+    def test_n2_a_link_dropped_in_the_index_and_not_committed_stays_red(self):
+        self.built()
+        path = VENDOR + "/k/mod.py"
+        was = self.out("ls-files", "-s", "--", path).split(" ")[1]
+        blob = self.out("hash-object", "-w", "--stdin", data="elsewhere").strip()
+        git(self.root, "update-index", "--cacheinfo", "120000,%s,%s" % (blob, path))
+        git(self.root, "commit", "-q", "-m", "mod.py is a link")
+        git(self.root, "update-index", "--cacheinfo", "100644,%s,%s" % (was, path))
+        self.red(("extra", "k/mod.py"))
+
+    def test_x1_an_executable_bit_in_the_commit_and_not_on_disk_is_red(self):
+        self.built()
+        git(self.root, "update-index", "--chmod=+x", VENDOR + "/k/mod.py")
+        git(self.root, "commit", "-q", "-m", "mod.py is 100755")
+        self.assertEqual(os.lstat(str(self.root / VENDOR / "k" / "mod.py")).st_mode & 0o777, 0o644)
+        self.red(("mode", "k/mod.py"))
+
+    def test_x2_a_name_the_commit_holds_in_another_case_is_red(self):
+        if not case_blind(self.root):
+            self.skipTest("the volume tells names apart by case")
+        self.built()
+        path = VENDOR + "/k/mod.py"
+        blob = self.out("ls-files", "-s", "--", path).split(" ")[1]
+        git(self.root, "rm", "-q", "--cached", path)
+        git(self.root, "update-index", "--add", "--cacheinfo",
+            "100644,%s,%s" % (blob, VENDOR + "/k/Mod.py"))
+        git(self.root, "commit", "-q", "-m", "mod.py in another case")
+        self.assertEqual(self.out("status", "--porcelain"), "")
+        self.red(("missing", "k/mod.py"), ("extra", "k/Mod.py"))
+
+    def test_x4_an_intent_to_add_entry_the_commit_lacks_is_red(self):
+        self.built()
+        path = VENDOR + "/k/mod.py"
+        git(self.root, "rm", "-q", "--cached", path)
+        git(self.root, "commit", "-q", "-m", "mod.py untracked")
+        git(self.root, "add", "-N", path)
+        self.red(("missing", "k/mod.py"))
+
+    def test_x6_other_bytes_in_the_commit_and_the_builds_on_disk_are_red(self):
+        self.built()
+        target = self.root / VENDOR / "k" / "mod.py"
+        good = target.read_bytes()
+        target.write_text("X = 9\n")
+        git(self.root, "commit", "-q", "-a", "-m", "other bytes")
+        target.write_bytes(good)
+        self.red(("differs", "k/mod.py"))
+
 class TableFaultTest(Fixture):
     def fault(self, bundles, word):
         (self.root / "bundles.tsv").write_text("# plugin\tmember\tsource\n" + bundles)

@@ -93,6 +93,27 @@ class RangeTest(RootHygieneBase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertEqual(self.last(out), "commits: 4 scanned, 0 with a hit")
 
+    def test_an_own_commits_identity_no_allow_row_names_is_one_row(self):
+        """The author no root allow row names is the root scan's row, once, though the commit
+        changes a component's path that component's scan also reads; a row naming the address
+        clears it."""
+        (self.mono / "plugins/one/more.txt").write_text("fine\n")
+        git(self.mono, "add", "--", "plugins/one/more.txt")
+        env = dict(ENV, GIT_AUTHOR_NAME="Jqz", GIT_AUTHOR_EMAIL="jqz" + "@made-up-family.net")
+        subprocess.run(["git", "commit", "-q", "-m", "a made-up author"], cwd=str(self.mono),
+                       env=env, check=True)
+        sha = self.head()
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(out.stdout.splitlines()[:-1],
+                         ["%s  (commit identity)  identity  1" % sha[:12]])
+        path = self.mono / ".hygiene-allow"
+        allow = path.read_text() if path.exists() else ""
+        commit(self.mono, {".hygiene-allow": allow + "(commit identity)/*"
+                           + "@made-up-family.net: identity\n"}, "the address's row")
+        out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
     def test_a_component_commits_message_counts_once(self):
         sha = commit(self.mono, {"plugins/one/more.txt": "fine\n"}, "ask %s" % TERM)
         out = self.run_hygiene("--require-private", "--range", "%s..HEAD" % self.base)
@@ -596,6 +617,67 @@ class GateMatchTest(unittest.TestCase):
         fold = self.rh.folds(self.root)
         self.assertTrue(self.rh.gated(self.root, "alias/one/" + LEDGER_FILE, pats, fold))
         self.assertFalse(self.rh.gated(self.root, "alias/one/README.md", pats, fold))
+
+
+class ScratchMaintenanceTest(unittest.TestCase):
+    """hq row hp1-hygiene-patch R9: the merge scan's scratch repository turns git's background
+    work off, so its two commits start no detached `git maintenance` or `gc`, read under git's
+    own trace of the commands it runs."""
+
+    def test_the_merge_scratch_commits_start_no_background_maintenance(self):
+        rh = root_hygiene()
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        trace = os.path.join(tmp, "trace")
+        real = rh.raw
+
+        def traced(root, *args, env=None):
+            return real(root, *args, env=dict(os.environ if env is None else env, GIT_TRACE=trace))
+        rh.raw = traced
+        rh.scan_commit = lambda ctx, repo, sha, merge: []
+        rh.scan_merge_content(None, "0" * 40, {"a.txt": (b"one\n", True),
+                                               "b.txt": (b"two\n", False)}, tmp)
+        text = open(trace, encoding="utf-8", errors="replace").read()
+        self.assertEqual(text.count("built-in: git commit"), 2, text)
+        spawned = [line for line in text.splitlines() if "run_command:" in line
+                   and ("maintenance" in line or " gc " in line + " ")]
+        self.assertEqual(spawned, [])
+
+
+# the forge's no-reply form, assembled so this file holds no address
+NOREPLY = "12345+someone" + "@users.noreply." + "github.com"
+RANGE_ALLOWS = ["plugins/session", "packages/agentik_runner", "plugins/spec", "plugins/consult"]
+
+
+class ComponentRangeIdentityTest(unittest.TestCase):
+    """hq row hp1-hygiene-patch R8: each component whose `hygiene-range` scans commits under its
+    own allow file holds the root's row for a forge no-reply identity, so its range scan of a
+    commit made under that identity is clean, and is red under an allow file without the row."""
+
+    def scan(self, repo, allow):
+        return subprocess.run([PY, str(COMMONS), "--allow", str(allow), "--commits", "HEAD"],
+                              cwd=str(repo), env=ENV, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True)
+
+    def test_each_range_scanned_allow_file_clears_a_no_reply_identity(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        repo = tmp / "repo"
+        git(tmp, "init", "-q", "-b", "main", str(repo))
+        (repo / "notes.md").write_text("fine\n")
+        git(repo, "add", "--", "notes.md")
+        env = dict(ENV, GIT_AUTHOR_EMAIL=NOREPLY, GIT_COMMITTER_EMAIL=NOREPLY)
+        subprocess.run(["git", "commit", "-q", "-m", "a no-reply identity"], cwd=str(repo),
+                       env=env, check=True)
+        bare = tmp / "bare-allow"
+        bare.write_text("# no identity row\n")
+        out = self.scan(repo, bare)
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("identity", out.stdout)
+        for prefix in RANGE_ALLOWS:
+            with self.subTest(component=prefix):
+                out = self.scan(repo, ROOT / prefix / ".hygiene-allow")
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
 
 if __name__ == "__main__":
