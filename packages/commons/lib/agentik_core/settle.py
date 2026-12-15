@@ -9,7 +9,9 @@ against patterns(refs/heads/main's lists) and patterns(<branch>'s lists), every
 and with case folding as APFS applies it; the branch is refused where it changes a matching file,
 drops a pattern of main, holds two names equal after folding, a nested `.git`, a symbolic link at
 or above a gated path or out of the repository, a gitlink, or an attribute that changes what a
-file holds, how a review's diff shows it or how a merge writes it.
+file holds, how a review's diff shows it or how a merge writes it. A changed build recipe
+(design/57 section 5.1 item 3) is reported in Verdict.build_triggers and one
+`settle: build-trigger: <path>` line each; it refuses nothing.
 
 Exit 0: accepted. Exit 1: refused, one `settle: refused: <reason>: <path>: <detail>` line a
 finding on stdout. Exit 2: an error (usage, a ref that is not there, a git call that failed);
@@ -61,6 +63,10 @@ STRUCTURAL_NAMES = ("claude.md", "agents.md", "decisions.md", "spec.md", ".gitat
 STRUCTURAL_LOGS = ("decisions", "spec")
 STRUCTURAL_ROOT = ("scripts/root-gates", "scripts/root-hygiene", "scripts/importlock.py",
                    "components.tsv", "makefile", "gnumakefile")
+# Build recipes (design/57 section 5.1 item 3), at any depth, folded: a change to one is
+# reported, so a caller can hold the check outside a sandbox until a person approves the tree.
+RECIPE_NAMES = ("makefile", "gnumakefile")
+RECIPE_FOLDERS = ("scripts", ".claude")
 # Code points HFS+ ignores in a name, and git's own core.protectHFS list: `.g‌it` is `.git`.
 HFS_IGNORABLE = dict.fromkeys(map(ord, "‌‍‎‏‪‫‬‭"
                                        "‮⁪⁫⁬⁭⁮⁯﻿"))
@@ -77,11 +83,13 @@ class Refusal:
 
 @dataclass(frozen=True)
 class Verdict:
-    """code: EXIT_OK, EXIT_REFUSED or EXIT_ERROR; error is set on EXIT_ERROR alone."""
+    """code: EXIT_OK, EXIT_REFUSED or EXIT_ERROR; error is set on EXIT_ERROR alone.
+    build_triggers: the changed build-recipe paths, sorted; the code ignores them."""
     code: int
     refusals: Tuple[Refusal, ...]
     error: Optional[str]
     stats: dict
+    build_triggers: Tuple[str, ...] = ()
 
 
 class GitError(Exception):
@@ -247,6 +255,14 @@ def is_list_path(path):
     return parts[-2:] == [".claude", "edit-gates"]
 
 
+def build_trigger(path):
+    """A build recipe at any depth: a makefile make reads, a path under a `scripts` or `.claude`
+    folder, or a `.git*` file."""
+    parts = fold(path).split("/")
+    return (parts[-1] in RECIPE_NAMES or parts[-1].startswith(".git")
+            or any(p in RECIPE_FOLDERS for p in parts[:-1]))
+
+
 def list_prefix(path):
     """The folded folder a list's patterns are read under, with a trailing `/`, its glob
     characters escaped so a folder name never acts as a pattern; "" for the root's list."""
@@ -267,6 +283,7 @@ class Settle:
         self.env = scrubbed_env(env)
         self.trace = trace          # a list the tests read: every git argv run, with its source
         self.refusals = []
+        self.build_triggers = []
         self._blobs = {}
         self._folded = {}
         self.empty = None
@@ -368,6 +385,7 @@ class Settle:
 
         main_t, tip_t = self.tree(main), self.tree(tip)
         self.stats = {"commits": len(commits), "changed": len(changed), "tip_paths": len(tip_t)}
+        self.build_triggers = sorted(p for p in changed if build_trigger(p))
 
         self.screen_worktree()
         self.screen_gitlinks(tip_t, changed)
@@ -656,7 +674,8 @@ def screen(repo, branch, *, main="main", authorised=(), env=None):
         return Verdict(EXIT_ERROR, (), "%s: %s" % (type(exc).__name__, exc),
                        dict(s.stats) if s else {})
     refusals = tuple(Refusal(*r) for r in s.refusals)
-    return Verdict(EXIT_REFUSED if refusals else EXIT_OK, refusals, None, dict(s.stats))
+    return Verdict(EXIT_REFUSED if refusals else EXIT_OK, refusals, None, dict(s.stats),
+                   tuple(s.build_triggers))
 
 
 USAGE = "usage: settle <repo> <branch> [--main NAME]\n"
@@ -685,6 +704,8 @@ def main(argv):
         return EXIT_ERROR
     for r in v.refusals:
         print("settle: refused: %s: %s: %s" % (r.reason, r.path, r.detail))
+    for p in v.build_triggers:
+        print("settle: build-trigger: %s" % p)
     if v.refusals:
         return EXIT_REFUSED
     print("settle: accepted refs/heads/%s..%s (%d commits, %d paths changed, %.2f s)"
