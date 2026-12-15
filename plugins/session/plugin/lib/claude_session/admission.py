@@ -1583,8 +1583,8 @@ def _band_none(rows, now: datetime, settings: dict, tz, out: dict) -> dict:
 
 
 def band(rows, now: datetime, settings: dict, tz=None, key=None, mode=None) -> dict:
-    """{P, peak, ceiling, resetsAt, until, bound, running, room, deferred, P7, week_resets, mode,
-    at, window, slot}, for `key` (else the rows' current login) at `mode` (else `window`'s reading):
+    """{P, peak, ceiling, resetsAt, until, bound, running, room, deferred, P7, week_resets,
+    read_at, mode, at, window, slot}, for `key` (else the rows' current login) at `mode` (else `window`'s reading):
     the newest five-hour reading not past its reset (resetsAt, where a meter wait wakes) and
     its peak with no new spawn, the reset its background term runs to (`horizon`'s: until,
     named by bound; fix round F3), the helpers in flight, the room for spawns of the
@@ -1593,7 +1593,7 @@ def band(rows, now: datetime, settings: dict, tz=None, key=None, mode=None) -> d
     the line closes with it; null with no seven-day reading ahead); with no such reading, `_band_none`'s week
     under this `window` (packet S51: P, peak and room None, P7 and the week's reset kept),
     as on a `none` login. The times are local (`tz` for tests), so every
-    reader draws the same HH:MM."""
+    reader draws the same HH:MM; `read_at` alone is UTC epoch seconds (row hb1 L8)."""
     key = key or _current(_keyed(rows)[1])
     mode = mode or window(rows, key, now, settings)
     out = {"mode": settings["mode"], "at": _ts(now), "window": mode, "slot": slot(key)}
@@ -1603,7 +1603,7 @@ def band(rows, now: datetime, settings: dict, tz=None, key=None, mode=None) -> d
     fresh = [x for x in reads if x[3] > now]
     if not fresh:                      # a new login's week before its first five-hour (S51)
         return _with_mix(_band_none(rows, now, settings, tz, out), rows, now, settings, tz, key)
-    _, _, P, resets = _newest(fresh)
+    read, _, P, resets = _newest(fresh)
     seeds = settings["seeds"]
     seven = readings(rows, SEVEN)
     T, until, bound = horizon(resets, seven, now)
@@ -1625,7 +1625,10 @@ def band(rows, now: datetime, settings: dict, tz=None, key=None, mode=None) -> d
             "until": _local(until, tz).isoformat(timespec="seconds"), "bound": bound,
             "running": running, "room": _room(P + rise, each, T5, settings), "deferred": held,
             "P7": _round(_newest(seven)[2], 2) if seven else None,
-            "week_resets": _stamp(_newest(seven)[3], tz) if seven else None, **out},
+            "week_resets": _stamp(_newest(seven)[3], tz) if seven else None,
+            # row hb1 L7 (a), L8: the newest five-hour reading's time, whole UTC epoch seconds,
+            # which the harness's status line compares with its own sighting of a figure
+            "read_at": math.floor(read.timestamp()), **out},
                      rows, now, settings, tz, key)
 
 

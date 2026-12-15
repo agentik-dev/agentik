@@ -240,7 +240,9 @@ def _p1_numbers():
     rise = admission._rise(rows, admission.readings(rows), now, 60.0, seeds, set())
     return {"fit": admission.fit(rows, now, seeds), "rise": rise,
             "stale": admission._stale_in_flight(rows, req, now - 120 * M, now, seeds),
-            "band": admission.band(rows, now, settings, tz=UTC),
+            # hb1 L7 (a): band() gained read_at alone; the rest of the band is still the pin's
+            "band": {k: v for k, v in admission.band(rows, now, settings, tz=UTC).items()
+                     if k != "read_at"},
             "decide": admission.decide(rows, req, SID, now, settings, tz=UTC),
             "lives": admission.lives(admission.runs(rows))}
 
@@ -248,6 +250,9 @@ def _p1_numbers():
 def test_p1_admission_s_numbers_are_the_pin_s():
     got = {k: _digest(v) for k, v in _p1_numbers().items()}
     assert got == P1_PIN
+    rows, now = _p1_rows()
+    band = admission.band(rows, now, rules.admission(None), tz=UTC)
+    assert type(band["read_at"]) is int               # hb1 L7 (a): a whole number of seconds
     assert len(admission.helper_runs(_p1_rows()[0])) < len(admission.runs(_p1_rows()[0]))
 
 

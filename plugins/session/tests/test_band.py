@@ -89,6 +89,7 @@ def test_band_on_a_synthetic_ledger_matches_a_hand_count():
     assert b == {"P": 72, "peak": 81.75, "ceiling": 97, "resetsAt": "2026-10-12T14:05:00+00:00",
                  "until": "2026-10-12T14:05:00+00:00", "bound": "five_hour", "running": 2, "room": room, "deferred": 2, "P7": 41,
                  "week_resets": "2026-10-15T23:00:00+00:00", "mode": "observe",   # pl2 R3
+                 "read_at": int(at(12, 20).timestamp()),                       # hb1 L7 (a)
                  "at": iso(NOW), "window": "five_hour", "slot": "Thu-2300Z"}
 
 
