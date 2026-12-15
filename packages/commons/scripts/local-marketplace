@@ -3,15 +3,26 @@
 
 Usage: local-marketplace PUBLISHED CODE OVERLAY OUT
 
+PUBLISHED is the repository's root `.claude-plugin/marketplace.json`, the suite's
+one marketplace file, with its nine plugins (row mr3-build R25); `make
+local-marketplace` passes it.
+
 CODE is the repo's top where it holds `components.tsv` (row mr2-commons): an
 entry whose name is a row's `name` then reads `file://CODE` with `path`
 `<prefix>/plugin`, the row's prefix; an entry no row names reads
 `file://<CODE's parent>/agentik-<name>`, path as written. Otherwise CODE is the
-folder of the tools' checkouts, as below.
+folder of the tools' checkouts, as below. An entry whose `source` is the
+string `./<prefix>/plugin` (the root file's form, row mr3-build R25), with
+`<prefix>` the row its name holds, is written as the object `{"source":
+"git-subdir", "url": ..., "path": "plugin"}` would be: the same url and path
+as above. Where CODE holds `components.tsv`, any other string, and a string on
+a name no row holds, is written through as a string, which `marketplace-check
+--local` refuses (R29); in a folder of checkouts a string of that shape reads
+`CODE/agentik-<name>`, as above.
 
 Reads the published marketplace PUBLISHED (dropping any legacy `suite` entry
-if present), appends the entries of OVERLAY after the eight public
-tools' entries (session to spec), in the overlay's order, rewrites every url to
+if present), appends the entries of OVERLAY after the nine public
+tools' entries, in the root file's order, then in the overlay's order, rewrites every url to
 `file://CODE/agentik-<name>`, drops a `version` key from every entry, the
 overlay's included (plugin.json holds the one version), and writes the result
 to OUT. The overlay is the
@@ -83,6 +94,9 @@ def merged(published, code, overlay):
     for plugin in data["plugins"]:
         if isinstance(plugin, dict):
             plugin.pop("version", None)  # an older overlay still passes --local
+            if own_row(plugin, rows):
+                # the root's form: written as the object form, its url and path set below
+                plugin["source"] = {"source": "git-subdir", "url": "", "path": "plugin"}
         if (isinstance(plugin, dict) and isinstance(plugin.get("source"), dict)
                 and isinstance(plugin.get("name"), str)):
             if rows is None:
@@ -94,6 +108,22 @@ def merged(published, code, overlay):
                 parent = os.path.dirname(os.path.abspath(code))
                 plugin["source"]["url"] = Path(parent, "agentik-" + plugin["name"]).as_uri()
     return data
+
+
+def own_row(plugin, rows):
+    """True where the entry's source is to be written as the object form. With CODE's
+    components.tsv: the source is the string `./<prefix>/plugin` and `<prefix>` is the row its
+    name holds (row mr3-build R29); any other string, and a string on a name no row holds, is
+    written through as a string, which `marketplace-check --local` refuses. With no
+    components.tsv (CODE a folder of checkouts, each entry read at `CODE/agentik-<name>`):
+    a string of the shape `./<prefix>/plugin`, as before."""
+    name, source = plugin.get("name"), plugin.get("source")
+    if not isinstance(name, str) or not isinstance(source, str):
+        return False
+    if rows is None:
+        return (source.startswith("./") and source.endswith("/plugin")
+                and len(source) > len("./plugin"))
+    return name in rows and source == "./%s/plugin" % rows[name]
 
 
 def components(code):

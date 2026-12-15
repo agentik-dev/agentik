@@ -326,7 +326,7 @@ def test_fw5_a7_sigint_to_commit_cuts_its_running_job(repo, tmp_path):
     stub.chmod(0o755)
     pidf = repo.path / ".git" / "stubpid"
     repo.write("a.txt", "mine\n")
-    env = dict(os.environ, PYTHONPATH=str(LIB), PYTHONDONTWRITEBYTECODE="1",
+    env = dict(os.environ, PYTHONPATH=str(LIB) + os.pathsep + str(LIB / "_vendor"), PYTHONDONTWRITEBYTECODE="1",
                PATH=f"{bin_}{os.pathsep}{os.environ['PATH']}")
     p = subprocess.Popen([sys.executable, "-c", MAIN, "commit", "a.txt", "--check",
                           "make check", "--message-file", str(repo.msg)], cwd=repo.path,

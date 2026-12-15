@@ -169,6 +169,7 @@ WIDER = [
 CHILD = """
 import contextlib, io, json, sys
 sys.path.insert(0, sys.argv[1])
+sys.path.insert(1, sys.argv[1] + "/_vendor")  # the vendored bundle (make build-plugins)
 from claude_session import cli
 out, said = {}, {}
 for form in json.loads(sys.stdin.read()):

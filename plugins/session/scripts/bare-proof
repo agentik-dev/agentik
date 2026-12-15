@@ -67,7 +67,8 @@ VARIES = ("at", "ms", "ts", "ended", "resolved_at")
 # The same keys in a file that is not JSON: its lines `key: value`, resolved.yaml's.
 VARIES_LINE = re.compile(r"^(\s*(?:%s):).*$" % "|".join(VARIES), re.M)
 
-# design/04 §2's four-line runner, and the one thing the plugin does not ship: a watch. `dispatch` turns an
+# The shipped runner (design/04 §2's four lines and the bundle's line, plugin/lib/_vendor/), and the
+# one thing the plugin does not ship: a watch. `dispatch` turns an
 # exception into `{}` and exit 0 whichever line raised it, so the mock's runner wraps the handler
 # table `dispatch` reads and the `rotate` it calls first, writes each exception's type and place
 # (never its message) to a file under $T, and re-raises it into `dispatch`, which goes on exactly
@@ -75,6 +76,7 @@ VARIES_LINE = re.compile(r"^(\s*(?:%s):).*$" % "|".join(VARIES), re.M)
 # third thing `dispatch` swallows, a payload it cannot read, leaves `{}`: the effect rows read that.
 RUNNER = """import os, sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(1, os.path.join(sys.path[0], "_vendor"))
 from claude_session import cli
 def watched(where, fn):
     def call(*args):
@@ -119,6 +121,7 @@ for x; do printf '%%s\\n' "$x"; done > %(out)s
 # error is otherwise swallowed by a handler's `except`, or waits on an env a fresh run lacks.
 IMPORTS = """import importlib, json, pkgutil, sys
 sys.path.insert(0, sys.argv[1])
+sys.path.insert(1, sys.argv[1] + "/_vendor")
 import claude_session
 bad, n = [], 0
 for m in pkgutil.iter_modules(claude_session.__path__):

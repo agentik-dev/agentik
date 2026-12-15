@@ -40,6 +40,8 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+# The package and the runner package it imports, bundled under plugin/lib/_vendor/ (make build-plugins).
+LIBS = f"{REPO}/plugin/lib:{REPO}/plugin/lib/_vendor"
 PROMPT = "Read the file README.md, then read it again, then reply with the word ok"
 OPUS = "claude-opus-5-5"
 PROFILE = "orchestrator-opus"
@@ -113,7 +115,7 @@ def lay(out):
     tool = out / "bin" / "agentik-session"
     tool.parent.mkdir()
     tool.write_text(f"""#!/bin/sh
-HOME='{out / "home"}' PYTHONPATH='{REPO}/plugin/lib' exec '{tool_python()}' -B -P -m claude_session "$@"
+HOME='{out / "home"}' PYTHONPATH='{LIBS}' exec '{tool_python()}' -B -P -m claude_session "$@"
 """)
     tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
 
@@ -121,7 +123,7 @@ HOME='{out / "home"}' PYTHONPATH='{REPO}/plugin/lib' exec '{tool_python()}' -B -
 def control(out, cwd, session_model):
     """The same inputs with no measure file: a state root no session has written."""
     env = {**os.environ, "HOME": str(out / "home"), "XDG_STATE_HOME": str(out / "control-state"),
-           "PYTHONPATH": str(REPO / "plugin" / "lib")}
+           "PYTHONPATH": LIBS}
     for k in list(env):
         if k.startswith(("CLAUDE", "RELAY_")):
             del env[k]

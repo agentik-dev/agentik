@@ -47,7 +47,7 @@ def box(tmp_path):
     _git_init(bare)
     (crate / "history" / "sittings").mkdir(parents=True)
     env = {"HOME": str(home), "XDG_STATE_HOME": str(tmp_path / "state"),
-           "PATH": f"{stubs}{os.pathsep}{BARE}", "PYTHONPATH": str(ROOT / "plugin" / "lib"),
+           "PATH": f"{stubs}{os.pathsep}{BARE}", "PYTHONPATH": str(ROOT / "plugin" / "lib") + os.pathsep + str(ROOT / "plugin" / "lib" / "_vendor"),
            "PYTHONDONTWRITEBYTECODE": "1", "GIT_CEILING_DIRECTORIES": str(tmp_path)}
     return {"env": env, "crate": crate, "bare": bare, "loose": loose, "stubs": stubs,
             "home": home, "tmp": tmp_path}

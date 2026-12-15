@@ -3,25 +3,29 @@
 
 Usage: marketplace-check [--local] [FILE]
 
-FILE defaults to `.claude-plugin/marketplace.json`. The file is a JSON object
-named `agentik`, with `owner.name`, and eight plugins, each named once: the eight
-public tools, session, decisions, respeak, relay, agents, observer, consult and spec. Each tool's
-`source` is `{"source": "git-subdir", "url": ..., "path": "plugin"}`, its url
-`https://github.com/agentik-dev/agentik-<name>.git`. Every `version` is
-plugin.json's: an entry holding one is a problem line.
+FILE defaults to the repository's root `.claude-plugin/marketplace.json`, the
+one marketplace file of the suite, found from this script's place
+(`<top>/packages/commons/scripts`), whatever the working folder (row mr3-build
+R25). The file is a JSON object named `agentik`, with `owner.name`, and nine
+plugins, each named once: session, relay, decisions, spec, agents, consult,
+observer, harness and respeak. Each `source` is the string `./<prefix>/plugin`,
+`<prefix>` the name's row of the top's `components.tsv`; any other source, an
+object included, is one problem line. Every `version` is plugin.json's: an
+entry holding one is a problem line.
 
-Under `--local` (the file `make local-marketplace` writes) each url is a
-`file://` url whose last path segment is `agentik-<name>`; the eight are still
-required, `suite` is refused when present, and the file may hold further entries
-after the eight, from the owner's overlay (a plugin whose repo is not public).
-Each further entry has the same shape as the eight's: a name matching
+Under `--local` (the file `make local-marketplace` writes) each of the nine is
+required in the object form, `{"source": "git-subdir", "url": ..., "path": ...}`,
+its url a `file://` url whose last path segment is `agentik-<name>` and `path`
+`plugin`; `suite` is refused when present, and the file may hold further
+entries after the nine, from the owner's overlay (a plugin whose repo is not
+public). Each further entry has the same shape as the nine's: a name matching
 `[a-z][a-z0-9]*(-[a-z0-9]+)*`, every name once (so an overlay that repeats one
-of the eight fails), `git-subdir`, a `file://` url whose last segment is
+of the nine fails), `git-subdir`, a `file://` url whose last segment is
 `agentik-<name>` and `path` `plugin`, and holds no `version`. The valid line
-counts the entries found. Without `--local` the file holds exactly the eight, on
-their public urls. Under `--local` an entry may instead read a repo of components
-(row mr2-commons): a `file://` url naming a folder whose `components.tsv` has a
-row with the entry's name as its `name`, and `path` that row's `<prefix>/plugin`.
+counts the entries found. Under `--local` an entry may instead read a repo of
+components (row mr2-commons): a `file://` url naming a folder whose
+`components.tsv` has a row with the entry's name as its `name`, and `path` that
+row's `<prefix>/plugin`.
 
 The marketplace's `description` is the source of the text `/plugin` shows
 (packet ux15-plugin-descs): under `--local` each entry whose url passes reads
@@ -44,11 +48,12 @@ import sys
 from urllib.parse import unquote, urlsplit
 
 NAME = "agentik"
-TOOLS = ("session", "decisions", "respeak", "relay", "agents", "observer", "consult", "spec")
+# the nine of the root's file, in components.tsv's order
+TOOLS = ("session", "relay", "decisions", "spec", "agents", "consult", "observer", "harness", "respeak")
 SUITE = "suite"
-PUBLISHED = TOOLS
-PUBLIC = "https://github.com/agentik-dev/agentik-%s.git"
-DEFAULT = ".claude-plugin/marketplace.json"
+# the repository's top: this script is <top>/packages/commons/scripts/marketplace-check
+TOP = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))))
+DEFAULT = os.path.join(TOP, ".claude-plugin", "marketplace.json")
 USAGE = "usage: marketplace-check [--local] [FILE]"
 BOUND = 200  # a description's characters, under it (GUIDE.md §2)
 ID = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*\Z")
@@ -59,16 +64,25 @@ def not_json(name):
     raise ValueError("%s is not a JSON value" % name)
 
 
-def url_ok(url, tool, local):
+def url_ok(url, tool):
+    """A file:// url whose last path segment is agentik-<tool>."""
     if not isinstance(url, str):
         return False
-    if not local:
-        return url == PUBLIC % tool
     parts = urlsplit(url)
     path = unquote(parts.path)
     return (parts.scheme == "file" and parts.netloc == "" and path.startswith("/")
             and path.rstrip("/").rsplit("/", 1)[-1] == "agentik-" + tool
             and not parts.query and not parts.fragment)
+
+
+def rows_of(top):
+    """{name: prefix} of top's components.tsv, or None where it cannot be read."""
+    try:
+        with open(os.path.join(top, "components.tsv"), encoding="utf-8") as fh:
+            rows = [row.split("\t") for row in fh.read().splitlines() if not row.startswith("#")]
+    except (OSError, UnicodeDecodeError):
+        return None
+    return {r[0]: r[1] for r in rows if len(r) == 3 and r[0] and r[1]}
 
 
 def component_path(url, tool):
@@ -114,6 +128,25 @@ def described(plugin, where, base):
             "%s: %s: %s" % (where, path, said(manifest.get("description")))]
 
 
+def local_source(plugin, tool, where, named):
+    """The lines saying a local entry's source is not the object form, and whether its url
+    and path name a checkout whose plugin.json can be read."""
+    source = plugin.get("source")
+    if not isinstance(source, dict):
+        return ["%s: source is not an object" % where], False
+    out = []
+    if source.get("source") != "git-subdir":
+        out.append("%s: source.source is not 'git-subdir'" % where)
+    inside = component_path(source.get("url"), tool) if named else None
+    want = inside or "plugin"
+    url = named and (inside is not None or url_ok(source.get("url"), tool))
+    if not url:
+        out.append("%s: source.url is not the file:// url for agentik-%s" % (where, tool))
+    if source.get("path") != want:
+        out.append("%s: source.path is not %r" % (where, want))
+    return out, bool(url and source.get("path") == want)
+
+
 def problems(data, local):
     """Each check that said no, one line each; [] when the file is valid."""
     if not isinstance(data, dict):
@@ -128,53 +161,50 @@ def problems(data, local):
     if not isinstance(plugins, list):
         return out + ["plugins is not a list"]
     names = [p.get("name") if isinstance(p, dict) else None for p in plugins]
-    if local:
-        out += ["plugins lacks %s" % tool for tool in TOOLS if tool not in names]
-        repeated = sorted({n for n in names if isinstance(n, str) and names.count(n) > 1})
-        out += ["plugin name %s appears %d times" % (n, names.count(n)) for n in repeated]
-    elif sorted(map(str, names)) != sorted(PUBLISHED):
-        # one line: what is lacking, when that is all, else the names found
-        found = set(map(str, names))  # a name may be a list or a dict, never hashed as one
-        if len(found) == len(names) and found < set(PUBLISHED):
-            out.append("plugins lacks %s" % ", ".join(t for t in PUBLISHED if t not in names))
-        else:
-            out.append("plugins holds %d entries, %s, not the %d: %s"
-                       % (len(plugins), ", ".join(map(str, names)), len(PUBLISHED),
-                          ", ".join(PUBLISHED)))
+    out += ["plugins lacks %s" % tool for tool in TOOLS if tool not in names]
+    repeated = sorted({n for n in names if isinstance(n, str) and names.count(n) > 1})
+    out += ["plugin name %s appears %d times" % (n, names.count(n)) for n in repeated]
+    rows = None
+    if not local:
+        rows = rows_of(TOP)
+        if rows is None:
+            out.append("cannot read %s" % os.path.join(TOP, "components.tsv"))
+            rows = {}
+        unknown = [str(n) for n in names if n not in TOOLS]  # a name may be a list or a dict
+        if unknown:
+            out.append("plugins holds %s, not among the %d: %s"
+                       % (", ".join(unknown), len(TOOLS), ", ".join(TOOLS)))
     for i, plugin in enumerate(plugins):
         if not isinstance(plugin, dict):
             out.append("plugins[%d] is not an object" % i)
             continue
         tool = plugin.get("name")
         where = "plugins[%d] (%s)" % (i, tool)
-        named = isinstance(tool, str) and bool(ID.match(tool)) if local else tool in PUBLISHED
-        if local and not named:
-            out.append("%s: name is not a lowercase id" % where)
-        if local and tool == SUITE:
-            out.append("%s: suite is in a local file; this Mac installs the tools by name" % where)
-            continue
-        source = plugin.get("source")
-        if not isinstance(source, dict):
-            out.append("%s: source is not an object" % where)
-            continue
-        if source.get("source") != "git-subdir":
-            out.append("%s: source.source is not 'git-subdir'" % where)
-        inside = component_path(source.get("url"), tool) if local and named else None
-        want = inside or "plugin"
-        url = named and (inside is not None or url_ok(source.get("url"), tool, local))
-        if not url:
-            out.append("%s: source.url is not the %s url for agentik-%s"
-                       % (where, "file://" if local else "public", tool))
-        if source.get("path") != want:
-            out.append("%s: source.path is not %r" % (where, want))
+        if local:
+            named = isinstance(tool, str) and bool(ID.match(tool))
+            if not named:
+                out.append("%s: name is not a lowercase id" % where)
+            if tool == SUITE:
+                out.append("%s: suite is in a local file; this Mac installs the tools by name" % where)
+                continue
+            lines, held = local_source(plugin, tool, where, named)
+            out += lines
+        else:
+            prefix = rows.get(tool) if isinstance(tool, str) else None
+            if prefix is None and tool in TOOLS:
+                out.append("%s: components.tsv has no row %s" % (where, tool))
+            elif prefix is not None and plugin.get("source") != "./%s/plugin" % prefix:
+                out.append("%s: source is not './%s/plugin', its row of components.tsv"
+                           % (where, prefix))
+            held = False
         if "version" in plugin:
             out.append("%s: version is set; plugin.json holds the one version" % where)
         text = plugin.get("description")
         if isinstance(text, str) and len(text) >= BOUND:
             out.append("%s: description is %d characters; the bound is under %d"
                        % (where, len(text), BOUND))
-        if url and source.get("path") == want and local:
-            base = unquote(urlsplit(source["url"]).path)
+        if held:
+            base = unquote(urlsplit(plugin["source"]["url"]).path)
             out += described(plugin, where, base)
     return out
 
