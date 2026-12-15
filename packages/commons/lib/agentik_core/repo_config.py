@@ -4,7 +4,8 @@
 
 prints the checkout's reading as JSON and exits 0, or prints `<path>:<line>: <reason>` on
 stderr and exits 2. The file is found by case-exact directory entries under the top's real
-path, and a file whose real path leaves the top is refused. It is block YAML alone:
+path, spelled in the disk's case, and an entry whose real path leaves the top is refused
+before anything at its target is listed. It is block YAML alone:
 
   accepted  block mappings by indentation; scalars (null, booleans, integers, floats, plain
             and quoted strings); block lists of scalars (`- x`); `#` comments
@@ -103,12 +104,19 @@ def locate(top: str) -> Tuple[str, str, Optional[str]]:
     """(the top's real path, the file's path under it, its real path or None where absent).
 
     The top's real path takes the disk's case. Each of `.claude`, `agentik` and
-    `config.yaml` must be an entry of its parent's listing with that exact spelling; a file
-    whose real path leaves the top's is refused."""
+    `config.yaml` must be an entry of its parent's listing with that exact spelling, and is
+    tested in turn: one whose real path leaves the top's is refused, naming that entry,
+    before anything at its target is listed, so the posture comes from the top alone."""
     real = disk_case(os.path.realpath(top))
     path = os.path.join(real, *PARTS)
+    try:
+        ident = os.stat(real)
+    except (FileNotFoundError, NotADirectoryError):
+        return real, path, None
+    except OSError as e:
+        raise RepoConfigError(path, None, f"cannot read the top {real}: {e.strerror}") from None
     here = real
-    for name in PARTS:
+    for n, name in enumerate(PARTS, 1):
         try:
             names = os.listdir(here)
         except (FileNotFoundError, NotADirectoryError):
@@ -117,10 +125,12 @@ def locate(top: str) -> Tuple[str, str, Optional[str]]:
             raise RepoConfigError(path, None, f"cannot list {here}: {e.strerror}") from None
         if name not in names:
             return real, path, None
-        here = os.path.join(here, name)
-    target = os.path.realpath(path)
-    if not within(target, os.stat(real)):
-        raise RepoConfigError(path, None, f"its real path {target} leaves the top {real}")
+        here = os.path.realpath(os.path.join(here, name))
+        if not within(here, ident):
+            entry = "/".join(PARTS[:n])
+            raise RepoConfigError(path, None,
+                                  f"{entry} leaves the top {real}: its real path is {here}")
+    target = here
     try:
         mode = os.stat(target).st_mode
     except OSError as e:
