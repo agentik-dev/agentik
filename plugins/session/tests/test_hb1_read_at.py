@@ -245,3 +245,45 @@ def test_each_account_entry_stamps_its_own_reading_s_week():
 def test_an_entry_with_no_five_hour_reading_has_no_read_keyed():
     b = admission.band([reading(at(9), 50, resets=at(10), seven=40)], NOW, rules.admission({}), tz=UTC)
     assert "read_keyed" not in b
+
+
+# ---- L21 (review 5 B1 and N1): `read_keyed` comes from the picked reading's own row; no pair
+# of time and session is matched, since the ledger's times are whole seconds
+
+O_SID = "other-a-sess"
+
+
+def _written(rows):
+    """band.json as the session's own writer leaves it after recording `rows` in order."""
+    env = dict(os.environ)
+    for row in rows:
+        obj = {"kind": "reading", "rateLimits": row["rateLimits"]}
+        admission.record(row["session"], json.dumps(obj), env, datetime.fromisoformat(row["ts"]))
+    return json.loads((config.state_dir(env) / "admission" / "band.json").read_text())
+
+
+def test_same_second_an_unkeyed_reading_after_its_session_s_keyed_one_is_stamped_false():
+    # Review 5's case `same-second`: as `switch`, but S's keyed reading (5h 15, week 22) and
+    # its unkeyed one (5h 80) share one whole second, the unkeyed one the later line
+    drawn = admission.session_band(_written([
+        reading(at(12, 33), 14, seven=22, sid=A_SID),
+        reading(at(12, 51, 0, 100000), 15, seven=22, sid=S_SID),
+        reading(at(12, 51, 0, 600000), 80, resets=RESETS + timedelta(seconds=20), sid=S_SID)]), A_SID)
+    assert (drawn["P"], drawn["read_at"]) == (80, int(at(12, 51).timestamp()))
+    assert drawn["read_keyed"] is False
+
+
+def test_another_session_s_keyed_reading_in_the_same_second_stamps_no_unkeyed_one():
+    # Another session of login A reads 5h 20 with A's week in the second of S's unkeyed 80
+    drawn = admission.session_band(_written([
+        reading(at(12, 33), 14, seven=22, sid=A_SID),
+        reading(at(12, 43), 15, seven=22, sid=S_SID),
+        reading(at(12, 51), 20, seven=22, sid=O_SID),
+        reading(at(12, 51), 80, resets=RESETS + timedelta(seconds=20), sid=S_SID)]), A_SID)
+    assert (drawn["P"], drawn["read_at"]) == (80, int(at(12, 51).timestamp()))
+    assert drawn["read_keyed"] is False
+    # appended to the same ledger: the same second's keyed reading, now the later line, is true
+    drawn = admission.session_band(_written([
+        reading(at(12, 51), 80, resets=RESETS + timedelta(seconds=20), sid=S_SID),
+        reading(at(12, 51), 20, seven=22, sid=O_SID)]), A_SID)
+    assert (drawn["P"], drawn["read_keyed"]) == (20, True)

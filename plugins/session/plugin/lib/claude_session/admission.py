@@ -575,13 +575,15 @@ def limits(lims, kind: str, t: datetime, sid) -> list:
     return out
 
 
-def readings(rows, kind: str = FIVE) -> list:
-    """Every reading line's `kind` window, oldest first."""
+def readings(rows, kind: str = FIVE, keys: bool = False) -> list:
+    """Every reading line's `kind` window, oldest first; with `keys`, each carries its own
+    row's `account` key as a fifth element, in the same order (row hb1 L21)."""
     out = []
     for r in rows:
         t = _when(r.get("ts"))
         if r.get("kind") == "reading" and t is not None:
-            out += limits(r.get("rateLimits"), kind, t, r.get("session"))
+            xs = limits(r.get("rateLimits"), kind, t, r.get("session"))
+            out += [x + (account(r.get("rateLimits")),) for x in xs] if keys else xs
     return sorted(out, key=lambda x: x[0])
 
 
@@ -1594,21 +1596,22 @@ def band(rows, now: datetime, settings: dict, tz=None, key=None, mode=None) -> d
     under this `window` (packet S51: P, peak and room None, P7 and the week's reset kept),
     as on a `none` login. The times are local (`tz` for tests), so every
     reader draws the same HH:MM; `read_at` and `week_read_at` alone are UTC epoch seconds (row hb1 L8, L14);
-    `read_keyed` says whether the reading behind `read_at` carried `key`'s seven-day reset (L17)."""
+    `read_keyed` says whether the row of the reading behind `read_at` carried `key`'s
+    seven-day reset (L17, L21)."""
     key = key or _current(_keyed(rows)[1])
     mode = mode or window(rows, key, now, settings)
     out = {"mode": settings["mode"], "at": _ts(now), "window": mode, "slot": slot(key)}
     if mode == NO_WINDOW:
         return _with_mix(_band_none(rows, now, settings, tz, out), rows, now, settings, tz, key)
     reads = readings(rows, FIVE)
-    fresh = [x for x in reads if x[3] > now]
+    # row hb1 L21: each reading beside its own row's key, so the pick below names its own row
+    fresh = [x for x in readings(rows, FIVE, keys=True) if x[3] > now]
     if not fresh:                      # a new login's week before its first five-hour (S51)
         return _with_mix(_band_none(rows, now, settings, tz, out), rows, now, settings, tz, key)
-    read, rsid, P, resets = _newest(fresh)
-    # row hb1 L17: the newest five-hour reading carried the login's own seven-day reset; one
-    # without it (a login with no week, after a switch inside one session) is no other's figure
-    keyed = {(t, s) for t, s, _, _ in readings(
-        [r for r in rows if account(r.get("rateLimits")) == key], FIVE)} if key else set()
+    read, _, P, resets, rkey = _newest(fresh)
+    # row hb1 L17, L21: the newest five-hour reading's own row carried the login's seven-day
+    # reset; one without it (a login with no week, after a switch inside one session) is no
+    # other's figure, even where a keyed reading shares its whole second
     seeds = settings["seeds"]
     seven = readings(rows, SEVEN)
     T, until, bound = horizon(resets, seven, now)
@@ -1634,7 +1637,7 @@ def band(rows, now: datetime, settings: dict, tz=None, key=None, mode=None) -> d
             # row hb1 L7 (a), L8: the newest five-hour reading's time, whole UTC epoch seconds,
             # which the harness's status line compares with its own sighting of a figure
             "read_at": math.floor(read.timestamp()),
-            "read_keyed": (read, rsid) in keyed,
+            "read_keyed": bool(key) and rkey == key,
             # row hb1 L14: the newest reading with a seven-day part, which gates the week's
             # figure as read_at gates the five-hour one; null with no such reading ahead
             "week_read_at": math.floor(_newest(seven)[0].timestamp()) if seven else None, **out},
