@@ -32,8 +32,8 @@ Every byte a person reads leaves through `agentik_term`. An unknown verb or opti
 one line on stderr and nothing on stdout; `--json` never changes an exit code. `describe`
 imports nothing that starts a process and writes nothing (GUIDE section 11.1); `describe config
 --json` reads the setting `spec.accept` (module `config`) and writes nothing. `lint` runs
-`reqlint.main`, the module beside this package, in this process, and its stdout, stderr and exit
-code are reqlint's; `intake`, `status`, `allocation`, `raise` and the spec store's five verbs (module `store`) write
+`reqlint.main`, the module beside this package, in this process, given the key's proposals log
+where the line names none (`with_proposals`), and its stdout, stderr and exit code are reqlint's; `intake`, `status`, `allocation`, `raise` and the spec store's five verbs (module `store`) write
 through reqlint's `write` as well, so the bytes of these verbs do not leave through
 `agentik_term`. `trace`, `milestone` and `log` (module `proof`) write through reqlint's
 `write` too.
@@ -98,10 +98,11 @@ DETAIL = {
         "docs/requirements-1.md states it: one line a finding, in line order, then one",
         "closing line. --history reads the log of earlier revisions and refuses an id that",
         "left the file without a removed line. --proposals reads the key's proposals log",
-        "and refuses an answer line it does not allow. --json prints one agentik.reqlint/1",
-        "object;",
-        "the exit code stays the same. Output and exit are reqlint.py's, byte for byte; it",
-        "writes nothing.",
+        "and refuses an answer line it does not allow; with no --proposals the lint reads",
+        "<key>/proposals.jsonl in the file's folder, an absent one as an empty log, so an",
+        "answer line names a logged proposal. --json prints one agentik.reqlint/1 object;",
+        "the exit code stays the same. Output and exit are reqlint.py's given that log, byte",
+        "for byte; it writes nothing.",
     ),
     "intake": (
         "usage: agentik spec intake <file> [--dry-run] [--json]",
@@ -484,7 +485,41 @@ def cmd_lint(t, rest):
     # the module beside this package, on the launcher's path; it prints plain lines alone
     import reqlint
     t.flush()
-    return reqlint.main(rest, out=t.out.raw, err=t.err.raw)
+    return reqlint.main(with_proposals(rest), out=t.out.raw, err=t.err.raw)
+
+
+def with_proposals(argv):
+    """`argv` of `lint` with `--proposals <log>` added where it names none: the log `intake`
+    reads, `<key>/proposals.jsonl` in the folder that holds the file, else the empty file
+    `os.devnull`, an empty log, so an answer line names a logged proposal (row sp1 R3). Where
+    the line is not one file to lint, or the file cannot be read or names no key, reqlint is
+    given the line as it is or the empty log, and says what it says of it."""
+    import reqlint
+    words, path, seen_json = list(argv), None, False
+    while words:
+        word = words.pop(0)
+        if word in ("-h", "--help", "--proposals") or argv == ["--version"]:
+            return list(argv)
+        if word == "--json" and not seen_json:
+            seen_json = True
+        elif word == "--history" and words:
+            words.pop(0)
+        elif word.startswith("-") and word != "-" or path is not None:
+            return list(argv)
+        else:
+            path = word
+    if path is None:
+        return list(argv)
+    log = os.devnull
+    try:
+        key = reqlint.parse(reqlint.read_text(path, "requirements file")).value("key")
+    except Exception:  # reqlint reads the file again and says what is wrong with it
+        key = None
+    if key and reqlint.KEY_VALUE.match(key):
+        found = os.path.join(os.path.dirname(path), key, "proposals.jsonl")
+        if os.path.lexists(found):
+            log = found
+    return list(argv) + ["--proposals", log]
 
 
 def cmd_intake(t, rest):

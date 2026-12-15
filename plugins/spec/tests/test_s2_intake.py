@@ -119,7 +119,10 @@ def revised(text, revision, *changes):
     return text
 
 
-TWO = desk(2).decode("utf-8")
+# revision 2 of the desk with no answer line: a key with no proposals log answers nothing
+# (row sp1 R3)
+DESK_2 = desk(2).replace(b"## Answered\n\n- P1: taken\n- P2: taken\n\n", b"")
+TWO = DESK_2.decode("utf-8")
 R2_5 = ("- R2.5: Where a branch has a return slot, the desk shall list the items the slot took "
         "overnight at opening.\n")
 R6_2 = ("- R6.2: Where a branch has more than one desk, the desk shall show each desk's queue on "
@@ -216,7 +219,7 @@ class Checkout(Temp):
 
     def two(self):
         self.taken(desk(1))
-        self.taken(desk(2))
+        self.taken(DESK_2)
 
 
 class Row1RevisionOne(Checkout):
@@ -256,6 +259,8 @@ class Row1RevisionOne(Checkout):
 class Row2RevisionTwo(Checkout):
     def test_revision_2_rewords_two_ids_and_releases_the_questions_quality(self):
         self.taken(desk(1))
+        # its answer lines name the proposals of the desk's log (row sp1 R3)
+        shutil.copy(os.path.join(DESK, "proposals.jsonl"), self.keydir)
         out = self.taken(desk(2), AGENTIK_SPEC_DATE="2026-12-02")
         rest = [i for i in ALL_1 if i not in ("R1.4", "R5.2", "Q2")]
         self.assertEqual(out, "reworded: R1.4 R5.2\nreleased: Q2\nunchanged: %s\n"
@@ -368,8 +373,8 @@ class Row3Delta(Checkout):
     def test_a_copy_left_with_no_log_line_is_written_again(self):
         self.taken(desk(1))
         self.write(os.path.join(self.keydir, "2.md"), b"a copy cut short")
-        self.taken(desk(2))
-        self.assertEqual(self.read(os.path.join(self.keydir, "2.md")), desk(2))
+        self.taken(DESK_2)
+        self.assertEqual(self.read(os.path.join(self.keydir, "2.md")), DESK_2)
         self.assertEqual(len(self.read(self.log).splitlines()), 2)
         self.assertEqual(sorted(os.listdir(self.keydir)), ["1.md", "2.md", "intake.jsonl"])
 
@@ -381,11 +386,11 @@ class Row3Delta(Checkout):
         kept = [".2.md.%d.0.tmp" % os.getpid(), ".notes.tmp", "2.md.1.0.tmp"]
         for name in stale + kept:
             self.write(os.path.join(self.keydir, name), b"left")
-        self.write(self.live, desk(2))
+        self.write(self.live, DESK_2)
         before = self.snapshot()
-        self.intake(desk(2), "--dry-run")
+        self.intake(DESK_2, "--dry-run")
         self.assertEqual(self.snapshot(), before)
-        self.taken(desk(2))
+        self.taken(DESK_2)
         self.assertEqual(sorted(os.listdir(self.keydir)),
                          sorted(["1.md", "2.md", "intake.jsonl"] + kept))
 
@@ -562,7 +567,7 @@ class Row3Refusals(Checkout):
         self.taken(desk(1))
         os.makedirs(os.path.join(self.keydir, "2.md"))
         log = self.read(self.log)
-        p = self.intake(desk(2))
+        p = self.intake(DESK_2)
         self.assertEqual((p.returncode, p.stdout), (2, b""), p.stderr)
         self.assertEqual(len(p.stderr.splitlines()), 1, p.stderr)
         self.assertEqual(sorted(os.listdir(self.keydir)), ["1.md", "2.md", "intake.jsonl"])
@@ -576,11 +581,11 @@ class Row3Refusals(Checkout):
                            (line + b"{}\n", b"line 2 is no agentik.spec-intake/1 object")):
             with self.subTest(log=log[-20:]):
                 self.write(self.log, log)
-                p = self.refused(desk(2), 2)
+                p = self.refused(DESK_2, 2)
                 self.assertEqual(p.stdout, b"")
                 self.assertIn(words, p.stderr)
         self.write(self.log, line)
-        p = self.refused(desk(2).replace(b"Check-out", b"Check\xff"), 2)
+        p = self.refused(DESK_2.replace(b"Check-out", b"Check\xff"), 2)
         self.assertIn(b"not UTF-8", p.stderr)
 
 
@@ -596,9 +601,9 @@ class Row4NothingWritten(Checkout):
         self.assertEqual((got["written"], got["delta"]["added"]), (False, ALL_1))
         self.assertEqual(self.snapshot(), before)
         self.taken(desk(1))
-        self.write(self.live, desk(2))
+        self.write(self.live, DESK_2)
         before = self.snapshot()
-        out = self.intake(desk(2), "--json", "--dry-run")
+        out = self.intake(DESK_2, "--json", "--dry-run")
         self.assertEqual(json.loads(out.stdout)["delta"]["reworded"], ["R1.4", "R5.2"])
         self.assertEqual(self.snapshot(), before)
         self.refused(revised(TWO, 1), 1, "--dry-run")

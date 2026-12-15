@@ -46,9 +46,10 @@ class ThroughIntake(Answered):
         p = self.refused(desk(2), 1)
         self.assertIn(FAULT, p.stdout + p.stderr)
         self.assertFalse(os.path.lexists(os.path.join(self.repo, LOG)))
-        self.write(os.path.join(self.repo, LOG), desk_log("P2"))
+        # the store's reader takes a log whose records are numbered from P1 alone
+        self.write(os.path.join(self.repo, LOG), desk_log("P1"))
         p = self.refused(desk(2), 1)
-        self.assertIn(FAULT, p.stdout + p.stderr)
+        self.assertIn(b"answered: P2 is not in the proposals log", p.stdout + p.stderr)
         self.write(os.path.join(self.repo, LOG), desk_log("P1", "P2"))
         self.taken(desk(2))
 
