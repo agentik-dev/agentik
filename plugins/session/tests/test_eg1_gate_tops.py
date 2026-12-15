@@ -282,7 +282,7 @@ def test_r4_b5_the_lane_refuses_a_list_draft_past_the_cap(lout):
 def test_r4_b5_the_lane_repairs_a_list_past_the_cap(lout):
     """eg2 R6: the draft drops the overflowed list's `late.md`, so the preview names it and
     the write goes through only on the code typed at the terminal."""
-    from test_eg2_gates_write import FakeTty, _no_tty
+    from test_eg2_gates_write import FakeTty, _no_tty, fake_host
     lout.mlist.write_text(_big(LISTED))
     draft = _w(lout.member / "draft.txt", LISTED)
     assert ig.gated(str(draft), lout.env)
@@ -296,7 +296,8 @@ def test_r4_b5_the_lane_repairs_a_list_past_the_cap(lout):
     assert lout.mlist.read_text() == _big(LISTED)
     errs = io.StringIO()
     rc = ig.gates_write(str(lout.mlist), str(draft), _expect(out), lout.env, str(lout.tmp),
-                        io.StringIO(), errs, ancestors=lambda: [], tty=FakeTty())
+                        io.StringIO(), errs, ancestors=lambda: [], tty=FakeTty(),
+                        host=fake_host())
     assert rc == 0, errs.getvalue()
     assert lout.mlist.read_text() == LISTED
     assert not ig.gated(str(lout.member / "src" / "x.py"), lout.env)
@@ -318,11 +319,12 @@ def test_r4_b5_the_users_list_past_the_cap_is_repaired_from_a_draft_in_the_home(
     rc, out, err = _lane(lin, ulist, draft)
     assert rc == 0, err
     assert "removes: late.md\n" in out, out       # eg2 R6: the write takes the code
-    from test_eg2_gates_write import FakeTty, _no_tty
+    from test_eg2_gates_write import FakeTty, _no_tty, fake_host
     assert ig.gates_write(str(ulist), str(draft), _expect(out), lin.env, str(lin.tmp),
                           io.StringIO(), io.StringIO(), ancestors=lambda: [], tty=_no_tty) == 1
     rc = ig.gates_write(str(ulist), str(draft), _expect(out), lin.env, str(lin.tmp),
-                        io.StringIO(), io.StringIO(), ancestors=lambda: [], tty=FakeTty())
+                        io.StringIO(), io.StringIO(), ancestors=lambda: [], tty=FakeTty(),
+                        host=fake_host())
     assert rc == 0
     assert not ig.gated(str(lin.home / "a.md"), lin.env)
 
@@ -724,7 +726,9 @@ def test_r11_a_folder_with_no_list_or_with_a_git_passes(tmp_path, monkeypatch, l
     assert ig.check(_bash(line, b.code), b.env) == {}, line
 
 
-N8_ALLOWED = ["git add sub/x.py", "git commit -m 'a .git entry'", "git status", "git stash",
+# eg5 R6: `git stash` overwrites the worktree's files, the list among them, so it left this list
+# for test_eg5_git_verbs.py's refused lines.
+N8_ALLOWED = ["git add sub/x.py", "git commit -m 'a .git entry'", "git status", "git stash list",
               "git fetch", "git rebase main", "git gc", "git checkout -b n3", "git init",
               "git init .", "git -C . init", "git worktree add .claude/worktrees/n2",
               "git clone /src/x vendor/x", "git clone /src/x", "git -C sub init",

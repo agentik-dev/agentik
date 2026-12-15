@@ -457,6 +457,54 @@ def _latest_input(transcript_path):
     return None, None, None, None
 
 
+def _invocation_num(payload):
+    """The host's `invocationNum` (0 at a turn's first model call), or `None` when the payload
+    has none or it is not a whole number: an older host sends none.
+    """
+    val = (payload or {}).get("invocationNum")
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    return val
+
+
+def _recorded_pid(meter):
+    """The client process id a meter records (`agy_pid`), or `None` where none is recorded.
+
+    Only `type(pid) is int and 1 < pid < 2**31` counts: a `pid_t` is a signed 32-bit integer
+    on macOS and Linux, and process 1 always exists and is never a client's. Any other value
+    (a string, a fraction, a boolean, a number out of range, infinity) reads as never recorded.
+    """
+    if not isinstance(meter, dict):
+        return None
+    pid = meter.get("agy_pid")
+    if type(pid) is not int or not 1 < pid < 2 ** 31:
+        return None
+    return pid
+
+
+def _successor_gone(successor_cid, env=None):
+    """True only where the successor's own meter records a client process id and that process
+    is gone, or the caller may not signal it. A successor never attached (no meter, or no
+    usable process id) is not gone.
+
+    A handover pointer is followed unless this holds; the state is what the harness already
+    writes (`agy_pid` in `sessions/<cid>/meter.json`). It never raises.
+    """
+    pid = _recorded_pid(read_meter(successor_cid, env=env))
+    if pid is None:
+        return False
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError):
+        # A successor runs under the caller's own user, so a process the caller may not signal
+        # is another user's that took the id: gone (hv1 R8; build 1 had followed it).
+        return True
+    except (OSError, OverflowError):
+        # Not provably gone: followed.
+        return False
+    return False
+
+
 def _is_swarm_worker(cid, transcript_path, meter, env=None):
     """True for a `/swarm` worker conversation: board wakeups but no roster of its own.
 
@@ -619,13 +667,17 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
         key = [step, created]
         seen = [list(k) if isinstance(k, (list, tuple)) else [k, None]
                 for k in (ctx_info.get("stale_wakeup_steps") or [])]
+        invocation = _invocation_num(payload)
         if (
             event == "PreInvocation"
             and kind == "system"
+            # Only a turn's first model call: a later one follows the turn's own tool round.
+            and invocation in (None, 0)
             and not _is_board_message(content)
             and created is not None
             and created >= handed_at
             and key not in seen
+            and not _successor_gone(succ, env=env)
         ):
             patch_meter(cid, {"stale_wakeup_steps": (seen + [key])[-20:]}, env=env, create=False)
             return {

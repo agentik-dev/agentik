@@ -170,7 +170,8 @@ gated and the source holds an `edit-gates` or cannot be read; `mkdir .claude` al
 `.git` holder placed above a folder's list cannot be made governed by these forms. The forms
 these rules name keep whether a folder holding a list is a governed top as it was; the open
 classes below do not. A list longer than 64 KiB has none of its
-lines read and fails closed: a checkout's or a folder's gates every file under its folder (a
+lines read and fails closed (eg5 R11 D4: a list of 65,536 bytes or fewer is read as a list;
+one of 65,537 bytes or more is past the cap and matches everything under its folder): a checkout's or a folder's gates every file under its folder (a
 member's, not its worktrees', whose walk ends at their own top), the user's every file under the
 home folder (`/dev/null` and a file outside it stay writable), and
 the refusal names the list and its size. `agentik decisions render` and `answer` add the files they write to
@@ -240,7 +241,13 @@ the byte change and a hash and writes nothing; `--expect <hash>` writes the draf
 keeping the file's mode, and refuses a file or draft changed since, a changed line of a
 generated block, a `.json` draft that does not parse, an ungated target, and a list draft
 longer than 64 KiB. A draft gated only by a list past the cap is no gated draft, so the lane can
-bring that list to the cap or under.
+bring that list to the cap or under. The preview's last line is its verdict, an `asks:` line at
+column 0 (eg5 R2): `asks: nothing; the draft only adds to the list`, and only that whole line,
+means the hash alone writes it; any other `asks:` line means the owner's code. No line of the
+diff above it can equal it, since each starts with `---`, `+++`, `@@`, `+`, `-`, a space or
+`\`, and a draft's last line without a newline is closed with `\ No newline at end of file`;
+a target or draft path holding a control character is refused. Read the last line whole, never
+a substring of the preview: a draft's comment `# asks: nothing` shows as `+# asks: nothing`.
 
 On a list file the lane holds the owner's rules (eg2). First, the lines a list may hold: a
 checkout's or a folder's list holds only blank lines, `#` comments and normalized paths and
@@ -275,19 +282,80 @@ each folder list at or below the top that is in force before the write counts as
 shown with its list's path; a walk below the top that fails or runs past ten seconds counts as
 a removal too. A top with no folder list at or below it takes its first list unasked, and a
 top's list that exists adds lines unasked as before. Any other draft (one that drops or edits a
-pattern, or brings a list past the cap under it) is written only on a code typed at a
-terminal: the preview names each pattern removed and says the write will ask; the write prints
+pattern, or brings a list past the cap, as it stands or as `HEAD` holds it, under it) is written
+only on a code typed at a terminal: the preview names each pattern removed and says the write
+will ask (for a list past the cap, the `asks:` line names the cap and the list's size); a draft
+past the cap is refused over any list; the write prints
 the patterns and a fresh six-character code on `/dev/tty` alone, never on stdout or stderr,
 reads one answer there, and writes only where it is that code, after reading the file and the
 draft again and finding the hash unchanged ("preview again" otherwise). A pattern shown there
 or in a refusal has each character of Unicode categories Cc and Cf (the C0 and C1 controls,
 the bidirectional and zero-width marks) and U+2028 and U+2029 escaped (`\x1b`, `\x9b`,
 `\u202e`), so an old line cannot hide another; other letters are printed as they are.
-With no terminal it refuses and names each pattern removed. Inside a Claude Code session
-(`CLAUDECODE` or `CLAUDE_CODE_SESSION_ID` in the environment, or an ancestor process named
-`claude` in any case) it refuses
-before any prompt: run the line in a terminal of your own. No flag, option or variable stands
-in for the code.
+With no terminal it refuses and names each pattern removed. Three checks come before any code
+is made (eg5): inside an agent's session (a variable `CLAUDE_*` but `CLAUDE_CONFIG_DIR`,
+`ANTIGRAVITY_*`, `GEMINI_*`, `AUGMENT_*`, `AGENTIK_DRIVER`, `AGENTIK_ROLE` or `CLAUDECODE` in
+the environment, or an
+ancestor process named `claude`, `agy`, `antigravity` or `auggie` in any case) it refuses
+before the terminal is opened; where a live `claude`, `agy`, `antigravity` or `auggie` process
+is attached to the terminal's device it refuses (named by its executable, by its first word,
+and, for an interpreter, by the script it runs, as in `node .../agy`, read behind the
+interpreter's own options and their values, as in `node -r <file> .../agy`; one whose executable
+cannot be read refuses too); and where the device is not shown to be a person's terminal
+session it refuses: run the line in a terminal of your own. The device is a person's where a
+live `utmpx` login entry of the user on it has a process that sits on that device and whose
+parent is an accepted parent, or where its session leader's parent is one (eg5 R11 D1, R12,
+R13, R21). Each process is named by
+its executable's path as the kernel gives it (`proc_pidpath` on macOS, `/proc/<pid>/exe` on
+Linux), never by its `argv[0]`, which whoever starts it sets; where the platform gives no path
+(a permission error, a process that has ended) the check refuses. The accepted parents:
+
+- a terminal application's own executable at its fixed path: Terminal
+  (`/System/Applications/Utilities/Terminal.app`), iTerm2, Ghostty and WezTerm under
+  `/Applications` and no other on macOS (eg5 R23), and on Linux `gnome-terminal-server`,
+  `konsole`, `xterm`, `urxvt`, `foot`, `tilix`, `xfce4-terminal`, `alacritty`, `kitty`,
+  `wezterm-gui` and `ghostty` under `/usr`;
+- iTerm2's server (`~/Library/Application Support/iTerm2/iTermServer-<version>`), only where
+  its own parent is accepted, since any process of the user can write a file there;
+- `/usr/bin/login`, only where its own parent is accepted, since it is setuid and any process
+  can start it (`login -pf` in a pseudo-terminal an agent holds);
+- `/usr/sbin/sshd` or `sshd-session` (`/usr/libexec`, `/usr/lib/openssh`, `/usr/lib/ssh`), only where its own
+  parent is accepted or it is the system's listener: run by root under process 1.
+
+Process 1 is never accepted, and neither is `python`, `node`, `script`, an agent, `tmux`,
+`screen` or an editor's terminal panel, so `gates write` does not ask inside a multiplexer: run
+it in a window of the terminal application itself, or over `ssh`. On Linux, where a root
+process's executable cannot be read by the user, a session over `ssh` or under `login` is
+refused. What stays open after these checks, and is a criterion of Step 2's sandbox row (eg5
+R12): `ssh localhost` with the user's own key, which passes through the system's listener; a
+terminal application an agent scripts or launches (AppleScript, `open -a`), whose window then
+shows the code to the agent; and a bundle an agent writes at a terminal application's path
+under `/Applications` where that application is not installed. Any other `CLAUDE_*`
+variable of your own shell, one a later release adds included, refuses too; `CLAUDE_CONFIG_DIR`
+alone says nothing about who runs the line and passes (eg5 R8). No flag, option or
+variable stands in for the code. A gated file that is no list (`CLAUDE.md`, `DECISIONS.md`,
+`SPEC.md`, a script a list names) is written the same way, only on the code: the preview's
+`asks:` line says so, and the hash alone writes nothing (eg5 R7).
+
+The gate reads a top's patterns as the union of its list on disk and the list
+`refs/heads/main:.claude/edit-gates` holds, read from the repository's common directory's object
+store with no process spawned, so replacing a worktree's list on disk (`git reset --hard`, a
+`cp` onto it) drops no pattern of `main`; main's copy past the cap, or one that cannot be read,
+gates every file under the top. A git line that overwrites a gated path is refused: a path
+`git checkout` or `git restore` names is judged as a write, and `git reset --hard` (`--merge`,
+`--keep`), `git checkout -f`, `git switch -f`, `git stash` (but `list`, `show`, `drop`, `clear`,
+`create`, `store`), `git revert`, and a folder, `.`, glob or magic pathspec are refused where a
+list in force gates, or may gate, a file under the folder git writes. Each named verb's flags
+are read as git reads them: bundled (`-qf`), with an operand attached (`-bnew`), and a long
+flag's unique prefix (`--har`, `--forc`, `--worktre`); an alias the line's own `-c alias.<name>=`
+defines is expanded and judged. Where the reader cannot decide that the line writes no gated
+path (an option of a named verb it does not know, an ambiguous prefix, a `--config-env` or `!`
+alias, one the loose reading cannot split) it refuses (eg5 R12 F4). An alias from a
+configuration file or from `GIT_CONFIG_*` variables is not read: an open class, as is a verb
+in a variable. These refusals stand as
+built until Step 2's sandbox replaces the hook (eg5 R11 D3); the verbs `git merge`, `pull`,
+`rebase`, `cherry-pick`, `am`, `apply` and `read-tree -u`, and `main` moved by `git branch -f`
+or `update-ref`, are not covered: an open class, refused by no rule here.
 
 It has no knob: no profile key, session setting or variable opens a path. It fails open, but
 for a list past the cap, a line past the brace bound and a target holding a brace form it
@@ -1215,7 +1283,13 @@ agentik session gate show <id>                    # one entry as JSON, its envir
   entries compare by its parent's nearest existing part's device and inode plus
   the rest of its path, in one case on a case-insensitive volume. A
   younger entry of another key with no lock may run first. `--wall SECONDS` cuts the command
-  (default `gate.wall`, 5400). `--wait` waits after queueing.
+  (default `gate.wall`, 5400). A `--check` job queued without `--wall` gets a
+  computed limit: `gate.check_wall_factor` (2) times the median of the last
+  greens of its repo's `--check` jobs (three to five), times 1 plus the load per
+  core when it is queued, between `gate.check_wall_floor` (5400, never set
+  lower) and `gate.check_wall_ceiling` (14400), and never below `gate.wall`; with
+  fewer than three greens, `gate.wall` but at least 5400. `--wall` given by hand
+  sets any limit. `--wait` waits after queueing.
 - The ceiling. With nothing running, the oldest free entry starts whatever the
   load. With one or more running, another starts only when all three hold:
   fewer than `gate.max_running` run (3); the 1-minute load average is under

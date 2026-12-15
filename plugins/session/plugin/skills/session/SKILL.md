@@ -193,7 +193,8 @@ draft that only adds is written on the preview's hash; one that drops or edits a
 file or of `HEAD`'s copy in any checkout it is in, or a top's first list that takes a folder
 list below it out of force, is written only on a code shown on
 `/dev/tty` and typed back there by the owner, in a terminal of their own: inside a session it
-is refused, and no flag or variable stands in.
+is refused, and no flag or variable stands in. The preview's last line, whole, is the verdict:
+`asks: nothing; the draft only adds to the list` alone means the hash writes it.
 
 ## The charter
 

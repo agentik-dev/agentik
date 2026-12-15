@@ -141,7 +141,7 @@ SWEEP_PASS_A = [
     'git commit -m "fix -a flag"', "git commit -ma", 'git commit -m "git add -A"',
     "git commit -m \"$(cat <<'EOF'\ngit add -A and -a\nEOF\n)\"", "echo 'git add -A'",
     "cat > notes.md <<'EOF'\ngit add -A\nEOF", 'grep -rn "git add -A" .', "git log --all",
-    "git diff -u", "git status -u", "git stash -u", "git -C H/open add -A",
+    "git diff -u", "git status -u", "git stash show -u", "git -C H/open add -A",
     "git -C /g8-no-such-folder add -A", "cd H/open && git add -A", "(cd H/open && git add -A)",
     'T=H/open; git -C "$T" add -A',
 ]
@@ -195,6 +195,14 @@ def test_1_the_sweep_refused_by_the_strict_reading(box):
             _refused(box, line, cwd)
     for cwd in (box.w, box.l):
         _refused(box, "git add -A", cwd)
+
+
+def test_2_a_stash_in_a_checkout_a_list_covers_is_the_edit_gates_not_the_sweeps(box):
+    """eg5 R6: `git stash -u` is no sweep, and it overwrites the gated files under its folder,
+    so the edit gate refuses it where a list is in force; a stash read passes as before."""
+    d, reason = _decision(_run(box, "git stash -u", box.a))
+    assert d == "deny" and "edit gate" in reason and "the strict reading" not in reason, reason
+    _passed(box, "git stash list", box.a)
 
 
 def _last_why(b, line, cwd):
