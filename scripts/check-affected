@@ -112,9 +112,13 @@ def affected(root, base):
 # A need with a slash but no leading one is under the component's folder; a leading slash is an
 # absolute path; a bare name is a command on PATH. `when`, if set, is a path under the component
 # whose presence (or CI set) makes the need hold, as the Makefile's own condition does. Apart from
-# these, a component with a .python-version needs the pyenv version it names (its first line, else
-# its second, as pyenv takes them) wherever pyenv has a versions folder, since the Makefiles fall
-# back to python3 on PATH only where pyenv is absent. A component not listed needs nothing here.
+# these, a component in RESOLVES (below) needs the interpreter its Makefile's expression resolves
+# to run. Those expressions fall back to python3 on PATH whenever `pyenv which` or `pyenv prefix`
+# resolves nothing, so a .python-version's pin absent from pyenv's versions (its first line, else
+# its second, as pyenv takes them) is a fault only where the expression resolves nothing that
+# runs, and is then named as the fix; for a component not in RESOLVES the pin is a fault wherever
+# pyenv has a versions folder. Respeak's Makefile skips its `claude` step without one, so it needs
+# none. A component not listed needs nothing here.
 VENV_FIX = "make -C %s venv venv-floor (links the main checkout's virtualenvs into a worktree)"
 NEEDS = {
     "commons": (("/usr/bin/python3", None, None), ("python3", None, None)),
@@ -129,7 +133,7 @@ NEEDS = {
     "consult": (("/usr/bin/python3", None, None), ("claude", None, None)),
     "observer": (("python3", None, None), ("claude", None, None)),
     "harness": (("/usr/bin/python3", None, None),),
-    "respeak": (("claude", None, None),),
+    "respeak": (),
     "site": (("node", "node_modules", "make -C %s npm, or remove node_modules"),),
 }
 
@@ -175,16 +179,15 @@ def preflight(root, rows, path=None, pyenv=None, environ=None):
             if not os.access(full, os.X_OK):
                 faults.append("preflight: %s needs %s, missing or not executable; fix: %s"
                               % (name, full, fix or "install it"))
+        fault = _resolved(name, folder, prefix, path, environ, pyenv)
+        if fault:
+            faults.append(fault)
         pins = _pins(folder)
-        if pins and os.path.isdir(versions) and not any(
+        if (fault or name not in RESOLVES) and pins and os.path.isdir(versions) and not any(
                 os.access(os.path.join(versions, v, "bin", "python3"), os.X_OK) for v in pins):
             faults.append("preflight: %s needs the pyenv version %s (%s), absent from %s; fix: "
                           "make -C %s venv, or pyenv install it" % (
                               name, pins[0], ".python-version", versions, prefix))
-    for name, prefix in rows:
-        fault = _resolved(name, Path(root) / prefix, prefix, path, environ, pyenv)
-        if fault:
-            faults.append(fault)
     return faults
 
 

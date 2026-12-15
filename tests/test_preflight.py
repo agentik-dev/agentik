@@ -146,15 +146,18 @@ class FunctionTest(Base):
         self.assertIn("go", faults[0])
         self.assertIn("PATH", faults[0])
 
-    def test_a_pyenv_pin_absent_from_the_versions_is_a_fault_where_pyenv_has_versions(self):
+    def test_a_pyenv_pin_absent_from_the_versions_is_a_fault_where_nothing_resolved_runs(self):
+        """R6: the pin is named as the fix where the Makefile's expression resolves nothing."""
         d = self.root / "plugins/decisions"
         d.mkdir(parents=True)
         (d / ".python-version").write_text("agentik-decisions\nold-decisions\n")
         (self.pyenv / "versions/3.12.7/bin").mkdir(parents=True)
+        (self.bin / "python3").unlink()
         faults = self.faults("decisions")
-        self.assertEqual(len(faults), 1, faults)
-        self.assertIn("agentik-decisions", faults[0])
-        self.assertIn("pyenv", faults[0])
+        self.assertEqual(len(faults), 2, faults)
+        self.assertIn("preflight: decisions resolves no python3", faults[0])
+        self.assertIn("agentik-decisions", faults[1])
+        self.assertIn("pyenv", faults[1])
 
     def test_the_pin_second_line_is_taken_as_pyenv_takes_it(self):
         d = self.root / "plugins/decisions"
@@ -162,6 +165,33 @@ class FunctionTest(Base):
         (d / ".python-version").write_text("agentik-decisions\nold-decisions\n")
         _exe(self.pyenv / "versions/old-decisions/bin/python3")
         self.assertEqual(self.faults("decisions"), [])
+        (self.bin / "python3").unlink()   # R6: nothing resolved runs, and the pin is no fault
+        faults = self.faults("decisions")
+        self.assertEqual(len(faults), 1, faults)
+        self.assertIn("preflight: decisions resolves no python3", faults[0])
+
+    # R6: the review's probes 06 and 07; the preflight refuses no check main runs
+
+    def test_respeak_needs_no_claude_since_its_makefile_skips_that_step(self):
+        """Probe 07: respeak's validate prints `skipped` without claude on PATH."""
+        self.assertNotIn("claude", [n for n, _when, _fix in SCRIPT.NEEDS["respeak"]])
+        self.folders("respeak")
+        (self.bin / "claude").unlink()
+        self.assertEqual(self.faults("respeak"), [])
+
+    def test_a_pin_absent_from_pyenv_is_no_fault_where_the_makefile_falls_back_to_a_running_one(
+            self):
+        """Probe 06: pyenv has versions but not the pin, and `pyenv which` or `pyenv prefix`
+        fails; each Makefile falls back to python3 on PATH, which runs."""
+        names = ("site", "spec", "respeak")
+        self.folders(*names)
+        _exe(self.bin / "pyenv", "exit 1")
+        (self.pyenv / "versions/3.11.9/bin").mkdir(parents=True)
+        (self.root / "docs/.python-version").write_text("agentik-site\n")
+        (self.root / "plugins/spec/.python-version").write_text("3.12.7\n")
+        (self.root / "plugins/respeak/.python-version").write_text("agentik-respeak\nold-respeak\n")
+        for name in names:
+            self.assertEqual(self.faults(name), [], name)
 
     def test_no_pyenv_versions_folder_skips_the_pin_as_the_makefile_falls_back(self):
         d = self.root / "plugins/decisions"
