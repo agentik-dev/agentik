@@ -104,10 +104,24 @@ def lw(tmp_path, monkeypatch):
     return b
 
 
-def _lane(b, target, draft, expect=None, env=None, ancestors=lambda: [], tty=_no_tty):
+def fake_host(dev="ttys009", procs=None, utmp=(), sid=100, user="tester"):
+    """eg5 R1: the terminal's checks (2) and (3), faked: the device `term` resolves to, the
+    process table `(pid, ppid, tty, command)`, the live `USER_PROCESS` entries `(user, line)`,
+    the session id and the user's name. By default a person's terminal: a session leader
+    `login` whose parent is a terminal application, no agent on the device."""
+    table = procs if procs is not None else [
+        (50, 1, "??", "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"),
+        (100, 50, dev, "login"), (101, 100, dev, "-zsh")]
+    return {"device": lambda term: dev, "procs": lambda: list(table),
+            "utmp": lambda: list(utmp), "sid": lambda: sid, "user": lambda: user}
+
+
+def _lane(b, target, draft, expect=None, env=None, ancestors=lambda: [], tty=_no_tty,
+          host=None):
     out, err = io.StringIO(), io.StringIO()
     rc = ig.gates_write(str(target), str(draft), expect, b.env if env is None else env,
-                        str(b.tmp), out, err, ancestors=ancestors, tty=tty)
+                        str(b.tmp), out, err, ancestors=ancestors, tty=tty,
+                        host=fake_host() if host is None else host)
     return rc, out.getvalue(), err.getvalue()
 
 
@@ -301,13 +315,15 @@ def test_r2_no_variable_stands_in(lw, var):
     assert rc == 1 and "nothing written" in err and lw.clist.read_bytes() == before
 
 
-def test_r2_a_target_that_is_no_list_writes_as_before(lw):
+def test_r2_a_target_that_is_no_list_now_asks(lw):
+    """eg5 R7 replaces eg2's rule here: a gated file that is no list is written only on the
+    code typed at the owner's terminal, never on the hash alone."""
     t = lw.repo / "CLAUDE.md"
     t.write_text("one\ntwo\n")
     rc, pre, err = _try(lw, t, "one\n", tty=_no_ask, ancestors=lambda: ["claude"])
-    assert rc == 0, err
-    assert "asks:" not in pre[1] and "removes:" not in pre[1]
-    assert t.read_text() == "one\n"
+    assert rc == 1 and "terminal of your own" in err, err
+    assert "removes:" not in pre[1] and "\nasks: the file is gated" in pre[1]
+    assert t.read_text() == "one\ntwo\n"
 
 
 # ---- R2 with R5: the code at a terminal ------------------------------------------------------
@@ -366,6 +382,9 @@ except OSError:
 os.close(fd)
 from claude_session import gatesconfirm, instructionguard
 gatesconfirm.ancestor_names = lambda: a["ancestors"]
+line = a["pty"][len("/dev/"):]                       # eg5 R1: the device resolved for real;
+gatesconfirm.HOST["procs"] = lambda: [(os.getpid(), os.getppid(), line, "python")]
+gatesconfirm.HOST["utmp"] = lambda: [(gatesconfirm.HOST["user"](), line)]   # the table faked
 sys.exit(instructionguard.gates_write(a["file"], a["draft"], a["expect"], a["env"], a["cwd"],
                                       sys.stdout, sys.stderr))
 """

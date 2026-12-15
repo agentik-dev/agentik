@@ -275,19 +275,39 @@ each folder list at or below the top that is in force before the write counts as
 shown with its list's path; a walk below the top that fails or runs past ten seconds counts as
 a removal too. A top with no folder list at or below it takes its first list unasked, and a
 top's list that exists adds lines unasked as before. Any other draft (one that drops or edits a
-pattern, or brings a list past the cap under it) is written only on a code typed at a
-terminal: the preview names each pattern removed and says the write will ask; the write prints
+pattern, or brings a list past the cap, as it stands or as `HEAD` holds it, under it) is written
+only on a code typed at a terminal: the preview names each pattern removed and says the write
+will ask (for a list past the cap, the `asks:` line names the cap and the list's size); a draft
+past the cap is refused over any list; the write prints
 the patterns and a fresh six-character code on `/dev/tty` alone, never on stdout or stderr,
 reads one answer there, and writes only where it is that code, after reading the file and the
 draft again and finding the hash unchanged ("preview again" otherwise). A pattern shown there
 or in a refusal has each character of Unicode categories Cc and Cf (the C0 and C1 controls,
 the bidirectional and zero-width marks) and U+2028 and U+2029 escaped (`\x1b`, `\x9b`,
 `\u202e`), so an old line cannot hide another; other letters are printed as they are.
-With no terminal it refuses and names each pattern removed. Inside a Claude Code session
-(`CLAUDECODE` or `CLAUDE_CODE_SESSION_ID` in the environment, or an ancestor process named
-`claude` in any case) it refuses
-before any prompt: run the line in a terminal of your own. No flag, option or variable stands
-in for the code.
+With no terminal it refuses and names each pattern removed. Three checks come before any code
+is made (eg5): inside an agent's session (a variable `CLAUDE_*`, `ANTIGRAVITY_*`, `GEMINI_*`,
+`AUGMENT_*`, `AGENTIK_DRIVER`, `AGENTIK_ROLE` or `CLAUDECODE` in the environment, or an
+ancestor process named `claude`, `agy`, `antigravity` or `auggie` in any case) it refuses
+before the terminal is opened; where a live `claude`, `agy`, `antigravity` or `auggie` process
+is attached to the terminal's device it refuses; and where the device is not shown to be a
+person's terminal session (a live `utmpx` login entry of the user on it, or a session leader
+whose parent is `login`, `sshd`, `tmux` or a terminal application, never `python`, `node`,
+`script` or an agent) it refuses: run the line in a terminal of your own. A `CLAUDE_*`
+variable of your own shell, `CLAUDE_CONFIG_DIR` among them, refuses too. No flag, option or
+variable stands in for the code. A gated file that is no list (`CLAUDE.md`, `DECISIONS.md`,
+`SPEC.md`, a script a list names) is written the same way, only on the code: the preview's
+`asks:` line says so, and the hash alone writes nothing (eg5 R7).
+
+The gate reads a top's patterns as the union of its list on disk and the list
+`refs/heads/main:.claude/edit-gates` holds, read from the repository's common directory's object
+store with no process spawned, so replacing a worktree's list on disk (`git reset --hard`, a
+`cp` onto it) drops no pattern of `main`; main's copy past the cap, or one that cannot be read,
+gates every file under the top. A git line that overwrites a gated path is refused: a path
+`git checkout` or `git restore` names is judged as a write, and `git reset --hard` (`--merge`,
+`--keep`), `git checkout -f`, `git switch -f`, `git stash` (but `list`, `show`, `drop`, `clear`,
+`create`, `store`), `git revert`, and a folder, `.`, glob or magic pathspec are refused where a
+list in force gates, or may gate, a file under the folder git writes.
 
 It has no knob: no profile key, session setting or variable opens a path. It fails open, but
 for a list past the cap, a line past the brace bound and a target holding a brace form it

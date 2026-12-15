@@ -528,6 +528,104 @@ def _git_paths(args: list):
     return chdirs, []
 
 
+GIT_WRITE, GIT_TREE, GIT_ALL = "git-write", "git-tree", "git-all"   # eg5 R6: the gate's kinds
+GIT_KINDS = frozenset({GIT_WRITE, GIT_TREE, GIT_ALL})
+_CHECKOUT_TAKES = frozenset({"-b", "-B", "--orphan", "--pathspec-from-file"})
+_RESTORE_TAKES = frozenset({"-s", "--source", "--pathspec-from-file"})
+_FORCED = frozenset({"-f", "--force", "--discard-changes", "-m", "--merge"})
+_STASH_READS = frozenset({"list", "show", "drop", "clear", "create", "store"})
+_HARD = frozenset({"--hard", "--merge", "--keep"})
+
+
+def _pathspec(p: str) -> str:
+    """eg5 R6: a pathspec's kind: `sub` for one naming a folder's whole tree or matching by a
+    glob (`.`, a trailing `/`, `*`, `?`, `[`), `all` for a magic one (`:/`, `:(top)`), else
+    `path`, one path the gate judges as a write (a folder by that name is judged as `sub`)."""
+    if p.startswith(":"):
+        return "all"
+    if p in (".", "./") or p.endswith("/") or any(c in p for c in "*?["):
+        return "sub"
+    return "path"
+
+
+def _operands(rest: list, takes: frozenset) -> tuple:
+    """(the flags, the plain words, the words after `--`) of a git subcommand's words; an option
+    of `takes` not attached with `=` takes the next word."""
+    flags, plain, after, i = [], [], [], 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            after = rest[i + 1:]
+            break
+        if a.startswith("-") and a != "-":
+            flags.append(a.split("=", 1)[0])
+            if a in takes and i + 1 < len(rest):          # `--source=X`, `-sX`: attached
+                i += 1
+        else:
+            plain.append(a)
+        i += 1
+    return flags, plain, after
+
+
+def git_overwrites(args: list) -> tuple:
+    """eg5 R6: (the `-C` words, the paths a `git checkout` or `git restore` writes, the
+    pathspecs that name a folder's tree or a glob, whether the line writes trees the line does
+    not name): `reset --hard`, `--merge`, `--keep`; `checkout` and `switch` with `-f`,
+    `--force`, `--discard-changes`, `-m` or `--merge`; `checkout` and `restore` of paths (a
+    `restore --staged` without `--worktree` writes none); `stash` but `list`, `show`, `drop`,
+    `clear`, `create`, `store`; `revert` but `--quit`; a `--pathspec-from-file` and a magic
+    pathspec."""
+    globs, sub, rest = git_words(args)
+    chdirs = [v for o, v in globs if o == "-C" and v is not None]
+    for o, v in globs:                    # `--work-tree`: git writes that tree, not the folder's
+        if o == "--work-tree" and v is not None:
+            chdirs.append(v)
+        elif o.startswith("--work-tree="):
+            chdirs.append(o.split("=", 1)[1])
+    paths: list = []
+    trees: list = []
+    whole = False
+    if sub == "reset":
+        whole = any(a in _HARD for a in rest)
+    elif sub == "switch":
+        whole = any(a in _FORCED for a in rest)
+    elif sub == "stash":
+        verb = rest[0] if rest and not rest[0].startswith("-") else "push"
+        whole = verb not in _STASH_READS
+    elif sub == "revert":
+        whole = not rest or any(a != "--quit" for a in rest)
+    elif sub in ("checkout", "restore"):
+        flags, plain, after = _operands(rest, _CHECKOUT_TAKES if sub == "checkout"
+                                        else _RESTORE_TAKES)
+        if "--pathspec-from-file" in flags:
+            whole = True
+        if sub == "restore":
+            if ({"-S", "--staged"} & set(flags)) and not ({"-W", "--worktree"} & set(flags)):
+                return chdirs, [], [], False
+            specs = plain + after
+        elif after:
+            specs = after                      # `checkout [<tree-ish>] -- <paths>`
+        elif {"-b", "-B", "--orphan"} & set(flags):
+            specs = []                         # a new branch: its start point is no path
+            whole = whole or bool(_FORCED & set(flags)) and bool(plain)
+        else:
+            specs = plain[1:] if len(plain) > 1 else plain   # one word: a branch or a path
+            whole = whole or bool(_FORCED & set(flags))
+            if not plain and ({"-p", "--patch"} & set(flags)):
+                whole = True
+        if sub == "restore" and not specs and ({"-p", "--patch"} & set(flags)):
+            whole = True
+        for p in specs:
+            kind = _pathspec(p)
+            if kind == "all":
+                whole = True
+            elif kind == "sub":
+                trees.append(p if p in (".", "./") or p.endswith("/") else ".")
+            else:
+                paths.append(p)
+    return chdirs, paths, trees, whole
+
+
 _MAKES = {"touch": frozenset({"-r", "-t", "-d", "--reference", "--date"}),
           "mkdir": frozenset({"-m", "--mode"})}   # eg1 R9: what they make, each a `create`
 _INIT_TAKES = frozenset({"-b", "--initial-branch", "--separate-git-dir", "--template",
@@ -684,7 +782,7 @@ def bash_targets(command: str, cwd, env, depth: int = 0, bash3: bool = False,
     Where bash 3.2's reading, or the one that masks no pattern's `)` in backticks, masks the
     line otherwise, its targets follow (g5 r2, r3)."""
     return [(k, p) for k, p, _, _ in _strict(command, cwd, env, depth, bash3, ticks, set())
-            if k != "create"]             # eg1 R9: a `create` is the edit gate's alone
+            if k != "create" and k not in GIT_KINDS]   # eg1 R9, eg5 R6: the edit gate's alone
 
 
 class _Bound(Exception):
@@ -853,6 +951,16 @@ def _judge(name, args, plain, here, mine, env, depth, stood, add, found, paid,
             add("remove", p, at)
         for g in git_makes(args, _git_dir_set(pre))[1]:   # eg1 R9, R11: the `.git` entry
             add("create", g, at)
+        wdirs, writes, trees, whole = git_overwrites(args)   # eg5 R6: what the verb overwrites
+        wat = here
+        for d in wdirs:                   # its `-C` words, then a `--work-tree`
+            wat = _resolve(d, wat, env) if wat else None
+        for p in writes:
+            add(GIT_WRITE, p, wat)
+        for p in trees:
+            add(GIT_TREE, p, wat)
+        if whole:
+            add(GIT_ALL, ".", wat)
     elif _PY.match(name):
         codes = list(mine)
         if "-c" in args and args.index("-c") + 1 < len(args):
@@ -1798,8 +1906,15 @@ def _loose_read(text: str, seps: list) -> list:
         elif name == "git":
             chdirs, paths = _git_paths(args)
             made = [("create", g) for g in git_makes(args, _git_dir_set(sets))[1]]
+            wdirs, writes, trees, whole = git_overwrites(args)    # eg5 R6
+            over = [(GIT_WRITE, p) for p in writes] + [(GIT_TREE, p) for p in trees]
+            over += [(GIT_ALL, ".")] if whole else []
             for kind, p in [("remove", p) for p in paths] + made:
                 for d in reversed(chdirs):
+                    p = os.path.join(d, p)
+                found.append((kind, p, moves))
+            for kind, p in over:          # its `-C` words, then a `--work-tree`
+                for d in reversed(wdirs):
                     p = os.path.join(d, p)
                 found.append((kind, p, moves))
         if moves is None and seen:

@@ -68,6 +68,16 @@ command neither knows writes (`dd`, `truncate`, a script, a name in a variable; 
 listed folder's `.git` entry made by a script file, `python -c`, `rsync` or `tar`), and a
 `cd` the strict reading wrongly follows on a plain line (`false && cd /tmp; ...`).
 
+eg5 R6: a top's patterns are the union of its list on disk and the list
+`refs/heads/main:.claude/edit-gates` holds, read from the common directory's object store with
+no process spawned (`mainlist`, `main_lines`), so replacing a worktree's list on disk drops no
+pattern of `main`; main's copy past the cap or unread gates every file under the top. A git
+line that overwrites a gated path is refused: a path `git checkout` or `git restore` names is
+judged as a write, and a tree it overwrites unnamed (`reset --hard`, `--merge`, `--keep`;
+`checkout -f`, `switch -f`; `stash` but its reading verbs; `revert`; a folder, `.`, glob or
+magic pathspec) is refused where a list in force gates, or may gate, a file under it
+(`_git_guarded`, GITVERB).
+
 R4: an exception lets the call through with one `open` line in the session's `guard.jsonl`;
 each refusal is a line there too, naming a helper by the payload's `agent_id`. A list past the
 cap is no exception: it fails closed (eg1 R4).
@@ -99,8 +109,8 @@ from pathlib import Path
 
 from . import resolver
 
-from .shellreader import (BRACE_BOUND, BRACE_MARK, _Bound, _Braces, _home, _loose, _resolve,
-                          _strict, _tilde, into)
+from .shellreader import (BRACE_BOUND, BRACE_MARK, GIT_ALL, GIT_KINDS, GIT_WRITE, _Bound,
+                          _Braces, _home, _loose, _resolve, _strict, _tilde, into)
 TOOLS = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path",
          "NotebookEdit": "notebook_path", "Bash": "command"}
 SKILL = "decision" "s:instruct"           # spelled in two pieces for the hygiene scan
@@ -122,6 +132,12 @@ FORM = "a brace form"                     # eg1 R13: a target holding a form it 
 FORM_REASON = ("agentik-session: a target of this Bash line holds a brace form the edit gate "
                "cannot expand, and the list `{path}` is in force here, so the line is refused "
                "unread. Spell the target out.")
+GITVERB = "a git verb's trees"            # eg5 R6: a git line that overwrites what it names not
+GIT_REASON = ("agentik-session: this Bash line runs a git verb that overwrites files it does not "
+              "name (`git reset --hard`, `git checkout` or `git restore` of a folder or a glob, "
+              "`git checkout -f`, `git switch -f`, `git stash`, `git revert`), and the list "
+              "`{path}` gates files there, so the edit gate refuses it in every permission mode. "
+              "Name the ungated files the line restores, or have the owner run it.")
 PLACE_REASON = ("agentik-session: `{path}` would create the `.git` entry `{git}` in a folder that "
                 "holds the list `{list}` and no `.git` entry. That entry would make the folder a "
                 "checkout's top and take the folder lists below it out of force, so the edit "
@@ -136,6 +152,8 @@ OVER = ("_over",)                         # eg1 R4: the cache's {a list past the
 OVER_NOTE = (" The list `{list}` is {size} B, past the lists' cap of {cap} B, so it gates every "
              "file under `{under}` until `agentik session gates write` brings it to the cap or "
              "under.")
+UNREAD_NOTE = (" The list `{list}` cannot be read ({why}), so it gates every file under "
+               "`{under}`.")              # eg5 R6: the union fails closed
 _PC_CASE_SENSITIVE = 11                   # darwin's pathconf name; Python's table lacks it
 _SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
 _GLOB = frozenset("*?[")
@@ -202,6 +220,31 @@ def _rel_lines(lf: str, cache: dict) -> list:
 def repo_lines(top: str, cache: dict) -> list:
     """The repo list's lines that can match: relative, no `~` start, no `..` part."""
     return _rel_lines(os.path.join(top, ".claude", LIST), cache)
+
+
+MAIN_LABEL = "{list} as refs/heads/main holds it"   # no `/` after the list: `under` stays the top
+
+
+def main_lines(top: str, cache: dict) -> tuple:
+    """eg5 R6: (the lines of `refs/heads/main:.claude/edit-gates` of the repository at `top`
+    that can match, read from its common directory's object store with no process spawned;
+    None, or `(that list's label, its size)` where it is past LIST_CAP, or `(label, why)`
+    where it cannot be read, either of which gates every file under the top, as a list past
+    the cap does). A top with no `.git` entry, no `main` or no list in `main` gives ([], None)."""
+    key = ("_main", top)
+    if key not in cache:
+        from . import mainlist
+        raw, why = mainlist.main_list(top)
+        label = MAIN_LABEL.format(list=os.path.join(top, ".claude", LIST))
+        if why is not None:
+            cache[key] = ([], (label, why))
+        elif raw is None:
+            cache[key] = ([], None)
+        elif len(raw) > LIST_CAP:
+            cache[key] = ([], (label, len(raw)))
+        else:
+            cache[key] = ([r for r in map(_relative, _lines_of(raw)) if r is not None], None)
+    return cache[key]
 
 
 def _user_raw(env, cache: dict) -> list:
@@ -478,12 +521,15 @@ def _gated_form(p: str, env, cache: dict, fold: bool, over: bool = True):
         rel = p[len(top):].lstrip("/")
         if _match(rel, REPO_LIST, fold):
             return True
-        lines, lf = repo_lines(top, cache), os.path.join(top, ".claude", LIST)
+        lf = os.path.join(top, ".claude", LIST)
         size = past_cap(lf, cache)
-        if size is not None:
-            if over:
-                return lf, size
-        elif any(_match(rel, pat, fold) for pat in lines):
+        mlines, mover = main_lines(top, cache)        # eg5 R6: the union with main's list
+        if over and size is not None:
+            return lf, size
+        if over and mover is not None:
+            return mover
+        lines = ([] if size is not None else repo_lines(top, cache)) + mlines
+        if any(_match(rel, pat, fold) for pat in lines):
             return True
     if _folder_list_at(p, env, fold) is not None:
         return True
@@ -570,6 +616,8 @@ def _over_note(path: str, env) -> str:
     lf, size = got
     ud = os.path.join(user_dir(env), LIST)
     under = _home(env) if lf == ud else os.path.dirname(os.path.dirname(lf))
+    if isinstance(size, str):             # eg5 R6: main's list, which cannot be read
+        return UNREAD_NOTE.format(list=lf, why=size, under=under)
     return OVER_NOTE.format(list=lf, size=size, cap=LIST_CAP, under=under)
 
 
@@ -660,8 +708,8 @@ def _loose_gated(command: str, cwd, env, cache: dict, found: list, stood: set):
         at.append(owns[len(moves)] if moves is not None else cwd)
     spent = _spent(loose, at, found, cwd, env)
     for kind, path, word, f in found:
-        if kind in ("write", "remove", "create") and path is not None and word \
-                and len(word.split()) < 2:
+        if (kind in ("write", "remove", "create") or kind in GIT_KINDS) and path is not None \
+                and word and len(word.split()) < 2:
             k = (kind, path, _where(word, f))
             judged[k] = judged.get(k, 0) + 1
     left, joins = [], []
@@ -695,6 +743,11 @@ def _loose_gated(command: str, cwd, env, cache: dict, found: list, stood: set):
             if p is None or (kind, p) in tried:
                 continue
             tried.add((kind, p))
+            if kind in GIT_KINDS:         # eg5 R6: what a git verb overwrites
+                got = _git_judged(kind, p, env, cache)
+                if got is not None:
+                    return got[0] if got[1] is None else got
+                continue
             if kind in ("write", "create") and _places_git(p, cache):    # eg1 R9
                 return p
             if kind in ("write", "create") and gated(p, env, cache):     # eg1 R10
@@ -778,6 +831,71 @@ def _brace_form(cwd, env):
     return (lists[0], FORM) if lists else None
 
 
+def _may_hold(parts: list, pat: list, fold: bool) -> bool:
+    """eg5 R6: True where the pattern `pat` (its segments) may match a path strictly under the
+    folder whose segments are `parts`."""
+    for j, ps in enumerate(pat):
+        if ps == "**" or j == len(parts):
+            return True
+        a, b = (parts[j].casefold(), ps.casefold()) if fold else (parts[j], ps)
+        if not fnmatch.fnmatchcase(a, b):
+            return False
+    return False
+
+
+def _git_guarded(folder: str, env, cache: dict) -> str | None:
+    """eg5 R6: the first list in force that gates, or may gate, a file under `folder`, which a
+    git verb overwrites by trees: a top's list on disk or main's (`main_lines`), a folder's, the
+    user's; one past the cap or unread; or a list file under the folder itself. None where no
+    file under the folder can be gated."""
+    fold = _case_blind(folder)
+    for top in _tops(folder, env, cache, fold, itself=True):
+        lf = os.path.join(top, ".claude", LIST)
+        rel = folder[len(top):].strip("/")
+        parts = rel.split("/") if rel else []
+        mlines, mover = main_lines(top, cache)
+        if past_cap(lf, cache) is not None or (os.path.lexists(lf) and _under(lf, folder, fold)):
+            return lf
+        if mover is not None:
+            return mover[0]
+        if any(_may_hold(parts, pat.split("/"), fold) for pat in repo_lines(top, cache)):
+            return lf
+        if any(_may_hold(parts, pat.split("/"), fold) for pat in mlines):
+            return MAIN_LABEL.format(list=lf)
+    for d, lines, vp in folder_lists(folder, env, cache, fold, itself=True):
+        lf = os.path.join(d, ".claude", LIST)
+        rel = vp[len(d):].strip("/")
+        parts = rel.split("/") if rel else []
+        if past_cap(lf, cache) is not None or _under(lf, folder, fold):
+            return lf
+        if any(_may_hold(parts, pat.split("/"), fold) for pat in lines):
+            return lf
+    ulf = os.path.join(user_dir(env), LIST)
+    if past_cap(ulf, cache) is not None:
+        return ulf if _in_home(folder, _homes(env), fold) else None
+    parts = folder.strip("/").split("/")
+    if any(_may_hold(parts, pat.strip("/").split("/"), fold) for pat in user_lines(env, cache)):
+        return ulf
+    return None
+
+
+def _git_judged(kind: str, p: str, env, cache: dict):
+    """eg5 R6: (a gated path a git verb overwrites, None) for one named path, (the list, GITVERB)
+    for a tree it overwrites (a folder named, a glob, `.`, or the whole worktree of the
+    checkout at `p`), or None."""
+    if kind == GIT_WRITE:
+        if gated(p, env, cache):
+            return p, None
+        if not os.path.isdir(p):
+            return None
+    elif kind == GIT_ALL:
+        p = _top(p, itself=True, cache=cache)
+        if p is None:                     # no checkout: git writes nothing here
+            return None
+    lf = _git_guarded(p, env, cache)
+    return (lf, GITVERB) if lf is not None else None
+
+
 def _bash_gated(payload: dict, env):
     """(the first gated target of a Bash line, a list file for a removal; the reading that
     found it), or None when it has none the gate can read."""
@@ -817,6 +935,11 @@ def _bash_gated(payload: dict, env):
         if (kind, path) in seen:          # one answer a path: a long line costs no more
             continue
         seen.add((kind, path))
+        if kind in GIT_KINDS:             # eg5 R6: what a git verb overwrites
+            got = _git_judged(kind, path, env, cache)
+            if got is not None:
+                return got[0], got[1] or STRICT
+            continue
         if kind in ("write", "create") and _places_git(path, cache):     # eg1 R9
             return path, STRICT
         if kind in ("write", "create") and gated(path, env, cache):  # eg1 R10: a creation
@@ -835,6 +958,8 @@ def _bash_gated(payload: dict, env):
             loose = None
         else:
             return _brace_bound(payload, env, cwd)
+    if isinstance(loose, tuple):          # eg5 R6: a git verb's tree
+        return loose
     if loose is not None:
         return loose, LOOSE
     if wrote and (raised or split or unresolved):     # gc1 R1: not all read; held by the outcome
@@ -1314,7 +1439,7 @@ def check(payload: dict, env) -> dict:
                 return {}
             path, why = got
             reason = {LOOSE: LOOSE_REASON, BRACES: BRACE_REASON,
-                      FORM: FORM_REASON}.get(why, REASON)
+                      FORM: FORM_REASON, GITVERB: GIT_REASON}.get(why, REASON)
         else:
             path = _target(payload)
             if path is None:
@@ -1322,7 +1447,7 @@ def check(payload: dict, env) -> dict:
                 return {}
             if not _places_git(path, {}) and not gated(path, env):
                 return {}
-        placed = _places_git(path, {}) if why not in (BRACES, FORM) else None
+        placed = _places_git(path, {}) if why not in (BRACES, FORM, GITVERB) else None
         log(payload, env, "deny", path, why=why)
         text = (PLACE_REASON.format(path=path, git=placed[0], list=placed[1]) if placed
                 else reason.format(path=path) + _over_note(path, env))      # eg1 R9
@@ -1484,7 +1609,7 @@ def _read_target(real: str):
 
 
 def gates_write(file: str, draft: str, expect, env, cwd: str, out, err, ancestors=None,
-                tty=None) -> int:
+                tty=None, host=None) -> int:
     """Preview (no `expect`): the diff, the byte change and the hash, nothing written; for a
     list, each pattern the draft removes and whether the write asks. With `expect`: the draft
     written atomically, the file's mode kept, when nothing changed since. eg2: a list draft
@@ -1564,6 +1689,9 @@ def gates_write(file: str, draft: str, expect, env, cwd: str, out, err, ancestor
         out.write(f"hash: {h}\n")
         if gone is not None:
             out.writelines(gatesconfirm.preview_lines(*gone))
+        else:                             # eg5 R7: a gated file that is no list asks
+            from . import gatesconfirm
+            out.write(gatesconfirm.NO_LIST_ASKS)
         out.write(f"on the owner's yes: agentik session gates write {shlex.quote(t)} --from "
                   f"{shlex.quote(d)} --expect {h}\n")
         return 0
@@ -1571,8 +1699,16 @@ def gates_write(file: str, draft: str, expect, env, cwd: str, out, err, ancestor
         err.write(f"{say}the file or the draft changed since the preview (now {h}, expected "
                   f"{expect}); preview again; nothing written\n")
         return 1
-    if gone is not None and (gone[0] or gone[1] is not None):
-        if not gatesconfirm.confirm(t, gone[0], gone[1], env, err, say, ancestors, tty):
+    asks = gone is None or bool(gone[0]) or gone[1] is not None    # eg5 R7: a file no list asks
+    if asks:
+        from . import gatesconfirm
+        if gone is None:
+            head = (f"{say}the draft rewrites the gated file {gatesconfirm.visible(t)}, which is "
+                    f"no list ({was} -> {len(new)} B, hash {h})\n")
+            yes = gatesconfirm.confirm(t, [], None, env, err, say, ancestors, tty, host, head)
+        else:
+            yes = gatesconfirm.confirm(t, gone[0], gone[1], env, err, say, ancestors, tty, host)
+        if not yes:
             return 1
         try:                              # eg2 R5 (a): read both again after the answer
             old2 = _read_target(real)
@@ -1581,7 +1717,7 @@ def gates_write(file: str, draft: str, expect, env, cwd: str, out, err, ancestor
         except OSError:
             old2, new2 = b"", None
         if (new2 is None or lane_hash(old2, new2) != expect
-                or gatesconfirm.removed(t, old2, new2, env) != gone):
+                or (gone is not None and gatesconfirm.removed(t, old2, new2, env) != gone)):
             err.write(f"{say}the file or the draft changed while the code was asked; preview "
                       "again; nothing written\n")
             return 1

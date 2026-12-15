@@ -1,0 +1,267 @@
+"""Row eg5-expect-hosts R1 and R7, and row eg4-gates-cap R1 to R3, on `gates write`.
+
+R1, the owner's three checks before any confirmation code exists: (1) an agent's variable or an
+agent ancestor refuses at once; (2) a live agent process attached to the terminal's device
+refuses; (3) the device must belong to a person's terminal session (a live `USER_PROCESS` entry
+of the user on it, or a session leader whose parent is `login`, `sshd`, `tmux` or a terminal
+application). R7: the code is asked for every gated file that is no list and for every list
+write that removes or changes a pattern; an add-only list write takes the hash alone, even from
+an agent. eg4: a list past the cap counts as a pattern matching every file under its folder.
+The terminal, the process table, the `utmpx` entries and the parent chain are all faked."""
+from __future__ import annotations
+
+import pytest
+
+from claude_session import gatesconfirm, instructionguard as ig
+from test_eg2_gates_write import (CHECKOUT, CODE, FakeTty, _git, _lane, _no_ask, _no_tty, _try,
+                                  fake_host, lw)  # noqa: F401 - the fixture
+
+DEV = "ttys009"
+REMOVAL = "CLAUDE.md\n"                   # the checkout's list less `docs/**`
+
+
+def _no_code(tty, err, out=""):
+    assert not CODE.search(tty.said if isinstance(tty, FakeTty) else b""), "a code was shown"
+    assert "type the code" not in err and "type the code" not in out
+
+
+# ---- R1 (1): an agent's variable or ancestor, before the terminal is opened -------------------
+
+@pytest.mark.parametrize("var", ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR",
+                                 "CLAUDE_ANYTHING", "ANTIGRAVITY_SESSION", "GEMINI_CLI",
+                                 "AUGMENT_AGENT", "AGENTIK_DRIVER", "AGENTIK_ROLE"])
+def test_r1_1_an_agents_variable_refuses_before_the_terminal_opens(lw, var):
+    rc, pre, err = _try(lw, lw.clist, REMOVAL, env=dict(lw.env, **{var: "x"}), tty=_no_ask)
+    assert rc == 1 and var in err and "terminal of your own" in err, err
+    _no_code(None, err, pre[1])
+    assert lw.clist.read_text() == CHECKOUT
+
+
+@pytest.mark.parametrize("name", ["claude", "agy", "antigravity", "auggie", "Claude", "AGY"])
+def test_r1_1_an_agent_ancestor_refuses_before_the_terminal_opens(lw, name):
+    rc, _, err = _try(lw, lw.clist, REMOVAL, ancestors=lambda: ["zsh", name, "launchd"],
+                      tty=_no_ask)
+    assert rc == 1 and "terminal of your own" in err, err
+    assert lw.clist.read_text() == CHECKOUT
+
+
+def test_r1_1_a_variable_named_like_one_but_outside_the_families_passes(lw):
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, env=dict(lw.env, MYCLAUDE_X="1", AGENTIK_OTHER="1"),
+                      tty=tty)
+    assert rc == 0 and tty.asked == 1, err
+
+
+# ---- R1 (2): a live agent process attached to the device ----------------------------------------
+
+@pytest.mark.parametrize("cmd", ["/usr/local/bin/claude", "claude", "agy", "Antigravity",
+                                 "/opt/x/auggie"])
+def test_r1_2_an_agent_on_the_device_refuses_with_no_code(lw, cmd):
+    table = fake_host()["procs"]() + [(300, 1, DEV, cmd)]
+    tty = FakeTty()
+    rc, pre, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=fake_host(procs=table))
+    assert rc == 1 and "attached to" in err and DEV in err, err
+    _no_code(tty, err, pre[1])
+    assert lw.clist.read_text() == CHECKOUT
+
+
+def test_r1_2_an_agent_on_another_device_passes(lw):
+    table = fake_host()["procs"]() + [(300, 1, "ttys004", "claude")]
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=fake_host(procs=table))
+    assert rc == 0 and tty.asked == 1, err
+
+
+def test_r1_2_the_tty_alias_is_resolved_from_the_process_table(lw):
+    import os
+    table = fake_host()["procs"]() + [(os.getpid(), 101, DEV, "python3"), (300, 1, DEV, "claude")]
+    host = dict(fake_host(procs=table), device=lambda term: "tty")
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=host)
+    assert rc == 1 and "attached to" in err, err
+    _no_code(tty, err)
+
+
+def test_r1_2_a_device_that_cannot_be_named_refuses(lw):
+    host = dict(fake_host(), device=lambda term: None)
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=host)
+    assert rc == 1 and "cannot be named" in err, err
+    _no_code(tty, err)
+
+
+def test_r1_2_a_process_table_that_cannot_be_read_refuses(lw):
+    host = dict(fake_host(), procs=lambda: None)
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=host)
+    assert rc == 1 and "process table" in err, err
+    _no_code(tty, err)
+
+
+# ---- R1 (3): a person's terminal session -------------------------------------------------------
+
+def _leader(parent: str) -> list:
+    """A session leader (pid 200) on the device whose parent (150) is `parent`."""
+    return [(150, 1, "??", parent), (200, 150, DEV, "-zsh"), (201, 200, DEV, "agentik")]
+
+
+@pytest.mark.parametrize("parent", ["login", "sshd", "sshd-session", "tmux",
+                                    "/Applications/iTerm.app/Contents/MacOS/iTerm2",
+                                    "iTermServer-3.5.0", "Terminal", "ghostty", "kitty"])
+def test_r1_3_a_leader_under_a_login_or_a_terminal_application_passes(lw, parent):
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty,
+                      host=fake_host(procs=_leader(parent), sid=200))
+    assert rc == 0 and tty.asked == 1, (parent, err)
+
+
+@pytest.mark.parametrize("parent", ["python3", "python3.12", "/usr/bin/python3", "node",
+                                    "script", "agy", "claude", "launchd", "bash", "make"])
+def test_r1_3_a_leader_under_anything_else_refuses_with_no_code(lw, parent):
+    """`setsid()` and `pty.fork()` from a script: the leader's parent is the script."""
+    tty = FakeTty()
+    rc, pre, err = _try(lw, lw.clist, REMOVAL, tty=tty,
+                        host=fake_host(procs=_leader(parent), sid=200))
+    assert rc == 1 and "user's terminal session" in err, (parent, err)
+    _no_code(tty, err, pre[1])
+    assert lw.clist.read_text() == CHECKOUT
+
+
+def test_r1_3_a_live_utmpx_entry_of_the_user_on_the_device_passes(lw):
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty,
+                      host=fake_host(procs=_leader("python3"), sid=200,
+                                     utmp=[("tester", DEV)]))
+    assert rc == 0 and tty.asked == 1, err
+
+
+@pytest.mark.parametrize("entry", [("someone", DEV), ("tester", "ttys004")])
+def test_r1_3_a_utmpx_entry_of_another_user_or_device_does_not(lw, entry):
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty,
+                      host=fake_host(procs=_leader("python3"), sid=200, utmp=[entry]))
+    assert rc == 1 and "user's terminal session" in err, err
+    _no_code(tty, err)
+
+
+def test_r1_3_a_leader_absent_from_the_table_refuses(lw):
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=fake_host(sid=999))
+    assert rc == 1 and "user's terminal session" in err, err
+
+
+def test_r1_the_three_checks_run_in_order_and_each_refusal_prints_no_code(lw):
+    order = []
+    host = fake_host()
+    for k in ("device", "procs", "utmp", "sid"):
+        f = host[k]
+        host[k] = (lambda f, k: lambda *a: (order.append(k), f(*a))[1])(f, k)
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, REMOVAL, tty=tty, host=host)
+    assert rc == 0, err
+    assert order.index("device") < order.index("procs")
+    assert CODE.search(tty.said)
+
+
+# ---- R7: which writes ask -----------------------------------------------------------------------
+
+def test_r7_a_gated_file_that_is_no_list_is_refused_on_the_hash_alone(lw):
+    t = lw.repo / "CLAUDE.md"
+    t.write_text("one\n")
+    rc, pre, err = _try(lw, t, "one\ntwo\n")        # adding text too: no list, so it asks
+    assert rc == 1 and "no terminal" in err and "nothing written" in err, err
+    assert "\nasks: the file is gated and is no list" in pre[1]
+    assert t.read_text() == "one\n"
+
+
+def test_r7_a_gated_file_that_is_no_list_is_written_on_the_owners_code(lw):
+    t = lw.repo / "docs" / "a.md"
+    t.parent.mkdir()
+    t.write_text("one\n")
+    tty = FakeTty()
+    rc, _, err = _try(lw, t, "one\ntwo\n", tty=tty)
+    assert rc == 0 and tty.asked == 1, err
+    assert str(t).encode() in tty.said and t.read_text() == "one\ntwo\n"
+
+
+def test_r7_a_gated_file_that_is_no_list_is_refused_to_an_agent(lw):
+    t = lw.repo / "CLAUDE.md"
+    t.write_text("one\n")
+    rc, _, err = _try(lw, t, "two\n", env=dict(lw.env, AGENTIK_ROLE="builder"), tty=_no_ask)
+    assert rc == 1 and "AGENTIK_ROLE" in err, err
+
+
+def test_r7_an_add_only_list_write_takes_the_hash_alone_even_from_an_agent(lw):
+    env = dict(lw.env, CLAUDECODE="1", AGENTIK_ROLE="builder")
+    rc, pre, err = _try(lw, lw.clist, CHECKOUT + "SPEC.md\n", env=env,
+                        ancestors=lambda: ["claude"], tty=_no_ask)
+    assert rc == 0, err
+    assert pre[1].splitlines()[-2] == "asks: nothing; the draft only adds to the list"
+    assert lw.clist.read_text() == CHECKOUT + "SPEC.md\n"
+
+
+def test_r7_a_list_write_that_keeps_the_file_but_drops_a_head_pattern_asks(lw):
+    lw.clist.write_text("CLAUDE.md\n")               # the file already lacks HEAD's docs/**
+    rc, pre, err = _try(lw, lw.clist, "CLAUDE.md\nSPEC.md\n", tty=_no_tty)
+    assert rc == 1 and "`docs/**`" in err, err
+    assert "removes: docs/**" in pre[1]
+
+
+# ---- eg4 R1 to R3: the cap ---------------------------------------------------------------------
+
+def _padded(body: str, size: int) -> str:
+    return body + "#" * (size - len(body) - 1) + "\n"
+
+
+def test_eg4_r1_a_list_past_the_cap_shrunk_to_its_patterns_asks_naming_cap_and_size(lw):
+    big = _padded(CHECKOUT, 70006)
+    lw.clist.write_text(big)
+    rc, pre, err = _try(lw, lw.clist, CHECKOUT, tty=_no_tty)
+    asks = [r for r in pre[1].splitlines() if r.startswith("asks: ")]
+    assert asks and "70006 B" in asks[0] and str(ig.LIST_CAP) in asks[0], pre[1]
+    assert rc == 1 and "no terminal" in err and "70006" in err, err
+    assert lw.clist.read_text() == big
+
+
+def test_eg4_r1_the_bound_at_the_cap_and_one_byte_past_it(lw):
+    at = _padded(CHECKOUT, ig.LIST_CAP)
+    lw.clist.write_text(at)
+    assert len(lw.clist.read_bytes()) == ig.LIST_CAP
+    rc, pre, err = _try(lw, lw.clist, CHECKOUT, tty=_no_ask)
+    assert rc == 0 and "asks: nothing" in pre[1], err        # at the cap: its lines are read
+    past = _padded(CHECKOUT, ig.LIST_CAP + 1)
+    lw.clist.write_text(past)
+    rc, pre, err = _try(lw, lw.clist, CHECKOUT, tty=_no_tty)
+    assert rc == 1 and f"{ig.LIST_CAP + 1} B" in pre[1], pre[1]
+    assert lw.clist.read_text() == past
+
+
+def test_eg4_r1_a_tracked_list_whose_head_copy_is_past_the_cap(lw):
+    lw.clist.write_text(_padded(CHECKOUT, 70006))
+    _git(lw.repo, "commit", "-q", "-am", "padded")
+    lw.clist.write_text(CHECKOUT)
+    rc, pre, err = _try(lw, lw.clist, CHECKOUT + "SPEC.md\n", tty=_no_tty)
+    assert rc == 1 and "70006" in err and "HEAD" in err, err
+    assert "70006 B" in [r for r in pre[1].splitlines() if r.startswith("asks: ")][0]
+    tty = FakeTty()
+    rc, _, err = _try(lw, lw.clist, CHECKOUT + "SPEC.md\n", tty=tty)
+    assert rc == 0 and tty.asked == 1, err
+
+
+def test_eg4_r2_a_draft_past_the_cap_is_refused_over_a_list_under_and_past_it(lw):
+    for current in (CHECKOUT, _padded(CHECKOUT, 70006)):
+        lw.clist.write_text(current)
+        rc, pre, err = _try(lw, lw.clist, _padded(CHECKOUT, ig.LIST_CAP + 1), tty=_no_ask)
+        assert rc == 1 and "past the lists' cap" in err and "nothing written" in err, err
+        assert lw.clist.read_text() == current
+
+
+def test_eg4_r3_under_to_under_is_as_before(lw):
+    rc, pre, err = _try(lw, lw.clist, CHECKOUT + "x.md\n", tty=_no_ask)
+    assert rc == 0 and "asks: nothing; the draft only adds to the list" in pre[1], err
+
+
+def test_eg4_the_cap_is_the_readers_one_constant():
+    assert gatesconfirm.LIST_CAP is ig.LIST_CAP
+    from claude_session import mainlist  # noqa: F401 - main's copy is judged by ig.LIST_CAP
+    assert "LIST_CAP" not in vars(mainlist)
