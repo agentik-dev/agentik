@@ -130,6 +130,7 @@ class BuildAndCheckTest(Fixture):
         self.run_it()
         self.commit_bundle()   # R5: --check judges HEAD's tree
         (self.root / "packages/k/k/sub/deep.py").write_text("Y = 3\n")
+        git(self.root, "commit", "-q", "-am", "the source changes")   # R9: --check reads HEAD
         r = self.run_it("--check")
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout.splitlines(), ["p: differs %s/MANIFEST.sha256" % VENDOR,
@@ -355,6 +356,7 @@ class BuildAndCheckTest(Fixture):
         self.run_it()
         self.commit_bundle()   # R5: --check judges HEAD's tree
         (self.root / "bundles.tsv").write_text("# plugin\tmember\tsource\n")
+        git(self.root, "commit", "-q", "-am", "the row goes")   # R9: --check reads HEAD's table
         r = self.run_it("--check")
         self.assertEqual(r.stdout.splitlines(), ["p: extra " + VENDOR])
         self.run_it()
@@ -373,9 +375,11 @@ class BuildAndCheckTest(Fixture):
         for table in (None, "# plugin\tmember\tsource\n", ""):
             with self.subTest(table=table):
                 if table is None:
-                    (self.root / "bundles.tsv").unlink()
+                    git(self.root, "rm", "-q", "--", "bundles.tsv")
                 else:
                     (self.root / "bundles.tsv").write_text(table)
+                    git(self.root, "add", "--", "bundles.tsv")
+                git(self.root, "commit", "-q", "-m", "bundles.tsv: %r" % table)   # R9: at HEAD
                 r = self.run_it("--check")
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertIn("bundles.tsv", r.stderr)
@@ -390,9 +394,9 @@ class BuildAndCheckTest(Fixture):
         self.assertTrue((self.root / VENDOR / "k" / "mod.py").exists())   # the check wrote nothing
 
     def test_a_tracked_source_file_absent_from_the_tree_is_red_and_named(self):
-        self.run_it()
+        # A build reads the working tree; --check reads HEAD alone (R9), so the build is refused.
         (self.root / "packages/k/k/mod.py").unlink()
-        r = self.run_it("--check")
+        r = self.run_it()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("p: k: packages/k/k/mod.py is gone", r.stderr)
 
@@ -572,6 +576,8 @@ class CommitJudgedTest(Fixture):
 class TableFaultTest(Fixture):
     def fault(self, bundles, word):
         (self.root / "bundles.tsv").write_text("# plugin\tmember\tsource\n" + bundles)
+        git(self.root, "add", "--", "bundles.tsv")
+        git(self.root, "commit", "-q", "--allow-empty", "-m", "a fault")   # R9: --check reads HEAD
         for args in ((), ("--check",)):
             r = self.run_it(*args)
             self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
