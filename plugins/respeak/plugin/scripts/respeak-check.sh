@@ -203,7 +203,7 @@ say() { [ "$quiet" -eq 1 ] || [ "$json_mode" -eq 1 ] || echo "$*"; }
 git_failure() {
   "$RESPEAK_PY" "$resolver" gate --for "$1" --committed 2>&1 >/dev/null | grep -m1 'respeak-config: git failed'
 }
-tmp="$(mktemp 2>/dev/null)" || { echo "respeak-check: mktemp failed" >&2; exit 2; }; trap 'rm -f "$tmp" "$tmp.before" "$tmp.cfg" "$tmp.records" "$tmp.sg"; rm -rf "$tmp.corpus"' EXIT
+tmp="$(mktemp 2>/dev/null)" || { echo "respeak-check: mktemp failed" >&2; exit 2; }; trap 'rm -f "$tmp" "$tmp.before" "$tmp.cfg" "$tmp.records" "$tmp.sg"' EXIT
 passed=0; skipped=0; blocked=0; errors=0; missing=0; verified=0; vfailed=0
 : > "$tmp.records"
 
@@ -214,7 +214,7 @@ gate_one() {
     *.md|*.markdown|*.mdx) ;;
     *) return 0 ;;
   esac
-  local decision verdict fail_on report status size max_bytes deadline corpus
+  local decision verdict fail_on report status size max_bytes deadline sg_args
   decision="$("$RESPEAK_PY" "$resolver" gate --for "$1" --committed --write-config "$tmp.cfg" 2>/dev/null)" \
     || { echo "respeak gate: resolver failed; no verdict for $1 (committed)"; return 3; }
   verdict="$(printf '%s' "$decision" | "$RESPEAK_PY" -c '
@@ -250,17 +250,13 @@ for x in d.get("dropped") or []:
   case "$deadline" in ''|*[!0-9]*|0) deadline=15 ;; esac
   ascii_flag=""
   [ "$ascii_mode" -eq 1 ] && ascii_flag="--ascii"
-  # The measure reads suggestions.yaml beside the corpus it is given: a
-  # project's own file goes beside a copy of the plugin's corpus (wish-list n20).
-  corpus="$CLAUDE_PLUGIN_ROOT/corpus/banned-phrases.yaml"
-  if [ -s "$tmp.sg" ]; then
-    rm -rf "$tmp.corpus"
-    mkdir "$tmp.corpus" && cp "$corpus" "$tmp.corpus/banned-phrases.yaml" && cp "$(cat "$tmp.sg")" "$tmp.corpus/suggestions.yaml" \
-      || { echo "respeak gate: could not stage $(cat "$tmp.sg"); no verdict for $1 (committed)"; return 3; }
-    corpus="$tmp.corpus/banned-phrases.yaml"
-  fi
+  # The measure reads the packs the resolved configuration names (or
+  # $RESPEAK_PACKS); a project's own suggestions.yaml replaces their joined
+  # one (wish-list n20).
+  sg_args=()
+  [ -s "$tmp.sg" ] && sg_args=(--suggestions "$(cat "$tmp.sg")")
   report="$(bash "$script_dir/respeak-deadline.sh" "$deadline" "$RESPEAK_PY" "$script_dir/respeak-measure.py" "$1" \
-    --fail-on "$fail_on" --config "$tmp.cfg" --corpus "$corpus" \
+    --fail-on "$fail_on" --config "$tmp.cfg" ${sg_args[@]+"${sg_args[@]}"} \
     $ascii_flag --plain 2>&1 </dev/null)"
   status=$?
   # A passing file's suggest block (design/41): candidates to read, never a

@@ -1,0 +1,90 @@
+# The core-clarity pack: plain-language rules for any reader.
+# Its entries moved here, text unchanged, from the shipped corpus; the
+# schema and the sources are in agentik-house's banned-phrases.yaml.
+
+version: 1
+
+categories:
+  pleasantries:
+    note: Openers/closers that spend the reader's attention on nothing.
+    entries:
+      - pattern: '^(great|excellent|good) question'
+        severity: error
+      - pattern: '\bI hope this helps\b'
+        severity: error
+      - pattern: '^(certainly|absolutely|of course)[,!]'
+        severity: error
+      - pattern: '\bfeel free to\b'
+        severity: error
+      - pattern: '\bhappy to (help|assist)\b'
+        severity: error
+      - pattern: "\\blet me know if you('d| would)? like\\b"
+        severity: error
+        fix: state the follow-up options as facts, once, or omit
+        # re-scored warn -> error: WP:CERTAINLY puts "let me know" in the
+        # unambiguous chatbot-voice tier (deai §1.1), same row as
+        # "I hope this helps", which the seed already errors.
+      - { pattern: "I('d| would) be happy to\\b", severity: error }               # deai §3.11; broader than "happy to (help|assist)"
+      - { pattern: 'would you like (me to|a|more)', severity: error }             # deai §1.1 WP:CERTAINLY
+      - { pattern: '\bis there anything else\b', severity: error }                # deai §1.1 WP:CERTAINLY
+      - { phrase: I hope this message finds you well, severity: error }           # deai §1.1, §1.5
+      - { pattern: "^here('s| is) (a|an|the)\\b", severity: warn }                # deai §1.1 "here is a…"
+      - { pattern: '\bmore detailed breakdown\b', severity: warn }                # deai §1.1 WP:CERTAINLY
+
+  hedging:
+    note: Uncertainty is stated once, precisely, with a reason — not sprinkled.
+    entries:
+      - { pattern: '\b(essentially|generally speaking|to some extent)\b', severity: warn }
+      - { pattern: '\bit (could|might) be (argued|said) that\b', severity: error, fix: "who argues it? say it or attribute it" }
+      - { pattern: '\bmay or may not\b', severity: error }
+      - { pattern: '\bit is advisable\b', severity: warn }                        # deai §7 antislop
+      - { pattern: '\byou may want to\b', severity: warn }                        # deai §7 antislop
+      - { pattern: '\bthere are a few considerations\b', severity: warn }         # deai §7 antislop
+
+  self_narration:
+    note: Process talk that describes the writing instead of the subject.
+    entries:
+      - { pattern: "^(now,? )?let('s| us| me)\\b", severity: warn }
+      - { pattern: '\bas (mentioned|noted|discussed) (above|earlier|previously)\b', severity: warn, fix: "repeat the fact; readers do not replay the document" }
+      - { pattern: '\bin this (section|document|report),? (we|I) will\b', severity: error }
+      - { pattern: '\bwithout further ado\b', severity: error }
+      - { pattern: 'as previously (mentioned|noted|discussed)', severity: warn, fix: repeat the fact }   # deai §7; fills the word-order gap in the entry above
+      - { pattern: '\bto put it simply\b', severity: warn }                       # deai §7 antislop
+      - { pattern: '^remember that\b', severity: warn }                           # deai §7 antislop
+
+  summary_inflation:
+    note: Structural padding around the actual content.
+    entries:
+      - { pattern: '^in (summary|conclusion|short|essence)\b', severity: warn, fix: "if the summary adds nothing, cut it; if it does, cut the body" }
+      - { pattern: '\bto summarize\b', severity: warn }
+      - { pattern: '\boverall,\b', severity: warn }
+      - { pattern: '\bkey takeaways?\b', severity: warn }
+
+  # ======================= v1: new categories =======================
+
+  weasel_attribution:
+    note: >
+      Vague attribution and canned notability claims. Source: deai §1.1
+      (WP:AIWEASEL "medium"; WP:AIATTR "strong, more common in 2025+ models"),
+      §3.14 and §3.20; fix per §6.6 ("attribute or delete").
+    entries:
+      - { pattern: '\b(experts|observers|critics|analysts) (argue|say|note|suggest|have cited)\b',
+          severity: error, fix: "name the person and source, or cut" }
+      - { pattern: '\bmaintains an active social media presence\b', severity: error }
+      - { pattern: '\bwritten by a leading expert\b', severity: error }
+      - { pattern: '\b(local|regional|national) media outlets\b', severity: error }
+      - { pattern: '\bindustry reports\b', severity: warn, fix: "which report? cite it" }
+      - { pattern: '\bwidely (regarded|considered|seen|held)\b', severity: warn, fix: "by whom?" }
+      - { pattern: '\bseveral (sources|publications|studies|outlets)\b', severity: warn, fix: count them and cite }
+      - { pattern: '\bindependent coverage\b', severity: warn }
+
+  knowledge_cutoff:
+    note: >
+      Model-disclaimer language leaking into documents. Source: deai §1.1
+      (WP:AICUTOFF — "unambiguous" tier), hence all error.
+    entries:
+      - { pattern: 'as of my (last|latest) knowledge update', severity: error }
+      - { pattern: 'while specific details (are|remain) (limited|scarce)', severity: error }
+      - { pattern: 'not widely (available|documented|disclosed)', severity: error }
+      - { pattern: '\bbased on available information\b', severity: error }
+      - { pattern: '\bmaintains a low profile\b', severity: error }
