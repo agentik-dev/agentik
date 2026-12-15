@@ -8,7 +8,7 @@ import os
 import stat
 import threading
 
-from agentik_harness.statusline import render_statusline
+from agentik_harness.statusline import _band_is_own_and_fresh, render_statusline
 from tests.test_harness import HarnessBase
 from tests.test_hb1_banner_usage import FIVE_RESET, NOW, SID, WEEK_RESET, _iso
 
@@ -456,3 +456,37 @@ class ReadKeyedTest(_Band, HarnessBase):
         line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
                                  color=False, now=NOW)
         self.assertIn("(5h 40% · wk 30%, 3h00m)", line)
+
+
+class GuardEachTest(_Band, HarnessBase):
+    """Landing L18 (review 4 N4): one test for each of four guards that no test held alone."""
+
+    def test_h1b_a_read_at_ahead_of_the_clock_is_not_used(self):
+        # `read_at` one second ahead, `week_read_at` behind: only `read_at` says ahead.
+        self.write_band(self.band_entry(read_at=int(NOW) + 1, week_read_at=int(NOW) - 600))
+        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render(seen=NOW - 1200))
+
+    def test_h1d_a_tied_entry_with_at_ahead_of_the_clock_fills_nothing(self):
+        # The fill path: `at` one second ahead, both reading times behind.
+        entry = self.band_entry(at=NOW + 1)
+        self.write_band(dict(entry, accounts={"a": entry}, sessions={SID: "a"}))
+        line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
+                                 color=False, now=NOW)
+        self.assertNotIn("5h", line.rsplit("band", 1)[1])
+        self.assertNotIn("wk", line.rsplit("band", 1)[1])
+
+    def test_h2_an_entry_whose_at_is_ahead_is_not_own_and_fresh(self):
+        for ahead in (1, 30, 59):
+            with self.subTest(ahead=ahead):
+                entry = self.band_entry(at=NOW + ahead)
+                self.assertFalse(_band_is_own_and_fresh(entry, entry, SID, NOW))
+        entry = self.band_entry(at=NOW)
+        self.assertTrue(_band_is_own_and_fresh(entry, entry, SID, NOW))
+
+    def test_h3d_a_session_mapped_to_an_account_the_band_does_not_hold_fills_nothing(self):
+        entry = self.band_entry(P=40.0, P7=30.0)
+        self.write_band(dict(entry, accounts={"a": entry}, sessions={SID: "b"}))
+        line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
+                                 color=False, now=NOW)
+        self.assertNotIn("5h", line.rsplit("band", 1)[1])
+        self.assertNotIn("wk", line.rsplit("band", 1)[1])
