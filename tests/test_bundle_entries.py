@@ -1,0 +1,141 @@
+"""Every runtime entry point and hook of the session and relay plugins finds the runner package in
+its own plugin/lib/_vendor/ (row mr3-build, R16): each is run from a copy of the plugin's plugin/
+folder alone, outside the repository, with PYTHONPATH unset, so no checkout's packages/ and no
+test's import path can serve it. ENTRIES is the list; a new entry point is a red test until it is
+named here, and run.
+
+How each is run: a launcher or runner with the verb that imports the CLI (and with it
+agentik_runner); each command of hooks.json with `{}` on stdin; relay's hooks/run is a shell shim
+that execs the relay binary, never Python, and is held to that shape and not run (no relay binary
+is run outside make's harness)."""
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+# plugin: {path below plugin/: the arguments it is run with, or None where it is not run}
+ENTRIES = {
+    "session": {
+        "bin/agentik": ["--version"],
+        "bin/agentik-session": ["--version"],
+        "hooks/run": None,                       # each hooks.json command, below
+        "lib/agentik-session": ["--version"],
+        "lib/claude_session/prune.py": ["--help"],
+        "scripts/record": ["--help"],
+    },
+    "relay": {
+        "bin/agentik": ["--version"],
+        "bin/agentik-relay-serve": ["--version"],
+        "hooks/run": None,                       # the relay binary's shim, not Python
+        "lib/agentik-relay-serve": ["--version"],
+    },
+}
+RUNNERS = {"session": "lib/agentik-session", "relay": "lib/agentik-relay-serve"}
+BOOT = 'sys.path.insert(1, os.path.join(sys.path[0], "_vendor"))'
+
+
+def entries_of(plugin_dir):
+    """The entry points a plugin's tree holds: each executable file outside _vendor/ and bytecode
+    folders, each runner at lib/'s top (a file with no suffix but the conf), each hooks.json
+    command's script."""
+    found = set()
+    for here, dirs, names in os.walk(plugin_dir):
+        dirs[:] = [d for d in dirs if d not in ("_vendor", "__pycache__", "node_modules")]
+        for n in names:
+            p = Path(here) / n
+            rel = str(p.relative_to(plugin_dir))
+            if os.access(str(p), os.X_OK) and not p.is_symlink():
+                found.add(rel)
+            elif Path(here) == plugin_dir / "lib" and "." not in n:
+                found.add(rel)
+    hooks = json.loads((plugin_dir / "hooks" / "hooks.json").read_text())["hooks"]
+    for groups in hooks.values():
+        for group in groups:
+            for h in group["hooks"]:
+                found.add(h["command"].split()[0].strip('"').replace("${CLAUDE_PLUGIN_ROOT}/", ""))
+    return found
+
+
+def hook_commands(plugin_dir):
+    hooks = json.loads((plugin_dir / "hooks" / "hooks.json").read_text())["hooks"]
+    return sorted({h["command"] for groups in hooks.values() for g in groups for h in g["hooks"]})
+
+
+class EntryPointsTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="bundle-entries-")
+        self.tmp = Path(os.path.realpath(self._tmp.name))
+        home = self.tmp / "home"
+        home.mkdir()
+        self.env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(self.tmp),
+                    "XDG_STATE_HOME": str(home / "s"), "XDG_CONFIG_HOME": str(home / "c"),
+                    "XDG_DATA_HOME": str(home / "d"), "XDG_CACHE_HOME": str(home / "k"),
+                    "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C"}
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def copy(self, name):
+        dest = self.tmp / name / "plugin"
+        shutil.copytree(str(ROOT / "plugins" / name / "plugin"), str(dest), symlinks=True,
+                        ignore=shutil.ignore_patterns("__pycache__", "node_modules"))
+        return dest
+
+    def run_entry(self, plugin_dir, rel, args, stdin=None):
+        path = plugin_dir / rel
+        argv = (["/usr/bin/python3", "-I", str(path)] if rel.startswith("lib/") else [str(path)]) + args
+        return subprocess.run(argv, cwd=str(self.tmp), env=dict(self.env, CLAUDE_PLUGIN_ROOT=str(plugin_dir)),
+                              input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              timeout=60)
+
+    def assert_ran(self, r, what):
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, "%s: %s" % (what, out[-600:]))
+        for word in ("Traceback", "ModuleNotFoundError", "agentik_runner"):
+            self.assertNotIn(word, out, what)
+
+    def test_the_list_is_every_entry_point_each_plugin_holds(self):
+        for name, listed in ENTRIES.items():
+            with self.subTest(plugin=name):
+                self.assertEqual(sorted(entries_of(ROOT / "plugins" / name / "plugin")), sorted(listed))
+
+    def test_each_runner_puts_its_own_vendor_folder_on_the_import_path(self):
+        for name, rel in RUNNERS.items():
+            with self.subTest(plugin=name):
+                lines = (ROOT / "plugins" / name / "plugin" / rel).read_text().splitlines()
+                self.assertIn(BOOT, [ln.split("  #")[0] for ln in lines])
+
+    def test_each_entry_runs_from_a_copy_of_plugin_alone_with_no_pythonpath(self):
+        for name, listed in ENTRIES.items():
+            plugin_dir = self.copy(name)
+            for rel, args in sorted(listed.items()):
+                if args is None:
+                    continue
+                with self.subTest(plugin=name, entry=rel):
+                    self.assert_ran(self.run_entry(plugin_dir, rel, args), "%s %s" % (name, rel))
+
+    def test_each_session_hook_command_runs_from_the_copy(self):
+        plugin_dir = self.copy("session")
+        env = dict(self.env, CLAUDE_PLUGIN_ROOT=str(plugin_dir))
+        for command in hook_commands(ROOT / "plugins" / "session" / "plugin"):
+            with self.subTest(command=command):
+                r = subprocess.run(["/bin/sh", "-c", command], cwd=str(self.tmp), env=env, input="{}",
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+                self.assert_ran(r, command)
+
+    def test_relays_hook_shim_runs_no_python(self):
+        shim = (ROOT / "plugins" / "relay" / "plugin" / "hooks" / "run").read_text()
+        code = [ln for ln in shim.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+        self.assertFalse([ln for ln in code if "python" in ln], code)
+        self.assertTrue(any('hook "$1"' in ln for ln in code), code)
+        for command in hook_commands(ROOT / "plugins" / "relay" / "plugin"):
+            self.assertTrue(command.startswith('"${CLAUDE_PLUGIN_ROOT}/hooks/run" '), command)
+
+
+if __name__ == "__main__":
+    unittest.main()
