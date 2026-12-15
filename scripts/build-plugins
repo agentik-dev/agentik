@@ -1,0 +1,336 @@
+#!/usr/bin/python3
+"""build-plugins: write each plugin's committed bundle of vendored code, <prefix>/plugin/lib/_vendor/.
+
+    scripts/build-plugins [--check] [<plugin> ...]
+
+bundles.tsv names the members, one a row: the plugin (a component of components.tsv), the
+member's name below _vendor/, and its source, a folder or a file of this tree. The source lies
+in a component the plugin depends on through depends.tsv, to any depth, so that a change of the
+source selects the plugin's check (scripts/check-affected). A folder's files are the ones git
+tracks below it, at any depth; a file member is one tracked file. Their bytes are read from the
+working tree, so a source edited and not yet committed is what a build writes and what --check
+compares with.
+
+A bundle is _vendor/<member>/... (a file member: _vendor/<member>), each file mode 644 and each
+folder 755, and _vendor/MANIFEST.sha256: a `# <member> <source>` line a member, then
+`<sha256>  <path below _vendor>` a file, each part sorted. No time, commit id, user or host
+enters a bundle: the same sources give the same bytes on every run and every machine.
+
+A build writes only a bundle that differs: it stages the new one beside the old in plugin/lib/,
+swaps it in and removes the old; a plugin with no row has its _vendor/ removed. With plugin
+names it builds those alone.
+
+--check builds every bundle into a temporary folder outside the tree, writes nothing in the
+tree, and prints `<plugin>: missing <path>`, `<plugin>: differs <path>` (bytes), `<plugin>: mode
+<path>` (an executable bit, the one bit git keeps), `<plugin>: extra <path>` (a file, folder or
+link the build lacks), each sorted, paths from the tree's top; exit 1. Bytecode folders
+(__pycache__) are never read. Green: one line a plugin with a bundle, exit 0.
+
+Exit 2, nothing written: usage; components.tsv, depends.tsv or bundles.tsv at fault (a row
+without three fields, an unknown plugin, a member named twice or not a plain name, a source
+outside every component or in one the plugin does not depend on); a source that git does not
+track or that is gone (`<plugin>: <member>: <path> is gone`), or that holds a link, a submodule
+or another non-regular file; a plugin with no plugin/lib/ (`<plugin>: <prefix> has no
+plugin/lib/ folder`). Standard library only; Python 3.9.
+"""
+
+import hashlib
+import os
+import shutil
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from importlock import components, git, read_depends, rows, top  # noqa: E402
+
+TABLE = "bundles.tsv"
+VENDOR = "_vendor"
+MANIFEST = "MANIFEST.sha256"
+STAGE = ".build-plugins."
+BYTECODE = "__pycache__"
+USAGE = "usage: scripts/build-plugins [--check] [<plugin> ...]"
+OVERRIDES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
+             "GIT_COMMON_DIR", "GIT_NAMESPACE")
+
+
+class Refusal(Exception):
+    pass
+
+
+def owner(path, comps):
+    best = None
+    for name, prefix, _src in comps:
+        p = prefix.rstrip("/") + "/"
+        if (path + "/").startswith(p) and (best is None or len(p) > len(best[1])):
+            best = (name, p)
+    return best[0] if best else None
+
+
+def closure(table, name):
+    seen, queue = set(), list(table[name])
+    while queue:
+        n = queue.pop(0)
+        if n not in seen:
+            seen.add(n)
+            queue.extend(table[n])
+    return seen
+
+
+def read_table(root):
+    """{plugin: [(member, source)]} in components.tsv order, members sorted; refused on a fault."""
+    try:
+        comps = components(root)
+        deps = read_depends(root, comps)
+    except ValueError as e:
+        raise Refusal("build-plugins: %s" % e)
+    prefixes = {n: p for n, p, _s in comps}
+    table = {}
+    for row in rows(root / TABLE):
+        if len(row) != 3:
+            raise Refusal("build-plugins: %s: a row is a plugin, a member and a source: %r"
+                          % (TABLE, "\t".join(row)))
+        plugin, member, source = (f.strip() for f in row)
+        if plugin not in prefixes:
+            raise Refusal("build-plugins: %s: %s is not a component" % (TABLE, plugin))
+        if not member or member.startswith(".") or "/" in member or member == MANIFEST:
+            raise Refusal("build-plugins: %s: %r is not a member's plain name" % (TABLE, member))
+        if any(m == member for m, _s in table.get(plugin, [])):
+            raise Refusal("build-plugins: %s: %s has %s twice" % (TABLE, plugin, member))
+        source = source.strip("/")
+        src_comp = owner(source, comps)
+        if src_comp is None:
+            raise Refusal("build-plugins: %s: %s lies in no component" % (TABLE, source))
+        if src_comp not in closure(deps, plugin):
+            raise Refusal("build-plugins: %s: %s takes %s from %s, which depends.tsv does not "
+                          "make it depend on" % (TABLE, plugin, source, src_comp))
+        table.setdefault(plugin, []).append((member, source))
+    ordered = {}
+    for name, _p, _s in comps:
+        if name in table:
+            ordered[name] = sorted(table[name])
+    return ordered, prefixes
+
+
+def tracked(root, source, whose):
+    """The tracked files of a source, [(path from the top, path below the source)], sorted;
+    `whose` is `<plugin>: <member>`, what a refusal names."""
+    _code, out = git(root, "ls-files", "-s", "-z", "--full-name", "--", source)
+    found = []
+    for entry in out.split("\0"):
+        if not entry:
+            continue
+        meta, _, path = entry.partition("\t")
+        mode = meta.split()[0]
+        if mode not in ("100644", "100755"):
+            raise Refusal("build-plugins: %s is not a regular file in git (mode %s)" % (path, mode))
+        if path == source:
+            rel = ""
+        elif path.startswith(source + "/"):
+            rel = path[len(source) + 1:]
+        else:
+            continue
+        if BYTECODE in rel.split("/") or rel.endswith(".pyc"):
+            continue
+        found.append((path, rel))
+    if not found:
+        raise Refusal("build-plugins: %s: %s is gone: git tracks no file there" % (whose, source))
+    return sorted(found, key=lambda pr: pr[1])
+
+
+def read_file(root, path, whose):
+    p = root / path
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        raise Refusal("build-plugins: %s: %s is gone: git tracks it and the working tree "
+                      "lacks it" % (whose, path))
+    if not stat.S_ISREG(st.st_mode):
+        raise Refusal("build-plugins: %s is not a regular file (a link or other)" % path)
+    for parent in Path(path).parents:
+        if str(parent) != "." and os.path.islink(root / parent):
+            raise Refusal("build-plugins: %s is reached through a link" % path)
+    with open(p, "rb") as f:
+        return f.read()
+
+
+def bundle(root, plugin, members):
+    """{path below _vendor: bytes}, the manifest included."""
+    files, heads = {}, []
+    for member, source in members:
+        whose = "%s: %s" % (plugin, member)
+        heads.append("# %s %s\n" % (member, source))
+        for path, rel in tracked(root, source, whose):
+            files[member + ("/" + rel if rel else "")] = read_file(root, path, whose)
+    lines = ["%s  %s\n" % (hashlib.sha256(files[p]).hexdigest(), p) for p in sorted(files)]
+    files[MANIFEST] = "".join(heads + lines).encode()
+    return files
+
+
+def write_tree(folder, files):
+    os.mkdir(folder)
+    os.chmod(folder, 0o755)
+    for rel in sorted(files):
+        parts = rel.split("/")
+        for k in range(1, len(parts)):
+            d = os.path.join(folder, *parts[:k])
+            if not os.path.isdir(d):
+                os.mkdir(d)
+                os.chmod(d, 0o755)
+        p = os.path.join(folder, *parts)
+        with open(p, "wb") as f:
+            f.write(files[rel])
+        os.chmod(p, 0o644)
+
+
+def present(folder):
+    """{path below folder: lstat} of every entry, bytecode folders skipped."""
+    found = {}
+    if not os.path.lexists(folder):
+        return found
+    if os.path.islink(folder) or not os.path.isdir(folder):
+        return {"": os.lstat(folder)}
+    for here, dirs, names in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if d != BYTECODE)
+        rel_here = os.path.relpath(here, folder)
+        for n in sorted(dirs + names):
+            rel = n if rel_here == "." else rel_here + "/" + n
+            found[rel] = os.lstat(os.path.join(here, n))
+    return found
+
+
+def findings(plugin, target, files, shown):
+    """The lines --check prints for one plugin's _vendor/ against the files a build gives."""
+    have = present(target)
+    want_dirs = {"/".join(p.split("/")[:k]) for p in files for k in range(1, p.count("/") + 1)}
+    out = []
+    for rel in sorted(files):
+        st = have.get(rel)
+        if st is None or not stat.S_ISREG(st.st_mode):
+            out.append(("missing", rel))
+            continue
+        with open(os.path.join(target, rel), "rb") as f:
+            if f.read() != files[rel]:
+                out.append(("differs", rel))
+                continue
+        if st.st_mode & 0o100:
+            out.append(("mode", rel))
+    for rel, st in sorted(have.items()):
+        if rel in files and stat.S_ISREG(st.st_mode):
+            continue
+        if rel in want_dirs and stat.S_ISDIR(st.st_mode) and not os.path.islink(os.path.join(target, rel)):
+            continue
+        if rel not in files:
+            out.append(("extra", rel))
+    order = {"missing": 0, "differs": 1, "mode": 2, "extra": 3}
+    return ["%s: %s %s" % (plugin, k, (shown + "/" + r) if r else shown)
+            for k, r in sorted(out, key=lambda kr: (order[kr[0]], kr[1]))]
+
+
+def lib_of(root, plugin, prefix):
+    lib = root / prefix / "plugin" / "lib"
+    if os.path.islink(root / prefix / "plugin") or os.path.islink(lib) or not lib.is_dir():
+        raise Refusal("build-plugins: %s: %s has no plugin/lib/ folder (or it is a link)"
+                      % (plugin, prefix))
+    return lib
+
+
+def remove(path):
+    if os.path.islink(path) or not os.path.isdir(path):
+        os.unlink(path)
+    else:
+        shutil.rmtree(path)
+
+
+def build(root, plugin, prefix, members):
+    lib = lib_of(root, plugin, prefix)
+    target = lib / VENDOR
+    shown = "%s/plugin/lib/%s" % (prefix, VENDOR)
+    for n in os.listdir(lib):
+        if n.startswith(STAGE):
+            remove(lib / n)
+    if not members:
+        if os.path.lexists(target):
+            remove(target)
+            print("build-plugins: %s: no member; %s removed" % (plugin, shown))
+        return
+    files = bundle(root, plugin, members)
+    if not findings(plugin, target, files, shown):
+        print("build-plugins: %s: %s unchanged, %d files" % (plugin, shown, len(files)))
+        return
+    stage = lib / (STAGE + "new-" + os.urandom(6).hex())
+    write_tree(str(stage), files)
+    old = None
+    if os.path.lexists(target):
+        old = lib / (STAGE + "old-" + os.urandom(6).hex())
+        os.rename(target, old)
+    os.rename(stage, target)
+    if old is not None:
+        remove(old)
+    print("build-plugins: %s: %s written, %d files" % (plugin, shown, len(files)))
+
+
+def check(root, plugin, prefix, members, scratch):
+    lib = lib_of(root, plugin, prefix)
+    target = lib / VENDOR
+    shown = "%s/plugin/lib/%s" % (prefix, VENDOR)
+    lines = ["%s: extra %s/plugin/lib/%s" % (plugin, prefix, n) for n in sorted(os.listdir(lib))
+             if n.startswith(STAGE)]
+    if not members:
+        if os.path.lexists(target):
+            lines.append("%s: extra %s" % (plugin, shown))
+        return lines
+    files = bundle(root, plugin, members)
+    fresh = os.path.join(scratch, plugin)
+    write_tree(fresh, files)   # the rebuild, outside the tree; compared from disk
+    built = {rel: open(os.path.join(fresh, rel), "rb").read()
+             for rel, st in present(fresh).items() if stat.S_ISREG(st.st_mode)}
+    lines += findings(plugin, str(target), built, shown)
+    if not lines:
+        print("build-plugins: %s: %s is the build, %d files" % (plugin, shown, len(files)))
+    return lines
+
+
+def main(argv):
+    for name in OVERRIDES:
+        os.environ.pop(name, None)
+    checking = bool(argv) and argv[0] == "--check"
+    names = argv[1:] if checking else argv
+    if any(n.startswith("-") for n in names):
+        print(USAGE, file=sys.stderr)
+        return 2
+    try:
+        root = top()
+        table, prefixes = read_table(root)
+        plugins = [n for n in prefixes if n in table or
+                   os.path.lexists(root / prefixes[n] / "plugin" / "lib" / VENDOR)]
+        for n in names:
+            if n not in prefixes:
+                raise Refusal("build-plugins: %s is not a component" % n)
+        chosen = [n for n in prefixes if n in names] if names else plugins
+        if checking:
+            lines = []
+            with tempfile.TemporaryDirectory(prefix="build-plugins-") as scratch:
+                for n in chosen:
+                    lines += check(root, n, prefixes[n], table.get(n, []), scratch)
+            if lines:
+                print("\n".join(lines))
+                print("build-plugins: a bundle is not the build; run `make build-plugins` and "
+                      "commit it", file=sys.stderr)
+                return 1
+            return 0
+        for n in chosen:
+            build(root, n, prefixes[n], table.get(n, []))
+        return 0
+    except Refusal as e:
+        print(e, file=sys.stderr)
+        return 2
+    except RuntimeError as e:
+        print("build-plugins: %s" % e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

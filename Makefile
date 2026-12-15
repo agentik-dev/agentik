@@ -1,7 +1,7 @@
 PY := /usr/bin/python3
 COMPONENTS := $(shell awk -F'\t' '$$1 ~ /^[a-z]/ && NF == 3 {print $$1}' components.tsv)
 
-.PHONY: check check-all test root-lints hygiene hygiene-range
+.PHONY: check check-all test root-lints hygiene hygiene-range build-plugins
 
 # The root's proofs, then the check of each component the branch changed (scripts/check-affected).
 check:
@@ -18,6 +18,11 @@ test:
 root-lints:
 	$(PY) scripts/root-gates --check
 	$(MAKE) --no-print-directory hygiene
+
+# Each plugin's vendored bundle, <prefix>/plugin/lib/_vendor/, written from bundles.tsv; the same
+# sources give the same bytes. Commit what it writes; root-lints is red where a rebuild changes it.
+build-plugins:
+	$(PY) scripts/build-plugins
 
 # The root's hygiene scan: the tree's files outside every component, under the root .hygiene-allow
 # (scripts/root-hygiene calls packages/commons/scripts/hygiene; a component's files are its own).
