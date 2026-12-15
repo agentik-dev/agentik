@@ -23,6 +23,7 @@ MODULE = LIB / "agentik_core" / "git_sweep_guard.py"
 
 ADD_A, ADD_U, ADD_ALL = "git add -A", "git add -u", "git add --all"
 COMMIT_A, COMMIT_ALL = "git commit -a", "git commit --all"
+ADD_UPDATE, ADD_NO_IGNORE_REMOVAL = "git add --update", "git add --no-ignore-removal"
 
 # name: (line, the refused form, or None where the line passes)
 CASES = {
@@ -106,6 +107,53 @@ CASES = {
     "git alone": ("git", None),
     "an empty line": ("", None),
     "not git": ("ls -A", None),
+    # R10: stage is add; any other global option is one word; the long names and their prefixes
+    "stage -A is add -A": ("git stage -A", ADD_A),
+    "-P before add -A": ("git -P add -A", ADD_A),
+    "add --update": ("git add --update .", ADD_UPDATE),
+    "add --no-ignore-removal": ("git add --no-ignore-removal .", ADD_NO_IGNORE_REMOVAL),
+    "add --al, a prefix of --all": ("git add --al", ADD_ALL),
+    "add --upd, a prefix of --update": ("git add --upd", ADD_UPDATE),
+    "commit --al, a prefix of --all": ("git commit --al -m x", COMMIT_ALL),
+    "add --no-all is not a sweep": ("git add --no-all .", None),
+    "commit -mall passes: all is the message": ("git commit -mall", None),
+    "commit -Fa.txt passes: a.txt is the file": ("git commit -Fa.txt", None),
+    "commit -vm takes the next word: -a is the message": ("git commit -vm -a", None),
+    # R11, B1: a redirection and its target are skipped wherever they stand
+    "a redirection before -A": ("git add >log -A", ADD_A),
+    "2> before -A": ("git add 2>/dev/null -A", ADD_A),
+    "a redirection before -am": ("git commit >log -am wip", COMMIT_A),
+    "&> before -u": ("git add &>log -u", ADD_U),
+    "a redirection before git": (">log git add -A", ADD_A),
+    # R11, B2: a quoted operator is a word; a quoted flag is the flag
+    "a quoted pipe before -A": ("git add '|' -A", ADD_A),
+    "a quoted ; before -A": ("git add ';' -A", ADD_A),
+    "a quoted ( before -A": ("git add '(' -A", ADD_A),
+    "a quoted && before -a": ("git commit '&&' -a", COMMIT_A),
+    "a quoted ; is git log's word": ("git log ';' git add -A", None),
+    "a quoted && is git log's word": ("git log '&&' git add -A", None),
+    "a quoted ; is echo's word": ("echo ';' git add -A", None),
+    "a quoted || is grep's pattern": ("git grep -e '||' git add -A", None),
+    "a double-quoted -A": ('git add "-A"', ADD_A),
+    # R11, B3: a parenthesis glued to an operator still leaves the separator
+    "a subshell then ; add -A": ("(cd sub && make); git add -A", ADD_A),
+    "a subshell then && add -A": ("(cd sub)&& git add -A", ADD_A),
+    "a subshell then || commit -am": ("(true)||git commit -am x", COMMIT_A),
+    "a command substitution then &&": ("cd $(git rev-parse --show-toplevel)&& git add -A", ADD_A),
+    "a command substitution passes": ("$(git add -A)", None),
+    # R11, B4: # starts a comment only at the start of a word
+    "a # inside a message": ("git commit -m fix#12 -a", COMMIT_A),
+    "a # inside a path": ("git add issue#3 -A", ADD_A),
+    "a # inside git log's word": ("git log a#b; git add -A", ADD_A),
+    "a # inside a URL": ("git fetch https://example.invalid/r#x && git add -A", ADD_A),
+    "a comment after add -A": ("git add -A # every change", ADD_A),
+    "add -A inside a comment": ("git status # git add -A", None),
+    # R11, B5: a backslash before a newline joins the two lines
+    "a continued -C line": ("git -C /work/tree \\\n  commit -am wip", COMMIT_A),
+    "a continued add line": ("git \\\n add -A", ADD_A),
+    # R11: an unescaped newline and a lone & are no separators until the owner answers
+    "a newline before add -A": ("git status\ngit add -A", None),
+    "a lone & before add -A": ("git status & git add -A", None),
 }
 
 
@@ -114,6 +162,20 @@ def build_line(size):
     head, tail = "git -C work add -v ", " -A"
     paths = " ".join("src/m%05d.py" % i for i in range(size // 8 + 1))
     return head + paths[: size - len(head) - len(tail)] + tail
+
+
+# The review's dense-punctuation shapes (B6) and two more: quoted words and redirections.
+DENSE_UNITS = ("a;", "a|", "a|b>c ", "'a' ", "a>b ", "(a)")
+
+
+def median_ms(line, calls=200):
+    """The median of `calls` calls of `check(line)`, in milliseconds."""
+    times = []
+    for _ in range(calls):
+        start = time.perf_counter()
+        git_sweep_guard.check(line)
+        times.append(time.perf_counter() - start)
+    return statistics.median(times) * 1000
 
 
 def code_lines(path):
@@ -191,6 +253,14 @@ class SpeedTest(unittest.TestCase):
             git_sweep_guard.check(line)
             times.append(time.perf_counter() - start)
         self.assertLess(statistics.median(times), 0.005)
+
+    def test_dense_lines_at_max_bytes_answer_under_5_ms(self):
+        """R11 (B6): the cost follows the tokens, so the densest shapes set MAX_BYTES."""
+        size = git_sweep_guard.MAX_BYTES
+        for unit in DENSE_UNITS:
+            line = unit * (size // len(unit))
+            with self.subTest(unit):
+                self.assertLess(median_ms(line), 5.0)
 
     def test_max_bytes_is_a_power_of_two_that_reads_2000_bytes(self):
         size = git_sweep_guard.MAX_BYTES
