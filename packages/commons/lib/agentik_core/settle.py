@@ -526,34 +526,41 @@ class Settle:
         return self._index(t)[0].get(fold(path))
 
     def _index(self, t):
-        """(folded path -> link entry, folded path -> any entry, folded folder names) of a
-        tree, built once a tree."""
+        """(folded path -> link entry, git's exact folder names, folded names that two exact
+        names share) of a tree, built once a tree."""
         key = id(t)
         if key not in self._folded:
-            links, entries, folders = {}, {}, set()
+            links, folders = {}, set()
             for p, e in t.items():
-                f = fold(p)
-                entries.setdefault(f, e)
                 if e[0] == SYMLINK:
-                    links.setdefault(f, e)
-                parts = f.split("/")
+                    links.setdefault(fold(p), e)
+                parts = p.split("/")
                 for k in range(1, len(parts)):
                     folders.add("/".join(parts[:k]))
-            self._folded[key] = (t, links, entries, folders)
+            spelled = {}
+            for n in folders.union(t):
+                spelled.setdefault(fold(n), set()).add(n)
+            twins = {f for f, names in spelled.items() if len(names) > 1}
+            self._folded[key] = (t, links, folders, twins)
         return self._folded[key][1:]
 
     def is_folder(self, path, t):
-        return path == "" or fold(path) in self._index(t)[2]
+        """R16: git's exact name, never a case variant."""
+        return path == "" or path in self._index(t)[1]
 
-    def entry(self, path, t):
-        return t.get(path) or self._index(t)[1].get(fold(path))
+    def has_twin(self, path, t):
+        """R16: the tree holds another name equal to `path` but for case or normalization."""
+        return fold(path) in self._index(t)[2]
 
     def link_kind(self, path, t):
         """R12: the kind of what `path` resolves to in the tree, resolved physically as the
         kernel does: one component at a time, a link at any prefix (and at the path) followed
         before a later `..` is applied, at most MAX_LINK_HOPS links. Returns (kind, real path):
         kind is `file` (a regular file entry), `folder`, `other` (a gitlink), `dangling` (a
-        component missing, or a file where a folder is needed), `outside` or `loop`."""
+        component missing, or a file where a folder is needed), `outside`, `loop` or `twin`.
+        R16: each lookup matches git's names exactly, and a component the tree holds beside
+        another name equal to it but for case is `twin`: a case-folding volume's checkout keeps
+        one of the two, and either may be a folder, so the link keeps both checks."""
         done, pending, hops = [], path.split("/"), 0
         while pending:
             c = pending.pop(0)
@@ -565,8 +572,10 @@ class Settle:
                 done.pop()
                 continue
             cand = "/".join(done + [c])
-            ent = self.link_at(cand, t)
-            if ent:
+            if self.has_twin(cand, t):
+                return "twin", None
+            ent = t.get(cand)
+            if ent and ent[0] == SYMLINK:
                 hops += 1
                 if hops > MAX_LINK_HOPS:
                     return "loop", None
@@ -579,7 +588,7 @@ class Settle:
                 return "dangling", None
             done.append(c)
         real = "/".join(done)
-        ent = self.entry(real, t) if real else None
+        ent = t.get(real) if real else None
         if ent and ent[0] in FILE_MODES:
             return "file", real
         if self.is_folder(real, t):
