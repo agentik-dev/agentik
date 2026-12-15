@@ -78,7 +78,9 @@ holding any of `banned-phrases.yaml`, `suggestions.yaml`,
 are, first found: `--packs a,b`, `$RESPEAK_PACKS` (how `agentik-respeak
 measure|check|render --packs` reaches every measure under it), the
 configuration's `style.packs`, then the plugin's own `style.packs`; the
-configuration's `style.extra_corpora` follow. Each file of one name is joined
+configuration's `style.extra_corpora` follow. A selection that names no
+pack (`--packs ''`, `','`, `style.packs: []` with no extra corpora) is exit 2,
+never a measure against no rules. Each file of one name is joined
 in pack order: a category in several packs keeps the first one's fields and
 its entries in pack order, and a list (`replacements`) is concatenated. One
 entry identity (category with phrase or pattern) in two packs is exit 2.
@@ -666,8 +668,12 @@ def selected_packs(packs_opt, config):
     style = style if isinstance(style, dict) else {}
     if packs_opt is not None:
         names = _str_list(packs_opt, "--packs")
+        if not names:
+            raise SetupError("--packs names no pack")
     elif os.environ.get(PACKS_ENV):
         names = _str_list(os.environ[PACKS_ENV], PACKS_ENV)
+        if not names:
+            raise SetupError("$%s names no pack" % PACKS_ENV)
     elif "packs" in style:
         names = _str_list(style["packs"] or [], "style.packs")
     else:
@@ -675,6 +681,9 @@ def selected_packs(packs_opt, config):
         pstyle = plug.get("style") if isinstance(plug, dict) else None
         names = _str_list((pstyle or {}).get("packs") or [], "the plugin's style.packs")
     extra = _str_list(style.get("extra_corpora") or [], "style.extra_corpora")
+    if not names + extra:
+        # A selection of no pack would measure against no rules and pass.
+        raise SetupError("the selection names no pack: style.packs and style.extra_corpora are empty")
     return [pack_dir(n) for n in names + extra]
 
 

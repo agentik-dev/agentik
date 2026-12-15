@@ -76,6 +76,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# A --packs that names no pack is a setup error, never a run against no rules.
+if [ -z "$bad_opt" ] && [ "$packs_given" -eq 1 ] && [ -z "$(printf '%s' "$cli_packs" | tr -d ', \t\n')" ]; then
+  bad_opt="--packs names no pack"
+fi
+
 # Zero-I/O help/version/describe when passed as sole verb.
 if [ -z "$bad_opt" ] && [ "${#files[@]}" -eq 1 ]; then
   case "${files[0]}" in

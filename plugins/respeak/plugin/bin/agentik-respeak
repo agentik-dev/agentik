@@ -138,6 +138,10 @@ EOF
     # The committed verdict takes no list from the environment (respeak-check.sh
     # unsets RESPEAK_PACKS), so check gets its own --packs.
     if [ "$packs_given" -eq 1 ]; then
+      if [ -z "$(printf '%s' "$packs" | tr -d ', \t\n')" ]; then
+        echo "x agentik-respeak  --packs names no pack; see agentik-respeak --help" >&2
+        exit 2
+      fi
       if [ "$verb" = check ]; then
         pass+=(--packs "$packs")
       else
