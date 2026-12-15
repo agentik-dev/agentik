@@ -125,6 +125,17 @@ class CheckTheRootFile(unittest.TestCase):
                 self.assertEqual((code, out), (1, ""), err)
                 self.assertEqual(err.splitlines(), ["marketplace-check: %s: %s" % (path, line)])
 
+    def test_an_entry_that_is_no_object_is_its_line_in_both_modes(self):
+        data = json.loads(FILE.read_text())
+        data["plugins"][0] = "session"
+        path = self.tmp / "m.json"
+        path.write_text(json.dumps(data))
+        for args in ((), ("--local",)):
+            with self.subTest(args=args):
+                code, out, err = self.check(*args, path)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("marketplace-check: %s: plugins[0] is not an object\n" % path, err)
+
     def test_the_local_output_of_the_root_file_is_valid_under_local(self):
         out = self.tmp / "market" / ".claude-plugin" / "marketplace.json"
         p = subprocess.run([sys.executable, str(LOCAL), str(FILE), str(TOP),
