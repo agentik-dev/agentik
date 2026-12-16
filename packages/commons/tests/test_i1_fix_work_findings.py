@@ -460,7 +460,32 @@ NICE_R7 = """# Wish list
 """
 
 
-class TestR7BacklogValues(Base):
+class LauncherBase(Base):
+    """A scratch `agentik-decisions` first on the PATH of `tool_env`: the checkout's decisions
+    tool by default, or a shell body of the test's own."""
+
+    def setUp(self):
+        super().setUp()
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.launcher("exec '%s' '%s' \"$@\"" % (sys.executable, DECISIONS_SRC))
+        self.tool_env = dict(self.env, PATH=str(self.bin) + os.pathsep + BASE_PATH)
+
+    def launcher(self, body):
+        path = self.bin / "agentik-decisions"
+        path.write_text("#!/bin/sh\n%s\n" % body, encoding="utf-8")
+        path.chmod(0o755)
+
+    def backlog(self, root):
+        proc = subprocess.run([str(self.bin / "agentik-decisions"), "backlog", "--json",
+                               str(root)], env=self.tool_env, cwd=str(self.tmp),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)["repos"][0]
+
+
+class TestR7BacklogValues(LauncherBase):
     def setUp(self):
         super().setUp()
         self.root = self.tmp / "proj"
@@ -468,21 +493,9 @@ class TestR7BacklogValues(Base):
                                "src/a.py": "", "src/b.py": ""})
         rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.root), "--json"])
         self.assertEqual(rc, 0, out + err)
-        self.bin = self.tmp / "bin"
-        self.bin.mkdir()
-        launcher = self.bin / "agentik-decisions"
-        launcher.write_text("#!/bin/sh\nexec '%s' '%s' \"$@\"\n" % (sys.executable, DECISIONS_SRC),
-                            encoding="utf-8")
-        launcher.chmod(0o755)
-        self.tool_env = dict(self.env, PATH=str(self.bin) + os.pathsep + BASE_PATH)
 
     def test_findings_list_takes_rank_and_steps_from_the_backlog(self):
-        proc = subprocess.run([str(self.bin / "agentik-decisions"), "backlog", "--json",
-                               str(self.root)], env=self.tool_env, cwd=str(self.tmp),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, timeout=30)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        backlog = json.loads(proc.stdout)["repos"][0]
+        backlog = self.backlog(self.root)
         by_id = {i["id"]: i for i in backlog["items"] if "id" in i}
         self.assertEqual(sorted(by_id), ["n1", "n2", "n3", "n4"])
         rc, out, err = self.run_cli(work_cli.run_findings, ["list", "--json"], env=self.tool_env)
@@ -509,6 +522,171 @@ class TestR7BacklogValues(Base):
         self.assertEqual((repo["steps"], repo["order"], repo["handoff"]), ([], None, None))
         self.assertEqual(len(err.splitlines()), 1, err)
         self.assertIn("agentik-decisions", err)
+
+
+def _nice(*rows) -> str:
+    return ("# Wish list\n\n## Polish\n\n| id | level | area | finding | evidence | from |\n"
+            "|---|---|---|---|---|---|\n"
+            + "".join("| %s | %s | cli | %s | none | review |\n" % r for r in rows))
+
+
+class TestR11ANameReadsItsOwnRuns(LauncherBase):
+    """R11: a records name's import roots are those of the runs that wrote under that name."""
+
+    def setUp(self):
+        super().setUp()
+        self.a, self.b = self.tmp / "a" / "proj", self.tmp / "b" / "proj"
+        _init_repo(self.a, {"history/rows/zeb/row.md": _row("zeb"),
+                            "NICE_TO_HAVE.md": _nice(("n1", "S4", "alpha first finding"),
+                                                     ("n2", "S1", "alpha second finding"))})
+        _init_repo(self.b, {"history/rows/gir/row.md": _row("gir"),
+                            "NICE_TO_HAVE.md": _nice(("n1", "S1", "beta first finding"),
+                                                     ("n2", "S4", "beta second finding"))})
+
+    def import_rows(self, root, *extra):
+        rc, out, err = self.run_cli(work_cli.run_work,
+                                    ["import-rows", str(root), "--json"] + list(extra))
+        return rc, (json.loads(out)["error"]["code"] if rc else "ok"), out + err
+
+    def test_a_name_given_by_records_repo_takes_its_own_root(self):
+        self.assertEqual(self.import_rows(self.a)[:2], (0, "ok"))
+        self.assertEqual(self.import_rows(self.b)[:2], (2, "records_repo_taken"))
+        self.assertEqual(self.import_rows(self.b, "--records-repo", "beta")[:2], (0, "ok"))
+        rc, out, err = self.run_cli(work_cli.run_findings, ["list", "--json"], env=self.tool_env)
+        self.assertEqual(rc, 0, out + err)
+        repos = {r["repo"]: r for r in json.loads(out)["repos"]}
+        self.assertEqual(sorted(repos), ["beta", "proj"])
+        for name, root, word in (("proj", self.a, "alpha"), ("beta", self.b, "beta")):
+            want = {i["id"]: i for i in self.backlog(root)["items"] if "id" in i}
+            for item in repos[name]["items"]:
+                self.assertTrue(item["title"].startswith(word), (name, item))
+                for key in ("rank", "title", "placed_as", "after_step", "span"):
+                    self.assertEqual(item[key], want[item["id"]][key], (name, item["id"], key))
+        self.assertEqual([i["rank"] for i in repos["proj"]["items"]], [1, 2])
+        self.assertEqual([i["id"] for i in repos["proj"]["items"]], ["n2", "n1"])
+        self.assertEqual([i["id"] for i in repos["beta"]["items"]], ["n1", "n2"])
+        # The refusal's own fix leaves the first repository's plain import open, the second's shut.
+        rc, code, text = self.import_rows(self.a)
+        self.assertEqual((rc, code), (0, "ok"), text)
+        rc, code, text = self.import_rows(self.b)
+        self.assertEqual((rc, code), (2, "records_repo_taken"), text)
+        self.assertIn(str(self.a), text)
+
+    def test_a_run_that_recorded_no_name_gives_null_ranks(self):
+        # An import run made outside `work import-rows` records no name: its root is not told.
+        conn = state_db.open(str(self.db))
+        try:
+            state_db.import_hq(conn, str(self.a), NOW)
+        finally:
+            conn.close()
+        rc, out, err = self.run_cli(work_cli.run_findings, ["list", "--json"], env=self.tool_env)
+        self.assertEqual(rc, 0, out + err)
+        repo = json.loads(out)["repos"][0]
+        self.assertEqual(repo["repo"], "proj")
+        self.assertEqual([i["rank"] for i in repo["items"]], [None, None])
+        self.assertEqual(repo["steps"], [])
+
+
+def _folds_case(folder: Path) -> bool:
+    probe = folder / "case-probe"
+    probe.mkdir()
+    try:
+        return (folder / "CASE-PROBE").exists()
+    finally:
+        probe.rmdir()
+
+
+class TestR12OneSpellingOfTheName(Base):
+    """R12: the name the check reads is the name the import writes, as the disk spells it."""
+
+    def setUp(self):
+        super().setUp()
+        if not _folds_case(self.tmp):
+            self.skipTest("this volume tells letter case apart: no second spelling reaches a folder")
+        self.a, self.b = self.tmp / "a" / "proj", self.tmp / "b" / "proj"
+        _init_repo(self.a, {"history/rows/zeb/row.md": _row("zeb")})
+        _init_repo(self.b, {"history/rows/gir/row.md": _row("gir")})
+
+    def names(self):
+        conn = sqlite3.connect(str(self.db))
+        try:
+            return sorted(r[0] for r in conn.execute(
+                "SELECT DISTINCT records_repo FROM work_items"))
+        finally:
+            conn.close()
+
+    def test_a_second_repository_through_another_case_is_refused(self):
+        rc, out, err = self.run_cli(work_cli.run_work,
+                                    ["import-rows", str(self.tmp / "a" / "PROJ"), "--json"])
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.names(), ["proj"])
+        before = self.counts()
+        rc, out, err = self.run_cli(work_cli.run_work,
+                                    ["import-rows", str(self.tmp / "b" / "PROJ"), "--json"])
+        self.assertEqual(rc, 2, out + err)
+        self.assertEqual(json.loads(out)["error"]["code"], "records_repo_taken")
+        self.assertEqual(self.counts(), before)
+
+    def test_one_repository_through_two_spellings_keeps_one_name(self):
+        for spelling in ("proj", "PROJ"):
+            rc, out, err = self.run_cli(work_cli.run_work,
+                                        ["import-rows", str(self.tmp / "a" / spelling), "--json"])
+            self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.names(), ["proj"])
+
+
+class TestR13AnyChildOutputEndsInNullRanks(LauncherBase):
+    """R13: whatever the decisions tool prints, null ranks and one line on stderr."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp / "proj"
+        _init_repo(self.root, {"NICE_TO_HAVE.md": _nice(("n1", "S4", "first finding"),
+                                                         ("n2", "S1", "second finding"))})
+        rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.root), "--json"])
+        self.assertEqual(rc, 0, out + err)
+
+    def printing(self, doc_text):
+        printed = self.tmp / "printed.json"
+        printed.write_text(doc_text, encoding="utf-8")
+        self.launcher("cat '%s'" % printed)
+
+    def test_odd_shapes_give_null_ranks(self):
+        item = {"id": "n1", "line": 7, "title": "from the tool", "level": "S4",
+                "placed_as": "S4", "level_from": "cell", "after_step": None, "span": None}
+
+        def view(**over):
+            repo = {"repo": "proj", "nice": "NICE_TO_HAVE.md", "handoff": None, "order": None,
+                    "steps": [], "items": [dict(item, rank=1)], "closed": []}
+            repo.update(over)
+            return json.dumps({"schema": "backlog", "ok": True, "repos": [repo]})
+
+        cases = (
+            ("steps 5", view(steps=5)),
+            ("200,000 nested lists", "[" * 200000 + "]" * 200000),
+            ("rank true", view(items=[dict(item, rank=True)])),
+            ("rank -1", view(items=[dict(item, rank=-1)])),
+        )
+        for label, text in cases:
+            with self.subTest(label):
+                self.printing(text)
+                rc, out, err = self.run_cli(work_cli.run_findings, ["list", "--json"],
+                                            env=self.tool_env)
+                self.assertEqual(rc, 0, out + err)
+                self.assertNotIn("Traceback", err)
+                repo = json.loads(out)["repos"][0]
+                self.assertEqual([i["rank"] for i in repo["items"]], [None, None])
+                self.assertEqual([i["title"] for i in repo["items"]],
+                                 ["second finding", "first finding"])
+                self.assertEqual((repo["steps"], repo["order"], repo["handoff"]), ([], None, None))
+                self.assertEqual(len(err.splitlines()), 1, err)
+        # The same view with a sound rank is taken: the cases above fail on their shape alone.
+        self.printing(view())
+        rc, out, err = self.run_cli(work_cli.run_findings, ["list", "--json"], env=self.tool_env)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(err, "")
+        repo = json.loads(out)["repos"][0]
+        self.assertEqual([(i["id"], i["rank"]) for i in repo["items"]], [("n1", 1), ("n2", None)])
 
 
 if __name__ == "__main__":
