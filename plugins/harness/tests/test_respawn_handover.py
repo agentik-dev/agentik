@@ -812,3 +812,63 @@ class RespawnHandoverTest(HarnessBase):
                 for name, text in (("retry", out + err), ("banner", banner)):
                     self.assertGreater(text.count("agy -r "), 0, "%s prints no paste line" % name)
                     self.assertEqual(text.count("agy -r "), text.count(expected), "%s: %s" % (name, text))
+
+    def test_unattended_respawn_under_live_interactive_supervisor_defers_prompt_to_meter(self):
+        # J3 R5(b): live AGENTIK_INTERACTIVE_WRAPPER=="1" + alive AGENTIK_SUPERVISOR_PID
+        # passes prompt_text=None to CreateConversation and stores initial_prompt in meter.json
+        # even when mode == "unattended", so SessionSupervisor._loop() starts turn 1 after reaping.
+        self.live_env()
+        live_env = {
+            "AGENTIK_INTERACTIVE_WRAPPER": "1",
+            "AGENTIK_SUPERVISOR_PID": str(os.getpid()),
+        }
+        fake = FakeLS()
+        with mock.patch.dict(os.environ, live_env), \
+                mock.patch.object(cc, "call_conversation_service", fake):
+            rc, out, err = self.run_cli(
+                "respawn", "--charter", self.charter, "--mode", "unattended", "--json"
+            )
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertEqual(doc["mode"], "unattended")
+        create = fake.by_method("CreateConversation")[0]
+        self.assertNotIn("prompt", create)
+        succ_m = read_meter(SUCC)
+        self.assertEqual(succ_m["session_mode"], "unattended")
+        self.assertIn("execute `Next act`", succ_m["initial_prompt"])
+        self.assertEqual(doc["initial_prompt"], succ_m["initial_prompt"])
+        self.assertIn(" -i ", doc["attach_command"])
+
+        # Without wrapper or when supervisor PID is dead/malformed/non-int, unattended keeps CreateConversation prompt
+        dead_pid = 99989
+        while True:
+            try:
+                os.kill(dead_pid, 0)
+                dead_pid += 1
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                dead_pid += 1
+        for idx, extra_env in enumerate((
+            {"AGENTIK_INTERACTIVE_WRAPPER": "0", "AGENTIK_SUPERVISOR_PID": str(os.getpid())},
+            {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": str(dead_pid)},
+            {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": "not-an-int"},
+            {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": "1"},
+            {"AGENTIK_INTERACTIVE_WRAPPER": "1"},
+        )):
+            with self.subTest(idx=idx, extra_env=extra_env):
+                pred_i = "pred-sup-%d" % idx
+                succ_i = "succ-sup-%d" % idx
+                self.live_env(pred_i)
+                os.environ.pop("AGENTIK_INTERACTIVE_WRAPPER", None)
+                os.environ.pop("AGENTIK_SUPERVISOR_PID", None)
+                fake_i = FakeLS(new_cid=succ_i)
+                with mock.patch.dict(os.environ, extra_env), \
+                        mock.patch.object(cc, "call_conversation_service", fake_i):
+                    rc_i, _, err_i = self.run_cli(
+                        "respawn", "--charter", self.charter, "--mode", "unattended", "--json"
+                    )
+                self.assertEqual(rc_i, 0, err_i)
+                create_i = fake_i.by_method("CreateConversation")[0]
+                self.assertIn("prompt", create_i)
+                self.assertNotIn("initial_prompt", read_meter(succ_i))

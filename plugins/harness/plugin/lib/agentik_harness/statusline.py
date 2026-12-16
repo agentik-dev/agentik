@@ -14,6 +14,7 @@ import time
 
 from agentik_term import term
 
+from . import drivers
 from .band import (
     COMPACTION_DROP_CEILING,
     COMPACTION_PREV_FLOOR,
@@ -27,12 +28,14 @@ from .band import (
     extract_agy_pid,
     extract_launch_id,
     extract_parent_cid,
+    handover_unattached_minutes,
     is_interactive_wrapper,
     modify_meter,
     parse_iso_epoch,
     read_agy_usage,
     read_auggie_usage,
     read_meter,
+    resolve_agy_next_move,
     state_dir,
     valid_conversation_id,
 )
@@ -111,6 +114,8 @@ def detect_statusline_host(payload, explicit_host="auto", env=None):
             root = _find_claude_state_root(sid, env=env)
             if root and os.path.isdir(os.path.join(root, "sessions", sid)):
                 return "claude"
+    if env.get("AGENTIK_DRIVER") in ("agy", "claude", "auggie"):
+        return env["AGENTIK_DRIVER"]
     if env.get("AUGMENT_SESSION_ID") or env.get("AUGGIE_SESSION_ID"):
         return "auggie"
     if env.get("CLAUDE_CODE_SESSION_ID") and not env.get("ANTIGRAVITY_CONVERSATION_ID"):
@@ -335,12 +340,13 @@ def _persist_live_telemetry(cid, payload, workspace, model_label, tokens, ceilin
     return modify_meter(cid, merge, env=env)
 
 
-def handover_segment(meter, env=None):
+def handover_segment(meter, env=None, now=None):
     """Return `(text, tone)` for a meter's handover state, or `(None, None)`.
 
     `tone` is `"handed"`, `"pending"`, or `"unspawned"`. A completed handover
     renders `HANDED -> agy -r <successor[:8]>`, or `HANDED -> type /exit to switch
-    to <successor[:8]>` under the `agentik harness agy` / `session` wrapper.
+    to <successor[:8]>` under the `agentik harness agy` / `session` wrapper, appending
+    `(unattached <N>m)` when Draft 155 UTC `created_at` exceeds 15 minutes unattached.
     """
     env = os.environ if env is None else env
     if not isinstance(meter, dict):
@@ -348,9 +354,11 @@ def handover_segment(meter, env=None):
     succ = str(meter.get("successor_cid") or "").strip()
     state = str(meter.get("handover_state") or "none")
     if succ:
+        unattached = handover_unattached_minutes(meter, env=env, now=now)
+        suffix = (" (unattached %dm)" % unattached) if unattached is not None else ""
         if is_interactive_wrapper(env):
-            return "HANDED -> type /exit to switch to %s" % succ[:8], "handed"
-        return "HANDED -> agy -r %s" % succ[:8], "handed"
+            return "HANDED -> type /exit to switch to %s%s" % (succ[:8], suffix), "handed"
+        return "HANDED -> agy -r %s%s" % (succ[:8], suffix), "handed"
     if state == "written_unspawned":
         return "HANDOVER unspawned", "unspawned"
     if state == "requested":
@@ -636,7 +644,9 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
         tokens = int(meter_doc.get("estimated_tokens", tokens))
         ratio = float(meter_doc.get("ratio", ratio))
         mark = str(meter_doc.get("mark") or mark)
-    handover_txt, handover_tone = handover_segment(meter_doc, env=env)
+    handover_txt, handover_tone = handover_segment(meter_doc, env=env, now=now)
+    next_mv = resolve_agy_next_move(here=cid, env=env)
+    next_move_txt = next_mv.segment if (next_mv.kind != "none" and next_mv.segment) else None
     if cid and env.get("AGENTIK_LAUNCH_ID"):
         bind_launch(cid, workspace=workspace, env=env, agy_pid=extract_agy_pid(payload))
 
@@ -692,6 +702,7 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
         "helpers_txt": helpers_txt,
         "handover_txt": handover_txt,
         "handover_tone": handover_tone,
+        "next_move_txt": next_move_txt,
     }
 
 
@@ -989,18 +1000,25 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
 
 
 def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
+    try:
+        contract = drivers.contract_for_hook("auggie", payload, env=env)
+    except drivers.ContractError:
+        contract = drivers.Contract("auggie", None, None)
     sid = str(
-        payload.get("session_id")
-        or payload.get("conversation_id")
-        or payload.get("conversationId")
+        contract.session_id
         or (env.get("AUGMENT_SESSION_ID") if env else "")
         or (env.get("AUGGIE_SESSION_ID") if env else "")
         or os.path.basename(workspace.rstrip(os.sep))
         or "default"
     )
-    safe_sid = _SAFE_ID_RE.sub("_", sid)[:96] or "default"
+    safe_sid = (
+        contract.session_id
+        if contract.session_id
+        else (_SAFE_ID_RE.sub("_", sid)[:96] or "default")
+    )
     cache_dir = os.path.join(state_dir(env), "statusline")
-    cache_path = os.path.join(cache_dir, "auggie-%s.json" % safe_sid)
+    cache_name = ("%s.json" % safe_sid) if safe_sid.startswith("auggie-") else ("auggie-%s.json" % safe_sid)
+    cache_path = os.path.join(cache_dir, cache_name)
     prev = _read_json_quiet(cache_path) or {}
 
     ceiling = int(ctx_cfg.get("auggie_ceiling_tokens", 140000))
@@ -1120,11 +1138,12 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
 
 
 def render_statusline(payload, color=True, host="auto", env=None, now=None,
-                      plain=False, ascii_mode=False, force_color=False):
+                      plain=False, ascii_mode=False, force_color=False, driver=None):
     """Render the unified single-line status bar across Antigravity, Claude Code, and Auggie."""
     env = os.environ if env is None else env
     now = time.time() if now is None else float(now)
     payload = payload if isinstance(payload, dict) else {}
+    eff_host = driver if driver is not None else host
     mode = term.choose_mode(
         plain=bool(plain),
         no_color=(not color) or (bool(env.get("NO_COLOR")) and not force_color),
@@ -1137,7 +1156,7 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None,
         env=env,
     )
 
-    resolved_host = detect_statusline_host(payload, explicit_host=host, env=env)
+    resolved_host = detect_statusline_host(payload, explicit_host=eff_host, env=env)
     workspace = _pick_workspace(payload, env=env)
     try:
         fallback_cwd = os.getcwd()
@@ -1227,6 +1246,9 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None,
             parts.append("decisions %d open" % open_q)
     if obs_alert:
         parts.append(term.paint_token("obs %s" % obs_alert, term.TokenWarn, mode))
+    next_move_txt = st.get("next_move_txt")
+    if next_move_txt:
+        parts.append(term.paint_token(next_move_txt, term.TokenWarn, mode))
 
     if 0 < width < 110 and len(parts) > 5:
         # Drop model name first on narrow terminals so ctx + quota always fit on one line.
@@ -1239,11 +1261,12 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None,
 def cmd_statusline(args, out, err):
     _ = err
     env = getattr(args, "_env", None)
-    host = getattr(args, "host", "auto") or "auto"
+    host = getattr(args, "driver", None) or getattr(args, "host", "auto") or "auto"
     raw = sys.stdin.read()
     try:
         payload = json.loads(raw) if raw.strip() else {}
-    except ValueError:
+        drivers._check_doc_depth(payload)
+    except (ValueError, RecursionError):
         payload = {}
     gflags = getattr(args, "_global_flags", None)
     if not isinstance(gflags, dict):

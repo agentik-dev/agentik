@@ -217,15 +217,18 @@ def resolve_session_host(explicit_host=None, prefs=None, env=None, agy_opt=None)
         if exp != "auto":
             return exp, "flag"
     else:
+        env_drv = str(env.get("AGENTIK_DRIVER") or "").strip().lower()
         env_host = str(env.get("AGENTIK_HOST") or "").strip().lower()
-        if env_host:
-            if env_host not in HOST_CONFIG_CHOICES:
+        chosen_env = env_drv or env_host
+        if chosen_env:
+            if chosen_env not in HOST_CONFIG_CHOICES:
+                var_name = "AGENTIK_DRIVER" if env_drv else "AGENTIK_HOST"
                 raise ValueError(
-                    "invalid $AGENTIK_HOST=%r (expected agy, claude, auggie, or auto)"
-                    % env.get("AGENTIK_HOST")
+                    "invalid $%s=%r (expected agy, claude, auggie, or auto)"
+                    % (var_name, env.get(var_name))
                 )
-            if env_host != "auto":
-                return env_host, "env"
+            if chosen_env != "auto":
+                return chosen_env, "env"
         else:
             cfg_host = configured_default_host(prefs)
             if cfg_host not in HOST_CONFIG_CHOICES:
@@ -712,7 +715,7 @@ def cmd_session(args, out, err):
     prefs, _ = load_merged_preferences(cwd=cwd, env=env)
     try:
         resolved_host, _source = resolve_session_host(
-            explicit_host=getattr(args, "host", None),
+            explicit_host=getattr(args, "driver", None) or getattr(args, "host", None),
             prefs=prefs,
             env=env,
             agy_opt=getattr(args, "agy", None),

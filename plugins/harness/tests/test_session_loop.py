@@ -598,3 +598,129 @@ class SessionLoopTest(HarnessBase):
         )
         self.assertEqual(rc_agy, 0, err_agy)
         self.assertEqual(self.calls()[0]["argv"], ["--model", "pro", "-i", "orient first"])
+
+    def test_post_invocation_and_stop_clear_working_state_and_auto_rotate_reaps_with_deferred_prompt(self):
+        # J3 R5(a): PostInvocation and Stop (ONLY when returning {"decision": "stop"}) clear
+        # stale agent_state="working" and tool_confirmation_pending=True in meter.json.
+        cid = "conv-r5-work"
+        patch_meter(cid, {
+            "estimated_tokens": 325000,
+            "ceiling_tokens": 350000,
+            "mark": "RESPAWN",
+            "running_subagents": 0,
+            "workspace": self.repo,
+            "agent_state": "working",
+            "tool_confirmation_pending": True,
+        })
+        # When Stop returns {"decision": "continue"}, it must NOT overwrite agent_state to idle
+        cont = handle_hook_event(
+            "Stop",
+            {
+                "conversationId": cid,
+                "cwd": self.repo,
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+                "continuationActive": False,
+            },
+            host="agy",
+        )
+        self.assertEqual(cont["decision"], "continue")
+        self.assertEqual(read_meter(cid)["agent_state"], "working")
+        self.assertIs(read_meter(cid)["tool_confirmation_pending"], True)
+
+        # PostInvocation clears working -> idle and tool_confirmation_pending -> False
+        self.assertEqual(
+            handle_hook_event("PostInvocation", {"conversationId": cid, "cwd": self.repo}, host="agy"),
+            {},
+        )
+        self.assertEqual(read_meter(cid)["agent_state"], "idle")
+        self.assertIs(read_meter(cid)["tool_confirmation_pending"], False)
+
+        # Re-dirty meter as if statusline wrote working during handover turn, then Stop returns {"decision": "stop"}
+        patch_meter(cid, {"agent_state": "working", "tool_confirmation_pending": True})
+        stopped = handle_hook_event(
+            "Stop",
+            {
+                "conversationId": cid,
+                "cwd": self.repo,
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+                "continuationActive": True,
+            },
+            host="agy",
+        )
+        self.assertEqual(stopped, {"decision": "stop"})
+        self.assertEqual(read_meter(cid)["agent_state"], "idle")
+        self.assertIs(read_meter(cid)["tool_confirmation_pending"], False)
+
+        # J3 R5(a)+(b) end-to-end with SessionSupervisor --auto-rotate:
+        # child leaves agent_state="working", calls Stop (continuationActive=True) after unattended respawn,
+        # supervisor reaps promptly and launches `agy --dangerously-skip-permissions -r <succ> -i <initial_prompt>`!
+        if os.path.exists(self.log):
+            os.remove(self.log)
+        hook_agy = os.path.join(self.tmp, "fake-agy-r5")
+        charter = os.path.join(self.repo, "history", "sittings", "2026-12-16-1.md")
+        self.write(charter, "# Sitting\n\n## Next act\nShip J3.\n")
+        self.write(
+            hook_agy,
+            "#!%s\n"
+            "import io, json, os, sys, time\n"
+            "from unittest import mock\n"
+            "sys.path.insert(0, %r)\n"
+            "from agentik_harness import conversations_client as cc\n"
+            "from agentik_harness.band import patch_meter\n"
+            "from agentik_harness.cli import main as cli_main\n"
+            "from agentik_harness.hooks import handle_hook_event\n"
+            "from agentik_harness.session_loop import bind_launch\n"
+            "log = os.environ['FAKE_AGY_LOG']\n"
+            "n = sum(1 for _ in open(log)) if os.path.exists(log) else 0\n"
+            "with open(log, 'a') as fh:\n"
+            "    fh.write(json.dumps({'argv': sys.argv[1:]}) + '\\n')\n"
+            "if n == 0:\n"
+            "    cid = 'conv-r5-pred'\n"
+            "    bind_launch(cid, workspace=%r)\n"
+            "    patch_meter(cid, {'workspace': %r, 'agent_state': 'working', 'tool_confirmation_pending': True})\n"
+            "    os.environ['ANTIGRAVITY_CONVERSATION_ID'] = cid\n"
+            "    os.environ['ANTIGRAVITY_LS_ADDRESS'] = '127.0.0.1:9'\n"
+            "    os.environ['ANTIGRAVITY_CSRF_TOKEN'] = 't'\n"
+            "    def fake_ls(method, payload, env=None, timeout=10):\n"
+            "        if method == 'CreateConversation':\n"
+            "            assert 'prompt' not in payload, payload\n"
+            "            return {'conversation': {'id': 'conv-r5-succ'}}, None\n"
+            "        return {'metadata': {'projectId': 'p1'}}, None\n"
+            "    with mock.patch.object(cc, 'call_conversation_service', fake_ls):\n"
+            "        assert cli_main(['respawn', '--charter', %r, '--mode', 'unattended'], out=io.StringIO(), err=io.StringIO()) == 0\n"
+            "    handle_hook_event('Stop', {'conversationId': cid, 'cwd': %r, 'continuationActive': True}, host='agy')\n"
+            "    time.sleep(30)\n"
+            "sys.exit(0)\n"
+            % (
+                sys.executable,
+                os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir, "plugin", "lib")),
+                self.repo,
+                self.repo,
+                charter,
+                self.repo,
+            ),
+        )
+        os.chmod(hook_agy, 0o755)
+        sup = SessionSupervisor(
+            ["--dangerously-skip-permissions"],
+            agy_bin=hook_agy,
+            auto_rotate=True,
+            quiet_seconds=0.1,
+            floor_seconds=0,
+            poll_interval=0.05,
+            kill_grace=1.0,
+            out=Collect(),
+            err=Collect(),
+        )
+        t0 = time.time()
+        self.assertEqual(sup.run(), 0)
+        self.assertLess(time.time() - t0, 10.0)
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["argv"], ["--dangerously-skip-permissions"])
+        self.assertEqual(calls[1]["argv"][:3], ["--dangerously-skip-permissions", "-r", "conv-r5-succ"])
+        self.assertEqual(calls[1]["argv"][3], "-i")
+        self.assertIn("execute `Next act`", calls[1]["argv"][4])
+        self.assertTrue(read_meter("conv-r5-succ").get("initial_prompt_consumed"))
