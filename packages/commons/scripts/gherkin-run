@@ -573,6 +573,9 @@ def main(argv):
             refused = True
     if refused:
         return 2
+    if not any(feature["scenarios"] for _, feature in features):
+        print("gherkin-run: no scenario to run in %s" % ", ".join(paths), file=sys.stderr)
+        return 2
     if not os.path.isdir(steps_dir):
         print("gherkin-run: %s: the steps folder does not exist" % steps_dir, file=sys.stderr)
         return 2
