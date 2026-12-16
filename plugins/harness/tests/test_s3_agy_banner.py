@@ -844,6 +844,14 @@ class HereHandoverTest(unittest.TestCase):
                     move = ab.next_move(pairs + [other], here=CID2)
                     self.assertEqual((move.kind, move.conversation_id, move.others),
                                      ("attach", CID, 0))
+        with self.subTest("unrelated handover or hostile-cid meter does not suppress here or attach"):
+            other_handed = meter(cid=SUCC, handover_state="completed", successor_cid="conv-0004")
+            hostile_cid = meter(cid=Boom(), handover_state="completed", successor_cid=SUCC)
+            for unrelated in (other_handed, hostile_cid):
+                move_here = ab.next_move([(unrelated, None), (meter(cid=CID2), blocked)], here=CID2)
+                self.assertEqual((move_here.kind, move_here.conversation_id), ("here", CID2))
+                move_attach = ab.next_move([(unrelated, None), other], here=CID2)
+                self.assertEqual((move_attach.kind, move_attach.conversation_id), ("attach", CID))
 
     def test_r4_busy_here_without_handover_keeps_here_move(self):
         blocked = ab.step(None, "block", CID2, 200, **BLOCK)

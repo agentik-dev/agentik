@@ -279,7 +279,7 @@ def _meter_handed(meter, here):
         cid = meter.get("conversation_id") if isinstance(meter, dict) else None
     except Exception:
         return False
-    if cid != here:
+    if not _valid_cid(cid) or cid != here:
         return False
     try:
         if "handover_state" in meter and meter["handover_state"] != "none":
