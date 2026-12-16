@@ -53,6 +53,12 @@ HARNESS_ONLY_SUMMARIES = {
     "message": "runs agentik session line, arguments passed through",
     "check-queue": "runs agentik session gate, arguments passed through",
     "batch-merge": "runs agentik session gate train, arguments passed through",
+    "work": "import, list, inspect, and close SQLite-backed work items",
+    "findings": "list and update severity levels on SQLite-backed findings",
+    "state": "export deterministic SQLite operational state snapshots",
+    "repo": "list and verify repository postures, instruction files, and leases",
+    "target": "register and verify external target stubs with zero target footprint",
+    "search": "search repo-scoped SQLite FTS5 records and optional Markdown",
 }
 
 # design/48 section 1.1 (row mh1b R2): a standard-term verb that hands every word after it,
@@ -173,6 +179,14 @@ def _alias_split(argv):
     return None
 
 
+def _core_verb(mod_name, fn_name):
+    def _runner(args, out, err):
+        import importlib
+        mod = importlib.import_module("agentik_core." + mod_name)
+        return getattr(mod, fn_name)(args, out, err)
+    return _runner
+
+
 HARNESS_ONLY_VERBS = {
     "sync": cmd_sync,
     "band": cmd_band,
@@ -188,6 +202,12 @@ HARNESS_ONLY_VERBS = {
     "session": cmd_session,
     "start": cmd_session,
     "exec": cmd_exec,
+    "work": _core_verb("work_cli", "cmd_work"),
+    "findings": _core_verb("work_cli", "cmd_findings"),
+    "state": _core_verb("work_cli", "cmd_state"),
+    "repo": _core_verb("repo_cli", "cmd_repo"),
+    "target": _core_verb("repo_cli", "cmd_target"),
+    "search": _core_verb("search_cli", "cmd_search"),
 }
 for _alias in EXEC_ALIASES:
     HARNESS_ONLY_VERBS[_alias] = _alias_exec(_alias)
@@ -415,6 +435,102 @@ def build_parser():
     for alias in EXEC_ALIASES:  # row mh1b R2: every word after the verb goes to the target
         p_alias = subs.add_parser(alias, help=HARNESS_ONLY_SUMMARIES[alias], add_help=False)
         p_alias.add_argument("words", nargs=argparse.REMAINDER, metavar="ARGS")
+
+    p_work = subs.add_parser("work", help=HARNESS_ONLY_SUMMARIES["work"])
+    p_work.add_argument("--json", action="store_true", default=False)
+    wsubs = p_work.add_subparsers(dest="work_cmd", metavar="<subcommand>")
+    p_wimp = wsubs.add_parser("import-rows", help="import clean historical rows and findings into state.db")
+    p_wimp.add_argument("root", nargs="?", default=None)
+    p_wimp.add_argument("--db", default=None)
+    p_wimp.add_argument("--records-repo", default=None)
+    p_wimp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    for wsub in ("list", "status"):
+        p_wls = wsubs.add_parser(wsub, help="show SQLite work items joined with live worktrees and gate_jobs")
+        p_wls.add_argument("--all", action="store_true", default=False)
+        p_wls.add_argument("--status", default=None)
+        p_wls.add_argument("--repo", default=None)
+        p_wls.add_argument("--repo-dir", action="append", dest="repo_dirs", default=None)
+        p_wls.add_argument("--db", default=None)
+        p_wls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_wshow = wsubs.add_parser("show", help="inspect one work item by key")
+    p_wshow.add_argument("key")
+    p_wshow.add_argument("--repo", default=None)
+    p_wshow.add_argument("--repo-dir", action="append", dest="repo_dirs", default=None)
+    p_wshow.add_argument("--db", default=None)
+    p_wshow.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_wclose = wsubs.add_parser("close", help="close a work item and record UTC closed_at")
+    p_wclose.add_argument("key")
+    p_wclose.add_argument("--status", default="closed")
+    p_wclose.add_argument("--repo", default=None)
+    p_wclose.add_argument("--db", default=None)
+    p_wclose.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_find = subs.add_parser("findings", help=HARNESS_ONLY_SUMMARIES["findings"])
+    p_find.add_argument("--json", action="store_true", default=False)
+    fsubs = p_find.add_subparsers(dest="findings_cmd", metavar="<subcommand>")
+    p_fls = fsubs.add_parser("list", help="list findings in backlog-compatible JSON or screen format")
+    p_fls.add_argument("--repo", default=None)
+    p_fls.add_argument("--level", default=None)
+    p_fls.add_argument("--status", default=None)
+    p_fls.add_argument("--all", action="store_true", default=False)
+    p_fls.add_argument("--db", default=None)
+    p_fls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_flvl = fsubs.add_parser("level", help="update finding severity level (S1..S4) with guardrails")
+    p_flvl.add_argument("finding_id")
+    p_flvl.add_argument("level")
+    p_flvl.add_argument("--reason", required=True)
+    p_flvl.add_argument("--reproducer", default=None)
+    p_flvl.add_argument("--planned", type=int, default=None)
+    p_flvl.add_argument("--repo", default=None)
+    p_flvl.add_argument("--db", default=None)
+    p_flvl.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_state = subs.add_parser("state", help=HARNESS_ONLY_SUMMARIES["state"])
+    p_state.add_argument("--json", action="store_true", default=False)
+    ssubs = p_state.add_subparsers(dest="state_cmd", metavar="<subcommand>")
+    p_sexp = ssubs.add_parser("export", help="export deterministic state/snapshot-open.json")
+    p_sexp.add_argument("product_repo", nargs="?", default=None)
+    p_sexp.add_argument("--db", default=None)
+    p_sexp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_repo = subs.add_parser("repo", help=HARNESS_ONLY_SUMMARIES["repo"])
+    p_repo.add_argument("--json", action="store_true", default=False)
+    rsubs = p_repo.add_subparsers(dest="repo_cmd", metavar="<subcommand>")
+    p_rls = rsubs.add_parser("list", help="list deduplicated repositories with posture and lease status")
+    p_rls.add_argument("paths", nargs="*")
+    p_rls.add_argument("--product-repo", action="append", dest="product_repos", default=None)
+    p_rls.add_argument("--db", default=None)
+    p_rls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_rst = rsubs.add_parser("status", help="check posture, Draft 155 instruction files, leases, and cleanliness")
+    p_rst.add_argument("path", nargs="?", default=None)
+    p_rst.add_argument("--product-repo", action="append", dest="product_repos", default=None)
+    p_rst.add_argument("--db", default=None)
+    p_rst.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_tgt = subs.add_parser("target", help=HARNESS_ONLY_SUMMARIES["target"])
+    p_tgt.add_argument("--json", action="store_true", default=False)
+    tsubs = p_tgt.add_subparsers(dest="target_cmd", metavar="<subcommand>")
+    p_tadd = tsubs.add_parser("add", help="register an external target stub under <product-repo>/targets/<name>/")
+    p_tadd.add_argument("name")
+    p_tadd.add_argument("checkout_path")
+    p_tadd.add_argument("--product-repo", default=None)
+    p_tadd.add_argument("--branch-policy", default="pr")
+    p_tadd.add_argument("--worktree", default="required")
+    p_tadd.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_tst = tsubs.add_parser("status", help="verify external target stubs and checkouts")
+    p_tst.add_argument("name", nargs="?", default=None)
+    p_tst.add_argument("--product-repo", default=None)
+    p_tst.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_srch = subs.add_parser("search", help=HARNESS_ONLY_SUMMARIES["search"])
+    p_srch.add_argument("query", nargs="*")
+    p_srch.add_argument("--repo", default=None)
+    p_srch.add_argument("--records-repo", default=None)
+    p_srch.add_argument("--db", default=None)
+    p_srch.add_argument("--markdown", action="store_true", default=False)
+    p_srch.add_argument("--reindex", action="store_true", default=False)
+    p_srch.add_argument("--limit", type=int, default=20)
+    p_srch.add_argument("--json", action="store_true", default=False)
 
     p_desc = subs.add_parser("describe", help=SUITE_VERB_SUMMARIES["describe"])
     p_desc.add_argument("words", nargs="*")

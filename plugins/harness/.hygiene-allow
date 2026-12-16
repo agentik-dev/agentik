@@ -53,3 +53,11 @@ tests/*: sibling  # unit tests exercising sibling integrations
 # domain in the linked-component test's git fixture, which the email group reads; no one's address,
 # re-spelled since (hq ruling R11)
 tests/test_mr2_linked_component.py: email
+
+# row s2-cli-work-repo-search (I1): vendored agentik_core modules from packages/commons (already
+# allowed under packages/commons/.hygiene-allow)
+plugin/lib/_vendor/agentik_core/ancestry.py: sibling
+plugin/lib/_vendor/agentik_core/repo_cli.py: sibling
+plugin/lib/_vendor/agentik_core/repo_config.py: sibling
+plugin/lib/_vendor/agentik_core/settle.py: sibling
+plugin/lib/_vendor/agentik_core/work_cli.py: sibling

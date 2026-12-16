@@ -1,0 +1,973 @@
+"""agentik_core.repo_cli: `agentik repo` (R4) and `agentik target` (R5).
+
+Deduplicates checkouts by git common-dir (st_dev, st_ino) + disk_case(realpath),
+classifies product|managed|content|external|unconfigured via repo_config.read,
+validates CLAUDE.md/AGENTS.md per Draft 155, reports active leases and cleanliness,
+and registers/verifies external target stubs under <product-repo>/targets/<name>/
+with zero files written in external checkouts.
+
+Python 3.9 floor; standard library + agentik_core + agentik_term.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import os
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from agentik_term import term
+
+from . import repo_config, state_db
+
+__all__ = [
+    "REPO_SCHEMA",
+    "TARGET_SCHEMA",
+    "SUITE_FILES",
+    "canonical_repo_identity",
+    "discover_targets",
+    "validate_instructions",
+    "verify_external_checkout",
+    "run_repo",
+    "run_target",
+    "cmd_repo",
+    "cmd_target",
+]
+
+REPO_SCHEMA = "agentik.repo/1"
+TARGET_SCHEMA = "agentik.target/1"
+TARGET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
+GIT_TIMEOUT = 10
+
+# Suite-owned filenames/folders checked in external targets (case-folded comparison).
+# .claude and .augment are ALWAYS refused in external targets; the rest are refused
+# when untracked or newly added (HEAD-tracked upstream files are tolerated).
+FORBIDDEN_EXTERNAL_DIRS = frozenset({".claude", ".augment"})
+SUITE_FILES = frozenset({
+    "claude.md",
+    "agents.md",
+    "decisions.md",
+    "spec.md",
+    "handoff.md",
+    "nice_to_have.md",
+    "open-questions.md",
+    "preferences.md",
+    ".agentik",
+    "decisions",
+    "spec",
+    "requirements",
+    "holdouts",
+})
+
+
+def _make_term(out=None, err=None, env=None, flags: Optional[Dict[str, Any]] = None,
+               json_mode: bool = False) -> term.Term:
+    env_map = os.environ if env is None else env
+    fl = flags if isinstance(flags, dict) else {}
+    return term.Term(
+        no_color=bool(fl.get("no_color", False)),
+        quiet=bool(json_mode or fl.get("json_mode", False)),
+        env=env_map,
+        out=sys.stdout if out is None else out,
+        err=sys.stderr if err is None else err,
+        plain=bool(fl.get("plain", False)),
+        force_color=bool(fl.get("force_color", False)),
+        ascii_mode=bool(fl.get("ascii_mode", False)),
+        accessible=bool(fl.get("accessible", False)),
+        accessible_env="AGENTIK_ACCESSIBLE",
+    )
+
+
+def _default_db_path(env: Optional[Dict[str, str]] = None) -> str:
+    env_map = os.environ if env is None else env
+    if env_map.get("AGENTIK_STATE_DB"):
+        return os.path.expanduser(env_map["AGENTIK_STATE_DB"])
+    state_home = env_map.get("XDG_STATE_HOME")
+    if not state_home:
+        home = env_map.get("HOME") or os.path.expanduser("~")
+        state_home = os.path.join(home, ".local", "state")
+    return os.path.join(state_home, "agentik", "state.db")
+
+
+def _emit_error(t: term.Term, schema: str, label: str, code: str, message: str,
+                *, fix: str = "", json_mode: bool = False, exit_code: int = 2,
+                extra: Optional[Dict[str, Any]] = None) -> int:
+    if json_mode:
+        err_obj: Dict[str, Any] = {"code": code, "message": message, "remedy": fix or None}
+        if extra:
+            err_obj.update(extra)
+        t.json({"schema": schema, "ok": False, "error": err_obj})
+        return exit_code
+    state = "refused" if exit_code == 2 else ("unknown" if exit_code == 3 else "failed")
+    t.refusal_card(
+        label=label,
+        state=state,
+        why=message,
+        fix=fix,
+        next_command=bool(fix),
+        err=True,
+    )
+    return exit_code
+
+
+def _git_run(repo_dir: str, args: Sequence[str], env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
+    cmd = ["git", "--no-optional-locks", "-C", repo_dir] + list(args)
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=dict(os.environ if env is None else env),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            timeout=GIT_TIMEOUT,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 127, "", str(exc)
+
+
+def canonical_repo_identity(path: str, env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Resolve canonical repository identity using git common-dir (st_dev, st_ino) + disk_case(realpath)."""
+    real = repo_config.disk_case(os.path.realpath(path))
+    rc, out, _ = _git_run(real, ["rev-parse", "--show-toplevel", "--git-common-dir"], env=env)
+    if rc == 0:
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        if len(lines) >= 2:
+            raw_top, raw_common = lines[0], lines[1]
+            top_abs = raw_top if os.path.isabs(raw_top) else os.path.join(real, raw_top)
+            common_abs = raw_common if os.path.isabs(raw_common) else os.path.join(real, raw_common)
+            top_real = repo_config.disk_case(os.path.realpath(top_abs))
+            common_real = repo_config.disk_case(os.path.realpath(common_abs))
+            try:
+                st = os.stat(common_real)
+                dev_ino = (st.st_dev, st.st_ino)
+            except OSError:
+                st = os.stat(top_real)
+                dev_ino = (st.st_dev, st.st_ino)
+            return {
+                "is_git": True,
+                "dev": dev_ino[0],
+                "ino": dev_ino[1],
+                "common_dir": common_real,
+                "top": top_real,
+                "id": common_real,
+            }
+    st = os.stat(real)
+    return {
+        "is_git": False,
+        "dev": st.st_dev,
+        "ino": st.st_ino,
+        "common_dir": None,
+        "top": real,
+        "id": real,
+    }
+
+
+def _git_cleanliness(top: str, is_git: bool, env: Optional[Dict[str, str]] = None) -> Tuple[Optional[bool], Optional[int]]:
+    if not is_git:
+        return None, None
+    rc, out, _ = _git_run(
+        top,
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
+        env=env,
+    )
+    if rc != 0:
+        return None, None
+    entries = [e for e in out.split("\0") if e]
+    return (len(entries) == 0), len(entries)
+
+
+def _git_worktrees(top: str, is_git: bool, env: Optional[Dict[str, str]] = None) -> List[str]:
+    if not is_git:
+        return [top]
+    rc, out, _ = _git_run(top, ["worktree", "list", "--porcelain"], env=env)
+    if rc != 0:
+        return [top]
+    trees: List[str] = []
+    for ln in out.splitlines():
+        if ln.startswith("worktree "):
+            wt = ln[len("worktree "):].strip()
+            if wt:
+                trees.append(repo_config.disk_case(os.path.realpath(wt)))
+    return trees or [top]
+
+
+def validate_instructions(top: str, posture: str) -> Dict[str, Any]:
+    """Validate CLAUDE.md and AGENTS.md per Draft 155.
+
+    CLAUDE.md and AGENTS.md must be regular files (by lstat), with one exception:
+    AGENTS.md may be a symbolic link iff ALL FOUR hold:
+      1. posture == "content" (role: content)
+      2. Neither DECISIONS.md nor decisions/ exists in top (case-insensitive)
+      3. os.readlink(AGENTS.md) == "CLAUDE.md" (exact text)
+      4. "CLAUDE.md" is in os.listdir(top) in exact case and is a regular file by lstat
+    """
+    errors: List[str] = []
+    try:
+        entries = os.listdir(top)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "claude_md": "unreadable",
+            "agents_md": "unreadable",
+            "errors": ["cannot list %s: %s" % (top, exc.strerror or exc)],
+        }
+
+    folded = {name.casefold() for name in entries}
+    claude_state = "absent"
+    agents_state = "absent"
+
+    claude_path = os.path.join(top, "CLAUDE.md")
+    if "CLAUDE.md" in entries:
+        try:
+            cst = os.lstat(claude_path)
+            if stat.S_ISLNK(cst.st_mode):
+                claude_state = "symlink"
+                errors.append("CLAUDE.md is a symbolic link; must be a regular file")
+            elif stat.S_ISREG(cst.st_mode):
+                claude_state = "regular"
+            else:
+                claude_state = "other"
+                errors.append("CLAUDE.md is not a regular file")
+        except OSError as exc:
+            claude_state = "unreadable"
+            errors.append("cannot stat CLAUDE.md: %s" % (exc.strerror or exc))
+
+    agents_path = os.path.join(top, "AGENTS.md")
+    if "AGENTS.md" in entries:
+        try:
+            ast = os.lstat(agents_path)
+            if stat.S_ISREG(ast.st_mode):
+                agents_state = "regular"
+            elif stat.S_ISLNK(ast.st_mode):
+                link_text = os.readlink(agents_path)
+                has_ledger = ("decisions.md" in folded) or ("decisions" in folded)
+                claude_exact_regular = (
+                    "CLAUDE.md" in entries
+                    and claude_state == "regular"
+                )
+                reasons: List[str] = []
+                if posture != "content":
+                    reasons.append("role is %s, requires role: content" % posture)
+                if has_ledger:
+                    reasons.append("DECISIONS.md or decisions/ exists in folder")
+                if link_text != "CLAUDE.md":
+                    reasons.append("readlink is %r, must be exactly 'CLAUDE.md'" % link_text)
+                if not claude_exact_regular:
+                    reasons.append("CLAUDE.md must exist in exact case as a regular file")
+                if reasons:
+                    agents_state = "symlink_refused"
+                    errors.append("AGENTS.md symlink refused: " + "; ".join(reasons))
+                else:
+                    agents_state = "symlink_allowed"
+            else:
+                agents_state = "other"
+                errors.append("AGENTS.md is not a regular file")
+        except OSError as exc:
+            agents_state = "unreadable"
+            errors.append("cannot stat AGENTS.md: %s" % (exc.strerror or exc))
+
+    return {
+        "ok": len(errors) == 0,
+        "claude_md": claude_state,
+        "agents_md": agents_state,
+        "errors": errors,
+    }
+
+
+def _read_target_stub(stub_dir: str, name: str) -> Optional[Dict[str, Any]]:
+    yaml_path = os.path.join(stub_dir, "target.yaml")
+    if not os.path.isfile(yaml_path):
+        return None
+    with open(yaml_path, "rb") as fh:
+        text = fh.read().decode("utf-8")
+    doc, _ = repo_config.load(text, yaml_path)
+    return {
+        "name": str(doc.get("name") or name),
+        "stub_dir": repo_config.disk_case(os.path.realpath(stub_dir)),
+        "target_yaml": yaml_path,
+        "checkout_path": doc.get("checkout_path"),
+        "common_dir": doc.get("common_dir"),
+        "branch_policy": doc.get("branch_policy") or "pr",
+        "worktree": doc.get("worktree") or "required",
+    }
+
+
+def discover_targets(product_repo: str) -> Dict[str, Dict[str, Any]]:
+    """Read active targets from <product-repo>/targets/<name>/target.yaml and config targets:."""
+    real_prod = repo_config.disk_case(os.path.realpath(product_repo))
+    found: Dict[str, Dict[str, Any]] = {}
+    targets_dir = os.path.join(real_prod, "targets")
+    if os.path.isdir(targets_dir):
+        for entry in sorted(os.listdir(targets_dir)):
+            sub = os.path.join(targets_dir, entry)
+            if os.path.isdir(sub) and not os.path.islink(sub):
+                stub = _read_target_stub(sub, entry)
+                if stub is not None:
+                    found[stub["name"]] = stub
+    rc = repo_config.read(real_prod)
+    if rc.role == "product" and rc.targets:
+        for name, cfg in sorted(rc.targets.items()):
+            if name not in found and isinstance(cfg, dict):
+                found[name] = {
+                    "name": name,
+                    "stub_dir": os.path.join(targets_dir, name),
+                    "target_yaml": os.path.join(targets_dir, name, "target.yaml"),
+                    "checkout_path": cfg.get("checkout_path") or cfg.get("path"),
+                    "common_dir": cfg.get("common_dir"),
+                    "branch_policy": cfg.get("branch_policy") or "pr",
+                    "worktree": cfg.get("worktree") or "required",
+                }
+    return found
+
+
+def _match_external_target(ident: Dict[str, Any], product_repos: Sequence[str],
+                           env: Optional[Dict[str, str]] = None) -> Optional[Dict[str, Any]]:
+    """Return matching target stub if `ident` is governed by an active product target stub."""
+    want_dev_ino = (ident["dev"], ident["ino"])
+    want_id = ident["id"]
+    want_top = ident["top"]
+    for prod in product_repos:
+        if not os.path.isdir(prod):
+            continue
+        try:
+            rc = repo_config.read(prod)
+        except repo_config.RepoConfigError:
+            continue
+        if rc.role != "product":
+            continue
+        try:
+            targets = discover_targets(prod)
+        except (OSError, UnicodeDecodeError, repo_config.RepoConfigError):
+            continue
+        for stub in targets.values():
+            cpath = stub.get("checkout_path")
+            cdir = stub.get("common_dir")
+            if cdir and cdir == want_id:
+                return stub
+            if cpath and os.path.isdir(cpath):
+                try:
+                    t_ident = canonical_repo_identity(cpath, env=env)
+                    if (t_ident["dev"], t_ident["ino"]) == want_dev_ino or t_ident["top"] == want_top:
+                        return stub
+                except OSError:
+                    continue
+            elif cpath and repo_config.disk_case(os.path.realpath(cpath)) == want_top:
+                return stub
+    return None
+
+
+def _active_leases_for_repo(db_path: str, worktrees: Sequence[str], now: float) -> Tuple[List[Dict[str, Any]], bool]:
+    """Return (active_leases, db_unknown)."""
+    if not os.path.isfile(db_path):
+        return [], False
+    try:
+        conn = state_db.open(db_path, readonly=True)
+    except state_db.StateError:
+        return [], True
+    leases: List[Dict[str, Any]] = []
+    seen = set()
+    try:
+        for wt in worktrees:
+            h = state_db.holder(conn, wt, now=now)
+            if h and h["checkout_path"] not in seen:
+                seen.add(h["checkout_path"])
+                leases.append(h)
+    finally:
+        conn.close()
+    return leases, False
+
+
+def _inspect_repo(path: str, product_repos: Sequence[str], db_path: str,
+                  now: float, env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    ident = canonical_repo_identity(path, env=env)
+    top = ident["top"]
+    rc = repo_config.read(top)  # raises RepoConfigError on flow YAML / unknown key
+    target_stub = None
+    if rc.role in ("product", "managed", "content"):
+        posture = rc.role
+    else:
+        target_stub = _match_external_target(ident, product_repos, env=env)
+        posture = "external" if target_stub is not None else "unconfigured"
+
+    instructions = validate_instructions(top, posture)
+    clean, dirty_count = _git_cleanliness(top, ident["is_git"], env=env)
+    worktrees = _git_worktrees(top, ident["is_git"], env=env)
+    leases, lease_unknown = _active_leases_for_repo(db_path, worktrees, now)
+
+    return {
+        "id": ident["id"],
+        "dev": ident["dev"],
+        "ino": ident["ino"],
+        "top": top,
+        "common_dir": ident["common_dir"],
+        "is_git": ident["is_git"],
+        "posture": posture,
+        "role": rc.role,
+        "schema": rc.schema,
+        "config_path": rc.path,
+        "target_name": target_stub["name"] if target_stub else None,
+        "clean": clean,
+        "dirty_count": dirty_count,
+        "leases": leases,
+        "leases_unknown": lease_unknown,
+        "instructions": instructions,
+    }
+
+
+def _dedup_paths(paths: Sequence[str], env: Optional[Dict[str, str]] = None) -> List[str]:
+    """Deduplicate input paths by git common-dir (st_dev, st_ino) + disk_case(realpath)."""
+    seen_keys = set()
+    unique: List[str] = []
+    for raw in paths:
+        ident = canonical_repo_identity(raw, env=env)
+        key = (ident["dev"], ident["ino"], ident["id"])
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        unique.append(ident["top"])
+    return unique
+
+
+def _head_tracked_paths(top: str, env: Optional[Dict[str, str]] = None) -> set:
+    rc, out, _ = _git_run(top, ["ls-tree", "-r", "-z", "--name-only", "HEAD"], env=env)
+    if rc != 0:
+        return set()
+    return {p for p in out.split("\0") if p}
+
+
+def verify_external_checkout(ext_path: str, env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Verify an external checkout per R5 (ADR 152).
+
+    Exit semantics:
+      - 3 (unknown): path unmounted / does not exist / not a directory
+      - 1 (fail): .claude/ or .augment/ present, or untracked/newly-added suite files
+        (tolerating HEAD-tracked upstream files), with non-destructive porcelain remediation only
+      - 0 (ok): mounted and clean of forbidden/untracked suite files
+    """
+    if not ext_path or not os.path.exists(ext_path) or not os.path.isdir(ext_path):
+        return {
+            "state": "unknown",
+            "exit_code": 3,
+            "path": ext_path,
+            "mounted": False,
+            "violations": ["path is not mounted or does not exist: %s" % ext_path],
+            "remedy": None,
+        }
+
+    ident = canonical_repo_identity(ext_path, env=env)
+    top = ident["top"]
+    violations: List[str] = []
+
+    try:
+        top_entries = sorted(os.listdir(top))
+    except OSError as exc:
+        return {
+            "state": "unknown",
+            "exit_code": 3,
+            "path": top,
+            "mounted": False,
+            "violations": ["cannot read directory %s: %s" % (top, exc.strerror or exc)],
+            "remedy": None,
+        }
+
+    # 1. .claude/ and .augment/ are always forbidden in external targets
+    for entry in top_entries:
+        if entry.casefold() in FORBIDDEN_EXTERNAL_DIRS:
+            violations.append("forbidden directory or file present: %s" % entry)
+
+    # 2. Check suite files: tolerate HEAD-tracked upstream files; refuse untracked/newly-added
+    tracked_head = _head_tracked_paths(top, env=env) if ident["is_git"] else set()
+    tracked_top_folded = {p.split("/", 1)[0].casefold() for p in tracked_head}
+
+    for entry in top_entries:
+        low = entry.casefold()
+        if low in SUITE_FILES and low not in tracked_top_folded:
+            violations.append("untracked suite file present: %s" % entry)
+
+    # Also check git porcelain including ignored files for .claude/, .augment/, or untracked suite files
+    if ident["is_git"]:
+        rc, out, _ = _git_run(
+            top,
+            ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--no-renames"],
+            env=env,
+        )
+        if rc == 0:
+            for item in out.split("\0"):
+                if len(item) < 4:
+                    continue
+                xy, rel = item[:2], item[3:]
+                first_part = rel.split("/", 1)[0].casefold()
+                if any(part.casefold() in FORBIDDEN_EXTERNAL_DIRS for part in rel.split("/")):
+                    msg = "forbidden directory or file in git status (%s): %s" % (xy.strip() or "?", rel)
+                    if msg not in violations and ("forbidden directory or file present: " + rel.split("/", 1)[0]) not in violations:
+                        violations.append(msg)
+                elif first_part in SUITE_FILES and rel not in tracked_head and (xy in ("??", "!!") or xy[0] == "A"):
+                    msg = "untracked suite file in git status (%s): %s" % (xy.strip(), rel)
+                    if msg not in violations and ("untracked suite file present: " + rel.split("/", 1)[0]) not in violations:
+                        violations.append(msg)
+
+    if violations:
+        remedy = "git -C %s status --short --ignored" % shlex.quote(top)
+        return {
+            "state": "fail",
+            "exit_code": 1,
+            "path": top,
+            "common_dir": ident["common_dir"],
+            "mounted": True,
+            "violations": sorted(set(violations)),
+            "remedy": remedy,
+        }
+
+    return {
+        "state": "ok",
+        "exit_code": 0,
+        "path": top,
+        "common_dir": ident["common_dir"],
+        "mounted": True,
+        "violations": [],
+        "remedy": None,
+    }
+
+
+def _write_atomic_text(path: str, content: str, mode: int = 0o644) -> None:
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            os.fchmod(fh.fileno(), mode)
+            fh.write(content.encode("utf-8"))
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _yaml_quote(val: str) -> str:
+    escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+    return '"%s"' % escaped
+
+
+def _build_repo_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="agentik repo", add_help=False)
+    p.add_argument("--json", action="store_true", default=False)
+    subs = p.add_subparsers(dest="subcommand")
+
+    p_list = subs.add_parser("list", add_help=False)
+    p_list.add_argument("paths", nargs="*")
+    p_list.add_argument("--product-repo", action="append", dest="product_repos", default=None)
+    p_list.add_argument("--db", default=None)
+    p_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_status = subs.add_parser("status", add_help=False)
+    p_status.add_argument("path", nargs="?", default=None)
+    p_status.add_argument("--product-repo", action="append", dest="product_repos", default=None)
+    p_status.add_argument("--db", default=None)
+    p_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    return p
+
+
+def _build_target_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="agentik target", add_help=False)
+    p.add_argument("--json", action="store_true", default=False)
+    subs = p.add_subparsers(dest="subcommand")
+
+    p_add = subs.add_parser("add", add_help=False)
+    p_add.add_argument("name")
+    p_add.add_argument("checkout_path")
+    p_add.add_argument("--product-repo", default=None)
+    p_add.add_argument("--branch-policy", default="pr")
+    p_add.add_argument("--worktree", default="required")
+    p_add.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_status = subs.add_parser("status", add_help=False)
+    p_status.add_argument("name", nargs="?", default=None)
+    p_status.add_argument("--product-repo", default=None)
+    p_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    return p
+
+
+def _parse_local(parser: argparse.ArgumentParser, argv: Sequence[str]):
+    cap_out, cap_err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(cap_out), contextlib.redirect_stderr(cap_err):
+            ns = parser.parse_args(list(argv))
+            return ns, None
+    except SystemExit:
+        msg = cap_err.getvalue().strip().splitlines()
+        return None, (msg[-1] if msg else "invalid usage")
+
+
+def _grade_repos(repos: Sequence[Dict[str, Any]]) -> int:
+    outcomes: List[str] = []
+    for r in repos:
+        if not r["instructions"]["ok"]:
+            outcomes.append("fail")
+        elif r.get("leases_unknown"):
+            outcomes.append("unknown")
+        else:
+            outcomes.append("ok")
+    return term.grade_exit(outcomes)
+
+
+def _render_repos(t: term.Term, repos: Sequence[Dict[str, Any]], header: str, exit_code: int) -> None:
+    if not repos:
+        t.empty_section(header, start_cmd="agentik repo status .", count_note="0 repositories")
+        return
+    rows = []
+    need = 0
+    unknown = 0
+    passed = 0
+    for r in repos:
+        name = os.path.basename(r["top"]) or r["top"]
+        clean_txt = "clean" if r["clean"] is True else (
+            "dirty(%d)" % r["dirty_count"] if r["clean"] is False else "non-git"
+        )
+        lease_txt = "leases:%d" % len(r["leases"]) if r["leases"] else "leases:0"
+        detail = "%s  %s  %s" % (r["posture"], clean_txt, lease_txt)
+        if not r["instructions"]["ok"]:
+            need += 1
+            rows.append(("fail", name, detail + "  " + "; ".join(r["instructions"]["errors"])))
+        elif r.get("leases_unknown"):
+            unknown += 1
+            rows.append(("unknown", name, detail + "  leases unknown"))
+        else:
+            passed += 1
+            rows.append(("ok", name, detail))
+    grade = "fail" if exit_code == 1 else ("unknown" if exit_code == 3 else "healthy")
+    t.reading(header=header, grade=grade, rows=rows, need=need, unknown=unknown, passed=passed)
+
+
+def run_repo(argv: Sequence[str], *, out=None, err=None, env=None,
+             now: Optional[float] = None, cwd: Optional[str] = None,
+             global_flags: Optional[Dict[str, Any]] = None) -> int:
+    """Execute `agentik repo (list|status)`."""
+    env_map = os.environ if env is None else env
+    now_ts = time.time() if now is None else now
+    work_cwd = os.getcwd() if cwd is None else cwd
+    parser = _build_repo_parser()
+    ns, err_msg = _parse_local(parser, argv)
+    json_mode = bool(getattr(ns, "json", False)) or bool((global_flags or {}).get("json_mode", False))
+    t = _make_term(out=out, err=err, env=env_map, flags=global_flags, json_mode=json_mode)
+
+    if err_msg or ns is None or not ns.subcommand:
+        return _emit_error(
+            t, REPO_SCHEMA, "repo", "usage",
+            err_msg or "expected subcommand: list or status",
+            fix="agentik repo --help", json_mode=json_mode, exit_code=2,
+        )
+
+    db_path = ns.db or _default_db_path(env_map)
+    product_repos = list(ns.product_repos or [])
+
+    if ns.subcommand == "list":
+        raw_paths = list(ns.paths) if ns.paths else [work_cwd]
+        for p in raw_paths:
+            if not os.path.isdir(p):
+                return _emit_error(
+                    t, REPO_SCHEMA, "repo list", "not_a_directory",
+                    "%s is not a directory" % p, json_mode=json_mode, exit_code=2,
+                )
+        # Also treat any role: product repo in raw_paths as a product repo for external resolution
+        all_prods = list(product_repos) + [p for p in raw_paths if p not in product_repos]
+        unique_paths = _dedup_paths(raw_paths, env=env_map)
+        repos: List[Dict[str, Any]] = []
+        for p in unique_paths:
+            try:
+                repos.append(_inspect_repo(p, all_prods, db_path, now_ts, env=env_map))
+            except repo_config.RepoConfigError as exc:
+                return _emit_error(
+                    t, REPO_SCHEMA, "repo list", "invalid_config", str(exc),
+                    fix="agentik doctor", json_mode=json_mode, exit_code=2,
+                    extra={"path": exc.path, "line": exc.line, "reason": exc.reason},
+                )
+        exit_code = _grade_repos(repos)
+        if json_mode:
+            t.json({"schema": REPO_SCHEMA, "ok": exit_code == 0, "repos": repos})
+            return exit_code
+        _render_repos(t, repos, "repositories", exit_code)
+        return exit_code
+
+    if ns.subcommand == "status":
+        target_path = ns.path or work_cwd
+        if not os.path.isdir(target_path):
+            return _emit_error(
+                t, REPO_SCHEMA, "repo status", "not_a_directory",
+                "%s is not a directory" % target_path, json_mode=json_mode, exit_code=2,
+            )
+        try:
+            info = _inspect_repo(target_path, product_repos, db_path, now_ts, env=env_map)
+        except repo_config.RepoConfigError as exc:
+            return _emit_error(
+                t, REPO_SCHEMA, "repo status", "invalid_config", str(exc),
+                fix="agentik doctor", json_mode=json_mode, exit_code=2,
+                extra={"path": exc.path, "line": exc.line, "reason": exc.reason},
+            )
+        exit_code = _grade_repos([info])
+        if json_mode:
+            t.json({"schema": REPO_SCHEMA, "ok": exit_code == 0, "repo": info})
+            return exit_code
+        _render_repos(t, [info], "repository status", exit_code)
+        return exit_code
+
+    return _emit_error(
+        t, REPO_SCHEMA, "repo", "usage", "unknown subcommand %r" % ns.subcommand,
+        fix="agentik repo --help", json_mode=json_mode, exit_code=2,
+    )
+
+
+def run_target(argv: Sequence[str], *, out=None, err=None, env=None,
+               cwd: Optional[str] = None,
+               global_flags: Optional[Dict[str, Any]] = None) -> int:
+    """Execute `agentik target (add|status)`."""
+    env_map = os.environ if env is None else env
+    work_cwd = os.getcwd() if cwd is None else cwd
+    parser = _build_target_parser()
+    ns, err_msg = _parse_local(parser, argv)
+    json_mode = bool(getattr(ns, "json", False)) or bool((global_flags or {}).get("json_mode", False))
+    t = _make_term(out=out, err=err, env=env_map, flags=global_flags, json_mode=json_mode)
+
+    if err_msg or ns is None or not ns.subcommand:
+        return _emit_error(
+            t, TARGET_SCHEMA, "target", "usage",
+            err_msg or "expected subcommand: add or status",
+            fix="agentik target --help", json_mode=json_mode, exit_code=2,
+        )
+
+    product_repo = ns.product_repo or work_cwd
+    if not os.path.isdir(product_repo):
+        return _emit_error(
+            t, TARGET_SCHEMA, "target", "not_a_directory",
+            "product repo %s is not a directory" % product_repo,
+            json_mode=json_mode, exit_code=2,
+        )
+    try:
+        prod_cfg = repo_config.read(product_repo)
+    except repo_config.RepoConfigError as exc:
+        return _emit_error(
+            t, TARGET_SCHEMA, "target", "invalid_config", str(exc),
+            json_mode=json_mode, exit_code=2,
+            extra={"path": exc.path, "line": exc.line, "reason": exc.reason},
+        )
+    if prod_cfg.role != "product":
+        return _emit_error(
+            t, TARGET_SCHEMA, "target", "not_product_repo",
+            "%s has posture %r; target stubs require role: product" % (prod_cfg.top, prod_cfg.posture),
+            fix="agentik repo status %s" % prod_cfg.top, json_mode=json_mode, exit_code=2,
+        )
+
+    if ns.subcommand == "add":
+        name = ns.name
+        if not TARGET_NAME_RE.match(name):
+            return _emit_error(
+                t, TARGET_SCHEMA, "target add", "invalid_name",
+                "invalid target name %r: use lowercase letters, digits, dots, dashes, underscores" % name,
+                json_mode=json_mode, exit_code=2,
+            )
+        verdict = verify_external_checkout(ns.checkout_path, env=env_map)
+        if verdict["exit_code"] == 3:
+            if json_mode:
+                t.json({
+                    "schema": TARGET_SCHEMA,
+                    "ok": False,
+                    "product_repo": prod_cfg.top,
+                    "target": dict(verdict, name=name),
+                })
+                return 3
+            t.reading(
+                header="target add",
+                grade="unknown",
+                rows=[("unknown", name, "unmounted path: %s" % ns.checkout_path)],
+                unknown=1,
+            )
+            return 3
+        if verdict["exit_code"] == 1:
+            if json_mode:
+                t.json({
+                    "schema": TARGET_SCHEMA,
+                    "ok": False,
+                    "product_repo": prod_cfg.top,
+                    "target": dict(verdict, name=name),
+                })
+                return 1
+            return _emit_error(
+                t, TARGET_SCHEMA, "target add", "dirty_external",
+                "; ".join(verdict["violations"]),
+                fix=verdict["remedy"] or "",
+                json_mode=False,
+                exit_code=1,
+            )
+
+        # Write stub ONLY inside <product-repo>/targets/<name>/ (0 files in external checkout)
+        stub_dir = os.path.join(prod_cfg.top, "targets", name)
+        yaml_lines = [
+            "schema: agentik.target/1",
+            "name: %s" % name,
+            "checkout_path: %s" % _yaml_quote(verdict["path"]),
+        ]
+        if verdict.get("common_dir"):
+            yaml_lines.append("common_dir: %s" % _yaml_quote(verdict["common_dir"]))
+        yaml_lines.extend([
+            "branch_policy: %s" % _yaml_quote(ns.branch_policy),
+            "worktree: %s" % _yaml_quote(ns.worktree),
+            "",
+        ])
+        target_yaml = os.path.join(stub_dir, "target.yaml")
+        _write_atomic_text(target_yaml, "\n".join(yaml_lines), mode=0o644)
+        prompt_md = os.path.join(stub_dir, "prompt.md")
+        if not os.path.exists(prompt_md):
+            _write_atomic_text(
+                prompt_md,
+                "# External target: %s\n\nGoverned from product repository; write 0 suite files in external checkout.\n" % name,
+                mode=0o644,
+            )
+        rec = {
+            "name": name,
+            "stub_dir": stub_dir,
+            "target_yaml": target_yaml,
+            "checkout_path": verdict["path"],
+            "common_dir": verdict.get("common_dir"),
+            "state": "ok",
+            "violations": [],
+        }
+        if json_mode:
+            t.json({"schema": TARGET_SCHEMA, "ok": True, "product_repo": prod_cfg.top, "target": rec})
+            return 0
+        t.reading(
+            header="target add",
+            grade="healthy",
+            rows=[("ok", name, "registered %s" % verdict["path"])],
+            passed=1,
+        )
+        return 0
+
+    if ns.subcommand == "status":
+        try:
+            targets = discover_targets(prod_cfg.top)
+        except repo_config.RepoConfigError as exc:
+            return _emit_error(
+                t, TARGET_SCHEMA, "target status", "invalid_target_yaml", str(exc),
+                json_mode=json_mode, exit_code=2,
+            )
+        if ns.name:
+            if ns.name not in targets:
+                return _emit_error(
+                    t, TARGET_SCHEMA, "target status", "not_found",
+                    "target %r is not registered under %s/targets/" % (ns.name, prod_cfg.top),
+                    fix="agentik target status --product-repo %s" % prod_cfg.top,
+                    json_mode=json_mode, exit_code=2,
+                )
+            selected = [targets[ns.name]]
+        else:
+            selected = [targets[k] for k in sorted(targets)]
+
+        results: List[Dict[str, Any]] = []
+        outcomes: List[str] = []
+        for stub in selected:
+            verdict = verify_external_checkout(stub.get("checkout_path") or "", env=env_map)
+            row = dict(verdict, name=stub["name"], stub_dir=stub["stub_dir"])
+            results.append(row)
+            outcomes.append(verdict["state"])
+
+        exit_code = term.grade_exit(outcomes) if outcomes else 0
+        if json_mode:
+            t.json({
+                "schema": TARGET_SCHEMA,
+                "ok": exit_code == 0,
+                "product_repo": prod_cfg.top,
+                "targets": results,
+            })
+            return exit_code
+
+        if not results:
+            t.empty_section(
+                "external targets",
+                start_cmd="agentik target add <name> <path> --product-repo %s" % prod_cfg.top,
+                count_note="0 registered targets",
+            )
+            return 0
+
+        rows = []
+        need = unknown = passed = 0
+        for r in results:
+            if r["state"] == "fail":
+                need += 1
+                rows.append(("fail", r["name"], "; ".join(r["violations"]), r.get("remedy") or ""))
+            elif r["state"] == "unknown":
+                unknown += 1
+                rows.append(("unknown", r["name"], "; ".join(r["violations"])))
+            else:
+                passed += 1
+                rows.append(("ok", r["name"], r["path"]))
+        grade = "fail" if exit_code == 1 else ("unknown" if exit_code == 3 else "healthy")
+        t.reading(header="external targets", grade=grade, rows=rows, need=need, unknown=unknown, passed=passed)
+        return exit_code
+
+    return _emit_error(
+        t, TARGET_SCHEMA, "target", "usage", "unknown subcommand %r" % ns.subcommand,
+        fix="agentik target --help", json_mode=json_mode, exit_code=2,
+    )
+
+
+def cmd_repo(args, out, err) -> int:
+    """Adapter for `agentik_harness.cli` dispatch."""
+    argv: List[str] = []
+    sub = getattr(args, "repo_cmd", None)
+    if sub:
+        argv.append(sub)
+    if sub == "list":
+        argv.extend(list(getattr(args, "paths", None) or []))
+    elif sub == "status" and getattr(args, "path", None):
+        argv.append(args.path)
+    for prod in (getattr(args, "product_repos", None) or []):
+        argv.extend(["--product-repo", prod])
+    if getattr(args, "db", None):
+        argv.extend(["--db", args.db])
+    if getattr(args, "json", False):
+        argv.append("--json")
+    return run_repo(
+        argv,
+        out=out,
+        err=err,
+        env=getattr(args, "_env", None),
+        global_flags=getattr(args, "_global_flags", None),
+    )
+
+
+def cmd_target(args, out, err) -> int:
+    """Adapter for `agentik_harness.cli` dispatch."""
+    argv: List[str] = []
+    sub = getattr(args, "target_cmd", None)
+    if sub:
+        argv.append(sub)
+    if sub == "add":
+        argv.append(args.name)
+        argv.append(args.checkout_path)
+        if getattr(args, "branch_policy", None):
+            argv.extend(["--branch-policy", args.branch_policy])
+        if getattr(args, "worktree", None):
+            argv.extend(["--worktree", args.worktree])
+    elif sub == "status" and getattr(args, "name", None):
+        argv.append(args.name)
+    if getattr(args, "product_repo", None):
+        argv.extend(["--product-repo", args.product_repo])
+    if getattr(args, "json", False):
+        argv.append("--json")
+    return run_target(
+        argv,
+        out=out,
+        err=err,
+        env=getattr(args, "_env", None),
+        global_flags=getattr(args, "_global_flags", None),
+    )
