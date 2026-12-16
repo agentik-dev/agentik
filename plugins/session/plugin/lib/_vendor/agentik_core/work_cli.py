@@ -253,49 +253,29 @@ def _common_git_dir(path: str, env: Optional[Dict[str, str]] = None) -> Optional
 
 
 # `import_runs` has no column for the records name a run wrote under (schema version 1), so
-# `work import-rows` writes it into the run's `counts` JSON under this key after the import.
+# `state_db.import_hq`, given the name, keeps it in the run's `counts` JSON under this key, in
+# the transaction that writes the run.
 RUN_NAME_KEY = "records_repo"
 
 
 def _run_name(counts: Any) -> Optional[str]:
-    """The records name an import run recorded in its `counts`, or None where it holds none."""
+    """The records name an import run recorded in its `counts`, or None where it holds none:
+    a value that is no JSON object, a name that is no text and JSON nested past the parser's
+    depth leave the run unnamed."""
     try:
         doc = json.loads(counts) if isinstance(counts, str) else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     name = doc.get(RUN_NAME_KEY) if isinstance(doc, dict) else None
     return name if isinstance(name, str) and name else None
 
 
-def _record_run_name(conn: sqlite3.Connection, source_root: str, now_ts: float, name: str) -> None:
-    """Write `name` into the `counts` of the import run `import_hq` just made of `source_root`."""
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        run = conn.execute(
-            "SELECT id, counts FROM import_runs WHERE source_root = ? AND started_at = ? "
-            "ORDER BY id DESC LIMIT 1", (source_root, state_db.iso(now_ts)),
-        ).fetchone()
-        if run is not None:
-            try:
-                doc = json.loads(run[1]) if run[1] else {}
-            except ValueError:
-                doc = {}
-            doc = doc if isinstance(doc, dict) else {}
-            doc[RUN_NAME_KEY] = name
-            conn.execute("UPDATE import_runs SET counts = ? WHERE id = ?",
-                         (json.dumps(doc, sort_keys=True), run[0]))
-    except BaseException:
-        conn.execute("ROLLBACK")
-        raise
-    conn.execute("COMMIT")
-
-
 def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
-                        env: Optional[Dict[str, str]] = None) -> Optional[str]:
-    """An import root of a run that wrote under the records name `name` that is another
-    repository than `root`, where the store holds items or findings under that name; else
-    None. A run that recorded no name (made before names were recorded, or outside `work
-    import-rows`) is read as written under its folder's name. Two roots are one repository
+                        env: Optional[Dict[str, str]] = None) -> Optional[Tuple[str, bool]]:
+    """(an import root of a run that wrote under the records name `name` that is another
+    repository than `root`, whether that run recorded its name), where the store holds items
+    or findings under that name; else None. A run that recorded no name (made before names
+    were recorded, or outside `work import-rows`) is read as written under its folder's name. Two roots are one repository
     when their real paths are equal or their common git directories are; a recorded root that
     no longer resolves is another unless its real path is `root`'s."""
     held = conn.execute(
@@ -314,7 +294,8 @@ def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
         if not isinstance(recorded, str) or recorded in seen:
             continue
         run_name = _run_name(counts)
-        if run_name is None:
+        named = run_name is not None
+        if not named:
             run_name = os.path.basename(repo_config.disk_case(os.path.realpath(recorded)))
         if run_name != name:
             continue
@@ -325,7 +306,7 @@ def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
         if root_common is False:
             root_common = _common_git_dir(real_root, env=env)
         if root_common is None or _common_git_dir(real_recorded, env=env) != root_common:
-            return recorded
+            return recorded, named
     return None
 
 
@@ -748,25 +729,55 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
             repo_name = ns.records_repo or os.path.basename(real_root)
             taken_by = None if ns.records_repo else _records_name_taken(
                 conn, repo_name, real_root, env=env_map)
-            if taken_by is not None:
+            if taken_by is not None and taken_by[1]:
                 return _emit_error(
                     t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
                     "refused: the records name %r already holds rows of another repository "
-                    "(imported from %s)" % (repo_name, taken_by),
+                    "(imported from %s)" % (repo_name, taken_by[0]),
                     fix="agentik work import-rows %s --records-repo <another name>"
                     % shlex.quote(real_root),
                     json_mode=json_mode, exit_code=2,
-                    extra={"records_repo": repo_name, "taken_by": taken_by},
+                    extra={"records_repo": repo_name, "taken_by": taken_by[0],
+                           "taken_by_named": True},
+                )
+            if taken_by is not None:
+                # A store from before runs recorded their name: the store cannot tell what
+                # that run wrote under, so no import makes the plain one pass again.
+                return _emit_error(
+                    t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
+                    "refused: the records name %r may hold rows of another repository: the "
+                    "import run of %s recorded no name (it was made before runs recorded "
+                    "one), so it is read as written under its folder's name. Where that root "
+                    "wrote under another name, import this root with --records-repo %s, each "
+                    "time; where it wrote under %r, choose another name"
+                    % (repo_name, taken_by[0], shlex.quote(repo_name), repo_name),
+                    fix="agentik work import-rows %s --records-repo %s"
+                    % (shlex.quote(real_root), shlex.quote(repo_name)),
+                    json_mode=json_mode, exit_code=2,
+                    extra={"records_repo": repo_name, "taken_by": taken_by[0],
+                           "taken_by_named": False},
                 )
             # The name the check read is the name the import writes: the folder's as the
             # disk spells it, so another letter case of the path is the same name.
+            # The run and its name are one transaction: a lock met here writes neither.
             counts = state_db.import_hq(conn, real_root, now_ts, records_repo=repo_name)
-            _record_run_name(conn, os.path.realpath(real_root), now_ts, repo_name)
-            search_cli.index_store(conn, records_repo=repo_name)
+            # The rows are written from here on: a lock met at the index is no refusal.
+            index_skipped = ""
+            try:
+                search_cli.index_store(conn, records_repo=repo_name)
+            except sqlite3.OperationalError as exc:
+                if not _store_busy(exc):
+                    raise
+                index_skipped = ("not refreshed: the store was busy past %d ms (%s); the rows "
+                                 "are written, and the next import refreshes the index"
+                                 % (state_db.BUSY_TIMEOUT_MS, exc))
         finally:
             conn.close()
         if json_mode:
-            t.json({"schema": WORK_IMPORT_SCHEMA, "ok": True, "root": real_root, "counts": counts})
+            doc = {"schema": WORK_IMPORT_SCHEMA, "ok": True, "root": real_root, "counts": counts}
+            if index_skipped:
+                doc["search_index"] = index_skipped
+            t.json(doc)
             return 0
         t.reading(
             header="work import-rows",
@@ -776,7 +787,7 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                 ("ok", "work_items_added", str(counts["work_items_added"])),
                 ("ok", "findings_added", str(counts["findings_added"])),
                 ("ok" if counts["issues"] == 0 else "warn", "issues", str(counts["issues"])),
-            ],
+            ] + ([("warn", "search_index", index_skipped)] if index_skipped else []),
             passed=counts["rows_read"],
         )
         return 0
@@ -1023,11 +1034,32 @@ def _positive_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+# How deep `order` and a step may nest. The decisions tool writes both flat; the answer prints
+# them through a printer that recurses, so a value nested deeper than this is a fault.
+VIEW_DEPTH = 16
+
+
+def _deeper_than(value: Any, limit: int) -> bool:
+    """Whether lists and objects nest in `value` past `limit` levels, read without recursion."""
+    stack = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            node = list(node.values())
+        elif not isinstance(node, list):
+            continue
+        if depth >= limit:
+            return True
+        stack.extend((child, depth + 1) for child in node)
+    return False
+
+
 def _view_fault(view: Dict[str, Any]) -> str:
     """What makes one repository's backlog view unusable, or "" where its types hold: `items`
     and `steps` lists of objects, each item's `rank` an integer above 0 (never a boolean),
     its `id`, `title`, `placed_as` and `span` text, `after_step` an integer, the latter two
-    or null; `handoff` text or null, `order` an object or null."""
+    or null; `handoff` text or null, `order` an object or null, neither it nor a step nested
+    past `VIEW_DEPTH` levels."""
     items, steps = view.get("items"), view.get("steps")
     if not isinstance(items, list):
         return "items is no list"
@@ -1037,6 +1069,8 @@ def _view_fault(view: Dict[str, Any]) -> str:
         return "handoff is no text"
     if not (view.get("order") is None or isinstance(view.get("order"), dict)):
         return "order is no object"
+    if _deeper_than([view.get("order")] + steps, VIEW_DEPTH + 1):
+        return "order or a step nests past %d levels" % VIEW_DEPTH
     for item in items:
         if not isinstance(item, dict):
             return "an item is no object"

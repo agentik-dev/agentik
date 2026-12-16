@@ -860,7 +860,8 @@ def import_hq(conn, root, now: float, *, records_repo: str | None = None) -> dic
     parked `findings`, each with its path (relative to `root`) and SHA-256; the counts. Open
     or closed comes from the `done` cell alone. A malformed record is an `import_issues` line;
     a second run over unchanged files adds nothing. `records_repo` defaults to the root's
-    folder name."""
+    folder name; one given is kept under that key in the run's stored counts, written in the
+    transaction that writes the run."""
     root = os.path.realpath(os.fspath(root))
     repo = records_repo or os.path.basename(root)
     counts = {"work_items_added": 0, "findings_added": 0, "rows_read": 0}
@@ -888,5 +889,6 @@ def import_hq(conn, root, now: float, *, records_repo: str | None = None) -> dic
         counts["findings_added"] = _import_nice(conn, run_id, repo, root, now)
         counts["issues"] = conn.execute("SELECT count(*) FROM import_issues WHERE run_id = ?",
                                         (run_id,)).fetchone()[0]
-        _run_end(conn, run_id, now, counts)
+        _run_end(conn, run_id, now,
+                 dict(counts, records_repo=records_repo) if records_repo else counts)
     return counts
