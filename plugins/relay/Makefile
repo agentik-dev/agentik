@@ -19,7 +19,7 @@ STAMP := -X main.version=$(PLUGIN_VERSION)
 NIGHT := github.com/agentik-dev/agentik-relay/internal/night
 # rl3 R1: go test's -p follows the gate's AGENTIK_CPUS, min(8, max(1, int(AGENTIK_CPUS))), as
 # decisions' p1a R5 computes it; unset, empty or a value int() refuses, no -p (go's default).
-GOTEST_P := $(if $(strip $(AGENTIK_CPUS)),$(shell $(PY) -c 'import sys; a = sys.argv[1].strip(); \
+GOTEST_P := $(if $(strip $(AGENTIK_CPUS)),$(shell $(PY) -B -c 'import sys; a = sys.argv[1].strip(); \
 	print("-p %d" % min(8, max(1, int(a))) if a.lstrip("+-").isdigit() else "")' "$(AGENTIK_CPUS)" 2>/dev/null))
 GOTEST := go test $(strip -race $(GOTEST_P) -timeout 15m)
 
