@@ -99,10 +99,11 @@ DETAIL = {
         "closing line. --history reads the log of earlier revisions and refuses an id that",
         "left the file without a removed line. --proposals reads the key's proposals log",
         "and refuses an answer line it does not allow; with no --proposals the lint reads",
-        "<key>/proposals.jsonl in the file's folder, an absent one as an empty log, so an",
-        "answer line names a logged proposal. --json prints one agentik.reqlint/1 object;",
-        "the exit code stays the same. Output and exit are reqlint.py's given that log, byte",
-        "for byte; it writes nothing.",
+        "<key>/proposals.jsonl in the file's folder, or proposals.jsonl beside a frozen",
+        "revision <key>/<N>.md, an absent one as an empty log, so an answer line names a",
+        "logged proposal. --json prints one agentik.reqlint/1 object; the exit code stays",
+        "the same. Output and exit are reqlint.py's given that log, byte for byte; it",
+        "writes nothing.",
     ),
     "intake": (
         "usage: agentik spec intake <file> [--dry-run] [--json]",
@@ -491,7 +492,9 @@ def cmd_lint(t, rest):
 def with_proposals(argv):
     """`argv` of `lint` with `--proposals <log>` added where it names none: the log `intake`
     reads, `<key>/proposals.jsonl` in the folder that holds the file, else the empty file
-    `os.devnull`, an empty log, so an answer line names a logged proposal (row sp1 R3). Where
+    `os.devnull`, an empty log, so an answer line names a logged proposal (row sp1 R3). A
+    frozen snapshot, `<N>.md` in a folder named as its key (spelled or resolved), sits in the
+    key's folder itself, so its log is `proposals.jsonl` beside it. Where
     the line is not one file to lint, or the file cannot be read or names no key, reqlint is
     given the line as it is or the empty log, and says what it says of it."""
     import reqlint
@@ -516,10 +519,31 @@ def with_proposals(argv):
     except Exception:  # reqlint reads the file again and says what is wrong with it
         key = None
     if key and reqlint.KEY_VALUE.match(key):
-        found = os.path.join(os.path.dirname(path), key, "proposals.jsonl")
+        folder = os.path.dirname(path)
+        if _is_snapshot(path, folder, key):
+            found = os.path.join(folder, "proposals.jsonl")
+        else:
+            found = os.path.join(folder, key, "proposals.jsonl")
         if os.path.lexists(found):
             log = found
     return list(argv) + ["--proposals", log]
+
+
+SNAPSHOT_NAME = re.compile(r"[1-9][0-9]*\.md\Z")
+
+
+def _is_snapshot(path, folder, key):
+    """Whether `path` is intake's frozen copy `requirements/<key>/<N>.md`: its name a revision
+    number with `.md`, its folder named `key` as spelled or as resolved (`folder` empty is
+    the working folder)."""
+    if not SNAPSHOT_NAME.match(os.path.basename(path)):
+        return False
+    try:
+        spelled = os.path.basename(os.path.abspath(folder or os.curdir))
+        resolved = os.path.basename(os.path.realpath(folder or os.curdir))
+    except (OSError, ValueError):
+        return False
+    return key in (spelled, resolved)
 
 
 def cmd_intake(t, rest):
