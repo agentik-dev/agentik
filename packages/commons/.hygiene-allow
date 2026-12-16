@@ -119,3 +119,16 @@ records: out
 # row mr2-commons: the component test's git fixture sets a made-up committer address under the
 # reserved .invalid domain, which the email group reads; no one's address (the coordinator's ruling)
 tests/test_mr2_component.py: email
+
+# row s2-prep-settle-ancestry R9: the screen's structural names list the ledger file and its log
+# folder, which the sibling group reads as a tool's name; the component's word, no tool named
+lib/agentik_core/settle.py: sibling
+# row s2-prep-settle-ancestry R9: the cutover check's root lookup of ADR 142 names the ledger file
+# and its folder, which the sibling group reads as a tool's name; no tool named
+lib/agentik_core/ancestry.py: sibling
+# row s2-prep-settle-ancestry R9: the screen's fixtures name ledger paths as a ledger is named, and
+# commit as made-up authors at the reserved .invalid domain, which the email group reads
+tests/test_settle.py: sibling,email
+# row s2-prep-settle-ancestry R9: the replay's fixtures name a ledger and its folder, and commit as
+# made-up authors at the reserved .invalid domain, which the email group reads
+tests/test_ancestry.py: sibling,email
