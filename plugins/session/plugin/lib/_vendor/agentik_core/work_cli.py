@@ -252,12 +252,52 @@ def _common_git_dir(path: str, env: Optional[Dict[str, str]] = None) -> Optional
     return os.path.realpath(os.path.join(path, found))
 
 
+# `import_runs` has no column for the records name a run wrote under (schema version 1), so
+# `work import-rows` writes it into the run's `counts` JSON under this key after the import.
+RUN_NAME_KEY = "records_repo"
+
+
+def _run_name(counts: Any) -> Optional[str]:
+    """The records name an import run recorded in its `counts`, or None where it holds none."""
+    try:
+        doc = json.loads(counts) if isinstance(counts, str) else None
+    except ValueError:
+        return None
+    name = doc.get(RUN_NAME_KEY) if isinstance(doc, dict) else None
+    return name if isinstance(name, str) and name else None
+
+
+def _record_run_name(conn: sqlite3.Connection, source_root: str, now_ts: float, name: str) -> None:
+    """Write `name` into the `counts` of the import run `import_hq` just made of `source_root`."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        run = conn.execute(
+            "SELECT id, counts FROM import_runs WHERE source_root = ? AND started_at = ? "
+            "ORDER BY id DESC LIMIT 1", (source_root, state_db.iso(now_ts)),
+        ).fetchone()
+        if run is not None:
+            try:
+                doc = json.loads(run[1]) if run[1] else {}
+            except ValueError:
+                doc = {}
+            doc = doc if isinstance(doc, dict) else {}
+            doc[RUN_NAME_KEY] = name
+            conn.execute("UPDATE import_runs SET counts = ? WHERE id = ?",
+                         (json.dumps(doc, sort_keys=True), run[0]))
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
 def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
                         env: Optional[Dict[str, str]] = None) -> Optional[str]:
-    """An import root recorded under the folder name `name` that is another repository than
-    `root`, where the store holds items or findings under that name; else None. Two roots are
-    one repository when their real paths are equal or their common git directories are; a
-    recorded root that no longer resolves is another unless its real path is `root`'s."""
+    """An import root of a run that wrote under the records name `name` that is another
+    repository than `root`, where the store holds items or findings under that name; else
+    None. A run that recorded no name (made before names were recorded, or outside `work
+    import-rows`) is read as written under its folder's name. Two roots are one repository
+    when their real paths are equal or their common git directories are; a recorded root that
+    no longer resolves is another unless its real path is `root`'s."""
     held = conn.execute(
         "SELECT EXISTS (SELECT 1 FROM work_items WHERE records_repo = ?) "
         "OR EXISTS (SELECT 1 FROM findings WHERE records_repo = ?)", (name, name),
@@ -266,12 +306,19 @@ def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
         return None
     real_root = os.path.realpath(root)
     root_common: Any = False  # not yet read
-    for (recorded,) in conn.execute(
-        "SELECT source_root FROM import_runs WHERE source_root IS NOT NULL "
-        "GROUP BY source_root ORDER BY max(id) DESC"
+    seen = set()
+    for recorded, counts in conn.execute(
+        "SELECT source_root, counts FROM import_runs WHERE source_root IS NOT NULL "
+        "ORDER BY id DESC"
     ).fetchall():
-        if not isinstance(recorded, str) or os.path.basename(recorded) != name:
+        if not isinstance(recorded, str) or recorded in seen:
             continue
+        run_name = _run_name(counts)
+        if run_name is None:
+            run_name = os.path.basename(repo_config.disk_case(os.path.realpath(recorded)))
+        if run_name != name:
+            continue
+        seen.add(recorded)
         real_recorded = os.path.realpath(recorded)
         if real_recorded == real_root:
             continue
@@ -711,7 +758,10 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                     json_mode=json_mode, exit_code=2,
                     extra={"records_repo": repo_name, "taken_by": taken_by},
                 )
-            counts = state_db.import_hq(conn, root, now_ts, records_repo=ns.records_repo)
+            # The name the check read is the name the import writes: the folder's as the
+            # disk spells it, so another letter case of the path is the same name.
+            counts = state_db.import_hq(conn, real_root, now_ts, records_repo=repo_name)
+            _record_run_name(conn, os.path.realpath(real_root), now_ts, repo_name)
             search_cli.index_store(conn, records_repo=repo_name)
         finally:
             conn.close()
@@ -917,14 +967,17 @@ def _build_findings_parser() -> argparse.ArgumentParser:
 
 
 def _newest_import_roots(conn: sqlite3.Connection) -> Dict[str, str]:
-    """Each records name's newest import root: the newest `import_runs.source_root` whose last
-    component is that name (a name given by `--records-repo` has none)."""
+    """Each records name's newest import root: the `source_root` of the newest import run that
+    recorded it wrote under that name. A run that recorded no name tells no root, so its
+    name's findings get null ranks rather than another repository's placement."""
     roots: Dict[str, str] = {}
-    for (src,) in conn.execute(
-        "SELECT source_root FROM import_runs WHERE source_root IS NOT NULL ORDER BY id DESC"
+    for src, counts in conn.execute(
+        "SELECT source_root, counts FROM import_runs WHERE source_root IS NOT NULL "
+        "ORDER BY id DESC"
     ).fetchall():
-        if isinstance(src, str) and src:
-            roots.setdefault(os.path.basename(src), src)
+        name = _run_name(counts)
+        if name is not None and isinstance(src, str) and src:
+            roots.setdefault(name, src)
     return roots
 
 
@@ -955,13 +1008,48 @@ def _backlog_view(root: str, env: Dict[str, str]) -> Tuple[Optional[Dict[str, An
         return None, "agentik-decisions backlog exited %d" % proc.returncode
     try:
         doc = json.loads(proc.stdout)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, "agentik-decisions backlog printed no JSON"
     repos = doc.get("repos") if isinstance(doc, dict) else None
-    if not (isinstance(repos, list) and len(repos) == 1 and isinstance(repos[0], dict)
-            and isinstance(repos[0].get("items"), list)):
+    if not (isinstance(repos, list) and len(repos) == 1 and isinstance(repos[0], dict)):
         return None, "agentik-decisions backlog held no view of %s" % root
+    fault = _view_fault(repos[0])
+    if fault:
+        return None, "agentik-decisions backlog held no view of %s: %s" % (root, fault)
     return repos[0], ""
+
+
+def _positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _view_fault(view: Dict[str, Any]) -> str:
+    """What makes one repository's backlog view unusable, or "" where its types hold: `items`
+    and `steps` lists of objects, each item's `rank` an integer above 0 (never a boolean),
+    its `id`, `title`, `placed_as` and `span` text, `after_step` an integer, the latter two
+    or null; `handoff` text or null, `order` an object or null."""
+    items, steps = view.get("items"), view.get("steps")
+    if not isinstance(items, list):
+        return "items is no list"
+    if not (isinstance(steps, list) and all(isinstance(s, dict) for s in steps)):
+        return "steps is no list of objects"
+    if not (view.get("handoff") is None or isinstance(view.get("handoff"), str)):
+        return "handoff is no text"
+    if not (view.get("order") is None or isinstance(view.get("order"), dict)):
+        return "order is no object"
+    for item in items:
+        if not isinstance(item, dict):
+            return "an item is no object"
+        if not _positive_int(item.get("rank")):
+            return "a rank is no integer above 0"
+        if "id" in item and not isinstance(item["id"], str):
+            return "an id is no text"
+        if not (isinstance(item.get("title"), str) and isinstance(item.get("placed_as"), str)):
+            return "a title or placed_as is no text"
+        after, span = item.get("after_step"), item.get("span")
+        if not (after is None or _positive_int(after)) or not (span is None or isinstance(span, str)):
+            return "an after_step or span is of another type"
+    return ""
 
 
 def _backlog_item(row: Dict[str, Any], placed: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1091,11 +1179,7 @@ def _run_findings(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=Non
                         (err if err is not None else sys.stderr).write(
                             "findings list: %s: no placement, ranks are null: %s\n"
                             % (repo_name, why))
-                placed = {
-                    i["id"]: i for i in (view or {}).get("items", [])
-                    if isinstance(i, dict) and isinstance(i.get("id"), str)
-                    and isinstance(i.get("rank"), int)
-                }
+                placed = {i["id"]: i for i in (view or {}).get("items", []) if "id" in i}
                 items = [_backlog_item(row, placed.get(row["ext_id"])) for row in by_repo[repo_name]]
                 # the backlog's order first; the findings it does not hold follow by level and id
                 items.sort(key=lambda i: (i["rank"] is None, i["rank"] or 0))
@@ -1104,7 +1188,7 @@ def _run_findings(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=Non
                     "nice": "NICE_TO_HAVE.md",
                     "handoff": view.get("handoff") if view else None,
                     "order": view.get("order") if view else None,
-                    "steps": list(view.get("steps") or []) if view else [],
+                    "steps": list(view["steps"]) if view else [],
                     "items": items,
                     "closed": list(closed_lines.get(repo_name, ())),
                 })
