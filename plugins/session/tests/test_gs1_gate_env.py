@@ -597,6 +597,42 @@ def test_r1_an_entry_and_its_rerun_carry_the_callers_barrier(tmp_path, case):
     held_nowhere(tmp_path, tuple(SECRET_COUNTS))
 
 
+def check_group(monkeypatch, env, tree):
+    """The git group `check_env` reads in `tree` where this process's git config variables are
+    `env`'s alone: what a caller under `env`, or a job whose entry's `env` it is, runs with."""
+    for k in [k for k in os.environ if land.git_config_env(k)]:
+        monkeypatch.delenv(k)
+    for k, v in env.items():
+        if land.git_config_env(k):
+            monkeypatch.setenv(k, v)
+    return gitgroup(land.check_env(str(tree), ()))
+
+
+FIVE = [c for c in CARRIED if c not in ("contrast-4x", "stale-empty-pair-4x")]
+
+
+@pytest.mark.parametrize("case", FIVE)
+def test_r8_an_older_entrys_rerun_carries_the_callers_barrier(tmp_path, monkeypatch, case):
+    """ss1-...-3 R8 (review 1, N1): an entry from before gs1-gate-env holds its caller's
+    environment as given; `_requeue` passes it through `entry_env`, so the rerun's job reads
+    the caller's barrier group, where `split_env` alone would lose it."""
+    caller, remotes = CARRIED[case]
+    w = World(tmp_path)
+    e = put(w, {"PATH": "/bin"})
+    e["env"] = {"PATH": "/bin", **caller}                       # as an older plugin wrote it
+    (gate._queue(w.root) / f"{e['id']}.json").write_text(json.dumps(e))
+    on = entry(w.root, e["id"])
+    assert "withheld" not in on and on["env"] == {"PATH": "/bin", **caller}
+    own = check_group(monkeypatch, caller, tmp_path)
+    assert own == _group(*_barrier(*remotes))
+    assert land.barrier_pairs(gate.split_env(on["env"])[0]) != own   # what the test tells apart
+    again = entry(w.root, gate._requeue(w.root, on, 50.0)["id"])
+    assert again["rerun_of"] == on["id"]
+    assert check_group(monkeypatch, again["env"], tmp_path) == own
+    text = (gate._queue(w.root) / f"{again['id']}.json").read_text()
+    assert not [v for v in SECRET_COUNTS if v in text or digest(v) in text]
+
+
 def _random_env(rng):
     remotes = ["origin", "fork", GH_REMOTE, SK_REMOTE]
     pairs = [*_barrier(*remotes), COLOR, TOKEN, ("REMOTE.origin.PushURL", "")]
