@@ -9,7 +9,8 @@ import json
 import os
 import shlex
 
-from tests.test_s2_intake import ROOT, Checkout, unanswered
+from tests.test_s2_intake import ROOT, Checkout
+from tests.test_s4b_page import with_log
 
 PAGE = os.path.join(ROOT, "docs", "spec-allocation.md")
 QUEUE = os.path.join(ROOT, "docs", "examples", "queue.md")
@@ -60,7 +61,7 @@ def runner(live, removed):
 class TheWorkedExample(Checkout):
     def test_the_pages_example_of_three_revisions_runs_as_written(self):
         with open(QUEUE, encoding="utf-8") as fh:
-            one = unanswered(fh.read())
+            one = fh.read()
         two = revision(one, 2, (R12_1, R12_1.replace("beside it.", "beside it at a lower "
                                                      "priority.")),
                        (R12_3, R12_3 + "- R12.4: When the clean-up job finishes, the queue "
@@ -75,6 +76,7 @@ class TheWorkedExample(Checkout):
                         [("4.2", {"record": 6, "kind": "rewords", "statement": "6.1"})])]
         self.live = os.path.join(self.req, "queue.md")
         self.lives = [self.live]
+        with_log(self)
         blocks = example()
         self.assertEqual(len(blocks), 3)
         ran = 0

@@ -11,7 +11,9 @@ import os
 import subprocess
 import sys
 
-from tests.test_s2_intake import DESK, REQLINT, Checkout, desk
+from tests.test_s2_intake import DESK, REQLINT, ROOT, Checkout, desk
+
+EXAMPLES = os.path.join(ROOT, "docs", "examples")
 
 FAULT = b"answered: P1 is not in the proposals log"
 FILE = "requirements/loans.md"
@@ -85,3 +87,26 @@ class ThroughLint(Answered):
         self.write(self.live, desk(1))
         os.unlink(os.path.join(self.repo, LOG))
         self.assertEqual(self.verb(FILE), self.reqlint(FILE))
+
+
+class TheExamples(Answered):
+    """R11: every file under `docs/examples/` passes the lint, as the format page says, each
+    answer line's proposal in the log beside the file as intake reads it."""
+
+    def test_every_example_passes_the_verb_with_the_log_beside_it(self):
+        names = sorted(n for n in os.listdir(EXAMPLES) if n.endswith(".md"))
+        self.assertIn("queue.md", names)
+        answering = []
+        for name in names:
+            path = os.path.join(EXAMPLES, name)
+            log = os.path.join(EXAMPLES, name[:-3], "proposals.jsonl")
+            with open(path, encoding="utf-8") as fh:
+                if "\n## Answered\n" in fh.read():
+                    answering.append(name)
+                    self.assertTrue(os.path.isfile(log), name)
+            with self.subTest(name=name):
+                got = self.verb(path)
+                self.assertEqual(got, self.reqlint(path, "--proposals", log)
+                                 if os.path.isfile(log) else self.reqlint(path))
+                self.assertEqual((got[0], got[2]), (0, b""), got[1])
+        self.assertEqual(answering, ["queue.md", "seeds.md"])
