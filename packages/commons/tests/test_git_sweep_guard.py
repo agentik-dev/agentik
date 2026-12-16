@@ -300,6 +300,9 @@ CASES = {
     "add . with a backslash and a newline inside single quotes": ("git add '.\\\n'", None),
     "add with an escaped backslash before a newline inside double quotes":
         ('git add ".\\\\\n"', None),
+    "add . after a double-quoted backslash and newline": ('git add "\\\n".', ADD_DOT),
+    "commit --all split by a backslash and a newline before a double-quoted part":
+        ('git commit -\\\n"-all"', COMMIT_ALL),
 }
 
 # R5: a line over MAX_BYTES passes unread, a heredoc's body counted (a pin, green at the base)
