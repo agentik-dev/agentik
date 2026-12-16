@@ -189,6 +189,27 @@ class TestJ4ExternalExec(HarnessBase):
         self.assertEqual(rc, 2)
         self.assertIn("ambiguous", json.loads(out)["error"].lower())
 
+    def test_prompt_stub_not_utf8_exits_2_without_traceback(self):
+        stub = os.path.join(self.product, "targets", "ext-checkout", "prompt.md")
+        with open(stub, "wb") as fh:
+            fh.write(b"\xffrules\n")
+        for as_json in (True, False):
+            with self.subTest(as_json=as_json):
+                argv = ["exec", "--host", "claude", "--lane", "subscription", "--cwd", self.ext, "--dry-run"]
+                if as_json:
+                    argv.append("--json")
+                with mock.patch.dict(os.environ, {"AGENTIK_PRODUCT_REPOS": self.product}):
+                    try:
+                        rc, out, err = self.run_cli(*argv, "--", "check")
+                    except Exception as exc:  # noqa: BLE001 - the refusal never raises
+                        self.fail("exec raised %s: %s" % (type(exc).__name__, exc))
+                self.assertEqual(rc, 2)
+                self.assertNotIn("Traceback", out + err)
+                text = json.loads(out)["error"] if as_json else err
+                self.assertIn(stub, text)
+                self.assertIn("UTF-8", text)
+        self.assertEqual(self._calls(), [])
+
     def test_unconfigured_repo_runs_without_append_system_prompt(self):
         with mock.patch.dict(os.environ, {"AGENTIK_PRODUCT_REPOS": self.product}):
             rc, out, err = self.run_cli(
