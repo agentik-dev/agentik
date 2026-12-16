@@ -55,7 +55,12 @@ class Land2Case(LandCase):
     def git_wrapped(self, arms):
         """An env whose `git` first runs these `case` arms on "$1 $2", $REAL the real one."""
         bindir = os.path.join(self.tmp, "wrapped")
-        self.write(bindir, "git", '#!/bin/sh\nREAL=%s\ncase "$1 $2" in\n%s\nesac\nexec "$REAL" "$@"\n'
+        self.write(bindir, "git",
+                   '#!/bin/sh\nREAL=%s\n_a="$1"; _b="$2"\n'
+                   'if [ "$1" = "-c" ] && [ "$2" = "core.fsmonitor=false" ] && '
+                   '[ "$3" = "-c" ] && [ "$4" = "core.hooksPath=/dev/null" ]; then '
+                   '_a="$5"; _b="$6"; fi\n'
+                   'case "$_a $_b" in\n%s\nesac\nexec "$REAL" "$@"\n'
                    % (shutil.which("git", path=self.env["PATH"]), arms), 0o755)
         return dict(self.env, PATH=bindir + os.pathsep + self.env["PATH"])
 

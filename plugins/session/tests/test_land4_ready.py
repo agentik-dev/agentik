@@ -7,6 +7,7 @@ that writes the version and Status lines, save two cases that run the repo's own
 
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -639,6 +640,20 @@ def hook(c, name, body):
     path.parent.mkdir(exist_ok=True)
     path.write_text("#!/bin/sh\n" + body)
     path.chmod(0o755)
+    bindir = c.repo.parent / "hook-git"
+    gpath = bindir / "git"
+    if not gpath.exists():
+        real = shutil.which("git", path=c.env["PATH"])
+        bindir.mkdir(exist_ok=True)
+        gpath.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "-c" ] && [ "$2" = "core.fsmonitor=false" ] && '
+            '[ "$3" = "-c" ] && [ "$4" = "core.hooksPath=/dev/null" ]; then\n'
+            '  shift 4; set -- -c core.fsmonitor=false "$@"\n'
+            'fi\n'
+            'exec "%s" "$@"\n' % real)
+        gpath.chmod(0o755)
+        c.env["PATH"] = str(bindir) + os.pathsep + c.env["PATH"]
 
 
 # The hook's parent is git, whose parent is the job: the cut the gate's wall would send.

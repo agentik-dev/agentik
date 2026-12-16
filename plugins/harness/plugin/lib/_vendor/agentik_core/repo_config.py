@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 SCHEMA = "agentik.repo/1"
 ROLES = ("product", "managed", "content")
-SECTIONS = ("session", "respeak", "relay", "gate", "tiers")
+SECTIONS = ("session", "respeak", "relay", "gate", "tiers", "suite")
 KNOWN = ("schema", "role", "edit_gates", "structural") + SECTIONS
 CONTENT_KEYS = ("protect_design", "allow_write", "check_timeout_sec")
 CONTENT_TIMEOUT_MIN = 5
@@ -158,7 +158,13 @@ def locate(top: str) -> Tuple[str, str, Optional[str]]:
 
 # --- R2: the block reader -----------------------------------------------------------------
 
-def load(text: str, path: str) -> Tuple[Dict[str, Any], Dict[KeyPath, int]]:
+def load(
+    text: str,
+    path: str,
+    *,
+    allow_flow: bool = False,
+    allow_block_list_mappings: bool = False,
+) -> Tuple[Dict[str, Any], Dict[KeyPath, int]]:
     """(the document, the line of each key and list item by its path of keys and indexes)."""
     lines: List[Tuple[int, int, str]] = []          # (line, indent, text without indent)
     for ln, raw in enumerate(text.split("\n"), 1):
@@ -186,11 +192,99 @@ def load(text: str, path: str) -> Tuple[Dict[str, Any], Dict[KeyPath, int]]:
     def is_item(body: str) -> bool:
         return body == "-" or body.startswith("- ")
 
-    def value(tok: str, ln: int) -> Tuple[bool, Any]:
+    def strip_flow_comment(tok: str) -> str:
+        quote = None
+        i = 0
+        while i < len(tok):
+            ch = tok[i]
+            if quote:
+                if quote == '"' and ch == "\\":
+                    i += 2
+                    continue
+                if ch == quote:
+                    if quote == "'" and tok[i + 1:i + 2] == "'":
+                        i += 2
+                        continue
+                    quote = None
+            elif ch in "\"'":
+                quote = ch
+            elif ch == "#" and (i == 0 or tok[i - 1] == " "):
+                return tok[:i].rstrip(" ")
+            i += 1
+        return tok.rstrip(" ")
+
+    def split_flow(body: str, ln: int) -> List[str]:
+        parts: List[str] = []
+        cur: List[str] = []
+        quote = None
+        i = 0
+        while i < len(body):
+            ch = body[i]
+            if quote:
+                if quote == '"' and ch == "\\" and i + 1 < len(body):
+                    cur.append(ch)
+                    cur.append(body[i + 1])
+                    i += 2
+                    continue
+                cur.append(ch)
+                if ch == quote:
+                    if quote == "'" and body[i + 1:i + 2] == "'":
+                        cur.append("'")
+                        i += 2
+                        continue
+                    quote = None
+            elif ch in "\"'":
+                quote = ch
+                cur.append(ch)
+            elif ch in "[]{}":
+                fail(ln, "nested flow collection")
+            elif ch == ",":
+                item = "".join(cur).strip(" ")
+                if not item:
+                    fail(ln, "empty flow item")
+                parts.append(item)
+                cur = []
+            else:
+                cur.append(ch)
+            i += 1
+        if quote:
+            fail(ln, "an unterminated quote")
+        tail = "".join(cur).strip(" ")
+        if tail:
+            parts.append(tail)
+        elif parts:
+            fail(ln, "empty flow item")
+        return parts
+
+    def flow_scalar(tok: str, ln: int) -> Any:
+        if tok == "":
+            return None
+        present, v = value(tok, ln, allow_flow_here=False)
+        return v if present else None
+
+    def value(tok: str, ln: int, *, allow_flow_here: bool = allow_flow) -> Tuple[bool, Any]:
         """(whether a value is on the line, the value)."""
         if tok == "" or tok.startswith("#"):
             return False, None
         head = tok[0]
+        if allow_flow_here and head in "[{":
+            core = strip_flow_comment(tok)
+            if head == "[":
+                if not core.endswith("]"):
+                    fail(ln, "unterminated flow list")
+                return True, [flow_scalar(p, ln) for p in split_flow(core[1:-1], ln)]
+            if not core.endswith("}"):
+                fail(ln, "unterminated flow mapping")
+            out_map: Dict[str, Any] = {}
+            for p in split_flow(core[1:-1], ln):
+                fm = _KEY.match(p)
+                if not fm:
+                    fail(ln, f"bad flow mapping item {p!r}")
+                fk = fm.group(1)
+                if fk in out_map:
+                    fail(ln, f"a duplicate key {fk!r}")
+                out_map[fk] = flow_scalar((fm.group(2) or "").strip(" "), ln)
+            return True, out_map
         if head in _INDICATOR:
             fail(ln, _INDICATOR[head])
         if is_item(tok):
@@ -268,6 +362,53 @@ def load(text: str, path: str) -> Tuple[Dict[str, Any], Dict[KeyPath, int]]:
     def block(key_path: KeyPath, indent: int) -> Any:
         return seq(key_path, indent) if is_item(lines[pos][2]) else mapping(key_path, indent)
 
+    def seq_mapping(item_path: KeyPath, indent: int, first_m: Any, first_ln: int) -> Dict[str, Any]:
+        nonlocal pos
+        nest(item_path)
+        item_indent = indent + 2
+        entry: Dict[str, Any] = {}
+
+        def _item_scalar(rest: str, ln: int) -> Any:
+            if rest == "" or rest.startswith("#"):
+                if pos < len(lines) and (
+                    lines[pos][1] > item_indent
+                    or (lines[pos][1] == item_indent and is_item(lines[pos][2]))
+                ):
+                    fail(lines[pos][0], "nested block")
+                fail(ln, "key with no value")
+            if rest[0] in "[{":
+                fail(ln, "flow collection")
+            present, v = value(rest, ln, allow_flow_here=False)
+            if not present:
+                fail(ln, "key with no value")
+            continued(item_indent)
+            return v
+
+        key, rest = first_m.group(1), (first_m.group(2) or "").strip(" ")
+        where[item_path + (key,)] = first_ln
+        pos += 1
+        entry[key] = _item_scalar(rest, first_ln)
+        while pos < len(lines):
+            ln2, ind2, body2 = lines[pos]
+            if ind2 <= indent:
+                break
+            if ind2 != item_indent:
+                fail(ln2, "bad indentation")
+            if is_item(body2):
+                fail(ln2, "a nested list")
+            m2 = _KEY.match(body2)
+            if not m2:
+                if body2[0] in _INDICATOR:
+                    fail(ln2, _INDICATOR[body2[0]])
+                fail(ln2, "not a `key: value` line")
+            k2, r2 = m2.group(1), (m2.group(2) or "").strip(" ")
+            if k2 in entry:
+                fail(ln2, f"a duplicate key {k2!r}")
+            where[item_path + (k2,)] = ln2
+            pos += 1
+            entry[k2] = _item_scalar(r2, ln2)
+        return entry
+
     def seq(key_path: KeyPath, indent: int) -> List[Any]:
         nonlocal pos
         nest(key_path)
@@ -279,10 +420,23 @@ def load(text: str, path: str) -> Tuple[Dict[str, Any], Dict[KeyPath, int]]:
             if ind > indent:
                 fail(ln, "bad indentation")
             item = body[2:].strip(" ") if body != "-" else ""
-            if is_item(item):
+            if is_item(item) or (allow_flow and item.startswith("[")):
                 fail(ln, "a nested list: a list holds scalars alone")
-            if item and item[0] not in "\"'" and _KEY.match(item):
-                fail(ln, "a mapping in a list: a list holds scalars alone")
+            if item == "":
+                if allow_block_list_mappings and pos + 1 < len(lines) and lines[pos + 1][1] > indent:
+                    fail(lines[pos + 1][0], "nested block")
+                fail(ln, "an empty list item")
+            if item[0] not in "\"'":
+                m = _KEY.match(item)
+                if m:
+                    if not allow_block_list_mappings:
+                        fail(ln, "a mapping in a list: a list holds scalars alone")
+                    if body[2:3] == " ":
+                        fail(ln, "bad indentation")
+                    item_path = key_path + (len(out),)
+                    where[item_path] = ln
+                    out.append(seq_mapping(item_path, indent, m, ln))
+                    continue
             present, v = value(item, ln)
             if not present:
                 fail(ln, "an empty list item")

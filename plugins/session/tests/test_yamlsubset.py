@@ -1,8 +1,20 @@
 """The strict subset: an accepted corpus with its values, a refused corpus with its reason."""
 
-import pytest
+import sys
+import unittest
+from pathlib import Path
 
-from claude_session.yamlsubset import YAMLSubsetError, dump, load
+try:
+    import pytest
+except ImportError:  # pragma: no cover - bare stdlib unittest interpreters (3.9 / 3.15)
+    pytest = None
+
+_SESSION_ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(_SESSION_ROOT / "plugin" / "lib"), str(_SESSION_ROOT / "plugin" / "lib" / "_vendor")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from claude_session.yamlsubset import YAMLSubsetError, dump, load  # noqa: E402
 
 ACCEPTED = [
     ("", {}),
@@ -47,6 +59,8 @@ REFUSED = [
     ("---\na: 1\n", "document marker"),
     ("- a\n", "top level must be a mapping"),
     ("a: [{k: 1}]\n", "nested flow collection"),
+    ("a: [, 1]\n", "empty flow item"),
+    ("a: [1, , 2]\n", "empty flow item"),
     ("a:\n  - k:\n      sub: 1\n", "nested block"),
     ("a:\n  - k: [1, 2]\n", "flow collection"),
     ("a:\n  - k: {sub: 1}\n", "flow collection"),
@@ -65,34 +79,65 @@ REFUSED = [
 ]
 
 
-@pytest.mark.parametrize("text,want", ACCEPTED)
-def test_accepted(text, want):
-    assert load(text) == want
+if pytest is not None:
+    @pytest.mark.parametrize("text,want", ACCEPTED)
+    def test_accepted(text, want):
+        assert load(text) == want
+
+    @pytest.mark.parametrize("text,reason", REFUSED)
+    def test_refused(text, reason):
+        with pytest.raises(YAMLSubsetError) as e:
+            load(text)
+        assert reason in e.value.reason
+        assert e.value.line >= 1
+
+    def test_error_names_the_line():
+        with pytest.raises(YAMLSubsetError) as e:
+            load("a: 1\nb: 2\nb: 3\n")
+        assert e.value.line == 3
+
+    def test_dump_round_trips_and_keeps_order():
+        obj = {"z": 1, "a": {"y": [1, "two"], "x": None, "e": {}},
+               "s": "needs: quoting", "t": "true", "i": [{"path": "/p", "sha256": None}]}
+        text = dump(obj)
+        assert load(text) == obj
+        assert list(load(text)) == ["z", "a", "s", "t", "i"]
+        assert dump(obj) == text
+
+    def test_dump_refuses_nested_lists():
+        with pytest.raises(ValueError):
+            dump({"a": [[1]]})
 
 
-@pytest.mark.parametrize("text,reason", REFUSED)
-def test_refused(text, reason):
-    with pytest.raises(YAMLSubsetError) as e:
-        load(text)
-    assert reason in e.value.reason
-    assert e.value.line >= 1
+class _UnittestYAMLSubset(unittest.TestCase):
+    __test__ = False
 
+    def test_accepted_corpus(self):
+        for text, want in ACCEPTED:
+            with self.subTest(text=text):
+                self.assertEqual(load(text), want)
 
-def test_error_names_the_line():
-    with pytest.raises(YAMLSubsetError) as e:
-        load("a: 1\nb: 2\nb: 3\n")
-    assert e.value.line == 3
+    def test_refused_corpus(self):
+        for text, reason in REFUSED:
+            with self.subTest(text=text):
+                with self.assertRaises(YAMLSubsetError) as cm:
+                    load(text)
+                self.assertIn(reason, cm.exception.reason)
+                self.assertGreaterEqual(cm.exception.line, 1)
 
+    def test_error_names_the_line(self):
+        with self.assertRaises(YAMLSubsetError) as cm:
+            load("a: 1\nb: 2\nb: 3\n")
+        self.assertEqual(cm.exception.line, 3)
 
-def test_dump_round_trips_and_keeps_order():
-    obj = {"z": 1, "a": {"y": [1, "two"], "x": None, "e": {}},
-           "s": "needs: quoting", "t": "true", "i": [{"path": "/p", "sha256": None}]}
-    text = dump(obj)
-    assert load(text) == obj
-    assert list(load(text)) == ["z", "a", "s", "t", "i"]
-    assert dump(obj) == text
+    def test_dump_round_trips_and_keeps_order(self):
+        obj = {"z": 1, "a": {"y": [1, "two"], "x": None, "e": {}},
+               "s": "needs: quoting", "t": "true", "i": [{"path": "/p", "sha256": None}]}
+        text = dump(obj)
+        self.assertEqual(load(text), obj)
+        self.assertEqual(list(load(text)), ["z", "a", "s", "t", "i"])
+        self.assertEqual(dump(obj), text)
 
-
-def test_dump_refuses_nested_lists():
-    with pytest.raises(ValueError):
-        dump({"a": [[1]]})
+    def test_dump_refuses_nested_lists(self):
+        with self.assertRaises(ValueError):
+            dump({"a": [[1]]})

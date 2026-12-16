@@ -136,3 +136,116 @@ def make_spool(root) -> str:
     """A fresh spool folder under `root`, 0700 and this user's (`mkdtemp`); its path. The root
     must exist: no other folder is made."""
     return tempfile.mkdtemp(prefix="%s%d-" % (SPOOL_PREFIX, os.getuid()), dir=os.fspath(root))
+
+
+_SAFE_KEY = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\Z")
+
+
+def _target_key(hb: dict, folder_name: str) -> str | None:
+    for candidate in (hb.get("session_id"), hb.get("run_id"), folder_name):
+        if isinstance(candidate, str) and _SAFE_KEY.match(candidate):
+            return candidate
+    return None
+
+
+def _hb_at(hb: dict) -> float:
+    v = hb.get("at")
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+        return float(v)
+    return float("-inf")
+
+
+def ingest_spools(spool_root, target_dir, *, tmp_root="/tmp") -> list:
+    """Ingest valid `agentik.heartbeat/1` files from per-user 0700 `<tmp_root>/agentik-spool-*/`
+    and `<spool_root>/<run_id>/` into `target_dir` via `read_heartbeat` and `write_heartbeat`.
+
+    Skips symlinks, non-directories, foreign-owned folders, non-0700 folders under `tmp_root`,
+    non-regular files, FIFOs, oversized (>65,536 B) or deeply nested (>256) JSON payloads, and
+    invalid heartbeats. Never imports the state store and never calls `fsync`. Returns the list
+    of ingested heartbeat dicts."""
+    uid = os.getuid()
+    candidates = []
+    seen_roots = set()
+
+    def _collect(base, require_tmp_spool: bool) -> None:
+        if not base:
+            return
+        base_str = os.fspath(base)
+        try:
+            real_base = os.path.realpath(base_str)
+            if real_base in seen_roots:
+                return
+            st_base = os.stat(real_base)
+            if not stat.S_ISDIR(st_base.st_mode):
+                return
+            entries = sorted(os.listdir(real_base))
+        except OSError:
+            return
+        seen_roots.add(real_base)
+        for name in entries:
+            if require_tmp_spool and not name.startswith(SPOOL_PREFIX):
+                continue
+            entry_path = os.path.join(real_base, name)
+            try:
+                st = os.lstat(entry_path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                continue
+            if st.st_uid != uid:
+                continue
+            if require_tmp_spool:
+                if stat.S_IMODE(st.st_mode) != 0o700:
+                    continue
+            elif st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                continue
+            hb = read_heartbeat(os.path.join(entry_path, "heartbeat.json"))
+            if hb is None:
+                continue
+            key = _target_key(hb, name)
+            if key is None:
+                continue
+            candidates.append((key, hb))
+
+    _collect(tmp_root, True)
+    _collect(spool_root, False)
+
+    if not candidates:
+        return []
+
+    target_str = os.fspath(target_dir)
+    try:
+        if os.path.lexists(target_str):
+            st_target = os.lstat(target_str)
+            if stat.S_ISLNK(st_target.st_mode) or not stat.S_ISDIR(st_target.st_mode):
+                return []
+        else:
+            os.makedirs(target_str, mode=0o700, exist_ok=True)
+    except OSError:
+        return []
+
+    best: dict = {}
+    for key, hb in candidates:
+        prev = best.get(key)
+        if prev is None or _hb_at(hb) >= _hb_at(prev):
+            best[key] = hb
+
+    written = []
+    for key in sorted(best):
+        hb = best[key]
+        dest = os.path.join(target_str, "%s.json" % key)
+        try:
+            if os.path.lexists(dest) and stat.S_ISDIR(os.lstat(dest).st_mode):
+                continue
+        except OSError:
+            continue
+        existing = read_heartbeat(dest)
+        if existing is not None and _hb_at(existing) > _hb_at(hb):
+            written.append(existing)
+            continue
+        try:
+            write_heartbeat(dest, hb)
+        except OSError:
+            continue
+        written.append(hb)
+    return written

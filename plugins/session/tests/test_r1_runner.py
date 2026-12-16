@@ -55,8 +55,8 @@ def test_session_config_has_every_name_launch_config_lists():
 def test_the_pin_list_is_exact_and_holds():
     listed = sorted(line.split("  ", 1)[1] for line in LIST.read_text().splitlines()
                     if line and not line.startswith("#"))
-    on_disk = sorted(str(p.relative_to(VENDOR)) for p in (VENDOR / "agentik_runner").rglob("*")
-                     if p.is_file() and "__pycache__" not in p.parts)
+    on_disk = sorted(str(p.relative_to(VENDOR)) for p in VENDOR.rglob("*")
+                     if p.is_file() and p.name != LIST.name and "__pycache__" not in p.parts)
     assert listed == on_disk
     assert "agentik_runner/launch.py" in listed
     subprocess.run(["shasum", "-a", "256", "-c", "--status", LIST.name], cwd=VENDOR, check=True)

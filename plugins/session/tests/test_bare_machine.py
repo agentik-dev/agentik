@@ -591,6 +591,9 @@ READERS = {
                                lambda m, d: m["hooks"]._small_json(d / "activity.json")),
     ("hooks", "_regular_json"): ("resolved.json", RESOLVED,           # packet nw3, brief 2 R2
                                  lambda m, d: m["hooks"]._regular_json(d / "resolved.json")),
+    ("hooks", "_i3_read_bounded_json"): (                             # row s2-sessionstart-drift-spools, R3
+        "handover.json", {"handover_state": "completed", "successor_cid": "s"},
+        lambda m, d: m["hooks"]._i3_read_bounded_json(d / "handover.json")),
     ("hooks", "_heavy_telling"): (                                    # packet hw9, review 1 G5
         "l.jsonl", {"at": 1.0, "tree": "/t", "session": S, "agent": "a", "entries": ["make *"],
                     "line": "make check", "cwd": "/t", "act": "told"},

@@ -306,7 +306,7 @@ class FlowAndSyntax(Tree):
         self.refused("session:\n  ceilings: 1\n  ceilings: 2\n", 3, "duplicate")
 
     def test_unknown_key(self):
-        self.refused("schema: agentik.repo/1\nrole: managed\nsuite: x\n", 3, "unknown key")
+        self.refused("schema: agentik.repo/1\nrole: managed\nother: x\n", 3, "unknown key")
 
     def test_bad_indentation(self):
         self.refused("schema: agentik.repo/1\n  role: managed\n", 2, "indentation")

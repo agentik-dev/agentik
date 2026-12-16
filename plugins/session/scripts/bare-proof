@@ -60,10 +60,11 @@ DIGEST = re.compile(r"^Digest: sha256-[A-Za-z0-9+/=]+$")
 # All that may differ between the interpreters' runs on one input (`as 3.12`), by key. Each is a
 # clock's reading: `at`, when a stamp was written (activity, helper-activity, limited,
 # turn-ended); `ms`, a hook row's wall time; `ts`, when meter.json was written; `ended`, when a
-# ledger row was; `resolved_at`, the mtime of the newest input to resolved.json and resolved.yaml.
+# ledger row was; `resolved_at`, the mtime of the newest input to resolved.json and resolved.yaml;
+# `pid`, the hook process's id in a heartbeat spool.
 # A home's own path is the only other mask. Not `started`, the transcript's, nor a transcript's
 # inode, sha_at_end or a session id: one copy, one repo and one id serve both runs.
-VARIES = ("at", "ms", "ts", "ended", "resolved_at")
+VARIES = ("at", "ms", "ts", "ended", "resolved_at", "pid")
 # The same keys in a file that is not JSON: its lines `key: value`, resolved.yaml's.
 VARIES_LINE = re.compile(r"^(\s*(?:%s):).*$" % "|".join(VARIES), re.M)
 
