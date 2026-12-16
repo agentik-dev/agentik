@@ -6,11 +6,13 @@ reads as "the handover holds for this wakeup", so a system wakeup at invocation 
 successor ends, as with a well-formed pointer (R1); a missing or null `handed_over_at` reads
 `created_at`, while `0`, `""` and `false` are present values (R7). A pointer whose top value is
 not a mapping reads as no pointer (R2), and so does a file the JSON parser refuses whole, as one
-nested too deep to decode (R6).
+nested too deep to decode (R6). Where the parser loads such a file and the write-back fails,
+the hook judges the wakeup by the pointer as loaded (R8).
 """
 
 import json
 import os
+import sys
 import time
 
 from agentik_harness.band import modify_meter, parse_iso_epoch, read_meter, session_dir
@@ -246,3 +248,27 @@ class DeepNestingTest(PointerFieldBase):
                     if event == "Stop":
                         payload = self.stop_payload()
                     self.assertIsInstance(handle_hook_event(event, payload, host="agy"), dict)
+
+    def test_a_pointer_the_parser_loads_and_the_writer_cannot_write_ends_the_wakeup(self):
+        """R8: where the parser loads the pointer and the write-back fails, the hook judges the
+        wakeup by the pointer as loaded: an unreadable field ends it (R1), and the file's bytes
+        stay as they were with no temp file left. Where the parser refuses the file (3.9), R6's
+        reading holds: no pointer, so the wakeup runs with no handover notice."""
+        for field in ("handed_over_at", "stale_wakeup_steps", "notes"):
+            self.write_pointer(field, _DEEP)
+            refuses = self.parser_refuses()
+            judged = "python %s, the parser %s the file" % (
+                sys.version.split()[0], "refuses" if refuses else "loads")
+            with self.subTest(field=field, judged=judged):
+                with open(self.meter_path, "rb") as fh:
+                    before = fh.read()
+                resp = self.wakeup()
+                if refuses:
+                    self.assertNotIn("terminationBehavior", resp, judged)
+                    self.assertNotIn("handed over to", json.dumps(resp), judged)
+                    continue
+                self.assert_ends(resp, "%s: %s" % (field, judged))
+                with open(self.meter_path, "rb") as fh:
+                    self.assertEqual(fh.read(), before, judged)
+                self.assertEqual([n for n in os.listdir(session_dir(CID)) if ".tmp." in n], [],
+                                 judged)
