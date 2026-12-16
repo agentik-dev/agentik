@@ -1236,7 +1236,7 @@ class TestR24UnnamedRunsOfTwoRepositories(RunNames):
     def findings_under(self, name):
         conn = sqlite3.connect(str(self.db))
         try:
-            return sorted(conn.execute("SELECT id, title FROM findings WHERE records_repo = ?",
+            return sorted(conn.execute("SELECT ext_id, finding FROM findings WHERE records_repo = ?",
                                        (name,)).fetchall())
         finally:
             conn.close()

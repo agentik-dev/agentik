@@ -279,16 +279,20 @@ def _run_name(counts: Any) -> Optional[str]:
 
 def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
                         env: Optional[Dict[str, str]] = None
-                        ) -> Optional[Tuple[Optional[str], bool]]:
+                        ) -> Optional[Tuple[Optional[str], bool, bool]]:
     """(an import root of a run that wrote under the records name `name` that is another
-    repository than `root`, whether that run recorded its name), where the store holds items
-    or findings under that name; else None. A run that recorded no name (made before names
-    were recorded, or outside `work import-rows`) is read as written under its folder's name. Two roots are one repository
-    when their real paths are equal or their common git directories are, each spelled as the
-    disk spells it (a run that recorded its root in another letter case is its own); a recorded root that
-    no longer resolves is another unless its real path is `root`'s. Where the name holds items
-    or findings and no run is read under it, the store cannot tell which repository wrote
-    them: (None, False)."""
+    repository than `root`, whether that run recorded its name, False), where the store holds
+    items or findings under that name; else None. A run that recorded no name (made before
+    names were recorded, or outside `work import-rows`) is read as written under its folder's
+    name. Two roots are one repository when their real paths are equal or their common git
+    directories are, each spelled as the disk spells it (a run that recorded its root in
+    another letter case is its own); a recorded root that no longer resolves is another unless
+    its real path is `root`'s. Each distinct recorded root is spelled and its repository read
+    once. Where the name holds items or findings and no run is read under it, the store cannot
+    tell which repository wrote them: (None, False, False). A run with no name accounts for the
+    name's rows only where the store holds no unnamed run of another repository, since that
+    run may have written under any name: where the name's own runs are all unnamed and such a
+    run exists, (that run's root, False, True)."""
     held = conn.execute(
         "SELECT EXISTS (SELECT 1 FROM work_items WHERE records_repo = ?) "
         "OR EXISTS (SELECT 1 FROM findings WHERE records_repo = ?)", (name, name),
@@ -297,44 +301,80 @@ def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
         return None
     real_root = repo_config.disk_case(os.path.realpath(root))
     root_common: Any = False  # not yet read
-    seen = set()
-    read_under = False
-    for recorded, counts in conn.execute(
+    spelled: Dict[str, str] = {}  # a recorded root -> its real path as the disk spells it
+    other: Dict[str, bool] = {}  # a recorded root -> whether it is another repository
+
+    def spell(recorded: str) -> str:
+        if recorded not in spelled:
+            spelled[recorded] = repo_config.disk_case(os.path.realpath(recorded))
+        return spelled[recorded]
+
+    def is_other(recorded: str) -> bool:
+        nonlocal root_common
+        if recorded not in other:
+            real_recorded = spell(recorded)
+            if real_recorded == real_root:
+                other[recorded] = False
+            else:
+                if root_common is False:
+                    root_common = _common_git_dir(real_root, env=env)
+                other[recorded] = (root_common is None
+                                   or _common_git_dir(real_recorded, env=env) != root_common)
+        return other[recorded]
+
+    runs = [(recorded, _run_name(counts)) for recorded, counts in conn.execute(
         "SELECT source_root, CAST(counts AS BLOB) FROM import_runs WHERE source_root IS NOT NULL "
         "ORDER BY id DESC"
-    ).fetchall():
-        if not isinstance(recorded, str) or recorded in seen:
-            continue
-        run_name = _run_name(counts)
+    ).fetchall() if isinstance(recorded, str)]
+    told_by_name = False  # a run of this repository that recorded `name`
+    told_unnamed = False  # a run of this repository with no name, read under `name`
+    for recorded, run_name in runs:
         named = run_name is not None
-        real_recorded = repo_config.disk_case(os.path.realpath(recorded))
-        if not named:
-            run_name = os.path.basename(real_recorded)
-        if run_name != name:
+        if (run_name if named else os.path.basename(spell(recorded))) != name:
             continue
-        read_under = True
-        seen.add(recorded)
-        if real_recorded == real_root:
-            continue
-        if root_common is False:
-            root_common = _common_git_dir(real_root, env=env)
-        if root_common is None or _common_git_dir(real_recorded, env=env) != root_common:
-            return recorded, named
-    return None if read_under else (None, False)
+        if is_other(recorded):
+            return recorded, named, False
+        if named:
+            told_by_name = True
+        else:
+            told_unnamed = True
+    if told_by_name:
+        return None
+    if not told_unnamed:
+        return None, False, False
+    for recorded, run_name in runs:
+        if run_name is None and is_other(recorded):
+            return recorded, False, True
+    return None
 
 
 class _NameTaken(Exception):
     """Raised by the name check inside `state_db.import_hq`'s transaction: it rolls back."""
 
-    def __init__(self, taken_by: Tuple[Optional[str], bool]):
+    def __init__(self, taken_by: Tuple[Optional[str], bool, bool]):
         super().__init__(taken_by[0] or "")
         self.taken_by = taken_by
 
 
 def _refuse_name_taken(t: term.Term, json_mode: bool, repo_name: str, real_root: str,
-                       taken_by: Tuple[Optional[str], bool]) -> int:
+                       taken_by: Tuple[Optional[str], bool, bool]) -> int:
     """The refusal of a plain import under a records name another repository holds, or one
     the store cannot tell the repository of."""
+    if taken_by[2]:
+        # The name's runs are this repository's and recorded no name, and another
+        # repository's run recorded none either: it may have written under this name.
+        return _emit_error(
+            t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
+            "refused: the records name %r holds rows, and the store holds import runs that "
+            "recorded no name of more than one repository (%s among them, made before runs "
+            "recorded one), so it cannot tell which repository wrote them. Where they are this "
+            "root's, import it with --records-repo %s once (its run then records the name); "
+            "else choose another name"
+            % (repo_name, taken_by[0], shlex.quote(repo_name)),
+            fix="agentik work import-rows %s --records-repo <a name>" % shlex.quote(real_root),
+            json_mode=json_mode, exit_code=2,
+            extra={"records_repo": repo_name, "taken_by": taken_by[0], "taken_by_named": False},
+        )
     if taken_by[0] is None:
         # Rows under the name and no run read under it: they came from an import under a
         # name given by flag before runs recorded one, of a repository the store cannot name.
