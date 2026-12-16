@@ -17,6 +17,7 @@ or `AGENTIK_ROLE` marks a process as an agent's for the session plugin's owner c
 agent host starts.
 """
 
+import copy
 import os
 import re
 from collections import namedtuple
@@ -180,6 +181,104 @@ def apply_contract(contract, env=None):
     return out
 
 
+_LAUNCHER_RE = re.compile(r"\A/[A-Za-z0-9._+/-]*\Z")
+_LAUNCHER_NAME = "agentik-harness"
+
+
+def _check_launcher(launcher):
+    """An absolute path of `A-Za-z0-9._+/-`, no `..` segment, last segment `agentik-harness`.
+    It is written unquoted, so nothing a shell would read differently is allowed."""
+    if not (isinstance(launcher, str) and _LAUNCHER_RE.match(launcher)):
+        raise ValueError("launcher: not an absolute path of the characters A-Za-z0-9._+/-")
+    segments = launcher.split("/")
+    if ".." in segments or segments[-1] != _LAUNCHER_NAME:
+        raise ValueError("launcher: not a path to agentik-harness without a .. segment")
+    return launcher
+
+
+def _is_harness_path(token):
+    return token.split("/")[-1] == _LAUNCHER_NAME
+
+
+def _is_owned_command(command):
+    """The harness's own Auggie hook: `<path>/agentik-harness hook --host auggie <Event>`."""
+    if not isinstance(command, str):
+        return False
+    tokens = command.split()
+    return (
+        len(tokens) == 5
+        and _is_harness_path(tokens[0])
+        and tokens[1:4] == ["hook", "--host", "auggie"]
+        and tokens[4] in AUGGIE_EVENTS
+    )
+
+
+def _is_owned_status_line(value):
+    if isinstance(value, dict):
+        value = value.get("command")
+    if not isinstance(value, str):
+        return False
+    tokens = value.split()
+    return bool(tokens) and _is_harness_path(tokens[0])
+
+
+def _without_owned(groups):
+    """The event's list less every owned entry; a group its removal empties is dropped."""
+    kept = []
+    for group in groups:
+        if not isinstance(group, dict):
+            kept.append(group)
+            continue
+        inner = group.get("hooks")
+        if isinstance(inner, list):
+            rest = [h for h in inner if not (isinstance(h, dict) and _is_owned_command(h.get("command")))]
+            if len(rest) == len(inner):
+                kept.append(group)
+            elif rest:
+                trimmed = dict(group)
+                trimmed["hooks"] = rest
+                kept.append(trimmed)
+        elif not _is_owned_command(group.get("command")):
+            kept.append(group)
+    return kept
+
+
+def _harness_group(launcher, event):
+    hooks = [
+        {
+            "type": "command",
+            "command": "%s hook --host auggie %s" % (launcher, event),
+            "timeout": 8000,
+        }
+    ]
+    if event == "PreToolUse":
+        return {"matcher": ".*", "hooks": hooks}
+    return {"hooks": hooks}
+
+
 def compile_auggie_settings(doc, launcher):
-    """The user-level Auggie `settings.json` document with the harness's hooks (built in R7)."""
-    raise NotImplementedError
+    """The user-level Auggie `settings.json` document `doc` (parsed; None for no file) with the
+    harness's hooks: every entry the harness owns is removed, under any event key, and one group
+    per event of `AUGGIE_EVENTS` is appended, in that order. Every foreign group, entry and key is
+    kept, equal and in order; `statusLine` goes only where it runs `agentik-harness`. A shape
+    this cannot read raises ValueError, and nothing is discarded."""
+    launcher = _check_launcher(launcher)
+    if doc is None:
+        doc = {}
+    if not isinstance(doc, dict):
+        raise ValueError("settings: not a JSON object")
+    hooks = doc.get("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError("settings: hooks is not a JSON object")
+    for event, groups in hooks.items():
+        if not isinstance(groups, list):
+            raise ValueError("settings: the hooks of an event are not a JSON array")
+
+    out = copy.deepcopy(doc)
+    if "statusLine" in out and _is_owned_status_line(out["statusLine"]):
+        del out["statusLine"]
+    compiled = {event: _without_owned(groups) for event, groups in out.get("hooks", {}).items()}
+    for event in AUGGIE_EVENTS:
+        compiled.setdefault(event, []).append(_harness_group(launcher, event))
+    out["hooks"] = compiled
+    return out
