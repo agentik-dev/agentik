@@ -375,9 +375,13 @@ def test_r8_after_ff_a_refused_remove(tmp_path):
     plain_cars(t)
     stub = tmp_path / "bin"
     stub.mkdir()
-    (stub / "git").write_text('#!/bin/sh\nif [ "$1" = worktree ] && [ "$2" = remove ]; then\n'
-                              '  case "$3" in */worktrees/b2) echo refused >&2; exit 3 ;; esac\n'
-                              'fi\nexec %s "$@"\n' % shutil.which("git"))
+    (stub / "git").write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = "-c" ] && [ "$2" = "core.fsmonitor=false" ] && '
+        '[ "$3" = "-c" ] && [ "$4" = "core.hooksPath=/dev/null" ] && '
+        '[ "$5" = worktree ] && [ "$6" = remove ]; then\n'
+        '  case "$7" in */worktrees/b2) echo refused >&2; exit 3 ;; esac\n'
+        'fi\nexec %s "$@"\n' % shutil.which("git"))
     os.chmod(str(stub / "git"), 0o755)
     rc, out, err = t.train(env={"PATH": "%s:%s" % (stub, t.env["PATH"])})
     s = t.main()
