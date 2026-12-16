@@ -312,6 +312,55 @@ class NoQueueProbeTest(unittest.TestCase):
                             (gate.entry_dir(self.root, gid) / land.CHECK_FILE).exists(), where)
                         self.assertEqual(self._snapshot(gate._queue(self.root)), before, where)
 
+    def _probe(self, *argv):
+        """`gate run <repo> --no-queue -- /usr/bin/true`, nothing served and the wait at once:
+        a call that queues returns 0 rather than waiting without end."""
+        done = {"id": "20261216-120000-99", "repo": str(self.repo), "exit": 0, "seconds": 0.0,
+                "cut": None, "log": str(self.top / "no.log")}
+        with mock.patch.object(gate, "spawn_serve", lambda root, popen=None: False), \
+                mock.patch.object(gate, "wait", return_value=(0, done)):
+            return _cli_run("gate", "run", str(self.repo), "--no-queue", *argv,
+                            "--", "/usr/bin/true")
+
+    def test_m18_no_queue_never_takes_an_open_entry(self):
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            tree = gate.clean_tree(os.path.realpath(str(self.repo)))
+            self.assertIsNotNone(tree)
+            e = gate.enqueue(self.root, str(self.repo), ["/usr/bin/true"], dict(self.env), [],
+                             60, "", None, time.time(), tree=tree)
+            rc, out, err = self._probe()
+            self.assertEqual(rc, 3, out + err)
+            self.assertNotIn("open ", out + err)
+            self.assertEqual(
+                out, "busy: 1 of this repo's jobs ahead, position 2; queued nothing\n")
+            self.assertEqual([x["id"] for x in gate.entries(self.root)], [e["id"]])
+
+    def test_m23_a_running_entry_alone_makes_the_slot_busy(self):
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            e = gate.enqueue(self.root, str(self.repo), ["/usr/bin/true"], dict(self.env), [],
+                             60, "", None, time.time())
+            (gate.gate_dir(self.root) / "runner.json").write_text(json.dumps(
+                {"pid": os.getpid(), "running": [{"id": e["id"], "pgid": os.getpid()}]}),
+                encoding="utf-8")
+            self.assertEqual(gate._running_ids(self.root), [e["id"]])
+            rc, out, err = self._probe("--json")
+            self.assertEqual(rc, 3, out + err)
+            self.assertEqual(json.loads(out)["ahead"], [e["id"]])
+            self.assertEqual([x["id"] for x in gate.entries(self.root)], [e["id"]])
+
+    def test_m26_an_entry_with_its_result_does_not_make_the_slot_busy(self):
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            e = gate.enqueue(self.root, str(self.repo), ["/usr/bin/true"], dict(self.env), [],
+                             60, "", None, time.time())
+            gate.result_path(self.root, e["id"]).parent.mkdir(parents=True, exist_ok=True)
+            gate.result_path(self.root, e["id"]).write_text(
+                json.dumps({"id": e["id"], "exit": 0}), encoding="utf-8")
+            key = gate.repo_key(os.path.realpath(str(self.repo)))
+            self.assertIsNone(gate.busy_slot(self.root, key, False, time.time()))
+            rc, out, err = self._probe()
+            self.assertEqual(rc, 0, out + err)
+            self.assertNotIn("busy", out)
+
     def test_r7_help_names_no_queue_and_its_four_exits(self):
         with mock.patch.dict(os.environ, self.env, clear=True):
             rc, out, _ = _cli_run("gate", "run", "--help")
