@@ -959,6 +959,85 @@ def _count_worktrees(repo_root: str) -> Optional[int]:
     return sum(1 for line in proc.stdout.splitlines() if line.startswith("worktree "))
 
 
+_KILL_GRACE_SEC = 1.0
+_PS = "/bin/ps"
+
+
+def _process_table() -> List[Tuple[int, int, int]]:
+    """Return `(pid, ppid, pgid)` rows from `/bin/ps`, or `[]` when it cannot be read."""
+    try:
+        proc = subprocess.run(
+            [_PS, "-A", "-o", "pid=,ppid=,pgid="],
+            capture_output=True,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    rows: List[Tuple[int, int, int]] = []
+    for line in proc.stdout.decode("ascii", errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) == 3 and all(p.isdigit() for p in parts):
+            rows.append((int(parts[0]), int(parts[1]), int(parts[2])))
+    return rows
+
+
+def _command_tree(pid: int, *, include_root: bool) -> List[int]:
+    """The command's descendants, followed transitively from `pid` and from its group's members.
+
+    `include_root` is False once the command has been reaped, so a reused pid is never a root;
+    the group's members are roots while the group exists, and a pid cannot be reused while a
+    group of that id exists.
+    """
+    rows = _process_table()
+    children: Dict[int, List[int]] = {}
+    roots: List[int] = [pid] if include_root else []
+    for p, pp, pg in rows:
+        children.setdefault(pp, []).append(p)
+        if pg == pid and p != pid:
+            roots.append(p)
+    seen = set()
+    order: List[int] = []
+    stack = list(roots)
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        order.append(cur)
+        stack.extend(children.get(cur, ()))
+    me = os.getpid()
+    return [p for p in order if p > 1 and p != me and (include_root or p != pid)]
+
+
+def _signal_pids(pids: Iterable[int], sig: int) -> None:
+    for p in pids:
+        try:
+            os.kill(p, sig)
+        except OSError:
+            pass
+
+
+def _end_command(pid: int, *, reaped: bool) -> None:
+    """End the command's process group and every descendant read from the process table.
+
+    The tree is stopped first, so no member forks while it is read again, then killed.
+    """
+    try:
+        os.killpg(pid, signal.SIGSTOP)
+    except OSError:
+        pass
+    first = _command_tree(pid, include_root=not reaped)
+    _signal_pids(first, signal.SIGSTOP)
+    second = _command_tree(pid, include_root=not reaped)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    _signal_pids(dict.fromkeys(first + second), signal.SIGKILL)
+
+
 def run_foreground_check(
     repo_root: str,
     cmd: Union[str, Sequence[str]],
@@ -1016,24 +1095,37 @@ def run_foreground_check(
         stderr=subprocess.PIPE,
         start_new_session=True,
     )
+    out_b: Optional[bytes] = b""
+    err_b: Optional[bytes] = b""
     try:
-        out_b, err_b = proc.communicate(timeout=effective_timeout)
-        stdout_text = out_b.decode("utf-8", errors="replace")
-        stderr_text = err_b.decode("utf-8", errors="replace")
-        returncode = int(proc.returncode)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        returncode = 124
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
+            out_b, err_b = proc.communicate(timeout=effective_timeout)
+            returncode = int(proc.returncode)
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            returncode = 124
+            out_b, err_b = exc.stdout, exc.stderr
+            _end_command(proc.pid, reaped=False)
             try:
-                proc.kill()
-            except OSError:
-                pass
-        out_b, err_b = proc.communicate()
-        stdout_text = out_b.decode("utf-8", errors="replace")
-        stderr_text = err_b.decode("utf-8", errors="replace")
+                out_b, err_b = proc.communicate(timeout=_KILL_GRACE_SEC)
+            except subprocess.TimeoutExpired as exc2:
+                # A process outside the tree still holds a pipe: keep what was read, close
+                # the pipes, and reap the command with the same limit.
+                out_b, err_b = exc2.stdout, exc2.stderr
+                for pipe in (proc.stdout, proc.stderr):
+                    try:
+                        if pipe is not None:
+                            pipe.close()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=_KILL_GRACE_SEC)
+                except subprocess.TimeoutExpired:
+                    pass
+    finally:
+        _end_command(proc.pid, reaped=proc.returncode is not None)
+    stdout_text = (out_b or b"").decode("utf-8", errors="replace")
+    stderr_text = (err_b or b"").decode("utf-8", errors="replace")
 
     elapsed = time.monotonic() - t0
     after_wt = _count_worktrees(real_root)

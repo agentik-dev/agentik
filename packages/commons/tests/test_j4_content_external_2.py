@@ -23,6 +23,7 @@ import unicodedata
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 LIB = str(ROOT / "lib")
@@ -173,6 +174,18 @@ class TestR1R2ForegroundBound(_Base):
         self.assertEqual(res.returncode, 124)
         self.assertFalse(res.ok)
         self.assertLess(wall, 2.5, "wall %.1fs under a 0.5 s bound" % wall)
+        self.assertIn("started", res.stdout)
+
+    def test_r1_grace_holds_when_the_process_table_cannot_be_read(self):
+        pidfile = os.path.join(self.pids_dir, "r1-grace")
+        t0 = time.monotonic()
+        with mock.patch.object(cf, "_process_table", return_value=[]):
+            res = cf.run_foreground_check(
+                self.repo, [sys.executable, "-c", _SETSID_KEEP, pidfile], timeout_sec=0.5, env=self.env
+            )
+        wall = time.monotonic() - t0
+        self.assertTrue(res.timed_out)
+        self.assertLess(wall, 2.9, "wall %.1fs with the pipes held" % wall)
         self.assertIn("started", res.stdout)
 
     def test_r2_setsid_child_with_null_pipes_is_ended_at_the_bound(self):
