@@ -854,6 +854,9 @@ class RespawnHandoverTest(HarnessBase):
             {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": str(dead_pid)},
             {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": "not-an-int"},
             {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": "1"},
+            {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": str(2 ** 31)},
+            {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": "\u00b2"},
+            {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": "9" * 5000},
             {"AGENTIK_INTERACTIVE_WRAPPER": "1"},
         )):
             with self.subTest(idx=idx, extra_env=extra_env):
@@ -872,3 +875,12 @@ class RespawnHandoverTest(HarnessBase):
                 create_i = fake_i.by_method("CreateConversation")[0]
                 self.assertIn("prompt", create_i)
                 self.assertNotIn("initial_prompt", read_meter(succ_i))
+
+        # EPERM and OverflowError from os.kill are handled safely (treat supervisor as not ours/alive)
+        for err_cls in (PermissionError, OverflowError):
+            with mock.patch.object(cc.os, "kill", side_effect=err_cls("x")):
+                self.assertFalse(
+                    cc._has_live_interactive_supervisor(
+                        {"AGENTIK_INTERACTIVE_WRAPPER": "1", "AGENTIK_SUPERVISOR_PID": str(os.getpid())}
+                    )
+                )

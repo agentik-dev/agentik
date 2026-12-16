@@ -98,15 +98,16 @@ def _has_live_interactive_supervisor(env=None):
     if str(env.get("AGENTIK_INTERACTIVE_WRAPPER") or "") != "1":
         return False
     raw_pid = env.get("AGENTIK_SUPERVISOR_PID")
-    if isinstance(raw_pid, bool) or raw_pid is None:
-        return False
-    if isinstance(raw_pid, int):
+    if type(raw_pid) is int:
         pid = raw_pid
     elif isinstance(raw_pid, str):
         s = raw_pid.strip()
-        if not s.isdigit():
+        if not s or not (s.isascii() and s.isdigit()):
             return False
-        pid = int(s)
+        s_nz = s.lstrip("0")
+        if not s_nz or len(s_nz) > 10:
+            return False
+        pid = int(s_nz)
     else:
         return False
     if not (1 < pid < 2 ** 31):

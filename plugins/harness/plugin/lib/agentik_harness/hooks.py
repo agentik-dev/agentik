@@ -1310,6 +1310,8 @@ def cmd_hook(args, out, err):
         drivers._check_doc_depth(payload)
     except (ValueError, RecursionError):
         payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
     resp = handle_hook_event(args.event, payload, env=env, host=host)
     out.write(json.dumps(resp) + "\n")
     return 0

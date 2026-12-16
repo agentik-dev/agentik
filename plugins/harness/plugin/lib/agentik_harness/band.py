@@ -296,7 +296,8 @@ def handover_unattached_minutes(meter, env=None, now=None):
         return None
     succ_meter = read_meter(succ, env=env)
     if isinstance(succ_meter, dict):
-        if int(succ_meter.get("user_turns") or 0) > 0 or bool(succ_meter.get("initial_prompt_consumed")):
+        ut = succ_meter.get("user_turns")
+        if (type(ut) is int and ut > 0) or bool(succ_meter.get("initial_prompt_consumed")):
             return None
     created_ep = parse_iso_epoch(meter.get("created_at") or meter.get("handover_created_at"))
     if created_ep is None:

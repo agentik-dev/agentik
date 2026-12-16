@@ -543,6 +543,20 @@ class Draft155HandoverMatrixTest(HarnessBase):
         rc_bad, _, _ = self.run_cli("handover", "clear", "../escape")
         self.assertEqual(rc_bad, 2)
 
+    def test_post_invocation_and_stop_guard_missing_or_invalid_cid_and_non_dict_stdin(self):
+        sessions_root = os.path.join(self.state, "agentik-harness", "sessions")
+        before = set(os.listdir(sessions_root)) if os.path.isdir(sessions_root) else set()
+        for bad_payload in ({}, {"conversationId": ""}, {"conversationId": "local"}, {"conversationId": "../escape"}):
+            self.assertEqual(handle_hook_event("PostInvocation", bad_payload, host="agy"), {})
+            self.assertEqual(handle_hook_event("Stop", bad_payload, host="agy"), {"decision": "stop"})
+        after = set(os.listdir(sessions_root)) if os.path.isdir(sessions_root) else set()
+        self.assertEqual(before, after)
+
+        with mock.patch("sys.stdin", io.StringIO("[1, 2, 3]")):
+            rc_h, out_h, err_h = self.run_cli("hook", "--driver", "agy", "SessionStart")
+        self.assertEqual(rc_h, 0, err_h)
+        self.assertIn("injectSteps", json.loads(out_h))
+
 
 if __name__ == "__main__":
     unittest.main()
