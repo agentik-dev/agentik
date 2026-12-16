@@ -360,7 +360,7 @@ def _read_target_stub(stub_dir: str, name: str) -> Optional[Dict[str, Any]]:
         return None
     with open(yaml_path, "rb") as fh:
         text = fh.read().decode("utf-8")
-    doc, where = repo_config.load(text, yaml_path)
+    doc, where = _load_stub(text, yaml_path)
     for key in ("name", "checkout_path", "common_dir"):
         val = doc.get(key)
         if val is None or isinstance(val, str):
@@ -381,6 +381,28 @@ def _read_target_stub(stub_dir: str, name: str) -> Optional[Dict[str, Any]]:
         "branch_policy": "pr" if doc.get("branch_policy") is None else doc.get("branch_policy"),
         "worktree": "required" if doc.get("worktree") is None else doc.get("worktree"),
     }
+
+
+def _load_stub(text: str, yaml_path: str):
+    """`repo_config.load` of a stub. Where the load is refused at a top-level `name:` line whose
+    plain scalar is a name `target add` admits (an earlier `add` wrote `name: 1.5e999`, a float
+    beyond a double's range), the stub is read again with that scalar quoted, and the name is
+    the scalar's characters as written. Every other refusal stands."""
+    try:
+        return repo_config.load(text, yaml_path)
+    except repo_config.RepoConfigError as exc:
+        lines = text.split("\n")
+        ln = exc.line
+        if ln is None or not 1 <= ln <= len(lines):
+            raise
+        m = repo_config._KEY.match(lines[ln - 1].rstrip("\r").rstrip(" "))
+        if not m or m.group(1) != "name":
+            raise
+        written = _plain_scalar_text(text, ln)
+        if not TARGET_NAME_RE.match(written):
+            raise
+        lines[ln - 1] = "name: " + _yaml_quote(written)
+        return repo_config.load("\n".join(lines), yaml_path)
 
 
 def _plain_scalar_text(text: str, line: int) -> str:
