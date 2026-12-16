@@ -105,3 +105,5 @@ tests/test_al20_writers_job.py: sibling
 records: out
 # The rendered decisions block names its plugin.
 CLAUDE.md: sibling
+# The sops rules' age recipient is a public key, kept and published (hq row hp1-hygiene-patch R4).
+.sops.yaml: account

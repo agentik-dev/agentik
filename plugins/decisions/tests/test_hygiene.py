@@ -249,13 +249,14 @@ class HygieneTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as repo:
             git(repo, "init", "-q")
             Path(repo, "e.md").write_text("mail al" + "ice@" + "example.com\nno at here\n")
+            # 172.32 and 172.15 lie outside RFC 1918: public addresses, each a hit too
             Path(repo, "n.md").write_text(
                 "172." + "20.1.2\n172." + "31.0.1\nnas" + ".local here\n"
-                "172.32.0.1\n172.15.0.1\n~/.local/state\n")
+                "172." + "32.0.1\n172." + "15.0.1\n~/.local/state\n")
             code, d = self.json_in(repo)
             self.assertEqual(code, 1)
             self.assertEqual(seen(d["groups"]["email"]), {"lines": 1, "files": 1})
-            self.assertEqual(seen(d["groups"]["lan"]), {"lines": 3, "files": 1})
+            self.assertEqual(seen(d["groups"]["lan"]), {"lines": 5, "files": 1})
 
     def test_binary_scanned_for_home_over_printable_runs(self):
         with tempfile.TemporaryDirectory() as repo:

@@ -39,3 +39,6 @@ plugin/skills/author/SKILL.md: sibling  # the author skill names the plain-langu
 tests/test_s5b_author_skill.py: sibling  # the test holds the sentence of the skill that names the plain-language skill
 plugin/skills/merge/SKILL.md: sibling  # the merge skill names the plain-language skill it renders its batch through
 tests/test_s5c_merge_skill.py: sibling  # the test holds the sentence of the skill that names the plain-language skill
+# The range scan reads each commit's author and committer: the forge's no-reply addresses,
+# made to be published, are the identities this repository commits under (hq row hp1 R8).
+(commit identity)/*@users.noreply.github.com: identity
