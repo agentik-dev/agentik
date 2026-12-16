@@ -772,6 +772,8 @@ def cmd_tree(args, ledger, path, out, err, ceiling):
 
 
 def cmd_render(args, path, out, err):
+    if getattr(args, "repair", False):
+        raise Refusal("render: --repair serves a format-2 ledger (ADR 12); nothing written")
     ledger, problems = lint(path)
     if problems:
         for name, line, message in problems:

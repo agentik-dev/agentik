@@ -771,6 +771,9 @@ def build_parser(term_obj=None):
     mode.add_argument("--lint", action="store_true", help="the lint alone")
     mode.add_argument("--fold-tails", action="store_true",
                       help="rewrite each tail in force in form T2, then the block")
+    mode.add_argument("--repair", action="store_true",
+                      help="complete a stopped format-2 write, sweep stray temp files and "
+                      "drop duplicate log lines, then render")
 
     log = add_verb("log", parents=[ledger],
                    help="a format-2 ledger's events, oldest first; writes nothing")

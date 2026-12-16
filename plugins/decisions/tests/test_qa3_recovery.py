@@ -688,7 +688,7 @@ class Format1(Repo, test_new.Base):
                 self.assertEqual(code, 0, out + err)
             self.commit()
             code, out, err = self.main("answer", "9", "--pick", "pin", "--source", "s",
-                                       "--area", "Build")
+                                       "--text", "Pin 3.12.", "--area", "Build")
             self.assertEqual(code, 0, out + err)
             blocks = [b.text.replace("The tool runs under 3.12.", "Today the tool runs on 3.12.")
                       for b in decisions.questions.parse(self.read(self.questions)).blocks]

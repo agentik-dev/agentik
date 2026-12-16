@@ -298,9 +298,41 @@ def stale_of(path):
     return said.getvalue().split("\n")[0]
 
 
+def _sweep_folders(path, home, into=None):
+    """qa3 R4 step 2: every folder a format-2 write of the ledger at `path` writes in."""
+    from . import format2_prefs
+    place = os.path.dirname(os.path.abspath(path))
+    folder = folder_of(path)
+    folders = [place, folder, os.path.join(folder, DRAFTS), os.path.join(folder, ARCHIVE),
+               home, os.path.join(home, os.path.dirname(format2_prefs.LOG))]
+    if into:
+        folders.append(os.path.dirname(os.path.abspath(os.path.expanduser(into))))
+    return folders
+
+
+def _repair(args, path, home, out, err):
+    """qa3 R4: complete a stopped write from its journal, remove stray temp files 60 s old
+    or older, then run plain `render` under the same write lock."""
+    named = recover.complete(home, out)
+    strays = recover.sweep(_sweep_folders(path, home, getattr(args, "into", None)),
+                           named or (), out)
+    if named is None and strays == 0:
+        out.write("render --repair: nothing to repair\n")
+    return _render(args, path, out, err, journal=recover.path_of(home))
+
+
 def cmd_render(args, path, out, err):
     """R5, R6: the lint, then `DECISIONS.md` from the ADR folder, then the block as format 1
-    writes it. A plain run holds the write lock; `--check` and `--lint` write nothing."""
+    writes it. A plain run holds the write lock; `--check` and `--lint` write nothing.
+    qa3 R4: `--repair` completes a stopped write, sweeps strays, cleans the log and renders."""
+    repair = getattr(args, "repair", False)
+    if repair:
+        if getattr(args, "scope", None) == "tree":
+            raise Refusal("render: --repair takes no --scope tree; nothing written")
+        if getattr(args, "draft", None) is not None:
+            raise Refusal("render: --repair takes no --draft %s; nothing written" % args.draft)
+        if getattr(args, "ceiling", False):
+            raise Refusal("render: --repair takes no --ceiling; nothing written")
     if getattr(args, "fold_tails", False):
         raise Refusal("render: --fold-tails rewrites a format-1 ledger's tails, and a format-2 "
                       "ledger has none; nothing written")
@@ -316,6 +348,9 @@ def cmd_render(args, path, out, err):
     if args.check or args.lint:
         return _render(args, path, out, err)
     home = records_of(os.path.dirname(os.path.abspath(path)), "render", write=True)
+    if repair:
+        with held(os.path.join(home, LOCK), WAIT, err):
+            return _repair(args, path, home, out, err)
     with recover.hold(home, LOCK, WAIT, err, "render"):
         return _render(args, path, out, err, journal=recover.path_of(home))
 
