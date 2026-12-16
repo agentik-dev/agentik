@@ -7,6 +7,7 @@ that may be running. Every name, path and id here is made up.
 
 import ast
 import copy
+import itertools
 import json
 import os
 import unittest
@@ -661,11 +662,14 @@ class MoveTest(unittest.TestCase):
                 self.assertEqual(move.prompt, NEW_BLOCK["prompt"])
                 moves.add(move)
         self.assertEqual(len(moves), 1)
-        with self.subTest("an older handed record does not hide a newer block"):
+        with self.subTest("an older handed record gives no here move in either order"):
             old_hand = ab.step(None, "hand", CID2, 50, successor_cid=SUCC)
             for pairs in ([(meter(CID2), old_hand), (meter(CID2), blocked)],
                           [(meter(CID2), blocked), (meter(CID2), old_hand)]):
-                self.assertEqual(ab.next_move(pairs, here=CID2).prompt, BLOCK["prompt"])
+                self.assertEqual(ab.next_move(pairs, here=CID2),
+                                 ab.NextMove("none", None, None, None, None, 0))
+                move = ab.next_move(pairs + [attach], here=CID2)
+                self.assertEqual((move.kind, move.conversation_id), ("attach", CID))
         with self.subTest("a tie at one since gives the same move in either order"):
             tied = ab.step(None, "start", CID2, 100)
             a = ab.next_move([(meter(CID2), blocked), (meter(CID2), tied)], here=CID2)
@@ -685,6 +689,331 @@ class MoveTest(unittest.TestCase):
         for event in ab.EVENTS:
             ab.step(doc, event, CID, NOW, **ARGS[event])
         self.assertEqual(doc, before)
+
+
+def build_handover_chain(length, last_variant="blocked", last_extra_meter=None,
+                         record_ahead_at=None, meter_ahead_at=None,
+                         meter_ahead_successor_only=False, last_extra_older_block=False):
+    """Build a chain H0 -> H1 -> ... -> H(n-1) as `step` and respawn write it (R5)."""
+    cids = ["conv-hop-%d" % i for i in range(length)]
+    pairs = []
+    for i in range(length - 1):
+        cid = cids[i]
+        nxt = cids[i + 1]
+        t_blk = 100 + i * 20
+        t_hand = t_blk + 10
+        blk = ab.step(
+            None, "block", cid, t_blk,
+            kind="question",
+            summary="Hop %d needs an answer?" % i,
+            prompt="Answer hop %d." % i,
+            repo=REPO,
+        )
+        hand = ab.step(blk, "hand", cid, t_hand, successor_cid=nxt)
+        m_extra = {"predecessor_cid": cids[i - 1]} if i > 0 else {}
+        if record_ahead_at == i:
+            m = meter(cid=cid, handover_state="none", successor_cid="", **m_extra)
+            pairs.append((m, blk))
+            pairs.append((m, hand))
+        elif meter_ahead_at == i:
+            if meter_ahead_successor_only:
+                m = meter(cid=cid, handover_state="none", successor_cid=nxt, **m_extra)
+            else:
+                m = meter(cid=cid, handover_state="completed", successor_cid=nxt,
+                          handed_over_at=t_hand, **m_extra)
+            pairs.append((m, blk))
+        else:
+            m = meter(cid=cid, handover_state="completed", successor_cid=nxt,
+                      handed_over_at=t_hand, **m_extra)
+            pairs.append((m, blk))
+            pairs.append((m, hand))
+
+    last_cid = cids[-1]
+    t_last = 100 + (length - 1) * 20
+    m_last_extra = {
+        "predecessor_cid": cids[-2],
+        "handover_state": "none",
+        "successor_cid": "",
+    }
+    if last_extra_meter:
+        m_last_extra.update(last_extra_meter)
+    m_last = meter(cid=last_cid, **m_last_extra)
+
+    if last_variant == "blocked":
+        if last_extra_older_block:
+            old_blk = ab.step(
+                None, "block", last_cid, t_last - 5,
+                kind="question",
+                summary="Older last hop question?",
+                prompt="Old prompt on last hop.",
+                repo=REPO,
+            )
+            pairs.append((m_last, old_blk))
+        last_rec = ab.step(
+            None, "block", last_cid, t_last,
+            kind="decision",
+            summary="Last hop decision?",
+            prompt="Proceed on last hop.",
+            repo=REPO,
+        )
+        pairs.append((m_last, last_rec))
+    elif last_variant == "running":
+        pairs.append((m_last, ab.step(None, "start", last_cid, t_last)))
+    elif last_variant == "none":
+        pairs.append((m_last, None))
+    elif last_variant == "record_ahead":
+        last_blk = ab.step(
+            None, "block", last_cid, t_last,
+            kind="decision",
+            summary="Last hop decision?",
+            prompt="Proceed on last hop.",
+            repo=REPO,
+        )
+        last_hand = ab.step(last_blk, "hand", last_cid, t_last + 10, successor_cid="conv-hop-next")
+        pairs.append((m_last, last_blk))
+        pairs.append((m_last, last_hand))
+    elif last_variant == "meter_ahead":
+        last_blk = ab.step(
+            None, "block", last_cid, t_last,
+            kind="decision",
+            summary="Last hop decision?",
+            prompt="Proceed on last hop.",
+            repo=REPO,
+        )
+        if meter_ahead_successor_only:
+            m_last["successor_cid"] = "conv-hop-next"
+        else:
+            m_last["handover_state"] = "completed"
+            m_last["successor_cid"] = "conv-hop-next"
+        pairs.append((m_last, last_blk))
+    return cids, pairs
+
+
+class HereHandoverTest(unittest.TestCase):
+    """R4: a handover of `here` gives no `here` move; busy without handover keeps it."""
+
+    def test_r4_handed_record_of_here_at_any_since(self):
+        blocked = ab.step(None, "block", CID2, 200, **BLOCK)
+        other = (meter(cid=CID), rec("blocked", cid=CID, since=50))
+        for label, since in (("older", 50), ("equal", 200), ("newer", 300)):
+            handed = ab.step(None, "hand", CID2, since, successor_cid=SUCC)
+            for order, pairs in (
+                ("handed first", [(meter(CID2), handed), (meter(CID2), blocked)]),
+                ("handed last", [(meter(CID2), blocked), (meter(CID2), handed)]),
+            ):
+                with self.subTest(since=label, order=order):
+                    self.assertEqual(
+                        ab.next_move(pairs, here=CID2),
+                        ab.NextMove("none", None, None, None, None, 0),
+                    )
+                    move = ab.next_move(pairs + [other], here=CID2)
+                    self.assertEqual((move.kind, move.conversation_id, move.others),
+                                     ("attach", CID, 0))
+
+    def test_r4_handover_meter_of_here_gives_no_here_move(self):
+        blocked = ab.step(None, "block", CID2, 200, **BLOCK)
+        other = (meter(cid=CID), rec("blocked", cid=CID, since=50))
+        handover_meters = [
+            ("completed", meter(cid=CID2, handover_state="completed", successor_cid=SUCC)),
+            ("completed no successor", meter(cid=CID2, handover_state="completed", successor_cid="")),
+            ("requested", meter(cid=CID2, handover_state="requested")),
+            ("written_unspawned", meter(cid=CID2, handover_state="written_unspawned")),
+            ("handover_state none value", meter(cid=CID2, handover_state=None)),
+            ("successor_cid only", meter(cid=CID2, handover_state="none", successor_cid=SUCC)),
+            ("self successor_cid", meter(cid=CID2, handover_state="none", successor_cid=CID2)),
+            ("hostile successor_cid", meter(cid=CID2, handover_state="none", successor_cid=Boom())),
+        ]
+        for name, hm in handover_meters:
+            with self.subTest(name, shape="paired with blocked"):
+                pairs = [(hm, blocked)]
+                self.assertEqual(
+                    ab.next_move(pairs, here=CID2),
+                    ab.NextMove("none", None, None, None, None, 0),
+                )
+                move = ab.next_move(pairs + [other], here=CID2)
+                self.assertEqual((move.kind, move.conversation_id, move.others),
+                                 ("attach", CID, 0))
+            with self.subTest(name, shape="separate meter-only pair"):
+                idle_pair = (meter(cid=CID2), blocked)
+                for order, pairs in (("hm first", [(hm, None), idle_pair]),
+                                     ("hm last", [idle_pair, (hm, None)])):
+                    self.assertEqual(
+                        ab.next_move(pairs, here=CID2),
+                        ab.NextMove("none", None, None, None, None, 0),
+                    )
+                    move = ab.next_move(pairs + [other], here=CID2)
+                    self.assertEqual((move.kind, move.conversation_id, move.others),
+                                     ("attach", CID, 0))
+
+    def test_r4_busy_here_without_handover_keeps_here_move(self):
+        blocked = ab.step(None, "block", CID2, 200, **BLOCK)
+        busy_cases = [
+            ("working", meter(cid=CID2, agent_state="working", updated_at_epoch=500)),
+            ("swarm active", meter(cid=CID2, swarm_active=True, swarm_worker_names=["w1"])),
+            ("subagents", meter(cid=CID2, running_subagents=2)),
+            ("tool confirm", meter(cid=CID2, tool_confirmation_pending=True)),
+        ]
+        for name, bm in busy_cases:
+            with self.subTest(name):
+                move = ab.next_move([(bm, blocked)], here=CID2)
+                self.assertEqual(move.kind, "here")
+                self.assertEqual(move.conversation_id, CID2)
+                self.assertEqual(move.prompt, BLOCK["prompt"])
+
+
+class MultiHopHandoverTest(unittest.TestCase):
+    """R5: multi-hop handover chains of length 3 and 5 over both branches of `next_move`."""
+
+    def test_r5_last_blocked_attaches_and_here_moves(self):
+        for length in (3, 5):
+            cids, pairs = build_handover_chain(length, last_variant="blocked")
+            last = cids[-1]
+            want_cmd = ab.resume_command(REPO, last)
+            for here in [None] + cids[:-1]:
+                with self.subTest(length=length, here=here):
+                    move = ab.next_move(pairs, here=here)
+                    self.assertEqual(move.kind, "attach")
+                    self.assertEqual(move.conversation_id, last)
+                    self.assertEqual(move.command, want_cmd)
+                    self.assertEqual(move.others, 0)
+                    for earlier in cids[:-1]:
+                        self.assertNotIn(earlier, move.command)
+                        self.assertNotEqual(move.conversation_id, earlier)
+            with self.subTest(length=length, here=last):
+                move = ab.next_move(pairs, here=last)
+                self.assertEqual(move.kind, "here")
+                self.assertEqual(move.conversation_id, last)
+                self.assertIsNone(move.command)
+                self.assertEqual(move.prompt, "Proceed on last hop.")
+                self.assertEqual(move.others, 0)
+
+    def test_r5_last_unavailable_gives_none_and_never_names_earlier_hop(self):
+        variants = [
+            ("running", "running", None),
+            ("no record", "none", None),
+            ("busy working", "blocked", {"agent_state": "working", "updated_at_epoch": 500}),
+            ("running subagent", "blocked", {"running_subagents": 1}),
+        ]
+        for length in (3, 5):
+            for name, variant, extra_meter in variants:
+                cids, pairs = build_handover_chain(
+                    length, last_variant=variant, last_extra_meter=extra_meter
+                )
+                for here in [None] + cids:
+                    with self.subTest(length=length, variant=name, here=here):
+                        move = ab.next_move(pairs, here=here)
+                        if here == cids[-1] and variant == "blocked":
+                            # Busy meter on `here` with no handover still gives `here` (R4).
+                            self.assertEqual(move.kind, "here")
+                            self.assertEqual(move.conversation_id, cids[-1])
+                            self.assertIsNone(move.command)
+                        else:
+                            self.assertEqual(move, ab.NextMove("none", None, None, None, None, 0))
+                        for earlier in cids[:-1]:
+                            self.assertNotEqual(move.conversation_id, earlier)
+                            if move.command is not None:
+                                self.assertNotIn(earlier, move.command)
+
+    def test_r5_order_invariance(self):
+        for extra_older in (False, True):
+            cids3, pairs3 = build_handover_chain(
+                3, last_variant="blocked", last_extra_older_block=extra_older
+            )
+            with self.subTest(length=3, extra_older=extra_older):
+                moves = {ab.next_move(perm) for perm in itertools.permutations(pairs3)}
+                self.assertEqual(len(moves), 1)
+                move = next(iter(moves))
+                self.assertEqual((move.kind, move.conversation_id, move.others),
+                                 ("attach", cids3[-1], 0))
+                self.assertEqual(move.prompt, "Proceed on last hop.")
+            cids5, pairs5 = build_handover_chain(
+                5, last_variant="blocked", last_extra_older_block=extra_older
+            )
+            orders5 = [list(reversed(pairs5))] + [
+                pairs5[k:] + pairs5[:k] for k in range(len(pairs5))
+            ]
+            with self.subTest(length=5, extra_older=extra_older):
+                moves = {ab.next_move(seq) for seq in orders5}
+                self.assertEqual(len(moves), 1)
+                move = next(iter(moves))
+                self.assertEqual((move.kind, move.conversation_id, move.others),
+                                 ("attach", cids5[-1], 0))
+                self.assertEqual(move.prompt, "Proceed on last hop.")
+                here_moves = {ab.next_move(seq, here=cids5[0]) for seq in orders5}
+                self.assertEqual(here_moves, moves)
+
+    def test_r5_record_ahead_and_meter_ahead(self):
+        for length in (3, 5):
+            for idx in range(length - 1):
+                cids, pairs = build_handover_chain(length, record_ahead_at=idx)
+                for order, seq in (("forward", pairs), ("reversed", list(reversed(pairs)))):
+                    with self.subTest("record ahead earlier", length=length, idx=idx, order=order):
+                        m_none = ab.next_move(seq)
+                        self.assertEqual((m_none.kind, m_none.conversation_id, m_none.others),
+                                         ("attach", cids[-1], 0))
+                        m_here = ab.next_move(seq, here=cids[idx])
+                        self.assertEqual((m_here.kind, m_here.conversation_id, m_here.others),
+                                         ("attach", cids[-1], 0))
+                for succ_only in (False, True):
+                    cids, pairs = build_handover_chain(
+                        length, meter_ahead_at=idx, meter_ahead_successor_only=succ_only
+                    )
+                    with self.subTest("meter ahead earlier", length=length, idx=idx,
+                                      succ_only=succ_only):
+                        m_none = ab.next_move(pairs)
+                        self.assertEqual((m_none.kind, m_none.conversation_id, m_none.others),
+                                         ("attach", cids[-1], 0))
+                        m_here = ab.next_move(pairs, here=cids[idx])
+                        self.assertEqual((m_here.kind, m_here.conversation_id, m_here.others),
+                                         ("attach", cids[-1], 0))
+            cids, pairs = build_handover_chain(length, last_variant="record_ahead")
+            for order, seq in (("forward", pairs), ("reversed", list(reversed(pairs)))):
+                with self.subTest("record ahead last", length=length, order=order):
+                    for here in (None, cids[-1]):
+                        self.assertEqual(ab.next_move(seq, here=here),
+                                         ab.NextMove("none", None, None, None, None, 0))
+            for succ_only in (False, True):
+                cids, pairs = build_handover_chain(
+                    length, last_variant="meter_ahead", meter_ahead_successor_only=succ_only
+                )
+                with self.subTest("meter ahead last", length=length, succ_only=succ_only):
+                    for here in (None, cids[-1]):
+                        self.assertEqual(ab.next_move(pairs, here=here),
+                                         ab.NextMove("none", None, None, None, None, 0))
+
+    def test_r5_cycles_and_self_successor_give_none(self):
+        for n in (2, 3, 5):
+            cids = ["conv-cyc-%d" % i for i in range(n)]
+            pairs = []
+            for i, cid in enumerate(cids):
+                nxt = cids[(i + 1) % n]
+                prv = cids[(i - 1) % n]
+                blk = ab.step(None, "block", cid, 100 + i * 10, **BLOCK)
+                hand = ab.step(blk, "hand", cid, 105 + i * 10, successor_cid=nxt)
+                m = meter(cid=cid, handover_state="completed", successor_cid=nxt,
+                          predecessor_cid=prv)
+                pairs.extend([(m, blk), (m, hand)])
+            for here in [None] + cids:
+                with self.subTest("cycle", n=n, here=here):
+                    self.assertEqual(ab.next_move(pairs, here=here),
+                                     ab.NextMove("none", None, None, None, None, 0))
+        for state in ("none", "completed"):
+            m_self = meter(cid=CID, handover_state=state, successor_cid=CID)
+            blk = ab.step(None, "block", CID, 100, **BLOCK)
+            for here in (None, CID):
+                with self.subTest("self successor", handover_state=state, here=here):
+                    self.assertEqual(ab.next_move([(m_self, blk)], here=here),
+                                     ab.NextMove("none", None, None, None, None, 0))
+
+    def test_r5_predecessor_cid_alone_never_excludes(self):
+        m = meter(cid=CID, predecessor_cid="conv-prev-0", handover_state="none", successor_cid="")
+        blk = ab.step(None, "block", CID, 100, **BLOCK)
+        move_attach = ab.next_move([(m, blk)])
+        self.assertEqual((move_attach.kind, move_attach.conversation_id, move_attach.others),
+                         ("attach", CID, 0))
+        move_here = ab.next_move([(m, blk)], here=CID)
+        self.assertEqual((move_here.kind, move_here.conversation_id, move_here.others),
+                         ("here", CID, 0))
 
 
 class TextTest(unittest.TestCase):
