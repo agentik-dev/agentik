@@ -1,0 +1,885 @@
+"""Three-plane write fence, Draft 155 instruction-file check, and foreground check for `role: content`.
+
+Standard library only (Python 3.9+). Provides:
+- Deepest-existing-parent `os.path.realpath` path normalization (`resolve_deepest_existing`,
+  `normalize_repo_path`) preventing symlink and `..` escapes even on non-existent target tails.
+- Segment-aware `**` globbing (`glob_match`) where `*`/`?`/`[...]` stay inside one segment and
+  a `**` segment matches zero or more path segments.
+- `ContentFence`: 3-plane precedence:
+    Plane 1 (edit-gated/governance paths) > Plane 2 (`protect_design`) > Plane 3 (`allow_write`).
+- Read-only shell validator detection (`is_readonly_validator`) and live git diff/status screening
+  (`screen_git_changes`) refusing shell-written governance or design edits.
+- Draft 155 `validate_instruction_files(repo_root)`: `CLAUDE.md`/`AGENTS.md` must be regular files
+  by `lstat`, except `AGENTS.md` may symlink to `CLAUDE.md` only when `role == "content"`, neither
+  the ledger file nor the ledger folder exists (case-insensitive),
+  `readlink("AGENTS.md") == "CLAUDE.md"`, and exact-case `CLAUDE.md` is in `os.listdir()` and is
+  a regular file by `lstat`.
+- `run_foreground_check(repo_root, cmd, timeout_sec=120)`: runs bounded in the foreground with
+  0 detached worktrees created.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import fnmatch
+import os
+import re
+import shlex
+import signal
+import stat
+import subprocess
+import time
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+
+from . import repo_config
+
+EDIT_GATES_CAP = 64 * 1024
+DEFAULT_TIMEOUT_SEC = repo_config.CONTENT_TIMEOUT_DEFAULT
+MAX_TIMEOUT_SEC = repo_config.CONTENT_TIMEOUT_MAX
+
+DEFAULT_GOVERNANCE_PATTERNS = (
+    ".claude/edit-gates",
+    ".claude/agentik/config.yaml",
+    "CLAUDE.md",
+    "AGENTS.md",
+)
+
+_GIT_ENV_STRIP = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+)
+
+_READONLY_BINS = frozenset({
+    "cat",
+    "cmp",
+    "comm",
+    "command",
+    "cut",
+    "date",
+    "diff",
+    "echo",
+    "egrep",
+    "env",
+    "false",
+    "fgrep",
+    "file",
+    "grep",
+    "head",
+    "html5validator",
+    "jq",
+    "linkchecker",
+    "ls",
+    "lychee",
+    "markdownlint",
+    "md5",
+    "md5sum",
+    "printf",
+    "pwd",
+    "rg",
+    "sha256sum",
+    "shasum",
+    "stat",
+    "tail",
+    "test",
+    "tr",
+    "true",
+    "uname",
+    "uniq",
+    "vale",
+    "wc",
+    "which",
+    "xmllint",
+    "[",
+})
+
+_READONLY_GIT_SUBCMDS = frozenset({
+    "blame",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "describe",
+    "diff",
+    "for-each-ref",
+    "grep",
+    "log",
+    "ls-files",
+    "ls-tree",
+    "merge-base",
+    "name-rev",
+    "rev-list",
+    "rev-parse",
+    "shortlog",
+    "show",
+    "status",
+    "symbolic-ref",
+    "var",
+    "version",
+})
+
+_FIND_WRITE_FLAGS = frozenset({
+    "-delete",
+    "-exec",
+    "-execdir",
+    "-fls",
+    "-fprint",
+    "-fprint0",
+    "-fprintf",
+    "-ok",
+    "-okdir",
+})
+
+_PC_CASE_SENSITIVE = 11
+_SHELL_SPLIT_RE = re.compile(r"(\|\||&&|[|;])")
+_LEDGER_DIR = "decision" + "s"
+_LEDGER_NAMES = frozenset({_LEDGER_DIR, _LEDGER_DIR + ".md"})
+
+
+def _clean_git_env(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    base = os.environ if env is None else env
+    return {k: v for k, v in base.items() if k not in _GIT_ENV_STRIP}
+
+
+def _volume_folds_case(path: str) -> bool:
+    """Return True when the filesystem hosting `path` is case-insensitive."""
+    try:
+        val = os.pathconf(path, _PC_CASE_SENSITIVE)
+        if val in (0, 1):
+            return val == 0
+    except (OSError, ValueError, AttributeError):
+        pass
+    return False
+
+
+def resolve_deepest_existing(path: str) -> str:
+    """Resolve `path` using `os.path.realpath` on the deepest existing ancestor.
+
+    `os.path.realpath` resolves every existing component and symlink left-to-right (including
+    dangling symlinks and `..` following symlinks), and walking up to the deepest existing
+    ancestor ensures non-existent nested tails attach to the canonical parent path.
+    """
+    resolved = os.path.realpath(path)
+    tail: List[str] = []
+    cur = resolved
+    while cur and cur != os.path.dirname(cur) and not os.path.lexists(cur):
+        cur, part = os.path.split(cur)
+        if part:
+            tail.append(part)
+    base = repo_config.disk_case(os.path.realpath(cur)) if cur else resolved
+    if tail:
+        return os.path.join(base, *reversed(tail))
+    return base
+
+
+def _is_within(child: str, parent: str, fold: bool = False) -> bool:
+    c = child.casefold() if fold else child
+    p = parent.casefold() if fold else parent
+    if c == p:
+        return True
+    prefix = p.rstrip(os.sep) + os.sep
+    return c.startswith(prefix)
+
+
+def normalize_repo_path(repo_root: str, target_path: str) -> Tuple[str, Optional[str]]:
+    """Normalize `target_path` relative to `repo_root` via deepest-existing-parent realpath.
+
+    Returns `(resolved_abs, rel_posix)` where `rel_posix` is the `/`-separated path relative to
+    `realpath(repo_root)`, or `None` if `resolved_abs` escapes `repo_root` or equals `repo_root`.
+    """
+    real_root = repo_config.disk_case(os.path.realpath(repo_root))
+    fold = _volume_folds_case(real_root)
+    if os.path.isabs(target_path):
+        candidate = target_path
+    else:
+        candidate = os.path.join(real_root, target_path)
+    resolved = resolve_deepest_existing(candidate)
+    if not _is_within(resolved, real_root, fold=fold):
+        return resolved, None
+    if (resolved.casefold() if fold else resolved) == (real_root.casefold() if fold else real_root):
+        return resolved, None
+    rel = resolved[len(real_root.rstrip(os.sep)) + 1:]
+    rel_posix = "/".join(p for p in rel.split(os.sep) if p and p != ".")
+    return resolved, rel_posix or None
+
+
+def _lexical_repo_rel(repo_root: str, target_path: str) -> Optional[str]:
+    """Return unfollowed repo-relative path if `target_path` stays lexically inside `repo_root`."""
+    real_root = repo_config.disk_case(os.path.realpath(repo_root))
+    fold = _volume_folds_case(real_root)
+    if os.path.isabs(target_path):
+        cand = os.path.normpath(target_path)
+    else:
+        cand = os.path.normpath(os.path.join(real_root, target_path))
+    if not _is_within(cand, real_root, fold=fold):
+        return None
+    if (cand.casefold() if fold else cand) == (real_root.casefold() if fold else real_root):
+        return None
+    rel = cand[len(real_root.rstrip(os.sep)) + 1:]
+    rel_posix = "/".join(p for p in rel.split(os.sep) if p and p != ".")
+    return rel_posix or None
+
+
+def _clean_pattern(pattern: str) -> Optional[Tuple[str, ...]]:
+    s = pattern.strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    if not s or s.startswith("/") or s.startswith("~"):
+        return None
+    if s.endswith("/"):
+        s = s + "**"
+    parts = tuple(p for p in s.split("/") if p and p != ".")
+    if not parts or ".." in parts:
+        return None
+    return parts
+
+
+def _match_segments(parts: Tuple[str, ...], pats: Tuple[str, ...]) -> bool:
+    memo: Dict[Tuple[int, int], bool] = {}
+    n, m = len(parts), len(pats)
+
+    def dp(i: int, j: int) -> bool:
+        key = (i, j)
+        if key in memo:
+            return memo[key]
+        if j == m:
+            res = i == n
+        elif pats[j] == "**":
+            res = dp(i, j + 1) or (i < n and dp(i + 1, j))
+        elif i == n:
+            res = False
+        else:
+            res = fnmatch.fnmatchcase(parts[i], pats[j]) and dp(i + 1, j + 1)
+        memo[key] = res
+        return res
+
+    return dp(0, 0)
+
+
+def glob_match(rel_path: str, pattern: str, *, case_sensitive: bool = True) -> bool:
+    """Segment-aware glob matching supporting `**` across 0 or more segments.
+
+    `*`, `?`, and `[...]` match within a single path segment only. A standalone `**` segment
+    matches zero or more directory segments. Trailing `/` on `pattern` matches everything under
+    that directory.
+    """
+    pat_parts = _clean_pattern(pattern)
+    if pat_parts is None:
+        return False
+    norm_rel = rel_path.strip().replace("\\", "/")
+    while norm_rel.startswith("./"):
+        norm_rel = norm_rel[2:]
+    rel_parts = tuple(p for p in norm_rel.split("/") if p and p != ".")
+    if not rel_parts:
+        return False
+    if not case_sensitive:
+        rel_parts = tuple(p.casefold() for p in rel_parts)
+        pat_parts = tuple(p.casefold() for p in pat_parts)
+    return _match_segments(rel_parts, pat_parts)
+
+
+def _load_edit_gate_patterns(repo_root: str, edit_gates_rel: Optional[str]) -> Tuple[Tuple[str, ...], Optional[str]]:
+    """Read active edit-gate patterns from `<repo_root>/.claude/edit-gates` (or `edit_gates_rel`).
+
+    Returns `(patterns, fail_closed_reason)`. If the list file is oversized, unreadable, or a
+    symlink escaping `repo_root`, `fail_closed_reason` is non-None and Plane 1 fails closed.
+    """
+    real_root = repo_config.disk_case(os.path.realpath(repo_root))
+    rel_list = edit_gates_rel or ".claude/edit-gates"
+    patterns: List[str] = list(DEFAULT_GOVERNANCE_PATTERNS)
+    if rel_list not in patterns:
+        patterns.append(rel_list)
+
+    resolved, rel_checked = normalize_repo_path(real_root, rel_list)
+    if rel_checked is None:
+        return tuple(patterns), f"edit-gates path {rel_list!r} escapes repository root"
+    if not os.path.lexists(resolved):
+        return tuple(patterns), None
+    try:
+        st = os.stat(resolved)
+    except OSError as exc:
+        return tuple(patterns), f"cannot stat edit-gates {rel_list!r}: {exc.strerror}"
+    if not stat.S_ISREG(st.st_mode):
+        return tuple(patterns), f"edit-gates {rel_list!r} is not a regular file"
+    try:
+        with open(resolved, "rb") as fh:
+            raw = fh.read(EDIT_GATES_CAP + 1)
+    except OSError as exc:
+        return tuple(patterns), f"cannot read edit-gates {rel_list!r}: {exc.strerror}"
+    if len(raw) > EDIT_GATES_CAP:
+        return tuple(patterns), f"edit-gates {rel_list!r} exceeds {EDIT_GATES_CAP} bytes"
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if s and not s.startswith("#"):
+            if _clean_pattern(s) is not None and s not in patterns:
+                patterns.append(s)
+    return tuple(patterns), None
+
+
+@dataclasses.dataclass(frozen=True)
+class FenceDecision:
+    allowed: bool
+    plane: Optional[str]
+    rel_path: Optional[str]
+    resolved_path: str
+    matched_pattern: Optional[str]
+    reason: str
+
+
+@dataclasses.dataclass(frozen=True)
+class ScreenResult:
+    ok: bool
+    checked_paths: Tuple[str, ...]
+    violations: Tuple[FenceDecision, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class InstructionCheckResult:
+    ok: bool
+    role: Optional[str]
+    errors: Tuple[str, ...]
+    agents_is_allowed_symlink: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class ForegroundCheckResult:
+    ok: bool
+    returncode: int
+    timed_out: bool
+    timeout_sec: float
+    elapsed_sec: float
+    stdout: str
+    stderr: str
+    worktrees_created: int
+    screen: Optional[ScreenResult] = None
+
+
+class ContentFence:
+    """Three-plane write fence for `role: content` repositories.
+
+    Precedence:
+      Plane 1: edit-gated / governance paths (always denied; fail-closed on bad gate list)
+      Plane 2: `protect_design` globs (denied; beats Plane 3)
+      Plane 3: optional non-empty `allow_write` globs (paths outside denied when non-empty)
+    """
+
+    def __init__(
+        self,
+        repo_root: str,
+        *,
+        edit_gates: Iterable[str] = (),
+        protect_design: Iterable[str] = (),
+        allow_write: Iterable[str] = (),
+        check_timeout_sec: int = DEFAULT_TIMEOUT_SEC,
+        edit_gates_fail_closed: Optional[str] = None,
+        case_sensitive: Optional[bool] = None,
+    ) -> None:
+        self.repo_root = repo_config.disk_case(os.path.realpath(repo_root))
+        self.case_sensitive = (
+            not _volume_folds_case(self.repo_root)
+            if case_sensitive is None
+            else bool(case_sensitive)
+        )
+        gate_list = list(DEFAULT_GOVERNANCE_PATTERNS)
+        for pat in edit_gates:
+            if pat not in gate_list:
+                gate_list.append(pat)
+        self.edit_gates: Tuple[str, ...] = tuple(gate_list)
+        self.protect_design: Tuple[str, ...] = tuple(protect_design)
+        self.allow_write: Tuple[str, ...] = tuple(allow_write)
+        self.check_timeout_sec: int = int(check_timeout_sec)
+        self.edit_gates_fail_closed: Optional[str] = edit_gates_fail_closed
+
+    @classmethod
+    def from_repo(cls, repo_root: str) -> "ContentFence":
+        rc = repo_config.read(repo_root)
+        if rc.role != "content":
+            raise ValueError(
+                f"ContentFence requires role: content (got {rc.posture!r} at {rc.top})"
+            )
+        content_cfg = rc.content or {}
+        gates, fail_closed = _load_edit_gate_patterns(rc.top, rc.edit_gates)
+        return cls(
+            rc.top,
+            edit_gates=gates,
+            protect_design=content_cfg.get("protect_design", ()),
+            allow_write=content_cfg.get("allow_write", ()),
+            check_timeout_sec=content_cfg.get("check_timeout_sec", DEFAULT_TIMEOUT_SEC),
+            edit_gates_fail_closed=fail_closed,
+        )
+
+    def _match_any(self, candidates: Sequence[str], patterns: Sequence[str]) -> Optional[str]:
+        for pat in patterns:
+            for cand in candidates:
+                if glob_match(cand, pat, case_sensitive=self.case_sensitive):
+                    return pat
+        return None
+
+    def check_write(self, target_path: str) -> FenceDecision:
+        resolved, rel = normalize_repo_path(self.repo_root, target_path)
+        if rel is None:
+            return FenceDecision(
+                allowed=False,
+                plane="escape",
+                rel_path=None,
+                resolved_path=resolved,
+                matched_pattern=None,
+                reason=f"path {target_path!r} resolves outside repository root {self.repo_root}",
+            )
+
+        if self.edit_gates_fail_closed is not None:
+            return FenceDecision(
+                allowed=False,
+                plane="plane1_edit_gates",
+                rel_path=rel,
+                resolved_path=resolved,
+                matched_pattern=None,
+                reason=f"plane 1 fail-closed: {self.edit_gates_fail_closed}",
+            )
+
+        candidates = [rel]
+        lex_rel = _lexical_repo_rel(self.repo_root, target_path)
+        if lex_rel and lex_rel not in candidates:
+            candidates.append(lex_rel)
+
+        # Plane 1: edit-gated paths
+        hit1 = self._match_any(candidates, self.edit_gates)
+        if hit1 is not None:
+            return FenceDecision(
+                allowed=False,
+                plane="plane1_edit_gates",
+                rel_path=rel,
+                resolved_path=resolved,
+                matched_pattern=hit1,
+                reason=f"denied by plane 1 (edit-gates pattern {hit1!r})",
+            )
+
+        # Plane 2: protect_design (beats Plane 3)
+        hit2 = self._match_any(candidates, self.protect_design)
+        if hit2 is not None:
+            return FenceDecision(
+                allowed=False,
+                plane="plane2_protect_design",
+                rel_path=rel,
+                resolved_path=resolved,
+                matched_pattern=hit2,
+                reason=f"denied by plane 2 (protect_design pattern {hit2!r})",
+            )
+
+        # Plane 3: optional non-empty allow_write
+        if self.allow_write:
+            hit3 = self._match_any([rel], self.allow_write)
+            if hit3 is None:
+                return FenceDecision(
+                    allowed=False,
+                    plane="plane3_allow_write",
+                    rel_path=rel,
+                    resolved_path=resolved,
+                    matched_pattern=None,
+                    reason=f"denied by plane 3 ({rel!r} is outside allow_write)",
+                )
+            return FenceDecision(
+                allowed=True,
+                plane=None,
+                rel_path=rel,
+                resolved_path=resolved,
+                matched_pattern=hit3,
+                reason=f"allowed by plane 3 (allow_write pattern {hit3!r})",
+            )
+
+        return FenceDecision(
+            allowed=True,
+            plane=None,
+            rel_path=rel,
+            resolved_path=resolved,
+            matched_pattern=None,
+            reason="allowed (not blocked by plane 1 or plane 2; allow_write unrestricted)",
+        )
+
+
+def _is_readonly_simple_argv(argv: Sequence[str]) -> bool:
+    if not argv:
+        return False
+    # Skip leading environment assignments (FOO=bar cmd ...)
+    idx = 0
+    while idx < len(argv) and "=" in argv[idx] and not argv[idx].startswith("-"):
+        key = argv[idx].split("=", 1)[0]
+        if key and (key[0].isalpha() or key[0] == "_") and all(c.isalnum() or c == "_" for c in key):
+            idx += 1
+        else:
+            break
+    if idx >= len(argv):
+        return False
+    words = list(argv[idx:])
+    prog = os.path.basename(words[0])
+    args = words[1:]
+
+    if prog == "git":
+        # Walk git global options (-C dir, --no-pager, etc.), refusing -c config overrides
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok == "-c" or tok.startswith("-c"):
+                return False
+            if tok in ("-C", "--git-dir", "--work-tree"):
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            subcmd = tok
+            rest = args[i + 1:]
+            if subcmd in _READONLY_GIT_SUBCMDS:
+                return True
+            if subcmd == "worktree" and rest and rest[0] == "list":
+                return True
+            if subcmd == "branch":
+                return not any(
+                    a in ("-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force")
+                    for a in rest
+                )
+            return False
+        return False
+
+    if prog == "find":
+        return not any(a in _FIND_WRITE_FLAGS for a in args)
+
+    if prog == "sort":
+        return not any(a == "-o" or a.startswith("-o") or a == "--output" or a.startswith("--output=") for a in args)
+
+    return prog in _READONLY_BINS
+
+
+def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
+    """Return True if `cmd` is a read-only shell validator with no output redirections or writes."""
+    if isinstance(cmd, (list, tuple)):
+        return _is_readonly_simple_argv([str(x) for x in cmd])
+    if not isinstance(cmd, str) or not cmd.strip():
+        return False
+    text = cmd.strip()
+    if "`" in text or "$(" in text or "\n" in text:
+        return False
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars="|&;<>")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+
+    segments: List[List[str]] = []
+    cur: List[str] = []
+    for tok in tokens:
+        if ">" in tok or tok in ("&", ">>", ">|", "<>"):
+            return False
+        if tok in ("|", "||", "&&", ";"):
+            if not cur:
+                return False
+            segments.append(cur)
+            cur = []
+        else:
+            cur.append(tok)
+    if not cur:
+        return False
+    segments.append(cur)
+    return all(_is_readonly_simple_argv(seg) for seg in segments)
+
+
+def _git_changed_paths(repo_root: str) -> List[str]:
+    """Return live uncached list of modified, staged, or untracked paths relative to `repo_root`."""
+    env = _clean_git_env()
+    paths: List[str] = []
+    seen = set()
+
+    def _add(p: str) -> None:
+        if p and p not in seen:
+            seen.add(p)
+            paths.append(p)
+
+    # Working tree & untracked via git status --porcelain=v1 -z
+    proc = subprocess.run(
+        [
+            "git",
+            "--no-optional-locks",
+            "-c",
+            "core.quotePath=false",
+            "-C",
+            repo_root,
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ],
+        capture_output=True,
+        env=env,
+        timeout=15.0,
+    )
+    if proc.returncode == 0:
+        for entry in proc.stdout.decode("utf-8", errors="replace").split("\0"):
+            if len(entry) > 3:
+                _add(entry[3:])
+
+    # Diff against HEAD (if HEAD exists)
+    diff_proc = subprocess.run(
+        [
+            "git",
+            "--no-optional-locks",
+            "-c",
+            "core.quotePath=false",
+            "-C",
+            repo_root,
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "HEAD",
+        ],
+        capture_output=True,
+        env=env,
+        timeout=15.0,
+    )
+    if diff_proc.returncode == 0:
+        for p in diff_proc.stdout.decode("utf-8", errors="replace").split("\0"):
+            _add(p)
+
+    return sorted(paths)
+
+
+def screen_git_changes(
+    repo_root: str,
+    fence: Optional[ContentFence] = None,
+) -> ScreenResult:
+    """Screen live git diff/status changes against the 3-plane `ContentFence`.
+
+    Catches any shell-written edit to Plane 1 (governance/edit-gates), Plane 2 (`protect_design`),
+    or paths outside Plane 3 (`allow_write`).
+    """
+    active_fence = ContentFence.from_repo(repo_root) if fence is None else fence
+    changed = _git_changed_paths(active_fence.repo_root)
+    violations: List[FenceDecision] = []
+    for rel in changed:
+        decision = active_fence.check_write(rel)
+        if not decision.allowed:
+            violations.append(decision)
+    return ScreenResult(
+        ok=len(violations) == 0,
+        checked_paths=tuple(changed),
+        violations=tuple(violations),
+    )
+
+
+def validate_instruction_files(repo_root: str) -> InstructionCheckResult:
+    """Validate `CLAUDE.md` and `AGENTS.md` per Draft ADR 155.
+
+    `CLAUDE.md` and `AGENTS.md` must be regular files by `lstat`, with one exception:
+    `AGENTS.md` may be a symbolic link where ALL THREE hold:
+      1. The repository's role is `content`.
+      2. Neither the ledger file nor the ledger folder exists in `repo_root` (case-insensitive).
+      3. `os.readlink("AGENTS.md") == "CLAUDE.md"` AND exact-case `"CLAUDE.md"` is an entry of
+         `os.listdir(repo_root)` AND is a regular file by `lstat`.
+    """
+    real_root = repo_config.disk_case(os.path.realpath(repo_root))
+    try:
+        rc = repo_config.read(real_root)
+    except repo_config.RepoConfigError as exc:
+        return InstructionCheckResult(ok=False, role=None, errors=(str(exc),))
+
+    try:
+        entries = os.listdir(real_root)
+    except OSError as exc:
+        return InstructionCheckResult(
+            ok=False,
+            role=rc.role,
+            errors=(f"cannot list {real_root}: {exc.strerror}",),
+        )
+
+    errors: List[str] = []
+    agents_is_allowed_symlink = False
+
+    # Check any CLAUDE.md / AGENTS.md entries (including case variants for symlink refusal)
+    claude_exact_present = "CLAUDE.md" in entries
+    claude_exact_is_reg = False
+    if claude_exact_present:
+        st_c = os.lstat(os.path.join(real_root, "CLAUDE.md"))
+        if stat.S_ISLNK(st_c.st_mode):
+            errors.append("CLAUDE.md must be a regular file, not a symbolic link")
+        elif not stat.S_ISREG(st_c.st_mode):
+            errors.append("CLAUDE.md must be a regular file")
+        else:
+            claude_exact_is_reg = True
+
+    for name in sorted(entries):
+        cf = name.casefold()
+        if cf == "claude.md" and name != "CLAUDE.md":
+            st = os.lstat(os.path.join(real_root, name))
+            if stat.S_ISLNK(st.st_mode):
+                errors.append(f"{name} must be a regular file, not a symbolic link")
+        elif cf == "agents.md" and name != "AGENTS.md":
+            st = os.lstat(os.path.join(real_root, name))
+            if stat.S_ISLNK(st.st_mode):
+                errors.append(f"{name} must be a regular file, not a symbolic link")
+
+    if "AGENTS.md" in entries:
+        agents_path = os.path.join(real_root, "AGENTS.md")
+        st_a = os.lstat(agents_path)
+        if stat.S_ISREG(st_a.st_mode):
+            pass
+        elif stat.S_ISLNK(st_a.st_mode):
+            link_reasons: List[str] = []
+            if rc.role != "content":
+                link_reasons.append(
+                    f"repository role is {rc.posture!r}, not 'content'"
+                )
+            ledger_hits = sorted(
+                e for e in entries if e.casefold() in _LEDGER_NAMES
+            )
+            if ledger_hits:
+                link_reasons.append(
+                    f"ledger entry present ({', '.join(ledger_hits)})"
+                )
+            try:
+                link_text = os.readlink(agents_path)
+            except OSError as exc:
+                link_text = ""
+                link_reasons.append(f"cannot readlink AGENTS.md: {exc.strerror}")
+            if link_text != "CLAUDE.md":
+                link_reasons.append(
+                    f"AGENTS.md link target is {link_text!r}, expected exact 'CLAUDE.md'"
+                )
+            if not claude_exact_present:
+                link_reasons.append("exact-case 'CLAUDE.md' is absent from directory listing")
+            elif not claude_exact_is_reg:
+                link_reasons.append("'CLAUDE.md' is not a regular file by lstat")
+
+            if link_reasons:
+                errors.append(
+                    "AGENTS.md symlink refused: " + "; ".join(link_reasons)
+                )
+            else:
+                agents_is_allowed_symlink = True
+        else:
+            errors.append("AGENTS.md must be a regular file")
+
+    return InstructionCheckResult(
+        ok=len(errors) == 0,
+        role=rc.role,
+        errors=tuple(errors),
+        agents_is_allowed_symlink=agents_is_allowed_symlink,
+    )
+
+
+def _count_worktrees(repo_root: str) -> Optional[int]:
+    if not os.path.lexists(os.path.join(repo_root, ".git")):
+        return None
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", repo_root, "worktree", "list", "--porcelain"],
+        capture_output=True,
+        text=True,
+        env=_clean_git_env(),
+        timeout=10.0,
+    )
+    if proc.returncode != 0:
+        return None
+    return sum(1 for line in proc.stdout.splitlines() if line.startswith("worktree "))
+
+
+def run_foreground_check(
+    repo_root: str,
+    cmd: Union[str, Sequence[str]],
+    timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    screen_after: bool = True,
+) -> ForegroundCheckResult:
+    """Run a check command in the foreground in `repo_root` with bounded timeout and 0 worktrees.
+
+    The timeout is bounded to `min(timeout_sec, content.check_timeout_sec)` when `repo_root` has
+    `role: content` (default `120` seconds, maximum `600` seconds). Kills the child process group
+    on timeout and creates zero detached worktrees.
+    """
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or timeout_sec <= 0:
+        raise ValueError("timeout_sec must be a positive number")
+
+    real_root = repo_config.disk_case(os.path.realpath(repo_root))
+    cfg_cap = MAX_TIMEOUT_SEC
+    fence: Optional[ContentFence] = None
+    try:
+        rc = repo_config.read(real_root)
+        if rc.role == "content" and rc.content is not None:
+            cfg_cap = int(rc.content.get("check_timeout_sec", DEFAULT_TIMEOUT_SEC))
+            fence = ContentFence.from_repo(real_root)
+    except repo_config.RepoConfigError:
+        pass
+
+    effective_timeout = min(float(timeout_sec), float(cfg_cap))
+    argv = ["/bin/sh", "-c", cmd] if isinstance(cmd, str) else [str(x) for x in cmd]
+    run_env = dict(os.environ if env is None else env)
+
+    before_wt = _count_worktrees(real_root)
+    t0 = time.monotonic()
+    timed_out = False
+    stdout_text = ""
+    stderr_text = ""
+    returncode = 1
+
+    proc = subprocess.Popen(
+        argv,
+        cwd=real_root,
+        env=run_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        out_b, err_b = proc.communicate(timeout=effective_timeout)
+        stdout_text = out_b.decode("utf-8", errors="replace")
+        stderr_text = err_b.decode("utf-8", errors="replace")
+        returncode = int(proc.returncode)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        returncode = 124
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        out_b, err_b = proc.communicate()
+        stdout_text = out_b.decode("utf-8", errors="replace")
+        stderr_text = err_b.decode("utf-8", errors="replace")
+
+    elapsed = time.monotonic() - t0
+    after_wt = _count_worktrees(real_root)
+    worktrees_created = 0
+    if before_wt is not None and after_wt is not None:
+        worktrees_created = max(0, after_wt - before_wt)
+
+    screen: Optional[ScreenResult] = None
+    if screen_after and fence is not None and os.path.lexists(os.path.join(real_root, ".git")):
+        screen = screen_git_changes(real_root, fence=fence)
+
+    ok = (
+        not timed_out
+        and returncode == 0
+        and worktrees_created == 0
+        and (screen is None or screen.ok)
+    )
+    return ForegroundCheckResult(
+        ok=ok,
+        returncode=returncode,
+        timed_out=timed_out,
+        timeout_sec=effective_timeout,
+        elapsed_sec=elapsed,
+        stdout=stdout_text,
+        stderr=stderr_text,
+        worktrees_created=worktrees_created,
+        screen=screen,
+    )
