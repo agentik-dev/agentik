@@ -71,8 +71,9 @@ class TestI1HarnessCliDispatch(unittest.TestCase):
 
         plugin_json = Path(__file__).resolve().parents[1] / "plugin" / ".claude-plugin" / "plugin.json"
         declared = json.loads(plugin_json.read_text(encoding="utf-8"))["version"]
-        self.assertEqual(VERSION, "0.5.22")
-        self.assertEqual(declared, "0.5.22")
+        self.assertEqual(VERSION, declared)
+        parts = tuple(int(x) for x in VERSION.split("-", 1)[0].split(".")[:3])
+        self.assertGreaterEqual(parts, (0, 5, 22))
 
     def test_help_zero_network_io_and_plain_json_refusal(self):
         with tempfile.TemporaryDirectory() as tmp_s:
