@@ -1015,11 +1015,32 @@ def _positive_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+# How deep `order` and a step may nest. The decisions tool writes both flat; the answer prints
+# them through a printer that recurses, so a value nested deeper than this is a fault.
+VIEW_DEPTH = 16
+
+
+def _deeper_than(value: Any, limit: int) -> bool:
+    """Whether lists and objects nest in `value` past `limit` levels, read without recursion."""
+    stack = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            node = list(node.values())
+        elif not isinstance(node, list):
+            continue
+        if depth >= limit:
+            return True
+        stack.extend((child, depth + 1) for child in node)
+    return False
+
+
 def _view_fault(view: Dict[str, Any]) -> str:
     """What makes one repository's backlog view unusable, or "" where its types hold: `items`
     and `steps` lists of objects, each item's `rank` an integer above 0 (never a boolean),
     its `id`, `title`, `placed_as` and `span` text, `after_step` an integer, the latter two
-    or null; `handoff` text or null, `order` an object or null."""
+    or null; `handoff` text or null, `order` an object or null, neither it nor a step nested
+    past `VIEW_DEPTH` levels."""
     items, steps = view.get("items"), view.get("steps")
     if not isinstance(items, list):
         return "items is no list"
@@ -1029,6 +1050,8 @@ def _view_fault(view: Dict[str, Any]) -> str:
         return "handoff is no text"
     if not (view.get("order") is None or isinstance(view.get("order"), dict)):
         return "order is no object"
+    if _deeper_than([view.get("order")] + steps, VIEW_DEPTH + 1):
+        return "order or a step nests past %d levels" % VIEW_DEPTH
     for item in items:
         if not isinstance(item, dict):
             return "an item is no object"
