@@ -5,9 +5,12 @@ everything outside it by name rather than guessing:
 
   accepted  mappings nested by indentation; scalars (null, booleans, integers,
             floats, quoted and bare strings); flat lists (`- x` and `[a, b]`);
-            `{k: v}` flow mappings one level deep; `#` comments
-  refused   anchors and aliases, tags, multi-line scalars, nested lists, tabs,
-            duplicate keys, documents markers
+            lists of flat mappings (`- {k: v}` and `- key: value` with further
+            `key: value` lines at the item's indent plus two); `{k: v}` flow
+            mappings one level deep; `#` comments
+  refused   anchors and aliases, tags, multi-line scalars, nested lists, nested
+            blocks or flow collections inside list mappings, tabs, duplicate keys,
+            documents markers
 
 `dump` writes the same subset back, keys in the order given, so the `.yaml`
 twin of a resolved file is as deterministic as its JSON.
@@ -152,6 +155,45 @@ def load(text: str) -> dict:
             return seq(indent)
         return mapping(indent)
 
+    def _item_scalar(rest: str, ln: int, item_indent: int):
+        if rest == "":
+            if pos < len(lines) and (
+                    lines[pos][1] > item_indent
+                    or (lines[pos][1] == item_indent
+                        and (lines[pos][2].startswith("- ") or lines[pos][2] == "-"))):
+                raise YAMLSubsetError(lines[pos][0], "nested block")
+            raise YAMLSubsetError(ln, "key with no value")
+        if rest.startswith(("[", "{")):
+            raise YAMLSubsetError(ln, "flow collection")
+        return _scalar(rest, ln)
+
+    def seq_mapping(indent: int, first_m, first_ln: int) -> dict:
+        nonlocal pos
+        item_indent = indent + 2
+        entry: dict = {}
+        key, rest = first_m.group(1), (first_m.group(2) or "").strip()
+        pos += 1
+        entry[key] = _item_scalar(rest, first_ln, item_indent)
+        while pos < len(lines):
+            ln2, ind2, body2 = lines[pos]
+            if ind2 <= indent:
+                break
+            if ind2 != item_indent:
+                raise YAMLSubsetError(ln2, "bad indentation")
+            if body2.startswith("- ") or body2 == "-":
+                raise YAMLSubsetError(ln2, "nested list")
+            m2 = _KEY.match(body2)
+            if not m2:
+                if body2.startswith(("? ", "&", "*", "!")):
+                    raise YAMLSubsetError(ln2, "complex key, anchor or tag")
+                raise YAMLSubsetError(ln2, f"not a `key: value` line: {body2!r}")
+            k2, r2 = m2.group(1), (m2.group(2) or "").strip()
+            if k2 in entry:
+                raise YAMLSubsetError(ln2, f"duplicate key {k2!r}")
+            pos += 1
+            entry[k2] = _item_scalar(r2, ln2, item_indent)
+        return entry
+
     def seq(indent: int) -> list:
         nonlocal pos
         out = []
@@ -164,11 +206,18 @@ def load(text: str) -> dict:
             if not (body.startswith("- ") or body == "-"):
                 break                   # the enclosing mapping judges this line
             item = body[2:].strip() if body != "-" else ""
-            if item.startswith("- "):
+            if item.startswith("- ") or item == "-" or item.startswith("["):
                 raise YAMLSubsetError(ln, "nested list")
-            if item == "" or _KEY.match(item) or item.startswith("["):
-                raise YAMLSubsetError(ln, "nested list" if item.startswith("[")
-                                      else "list of block mappings")
+            if item == "":
+                if pos + 1 < len(lines) and lines[pos + 1][1] > indent:
+                    raise YAMLSubsetError(lines[pos + 1][0], "nested block")
+                raise YAMLSubsetError(ln, "empty list item")
+            m = _KEY.match(item)
+            if m:
+                if body[2:3] == " ":
+                    raise YAMLSubsetError(ln, "bad indentation")
+                out.append(seq_mapping(indent, m, ln))
+                continue
             # a `{k: v}` item is one flat mapping, the shape of `inputs`
             out.append(_value(item, ln) if item.startswith("{") else _scalar(item, ln))
             pos += 1

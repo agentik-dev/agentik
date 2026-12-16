@@ -23,6 +23,11 @@ ACCEPTED = [
     ("c: {context: 180000, turns: 400}\n", {"c": {"context": 180000, "turns": 400}}),
     ("relay: {enabled: auto}\n", {"relay": {"enabled": "auto"}}),
     ("i:\n  - {path: /a, sha256: null}\n", {"i": [{"path": "/a", "sha256": None}]}),
+    ("a:\n  - k: v\n", {"a": [{"k": "v"}]}),
+    ("gate:\n  classes:\n    - repo: demo\n      command: \"*\"\n      cpu: 4\n      mem_mb: 4096\n"
+     "    - repo: other\n      command: make check\n      cpu: 2\n      mem_mb: 2048\n",
+     {"gate": {"classes": [{"repo": "demo", "command": "*", "cpu": 4, "mem_mb": 4096},
+                           {"repo": "other", "command": "make check", "cpu": 2, "mem_mb": 2048}]}}),
 ]
 
 REFUSED = [
@@ -41,7 +46,17 @@ REFUSED = [
     ("a: {b: 1, b: 2}\n", "duplicate key"),
     ("---\na: 1\n", "document marker"),
     ("- a\n", "top level must be a mapping"),
-    ("a:\n  - k: v\n", "list of block mappings"),
+    ("a: [{k: 1}]\n", "nested flow collection"),
+    ("a:\n  - k:\n      sub: 1\n", "nested block"),
+    ("a:\n  - k: [1, 2]\n", "flow collection"),
+    ("a:\n  - k: {sub: 1}\n", "flow collection"),
+    ("a:\n  - k: 1\n    k: 2\n", "duplicate key"),
+    ("a:\n  - k:\n", "key with no value"),
+    ("a:\n  - k:\n    m: 1\n", "key with no value"),
+    ("a:\n  - k: 1\n   m: 2\n", "bad indentation"),
+    ("a:\n  - k: 1\n      m: 2\n", "bad indentation"),
+    ("a:\n  -   k: 1\n    m: 2\n", "bad indentation"),
+    ("a:\n  - k: 1\n\tm: 2\n", "tab"),
     ("a: \"open\n", "unterminated quote"),
     ("  a: 1\n", "bad indentation"),
     ("a:\n    b: 1\n  c: 2\n", "bad indentation"),

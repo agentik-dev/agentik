@@ -27,8 +27,8 @@ class Recording:
     def __init__(self, kept=(None, "no record"), code=0, links=()):
         self.calls, self._kept, self._code, self._links = [], kept, code, list(links)
 
-    def links(self):
-        self.calls.append(("links",))
+    def links(self, tree=None):
+        self.calls.append(("links",) + (() if tree is None else (tree,)))
         return list(self._links)
 
     def kept(self, *args):
@@ -134,7 +134,7 @@ def road(request, held):
     def bind(rec):
         if request.param == "seam":
             return {"checks": rec}
-        held.setattr(land, "check_config", lambda: ("drop", rec.links(), 0))
+        held.setattr(land, "check_config", lambda tree=None: ("drop", rec.links(tree), 0))
         held.setattr(land, "kept_check", rec.kept)
         held.setattr(land, "run_check", rec.run)
         held.setattr(land, "dry_check", rec.dry)
@@ -233,6 +233,7 @@ def test_train_links_then_one_run(tmp_path, held, road, capfd):
     take_env(held, t.env)
     plain_cars(t)
     (t.repo / "venv-like").mkdir()
+    (t.repo / ".git" / "info" / "exclude").write_text("venv-like\n")
     root, log = str(tmp_path / "gates"), str(tmp_path / "log")
     cars = [train.Car(b, t.shas[b], str(t.msgs[b])) for b in ("b1", "b2")]
     rec = Recording(links=["venv-like", "absent"])
@@ -246,7 +247,7 @@ def test_train_links_then_one_run(tmp_path, held, road, capfd):
     held.setattr(runner_train, "scratch_add", add)
     assert train.train(str(t.repo), cars, "crate", log, root, t.gid, **road(rec)) == 0
     scratch = os.path.join(str(t.repo), ".claude", "worktrees", "train-" + t.gid)
-    assert rec.calls == [("links",), ("run", scratch, root, t.gid, log)]
+    assert rec.calls == [("links", str(t.repo)), ("run", scratch, root, t.gid, log)]
     assert "venv-like" in seen[0][0] and seen[0][1] == ["venv-like"]
     assert not os.path.lexists(scratch)
     out = capfd.readouterr().out
