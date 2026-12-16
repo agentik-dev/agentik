@@ -13,6 +13,7 @@ import time
 import unicodedata
 import uuid
 
+from . import drivers
 from .band import state_dir
 from .session_loop import _search_path, resolve_session_host
 from .term_io import refuse, term_from_args
@@ -43,8 +44,11 @@ LABEL_MAX_CHARS = 48
 
 _PARENT_SID_VARS = (
     "AGENTIK_PARENT_SID",
+    "AGENTIK_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
+    "AUGMENT_SESSION_ID",
+    "AUGGIE_SESSION_ID",
 )
 _SHELL_PROGS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 _SHELL_VALUED = frozenset({"-o", "+o"})
@@ -385,6 +389,9 @@ def _build_dispatch(lane, host, prompt, cwd, model, profile, budget_usd, parent_
         return cmd_argv, child_env, env_overrides
 
     # Subscription lane
+    eff_role = env.get("AGENTIK_ROLE") if env.get("AGENTIK_ROLE") in ("worker", "service") else "worker"
+    if host in drivers.DRIVERS:
+        child_env = drivers.apply_contract(drivers.Contract(host, None, eff_role), child_env)
     if host == "claude":
         claude_bin = _find_binary("claude", env, explicit=env.get("CLAUDE_BIN")) or "claude"
         cmd_argv = [claude_bin, "-p", prompt]
@@ -607,7 +614,7 @@ def cmd_exec(args, out, err):
         )
 
     prefs, _ = load_merged_preferences(cwd=cwd, env=env)
-    explicit_host = getattr(args, "host", None)
+    explicit_host = getattr(args, "driver", None) or getattr(args, "host", None)
     if lane != "subscription" and explicit_host in SUBSCRIPTION_ONLY_HOSTS:
         return _emit_refusal(
             "%s runs on the subscription lane only (cannot use --lane %s)" % (explicit_host, lane),
