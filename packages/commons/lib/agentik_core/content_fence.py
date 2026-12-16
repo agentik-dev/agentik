@@ -30,7 +30,7 @@ import signal
 import stat
 import subprocess
 import time
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import repo_config
 
@@ -64,83 +64,6 @@ _SYSTEM_BIN_DIRS = frozenset({
     "/usr/bin",
     "/usr/local/bin",
     "/opt/homebrew/bin",
-})
-
-_READONLY_BINS = frozenset({
-    "cat",
-    "cmp",
-    "comm",
-    "cut",
-    "date",
-    "diff",
-    "echo",
-    "egrep",
-    "false",
-    "fgrep",
-    "file",
-    "grep",
-    "head",
-    "html5validator",
-    "jq",
-    "linkchecker",
-    "ls",
-    "lychee",
-    "markdownlint",
-    "md5",
-    "md5sum",
-    "printf",
-    "pwd",
-    "rg",
-    "sha256sum",
-    "shasum",
-    "stat",
-    "tail",
-    "test",
-    "tr",
-    "true",
-    "uname",
-    "uniq",
-    "vale",
-    "wc",
-    "which",
-    "xmllint",
-    "[",
-})
-
-_READONLY_GIT_SUBCMDS = frozenset({
-    "blame",
-    "cat-file",
-    "check-attr",
-    "check-ignore",
-    "describe",
-    "diff",
-    "for-each-ref",
-    "grep",
-    "log",
-    "ls-files",
-    "ls-tree",
-    "merge-base",
-    "name-rev",
-    "rev-list",
-    "rev-parse",
-    "shortlog",
-    "show",
-    "status",
-    "symbolic-ref",
-    "var",
-    "version",
-})
-
-_FIND_WRITE_FLAGS = frozenset({
-    "-delete",
-    "-exec",
-    "-execdir",
-    "-fls",
-    "-fprint",
-    "-fprint0",
-    "-fprintf",
-    "-ok",
-    "-okdir",
 })
 
 _PC_CASE_SENSITIVE = 11
@@ -529,164 +452,489 @@ def _is_valid_env_name(key: str) -> bool:
     return bool(key) and (key[0].isalpha() or key[0] == "_") and all(c.isalnum() or c == "_" for c in key)
 
 
+@dataclasses.dataclass(frozen=True)
+class _ArgTable:
+    """The option words one allowed program, or one git subcommand, accepts.
+
+    `flags` are short letters with no value; `values` are short letters whose value is the rest
+    of the word or the next word; `attached` are short letters whose optional value is only the
+    rest of the word. A short cluster is split and judged letter by letter. `long_flags` take no
+    value, `long_values` take one (`--name=value` or `--name value`), `long_optional` take one
+    only as `--name=value`; each is matched whole, never by prefix. `words` maps an exact option
+    word (no cluster splitting, as `find -name`) to the number of words it consumes after it;
+    with `clusters=False` no other word starting with `-` is accepted. `numeric` accepts
+    `-<digits>`. Operands are bounded by `min_operands` and `max_operands`.
+    """
+
+    flags: str = ""
+    values: str = ""
+    attached: str = ""
+    long_flags: FrozenSet[str] = frozenset()
+    long_values: FrozenSet[str] = frozenset()
+    long_optional: FrozenSet[str] = frozenset()
+    words: Tuple[Tuple[str, int], ...] = ()
+    clusters: bool = True
+    numeric: bool = False
+    min_operands: int = 0
+    max_operands: Optional[int] = None
+
+
+def _longs(names: str) -> FrozenSet[str]:
+    return frozenset("--" + n for n in names.split())
+
+
+def _merge(*tables: _ArgTable, **over: object) -> _ArgTable:
+    base = _ArgTable(
+        flags="".join(t.flags for t in tables),
+        values="".join(t.values for t in tables),
+        attached="".join(t.attached for t in tables),
+        long_flags=frozenset().union(*(t.long_flags for t in tables)),
+        long_values=frozenset().union(*(t.long_values for t in tables)),
+        long_optional=frozenset().union(*(t.long_optional for t in tables)),
+        numeric=any(t.numeric for t in tables),
+    )
+    return dataclasses.replace(base, **over)
+
+
+_NUMERIC_OPT_RE = re.compile(r"-[0-9]+")
+
+_TEST_WORDS = tuple(
+    (w, 0)
+    for w in (
+        "-a -b -c -d -e -f -g -h -k -L -n -o -p -r -s -S -t -u -w -x -z -O -G "
+        "-eq -ne -lt -le -gt -ge -nt -ot -ef"
+    ).split()
+)
+
+_FIND_WORDS = tuple(
+    [(w, 1) for w in (
+        "-name -iname -path -ipath -wholename -iwholename -type -maxdepth -mindepth -newer "
+        "-mtime -mmin -atime -amin -ctime -cmin -size -perm -regex -iregex -user -group -links "
+        "-inum -samefile -lname -ilname"
+    ).split()]
+    + [(w, 0) for w in (
+        "-empty -print -print0 -prune -not -o -a -and -or -depth -follow -xdev -nouser "
+        "-nogroup -true -false -L -H -P -E -x -s -d"
+    ).split()]
+)
+
+_GREP = _ArgTable(
+    flags="rRnilLcvwxEFGHhoqsaIzUZbT",
+    values="efABCmdD",
+    long_flags=_longs(
+        "recursive dereference-recursive line-number ignore-case no-ignore-case "
+        "files-with-matches files-without-match count invert-match word-regexp line-regexp "
+        "extended-regexp fixed-strings basic-regexp perl-regexp with-filename no-filename "
+        "only-matching quiet silent no-messages text null null-data byte-offset line-buffered "
+        "initial-tab"
+    ),
+    long_values=_longs(
+        "regexp file after-context before-context context max-count include exclude "
+        "exclude-dir exclude-from directories devices binary-files label"
+    ),
+    long_optional=_longs("color colour"),
+)
+
+_SUM = _ArgTable(
+    flags="bctwz",
+    long_flags=_longs("binary check text tag quiet status strict warn zero ignore-missing"),
+)
+
+# The allowed programs. Dropped from the earlier set (they write, run a program of the
+# caller's choice, or have no table here): env, date, file, html5validator, linkchecker,
+# lychee, markdownlint, vale, xmllint.
+_PROGRAM_TABLES: Mapping[str, _ArgTable] = {
+    "cat": _ArgTable(
+        flags="benstuvAET",
+        long_flags=_longs("number number-nonblank squeeze-blank show-all show-ends show-tabs show-nonprinting"),
+    ),
+    "cmp": _ArgTable(
+        flags="lsbhxz",
+        values="in",
+        long_flags=_longs("verbose silent quiet print-bytes"),
+        long_values=_longs("ignore-initial bytes"),
+    ),
+    "comm": _ArgTable(flags="123iz", long_flags=_longs("check-order nocheck-order")),
+    "cut": _ArgTable(
+        flags="nswz",
+        values="bcfd",
+        long_flags=_longs("complement only-delimited zero-terminated"),
+        long_values=_longs("bytes characters fields delimiter output-delimiter"),
+    ),
+    "diff": _ArgTable(
+        flags="uaqrNbBiwstTEdpy",
+        values="UCxXIL",
+        long_flags=_longs(
+            "brief recursive new-file unidirectional-new-file text ignore-case ignore-all-space "
+            "ignore-space-change ignore-blank-lines ignore-tab-expansion report-identical-files "
+            "side-by-side minimal speed-large-files expand-tabs initial-tab suppress-common-lines "
+            "show-c-function strip-trailing-cr no-dereference"
+        ),
+        long_values=_longs("exclude exclude-from label ignore-matching-lines from-file to-file width tabsize"),
+        long_optional=_longs("unified context color normal"),
+    ),
+    "echo": _ArgTable(flags="neE"),
+    "egrep": _GREP,
+    "false": _ArgTable(),
+    "fgrep": _GREP,
+    "find": _ArgTable(words=_FIND_WORDS, clusters=False),
+    "grep": _GREP,
+    "head": _ArgTable(
+        flags="qv", values="nc", numeric=True,
+        long_flags=_longs("quiet silent verbose"), long_values=_longs("lines bytes"),
+    ),
+    "jq": _ArgTable(
+        flags="rcensSjaMCR",
+        long_flags=_longs(
+            "raw-output compact-output exit-status null-input slurp sort-keys join-output "
+            "ascii-output monochrome-output color-output raw-input tab seq stream"
+        ),
+        long_values=_longs("indent"),
+    ),
+    "ls": _ArgTable(
+        flags="1@ABCFGHLOPRSTUWabcdefghiklmnopqrstuvwx",
+        long_flags=_longs("all almost-all human-readable recursive directory classify reverse"),
+        long_optional=_longs("color"),
+    ),
+    "md5": _ArgTable(flags="qrnp", values="s"),
+    "md5sum": _SUM,
+    "printf": _ArgTable(),
+    "pwd": _ArgTable(flags="LP", max_operands=0),
+    "rg": _ArgTable(
+        flags="iIlLcvwxFSsuHNoqaUP0",
+        values="egtTmABCMEfrj",
+        long_flags=_longs(
+            "hidden no-ignore no-ignore-vcs files type-list json line-number no-line-number "
+            "ignore-case smart-case case-sensitive fixed-strings word-regexp line-regexp "
+            "invert-match count count-matches files-with-matches files-without-match "
+            "no-filename with-filename only-matching quiet follow multiline no-heading heading "
+            "vimgrep null text trim stats sort-files no-messages column byte-offset"
+        ),
+        long_values=_longs(
+            "glob iglob type type-not max-count after-context before-context context regexp "
+            "max-depth sort sortr max-columns threads encoding replace max-filesize file"
+        ),
+        long_optional=_longs("color"),
+    ),
+    "sha256sum": _SUM,
+    "shasum": _ArgTable(
+        flags="bctUp0w",
+        values="a",
+        long_flags=_longs("binary check text tag status warn quiet strict"),
+        long_values=_longs("algorithm"),
+    ),
+    "sort": _ArgTable(
+        flags="bdfgiMnrRsuVcChmz",
+        values="ktS",
+        long_flags=_longs(
+            "ignore-leading-blanks dictionary-order ignore-case general-numeric-sort "
+            "ignore-nonprinting month-sort numeric-sort reverse random-sort stable unique "
+            "version-sort human-numeric-sort merge zero-terminated"
+        ),
+        long_values=_longs("key field-separator buffer-size"),
+        long_optional=_longs("check"),
+    ),
+    "stat": _ArgTable(
+        flags="FLnqrslx",
+        values="ftc",
+        long_flags=_longs("dereference file-system terse"),
+        long_values=_longs("format printf"),
+    ),
+    "tail": _ArgTable(
+        flags="qrv", values="nc", numeric=True,
+        long_flags=_longs("quiet silent verbose"), long_values=_longs("lines bytes"),
+    ),
+    "test": _ArgTable(words=_TEST_WORDS, clusters=False),
+    "tr": _ArgTable(flags="cdsCu", long_flags=_longs("complement delete squeeze-repeats truncate-set1")),
+    "true": _ArgTable(),
+    "uname": _ArgTable(
+        flags="amnoprsv",
+        long_flags=_longs(
+            "all kernel-name nodename kernel-release kernel-version machine processor "
+            "hardware-platform operating-system"
+        ),
+        max_operands=0,
+    ),
+    "uniq": _ArgTable(
+        flags="cdiuDz",
+        values="fs",
+        long_flags=_longs("count repeated ignore-case unique zero-terminated"),
+        long_values=_longs("skip-fields skip-chars check-chars"),
+        long_optional=_longs("all-repeated group"),
+        max_operands=1,
+    ),
+    "wc": _ArgTable(flags="clmwL", long_flags=_longs("bytes lines chars words max-line-length")),
+    "which": _ArgTable(flags="as"),
+    "[": _ArgTable(words=_TEST_WORDS, clusters=False),
+}
+
+# git's global options: no `-c`, `--config-env` or `--exec-path`.
+_GIT_GLOBAL = _ArgTable(
+    flags="P",
+    values="C",
+    long_flags=_longs(
+        "no-pager no-optional-locks literal-pathspecs glob-pathspecs noglob-pathspecs "
+        "icase-pathspecs no-replace-objects"
+    ),
+    long_values=_longs("git-dir work-tree"),
+)
+
+_GIT_DIFF = _ArgTable(
+    flags="pRuzawbWs",
+    values="USGI",
+    attached="MCBl",
+    long_flags=_longs(
+        "patch no-patch raw patch-with-raw patch-with-stat numstat shortstat summary name-only "
+        "name-status full-index binary no-color text minimal patience histogram no-renames "
+        "exit-code quiet check cached staged no-ext-diff no-textconv ignore-space-change "
+        "ignore-all-space ignore-space-at-eol ignore-cr-at-eol ignore-blank-lines no-prefix "
+        "no-index merge-base pickaxe-all irreversible-delete ita-invisible-in-index "
+        "compact-summary function-context"
+    ),
+    long_values=_longs("diff-filter src-prefix dst-prefix diff-algorithm"),
+    long_optional=_longs(
+        "stat unified color word-diff dirstat abbrev relative find-renames find-copies "
+        "submodule color-moved ignore-submodules"
+    ),
+)
+
+_GIT_LOG = _merge(
+    _GIT_DIFF,
+    _ArgTable(
+        flags="iEF",
+        values="n",
+        numeric=True,
+        long_flags=_longs(
+            "oneline all graph no-decorate follow first-parent merges no-merges reverse "
+            "left-right cherry-pick cherry-mark topo-order date-order author-date-order "
+            "abbrev-commit no-abbrev-commit no-walk boundary ancestry-path "
+            "simplify-by-decoration full-history all-match invert-grep regexp-ignore-case "
+            "extended-regexp fixed-strings basic-regexp source use-mailmap log-size count "
+            "parents children timestamp objects left-only right-only cherry dense sparse"
+        ),
+        long_values=_longs(
+            "max-count skip since until after before author committer grep format date "
+            "min-parents max-parents"
+        ),
+        long_optional=_longs("pretty decorate branches tags remotes expand-tabs"),
+    ),
+)
+
+_GIT_TABLES: Mapping[str, _ArgTable] = {
+    "blame": _ArgTable(
+        flags="ltsewnfpbc",
+        values="LS",
+        attached="MC",
+        long_flags=_longs(
+            "porcelain line-porcelain incremental root show-stats show-name show-number "
+            "show-email score-debug minimal"
+        ),
+        long_values=_longs("date contents ignore-rev ignore-revs-file since"),
+        long_optional=_longs("abbrev"),
+    ),
+    "branch": _ArgTable(
+        flags="arlvi",
+        long_flags=_longs("list verbose all remotes show-current ignore-case omit-empty no-color no-abbrev"),
+        long_values=_longs("points-at sort format"),
+        long_optional=_longs("contains no-contains merged no-merged color abbrev"),
+        max_operands=0,
+    ),
+    "cat-file": _ArgTable(
+        flags="tsep",
+        long_flags=_longs("batch-all-objects follow-symlinks buffer unordered"),
+        long_optional=_longs("batch batch-check"),
+    ),
+    "check-attr": _ArgTable(flags="az", long_flags=_longs("all stdin cached"), long_values=_longs("source")),
+    "check-ignore": _ArgTable(flags="qvnz", long_flags=_longs("quiet verbose non-matching stdin no-index")),
+    "describe": _ArgTable(
+        long_flags=_longs("tags all long always exact-match contains first-parent"),
+        long_values=_longs("match exclude candidates"),
+        long_optional=_longs("abbrev dirty broken"),
+    ),
+    "diff": _GIT_DIFF,
+    "for-each-ref": _ArgTable(
+        long_flags=_longs("shell perl python tcl ignore-case omit-empty stdin"),
+        long_values=_longs("format sort count points-at exclude"),
+        long_optional=_longs("merged no-merged contains no-contains color"),
+    ),
+    "grep": _ArgTable(
+        flags="nilLcvwhHEFGPIazrqoWp",
+        values="efABCm",
+        long_flags=_longs(
+            "cached untracked no-index no-exclude-standard exclude-standard recurse-submodules "
+            "line-number column count files-with-matches name-only files-without-match "
+            "full-name heading break all-match and or not text ignore-case word-regexp "
+            "invert-match extended-regexp fixed-strings basic-regexp perl-regexp only-matching "
+            "quiet function-context show-function null no-color no-textconv"
+        ),
+        long_values=_longs("max-depth threads context after-context before-context max-count"),
+        long_optional=_longs("color"),
+    ),
+    "log": _GIT_LOG,
+    "ls-files": _ArgTable(
+        flags="cdmoiskutvfz",
+        values="xX",
+        long_flags=_longs(
+            "cached deleted modified others ignored stage unmerged killed directory "
+            "no-empty-directory exclude-standard full-name error-unmatch recurse-submodules eol "
+            "deduplicate"
+        ),
+        long_values=_longs("exclude exclude-from exclude-per-directory format with-tree"),
+        long_optional=_longs("abbrev"),
+    ),
+    "ls-tree": _ArgTable(
+        flags="drtlz",
+        long_flags=_longs("name-only name-status object-only full-name full-tree long"),
+        long_values=_longs("format"),
+        long_optional=_longs("abbrev"),
+    ),
+    "merge-base": _ArgTable(flags="a", long_flags=_longs("all octopus independent is-ancestor fork-point")),
+    "name-rev": _ArgTable(
+        long_flags=_longs("tags all name-only no-undefined always annotate-stdin"),
+        long_values=_longs("refs exclude"),
+    ),
+    "rev-list": _GIT_LOG,
+    "rev-parse": _ArgTable(
+        flags="q",
+        long_flags=_longs(
+            "show-toplevel git-dir absolute-git-dir git-common-dir is-inside-work-tree "
+            "is-bare-repository is-inside-git-dir is-shallow-repository show-prefix show-cdup "
+            "verify quiet symbolic symbolic-full-name all show-superproject-working-tree "
+            "local-env-vars sq sq-quote revs-only no-revs flags no-flags show-object-format"
+        ),
+        long_values=_longs("git-path default resolve-git-dir path-format since until after before"),
+        long_optional=_longs("abbrev-ref short branches tags remotes"),
+    ),
+    "shortlog": _merge(
+        _GIT_LOG,
+        _ArgTable(flags="sec", attached="w", long_flags=_longs("numbered summary email committer"),
+                  long_values=_longs("group")),
+    ),
+    "show": _GIT_LOG,
+    "status": _ArgTable(
+        flags="sbvz",
+        attached="u",
+        long_flags=_longs("short branch long verbose no-renames renames show-stash ahead-behind no-ahead-behind null"),
+        long_optional=_longs("porcelain untracked-files ignored ignore-submodules find-renames"),
+    ),
+    "symbolic-ref": _ArgTable(
+        flags="q", long_flags=_longs("quiet short no-recurse"), min_operands=1, max_operands=1,
+    ),
+    "var": _ArgTable(flags="l"),
+    "version": _ArgTable(long_flags=_longs("build-options"), max_operands=0),
+}
+
+_GIT_WORKTREE_LIST = _ArgTable(flags="vz", long_flags=_longs("porcelain verbose"), max_operands=0)
+
+
+def _scan_args(table: _ArgTable, args: Sequence[str], *, stop_at_operand: bool = False) -> Optional[Tuple[int, int]]:
+    """Judge `args` against `table`: `(operand_count, index)` or None where a word is refused.
+
+    With `stop_at_operand` the scan ends at the first operand and `index` is its position."""
+    words = dict(table.words)
+    n = len(args)
+    i = 0
+    operands = 0
+    only_operands = False
+    while i < n:
+        a = args[i]
+        if only_operands or a == "-" or not a.startswith("-"):
+            if stop_at_operand:
+                return operands, i
+            operands += 1
+            i += 1
+            continue
+        if a == "--":
+            if stop_at_operand:
+                return None
+            only_operands = True
+            i += 1
+            continue
+        if a in words:
+            i += 1 + words[a]
+            if i > n:
+                return None
+            continue
+        if table.numeric and _NUMERIC_OPT_RE.fullmatch(a):
+            i += 1
+            continue
+        if a.startswith("--"):
+            name, eq, _value = a.partition("=")
+            if eq:
+                if name in table.long_values or name in table.long_optional:
+                    i += 1
+                    continue
+                return None
+            if name in table.long_flags or name in table.long_optional:
+                i += 1
+                continue
+            if name in table.long_values:
+                if i + 1 >= n:
+                    return None
+                i += 2
+                continue
+            return None
+        if not table.clusters:
+            return None
+        step = 1
+        for j in range(1, len(a)):
+            ch = a[j]
+            if ch in table.flags:
+                continue
+            if ch in table.attached:
+                break
+            if ch in table.values:
+                if j + 1 == len(a):
+                    if i + 1 >= n:
+                        return None
+                    step = 2
+                break
+            return None
+        i += step
+    return operands, i
+
+
+def _args_fit(table: _ArgTable, args: Sequence[str]) -> bool:
+    res = _scan_args(table, args)
+    if res is None:
+        return False
+    operands = res[0]
+    if operands < table.min_operands:
+        return False
+    return table.max_operands is None or operands <= table.max_operands
+
+
 def _is_readonly_simple_argv(argv: Sequence[str]) -> bool:
+    """One simple command judged against the allow list: its program, then each word."""
     if not argv:
         return False
-    # Skip leading environment assignments (FOO=bar cmd ...)
-    idx = 0
-    while idx < len(argv) and "=" in argv[idx] and not argv[idx].startswith("-"):
-        key = argv[idx].split("=", 1)[0]
-        if _is_valid_env_name(key):
-            idx += 1
-        else:
-            break
-    if idx >= len(argv):
-        return False
-    words = list(argv[idx:])
-    raw_prog = words[0]
+    raw_prog = argv[0]
     if not raw_prog:
+        return False
+    # An environment assignment before a command is refused (`NAME=value cmd`).
+    if "=" in raw_prog and _is_valid_env_name(raw_prog.split("=", 1)[0]):
         return False
     if "/" in raw_prog or (os.altsep and os.altsep in raw_prog):
         if os.path.dirname(raw_prog) not in _SYSTEM_BIN_DIRS:
             return False
     prog = os.path.basename(raw_prog)
-    args = words[1:]
-
-    if prog == "env":
-        if not args:
-            return True
-        i = 0
-        null_only = False
-        while i < len(args):
-            tok = args[i]
-            if tok == "--":
-                i += 1
-                break
-            if tok in ("-i", "--ignore-environment"):
-                i += 1
-                continue
-            if tok in ("-0", "--null"):
-                null_only = True
-                i += 1
-                continue
-            if tok == "-u":
-                if i + 1 >= len(args):
-                    return False
-                i += 2
-                continue
-            if tok.startswith("--unset="):
-                i += 1
-                continue
-            if tok.startswith("-"):
-                return False
-            if "=" in tok and _is_valid_env_name(tok.split("=", 1)[0]):
-                i += 1
-                continue
-            break
-        rem = args[i:]
-        if not rem:
-            return True
-        if null_only:
-            return False
-        return _is_readonly_simple_argv(rem)
+    args = list(argv[1:])
 
     if prog == "command":
-        if not args:
-            return False
-        i = 0
-        query_only = False
-        while i < len(args):
-            tok = args[i]
-            if tok == "--":
-                i += 1
-                break
-            if tok in ("-v", "-V", "-pv", "-vp", "-pV", "-Vp"):
-                query_only = True
-                i += 1
-                continue
-            if tok == "-p":
-                i += 1
-                continue
-            if tok.startswith("-"):
-                return False
-            break
-        rem = args[i:]
-        if not rem:
-            return False
-        if query_only:
-            return True
-        return _is_readonly_simple_argv(rem)
+        return len(args) == 2 and args[0] in ("-v", "-V") and bool(args[1]) and not args[1].startswith("-")
 
     if prog == "git":
-        # Walk git global options (-C dir, --no-pager, etc.), refusing -c/--config-env/--exec-path
-        i = 0
-        while i < len(args):
-            tok = args[i]
-            if tok in ("-c", "--config-env", "--exec-path") or tok.startswith(
-                ("-c", "--config-env=", "--exec-path=")
-            ):
-                return False
-            if tok in ("-C", "--git-dir", "--work-tree", "--namespace"):
-                if i + 1 >= len(args):
-                    return False
-                i += 2
-                continue
-            if tok.startswith("-"):
-                i += 1
-                continue
-            subcmd = tok
-            rest = args[i + 1:]
-            if any(a == "--output" or a.startswith("--output=") for a in rest):
-                return False
-            if subcmd in _READONLY_GIT_SUBCMDS:
-                return True
-            if subcmd == "worktree" and rest and rest[0] == "list":
-                return True
-            if subcmd == "branch":
-                return not any(
-                    a in ("-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force")
-                    for a in rest
-                )
+        res = _scan_args(_GIT_GLOBAL, args, stop_at_operand=True)
+        if res is None or res[1] >= len(args):
             return False
-        return False
+        sub, rest = args[res[1]], args[res[1] + 1:]
+        if sub == "worktree":
+            return bool(rest) and rest[0] == "list" and _args_fit(_GIT_WORKTREE_LIST, rest[1:])
+        table = _GIT_TABLES.get(sub)
+        return table is not None and _args_fit(table, rest)
 
-    if prog == "find":
-        return not any(a in _FIND_WRITE_FLAGS for a in args)
-
-    if prog == "sort":
-        return not any(a == "-o" or a.startswith("-o") or a == "--output" or a.startswith("--output=") for a in args)
-
-    if prog == "markdownlint":
-        return not any(a in ("-f", "--fix") for a in args)
-
-    if prog == "xmllint":
-        return not any(a == "-o" or a.startswith("-o") or a == "--output" or a.startswith("--output=") for a in args)
-
-    if prog == "rg":
-        return not any(a == "--pre" or a.startswith("--pre=") for a in args)
-
-    if prog == "uniq":
-        pos_count = 0
-        i = 0
-        after_dd = False
-        while i < len(args):
-            a = args[i]
-            if after_dd:
-                pos_count += 1
-                i += 1
-            elif a == "--":
-                after_dd = True
-                i += 1
-            elif a in ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"):
-                i += 2
-            elif a.startswith("-") and a != "-":
-                i += 1
-            else:
-                pos_count += 1
-                i += 1
-        return pos_count <= 1
-
-    return prog in _READONLY_BINS
+    table = _PROGRAM_TABLES.get(prog)
+    return table is not None and _args_fit(table, args)
 
 
 def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
