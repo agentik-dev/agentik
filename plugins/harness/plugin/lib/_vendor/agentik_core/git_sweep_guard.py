@@ -40,8 +40,10 @@ MAX_BYTES = 4096
 
 # The shell's tokens, tried in this order at each place; `bad` is an open quote or a lone `\`.
 # The blanks are a space and a tab; a newline and a lone `&` (not `&>`, `>&` or `|&`) end a command.
+# A backslash and a newline between the two characters of `||` are removed, as the shell removes
+# them; inside `&&` or `|&` the `&` after the join is a lone `&`, which ends a command too.
 _TOKENS = re.compile(r"""
-    (?P<space>(?:[ \t]|\\\n)+) |(?P<comment>\#[^\n]*) | (?P<sep>&&|\|\||;;?|\n|&(?!>))
+    (?P<space>(?:[ \t]|\\\n)+) |(?P<comment>\#[^\n]*) | (?P<sep>&&|\|(?:\\\n)*\||;;?|\n|&(?!>))
   | (?P<redirect>\d*(?:&>>?|<<<|<<-?|>>|<>|>\||[<>]&?)) | (?P<stop>\|&?) | (?P<paren>[()])
   | (?P<word>(?:[^ \t\n;&|<>()'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+) | (?P<bad>.)
 """, re.S | re.X)
