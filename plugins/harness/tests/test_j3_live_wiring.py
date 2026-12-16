@@ -62,9 +62,16 @@ class StudioNextMoveLiveWiringTest(HarnessBase):
             "repo": os.path.realpath(self.repo),
         }
         self.write(os.path.join(next_dir, "%s.json" % scid), json.dumps(studio_rec, indent=2))
-        # Malformed and 300-deep JSON files must never crash on Python 3.9 or 3.15
+        # Malformed and 300-deep JSON files must never crash on Python 3.9 or 3.15;
+        # a valid-header record with 300-deep extra nesting must also be rejected by _check_doc_depth.
         self.write(os.path.join(next_dir, "broken.json"), "{not-valid-json")
-        self.write(os.path.join(next_dir, "deep300.json"), _deep_nested_json(300))
+        deep_with_valid_header = (
+            '{"schema":"agentik.agy-next/1","conversation_id":"deep-cid-1",'
+            '"state":"stopped","since":1796533100,"extra":'
+            + _deep_nested_json(300)
+            + "}"
+        )
+        self.write(os.path.join(next_dir, "deep300.json"), deep_with_valid_header)
 
         env = dict(os.environ, AGENTIK_AGY_NEXT_DIR=next_dir)
         payload = {
@@ -120,6 +127,7 @@ class StudioNextMoveLiveWiringTest(HarnessBase):
         by_name = {c["name"]: c for c in doc_warn["checks"]}
         self.assertIn("agy-next", by_name)
         self.assertEqual(by_name["agy-next"]["status"], "warn")
+        self.assertIn("2 invalid record(s)", by_name["agy-next"]["detail"])
         os.remove(os.path.join(next_dir, "broken.json"))
         os.remove(os.path.join(next_dir, "deep300.json"))
         doc_ok = doctor.run_doctor(cwd=self.repo, env=env)
