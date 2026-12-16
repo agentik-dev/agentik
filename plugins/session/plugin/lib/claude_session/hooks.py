@@ -2252,7 +2252,11 @@ def _i3_q(value, limit: int = 80) -> str:
 
 def _i3_bounded(head: str, items: list, sep: str = "; ", tail: str = "") -> str:
     """`head`, the items joined whole while the line, `tail` included, fits `MAX_OUT`
-    characters, and the first that does not fit and all after it as `and <n> more`."""
+    characters, and the first that does not fit and all after it as `and <n> more`. A line
+    that fits `MAX_OUT` whole is written whole; only one that does not is cut (R12)."""
+    whole = head + sep.join(items) + tail
+    if len(whole) <= MAX_OUT:
+        return whole
     out, n = head, len(items)
     for i, item in enumerate(items):
         piece = (sep if i else "") + item
