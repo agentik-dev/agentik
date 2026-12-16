@@ -371,7 +371,7 @@ def modify_meter(conversation_id, fn, env=None, create=True):
                     loaded = json.load(fh)
                 if isinstance(loaded, dict):
                     prev = loaded
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):  # deep nesting raises on 3.9
                 prev = {}
         elif not create:
             return None
@@ -1401,7 +1401,7 @@ def read_meter(conversation_id=None, env=None):
     try:
         with open(meter_path, encoding="utf-8") as fh:
             doc = json.load(fh)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # a file nested too deep to decode is no meter
         return None
     # A top value that is not a mapping is no meter, as `modify_meter` already reads it.
     return doc if isinstance(doc, dict) else None
