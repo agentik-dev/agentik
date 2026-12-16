@@ -527,5 +527,152 @@ class TestR7OneBadTargetStub(Base):
         self.assertIn("invalid_target_yaml", out.getvalue() + err.getvalue())
 
 
+class TestR11GitPathsReadAsBytes(Base):
+    def test_carriage_return_and_non_utf8_index_paths(self):
+        a = self.tmp / "a" / "proj"
+        _init_repo(a, {
+            "notes.md": "# Notes\nquartz token in tracked notes\n",
+            "cr\rname.md": "crtracked here\n",
+            "crlf\r\nname.md": "crlftracked here\n",
+        })
+        # Untracked files at the names a newline translation would read instead.
+        (a / "cr\nname.md").write_text("cruntracked here\n", encoding="utf-8")
+        (a / "crlf\nname.md").write_text("crlfuntracked here\n", encoding="utf-8")
+        self.new_store().close()
+        db = str(self.db)
+
+        def md_hits(word):
+            return self.search_json(word, "--repo", str(a), "--db", db, "--markdown")["hits"]
+
+        for word in ("crtracked", "crlftracked"):
+            hits = md_hits(word)
+            self.assertEqual(len(hits), 1, word)
+            self.assertIn(word, hits[0]["snippet"])
+        for word in ("cruntracked", "crlfuntracked"):
+            self.assertEqual(md_hits(word), [], word)
+        self.assertEqual(
+            sorted(p for p in search_cli._tracked_markdown(str(a)) if p.startswith("cr")),
+            ["cr\rname.md", "crlf\r\nname.md"],
+        )
+
+        # An index entry whose path is not UTF-8.
+        blob = _git(a, "hash-object", "-w", "notes.md")
+        subprocess.run(
+            [b"git", b"-C", os.fsencode(str(a)), b"update-index", b"--add", b"--cacheinfo",
+             b"100644," + blob.encode("ascii") + b",bad\xffname.md"],
+            env=_git_env(a.parent), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+        )
+        doc = self.search_json("quartz", "--repo", str(a), "--db", db, "--markdown")
+        self.assertIn("notes.md", [h["path"] for h in doc["hits"]])
+        rc, out, err = self.search("quartz", "--repo", str(a), "--db", db, "--markdown")
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("Traceback", out + err)
+        out_s, err_s = io.StringIO(), io.StringIO()
+        rc = repo_cli.run_repo(["status", str(a), "--db", db, "--json"], out=out_s, err=err_s, env=self.env)
+        self.assertEqual(json.loads(out_s.getvalue())["repo"]["is_git"], True, err_s.getvalue())
+
+
+class TestR12StubValuesMustBeStrings(Base):
+    def test_a_non_string_stub_value_is_an_unreadable_stub(self):
+        prod = self.tmp / "prod"
+        _init_repo(prod, {"README.md": "# p\n"})
+        _write_config(prod, "schema: agentik.repo/1\nrole: product\n")
+        good = self.tmp / "good-ext"
+        _init_repo(good, {"src.py": "x = 1\n"})
+        db = str(self.db)
+
+        def target(*argv):
+            out, err = io.StringIO(), io.StringIO()
+            rc = repo_cli.run_target(list(argv) + ["--product-repo", str(prod), "--json"],
+                                     out=out, err=err, env=self.env)
+            return rc, json.loads(out.getvalue())
+
+        def repo(*argv):
+            out, err = io.StringIO(), io.StringIO()
+            rc = repo_cli.run_repo(list(argv) + ["--product-repo", str(prod), "--db", db, "--json"],
+                                   out=out, err=err, env=self.env)
+            return rc, json.loads(out.getvalue())
+
+        self.assertEqual(target("add", "good", str(good))[0], 0)
+        bad = prod / "targets" / "bad"
+        bad.mkdir()
+        head = "schema: agentik.target/1\n"
+        kinds = {
+            "list": head + "name: bad\ncheckout_path:\n  - a\n  - b\n",
+            "mapping": head + "name: bad\ncheckout_path:\n  k: v\n",
+            "int": head + "name: bad\ncheckout_path: 5\n",
+            "bool": head + "name: bad\ncheckout_path: true\n",
+            "common_dir": head + 'name: bad\ncheckout_path: "%s"\ncommon_dir: 5\n' % good,
+            "name": head + 'name:\n  - a\ncheckout_path: "%s"\n' % good,
+        }
+        for kind, text in kinds.items():
+            (bad / "target.yaml").write_text(text, encoding="utf-8")
+            rc, doc = target("status")
+            self.assertEqual(rc, 1, kind)
+            rows = {r["name"]: r for r in doc["targets"]}
+            self.assertEqual(sorted(rows), ["bad", "good"], kind)
+            self.assertEqual(rows["good"]["state"], "ok", kind)
+            self.assertEqual(rows["bad"]["state"], "fail", kind)
+            self.assertEqual(rows["bad"]["error"]["code"], "invalid_target_yaml", kind)
+            self.assertTrue(rows["bad"]["error"]["reason"], kind)
+            self.assertEqual(target("status", "good")[0], 0, kind)
+            rc, doc = target("status", "bad")
+            self.assertEqual(rc, 2, kind)
+            self.assertEqual(doc["error"]["code"], "invalid_target_yaml", kind)
+            rc, doc = repo("status", str(good))
+            self.assertEqual(doc["repo"]["posture"], "external", kind)
+            rc, doc = repo("list", str(good))
+            self.assertEqual([r["posture"] for r in doc["repos"]], ["external"], kind)
+
+
+class TestR13TargetNameReadsBackAsWritten(Base):
+    def test_numeric_and_boolean_looking_names(self):
+        prod = self.tmp / "prod"
+        _init_repo(prod, {"README.md": "# p\n"})
+        _write_config(prod, "schema: agentik.repo/1\nrole: product\n")
+        ext = self.tmp / "ext"
+        _init_repo(ext, {"src.py": "x = 1\n"})
+
+        def target(*argv):
+            out, err = io.StringIO(), io.StringIO()
+            rc = repo_cli.run_target(list(argv) + ["--product-repo", str(prod), "--json"],
+                                     out=out, err=err, env=self.env)
+            return rc, json.loads(out.getvalue())
+
+        names = ["007", "1.50", "true"]
+        for name in names:
+            rc, doc = target("add", name, str(ext))
+            self.assertEqual(rc, 0, doc)
+            rc, doc = target("status", name)
+            self.assertEqual(rc, 0, doc)
+            self.assertEqual([r["name"] for r in doc["targets"]], [name])
+            self.assertEqual(doc["targets"][0]["state"], "ok")
+        rc, doc = target("status")
+        self.assertEqual(rc, 0, doc)
+        self.assertEqual(sorted(r["name"] for r in doc["targets"]), sorted(names))
+
+
+class TestR14MarkdownOrder(Base):
+    def test_hits_come_in_tracked_paths_byte_order(self):
+        a = self.tmp / "a" / "proj"
+        _init_repo(a, {
+            "notes.md": "orderword in notes\n",
+            "docs/a.md": "orderword in docs\n",
+            "Zed.md": "orderword in Zed\n",
+            "docs/sub/b.md": "orderword in sub\n",
+        })
+        self.new_store().close()
+        db = str(self.db)
+        doc = self.search_json("orderword", "--repo", str(a), "--db", db, "--markdown")
+        self.assertEqual([h["path"] for h in doc["hits"]],
+                         ["Zed.md", "docs/a.md", "docs/sub/b.md", "notes.md"])
+        # A folder's files do not come before its subfolders' (the base's walk gave notes.md).
+        doc = self.search_json("orderword", "--repo", str(a), "--db", db, "--markdown",
+                               "--limit", "2")
+        self.assertEqual([h["path"] for h in doc["hits"]], ["Zed.md", "docs/a.md"])
+        helps = {a_.dest: a_.help or "" for a_ in search_cli._build_search_parser()._actions}
+        self.assertIn("byte order", helps["markdown"])
+
+
 if __name__ == "__main__":
     unittest.main()
