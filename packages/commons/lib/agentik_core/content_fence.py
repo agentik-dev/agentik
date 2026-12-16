@@ -1131,7 +1131,8 @@ def _stat_record(path: str) -> Optional[_StatRecord]:
         kind = "file"
     else:
         kind = "other"
-    return (kind, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ino)
+    # The change time too: a process can put the mtime back, never the ctime.
+    return (kind, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
 
 
 def _protected_plane(fence: ContentFence, rel: str) -> Optional[Tuple[str, str]]:
@@ -1194,7 +1195,7 @@ def snapshot_protected(repo_root: str, fence: Optional[ContentFence] = None) -> 
     """Record every path below the top that plane 1 or plane 2 matches (ignored and untracked
     ones included, links not followed, `.git` not entered) and every file of the git directory
     and the common directory except `objects/`, `logs/`, `index` and `*.lock`: by type, mode,
-    size, `st_mtime_ns` and inode, a link by its target text."""
+    size, `st_mtime_ns`, `st_ctime_ns` and inode, a link by its target text."""
     active_fence = ContentFence.from_repo(repo_root) if fence is None else fence
     top = active_fence.repo_root
     tree: Dict[str, _StatRecord] = {}
