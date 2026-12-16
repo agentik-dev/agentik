@@ -16,6 +16,7 @@ Auggie (`--host auggie`, `settings.json` hook contract):
 """
 
 import json
+import math
 import os
 import re
 import shlex
@@ -610,6 +611,50 @@ def _swarm_notices(cid, meter, ctx_cfg, event, env=None):
     return notices
 
 
+def _handover_epoch(pointer, now=None):
+    """The time a handover pointer records, or `0.0` where the hook cannot read one.
+
+    `handed_over_at` counts only as an `int` or `float` (not `bool`) that converts to a finite
+    float no later than `now`; where it is absent or null, `created_at` is read as an ISO time
+    by the same rule. Any other value (a string, a list, `true`, NaN, an infinity, an integer
+    too large for a float, a future time) reads as `0.0`: the handover holds for this wakeup,
+    as with a well-formed pointer. It never raises.
+    """
+    now = time.time() if now is None else now
+    raw = pointer.get("handed_over_at")
+    try:
+        if raw is None:
+            epoch = parse_iso_epoch(pointer.get("created_at"))
+        elif isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return 0.0
+        else:
+            epoch = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if epoch is None or not math.isfinite(epoch) or epoch > now:
+        return 0.0
+    return epoch
+
+
+def _stale_wakeup_steps(pointer):
+    """The `[step, created]` keys of the wakeups a pointer has already ended. It never raises.
+
+    A value that is not a list reads as none; a scalar element is a step with no stamp, a
+    two-item list is a key, and any other element is skipped.
+    """
+    raw = pointer.get("stale_wakeup_steps")
+    if not isinstance(raw, list):
+        return []
+    seen = []
+    for k in raw:
+        if isinstance(k, (list, tuple)):
+            if len(k) == 2:
+                seen.append(list(k))
+        elif k is None or isinstance(k, (str, int, float)):
+            seen.append([k, None])
+    return seen
+
+
 def _handle_session_or_pre_invocation(event, payload, env=None):
     env = os.environ if env is None else env
     cwd = _resolve_hook_workspace(payload, env=env)
@@ -675,10 +720,9 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
 
     if handover_state == "completed" and ctx_info.get("successor_cid"):
         succ = ctx_info["successor_cid"]
-        handed_at = float(ctx_info.get("handed_over_at") or parse_iso_epoch(ctx_info.get("created_at")) or 0)
+        handed_at = _handover_epoch(ctx_info)
         key = [step, created]
-        seen = [list(k) if isinstance(k, (list, tuple)) else [k, None]
-                for k in (ctx_info.get("stale_wakeup_steps") or [])]
+        seen = _stale_wakeup_steps(ctx_info)
         invocation = _invocation_num(payload)
         if (
             event == "PreInvocation"
