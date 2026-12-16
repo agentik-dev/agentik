@@ -200,8 +200,8 @@ def glob_match(rel_path: str, pattern: str, *, case_sensitive: bool = True, nfc:
 
     `*`, `?`, and `[...]` match within a single path segment only. A standalone `**` segment
     matches zero or more directory segments. Trailing `/` on `pattern` matches everything under
-    that directory. With `nfc` the path and the pattern are put in Unicode NFC (after the case
-    fold) before they compare, so either normal form of a name matches.
+    that directory. With `nfc` the path and the pattern are put in Unicode NFD before the case
+    fold and in NFC after it, so every spelling canonically equal to a name matches.
     """
     pat_parts = _clean_pattern(pattern)
     if pat_parts is None or not rel_path:
@@ -214,6 +214,11 @@ def glob_match(rel_path: str, pattern: str, *, case_sensitive: bool = True, nfc:
     rel_parts = tuple(p for p in norm_rel.split("/") if p)
     if not rel_parts or "." in rel_parts or ".." in rel_parts:
         return False
+    if nfc:
+        # NFD before the fold: the fold turns a combining mark (U+0345) into a letter, so a
+        # spelling in neither form would otherwise fold apart from the name it equals.
+        rel_parts = tuple(unicodedata.normalize("NFD", p) for p in rel_parts)
+        pat_parts = tuple(unicodedata.normalize("NFD", p) for p in pat_parts)
     if not case_sensitive:
         rel_parts = tuple(p.casefold() for p in rel_parts)
         pat_parts = tuple(p.casefold() for p in pat_parts)
