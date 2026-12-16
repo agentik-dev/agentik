@@ -521,6 +521,20 @@ class DeepDocumentTest(unittest.TestCase):
                     compile_auggie_settings(doc, LAUNCHER)
                 self.assertNotIsInstance(cm.exception, RecursionError)
 
+    def test_depth_bound_holds_across_python_releases(self):
+        limit = drivers._MAX_DOC_DEPTH
+        inner_ok = []
+        for _ in range(limit - 2):
+            inner_ok = [inner_ok]
+        ok_doc = {"hooks": {}, "deep": inner_ok}
+        out = compile_auggie_settings(ok_doc, LAUNCHER)
+        self.assertEqual(json.dumps(out["deep"]), json.dumps(ok_doc["deep"]))
+
+        over_doc = {"hooks": {}, "deep": [inner_ok]}
+        with self.assertRaises(ValueError) as cm:
+            compile_auggie_settings(over_doc, LAUNCHER)
+        self.assertNotIsInstance(cm.exception, RecursionError)
+
 
 class SourceTest(unittest.TestCase):
     """R1 and R8, read from the module's source."""

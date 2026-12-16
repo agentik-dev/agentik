@@ -256,6 +256,32 @@ def _harness_group(launcher, event):
     return {"hooks": hooks}
 
 
+_MAX_DOC_DEPTH = 950
+
+
+def _check_doc_depth(doc, limit=_MAX_DOC_DEPTH):
+    """Raise `RecursionError` when `doc` nests containers past `limit` levels.
+
+    Walks `doc` iteratively with an explicit stack so a deep or circular structure never hits the
+    Python call stack, and so the bound holds across Python 3.x releases (Python 3.15's `_json`
+    scanner and encoder do not raise `RecursionError` on deep documents)."""
+    stack = [(doc, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > limit:
+            raise RecursionError("JSON nesting exceeds %d" % limit)
+        if isinstance(node, dict):
+            nxt = depth + 1
+            for value in node.values():
+                if isinstance(value, (dict, list, tuple)):
+                    stack.append((value, nxt))
+        elif isinstance(node, (list, tuple)):
+            nxt = depth + 1
+            for item in node:
+                if isinstance(item, (dict, list, tuple)):
+                    stack.append((item, nxt))
+
+
 def compile_auggie_settings(doc, launcher):
     """The user-level Auggie `settings.json` document `doc` (parsed; None for no file) with the
     harness's hooks: every entry the harness owns is removed, under any event key, and one group
@@ -274,9 +300,10 @@ def compile_auggie_settings(doc, launcher):
         if not isinstance(groups, list):
             raise ValueError("settings: the hooks of an event are not a JSON array")
 
-    # The copy `sync` makes (its row hb1 L5): a document deeper than the encoder goes, or a value
-    # JSON cannot hold, is a shape this cannot read.
+    # The copy `sync` makes (its row hb1 L5): a document deeper than the bound, or a value JSON
+    # cannot hold, is a shape this cannot read.
     try:
+        _check_doc_depth(doc)
         out = json.loads(json.dumps(doc))
     except (RecursionError, TypeError, ValueError):
         raise ValueError("settings: not a document JSON can hold") from None
