@@ -190,6 +190,14 @@ def _nothing_runs(meter, record):
     """R6: the meter shows nothing running since the blocked record, or False."""
     if not isinstance(meter, dict) or meter.get("conversation_id") != record["conversation_id"]:
         return False
+    return _meter_quiet(meter, record["since"])
+
+
+def _meter_quiet(meter, since):
+    """R6's meter conditions: nothing runs, or the busy state is older than `since`.
+
+    With `since` None (no record of the meter's conversation to compare) a busy state counts.
+    """
     if "handover_state" in meter and meter["handover_state"] != "none":
         return False
     for name in _EMPTY_FLAGS:
@@ -204,8 +212,26 @@ def _nothing_runs(meter, record):
     state = meter["agent_state"]
     if type(state) is str and state == "idle":
         return True
+    if since is None:
+        return False
     updated = meter.get("updated_at_epoch")
-    return _finite_number(updated) and updated < record["since"]
+    return _finite_number(updated) and updated < since
+
+
+def _busy_meter_cid(meter, record):
+    """R15: the conversation whose meter reads busy, whatever the pair's record holds, or None."""
+    try:
+        cid = meter.get("conversation_id") if isinstance(meter, dict) else None
+    except Exception:
+        return None
+    if not _valid_cid(cid):
+        return None
+    try:
+        since = record["since"] if record is not None and record["conversation_id"] == cid else None
+        quiet = _meter_quiet(meter, since) is True
+    except Exception:
+        quiet = False
+    return None if quiet else cid
 
 
 def _attachable(meter, record):
@@ -248,6 +274,10 @@ def _next_move(sessions, here):
     excluded = set()
     for meter, doc in _pairs(sessions):
         record = load_record(doc)
+        busy = _busy_meter_cid(meter, record)
+        if busy is not None:
+            # R15: a meter that reads busy excludes its conversation before any other branch.
+            excluded.add(busy)
         if record is None:
             continue
         cid = record["conversation_id"]
@@ -284,7 +314,8 @@ def next_move(sessions, here=None):
     Otherwise the oldest blocked conversation whose meter shows nothing running since (R6),
     other than `here`, gives kind `attach` with its `agy -r` paste line; a conversation
     with any pair that is not attachable (a busy meter, a newer record) never attaches,
-    whatever the order of the pairs. Otherwise kind
+    whatever the order of the pairs, and a meter that reads busy excludes its own
+    conversation whatever the record beside it holds. Otherwise kind
     `none`. `others` counts the remaining attachable conversations. It never raises.
     """
     try:
