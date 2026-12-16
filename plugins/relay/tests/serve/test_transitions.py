@@ -535,6 +535,83 @@ class Pause(unittest.TestCase):  # R6
             T.apply(run(T.State(), T.OwnerStop(), T.Stop()), T.RateLimit("window"))
 
 
+class AccountStop(unittest.TestCase):  # R14: Night.tla:806, an account stop starts nothing
+
+    def assert_held_to_the_stop(self, s, why):
+        self.assertEqual((s.mode, s.reason, s.item(A).status), ("draining", why, "checked"))
+        with self.assertRaises(T.Refused):
+            T.apply(s, T.StartReview(A))
+        self.assertEqual(T.step(s), T.Halt())
+        s = T.apply(s, T.Halt())
+        self.assertEqual((s.item(A).status, s.item(A).reason), ("held", why))
+        self.assertEqual(T.invariants(s), [])
+        self.assertEqual(T.step(s), T.Stop())
+        self.assertEqual(T.apply(s, T.Stop()).mode, "stopped")
+
+    def test_r14_no_review_starts_after_a_weekly_limit(self):
+        self.assert_held_to_the_stop(T.apply(checked(), T.RateLimit("weekly")), "usage-limit")
+
+    def test_r14_no_review_starts_after_an_auth_limit(self):
+        self.assert_held_to_the_stop(T.apply(checked(), T.RateLimit("auth")), "auth")
+
+    def test_r14_a_weekly_limit_returns_a_review_to_checked_not_counted(self):
+        s = T.apply(reviewing(), T.RateLimit("weekly"))
+        self.assertEqual(s.item(A).reviews, 0)
+        self.assert_held_to_the_stop(s, "usage-limit")
+
+    def test_r14_an_auth_limit_returns_a_review_to_checked_not_counted(self):
+        s = T.apply(reviewing(), T.RateLimit("auth"))
+        self.assertEqual(s.item(A).reviews, 0)
+        self.assert_held_to_the_stop(s, "auth")
+
+    def test_r14_a_limit_while_draining_returns_a_review_to_checked(self):
+        s = run(reviewing(), T.OwnerStop(), T.RateLimit("window", reset=5))
+        self.assert_held_to_the_stop(s, "usage-limit")
+
+    def test_r14_a_check_finishing_after_the_stop_is_held(self):
+        s = run(built(), T.RateLimit("weekly"))
+        self.assertEqual(T.step(s), T.StartCheck(A))
+        s = run(s, T.StartCheck(A), T.CheckDone(A, "pass"))
+        self.assert_held_to_the_stop(s, "usage-limit")
+
+    def test_r14_nothing_spawns_after_an_account_stop(self):
+        s = T.apply(planned(), T.RateLimit("auth"))
+        with self.assertRaises(T.Refused):
+            T.apply(s, T.Spawn(A))
+        self.assertEqual(T.step(s), T.Halt())
+
+    def test_r14_an_owner_stop_lets_a_checked_item_finish_its_review(self):
+        s = T.apply(checked(), T.OwnerStop())
+        self.assertEqual(T.step(s), T.StartReview(A))
+        with self.assertRaises(T.Refused):
+            T.apply(s, T.Halt())
+
+    def test_r14_the_invariant_names_a_review_after_an_account_stop(self):
+        s = reviewing()._replace(mode="draining", reason="auth")
+        self.assertEqual(T.invariants(s), ["NoBuildAfterAccountStop"])
+        self.assertEqual(T.invariants(reviewing()._replace(mode="paused")),
+                         ["NoBuildAfterAccountStop"])
+        self.assertEqual(T.invariants(reviewing()._replace(mode="draining", reason="owner-stop")),
+                         [])
+
+
+class BaseBinding(unittest.TestCase):  # R16: Night.tla:756 reads the staged base
+
+    def test_r16_a_landing_onto_a_main_its_build_never_stood_on_is_named(self):
+        it = T.Item(key=A, checkout=REPO, packet=True, status="landed", baseline="green", tip=1,
+                    cut=0, base=0, check="green", checked_tip=1, checked_main=1, checked_lines=1,
+                    reviews=1, review_log=(False,), merged_tip=1, merged_onto=1)
+        s = T.State(items=(it,), mains=((REPO, 2),))
+        self.assertEqual(T.invariants(s), ["NoMergeAfterMainMoved"])
+        self.assertEqual(T.invariants(s._replace(items=(it._replace(base=1),))), [])
+
+    def test_r16_a_landing_keeps_its_base_equal_to_where_it_landed(self):
+        s = T.apply(merging(), T.MergeDone(A))
+        it = s.item(A)
+        self.assertEqual((it.base, it.merged_onto, s.main(REPO)), (0, 0, 1))
+        self.assertEqual(T.invariants(s), [])
+
+
 class Leases(unittest.TestCase):  # R7
 
     def test_r7_merge_writes_the_engines_lease(self):

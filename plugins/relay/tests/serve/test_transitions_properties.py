@@ -1,17 +1,19 @@
 """The transition engine's property suite (row s4-prep-night-transitions, R11).
 
 An exhaustive breadth-first search from each configuration below, over every event kind with the
-parameters written below, checks the invariants at every reachable state and three properties on
-every edge; coverage, progress (Night.tla:799) and a seeded walk over three items follow, and one
-hand-built state per invariant shows each one can be broken. One process, standard library only;
-the clock is read only for the wall-time line it prints.
+parameters written below, checks the invariants at every reachable state and seven properties on
+every edge, the pause and the wake among them; coverage, progress (Night.tla:799) and a seeded
+walk over three items follow, and one hand-built state per invariant shows each one can be broken.
+One process, standard library only; the clock is read only for the wall-time line it prints.
 
 The search is bounded to keep the space finite, by filters on the alphabet, never on the engine:
 - reviews stop at REVIEW_CAP (4): the fourth review finds no regression (the row's Settled R5);
 - one commit per build, and one late commit at approved; a packet written only where the item
   has neither one nor the fast path;
 - another writer moves a checkout's main once, from 0, while an item of it is in flight;
-- a pause count of `max_pauses` 1 (the engine's default is 12; the unit table covers it);
+- a pause count of `max_pauses` 2 for the one-item configuration, so a hit while paused moves the
+  wake (LIMITS holds a smaller reset than its first), and 1 for the others (the engine's default is
+  12; the unit table and the walk cover it);
 - time moves to each next deadline (a wake, a lease's expiry), and by one second where nothing is
   due; another session takes a lease, for LEASE_FOR seconds, while an item of its checkout is
   approved and nothing else is due;
@@ -48,7 +50,8 @@ BASELINES = ("green", "red", "unrun")
 EXITS = ("exit", "stalled", "wall", "orphans")
 CHECKS = (("pass", 1, ()), ("pass", 50, ()), ("fail", 1, ()), ("unrun", 1, ()), ("dirty", 1, ()))
 REVIEWS = (((), False), (("b-1",), False), (("b-1",), True))
-LIMITS = (("window", None), ("window", 60), ("weekly", None), ("auth", None))  # reset: clock + n
+# reset: clock + n; the second window's reset is the smaller one a hit while paused may bring
+LIMITS = (("window", None), ("window", 60), ("window", 30), ("weekly", None), ("auth", None))
 IN_FLIGHT = ("building", "built", "checking", "checked", "reviewing", "approved")
 LEASE_FOR = 5            # another session's lease: clock + 5
 REVIEW_CAP = 4
@@ -66,7 +69,7 @@ def start(*admits, **kw):
 # the parameter sets: baselines, build exits, check results, limits)
 CONFIGS = {
     "one item, every parameter": (
-        (), dict(max_pauses=1),
+        (), dict(max_pauses=2),
         (T.Admit(A, REPO, packet=False),),
         (REPO,),
         dict(baselines=BASELINES, exits=EXITS, checks=("pass", "fail", "unrun", "dirty"),
@@ -156,12 +159,28 @@ def reduced(s):
 
 def edge_faults(s, event, t):
     """The edge properties: a terminal item unchanged; a MergeDone only from the engine's live
-    lease; another session's live lease kept unless its holder releases it."""
+    lease; another session's live lease kept unless its holder releases it; and the pause's
+    (R6, R14): a Wake only at its time; the wake never earlier while paused; no item enters a
+    build or a review while paused or draining for an account stop; a continuation's Spawn keeps
+    its cut and base."""
     faults = []
     after = {it.key: it for it in t.items}
     for it in s.items:
         if it.status in T.TERMINAL and after.get(it.key) != it:
             faults.append("terminal item %s changed" % it.key)
+    if isinstance(event, T.Wake) and (s.wake_at is None or s.clock < s.wake_at):
+        faults.append("a Wake at %d before its time %r" % (s.clock, s.wake_at))
+    if s.mode == "paused" and t.mode == "paused" and (t.wake_at is None or t.wake_at < s.wake_at):
+        faults.append("the wake moved earlier while paused, %r to %r" % (s.wake_at, t.wake_at))
+    if s.mode == "paused" or (s.mode == "draining" and s.reason in T.ACCOUNT_STOPS):
+        for it in s.items:
+            now = after[it.key].status
+            if now != it.status and now in ("building", "reviewing"):
+                faults.append("%s entered %s while %s %s" % (it.key, now, s.mode, s.reason))
+    if isinstance(event, T.Spawn) and s.item(event.key).continuation:
+        was, now = s.item(event.key), after[event.key]
+        if (now.cut, now.base) != (was.cut, was.base):
+            faults.append("a continuation of %s took a new cut or base" % event.key)
     if isinstance(event, T.MergeDone):
         le = s.lease(s.item(event.key).checkout)
         if le is None or le.session_id != T.ENGINE or le.expires_at <= s.clock:
@@ -291,7 +310,7 @@ def random_event(rng, s, keys, checkouts):
     if kind == 15:
         return T.MainMoved(rng.choice(checkouts))
     if kind == 16:
-        limit, n = rng.choice(LIMITS[:2] * 8 + LIMITS[2:])
+        limit, n = rng.choice(LIMITS[:3] * 8 + LIMITS[3:])
         return T.RateLimit(limit, None if n is None else s.clock + n)
     if kind == 17:
         return T.Tick(s.clock + rng.choice((1, 60, 600, 1800)))
@@ -400,6 +419,17 @@ class EachInvariantCanBreak(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(T.invariants(state), [name])
         self.assertEqual(T.invariants(broken_state()), [])
+
+    def test_no_merge_after_main_moved_reads_the_base(self):  # R16: Night.tla:756, the base
+        landed = broken_state(status="landed", checked_main=1, merged_tip=1, merged_onto=1)
+        self.assertEqual(T.invariants(landed), ["NoMergeAfterMainMoved"])
+
+    def test_no_build_after_account_stop_reads_a_review(self):  # R14: Night.tla:806
+        for mode, why in (("paused", "usage-limit"), ("draining", "usage-limit"),
+                          ("draining", "auth")):
+            with self.subTest(mode=mode, why=why):
+                state = broken_state(status="reviewing")._replace(mode=mode, reason=why)
+                self.assertEqual(T.invariants(state), ["NoBuildAfterAccountStop"])
 
 
 if __name__ == "__main__":
