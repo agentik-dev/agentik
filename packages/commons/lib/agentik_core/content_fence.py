@@ -999,6 +999,7 @@ def _expands_in_sh(text: str) -> bool:
 
 
 _SEPARATOR_CHARS = frozenset("|&;")
+_SH_BLANKS = " \t\n"
 
 
 def _separator_in_a_word(text: str) -> bool:
@@ -1034,12 +1035,16 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
     A string is judged as `/bin/sh` would run it, or refused: `#` is a plain character, a word
     the shell would expand (a glob, a brace list, `~`, a `$`) refuses the string, and so does an
     operator other than the separators `|`, `||`, `&&` and `;`, and a `|`, `&` or `;` inside quotes
-    or after a backslash."""
+    or after a backslash. The string is trimmed of spaces, tabs and newlines alone; any other
+    white-space character in it refuses it."""
     if isinstance(cmd, (list, tuple)):
         return _is_readonly_simple_argv([str(x) for x in cmd])
-    if not isinstance(cmd, str) or not cmd.strip():
+    if not isinstance(cmd, str):
         return False
-    text = cmd.strip()
+    # `/bin/sh` splits on space, tab and newline alone: any other white space is part of a word.
+    text = cmd.strip(_SH_BLANKS)
+    if not text or any(ch.isspace() and ch not in _SH_BLANKS for ch in text):
+        return False
     if any( bad in text for bad in ("`", "$(", "${", "<(", ">(", "\n", "\r") ):
         return False
     if _expands_in_sh(text) or _separator_in_a_word(text):
