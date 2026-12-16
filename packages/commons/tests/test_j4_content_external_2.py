@@ -685,5 +685,139 @@ class TestR15FoldThenCompose(_Base):
         self.assertFalse(fence.check_write(self.PATTERN).allowed)
 
 
+def _review_2_clusters():
+    """Review 2's 63 lines: in `log`, `show` and `rev-list`, each diff flag before `n`, and `i`,
+    `E` and `F` before `S`, `G`, `I` and `n`, with `--output=` as the next word."""
+    lines = []
+    for sub, tail in (("log", ""), ("show", ""), ("rev-list", " HEAD")):
+        words = ["-" + f + "n" for f in "pRuzawbWs"]
+        words += ["-" + f + v for f in "iEF" for v in "SGIn"]
+        lines += ["git %s %s --output=design/x%s" % (sub, w, tail) for w in words]
+    return tuple(lines)
+
+
+class TestR16OneLetterInTheRevisionTables(unittest.TestCase):
+    # git's revision parser reads `-n`, `-i`, `-E` and `-F` as whole words: a cluster holding one
+    # is an unknown word to git, which reads on and opens `--output=` for writing.
+    REFUSED = (
+        "git log -pn --output=design/a.md",
+        "git log -iS --output=CLAUDE.md",
+        "git show -pn --output=.git/hooks/pre-commit",
+        "git rev-list -pn --output=design/a.md HEAD",
+        "git log -pR",
+        "git show -sn 3",
+        "git rev-list -in 1 HEAD",
+    )
+    ALLOWED = (
+        "git log -p -n 3",
+        "git log -n3 --oneline",
+        "git log -n 3 -i --grep=x",
+        "git log -Sneedle -p",
+        "git log -S needle --oneline",
+        "git log -Gp",
+        "git log -1 -U5 --stat",
+        "git log -M50% -1",
+        "git show -s",
+        "git rev-list -n 1 HEAD",
+        "git shortlog -sn HEAD",
+        "git diff -pR",
+    )
+
+    def test_the_four_named_lines_are_refused(self):
+        for line in self.REFUSED:
+            with self.subTest(line=line):
+                self.assertFalse(cf.is_readonly_validator(line))
+
+    def test_review_2_clusters_are_refused(self):
+        lines = _review_2_clusters()
+        self.assertEqual(len(lines), 63)
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertFalse(cf.is_readonly_validator(line))
+
+    def test_one_letter_words_still_allowed(self):
+        for line in self.ALLOWED:
+            with self.subTest(line=line):
+                self.assertTrue(cf.is_readonly_validator(line))
+
+
+class TestR17QuotedOrEscapedSeparator(unittest.TestCase):
+    # `/bin/sh` reads a quoted or escaped `;`, `&` or `|` as a plain character of a word.
+    REFUSED = (
+        "sort content/a.md ';' test -o design/a.md",
+        "sort content/a.md \\; test -o design/a.md",
+        'sort content/a.md ";" test -o design/a.md',
+        "sort content/a.md '&&' test -o design/a.md",
+        "sort content/a.md '||' test -o design/a.md",
+        "sort content/a.md '|' test -o design/a.md",
+        "sort content/a.md ';' find -o design/a.md",
+        "sort content/a.md ';' test -o CLAUDE.md",
+        "sort content/a.md ';' test -o .git/hooks/pre-commit",
+        "cat a ';' cat b",
+        "cat a \\| cat b",
+        "cat a \\&\\& cat b",
+        "grep -n 'a|b' content/a.md",
+        'grep -n "a;b" content/a.md',
+    )
+    ALLOWED = (
+        "grep -rn hello content | wc -l",
+        "sort content/a.md ; test -f content/a.md",
+        "git status && git diff --stat",
+        "cat 'content/a b.md'",
+        'grep -n "a b" content/a.md',
+    )
+
+    def test_refused(self):
+        for line in self.REFUSED:
+            with self.subTest(line=line):
+                self.assertFalse(cf.is_readonly_validator(line))
+
+    def test_allowed(self):
+        for line in self.ALLOWED:
+            with self.subTest(line=line):
+                self.assertTrue(cf.is_readonly_validator(line))
+
+    def test_list_form_judged_as_before(self):
+        self.assertTrue(cf.is_readonly_validator(["grep", "-n", "a|b", "content/a.md"]))
+        self.assertTrue(cf.is_readonly_validator(["cat", "a", ";", "cat", "b"]))
+
+
+class TestR18OtherWhiteSpace(unittest.TestCase):
+    # `/bin/sh` splits on space, tab and newline alone: any other white space is part of a word.
+    REFUSED = (
+        "git branch \xa0",
+        "git branch -v \xa0",
+        "git branch \u3000",
+        "uniq content/a.md \xa0",
+        "uniq content/a.md \x0b",
+        "cat content/a.md\xa0content/b.md",
+        "git branch \x85",
+        "git branch \xa0 ",
+        "uniq content/a.md \u2028\xa0",
+        "git symbolic-ref HEAD \xa0",
+        "\x0cgit status",
+        "git status\x1f",
+    )
+    ALLOWED = (
+        "  git status  ",
+        "\tgit status\t",
+        "git status\n",
+        "\ngit diff --stat\n",
+    )
+
+    def test_refused(self):
+        for line in self.REFUSED:
+            with self.subTest(line=ascii(line)):
+                self.assertFalse(cf.is_readonly_validator(line))
+
+    def test_allowed(self):
+        for line in self.ALLOWED:
+            with self.subTest(line=ascii(line)):
+                self.assertTrue(cf.is_readonly_validator(line))
+
+    def test_list_form_judged_as_before(self):
+        self.assertTrue(cf.is_readonly_validator(["cat", "content/a\xa0b.md"]))
+
+
 if __name__ == "__main__":
     unittest.main()
