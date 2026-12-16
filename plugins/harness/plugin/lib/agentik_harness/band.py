@@ -9,9 +9,6 @@ import shutil
 import subprocess
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 
 try:
     import fcntl
@@ -20,12 +17,14 @@ except ImportError:  # pragma: no cover - non-POSIX hosts run without the meter 
 
 from agentik_term import term
 
+from . import agy_banner, drivers
 from .term_io import refuse, term_from_args
 from .yaml_lite import find_git_top, find_ledger_top, is_ignored_workspace_path, load_merged_preferences
 
 __all__ = [
     "COMPACTION_DROP_CEILING",
     "COMPACTION_PREV_FLOOR",
+    "agy_next_dir",
     "bucket_for_model",
     "classify_auggie_band",
     "classify_band",
@@ -35,14 +34,17 @@ __all__ = [
     "extract_launch_id",
     "extract_parent_cid",
     "format_band_markdown",
+    "handover_unattached_minutes",
     "is_interactive_wrapper",
     "modify_meter",
     "normalize_auggie_usage",
     "parse_iso_epoch",
     "patch_meter",
+    "read_agy_next_records",
     "read_agy_usage",
     "read_auggie_usage",
     "read_meter",
+    "resolve_agy_next_move",
     "session_dir",
     "state_dir",
     "transcript_parent_cid",
@@ -127,19 +129,19 @@ def transcript_parent_cid(conversation_id=None, transcript_path=None, env=None):
     return None
 
 
+def _valid_client_pid(val):
+    return type(val) is int and 1 < val < 2 ** 31
+
+
 def extract_agy_pid(payload=None):
     if isinstance(payload, dict):
         for key in ("agyPid", "agy_pid", "clientPid", "client_pid"):
             val = payload.get(key)
             if val is not None:
-                try:
-                    pid = int(val)
-                    if pid > 0:
-                        return pid
-                except (TypeError, ValueError):
-                    pass
+                if _valid_client_pid(val):
+                    return val
     ppid = os.getppid()
-    return ppid if ppid and ppid > 1 else None
+    return ppid if _valid_client_pid(ppid) else None
 
 
 def is_interactive_wrapper(env=None):
@@ -177,6 +179,134 @@ def state_dir(env=None):
         home = env.get("HOME") or os.path.expanduser("~")
         base = os.path.join(os.path.abspath(home), ".local", "state")
     return os.path.join(base, "agentik-harness")
+
+
+def _expand_home(raw_path, env):
+    if raw_path == "~" or raw_path.startswith("~/") or (os.sep != "/" and raw_path.startswith("~" + os.sep)):
+        home = (env.get("HOME") or "").strip()
+        if not home:
+            home = os.path.expanduser("~")
+        if not home or home == "~":
+            return ""
+        tail = raw_path[2:] if len(raw_path) > 1 else ""
+        return os.path.abspath(os.path.join(home, tail)) if tail else os.path.abspath(home)
+    return os.path.abspath(raw_path)
+
+
+def agy_next_dir(env=None):
+    """Resolve `$AGENTIK_AGY_NEXT_DIR` defaulting to `$HOME/.local/state/agentik/agy-next`."""
+    env = os.environ if env is None else env
+    override = (env.get("AGENTIK_AGY_NEXT_DIR") or "").strip()
+    if override:
+        return _expand_home(override, env)
+    home = (env.get("HOME") or "").strip() or os.path.expanduser("~")
+    if not home or home == "~":
+        return ""
+    return os.path.abspath(os.path.join(home, ".local", "state", "agentik", "agy-next"))
+
+
+_AGY_NEXT_MAX_BYTES = 65536
+_AGY_NEXT_MAX_DEPTH = 64
+
+
+def _reject_json_constant(val):
+    raise ValueError("invalid JSON constant %s" % val)
+
+
+def read_agy_next_records(env=None):
+    """Return `(valid_records, invalid_count)` from `$AGENTIK_AGY_NEXT_DIR/*.json` safely."""
+    ndir = agy_next_dir(env)
+    if not ndir or os.path.islink(ndir) or not os.path.isdir(ndir):
+        return [], 0
+    try:
+        names = sorted(os.listdir(ndir))
+    except OSError:
+        return [], 0
+    records = []
+    invalid = 0
+    for name in names:
+        if name.startswith(".") or not name.endswith(".json"):
+            continue
+        fpath = os.path.join(ndir, name)
+        if os.path.islink(fpath) or not os.path.isfile(fpath):
+            invalid += 1
+            continue
+        try:
+            if os.path.getsize(fpath) > _AGY_NEXT_MAX_BYTES:
+                invalid += 1
+                continue
+            with open(fpath, encoding="utf-8") as fh:
+                raw = fh.read(_AGY_NEXT_MAX_BYTES + 1)
+            if len(raw.encode("utf-8")) > _AGY_NEXT_MAX_BYTES:
+                invalid += 1
+                continue
+            loaded = json.loads(raw, parse_constant=_reject_json_constant)
+            drivers._check_doc_depth(loaded, limit=_AGY_NEXT_MAX_DEPTH)
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+            invalid += 1
+            continue
+        rec = agy_banner.load_record(loaded)
+        if rec is None:
+            invalid += 1
+            continue
+        records.append(rec)
+    return records, invalid
+
+
+def resolve_agy_next_move(here=None, env=None):
+    """Evaluate `agy_banner.next_move` across `$AGENTIK_AGY_NEXT_DIR` records and local meters."""
+    records, _invalid = read_agy_next_records(env=env)
+    here_cid = str(here or "").strip()
+    eff_here = here_cid if (here_cid and here_cid != "local" and valid_conversation_id(here_cid)) else None
+    if not records:
+        return agy_banner.next_move([], here=eff_here)
+    sessions = []
+    seen_here_meter = False
+    for rec in records:
+        rcid = rec["conversation_id"]
+        meter = read_meter(rcid, env=env)
+        if isinstance(meter, dict):
+            m_copy = dict(meter)
+            m_copy.setdefault("conversation_id", rcid)
+            sessions.append((m_copy, rec))
+            if eff_here and rcid == eff_here:
+                seen_here_meter = True
+        else:
+            sessions.append(({"conversation_id": rcid}, rec))
+    if eff_here and not seen_here_meter:
+        hmeter = read_meter(eff_here, env=env)
+        if isinstance(hmeter, dict):
+            hm_copy = dict(hmeter)
+            hm_copy.setdefault("conversation_id", eff_here)
+            sessions.append((hm_copy, None))
+    return agy_banner.next_move(sessions, here=eff_here)
+
+
+def handover_unattached_minutes(meter, env=None, now=None):
+    """Return whole minutes `> 15m` when a handed-over successor has 0 attached turns, else None."""
+    if not isinstance(meter, dict):
+        return None
+    succ = str(meter.get("successor_cid") or "").strip()
+    if not succ or not valid_conversation_id(succ):
+        return None
+    state = str(meter.get("handover_state") or "none")
+    if state not in ("completed", "none"):
+        return None
+    if meter.get("successor_attached_at"):
+        return None
+    succ_meter = read_meter(succ, env=env)
+    if isinstance(succ_meter, dict):
+        ut = succ_meter.get("user_turns")
+        if (type(ut) is int and ut > 0) or bool(succ_meter.get("initial_prompt_consumed")):
+            return None
+    created_ep = parse_iso_epoch(meter.get("created_at") or meter.get("handover_created_at"))
+    if created_ep is None:
+        return None
+    now_ep = time.time() if now is None else float(now)
+    age = now_ep - created_ep
+    if age <= 900.0:
+        return None
+    return max(15, int(age // 60))
 
 
 _SAFE_CID_RE = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
@@ -764,292 +894,6 @@ def _augment_home(env):
     return env.get("AUGMENT_HOME") or os.path.join(os.path.abspath(home), ".augment")
 
 
-def _load_auggie_session_auth(env):
-    """Read `(tenantURL, accessToken)` from `$AUGMENT_SESSION_AUTH` or `$AUGMENT_HOME/session.json`."""
-    raw_auth = str(env.get("AUGMENT_SESSION_AUTH") or "").strip()
-    doc = None
-    if raw_auth:
-        if raw_auth.startswith("{"):
-            try:
-                loaded = json.loads(raw_auth)
-                if isinstance(loaded, dict):
-                    doc = loaded
-            except ValueError:
-                doc = None
-        elif os.path.isfile(raw_auth):
-            try:
-                with open(raw_auth, encoding="utf-8") as fh:
-                    loaded = json.load(fh)
-                if isinstance(loaded, dict):
-                    doc = loaded
-            except (OSError, ValueError):
-                doc = None
-    if doc is None:
-        spath = os.path.join(_augment_home(env), "session.json")
-        if os.path.isfile(spath):
-            try:
-                with open(spath, encoding="utf-8") as fh:
-                    loaded = json.load(fh)
-                if isinstance(loaded, dict):
-                    doc = loaded
-            except (OSError, ValueError):
-                doc = None
-    if not isinstance(doc, dict):
-        return None, None
-    tenant = doc.get("tenantURL") or doc.get("tenantUrl") or doc.get("tenant_url")
-    token = doc.get("accessToken") or doc.get("access_token")
-    if isinstance(tenant, str) and tenant.strip() and isinstance(token, str) and token.strip():
-        return tenant.strip().rstrip("/"), token.strip()
-    return None, None
-
-
-def _is_allowed_auggie_url(url):
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme == "https" and bool(parsed.netloc):
-        return True
-    if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost"):
-        return True
-    return False
-
-
-_AUGGIE_BUNDLE_EXTS = (".js", ".mjs", ".cjs")
-_AUGGIE_BUNDLE_READ_CAP = 25 * 1024 * 1024
-_AUGGIE_BUNDLE_RE = re.compile(
-    r"""["']/?((?:get-|billing|credit|usage|subscription|quota|balance|plan|account)[a-z0-9/_-]{2,48})["']"""
-)
-_AUGGIE_BUNDLE_NOISE = frozenset({
-    "get-models", "get-model", "get-version", "get-help", "get-started",
-    "get-item", "get-items", "get-value", "get-values",
-    "get-attribute", "get-attributes", "get-property", "get-properties",
-    "get-element", "get-elements", "get-state", "get-config",
-    "get-option", "get-options", "get-setting", "get-settings",
-    "get-name", "get-type", "get-id", "get-key", "get-keys",
-    "get-data", "get-text", "get-url", "get-path", "get-paths",
-    "get-file", "get-files", "get-dir", "get-line", "get-lines",
-    "get-size", "get-count", "get-index", "get-node", "get-nodes",
-    "get-parent", "get-child", "get-children", "get-style", "get-class",
-    "get-error", "get-errors", "get-message", "get-messages",
-    "get-header", "get-headers", "get-body", "get-user", "get-token",
-    "get-session", "get-sessions", "get-workspace", "get-clipboard",
-    "get-env", "get-now", "get-time", "get-date",
-    "account-id", "account_id", "billing-id", "billing_id",
-    "credit-card", "credit_card", "plan-id", "plan_id",
-    "plan-mode", "plan_mode", "subscription-id", "subscription_id",
-    "usage-count", "usage_count",
-})
-
-
-def _auggie_endpoint_priority(ep):
-    if any(tok in ep for tok in ("credit", "billing", "usage", "balance")):
-        return (0, len(ep), ep)
-    if any(tok in ep for tok in ("quota", "subscription")):
-        return (1, len(ep), ep)
-    if any(tok in ep for tok in ("plan", "account")):
-        return (2, len(ep), ep)
-    return (3, len(ep), ep)
-
-
-def _is_valid_bundle_endpoint(cand):
-    if not cand or cand in _AUGGIE_BUNDLE_NOISE:
-        return False
-    if cand.endswith(("-", "_", "/")) or "//" in cand or "__" in cand:
-        return False
-    if cand.startswith(("get-element", "get-attr", "get-prop", "get-react", "get-dom", "get-css")):
-        return False
-    if not cand.startswith("get-") and "-" not in cand and "/" not in cand and "_" not in cand:
-        return False
-    return True
-
-
-def _discover_auggie_bundle_endpoints(auggie_bin):
-    """Inspect `.js`/`.mjs`/`.cjs` files around `realpath(auggie_bin)` for RPC/API path literals."""
-    if not auggie_bin:
-        return []
-    try:
-        real_bin = os.path.realpath(str(auggie_bin))
-    except OSError:
-        return []
-    if not os.path.isfile(real_bin):
-        return []
-
-    bin_dir = os.path.dirname(real_bin)
-    pkg_root = bin_dir
-    cur = bin_dir
-    for _ in range(3):
-        if os.path.isfile(os.path.join(cur, "package.json")):
-            pkg_root = cur
-            break
-        parent = os.path.dirname(cur)
-        if not parent or parent == cur:
-            break
-        cur = parent
-
-    candidates = []
-    seen_real = set()
-
-    def _add_file(fpath):
-        if not fpath.endswith(_AUGGIE_BUNDLE_EXTS) or not os.path.isfile(fpath):
-            return
-        try:
-            rf = os.path.realpath(fpath)
-        except OSError:
-            return
-        if rf not in seen_real:
-            seen_real.add(rf)
-            candidates.append(rf)
-
-    _add_file(real_bin)
-    try:
-        for fn in sorted(os.listdir(bin_dir)):
-            _add_file(os.path.join(bin_dir, fn))
-    except OSError:
-        pass
-
-    for dirpath, dirnames, filenames in os.walk(pkg_root, followlinks=False):
-        rel = os.path.relpath(dirpath, pkg_root)
-        depth = 0 if rel == "." else len(rel.split(os.sep))
-        dirnames[:] = sorted(d for d in dirnames if d not in ("node_modules", ".git"))
-        if depth >= 2:
-            dirnames[:] = []
-        for fn in sorted(filenames):
-            _add_file(os.path.join(dirpath, fn))
-
-    found = set()
-    bytes_read = 0
-    for fpath in candidates:
-        if bytes_read >= _AUGGIE_BUNDLE_READ_CAP:
-            break
-        remaining = _AUGGIE_BUNDLE_READ_CAP - bytes_read
-        try:
-            with open(fpath, "rb") as fh:
-                raw = fh.read(remaining)
-        except OSError:
-            continue
-        bytes_read += len(raw)
-        text = raw.decode("utf-8", errors="ignore")
-        for m in _AUGGIE_BUNDLE_RE.finditer(text):
-            ep = m.group(1)
-            if _is_valid_bundle_endpoint(ep):
-                found.add(ep)
-
-    if not found:
-        return []
-    ranked = sorted(found, key=_auggie_endpoint_priority)
-    return sorted(ranked[:25])
-
-
-def _do_auggie_http_request(label, method, url, body, headers, timeout):
-    status_code = None
-    key_shape = None
-    parsed = False
-    error_kind = None
-    norm = None
-    raw_body = ""
-    user_tier = None
-    try:
-        req = urllib.request.Request(url, data=body, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status_code = getattr(resp, "status", None) or resp.getcode()
-            raw_bytes = resp.read(262144)
-            raw_body = raw_bytes.decode("utf-8", "replace").strip()
-    except urllib.error.HTTPError as exc:
-        status_code = exc.code
-        error_kind = "http_%d" % exc.code
-    except urllib.error.URLError:
-        error_kind = "network_error"
-    except (OSError, TimeoutError, ValueError):
-        error_kind = "request_error"
-
-    if status_code == 200:
-        doc = None
-        if raw_body:
-            try:
-                loaded = json.loads(raw_body)
-                if isinstance(loaded, dict):
-                    doc = loaded
-                    key_shape = _key_shape(doc)
-                    if _has_portal_url(doc):
-                        key_shape["has_portal_url"] = True
-                    if label == "https:POST /get-models" and "user_tier" in doc:
-                        user_tier = _sanitize_user_tier(doc.get("user_tier"))
-            except ValueError:
-                doc = None
-        if doc is not None:
-            norm = normalize_auggie_usage(doc)
-            if norm and norm.get("used_ratio") is not None:
-                parsed = True
-            else:
-                norm = None
-                error_kind = "unrecognized_schema"
-        else:
-            error_kind = "empty_output" if not raw_body else "invalid_json"
-    elif status_code is not None and error_kind is None:
-        error_kind = "http_%d" % status_code
-
-    attempt = {
-        "cmd": label,
-        "exit_code": status_code,
-        "format": "json",
-        "parsed": parsed,
-        "key_shape": key_shape,
-        "error_kind": error_kind,
-    }
-    if user_tier:
-        attempt["user_tier"] = user_tier
-    return (norm if parsed else None), attempt, status_code
-
-
-def _probe_auggie_https(tenant_url, access_token, extra_endpoints=None):
-    """Probe read-only Auggie HTTPS endpoints in-process without logging URLs, hosts, or tokens."""
-    if not tenant_url or not access_token or not _is_allowed_auggie_url(tenant_url):
-        return None, None, []
-    endpoints = (
-        ("https:POST /get-credit-info", "POST", tenant_url + "/get-credit-info", b"{}"),
-        ("https:POST /get-credits", "POST", tenant_url + "/get-credits", b"{}"),
-        ("https:POST /get-subscription-info", "POST", tenant_url + "/get-subscription-info", b"{}"),
-        ("https:POST /get-models", "POST", tenant_url + "/get-models", b"{}"),
-        ("https:GET /api/subscription", "GET", "https://app.augmentcode.com/api/subscription", None),
-    )
-    builtin_paths = {"get-credit-info", "get-credits", "get-subscription-info", "get-models"}
-    attempts = []
-    headers = {
-        "Authorization": "Bearer %s" % access_token,
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    }
-    for label, method, url, body in endpoints:
-        norm, attempt, _status = _do_auggie_http_request(
-            label, method, url, body, headers, timeout=3
-        )
-        attempts.append(attempt)
-        if norm is not None:
-            return norm, "live", attempts
-
-    candidates = []
-    for ep in extra_endpoints or ():
-        clean_ep = str(ep or "").lstrip("/")
-        if clean_ep and clean_ep not in builtin_paths and _auggie_endpoint_priority(clean_ep)[0] <= 1:
-            candidates.append(clean_ep)
-    candidates = sorted(set(candidates), key=_auggie_endpoint_priority)[:6]
-
-    for ep in candidates:
-        url = tenant_url + "/" + ep
-        norm, attempt, status = _do_auggie_http_request(
-            "https:POST /" + ep, "POST", url, b"{}", headers, timeout=2.5
-        )
-        attempts.append(attempt)
-        if norm is not None:
-            return norm, "live", attempts
-        if status == 405:
-            norm_g, attempt_g, _status_g = _do_auggie_http_request(
-                "https:GET /" + ep, "GET", url, None, headers, timeout=2.5
-            )
-            attempts.append(attempt_g)
-            if norm_g is not None:
-                return norm_g, "live", attempts
-    return None, None, attempts
-
-
 def _probe_auggie_local_files(env, try_parse=True):
     """Inspect `$AUGMENT_HOME` `.json` files: record scrubbed filenames + `key_shape` only."""
     aug_home = _augment_home(env)
@@ -1110,7 +954,7 @@ def _probe_auggie_local_files(env, try_parse=True):
 
 
 def read_auggie_usage(refresh=False, ttl_seconds=180, env=None, now=None):
-    """Probe Auggie credit usage best-effort and cache scrubbed results in `auggie-usage.json`."""
+    """Probe Auggie credit usage via CLI/local files (zero JS/HTTPS scraping) and cache readable ratios."""
     env = os.environ if env is None else env
     now = time.time() if now is None else float(now)
 
@@ -1122,8 +966,10 @@ def read_auggie_usage(refresh=False, ttl_seconds=180, env=None, now=None):
             if age <= ttl_seconds:
                 with open(cache_path, encoding="utf-8") as fh:
                     cached = json.load(fh)
-                if isinstance(cached, dict):
+                if isinstance(cached, dict) and cached.get("used_ratio") is not None:
                     res = dict(cached)
+                    res["available"] = True
+                    res["parsed"] = True
                     res["source"] = "cache"
                     return res
         except (OSError, ValueError):
@@ -1140,40 +986,13 @@ def read_auggie_usage(refresh=False, ttl_seconds=180, env=None, now=None):
     norm, source, attempts = (None, None, [])
     if auggie_bin:
         norm, source, attempts = _probe_auggie_cli(auggie_bin, env)
-    if norm is None:
-        bundle_endpoints = _discover_auggie_bundle_endpoints(auggie_bin) if auggie_bin else []
-        if bundle_endpoints:
-            attempts.append({
-                "cmd": "bundle:endpoints",
-                "exit_code": None,
-                "format": "js",
-                "parsed": False,
-                "key_shape": {"endpoints": bundle_endpoints[:25]},
-                "error_kind": None,
-            })
-        tenant_url, access_token = _load_auggie_session_auth(env)
-        if tenant_url and access_token:
-            hnorm, hsrc, hattempts = _probe_auggie_https(
-                tenant_url, access_token, extra_endpoints=bundle_endpoints
-            )
-            attempts.extend(hattempts)
-            if hnorm is not None:
-                norm, source = hnorm, hsrc
     lnorm, lsrc, lattempts = _probe_auggie_local_files(env, try_parse=(norm is None))
     attempts.extend(lattempts)
     if norm is None and lnorm is not None:
         norm, source = lnorm, lsrc
 
-    user_tier = None
-    for att in attempts:
-        if att.get("user_tier"):
-            user_tier = att["user_tier"]
-            break
-
-    available = bool(auggie_bin or any(
-        a["cmd"].startswith(("local:", "https:", "bundle:")) for a in attempts
-    ))
     parsed = bool(norm is not None and norm.get("used_ratio") is not None)
+    available = parsed
     if source is None:
         source = "unavailable"
     result = {
@@ -1185,7 +1004,7 @@ def read_auggie_usage(refresh=False, ttl_seconds=180, env=None, now=None):
         "credits_remaining": norm["credits_remaining"] if norm else None,
         "used_ratio": norm["used_ratio"] if norm else None,
         "reset_at": norm["reset_at"] if norm else None,
-        "user_tier": user_tier,
+        "user_tier": None,
         "probe_attempts": attempts,
         "updated_at_epoch": round(now, 3),
     }
@@ -1546,8 +1365,8 @@ def update_meter(conversation_id, transcript_path=None, workspace=None, model_na
         doc["last_notified_band"] = prev.get("last_notified_band", "steady")
         doc["band"] = fields["band"] or prev.get("band", "steady")
         doc.setdefault("started_at_epoch", now_ep)
-        if agy_pid is not None:
-            doc["agy_pid"] = int(agy_pid)
+        if _valid_client_pid(agy_pid):
+            doc["agy_pid"] = agy_pid
         if launch_id:
             doc["launch_id"] = str(launch_id)
         if parent_cid and valid_conversation_id(parent_cid):
@@ -1633,7 +1452,8 @@ def _count_open_gates(env=None):
 
 
 def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcript_path=None,
-                          env=None, model=None, agy_pid=None, launch_id=None, parent_cid=None, host=None):
+                          env=None, model=None, agy_pid=None, launch_id=None, parent_cid=None,
+                          host=None, driver=None):
     env = os.environ if env is None else env
     try:
         raw_cwd = os.getcwd()
@@ -1644,11 +1464,11 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
     clean_ws = "" if (not raw_ws or is_ignored_workspace_path(raw_ws, env)) else os.path.abspath(raw_ws)
     prefs, _layers = load_merged_preferences(cwd=pref_cwd, env=env)
     ttl = int((prefs.get("pacing") or {}).get("cache_ttl_seconds", 180))
-    explicit_host = (host or "").strip().lower()
+    explicit_host = (driver or host or "").strip().lower()
     if explicit_host == "auto":
         explicit_host = ""
     cfg_host = str(((prefs.get("defaults") or {}).get("host") or "")).strip().lower()
-    env_host = str(env.get("AGENTIK_HOST") or "").strip().lower()
+    env_host = str(env.get("AGENTIK_DRIVER") or env.get("AGENTIK_HOST") or "").strip().lower()
     active_host = explicit_host or env_host or ("" if cfg_host == "auto" else cfg_host)
     if not active_host and (env.get("AUGGIE_SESSION_ID") or env.get("AUGMENT_SESSION_ID")):
         active_host = "auggie"
@@ -1678,6 +1498,7 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
             })
         else:
             band_info["bucket"] = "auggie"
+            band_info["source_available"] = False
     if transcript_path or (conversation_id and meter is None):
         meter, _ = update_meter(
             conversation_id=conversation_id,
@@ -1694,8 +1515,8 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
         )
     elif conversation_id and valid_conversation_id(conversation_id) and conversation_id != "local" and meter is not None:
         live_patch = {}
-        if agy_pid is not None and meter.get("agy_pid") != int(agy_pid):
-            live_patch["agy_pid"] = int(agy_pid)
+        if _valid_client_pid(agy_pid) and meter.get("agy_pid") != agy_pid:
+            live_patch["agy_pid"] = agy_pid
         if launch_id and meter.get("launch_id") != str(launch_id):
             live_patch["launch_id"] = str(launch_id)
         if eff_parent and valid_conversation_id(eff_parent) and meter.get("parent_cid") != str(eff_parent):
@@ -1718,6 +1539,7 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
     return {
         "schema": "agentik.harness.band/1",
         "ok": True,
+        "available": bool(band_info.get("source_available")),
         "host": active_host or "auto",
         "usage_source": source,
         "band": band_info,
@@ -1789,22 +1611,63 @@ def format_band_markdown(snap):
 
 def cmd_band(args, out, err):
     env = getattr(args, "_env", None)
-    t = term_from_args(args, out=out, err=err, env=env)
-    if getattr(args, "plain", False) and getattr(args, "json", False):
-        return refuse(t, "band", "--json and --plain name two surfaces: give one")
+    env_map = os.environ if env is None else env
+    t = term_from_args(args, out=out, err=err, env=env_map)
+    verb_name = getattr(args, "verb", None) or "band"
+    as_json = bool(getattr(args, "json", False))
+    if getattr(args, "plain", False) and as_json:
+        return refuse(t, verb_name, "--json and --plain name two surfaces: give one")
+
+    raw_drv = env_map.get("AGENTIK_DRIVER")
+    if raw_drv is not None and raw_drv != "" and raw_drv not in drivers.DRIVERS:
+        if as_json:
+            t.json({"schema": "agentik.harness.band/1", "ok": False, "error": "AGENTIK_DRIVER: not a known driver"})
+            return 2
+        return refuse(t, verb_name, "AGENTIK_DRIVER: not a known driver")
+
+    raw_role = env_map.get("AGENTIK_ROLE")
+    if raw_role is not None and raw_role != "" and raw_role not in drivers.ROLES:
+        if as_json:
+            t.json({"schema": "agentik.harness.band/1", "ok": False, "error": "AGENTIK_ROLE: not a known role"})
+            return 2
+        return refuse(t, verb_name, "AGENTIK_ROLE: not a known role")
+
+    explicit_host = getattr(args, "driver", None) or getattr(args, "host", None)
     snap = collect_band_snapshot(
         cwd=args.repo,
         refresh=args.refresh,
         model=getattr(args, "model", None),
-        host=getattr(args, "host", None),
-        env=env,
+        host=explicit_host,
+        env=env_map,
     )
-    if args.json:
+    aug = snap.get("auggie_usage") or {}
+    auggie_unread = (snap.get("host") == "auggie" and aug.get("used_ratio") is None)
+    rc = 0
+    unattended_auggie = False
+    remedies = [
+        "auggie account status",
+        "agentik harness quota --driver claude",
+    ]
+    if auggie_unread:
+        snap["available"] = False
+        role = raw_role if raw_role in drivers.ROLES else None
+        unattended_auggie = (
+            role in ("worker", "service")
+            or (role is None and str(env_map.get("AGENTIK_SESSION_MODE") or "").strip().lower() == "unattended")
+        )
+        if unattended_auggie:
+            rc = 1
+            snap["ok"] = False
+            snap["remedies"] = list(remedies)
+        else:
+            rc = 3
+
+    if as_json:
         t.json(snap)
-        return 0
+        return rc
+
     b = snap["band"]
     c = snap["context"]
-    aug = snap.get("auggie_usage") or {}
     grade_map = {"steady": "healthy", "paced": "degraded", "conserve": "degraded", "reserve": "unhealthy"}
     grade = grade_map.get(b["band"], "unknown")
     ctx_k = int(round(c.get("estimated_tokens", 0) / 1000.0))
@@ -1820,18 +1683,35 @@ def cmd_band(args, out, err):
         {"state": "ok", "label": "gate", "finding": "%d open" % snap.get("open_gates", 0)},
         {"state": "ok", "label": "decisions", "finding": "%d open" % snap.get("open_questions", 0)},
     ]
+    tail = []
     if snap.get("host") == "auggie" or aug.get("available"):
         if aug.get("used_ratio") is not None:
             rows.append({"state": "ok", "label": "auggie", "finding": "%d%%" % int(round(aug["used_ratio"] * 100))})
+        elif unattended_auggie:
+            grade = "unhealthy"
+            rows.append({
+                "state": "fail",
+                "label": "auggie",
+                "finding": "credit usage unreadable (available: false); failing closed for unattended run",
+            })
+            tail.extend([
+                "",
+                "Next commands:",
+                "  Inspect Augment account status interactively or query another driver:",
+                "    %s" % remedies[0],
+                "    %s" % remedies[1],
+            ])
         else:
-            rows.append({"state": "unknown", "label": "auggie", "finding": "usage unread"})
+            grade = "unknown"
+            rows.append({"state": "unknown", "label": "auggie", "finding": "usage unread (available: false)"})
     if b.get("action") and b["action"] != "continue":
         rows.append({"state": "warn", "label": "pacing", "finding": b["action"]})
     t.reading(
-        header="agentik harness band",
+        header="agentik harness %s" % verb_name,
         grade=grade,
         say=format_band_markdown(snap),
         rows=rows,
+        tail=tail,
         all_rows=True,
     )
-    return 0
+    return rc

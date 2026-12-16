@@ -8,6 +8,7 @@ import sys
 from agentik_term import term
 
 from . import VERSION
+from .band import agy_next_dir, read_agy_next_records
 from .sync import default_agy_plugin_dir
 from .term_io import refuse, term_from_args
 from .vocabulary import discover_vocabulary, load_vocabulary_spec
@@ -18,6 +19,31 @@ __all__ = ["cmd_doctor", "harness_checks", "run_doctor"]
 
 def _check(name, status, detail, remedy=None):
     return {"name": name, "status": status, "detail": detail, "remedy": remedy}
+
+
+def _agy_next_check(env=None):
+    ndir = agy_next_dir(env)
+    if not ndir or not os.path.lexists(ndir):
+        return _check(
+            "agy-next",
+            "note",
+            "no Studio Next Move state directory at %s" % (ndir or "~/.local/state/agentik/agy-next"),
+        )
+    if os.path.islink(ndir) or not os.path.isdir(ndir):
+        return _check("agy-next", "fail", "%s is not a directory" % ndir)
+    records, invalid = read_agy_next_records(env=env)
+    blocked = sum(1 for r in records if r.get("state") == "blocked")
+    if invalid > 0:
+        return _check(
+            "agy-next",
+            "warn",
+            "%s (%d valid, %d invalid record(s), %d blocked)" % (ndir, len(records), invalid, blocked),
+        )
+    return _check(
+        "agy-next",
+        "ok",
+        "%s (%d record(s), %d blocked)" % (ndir, len(records), blocked),
+    )
 
 
 def harness_checks(cwd=None, env=None, include_python=True):
@@ -74,6 +100,7 @@ def harness_checks(cwd=None, env=None, include_python=True):
     else:
         checks.append(_check("vocabulary", "note", "no .agentik/vocabulary.yaml in current directory"))
 
+    checks.append(_agy_next_check(env))
     return checks
 
 
@@ -167,7 +194,10 @@ def run_doctor(cwd=None, env=None):
     else:
         checks.append(_check("vocabulary", "note", "no .agentik/vocabulary.yaml in current directory"))
 
-    # 6. Sibling CLIs (optional)
+    # 6. Studio Next Move state (`$AGENTIK_AGY_NEXT_DIR` / `~/.local/state/agentik/agy-next`)
+    checks.append(_agy_next_check(env))
+
+    # 7. Sibling CLIs (optional)
     dec_bin = shutil.which("agentik-decisions", path=env.get("PATH"))
     checks.append(
         _check(

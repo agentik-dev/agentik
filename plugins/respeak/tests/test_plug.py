@@ -38,7 +38,7 @@ SETTING_KEYS = {"key", "value", "default", "type", "choices", "summary", "source
 CHANGE_KEYS = {"kind", "command", "path", "block", "note"}
 WARNING_KEYS = {"key", "reason", "value", "path", "line"}
 LAYER_KEYS = {"name", "path", "present", "travels"}
-MARKET_REMEDY = "claude plugin marketplace add agentik-dev/agentik-commons"
+MARKET_REMEDY = "claude plugin marketplace add agentik-dev/agentik"
 
 STUB = """#!/bin/sh
 case "$*" in
@@ -48,7 +48,7 @@ case "$*" in
   *) exit 1 ;;
 esac
 """
-KNOWN_MARKET = '[{"name":"agentik","source":"github","repo":"agentik-dev/agentik-commons"}]'
+KNOWN_MARKET = '[{"name":"agentik","source":"github","repo":"agentik-dev/agentik"}]'
 KNOWN_PLUGINS = '[{"id":"respeak@agentik","version":"0.6.0","scope":"user"}]'
 # A fork's install of this very folder, from the made-up marketplace acme-tools.
 FORK_PLUGINS = ('[{"id":"respeak@acme-tools","version":"0.12.6-acme.1","scope":"user","installPath":"%s"}]'

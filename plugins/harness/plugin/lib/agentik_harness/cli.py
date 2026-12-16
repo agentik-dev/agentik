@@ -12,7 +12,7 @@ from agentik_term import term
 
 from . import VERSION
 from .band import cmd_band
-from .conversations_client import cmd_respawn, cmd_spawn
+from .conversations_client import cmd_handover, cmd_respawn, cmd_spawn
 from .decisions_bridge import cmd_ask, cmd_render
 from .exec_run import cmd_exec
 from .hooks import cmd_hook
@@ -44,6 +44,7 @@ HARNESS_ONLY_SUMMARIES = {
     "ask": "emit open owner questions as Antigravity ask_question or Claude JSON",
     "spawn": "start a new Antigravity conversation via ConversationService",
     "respawn": "start a successor conversation from a sitting charter or an out-of-tree handover",
+    "handover": "clear an abandoned conversation handover pointer",
     "statusline": "render the unified single-line Agentik TUI status bar for Antigravity, Claude Code, and Auggie",
     "hook": "handle Antigravity and Auggie lifecycle hooks",
     "run-bounded": "run a noisy command, spill full output under XDG state, print at most 4 KB",
@@ -182,6 +183,7 @@ HARNESS_ONLY_VERBS = {
     "ask": cmd_ask,
     "spawn": cmd_spawn,
     "respawn": cmd_respawn,
+    "handover": cmd_handover,
     "statusline": cmd_statusline,
     "hook": cmd_hook,
     "run-bounded": cmd_run_bounded,
@@ -199,6 +201,27 @@ for _v in SUITE_VERB_SUMMARIES:
         VERBS[_v] = _suite_verb(_v)
 
 
+class _DriverFlagAction(argparse.Action):
+    """Store both `driver` and `host` attributes so `--driver` and deprecated `--host` alias cleanly."""
+
+    def __call__(self, _parser, namespace, values, _option_string=None):
+        setattr(namespace, "driver", values)
+        setattr(namespace, "host", values)
+
+
+def _add_driver_flag(subparser, choices, default, help_text=None):
+    subparser.add_argument(
+        "--driver",
+        "--host",
+        dest="host",
+        action=_DriverFlagAction,
+        choices=choices,
+        default=default,
+        help=help_text,
+    )
+    subparser.set_defaults(driver=default, host=default)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="agentik harness",
@@ -208,7 +231,7 @@ def build_parser():
     subs = parser.add_subparsers(dest="verb", metavar="<verb>")
 
     p_sync = subs.add_parser("sync", help=HARNESS_ONLY_SUMMARIES["sync"])
-    p_sync.add_argument("--host", choices=("agy", "claude", "auggie", "all"), default="all")
+    _add_driver_flag(p_sync, choices=("agy", "claude", "auggie", "all"), default="all")
     p_sync.add_argument("--plugin-dir", default=None, help="override Antigravity plugin destination")
     p_sync.add_argument("--dry-run", action="store_true")
     p_sync.add_argument("--check", action="store_true",
@@ -222,7 +245,7 @@ def build_parser():
         p_band = subs.add_parser(band_verb, help=HARNESS_ONLY_SUMMARIES[band_verb])
         p_band.add_argument("--repo", default=None)
         p_band.add_argument("--model", default=None)
-        p_band.add_argument("--host", choices=("auto", "agy", "claude", "auggie"), default=None)
+        _add_driver_flag(p_band, choices=("auto", "agy", "claude", "auggie"), default=None)
         p_band.add_argument("--refresh", action="store_true")
         p_band.add_argument("--json", action="store_true")
 
@@ -294,12 +317,21 @@ def build_parser():
     p_respawn.add_argument("--dry-run", action="store_true")
     p_respawn.add_argument("--json", action="store_true")
 
+    p_ho = subs.add_parser(
+        "handover",
+        help=HARNESS_ONLY_SUMMARIES["handover"],
+        description="Explicit Draft 155 cleanup verb for an abandoned conversation handover pointer.",
+    )
+    p_ho.add_argument("action", choices=("clear",), help="handover pointer action")
+    p_ho.add_argument("conversation_id", metavar="CID", help="conversation id whose pointer to clear")
+    p_ho.add_argument("--json", action="store_true")
+
     p_sline = subs.add_parser("statusline", help=HARNESS_ONLY_SUMMARIES["statusline"])
-    p_sline.add_argument("--host", choices=("auto", "agy", "claude", "auggie"), default="auto")
+    _add_driver_flag(p_sline, choices=("auto", "agy", "claude", "auggie"), default="auto")
     p_sline.add_argument("--no-color", action="store_true")
 
     p_hook = subs.add_parser("hook", help=HARNESS_ONLY_SUMMARIES["hook"])
-    p_hook.add_argument("--host", choices=("auto", "agy", "auggie"), default="auto")
+    _add_driver_flag(p_hook, choices=("auto", "agy", "auggie"), default="auto")
     p_hook.add_argument(
         "event",
         choices=(
@@ -344,9 +376,11 @@ def build_parser():
             "delegates to `agentik-session run` or `claude`; on Auggie, runs `auggie`."
         ),
     )
-    p_sess.add_argument(
-        "--host", choices=("auto", "agy", "claude", "auggie"), default=None,
-        help="target host (default: $AGENTIK_HOST, then defaults.host in config, else auto)",
+    _add_driver_flag(
+        p_sess,
+        choices=("auto", "agy", "claude", "auggie"),
+        default=None,
+        help_text="target driver (default: $AGENTIK_DRIVER, $AGENTIK_HOST, defaults.host in config, else auto)",
     )
     p_sess.add_argument(
         "--profile", default=None, metavar="NAME",
@@ -393,9 +427,11 @@ def build_parser():
             "stamping `<state_root>/runs/<run_id>.json` for `agentik observer`."
         ),
     )
-    p_exec.add_argument(
-        "--host", choices=("auto", "claude", "agy", "auggie"), default=None,
-        help="target host for subscription lane (default: $AGENTIK_HOST > defaults.host > auto)",
+    _add_driver_flag(
+        p_exec,
+        choices=("auto", "claude", "agy", "auggie"),
+        default=None,
+        help_text="target driver for subscription lane (default: $AGENTIK_DRIVER > $AGENTIK_HOST > defaults.host > auto)",
     )
     p_exec.add_argument(
         "--lane", choices=("subscription", "api", "local"), default=None,
@@ -440,7 +476,7 @@ def _insert_passthrough_separator(argv):
     """
     sess_own = (
         {"--auto-rotate", "--headless", "--exec", "--harness-help", "--park", "-h", "--help"},
-        {"--host", "--quiet-seconds", "--max-rotations", "--agy", "--profile", "-m", "--model", "-i", "--prompt"},
+        {"--driver", "--host", "--quiet-seconds", "--max-rotations", "--agy", "--profile", "-m", "--model", "-i", "--prompt"},
     )
     own = {
         "session": sess_own,
