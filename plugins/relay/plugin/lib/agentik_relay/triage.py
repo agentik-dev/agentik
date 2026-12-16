@@ -53,6 +53,7 @@ _PLACEHOLDER_EXACT = frozenset({
 _PLACEHOLDER_PREFIXES = (
     "todo:", "tbd:", "fixme:", "placeholder:", "manual:", "n/a:", "none:",
 )
+_TRIVIAL_COMMANDS = frozenset({"true", "false", ":"})
 _SHELL_META_RE = re.compile(r"[;&|`$><\n\r\x00]")
 
 # Deterministic spec/requirement identifier matcher (R2):
@@ -60,9 +61,9 @@ _SHELL_META_RE = re.compile(r"[;&|`$><\n\r\x00]")
 #   @spec-N.K        (e.g. @spec-14.3)
 #   R<n>.<k>         (e.g. R1.2)
 SPEC_ID_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9_-])[A-Za-z][A-Za-z0-9_.-]*:R\d+\.\d+\b"
-    r"|(?<![A-Za-z0-9_-])@spec-\d+\.\d+\b"
-    r"|(?<![A-Za-z0-9_])R\d+\.\d+\b)"
+    r"(?:(?<![A-Za-z0-9_-])[A-Za-z][A-Za-z0-9_.-]*:R[0-9]+\.[0-9]+\b"
+    r"|(?<![A-Za-z0-9_-])@spec-[0-9]+\.[0-9]+\b"
+    r"|(?<![A-Za-z0-9_])R[0-9]+\.[0-9]+\b)"
 )
 
 _CRITERION_KEYS = (
@@ -70,8 +71,9 @@ _CRITERION_KEYS = (
 )
 _CRITERION_LIST_KEYS = ("criteria", "criterion_refs", "spec_refs")
 _TEXT_SCAN_KEYS = (
-    "title", "summary", "description", "detail", "details", "body", "message",
-    "reason", "evidence", "notes", "reproducer", "tags", "labels",
+    "finding", "text", "title", "summary", "description", "detail", "details",
+    "body", "message", "reason", "evidence", "notes", "origin", "area", "section",
+    "owed", "reproducer", "reproducer_cmd", "test_selector", "tags", "labels",
 ) + _CRITERION_KEYS + _CRITERION_LIST_KEYS
 
 _JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[\[\]{}]')
@@ -133,12 +135,36 @@ class Round2Decision:
     reconciled: bool = False
 
 
-def _has_control_chars(text: str) -> bool:
+def _has_control_chars(text: str, *, allow_newlines: bool = False) -> bool:
     for ch in text:
+        if allow_newlines and ch in ("\n", "\t"):
+            continue
         code = ord(ch)
-        if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F or code in (0x2028, 0x2029):
+        if (
+            code < 0x20
+            or code == 0x7F
+            or 0x80 <= code <= 0x9F
+            or 0xD800 <= code <= 0xDFFF
+            or code in (0x2028, 0x2029)
+        ):
             return True
     return False
+
+
+def _check_decoded_json_strings(root: Any) -> None:
+    stack: List[Any] = [root]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if _has_control_chars(cur, allow_newlines=True):
+                raise TriageError("triage JSON string contains control or surrogate character")
+        elif isinstance(cur, dict):
+            for key, val in cur.items():
+                if not isinstance(key, str) or _has_control_chars(key):
+                    raise TriageError("triage JSON key contains control or surrogate character")
+                stack.append(val)
+        elif isinstance(cur, list):
+            stack.extend(cur)
 
 
 def _require_non_neg_int(value: Any, name: str) -> int:
@@ -221,7 +247,18 @@ def _loads_strict_object(raw_text: str) -> Dict[str, Any]:
         raise TriageError("invalid triage JSON: %s" % exc) from exc
     if not isinstance(obj, dict):
         raise TriageError("triage JSON must be an object")
+    _check_decoded_json_strings(obj)
     return obj
+
+
+def _extract_raw_path(finding: Mapping[str, Any]) -> Any:
+    for key in ("path", "file_path", "source_path"):
+        if key in finding and finding[key] is not None:
+            return finding[key]
+    for key in ("path", "file_path", "source_path"):
+        if key in finding:
+            return finding[key]
+    return None
 
 
 def normalize_repo_path(path: Any) -> str:
@@ -255,6 +292,8 @@ def s3_milestone_cap(baseline_planned: int) -> int:
 
 def baseline_planned_count(tasks: Iterable[Mapping[str, Any]]) -> int:
     """Count baseline planned milestone tasks, excluding admitted findings from the denominator."""
+    if isinstance(tasks, (str, bytes, Mapping)) or not isinstance(tasks, Iterable):
+        raise TriageError("tasks must be an iterable of task mappings")
     count = 0
     for task in tasks:
         if not isinstance(task, Mapping):
@@ -279,6 +318,8 @@ def s4_applies_to_task(
     """Return True iff an S4 finding is unexpired at `now` and targets an identical normalized path."""
     if not isinstance(finding, Mapping):
         raise TriageError("finding must be a mapping")
+    if isinstance(modified_paths, (str, bytes, Mapping)) or not isinstance(modified_paths, Iterable):
+        raise TriageError("modified_paths must be an iterable of repo-relative path strings")
     now_ts = _require_non_neg_int(now, "now")
     if _validate_level(finding.get("level")) != "S4":
         return False
@@ -291,7 +332,7 @@ def s4_applies_to_task(
         expires_at = _require_non_neg_int(expires_at, "expires_at")
     if now_ts >= expires_at:
         return False
-    raw_path = finding.get("path") if "path" in finding else finding.get("file_path")
+    raw_path = _extract_raw_path(finding)
     target = normalize_repo_path(raw_path)
     for modified in modified_paths:
         if normalize_repo_path(modified) == target:
@@ -366,6 +407,14 @@ def check_downgrade(finding: Mapping[str, Any], target_level: str) -> str:
     return level
 
 
+def _is_trivial_executable(token: str) -> bool:
+    low = token.strip().lower()
+    if not low or low in _TRIVIAL_COMMANDS:
+        return True
+    base = posixpath.basename(low.replace("\\", "/"))
+    return base in ("true", "false")
+
+
 def _validate_reproducer_value(reproducer: Any) -> Any:
     if isinstance(reproducer, str):
         cleaned = reproducer.strip()
@@ -376,6 +425,21 @@ def _validate_reproducer_value(reproducer: Any) -> Any:
             cleaned.lower().startswith(prefix) for prefix in _PLACEHOLDER_PREFIXES
         ):
             raise TriageError("placeholder S1/S2 reproducer refused: %r" % (reproducer,))
+        try:
+            tokens = shlex.split(cleaned)
+        except ValueError as exc:
+            raise TriageError("unparseable S1/S2 reproducer command: %s" % exc) from exc
+        if not tokens or not tokens[0].strip():
+            raise TriageError("S1/S2 reproducer must be a non-empty command or selector")
+        first_lower = tokens[0].strip().lower().rstrip(".:")
+        if len(tokens) == 1 and (
+            not first_lower
+            or first_lower in _PLACEHOLDER_EXACT
+            or any(tokens[0].strip().lower().startswith(p) for p in _PLACEHOLDER_PREFIXES)
+        ):
+            raise TriageError("placeholder S1/S2 reproducer refused: %r" % (reproducer,))
+        if _is_trivial_executable(tokens[0]):
+            raise TriageError("trivial S1/S2 reproducer refused: %r" % (reproducer,))
         return cleaned
     if isinstance(reproducer, (list, tuple)):
         if not reproducer or not all(isinstance(arg, str) for arg in reproducer):
@@ -386,7 +450,7 @@ def _validate_reproducer_value(reproducer: Any) -> Any:
         first_lower = argv[0].strip().lower().rstrip(".:")
         if len(argv) == 1 and first_lower in _PLACEHOLDER_EXACT:
             raise TriageError("placeholder S1/S2 reproducer refused: %r" % (reproducer,))
-        if argv[0].strip().lower() in ("true", "/bin/true", "/usr/bin/true", "false", "/bin/false", "/usr/bin/false", ":"):
+        if _is_trivial_executable(argv[0]):
             raise TriageError("trivial S1/S2 reproducer refused: %r" % (reproducer,))
         return argv
     raise TriageError("S1/S2 reproducer is required and must be a command string or argv list")
@@ -417,7 +481,7 @@ def _invoke_runner(
         raw_rc = runner(reproducer, worktree) if takes_two else runner(reproducer)
     except TriageError:
         raise
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
         raise TriageError("S1/S2 reproducer failed to execute: %s" % exc) from exc
     if hasattr(raw_rc, "returncode"):
         raw_rc = raw_rc.returncode
@@ -448,7 +512,7 @@ def _run_reproducer_in_worktree(reproducer: Any, worktree: str) -> int:
             capture_output=True,
             timeout=ONE_SHOT_TIMEOUT_SEC,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
         raise TriageError("S1/S2 reproducer execution failed: %s" % exc) from exc
     return proc.returncode
 
@@ -505,7 +569,7 @@ def validate_finding(
                 raise TriageError("S3 milestone cap reached (%d/%d)" % (used, cap))
 
     elif level == "S4":
-        raw_path = finding.get("path") if "path" in finding else finding.get("file_path")
+        raw_path = _extract_raw_path(finding)
         norm_path = normalize_repo_path(raw_path)
         out["path"] = norm_path
         out["expiry_seconds"] = S4_EXPIRY_SECONDS
@@ -583,15 +647,23 @@ def parse_triage_response(
         if opt_str in obj and obj[opt_str] is not None:
             if not isinstance(obj[opt_str], str):
                 raise TriageError("%s must be a string or null" % opt_str)
+    if "criterion" in obj and obj["criterion"] is not None and _has_control_chars(obj["criterion"]):
+        raise TriageError("criterion contains control or surrogate character")
+    norm_opt_path: Optional[str] = None
+    if "path" in obj and obj["path"] is not None:
+        norm_opt_path = normalize_repo_path(obj["path"])
     for opt_bool in ("spec_bound", "failed_check", "failed_holdout"):
         if opt_bool in obj and not isinstance(obj[opt_bool], bool):
             raise TriageError("%s must be a boolean" % opt_bool)
     if "reproducer" in obj and obj["reproducer"] is not None:
         rep = obj["reproducer"]
         if isinstance(rep, list):
-            if not all(isinstance(x, str) for x in rep):
-                raise TriageError("reproducer list elements must be strings")
-        elif not isinstance(rep, str):
+            if not all(isinstance(x, str) and not _has_control_chars(x) for x in rep):
+                raise TriageError("reproducer list elements must be printable strings")
+        elif isinstance(rep, str):
+            if _has_control_chars(rep):
+                raise TriageError("reproducer contains control or surrogate character")
+        else:
             raise TriageError("reproducer must be a string, list of strings, or null")
 
     spec_bound = is_spec_bound(obj)
@@ -606,6 +678,8 @@ def parse_triage_response(
     out["level"] = level
     out["summary"] = summary
     out["spec_bound"] = spec_bound
+    if norm_opt_path is not None:
+        out["path"] = norm_opt_path
     return out
 
 
@@ -629,6 +703,12 @@ def _validate_spec_proposal_obj(obj: Mapping[str, Any]) -> Dict[str, Any]:
     for opt_str in ("proposal_id", "contradiction"):
         if opt_str in obj and obj[opt_str] is not None and not isinstance(obj[opt_str], str):
             raise TriageError("%s must be a string or null" % opt_str)
+    if (
+        "proposal_id" in obj
+        and obj["proposal_id"] is not None
+        and _has_control_chars(obj["proposal_id"])
+    ):
+        raise TriageError("proposal_id contains control or surrogate character")
     out = dict(obj)
     out["summary"] = summary
     return out

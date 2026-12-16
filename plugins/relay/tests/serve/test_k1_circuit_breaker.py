@@ -70,6 +70,9 @@ class ReproducerEnforcement(unittest.TestCase):  # R1 S1/S2
             "n/a", "N/A", "na", "none", "null", "TBD", "TODO", "todo: add test",
             "placeholder", "manual", "manual inspection", "code review",
             "-", "--", "...", "?", "true", "/bin/true", "false", "/bin/false",
+            "false todo", "/bin/false placeholder", "/usr/bin/false x", "./false",
+            "true anything", ": noop", '""', "''", '"TODO"', '"true"',
+            'pytest "unterminated',
         )
         for level in ("S1", "S2"):
             for cmd in placeholders:
@@ -184,6 +187,10 @@ class S3MilestoneCap(unittest.TestCase):  # R1 S3
         planned = TR.baseline_planned_count(tasks)
         self.assertEqual(planned, 4)
         self.assertEqual(TR.s3_milestone_cap(planned), 1)
+        for bad_tasks in (None, "t1", b"t1", {"key": "t1"}, 42):
+            with self.subTest(bad_tasks=bad_tasks), self.assertRaises(TR.TriageError) as ctx:
+                TR.baseline_planned_count(bad_tasks)
+            self.assertEqual(ctx.exception.exit_code, 2)
 
     def test_validate_finding_enforces_s3_cap(self):
         ok = TR.validate_finding(
@@ -246,12 +253,27 @@ class S4PathAndExpiry(unittest.TestCase):  # R1 S4
         with self.assertRaises(TR.TriageError) as ctx:
             TR.validate_finding({"level": "S4", "summary": "nit without path"})
         self.assertEqual(ctx.exception.exit_code, 2)
-        with self.assertRaises(TR.TriageError) as ctx:
-            TR.validate_finding({
-                "level": "S4", "summary": "too long", "path": "a.py",
-                "created_at": 1000, "expires_at": 1000 + 2592001,
-            })
-        self.assertEqual(ctx.exception.exit_code, 2)
+        for bad_exp in (999, 1000, 1000 + 2592001):
+            with self.subTest(bad_exp=bad_exp), self.assertRaises(TR.TriageError) as ctx:
+                TR.validate_finding({
+                    "level": "S4", "summary": "bad window", "path": "a.py",
+                    "created_at": 1000, "expires_at": bad_exp,
+                })
+            self.assertEqual(ctx.exception.exit_code, 2)
+        # state_db.findings uses source_path; bare str/None modified_paths refused.
+        s4_db = TR.validate_finding({
+            "level": "S4", "finding": "nit", "source_path": "./pkg//a.py", "created_at": 100,
+        })
+        self.assertEqual(s4_db["path"], "pkg/a.py")
+        self.assertTrue(TR.s4_applies_to_task(
+            {"level": "S4", "finding": "nit", "source_path": "pkg/a.py", "created_at": 100},
+            ["./pkg/a.py"],
+            now=200,
+        ))
+        for bad_mods in ("pkg/a.py", b"pkg/a.py", None, {"pkg/a.py": 1}, 123):
+            with self.subTest(bad_mods=bad_mods), self.assertRaises(TR.TriageError) as ctx:
+                TR.s4_applies_to_task(s4_db, bad_mods, now=200)
+            self.assertEqual(ctx.exception.exit_code, 2)
 
 
 class SpecBoundNonDowngrade(unittest.TestCase):  # R2
@@ -268,6 +290,10 @@ class SpecBoundNonDowngrade(unittest.TestCase):  # R2
             {"description": "Fails @spec-14.3 invariant"},
             {"notes": "Does not satisfy (R1.2) idempotency"},
             {"summary": "Violates R2.10"},
+            {"finding": "Violates agentik-zero-token-serve:R2.2"},
+            {"finding": "regression", "origin": "@spec-4.1"},
+            {"summary": "red", "test_selector": "features/@spec-4.1"},
+            {"summary": "red", "reproducer_cmd": "pytest -k R1.2"},
         ]
         for f in positives:
             with self.subTest(f=f):
@@ -281,6 +307,7 @@ class SpecBoundNonDowngrade(unittest.TestCase):  # R2
             {"summary": "Supports Python 3.9 and 3.15"},
             {"summary": "Contact foo@spec-1.2 for help"},
             {"summary": "See R2.1a draft note"},
+            {"summary": "Fullwidth digits R\uff11.\uff12 are not ASCII spec ids"},
             {"summary": "Plain refactor", "criterion": "", "spec_bound": False},
         ]
         for f in negatives:
@@ -290,6 +317,8 @@ class SpecBoundNonDowngrade(unittest.TestCase):  # R2
     def test_spec_bound_refuses_s3_and_s4_even_without_criterion_field(self):
         spec_findings = [
             {"summary": "Fails agentik-zero-token-serve:R2.2"},
+            {"finding": "Fails agentik-zero-token-serve:R2.2"},
+            {"finding": "Regression", "origin": "@spec-4.1"},
             {"summary": "Violates @spec-4.1"},
             {"summary": "Unmet R1.2 check"},
             {"summary": "Holdout failure", "failed_holdout": True},
@@ -372,7 +401,7 @@ class DigestSchemaAndRound2(unittest.TestCase):  # R2
             )
         self.assertEqual(ctx.exception.exit_code, 2)
 
-        # Unknown key, duplicate key, NaN, non-object, wrong type -> all refused!
+        # Unknown key, duplicate key, NaN, non-object, wrong type, surrogates, NUL, bad path -> refused!
         bad_payloads = [
             '{"level": "S3", "summary": "ok", "extra": 1}',
             '{"level": "S1", "level": "S3", "summary": "smuggled"}',
@@ -382,23 +411,65 @@ class DigestSchemaAndRound2(unittest.TestCase):  # R2
             '{"level": "S3", "summary": "ok", "path": NaN}',
             '{"level": "S3", "summary": "ok"} trailing',
             '{"level": "S3", "summary": "' + ("x" * 70000) + '"}',
+            '{"level": "S1", "summary": "bug", "reproducer": ["python3", "-c", "\\ud800"]}',
+            '{"level": "S3", "summary": "ok", "reason": "bad\\u0000nul"}',
+            '{"level": "S3", "summary": "ok", "reason": "ansi\\u001b[31m"}',
+            '{"level": "S3", "summary": "ok", "criterion": "R1.2\\ninjected"}',
+            '{"level": "S4", "summary": "ok", "path": "../escape.py"}',
         ]
         for raw in bad_payloads:
             with self.subTest(raw=raw[:60]), self.assertRaises(TR.TriageError) as ctx:
                 TR.parse_triage_response(raw)
             self.assertEqual(ctx.exception.exit_code, 2)
 
+        # Exact 65536-byte UTF-8 boundary passes; 65537 bytes and multi-byte >65536 UTF-8 refused.
+        prefix, suffix = '{"level":"S3","summary":"', '"}'
+        rem = TR.MAX_TRIAGE_JSON_BYTES - len(prefix) - len(suffix)
+        exact = prefix + ("a" * rem) + suffix
+        self.assertEqual(len(exact.encode("utf-8")), TR.MAX_TRIAGE_JSON_BYTES)
+        self.assertEqual(TR.parse_triage_response(exact)["level"], "S3")
+        for over in (
+            prefix + ("a" * (rem + 1)) + suffix,
+            prefix + ("\u00e9" * ((rem // 2) + 1)) + suffix,
+        ):
+            with self.assertRaises(TR.TriageError) as ctx:
+                TR.parse_triage_response(over)
+            self.assertEqual(ctx.exception.exit_code, 2)
+
+        # Direct Python dict with surrogate in reproducer argv raises TriageError, not UnicodeError.
+        with tempfile.TemporaryDirectory() as wt:
+            with self.assertRaises(TR.TriageError) as ctx:
+                TR.validate_finding(
+                    {"level": "S1", "summary": "bug",
+                     "reproducer": [sys.executable, "-c", "\ud800"]},
+                    worktree=wt,
+                )
+            self.assertEqual(ctx.exception.exit_code, 2)
+
     def test_deep_json_depth_guard_for_python_315(self):
         deep_arr = "[" * 300 + "]" * 300
         deep_obj = '{"a":' * 100 + "1" + "}" * 100
+        deep_valid_keys = (
+            '{"level": "S1", "summary": "x", "reproducer": '
+            + ("[" * 100) + '"a"' + ("]" * 100) + "}"
+        )
         unbalanced = "]" * 100 + "[" * 100
-        for raw in (deep_arr, deep_obj, unbalanced):
+        for raw in (deep_arr, deep_obj, deep_valid_keys, unbalanced):
             with self.assertRaises(TR.TriageError) as ctx:
                 TR._check_json_depth(raw)
             self.assertEqual(ctx.exception.exit_code, 2)
             with self.assertRaises(TR.TriageError) as ctx2:
                 TR.parse_triage_response(raw)
             self.assertEqual(ctx2.exception.exit_code, 2)
+        with self.assertRaises(TR.TriageError) as ctx3:
+            TR.parse_triage_response(deep_valid_keys)
+        self.assertIn("nesting exceeds", str(ctx3.exception))
+
+        # Exact MAX_JSON_DEPTH (64) passes _check_json_depth; 65 is refused.
+        TR._check_json_depth("[" * TR.MAX_JSON_DEPTH + "]" * TR.MAX_JSON_DEPTH)
+        with self.assertRaises(TR.TriageError) as ctx4:
+            TR._check_json_depth("[" * (TR.MAX_JSON_DEPTH + 1) + "]" * (TR.MAX_JSON_DEPTH + 1))
+        self.assertEqual(ctx4.exception.exit_code, 2)
 
         # Brackets inside JSON strings are NOT counted toward depth.
         quoted = '{"level": "S3", "summary": "' + ("[" * 200) + '\\"' + ("]" * 200) + '"}'
@@ -475,6 +546,34 @@ class DigestSchemaAndRound2(unittest.TestCase):  # R2
         self.assertTrue(dec_rec.reconciled)
         self.assertEqual(dec_rec.proposal_id, "prop-1")
         self.assertEqual(crash_calls, [])
+
+        # 6. Crash recovery when digest is in existing_digests but no proposal was logged:
+        #    0 new spawns, reconciles immediately to specification-unmet.
+        unwritten_calls = []
+        dec_unwritten = TR.resolve_round2_spec_unmet(
+            finding, repo="agentik", item_key="k1", branch_sha="sha1",
+            proposal_calls_made=0,
+            existing_digests={digest},
+            logged_proposals={},
+            proposal_runner=lambda d, f: unwritten_calls.append(d),
+        )
+        self.assertEqual(dec_unwritten.state, "specification-unmet")
+        self.assertFalse(dec_unwritten.spawned)
+        self.assertTrue(dec_unwritten.reconciled)
+        self.assertEqual(unwritten_calls, [])
+
+        # 7. Malformed proposal_id with NUL, newline, or lone surrogate is refused.
+        for bad_pid in ("P1\\u0000x", "P1\\ninjected", "P1\\ud800"):
+            raw_prop = (
+                '{"proposal_written": true, "proposal_id": "' + bad_pid
+                + '", "summary": "ok"}'
+            )
+            with self.subTest(bad_pid=bad_pid), self.assertRaises(TR.TriageError) as ctx:
+                TR.resolve_round2_spec_unmet(
+                    finding, repo="agentik", item_key="k1", branch_sha="sha1",
+                    proposal_runner=lambda d, f, r=raw_prop: r,
+                )
+            self.assertEqual(ctx.exception.exit_code, 2)
 
 
 class AdvA3DrainExit(unittest.TestCase):  # R3

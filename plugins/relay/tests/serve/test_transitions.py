@@ -648,6 +648,8 @@ class OwnerStopKeepsTheWake(unittest.TestCase):  # R17: R6's wake over R9's drai
                 T.apply(c, T.StartReview(A))
             self.assertNotIn(T.step(p), (T.Spawn(A),))
             self.assertNotIn(T.step(c), (T.StartReview(A),))
+            if (mode, reason) == ("draining", "wall-clock"):
+                self.assertIsNone(T.step(c))
             p, c = T.apply(p, T.Tick(5)), T.apply(c, T.Tick(5))
             if mode == "running":
                 self.assertEqual(T.apply(p, T.Spawn(A)).item(A).status, "building")
