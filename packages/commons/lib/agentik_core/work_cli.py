@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -53,6 +54,7 @@ SNAPSHOT_SCHEMA = state_db.SNAPSHOT_SCHEMA
 TOMBSTONE_DAYS = 90
 DAY = state_db.DAY
 GIT_TIMEOUT = 10
+BACKLOG_TIMEOUT = 30
 _GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
 
 ROWS_22_KEYS = (
@@ -914,18 +916,70 @@ def _build_findings_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _backlog_item(rank: int, row: Dict[str, Any]) -> Dict[str, Any]:
+def _newest_import_roots(conn: sqlite3.Connection) -> Dict[str, str]:
+    """Each records name's newest import root: the newest `import_runs.source_root` whose last
+    component is that name (a name given by `--records-repo` has none)."""
+    roots: Dict[str, str] = {}
+    for (src,) in conn.execute(
+        "SELECT source_root FROM import_runs WHERE source_root IS NOT NULL ORDER BY id DESC"
+    ).fetchall():
+        if isinstance(src, str) and src:
+            roots.setdefault(os.path.basename(src), src)
+    return roots
+
+
+def _backlog_view(root: str, env: Dict[str, str]) -> Tuple[Optional[Dict[str, Any]], str]:
+    """(the repository object of `agentik-decisions backlog --json <root>`, "") or (None, why).
+    The tool is found on `env`'s PATH and run with git's location variables left out."""
+    tool = shutil.which("agentik-decisions", path=env.get("PATH") or os.defpath)
+    if not tool:
+        return None, "agentik-decisions is not on PATH"
+    try:
+        proc = subprocess.run(
+            [tool, "backlog", "--json", root],
+            env=_git_env(env),
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=BACKLOG_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "agentik-decisions backlog took over %d s" % BACKLOG_TIMEOUT
+    except OSError as exc:
+        return None, "agentik-decisions backlog did not start: %s" % (exc.strerror or exc)
+    if proc.returncode != 0:
+        return None, "agentik-decisions backlog exited %d" % proc.returncode
+    try:
+        doc = json.loads(proc.stdout)
+    except ValueError:
+        return None, "agentik-decisions backlog printed no JSON"
+    repos = doc.get("repos") if isinstance(doc, dict) else None
+    if not (isinstance(repos, list) and len(repos) == 1 and isinstance(repos[0], dict)
+            and isinstance(repos[0].get("items"), list)):
+        return None, "agentik-decisions backlog held no view of %s" % root
+    return repos[0], ""
+
+
+def _backlog_item(row: Dict[str, Any], placed: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """One finding in the backlog schema: `rank`, `title`, `placed_as`, `after_step` and `span`
+    are the backlog's where it holds the finding (`placed`), else no rank and the store's text;
+    `level`, `level_from` and `line` are the store's."""
     lvl = row.get("level")
+    got = placed or {}
     return {
         "id": row["ext_id"],
-        "rank": rank,
+        "rank": got.get("rank"),
         "line": int(row["source_line"]) if row.get("source_line") is not None else 0,
-        "title": row["finding"],
+        "title": got["title"] if "title" in got else row["finding"],
         "level": lvl,
-        "placed_as": lvl or "S4",
+        "placed_as": got["placed_as"] if "placed_as" in got else (lvl or "S4"),
         "level_from": "cell" if lvl else None,
-        "after_step": None,
-        "span": None,
+        "after_step": got.get("after_step"),
+        "span": got.get("span"),
         "area": row.get("area"),
         "section": row.get("section"),
         "evidence": row.get("evidence"),
@@ -1026,15 +1080,31 @@ def _run_findings(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=Non
             ).fetchall():
                 closed_lines.setdefault(crepo, []).append(int(cline))
 
+            roots = _newest_import_roots(conn) if json_mode else {}
             repos_out: List[Dict[str, Any]] = []
             for repo_name in sorted(by_repo):
-                items = [_backlog_item(idx + 1, row) for idx, row in enumerate(by_repo[repo_name])]
+                view: Optional[Dict[str, Any]] = None
+                root = roots.get(repo_name)
+                if root and os.path.isdir(root):
+                    view, why = _backlog_view(root, env_map)
+                    if view is None:
+                        (err if err is not None else sys.stderr).write(
+                            "findings list: %s: no placement, ranks are null: %s\n"
+                            % (repo_name, why))
+                placed = {
+                    i["id"]: i for i in (view or {}).get("items", [])
+                    if isinstance(i, dict) and isinstance(i.get("id"), str)
+                    and isinstance(i.get("rank"), int)
+                }
+                items = [_backlog_item(row, placed.get(row["ext_id"])) for row in by_repo[repo_name]]
+                # the backlog's order first; the findings it does not hold follow by level and id
+                items.sort(key=lambda i: (i["rank"] is None, i["rank"] or 0))
                 repos_out.append({
                     "repo": repo_name,
                     "nice": "NICE_TO_HAVE.md",
-                    "handoff": None,
-                    "order": None,
-                    "steps": [],
+                    "handoff": view.get("handoff") if view else None,
+                    "order": view.get("order") if view else None,
+                    "steps": list(view.get("steps") or []) if view else [],
                     "items": items,
                     "closed": list(closed_lines.get(repo_name, ())),
                 })
