@@ -852,6 +852,16 @@ class PureBareEnvBarrierTest(unittest.TestCase):
         pairs[2], pairs[10] = EMPTY, DENY       # ss1-...-3 R3: an empty pair after DENY goes
         self.assertEqual(self._git(_group(*pairs)), _group(EMPTY, DENY))
 
+    def test_a_readable_count_written_otherwise_is_read_as_its_number(self):
+        """ss1-...-3 R4 (review 3, N1): a count git reads but writes with leading zeros, a sign
+        or a space is compared by its number: a refused pair at the count's own number is
+        uncounted, so origin's two pairs alone are kept."""
+        fork = "remote.fork.pushurl"
+        for count, at in (("010", "10"), ("04", "4"), (" +4", "4")):
+            env = {**_group(EMPTY, DENY, count=count), f"GIT_CONFIG_KEY_{at}": fork,
+                   f"GIT_CONFIG_VALUE_{at}": unattended.DENIED_PUSH_URL}
+            self.assertEqual(self._git(env), _group(EMPTY, DENY), count)
+
     def test_a_stale_empty_pair_after_its_remotes_refusal_goes(self):
         """ss1-...-3 R3: an empty pair after the last refused pair of the same remote is
         dropped; the remote compares as git compares a key, its two ends in any case and its
