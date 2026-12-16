@@ -97,7 +97,7 @@ class SetupMarketWarnTest(unittest.TestCase):
         self.assertIn("~/.local/share/agentik/marketplace", out)
 
     def test_github_source_lacking_chosen_plugin_warns(self):
-        self._write_known({"source": "github", "repo": "agentik-dev/agentik-commons"}, self.mkt_dir)
+        self._write_known({"source": "github", "repo": plan.SOURCE}, self.mkt_dir)
         self._write_marketplace({"name": "agentik", "plugins": [{"name": "session"}]})
         s2, _ = self._step2(["session", "spec"])
         self.assertEqual(s2["state"], "warn")
