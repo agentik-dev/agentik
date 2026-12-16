@@ -200,8 +200,8 @@ def glob_match(rel_path: str, pattern: str, *, case_sensitive: bool = True, nfc:
 
     `*`, `?`, and `[...]` match within a single path segment only. A standalone `**` segment
     matches zero or more directory segments. Trailing `/` on `pattern` matches everything under
-    that directory. With `nfc` the path and the pattern are put in Unicode NFC (after the case
-    fold) before they compare, so either normal form of a name matches.
+    that directory. With `nfc` the path and the pattern are put in Unicode NFD before the case
+    fold and in NFC after it, so every spelling canonically equal to a name matches.
     """
     pat_parts = _clean_pattern(pattern)
     if pat_parts is None or not rel_path:
@@ -214,6 +214,11 @@ def glob_match(rel_path: str, pattern: str, *, case_sensitive: bool = True, nfc:
     rel_parts = tuple(p for p in norm_rel.split("/") if p)
     if not rel_parts or "." in rel_parts or ".." in rel_parts:
         return False
+    if nfc:
+        # NFD before the fold: the fold turns a combining mark (U+0345) into a letter, so a
+        # spelling in neither form would otherwise fold apart from the name it equals.
+        rel_parts = tuple(unicodedata.normalize("NFD", p) for p in rel_parts)
+        pat_parts = tuple(unicodedata.normalize("NFD", p) for p in pat_parts)
     if not case_sensitive:
         rel_parts = tuple(p.casefold() for p in rel_parts)
         pat_parts = tuple(p.casefold() for p in pat_parts)
@@ -468,9 +473,10 @@ class _ArgTable:
     of the word or the next word; `attached` are short letters whose optional value is only the
     rest of the word. A short cluster is split and judged letter by letter. `long_flags` take no
     value, `long_values` take one (`--name=value` or `--name value`), `long_optional` take one
-    only as `--name=value`; each is matched whole, never by prefix. `words` maps an exact option
+    only as `--name=value` and stand alone without it, `long_eq` take one only as
+    `--name=value` and are refused alone; each is matched whole, never by prefix. `words` maps an exact option
     word (no cluster splitting, as `find -name`) to the number of words it consumes after it;
-    with `clusters=False` no other word starting with `-` is accepted. `numeric` accepts
+    with `clusters=False` no other word starting with `-` is accepted, `--` included. `numeric` accepts
     `-<digits>`. Operands are bounded by `min_operands` and `max_operands`.
     """
 
@@ -480,6 +486,7 @@ class _ArgTable:
     long_flags: FrozenSet[str] = frozenset()
     long_values: FrozenSet[str] = frozenset()
     long_optional: FrozenSet[str] = frozenset()
+    long_eq: FrozenSet[str] = frozenset()
     words: Tuple[Tuple[str, int], ...] = ()
     clusters: bool = True
     numeric: bool = False
@@ -499,6 +506,7 @@ def _merge(*tables: _ArgTable, **over: object) -> _ArgTable:
         long_flags=frozenset().union(*(t.long_flags for t in tables)),
         long_values=frozenset().union(*(t.long_values for t in tables)),
         long_optional=frozenset().union(*(t.long_optional for t in tables)),
+        long_eq=frozenset().union(*(t.long_eq for t in tables)),
         numeric=any(t.numeric for t in tables),
     )
     return dataclasses.replace(base, **over)
@@ -687,10 +695,12 @@ _GIT_GLOBAL = _ArgTable(
     long_values=_longs("git-dir work-tree"),
 )
 
+# git reads `-U<n>` attached only, and `--format`, `--min-parents` and `--max-parents` only as
+# `--name=value`: the next word is its own option there, so it is judged, never consumed.
 _GIT_DIFF = _ArgTable(
     flags="pRuzawbWs",
-    values="USGI",
-    attached="MCBl",
+    values="SGI",
+    attached="UMCBl",
     long_flags=_longs(
         "patch no-patch raw patch-with-raw patch-with-stat numstat shortstat summary name-only "
         "name-status full-index binary no-color text minimal patience histogram no-renames "
@@ -721,9 +731,9 @@ _GIT_LOG = _merge(
             "parents children timestamp objects left-only right-only cherry dense sparse"
         ),
         long_values=_longs(
-            "max-count skip since until after before author committer grep format date "
-            "min-parents max-parents"
+            "max-count skip since until after before author committer grep date"
         ),
+        long_eq=_longs("format min-parents max-parents"),
         long_optional=_longs("pretty decorate branches tags remotes expand-tabs"),
     ),
 )
@@ -813,10 +823,13 @@ _GIT_TABLES: Mapping[str, _ArgTable] = {
         long_values=_longs("git-path default resolve-git-dir path-format since until after before"),
         long_optional=_longs("abbrev-ref short branches tags remotes"),
     ),
+    # In shortlog `-n` and `--committer` take no value (`--numbered`, the committer's name).
     "shortlog": _merge(
         _GIT_LOG,
-        _ArgTable(flags="sec", attached="w", long_flags=_longs("numbered summary email committer"),
+        _ArgTable(flags="secn", attached="w", long_flags=_longs("numbered summary email committer"),
                   long_values=_longs("group")),
+        values=_GIT_LOG.values.replace("n", ""),
+        long_values=(_GIT_LOG.long_values - _longs("committer")) | _longs("group"),
     ),
     "show": _GIT_LOG,
     "status": _ArgTable(
@@ -853,7 +866,8 @@ def _scan_args(table: _ArgTable, args: Sequence[str], *, stop_at_operand: bool =
             i += 1
             continue
         if a == "--":
-            if stop_at_operand:
+            # A table of exact words (`find`, `test`) reads on after `--`, so it is refused.
+            if stop_at_operand or not table.clusters:
                 return None
             only_operands = True
             i += 1
@@ -869,7 +883,7 @@ def _scan_args(table: _ArgTable, args: Sequence[str], *, stop_at_operand: bool =
         if a.startswith("--"):
             name, eq, _value = a.partition("=")
             if eq:
-                if name in table.long_values or name in table.long_optional:
+                if name in table.long_values or name in table.long_optional or name in table.long_eq:
                     i += 1
                     continue
                 return None
@@ -945,8 +959,43 @@ def _is_readonly_simple_argv(argv: Sequence[str]) -> bool:
     return table is not None and _args_fit(table, args)
 
 
+_SEPARATORS = frozenset({"|", "||", "&&", ";"})
+_OPERATOR_CHARS = "|&;<>()"
+_EXPANDING_CHARS = frozenset("*?[{~$")
+
+
+def _expands_in_sh(text: str) -> bool:
+    """True where `/bin/sh` would expand a word of `text`: `*`, `?`, `[`, `{` or `~` outside
+    quotes, or `$` outside single quotes. A backslash outside single quotes takes the next
+    character as a plain one, as the shell does."""
+    quote = ""
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+        elif ch == "\\":
+            i += 1
+        elif quote == '"':
+            if ch == '"':
+                quote = ""
+            elif ch == "$":
+                return True
+        elif ch in "'\"":
+            quote = ch
+        elif ch in _EXPANDING_CHARS:
+            return True
+        i += 1
+    return False
+
+
 def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
-    """Return True if `cmd` is a read-only shell validator with no output redirections or writes."""
+    """Return True if `cmd` is a read-only shell validator with no output redirections or writes.
+
+    A string is judged as `/bin/sh` would run it, or refused: `#` is a plain character, a word
+    the shell would expand (a glob, a brace list, `~`, a `$`) refuses the string, and so does an
+    operator other than the separators `|`, `||`, `&&` and `;`."""
     if isinstance(cmd, (list, tuple)):
         return _is_readonly_simple_argv([str(x) for x in cmd])
     if not isinstance(cmd, str) or not cmd.strip():
@@ -954,9 +1003,12 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
     text = cmd.strip()
     if any( bad in text for bad in ("`", "$(", "${", "<(", ">(", "\n", "\r") ):
         return False
+    if _expands_in_sh(text):
+        return False
     try:
-        lexer = shlex.shlex(text, posix=True, punctuation_chars="|&;<>()")
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=_OPERATOR_CHARS)
         lexer.whitespace_split = True
+        lexer.commenters = ""
         tokens = list(lexer)
     except ValueError:
         return False
@@ -966,13 +1018,13 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
     segments: List[List[str]] = []
     cur: List[str] = []
     for tok in tokens:
-        if tok in ("|", "||", "&&", ";"):
+        if tok in _SEPARATORS:
             if not cur:
                 return False
             segments.append(cur)
             cur = []
             continue
-        if any(ch in tok for ch in "<>()") or tok == "&":
+        if any(ch in tok for ch in "<>()") or (tok and all(ch in _OPERATOR_CHARS for ch in tok)):
             return False
         cur.append(tok)
     if not cur:
@@ -1084,7 +1136,8 @@ def _stat_record(path: str) -> Optional[_StatRecord]:
         kind = "file"
     else:
         kind = "other"
-    return (kind, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ino)
+    # The change time too: a process can put the mtime back, never the ctime.
+    return (kind, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
 
 
 def _protected_plane(fence: ContentFence, rel: str) -> Optional[Tuple[str, str]]:
@@ -1147,7 +1200,7 @@ def snapshot_protected(repo_root: str, fence: Optional[ContentFence] = None) -> 
     """Record every path below the top that plane 1 or plane 2 matches (ignored and untracked
     ones included, links not followed, `.git` not entered) and every file of the git directory
     and the common directory except `objects/`, `logs/`, `index` and `*.lock`: by type, mode,
-    size, `st_mtime_ns` and inode, a link by its target text."""
+    size, `st_mtime_ns`, `st_ctime_ns` and inode, a link by its target text."""
     active_fence = ContentFence.from_repo(repo_root) if fence is None else fence
     top = active_fence.repo_root
     tree: Dict[str, _StatRecord] = {}
