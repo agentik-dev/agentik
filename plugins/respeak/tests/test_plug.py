@@ -48,7 +48,7 @@ case "$*" in
   *) exit 1 ;;
 esac
 """
-KNOWN_MARKET = '[{"name":"agentik","source":"github","repo":"agentik-dev/agentik-commons"}]'
+KNOWN_MARKET = '[{"name":"agentik","source":"github","repo":"agentik-dev/agentik"}]'
 KNOWN_PLUGINS = '[{"id":"respeak@agentik","version":"0.6.0","scope":"user"}]'
 # A fork's install of this very folder, from the made-up marketplace acme-tools.
 FORK_PLUGINS = ('[{"id":"respeak@acme-tools","version":"0.12.6-acme.1","scope":"user","installPath":"%s"}]'

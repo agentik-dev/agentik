@@ -44,7 +44,7 @@ run_install() { # $1 = marketplace list JSON, $2 = plugin list JSON, $3 = the CL
     make -s -C "$REPO_ROOT" install PYTHON="$py" CLAUDE="${3:-$work/bin/claude}" > "$work/out" 2>&1
 }
 calls() { grep -v -e '^plugin marketplace list --json$' -e '^plugin list --json$' "$work/log" | tr '\n' ';'; }
-AGENTIK='[{"name":"other","source":"directory","path":"/elsewhere"},{"name":"agentik","source":"github","repo":"agentik-dev/agentik-commons"}]'
+AGENTIK='[{"name":"other","source":"directory","path":"/elsewhere"},{"name":"agentik","source":"github","repo":"agentik-dev/agentik"}]'
 
 # 1. agentik known, the plugin absent: install it, add nothing.
 run_install "$AGENTIK" '[{"id":"other@agentik","version":"1.0.0"}]'; rc=$?
