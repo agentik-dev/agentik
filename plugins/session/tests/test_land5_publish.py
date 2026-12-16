@@ -170,7 +170,11 @@ class Crate:
 
     def git_argv(self):
         path = self.tmp / "git-argv"
-        return path.read_text().splitlines() if path.exists() else []
+        if not path.exists():
+            return []
+        pfx = "-c core.fsmonitor=false -c core.hooksPath=/dev/null "
+        return [ln[len(pfx):] if ln.startswith(pfx) else ln
+                for ln in path.read_text().splitlines()]
 
 
 @pytest.fixture

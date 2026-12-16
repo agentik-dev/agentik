@@ -2098,7 +2098,7 @@ def _write_heartbeat(payload: dict, env, event: str) -> None:
             "cwd": cwd if isinstance(cwd, str) and cwd else None,
             "run_id": run_id if isinstance(run_id, str) and run_id else None,
         }
-        if valid_sid is not None:
+        if valid_sid is not None and not payload.get("agent_id"):
             state_root = os.fspath(resolver.state_dir(env))
             # On SessionStart, only create heartbeats/ if the state root already exists
             # (so a failed start writes nothing, preserving test_failure_writes_nothing).
