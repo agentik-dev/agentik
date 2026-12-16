@@ -445,9 +445,10 @@ class TestDistillMilestone(unittest.TestCase):
     def _distill_with_failing_replace(self, nth):
         real_replace = os.replace
         calls = []
+        dests = {str(d) for d in self._destinations()}
 
-        def replace(src, dst, *args, **kwargs):
-            if os.fspath(src).endswith(".tmp"):
+        def replace(src, dst, *args, **kwargs):  # the commit's replaces: a .tmp onto a destination
+            if os.fspath(src).endswith(".tmp") and os.fspath(dst) in dests:
                 calls.append(dst)
                 if len(calls) == nth:
                     raise OSError(5, "planted failure of replace %d" % nth)
