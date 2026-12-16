@@ -71,8 +71,9 @@ def check(line: str) -> Optional[str]:
         return None
     text = _without_heredoc_bodies(line) if "<<" in line else line
     # A backslash before a newline is a space between words and part of a word inside one; a
-    # comment's text runs to the newline, so a backslash at its end joins nothing.
-    tokens = [(m.lastgroup, m.group()) for m in _TOKENS.finditer(text + "\n")
+    # comment's text runs to the newline, so a backslash at its end joins nothing. A lone backslash
+    # at the line's end joins the appended newline, so a `;` after it ends the last command.
+    tokens = [(m.lastgroup, m.group()) for m in _TOKENS.finditer(text + "\n;")
               if m.lastgroup not in ("space", "comment")]
     if any(kind == "bad" for kind, _ in tokens):
         return None
