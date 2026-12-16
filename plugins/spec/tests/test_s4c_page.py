@@ -13,8 +13,8 @@ from tests.test_s4b_page import QUEUE, example, page, with_log
 
 DOCS = os.path.join(ROOT, "docs")
 OLD_ANSWER = "- P3: taken as R12.3\n"
-NEW_ANSWERS = ("- P1: answered: The count includes the worktree in progress.\n"
-               "- P2: declined: The report keeps to the worktrees it removed.\n")
+NEW_ANSWERS = ("- P4: answered: The count includes the worktree in progress.\n"
+               "- P5: declined: The report keeps to the worktrees it removed.\n")
 
 
 def doc(name):

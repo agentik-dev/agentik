@@ -60,8 +60,9 @@ class TheWorkedExample(Checkout):
             self.assertEqual((p.returncode, p.stderr), (code, b""), (argv[:5], said))
             self.assertEqual(said, "".join(x + "\n" for x in printed), argv)
         self.assertEqual(len(runs), 6)
+        # the example's three records and the two the page raises
         self.assertEqual(len(self.read(os.path.join(self.req, "queue", "proposals.jsonl"))
-                             .splitlines()), 2)
+                             .splitlines()), 5)
 
 
 class TheSurface(Checkout):

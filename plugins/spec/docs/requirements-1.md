@@ -4,7 +4,7 @@ A product keeps its requirements in one Markdown file per area of the product. T
 
 `reqlint.py` checks that a file has this form. It is one Python file on the standard library alone (Python 3.9 or later); a product-side repository may carry a copy of it (see [Carrying reqlint.py](#carrying-reqlintpy)). `agentik spec lint` runs the same code. The lint checks form only: whether a requirement is right is the reader's call.
 
-A whole file of this format is [examples/queue.md](examples/queue.md); every file under `docs/examples/` passes the lint.
+A whole file of this format is [examples/queue.md](examples/queue.md); every file under `docs/examples/` passes the lint, each proposal an answer line names in the log beside the file, `<key>/proposals.jsonl`.
 
 A session writes a file of this format with a person through the skill `author`, as [spec-author.md](spec-author.md) states it.
 
