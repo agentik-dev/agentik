@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "lib") not in sys.path:
@@ -161,6 +162,92 @@ class TestHeartbeat(Base):
         with self.assertRaises(TypeError):
             spools.write_heartbeat(str(p), dict(PAYLOAD, tool=object()))
         self.assertEqual(os.listdir(str(self.tmp)), [])
+
+
+class TestHeartbeatHardening(Base):
+    """R4 (s2-hardening-post-8091): 65,536-byte cap before decode, typed error tuple,
+    explicit isinstance checks on every heartbeat field, and propagation of unexpected errors."""
+
+    def test_r4_cap_at_65536_bytes_never_calls_json_loads(self):
+        p = self.tmp / "hb.json"
+        prefix = '{"schema":"agentik.heartbeat/1","cwd":"'
+        suffix = '"}'
+        exact = prefix + ("a" * (spools.MAX_BYTES - len(prefix) - len(suffix))) + suffix
+        self.assertEqual(len(exact.encode("utf-8")), 65536)
+        p.write_text(exact, encoding="utf-8")
+        got = spools.read_heartbeat(str(p))
+        self.assertIsNotNone(got)
+
+        over = prefix + ("a" * (spools.MAX_BYTES + 1 - len(prefix) - len(suffix))) + suffix
+        self.assertEqual(len(over.encode("utf-8")), 65537)
+        p.write_text(over, encoding="utf-8")
+        loads_calls = []
+        with mock.patch.object(spools.json, "loads", side_effect=loads_calls.append):
+            self.assertIsNone(spools.read_heartbeat(str(p)))
+        self.assertEqual(loads_calls, [])
+
+    def test_r4_typed_exception_tuple_and_propagating_errors(self):
+        self.assertEqual(
+            spools.READ_ERRORS,
+            (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError),
+        )
+        p = self.tmp / "hb.json"
+        p.write_bytes(b"\xff\xfe\xfd")
+        self.assertIsNone(spools.read_heartbeat(str(p)))
+
+        spools.write_heartbeat(str(p), PAYLOAD)
+        for err_cls in (TypeError, AttributeError):
+            with self.subTest(err=err_cls.__name__):
+                with mock.patch.object(spools.json, "loads", side_effect=err_cls("unexpected")):
+                    with self.assertRaises(err_cls):
+                        spools.read_heartbeat(str(p))
+
+    def test_r4_explicit_isinstance_checks_on_fields(self):
+        p = self.tmp / "hb.json"
+        for raw in ("[]", '"text"', "42", "true", "null",
+                    '{"schema":123}', '{"schema":null}', '{"schema":"other/1"}'):
+            p.write_text(raw, encoding="utf-8")
+            self.assertIsNone(spools.read_heartbeat(str(p)), raw)
+
+        # Absent fields, null fields, int `at`, finite float `at`, and int `pid` all read.
+        for good in (
+            {"schema": spools.SCHEMA},
+            dict({"schema": spools.SCHEMA}, **{k: None for k in spools.FIELDS}),
+            dict({"schema": spools.SCHEMA}, **dict(PAYLOAD, at=1765620000)),
+            dict({"schema": spools.SCHEMA}, **dict(PAYLOAD, at=1765620000.5)),
+        ):
+            p.write_text(json.dumps(good), encoding="utf-8")
+            self.assertEqual(spools.read_heartbeat(str(p)), good)
+
+        # `pid` must be int and not bool.
+        for bad_pid in (True, False, 1.5, "42", [], {}):
+            p.write_text(json.dumps({"schema": spools.SCHEMA, "pid": bad_pid}), encoding="utf-8")
+            self.assertIsNone(spools.read_heartbeat(str(p)), repr(bad_pid))
+
+        # `at` must be int or finite float, and not bool.
+        for bad_at in (True, False, "100", [], {}):
+            p.write_text(json.dumps({"schema": spools.SCHEMA, "at": bad_at}), encoding="utf-8")
+            self.assertIsNone(spools.read_heartbeat(str(p)), repr(bad_at))
+        for non_finite in ("Infinity", "-Infinity", "NaN"):
+            p.write_text('{"schema":"%s","at":%s}' % (spools.SCHEMA, non_finite),
+                         encoding="utf-8")
+            self.assertIsNone(spools.read_heartbeat(str(p)), non_finite)
+
+        # The other six fields must be str (when present and non-null).
+        str_fields = ("session_id", "agent_id", "event", "tool", "cwd", "run_id")
+        for field in str_fields:
+            for bad_val in (0, 42, 1.5, True, False, ["x"], {"k": "v"}):
+                p.write_text(json.dumps({"schema": spools.SCHEMA, field: bad_val}),
+                             encoding="utf-8")
+                self.assertIsNone(spools.read_heartbeat(str(p)), (field, bad_val))
+
+    def test_r4_unterminated_escaped_quotes_scan_linearly(self):
+        p = self.tmp / "redos.json"
+        for suffix in (b"", b"\\", b"\n"):
+            p.write_bytes(b'"' + b'\\"' * 32000 + suffix)
+            t0 = time.monotonic()
+            self.assertIsNone(spools.read_heartbeat(str(p)))
+            self.assertLess(time.monotonic() - t0, 0.5)
 
 
 class TestSpool(Base):

@@ -15,9 +15,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 LIB = ROOT / "lib"
@@ -1460,6 +1462,249 @@ class LocaleBytes(Base):
                 for name in names:
                     self.assertIn(("settle: refused: gated: %s: " % name).encode("utf-8"), out)
                 self.assertNotIn(b"Traceback", err)
+
+
+class RenameLimit(Base):
+    """R1 to R3 (s2-hardening-post-8091): settle bounds merge rename detection at 8,192,
+    refuses `rename-limit` before `merge-tree` when git would skip inexact rename detection on
+    either side, and keeps every `diff-tree` path screen linear (`--no-renames`)."""
+
+    BRANCH = b'{"hooks": "branch"}\n'
+    GATED = "plugins/y/hooks/hooks.json"
+    PATTERN = "plugins/*/hooks/hooks.json\n"
+
+    @staticmethod
+    def module_text(i, changed):
+        lines = ["file %d line %d of a made-up module\n" % (i, k) for k in range(12)]
+        if changed:
+            lines[5] = "file %d line 5 changed\n" % i
+        return "".join(lines).encode()
+
+    def fast_renames(self, name, n, *, exact=0, on="main", branch_file="foo/hooks.json",
+                     extra_adds=0):
+        """Build a repo where `on` ('main' or 'side') moves `n` files of `foo/` (`exact` of
+        them byte-identical, the rest modified) and adds `extra_adds` more files, while the
+        other side makes a commit after the fork point so `mb != main`."""
+        r = Repo(name, {LIST: self.PATTERN, "README.md": "hello\n"})
+        stream, mark = [], [0]
+
+        def blob(data):
+            mark[0] += 1
+            stream.append(b"blob\nmark :%d\ndata %d\n%s\n" % (mark[0], len(data), data))
+            return mark[0]
+
+        def commit(ref, msg, parent, ops):
+            mark[0] += 1
+            stream.append(b"commit %s\nmark :%d\ncommitter Test Builder "
+                          b"<builder@example.invalid> 1767225600 +0000\ndata %d\n%s\nfrom %s\n"
+                          % (ref, mark[0], len(msg), msg, parent))
+            stream.extend(ops)
+            stream.append(b"\n")
+            return b":%d" % mark[0]
+
+        base = r.git("rev-parse", "main").encode()
+        orig_marks = [blob(self.module_text(i, False)) for i in range(n)]
+        m1 = commit(b"refs/heads/main", b"M1 seed foo", base,
+                    [b"M 100644 :%d foo/f%05d.py\n" % (orig_marks[i], i) for i in range(n)])
+        move_ops = []
+        for i in range(n):
+            move_ops.append(b"D foo/f%05d.py\n" % i)
+            dst_mark = orig_marks[i] if i < exact else blob(self.module_text(i, True))
+            move_ops.append(b"M 100644 :%d plugins/y/hooks/g%05d.py\n" % (dst_mark, i))
+        for j in range(extra_adds):
+            move_ops.append(b"M 100644 :%d plugins/y/hooks/extra%05d.py\n"
+                            % (blob(b"extra %d\n" % j), j))
+        if on == "main":
+            commit(b"refs/heads/side", b"S1 branch file", m1,
+                   [b"M 100644 :%d %s\n" % (blob(self.BRANCH), branch_file.encode())])
+            commit(b"refs/heads/main", b"M2 renames on main", m1, move_ops)
+        else:
+            commit(b"refs/heads/main", b"M2 main advances", m1,
+                   [b"M 100644 :%d README.md\n" % blob(b"main moved\n")])
+            commit(b"refs/heads/side", b"S1 renames on side", m1,
+                   move_ops + [b"M 100644 :%d %s\n" % (blob(self.BRANCH), branch_file.encode())])
+        r.git("fast-import", "--quiet", stdin=b"".join(stream))
+        return r
+
+    @staticmethod
+    def merged_hooks(r, env, extra_config=()):
+        mt = subprocess.run(["git", *extra_config, "-C", str(r.path), "merge-tree",
+                             "--write-tree", "main", "side"],
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        tree = mt.stdout.decode().split("\n", 1)[0].strip()
+        names = r.git("ls-tree", "-r", "--name-only", tree).splitlines()
+        return mt.returncode, [p for p in names if p.endswith("hooks.json")
+                               and p.startswith(("foo/", "plugins/y/"))]
+
+    @staticmethod
+    def cmd_of(argv, top):
+        return argv[argv.index(top) + 1]
+
+    def test_r1_r3_bounded_limit_linear_screens_and_call_time_merge_config(self):
+        self.assertEqual(settle.RENAME_LIMIT, 8192)
+        src = SETTLE.read_text(encoding="utf-8")
+        for banned in ("2 ** 31", "2**31", "2147483647"):
+            self.assertNotIn(banned, src)
+        for doc in (settle.__doc__ or "", settle.Settle.merge_tree.__doc__ or ""):
+            self.assertIn("8192", " ".join(doc.split()).replace("8,192", "8192"))
+
+        r = self.fast_renames("r1-trace", 1, branch_file="foo/notes.txt")
+        top = str(r.path.resolve())
+        _ref, trace = traced(r)
+        diff_calls = [argv for argv, _s in trace if self.cmd_of(argv, top) == "diff-tree"]
+        merge_calls = [argv for argv, _s in trace if self.cmd_of(argv, top) == "merge-tree"]
+        self.assertGreaterEqual(len(diff_calls), 2)
+        self.assertEqual(len(merge_calls), 1)
+        for argv in diff_calls:
+            self.assertIn("--no-renames", argv)
+        for argv, _s in trace:
+            if self.cmd_of(argv, top) != "merge-tree":
+                for tok in argv:
+                    if tok != "--no-renames":
+                        self.assertNotIn("rename", tok.lower(), argv)
+                        self.assertFalse(tok.startswith("-M"), argv)
+        want = ["-c", "merge.directoryRenames=true", "-c", "merge.renames=true",
+                "-c", "merge.renameLimit=8192", "-c", "diff.renameLimit=8192"]
+        mt = merge_calls[0]
+        idx = mt.index("merge.directoryRenames=true") - 1
+        self.assertEqual(mt[idx:idx + 8], want)
+
+        with mock.patch.object(settle, "RENAME_LIMIT", 17):
+            _ref2, trace2 = traced(r)
+        mt2 = [argv for argv, _s in trace2 if self.cmd_of(argv, top) == "merge-tree"][0]
+        self.assertIn("merge.renameLimit=17", mt2)
+        self.assertIn("diff.renameLimit=17", mt2)
+
+    def test_r2_main_an_ancestor_runs_no_rename_count_and_no_merge(self):
+        r = Repo("r2-ancestor", {LIST: self.PATTERN, "README.md": "hello\n"})
+        r.write_files({"foo/a0.py": "0\n", "foo/a1.py": "1\n", "foo/a2.py": "2\n"})
+        r.git("add", "-f", "--", "foo/a0.py", "foo/a1.py", "foo/a2.py")
+        r.git("commit", "-q", "-m", "seed")
+        r.side()
+        r.change({"bar/b0.py": "x0\n", "bar/b1.py": "x1\n", "bar/b2.py": "x2\n"},
+                 remove=("foo/a0.py", "foo/a1.py", "foo/a2.py"))
+        top = str(r.path.resolve())
+        with mock.patch.object(settle, "RENAME_LIMIT", 1):
+            ref, trace = traced(r)
+        self.assertEqual(ref, [])
+        self.assertEqual([a for a, _s in trace if self.cmd_of(a, top) == "merge-tree"], [])
+
+    def test_r2_lowered_limit_to_two_inexact_exact_and_both_sides(self):
+        with mock.patch.object(settle, "RENAME_LIMIT", 2):
+            with self.subTest(case="three inexact on main refused without merge-tree"):
+                r = self.fast_renames("r2-3-main", 3, branch_file="foo/notes.txt")
+                top = str(r.path.resolve())
+                ref, trace = traced(r)
+                self.assertEqual([a for a, _s in trace if self.cmd_of(a, top) == "merge-tree"], [])
+                hits = [(p, d) for why, p, d in ref if why == "rename-limit"]
+                self.assertEqual(len(hits), 1, ref)
+                self.assertEqual(hits[0][0], "main..side")
+                self.assertIn("main", hits[0][1])
+                self.assertIn("3", hits[0][1])
+                self.assertEqual(verdict(r).code, settle.EXIT_REFUSED)
+
+            with self.subTest(case="three inexact on branch refused without merge-tree"):
+                r = self.fast_renames("r2-3-side", 3, on="side", branch_file="foo/notes.txt")
+                top = str(r.path.resolve())
+                ref, trace = traced(r)
+                self.assertEqual([a for a, _s in trace if self.cmd_of(a, top) == "merge-tree"], [])
+                hits = [(p, d) for why, p, d in ref if why == "rename-limit"]
+                self.assertEqual(len(hits), 1, ref)
+                self.assertEqual(hits[0][0], "main..side")
+                self.assertIn("side", hits[0][1])
+                self.assertIn("3", hits[0][1])
+
+            with self.subTest(case="asymmetric 2 deleted x 3 added > 4 names both counts"):
+                r = self.fast_renames("r2-2x3", 2, extra_adds=1, branch_file="foo/notes.txt")
+                ref, trace = traced(r)
+                top = str(r.path.resolve())
+                self.assertEqual([a for a, _s in trace if self.cmd_of(a, top) == "merge-tree"], [])
+                hits = [(p, d) for why, p, d in ref if why == "rename-limit"]
+                self.assertEqual(len(hits), 1, ref)
+                self.assertIn("2", hits[0][1])
+                self.assertIn("3", hits[0][1])
+
+            with self.subTest(case="two inexact merged and screened as today"):
+                ok_repo = self.fast_renames("r2-2-ok", 2, branch_file="foo/notes.txt")
+                self.assertEqual(verdict(ok_repo).code, settle.EXIT_OK)
+                gated_repo = self.fast_renames("r2-2-gated", 2, branch_file="foo/hooks.json")
+                v = verdict(gated_repo)
+                self.assertEqual(v.code, settle.EXIT_REFUSED)
+                self.assertIn(("gated", self.GATED), [(x.reason, x.path) for x in v.refusals])
+
+            with self.subTest(case="three exact renames removed before the product"):
+                ex_ok = self.fast_renames("r2-3-exact-ok", 3, exact=3, branch_file="foo/notes.txt")
+                self.assertEqual(verdict(ex_ok).code, settle.EXIT_OK)
+                ex_gated = self.fast_renames("r2-3-exact-gated", 3, exact=3,
+                                             branch_file="foo/hooks.json")
+                v = verdict(ex_gated)
+                self.assertEqual(v.code, settle.EXIT_REFUSED)
+                self.assertIn(("gated", self.GATED), [(x.reason, x.path) for x in v.refusals])
+
+            with self.subTest(case="exact pairs match one to one"):
+                r = Repo("r2-one-to-one", {LIST: self.PATTERN, "README.md": "hello\n"})
+                same = "shared exact content\n"
+                r.change({"foo/shared.py": same, "foo/u1.py": "one\n", "foo/u2.py": "two\n"})
+                r.side()
+                r.change({"foo/notes.txt": "branch\n"})
+                r.git("checkout", "-q", "main")
+                # 3 deleted (1 shared + 2 unique), 4 added with shared's blob:
+                # 1 exact pair -> sources = 2, destinations = 3 -> 2 * 3 = 6 > 4.
+                r.change({"bar/c0.py": same, "bar/c1.py": same, "bar/c2.py": same,
+                          "bar/c3.py": same},
+                         remove=("foo/shared.py", "foo/u1.py", "foo/u2.py"))
+                v = verdict(r)
+                self.assertEqual(v.code, settle.EXIT_REFUSED)
+                self.assertEqual([x.reason for x in v.refusals], ["rename-limit"])
+
+            with self.subTest(case="a deleted file and an added symlink sharing blob bytes are no exact pair"):
+                r = Repo("r2-file-vs-link", {LIST: self.PATTERN, "README.md": "hello\n"})
+                r.change({"foo/f0.py": "target", "foo/f1.py": "one\n", "foo/f2.py": "two\n"})
+                r.side()
+                r.change({"foo/notes.txt": "branch\n"})
+                r.git("checkout", "-q", "main")
+                r.write_files({"bar/g1.py": "one changed\n", "bar/g2.py": "two changed\n"})
+                os.symlink("target", str(r.path / "bar" / "link0"))
+                for old in ("foo/f0.py", "foo/f1.py", "foo/f2.py"):
+                    r.git("rm", "-q", "--", old)
+                r.git("add", "-f", "--", "bar/link0", "bar/g1.py", "bar/g2.py")
+                r.git("commit", "-q", "-m", "replace f0 with a symlink of equal blob oid")
+                v = verdict(r)
+                self.assertEqual(v.code, settle.EXIT_REFUSED)
+                self.assertEqual([x.reason for x in v.refusals], ["rename-limit"])
+
+    def test_r2_8193_inexact_renames_on_main_refused_fail_closed(self):
+        n = 8193
+        r = self.fast_renames("r2-8193", n, branch_file="foo/hooks.json")
+        home = WORK / "home-8193"
+        home.mkdir(exist_ok=True)
+        (home / ".gitconfig").write_text(
+            "[merge]\n\trenameLimit = %d\n\tdirectoryRenames = true\n" % (2 * n),
+            encoding="utf-8")
+        landing = {k: v for k, v in r.env.items() if k != "GIT_CONFIG_GLOBAL"}
+        landing["HOME"] = str(home)
+        # At 8,192 git skips inexact rename detection and leaves foo/hooks.json outside the
+        # gated folder; under the uncapped global file it carries foo/hooks.json into plugins/y/.
+        self.assertEqual(
+            self.merged_hooks(r, landing, ("-c", "merge.renameLimit=8192",
+                                           "-c", "diff.renameLimit=8192")),
+            (0, ["foo/hooks.json"]))
+        self.assertEqual(self.merged_hooks(r, landing), (0, [self.GATED]))
+
+        top = str(r.path.resolve())
+        t0 = time.monotonic()
+        ref, trace = traced(r)
+        took = time.monotonic() - t0
+        print("\n[H1 R2] settle 8193 inexact renames: %.3f s" % took)
+        self.assertEqual([a for a, _s in trace if self.cmd_of(a, top) == "merge-tree"], [])
+        hits = [(p, d) for why, p, d in ref if why == "rename-limit"]
+        self.assertEqual(len(hits), 1, ref)
+        self.assertEqual(hits[0][0], "main..side")
+        self.assertIn("main", hits[0][1])
+        self.assertIn("8193", hits[0][1])
+        rc, out = run_cli(r, extra_env={"HOME": str(home)})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("settle: refused: rename-limit: main..side:", out)
 
 
 class Grammar(unittest.TestCase):
