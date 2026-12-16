@@ -12,7 +12,15 @@ from tests.test_s2_intake import ROOT, Checkout
 
 PAGE = os.path.join(ROOT, "docs", "spec-proposals.md")
 QUEUE = os.path.join(ROOT, "docs", "examples", "queue.md")
+# the example's proposals log, beside it as intake reads it: its answer names P3 (row sp1 R11)
+QUEUE_LOG = os.path.join(ROOT, "docs", "examples", "queue", "proposals.jsonl")
 REFUSED = (" does not name it", ": owed since revision ", ": no proposal: ")
+
+
+def with_log(case):
+    """Puts the example's proposals log in the case's checkout, where intake reads it."""
+    with open(QUEUE_LOG, "rb") as fh:
+        case.write(os.path.join(case.req, "queue", "proposals.jsonl"), fh.read())
 
 
 def page():
@@ -40,6 +48,7 @@ class TheWorkedExample(Checkout):
         self.lives = [self.live]
         with open(QUEUE, "rb") as fh:
             self.write(self.live, fh.read())
+        with_log(self)
         p = self.run_tool("intake", "requirements/queue.md")
         self.assertEqual((p.returncode, p.stderr), (0, b""), p.stdout)
         runs = example()
@@ -51,8 +60,9 @@ class TheWorkedExample(Checkout):
             self.assertEqual((p.returncode, p.stderr), (code, b""), (argv[:5], said))
             self.assertEqual(said, "".join(x + "\n" for x in printed), argv)
         self.assertEqual(len(runs), 6)
+        # the example's three records and the two the page raises
         self.assertEqual(len(self.read(os.path.join(self.req, "queue", "proposals.jsonl"))
-                             .splitlines()), 2)
+                             .splitlines()), 5)
 
 
 class TheSurface(Checkout):

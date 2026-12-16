@@ -14,11 +14,12 @@ import unittest
 from tests.test_s2_intake import ROOT
 from tests.test_s5a_convert_skill import bullets, commands, frontmatter, problems, read
 from tests.test_s5b_author_page import FINAL, Holder
+from tests.test_sp1_skill_tools import TOOLS as SKILL_TOOLS
 
 SKILL = os.path.join(ROOT, "plugin", "skills", "author", "SKILL.md")
 PAGE = os.path.join(ROOT, "docs", "spec-author.md")
-TOOLS = ["Bash(agentik spec *)", "Bash(agentik-spec *)", "Read", "Write", "Edit", "Grep", "Glob",
-         "AskUserQuestion", "Skill"]
+# row sp1 R4: the verbs the skill runs, never a writing verb it forbids
+TOOLS = SKILL_TOOLS["author"]
 NEVER = ("Never invent a requirement the person did not state: a gap you see is asked as a "
          "question or written under `## Open questions`.",
          "Never take in a draft: the intake runs only after the person says the file is ready.",

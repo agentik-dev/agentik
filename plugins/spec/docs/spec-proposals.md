@@ -154,20 +154,22 @@ holds, for each key, `proposals`: each open proposal's `id`, `kind` and `against
 
 ## A worked example
 
-The key is `queue`, from [examples/queue.md](examples/queue.md), with revision 1 taken in. The
+The key is `queue`, from [examples/queue.md](examples/queue.md), with revision 1 taken in. Its
+proposals log, [examples/queue/proposals.jsonl](examples/queue/proposals.jsonl), holds P1 to P3
+from before it, so the lint finds P3, which the file's `## Answered` line names. The
 conversion reads R12.2 two ways and raises a question with the reading it took; a maintainer's
 remark in a session is raised with no id; R12.2 is sent to the question, and R12.1, which the
 question does not name, is refused:
 
 ```
 $ agentik spec raise queue --kind question --against R12.2 --from conversion --reason "R12.2 does not say whether the count includes the worktree in progress when the limit passes." --proposed "When the clean-up job passes its time limit, the queue shall stop it and report how many worktrees remain, the one in progress among them."
-raise: queue revision 1: P1 appended to requirements/queue/proposals.jsonl
+raise: queue revision 1: P4 appended to requirements/queue/proposals.jsonl
 $ agentik spec raise queue --kind remark --from "a maintainer, in a session" --reason "The report says how long the clean-up job ran."
-raise: queue revision 1: P2 appended to requirements/queue/proposals.jsonl
-$ agentik spec allocation queue R12.2 --proposal P1
+raise: queue revision 1: P5 appended to requirements/queue/proposals.jsonl
+$ agentik spec allocation queue R12.2 --proposal P4
 allocation: queue revision 1: R12.2 appended to requirements/queue/allocation.jsonl
-$ agentik spec allocation queue R12.1 --proposal P1
-allocation: queue: R12.1: P1 does not name it
+$ agentik spec allocation queue R12.1 --proposal P4
+allocation: queue: R12.1: P4 does not name it
 $ agentik spec allocation queue R12.1 R12.3 --defer "waits for the disk survey"
 allocation: queue revision 1: R12.1 R12.3 appended to requirements/queue/allocation.jsonl
 $ agentik spec allocation --check queue
@@ -206,19 +208,19 @@ Each id a closed proposal names is `owed` until a line at the close's revision o
 sends it somewhere (see [spec-allocation.md](spec-allocation.md#the-due-revision)).
 
 Revision 2 of the worked example's file replaces its line `- P3: taken as R12.3` under
-`## Answered` with two lines, `- P1: answered: The count includes the worktree in progress.` and
-`- P2: declined: The report keeps to the worktrees it removed.`; it is taken in on 2026-12-08.
-R12.2 is then owed, since P1 named it, and a deferral at revision 2 accounts for it:
+`## Answered` with two lines, `- P4: answered: The count includes the worktree in progress.` and
+`- P5: declined: The report keeps to the worktrees it removed.`; it is taken in on 2026-12-08.
+R12.2 is then owed, since P4 named it, and a deferral at revision 2 accounts for it:
 
 ```
 $ agentik spec intake requirements/queue.md
 held: Q1
 unchanged: G1 G2 N1 N2 R12.1 R12.2 R12.3
-closed: P1 answered
-closed: P2 declined
+closed: P4 answered
+closed: P5 declined
 intake: queue revision 2 taken in (last 1): requirements/queue/2.md
 $ agentik spec allocation --check queue
-allocation: queue: R12.2: owed since revision 2: P1 closed answered
+allocation: queue: R12.2: owed since revision 2: P4 closed answered
 allocation: queue revision 2: 0 allocated, 0 by choices alone, 2 deferred, 0 to a proposal, 1 held, 1 owed
 $ agentik spec allocation queue R12.2 --defer "waits for the disk survey"
 allocation: queue revision 2: R12.2 appended to requirements/queue/allocation.jsonl
@@ -229,8 +231,8 @@ allocation: queue revision 2: 0 allocated, 0 by choices alone, 3 deferred, 0 to 
 The proposals log then ends with the two closes:
 
 ```
-{"closed":"answered","date":"2026-12-08","format":"agentik.spec-proposal/1","id":"P1","key":"queue","revision":2,"text":"The count includes the worktree in progress."}
-{"closed":"declined","date":"2026-12-08","format":"agentik.spec-proposal/1","id":"P2","key":"queue","revision":2,"text":"The report keeps to the worktrees it removed."}
+{"closed":"answered","date":"2026-12-08","format":"agentik.spec-proposal/1","id":"P4","key":"queue","revision":2,"text":"The count includes the worktree in progress."}
+{"closed":"declined","date":"2026-12-08","format":"agentik.spec-proposal/1","id":"P5","key":"queue","revision":2,"text":"The report keeps to the worktrees it removed."}
 ```
 
 A session puts a key's open proposals to a person on the product side, in one batch, and writes

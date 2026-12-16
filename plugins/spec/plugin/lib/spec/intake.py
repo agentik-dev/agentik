@@ -13,7 +13,8 @@ Where the key has a proposals log, `requirements/<key>/proposals.jsonl`, the int
 the store's reader, gives it to the lint, and closes each open proposal an intake line answers,
 or whose ids are all removed: the closes are derived from the intake log alone and appended
 after its own line, so a run cut between the two writes loses nothing, and every later run
-first writes the closes the log owes.
+first writes the closes the log owes. Where the key has none, the lint reads an empty log, so
+an `## Answered` line names a proposal the log does not hold and is refused.
 
 Where `CLAUDE_SESSION_SERVICE` is a non-empty string (a service session, or a child of one), the
 intake runs only where the records holder's setting `spec.accept` is `intake` (module `config`);
@@ -467,7 +468,8 @@ def run(argv, env):
                           "nothing is taken in: %s" % (key, " ".join(c["id"] for c in owed),
                                                        exc.message), exc.code)
         lines = lines + closes
-    findings = reqlint.lint(doc, history, lines)
+    # an absent proposals log reads as an empty one: an answer line names a logged proposal
+    findings = reqlint.lint(doc, history, [] if lines is None else lines)
     refused = None
     if any(f["level"] == "refused" for f in findings):
         refused = "lint"

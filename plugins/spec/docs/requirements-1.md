@@ -4,7 +4,7 @@ A product keeps its requirements in one Markdown file per area of the product. T
 
 `reqlint.py` checks that a file has this form. It is one Python file on the standard library alone (Python 3.9 or later); a product-side repository may carry a copy of it (see [Carrying reqlint.py](#carrying-reqlintpy)). `agentik spec lint` runs the same code. The lint checks form only: whether a requirement is right is the reader's call.
 
-A whole file of this format is [examples/queue.md](examples/queue.md); every file under `docs/examples/` passes the lint.
+A whole file of this format is [examples/queue.md](examples/queue.md); every file under `docs/examples/` passes the lint, each proposal an answer line names in the log beside the file, `<key>/proposals.jsonl`.
 
 A session writes a file of this format with a person through the skill `author`, as [spec-author.md](spec-author.md) states it.
 
@@ -289,7 +289,7 @@ The plain output is one line for each class that has ids, in the order of the ta
 
 ### A worked example of three revisions
 
-Revision 1 is [examples/queue.md](examples/queue.md) as it stands. Every id it defines is `added`, and its removed line, which no earlier log line holds, is `removed`:
+Revision 1 is [examples/queue.md](examples/queue.md) as it stands, taken in with [the example's proposals log](examples/queue/proposals.jsonl) copied to `requirements/queue/proposals.jsonl`, where the intake reads it, since its `## Answered` line names P3. Every id it defines is `added`, and its removed line, which no earlier log line holds, is `removed`:
 
 ```
 removed: R11.4
@@ -297,7 +297,7 @@ added: G1 G2 N1 N2 R12.1 R12.2 R12.3 Q1
 intake: queue revision 1 taken in (last none): requirements/queue/1.md
 ```
 
-Revision 2 rewords R12.1, adds R12.4, and answers the open question on Q1, which leaves `## Open questions`:
+Revision 2 rewords R12.1, adds R12.4, answers the open question on Q1, which leaves `## Open questions`, and drops the answer line of P3, which stays open, as in [spec-allocation.md](spec-allocation.md#a-worked-example-of-three-revisions):
 
 ```
 added: R12.4

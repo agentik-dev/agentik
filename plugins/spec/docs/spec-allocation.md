@@ -298,8 +298,9 @@ unallocated: queue-runner/5: queue-runner/5.1
 allocation: queue revision 1: 3 allocated, 0 by choices alone, 0 deferred, 0 to a proposal, 1 held, 0 owed
 ```
 
-Revision 2 rewords R12.1, adds R12.4 and answers the question on Q1. The three are owed; R12.1's
-line goes on naming the same statement, and Q1 is deferred:
+Revision 2 rewords R12.1, adds R12.4, answers the question on Q1 and drops the answer line of
+P3, a proposal of [the example's log](examples/queue/proposals.jsonl) that stays open. R12.1,
+R12.4 and Q1 are owed; R12.1's line goes on naming the same statement, and Q1 is deferred:
 
 ```
 $ agentik spec allocation --check queue --statements runner.json
