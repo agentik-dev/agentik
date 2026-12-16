@@ -386,6 +386,13 @@ def journal_bounds(path, home, into=None):
     return recover.Bounds(path, places, os.path.join(folder, DRAFTS), files)
 
 
+def _confirm(digest, gated):
+    """qa3-decisions-recovery-2 R2: the batch `accept`'s terminal code, asked once before a
+    repair changes an edit-gated file."""
+    from . import batchaccept  # it imports this module
+    batchaccept.repair_challenge(digest, gated)
+
+
 def _repair(args, path, home, out, err):
     """qa3 R4, R6: complete a stopped write from its journal, remove stray temp files 60 s
     old or older, deduplicate `decisions/log.jsonl`, then run plain `render` under the same
@@ -396,7 +403,7 @@ def _repair(args, path, home, out, err):
         raise Refusal("render --repair: --into %s is an edit-gates list, which a repair never "
                       "writes; nothing written" % into)
     journal = recover.path_of(home)
-    named = recover.complete(home, out, journal_bounds(path, home, into))
+    named = recover.complete(home, out, journal_bounds(path, home, into), _confirm)
     strays = recover.sweep(_sweep_folders(path, home, getattr(args, "into", None)),
                            named or (), out)
     removed_log = _repair_log(folder_of(path), journal, out)

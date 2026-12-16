@@ -21,6 +21,7 @@ terminal code, before its first replacement. R3: `problem` reads a journal as th
 """
 
 import contextlib
+import fnmatch
 import hashlib
 import json
 import os
@@ -508,18 +509,57 @@ class Bounds:
             found[path] = False
         return found
 
+    def gated(self, path):
+        """R2: `path`, a target or removal `screen` passed, is edit-gated: by its name, or by
+        a line of its layer's list (`listed`)."""
+        try:
+            by_name = self.kind(path)[0]
+        except Fault:
+            by_name = True
+        return by_name or listed(path)
+
     def said(self, path, cwd=None):
         from .ledger import display
         return "%s is not a file a write of %s makes" % (path, display(self.ledger, cwd))
 
 
-def complete(home, out, bounds, verb="render --repair"):
+def listed(path):
+    """qa3-decisions-recovery-2 R2: the list of `path`'s layer (`render._gate_line`) holds
+    a line equal to its line or matching it by `fnmatch.fnmatchcase`; a list that cannot be
+    read counts as a match, so the repair asks too often and never too seldom."""
+    from . import render
+    try:
+        found = render._gate_line(path)
+    except (OSError, ValueError):
+        return True
+    if found is None:
+        return False
+    gates, line = found
+    try:
+        with open(gates, "rb") as handle:
+            text = handle.read().decode("utf-8")
+    except FileNotFoundError:
+        return False
+    except (OSError, UnicodeDecodeError):
+        return True
+    for each in text.splitlines():
+        entry = each.strip()
+        if entry and not entry.startswith("#") and (
+                entry == line or fnmatch.fnmatchcase(line, entry)):
+            return True
+    return False
+
+
+def complete(home, out, bounds, confirm, verb="render --repair"):
     """R4 step 1: the journal of `home` read under R5's bounds and every entry checked before
     any is acted on; then each target replaced from its temp file, each draft removed, the
     journal removed, one line printed for each file completed. A Refusal, with nothing
     written, on the first fault. The set of temp paths the journal named; None when there
     was no journal. qa3-decisions-recovery-2 R1: `bounds.screen` first, before any file the
-    journal names is read; a path it refuses refuses the whole journal, which stays."""
+    journal names is read; a path it refuses refuses the whole journal, which stays. R2:
+    after every check, before the first replacement or removal, `confirm(sha256 of the
+    journal, [each edit-gated file it changes, as shown])` is called once where any is; an
+    entry already done asks nothing."""
     journal = path_of(home)
     if not os.path.lexists(journal):
         return None
@@ -528,7 +568,8 @@ def complete(home, out, bounds, verb="render --repair"):
     def refused(fault):
         return Refusal("%s: %s: %s; nothing written" % (verb, shown, fault))
     try:
-        files, removes = load(journal)
+        data = _read(journal)
+        files, removes = check(data)
     except Fault as exc:
         raise refused(exc)
     try:
@@ -539,7 +580,7 @@ def complete(home, out, bounds, verb="render --repair"):
         raise refused(exc)
     except OSError as exc:
         raise refused("a folder it names cannot be read (%s)" % (exc.strerror or exc))
-    replace, remove = [], []
+    replace, remove, changes = [], [], []
     ci_cache = {}
     seen_targets, seen_temps, seen_removes = set(), set(), set()
     try:
@@ -567,6 +608,8 @@ def complete(home, out, bounds, verb="render --repair"):
                     raise refused("the temp file %s holds other bytes than the journal "
                                   "names" % temp)
                 replace.append((target, temp))
+                if _bytes_of(target) != want:
+                    changes.append(target)
             elif _bytes_of(target) != want:
                 raise refused("%s has changed since the stopped write, and its temp file "
                               "is gone" % target)
@@ -588,10 +631,13 @@ def complete(home, out, bounds, verb="render --repair"):
             if found != want:
                 raise refused("%s has changed since the stopped write" % path)
             remove.append(path)
+        gated = [path for path in changes + remove if bounds.gated(path)]
     except Fault as exc:
         raise refused(exc)
     except OSError as exc:
         raise refused("a file it names cannot be read (%s)" % (exc.strerror or exc))
+    if gated:
+        confirm(digest(data), [_shown(path) for path in gated])
     for target, temp in replace:
         try:
             os.replace(temp, target)
