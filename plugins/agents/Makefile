@@ -324,7 +324,7 @@ plugin-dev: ## Print the command to load the plugin for ONE session (no persiste
 .PHONY: plugin-install
 plugin-install: ## Print the lines that install the plugin persistently (Claude Code global config)
 	@printf 'Persistent install (adds the agentik marketplace, then installs):\n\n'
-	@printf '  claude plugin marketplace add agentik-dev/agentik-commons\n'
+	@printf '  claude plugin marketplace add agentik-dev/agentik\n'
 	@printf '  claude plugin install agents@agentik\n\n'
 	@printf 'These mutate ~/.claude global plugin config, so run them yourself.\n'
 	@printf 'Verify the manifest first with: claude plugin validate %s\n' "$(REPO)/plugin"

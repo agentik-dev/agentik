@@ -1,24 +1,32 @@
 """land: the landing's steps are `agentik_runner.land`; session keeps its check proof here.
 
-One check proves a landing (packet nw5-check-proof, design/31 items 21 to 24). The check step
-runs `run_check`, the one function `gate run <worktree> --check` runs too: `make check` without
-the eight names `main` drops, the fresh mark or a name a pattern of `gate.check_drop` matches
-(the job's mark kept), `PWD` the folder's real path, writing `check.json` in the job's folder at
-its start (`exit` null, `env` each name's value digest) and at its end; a skip-worktree or
-assume-unchanged index entry is dirt. Before it, after `require_no_overlap` has read main,
-`kept_check` reads the newest record of this repo's key for the head's tree under a job of the
-check's own form or a landing of the branch, and takes it when it is exit 0, clean and not cut,
-of the head (or of one the job's own trailed commits follow), in this worktree, with that main,
-the same links and the same environment, within `gate.check_age`, and no newer record or result
-of this worktree whose exit is not 0, whatever its job, newer red `make check` of that tree,
-red check job of this worktree or red result naming the branch (this plugin's own landing or
-train aside) follows it. The dirt is read with no fsmonitor. A kept record skips the run, says `check: kept
+One check proves a landing (packet nw5-check-proof, design/31 items 21 to 24; row ss1). The
+check step runs `run_check`, the one function `gate run <worktree> --check` runs too: `make
+check` without the eight names `main` drops, the fresh mark, git's inherited config variables
+(`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_PARAMETERS`), or
+a name a pattern of `gate.check_drop` matches (the job's mark kept), `PWD` the folder's real
+path, writing `check.json` in the job's folder at its start (`exit` null, `uid` the process user
+id, `tools` the 16-hex digests of the resolved real paths and first version lines of `make`,
+`git`, `python3` and `go`, `env` each name's value digest) and at its end; a skip-worktree or
+assume-unchanged index entry is dirt. Where the user layer leaves `gate.check_links` unset, its
+names are `.venv`, `.venv-floor`, and `<prefix>/.venv` and `<prefix>/.venv-floor` for each valid
+row of `components.tsv` at the folder's top. Before the check, after `require_no_overlap` has
+read main, `kept_check` reads the newest record of this repo's key for the head's tree under a
+job of the check's own form or a landing of the branch, and takes it when it is exit 0, clean
+and not cut, of the head (or of one the job's own trailed commits follow), in this worktree,
+with that main, the same links, the same `uid`, the same `tools`, and the same environment less
+`PATH` (a record from before `uid` and `tools` compares `PATH` too; a record that digests git's
+config variables is refused), within `gate.check_age`, and no newer record or result of this
+worktree whose exit is not 0, whatever its job, newer red `make check` of that tree, red check
+job of this worktree or red result naming the branch (this plugin's own landing or train aside)
+follows it. The dirt is read with no fsmonitor. A kept record skips the run, says `check: kept
 <id>` and ends the land line, ok or red, with `, check <id>`, after every other ending. `gate
 land --fresh` (`CLAUDE_SESSION_LAND_FRESH=1` in the job's env) always runs; `--dry-run` prints
 `check: would take <id>[ if the stamp writes nothing]` or `check: would run its own (<why>)`.
 """
 
 import os
+import re
 import signal
 
 from agentik_runner import land as _runner
@@ -33,12 +41,17 @@ from agentik_runner.land import (
 # ---- one check proves a landing (packet nw5-check-proof, design/31 items 21 to 24) ---------
 
 CHECK_FILE = "check.json"               # the check's record, beside its job's result (R2)
+CHECK_TOOLS = ("make", "git", "python3", "go")
+TOOL_TIMEOUT = 10
+TOOL_UNREADABLE = "unreadable"
+_HEX16 = re.compile(r"^[0-9a-f]{16}\Z")
 
 
-def check_config():
-    """(check_drop, check_links, check_age): the gate section's user layer (R9)."""
+def check_config(tree=None):
+    """(check_drop, check_links, check_age): the gate section's user layer (R9), with
+    `tree`'s component venvs in `check_links`'s default when `tree` is given (ss1 R1)."""
     from . import resolver
-    cfg = resolver.gate_config(os.environ, note)
+    cfg = resolver.gate_config(os.environ, note, tree=tree)
     return cfg["check_drop"], cfg["check_links"], cfg["check_age"]
 
 
@@ -48,14 +61,22 @@ def dropped(name, drop):
     return any(fnmatch.fnmatchcase(name, p) for p in drop)
 
 
+def git_config_env(name):
+    """Whether `name` is one of git's inherited config variables (hq ADR 154, ss1 R5)."""
+    return name in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS") \
+        or (name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+            and name.rsplit("_", 1)[-1].isascii() and name.rsplit("_", 1)[-1].isdigit())
+
+
 def bare_env(drop=()):
-    """This process's environment less the eight names, the fresh mark, each name `drop`
-    matches and what an entry withholds (`gate.withheld`, gs1-gate-env), so a caller with a
-    token set reads what its job read; the gate's job mark is kept, since a check's own `gate
-    run` reads it."""
+    """This process's environment less the eight names, the fresh mark, git's inherited config
+    variables (ss1 R5), each name `drop` matches and what an entry withholds (`gate.withheld`,
+    gs1-gate-env), so a caller with a token set reads what its job read; the gate's job mark is
+    kept, since a check's own `gate run` reads it."""
     from . import gate
     return {k: v for k, v in gate.split_env(os.environ)[0].items()
-            if k not in DROPPED and k != FRESH and (k == gate.JOB_MARK or not dropped(k, drop))}
+            if k not in DROPPED and k != FRESH and not git_config_env(k)
+            and (k == gate.JOB_MARK or not dropped(k, drop))}
 
 
 def check_env(tree, drop):
@@ -74,12 +95,11 @@ def env_digest(env):
 
 
 def held_digest():
-    """`env_digest` of what `bare_env` withholds from this process's environment, git's whole
-    counted group with a pair of it, for `env_differs` alone; no file is given it."""
+    """`env_digest` of what `bare_env` withholds from this process's environment, git's config
+    variables aside (since `bare_env` drops them whole: ss1 R5), for `env_differs` alone; no
+    file is given it."""
     from . import gate
-    out = gate.split_env(os.environ)[1]
-    if any(map(git_group, out)):
-        out += [k for k in os.environ if git_group(k) and k not in out]
+    out = [k for k in gate.split_env(os.environ)[1] if not git_config_env(k)]
     return env_digest({k: os.environ[k] for k in out})
 
 
@@ -89,23 +109,62 @@ def git_group(name):
     return name == gate.GIT_COUNT or gate.GIT_PAIR.fullmatch(name) is not None
 
 
-def env_differs(was, now, held=None):
+def env_differs(was, now, held=None, ignore=()):
     """The first name, in sorted order, whose digest differs between two `env_digest`s, a
-    name set in one alone counted; None where they are equal. The grant's names are not
-    compared (hw6 B5), so a record written before them still proves its tree. Nor is what a
-    record from before gs1-gate-env (G3) holds of the withheld: a name withheld by its name,
-    or one that `held`, `held_digest()`, holds with the record's own digest; git's counted
-    group is one to that, held whole or not at all."""
+    name set in one alone counted; None where they are equal. `ignore` names keys left out of
+    the comparison (`PATH` for a record holding `uid` and `tools`: ss1 R3). The grant's names
+    are not compared (hw6 B5), so a record written before them still proves its tree. Nor is
+    what a record from before gs1-gate-env (G3) holds of the withheld: a name withheld by its
+    name, or one that `held`, `held_digest()`, holds with the record's own digest; an old
+    record that digests git's config variables is refused (ss1 R5)."""
     from . import gate
     held = held or {}
-    group = {k for k in {*was, *now, *held} if git_group(k)}
-    if any(k in held for k in group) and all(was.get(k) == held.get(k) for k in group):
-        now = {**{k: v for k, v in now.items() if k not in group}, **{k: was[k] for k in group
-                                                                      if k in was}}
-    held = {k: v for k, v in held.items() if k not in group}
+    skipped = set(ignore)
     return next((k for k in sorted(set(was) | set(now))
-                 if k not in gate.GRANT_ENV and not gate.withheld(k)
+                 if k not in skipped and k not in gate.GRANT_ENV and not gate.withheld(k)
                  and was.get(k) != now.get(k, held.get(k))), None)
+
+
+def tool_digest(name, env):
+    """ss1 R2, R3: None when `name` is not on `env`'s `PATH`, `TOOL_UNREADABLE` when its
+    version call fails or times out, else the 16-hex SHA-256 digest of its resolved real path
+    joined with the first line its version call prints."""
+    import hashlib
+    import shutil
+    import subprocess
+    found = shutil.which(name, path=env.get("PATH", ""))
+    if found is None:
+        return None
+    real = os.path.realpath(found)
+    argv = [found, "version"] if name == "go" else [found, "--version"]
+    try:
+        proc = subprocess.Popen(
+            argv, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        return TOOL_UNREADABLE
+    try:
+        out, _ = proc.communicate(timeout=TOOL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.communicate()
+        return TOOL_UNREADABLE
+    if proc.returncode != 0:
+        return TOOL_UNREADABLE
+    first = out.decode("utf-8", "surrogateescape").split("\n", 1)[0].rstrip("\r")
+    if not first.strip():
+        return TOOL_UNREADABLE
+    return hashlib.sha256(f"{real}\n{first}".encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def tools_of(env):
+    """ss1 R2: `{tool: digest | None | 'unreadable'}` for `make`, `git`, `python3` and `go`."""
+    return {name: tool_digest(name, env) for name in CHECK_TOOLS}
 
 
 def index_marks(tree):
@@ -166,7 +225,7 @@ def run_check(tree, root=None, gid=None, log=None):
     at the start), the size for `refused`."""
     import time
     from . import gate
-    drop, names, _ = check_config()
+    drop, names, _ = check_config(tree)
     env = check_env(tree, drop)
     path, rec, start_dirt = check_path(root, gid), None, None
     if path is not None:
@@ -174,7 +233,7 @@ def run_check(tree, root=None, gid=None, log=None):
                "tree": _rev(tree, "HEAD^{tree}"), "head": _rev(tree, "HEAD"),
                "main": _rev(tree, MAIN + "^{commit}"), "worktree": os.path.realpath(tree),
                "links": links_of(tree, names), "exit": None, "cut": None, "clean": None,
-               "env": env_digest(env)}
+               "uid": os.getuid(), "tools": tools_of(env), "env": env_digest(env)}
         write_check(path, rec)
     note("check: make check in " + tree)
     begin = log_size(log)
@@ -324,13 +383,16 @@ def newer_red(root, gid, key, tree, want, branch):
 
 
 def kept_check(root, repo, tree, branch, given, head, ours, main=True):
-    """R4: (the kept record's id, "") or (None, the first test that failed). The newest record
-    of this key for the head's tree under its own job's form is the one taken; any newer red
-    of this worktree voids it, whatever its job (brief 3, R1). `main` False skips the one test
-    that is a landing's alone, main where it was (hw1 W3, for `gate run --check`)."""
+    """R4 (ss1 R3): (the kept record's id, "") or (None, the first test that failed). The newest
+    record of this key for the head's tree under its own job's form is the one taken; it compares
+    `uid`, the four `tools` digests (real path and first version line; an unreadable tool or
+    differing digest refuses) and the environment less `PATH` (older records without `uid` or
+    `tools` compare `PATH` too; any record digesting git's config variables is refused); any
+    newer red of this worktree voids it, whatever its job (brief 3, R1). `main` False skips the
+    one test that is a landing's alone, main where it was (hw1 W3, for `gate run --check`)."""
     import time
     from . import gate
-    drop, names, age = check_config()
+    drop, names, age = check_config(tree)
     want = _rev(tree, head + "^{tree}")
     key = gate.repo_key(tree)
     found = next(((n, r) for n, r in check_records(root)
@@ -361,7 +423,28 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     was = rec.get("env")
     if not isinstance(was, dict):
         return None, "%s holds no environment" % gid
-    name = env_differs(was, env_digest(check_env(tree, drop)), held_digest())
+    now_env = check_env(tree, drop)
+    has_identity = "uid" in rec or "tools" in rec
+    if has_identity:
+        uid = rec.get("uid")
+        if type(uid) is not int or uid != os.getuid():
+            return None, "%s ran as another user" % gid
+        was_tools = rec.get("tools")
+        if not isinstance(was_tools, dict):
+            return None, "tool: %s unreadable" % CHECK_TOOLS[0]
+        for tname in CHECK_TOOLS:
+            if tname not in was_tools:
+                return None, "tool: %s unreadable" % tname
+            was_t = was_tools[tname]
+            if was_t is not None and not (isinstance(was_t, str) and _HEX16.match(was_t)):
+                return None, "tool: %s unreadable" % tname
+            now_t = tool_digest(tname, now_env)
+            if now_t == TOOL_UNREADABLE:
+                return None, "tool: %s unreadable" % tname
+            if was_t != now_t:
+                return None, "tool: %s differs" % tname
+    name = env_differs(was, env_digest(now_env), held_digest(),
+                       ignore=("PATH",) if has_identity else ())
     if name is not None:
         return None, "environment: %s differs" % name
     ended = rec.get("ended")
@@ -413,8 +496,10 @@ class SessionChecks:
     through an object with these four methods, each one call of session's check proof above
     with the caller's arguments. `check_main` and `kept_for_run` call the functions directly."""
 
-    def links(self):
-        return check_config()[1]
+    def links(self, tree=None):
+        if tree is None:
+            return check_config()[1]
+        return check_config(tree)[1]
 
     def kept(self, root, repo, tree, branch, given, head, ours, main=True):
         if main:    # kept_check's own default: the call stays the one M4's seam test pins

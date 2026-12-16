@@ -448,8 +448,7 @@ def test_f1_a_job_that_runs_git_is_green(counted):
 def test_f1_a_check_is_queued_and_green(counted):
     rec = counted.record(counted.check())
     assert (rec["exit"], rec["clean"]) == (0, True)
-    assert {k: v for k, v in rec["env"].items() if k in group(PLAIN, PLAIN)} \
-        == {k: digest(v) for k, v in group(PLAIN).items()}
+    assert {k: v for k, v in rec["env"].items() if k in group(PLAIN, PLAIN)} == {}
     held_nowhere(counted.root, (GHP, HEADER[1]))
 
 
@@ -476,17 +475,13 @@ def test_r1_the_proof_reads_the_group_as_the_job_did(box, monkeypatch):
 
     def void(name):
         return None, "environment: GIT_CONFIG_%s differs" % name
-    assert caller(HEADER) == (gid, "") and caller(PLAIN) == void("COUNT")
-    rec(PLAIN)                                          # as the job of each caller here had it
-    assert caller(PLAIN, HEADER) == caller(HEADER, PLAIN) == caller(PLAIN) == (gid, "")
-    assert caller(HEADER, ("color.ui", "always")) == void("VALUE_0")
+    assert caller(HEADER) == caller(PLAIN) == caller(PLAIN, HEADER) == (gid, "")
+    rec(PLAIN)                                          # old record digesting git config: refused
+    assert caller(PLAIN) == caller(HEADER, PLAIN) == caller() == void("COUNT")
+    rec(HEADER, PLAIN)
+    assert caller(HEADER, PLAIN) == void("COUNT")
+    rec(HEADER)
     assert caller(HEADER) == void("COUNT")
-    rec(HEADER, PLAIN)                                  # from before the change, the same group
-    assert caller(HEADER, PLAIN) == (gid, "")
-    assert caller(HEADER, ("color.ui", "always")) == void("COUNT")
-    assert caller(PLAIN, HEADER) == void("COUNT")
-    rec(HEADER)                                         # whole or not at all
-    assert caller(HEADER) == (gid, "") and caller(HEADER, PLAIN) == void("KEY_0")
 
 
 REMOTES = ["xox" + "o-hugs-and-kisses", "gh" + "o_streams.and_more_here",

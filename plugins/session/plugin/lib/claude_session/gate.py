@@ -1148,7 +1148,10 @@ def history_class(root, real: str, command) -> dict:
     """hw6 B1: from the last `HISTORY` results of this folder and command, newest first, the
     largest of their CPU seconds over their run time, rounded up, and the largest peak plus a
     quarter; each part only where a result holds it. Fix 1, A3: a check job's or a landing's
-    reads every check job and landing of its repo's key."""
+    reads every check job and landing of its repo's key. ss1 R10: a result whose rounded-up CPU
+    reading equals its own granted `cpu` (a positive whole number) gives no CPU reading, since it
+    says only that the job used all it was given; with no reading left the history gives no `cpu`
+    and the default of 4 applies, `mem_mb` unchanged."""
     rows, key = [], repo_key(real) if _check_like(list(command)) else None
     for n in _result_names(root)[:EST_SCAN]:
         r = _load(result_path(root, n))
@@ -1160,9 +1163,14 @@ def history_class(root, real: str, command) -> dict:
             if len(rows) == HISTORY:
                 break
     out = {}
-    cpu = max((math.ceil(r["cpu_seconds"] / r["seconds"]) for r in rows
-               if _number(r.get("cpu_seconds")) and _number(r.get("seconds"))
-               and r["seconds"] > 0), default=None)
+    cpus = []
+    for r in rows:
+        if _number(r.get("cpu_seconds")) and _number(r.get("seconds")) and r["seconds"] > 0:
+            raw = math.ceil(r["cpu_seconds"] / r["seconds"])
+            if _whole(r.get("cpu")) and raw == r["cpu"]:
+                continue
+            cpus.append(raw)
+    cpu = max(cpus, default=None)
     peak = max((r["peak_mb"] for r in rows if _number(r.get("peak_mb"))), default=None)
     if cpu is not None:
         out["cpu"] = max(1, int(cpu))
@@ -1395,6 +1403,28 @@ def position(root, gid: str, alive=_alive, now=None) -> int:
     now = time.time() if now is None else now
     ids = [e["id"] for e in pick_order([e for e in entries(root) if e["id"] not in run], now)]
     return ids.index(gid) + 1 if gid in ids else 0
+
+
+def busy_slot(root, key: str, priority: bool, now: float, alive=_alive) -> dict | None:
+    """ss1 R7 (hq ADR 154): read under `queue.lock` through `enqueue`'s `unless`: where any
+    entry of `key` is queued or running, `{"busy": True, "position": p, "ahead": [ids]}`, `<p>`
+    the place `pick_order` would give an entry of this call's priority queued now; else None."""
+    es = [e for e in entries(root) if not result_path(root, e["id"]).exists()]
+    byid = {e["id"]: e for e in es}
+    run_list = _running_ids(root, alive)
+    run = set(run_list)
+    running_key = [gid for gid in run_list if gid in byid and entry_key(byid[gid]) == key]
+    waiting = [e for e in es if e["id"] not in run]
+    waiting_key = [e["id"] for e in pick_order(waiting, now) if entry_key(e) == key]
+    ahead = running_key + waiting_key
+    if not ahead:
+        return None
+    nxt = 1 + max((_counter(e["id"]) for e in es), default=0)
+    probe_id = time.strftime("%Y%m%d-%H%M%S", time.localtime(now)) + f"-{nxt}"
+    probe = {"id": probe_id, "key": key, "queued": now,
+             **({"priority": True} if priority else {})}
+    pos = [x["id"] for x in pick_order([*waiting, probe], now)].index(probe_id) + 1
+    return {"busy": True, "position": pos, "ahead": ahead}
 
 
 def _started_at(root, gid: str):

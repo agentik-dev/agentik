@@ -339,7 +339,8 @@ DERIVED_FROM = {
     "OwnerStop": "Night.tla:561 OwnerStop",
     "Drain": "Night.tla:572 NightMove (a failure drains)",
     "Halt": "Night.tla:572 NightMove (draining halts ready and planned rows); Night.tla:806 "
-            "NoSpawnAfterAccountStop (an account stop holds checked ones)",
+            "NoSpawnAfterAccountStop (an account stop holds checked ones); update 15 Adv A3 "
+            "(owner-stop before wake_at holds checked ones so draining stops immediately)",
     "Stop": "Night.tla:572 NightMove (every row terminal)",
 }
 
@@ -687,7 +688,9 @@ def _halt(s, e):
     if s.mode != "draining":
         raise Refused("the mode is %s" % s.mode)
     ends = {"ready": "skipped", "planned": "skipped"}
-    if s.reason in ACCOUNT_STOPS:  # Night.tla:806: no review starts; a checked item is held
+    if s.reason in ACCOUNT_STOPS or (
+            s.reason == "owner-stop" and s.wake_at is not None and s.clock < s.wake_at):
+        # Night.tla:806 & update 15 Adv A3: no review starts; a checked item is held
         ends["checked"] = "held"
     if not any(it.status in ends for it in s.items):
         raise Refused("nothing waits")
