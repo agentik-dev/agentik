@@ -8,7 +8,9 @@ Writes three files atomically and deterministically under a product repository (
 
 Refuses symlink destinations (`lstat`/`O_NOFOLLOW`) across all target files and intermediate
 segments before touching any file, stages all three outputs via `O_CREAT | O_EXCL | O_NOFOLLOW`
-temporary files, and commits via `os.replace` so refusals or errors leave zero partial output.
+temporary files, and commits via `os.replace`: a refusal or error before the commit leaves zero
+partial output, and the three files are replaced as one set against an error raised during the
+commit (each old file is kept by a hard link until all three are in place, and put back on error).
 
 Python 3.9 floor; standard library only.
 """
@@ -420,13 +422,70 @@ def _stage_atomic_nofollow(dest_path: str, data: bytes, mode: int = 0o644) -> st
         raise
 
 
+def _keep_existing(dest_path: str) -> Optional[str]:
+    """Hard-link an existing destination to a new `.<name>.<hex>.keep` beside it; None where the
+    destination is absent. Never over an existing file."""
+    if _lstat_if_exists(dest_path) is None:
+        return None
+    parent, base = os.path.split(dest_path)
+    for _ in range(32):
+        keep_path = os.path.join(parent, ".%s.%s.keep" % (base, secrets.token_hex(8)))
+        try:
+            os.link(dest_path, keep_path, follow_symlinks=False)
+            return keep_path
+        except FileExistsError:
+            continue
+    raise DistillError("could not allocate a kept file in %s" % parent)
+
+
 def _commit_staged_writes(staged: Sequence[Tuple[str, str]]) -> None:
-    """Re-verify symlink-free destinations and atomically `os.replace` all staged files."""
+    """Re-verify symlink-free destinations and replace all staged files as one set.
+
+    Each existing destination is kept by a hard link before the first replace, so none is ever
+    absent; where a replace or a keep raises, each destination already replaced is put back (its
+    kept file restored, or the new file removed where none existed), every temp and kept file is
+    removed, and `DistillError` is raised. One set against an error raised during the commit; a
+    process killed between two replaces can still leave a mixed set.
+    """
     for _tmp_path, dest_path in staged:
         _probe_dir_nofollow(os.path.dirname(dest_path))
         _refuse_symlink_file(dest_path)
-    for tmp_path, dest_path in staged:
-        os.replace(tmp_path, dest_path)
+    kept: List[Tuple[str, Optional[str]]] = []
+    replaced: List[str] = []
+    try:
+        for _tmp_path, dest_path in staged:
+            kept.append((dest_path, _keep_existing(dest_path)))
+        for tmp_path, dest_path in staged:
+            os.replace(tmp_path, dest_path)
+            replaced.append(dest_path)
+    except BaseException as exc:
+        keep_of = dict(kept)
+        unrestored = set()
+        for dest_path in reversed(replaced):
+            keep_path = keep_of.get(dest_path)
+            try:
+                if keep_path is None:
+                    os.unlink(dest_path)
+                else:
+                    os.replace(keep_path, dest_path)
+            except OSError:
+                unrestored.add(keep_path)
+        for _dest_path, keep_path in kept:
+            if keep_path is not None and keep_path not in unrestored:
+                with contextlib.suppress(OSError):
+                    os.unlink(keep_path)
+        for tmp_path, _dest_path in staged:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+        if isinstance(exc, DistillError) or not isinstance(exc, Exception):
+            raise
+        raise DistillError(
+            "milestone distill commit failed, the earlier files put back: %s" % exc
+        ) from exc
+    for _dest_path, keep_path in kept:
+        if keep_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(keep_path)
 
 
 def _export_snapshot_bytes(conn) -> bytes:
@@ -565,8 +624,9 @@ def distill_milestone(
 
     Validates all inputs, checks every destination path and intermediate directory for symbolic
     links, renders `state/snapshot-open.json` via `state_db.export_snapshot`, stages all three
-    `O_CREAT|O_EXCL|O_NOFOLLOW` temp files, and commits them via `os.replace` so any refusal or
-    error leaves zero partial output behind.
+    `O_CREAT|O_EXCL|O_NOFOLLOW` temp files, and commits them via `os.replace`: any refusal or
+    error before the commit leaves zero partial output behind, and the three files are replaced as
+    one set against an error raised during the commit.
     """
     milestone_id = normalize_milestone(milestone)
     repo_path = os.path.abspath(os.fspath(product_repo))

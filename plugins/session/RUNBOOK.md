@@ -1250,7 +1250,10 @@ agentik session gate show <id>                    # one entry as JSON, its envir
   queued for a dirty one, or a command after it): `make check` without `GIT_DIR`,
   `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `MAKEFLAGS`, `MFLAGS`, `GNUMAKEFLAGS`, `MAKEFILES`,
   `MAKELEVEL`, git's inherited config variables (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`,
-  `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_PARAMETERS`), or a name a pattern of `gate.check_drop`
+  `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_PARAMETERS`) but the unattended child's push barrier's
+  pairs (`remote.<r>.pushurl` set to empty or to `relay-denies-push`), which it keeps,
+  renumbered from 0 with `GIT_CONFIG_COUNT` their number, so a push inside the check is
+  refused, or a name a pattern of `gate.check_drop`
   matches (by default the names that differ by session or by process), its record
   `<state>/gate/<id>/check.json`, which records `uid`, the 16-hex SHA-256 digests of the
   resolved real paths and first version lines of `make`, `git`, `python3` and `go` (`tools`),
@@ -1260,8 +1263,11 @@ agentik session gate show <id>                    # one entry as JSON, its envir
   row of `components.tsv` at the checkout's top; a batch-merge's scratch worktree links only
   those present in the main checkout whose parent folder exists in the scratch and that git
   ignores there. What an entry withholds is read by neither side of the proof, so a token in
-  the caller voids nothing, nor does a record from before the withholding that digests one (an
-  older record that digested git's config variables is refused). A landing then
+  the caller voids nothing, nor does a record from before the withholding that digests one. A
+  record compares the barrier's pairs as any name: a record and a landing that hold the same
+  barrier take the record, one that holds it beside one that does not is refused, and so is a
+  record that digests any other git config variable (`environment: <name> differs`). A landing
+  then
   takes the newest record of the readied head's tree, of a `--check` job or a landing,
   where it is green, clean, not cut, of that head (or one the landing's own commits
   follow), in the branch's own worktree, with main where the landing reads it, the same
@@ -1275,8 +1281,8 @@ agentik session gate show <id>                    # one entry as JSON, its envir
   own (<why>)`. `gate publish` is unchanged: a `--check` job proves no push.
 - `agentik session gate run <repo> --no-queue [--json] ...` is the contention probe (hq ADR
   154), exiting by the first of `2`, `1`, `3`, `0` that holds: `2` on any pre-slot usage
-  refusal (`--no-queue` with `--within` or `--wait`, or `--json` without `--no-queue`, among
-  them) even when the slot is busy; `3` when any entry of the repo's key is queued or running
+  refusal (`--no-queue` with `--within`, `--wait` or `--in-job`, the check job's own form, or
+  `--json` without `--no-queue`, among them) even when the slot is busy, before any `make` runs; `3` when any entry of the repo's key is queued or running
   (checked under `queue.lock`, queueing nothing, reading no stored result, and printing
   `busy: <n> of this repo's jobs ahead, position <p>; queued nothing` or
   `{"busy": true, "position": p, "ahead": [ids]}` under `--json`); and on a free slot queueing

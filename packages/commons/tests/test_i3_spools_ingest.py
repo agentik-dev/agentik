@@ -70,13 +70,18 @@ class TestIngestSpools(unittest.TestCase):
 
         self.assertEqual(fsync_calls, [])
         self.assertEqual({h["session_id"] for h in ingested}, {"s-tmp", "s-run"})
-        got_tmp = spools.read_heartbeat(self.target_dir / "s-tmp.json")
-        got_run = spools.read_heartbeat(self.target_dir / "s-run.json")
+        # R3 (fix row): each target file is named from the spool folder's own entry name.
+        self.assertEqual(sorted(os.listdir(self.target_dir)),
+                         sorted([tmp_spool.name + ".json", "run-001.json"]))
+        got_tmp = spools.read_heartbeat(self.target_dir / (tmp_spool.name + ".json"))
+        got_run = spools.read_heartbeat(self.target_dir / "run-001.json")
         self.assertIsNotNone(got_tmp)
         self.assertIsNotNone(got_run)
         self.assertEqual(got_tmp["at"], 100.0)
         self.assertEqual(got_run["run_id"], "run-001")
-        self.assertEqual(stat.S_IMODE((self.target_dir / "s-tmp.json").stat().st_mode), 0o600)
+        self.assertEqual(got_tmp["session_id"], "s-tmp")
+        self.assertEqual(
+            stat.S_IMODE((self.target_dir / (tmp_spool.name + ".json")).stat().st_mode), 0o600)
 
     def test_skips_non_0700_tmp_spool_and_symlinks(self):
         # World/group-readable spool under tmp_root must be skipped
@@ -98,9 +103,8 @@ class TestIngestSpools(unittest.TestCase):
         spools.write_heartbeat(real_hb, _hb(session_id="s-linkfile"))
         (good_spool / "heartbeat.json").symlink_to(real_hb)
 
-        # Leading-dot session_id in a tmp spool must not pick `.hidden` as target key;
-        # it falls back to the safe `agentik-spool-...` folder name, while a leading-dot
-        # run folder under spool_root with leading-dot session_id/run_id is skipped completely.
+        # A run folder whose own name `_SAFE_KEY` refuses (a leading dot) is skipped, whatever
+        # names its heartbeat holds (R3 of the fix row: the folder's name names the target).
         dot_run = self.spool_root / ".dot-run"
         dot_run.mkdir(mode=0o700)
         spools.write_heartbeat(
@@ -127,13 +131,13 @@ class TestIngestSpools(unittest.TestCase):
         ok2.mkdir()
         spools.write_heartbeat(ok1 / "heartbeat.json", _hb(session_id="s-collide", at=100.0))
         spools.write_heartbeat(ok2 / "heartbeat.json", _hb(session_id="s-clean", at=200.0))
-        (self.target_dir / "s-collide.json").mkdir(parents=True)
+        (self.target_dir / "run-collision.json").mkdir(parents=True)
 
         ingested = spools.ingest_spools(
             str(self.spool_root), str(self.target_dir), tmp_root=str(self.tmp_root)
         )
         self.assertEqual([h["session_id"] for h in ingested], ["s-clean"])
-        self.assertIsNotNone(spools.read_heartbeat(self.target_dir / "s-clean.json"))
+        self.assertIsNotNone(spools.read_heartbeat(self.target_dir / "run-clean.json"))
 
     def test_skips_fifo_oversized_65537_and_deep_json(self):
         # 1. FIFO heartbeat.json: must never block
@@ -179,25 +183,58 @@ class TestIngestSpools(unittest.TestCase):
             signal.signal(signal.SIGALRM, old)
 
         self.assertEqual([h["session_id"] for h in ingested], ["s-ok"])
-        self.assertIsNotNone(spools.read_heartbeat(self.target_dir / "s-ok.json"))
-        self.assertFalse((self.target_dir / "s-big.json").exists())
-        self.assertFalse((self.target_dir / "s-deep.json").exists())
+        self.assertIsNotNone(spools.read_heartbeat(self.target_dir / "run-ok.json"))
+        self.assertEqual(sorted(os.listdir(self.target_dir)), ["run-ok.json"])
 
-    def test_newer_timestamp_wins_for_same_session(self):
+    def test_an_older_spool_heartbeat_never_replaces_a_newer_target(self):
+        # R3 of the fix row: two spools of one session are two targets, so the newer-wins rule
+        # is the target's: an older heartbeat in a spool leaves a newer one in place.
+        self.target_dir.mkdir()
+        spools.write_heartbeat(self.target_dir / "run-a.json",
+                               _hb(session_id="s-dup", at=500.0, tool="Read"))
         r1 = self.spool_root / "run-a"
-        r2 = self.spool_root / "run-b"
         r1.mkdir()
-        r2.mkdir()
-        spools.write_heartbeat(r1 / "heartbeat.json", _hb(session_id="s-dup", at=500.0, tool="Read"))
-        spools.write_heartbeat(r2 / "heartbeat.json", _hb(session_id="s-dup", at=400.0, tool="Edit"))
+        spools.write_heartbeat(r1 / "heartbeat.json", _hb(session_id="s-dup", at=400.0, tool="Edit"))
 
-        spools.ingest_spools(
+        ingested = spools.ingest_spools(
             str(self.spool_root), str(self.target_dir), tmp_root=str(self.tmp_root)
         )
-        got = spools.read_heartbeat(self.target_dir / "s-dup.json")
+        got = spools.read_heartbeat(self.target_dir / "run-a.json")
         self.assertIsNotNone(got)
         self.assertEqual(got["at"], 500.0)
         self.assertEqual(got["tool"], "Read")
+        self.assertEqual([h["tool"] for h in ingested], ["Read"])
+
+        spools.write_heartbeat(r1 / "heartbeat.json", _hb(session_id="s-dup", at=600.0, tool="Edit"))
+        spools.ingest_spools(
+            str(self.spool_root), str(self.target_dir), tmp_root=str(self.tmp_root)
+        )
+        self.assertEqual(spools.read_heartbeat(self.target_dir / "run-a.json")["tool"], "Edit")
+
+    def test_r13_m08_of_two_spools_with_one_name_the_newer_heartbeat_wins(self):
+        # The fix row's R13 (review 1's M08): a temp spool and a run folder of one name share a
+        # target; the newer `at` wins whichever is read first (the temp root is read first).
+        for first_at, second_at, want in ((700.0, 600.0, "Read"), (600.0, 700.0, "Edit")):
+            with self.subTest(first_at=first_at):
+                shutil.rmtree(str(self.target_dir), True)
+                shutil.rmtree(str(self.tmp_root))
+                self.tmp_root.mkdir()
+                shutil.rmtree(str(self.spool_root))
+                self.spool_root.mkdir()
+                tmp_spool = Path(spools.make_spool(str(self.tmp_root)))
+                spools.write_heartbeat(tmp_spool / "heartbeat.json",
+                                       _hb(session_id="s-same", at=first_at, tool="Read"))
+                run_spool = self.spool_root / tmp_spool.name
+                run_spool.mkdir()
+                spools.write_heartbeat(run_spool / "heartbeat.json",
+                                       _hb(session_id="s-same", at=second_at, tool="Edit"))
+                ingested = spools.ingest_spools(
+                    str(self.spool_root), str(self.target_dir), tmp_root=str(self.tmp_root)
+                )
+                self.assertEqual([h["tool"] for h in ingested], [want])
+                self.assertEqual(os.listdir(self.target_dir), [tmp_spool.name + ".json"])
+                got = spools.read_heartbeat(self.target_dir / (tmp_spool.name + ".json"))
+                self.assertEqual(got["tool"], want)
 
     def test_missing_roots_return_empty(self):
         ingested = spools.ingest_spools(
@@ -206,6 +243,137 @@ class TestIngestSpools(unittest.TestCase):
             tmp_root=str(self.tmp / "nope-tmp"),
         )
         self.assertEqual(ingested, [])
+
+
+class TestSpoolContentNeverNamesOrBreaksIngestion(unittest.TestCase):
+    """The fix row s2-sessionstart-drift-spools-2: R2 (a timestamp out of range is malformed,
+    nothing raises on content) and R3 (a spool's own name names its target)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="i3-spools-2-")).resolve()
+        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+        self.spool_root = self.tmp / "spools"
+        self.spool_root.mkdir()
+        self.tmp_root = self.tmp / "faketmp"
+        self.tmp_root.mkdir()
+        self.target_dir = self.tmp / "heartbeats"
+
+    def _raw_spool(self, name, text):
+        folder = self.spool_root / name
+        folder.mkdir(mode=0o700)
+        (folder / "heartbeat.json").write_text(text, encoding="utf-8")
+        return folder
+
+    def _ingest(self):
+        return spools.ingest_spools(
+            str(self.spool_root), str(self.target_dir), tmp_root=str(self.tmp_root))
+
+    def test_r2_a_huge_integer_at_never_raises_and_the_honest_heartbeat_lands_twice(self):
+        self._raw_spool(
+            "w", '{"schema":"agentik.heartbeat/1","session_id":"w","at":1' + "0" * 400 + "}")
+        honest = self.spool_root / "honest"
+        honest.mkdir(mode=0o700)
+        for at in (1765620000.0, 1765620060.0):
+            spools.write_heartbeat(honest / "heartbeat.json", _hb(session_id="honest", at=at))
+            ingested = self._ingest()          # neither pass raises
+            self.assertEqual([h["session_id"] for h in ingested], ["honest"])
+            self.assertEqual(sorted(os.listdir(self.target_dir)), ["honest.json"])
+            self.assertEqual(spools.read_heartbeat(self.target_dir / "honest.json")["at"], at)
+
+    def test_r2_at_outside_zero_to_max_at_is_refused(self):
+        self.assertEqual(spools.MAX_AT, 4102444800)
+        path = self.tmp / "hb.json"
+        refused = ("NaN", "Infinity", "-Infinity", "-1", "-0.5", "1e308", '"1"', "true",
+                   "4102444801", "4102444800.5", "1" + "0" * 400, "9" * 5000)
+        for raw in refused:
+            with self.subTest(at=raw[:12]):
+                path.write_text('{"schema":"agentik.heartbeat/1","session_id":"s","at":%s}' % raw,
+                                encoding="utf-8")
+                self.assertIsNone(spools.read_heartbeat(path))
+        for raw, want in (("0", 0), ("4102444800", 4102444800), ("4102444800.0", 4102444800.0),
+                          ("1765620000.25", 1765620000.25), ("null", None)):
+            with self.subTest(at=raw):
+                path.write_text('{"schema":"agentik.heartbeat/1","session_id":"s","at":%s}' % raw,
+                                encoding="utf-8")
+                got = spools.read_heartbeat(path)
+                self.assertIsNotNone(got)
+                self.assertEqual(got["at"], want)
+
+    def test_r3_a_spool_naming_another_session_writes_only_its_own_record(self):
+        self.target_dir.mkdir()
+        now = time.time()
+        spools.write_heartbeat(self.target_dir / "coordinator.json",
+                               _hb(session_id="coordinator", at=now))
+        before = (self.target_dir / "coordinator.json").read_bytes()
+        forged = {"schema": "agentik.heartbeat/1", "session_id": "coordinator", "at": now,
+                  "pid": 1, "cwd": "/forged"}
+        self._raw_spool("w1", json.dumps(forged))
+
+        ingested = self._ingest()
+        self.assertEqual((self.target_dir / "coordinator.json").read_bytes(), before)
+        self.assertEqual(sorted(os.listdir(self.target_dir)), ["coordinator.json", "w1.json"])
+        got = spools.read_heartbeat(self.target_dir / "w1.json")
+        self.assertEqual((got["session_id"], got["cwd"], got["pid"], got["at"]),
+                         ("coordinator", "/forged", 1, now))
+        self.assertEqual([h["cwd"] for h in ingested], ["/forged"])
+
+    def test_r3_a_temp_spool_is_named_by_its_folder_and_a_run_id_inside_names_nothing(self):
+        tmp_spool = Path(spools.make_spool(str(self.tmp_root)))
+        spools.write_heartbeat(tmp_spool / "heartbeat.json",
+                               _hb(session_id="s-x", run_id="run-forged", at=10.0))
+        self._raw_spool("run-7", json.dumps(
+            {"schema": "agentik.heartbeat/1", "session_id": None, "run_id": "other", "at": 11}))
+        self._ingest()
+        self.assertEqual(sorted(os.listdir(self.target_dir)),
+                         sorted([tmp_spool.name + ".json", "run-7.json"]))
+        self.assertEqual(spools.read_heartbeat(self.target_dir / "run-7.json")["run_id"], "other")
+
+    # R7 of the fix row: the guards the cold read's mutants M01, M04, M06 and M12 removed.
+
+    def test_r7_a_spool_folder_of_another_user_is_not_read(self):
+        tmp_spool = Path(spools.make_spool(str(self.tmp_root)))
+        spools.write_heartbeat(tmp_spool / "heartbeat.json", _hb(at=10.0))
+        spools.write_heartbeat(self._raw_spool("run-1", "") / "heartbeat.json", _hb(at=11.0))
+        with mock.patch.object(spools.os, "getuid", return_value=os.getuid() + 1):
+            self.assertEqual(self._ingest(), [])
+        self.assertFalse(self.target_dir.exists())
+        self.assertEqual(len(self._ingest()), 2)
+
+    def test_r7_a_temp_root_folder_without_the_spool_prefix_is_not_read(self):
+        other = self.tmp_root / "not-a-spool"
+        other.mkdir(mode=0o700)
+        os.chmod(other, 0o700)
+        spools.write_heartbeat(other / "heartbeat.json", _hb(at=10.0))
+        self.assertEqual(self._ingest(), [])
+        self.assertFalse(self.target_dir.exists())
+
+    def test_r7_a_target_folder_that_is_a_link_is_not_written_through(self):
+        real = self.tmp / "real-target"
+        real.mkdir()
+        self.target_dir.symlink_to(real)
+        spools.write_heartbeat(self._raw_spool("run-1", "") / "heartbeat.json", _hb(at=10.0))
+        self.assertEqual(self._ingest(), [])
+        self.assertEqual(os.listdir(real), [])
+
+    def test_r7_a_file_swapped_for_a_fifo_after_the_lstat_is_refused_by_fstat(self):
+        fifo = self.tmp / "fifo.json"
+        os.mkfifo(str(fifo), 0o600)
+        reader = os.open(str(fifo), os.O_RDONLY | os.O_NONBLOCK)
+        writer = os.open(str(fifo), os.O_WRONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        os.write(writer, json.dumps(spools.heartbeat(_hb(at=10.0))).encode("utf-8"))
+        regular = self.tmp / "regular"
+        regular.write_text("x", encoding="utf-8")
+        real_lstat = os.lstat
+
+        def swapped(p, *a, **k):              # the lstat saw a regular file; the open finds a FIFO
+            if os.fspath(p) == str(fifo):
+                return real_lstat(str(regular))
+            return real_lstat(p, *a, **k)
+
+        with mock.patch.object(spools.os, "lstat", swapped):
+            self.assertIsNone(spools.read_heartbeat(fifo))
 
 
 class TestRepoConfigSuiteAndDelegation(unittest.TestCase):

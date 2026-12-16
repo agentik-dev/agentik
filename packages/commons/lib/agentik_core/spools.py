@@ -25,6 +25,17 @@ MAX_BYTES = 65536                       # a heartbeat is a few hundred bytes
 MAX_JSON_DEPTH = 256                    # a heartbeat nests two deep
 READ_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError)
 _STR_FIELDS = frozenset(FIELDS) - {"at", "pid"}
+MAX_AT = 4102444800                     # 2100-01-01 UTC: the latest `at` a heartbeat may hold
+
+
+def valid_at(v) -> bool:
+    """True for an `int` or a finite `float` from 0 to `MAX_AT`, compared before any
+    conversion to `float`, so an integer too large for a float never raises."""
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, int):
+        return 0 <= v <= MAX_AT
+    return isinstance(v, float) and math.isfinite(v) and 0.0 <= v <= MAX_AT
 
 
 _JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?$)|[\[\]{}]', re.S)
@@ -86,8 +97,7 @@ def _valid_heartbeat(obj) -> bool:
             if not (isinstance(v, int) and not isinstance(v, bool)):
                 return False
         elif k == "at":
-            if not ((isinstance(v, int) and not isinstance(v, bool))
-                    or (isinstance(v, float) and math.isfinite(v))):
+            if not valid_at(v):
                 return False
         elif k in _STR_FIELDS and not isinstance(v, str):
             return False
@@ -141,23 +151,17 @@ def make_spool(root) -> str:
 _SAFE_KEY = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\Z")
 
 
-def _target_key(hb: dict, folder_name: str) -> str | None:
-    for candidate in (hb.get("session_id"), hb.get("run_id"), folder_name):
-        if isinstance(candidate, str) and _SAFE_KEY.match(candidate):
-            return candidate
-    return None
-
-
 def _hb_at(hb: dict) -> float:
     v = hb.get("at")
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
-        return float(v)
-    return float("-inf")
+    return float(v) if valid_at(v) else float("-inf")
 
 
 def ingest_spools(spool_root, target_dir, *, tmp_root="/tmp") -> list:
     """Ingest valid `agentik.heartbeat/1` files from per-user 0700 `<tmp_root>/agentik-spool-*/`
-    and `<spool_root>/<run_id>/` into `target_dir` via `read_heartbeat` and `write_heartbeat`.
+    and `<spool_root>/<run_id>/` into `target_dir` via `read_heartbeat` and `write_heartbeat`,
+    each as `<target_dir>/<name>.json`, `<name>` the spool folder's own entry name; the
+    heartbeat's `session_id` and `run_id` are kept as data and never name a file. An `at` out
+    of 0 to `MAX_AT` makes a heartbeat malformed, so no spool's content makes a pass raise.
 
     Skips symlinks, non-directories, foreign-owned folders, non-0700 folders under `tmp_root`,
     non-regular files, FIFOs, oversized (>65,536 B) or deeply nested (>256) JSON payloads, and
@@ -199,13 +203,15 @@ def ingest_spools(spool_root, target_dir, *, tmp_root="/tmp") -> list:
                     continue
             elif st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
                 continue
+            # The folder's own name names the target, never a field of the file the
+            # less-trusted writer controls (the fix row's R3); a name `_SAFE_KEY` refuses is
+            # skipped.
+            if not _SAFE_KEY.match(name):
+                continue
             hb = read_heartbeat(os.path.join(entry_path, "heartbeat.json"))
             if hb is None:
                 continue
-            key = _target_key(hb, name)
-            if key is None:
-                continue
-            candidates.append((key, hb))
+            candidates.append((name, hb))
 
     _collect(tmp_root, True)
     _collect(spool_root, False)
