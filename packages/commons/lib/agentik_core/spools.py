@@ -27,7 +27,7 @@ READ_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, Re
 _STR_FIELDS = frozenset(FIELDS) - {"at", "pid"}
 
 
-_JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[\[\]{}]')
+_JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?$)|[\[\]{}]', re.S)
 
 
 def _check_json_depth(text: str, limit: int = MAX_JSON_DEPTH) -> None:

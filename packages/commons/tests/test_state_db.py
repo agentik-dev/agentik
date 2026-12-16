@@ -492,6 +492,19 @@ class TestGate(Base):
                         state_db.import_results(c, str(root), now=NOW)
                 self.assertEqual(c.execute("SELECT count(*) FROM import_runs").fetchone()[0], 0)
 
+    def test_r5_unterminated_escaped_quotes_scan_linearly(self):
+        import time
+        c = self.open()
+        root = self.tmp / "gate-redos"
+        for idx, suffix in enumerate((b"", b"\\", b"\n")):
+            d = root / ("20251213-100000-r%d" % idx)
+            d.mkdir(parents=True)
+            (d / "result.json").write_bytes(b'"' + b'\\"' * 32000 + suffix)
+        t0 = time.monotonic()
+        self.assertEqual(state_db.import_results(c, str(root), now=NOW), 0)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual(c.execute("SELECT count(*) FROM import_issues").fetchone()[0], 3)
+
 
 # ---- R5: leases, asks, review artifacts -------------------------------------------------------
 

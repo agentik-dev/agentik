@@ -49,7 +49,7 @@ TIME_MIN = -62135596800                 # 0001-01-01T00:00:00Z
 TIME_MAX = 253402300800                 # 10000-01-01T00:00:00Z
 
 
-_JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[\[\]{}]')
+_JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?$)|[\[\]{}]', re.S)
 
 
 def _check_json_depth(text: str, limit: int = MAX_JSON_DEPTH) -> None:

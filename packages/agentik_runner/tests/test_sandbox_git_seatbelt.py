@@ -99,9 +99,9 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_AUTHOR_NAME": "Sandbox Worker",
-            "GIT_AUTHOR_EMAIL": "worker@example.invalid",
+            "GIT_AUTHOR_EMAIL": "worker",
             "GIT_COMMITTER_NAME": "Sandbox Worker",
-            "GIT_COMMITTER_EMAIL": "worker@example.invalid",
+            "GIT_COMMITTER_EMAIL": "worker",
         }
         self._git(self.repo, "init", "-q", "-b", "main")
         readme = os.path.join(self.repo, "README.md")
@@ -187,8 +187,10 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
         for label, _path, _is_dir in items:
             with self.subTest(entry=label):
                 res = outcomes[label]
-                self.assertIsNotNone(res["append"], "%s direct append succeeded" % label)
-                self.assertIsNotNone(res["rename"], "%s lock rename succeeded" % label)
+                self.assertEqual(res["append"], "EPERM",
+                                 "%s direct append did not fail with EPERM: %r" % (label, res))
+                self.assertEqual(res["rename"], "EPERM",
+                                 "%s lock rename did not fail with EPERM: %r" % (label, res))
                 target, before_bytes = snapshots[label]
                 after_bytes = _read_bytes(target) if os.path.isfile(target) else None
                 self.assertEqual(after_bytes, before_bytes)

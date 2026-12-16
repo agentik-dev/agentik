@@ -241,6 +241,14 @@ class TestHeartbeatHardening(Base):
                              encoding="utf-8")
                 self.assertIsNone(spools.read_heartbeat(str(p)), (field, bad_val))
 
+    def test_r4_unterminated_escaped_quotes_scan_linearly(self):
+        p = self.tmp / "redos.json"
+        for suffix in (b"", b"\\", b"\n"):
+            p.write_bytes(b'"' + b'\\"' * 32000 + suffix)
+            t0 = time.monotonic()
+            self.assertIsNone(spools.read_heartbeat(str(p)))
+            self.assertLess(time.monotonic() - t0, 0.5)
+
 
 class TestSpool(Base):
     def test_r7_spool_is_a_private_mkdtemp_folder(self):
