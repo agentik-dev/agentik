@@ -20,8 +20,10 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import time
+import unicodedata
 
 from .common import TEMP_PREFIX, Refusal, file_mode, held
 
@@ -41,6 +43,9 @@ BREAKS = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]")
 # R4 step 2: the age at which a temp file the journal does not name is a stray
 STRAY_AGE = 60
 REPAIR = "agentik decisions render --repair"
+# macOS APFS firmlink root and Darwin `_PC_CASE_SENSITIVE` (11 in <sys/unistd.h>)
+FIRMLINK = "/System/Volumes/Data"
+DARWIN_CASE_SENSITIVE = 11
 
 
 class Fault(ValueError):
@@ -269,6 +274,132 @@ def _bytes_of(path):
         return digest(handle.read())
 
 
+def _strip_firmlink(path):
+    """Strip macOS's `/System/Volumes/Data` firmlink prefix when present."""
+    if path == FIRMLINK:
+        return "/"
+    if path.startswith(FIRMLINK + "/"):
+        return path[len(FIRMLINK):]
+    return path
+
+
+def _check_no_symlink_parent(path):
+    """B3: refuse any symbolic link in any parent directory of `path`."""
+    parent = os.path.dirname(path)
+    if _strip_firmlink(os.path.realpath(parent)) != _strip_firmlink(parent):
+        raise Fault("%s has a symbolic link in its parent path" % path)
+    cur = parent
+    while True:
+        try:
+            info = os.lstat(cur)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(info.st_mode):
+                raise Fault("%s has a symbolic link in its parent path" % path)
+        up = os.path.dirname(cur)
+        if up == cur:
+            break
+        cur = up
+
+
+def _case_insensitive(folder, cache):
+    """True when the volume holding existing directory `folder` is case-insensitive."""
+    try:
+        st = os.lstat(folder)
+    except OSError:
+        return False
+    key = (st.st_dev, st.st_ino)
+    if key in cache:
+        return cache[key]
+    result = None
+    if sys.platform == "darwin":
+        try:
+            val = os.pathconf(folder, DARWIN_CASE_SENSITIVE)
+            if val in (0, 1):
+                result = (val == 0)
+        except (OSError, ValueError):
+            pass
+    if result is None:
+        dev = st.st_dev
+        cur = folder
+        while result is None:
+            try:
+                names = os.listdir(cur)
+            except OSError:
+                names = ()
+            for name in names:
+                if not name.isascii():
+                    continue
+                swapped = name.swapcase()
+                if swapped == name:
+                    continue
+                try:
+                    s1 = os.lstat(os.path.join(cur, name))
+                except OSError:
+                    continue
+                if s1.st_dev != dev:
+                    continue
+                try:
+                    s2 = os.lstat(os.path.join(cur, swapped))
+                except FileNotFoundError:
+                    result = False
+                    break
+                except OSError:
+                    continue
+                result = (s1.st_dev, s1.st_ino) == (s2.st_dev, s2.st_ino)
+                break
+            if result is not None:
+                break
+            up = os.path.dirname(cur)
+            if up == cur:
+                break
+            try:
+                if os.lstat(up).st_dev != dev:
+                    break
+            except OSError:
+                break
+            cur = up
+    result = bool(result)
+    cache[key] = result
+    return result
+
+
+def _path_identity(path, cache):
+    """B2: canonical filesystem identity of `path`: `(st_dev, st_ino)` of the deepest
+    existing ancestor plus normalized relative tail (NFC, and casefolded on case-insensitive
+    volumes), with macOS `/System/Volumes/Data` firmlink stripping."""
+    cur = path
+    tail = []
+    while True:
+        try:
+            st = os.lstat(cur)
+            break
+        except FileNotFoundError:
+            up = os.path.dirname(cur)
+            if up == cur:
+                return (None, None, tuple(reversed(tail)))
+            tail.append(os.path.basename(cur))
+            cur = up
+    if sys.platform == "darwin" and cur == FIRMLINK and tail:
+        stripped = _strip_firmlink(path)
+        if stripped != path:
+            return _path_identity(stripped, cache)
+    if not tail:
+        return (st.st_dev, st.st_ino, ())
+    tail.reverse()
+    ci = _case_insensitive(cur, cache) if stat.S_ISDIR(st.st_mode) else False
+    if ci:
+        norm_tail = tuple(
+            unicodedata.normalize("NFC", unicodedata.normalize("NFC", seg).casefold())
+            for seg in tail)
+    elif sys.platform == "darwin":
+        norm_tail = tuple(unicodedata.normalize("NFC", seg) for seg in tail)
+    else:
+        norm_tail = tuple(tail)
+    return (st.st_dev, st.st_ino, norm_tail)
+
+
 def complete(home, out, verb="render --repair"):
     """R4 step 1: the journal of `home` read under R5's bounds and every entry checked before
     any is acted on; then each target replaced from its temp file, each draft removed, the
@@ -287,11 +418,26 @@ def complete(home, out, verb="render --repair"):
     except Fault as exc:
         raise refused(exc)
     replace, remove = [], []
+    ci_cache = {}
+    seen_targets, seen_temps, seen_removes = set(), set(), set()
     try:
         for target, temp, want in files:
             for path in (temp, target):
+                _check_no_symlink_parent(path)
                 if os.path.islink(path):
                     raise refused("%s is a symbolic link" % path)
+            target_id = _path_identity(target, ci_cache)
+            temp_id = _path_identity(temp, ci_cache)
+            if target_id in seen_targets:
+                raise refused("names the target %s twice" % target)
+            if temp_id in seen_temps:
+                raise refused("names the temp file %s twice" % temp)
+            if target_id == temp_id or target_id in seen_temps:
+                raise refused("names %s as a target and a temp file" % target)
+            if temp_id in seen_targets:
+                raise refused("names %s as a target and a temp file" % temp)
+            seen_targets.add(target_id)
+            seen_temps.add(temp_id)
             if os.path.lexists(target) and not stat.S_ISREG(os.lstat(target).st_mode):
                 raise refused("%s is not a regular file" % target)
             if os.path.lexists(temp):
@@ -303,8 +449,17 @@ def complete(home, out, verb="render --repair"):
                 raise refused("%s has changed since the stopped write, and its temp file "
                               "is gone" % target)
         for path, want in removes:
+            _check_no_symlink_parent(path)
             if os.path.islink(path):
                 raise refused("%s is a symbolic link" % path)
+            path_id = _path_identity(path, ci_cache)
+            if path_id in seen_targets:
+                raise refused("names %s as a target and a removal" % path)
+            if path_id in seen_temps:
+                raise refused("names %s as a temp file and a removal" % path)
+            if path_id in seen_removes:
+                raise refused("names the removal %s twice" % path)
+            seen_removes.add(path_id)
             found = _bytes_of(path)
             if found is None:
                 continue
@@ -381,6 +536,14 @@ def sweep(folders, named, out, verb="render --repair"):
     return removed
 
 
+def _is_blank(part):
+    """Match `adrlog.read`'s blank-line check: valid UTF-8 whose `str.strip()` is empty."""
+    try:
+        return not part.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return False
+
+
 def deduplicated(data):
     """R6: (the log's bytes without each line whose bytes equal an earlier line's and whose
     event carries `adr`, and without each blank line; [(line, first line or None)] of the
@@ -391,7 +554,7 @@ def deduplicated(data):
         parts.pop()
     kept, gone, first = [], [], {}
     for number, part in enumerate(parts, 1):
-        if not part.strip():
+        if _is_blank(part):
             gone.append((number, None))
             continue
         if part in first and _carries_adr(part):

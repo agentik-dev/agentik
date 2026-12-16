@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 from unittest import mock
 
 import decisions
@@ -222,6 +223,30 @@ class R1Journal(Fixture):
         self.assertEqual(files_of(repo), before)
         self.assertEqual(temps_in(repo), [])
         self.assertFalse(os.path.lexists(self.journal(repo)))
+
+    def test_r1_oserror_in_step_3_rolls_back_and_removes_journal(self):
+        """R1 (M10): an OSError during step-3 replacements rolls back replaced files,
+        removes remaining temp files and unlinks `.new.journal`."""
+        repo = self.ledger("oserror-step3")
+        before = files_of(repo)
+        real_replace = os.replace
+        calls = []
+
+        def fail_on_third(src, dst):
+            calls.append((src, dst))
+            if len(calls) == 3:
+                raise OSError(28, "No space left on device")
+            return real_replace(src, dst)
+
+        with mock.patch.object(os, "replace", fail_on_third):
+            code, out, err = self.run_cli("accept", "9", "10", "--source", "s")
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("unwritable", out + err)
+        self.assertTrue(calls[0][1].endswith(JOURNAL), calls[0])
+        self.assertFalse(os.path.lexists(self.journal(repo)))
+        self.assertEqual(files_of(repo), before)
+        self.assertEqual(temps_in(repo), [])
+        self.ok("render", "--check")
 
     def test_r2_a_stop_before_the_draft_goes(self):
         """R2: a stop after the last replacement and before the draft is removed; the repair
@@ -517,6 +542,179 @@ class R5Bounds(Fixture):
             self.put(found)
             self.refuses("a target and a removal")
 
+    def test_r5_apfs_and_firmlink_aliases(self):
+        """R5 (B2): duplicate targets, temps, removals or target+removal pairs aliased by
+        case, NFD/NFC, `/System/Volumes/Data` firmlink or hard link are refused."""
+        # Hard link: works on every POSIX filesystem (case-sensitive or case-insensitive)
+        hard = os.path.join(self.at, "HARD-ALIAS.md")
+        os.link(self.target, hard)
+        try:
+            with self.subTest("hard-link target and removal"):
+                found = self.valid()
+                found["removes"] = [{"path": hard, "sha256": sha(read_bytes(self.target))}]
+                self.put(found)
+                self.refuses("a target and a removal")
+            with self.subTest("hard-link duplicate target"):
+                temp2 = self.temp + "2"
+                with open(temp2, "wb") as handle:
+                    handle.write(self.bytes)
+                found = self.valid()
+                found["files"].append({"target": hard, "temp": temp2,
+                                       "sha256": sha(self.bytes)})
+                self.put(found)
+                self.refuses("names the target")
+        finally:
+            if os.path.lexists(hard):
+                os.remove(hard)
+
+        # Case-insensitive volume aliases (existing and non-existing targets, temps, removals)
+        lower_target = os.path.join(self.at, "decisions.md")
+        if os.path.exists(lower_target) and os.path.samefile(self.target, lower_target):
+            with self.subTest("case-variant target and removal"):
+                found = self.valid()
+                found["removes"] = [{"path": lower_target,
+                                     "sha256": sha(read_bytes(self.target))}]
+                self.put(found)
+                self.refuses("a target and a removal")
+            with self.subTest("case-variant existing duplicate target"):
+                temp2 = self.temp + "2"
+                with open(temp2, "wb") as handle:
+                    handle.write(self.bytes)
+                found = self.valid()
+                found["files"].append({"target": lower_target, "temp": temp2,
+                                       "sha256": sha(self.bytes)})
+                self.put(found)
+                self.refuses("names the target")
+            with self.subTest("case-variant non-existing duplicate target"):
+                new_a = os.path.join(self.at, "Fresh-ADR.md")
+                new_b = os.path.join(self.at, "fresh-adr.md")
+                temp2 = self.temp + "2"
+                with open(temp2, "wb") as handle:
+                    handle.write(self.bytes)
+                found = self.valid()
+                found["files"] = [
+                    {"target": new_a, "temp": self.temp, "sha256": sha(self.bytes)},
+                    {"target": new_b, "temp": temp2, "sha256": sha(self.bytes)},
+                ]
+                self.put(found)
+                self.refuses("names the target")
+            with self.subTest("case-variant duplicate removal"):
+                draft = os.path.join(self.decisions, "proposed", "0009-draft.md")
+                draft_up = os.path.join(self.decisions, "proposed", "0009-DRAFT.md")
+                draft_sha = sha(read_bytes(draft))
+                found = self.valid()
+                found["removes"] = [{"path": draft, "sha256": draft_sha},
+                                    {"path": draft_up, "sha256": draft_sha}]
+                self.put(found)
+                self.refuses("names the removal")
+
+        # NFD vs NFC aliases (APFS / macOS)
+        nfc = os.path.join(self.at, unicodedata.normalize("NFC", "caf\u00e9.md"))
+        nfd = os.path.join(self.at, unicodedata.normalize("NFD", "caf\u00e9.md"))
+        with open(nfc, "wb") as handle:
+            handle.write(b"coffee\n")
+        try:
+            if os.path.exists(nfd) and os.path.samefile(nfc, nfd):
+                with self.subTest("NFD vs NFC target and removal"):
+                    found = self.valid()
+                    found["files"] = [{"target": nfc, "temp": self.temp,
+                                       "sha256": sha(self.bytes)}]
+                    found["removes"] = [{"path": nfd, "sha256": sha(b"coffee\n")}]
+                    self.put(found)
+                    self.refuses("a target and a removal")
+                with self.subTest("NFD vs NFC non-existing duplicate target"):
+                    new_nfc = os.path.join(self.at, unicodedata.normalize("NFC", "resum\u00e9.md"))
+                    new_nfd = os.path.join(self.at, unicodedata.normalize("NFD", "resum\u00e9.md"))
+                    temp2 = self.temp + "2"
+                    with open(temp2, "wb") as handle:
+                        handle.write(self.bytes)
+                    found = self.valid()
+                    found["files"] = [
+                        {"target": new_nfc, "temp": self.temp, "sha256": sha(self.bytes)},
+                        {"target": new_nfd, "temp": temp2, "sha256": sha(self.bytes)},
+                    ]
+                    self.put(found)
+                    self.refuses("names the target")
+        finally:
+            if os.path.lexists(nfc):
+                os.remove(nfc)
+
+        # macOS /System/Volumes/Data firmlink alias
+        firmlink_target = "/System/Volumes/Data" + self.target
+        if os.path.exists(firmlink_target) and os.path.samefile(self.target, firmlink_target):
+            with self.subTest("firmlink target and removal"):
+                found = self.valid()
+                found["removes"] = [{"path": firmlink_target,
+                                     "sha256": sha(read_bytes(self.target))}]
+                self.put(found)
+                self.refuses("a target and a removal")
+            with self.subTest("firmlink non-existing duplicate target"):
+                new_a = os.path.join(self.at, "brand-new.md")
+                new_b = "/System/Volumes/Data" + new_a
+                temp2 = "/System/Volumes/Data" + self.temp + "2"
+                with open(self.temp + "2", "wb") as handle:
+                    handle.write(self.bytes)
+                found = self.valid()
+                found["files"] = [
+                    {"target": new_a, "temp": self.temp, "sha256": sha(self.bytes)},
+                    {"target": new_b, "temp": temp2, "sha256": sha(self.bytes)},
+                ]
+                self.put(found)
+                self.refuses("names the target")
+
+    def test_r5_parent_dir_symlink_escape(self):
+        """R5 (B3): a symlink in any parent directory of a target, temp or removal is
+        refused before any file is replaced or removed."""
+        outside = os.path.join(self.tmp, "outside-escape")
+        os.makedirs(os.path.join(outside, "nested"))
+        victim = os.path.join(outside, "victim.txt")
+        nested_victim = os.path.join(outside, "nested", "victim2.txt")
+        with open(victim, "wb") as handle:
+            handle.write(b"original\n")
+        with open(nested_victim, "wb") as handle:
+            handle.write(b"keep\n")
+        sub = os.path.join(self.at, "sub")
+        os.symlink(outside, sub)
+        try:
+            with self.subTest("direct parent symlink on target and temp"):
+                payload = b"overwritten\n"
+                out_temp = os.path.join(outside, PREFIX + "escape")
+                with open(out_temp, "wb") as handle:
+                    handle.write(payload)
+                found = self.valid()
+                found["files"] = [{"target": os.path.join(sub, "victim.txt"),
+                                   "temp": os.path.join(sub, PREFIX + "escape"),
+                                   "sha256": sha(payload)}]
+                self.put(found, temp=False)
+                self.refuses("symbolic link")
+                self.assertEqual(read_bytes(victim), b"original\n")
+                os.remove(out_temp)
+            with self.subTest("grandparent symlink on target and temp"):
+                payload = b"overwritten2\n"
+                out_temp = os.path.join(outside, "nested", PREFIX + "escape2")
+                with open(out_temp, "wb") as handle:
+                    handle.write(payload)
+                found = self.valid()
+                found["files"] = [{"target": os.path.join(sub, "nested", "victim2.txt"),
+                                   "temp": os.path.join(sub, "nested", PREFIX + "escape2"),
+                                   "sha256": sha(payload)}]
+                self.put(found, temp=False)
+                self.refuses("symbolic link")
+                self.assertEqual(read_bytes(nested_victim), b"keep\n")
+                os.remove(out_temp)
+            with self.subTest("parent symlink on removal"):
+                found = self.valid()
+                found["removes"] = [{"path": os.path.join(sub, "victim.txt"),
+                                     "sha256": sha(b"original\n")}]
+                self.put(found)
+                self.refuses("symbolic link")
+                self.assertTrue(os.path.exists(victim))
+                self.assertEqual(read_bytes(victim), b"original\n")
+        finally:
+            if os.path.islink(sub):
+                os.remove(sub)
+            shutil.rmtree(outside, True)
+
     def test_r5_links_at_repair_time(self):
         with self.subTest("the temp a link"):
             beside = os.path.join(self.tmp, "temp-bytes")
@@ -637,6 +835,32 @@ class R6Union(Fixture):
         self.assertIn("render --repair: removed log.jsonl:1, a blank line", out)
         self.assertEqual(self.log_bytes(), first.encode("utf-8"))
         self.ok("render", "--lint")
+
+    def test_r6_unicode_blank_lines(self):
+        """R6 (B1): Unicode whitespace lines (`U+0085`, `U+2028`, `U+2029`, `U+00A0`) that
+        `adrlog.read` considers blank are removed by `render --repair`, leaving lint clean."""
+        for name, blank in (("NEL", "\u0085"), ("LS", "\u2028"),
+                            ("PS", "\u2029"), ("NBSP", "\u00a0")):
+            with self.subTest(kind=name):
+                self.ledger("unicode-blank-%s" % name)
+                first = self.line(1)
+                self.put_log([blank + "\n", first])
+                code, out, err = self.run_cli("render", "--lint")
+                self.assertEqual(code, 1, out + err)
+                self.assertIn("a blank line", out)
+                out = self.ok("render", "--repair")
+                self.assertIn("render --repair: removed log.jsonl:1, a blank line", out)
+                self.assertNotIn("nothing to repair", out)
+                self.assertEqual(self.log_bytes(), first.encode("utf-8"))
+                self.ok("render", "--lint")
+        with self.subTest(kind="trailing-without-lf"):
+            self.ledger("unicode-blank-tail")
+            first = self.line(1)
+            self.put_log([first, "\u2028"])
+            out = self.ok("render", "--repair")
+            self.assertIn("render --repair: removed log.jsonl:2, a blank line", out)
+            self.assertEqual(self.log_bytes(), first.encode("utf-8"))
+            self.ok("render", "--lint")
 
     def test_r6_a_duplicate_milestone_line_stays(self):
         self.ledger("milestone")
