@@ -17,7 +17,7 @@ or `AGENTIK_ROLE` marks a process as an agent's for the session plugin's owner c
 agent host starts.
 """
 
-import copy
+import json
 import os
 import re
 from collections import namedtuple
@@ -274,7 +274,12 @@ def compile_auggie_settings(doc, launcher):
         if not isinstance(groups, list):
             raise ValueError("settings: the hooks of an event are not a JSON array")
 
-    out = copy.deepcopy(doc)
+    # The copy `sync` makes (its row hb1 L5): a document deeper than the encoder goes, or a value
+    # JSON cannot hold, is a shape this cannot read.
+    try:
+        out = json.loads(json.dumps(doc))
+    except (RecursionError, TypeError, ValueError):
+        raise ValueError("settings: not a document JSON can hold") from None
     if "statusLine" in out and _is_owned_status_line(out["statusLine"]):
         del out["statusLine"]
     compiled = {event: _without_owned(groups) for event, groups in out.get("hooks", {}).items()}
