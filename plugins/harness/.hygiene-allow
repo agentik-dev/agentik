@@ -36,6 +36,9 @@ plugin/.claude-plugin/*: sibling  # manifest
 plugin/bin/*: sibling  # canonical launcher and door
 plugin/lib/*: sibling  # runner and conf
 plugin/lib/agentik_term/*: sibling  # vendored writer package
+plugin/lib/_vendor/agentik_core/ancestry.py: sibling  # vendored agentik_core cutover check naming ledger files
+plugin/lib/_vendor/agentik_core/repo_config.py: sibling  # vendored agentik_core config reader naming tool sections
+plugin/lib/_vendor/agentik_core/settle.py: sibling  # vendored agentik_core settle screen naming ledger files
 plugin/lib/agentik_suite/*: sibling  # multi-host suite control-plane package
 plugin/lib/scaffold/*/*: sibling  # hq scaffold files naming decisions
 plugin/lib/scaffold/*/*/*: sibling  # hq scaffold scripts

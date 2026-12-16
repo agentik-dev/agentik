@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import io
+import json
 import os
 import shlex
 import shutil
@@ -21,7 +22,7 @@ from .run_bounded import cmd_run_bounded
 from .session_loop import cmd_session
 from .statusline import cmd_statusline
 from .sync import cmd_sync
-from .term_io import make_term, refuse
+from .term_io import make_term, refuse, term_from_args
 from .vocabulary import cmd_vocabulary
 
 __all__ = [
@@ -49,6 +50,8 @@ HARNESS_ONLY_SUMMARIES = {
     "run-bounded": "run a noisy command, spill full output under XDG state, print at most 4 KB",
     "session": "launch the configured host session (agy, claude, or auggie) with in-tab handover reattachment",
     "exec": "run one non-interactive prompt via subscription, api, or local lane",
+    "milestone": "atomically distill milestone STATE.md, DELTA-m<M>.md, and snapshot-open.json",
+    "holdouts": "run blind post-build holdout features in a registered target checkout",
     "tasks": "runs agentik decisions rows, arguments passed through",
     "message": "runs agentik session line, arguments passed through",
     "check-queue": "runs agentik session gate, arguments passed through",
@@ -173,6 +176,179 @@ def _alias_split(argv):
     return None
 
 
+def _load_agentik_core():
+    """Import vendored or PYTHONPATH `agentik_core` (`distill`, `holdouts`, `state_db`)."""
+    vendor_dir = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "_vendor",
+    )
+    if os.path.isdir(vendor_dir) and vendor_dir not in sys.path:
+        sys.path.append(vendor_dir)
+    from agentik_core import distill, holdouts, state_db
+    return distill, holdouts, state_db
+
+
+def cmd_milestone(args, out, err):
+    """Handle `agentik milestone distill <M>`."""
+    t = term_from_args(args, out=out, err=err)
+    gflags = getattr(args, "_global_flags", None) or {}
+    json_mode = bool(getattr(args, "json", False) or gflags.get("json_mode", False))
+    action = getattr(args, "milestone_action", None)
+    if action != "distill":
+        return refuse(
+            t, "milestone", "missing subcommand: distill", fix="agentik milestone distill --help"
+        )
+
+    env_map = os.environ if getattr(args, "_env", None) is None else args._env
+    repo = args.repo or os.getcwd()
+    db_path = args.db or env_map.get("AGENTIK_STATE_DB") or os.path.join(repo, "state", "state.db")
+
+    distill, _holdouts, state_db = _load_agentik_core()
+
+    items = None
+    raw_items = []
+    if args.items_file:
+        try:
+            with open(args.items_file, "rb") as fh:
+                raw_text = fh.read().decode("utf-8")
+            state_db._check_json_depth(raw_text)
+            loaded = json.loads(raw_text)
+            if not isinstance(loaded, list):
+                raise ValueError("--items-file must hold a JSON array")
+            raw_items.extend(loaded)
+        except (OSError, UnicodeDecodeError, RecursionError, ValueError) as exc:
+            if json_mode:
+                t.json({"ok": False, "error": str(exc)})
+                return 2
+            return refuse(t, "milestone distill", str(exc))
+    if args.items:
+        raw_items.extend(args.items)
+    if args.items_file or args.items:
+        items = raw_items
+
+    conn = None
+    try:
+        conn = state_db.open(db_path)
+        result = distill.distill_milestone(
+            conn, repo, args.milestone, items=items, out_dir=args.out_dir
+        )
+    except (distill.DistillError, state_db.StateError, OSError) as exc:
+        if json_mode:
+            t.json({"ok": False, "error": str(exc)})
+            return 2
+        return refuse(t, "milestone distill", str(exc))
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    payload = dict(result)
+    payload["ok"] = True
+    if json_mode:
+        t.json(payload)
+        return 0
+    t.reading(
+        header="agentik milestone distill m%s" % result["milestone"],
+        grade="healthy",
+        rows=[
+            {"state": "ok", "label": "STATE.md", "finding": result["state_path"]},
+            {"state": "ok", "label": "DELTA", "finding": result["delta_path"]},
+            {"state": "ok", "label": "snapshot", "finding": result["snapshot_path"]},
+            {
+                "state": "ok",
+                "label": "counts",
+                "finding": "%d delta, %d open work items, %d parked S3 findings"
+                % (
+                    result["delta_count"],
+                    result["open_work_items"],
+                    result["parked_s3_findings"],
+                ),
+            },
+        ],
+        passed=4,
+        all_rows=True,
+    )
+    return 0
+
+
+def cmd_holdouts(args, out, err):
+    """Handle `agentik holdouts run <target>` without leaking assertion diffs or scenario text."""
+    t = term_from_args(args, out=out, err=err)
+    gflags = getattr(args, "_global_flags", None) or {}
+    json_mode = bool(getattr(args, "json", False) or gflags.get("json_mode", False))
+    action = getattr(args, "holdouts_action", None)
+    if action != "run":
+        return refuse(
+            t, "holdouts", "missing subcommand: run", fix="agentik holdouts run --help"
+        )
+
+    env_map = os.environ if getattr(args, "_env", None) is None else args._env
+    repo = args.repo or os.getcwd()
+    explicit_db = args.db or env_map.get("AGENTIK_STATE_DB")
+    default_db = os.path.join(repo, "state", "state.db")
+    db_path = explicit_db or (default_db if os.path.isfile(default_db) else None)
+
+    _distill, holdouts, state_db = _load_agentik_core()
+
+    conn = None
+    try:
+        if db_path is not None:
+            conn = state_db.open(db_path, readonly=True)
+        result = holdouts.run_holdouts(
+            repo,
+            args.target,
+            conn=conn,
+            retries=args.retries,
+            gherkin_run=args.gherkin_run,
+            env=env_map,
+        )
+    except holdouts.HoldoutError as exc:
+        rc = getattr(exc, "exit_code", 1)
+        if json_mode:
+            t.json({"ok": False, "target": args.target, "error": str(exc)})
+            return rc
+        return refuse(t, "holdouts run", str(exc), state="failed", exit_code=rc)
+    except (state_db.StateError, ValueError) as exc:
+        if json_mode:
+            t.json({"ok": False, "target": args.target, "error": str(exc)})
+            return 2
+        return refuse(t, "holdouts run", str(exc), exit_code=2)
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    rc = 0 if result["ok"] else 1
+    if json_mode:
+        t.json(result)
+        return rc
+    rows = [
+        {
+            "state": "ok" if result["ok"] else "fail",
+            "label": result["target"],
+            "finding": "%d passed, %d failed, %d total (attempts: %d)"
+            % (result["passed"], result["failed"], result["total"], result["attempts"]),
+        }
+    ]
+    if result["failed_tags"]:
+        rows.append(
+            {
+                "state": "fail",
+                "label": "failed_tags",
+                "finding": ", ".join(result["failed_tags"]),
+            }
+        )
+    t.reading(
+        header="agentik holdouts run %s" % result["target"],
+        grade="healthy" if result["ok"] else "unhealthy",
+        rows=rows,
+        passed=result["passed"],
+        need=result["failed"],
+        all_rows=True,
+    )
+    return rc
+
+
 HARNESS_ONLY_VERBS = {
     "sync": cmd_sync,
     "band": cmd_band,
@@ -188,6 +364,8 @@ HARNESS_ONLY_VERBS = {
     "session": cmd_session,
     "start": cmd_session,
     "exec": cmd_exec,
+    "milestone": cmd_milestone,
+    "holdouts": cmd_holdouts,
 }
 for _alias in EXEC_ALIASES:
     HARNESS_ONLY_VERBS[_alias] = _alias_exec(_alias)
@@ -411,6 +589,53 @@ def build_parser():
                         help="validate inputs and print resolved plan without spawning or writing state")
     p_exec.add_argument("--json", action="store_true", help="emit structured JSON output or plan")
     p_exec.add_argument("prompt_words", nargs="*", metavar="[--] PROMPT")
+
+    p_ms = subs.add_parser(
+        "milestone",
+        help=HARNESS_ONLY_SUMMARIES["milestone"],
+        description="Atomically distill milestone STATE.md, DELTA-m<M>.md, and state/snapshot-open.json.",
+    )
+    p_ms.add_argument("--json", action="store_true", help="emit structured JSON output")
+    ms_subs = p_ms.add_subparsers(dest="milestone_action", metavar="<action>")
+    p_ms_distill = ms_subs.add_parser(
+        "distill",
+        help="write STATE.md, DELTA-m<M>.md, and state/snapshot-open.json atomically",
+    )
+    p_ms_distill.add_argument("milestone", metavar="M", help="milestone identifier (for example 4)")
+    p_ms_distill.add_argument("--repo", default=None, metavar="DIR", help="product repository root")
+    p_ms_distill.add_argument("--db", default=None, metavar="FILE", help="state.db path")
+    p_ms_distill.add_argument("--out-dir", default=None, metavar="DIR", help="output directory override")
+    p_ms_distill.add_argument(
+        "--item", action="append", dest="items", default=None, metavar="TEXT",
+        help="delta item text carrying <key>:R<n>.<k> or [non-spec] (repeatable)",
+    )
+    p_ms_distill.add_argument(
+        "--items-file", default=None, metavar="FILE",
+        help="JSON file holding an array of delta items",
+    )
+    p_ms_distill.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                              help="emit structured JSON output")
+
+    p_ho = subs.add_parser(
+        "holdouts",
+        help=HARNESS_ONLY_SUMMARIES["holdouts"],
+        description="Run blind post-build holdout features in a registered target checkout.",
+    )
+    p_ho.add_argument("--json", action="store_true", help="emit structured JSON output")
+    ho_subs = p_ho.add_subparsers(dest="holdouts_action", metavar="<action>")
+    p_ho_run = ho_subs.add_parser(
+        "run",
+        help="execute holdouts/<target>/*.feature and report counts and failed tags only",
+    )
+    p_ho_run.add_argument("target", metavar="TARGET", help="registered holdout target name")
+    p_ho_run.add_argument("--repo", default=None, metavar="DIR", help="product repository root")
+    p_ho_run.add_argument("--db", default=None, metavar="FILE", help="state.db path")
+    p_ho_run.add_argument("--retries", type=int, default=0, metavar="N",
+                          help="automatic retries on failure (capped at 1)")
+    p_ho_run.add_argument("--gherkin-run", default=None, metavar="PATH",
+                          help="explicit gherkin-run script path")
+    p_ho_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                          help="emit structured JSON output")
 
     for alias in EXEC_ALIASES:  # row mh1b R2: every word after the verb goes to the target
         p_alias = subs.add_parser(alias, help=HARNESS_ONLY_SUMMARIES[alias], add_help=False)
