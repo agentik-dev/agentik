@@ -14,7 +14,8 @@ Limits:
   wave or worker, no tool approval pending and no handover.
 - It authenticates nothing: a record or a meter is trusted as far as its shape is valid.
 - Where the record lives is its caller's: this module reads and writes no file, starts no
-  process and reads no environment or clock (`now` is always an argument).
+  process and reads no environment or clock (`now` is always an argument,
+  an int from 0 to 2**53).
 - A text is accepted or refused whole, never cleaned, so the prompt shown is the prompt
   written. No function changes a mapping it is given.
 """
@@ -35,6 +36,7 @@ STATES = ("unknown", "running", "stopped", "blocked", "handed")
 EVENTS = ("start", "stop", "block", "hand")
 KINDS = ("question", "approval", "decision")
 
+_TIME_MAX = 2 ** 53
 _CID_RE = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
 _TEXT_CAPS = {"summary": 120, "prompt": 500, "repo": 1024}
 _BLOCK_FIELDS = ("kind", "summary", "prompt", "repo")
@@ -61,11 +63,8 @@ def _valid_cid(value):
 
 
 def _valid_time(value):
-    if type(value) is int:
-        return value >= 0
-    if type(value) is float:
-        return math.isfinite(value) and value >= 0
-    return False
+    """R14: an `int` from 0 to 2**53, so every record round-trips through JSON on any Python."""
+    return type(value) is int and 0 <= value <= _TIME_MAX
 
 
 def _valid_text(value, cap):
@@ -138,7 +137,7 @@ def step(record, event, cid, now, kind=None, summary=None, prompt=None, repo=Non
     if type(event) is not str or event not in EVENTS:
         raise BlockerError("event: not one of %s" % ", ".join(EVENTS))
     if not _valid_time(now):
-        raise BlockerError("now: not a finite int or float at least 0")
+        raise BlockerError("now: not an int from 0 to 2**53")
     given = {
         "kind": kind, "summary": summary, "prompt": prompt, "repo": repo,
         "successor_cid": successor_cid,
