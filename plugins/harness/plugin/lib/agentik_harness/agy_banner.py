@@ -216,6 +216,11 @@ def _attachable(meter, record):
         return False
 
 
+def _record_key(record):
+    """Of two attachable records of one conversation the newer wins, then the larger text, so input order never matters."""
+    return (record["since"], record["kind"], record["summary"], record["prompt"], record["repo"])
+
+
 def _pairs(sessions):
     out = []
     for item in sessions:
@@ -241,6 +246,7 @@ def _next_move(sessions, here):
     here_ok = _valid_cid(here)
     here_record = None
     candidates = {}
+    excluded = set()
     for meter, doc in _pairs(sessions):
         record = load_record(doc)
         if record is None:
@@ -250,8 +256,13 @@ def _next_move(sessions, here):
             if here_record is None and record["state"] == "blocked":
                 here_record = record
             continue
-        if cid not in candidates and _attachable(meter, record):
+        if not _attachable(meter, record):
+            # R13: one pair of a conversation that is not attachable excludes it, in any order.
+            excluded.add(cid)
+        elif cid not in candidates or _record_key(record) > _record_key(candidates[cid]):
             candidates[cid] = record
+    for cid in excluded:
+        candidates.pop(cid, None)
     if here_record is not None:
         others = len(candidates)
         segment = _segment("NEXT here: ", here_record["summary"], others)
@@ -272,7 +283,9 @@ def next_move(sessions, here=None):
 
     A blocked record of `here` gives kind `here` (no command), whatever its meter holds.
     Otherwise the oldest blocked conversation whose meter shows nothing running since (R6),
-    other than `here`, gives kind `attach` with its `agy -r` paste line. Otherwise kind
+    other than `here`, gives kind `attach` with its `agy -r` paste line; a conversation
+    with any pair that is not attachable (a busy meter, a newer record) never attaches,
+    whatever the order of the pairs. Otherwise kind
     `none`. `others` counts the remaining attachable conversations. It never raises.
     """
     try:
