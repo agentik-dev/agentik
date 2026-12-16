@@ -14,6 +14,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import unicodedata
 from unittest import mock
 
@@ -35,6 +36,7 @@ EMPTY_BLOCK = render.BEGIN + "\n" + render.END + "\n"
 STRUCTURAL = ("CLAUDE.md", "AGENTS.md", "DECISIONS.md", "decisions/log.jsonl",
               "decisions/answered.md", "decisions/[0-9]*.md", "decisions/archive/*",
               "PREFERENCES.md", "preferences/log.jsonl")
+STRUCTURAL_LIST = "".join(line + "\n" for line in STRUCTURAL).encode("utf-8")
 
 
 def everything(*roots):
@@ -493,8 +495,54 @@ class RepairBounds(Fixture):
         self.gate(self.tmp, "m/decisions/proposed/0031-n.md")
         self.asks_once(at, self.draft_of(at))
 
+    # R7's fourth list (hq, at build 2): `refs/heads/main:.claude/edit-gates` of each checkout
+    # whose top is above the path, a list of that top's folder
+
+    def main_list(self, at, data):
+        """`refs/heads/main` of the checkout `at` one commit whose tree holds only
+        `.claude/edit-gates` with `data`, and the checkout on an unborn branch `work`."""
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t")
+
+        def git(*argv, given=b""):
+            return subprocess.run(["git", "-C", at] + list(argv), input=given, env=env,
+                                  check=True, capture_output=True).stdout.decode().strip()
+        blob = git("hash-object", "-w", "--stdin", given=data)
+        lists = git("mktree", given=("100644 blob %s\tedit-gates\n" % blob).encode())
+        root = git("mktree", given=("040000 tree %s\t.claude\n" % lists).encode())
+        git("update-ref", "refs/heads/main", git("commit-tree", root, "-m", "main's list"))
+        git("symbolic-ref", "HEAD", "refs/heads/work")
+
+    def test_r7_mains_committed_list(self):
+        at = self.ledger("x")
+        self.gate(at, data=STRUCTURAL_LIST)
+        questions, draft = os.path.join(at, "OPEN-QUESTIONS.md"), self.draft_of(at)
+        for case, data, target in (
+                ("main's list also names the questions",
+                 STRUCTURAL_LIST + b"OPEN-QUESTIONS.md\n", questions),
+                ("main's list also names a draft by a glob",
+                 STRUCTURAL_LIST + b"decisions/proposed/*.md\n", draft),
+                ("main's list past the cap",
+                 b"# a line the reader never reads\n" * 2100, draft)):     # 67,200 B
+            with self.subTest(case=case):
+                self.main_list(at, data)
+                try:
+                    self.asks_once(at, target)
+                finally:
+                    self.unplant(at, *temps_in(at))
+
     def test_r7_lists_of_the_structural_set_ask_nothing(self):
-        self.ledger("x")
-        self.gate(os.getcwd(), data="".join(line + "\n" for line in STRUCTURAL).encode("utf-8"))
+        at = self.ledger("x")
+        self.gate(at, data=STRUCTURAL_LIST)
         self.gate(self.home, "~/.claude/CLAUDE.md", "~/notes/*.md")
-        self.completes(PROPOSE, gated=False)
+        with self.subTest(case="the checkout's and the user's lists"):
+            self.completes(PROPOSE, gated=False)
+        with self.subTest(case="main's list too"):
+            self.main_list(at, STRUCTURAL_LIST)
+            self.completes(PROPOSE, gated=False)
+
+    def test_r7_a_ledger_in_no_repository_asks_nothing(self):
+        at = self.ledger("x")
+        shutil.rmtree(os.path.join(at, ".git"))
+        by_name = ("--ledger", "DECISIONS.md")      # outside a work tree the ledger is named
+        self.completes(list(by_name) + PROPOSE, gated=False, repair=by_name)
