@@ -477,9 +477,12 @@ class _ArgTable:
     `--name=value` and are refused alone; each is matched whole, never by prefix. `words` maps an exact option
     word (no cluster splitting, as `find -name`) to the number of words it consumes after it;
     with `clusters=False` no other word starting with `-` is accepted, `--` included. `numeric` accepts
-    `-<digits>`. Operands are bounded by `min_operands` and `max_operands`. With `one_letter` a
+    `-<digits>`. Operands are bounded by `min_operands` and `max_operands`; where `max_operands`
+    is set, every word after the first operand counts as an operand, whatever it begins with. With `one_letter` a
     short option word holds one option letter, with its value attached where the letter takes
-    one: a word of two or more option letters is refused.
+    one: a word of two or more option letters is refused. With `next_word=False` no option takes
+    the next word as its value: a value letter at a word's end, a `long_values` word without `=`
+    and a `words` entry that consumes words each refuse, so every word is judged by itself.
     """
 
     flags: str = ""
@@ -495,6 +498,7 @@ class _ArgTable:
     min_operands: int = 0
     max_operands: Optional[int] = None
     one_letter: bool = False
+    next_word: bool = True
 
 
 def _longs(names: str) -> FrozenSet[str]:
@@ -687,15 +691,16 @@ _PROGRAM_TABLES: Mapping[str, _ArgTable] = {
     "[": _ArgTable(words=_TEST_WORDS, clusters=False),
 }
 
-# git's global options: no `-c`, `--config-env` or `--exec-path`.
+# git's global options: no `-c`, `--config-env` or `--exec-path`, and no `-C`, `--git-dir` or
+# `--work-tree`, each of which points git at a configuration the fence does not protect, where
+# `core.fsmonitor` or `diff.external` names a program.
 _GIT_GLOBAL = _ArgTable(
     flags="P",
-    values="C",
     long_flags=_longs(
         "no-pager no-optional-locks literal-pathspecs glob-pathspecs noglob-pathspecs "
         "icase-pathspecs no-replace-objects"
     ),
-    long_values=_longs("git-dir work-tree"),
+    next_word=False,
 )
 
 # git reads `-U<n>` attached only, and `--format`, `--min-parents` and `--max-parents` only as
@@ -851,7 +856,12 @@ _GIT_TABLES: Mapping[str, _ArgTable] = {
     "version": _ArgTable(long_flags=_longs("build-options"), max_operands=0),
 }
 
-_GIT_WORKTREE_LIST = _ArgTable(flags="vz", long_flags=_longs("porcelain verbose"), max_operands=0)
+# No table of a git subcommand takes the next word as a value: git's own first option pass in
+# `log` and `show` removes words before the revision parser reads, so a pair the validator made
+# is not the pair git reads. A value is taken attached (`-Sword`, `-n3`) or as `--name=value`.
+_GIT_TABLES = {sub: dataclasses.replace(t, next_word=False) for sub, t in _GIT_TABLES.items()}
+
+_GIT_WORKTREE_LIST = _ArgTable(flags="vz", long_flags=_longs("porcelain verbose"), max_operands=0, next_word=False)
 
 
 def _scan_args(table: _ArgTable, args: Sequence[str], *, stop_at_operand: bool = False) -> Optional[Tuple[int, int]]:
@@ -869,6 +879,10 @@ def _scan_args(table: _ArgTable, args: Sequence[str], *, stop_at_operand: bool =
             if stop_at_operand:
                 return operands, i
             operands += 1
+            # A program that bounds its operands stops reading options at the first one (`uniq`
+            # takes the word after its input as its output file): every later word is an operand.
+            if table.max_operands is not None:
+                only_operands = True
             i += 1
             continue
         if a == "--":
@@ -879,6 +893,8 @@ def _scan_args(table: _ArgTable, args: Sequence[str], *, stop_at_operand: bool =
             i += 1
             continue
         if a in words:
+            if words[a] and not table.next_word:
+                return None
             i += 1 + words[a]
             if i > n:
                 return None
@@ -897,7 +913,7 @@ def _scan_args(table: _ArgTable, args: Sequence[str], *, stop_at_operand: bool =
                 i += 1
                 continue
             if name in table.long_values:
-                if i + 1 >= n:
+                if not table.next_word or i + 1 >= n:
                     return None
                 i += 2
                 continue
@@ -915,7 +931,7 @@ def _scan_args(table: _ArgTable, args: Sequence[str], *, stop_at_operand: bool =
                 break
             if ch in table.values:
                 if j + 1 == len(a):
-                    if i + 1 >= n:
+                    if not table.next_word or i + 1 >= n:
                         return None
                     step = 2
                 break
@@ -974,8 +990,8 @@ _EXPANDING_CHARS = frozenset("*?[{~$")
 
 def _expands_in_sh(text: str) -> bool:
     """True where `/bin/sh` would expand a word of `text`: `*`, `?`, `[`, `{` or `~` outside
-    quotes, or `$` outside single quotes. A backslash outside single quotes takes the next
-    character as a plain one, as the shell does."""
+    quotes, or `$` outside single quotes, a backslash before it or not. A backslash outside
+    single quotes takes the next character as a plain one, as the shell does."""
     quote = ""
     i, n = 0, len(text)
     while i < n:
@@ -984,6 +1000,10 @@ def _expands_in_sh(text: str) -> bool:
             if ch == "'":
                 quote = ""
         elif ch == "\\":
+            # Inside double quotes `/bin/sh` removes a backslash before `$` and the reader keeps
+            # it, so the word judged would not be the word run.
+            if quote == '"' and i + 1 < n and text[i + 1] == "$":
+                return True
             i += 1
         elif quote == '"':
             if ch == '"':
