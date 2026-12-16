@@ -974,9 +974,11 @@ class TestR18AStoreFromBeforeNames(RunNames):
         self.assertIn("recorded no name", error["message"])
         self.assertNotIn("already holds rows", error["message"])
         self.assertEqual(error["taken_by"], str(self.b))
-        argv = shlex.split(error["remedy"])
-        self.assertEqual(argv[:3], ["agentik", "work", "import-rows"])
-        rc, out, err = self.run_cli(work_cli.run_work, argv[2:] + ["--json"])
+        # The message's first case, taken by its own command line (the remedy is R20's
+        # placeholder): this root wrote under `proj`, and `b/proj`'s run under another name.
+        self.assertIn("import this root with --records-repo proj", error["message"])
+        rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.a),
+                                                        "--records-repo", "proj", "--json"])
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(self.rows_under("proj"), ["ax"])
         self.assertEqual(self.rows_under("beta"), ["bx"])

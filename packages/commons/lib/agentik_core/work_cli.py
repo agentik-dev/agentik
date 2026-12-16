@@ -749,7 +749,8 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                 )
             if taken_by is not None:
                 # A store from before runs recorded their name: the store cannot tell what
-                # that run wrote under, so no import makes the plain one pass again.
+                # that run wrote under, so no import makes the plain one pass again, and the
+                # remedy is a placeholder: the message's two cases are the caller's to choose.
                 return _emit_error(
                     t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
                     "refused: the records name %r may hold rows of another repository: the "
@@ -758,8 +759,8 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                     "wrote under another name, import this root with --records-repo %s, each "
                     "time; where it wrote under %r, choose another name"
                     % (repo_name, taken_by[0], shlex.quote(repo_name), repo_name),
-                    fix="agentik work import-rows %s --records-repo %s"
-                    % (shlex.quote(real_root), shlex.quote(repo_name)),
+                    fix="agentik work import-rows %s --records-repo <a name>"
+                    % shlex.quote(real_root),
                     json_mode=json_mode, exit_code=2,
                     extra={"records_repo": repo_name, "taken_by": taken_by[0],
                            "taken_by_named": False},
