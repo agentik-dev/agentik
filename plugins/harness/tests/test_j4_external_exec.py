@@ -144,6 +144,24 @@ class TestJ4ExternalExec(HarnessBase):
         self.assertFalse(payload["ok"])
         self.assertIn(".augment/guidelines.md", payload["error"])
 
+        shutil.rmtree(os.path.join(self.ext, ".augment"))
+        self.write(os.path.join(self.ext, ".claude", "agentik", "config.yaml"), "# ceilings\n")
+        with mock.patch.dict(os.environ, {"AGENTIK_PRODUCT_REPOS": self.product}):
+            rc2, out2, _err2 = self.run_cli(
+                "exec",
+                "--host", "claude",
+                "--lane", "subscription",
+                "--cwd", self.ext,
+                "--dry-run",
+                "--json",
+                "--",
+                "check",
+            )
+        self.assertEqual(rc2, 2)
+        payload2 = json.loads(out2)
+        self.assertFalse(payload2["ok"])
+        self.assertIn(".claude/agentik/config.yaml", payload2["error"])
+
     def test_ambiguous_product_roots_exit_2(self):
         product2 = os.path.realpath(os.path.join(self.tmp, "product-driver-2"))
         _init_repo(product2)

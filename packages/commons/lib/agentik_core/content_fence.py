@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import dataclasses
 import fnmatch
+import math
 import os
 import re
 import shlex
@@ -38,6 +39,8 @@ DEFAULT_TIMEOUT_SEC = repo_config.CONTENT_TIMEOUT_DEFAULT
 MAX_TIMEOUT_SEC = repo_config.CONTENT_TIMEOUT_MAX
 
 DEFAULT_GOVERNANCE_PATTERNS = (
+    ".git",
+    ".git/**",
     ".claude/edit-gates",
     ".claude/agentik/config.yaml",
     "CLAUDE.md",
@@ -56,17 +59,22 @@ _GIT_ENV_STRIP = (
     "GIT_SHALLOW_FILE",
 )
 
+_SYSTEM_BIN_DIRS = frozenset({
+    "/bin",
+    "/usr/bin",
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+})
+
 _READONLY_BINS = frozenset({
     "cat",
     "cmp",
     "comm",
-    "command",
     "cut",
     "date",
     "diff",
     "echo",
     "egrep",
-    "env",
     "false",
     "fgrep",
     "file",
@@ -226,15 +234,17 @@ def _lexical_repo_rel(repo_root: str, target_path: str) -> Optional[str]:
 
 
 def _clean_pattern(pattern: str) -> Optional[Tuple[str, ...]]:
-    s = pattern.strip().replace("\\", "/")
+    s = pattern.strip()
+    if os.altsep:
+        s = s.replace(os.altsep, "/")
     while s.startswith("./"):
         s = s[2:]
     if not s or s.startswith("/") or s.startswith("~"):
         return None
     if s.endswith("/"):
         s = s + "**"
-    parts = tuple(p for p in s.split("/") if p and p != ".")
-    if not parts or ".." in parts:
+    parts = tuple(p for p in s.split("/") if p)
+    if not parts or "." in parts or ".." in parts:
         return None
     return parts
 
@@ -269,13 +279,15 @@ def glob_match(rel_path: str, pattern: str, *, case_sensitive: bool = True) -> b
     that directory.
     """
     pat_parts = _clean_pattern(pattern)
-    if pat_parts is None:
+    if pat_parts is None or not rel_path:
         return False
-    norm_rel = rel_path.strip().replace("\\", "/")
+    norm_rel = rel_path.replace(os.altsep, "/") if os.altsep else rel_path
     while norm_rel.startswith("./"):
         norm_rel = norm_rel[2:]
-    rel_parts = tuple(p for p in norm_rel.split("/") if p and p != ".")
-    if not rel_parts:
+    if not norm_rel or norm_rel.startswith("/"):
+        return False
+    rel_parts = tuple(p for p in norm_rel.split("/") if p)
+    if not rel_parts or "." in rel_parts or ".." in rel_parts:
         return False
     if not case_sensitive:
         rel_parts = tuple(p.casefold() for p in rel_parts)
@@ -286,8 +298,8 @@ def glob_match(rel_path: str, pattern: str, *, case_sensitive: bool = True) -> b
 def _load_edit_gate_patterns(repo_root: str, edit_gates_rel: Optional[str]) -> Tuple[Tuple[str, ...], Optional[str]]:
     """Read active edit-gate patterns from `<repo_root>/.claude/edit-gates` (or `edit_gates_rel`).
 
-    Returns `(patterns, fail_closed_reason)`. If the list file is oversized, unreadable, or a
-    symlink escaping `repo_root`, `fail_closed_reason` is non-None and Plane 1 fails closed.
+    Returns `(patterns, fail_closed_reason)`. If the list file is oversized, unreadable, invalid,
+    or a symlink escaping `repo_root`, `fail_closed_reason` is non-None and Plane 1 fails closed.
     """
     real_root = repo_config.disk_case(os.path.realpath(repo_root))
     rel_list = edit_gates_rel or ".claude/edit-gates"
@@ -298,6 +310,11 @@ def _load_edit_gate_patterns(repo_root: str, edit_gates_rel: Optional[str]) -> T
     resolved, rel_checked = normalize_repo_path(real_root, rel_list)
     if rel_checked is None:
         return tuple(patterns), f"edit-gates path {rel_list!r} escapes repository root"
+    if rel_checked not in patterns:
+        patterns.append(rel_checked)
+    lex_list = _lexical_repo_rel(real_root, rel_list)
+    if lex_list and lex_list not in patterns:
+        patterns.append(lex_list)
     if not os.path.lexists(resolved):
         return tuple(patterns), None
     try:
@@ -313,10 +330,16 @@ def _load_edit_gate_patterns(repo_root: str, edit_gates_rel: Optional[str]) -> T
         return tuple(patterns), f"cannot read edit-gates {rel_list!r}: {exc.strerror}"
     if len(raw) > EDIT_GATES_CAP:
         return tuple(patterns), f"edit-gates {rel_list!r} exceeds {EDIT_GATES_CAP} bytes"
-    for line in raw.decode("utf-8", errors="replace").splitlines():
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return tuple(patterns), f"edit-gates {rel_list!r} is not valid UTF-8"
+    for line in decoded.splitlines():
         s = line.strip()
         if s and not s.startswith("#"):
-            if _clean_pattern(s) is not None and s not in patterns:
+            if _clean_pattern(s) is None:
+                return tuple(patterns), f"invalid pattern {s!r} in edit-gates {rel_list!r}"
+            if s not in patterns:
                 patterns.append(s)
     return tuple(patterns), None
 
@@ -502,6 +525,10 @@ class ContentFence:
         )
 
 
+def _is_valid_env_name(key: str) -> bool:
+    return bool(key) and (key[0].isalpha() or key[0] == "_") and all(c.isalnum() or c == "_" for c in key)
+
+
 def _is_readonly_simple_argv(argv: Sequence[str]) -> bool:
     if not argv:
         return False
@@ -509,24 +536,99 @@ def _is_readonly_simple_argv(argv: Sequence[str]) -> bool:
     idx = 0
     while idx < len(argv) and "=" in argv[idx] and not argv[idx].startswith("-"):
         key = argv[idx].split("=", 1)[0]
-        if key and (key[0].isalpha() or key[0] == "_") and all(c.isalnum() or c == "_" for c in key):
+        if _is_valid_env_name(key):
             idx += 1
         else:
             break
     if idx >= len(argv):
         return False
     words = list(argv[idx:])
-    prog = os.path.basename(words[0])
+    raw_prog = words[0]
+    if not raw_prog:
+        return False
+    if "/" in raw_prog or (os.altsep and os.altsep in raw_prog):
+        if os.path.dirname(raw_prog) not in _SYSTEM_BIN_DIRS:
+            return False
+    prog = os.path.basename(raw_prog)
     args = words[1:]
 
+    if prog == "env":
+        if not args:
+            return True
+        i = 0
+        null_only = False
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                i += 1
+                break
+            if tok in ("-i", "--ignore-environment"):
+                i += 1
+                continue
+            if tok in ("-0", "--null"):
+                null_only = True
+                i += 1
+                continue
+            if tok == "-u":
+                if i + 1 >= len(args):
+                    return False
+                i += 2
+                continue
+            if tok.startswith("--unset="):
+                i += 1
+                continue
+            if tok.startswith("-"):
+                return False
+            if "=" in tok and _is_valid_env_name(tok.split("=", 1)[0]):
+                i += 1
+                continue
+            break
+        rem = args[i:]
+        if not rem:
+            return True
+        if null_only:
+            return False
+        return _is_readonly_simple_argv(rem)
+
+    if prog == "command":
+        if not args:
+            return False
+        i = 0
+        query_only = False
+        while i < len(args):
+            tok = args[i]
+            if tok == "--":
+                i += 1
+                break
+            if tok in ("-v", "-V", "-pv", "-vp", "-pV", "-Vp"):
+                query_only = True
+                i += 1
+                continue
+            if tok == "-p":
+                i += 1
+                continue
+            if tok.startswith("-"):
+                return False
+            break
+        rem = args[i:]
+        if not rem:
+            return False
+        if query_only:
+            return True
+        return _is_readonly_simple_argv(rem)
+
     if prog == "git":
-        # Walk git global options (-C dir, --no-pager, etc.), refusing -c config overrides
+        # Walk git global options (-C dir, --no-pager, etc.), refusing -c/--config-env/--exec-path
         i = 0
         while i < len(args):
             tok = args[i]
-            if tok == "-c" or tok.startswith("-c"):
+            if tok in ("-c", "--config-env", "--exec-path") or tok.startswith(
+                ("-c", "--config-env=", "--exec-path=")
+            ):
                 return False
-            if tok in ("-C", "--git-dir", "--work-tree"):
+            if tok in ("-C", "--git-dir", "--work-tree", "--namespace"):
+                if i + 1 >= len(args):
+                    return False
                 i += 2
                 continue
             if tok.startswith("-"):
@@ -534,6 +636,8 @@ def _is_readonly_simple_argv(argv: Sequence[str]) -> bool:
                 continue
             subcmd = tok
             rest = args[i + 1:]
+            if any(a == "--output" or a.startswith("--output=") for a in rest):
+                return False
             if subcmd in _READONLY_GIT_SUBCMDS:
                 return True
             if subcmd == "worktree" and rest and rest[0] == "list":
@@ -552,6 +656,36 @@ def _is_readonly_simple_argv(argv: Sequence[str]) -> bool:
     if prog == "sort":
         return not any(a == "-o" or a.startswith("-o") or a == "--output" or a.startswith("--output=") for a in args)
 
+    if prog == "markdownlint":
+        return not any(a in ("-f", "--fix") for a in args)
+
+    if prog == "xmllint":
+        return not any(a == "-o" or a.startswith("-o") or a == "--output" or a.startswith("--output=") for a in args)
+
+    if prog == "rg":
+        return not any(a == "--pre" or a.startswith("--pre=") for a in args)
+
+    if prog == "uniq":
+        pos_count = 0
+        i = 0
+        after_dd = False
+        while i < len(args):
+            a = args[i]
+            if after_dd:
+                pos_count += 1
+                i += 1
+            elif a == "--":
+                after_dd = True
+                i += 1
+            elif a in ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"):
+                i += 2
+            elif a.startswith("-") and a != "-":
+                i += 1
+            else:
+                pos_count += 1
+                i += 1
+        return pos_count <= 1
+
     return prog in _READONLY_BINS
 
 
@@ -562,10 +696,10 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
     if not isinstance(cmd, str) or not cmd.strip():
         return False
     text = cmd.strip()
-    if "`" in text or "$(" in text or "\n" in text:
+    if any( bad in text for bad in ("`", "$(", "${", "<(", ">(", "\n", "\r") ):
         return False
     try:
-        lexer = shlex.shlex(text, posix=True, punctuation_chars="|&;<>")
+        lexer = shlex.shlex(text, posix=True, punctuation_chars="|&;<>()")
         lexer.whitespace_split = True
         tokens = list(lexer)
     except ValueError:
@@ -576,23 +710,23 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
     segments: List[List[str]] = []
     cur: List[str] = []
     for tok in tokens:
-        if ">" in tok or tok in ("&", ">>", ">|", "<>"):
-            return False
         if tok in ("|", "||", "&&", ";"):
             if not cur:
                 return False
             segments.append(cur)
             cur = []
-        else:
-            cur.append(tok)
+            continue
+        if any(ch in tok for ch in "<>()") or tok == "&":
+            return False
+        cur.append(tok)
     if not cur:
         return False
     segments.append(cur)
     return all(_is_readonly_simple_argv(seg) for seg in segments)
 
 
-def _git_changed_paths(repo_root: str) -> List[str]:
-    """Return live uncached list of modified, staged, or untracked paths relative to `repo_root`."""
+def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
+    """Return `(paths, git_error)` for live uncached modified, staged, or untracked paths."""
     env = _clean_git_env()
     paths: List[str] = []
     seen = set()
@@ -603,53 +737,61 @@ def _git_changed_paths(repo_root: str) -> List[str]:
             paths.append(p)
 
     # Working tree & untracked via git status --porcelain=v1 -z
-    proc = subprocess.run(
-        [
-            "git",
-            "--no-optional-locks",
-            "-c",
-            "core.quotePath=false",
-            "-C",
-            repo_root,
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-        ],
-        capture_output=True,
-        env=env,
-        timeout=15.0,
-    )
-    if proc.returncode == 0:
-        for entry in proc.stdout.decode("utf-8", errors="replace").split("\0"):
-            if len(entry) > 3:
-                _add(entry[3:])
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "--no-optional-locks",
+                "-c",
+                "core.quotePath=false",
+                "-C",
+                repo_root,
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+            ],
+            capture_output=True,
+            env=env,
+            timeout=15.0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], f"git status failed: {exc}"
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit {proc.returncode}"
+        return [], f"git status failed: {err}"
+    for entry in proc.stdout.decode("utf-8", errors="replace").split("\0"):
+        if len(entry) > 3:
+            _add(entry[3:])
 
-    # Diff against HEAD (if HEAD exists)
-    diff_proc = subprocess.run(
-        [
-            "git",
-            "--no-optional-locks",
-            "-c",
-            "core.quotePath=false",
-            "-C",
-            repo_root,
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            "HEAD",
-        ],
-        capture_output=True,
-        env=env,
-        timeout=15.0,
-    )
-    if diff_proc.returncode == 0:
+    # Diff against HEAD (if HEAD exists; unborn HEAD returns non-zero while status above succeeded)
+    try:
+        diff_proc = subprocess.run(
+            [
+                "git",
+                "--no-optional-locks",
+                "-c",
+                "core.quotePath=false",
+                "-C",
+                repo_root,
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                "HEAD",
+            ],
+            capture_output=True,
+            env=env,
+            timeout=15.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        diff_proc = None
+    if diff_proc is not None and diff_proc.returncode == 0:
         for p in diff_proc.stdout.decode("utf-8", errors="replace").split("\0"):
             _add(p)
 
-    return sorted(paths)
+    return sorted(paths), None
 
 
 def screen_git_changes(
@@ -659,10 +801,25 @@ def screen_git_changes(
     """Screen live git diff/status changes against the 3-plane `ContentFence`.
 
     Catches any shell-written edit to Plane 1 (governance/edit-gates), Plane 2 (`protect_design`),
-    or paths outside Plane 3 (`allow_write`).
+    or paths outside Plane 3 (`allow_write`). Fails closed if `git status` fails.
     """
     active_fence = ContentFence.from_repo(repo_root) if fence is None else fence
-    changed = _git_changed_paths(active_fence.repo_root)
+    changed, git_err = _git_changed_paths(active_fence.repo_root)
+    if git_err is not None:
+        return ScreenResult(
+            ok=False,
+            checked_paths=(),
+            violations=(
+                FenceDecision(
+                    allowed=False,
+                    plane="git_error",
+                    rel_path=None,
+                    resolved_path=active_fence.repo_root,
+                    matched_pattern=None,
+                    reason=git_err,
+                ),
+            ),
+        )
     violations: List[FenceDecision] = []
     for rel in changed:
         decision = active_fence.check_write(rel)
@@ -707,29 +864,41 @@ def validate_instruction_files(repo_root: str) -> InstructionCheckResult:
     claude_exact_present = "CLAUDE.md" in entries
     claude_exact_is_reg = False
     if claude_exact_present:
-        st_c = os.lstat(os.path.join(real_root, "CLAUDE.md"))
-        if stat.S_ISLNK(st_c.st_mode):
-            errors.append("CLAUDE.md must be a regular file, not a symbolic link")
-        elif not stat.S_ISREG(st_c.st_mode):
-            errors.append("CLAUDE.md must be a regular file")
+        try:
+            st_c = os.lstat(os.path.join(real_root, "CLAUDE.md"))
+        except OSError as exc:
+            errors.append(f"cannot lstat CLAUDE.md: {exc.strerror}")
         else:
-            claude_exact_is_reg = True
+            if stat.S_ISLNK(st_c.st_mode):
+                errors.append("CLAUDE.md must be a regular file, not a symbolic link")
+            elif not stat.S_ISREG(st_c.st_mode):
+                errors.append("CLAUDE.md must be a regular file")
+            else:
+                claude_exact_is_reg = True
 
     for name in sorted(entries):
         cf = name.casefold()
-        if cf == "claude.md" and name != "CLAUDE.md":
-            st = os.lstat(os.path.join(real_root, name))
+        if (cf == "claude.md" and name != "CLAUDE.md") or (cf == "agents.md" and name != "AGENTS.md"):
+            try:
+                st = os.lstat(os.path.join(real_root, name))
+            except OSError as exc:
+                errors.append(f"cannot lstat {name}: {exc.strerror}")
+                continue
             if stat.S_ISLNK(st.st_mode):
                 errors.append(f"{name} must be a regular file, not a symbolic link")
-        elif cf == "agents.md" and name != "AGENTS.md":
-            st = os.lstat(os.path.join(real_root, name))
-            if stat.S_ISLNK(st.st_mode):
-                errors.append(f"{name} must be a regular file, not a symbolic link")
+            elif not stat.S_ISREG(st.st_mode):
+                errors.append(f"{name} must be a regular file")
 
     if "AGENTS.md" in entries:
         agents_path = os.path.join(real_root, "AGENTS.md")
-        st_a = os.lstat(agents_path)
-        if stat.S_ISREG(st_a.st_mode):
+        try:
+            st_a = os.lstat(agents_path)
+        except OSError as exc:
+            errors.append(f"cannot lstat AGENTS.md: {exc.strerror}")
+            st_a = None
+        if st_a is None:
+            pass
+        elif stat.S_ISREG(st_a.st_mode):
             pass
         elif stat.S_ISLNK(st_a.st_mode):
             link_reasons: List[str] = []
@@ -804,22 +973,32 @@ def run_foreground_check(
     `role: content` (default `120` seconds, maximum `600` seconds). Kills the child process group
     on timeout and creates zero detached worktrees.
     """
-    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or timeout_sec <= 0:
-        raise ValueError("timeout_sec must be a positive number")
+    if (
+        isinstance(timeout_sec, bool)
+        or not isinstance(timeout_sec, (int, float))
+        or not math.isfinite(timeout_sec)
+        or timeout_sec <= 0
+    ):
+        raise ValueError("timeout_sec must be a finite positive number")
+
+    if isinstance(cmd, str):
+        if not cmd.strip():
+            raise ValueError("cmd must not be empty")
+        argv = ["/bin/sh", "-c", cmd]
+    else:
+        argv = [str(x) for x in cmd]
+        if not argv:
+            raise ValueError("cmd must not be empty")
 
     real_root = repo_config.disk_case(os.path.realpath(repo_root))
     cfg_cap = MAX_TIMEOUT_SEC
     fence: Optional[ContentFence] = None
-    try:
-        rc = repo_config.read(real_root)
-        if rc.role == "content" and rc.content is not None:
-            cfg_cap = int(rc.content.get("check_timeout_sec", DEFAULT_TIMEOUT_SEC))
-            fence = ContentFence.from_repo(real_root)
-    except repo_config.RepoConfigError:
-        pass
+    rc = repo_config.read(real_root)
+    if rc.role == "content" and rc.content is not None:
+        cfg_cap = int(rc.content.get("check_timeout_sec", DEFAULT_TIMEOUT_SEC))
+        fence = ContentFence.from_repo(real_root)
 
     effective_timeout = min(float(timeout_sec), float(cfg_cap))
-    argv = ["/bin/sh", "-c", cmd] if isinstance(cmd, str) else [str(x) for x in cmd]
     run_env = dict(os.environ if env is None else env)
 
     before_wt = _count_worktrees(real_root)

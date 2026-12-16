@@ -343,6 +343,16 @@ def load(text: str, path: str) -> Tuple[Dict[str, Any], Dict[KeyPath, int]]:
 
 # --- R3: the key set ----------------------------------------------------------------------
 
+def _valid_content_glob(pattern: str) -> bool:
+    s = pattern.strip()
+    while s.startswith("./"):
+        s = s[2:]
+    if not s or s.startswith("/") or s.startswith("~"):
+        return False
+    parts = [p for p in s.rstrip("/").split("/") if p]
+    return bool(parts) and "." not in parts and ".." not in parts
+
+
 def check(doc: Dict[str, Any], where: Dict[KeyPath, int], path: str) -> None:
     """Refuse an unknown key or a known key's bad value, in the file's order."""
     def fail(at: KeyPath, reason: str):
@@ -375,10 +385,10 @@ def check(doc: Dict[str, Any], where: Dict[KeyPath, int], path: str) -> None:
                     if cv is not None and not isinstance(cv, list):
                         fail(cat, f"`content.{ckey}` must be a block list of glob strings")
                     for i, item in enumerate(cv or ()):
-                        if not isinstance(item, str) or not item.strip():
+                        if not isinstance(item, str) or not _valid_content_glob(item):
                             fail(cat + (i,),
-                                 f"`content.{ckey}` must be a block list of non-empty glob strings")
-                elif ckey == "check_timeout_sec" and cv is not None:
+                                 f"`content.{ckey}` must be a block list of valid repo-relative glob strings")
+                elif ckey == "check_timeout_sec":
                     if isinstance(cv, bool) or not isinstance(cv, int):
                         fail(cat, "`content.check_timeout_sec` must be an integer between "
                              f"{CONTENT_TIMEOUT_MIN} and {CONTENT_TIMEOUT_MAX}")

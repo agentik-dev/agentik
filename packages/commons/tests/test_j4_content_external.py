@@ -191,6 +191,16 @@ class TestR1RepoConfigContentSchema(_TempRepoMixin):
             4,
             "integer",
         )
+        self._refused(
+            "schema: agentik.repo/1\nrole: content\ncontent:\n  check_timeout_sec: null\n",
+            4,
+            "integer",
+        )
+        self._refused(
+            "schema: agentik.repo/1\nrole: content\ncontent:\n  check_timeout_sec:\n",
+            4,
+            "integer",
+        )
 
     def test_content_refused_outside_role_content(self):
         self._refused(
@@ -235,6 +245,13 @@ class TestR1RepoConfigContentSchema(_TempRepoMixin):
             5,
             "glob",
         )
+        for bad_glob in ("/design/**", "~/design/**", "../design/**", "design/../theme/**", ".", "./"):
+            with self.subTest(bad_glob=bad_glob):
+                self._refused(
+                    f"schema: agentik.repo/1\nrole: content\ncontent:\n  protect_design:\n    - '{bad_glob}'\n",
+                    5,
+                    "repo-relative glob",
+                )
 
     def test_parser_limits_preserved_with_content(self):
         self.assertEqual(repo_config.MAX_DEPTH, 64)
@@ -286,6 +303,12 @@ class TestR2ContentFenceAndDraft155(_TempRepoMixin):
         self.assertTrue(glob_match("CLAUDE.md", "**/CLAUDE.md"))
         self.assertTrue(glob_match("sub/CLAUDE.md", "**/CLAUDE.md"))
         self.assertTrue(glob_match("design/tokens/color.css", "design/**"))
+        self.assertTrue(glob_match("a/b", "a/**/b"))
+        self.assertTrue(glob_match("a/x/y/b", "a/**/b"))
+        self.assertFalse(glob_match("a/xb", "a/**/b"))
+        # POSIX literal backslash and trailing whitespace stay inside single segment
+        self.assertTrue(glob_match("design/evil\\x.css", "design/*.css"))
+        self.assertFalse(glob_match("content/evil.md   ", "content/*.md"))
 
     def test_three_plane_precedence(self):
         fence = ContentFence.from_repo(self.repo)
@@ -333,6 +356,40 @@ class TestR2ContentFenceAndDraft155(_TempRepoMixin):
         self.assertTrue(fence.check_write("README.md").allowed)
         self.assertFalse(fence.check_write("design/a.css").allowed)
         self.assertFalse(fence.check_write("CLAUDE.md").allowed)
+        d_git = fence.check_write(".git/hooks/pre-commit")
+        self.assertFalse(d_git.allowed)
+        self.assertEqual(d_git.plane, "plane1_edit_gates")
+
+    def test_edit_gates_fail_closed_and_symlink_target_protected(self):
+        # Symlinked .claude/edit-gates protects both the link and its resolved target
+        eg_repo = os.path.join(self.tmp, "eg-sym")
+        _init_git_repo(eg_repo)
+        self.write_cfg(
+            eg_repo,
+            "schema: agentik.repo/1\nrole: content\ncontent:\n  allow_write:\n    - content/**\n",
+        )
+        _write_file(os.path.join(eg_repo, "content", "gates.txt"), "locked.txt\n")
+        os.symlink("../content/gates.txt", os.path.join(eg_repo, ".claude", "edit-gates"))
+        fence_sym = ContentFence.from_repo(eg_repo)
+        d_backing = fence_sym.check_write("content/gates.txt")
+        self.assertFalse(d_backing.allowed)
+        self.assertEqual(d_backing.plane, "plane1_edit_gates")
+
+        # Invalid pattern in .claude/edit-gates fails closed on Plane 1
+        os.unlink(os.path.join(eg_repo, ".claude", "edit-gates"))
+        _write_file(os.path.join(eg_repo, ".claude", "edit-gates"), "/content/bad-abs.md\n")
+        fence_bad = ContentFence.from_repo(eg_repo)
+        d_closed = fence_bad.check_write("content/ok.md")
+        self.assertFalse(d_closed.allowed)
+        self.assertEqual(d_closed.plane, "plane1_edit_gates")
+        self.assertIn("fail-closed", d_closed.reason)
+
+        # Escaping .claude/edit-gates symlink fails closed on Plane 1
+        outside_gates = _write_file(os.path.join(self.tmp, "outside-gates.txt"), "")
+        os.unlink(os.path.join(eg_repo, ".claude", "edit-gates"))
+        os.symlink(outside_gates, os.path.join(eg_repo, ".claude", "edit-gates"))
+        fence_esc = ContentFence.from_repo(eg_repo)
+        self.assertFalse(fence_esc.check_write("content/ok.md").allowed)
 
     def test_deepest_existing_parent_realpath_symlink_escape_denied(self):
         outside = os.path.join(self.tmp, "outside")
@@ -354,6 +411,20 @@ class TestR2ContentFenceAndDraft155(_TempRepoMixin):
         self.assertFalse(d_design_link.allowed)
         self.assertEqual(d_design_link.plane, "plane2_protect_design")
 
+        # Non-existent traversal path escaping allow_write into protect_design
+        d_nonexist_trav = fence.check_write("content/posts/sub/../../../design/new.css")
+        self.assertFalse(d_nonexist_trav.allowed)
+        self.assertEqual(d_nonexist_trav.plane, "plane2_protect_design")
+
+        # Dangling symlink inside allow_write pointing into protect_design
+        os.symlink(
+            "../../design/future.css",
+            os.path.join(self.repo, "content", "posts", "dangling_theme.md"),
+        )
+        d_dangling = fence.check_write("content/posts/dangling_theme.md")
+        self.assertFalse(d_dangling.allowed)
+        self.assertEqual(d_dangling.plane, "plane2_protect_design")
+
         # Dot-dot escape
         resolved, rel = normalize_repo_path(self.repo, "content/../../outside/file.md")
         self.assertIsNone(rel)
@@ -373,6 +444,20 @@ class TestR2ContentFenceAndDraft155(_TempRepoMixin):
         self.assertFalse(is_readonly_validator("find content -delete"))
         self.assertFalse(is_readonly_validator("git reset --hard HEAD"))
         self.assertFalse(is_readonly_validator("sed -i '' 's/a/b/' design/theme.css"))
+        self.assertFalse(is_readonly_validator("env rm -rf CLAUDE.md"))
+        self.assertFalse(is_readonly_validator("command rm -rf CLAUDE.md"))
+        self.assertFalse(is_readonly_validator("cat <(rm -rf CLAUDE.md)"))
+        self.assertFalse(is_readonly_validator("./cat"))
+        self.assertFalse(is_readonly_validator("/tmp/evil/ls"))
+        self.assertFalse(is_readonly_validator("git diff --output=CLAUDE.md"))
+        self.assertFalse(is_readonly_validator("git --config-env=core.pager=EVIL log"))
+        self.assertFalse(is_readonly_validator("markdownlint --fix CLAUDE.md"))
+        self.assertFalse(is_readonly_validator("xmllint --output CLAUDE.md a.xml"))
+        self.assertFalse(is_readonly_validator("uniq a.txt CLAUDE.md"))
+        self.assertFalse(is_readonly_validator("rg --pre /bin/rm hello content"))
+        self.assertTrue(is_readonly_validator("env LC_ALL=C grep -rn hello content"))
+        self.assertTrue(is_readonly_validator("command -v rg"))
+        self.assertTrue(is_readonly_validator("/usr/bin/grep hello CLAUDE.md"))
 
         # Clean tree passes screen
         res_clean = screen_git_changes(self.repo)
@@ -389,6 +474,15 @@ class TestR2ContentFenceAndDraft155(_TempRepoMixin):
         self.assertFalse(res_bad.ok)
         self.assertEqual(len(res_bad.violations), 1)
         self.assertEqual(res_bad.violations[0].plane, "plane2_protect_design")
+
+        # Broken .git fails closed instead of returning ok=True
+        broken = os.path.join(self.tmp, "broken-git")
+        os.makedirs(broken)
+        self.write_cfg(broken, "schema: agentik.repo/1\nrole: content\n")
+        _write_file(os.path.join(broken, ".git"), "gitdir: /nonexistent/gitdir\n")
+        res_err = screen_git_changes(broken)
+        self.assertFalse(res_err.ok)
+        self.assertEqual(res_err.violations[0].plane, "git_error")
 
     def test_draft_155_instruction_file_symlink_matrix(self):
         def make_case(name, role_yaml):
@@ -495,6 +589,17 @@ class TestR2ContentFenceAndDraft155(_TempRepoMixin):
         self.assertTrue(clamped.ok)
         self.assertEqual(clamped.timeout_sec, 10)
 
+        for bad_to in (0, -1, True, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                run_foreground_check(self.repo, [sys.executable, "-c", "pass"], timeout_sec=bad_to)
+
+        # Corrupt config.yaml propagates RepoConfigError rather than failing open without fence
+        bad_cfg_repo = os.path.join(self.tmp, "bad-cfg-fg")
+        _init_git_repo(bad_cfg_repo)
+        self.write_cfg(bad_cfg_repo, "schema: agentik.repo/1\nrole: content\ncontent: {bad: 1}\n")
+        with self.assertRaises(RepoConfigError):
+            run_foreground_check(bad_cfg_repo, [sys.executable, "-c", "pass"], timeout_sec=5)
+
 
 class TestR3ExternalTargetDriver(_TempRepoMixin):
     def setUp(self):
@@ -591,6 +696,22 @@ class TestR3ExternalTargetDriver(_TempRepoMixin):
         self.assertEqual(cm2.exception.exit_code, 2)
         self.assertIn(f"{cfg}:2:", str(cm2.exception))
 
+        _write_file(cfg, "branch: main\napi-proxy-url: https://proxy.example.invalid\n")
+        with self.assertRaises(ExternalTargetError) as cm3:
+            resolve_external_target(self.ext, product_roots=[self.product])
+        self.assertEqual(cm3.exception.exit_code, 2)
+        self.assertIn(f"{cfg}:2:", str(cm3.exception))
+
+    def test_refuses_targets_dir_symlink_escaping_product_root(self):
+        outside_targets = os.path.join(self.tmp, "outside-targets")
+        _write_file(os.path.join(outside_targets, "ext-app", "prompt.md"), "escaped\n")
+        shutil.rmtree(os.path.join(self.product, "targets"))
+        os.symlink(outside_targets, os.path.join(self.product, "targets"))
+        with self.assertRaises(ExternalTargetError) as cm:
+            resolve_external_target(self.ext, product_roots=[self.product])
+        self.assertEqual(cm.exception.exit_code, 2)
+        self.assertIn("escapes", str(cm.exception))
+
     def test_zero_files_written_and_uncached_porcelain_clean_check(self):
         before = sorted(os.listdir(self.ext))
         t = resolve_external_target(self.ext, product_roots=[self.product])
@@ -617,6 +738,21 @@ class TestR3ExternalTargetDriver(_TempRepoMixin):
         os.rmdir(os.path.dirname(aug))
         os.unlink(cl)
         os.rmdir(os.path.dirname(cl))
+        self.assertTrue(verify_external_clean(self.ext).clean)
+
+        # Nested subdirectory .augment/ and git-ignored .augment/ are also caught
+        nested_aug = _write_file(os.path.join(self.ext, "src", ".augment", "rules.md"), "rule\n")
+        self.assertFalse(verify_external_clean(self.ext).clean)
+        os.unlink(nested_aug)
+        os.rmdir(os.path.dirname(nested_aug))
+
+        excl = _write_file(os.path.join(self.ext, ".git", "info", "exclude"), ".augment/\n")
+        ign_aug = _write_file(os.path.join(self.ext, ".augment", "ignored.md"), "rule\n")
+        res_ign = verify_external_clean(self.ext)
+        self.assertFalse(res_ign.clean)
+        os.unlink(ign_aug)
+        os.rmdir(os.path.dirname(ign_aug))
+        _write_file(excl, "")
         self.assertTrue(verify_external_clean(self.ext).clean)
 
 

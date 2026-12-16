@@ -19,6 +19,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import subprocess
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -41,6 +42,11 @@ TARGET_CONFIG_CANDIDATES = (
 )
 
 FORBIDDEN_TARGET_KEYS = frozenset({
+    "allow_api",
+    "allow_write_repos",
+    "anthropic_api_key",
+    "anthropic_auth_token",
+    "anthropic_base_url",
     "api_base_url",
     "api_enabled",
     "api_key",
@@ -53,16 +59,19 @@ FORBIDDEN_TARGET_KEYS = frozenset({
     "ca_bundle",
     "ca_cert",
     "ca_path",
+    "cost_cap",
+    "cost_cap_usd",
     "custom_ca",
     "daily_budget_usd",
     "enable_api",
-    "allow_api",
     "encrypted_api_key",
     "endpoint",
     "http_proxy",
     "https_proxy",
     "insecure",
     "max_budget_usd",
+    "monthly_budget_usd",
+    "openai_api_key",
     "proxy",
     "proxy_url",
     "spend_cap",
@@ -71,6 +80,7 @@ FORBIDDEN_TARGET_KEYS = frozenset({
     "tls_ca",
     "verify_ssl",
     "write_allowlist",
+    "write_repo_allowlist",
     "write_repos",
     "write_repositories",
 })
@@ -205,7 +215,8 @@ def _check_non_network_keys(
     if isinstance(obj, dict):
         for k, v in obj.items():
             key_path = prefix + (k,)
-            if str(k).strip().lower() in FORBIDDEN_TARGET_KEYS:
+            norm_k = re.sub(r"[-.]+", "_", str(k).strip().lower())
+            if norm_k in FORBIDDEN_TARGET_KEYS:
                 ln = where.get(key_path)
                 loc = f"{cfg_path}:{ln}" if ln is not None else cfg_path
                 raise ExternalTargetError(
@@ -351,11 +362,15 @@ def resolve_external_target(
 
         manifest_targets = dict(prod_rc.targets or {})
         targets_base = os.path.join(prod_root, "targets")
-        real_targets_base = (
-            repo_config.disk_case(os.path.realpath(targets_base))
-            if os.path.isdir(targets_base)
-            else None
-        )
+        real_targets_base: Optional[str] = None
+        if os.path.lexists(targets_base):
+            cand_targets_base = repo_config.disk_case(os.path.realpath(targets_base))
+            if not _is_within(cand_targets_base, prod_root):
+                raise ExternalTargetError(
+                    f"{targets_base}: targets directory symlink escapes {prod_root}"
+                )
+            if os.path.isdir(cand_targets_base):
+                real_targets_base = cand_targets_base
 
         # Validate manifest targets entries for forbidden keys too
         if prod_rc.path and manifest_targets:
@@ -439,11 +454,16 @@ def _is_suite_or_augment_path(rel_path: str) -> bool:
     norm = rel_path.strip().replace("\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
+    norm = norm.rstrip("/")
+    if not norm:
+        return False
     low = norm.casefold()
     if low in _SUITE_EXACT_PATHS:
         return True
-    first = low.split("/", 1)[0]
-    if first in _SUITE_DIR_PREFIXES:
+    segments = [s for s in low.split("/") if s and s != "."]
+    if any(seg in _SUITE_DIR_PREFIXES for seg in segments):
+        return True
+    if segments and segments[-1] in (".augmentignore", ".agentik.yaml"):
         return True
     return False
 
@@ -460,33 +480,59 @@ def verify_external_clean(
     if top is None:
         raise ExternalTargetError(f"{repo_path}: not inside a git work tree")
 
-    status_proc = _run_git(
-        top,
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--no-renames",
-        env=env,
-    )
+    try:
+        status_proc = subprocess.run(
+            [
+                "git",
+                "--no-optional-locks",
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "core.excludesFile=/dev/null",
+                "-C",
+                top,
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "--no-renames",
+            ],
+            capture_output=True,
+            env=_clean_git_env(env),
+            timeout=10.0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ExternalTargetError(f"{top}: git status failed: {exc}") from None
     if status_proc.returncode != 0:
         err = status_proc.stderr.decode("utf-8", errors="replace").strip()
         raise ExternalTargetError(f"{top}: git status failed: {err}")
 
     porcelain_paths: List[str] = []
+    ignored_paths: List[str] = []
     for entry in status_proc.stdout.decode("utf-8", errors="replace").split("\0"):
         if len(entry) > 3:
-            porcelain_paths.append(entry[3:])
+            p = entry[3:]
+            if entry[:2] == "!!":
+                ignored_paths.append(p)
+            else:
+                porcelain_paths.append(p)
 
-    ls_proc = _run_git(top, "ls-files", "-z", env=env)
-    tracked_paths: List[str] = []
-    if ls_proc.returncode == 0:
-        for entry in ls_proc.stdout.decode("utf-8", errors="replace").split("\0"):
-            if entry:
-                tracked_paths.append(entry)
+    try:
+        ls_proc = _run_git(top, "ls-files", "-z", env=env)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ExternalTargetError(f"{top}: git ls-files failed: {exc}") from None
+    if ls_proc.returncode != 0:
+        err = ls_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise ExternalTargetError(f"{top}: git ls-files failed: {err}")
+    tracked_paths = [
+        entry
+        for entry in ls_proc.stdout.decode("utf-8", errors="replace").split("\0")
+        if entry
+    ]
 
     offending = sorted({
-        p for p in (porcelain_paths + tracked_paths) if _is_suite_or_augment_path(p)
+        p for p in (porcelain_paths + ignored_paths + tracked_paths) if _is_suite_or_augment_path(p)
     })
     return CleanCheckResult(
         clean=len(offending) == 0,
