@@ -754,6 +754,34 @@ class CheckReuseAndEnvScrubTest(unittest.TestCase):
             cpath.write_text(json.dumps(poisoned), encoding="utf-8")
             self.assertEqual(self._kept(caller_env), (None, f"environment: {why} differs"))
 
+    def test_m10_a_version_line_with_a_nonzero_exit_is_unreadable(self):
+        gid = "20261215-120000-8"
+        self.box.run_in_job_check(gid, {"PATH": f"{self.box.bin_a}:/usr/bin:/bin"})
+        one_bin = self.box.top / "bin-one"
+        one_bin.mkdir()
+        for name in ("make", "git", "python3"):
+            (one_bin / name).symlink_to(self.box.bin_real / name)
+        _exe(one_bin / "go", '#!/bin/sh\necho "go version go1.99-fixture darwin/arm64"\nexit 1\n')
+        self.assertEqual(land.tool_digest("go", {"PATH": str(one_bin)}), land.TOOL_UNREADABLE)
+        env = {**self.box.base_env, "PATH": f"{one_bin}:/usr/bin:/bin"}
+        self.assertEqual(self._kept(env), (None, "tool: go unreadable"))
+
+    def test_m14_an_old_record_of_a_withheld_git_pair_is_refused_never_held(self):
+        gid = "20261215-120000-9"
+        path = f"{self.box.bin_a}:/usr/bin:/bin"
+        rec = self.box.run_in_job_check(gid, {"PATH": path})
+        header = ("http.https" + "://example.invalid/.extraheader",
+                  "AUTHORIZATION: bearer " + "gh" + "p_" + "Aa1" * 13 + "Z")
+        pair = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": header[0],
+                "GIT_CONFIG_VALUE_0": header[1]}
+        self.assertEqual(gate.split_env(pair), ({}, sorted(pair)))
+        old = dict(rec)
+        old["env"] = {**rec["env"], **{k: _digest(v) for k, v in pair.items()}}
+        (gate.entry_dir(self.box.root, gid) / "check.json").write_text(
+            json.dumps(old), encoding="utf-8")
+        env = {**self.box.base_env, "PATH": path, **pair}
+        self.assertEqual(self._kept(env), (None, "environment: GIT_CONFIG_COUNT differs"))
+
 
 class PureChildEnvTest(unittest.TestCase):
     def test_r4_child_env_preserves_and_defaults_agentik_cpus(self):
