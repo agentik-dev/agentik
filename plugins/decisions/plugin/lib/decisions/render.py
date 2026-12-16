@@ -61,7 +61,6 @@ import os
 import shlex
 import subprocess
 import sys
-import tempfile
 
 from . import questions
 from .ask import LOCK, NEW_WAIT
@@ -154,7 +153,10 @@ def _below(path, folder):
 def _gate_line(target, base=None):
     """(list, line) for `target` by `list_gate`'s layers, or None for an exempt file. d48
     R8: in the folder layer, `base`, a folder above `target`, holds the list and the line
-    is `target` relative to it."""
+    is `target` relative to it. dc3 R1: the owner's list takes only the user-scoped files
+    (hq ADR 124), so a file in no checkout, outside the owner's config folder and
+    `~/.claude`, and not below the home folder, by its spelled or its real path, is
+    exempt, wherever the system's temp folder is."""
     home = os.path.expanduser("~").rstrip(os.sep)
     spelled = os.path.abspath(target)
     # d39 R7: the owner's folders are tested on the spelled path first, so the owner's file
@@ -184,10 +186,10 @@ def _gate_line(target, base=None):
             return os.path.join(anchor, ".claude", GATES), "/".join(
                 os.path.relpath(target, anchor).split(os.sep))
         return os.path.join(folder, ".claude", GATES), os.path.basename(target)
-    if not _owners(target) and not _below(target, home) \
-            and _below(real, tempfile.gettempdir()):
-        # s4f4 R1: a file in the system's temp folder, outside the home folder and any
-        # checkout, goes on no list, so a temp ledger leaves no line in the owner's list
+    if not _owners(target) and not _below(target, home):
+        # dc3 R1: an allow list of places, never a deny list of temp roots; this replaces
+        # s4f4 R1's test against the system's temp folder, which a scratch folder under
+        # another temp root passed, so a trial render wrote the owner's live list
         return None
     return os.path.join(_owner_folder(), GATES), (
         "~/" + target[len(home) + 1:] if target.startswith(home + os.sep) else target)
@@ -211,8 +213,10 @@ def list_gate(target, err=None, verb="render", base=None):
     checkout's `.claude/edit-gates`, relative to its top level; else a file under the owner's
     config folder (or `~/.claude`) in the owner's list, as `~/` under the home folder; else
     a file whose folder is below the home folder (a tree folder's) in that folder's
-    `.claude/edit-gates`, by its name; else the owner's list, absolute, except a file in the
-    system's temp folder (s4f4 R1), which goes on no list. Never a file under a
+    `.claude/edit-gates`, by its name; else, for a file directly in the home folder, the
+    owner's list, as `~/`. dc3 R1: the owner's list takes only the user-scoped files (hq ADR
+    124), so a file outside the home folder and every checkout goes on no list, a scratch
+    or temp folder's among them, and nothing is written on `err`. Never a file under a
     `tests`, `testdata` or `fixtures` folder. d48 R8: with `base`, the folder layer's file
     is listed in `base`'s list, relative to `base`; `target` may be a glob, written as
     spelled. Never raises: a list it cannot write is one warning on `err` (r1 F2). Returns
