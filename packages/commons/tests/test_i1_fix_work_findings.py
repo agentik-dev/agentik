@@ -1187,5 +1187,106 @@ class TestR22ANameNoRunTells(RunNames):
             conn.close()
 
 
+class TestR23RootsAsTheDiskSpellsThem(Base):
+    """R23: two roots are compared as the disk spells them, so one repository whose run
+    recorded its root in another letter case is its own."""
+
+    def setUp(self):
+        super().setUp()
+        if not _folds_case(self.tmp):
+            self.skipTest("this volume tells letter case apart: no second spelling reaches a folder")
+        self.root = self.tmp / "ca" / "proj"
+        _init_repo(self.root, {"history/rows/ax/row.md": _row("ax")})
+        # A store from before names: its one run recorded the root as `ca/PROJ`, no name.
+        conn = state_db.open(str(self.db))
+        try:
+            state_db.import_hq(conn, str(self.tmp / "ca" / "PROJ"), NOW)
+        finally:
+            conn.close()
+
+    def test_a_run_recorded_in_another_letter_case_is_the_same_repository(self):
+        for attempt in ("first", "again"):
+            rc, out, err = self.run_cli(work_cli.run_work,
+                                        ["import-rows", str(self.root), "--json"])
+            self.assertEqual(rc, 0, (attempt, out + err))
+            self.assertTrue(json.loads(out)["ok"])
+
+
+class TestR24UnnamedRunsOfTwoRepositories(RunNames):
+    """R24: a run with no name accounts for a name's rows only where the store holds no
+    unnamed run of another repository."""
+
+    def unname(self, counts=None):
+        """Every run's name dropped from its `counts`, or `counts` set to the bytes given."""
+        conn = sqlite3.connect(str(self.db))
+        try:
+            for run_id, text in conn.execute("SELECT id, counts FROM import_runs").fetchall():
+                if counts is None:
+                    doc = json.loads(text)
+                    doc.pop("records_repo", None)
+                    conn.execute("UPDATE import_runs SET counts = ? WHERE id = ?",
+                                 (json.dumps(doc), run_id))
+                else:
+                    conn.execute("UPDATE import_runs SET counts = CAST(? AS TEXT) WHERE id = ?",
+                                 (counts, run_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def findings_under(self, name):
+        conn = sqlite3.connect(str(self.db))
+        try:
+            return sorted(conn.execute("SELECT id, title FROM findings WHERE records_repo = ?",
+                                       (name,)).fetchall())
+        finally:
+            conn.close()
+
+    def assert_refused_and_unwritten(self, root):
+        before = self.counts()
+        rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(root), "--json"])
+        self.assertEqual(rc, 2, out + err)
+        error = json.loads(out)["error"]
+        self.assertEqual(error["code"], "records_repo_taken")
+        self.assertIn("--records-repo <a name>", error["remedy"])
+        self.assertEqual(self.counts(), before)
+        self.assertEqual(self.rows_under("beta"), ["bx"])
+        self.assertEqual(self.findings_under("beta"), [("n1", "finding of bx")])
+        return error
+
+    def test_j1_a_flag_named_root_and_another_repository_both_unnamed(self):
+        # `c/beta` wrote under `gamma` and `b/proj` under `beta`, both before names.
+        self.assertEqual(self.import_rows(self.c, "--records-repo", "gamma")[:2], (0, "ok"))
+        self.assertEqual(self.import_rows(self.b, "--records-repo", "beta")[:2], (0, "ok"))
+        self.unname()
+        error = self.assert_refused_and_unwritten(self.c)
+        self.assertEqual((error["taken_by"], error["taken_by_named"]), (str(self.b), False))
+        self.assert_refused_and_unwritten(self.c)
+
+    def test_j2_a_root_whose_own_unnamed_run_wrote_nothing(self):
+        d = self.tmp / "d" / "beta"
+        _init_repo(d, {"README.md": "nothing yet\n"})
+        self.assertEqual(self.import_rows(d)[:2], (0, "ok"))  # no row and no finding yet
+        self.assertEqual(self.import_rows(self.b, "--records-repo", "beta")[:2], (0, "ok"))
+        self.unname()
+        _commit_file(d, "NICE_TO_HAVE.md", _nice(("n1", "S4", "finding of dx")))
+        (d / "history" / "rows" / "dx").mkdir(parents=True)
+        _commit_file(d, "history/rows/dx/row.md", _row("dx"))
+        self.assert_refused_and_unwritten(d)
+
+    def test_f2_runs_whose_counts_are_not_utf8(self):
+        self.assertEqual(self.import_rows(self.c, "--records-repo", "gamma")[:2], (0, "ok"))
+        self.assertEqual(self.import_rows(self.b, "--records-repo", "beta")[:2], (0, "ok"))
+        self.unname(counts=b"\xff\x7b")
+        self.assert_refused_and_unwritten(self.c)
+
+    def test_a_store_of_one_repository_imports_plain_as_before(self):
+        self.assertEqual(self.import_rows(self.a)[:2], (0, "ok"))
+        self.unname()
+        for attempt in ("first", "again"):
+            rc, code, text = self.import_rows(self.a)
+            self.assertEqual((rc, code), (0, "ok"), (attempt, text))
+        self.assertEqual(self.rows_under("proj"), ["ax"])
+
+
 if __name__ == "__main__":
     unittest.main()
