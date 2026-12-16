@@ -189,8 +189,9 @@ class PointerTopValueTest(PointerFieldBase):
 
 
 class DeepNestingTest(PointerFieldBase):
-    """R6: a pointer file the JSON parser refuses whole (here, lists nested 100,000 deep) reads
-    as no pointer, and no hook raises."""
+    """R6: a pointer file the JSON parser refuses whole (here, lists nested 100,000 deep, which
+    3.9's parser refuses) reads as no pointer, and no hook raises. A newer parser may load the
+    file; its indented write then fails and is read as a failed write, never a raise."""
 
     EVENTS = ("PreInvocation", "SessionStart", "PostInvocation", "Stop")
 
@@ -199,20 +200,41 @@ class DeepNestingTest(PointerFieldBase):
                 ("stale_wakeup_steps", lambda: self.write_pointer("stale_wakeup_steps", _DEEP)),
                 ("the top value", lambda: self.write(self.meter_path, _DEEP)))
 
-    def test_read_meter_answers_none(self):
-        for label, write in self.deep_files():
-            with self.subTest(label):
-                write()
-                self.assertIsNone(read_meter(CID), label)
+    def parser_refuses(self):
+        try:
+            with open(self.meter_path, encoding="utf-8") as fh:
+                json.load(fh)
+        except RecursionError:
+            return True
+        return False
 
-    def test_modify_meter_reads_the_file_as_unreadable(self):
+    def test_read_meter_answers_none_where_the_parser_refuses(self):
         for label, write in self.deep_files():
             with self.subTest(label):
                 write()
+                doc = read_meter(CID)
+                if self.parser_refuses() or label == "the top value":
+                    self.assertIsNone(doc, label)
+                else:
+                    self.assertEqual(doc["successor_cid"], SUCC, label)
+
+    def test_modify_meter_never_raises(self):
+        for label, write in self.deep_files():
+            with self.subTest(label):
+                write()
+                refuses = self.parser_refuses()
                 seen = []
                 doc = modify_meter(CID, lambda prev: seen.append(prev) or dict(prev, mark="OK"))
-                self.assertEqual(seen, [{}], label)
-                self.assertEqual(doc, {"mark": "OK"}, label)
+                if refuses or label == "the top value":
+                    # Read as an unreadable file: the transform sees nothing, the write succeeds.
+                    self.assertEqual(seen, [{}], label)
+                    self.assertEqual(doc, {"mark": "OK"}, label)
+                else:
+                    # Loaded, but too deep to write: a failed write, the file and no temp left.
+                    self.assertIsNone(doc, label)
+                    self.assertTrue(self.parser_refuses() is False, label)
+                    self.assertEqual([n for n in os.listdir(session_dir(CID)) if ".tmp." in n], [],
+                                     label)
 
     def test_no_hook_raises(self):
         for label, write in self.deep_files():
