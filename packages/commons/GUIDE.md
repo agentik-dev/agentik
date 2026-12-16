@@ -49,7 +49,7 @@ Config files are YAML in the strict subset (D12): mappings, scalars, flat lists,
 
 - **Go** (relay, example-app): table tests over every transition of a state machine; every effect (git, spawn, clock, files) behind a faked interface; an end-to-end test against a fake `claude` of canned stream-json; `go vet` and the race detector in `check`; no network in tests.
 - **python** (session, decisions, respeak): stdlib, from `tests/`; a fake `claude` on a temporary PATH, never quota; every hook tested per event from a stdin fixture, exact stdout and exit; the resolver tested per layer pair; byte ceilings tested, not assumed.
-  - A statement is proven by a feature file under `features/`, outside `tests/`, its steps in `features/steps/`, run by `scripts/gherkin-run` (stdlib, at the floor; `scripts/sync` copies it), whose Cucumber JSON `agentik spec trace --results` reads.
+  - A statement is proven by a feature file under `features/`, outside `tests/`, its steps in `features/steps/`, run by `scripts/gherkin-run` (stdlib, at the floor; `scripts/sync` copies it; it refuses a run with no runnable scenario with exit 2 and runs in a child process so a step that ends or replaces the process never exits 0), whose Cucumber JSON `agentik spec trace --results` reads.
 - **Mod** (`plugin/hooks/*.ts`): one module per plugin holds every concern (2.1.296: one unmatched hook per event, `$` into no import); `.test.ts` beside it, effects faked, run in `check` by `claude plugin test plugin` (no model); pytest never reads it.
 - Every invariant in a design's provability section is one named test; one that can also be a runtime guard is both, the test naming the guard.
 
