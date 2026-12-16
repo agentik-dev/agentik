@@ -90,8 +90,8 @@ CONFIGS = {
              checks=("pass", "unrun"), reviews=REVIEWS[:1],
              limits=(("window", 60), ("weekly", None)))),
 }
-STATE_FLOOR = {  # at least this many states each: 21,224, 133,811 and 68,868 at the row's build
-    "one item, every parameter": 20000,
+STATE_FLOOR = {  # at least this many states each: 65,711, 128,395 and 68,316 at the fix of review 1
+    "one item, every parameter": 60000,
     "one checkout, two items, one of them fast-path": 120000,
     "two checkouts, two items, two build slots": 60000,
 }

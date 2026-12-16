@@ -768,7 +768,9 @@ def _merged_sha_is_gated(s):  # Night.tla:747 MergedShaIsGated
 
 
 def _no_merge_after_main_moved(s):  # Night.tla:756 NoMergeAfterMainMoved
-    return all(it.merged_onto == it.checked_main for it in s.items if it.merged_tip is not None)
+    # checks[r].main is the staged base, moved only by the engine's own merge (:479), as base is
+    return all(it.merged_onto == it.base and it.merged_onto == it.checked_main
+               for it in s.items if it.merged_tip is not None)
 
 
 def _no_build_after_account_stop(s):  # Night.tla:806 NoSpawnAfterAccountStop
