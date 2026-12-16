@@ -990,8 +990,8 @@ _EXPANDING_CHARS = frozenset("*?[{~$")
 
 def _expands_in_sh(text: str) -> bool:
     """True where `/bin/sh` would expand a word of `text`: `*`, `?`, `[`, `{` or `~` outside
-    quotes, or `$` outside single quotes. A backslash outside single quotes takes the next
-    character as a plain one, as the shell does."""
+    quotes, or `$` outside single quotes, a backslash before it or not. A backslash outside
+    single quotes takes the next character as a plain one, as the shell does."""
     quote = ""
     i, n = 0, len(text)
     while i < n:
@@ -1000,6 +1000,10 @@ def _expands_in_sh(text: str) -> bool:
             if ch == "'":
                 quote = ""
         elif ch == "\\":
+            # Inside double quotes `/bin/sh` removes a backslash before `$` and the reader keeps
+            # it, so the word judged would not be the word run.
+            if quote == '"' and i + 1 < n and text[i + 1] == "$":
+                return True
             i += 1
         elif quote == '"':
             if ch == '"':
