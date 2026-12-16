@@ -868,5 +868,98 @@ class TestR19StubNameBeyondADouble(TestR15StubNameAsWritten):
     NAMES = ["1.5e999", "9.e999", "1.8e308"]
 
 
+class TestR20OnlyAnOverflowingNameIsReadAgain(_TargetVerbs):
+    """R19's second read is taken where the stub's load was refused for its `name:` scalar
+    being a float beyond a double's range, and for no other refusal: each stub here is one
+    `invalid_target_yaml` row under its folder's name, through the four verbs."""
+
+    TAIL = ['checkout_path: "<ext>"', 'common_dir: "<ext>/.git"', 'branch_policy: "pr"',
+            'worktree: "required"']
+
+    def _refused(self, forms, reason_holds=None) -> None:
+        """Each form is the stub's lines below its schema line, `<ext>` and `<other>` standing
+        for two clean checkouts."""
+        self._product()
+        ext, other = self.tmp / "ext", self.tmp / "other"
+        _init_repo(ext, {"src.py": "x = 1\n"})
+        _init_repo(other, {"src.py": "y = 2\n"})
+        stub = self.prod / "targets" / "fold"
+        stub.mkdir(parents=True)
+        for how, lines in forms:
+            text = "\n".join(["schema: agentik.target/1"] + lines) + "\n"
+            text = text.replace("<ext>", str(ext)).replace("<other>", str(other))
+            (stub / "target.yaml").write_bytes(text.encode("utf-8"))
+            with self.subTest(form=how):
+                rc, doc = self.target("status")
+                rows = [(r["name"], r["state"], (r.get("error") or {}).get("code"))
+                        for r in doc["targets"]]
+                self.assertEqual((rc, rows), (1, [("fold", "fail", "invalid_target_yaml")]))
+                if reason_holds:
+                    reason = doc["targets"][0]["error"]["reason"]
+                    self.assertTrue(any(r in reason for r in reason_holds), reason)
+                rc, doc = self.target("status", "fold")
+                self.assertEqual((rc, doc["error"]["code"]), (2, "invalid_target_yaml"))
+                for checkout in (ext, other):
+                    rc, doc = self.repo("status", str(checkout))
+                    self.assertEqual((rc, doc["repo"]["posture"]), (0, "unconfigured"))
+                rc, doc = self.repo("list", str(ext), str(other))
+                self.assertEqual((rc, [r["posture"] for r in doc["repos"]]),
+                                 (0, ["unconfigured", "unconfigured"]))
+
+    def test_a_name_line_refused_for_its_comment_stays_refused(self):
+        # Review 4's nine forms: the `name:` line is refused for a tab, a control character or
+        # a line separator in its comment, before any scalar is read.
+        self._refused([
+            ("tab in the comment", ["name: abc #\tx"] + self.TAIL),
+            ("bel in the comment", ["name: abc # \x07"] + self.TAIL),
+            ("u+2028 in the comment", ["name: abc # x\u2028y"] + self.TAIL),
+            ("nel in the comment", ["name: abc # x\x85y"] + self.TAIL),
+            ("cr in the comment", ["name: abc # x\ry"] + self.TAIL),
+            ("ff in the comment", ["name: abc # x\x0cy"] + self.TAIL),
+            ("tab in the comment of an overflowing name", ["name: 1.5e999 #\tx"] + self.TAIL),
+            ("a u+2028 comment hides a checkout_path",
+             ['name: abc # x\u2028checkout_path: "<other>"'] + self.TAIL),
+            ("a cr comment hides a checkout_path and a common_dir",
+             ['name: abc # x\rcheckout_path: "<other>" # y\rcommon_dir: "<other>/.git"']
+             + self.TAIL),
+        ], reason_holds=("a tab", "a control character"))
+
+    def test_an_overflowing_name_add_does_not_admit_stays_refused(self):
+        # The second read asks for a name `target add` admits (review 4's mutant Y1).
+        self._refused([(v, ["name: " + v] + self.TAIL) for v in
+                       ("-1.5e999", "+1.5e999", "1.5E999", ".5e999", "[1.5e999]", '"1.5e999')])
+
+    def test_an_overflowing_scalar_under_another_key_stays_refused(self):
+        # The second read asks that the refused line be the `name:` line (mutant Y2).
+        self._refused([
+            ("worktree, no name line", self.TAIL[:3] + ["worktree: 1.5e999"]),
+            ("branch_policy, no name line", self.TAIL[:2] + ["branch_policy: 1.5e999"]),
+            ("checkout_path beside a good name",
+             ["name: abc", "checkout_path: 1.5e999"] + self.TAIL[1:]),
+        ])
+
+
+class TestR20LeaseOnALinkedWorktree(Base):
+    def test_the_main_checkout_shows_a_lease_held_on_its_linked_worktree(self):
+        # Every record of the NUL-separated worktree list is read, not the first alone
+        # (review 4's mutant Y3).
+        main = self.tmp / "main"
+        _init_repo(main, {"t.md": "x\n"})
+        linked = self.tmp / "linked"
+        _git(main, "worktree", "add", "-q", "-b", "side", str(linked))
+        conn = self.new_store()
+        self.assertTrue(state_db.take_lease(conn, str(main), "onmain", "build", 600, NOW))
+        self.assertTrue(state_db.take_lease(conn, str(linked), "onlinked", "build", 600, NOW))
+        conn.close()
+        for checkout in (main, linked):
+            out, err = io.StringIO(), io.StringIO()
+            rc = repo_cli.run_repo(["status", str(checkout), "--db", str(self.db), "--json"],
+                                   out=out, err=err, env=self.env, now=NOW)
+            self.assertEqual(rc, 0, err.getvalue())
+            leases = json.loads(out.getvalue())["repo"]["leases"]
+            self.assertEqual(sorted(lease["session_id"] for lease in leases),
+                             ["onlinked", "onmain"], str(checkout))
+
+
 if __name__ == "__main__":
     unittest.main()
