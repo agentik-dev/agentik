@@ -23,6 +23,7 @@ import builtins
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -41,7 +42,11 @@ SNAPSHOT_SCHEMA = "agentik.snapshot/1"
 SNAPSHOT_FILE = os.path.join("state", "snapshot-open.json")
 ASK_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 ASK_LENGTH = 10
+MAX_RESULT_BYTES = 65536                # a gate result is a few KiB
 MAX_JSON_DEPTH = 256                    # a gate result nests a few deep
+READ_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError)
+TIME_MIN = -62135596800                 # 0001-01-01T00:00:00Z
+TIME_MAX = 253402300800                 # 10000-01-01T00:00:00Z
 
 
 _JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[\[\]{}]')
@@ -298,6 +303,16 @@ def _read(path: str) -> bytes:
         return f.read()
 
 
+def _read_bounded(path: str, limit: int = MAX_RESULT_BYTES) -> bytes:
+    """At most `limit` bytes of `path`, by one `limit + 1` read; a larger file raises
+    `ValueError` naming `limit`."""
+    with builtins.open(path, "rb") as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("result.json exceeds %d bytes" % limit)
+    return data
+
+
 def _write_atomic(path: str, data: bytes, mode: int) -> None:
     """`data` to `path` by a temp file in its folder and `os.replace`; the folder must exist."""
     folder = os.path.dirname(os.path.abspath(path))
@@ -366,6 +381,8 @@ def _when(t):
     if isinstance(t, bool):
         return None
     if isinstance(t, (int, float)):
+        if (isinstance(t, float) and not math.isfinite(t)) or not (TIME_MIN <= t < TIME_MAX):
+            raise ValueError("timestamp %r is not finite or lies outside years 1..9999" % (t,))
         return iso(t)
     return t if isinstance(t, str) else None
 
@@ -446,16 +463,18 @@ class _BadResult(Exception):
 
 
 def _import_one(conn, p: str) -> None:
-    """Read, convert and upsert one result file under its own SAVEPOINT, so a file that fails
-    at any step leaves the run's other rows standing. Any error of the read, the parse or the
-    conversion (`RecursionError` from a deep file among them), and the store's refusal of the
-    row's values, raise `_BadResult`; an error of the store itself raises as it is."""
+    """Read (at most `MAX_RESULT_BYTES`), convert and upsert one result file under its own
+    SAVEPOINT, so a file that fails at any byte/value step leaves the run's other rows
+    standing. Errors in `READ_ERRORS` (`RecursionError` from `_check_json_depth` and
+    `ValueError` from `_read_bounded` or `_when` among them) and the store's refusal of the
+    row's values raise `_BadResult`; a programming error or an error of the store itself
+    propagates."""
     try:
-        text = _read(p).decode("utf-8")
+        text = _read_bounded(p).decode("utf-8")
         _check_json_depth(text)
         data = json.loads(text)
         row = _gate_row(data if isinstance(data, dict) else {}, p)
-    except Exception as err:                    # noqa: BLE001 - one file's bytes, R13
+    except READ_ERRORS as err:
         raise _BadResult(err) from None
     conn.execute("SAVEPOINT gate_result")
     try:

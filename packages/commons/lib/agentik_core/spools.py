@@ -11,6 +11,7 @@ Python 3.9 floor; standard library alone.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
@@ -22,6 +23,8 @@ FIELDS = ("session_id", "agent_id", "event", "tool", "at", "pid", "cwd", "run_id
 SPOOL_PREFIX = "agentik-spool-"
 MAX_BYTES = 65536                       # a heartbeat is a few hundred bytes
 MAX_JSON_DEPTH = 256                    # a heartbeat nests two deep
+READ_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError)
+_STR_FIELDS = frozenset(FIELDS) - {"at", "pid"}
 
 
 _JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[\[\]{}]')
@@ -72,6 +75,25 @@ def write_heartbeat(path, payload: dict) -> None:
         raise
 
 
+def _valid_heartbeat(obj) -> bool:
+    if not isinstance(obj, dict) or obj.get("schema") != SCHEMA:
+        return False
+    for k in FIELDS:
+        v = obj.get(k)
+        if v is None:
+            continue
+        if k == "pid":
+            if not (isinstance(v, int) and not isinstance(v, bool)):
+                return False
+        elif k == "at":
+            if not ((isinstance(v, int) and not isinstance(v, bool))
+                    or (isinstance(v, float) and math.isfinite(v))):
+                return False
+        elif k in _STR_FIELDS and not isinstance(v, str):
+            return False
+    return True
+
+
 def read_heartbeat(path) -> dict | None:
     """The heartbeat object at `path`, or None when it is absent, unreadable, another format,
     or not a regular file.
@@ -80,8 +102,8 @@ def read_heartbeat(path) -> dict | None:
     FIFO, a socket, a device, a folder or a link (`os.lstat`) is no heartbeat and is not
     opened; the open itself refuses a link and never waits (`O_NOFOLLOW|O_NONBLOCK`), a file
     swapped in after the `lstat` is checked again by `fstat`, and at most `MAX_BYTES` are
-    read. Any failure to decode or parse those bytes, a file nested past `MAX_JSON_DEPTH`
-    included, is None, never a raise."""
+    read. Decode and parse errors in `READ_ERRORS` (a file nested past `MAX_JSON_DEPTH`
+    included) and any mistyped field return None; unexpected errors propagate."""
     path = os.fspath(path)
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
@@ -103,9 +125,9 @@ def read_heartbeat(path) -> dict | None:
         text = data.decode("utf-8")
         _check_json_depth(text)
         obj = json.loads(text)
-    except Exception:                   # the worker's bytes: RecursionError on a deep file too
+    except READ_ERRORS:
         return None
-    if not isinstance(obj, dict) or obj.get("schema") != SCHEMA:
+    if not _valid_heartbeat(obj):
         return None
     return obj
 
