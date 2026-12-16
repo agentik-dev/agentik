@@ -171,6 +171,31 @@ CASES = {
     "add -A after two heredocs on one line": ("cat <<A <<B\na\nA\nb\nB\ngit add -A", ADD_A),
     "a heredoc with no end line": ("cat <<EOF\nno end line", None),
     "a here-string after add -A": ("git add -A <<<\"x\"", ADD_A),
+    # R13: lines join as the shell joins them; a backslash joins a heredoc's opening line to the
+    # next before its body starts, and a comment runs to its newline and joins nothing
+    "commit -a continued after a quoted heredoc opener": (
+        "git commit -F - <<'EOF' \\\n  -a\nmsg\nEOF", COMMIT_A),
+    "a body line -a after a quoted heredoc opener": (
+        "git commit -F - <<'EOF'\n  -a\nmsg\nEOF", None),
+    "add -A continued after a bare heredoc opener": ("git add <<EOF \\\n-A\nx\nEOF", ADD_A),
+    "a body line -A after a bare heredoc opener": ("git add <<EOF\n-A\nx\nEOF", None),
+    "commit --all continued after a heredoc opener": (
+        "git commit -F - <<EOF \\\n  --all\nmsg\nEOF", COMMIT_ALL),
+    "a body line --all after a heredoc opener": ("git commit -F - <<EOF\n  --all\nmsg\nEOF", None),
+    "commit -a continued onto a heredoc opener": (
+        "git commit -a \\\n  -F - <<'EOF'\nmsg\nEOF", COMMIT_A),
+    "commit -a on the line before a heredoc opener": (
+        "git commit -a\n  -F - <<'EOF'\nmsg\nEOF", COMMIT_A),
+    "add -A after a comment that ends in a backslash": ("# stage the fix \\\ngit add -A", ADD_A),
+    "add -A after a comment": ("# stage the fix\ngit add -A", ADD_A),
+    # the two below pass while an unescaped newline separates nothing (the owner's answer)
+    "add -A after git status's comment that ends in a backslash": (
+        "git status # then stage \\\ngit add -A", None),
+    "add -A after git status's comment": ("git status # then stage\ngit add -A", None),
+    "add -A after a here-string's line": ("cat <<<x\ntrue; git add -A", ADD_A),
+    "add -A after a heredoc whose delimiter is <<\\EOF": (
+        "cat <<\\EOF\nx\nEOF\ngit add -A", ADD_A),
+    "a long name continued inside its word": ("git commit --al\\\nl -m x", COMMIT_ALL),
 }
 
 
