@@ -338,7 +338,8 @@ DERIVED_FROM = {
     "LeaseReleased": "hq ADR 138 (checkout_leases)",
     "OwnerStop": "Night.tla:561 OwnerStop",
     "Drain": "Night.tla:572 NightMove (a failure drains)",
-    "Halt": "Night.tla:572 NightMove (draining halts ready and planned rows)",
+    "Halt": "Night.tla:572 NightMove (draining halts ready and planned rows); Night.tla:806 "
+            "NoSpawnAfterAccountStop (an account stop holds checked ones)",
     "Stop": "Night.tla:572 NightMove (every row terminal)",
 }
 
@@ -498,6 +499,8 @@ def _start_review(s, e):
         raise Refused("the mode is %s" % s.mode)
     if it.reviews >= 2 and not it.review_log[-1]:
         raise Refused("%s has had its two reviews" % e.key)
+    if s.mode == "draining" and s.reason in ACCOUNT_STOPS:  # Night.tla:806
+        raise Refused("the account stopped: %s" % s.reason)
     return _put(s, it._replace(status="reviewing"))
 
 
@@ -600,9 +603,14 @@ def _rate_limit(s, e):
         raise Refused("the mode is stopped")
     if s.mode == "draining" or e.kind in ("weekly", "auth") or s.pauses >= s.max_pauses:
         why = "auth" if e.kind == "auth" else "usage-limit"
-        items = tuple(it._replace(status="failed", reason=why) if it.status == "building" else it
-                      for it in s.items)
-        return s._replace(mode="draining", reason=why, wake_at=None, items=items)
+        items = []
+        for it in s.items:  # Night.tla:806: no build runs; a review returns to checked
+            if it.status == "building":
+                it = it._replace(status="failed", reason=why)
+            elif it.status == "reviewing":
+                it = it._replace(status="checked")
+            items.append(it)
+        return s._replace(mode="draining", reason=why, wake_at=None, items=tuple(items))
     wake = s.clock + FALLBACK_WAIT if e.reset is None else e.reset + WAKE_SLACK
     if s.mode == "paused":
         return s._replace(wake_at=max(s.wake_at, wake))
@@ -669,10 +677,13 @@ def _drain(s, e):
 def _halt(s, e):
     if s.mode != "draining":
         raise Refused("the mode is %s" % s.mode)
-    if not any(it.status in ("ready", "planned") for it in s.items):
+    ends = {"ready": "skipped", "planned": "skipped"}
+    if s.reason in ACCOUNT_STOPS:  # Night.tla:806: no review starts; a checked item is held
+        ends["checked"] = "held"
+    if not any(it.status in ends for it in s.items):
         raise Refused("nothing waits")
-    items = tuple(it._replace(status="skipped", reason=s.reason)
-                  if it.status in ("ready", "planned") else it for it in s.items)
+    items = tuple(it._replace(status=ends[it.status], reason=s.reason)
+                  if it.status in ends else it for it in s.items)
     return s._replace(items=items)
 
 
@@ -762,7 +773,7 @@ def _no_merge_after_main_moved(s):  # Night.tla:756 NoMergeAfterMainMoved
 
 def _no_build_after_account_stop(s):  # Night.tla:806 NoSpawnAfterAccountStop
     stopped = s.mode == "paused" or (s.mode == "draining" and s.reason in ACCOUNT_STOPS)
-    return not (stopped and any(it.status == "building" for it in s.items))
+    return not (stopped and any(it.status in ("building", "reviewing") for it in s.items))
 
 
 def _one_merger(s):  # Night.tla:768 OneHolder; hq ADR 138
