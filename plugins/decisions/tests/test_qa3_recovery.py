@@ -16,7 +16,7 @@ import tempfile
 from unittest import mock
 
 import decisions
-from decisions import adrlog, batchaccept
+from decisions import adrlog, batchaccept, tree
 from tests.test_answer_head import Repo
 from tests.test_d45_format_guard import snapshot
 from tests.test_d48_format2_writes import (PROSE_ADR3, PROSE_ADR9, PROSE_ADR10, TODAY, Base)
@@ -703,3 +703,18 @@ class Format1(Repo, test_new.Base):
         self.assertGreaterEqual(written.count("OPEN-QUESTIONS.md"), 3, written)
         self.assertNotIn(JOURNAL, written)
         self.assertFalse(any(name.endswith(JOURNAL) for name in os.listdir(self.tmp)))
+
+
+class R7Ceilings(Base):
+    """R7: the four ceilings, as `tree.CEILINGS` holds them and `describe` reports them."""
+
+    def test_r7_the_four_figures(self):
+        figures = {"global": 6144, "hq": 4096, "repo": 3072, "tree": 2048}
+        self.assertEqual({name: value[0] for name, value in tree.CEILINGS.items()}, figures)
+        self.repo(drafts={})
+        found = json.loads(self.ok("describe", "config", "--json"))
+        settings = {s["key"]: s for s in found["settings"]}
+        for name, figure in figures.items():
+            with self.subTest(name=name):
+                self.assertEqual(settings["ceiling." + name]["value"], figure)
+                self.assertEqual(settings["ceiling." + name]["default"], figure)
