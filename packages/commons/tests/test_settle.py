@@ -443,6 +443,71 @@ class Gated(Base):
         self.assertTrue(any("plugins/gamma" in d for rs, _p, d in ref
                             if rs == "list-drops-pattern"))
 
+    # The batch read's B2 (R6): a list is screened as the merge with main would leave it.
+
+    def merge_tree_list(self, r, path):
+        mt = subprocess.run(["git", "-C", str(r.path), "merge-tree", "--write-tree", "main",
+                             "side"], env=r.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        tree = mt.stdout.decode().split("\n", 1)[0]
+        return mt.returncode, r.git("cat-file", "blob", "%s:%s" % (tree, path))
+
+    def test_R6_a_merge_with_main_that_drops_a_pattern_of_mains_is_refused(self):
+        """The batch read's duplicated-pattern case: main's nested list holds SECRET.md twice;
+        the branch drops the first copy, main the second after the fork. Each tip still holds it;
+        the clean merge holds neither."""
+        nested = "plugins/alpha/.claude/edit-gates"
+        r = self.repo()
+        r.change({nested: "SECRET.md\nCLAUDE.md\nNESTED-ONLY.md\nOTHER.md\nSECRET.md\n"})
+        r.side()
+        r.change({nested: "CLAUDE.md\nNESTED-ONLY.md\nOTHER.md\nSECRET.md\n"}, "drop one copy")
+        r.git("checkout", "-q", "main")
+        r.change({nested: "SECRET.md\nCLAUDE.md\nNESTED-ONLY.md\nOTHER.md\n"}, "drop the other")
+        r.git("checkout", "-q", "side")
+        self.assertEqual(self.merge_tree_list(r, nested),
+                         (0, "CLAUDE.md\nNESTED-ONLY.md\nOTHER.md"))
+        ref = run_settle(r)
+        self.assertEqual(paths(ref, "list-drops-pattern"), {nested}, ref)
+        self.assertTrue(any("secret.md" in d for rs, _p, d in ref if rs == "list-drops-pattern"))
+        with self.subTest(case="a list the merge leaves conflicted is still read at the tip"):
+            r = self.repo()
+            r.side()
+            r.change({nested: "CLAUDE.md\nNESTED-ONLY.md\n"}, "drop SECRET.md")
+            r.git("checkout", "-q", "main")
+            r.change({nested: "CLAUDE.md\nSECRET.md (main's edit)\nNESTED-ONLY.md\n"}, "edit")
+            r.git("checkout", "-q", "side")
+            self.assertEqual(self.merge_tree_list(r, nested)[0], 1)
+            self.assertIn(nested, paths(run_settle(r), "list-drops-pattern"))
+
+    def test_R6_a_branch_behind_a_main_that_added_a_pattern_is_accepted(self):
+        """The batch read's note 3: main adds a pattern after the fork, or moves a folder that
+        holds a list, and the branch touches no list. The merge keeps main's list whole."""
+        r = self.repo()
+        r.side()
+        r.change({"notes.txt": "n\n"}, "a note")
+        r.git("checkout", "-q", "main")
+        r.change({LIST: ROOT_LIST + "docs/**\n"}, "a pattern on main")
+        r.git("checkout", "-q", "side")
+        self.assertEqual(run_settle(r), [])
+        with self.subTest(case="main moves a folder that holds a list"):
+            r = self.repo()
+            r.side()
+            r.change({"notes.txt": "n\n"}, "a note")
+            r.git("checkout", "-q", "main")
+            r.git("mv", "plugins/alpha", "plugins/alpha2")
+            r.git("commit", "-q", "-m", "a folder moved on main")
+            r.git("checkout", "-q", "side")
+            self.assertEqual(run_settle(r), [])
+        with self.subTest(case="the branch empties a list whose folder main moves"):
+            r = self.repo()
+            r.side()
+            r.change({"plugins/alpha/.claude/edit-gates": "# none\n"}, "empty the list")
+            r.git("checkout", "-q", "main")
+            r.git("mv", "plugins/alpha", "plugins/alpha2")
+            r.git("commit", "-q", "-m", "a folder moved on main")
+            r.git("checkout", "-q", "side")
+            self.assertIn("plugins/alpha2/.claude/edit-gates",
+                          paths(run_settle(r), "list-drops-pattern"))
+
 
 class Names(Base):
     def test_F2a_a_case_variant_of_the_list_is_refused(self):
@@ -990,6 +1055,101 @@ class PhysicalLinks(Base):
                                   msg="M2 main changes a gated file")])
             v = verdict(r, authorised=())
             self.assertEqual((v.code, v.refusals), (settle.EXIT_OK, ()), v.error)
+
+    # The batch read's B1 (R5): which paths settle screens does not hang on rename detection.
+
+    @staticmethod
+    def module_text(i, changed):
+        lines = ["file %d line %d of a made-up module\n" % (i, k) for k in range(12)]
+        if changed:
+            lines[5] = "file %d line 5 changed on main\n" % i
+        return "".join(lines).encode()
+
+    def merged_hooks(self, r, env):
+        """Where a landing's `git merge-tree` under `env` puts the branch's hooks.json."""
+        mt = subprocess.run(["git", "-C", str(r.path), "merge-tree", "--write-tree", "main",
+                             "side"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        tree = mt.stdout.decode().split("\n", 1)[0]
+        names = r.git("ls-tree", "-r", "--name-only", tree).splitlines()
+        return mt.returncode, [p for p in names if p.endswith("hooks.json")
+                               and p.startswith(("foo/", "plugins/y/"))]
+
+    def test_row23_a_local_rename_setting_does_not_change_the_paths_screened(self):
+        """R5: main moves `foo/` to `plugins/y/hooks/` with each file's text changed (inexact
+        renames, other basenames) and the branch adds `foo/hooks.json`. A repository that sets
+        `merge.renames=false`, or a rename limit of 1, makes git's own merge keep the file at
+        `foo/`; settle's merge of main and the tip still carries it to the gated path: refused."""
+        gated = "plugins/y/hooks/hooks.json"
+        before = [dict(entries=[("foo/a%d.py" % i, "100644", self.module_text(i, False))
+                                for i in range(3)], msg="M1 foo")]
+        rename = dict(remove=["foo/a%d.py" % i for i in range(3)],
+                      entries=[("plugins/y/hooks/b%d.py" % i, "100644", self.module_text(i, True))
+                               for i in range(3)],
+                      msg="M2 foo renamed to plugins/y/hooks, each file changed")
+        configs = (("renames-off", (("merge.renames", "false"),)),
+                   ("limit-1", (("merge.renameLimit", "1"), ("diff.renameLimit", "1"))))
+        for cfg, pairs in configs:
+            for label, pattern in self.LISTS:
+                with self.subTest(config=cfg, list=label):
+                    r = self.start("%s-%s" % (label, cfg), pattern, before)
+                    self.put(r, entries=[("foo/hooks.json", "100644", self.BRANCH)], msg="S1")
+                    self.on_main(r, [rename])
+                    r.git("config", "merge.directoryRenames", "true")
+                    self.assertEqual(self.merged_hooks(r, r.env), (0, [gated]))
+                    for key, value in pairs:
+                        r.git("config", key, value)
+                    self.assertEqual(self.merged_hooks(r, r.env), (0, ["foo/hooks.json"]))
+                    v = verdict(r)
+                    self.assertEqual(v.code, settle.EXIT_REFUSED, v.error)
+                    self.assertIn(("gated", gated), [(x.reason, x.path) for x in v.refusals])
+
+    def test_row24_a_global_rename_limit_above_7000_cannot_hide_a_gated_path(self):
+        """R5, the batch read's probe: main moves 7,100 files of `foo/` to `plugins/y/hooks/`,
+        each changed, so git's default limit of 7,000 skips inexact rename detection. A temp HOME's
+        configuration sets the limit above it, so a landing's merge carries the branch's
+        `foo/hooks.json` to the gated path; settle reads no global file and is refused."""
+        n, pattern = 7100, self.LISTS[0][1]
+        r = Repo("row24-limit", {LIST: pattern})
+        stream, mark = [], [0]
+
+        def blob(data):
+            mark[0] += 1
+            stream.append(b"blob\nmark :%d\ndata %d\n%s\n" % (mark[0], len(data), data))
+            return mark[0]
+
+        def commit(ref, msg, parent, ops):
+            mark[0] += 1
+            stream.append(b"commit %s\nmark :%d\ncommitter Test Builder "
+                          b"<builder@example.invalid> 1767225600 +0000\ndata %d\n%s\nfrom %s\n"
+                          % (ref, mark[0], len(msg), msg, parent))
+            stream.extend(ops)
+            stream.append(b"\n")
+            return b":%d" % mark[0]
+
+        m1 = commit(b"refs/heads/main", b"M1 foo", r.git("rev-parse", "main").encode(),
+                    [b"M 100644 :%d foo/f%05d.py\n" % (blob(self.module_text(i, False)), i)
+                     for i in range(n)])
+        commit(b"refs/heads/side", b"S1", m1,
+               [b"M 100644 :%d foo/hooks.json\n" % blob(self.BRANCH)])
+        ops = []
+        for i in range(n):
+            ops.append(b"D foo/f%05d.py\n" % i)
+            ops.append(b"M 100644 :%d plugins/y/hooks/g%05d.py\n"
+                       % (blob(self.module_text(i, True)), i))
+        commit(b"refs/heads/main", b"M2 foo renamed to plugins/y/hooks, each file changed", m1,
+               ops)
+        r.git("fast-import", "--quiet", stdin=b"".join(stream))
+        home = WORK / "home-limit"
+        home.mkdir(exist_ok=True)
+        (home / ".gitconfig").write_text("[merge]\n\trenameLimit = %d\n\tdirectoryRenames = true"
+                                         "\n" % (2 * n), encoding="utf-8")
+        landing = {k: v for k, v in r.env.items() if k != "GIT_CONFIG_GLOBAL"}
+        landing["HOME"] = str(home)
+        self.assertEqual(self.merged_hooks(r, landing), (0, ["plugins/y/hooks/hooks.json"]))
+        v = settle.screen(str(r.path), "side", env=landing)
+        self.assertEqual(v.code, settle.EXIT_REFUSED, v.error)
+        self.assertIn(("gated", "plugins/y/hooks/hooks.json"),
+                      [(x.reason, x.path) for x in v.refusals])
 
 
 class Gitlinks(Base):
