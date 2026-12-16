@@ -18,10 +18,11 @@ quadratic O(N^2) memory and CPU in git's rename matrix (a denial of service on t
 because `merge-tree` reports a skipped rename pass by nothing, settle counts deleted x added
 entries (less exact one-to-one pairs) from `--no-renames` raw diffs on each side first and
 refuses `rename-limit` without running `merge-tree` when either side exceeds 8192^2. Every entry
-git counts is counted, gitlinks included, and a gitlink is never an exact pair; where the count
-cannot be known settle refuses before `merge-tree` runs: two or more merge bases (git merges
-from a virtual base settle does not count) are refused `merge-base`, and a raw-diff status
-outside A, D, M and T `rename-limit`. A merge git cannot make is refused. A changed build recipe
+git counts is counted, gitlinks included; a gitlink is never an exact pair, nor a type-changed
+entry part of one, so the count is an upper bound of git's; where the count cannot be known
+settle refuses before `merge-tree` runs: two or more merge bases (git merges from a virtual base
+settle does not count) are refused `merge-base`, and a raw-diff status outside A, D, M and T
+`rename-limit`. A merge git cannot make is refused. A changed build recipe
 (design/57 section 5.1 item 3) is reported in Verdict.build_triggers and one
 `settle: build-trigger: <path>` line each; it refuses nothing.
 
@@ -485,20 +486,28 @@ class Settle:
     @staticmethod
     def _rename_counts(entries):
         """(sources, destinations) left for inexact rename detection after one-to-one exact
-        pairs are removed, an upper bound of git's `too_many_rename_candidates` count. Every
-        entry of status D or T is a source and every one of status A or T a destination,
-        whatever its mode, gitlinks (160000) included; only the absent side (000000) is not
-        counted. An exact pair is a deleted and an added entry of one kind and one id, the kind
-        being a regular file (100644 or 100755, either) or a symbolic link (120000): a gitlink,
-        or any other mode, is never an exact pair, so its count errs toward refusing."""
+        pairs are removed. Every entry of status D or T is a source and every one of status A
+        or T a destination, whatever its mode, gitlinks (160000) included; only the absent side
+        (000000) is not counted. An exact pair is a D entry and an A entry of one kind and one
+        id, the kind being a regular file (100644 or 100755, either) or a symbolic link
+        (120000): a gitlink, or any other mode, is never an exact pair. A type-changed (T)
+        entry is counted as one source and one destination and takes no part in exact pairing,
+        neither removed as one nor removing another entry. Since git's merge counts no more
+        entries and removes no other pairs, the result is an upper bound of git's
+        `too_many_rename_candidates` count and errs toward refusing."""
         dels, adds = Counter(), Counter()
+        typed_src = typed_dst = 0
         for src, dst, soid, doid, status in entries.values():
-            if status in ("D", "T") and src != ABSENT:
+            if status == "T":
+                typed_src += src != ABSENT
+                typed_dst += dst != ABSENT
+            elif status == "D" and src != ABSENT:
                 dels[(_pair_kind(src), soid)] += 1
-            if status in ("A", "T") and dst != ABSENT:
+            elif status == "A" and dst != ABSENT:
                 adds[(_pair_kind(dst), doid)] += 1
         exact = sum(min(n, adds[k]) for k, n in dels.items() if k[0] is not None)
-        return sum(dels.values()) - exact, sum(adds.values()) - exact
+        return (typed_src + sum(dels.values()) - exact,
+                typed_dst + sum(adds.values()) - exact)
 
     def within_rename_limit(self, mb, main, mb_tip):
         """Refuse and return False where the count cannot be known or is over the limit, so
@@ -507,8 +516,8 @@ class Settle:
         virtual base it builds, whose diff settle does not count); a raw-diff entry whose status
         is not A, D, M or T is refused `rename-limit`; and deleted x added entries (less exact
         pairs) on either side of the merge over `RENAME_LIMIT`^2 are refused `rename-limit`.
-        Every entry git counts is counted, gitlinks included, and a gitlink is never an exact
-        pair (`_rename_counts`)."""
+        Every entry git counts is counted, gitlinks included, a gitlink is never an exact
+        pair, and a type-changed entry is never part of one (`_rename_counts`)."""
         limit = RENAME_LIMIT
         cap = limit * limit
         span = "%s..%s" % (self.main_name, self.branch)
