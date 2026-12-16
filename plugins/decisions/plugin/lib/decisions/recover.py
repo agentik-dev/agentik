@@ -545,30 +545,140 @@ class Bounds:
         return "%s is not a file a write of %s makes" % (path, display(self.ledger, cwd))
 
 
-def listed(path):
-    """qa3-decisions-recovery-2 R2: the list of `path`'s layer (`render._gate_line`) holds
-    a line equal to its line or matching it by `fnmatch.fnmatchcase`; a list that cannot be
-    read counts as a match, so the repair asks too often and never too seldom."""
+# The session plugin's edit gate (`claude_session.instructionguard.LIST_CAP`, its eg1 R4)
+# reads no line of a list longer than this and gates every file under the list's folder
+# instead; the number is copied, since no plugin imports another's module.
+LIST_CAP = 64 * 1024
+GLOBSTAR = re.compile(r"(?<![^/])\*\*/")
+GLOBSTARS = 6                       # more `**/` in one line than this counts as naming
+
+
+def _folded(text):
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+
+
+def _spellings(path):
+    """R7: `path`'s absolute spelling and its real path, and, for each spelled inside a
+    worktree `<member>/.claude/worktrees/<n>/`, `<member>/<rest>`, as the session's reader
+    matches a worktree's file against the folder lists above its member."""
+    found = [os.path.abspath(path), os.path.realpath(path)]
+    for each in list(found):
+        parts = each.split(os.sep)
+        for i in range(len(parts) - 3):
+            if _folded(parts[i + 1]) == ".claude" and _folded(parts[i + 2]) == "worktrees" \
+                    and parts[i + 3]:
+                found.append(os.sep.join(parts[:i + 1] + parts[i + 4:]))
+    return list(dict.fromkeys(found))
+
+
+def _lists(forms):
+    """R7: [(a list file, the folders its lines are relative to)]: `.claude/edit-gates` in
+    every folder above each spelling up to the root, and the user's list, whose folder is
+    the home folder, by its spelling and its real path."""
     from . import render
+    found = {}
+    for form in forms:
+        folder = os.path.dirname(form)
+        while True:
+            found.setdefault(os.path.join(folder, ".claude", GATES), set()).add(folder)
+            up = os.path.dirname(folder)
+            if up == folder:
+                break
+            folder = up
+    home = os.path.expanduser("~").rstrip(os.sep)
+    homes = {home, os.path.realpath(home)} if home else set()
+    for owner in (render._owner_folder(), os.path.join(home or os.sep, ".claude")):
+        found.setdefault(os.path.join(owner, GATES), set()).update(homes)
+    return found
+
+
+def _lines(gates):
+    """The lines of the list `gates` that may name a file, [] where there is no list, or
+    None where it cannot be ruled out: it exists and cannot be read, is no regular file, is
+    not UTF-8, or is past LIST_CAP."""
+    if not os.path.lexists(gates):
+        return []
     try:
-        found = render._gate_line(path)
-    except (OSError, ValueError):
-        return True
-    if found is None:
-        return False
-    gates, line = found
-    try:
-        with open(gates, "rb") as handle:
-            text = handle.read().decode("utf-8")
-    except FileNotFoundError:
-        return False
+        fd = os.open(gates, os.O_RDONLY | os.O_NONBLOCK)   # a pipe never holds the read
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            raw = b""
+            while len(raw) <= LIST_CAP:
+                more = os.read(fd, LIST_CAP + 1 - len(raw))
+                if not more:
+                    break
+                raw += more
+        finally:
+            os.close(fd)
+        if len(raw) > LIST_CAP:
+            return None
+        text = raw.decode("utf-8")
     except (OSError, UnicodeDecodeError):
-        return True
-    for each in text.splitlines():
-        entry = each.strip()
-        if entry and not entry.startswith("#") and (
-                entry == line or fnmatch.fnmatchcase(line, entry)):
+        return None
+    return [line.strip() for line in text.splitlines()
+            if line.strip() and not line.strip().startswith("#")]
+
+
+def _patterns(line, homes):
+    """The forms R7 matches `line` in, folded, or None where a line cannot be ruled out (a
+    brace list, too many `**/`): the line less a leading `./`; `~/` read against the home
+    folder, and as relative to it; each `**/` matching no folder as well as any; an absolute
+    line with no glob by its real path too, as the session's reader reads the user's list."""
+    if "{" in line:
+        return None
+    while line.startswith("./"):
+        line = line[2:]
+    lines = {line}
+    if line.startswith("~/"):
+        lines.add(line[2:])
+        lines.update(os.path.join(home, line[2:]) for home in homes)
+    for each in list(lines):
+        if each.startswith(os.sep) and not set("*?[").intersection(each):
+            lines.add(os.path.realpath(each))
+    out = set()
+    for each in lines:
+        pieces = GLOBSTAR.split(each)
+        if len(pieces) - 1 > GLOBSTARS:
+            return None
+        for mask in range(2 ** (len(pieces) - 1)):
+            joined = pieces[0]
+            for i, piece in enumerate(pieces[1:]):
+                joined += ("" if mask >> i & 1 else "**/") + piece
+            out.add(_folded(joined))
+    return out
+
+
+def listed(path):
+    """qa3-decisions-recovery-2 R7: a list that can reach `path` holds a line that may name
+    it. The lists are `.claude/edit-gates` in every folder above `path`, along its absolute
+    spelling and its real path, and the user's list. A line names it where, both sides in
+    NFC and case folded, `fnmatch.fnmatchcase` matches the line against either spelling or
+    either made relative to the folder that holds the list's `.claude` (the home folder for
+    the user's list), `*` crossing `/`; a line holding `{` names it, and so does a list that
+    cannot be ruled out (`_lines`). Wider than the session's reader on purpose: the repair
+    asks too often, never too seldom."""
+    forms = _spellings(path)
+    home = os.path.expanduser("~").rstrip(os.sep)
+    homes = {home, os.path.realpath(home)} if home else set()
+    for gates, bases in sorted(_lists(forms).items()):
+        lines = _lines(gates)
+        if lines is None:
             return True
+        if not lines:
+            continue
+        names = {_folded(form) for form in forms}
+        for base in bases:
+            for form in forms:
+                if form.startswith(base.rstrip(os.sep) + os.sep):
+                    names.add(_folded(form[len(base.rstrip(os.sep)) + 1:]))
+        for line in lines:
+            patterns = _patterns(line, homes)
+            if patterns is None:
+                return True
+            if any(name == pattern or fnmatch.fnmatchcase(name, pattern)
+                   for pattern in patterns for name in names):
+                return True
     return False
 
 
