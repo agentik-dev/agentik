@@ -1008,13 +1008,48 @@ def _backlog_view(root: str, env: Dict[str, str]) -> Tuple[Optional[Dict[str, An
         return None, "agentik-decisions backlog exited %d" % proc.returncode
     try:
         doc = json.loads(proc.stdout)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, "agentik-decisions backlog printed no JSON"
     repos = doc.get("repos") if isinstance(doc, dict) else None
-    if not (isinstance(repos, list) and len(repos) == 1 and isinstance(repos[0], dict)
-            and isinstance(repos[0].get("items"), list)):
+    if not (isinstance(repos, list) and len(repos) == 1 and isinstance(repos[0], dict)):
         return None, "agentik-decisions backlog held no view of %s" % root
+    fault = _view_fault(repos[0])
+    if fault:
+        return None, "agentik-decisions backlog held no view of %s: %s" % (root, fault)
     return repos[0], ""
+
+
+def _positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _view_fault(view: Dict[str, Any]) -> str:
+    """What makes one repository's backlog view unusable, or "" where its types hold: `items`
+    and `steps` lists of objects, each item's `rank` an integer above 0 (never a boolean),
+    its `id`, `title`, `placed_as` and `span` text, `after_step` an integer, the latter two
+    or null; `handoff` text or null, `order` an object or null."""
+    items, steps = view.get("items"), view.get("steps")
+    if not isinstance(items, list):
+        return "items is no list"
+    if not (isinstance(steps, list) and all(isinstance(s, dict) for s in steps)):
+        return "steps is no list of objects"
+    if not (view.get("handoff") is None or isinstance(view.get("handoff"), str)):
+        return "handoff is no text"
+    if not (view.get("order") is None or isinstance(view.get("order"), dict)):
+        return "order is no object"
+    for item in items:
+        if not isinstance(item, dict):
+            return "an item is no object"
+        if not _positive_int(item.get("rank")):
+            return "a rank is no integer above 0"
+        if "id" in item and not isinstance(item["id"], str):
+            return "an id is no text"
+        if not (isinstance(item.get("title"), str) and isinstance(item.get("placed_as"), str)):
+            return "a title or placed_as is no text"
+        after, span = item.get("after_step"), item.get("span")
+        if not (after is None or _positive_int(after)) or not (span is None or isinstance(span, str)):
+            return "an after_step or span is of another type"
+    return ""
 
 
 def _backlog_item(row: Dict[str, Any], placed: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1144,11 +1179,7 @@ def _run_findings(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=Non
                         (err if err is not None else sys.stderr).write(
                             "findings list: %s: no placement, ranks are null: %s\n"
                             % (repo_name, why))
-                placed = {
-                    i["id"]: i for i in (view or {}).get("items", [])
-                    if isinstance(i, dict) and isinstance(i.get("id"), str)
-                    and isinstance(i.get("rank"), int)
-                }
+                placed = {i["id"]: i for i in (view or {}).get("items", []) if "id" in i}
                 items = [_backlog_item(row, placed.get(row["ext_id"])) for row in by_repo[repo_name]]
                 # the backlog's order first; the findings it does not hold follow by level and id
                 items.sort(key=lambda i: (i["rank"] is None, i["rank"] or 0))
@@ -1157,7 +1188,7 @@ def _run_findings(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=Non
                     "nice": "NICE_TO_HAVE.md",
                     "handoff": view.get("handoff") if view else None,
                     "order": view.get("order") if view else None,
-                    "steps": list(view.get("steps") or []) if view else [],
+                    "steps": list(view["steps"]) if view else [],
                     "items": items,
                     "closed": list(closed_lines.get(repo_name, ())),
                 })
