@@ -271,11 +271,11 @@ def _run_name(counts: Any) -> Optional[str]:
 
 
 def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
-                        env: Optional[Dict[str, str]] = None) -> Optional[str]:
-    """An import root of a run that wrote under the records name `name` that is another
-    repository than `root`, where the store holds items or findings under that name; else
-    None. A run that recorded no name (made before names were recorded, or outside `work
-    import-rows`) is read as written under its folder's name. Two roots are one repository
+                        env: Optional[Dict[str, str]] = None) -> Optional[Tuple[str, bool]]:
+    """(an import root of a run that wrote under the records name `name` that is another
+    repository than `root`, whether that run recorded its name), where the store holds items
+    or findings under that name; else None. A run that recorded no name (made before names
+    were recorded, or outside `work import-rows`) is read as written under its folder's name. Two roots are one repository
     when their real paths are equal or their common git directories are; a recorded root that
     no longer resolves is another unless its real path is `root`'s."""
     held = conn.execute(
@@ -294,7 +294,8 @@ def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
         if not isinstance(recorded, str) or recorded in seen:
             continue
         run_name = _run_name(counts)
-        if run_name is None:
+        named = run_name is not None
+        if not named:
             run_name = os.path.basename(repo_config.disk_case(os.path.realpath(recorded)))
         if run_name != name:
             continue
@@ -305,7 +306,7 @@ def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
         if root_common is False:
             root_common = _common_git_dir(real_root, env=env)
         if root_common is None or _common_git_dir(real_recorded, env=env) != root_common:
-            return recorded
+            return recorded, named
     return None
 
 
@@ -728,15 +729,33 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
             repo_name = ns.records_repo or os.path.basename(real_root)
             taken_by = None if ns.records_repo else _records_name_taken(
                 conn, repo_name, real_root, env=env_map)
-            if taken_by is not None:
+            if taken_by is not None and taken_by[1]:
                 return _emit_error(
                     t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
                     "refused: the records name %r already holds rows of another repository "
-                    "(imported from %s)" % (repo_name, taken_by),
+                    "(imported from %s)" % (repo_name, taken_by[0]),
                     fix="agentik work import-rows %s --records-repo <another name>"
                     % shlex.quote(real_root),
                     json_mode=json_mode, exit_code=2,
-                    extra={"records_repo": repo_name, "taken_by": taken_by},
+                    extra={"records_repo": repo_name, "taken_by": taken_by[0],
+                           "taken_by_named": True},
+                )
+            if taken_by is not None:
+                # A store from before runs recorded their name: the store cannot tell what
+                # that run wrote under, so no import makes the plain one pass again.
+                return _emit_error(
+                    t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
+                    "refused: the records name %r may hold rows of another repository: the "
+                    "import run of %s recorded no name (it was made before runs recorded "
+                    "one), so it is read as written under its folder's name. Where that root "
+                    "wrote under another name, import this root with --records-repo %s, each "
+                    "time; where it wrote under %r, choose another name"
+                    % (repo_name, taken_by[0], shlex.quote(repo_name), repo_name),
+                    fix="agentik work import-rows %s --records-repo %s"
+                    % (shlex.quote(real_root), shlex.quote(repo_name)),
+                    json_mode=json_mode, exit_code=2,
+                    extra={"records_repo": repo_name, "taken_by": taken_by[0],
+                           "taken_by_named": False},
                 )
             # The name the check read is the name the import writes: the folder's as the
             # disk spells it, so another letter case of the path is the same name.

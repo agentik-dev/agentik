@@ -976,7 +976,7 @@ class TestR18AStoreFromBeforeNames(RunNames):
         self.assertEqual(error["taken_by"], str(self.b))
         argv = shlex.split(error["remedy"])
         self.assertEqual(argv[:3], ["agentik", "work", "import-rows"])
-        rc, out, err = self.run_cli(work_cli.run_work, argv[3:] + ["--json"])
+        rc, out, err = self.run_cli(work_cli.run_work, argv[2:] + ["--json"])
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(self.rows_under("proj"), ["ax"])
         self.assertEqual(self.rows_under("beta"), ["bx"])
