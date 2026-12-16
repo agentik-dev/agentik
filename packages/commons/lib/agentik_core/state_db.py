@@ -855,17 +855,22 @@ def _import_nice(conn, run_id: int, repo: str, root: str, now: float) -> int:
     return added
 
 
-def import_hq(conn, root, now: float, *, records_repo: str | None = None) -> dict:
+def import_hq(conn, root, now: float, *, records_repo: str | None = None,
+              check=None) -> dict:
     """Read `<root>/history/rows/*/row.md` into `work_items` and `<root>/NICE_TO_HAVE.md` into
     parked `findings`, each with its path (relative to `root`) and SHA-256; the counts. Open
     or closed comes from the `done` cell alone. A malformed record is an `import_issues` line;
     a second run over unchanged files adds nothing. `records_repo` defaults to the root's
     folder name; one given is kept under that key in the run's stored counts, written in the
-    transaction that writes the run."""
+    transaction that writes the run. `check`, where given, is called with `conn` after
+    `BEGIN IMMEDIATE` and before the run is written; what it raises rolls the transaction
+    back and reaches the caller, nothing written."""
     root = os.path.realpath(os.fspath(root))
     repo = records_repo or os.path.basename(root)
     counts = {"work_items_added": 0, "findings_added": 0, "rows_read": 0}
     with _immediate(conn):
+        if check is not None:
+            check(conn)
         run_id = _run_start(conn, root, now)
         rows = os.path.join(root, "history", "rows")
         for key in sorted(os.listdir(rows)) if os.path.isdir(rows) else []:

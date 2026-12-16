@@ -317,6 +317,43 @@ def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
     return None
 
 
+class _NameTaken(Exception):
+    """Raised by the name check inside `state_db.import_hq`'s transaction: it rolls back."""
+
+    def __init__(self, taken_by: Tuple[str, bool]):
+        super().__init__(taken_by[0])
+        self.taken_by = taken_by
+
+
+def _refuse_name_taken(t: term.Term, json_mode: bool, repo_name: str, real_root: str,
+                       taken_by: Tuple[str, bool]) -> int:
+    """The refusal of a plain import under a records name another repository holds."""
+    if taken_by[1]:
+        return _emit_error(
+            t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
+            "refused: the records name %r already holds rows of another repository "
+            "(imported from %s)" % (repo_name, taken_by[0]),
+            fix="agentik work import-rows %s --records-repo <another name>"
+            % shlex.quote(real_root),
+            json_mode=json_mode, exit_code=2,
+            extra={"records_repo": repo_name, "taken_by": taken_by[0], "taken_by_named": True},
+        )
+    # A store from before runs recorded their name: the store cannot tell what that run wrote
+    # under, so no import makes the plain one pass again, and the remedy is a placeholder: the
+    # message's two cases are the caller's to choose.
+    return _emit_error(
+        t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
+        "refused: the records name %r may hold rows of another repository: the import run of "
+        "%s recorded no name (it was made before runs recorded one), so it is read as written "
+        "under its folder's name. Where that root wrote under another name, import this root "
+        "with --records-repo %s, each time; where it wrote under %r, choose another name"
+        % (repo_name, taken_by[0], shlex.quote(repo_name), repo_name),
+        fix="agentik work import-rows %s --records-repo <a name>" % shlex.quote(real_root),
+        json_mode=json_mode, exit_code=2,
+        extra={"records_repo": repo_name, "taken_by": taken_by[0], "taken_by_named": False},
+    )
+
+
 def _discover_worktrees(repo_dirs: Sequence[str], env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
     """List live git worktrees across `repo_dirs` with their branch, HEAD sha, and dirty count."""
     seen_paths = set()
@@ -734,41 +771,21 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
         try:
             real_root = repo_config.disk_case(os.path.realpath(root))
             repo_name = ns.records_repo or os.path.basename(real_root)
-            taken_by = None if ns.records_repo else _records_name_taken(
-                conn, repo_name, real_root, env=env_map)
-            if taken_by is not None and taken_by[1]:
-                return _emit_error(
-                    t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
-                    "refused: the records name %r already holds rows of another repository "
-                    "(imported from %s)" % (repo_name, taken_by[0]),
-                    fix="agentik work import-rows %s --records-repo <another name>"
-                    % shlex.quote(real_root),
-                    json_mode=json_mode, exit_code=2,
-                    extra={"records_repo": repo_name, "taken_by": taken_by[0],
-                           "taken_by_named": True},
-                )
-            if taken_by is not None:
-                # A store from before runs recorded their name: the store cannot tell what
-                # that run wrote under, so no import makes the plain one pass again, and the
-                # remedy is a placeholder: the message's two cases are the caller's to choose.
-                return _emit_error(
-                    t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
-                    "refused: the records name %r may hold rows of another repository: the "
-                    "import run of %s recorded no name (it was made before runs recorded "
-                    "one), so it is read as written under its folder's name. Where that root "
-                    "wrote under another name, import this root with --records-repo %s, each "
-                    "time; where it wrote under %r, choose another name"
-                    % (repo_name, taken_by[0], shlex.quote(repo_name), repo_name),
-                    fix="agentik work import-rows %s --records-repo <a name>"
-                    % shlex.quote(real_root),
-                    json_mode=json_mode, exit_code=2,
-                    extra={"records_repo": repo_name, "taken_by": taken_by[0],
-                           "taken_by_named": False},
-                )
             # The name the check read is the name the import writes: the folder's as the
             # disk spells it, so another letter case of the path is the same name.
-            # The run and its name are one transaction: a lock met here writes neither.
-            counts = state_db.import_hq(conn, real_root, now_ts, records_repo=repo_name)
+            # The check, the run and its name are one transaction: a lock met here writes
+            # nothing, and no other import writes between the check and the run.
+
+            def name_check(c: sqlite3.Connection) -> None:
+                taken = _records_name_taken(c, repo_name, real_root, env=env_map)
+                if taken is not None:
+                    raise _NameTaken(taken)
+
+            try:
+                counts = state_db.import_hq(conn, real_root, now_ts, records_repo=repo_name,
+                                            check=None if ns.records_repo else name_check)
+            except _NameTaken as refused:
+                return _refuse_name_taken(t, json_mode, repo_name, real_root, refused.taken_by)
             # The rows are written from here on: a lock met at the index is no refusal.
             index_skipped = ""
             try:
