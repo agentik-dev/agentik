@@ -2,7 +2,6 @@
 import os
 import sys
 
-
 def _vendor():
     """Place the vendored bundle (`plugin/lib/_vendor`) on `sys.path` right after `plugin/lib`."""
     try:
@@ -19,6 +18,6 @@ def _vendor():
 
 _vendor()
 
-VERSION = "0.5.22"
+VERSION = "0.5.23"
 
 __all__ = ["VERSION"]
