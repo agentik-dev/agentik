@@ -123,7 +123,7 @@ class RepairBounds(Fixture):
             if os.path.lexists(path):
                 os.remove(path)
 
-    def refused_whole(self, first, *argv):
+    def refused_whole(self, first, *argv, fault=REFUSES):
         """R1: `render --repair` exits 2 naming `first`, with every file under W and the
         test's home byte for byte, the journal and temp files included, and no terminal."""
         before = everything(self.tmp, self.home)
@@ -131,7 +131,7 @@ class RepairBounds(Fixture):
         code, out, err = self.run_cli("render", "--repair", *argv)
         self.assertEqual(code, 2, out + err)
         said = flat(out + err)
-        self.assertIn("render --repair: %s: %s %s" % (JOURNAL, first, REFUSES), said)
+        self.assertIn("render --repair: %s: %s %s" % (JOURNAL, first, fault), said)
         self.assertIn("nothing written", said)
         self.assertEqual(everything(self.tmp, self.home), before)
         self.assertEqual(self.opened, opened)
@@ -223,7 +223,8 @@ class RepairBounds(Fixture):
             os.symlink(self.decisions, link)
             target, temp = os.path.join(link, "log.jsonl"), os.path.join(link, PREFIX + "t")
             self.plant(at, files=[(target, temp, read_bytes(target) + b"\n")])
-            self.refused_whole(target)
+            # R5's own words for a link, found in R1's pass before any file is read
+            self.refused_whole(target, fault="has a symbolic link in its parent path")
             self.unplant(at, temp)
 
     # R1's other side, with R2's asking: every write of the ledger, stopped at its second

@@ -12,6 +12,7 @@ import argparse
 import collections
 import datetime
 import difflib
+import fnmatch
 import io
 import json
 import os
@@ -343,12 +344,59 @@ def _repair_log(folder, journal, out):
     return len(gone)
 
 
+def _tree_file(path):
+    """qa3-decisions-recovery-2 R1: the real path of the tree's file `render.tree_file` names
+    for the ledger at `path`, where the ledger has a tree section; else None."""
+    from . import render
+    try:
+        view = View(read_text(path), adrlog.fold(folder_of(path)))
+        if not any(a.name.casefold() == TREE_SESSION.casefold() for a in view.areas):
+            return None
+        return os.path.realpath(render.tree_file(view, path)[0])
+    except Exception:  # a ledger whose tree's file cannot be named admits none
+        return None
+
+
+def journal_bounds(path, home, into=None):
+    """qa3-decisions-recovery-2 R1: `recover.Bounds` of the ledger at `path`, its records
+    folder `home` (None where unset), and the file `--into` names on this command line: the
+    files a format-2 write of this ledger makes, each with whether it is edit-gated by its
+    name (hq ADR 144's structural set; a draft and the question file are not)."""
+    from . import format2_prefs, render
+    place = os.path.dirname(os.path.abspath(path))
+    folder = folder_of(path)
+    own = (os.path.basename(path), render.TARGET, render.AGENTS_TARGET)
+    places = [(place, lambda name: name in own, True),
+              (folder, lambda name: name in (adrlog.LOG, ANSWERED)
+               or fnmatch.fnmatchcase(name, "[0-9]*.md"), True),
+              (os.path.join(folder, DRAFTS), lambda name: name.endswith(".md"), False),
+              (os.path.join(folder, ARCHIVE), lambda name: True, True)]
+    if home is not None:
+        prefs, prefs_log = format2_prefs.paths(home)
+        places += [(home, lambda name: name == questions.NAME, False),
+                   (home, lambda name: name == os.path.basename(prefs), True),
+                   (os.path.dirname(prefs_log),
+                    lambda name: name == os.path.basename(prefs_log), True)]
+
+    def files():
+        found = [_tree_file(path)]
+        if into:
+            found.append(os.path.realpath(os.path.abspath(os.path.expanduser(into))))
+        return found
+    return recover.Bounds(path, places, os.path.join(folder, DRAFTS), files)
+
+
 def _repair(args, path, home, out, err):
     """qa3 R4, R6: complete a stopped write from its journal, remove stray temp files 60 s
     old or older, deduplicate `decisions/log.jsonl`, then run plain `render` under the same
-    write lock."""
+    write lock. qa3-decisions-recovery-2 R1: the journal is screened against the files a
+    write of this ledger makes, and a `--into` naming an edit-gates list is refused."""
+    into = getattr(args, "into", None)
+    if into and recover.is_list(into):
+        raise Refusal("render --repair: --into %s is an edit-gates list, which a repair never "
+                      "writes; nothing written" % into)
     journal = recover.path_of(home)
-    named = recover.complete(home, out)
+    named = recover.complete(home, out, journal_bounds(path, home, into))
     strays = recover.sweep(_sweep_folders(path, home, getattr(args, "into", None)),
                            named or (), out)
     removed_log = _repair_log(folder_of(path), journal, out)
