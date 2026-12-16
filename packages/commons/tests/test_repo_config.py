@@ -480,5 +480,103 @@ class Main(Tree):
         self.assertEqual(json.loads(p.stdout)["posture"], "content")
 
 
+BASE = "schema: agentik.repo/1\nrole: managed\n"
+
+
+def nested(levels):
+    """A ceilings-only file's `session:` nested to `levels` block mappings, the top's counted:
+    `session` sits in level 1 at line 3 and level n opens at line n + 2."""
+    keys = "".join(" " * i + f"k{i}:\n" for i in range(1, levels - 1))
+    return BASE + "session:\n" + keys + " " * (levels - 1) + "z: 1\n"
+
+
+class Limits(Tree):
+    """R14 to R17 (the batch read's B1 to B4): a C1 control or a line separator anywhere, a
+    nesting or an integer past the reader's bounds, a float that is not finite and a plain
+    scalar opening with `]`, `}` or `,` each exit 2 with the line; `main` prints strict JSON."""
+
+    def run_main(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def refused_by_main(self, text, line):
+        """`main` returns 2 with one `<path>:<line>: ` line on stderr and nothing on stdout."""
+        self.write(text)
+        rc, out, err = self.run_main([self.top])
+        self.assertEqual((rc, out), (2, ""), err)
+        self.assertEqual(err.count("\n"), 1, err)
+        self.assertTrue(err.startswith(f"{self.path()}:{line}: "), err)
+
+    # R14 (B1, B4's C1 half)
+    def test_line_separator_in_a_comment_does_not_hide_a_key(self):
+        for sep in ("\u0085", "\u2028", "\u2029"):
+            with self.subTest(sep=f"U+{ord(sep):04X}"):
+                self.refused("schema: agentik.repo/1\nedit_gates: x # c" + sep + "role: product\n",
+                             2, f"U+{ord(sep):04X}")
+
+    def test_c1_control_in_a_value(self):
+        self.refused(BASE + "edit_gates: a\u0080b\n", 3, "U+0080")
+        self.refused(BASE + "# a\u009f\n", 3, "U+009F")
+
+    def test_first_character_past_c1_passes(self):
+        self.write(BASE + "edit_gates: a\u00a0b  # \u00e9\n")
+        self.assertEqual(read(self.top).edit_gates, "a\u00a0b")
+
+    # R15 (B2): at most 64 levels, at most 4,000 digits
+    def test_500_levels_exit_2(self):
+        self.refused(nested(500), 67, "nest")
+        self.refused_by_main(nested(500), 67)
+
+    def test_64_levels_read_and_65_exit_2(self):
+        self.write(nested(64))
+        self.assertEqual(read(self.top).ceilings_source, "profile")
+        self.refused(nested(65), 67, "nest")
+
+    def test_5000_digit_integer_exits_2(self):
+        text = BASE + "session:\n  ceilings:\n    turns: " + "9" * 5000 + "\n"
+        self.refused(text, 5, "digits")
+        self.refused_by_main(text, 5)
+
+    def test_4000_digit_integer_reads(self):
+        self.write(BASE + "session:\n  ceilings:\n    turns: -" + "9" * 4000 + "\n")
+        rc, out, err = self.run_main([self.top])
+        self.assertEqual((rc, err), (0, ""))
+        turns = json.loads(out)["sections"]["session"]["ceilings"]["turns"]
+        self.assertEqual(turns, -int("9" * 4000))
+        self.refused(BASE + "edit_gates: x\nstructural:\n  - +" + "1" * 4001 + "\n", 5, "digits")
+
+    # R16 (B3)
+    def test_float_overflow_exits_2(self):
+        for tok in ("1.0e999", "-1.0e999"):
+            with self.subTest(tok=tok):
+                text = BASE + "session:\n  ceilings:\n    context: " + tok + "\n"
+                self.refused(text, 5, "finite")
+                self.refused_by_main(text, 5)
+
+    def test_inf_and_nan_words_stay_strings(self):
+        self.write(BASE + "session:\n  a: .inf\n  b: .nan\n  c: -.inf\n")
+        self.assertEqual(read(self.top).sections["session"], {"a": ".inf", "b": ".nan", "c": "-.inf"})
+
+    def test_main_prints_strict_json(self):
+        self.write(BASE)
+        bad = dataclasses.replace(read(self.top), sections={"session": {"x": float("nan")}})
+        with mock.patch.object(repo_config, "read", return_value=bad):
+            rc, out, err = self.run_main([self.top])
+        self.assertEqual((rc, out), (2, ""))
+        self.assertEqual(err.count("\n"), 1, err)
+
+    # R17 (B4): the batch read's four rows
+    def test_plain_scalar_opening_with_a_flow_indicator(self):
+        rows = ((BASE + "edit_gates: ]x\n", 3, "]"), (BASE + "edit_gates: }\n", 3, "}"),
+                (BASE + "edit_gates: ,x\n", 3, ","), (BASE + "structural:\n  - ]\n", 4, "]"))
+        for text, line, ch in rows:
+            with self.subTest(text=text):
+                self.refused(text, line, f"`{ch}`")
+        self.write(BASE + "edit_gates: x],}\n")
+        self.assertEqual(read(self.top).edit_gates, "x],}")
+
+
 if __name__ == "__main__":
     unittest.main()
