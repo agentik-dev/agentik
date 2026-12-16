@@ -30,7 +30,7 @@ from .selector import cmd_ask
 from .common import VERSION, Refusal, records_reset
 from .doctor import cmd_doctor
 from .init import cmd_init
-from . import format2, format2_ask, format2_prefs, format2_questions, migrate
+from . import batchaccept, format2, format2_ask, format2_prefs, format2_questions, migrate
 from .ledger import FormatRefusal, display, format_guard, locate
 from .lookup import cmd_find, cmd_show
 from .plug import answer_failure, cmd_describe
@@ -858,7 +858,23 @@ def build_parser(term_obj=None):
 
     accept = add_verb("accept", parents=[ledger],
                       help="a format-2 ledger's drafts accepted, all or none")
-    accept.add_argument("numbers", nargs="+", type=int, metavar="N")
+    accept.add_argument("numbers", nargs="+", type=batchaccept.accept_arg,
+                        metavar="N | LEDGER:N[,N...]",
+                        help="a draft's number; or the batch form, `accept LEDGER:N[,N...]... "
+                        "[--preview]`, each target a format-2 ledger's file, as --ledger takes "
+                        "it, a colon and its drafts' numbers, with no bare N, --ledger or "
+                        "--source, each ledger and each folder its lock is in named once. Every "
+                        "ledger's batch is printed in the order given, then `batch: sha256 "
+                        "<hex>`, SHA-256 over, target by target in the order given, each named "
+                        "draft in the order named and then the ledger's decisions/log.jsonl, "
+                        "each part a line `<draft|log> <real path> <bytes>` (`-` for an absent "
+                        "log) followed by its bytes. Without --preview, every lock is taken, "
+                        "every check and the digest run again, and the batch is written, all "
+                        "ledgers or none, only on a code shown at /dev/tty and typed back there; "
+                        "refused in an agent's session, or where the digest changed; each ADR's "
+                        "source names the terminal and the digest's first 12 characters; exit 2 "
+                        "on a refusal, nothing written, and on a write that fails after a first "
+                        "ledger, naming those written and not")
     accept.add_argument("--source", default=None, metavar="S",
                         help="who accepted, and where: the owner's answer to question N")
     accept.add_argument("--preview", action="store_true",
@@ -1197,6 +1213,9 @@ def main(argv=None, out=None, err=None):
         if args.verb == "audit" and getattr(args, "edits", None) is not None:
             # d37: `audit --edits` reads git's history, never a ledger
             return cmd_edits(args, out, err)
+        if args.verb == "accept" and batchaccept.is_batch(args):
+            # dc2 R1: each target names its ledger, so no default ledger is looked for
+            return batchaccept.cmd_accept_batch(args, out, err)
         named = getattr(args, "ledger", None)
         if args.verb == "answer" and args.area is None and args.amends is None \
                 and not args.no_entry and not _format2_at(named):
