@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -672,6 +673,145 @@ class TestR14MarkdownOrder(Base):
         self.assertEqual([h["path"] for h in doc["hits"]], ["Zed.md", "docs/a.md"])
         helps = {a_.dest: a_.help or "" for a_ in search_cli._build_search_parser()._actions}
         self.assertIn("byte order", helps["markdown"])
+
+
+class _TargetVerbs(Base):
+    """The four verbs of R15 to R17 against one product repository, each in JSON."""
+
+    def _product(self, config: str = "schema: agentik.repo/1\nrole: product\n") -> Path:
+        self.prod = self.tmp / "prod"
+        _init_repo(self.prod, {"README.md": "# p\n"})
+        _write_config(self.prod, config)
+        return self.prod
+
+    def target(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        rc = repo_cli.run_target(list(argv) + ["--product-repo", str(self.prod), "--json"],
+                                 out=out, err=err, env=self.env)
+        self.assertNotIn("Traceback", err.getvalue())
+        return rc, json.loads(out.getvalue())
+
+    def repo(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        rc = repo_cli.run_repo(list(argv) + ["--product-repo", str(self.prod), "--db", str(self.db),
+                                             "--json"], out=out, err=err, env=self.env)
+        self.assertNotIn("Traceback", err.getvalue())
+        return rc, json.loads(out.getvalue())
+
+
+class TestR15StubNameAsWritten(_TargetVerbs):
+    NAMES = ["42", "0", "00", "1.5", "3.11", "0.0", "false", "007", "1.50", "true"]
+
+    def _listed(self, how: str) -> None:
+        rc, doc = self.target("status")
+        rows = sorted((r["name"], r["state"]) for r in doc["targets"])
+        self.assertEqual((rc, rows), (0, sorted((n, "ok") for n in self.NAMES)), how)
+
+    def _reads_back(self, exts: dict, how: str) -> None:
+        self._listed(how)
+        for name, ext in exts.items():
+            rc, doc = self.target("status", name)
+            self.assertEqual(rc, 0, (how, name, doc))
+            self.assertEqual([r["name"] for r in doc["targets"]], [name], how)
+            rc, doc = self.repo("status", str(ext))
+            self.assertEqual((rc, doc["repo"]["posture"], doc["repo"]["target_name"]),
+                             (0, "external", name), how)
+            rc, doc = self.repo("list", str(ext))
+            self.assertEqual([(r["posture"], r["target_name"]) for r in doc["repos"]],
+                             [("external", name)], how)
+
+    def test_a_name_the_base_wrote_unquoted_reads_back_as_given(self):
+        self._product()
+        template = self.tmp / "ext-template"
+        _init_repo(template, {"src.py": "x = 1\n"})
+        exts = {}
+        for i, name in enumerate(self.NAMES):
+            ext = self.tmp / ("ext%d" % i)
+            shutil.copytree(str(template), str(ext), symlinks=True)
+            exts[name] = ext
+            rc, doc = self.target("add", name, str(ext))
+            self.assertEqual(rc, 0, doc)
+        self._listed("quoted, as the head's add writes it")
+        # The base's add wrote `"name: %s" % name`: the same stub with the name unquoted.
+        for name in self.NAMES:
+            stub = self.prod / "targets" / name / "target.yaml"
+            text = stub.read_text(encoding="utf-8")
+            self.assertIn('\nname: "%s"\n' % name, text)
+            stub.write_text(text.replace('\nname: "%s"\n' % name, "\nname: %s\n" % name),
+                            encoding="utf-8")
+        self._reads_back(exts, "unquoted, as the base's add wrote it")
+
+
+class TestR16CheckoutNameWithALineBreak(Base):
+    def _repo_status(self, path: Path) -> dict:
+        out, err = io.StringIO(), io.StringIO()
+        rc = repo_cli.run_repo(["status", str(path), "--db", str(self.db), "--json"],
+                               out=out, err=err, env=self.env)
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertEqual(rc, 0, err.getvalue())
+        return json.loads(out.getvalue())["repo"]
+
+    def test_a_checkout_answers_for_itself(self):
+        self.new_store().close()
+        db = str(self.db)
+        for key, ch in (("cr", "\r"), ("lf", "\n"), ("ff", "\f"), ("ls", " ")):
+            # The checkout's own name holds the character; then a sibling under the part before it.
+            side = self.tmp / ("side-" + key)
+            inner = side / ("a" + ch + "b")
+            _init_repo(inner, {"inner.md": "innerword here\n"})
+            for with_sibling in (False, True):
+                if with_sibling:
+                    _init_repo(side / "a", {"other.md": "otherword here\n"})
+                how = (key, with_sibling)
+                got = self._repo_status(inner)
+                self.assertEqual((got["is_git"], got["top"]), (True, str(inner)), how)
+                hits = self.search_json("innerword", "--repo", str(inner), "--db", db, "--markdown")
+                self.assertEqual([h["path"] for h in hits["hits"]], ["inner.md"], how)
+                hits = self.search_json("otherword", "--repo", str(inner), "--db", db, "--markdown")
+                self.assertEqual(hits["hits"], [], how)
+            # A parent folder's name holds the character.
+            nested = self.tmp / ("t" + ch + key) / "r"
+            _init_repo(nested, {"r.md": "nestedword here\n"})
+            got = self._repo_status(nested)
+            self.assertEqual((got["is_git"], got["top"]), (True, str(nested)), key)
+            hits = self.search_json("nestedword", "--repo", str(nested), "--db", db, "--markdown")
+            self.assertEqual([h["path"] for h in hits["hits"]], ["r.md"], key)
+
+
+class TestR17ConfigTargetPathNotAString(_TargetVerbs):
+    def test_a_config_entry_whose_path_is_not_a_string_is_one_fail_row(self):
+        head = "schema: agentik.repo/1\nrole: product\ntargets:\n  cfgt:\n"
+        kinds = {
+            "list": head + "    checkout_path:\n      - a\n      - b\n",
+            "mapping": head + "    checkout_path:\n      k: v\n",
+            "float": head + "    checkout_path: 1.5\n",
+            "path list": head + "    path:\n      - a\n",
+            "common_dir mapping": head + '    checkout_path: "/nowhere"\n    common_dir:\n      k: v\n',
+        }
+        self._product()
+        good = self.tmp / "good-ext"
+        _init_repo(good, {"src.py": "x = 1\n"})
+        other = self.tmp / "other"
+        _init_repo(other, {"o.py": "x = 1\n"})
+        self.assertEqual(self.target("add", "good", str(good))[0], 0)
+        for kind, config in kinds.items():
+            _write_config(self.prod, config)
+            rc, doc = self.target("status")
+            self.assertEqual(rc, 1, (kind, doc))
+            rows = {r["name"]: r for r in doc["targets"]}
+            self.assertEqual(sorted(rows), ["cfgt", "good"], kind)
+            self.assertEqual(rows["good"]["state"], "ok", kind)
+            self.assertEqual((rows["cfgt"]["state"], rows["cfgt"]["error"]["code"]),
+                             ("fail", "invalid_target_yaml"), kind)
+            rc, doc = self.target("status", "cfgt")
+            self.assertEqual((rc, doc["error"]["code"]), (2, "invalid_target_yaml"), kind)
+            self.assertEqual(self.target("status", "good")[0], 0, kind)
+            rc, doc = self.repo("status", str(other))
+            self.assertEqual((rc, doc["repo"]["posture"]), (0, "unconfigured"), kind)
+            rc, doc = self.repo("status", str(good))
+            self.assertEqual((rc, doc["repo"]["posture"]), (0, "external"), kind)
+            rc, doc = self.repo("list", str(good), str(other))
+            self.assertEqual([r["posture"] for r in doc["repos"]], ["external", "unconfigured"], kind)
 
 
 if __name__ == "__main__":
