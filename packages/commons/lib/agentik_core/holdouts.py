@@ -5,7 +5,8 @@ git-common-dir registration (unknown target fails closed exit 1), invokes
 `gherkin-run --steps ... --out ...` with `cwd=<target_checkout>` and `AGENTIK_CPUS=1`,
 supports optional ciphertext decryption in a mode-0700 supervisor temp directory wiped in
 `finally`, enforces `state_db._check_json_depth` before parsing reports (Python 3.15 safety),
-caps automatic retries at 1 (refusing `retries > 1`), and returns ONLY counts
+caps automatic retries at 1 (refusing `retries > 1`), bounds each attempt by a timeout and ends
+every process left in the attempt's own process group, and returns ONLY counts
 (`passed`, `failed`, `total`) and failed `@spec-N.K` / `<key>:R<n>.<k>` tags with zero leaked
 assertion diffs or scenario text.
 
@@ -18,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -28,6 +30,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 from agentik_core import repo_config, state_db
 
 MAX_RETRIES = 1
+RUN_TIMEOUT_SEC = 600  # each attempt's bound; a run past it is not retried
 TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SPEC_TAG_RE = re.compile(r"^@spec-[1-9][0-9]{0,8}(?:\.(?:0|[1-9][0-9]{0,8}))?$")
 QUAL_TAG_RE = re.compile(r"^@?([a-z][a-z0-9-]{0,63}:R\d+\.\d+)$")
@@ -488,6 +491,39 @@ def _verify_real_steps_dir(steps_dir: str, target: str) -> None:
             raise HoldoutError("holdout steps file cannot be a symbolic link")
 
 
+def _end_group(pgid: int) -> None:
+    """End every process still in the attempt's own process group."""
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _run_attempt(cmd: List[str], cwd: str, env: Mapping[str, str], timeout: float) -> int:
+    """Run one attempt of gherkin-run in a process group of its own, its output discarded so no
+    pipe can hold the run; whatever ends the attempt, every process left in the group is ended.
+    """
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=dict(env),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        try:
+            return proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise HoldoutError(
+                "holdout run exceeded its time bound of %g s" % timeout
+            ) from None
+    finally:
+        _end_group(proc.pid)
+        if proc.returncode is None:
+            proc.wait()
+
+
 def run_holdouts(
     product_repo,
     target: str,
@@ -497,17 +533,23 @@ def run_holdouts(
     decrypt_fn: Optional[Callable[[str, str], None]] = None,
     gherkin_run: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
+    timeout: float = RUN_TIMEOUT_SEC,
 ) -> Dict[str, Any]:
     """Execute blind holdouts for `<target>` and return ONLY counts and failed allowed tags.
 
     Automatic retries are strictly capped at `MAX_RETRIES` (1); passing `retries > 1` or
     `retries < 0` raises `HoldoutUsageError` (`HoldoutError` + `ValueError`). Any optional
     ciphertext decryption runs inside a mode-0700 supervisor temp directory wiped in `finally`.
+    Each attempt is bounded by `timeout` seconds (`RUN_TIMEOUT_SEC`); a run past it raises
+    `HoldoutError` and is not retried, and every process left in the attempt's process group is
+    ended whatever ends the attempt.
     """
     if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
         raise HoldoutUsageError("retries must be a non-negative integer")
     if retries > MAX_RETRIES:
         raise HoldoutUsageError("retries cannot exceed %d" % MAX_RETRIES)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
+        raise HoldoutUsageError("timeout must be a positive number of seconds")
 
     resolved = resolve_target(product_repo, target, conn=conn)
     target_checkout = resolved["checkout"]
@@ -564,21 +606,14 @@ def run_holdouts(
                 "--out",
                 report_path,
             ] + feature_files
-            proc = subprocess.run(
-                cmd,
-                cwd=target_checkout,
-                env=child_env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                check=False,
-            )
-            # Blindness invariant: stdout and stderr are never returned or logged.
+            # Blindness invariant: stdout and stderr go to the null device, never kept.
+            returncode = _run_attempt(cmd, target_checkout, child_env, timeout)
             try:
                 rst = os.lstat(report_path)
             except FileNotFoundError:
                 rst = None
             if (
-                proc.returncode not in (0, 1)
+                returncode not in (0, 1)
                 or rst is None
                 or stat.S_ISLNK(rst.st_mode)
                 or not stat.S_ISREG(rst.st_mode)
@@ -592,7 +627,7 @@ def run_holdouts(
                 raise HoldoutError("holdout report could not be read") from None
 
             parsed = parse_blind_report(raw_text)
-            ok = proc.returncode == 0 and parsed["failed"] == 0 and parsed["total"] > 0
+            ok = returncode == 0 and parsed["failed"] == 0 and parsed["total"] > 0
             last_result = {
                 "ok": ok,
                 "target": target,
