@@ -1,0 +1,381 @@
+"""Row qa3-decisions-recovery-2: `render --repair` acts only on the files a format-2 write of
+its own ledger makes, never on an edit-gates list, and changes an edit-gated file only on a
+code typed at the person's own terminal.
+
+The fixture is `test_qa3_recovery.Fixture` (hermetic: `HOME` a temp folder), a ledger with ADR
+3 in force and drafts 9 and 10. Each journal a refusal case reads is built here from the cold
+read's inputs (S1 to S5, T1), under the test's temp folder W and the test's `HOME`. The
+terminal, the environment and the ancestors are `batchaccept.HOST`'s, replaced in each test,
+so no test opens the real `/dev/tty` or runs `ps`. One class, and one ledger copy for several
+cases, keep the file under 3 s. Rows R1 to R3 are the row's."""
+
+import io
+import json
+import os
+import shutil
+from unittest import mock
+
+import decisions
+from decisions import batchaccept, render
+from decisions.ledger import TREE_SESSION
+from tests.test_d46_adr_log import prose
+from tests.test_d48_format2_writes import PROSE_ADR10
+from tests.test_dc2_batch_accept import PERSON, FakeTerminal, typed
+from tests.test_qa3_recovery import (JOURNAL, PREFER, PREFIX, PROPOSE, REPAIR, SCHEMA, Fixture,
+                                     Stop, flat, read_bytes, sha, stopping, temps_in)
+from tests import test_new
+
+REFUSES = "is not a file a write of"
+TREE_ADR = prose(20, "Every session reads the queue's bound before it starts a job.",
+                 status="proposed", area=TREE_SESSION, title="Read the bound first")
+EMPTY_BLOCK = render.BEGIN + "\n" + render.END + "\n"
+
+
+def everything(*roots):
+    """{path: bytes, or ("link", its target)} of every file and link under each root, `.git`
+    included."""
+    found = {}
+    for root in roots:
+        for folder, dirs, files in os.walk(root):
+            for name in files + [d for d in dirs if os.path.islink(os.path.join(folder, d))]:
+                path = os.path.join(folder, name)
+                if os.path.islink(path):
+                    found[path] = ("link", os.readlink(path))
+                else:
+                    found[path] = read_bytes(path)
+    return found
+
+
+def put(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(data)
+
+
+def no_hooks(folder, names):
+    """copytree's ignore: git's sample hooks, which no verb reads."""
+    return ["hooks"] if os.path.basename(folder) == ".git" else []
+
+
+class Yes:
+    source = "a test's yes"
+
+    def __call__(self, digest, err):
+        pass
+
+
+class RepairBounds(Fixture):
+    """Each test holds a person's terminal that types the code shown, and counts each time
+    the terminal is opened."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = os.path.realpath(os.environ["HOME"])
+        self.terminals, self.opened = [], 0
+        self.person()
+
+    def ledger(self, name):
+        """The fixture's copy, without git's sample hooks."""
+        copy = os.path.join(self.tmp, name)
+        shutil.copytree(self._template_repo, copy, symlinks=True, ignore=no_hooks)
+        os.chdir(copy)
+        self.decisions = os.path.join(copy, "decisions")
+        return copy
+
+    def person(self, env=None, ancestors=PERSON, answer=typed):
+        """HOST for this test: `env`, `ancestors`, and a terminal answering `answer(written)`,
+        or none where `answer` is None."""
+        def tty():
+            self.opened += 1
+            if answer is None:
+                raise OSError(6, "Device not configured")
+            term = FakeTerminal(answer)
+            self.terminals.append(term)
+            return term
+        patch = mock.patch.dict(batchaccept.HOST, {"env": lambda: dict(env or {}),
+                                                   "ancestors": lambda: list(ancestors),
+                                                   "tty": tty})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def main(self, *argv):
+        """`decisions.main` with no global `--no-input`, which the batch `accept` refuses."""
+        out, err = io.StringIO(), io.StringIO()
+        code = decisions.main(list(argv), out=out, err=err)
+        return code, out.getvalue(), err.getvalue()
+
+    def plant(self, repo, files=(), removes=()):
+        """A journal in `repo` naming each `(target, temp, bytes)`, its temp file written with
+        those bytes, and each removal by the sha256 of its bytes; the journal's path."""
+        entries = []
+        for target, temp, data in files:
+            put(temp, data)
+            entries.append({"target": target, "temp": temp, "sha256": sha(data)})
+        gone = [{"path": path, "sha256": sha(read_bytes(path))} for path in removes]
+        journal = os.path.join(repo, JOURNAL)
+        put(journal, json.dumps({"schema": SCHEMA, "pid": 1, "files": entries,
+                                 "removes": gone}).encode("utf-8"))
+        return journal
+
+    def unplant(self, repo, *paths):
+        """The journal of `repo` and each of `paths` removed, after a case that left them."""
+        for path in (os.path.join(repo, JOURNAL),) + paths:
+            if os.path.lexists(path):
+                os.remove(path)
+
+    def refused_whole(self, first, *argv):
+        """R1: `render --repair` exits 2 naming `first`, with every file under W and the
+        test's home byte for byte, the journal and temp files included, and no terminal."""
+        before = everything(self.tmp, self.home)
+        opened = self.opened
+        code, out, err = self.run_cli("render", "--repair", *argv)
+        self.assertEqual(code, 2, out + err)
+        said = flat(out + err)
+        self.assertIn("render --repair: %s: %s %s" % (JOURNAL, first, REFUSES), said)
+        self.assertIn("nothing written", said)
+        self.assertEqual(everything(self.tmp, self.home), before)
+        self.assertEqual(self.opened, opened)
+        return said
+
+    # R1: each journal naming a path outside this ledger's files is refused whole
+
+    def test_r1_the_cold_reads_probes(self):
+        at = self.ledger("x")
+        outside = os.path.join(self.tmp, "outside")
+        with self.subTest(case="S1, a target outside the checkout"):
+            notes, planted = os.path.join(outside, "notes.txt"), os.path.join(
+                outside, PREFIX + "planted")
+            put(notes, b"the person's notes\n")
+            self.plant(at, files=[(notes, planted, b"bytes the journal's author chose\n")])
+            self.refused_whole(notes)
+            self.unplant(at, planted)
+        with self.subTest(case="S2, removals outside the checkout"):
+            keep, empty = os.path.join(outside, "keep.txt"), os.path.join(outside, "empty.lock")
+            put(keep, b"keep me\n")
+            put(empty, b"")
+            self.plant(at, removes=[keep, empty])
+            self.refused_whole(keep)
+            self.unplant(at)
+        with self.subTest(case="S5, a removal of .git/HEAD"):
+            self.plant(at, removes=[os.path.join(at, ".git", "HEAD")])
+            self.refused_whole(os.path.join(at, ".git", "HEAD"))
+            self.unplant(at)
+        gates = os.path.join(self.home, ".claude", "edit-gates")
+        put(gates, b"# the owner's list\n~/.claude/CLAUDE.md\n")
+        with self.subTest(case="S3, the owner's list as a removal"):
+            self.plant(at, removes=[gates])
+            self.refused_whole(gates)
+            self.unplant(at)
+        with self.subTest(case="S3, the owner's list as a target"):
+            planted = os.path.join(self.home, ".claude", PREFIX + "planted")
+            self.plant(at, files=[(gates, planted, b"# head\n")])
+            self.refused_whole(gates)
+            self.unplant(at, planted)
+        with self.subTest(case="S4, the checkout's block and list"):
+            listed = os.path.join(at, ".claude", "edit-gates")
+            self.assertTrue(os.path.isfile(listed))
+            a, b = os.path.join(at, PREFIX + "a"), os.path.join(at, ".claude", PREFIX + "b")
+            self.plant(at, files=[
+                (os.path.join(at, "CLAUDE.md"), a,
+                 b"# CLAUDE.md\nHand lines the journal's author chose.\n"),
+                (listed, b, b"# an empty list\n")])
+            self.refused_whole(listed)
+            self.unplant(at, a, b)
+        with self.subTest(case="T1, a stopped accept's journal copied with its folder"):
+            self.stopped(["accept", "9", "10", "--source", "s"], k=2)
+            with open(os.path.join(at, JOURNAL), encoding="utf-8") as handle:
+                first = json.load(handle)["files"][0]["target"]
+            copy = os.path.join(self.tmp, "y")
+            shutil.copytree(at, copy, symlinks=True)
+            os.chdir(copy)
+            self.refused_whole(first)
+
+    def test_r1_other_paths(self):
+        at = self.ledger("x")
+        with self.subTest(case="an ADR file as a removal"):
+            adr = self.placed(3)
+            self.assertIsNotNone(adr)
+            self.plant(at, removes=[adr])
+            self.refused_whole(adr)
+            self.unplant(at)
+        archive = os.path.join(self.decisions, "archive")
+        for name in ("edit-gates", "Edit-Gates", "EDIT-GATES"):
+            with self.subTest(case="a list in the archive", name=name):
+                target = os.path.join(archive, name)
+                self.plant(at, files=[(target, os.path.join(archive, PREFIX + "t"),
+                                       b"# a list\n")])
+                self.refused_whole(target)
+                self.unplant(at)
+                shutil.rmtree(archive)
+        with self.subTest(case="--into naming a list"):
+            listed = os.path.join(at, ".claude", "edit-gates")
+            b = os.path.join(at, ".claude", PREFIX + "b")
+            self.plant(at, files=[(listed, b, b"# an empty list\n")])
+            before = everything(self.tmp, self.home)
+            code, out, err = self.run_cli("render", "--repair", "--into", listed)
+            self.assertEqual(code, 2, out + err)
+            self.assertIn(listed, flat(out + err))
+            self.assertIn("nothing written", out + err)
+            self.assertEqual(everything(self.tmp, self.home), before)
+            self.unplant(at, b)
+        with self.subTest(case="an allowed name reached through a linked folder"):
+            link = os.path.join(self.tmp, "link")
+            os.symlink(self.decisions, link)
+            target, temp = os.path.join(link, "log.jsonl"), os.path.join(link, PREFIX + "t")
+            self.plant(at, files=[(target, temp, read_bytes(target) + b"\n")])
+            self.refused_whole(target)
+            self.unplant(at, temp)
+
+    # R1's other side, with R2's asking: every write of the ledger, stopped at its second
+    # `os.replace`, completes; a gated one asks the terminal once, a draft or a question never
+
+    def completes(self, argv, gated=True, run=None, repair=()):
+        """Stop `argv` at its second `os.replace`, then `render --repair`: each target holds
+        the bytes the stopped run journaled, as an uninterrupted run writes them, each
+        removal is gone, no temp file and no journal is left."""
+        run = run or self.run_cli
+        repo = os.getcwd()
+        patch, _calls = stopping("replace", 2)
+        with patch:
+            with self.assertRaises(Stop):
+                run(*argv)
+        with open(os.path.join(repo, JOURNAL), encoding="utf-8") as handle:
+            found = json.load(handle)
+        self.assertTrue(found["files"])
+        opened = self.opened
+
+        def never():
+            raise AssertionError("the terminal was opened for %s" % argv[0])
+        with mock.patch.dict(batchaccept.HOST, {} if gated else {"tty": never}):
+            out = self.ok("render", "--repair", *repair)
+        self.assertIn("render --repair: completed", out)
+        for entry in found["files"]:
+            self.assertEqual(sha(read_bytes(entry["target"])), entry["sha256"], entry)
+        for entry in found["removes"]:
+            self.assertFalse(os.path.exists(entry["path"]), entry)
+        self.assertFalse(os.path.exists(os.path.join(repo, JOURNAL)))
+        self.assertEqual(temps_in(os.path.dirname(repo)), [])
+        self.assertEqual(self.opened - opened, 1 if gated else 0)
+        if gated:
+            self.assertEqual(self.terminals[-1].reads, 1)
+            self.assertIn(b"render --repair", self.terminals[-1].written)
+        return found
+
+    def test_r1_every_write_of_the_ledger_completes(self):
+        repo = self.ledger(os.path.join("tree", "suite"))
+        with self.subTest(verb="new"):
+            self.completes(["new"] + test_new.PARTS, gated=False)
+        with self.subTest(verb="answer, a first-option pick"):
+            self.draft(11, PROSE_ADR10.replace("adr: 10", "adr: 11").replace("# ADR 10:",
+                                                                               "# ADR 11:"))
+            self.completes(["answer", "11", "--pick", "Pin", "--source", "s"])
+            self.assertFalse(os.path.exists(os.path.join(self.decisions, "proposed",
+                                                         "0011-draft.md")))
+        with self.subTest(verb="propose"):
+            self.completes(PROPOSE, gated=False)
+        with self.subTest(verb="reject"):
+            self.completes(["reject", "12", "--reason", "r"])
+        with self.subTest(verb="propose --renumber"):
+            self.completes(["propose", "--renumber", "10"], gated=False)
+        with self.subTest(verb="prefer"):
+            self.completes(PREFER)
+        with self.subTest(verb="the batch accept"):
+            with mock.patch.object(batchaccept, "authorizer", return_value=Yes()):
+                self.completes(["accept", "DECISIONS.md:9"], run=self.main)
+        with self.subTest(verb="accept"):
+            self.draft(20, TREE_ADR)
+            self.completes(["accept", "20", "--source", "s"])
+        with self.subTest(verb="render --scope tree"):
+            found = self.completes(["render", "--scope", "tree"])
+            self.assertEqual([os.path.dirname(e["target"]) for e in found["files"]],
+                             [os.path.dirname(repo)])
+        with self.subTest(verb="render --into"):
+            notes = os.path.join(repo, "notes.md")
+            self.write(notes, "# Notes\n\n" + EMPTY_BLOCK)
+            patch, _calls = stopping("replace", 2)
+            with patch:
+                with self.assertRaises(Stop):
+                    self.run_cli("render", "--into", "notes.md")
+            self.refused_whole(notes)
+            self.unplant(repo, *temps_in(repo))
+            self.completes(["render", "--into", "notes.md"], repair=("--into", "notes.md"))
+        with self.subTest(verb="render, four files"):
+            for name in ("DECISIONS.md", "PREFERENCES.md"):
+                path = os.path.join(repo, name)
+                put(path, read_bytes(path) + b"\n")
+            claude = os.path.join(repo, "CLAUDE.md")
+            text = self.read(claude)
+            start, end = text.index(render.BEGIN), text.index(render.END) + len(render.END)
+            self.write(claude, text[:start] + render.BEGIN + "\n" + render.END + text[end:])
+            self.write(os.path.join(repo, "AGENTS.md"), "# Agents\n\n" + EMPTY_BLOCK)
+            found = self.completes(["render"])
+            self.assertEqual({os.path.basename(e["target"]) for e in found["files"]},
+                             {"DECISIONS.md", "CLAUDE.md", "AGENTS.md", "PREFERENCES.md"})
+        self.ok("render", "--check")
+
+    # R2, on S4 without the list: the checkout's CLAUDE.md from `.decisions-a`
+
+    def test_r2_the_terminal_on_s4_without_the_list(self):
+        at = self.ledger("x")
+        claude = os.path.join(at, "CLAUDE.md")
+        want = b"A hand line the person keeps.\n" + read_bytes(claude)
+        journal = self.plant(at, files=[(claude, os.path.join(at, PREFIX + "a"), want)])
+        digest = sha(read_bytes(journal))
+        for case, host, said in (
+                ("an agent's variable", {"env": {"CLAUDECODE": "1"}}, "CLAUDECODE"),
+                ("an agent ancestor", {"ancestors": ["zsh", "claude", "login"]}, "`claude`"),
+                ("no terminal", {"answer": None}, "no terminal"),
+                ("end of input", {"answer": lambda written: b""}, "end of input"),
+                ("a wrong code", {"answer": lambda written: b"AAAAAA\n"}, "not the code")):
+            with self.subTest(case=case):
+                self.person(**host)
+                before = everything(self.tmp, self.home)
+                code, out, err = self.run_cli("render", "--repair")
+                self.assertEqual(code, 2, out + err)
+                self.assertIn(said, flat(out + err))
+                self.assertIn("terminal", out + err)
+                self.assertIn("nothing written", out + err)
+                self.assertEqual(everything(self.tmp, self.home), before)
+        self.person()
+        opened = self.opened
+        code, out, err = self.run_cli("render", "--repair")
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(read_bytes(claude).startswith(b"A hand line the person keeps.\n"))
+        self.assertFalse(os.path.exists(journal))
+        self.assertEqual(self.opened - opened, 1)
+        term = self.terminals[-1]
+        self.assertEqual(term.reads, 1)
+        shown = term.written.decode("utf-8")
+        self.assertIn("render --repair", shown)
+        self.assertIn("CLAUDE.md", shown)
+        self.assertIn(digest[:batchaccept.SHOWN], shown)
+        self.assertNotIn(term.code(), out + err)
+        self.assertNotIn("type the code", out + err)
+
+    # R3: `render --check` and `render --lint` read a journal as the repair would
+
+    def test_r3_check_and_lint(self):
+        at = self.ledger("x")
+        notes = os.path.join(self.tmp, "outside", "notes.txt")
+        planted = os.path.join(self.tmp, "outside", PREFIX + "planted")
+        put(notes, b"the person's notes\n")
+        self.plant(at, files=[(notes, planted, b"x\n")])
+        refused = ("%s: a stopped write whose journal render --repair refuses: %s is not a file "
+                   "a write of DECISIONS.md makes; read it and remove it by hand"
+                   % (JOURNAL, notes))
+        for flag in ("--check", "--lint"):
+            with self.subTest(journal="S1", flag=flag):
+                code, out, err = self.run_cli("render", flag)
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(refused, out.splitlines())
+        self.unplant(at, planted)
+        self.stopped(["accept", "9", "10", "--source", "s"], k=2)
+        with open(os.path.join(at, JOURNAL), encoding="utf-8") as handle:
+            count = len(json.load(handle)["files"])
+        asks = ("%s: a stopped write of %d files; %s completes it at a terminal of your own"
+                % (JOURNAL, count, REPAIR))
+        for flag in ("--check", "--lint"):
+            with self.subTest(journal="a stopped accept", flag=flag):
+                code, out, err = self.run_cli("render", flag)
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(asks, out.splitlines())
