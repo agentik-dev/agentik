@@ -431,6 +431,8 @@ def load(
                 if m:
                     if not allow_block_list_mappings:
                         fail(ln, "a mapping in a list: a list holds scalars alone")
+                    if body[2:3] == " ":
+                        fail(ln, "bad indentation")
                     item_path = key_path + (len(out),)
                     where[item_path] = ln
                     out.append(seq_mapping(item_path, indent, m, ln))
