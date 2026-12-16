@@ -982,5 +982,208 @@ class TestR18AStoreFromBeforeNames(RunNames):
         self.assertEqual(self.rows_under("beta"), ["bx"])
 
 
+class TestR19CountsOfAnyBytes(LauncherBase):
+    """R19: a `counts` value of any bytes is read; one that is not UTF-8 leaves its run
+    unnamed, never a name holding a replacement character."""
+
+    def setUp(self):
+        super().setUp()
+        self.a, self.b = self.tmp / "a" / "proj", self.tmp / "b" / "proj"
+        _init_repo(self.a, {"history/rows/ax/row.md": _row("ax"),
+                            "NICE_TO_HAVE.md": _nice(("n1", "S4", "alpha finding"))})
+        _init_repo(self.b, {"history/rows/bx/row.md": _row("bx"),
+                            "NICE_TO_HAVE.md": _nice(("n1", "S4", "beta finding"))})
+        for root, extra in ((self.a, []), (self.b, ["--records-repo", "beta"])):
+            rc, out, err = self.run_cli(work_cli.run_work,
+                                        ["import-rows", str(root), "--json"] + extra)
+            self.assertEqual(rc, 0, out + err)
+
+    def test_counts_that_are_not_utf8_leave_the_run_unnamed(self):
+        values = (
+            ("ff 7b", b"\xff\x7b"),
+            ("a name that is not UTF-8", b'{"records_repo": "\xffbeta"}'),
+        )
+        for label, value in values:
+            with self.subTest(label):
+                conn = sqlite3.connect(str(self.db))
+                try:
+                    conn.execute("UPDATE import_runs SET counts = CAST(? AS TEXT) WHERE id = 2",
+                                 (value,))
+                    conn.commit()
+                finally:
+                    conn.close()
+                rc, out, err = self.run_cli(work_cli.run_findings, ["list", "--json"],
+                                            env=self.tool_env)
+                self.assertEqual(rc, 0, out + err)
+                repos = {r["repo"]: r for r in json.loads(out)["repos"]}
+                self.assertEqual([i["rank"] for i in repos["beta"]["items"]], [None])
+                self.assertEqual([i["rank"] for i in repos["proj"]["items"]], [1])
+                conn = state_db.open(str(self.db), readonly=True)
+                try:
+                    self.assertEqual(work_cli._newest_import_roots(conn), {"proj": str(self.a)})
+                finally:
+                    conn.close()
+                # The plain imports are answered by the name check: `b/proj`'s run, unnamed,
+                # is read under its folder's name.
+                for root in (self.a, self.b):
+                    rc, out, err = self.run_cli(work_cli.run_work,
+                                                ["import-rows", str(root), "--json"])
+                    self.assertEqual(rc, 2, out + err)
+                    error = json.loads(out)["error"]
+                    self.assertEqual(error["code"], "records_repo_taken")
+                    self.assertNotIn("\ufffd", out)
+
+
+class TestR20APlaceholderForARunWithNoName(RunNames):
+    """R20: where the blocking run recorded no name, the remedy is no command that can run."""
+
+    def test_the_remedy_of_an_unnamed_run_imports_nothing(self):
+        self.assertEqual(self.import_rows(self.b)[:2], (0, "ok"))
+        conn = sqlite3.connect(str(self.db))
+        try:
+            doc = json.loads(conn.execute("SELECT counts FROM import_runs").fetchone()[0])
+            doc.pop("records_repo")
+            conn.execute("UPDATE import_runs SET counts = ?", (json.dumps(doc),))
+            conn.commit()
+        finally:
+            conn.close()
+        before = self.counts()
+        rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.a), "--json"])
+        self.assertEqual(rc, 2, out + err)
+        error = json.loads(out)["error"]
+        self.assertEqual((error["code"], error["taken_by"], error["taken_by_named"]),
+                         ("records_repo_taken", str(self.b), False))
+        self.assertIn("--records-repo proj", error["message"])
+        self.assertIn("choose another name", error["message"])
+        self.assertIn("--records-repo <a name>", error["remedy"])
+        argv = shlex.split(error["remedy"])
+        self.assertEqual(argv[:3], ["agentik", "work", "import-rows"])
+        rc, out, err = self.run_cli(work_cli.run_work, argv[2:] + ["--json"])
+        self.assertNotEqual(rc, 0, out + err)
+        self.assertEqual(self.counts(), before)
+        self.assertEqual(self.rows_under("proj"), ["bx"])
+        # The plain refusal on stderr gives the same placeholder.
+        rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.a)])
+        self.assertEqual(rc, 2)
+        self.assertIn("--records-repo <a name>", err)
+
+
+# A child process that waits until every importer of the round is ready, then runs a plain
+# `work import-rows`: the imports start at one instant. argv: lib, db, root, barrier, tag, n.
+CHILD_AT_ONCE = r"""
+import os, sys, time
+sys.path.insert(0, sys.argv[1])
+from agentik_core import work_cli
+db, root, barrier, tag, n = sys.argv[2:7]
+open(os.path.join(barrier, tag), "w").close()
+deadline = time.time() + 10
+while len(os.listdir(barrier)) < int(n) and time.time() < deadline:
+    pass
+env = {"HOME": os.environ["HOME"], "PATH": os.environ["PATH"]}
+sys.exit(work_cli.run_work(["import-rows", root, "--json", "--db", db], env=env, cwd=root))
+"""
+
+
+class TestR21TheCheckInsideTheWrite(RunNames):
+    """R21: the name check runs inside the write transaction that writes the run."""
+
+    def test_an_import_between_the_check_and_the_write_is_held_off(self):
+        real = work_cli._records_name_taken
+        inner, calls = [], []
+
+        def check_then_import_another(*args, **kwargs):
+            got = real(*args, **kwargs)
+            calls.append(args[2])
+            if len(calls) == 1:  # the outer import's check: the inner import runs whole here
+                with mock.patch.object(state_db, "BUSY_TIMEOUT_MS", 50):
+                    inner.append(self.run_cli(work_cli.run_work,
+                                              ["import-rows", str(self.b), "--json"]))
+            return got
+
+        with mock.patch.object(work_cli, "_records_name_taken", check_then_import_another):
+            rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.a), "--json"])
+        self.assertEqual(len(inner), 1)
+        inner_rc, inner_out, inner_err = inner[0]
+        self.assertFalse(rc == 0 and inner_rc == 0, out + err + inner_out + inner_err)
+        self.assertEqual((rc, inner_rc), (0, 3), out + err + inner_out + inner_err)
+        self.assertEqual(json.loads(inner_out)["error"]["code"], "store_busy")
+        self.assertEqual(self.rows_under("proj"), ["ax"])
+        self.assertEqual(self.run_names(), ["proj"])
+        self.assertEqual(self.import_rows(self.b)[:2], (2, "records_repo_taken"))
+
+    def test_two_plain_imports_at_one_instant_never_both_pass(self):
+        for n in range(8):
+            db = self.tmp / ("round-%d.db" % n)
+            state_db.open(str(db)).close()  # made and empty
+            barrier = self.tmp / ("start-%d" % n)
+            barrier.mkdir()
+            procs = [subprocess.Popen(
+                [sys.executable, "-c", CHILD_AT_ONCE, str(ROOT / "lib"), str(db), str(root),
+                 str(barrier), "p%d" % i, "2"],
+                env=self.child_env, cwd=str(self.tmp), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, universal_newlines=True)
+                for i, root in enumerate((self.a, self.b))]
+            got = [(p.wait(timeout=60), p.stdout.read() + p.stderr.read()) for p in procs]
+            for p in procs:
+                p.stdout.close()
+                p.stderr.close()
+            codes = sorted(rc for rc, _ in got)
+            with self.subTest(round=n):
+                self.assertNotEqual(codes, [0, 0], got)
+                self.assertEqual(codes[0], 0, got)
+                self.assertIn(codes[1], (2, 3), got)
+                conn = sqlite3.connect(str(db))
+                try:
+                    keys = sorted(k for (k,) in conn.execute(
+                        "SELECT key FROM work_items WHERE records_repo = 'proj'"))
+                finally:
+                    conn.close()
+                self.assertIn(keys, (["ax"], ["bx"]), got)
+
+
+class TestR22ANameNoRunTells(RunNames):
+    """R22: a plain import under a name that holds rows no run read under it tells is refused."""
+
+    def test_a_name_with_rows_and_no_run_of_its_own_is_refused(self):
+        self.assertEqual(self.import_rows(self.a)[:2], (0, "ok"))
+        self.assertEqual(self.import_rows(self.b, "--records-repo", "beta")[:2], (0, "ok"))
+        self.unname_every_run()
+        before = self.counts()
+        rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.c), "--json"])
+        self.assertEqual(rc, 2, out + err)
+        error = json.loads(out)["error"]
+        self.assertEqual(error["code"], "records_repo_taken")
+        self.assertIn("--records-repo <a name>", error["remedy"])
+        self.assertEqual(self.counts(), before)
+        self.assertEqual(self.rows_under("beta"), ["bx"])
+        # `a/proj` gets no refusal of this kind: `proj` has runs read under it, and the
+        # answer is the name check's for `b/proj`'s unnamed run.
+        rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.a), "--json"])
+        self.assertEqual(rc, 2, out + err)
+        self.assertEqual(json.loads(out)["error"]["taken_by"], str(self.b))
+
+    def test_a_name_with_its_own_runs_still_imports(self):
+        other = self.tmp / "b" / "other"
+        _init_repo(other, {"history/rows/ox/row.md": _row("ox")})
+        self.assertEqual(self.import_rows(self.a)[:2], (0, "ok"))
+        self.assertEqual(self.import_rows(other, "--records-repo", "beta")[:2], (0, "ok"))
+        self.unname_every_run()
+        self.assertEqual(self.import_rows(self.c)[:2], (2, "records_repo_taken"))
+        self.assertEqual(self.import_rows(self.a)[:2], (0, "ok"))
+        self.assertEqual(self.rows_under("proj"), ["ax"])
+
+    def unname_every_run(self):
+        conn = sqlite3.connect(str(self.db))
+        try:
+            for run_id, counts in conn.execute("SELECT id, counts FROM import_runs").fetchall():
+                doc = json.loads(counts)
+                doc.pop("records_repo", None)
+                conn.execute("UPDATE import_runs SET counts = ? WHERE id = ?",
+                             (json.dumps(doc), run_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
