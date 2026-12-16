@@ -266,6 +266,52 @@ class NoQueueProbeTest(unittest.TestCase):
                 )
                 self.assertEqual(rc_c, 1, (code, out_c))
 
+    def _snapshot(self, folder: Path) -> dict:
+        return {
+            str(p.relative_to(folder)): p.read_bytes() if p.is_file() else None
+            for p in sorted(folder.rglob("*"))
+        } if folder.exists() else {}
+
+    def test_r3_no_queue_with_in_job_is_a_usage_error(self):
+        """ss1-...-2 R3: `--no-queue` with `--in-job` exits 2 before the slot is probed and
+        before any `make` runs, busy slot or free, green Makefile or red."""
+        fake = self.top / "fake-bin"
+        fake.mkdir()
+        (fake / "make").write_text(
+            f'#!/bin/sh\necho "$@" >> "{self.out}/make-ran"\nexec /usr/bin/make "$@"\n',
+            encoding="utf-8",
+        )
+        (fake / "make").chmod(0o755)
+        gid = "20261216-120000-41"
+        env = {**self.env, "PATH": f"{fake}:{self.env['PATH']}", gate.JOB_MARK: gid}
+        green = (self.wt / "Makefile").read_text(encoding="utf-8")
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            gate, "spawn_serve", lambda root, popen=None: False
+        ):
+            for name, text in (("green", green), ("red", "check:\n\t@exit 9\n")):
+                (self.wt / "Makefile").write_text(text, encoding="utf-8")
+                self._git(self.wt, "add", "Makefile")
+                self._git(self.wt, "commit", "-q", "--allow-empty", "-m", name)
+                for busy in (True, False):
+                    shutil.rmtree(gate._queue(self.root), ignore_errors=True)
+                    if busy:
+                        gate.enqueue(self.root, str(self.repo), ["/usr/bin/true"],
+                                     dict(self.env), [], 60, "existing", None, time.time())
+                    before = self._snapshot(gate._queue(self.root))
+                    for argv in (["--check", "--in-job", "--no-queue"],
+                                 ["--in-job", "--no-queue"]):
+                        rc, out, err = _cli_run("gate", "run", str(self.wt), *argv)
+                        where = (busy, name, argv)
+                        self.assertEqual((rc, out), (2, ""), (where, err))
+                        self.assertEqual(len(err.strip().splitlines()), 1, (where, err))
+                        self.assertIn("--no-queue", err, where)
+                        self.assertIn("--in-job", err, where)
+                        self.assertFalse((self.out / "make-ran").exists(), where)
+                        self.assertFalse((self.out / "count").exists(), where)
+                        self.assertFalse(
+                            (gate.entry_dir(self.root, gid) / land.CHECK_FILE).exists(), where)
+                        self.assertEqual(self._snapshot(gate._queue(self.root)), before, where)
+
     def test_r7_help_names_no_queue_and_its_four_exits(self):
         with mock.patch.dict(os.environ, self.env, clear=True):
             rc, out, _ = _cli_run("gate", "run", "--help")
