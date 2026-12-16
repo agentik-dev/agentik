@@ -6,7 +6,7 @@ allowed-tools: Read, Grep, Glob, Edit, Write, Bash
 
 # Cross-Project CLI Style Guide (`cli-ux`)
 
-Apply this skill whenever you design, scaffold, implement, or review a command-line interface, subcommand, flag, prompt, table, live progress region, or refusal message. Canonical specification: `docs/CLI-STYLE-GUIDE.md` in `github.com/agentik-dev/agentik-commons`.
+Apply this skill whenever you design, scaffold, implement, or review a command-line interface, subcommand, flag, prompt, table, live progress region, or refusal message. Canonical specification: `packages/commons/docs/CLI-STYLE-GUIDE.md` in `github.com/agentik-dev/agentik`.
 
 ## 1. Choose the Right Runtime Base
 

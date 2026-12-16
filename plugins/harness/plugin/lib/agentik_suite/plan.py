@@ -31,7 +31,8 @@ import sys
 import agentik_install
 
 MARKETPLACE = "agentik"
-SOURCE = "agentik-dev/agentik-commons"
+SOURCE = "agentik-dev/agentik"
+FORMER_SOURCES = ("agentik-dev/agentik-commons",)
 FLOOR = (3, 9)
 DOOR = agentik_install.DOOR
 SUITE = "agentik-harness"  # the command the door hands a word it has no tool for
@@ -208,6 +209,21 @@ def need_met(need, search, env):
     if how[1] is None:
         return bool(shutil.which(how[0], path=search))
     return any(_imports(exe, how[1], env) for _, exe in interpreters(search))
+
+
+def _market_lacks(entry, names, rows):
+    """Chosen plugins planned from the agentik marketplace that the marketplace's own
+    marketplace.json does not name; empty where the file is absent, unreadable, or lacks a
+    plugins list (row cm1 R8)."""
+    where = entry.get("installLocation") if isinstance(entry, dict) else None
+    if not isinstance(where, str) or not where:
+        return []
+    market = _read_json(os.path.join(where, ".claude-plugin", "marketplace.json"))
+    plugins = market.get("plugins") if isinstance(market, dict) else None
+    if not isinstance(plugins, list):
+        return []
+    listed = {p["name"] for p in plugins if isinstance(p, dict) and isinstance(p.get("name"), str)}
+    return [n for n in names if rows[n]["kind"] in ("own", "absent") and n not in listed]
 
 
 def _step(n, sid, state, subject, mid, command=None, line="run", **values):
@@ -388,7 +404,22 @@ def build(names, env, lib, tool, version, cwd=None, hosts=None):
         # 2: the marketplace
         known_mkts = _read_json(os.path.join(config, "plugins", "known_marketplaces.json"))
         if isinstance(known_mkts, dict) and MARKETPLACE in known_mkts:
-            steps.append(_step(2, "marketplace", "ok", MARKETPLACE, "setup.market.ok"))
+            entry = known_mkts.get(MARKETPLACE)
+            lacking = _market_lacks(entry, names, rows)
+            if lacking:
+                source = entry.get("source") if isinstance(entry, dict) else None
+                where = entry.get("installLocation") if isinstance(entry, dict) else None
+                if isinstance(source, dict) and source.get("source") == "directory":
+                    steps.append(_step(2, "marketplace", "warn", MARKETPLACE,
+                                       "setup.market.lacks.local",
+                                       names=", ".join(lacking),
+                                       path=shown(where, home)))
+                else:
+                    steps.append(_step(2, "marketplace", "warn", MARKETPLACE,
+                                       "setup.market.lacks",
+                                       names=", ".join(lacking)))
+            else:
+                steps.append(_step(2, "marketplace", "ok", MARKETPLACE, "setup.market.ok"))
         else:
             steps.append(_step(2, "marketplace", "todo", MARKETPLACE, "setup.market.missing",
                                "claude plugin marketplace add %s" % SOURCE))
