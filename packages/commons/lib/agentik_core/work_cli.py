@@ -278,13 +278,16 @@ def _run_name(counts: Any) -> Optional[str]:
 
 
 def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
-                        env: Optional[Dict[str, str]] = None) -> Optional[Tuple[str, bool]]:
+                        env: Optional[Dict[str, str]] = None
+                        ) -> Optional[Tuple[Optional[str], bool]]:
     """(an import root of a run that wrote under the records name `name` that is another
     repository than `root`, whether that run recorded its name), where the store holds items
     or findings under that name; else None. A run that recorded no name (made before names
     were recorded, or outside `work import-rows`) is read as written under its folder's name. Two roots are one repository
     when their real paths are equal or their common git directories are; a recorded root that
-    no longer resolves is another unless its real path is `root`'s."""
+    no longer resolves is another unless its real path is `root`'s. Where the name holds items
+    or findings and no run is read under it, the store cannot tell which repository wrote
+    them: (None, False)."""
     held = conn.execute(
         "SELECT EXISTS (SELECT 1 FROM work_items WHERE records_repo = ?) "
         "OR EXISTS (SELECT 1 FROM findings WHERE records_repo = ?)", (name, name),
@@ -294,6 +297,7 @@ def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
     real_root = os.path.realpath(root)
     root_common: Any = False  # not yet read
     seen = set()
+    read_under = False
     for recorded, counts in conn.execute(
         "SELECT source_root, CAST(counts AS BLOB) FROM import_runs WHERE source_root IS NOT NULL "
         "ORDER BY id DESC"
@@ -306,6 +310,7 @@ def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
             run_name = os.path.basename(repo_config.disk_case(os.path.realpath(recorded)))
         if run_name != name:
             continue
+        read_under = True
         seen.add(recorded)
         real_recorded = os.path.realpath(recorded)
         if real_recorded == real_root:
@@ -314,20 +319,34 @@ def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
             root_common = _common_git_dir(real_root, env=env)
         if root_common is None or _common_git_dir(real_recorded, env=env) != root_common:
             return recorded, named
-    return None
+    return None if read_under else (None, False)
 
 
 class _NameTaken(Exception):
     """Raised by the name check inside `state_db.import_hq`'s transaction: it rolls back."""
 
-    def __init__(self, taken_by: Tuple[str, bool]):
-        super().__init__(taken_by[0])
+    def __init__(self, taken_by: Tuple[Optional[str], bool]):
+        super().__init__(taken_by[0] or "")
         self.taken_by = taken_by
 
 
 def _refuse_name_taken(t: term.Term, json_mode: bool, repo_name: str, real_root: str,
-                       taken_by: Tuple[str, bool]) -> int:
-    """The refusal of a plain import under a records name another repository holds."""
+                       taken_by: Tuple[Optional[str], bool]) -> int:
+    """The refusal of a plain import under a records name another repository holds, or one
+    the store cannot tell the repository of."""
+    if taken_by[0] is None:
+        # Rows under the name and no run read under it: they came from an import under a
+        # name given by flag before runs recorded one, of a repository the store cannot name.
+        return _emit_error(
+            t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
+            "refused: the records name %r holds rows, and no import run is read under it (none "
+            "recorded that name, and none with no name has that folder name), so the store "
+            "cannot tell which repository wrote them; import this root under a name of its own"
+            % repo_name,
+            fix="agentik work import-rows %s --records-repo <a name>" % shlex.quote(real_root),
+            json_mode=json_mode, exit_code=2,
+            extra={"records_repo": repo_name, "taken_by": None, "taken_by_named": False},
+        )
     if taken_by[1]:
         return _emit_error(
             t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
