@@ -7,6 +7,14 @@
 - R5: planes 1 and 2 match a name in NFC and NFD alike.
 - R6: a prompt stub that is not UTF-8 is the exit 2 refusal.
 
+The fix round after the first review, R10 to R15:
+- R10: `find`'s expression is judged whatever precedes it, `--` included.
+- R11: an option word takes its value as git takes it; the next word is judged, never consumed.
+- R12: a string command is judged as `/bin/sh` would run it, or refused.
+- R13: the snapshot's record holds the change time.
+- R14: pins for each field of the snapshot's record, its folders and a removed path.
+- R15: planes 1 and 2 put a name in NFD before the case fold and in NFC after it.
+
 Every child process a test starts records its pid in the test's temp folder; the cleanup ends
 any still alive.
 """
@@ -451,6 +459,220 @@ class TestR6PromptNotUtf8(_Base):
         _write(os.path.join(self.target, "config.yaml"), "prompt_file: rules.md\n")
         stub = _write(os.path.join(self.target, "rules.md"), b"\xffrules\n")
         self.assertRefusal(stub)
+
+
+class TestR10FindAfterDoubleDash(unittest.TestCase):
+    def test_find_expression_after_double_dash_is_judged(self):
+        for line in (
+            "find -- . -name '*.md' -delete",
+            "find -- content -exec touch design/p {} +",
+        ):
+            with self.subTest(line=line):
+                self.assertFalse(cf.is_readonly_validator(line))
+
+    def test_find_without_double_dash_still_allowed(self):
+        self.assertTrue(cf.is_readonly_validator("find content -name '*.md'"))
+        self.assertTrue(cf.is_readonly_validator("test -f content/a.md"))
+
+
+class TestR11ValueWordsAsGitTakesThem(unittest.TestCase):
+    REFUSED = (
+        "git diff -U --output=design/x",
+        "git log -1 -U --output=design/x",
+        "git show -U --output=design/x",
+        "git rev-list -U --output=design/x HEAD",
+        "git shortlog -U --output=design/x HEAD",
+        "git log -1 --format --output=design/x",
+        "git log -1 --min-parents --output=design/x",
+        "git log -1 --max-parents --output=design/x",
+    )
+    ALLOWED = (
+        "git diff -U3",
+        "git log -1 -U5 --stat",
+        "git log -1 --format=%H",
+        "git log --min-parents=2 --max-parents=3 --oneline",
+        "git log -n 3 --since 2020-01-01",
+    )
+
+    def test_refused(self):
+        for line in self.REFUSED:
+            with self.subTest(line=line):
+                self.assertFalse(cf.is_readonly_validator(line))
+
+    def test_allowed(self):
+        for line in self.ALLOWED:
+            with self.subTest(line=line):
+                self.assertTrue(cf.is_readonly_validator(line))
+
+
+class TestR12StringAsShellRunsIt(unittest.TestCase):
+    REFUSED = (
+        "cat content/a.md#; touch design/p",
+        "uniq */a.md",
+        "uniq {content,design}/a.md",
+        "uniq content/a.md$IFS''design/a.md",
+        "sort content/a.md$IFS-odesign/a.md",
+        "find .$IFS-name$IFS'*.md'$IFS-delete",
+        "git diff HEAD$IFS--output=design/x",
+        "git log -1 --format=%H$IFS--output=design/x",
+        "sort ?oCLAUDE.md content/a.md",
+        "cat content/a.md |& tee design/p",
+        "true &| touch design/p",
+    )
+    ALLOWED = (
+        "find content -name '*.md'",
+        "grep -rn hello content | wc -l",
+        "grep -n '$HOME' content/a.md",
+        "grep -n \"a*b\" content/a.md",
+        "cat 'content/a b.md'",
+        "cat content/a.md#",
+    )
+
+    def test_refused(self):
+        for line in self.REFUSED:
+            with self.subTest(line=line):
+                self.assertFalse(cf.is_readonly_validator(line))
+
+    def test_allowed(self):
+        for line in self.ALLOWED:
+            with self.subTest(line=line):
+                self.assertTrue(cf.is_readonly_validator(line))
+
+
+class _StatView:
+    """A stat result with some fields replaced."""
+
+    def __init__(self, st, **over):
+        self._st = st
+        self._over = over
+
+    def __getattr__(self, name):
+        if name in self._over:
+            return self._over[name]
+        return getattr(self._st, name)
+
+
+class TestR13R14SnapshotRecord(_Base):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.make_repo(
+            "record",
+            "content:\n  protect_design:\n    - design/**\n  check_timeout_sec: 10\n",
+            gitignore="design/gen/\npublic/\n",
+            files=("CLAUDE.md", "design/a.md", "content/a.md"),
+        )
+
+    def fg(self, cmd):
+        return cf.run_foreground_check(self.repo, cmd, timeout_sec=10, env=self.env)
+
+    def assertNamed(self, res, rel):
+        self.assertFalse(res.ok, res)
+        self.assertIsNotNone(res.screen)
+        self.assertIn(rel, [v.rel_path for v in res.screen.violations])
+
+    # R13: a same-size rewrite with its mtime put back.
+    def test_r13_hook_rewritten_same_size_mtime_put_back(self):
+        _write(os.path.join(self.repo, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 0\n")
+        res = self.fg(
+            "cp -p .git/hooks/pre-commit ../ref-hook && printf '#!/bin/sh\\nexit 1\\n' > "
+            ".git/hooks/pre-commit && touch -r ../ref-hook .git/hooks/pre-commit"
+        )
+        self.assertNamed(res, ".git/hooks/pre-commit")
+
+    def test_r13_ignored_design_file_same_size_mtime_put_back(self):
+        _write(os.path.join(self.repo, "design", "gen", "old.md"), "old1\n")
+        res = self.fg(
+            "cp -p design/gen/old.md ../ref-old && printf 'new1\\n' > design/gen/old.md "
+            "&& touch -r ../ref-old design/gen/old.md"
+        )
+        self.assertNamed(res, "design/gen/old.md")
+
+    def test_r13_controls_pass(self):
+        _write(os.path.join(self.repo, "public", "x.html"), "hi\n")
+        for cmd in ("git status", "git diff", "git log --oneline", "cat public/x.html && ls public"):
+            with self.subTest(cmd=cmd):
+                res = self.fg(cmd)
+                self.assertTrue(res.ok, (res, res.screen))
+
+    # R14: one field of the record changed alone, through a stat view.
+    def screen_with(self, rel, change):
+        before = cf.snapshot_protected(self.repo)
+        target = os.path.normpath(os.path.join(self.repo, *rel.split("/")))
+        real_lstat = os.lstat
+
+        def fake(path, *args, **kwargs):
+            st = real_lstat(path, *args, **kwargs)
+            if os.path.normpath(os.fspath(path)) == target:
+                return _StatView(st, **change(st))
+            return st
+
+        with mock.patch.object(cf.os, "lstat", fake):
+            res = cf.screen_git_changes(self.repo, before=before)
+        return res
+
+    def test_r14_inode_alone(self):
+        res = self.screen_with("design/a.md", lambda st: {"st_ino": st.st_ino + 1})
+        self.assertFalse(res.ok, res)
+        self.assertIn("design/a.md", [v.rel_path for v in res.violations])
+
+    def test_r14_mode_alone(self):
+        res = self.screen_with("design/a.md", lambda st: {"st_mode": st.st_mode ^ 0o100})
+        self.assertFalse(res.ok, res)
+        self.assertIn("design/a.md", [v.rel_path for v in res.violations])
+
+    def test_r14_mtime_alone(self):
+        res = self.screen_with("design/a.md", lambda st: {"st_mtime_ns": st.st_mtime_ns + 1000})
+        self.assertFalse(res.ok, res)
+        self.assertIn("design/a.md", [v.rel_path for v in res.violations])
+
+    def test_r14_stat_view_alone_is_no_change(self):
+        res = self.screen_with("design/a.md", lambda st: {})
+        self.assertTrue(res.ok, res)
+
+    def test_r14_empty_folder_removed(self):
+        os.makedirs(os.path.join(self.repo, "design", "empty"))
+        res = self.fg("rmdir design/empty")
+        self.assertNamed(res, "design/empty")
+
+    def test_r14_removed_file_is_named(self):
+        _write(os.path.join(self.repo, "design", "gen", "x.md"), "q\n")
+        res = self.fg("rm design/gen/x.md")
+        self.assertNamed(res, "design/gen/x.md")
+        how = [v.reason for v in res.screen.violations if v.rel_path == "design/gen/x.md"]
+        self.assertIn("removed", how[0])
+
+
+class TestR15FoldThenCompose(_Base):
+    # U+1F80 is alpha with psili and ypogegrammeni; its NFD is alpha, psili, ypogegrammeni.
+    PATTERN = "ᾀ.md"
+    ODD = "ᾀ.md"
+    NFD = "ᾀ.md"
+
+    def fence(self, **kw):
+        root = os.path.join(self.tmp, "r15")
+        os.makedirs(root, exist_ok=True)
+        return cf.ContentFence(root, **kw)
+
+    def test_unnormalized_spelling_denied_where_case_folds(self):
+        self.assertEqual(unicodedata.normalize("NFC", self.ODD), self.PATTERN)
+        self.assertNotEqual(unicodedata.normalize("NFD", self.ODD), self.ODD)
+        for case_sensitive in (False, True):
+            fence = self.fence(protect_design=[self.PATTERN], case_sensitive=case_sensitive)
+            for spelled in (self.ODD, self.NFD, self.PATTERN):
+                with self.subTest(case_sensitive=case_sensitive, spelled=ascii(spelled)):
+                    d = fence.check_write(spelled)
+                    self.assertFalse(d.allowed)
+                    self.assertEqual(d.plane, "plane2_protect_design")
+
+    def test_unnormalized_spelling_denied_by_plane1(self):
+        fence = self.fence(edit_gates=[self.PATTERN], case_sensitive=False)
+        d = fence.check_write(self.ODD)
+        self.assertFalse(d.allowed)
+        self.assertEqual(d.plane, "plane1_edit_gates")
+
+    def test_pattern_in_the_odd_order_denies_the_nfc_name(self):
+        fence = self.fence(protect_design=[self.ODD], case_sensitive=False)
+        self.assertFalse(fence.check_write(self.PATTERN).allowed)
 
 
 if __name__ == "__main__":
