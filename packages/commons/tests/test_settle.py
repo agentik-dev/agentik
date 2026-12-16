@@ -1193,6 +1193,21 @@ class Gitlinks(Base):
         r.git("commit", "-q", "-m", "gone again")
         self.assertIn("plugins/submod", paths(run_settle(r), "gitlink"))
 
+    def test_r10_a_gitlink_marked_ignored_added_and_removed_inside_the_range(self):
+        # R10 (s2-hardening-post-8091-2): main's committed `.gitmodules` or the repository's
+        # own config marks `subs/z` ignored; the screen still sees the range's gitlink.
+        for i, (case, ignore, config) in enumerate(RenameFixtures.IGNORE_CASES):
+            with self.subTest(case=case):
+                r = Repo("gl-ignored-%d" % i)
+                text = RenameFixtures.gitmodules_text(["subs/z"], ignore).decode()
+                r.change({".gitmodules": text}, "main's gitmodules")
+                RenameFixtures.set_ignore_config(r, ["subs/z"], config)
+                r.side()
+                r.add_entry("160000", FAKE1, "subs/z", "a gitlink")
+                r.git("rm", "-q", "--cached", "subs/z")
+                r.git("commit", "-q", "-m", "gone again")
+                self.assertIn("subs/z", paths(run_settle(r), "gitlink"))
+
 
 class Environment(Base):
     """R3: a caller's GIT_* variable pointed at a clean repository changes nothing."""
@@ -1485,17 +1500,48 @@ class RenameFixtures:
         writes; nothing reads its object)."""
         return b"%040x" % (0xabc00000 + j)
 
+    @staticmethod
+    def gitmodules_text(paths, ignore=None):
+        """A `.gitmodules` naming each path as a submodule of the same name, with `ignore =
+        <ignore>` where it is given; the urls are made-up relative paths nothing reads."""
+        out = []
+        for p in paths:
+            out.append('[submodule "%s"]\n\tpath = %s\n\turl = ./none/%s\n' % (p, p, p))
+            if ignore:
+                out.append("\tignore = %s\n" % ignore)
+        return "".join(out).encode()
+
+    # R10 (s2-hardening-post-8091-2): the ways a repository can mark a gitlink ignored, each
+    # read by git's diff family unless `--ignore-submodules=none` is passed: the value of
+    # `.gitmodules`' `ignore` and the two keys of the repository's own config.
+    IGNORE_CASES = (("gitmodules ignore=all", "all", ()),
+                    ("gitmodules ignore=dirty", "dirty", ()),
+                    ("gitmodules ignore=untracked", "untracked", ()),
+                    ("config submodule.<name>.ignore=all", None, ("submodule.%s.ignore", "all")),
+                    ("config diff.ignoreSubmodules=all", None, ("diff.ignoreSubmodules", "all")))
+
+    @staticmethod
+    def set_ignore_config(r, paths, config):
+        """Write the case's key into the repository's own config (`%s` is each path)."""
+        if not config:
+            return
+        key, value = config
+        for p in (paths if "%s" in key else paths[:1]):
+            r.git("config", key % p if "%s" in key else key, value)
+
     def fast_renames(self, name, n, *, exact=0, on="main", branch_file="foo/hooks.json",
                      extra_adds=0, added_links=0, deleted_links=0, links_deleted_on="main",
-                     type_changes=0, to_link=True):
+                     type_changes=0, to_link=True, gitlink_end=False, gitmodules=None):
         """Build a repo where `on` ('main' or 'side') moves `n` files of `foo/` (`exact` of
         them byte-identical, the rest modified) and adds `extra_adds` more files and
         `added_links` gitlinks (`subs/a*`), while the other side makes a commit after the fork
         point so `mb != main`. `deleted_links` gitlinks (`subs/d*`) are seeded before the fork
         and deleted by `links_deleted_on`. `type_changes` triples are made by `on`: `bar/t*`
-        turns from a file of blob X into a symbolic link of blob Y (the reverse where `to_link`
-        is false), an entry of the new end's kind and id (`foo/e*`, seeded) is deleted and one
-        of the old end's kind and id (`zed/n*`) is added."""
+        turns from a file of blob X into a symbolic link of blob Y (into a gitlink of a made-up
+        id where `gitlink_end`; the reverse where `to_link` is false), an entry of the new
+        end's kind and id (`foo/e*`, seeded) is deleted and one of the old end's kind and id
+        (`zed/n*`) is added. `gitmodules` (bytes) is committed as `.gitmodules` before the fork;
+        a `branch_file` of None writes no file on the branch."""
         r = Repo(name, {LIST: self.PATTERN, "README.md": "hello\n"})
         stream, mark = [], [0]
 
@@ -1515,19 +1561,26 @@ class RenameFixtures:
 
         base = r.git("rev-parse", "main").encode()
         orig_marks = [blob(self.module_text(i, False)) for i in range(n)]
-        file_x, link_y = (b"100644", blob(b"x body\n")), (b"120000", blob(b"target-y"))
+        file_x = (b"100644", b":%d" % blob(b"x body\n"))
+        link_y = (b"120000", b":%d" % blob(b"target-y"))
+        if gitlink_end:
+            link_y = (b"160000", self.link_oid(2000))
         old_end, new_end = (file_x, link_y) if to_link else (link_y, file_x)
+        seed = []
+        if gitmodules is not None:
+            seed.append(b"M 100644 :%d .gitmodules\n" % blob(gitmodules))
         m1 = commit(b"refs/heads/main", b"M1 seed foo", base,
-                    [b"M 100644 :%d foo/f%05d.py\n" % (orig_marks[i], i) for i in range(n)]
+                    seed
+                    + [b"M 100644 :%d foo/f%05d.py\n" % (orig_marks[i], i) for i in range(n)]
                     + [b"M 160000 %s subs/d%05d\n" % (self.link_oid(1000 + j), j)
                        for j in range(deleted_links)]
-                    + [b"M %s :%d bar/t%d\n" % (old_end + (j,)) for j in range(type_changes)]
-                    + [b"M %s :%d foo/e%d\n" % (new_end + (j,)) for j in range(type_changes)])
+                    + [b"M %s %s bar/t%d\n" % (old_end + (j,)) for j in range(type_changes)]
+                    + [b"M %s %s foo/e%d\n" % (new_end + (j,)) for j in range(type_changes)])
         move_ops = []
         for j in range(type_changes):
-            move_ops.append(b"M %s :%d bar/t%d\n" % (new_end + (j,)))
+            move_ops.append(b"M %s %s bar/t%d\n" % (new_end + (j,)))
             move_ops.append(b"D foo/e%d\n" % j)
-            move_ops.append(b"M %s :%d zed/n%d\n" % (old_end + (j,)))
+            move_ops.append(b"M %s %s zed/n%d\n" % (old_end + (j,)))
         for i in range(n):
             move_ops.append(b"D foo/f%05d.py\n" % i)
             dst_mark = orig_marks[i] if i < exact else blob(self.module_text(i, True))
@@ -1540,17 +1593,16 @@ class RenameFixtures:
         link_dels = [b"D subs/d%05d\n" % j for j in range(deleted_links)]
         main_dels = link_dels if links_deleted_on == "main" else []
         side_dels = link_dels if links_deleted_on == "side" else []
+        branch_ops = ([] if branch_file is None else
+                      [b"M 100644 :%d %s\n" % (blob(self.BRANCH), branch_file.encode())])
         if on == "main":
-            commit(b"refs/heads/side", b"S1 branch file", m1,
-                   [b"M 100644 :%d %s\n" % (blob(self.BRANCH), branch_file.encode())]
-                   + side_dels)
+            commit(b"refs/heads/side", b"S1 branch file", m1, branch_ops + side_dels)
             commit(b"refs/heads/main", b"M2 renames on main", m1, move_ops + main_dels)
         else:
             commit(b"refs/heads/main", b"M2 main advances", m1,
                    [b"M 100644 :%d README.md\n" % blob(b"main moved\n")] + main_dels)
             commit(b"refs/heads/side", b"S1 renames on side", m1,
-                   move_ops + [b"M 100644 :%d %s\n" % (blob(self.BRANCH), branch_file.encode())]
-                   + side_dels)
+                   move_ops + branch_ops + side_dels)
         r.git("fast-import", "--quiet", stdin=b"".join(stream))
         return r
 
@@ -1977,6 +2029,56 @@ class RenameCount(RenameFixtures, Base):
                 with mock.patch.object(settle.Settle, "raw_diff_entries", fake):
                     detail = self.refused_on(r, "main", "foo/odd.py")
                 self.assertIn("status %s" % status, detail)
+
+    def test_r10_gitlinks_marked_ignored_are_counted_at_a_lowered_limit(self):
+        # R1's case (one inexact rename beside five gitlinks main adds) with each way a
+        # repository marks the gitlinks ignored: git's merge reads none of them, counts 1 x 6
+        # and skips inexact detection at 2, so settle counts 1 x 6 as it does without them.
+        links = ["subs/a%05d" % j for j in range(5)]
+        for i, (case, ignore, config) in enumerate(self.IGNORE_CASES):
+            with self.subTest(case=case):
+                r = self.fast_renames("rc-ignored-added-%d" % i, 1, added_links=5,
+                                      gitmodules=self.gitmodules_text(links, ignore))
+                self.set_ignore_config(r, links, config)
+                self.assertEqual(self.merged_hooks(r, r.env, self.capped(2)),
+                                 (0, ["foo/hooks.json"]))
+                with mock.patch.object(settle, "RENAME_LIMIT", 2):
+                    self.refused_on(r, "main", "1 x 6")
+
+    def test_r10_a_branch_deleting_an_ignored_gitlink_beside_8192_renames_refused(self):
+        # main's `.gitmodules` (seeded before the fork) marks the gitlink `ignore = all`; the
+        # branch deletes it beside 8,192 inexact renames: 8,193 x 8,192 at the real limit.
+        link = "subs/d00000"
+        r = self.fast_renames("rc-ignored-8192", 8192, on="side", deleted_links=1,
+                              links_deleted_on="side", branch_file=None,
+                              gitmodules=self.gitmodules_text([link], "all"))
+        t0 = time.monotonic()
+        self.refused_on(r, "side", "8193 x 8192")
+        print("\n[RC R10] settle 8192 renames and one ignored gitlink deleted: %.3f s"
+              % (time.monotonic() - t0))
+        rc, out = run_cli(r)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("settle: refused: rename-limit: main..side:", out)
+
+    def test_r11_a_type_change_with_a_gitlink_end_is_counted(self):
+        # A pin: one inexact rename beside one triple whose type change has a gitlink end
+        # (file to gitlink, gitlink to file), on main and on the branch. Counted, it is 3 x 3
+        # on main (3 x 4 on the branch, which adds its own file); left out, 2 x 2 = 4 at a
+        # limit of 2 and 2 x 3 = 6 at 3 would be accepted.
+        for to_link, direction in ((True, "file to gitlink"), (False, "gitlink to file")):
+            for on, limit, words in (("main", 2, "3 x 3"), ("side", 3, "3 x 4")):
+                with self.subTest(direction=direction, on=on):
+                    r = self.fast_renames(
+                        "rc-tc-gitlink-%d-%s" % (to_link, on), 1, on=on, type_changes=1,
+                        to_link=to_link, gitlink_end=True,
+                        branch_file="foo/hooks.json" if on == "main" else "foo/notes.txt")
+                    raw = r.git("diff-tree", "-r", "--no-renames", "--ignore-submodules=none",
+                                "--raw", on + "~1", on)
+                    self.assertTrue([ln for ln in raw.splitlines()
+                                     if ln.endswith("\tbar/t0") and " T" in ln
+                                     and "160000" in ln], raw)
+                    with mock.patch.object(settle, "RENAME_LIMIT", limit):
+                        self.refused_on(r, on, words)
 
 
 class Grammar(unittest.TestCase):
