@@ -1,18 +1,25 @@
 """land: the landing's steps are `agentik_runner.land`; session keeps its check proof here.
 
-One check proves a landing (packet nw5-check-proof, design/31 items 21 to 24). The check step
-runs `run_check`, the one function `gate run <worktree> --check` runs too: `make check` without
-the eight names `main` drops, the fresh mark or a name a pattern of `gate.check_drop` matches
-(the job's mark kept), `PWD` the folder's real path, writing `check.json` in the job's folder at
-its start (`exit` null, `env` each name's value digest) and at its end; a skip-worktree or
-assume-unchanged index entry is dirt. Before it, after `require_no_overlap` has read main,
-`kept_check` reads the newest record of this repo's key for the head's tree under a job of the
-check's own form or a landing of the branch, and takes it when it is exit 0, clean and not cut,
-of the head (or of one the job's own trailed commits follow), in this worktree, with that main,
-the same links and the same environment, within `gate.check_age`, and no newer record or result
-of this worktree whose exit is not 0, whatever its job, newer red `make check` of that tree,
-red check job of this worktree or red result naming the branch (this plugin's own landing or
-train aside) follows it. The dirt is read with no fsmonitor. A kept record skips the run, says `check: kept
+One check proves a landing (packet nw5-check-proof, design/31 items 21 to 24; row ss1). The
+check step runs `run_check`, the one function `gate run <worktree> --check` runs too: `make
+check` without the eight names `main` drops, the fresh mark, git's inherited config variables
+(`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_PARAMETERS`), or
+a name a pattern of `gate.check_drop` matches (the job's mark kept), `PWD` the folder's real
+path, writing `check.json` in the job's folder at its start (`exit` null, `uid` the process user
+id, `tools` the 16-hex digests of the resolved real paths and first version lines of `make`,
+`git`, `python3` and `go`, `env` each name's value digest) and at its end; a skip-worktree or
+assume-unchanged index entry is dirt. Where the user layer leaves `gate.check_links` unset, its
+names are `.venv`, `.venv-floor`, and `<prefix>/.venv` and `<prefix>/.venv-floor` for each valid
+row of `components.tsv` at the folder's top. Before the check, after `require_no_overlap` has
+read main, `kept_check` reads the newest record of this repo's key for the head's tree under a
+job of the check's own form or a landing of the branch, and takes it when it is exit 0, clean
+and not cut, of the head (or of one the job's own trailed commits follow), in this worktree,
+with that main, the same links, the same `uid`, the same `tools`, and the same environment less
+`PATH` (a record from before `uid` and `tools` compares `PATH` too; a record that digests git's
+config variables is refused), within `gate.check_age`, and no newer record or result of this
+worktree whose exit is not 0, whatever its job, newer red `make check` of that tree, red check
+job of this worktree or red result naming the branch (this plugin's own landing or train aside)
+follows it. The dirt is read with no fsmonitor. A kept record skips the run, says `check: kept
 <id>` and ends the land line, ok or red, with `, check <id>`, after every other ending. `gate
 land --fresh` (`CLAUDE_SESSION_LAND_FRESH=1` in the job's env) always runs; `--dry-run` prints
 `check: would take <id>[ if the stamp writes nothing]` or `check: would run its own (<why>)`.
@@ -374,10 +381,13 @@ def newer_red(root, gid, key, tree, want, branch):
 
 
 def kept_check(root, repo, tree, branch, given, head, ours, main=True):
-    """R4: (the kept record's id, "") or (None, the first test that failed). The newest record
-    of this key for the head's tree under its own job's form is the one taken; any newer red
-    of this worktree voids it, whatever its job (brief 3, R1). `main` False skips the one test
-    that is a landing's alone, main where it was (hw1 W3, for `gate run --check`)."""
+    """R4 (ss1 R3): (the kept record's id, "") or (None, the first test that failed). The newest
+    record of this key for the head's tree under its own job's form is the one taken; it compares
+    `uid`, the four `tools` digests (real path and first version line; an unreadable tool or
+    differing digest refuses) and the environment less `PATH` (older records without `uid` or
+    `tools` compare `PATH` too; any record digesting git's config variables is refused); any
+    newer red of this worktree voids it, whatever its job (brief 3, R1). `main` False skips the
+    one test that is a landing's alone, main where it was (hw1 W3, for `gate run --check`)."""
     import time
     from . import gate
     drop, names, age = check_config(tree)

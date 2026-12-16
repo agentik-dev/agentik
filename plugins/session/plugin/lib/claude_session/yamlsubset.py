@@ -5,9 +5,12 @@ everything outside it by name rather than guessing:
 
   accepted  mappings nested by indentation; scalars (null, booleans, integers,
             floats, quoted and bare strings); flat lists (`- x` and `[a, b]`);
-            `{k: v}` flow mappings one level deep; `#` comments
-  refused   anchors and aliases, tags, multi-line scalars, nested lists, tabs,
-            duplicate keys, documents markers
+            lists of flat mappings (`- {k: v}` and `- key: value` with further
+            `key: value` lines at the item's indent plus two); `{k: v}` flow
+            mappings one level deep; `#` comments
+  refused   anchors and aliases, tags, multi-line scalars, nested lists, nested
+            blocks or flow collections inside list mappings, tabs, duplicate keys,
+            documents markers
 
 `dump` writes the same subset back, keys in the order given, so the `.yaml`
 twin of a resolved file is as deterministic as its JSON.

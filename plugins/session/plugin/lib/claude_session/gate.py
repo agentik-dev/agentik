@@ -1148,7 +1148,10 @@ def history_class(root, real: str, command) -> dict:
     """hw6 B1: from the last `HISTORY` results of this folder and command, newest first, the
     largest of their CPU seconds over their run time, rounded up, and the largest peak plus a
     quarter; each part only where a result holds it. Fix 1, A3: a check job's or a landing's
-    reads every check job and landing of its repo's key."""
+    reads every check job and landing of its repo's key. ss1 R10: a result whose rounded-up CPU
+    reading equals its own granted `cpu` (a positive whole number) gives no CPU reading, since it
+    says only that the job used all it was given; with no reading left the history gives no `cpu`
+    and the default of 4 applies, `mem_mb` unchanged."""
     rows, key = [], repo_key(real) if _check_like(list(command)) else None
     for n in _result_names(root)[:EST_SCAN]:
         r = _load(result_path(root, n))

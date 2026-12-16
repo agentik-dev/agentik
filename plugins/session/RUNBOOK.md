@@ -1244,26 +1244,46 @@ agentik session gate show <id>                    # one entry as JSON, its envir
   <branch>: <text>` or line 2 is not blank; and `red merge-file` with
   hygiene's code when `scripts/hygiene --commits` refuses the merge commit's
   message, made as a dangling commit and scanned as `<sha>..<commit>`.
-- One check proves a landing (packet nw5-check-proof). `agentik session gate run
+- One check proves a landing (packet nw5-check-proof; row ss1). `agentik session gate run
   <worktree> --check` queues the landing's own check in a clean worktree, untracked
   files and skip-worktree or assume-unchanged entries counted (exit 2 and nothing
   queued for a dirty one, or a command after it): `make check` without `GIT_DIR`,
   `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `MAKEFLAGS`, `MFLAGS`, `GNUMAKEFLAGS`, `MAKEFILES`,
-  `MAKELEVEL` or a name a pattern of `gate.check_drop` matches (by default the names
-  that differ by session or by process), its record `<state>/gate/<id>/check.json`,
-  which digests each name that reached the check and holds no value. What an entry
-  withholds is read by neither side of the proof, so a token in the caller voids nothing,
-  nor does a record from before the withholding that digests one. A landing then
+  `MAKELEVEL`, git's inherited config variables (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`,
+  `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_PARAMETERS`), or a name a pattern of `gate.check_drop`
+  matches (by default the names that differ by session or by process), its record
+  `<state>/gate/<id>/check.json`, which records `uid`, the 16-hex SHA-256 digests of the
+  resolved real paths and first version lines of `make`, `git`, `python3` and `go` (`tools`),
+  and the value digests of each environment name that reached the check (holding no path,
+  version or value in clear). Where `gate.check_links` is unset in the user layer, its names
+  are `.venv`, `.venv-floor`, and `<prefix>/.venv` and `<prefix>/.venv-floor` for each valid
+  row of `components.tsv` at the checkout's top; a batch-merge's scratch worktree links only
+  those present in the main checkout whose parent folder exists in the scratch and that git
+  ignores there. What an entry withholds is read by neither side of the proof, so a token in
+  the caller voids nothing, nor does a record from before the withholding that digests one (an
+  older record that digested git's config variables is refused). A landing then
   takes the newest record of the readied head's tree, of a `--check` job or a landing,
   where it is green, clean, not cut, of that head (or one the landing's own commits
   follow), in the branch's own worktree, with main where the landing reads it, the same
-  `gate.check_links` and environment, within `gate.check_age` (six hours), and no newer
+  `gate.check_links`, `uid`, `tools` and environment less `PATH` (older records without `uid`
+  or `tools` compare `PATH` too), within `gate.check_age` (six hours), and no newer
   red `make check` of that tree, red `--check` job of that worktree or red job naming
   the branch: its note
   says `check: kept <id>`, and the land line ends `, check <id>`. Else it runs its own
   through the same function, which keeps its record too. `gate land --fresh` always
   runs its own; `--dry-run` says `check: would take <id> ...` or `check: would run its
   own (<why>)`. `gate publish` is unchanged: a `--check` job proves no push.
+- `agentik session gate run <repo> --no-queue [--json] ...` is the contention probe (hq ADR
+  154), exiting by the first of `2`, `1`, `3`, `0` that holds: `2` on any pre-slot usage
+  refusal (`--no-queue` with `--within` or `--wait`, or `--json` without `--no-queue`, among
+  them) even when the slot is busy; `3` when any entry of the repo's key is queued or running
+  (checked under `queue.lock`, queueing nothing, reading no stored result, and printing
+  `busy: <n> of this repo's jobs ahead, position <p>; queued nothing` or
+  `{"busy": true, "position": p, "ahead": [ids]}` under `--json`); and on a free slot queueing
+  without taking a kept check or open entry, waiting to the end, printing the result line (with
+  the log tail on a red), and exiting `0` on green or `1` on any non-zero code (`124` and `125`
+  included). `gate land`, `gate train` and `gate batch-merge` also accept `--cpu N`, taking
+  precedence in `job_class` as `gate run --cpu N` does.
 - The Bash tool's background tasks die when their session respawns: list each
   open gate id in the state file's `## Gates` section, and the successor
   re-arms `gate wait <id>` from there.
