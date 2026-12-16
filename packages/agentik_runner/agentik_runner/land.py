@@ -1483,7 +1483,7 @@ class PlainChecks:
     and the fresh mark, `PWD` the tree's real path. A consumer with its own check proof passes
     its own object with these four methods."""
 
-    def links(self):
+    def links(self, tree=None):
         return []
 
     def kept(self, root, repo, tree, branch, given, head, ours, main=True):

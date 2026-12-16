@@ -35,10 +35,11 @@ from agentik_runner.land import (
 CHECK_FILE = "check.json"               # the check's record, beside its job's result (R2)
 
 
-def check_config():
-    """(check_drop, check_links, check_age): the gate section's user layer (R9)."""
+def check_config(tree=None):
+    """(check_drop, check_links, check_age): the gate section's user layer (R9), with
+    `tree`'s component venvs in `check_links`'s default when `tree` is given (ss1 R1)."""
     from . import resolver
-    cfg = resolver.gate_config(os.environ, note)
+    cfg = resolver.gate_config(os.environ, note, tree=tree)
     return cfg["check_drop"], cfg["check_links"], cfg["check_age"]
 
 
@@ -166,7 +167,7 @@ def run_check(tree, root=None, gid=None, log=None):
     at the start), the size for `refused`."""
     import time
     from . import gate
-    drop, names, _ = check_config()
+    drop, names, _ = check_config(tree)
     env = check_env(tree, drop)
     path, rec, start_dirt = check_path(root, gid), None, None
     if path is not None:
@@ -330,7 +331,7 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     that is a landing's alone, main where it was (hw1 W3, for `gate run --check`)."""
     import time
     from . import gate
-    drop, names, age = check_config()
+    drop, names, age = check_config(tree)
     want = _rev(tree, head + "^{tree}")
     key = gate.repo_key(tree)
     found = next(((n, r) for n, r in check_records(root)
@@ -413,8 +414,10 @@ class SessionChecks:
     through an object with these four methods, each one call of session's check proof above
     with the caller's arguments. `check_main` and `kept_for_run` call the functions directly."""
 
-    def links(self):
-        return check_config()[1]
+    def links(self, tree=None):
+        if tree is None:
+            return check_config()[1]
+        return check_config(tree)[1]
 
     def kept(self, root, repo, tree, branch, given, head, ours, main=True):
         if main:    # kept_check's own default: the call stays the one M4's seam test pins

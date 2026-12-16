@@ -246,6 +246,7 @@ def test_r8_lines_two_land_lines_then_the_train_line(green):
 def test_r3_clean_worktrees_branches_and_scratch_gone_links_as_main_holds(tmp_path):
     t = Train(tmp_path)
     (t.repo / ".venv").mkdir()
+    (t.repo / ".git" / "info" / "exclude").write_text(".venv\n")
     stamped_cars(t)
     rc, out, err = t.train()
     assert rc == 0, (out, err)
@@ -498,13 +499,12 @@ def test_t1_a_link_that_cannot_be_made_leaves_no_scratch(tmp_path):
     (t.repo / "sub" / ".venv").mkdir(parents=True)
     (t.repo / ".git" / "info" / "exclude").write_text("sub/\n")
     env = {k: v for k, v in t.env.items() if k != "CLAUDE_CONFIG_DIR"}
-    before = t.snap()
     p = subprocess.run(t.argv(), env=env, capture_output=True, text=True, cwd=str(t.tmp),
                        timeout=300)
-    assert (p.returncode, p.stdout) == (1, "train crate: red worktree exit 1, none landed\n"), \
-        p.stderr
-    assert "FileNotFoundError" in p.stderr
-    assert t.snap() == before and not t.scratch().exists()
+    assert p.returncode == 0, p.stderr
+    assert "sub/.venv" in p.stderr
+    assert t.record()["links"] == {".venv": False, "sub/.venv": False}
+    assert not t.scratch().exists()
 
 
 def test_t2_a_cut_on_the_read_after_the_fast_forward_is_r8s_red(tmp_path):
