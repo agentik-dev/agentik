@@ -566,6 +566,112 @@ class MoveTest(unittest.TestCase):
             moves.add(move)
         self.assertEqual(len(moves), 1)
 
+    def test_r15_a_busy_meter_excludes_its_conversation_whatever_its_record(self):
+        idle = (meter(), rec("blocked", since=100))
+        float_start = rec("running", since=150)
+        float_start["since"] = 150.0
+        junk_block = rec("blocked", since=100, summary="a" + ESC + "b")
+        busy_meters = [
+            ("busy fresh", meter(agent_state="working", updated_at_epoch=500)),
+            ("busy no time", meter(agent_state="working", updated_at_epoch=None)),
+            ("busy minus inf", meter(agent_state="working", updated_at_epoch=float("-inf"))),
+            ("successor", meter(successor_cid=OLD_SUCC)),
+            ("handover requested", meter(handover_state="requested")),
+            ("live wave", meter(swarm_active=True, swarm_worker_names=["worker-1"])),
+            ("swarm worker", meter(swarm_worker=True)),
+            ("parent", meter(parent_cid="conv-0007")),
+            ("tool confirmation", meter(tool_confirmation_pending=True)),
+            ("subagent", meter(running_subagents=1)),
+        ]
+        records = [
+            ("record missing", None),
+            ("record junk", junk_block),
+            ("record float time", float_start),
+            ("record of another", rec("blocked", cid=SUCC, since=100)),
+            ("record of here", rec("blocked", cid=CID2, since=100)),
+            ("running record of here", rec("running", cid=CID2, since=400)),
+        ]
+        for mname, busy_meter in busy_meters:
+            for rname, doc in records:
+                busy = (busy_meter, doc)
+                for order, sessions in (("busy first", [busy, idle]), ("busy last", [idle, busy]),
+                                        ("repeated", [idle, idle, busy, idle])):
+                    for here in (None, CID2):
+                        with self.subTest(mname, record=rname, order=order, here=here):
+                            move = ab.next_move(sessions, here=here)
+                            self.assertNotEqual(move.kind, "attach")
+                            self.assertIsNone(move.command)
+                            self.assertEqual(move.others, 0)
+                            if here == CID2 and rname == "record of here":
+                                self.assertEqual(move.kind, "here")
+                            else:
+                                self.assertEqual(move.kind, "none")
+
+    def test_r15_the_batch_read_case(self):
+        busy = meter(agent_state="working", updated_at_epoch=500)
+        idle = (meter(), rec("blocked", since=100))
+        start = ab.step(None, "start", CID2, 400)
+        for order, sessions in (("busy first", [(busy, start), idle]),
+                                ("busy last", [idle, (busy, start)])):
+            with self.subTest(order):
+                self.assertEqual(ab.next_move(sessions, here=CID2),
+                                 ab.NextMove("none", None, None, None, None, 0))
+        here_rec = rec("blocked", cid=CID2, since=100)
+        move = ab.next_move([(busy, here_rec), idle], here=CID2)
+        self.assertEqual((move.kind, move.conversation_id, move.others), ("here", CID2, 0))
+
+    def test_r15_a_busy_meter_at_minus_infinity(self):
+        m = json.loads('{"conversation_id": "%s", "agent_state": "working", '
+                       '"updated_at_epoch": -Infinity}' % CID)
+        self.assertEqual(ab.next_move([(m, rec("blocked", since=100))]),
+                         ab.NextMove("none", None, None, None, None, 0))
+        self.assertEqual(ab.next_move([(meter(agent_state="working", updated_at_epoch=float("-inf")),
+                                        rec("blocked", since=100))]).kind, "none")
+
+    def test_r15_a_quiet_meter_without_a_record_excludes_nothing(self):
+        idle = (meter(), rec("blocked", since=100))
+        for name, quiet in (("idle meter", meter()), ("bare meter", {"conversation_id": CID}),
+                            ("meter of no id", meter(cid=None, agent_state="working")),
+                            ("hostile meter", HostileDict(meter(agent_state="working")))):
+            with self.subTest(name):
+                move = ab.next_move([(quiet, None), idle])
+                self.assertEqual((move.kind, move.conversation_id), ("attach", CID))
+
+    def test_r16_the_newest_record_of_here_decides(self):
+        blocked = ab.step(None, "block", CID2, 100, **BLOCK)
+        newer_block = ab.step(blocked, "block", CID2, 300, **NEW_BLOCK)
+        handed = ab.step(blocked, "hand", CID2, 300, successor_cid=SUCC)
+        running = ab.step(blocked, "start", CID2, 300)
+        stopped = ab.step(blocked, "stop", CID2, 300)
+        attach = (meter(), rec("blocked", since=50))
+        for name, newer in (("handed", handed), ("running", running), ("stopped", stopped)):
+            for order, pairs in (("newer first", [(meter(CID2), newer), (meter(CID2), blocked)]),
+                                 ("newer last", [(meter(CID2), blocked), (meter(CID2), newer)])):
+                with self.subTest(name, order=order):
+                    self.assertEqual(ab.next_move(pairs, here=CID2),
+                                     ab.NextMove("none", None, None, None, None, 0))
+                    move = ab.next_move(pairs + [attach], here=CID2)
+                    self.assertEqual((move.kind, move.conversation_id), ("attach", CID))
+        moves = set()
+        for order, pairs in (("old first", [(meter(CID2), blocked), (meter(CID2), newer_block)]),
+                             ("new first", [(meter(CID2), newer_block), (meter(CID2), blocked)])):
+            with self.subTest("two blocked", order=order):
+                move = ab.next_move(pairs, here=CID2)
+                self.assertEqual(move.kind, "here")
+                self.assertEqual(move.prompt, NEW_BLOCK["prompt"])
+                moves.add(move)
+        self.assertEqual(len(moves), 1)
+        with self.subTest("an older handed record does not hide a newer block"):
+            old_hand = ab.step(None, "hand", CID2, 50, successor_cid=SUCC)
+            for pairs in ([(meter(CID2), old_hand), (meter(CID2), blocked)],
+                          [(meter(CID2), blocked), (meter(CID2), old_hand)]):
+                self.assertEqual(ab.next_move(pairs, here=CID2).prompt, BLOCK["prompt"])
+        with self.subTest("a tie at one since gives the same move in either order"):
+            tied = ab.step(None, "start", CID2, 100)
+            a = ab.next_move([(meter(CID2), blocked), (meter(CID2), tied)], here=CID2)
+            b = ab.next_move([(meter(CID2), tied), (meter(CID2), blocked)], here=CID2)
+            self.assertEqual(a, b)
+
     def test_inputs_unchanged(self):
         sessions = [(meter(), rec("blocked", since=100)),
                     (meter(cid=CID2), rec("blocked", cid=CID2, since=90, extra=1))]
