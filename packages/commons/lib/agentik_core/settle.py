@@ -304,6 +304,7 @@ class Settle:
         self._trees = {}
         self.duplicates = {}  # tree-ish -> the paths its tree lists twice (R1, second row)
         self.range = []       # every commit of the range, newest first
+        self.merge_conflicted = False   # the merge with main exited 1 (R6, second row)
         self.empty = None
         self.stats = {}
 
@@ -440,7 +441,7 @@ class Settle:
         self.screen_worktree()
         self.screen_gitlinks(tip_t, changed)
         self.screen_names(tip_t, changed)
-        patterns = self.screen_lists(main_t, tip_t)
+        patterns = self.screen_lists(main_t, tip_t, merge)
         self.screen_gated(changed, main_t, tip_t, patterns)
         if merge:
             self.screen_merge_gated(main, merge, main_t, patterns)
@@ -478,6 +479,7 @@ class Settle:
                         "git merge-tree --write-tree exited %d, so the tree the merge with %s "
                         "would make cannot be screened" % (code, self.main_name))
             return None
+        self.merge_conflicted = code == 1
         return oid
 
     # The checkout a landing merges in must not hold its list, or `.claude`, as a symbolic link:
@@ -528,25 +530,35 @@ class Settle:
                 self.refuse("list-spelling", p, "a spelling of %s that is not lowercase" % LIST)
 
     # The union of main's and the branch's lists, every list at any depth, each pattern read
-    # under the folder that holds the list's `.claude`; every list add-only.
-    def screen_lists(self, main_t, tip_t):
+    # under the folder that holds the list's `.claude`; every list add-only. R6 (second row):
+    # add-only as the merge with main would leave it, where there is one: each list of main's is
+    # compared with that list in `merge`'s tree, so a pattern main added after the fork point is
+    # no drop, and a pattern the branch and main each drop one copy of is. Where that merge is
+    # conflicted, its list may hold both sides' lines, so the tip's list is compared too.
+    def screen_lists(self, main_t, tip_t, merge=None):
         patterns = []
         lists = sorted(p for p in set(main_t) | set(tip_t) | {LIST} if is_list_path(p))
         for path in lists:
             prefix = list_prefix(path)
             for label, t in (("main", main_t), ("branch", tip_t)):
                 patterns += [prefix + p for p in self.list_patterns(label, t, path)]
-        for path in lists:
-            if path not in main_t or fold(path) in self.authorised:
+        afters = []
+        if merge is None or self.merge_conflicted:
+            afters.append(("the branch", tip_t))
+        if merge is not None:
+            afters.append(("the merge with %s" % self.main_name, self.tree_of(merge)))
+        for path in sorted(p for p in main_t if is_list_path(p)):
+            if fold(path) in self.authorised:
                 continue
             before = set(self.list_patterns("main", main_t, path, quiet=True))
-            after = set(self.list_patterns("branch", tip_t, path, quiet=True)) \
-                if path in tip_t else set()
-            dropped = sorted(before - after)
-            if dropped:
-                self.refuse("list-drops-pattern", path,
-                            "the branch drops %d pattern(s) of main: %s"
-                            % (len(dropped), ", ".join(dropped[:5])))
+            for who, t in afters:
+                after = set(self.list_patterns(who, t, path, quiet=True)) if path in t else set()
+                dropped = sorted(before - after)
+                if dropped:
+                    self.refuse("list-drops-pattern", path,
+                                "%s drops %d pattern(s) of main: %s"
+                                % (who, len(dropped), ", ".join(dropped[:5])))
+                    break
         return list(dict.fromkeys(patterns))
 
     def list_patterns(self, label, t, path, quiet=False):
