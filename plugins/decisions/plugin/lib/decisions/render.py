@@ -62,6 +62,7 @@ import os
 import shlex
 import subprocess
 import sys
+import unicodedata
 
 from . import questions
 from .ask import LOCK, NEW_WAIT
@@ -145,13 +146,125 @@ def _owners(path):
 
 
 def _below(path, folder):
-    """`path` is strictly below `folder`, by its spelling or by both real paths. dc3 R8: an
-    empty `folder`, a home of `/` with its separator stripped, is the root, never the
-    working folder. dc3 R9: strict at the root too, so `/` is not below itself."""
+    """`path` is strictly below `folder` (`_tail`)."""
+    return _tail(path, folder) is not None
+
+
+def _tail(path, folder):
+    """The names that lead from `folder` down to `path` when `path` is strictly below it
+    (`_match`), else None."""
+    found = _match(path, folder)
+    return None if found is None else found[0]
+
+
+def _match(path, folder):
+    """(names, spelled) when `path` is strictly below `folder`, by its spelling, by both real
+    paths, else by the file system (`_tail_by_file`): the names that lead from `folder` down
+    to `path`, and whether they are `path`'s own spelled names, so each folder they pass is
+    below `folder` too; None when it is not. dc3 R8: an empty `folder`, a home of `/` with
+    its separator stripped, is the root, never the working folder. dc3 R9: strict at the root
+    too, so `/` is not below itself."""
     folder = folder or os.sep
-    pairs = ((os.path.abspath(path), os.path.abspath(folder)),
-             (os.path.realpath(path), os.path.realpath(folder)))
-    return any(p != f and p.startswith(f.rstrip(os.sep) + os.sep) for p, f in pairs)
+    spelled, top = os.path.abspath(path), os.path.abspath(folder)
+    if spelled != top and spelled.startswith(top.rstrip(os.sep) + os.sep):
+        return spelled[len(top.rstrip(os.sep)) + 1:].split(os.sep), True
+    real, real_top = os.path.realpath(spelled), os.path.realpath(top)
+    if real != real_top and real.startswith(real_top.rstrip(os.sep) + os.sep):
+        return real[len(real_top.rstrip(os.sep)) + 1:].split(os.sep), False
+    if os.sep in (top, real_top):
+        return None  # dc3 R9: the root holds every other path by its spelling already
+    place = _place(top)
+    if place[0] is None:
+        return None
+    for n, walked in enumerate((spelled, real)):
+        found = _tail_by_file(walked, place)
+        if found is not None:
+            return found, n == 0
+    return None
+
+
+_PC_CASE_SENSITIVE = 11  # darwin's pathconf name; Python's table lacks it
+
+
+def _identity(path):
+    try:
+        found = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return found.st_dev, found.st_ino
+
+
+def _place(path):
+    """(identity, names) of the absolute `path`: the (device, inode) of its deepest existing
+    folder (or itself), and the names below that folder, none existing."""
+    names = []
+    while True:
+        found = _identity(path)
+        up = os.path.dirname(path)
+        if found is not None or up == path:
+            return found, names[::-1]
+        names.append(os.path.basename(path))
+        path = up
+
+
+def _case_blind(folder):
+    """True where the volume holding the existing `folder` folds letter case, as the session
+    plugin's reader decides it; False where it cannot tell."""
+    if sys.platform == "darwin":
+        try:
+            return os.pathconf(folder, _PC_CASE_SENSITIVE) == 0
+        except (OSError, ValueError):
+            pass
+    probe = folder
+    while True:
+        up, name = os.path.split(probe)
+        other = name.swapcase()
+        if other != name:
+            try:
+                return os.path.samestat(os.lstat(probe), os.lstat(os.path.join(up, other)))
+            except (OSError, ValueError):
+                return False
+        if up == probe:
+            return False
+        probe = up
+
+
+def _fold(name, blind):
+    """`name` in NFC, casefolded where the volume folds case (`blind`)."""
+    name = unicodedata.normalize("NFC", name)
+    return name.casefold() if blind else name
+
+
+def _tail_by_file(path, place):
+    """dc3, the batch read's B1 and B2: the names from the folder `place` (`_place`) down to
+    the absolute `path`, when the file system puts `path` strictly below it; else None. Each
+    existing folder above `path` is matched by (device, inode), so neither letter case on a
+    volume that folds it, nor NFD against NFC, nor the `/System/Volumes/Data` firmlink
+    separates two spellings of one folder. Where the folder does not exist, `path`'s deepest
+    existing folder must be the folder's, and the names below it are compared in NFC, and
+    casefolded where that volume folds case. One stat a folder: O(depth)."""
+    want, rest = place
+    names, here, held = [], path, False
+    while True:
+        found = _identity(here)
+        if found is not None and not held:
+            held = True
+            if rest:  # the folder is absent, so it lies below `here` if anywhere
+                if found != want:
+                    return None
+                blind = _case_blind(here)
+                missing = names[::-1]
+                if len(missing) > len(rest) and [_fold(n, blind) for n in missing[:len(rest)]] \
+                        == [_fold(n, blind) for n in rest]:
+                    return missing[len(rest):]
+                return None
+        if found is not None and found == want and here != path:
+            return names[::-1]
+        up = os.path.dirname(here)
+        if up == here:
+            return None
+        names.append(os.path.basename(here))
+        here = up
 
 
 def _gate_line(target, base=None):
@@ -159,8 +272,9 @@ def _gate_line(target, base=None):
     R8: in the folder layer, `base`, a folder above `target`, holds the list and the line
     is `target` relative to it. dc3 R1: the owner's list takes only the user-scoped files
     (hq ADR 124), so a file in no checkout, outside the owner's config folder and
-    `~/.claude`, and not below the home folder, by its spelled or its real path, is
-    exempt, wherever the system's temp folder is."""
+    `~/.claude`, and not below the home folder, by its spelled or its real path or by the
+    file system (`_tail`: letter case, NFD and the firmlink name one folder), is exempt,
+    wherever the system's temp folder is."""
     home = os.path.expanduser("~").rstrip(os.sep)
     spelled = os.path.abspath(target)
     # d39 R7: the owner's folders are tested on the spelled path first, so the owner's file
@@ -186,17 +300,18 @@ def _gate_line(target, base=None):
         return None
     if not _owners(target) and _below(folder, home):
         anchor = os.path.abspath(base) if base is not None else None
-        if anchor is not None and _below(target, anchor):
-            return os.path.join(anchor, ".claude", GATES), "/".join(
-                os.path.relpath(target, anchor).split(os.sep))
+        rel = _tail(target, anchor) if anchor is not None else None
+        if rel is not None:
+            return os.path.join(anchor, ".claude", GATES), "/".join(rel)
         return os.path.join(folder, ".claude", GATES), os.path.basename(target)
     if not _owners(target) and not _below(target, home):
         # dc3 R1: an allow list of places, never a deny list of temp roots; this replaces
         # s4f4 R1's test against the system's temp folder, which a scratch folder under
         # another temp root passed, so a trial render wrote the owner's live list
         return None
+    rel = _tail(target, home)
     return os.path.join(_owner_folder(), GATES), (
-        "~/" + target[len(home) + 1:] if target.startswith(home + os.sep) else target)
+        "~/" + "/".join(rel) if rel is not None else target)
 
 
 def _spelled(path):
@@ -302,18 +417,28 @@ def _checkout_warning(gates, top, up, n, line, keep):
 
 
 def _lower_layer(line, home):
-    """The checkout or the listed folder below the home folder that owns an owner's line."""
+    """The checkout or the listed folder below the home folder that owns an owner's line.
+    dc3: one `_match` places the line's folder; when it matched by the folder's spelled
+    names, the folders those names pass are below the home folder and the walk up checks
+    them alone, so a deep line costs O(depth); else each step asks `_below` again."""
     full = home + line[1:] if line.startswith("~/") else line
     if not full.startswith("/") or _owners(full):
         return None
     layer, folder = _checkout_top(full), os.path.dirname(full)
-    while layer is None and _below(folder, home):
+    if layer is not None:
+        return layer
+    found = _match(folder, home)
+    steps = len(found[0]) if found is not None and found[1] else 0
+    while found is not None:
         if os.path.isfile(os.path.join(folder, ".claude", GATES)):
-            layer = folder
-        if os.path.dirname(folder) == folder:
-            break  # dc3 R9: the walk up ends at the root
-        folder = os.path.dirname(folder)
-    return layer
+            return folder
+        up, steps = os.path.dirname(folder), steps - 1
+        if up == folder:
+            return None  # dc3 R9: the walk up ends at the root
+        folder = up
+        if steps <= 0 and (found[1] or not _below(folder, home)):
+            return None
+    return None
 
 
 def gate_warnings(path):
@@ -360,7 +485,9 @@ def gate_warnings(path):
 
 def _stray(line, home):
     """dc3 R4: an owner's `/` line that no verb lists (R1): outside the owner's config folder
-    and `~/.claude`, not below the home folder and in no checkout, by real or spelled path."""
+    and `~/.claude`, not below the home folder and in no checkout, by real or spelled path;
+    the folders matched by the file system (`_tail`), so a live line that names a home
+    folder's file in another spelling is never called stray."""
     if not line.startswith("/") or _owners(line) or _below(line, home):
         return False
     return _checkout_top(os.path.realpath(line)) is None and _checkout_top(line) is None
