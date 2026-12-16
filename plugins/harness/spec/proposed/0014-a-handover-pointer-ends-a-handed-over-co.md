@@ -8,7 +8,7 @@ date: 2026-12-16
 # Spec record 14: A handover pointer ends a handed-over conversation's wakeups while its successor lives
 
 ## Statements
-- 14.1 `_handle_session_or_pre_invocation` MUST end a scheduled or system wakeup at `invocationNum` 0 of a handed-over conversation while the successor's recorded process is alive, even before a successor turn attaches.
+- 14.1 `_handle_session_or_pre_invocation` MUST end a scheduled or system wakeup at `invocationNum` 0 of a handed-over conversation while the successor's recorded process is alive, even before a successor turn attaches, a swarm board message and a system message created before the handover excepted.
 - 14.2 `_handle_session_or_pre_invocation` MUST NOT end a wakeup of a handed-over conversation whose successor's recorded process is gone, as `_successor_gone` reads it.
 - 14.3 `_handle_session_or_pre_invocation` MUST NOT end a turn whose `invocationNum` is above 0.
 - 14.4 `_recorded_pid` MUST take a successor process id only where `type(pid) is int and 1 < pid < 2**31` holds.
@@ -21,6 +21,6 @@ date: 2026-12-16
 - 14.11 `agentik harness handover clear` MUST remove an abandoned handover pointer.
 - 14.12 `handle_hook_event` MUST NOT remove or change a handover pointer on any hook event.
 - 14.13 `band` MUST pace a login to the 7-day ceiling with no weekly reserve floor such as `reserve_7d`.
-- 14.14 `band` MUST take a login's pacing window from the login window modes `auto`, `five_hour` and `none`.
+- 14.14 `band` MUST take a login's pacing window from that login's window mode, `five_hour` or `none`.
 - 14.15 The swarm worker records of `_record_swarm_call` MUST expire once a worker's process is gone and its heartbeat is older than its time-to-live.
 - 14.16 `agy_banner` MUST suppress a busy resume only for the conversation whose turn is running.

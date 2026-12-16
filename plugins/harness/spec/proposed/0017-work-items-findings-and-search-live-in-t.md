@@ -8,8 +8,8 @@ date: 2026-12-16
 # Spec record 17: Work items, findings and search live in the machine's state database
 
 ## Statements
-- 17.1 `state_db.open` MUST open `state.db` in WAL mode at `$AGENTIK_STATE_DB`, else under `$XDG_STATE_HOME/agentik/`, else under `~/.local/state/agentik/`.
-- 17.2 `state_db.open` MUST refuse, so that the verb that called it exits 2, an SQLite library older than 3.38.0 or one built without FTS5.
+- 17.1 `agentik work`, `agentik findings`, `agentik state`, `agentik repo` and `agentik search` MUST open `state.db` at `$AGENTIK_STATE_DB` where no `--db` is given, else under `$XDG_STATE_HOME/agentik/`, else under `~/.local/state/agentik/`.
+- 17.2 `state_db.open` MUST refuse, so that the verb that called it exits 2, an SQLite library older than `MIN_SQLITE`, 3.54.0, or one built without FTS5.
 - 17.3 `state_db` MUST key a repository by its canonical identifier: its slug, then the first 8 hex characters of the SHA-256 of the realpath of its git common directory, held with that directory's `st_dev` and `st_ino`.
 - 17.4 `agentik work import-rows` MUST exit 2, importing nothing, while a historical record path it imports has a staged or unstaged edit.
 - 17.5 `agentik work import-rows` MUST read each record from the blob committed at `HEAD`, never from the working file.
@@ -25,7 +25,7 @@ date: 2026-12-16
 - 17.15 `agentik findings list --json` MUST print each finding with the keys that `agentik decisions backlog --json` prints.
 - 17.16 `agentik findings level` MUST refuse, with exit 2, a promotion to S1 or S2 that carries no reproduction text.
 - 17.17 `agentik findings` MUST refuse, with exit 2, a text that holds a control character.
-- 17.18 `agentik findings admit` MUST refuse an S3 admission that would take a milestone's admitted S3 findings past 20% of its planned tasks.
+- 17.18 `agentik findings admit` MUST refuse an S3 admission that would take a milestone's admitted S3 findings past `s3_milestone_cap` of its planned tasks.
 - 17.19 `agentik state export` MUST write the open work items and parked S3 findings to `state/snapshot-open.json` byte for byte the same for the same state.
 - 17.20 `agentik state export` MUST write a tombstone for each item closed within the last 90 days.
 - 17.21 `agentik state import` MUST close each open item that a tombstone of the snapshot names.

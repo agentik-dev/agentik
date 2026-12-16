@@ -8,7 +8,7 @@ date: 2026-12-16
 # Spec record 12: Host sync locks out of tree and keeps the user's file as it was
 
 ## Statements
-- 12.1 `_settings_lock` MUST take an exclusive advisory lock on a file under the user state folder, never on a file inside a repository.
+- 12.1 `_settings_lock` MUST take an exclusive advisory lock on a file under the user state folder and create no lock file inside a repository.
 - 12.2 `agentik-harness sync` MUST exit 3 when the settings lock is not free within 2000 milliseconds.
 - 12.3 `agentik-harness sync` MUST exit 2 on a target whose realpath lies outside the home folder and the repository roots, or inside a credentials folder.
 - 12.4 `agentik-harness sync` MUST exit 2 on a settings or hook target that holds malformed JSON.
