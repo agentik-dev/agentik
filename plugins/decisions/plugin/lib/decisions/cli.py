@@ -112,12 +112,14 @@ answer N (--pick L | --other T) --source S [--text P | --add S]
     a pick of the first option accepts draft N, and any other pick leaves it and appends
     the answered line to decisions/answered.md""",
     "render": """\
-render [--scope tree] [--into PATH] [--check | --lint | --fold-tails] [--ceiling]
+render [--scope tree] [--into PATH] [--check | --lint | --fold-tails | --repair] [--ceiling]
     the lint, then the generated block in the CLAUDE.md beside the ledger, or in PATH;
     --scope tree writes the ledger's `Every session of the tree` alone, the whole file,
     into the CLAUDE.md of the folder that holds the repo; --check and --lint print the
     file's loaded bytes beside its ceiling, and --ceiling fails a file over it;
-    --fold-tails first writes each tail in force in form T2, once HEAD holds the ledger""",
+    --fold-tails first writes each tail in force in form T2, once HEAD holds the ledger;
+    --repair completes a stopped format-2 write from its journal, sweeps stray temp files
+    and drops duplicate adr log lines and blank lines, then renders""",
     "log": """\
 log [N | --area A]
     a format-2 ledger's events from decisions/log.jsonl, oldest first, one line each: all,
