@@ -81,6 +81,23 @@ class TestHeartbeat(Base):
         self.assertLessEqual(os.path.getsize(p), spools.MAX_BYTES)
         self.assertIsNone(spools.read_heartbeat(p))
 
+    def test_r14_the_depth_bound_is_the_same_on_every_3x(self):
+        """A heartbeat whose field nests 64 or 256 deep in all reads; 257 is no heartbeat."""
+        spool = spools.make_spool(str(self.tmp))
+        p = os.path.join(spool, "hb.json")
+        for depth, readable in ((64, True), (spools.MAX_JSON_DEPTH, True),
+                                (spools.MAX_JSON_DEPTH + 1, False)):
+            inner = depth - 1                   # the heartbeat object is one level itself
+            with open(p, "w") as f:
+                f.write('{"schema":"agentik.heartbeat/1","s":"[[[\\"{{","x":'
+                        + "[" * inner + "]" * inner + "}")
+            got = spools.read_heartbeat(p)
+            if readable:
+                self.assertIsNotNone(got, depth)
+                self.assertEqual(got["s"], '[[["{{')
+            else:
+                self.assertIsNone(got, depth)
+
     def test_r11_a_fifo_is_no_heartbeat_and_never_blocks(self):
         spool = spools.make_spool(str(self.tmp))
         p = os.path.join(spool, "hb.json")

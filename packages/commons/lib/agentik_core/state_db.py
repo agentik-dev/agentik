@@ -41,6 +41,26 @@ SNAPSHOT_SCHEMA = "agentik.snapshot/1"
 SNAPSHOT_FILE = os.path.join("state", "snapshot-open.json")
 ASK_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 ASK_LENGTH = 10
+MAX_JSON_DEPTH = 256                    # a gate result nests a few deep
+
+
+_JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[\[\]{}]')
+
+
+def _check_json_depth(text: str, limit: int = MAX_JSON_DEPTH) -> None:
+    """Raise `RecursionError` when `text` nests arrays and objects past `limit`, before any
+    parse: every Python 3 parses a file that shallow, and how deep a file 3.x's C scanner
+    takes before it raises differs from one release to the next (3.15 raises on none).
+    Brackets inside a JSON string, `\\"` escapes included, are not counted."""
+    depth = 0
+    for m in _JSON_TOKEN.finditer(text):
+        c = m.group()
+        if c in "[{":
+            depth += 1
+            if depth > limit:
+                raise RecursionError("JSON nesting exceeds %d" % limit)
+        elif c in "]}":
+            depth -= 1
 
 
 class StateError(Exception):
@@ -431,7 +451,9 @@ def _import_one(conn, p: str) -> None:
     conversion (`RecursionError` from a deep file among them), and the store's refusal of the
     row's values, raise `_BadResult`; an error of the store itself raises as it is."""
     try:
-        data = json.loads(_read(p).decode("utf-8"))
+        text = _read(p).decode("utf-8")
+        _check_json_depth(text)
+        data = json.loads(text)
         row = _gate_row(data if isinstance(data, dict) else {}, p)
     except Exception as err:                    # noqa: BLE001 - one file's bytes, R13
         raise _BadResult(err) from None
@@ -450,7 +472,7 @@ def _import_one(conn, p: str) -> None:
 def import_results(conn, gate_root, *, now: float | None = None) -> int:
     """Upsert each `<gate_root>/<id>/result.json` into `gate_jobs`; the number read. A file
     that does not read, parse or convert (a number out of SQLite's or the clock's range among
-    them, and a file nested past the recursion limit) is one `import_issues` line naming it,
+    them, and a file nested past `MAX_JSON_DEPTH`) is one `import_issues` line naming it,
     and every good file of the run is still imported; an error of the store itself ends the
     run and rolls it back. A second run adds no row."""
     gate_root = os.fspath(gate_root)

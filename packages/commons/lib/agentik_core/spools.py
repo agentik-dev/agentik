@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import stat
 import tempfile
@@ -20,6 +21,26 @@ SCHEMA = "agentik.heartbeat/1"
 FIELDS = ("session_id", "agent_id", "event", "tool", "at", "pid", "cwd", "run_id")
 SPOOL_PREFIX = "agentik-spool-"
 MAX_BYTES = 65536                       # a heartbeat is a few hundred bytes
+MAX_JSON_DEPTH = 256                    # a heartbeat nests two deep
+
+
+_JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[\[\]{}]')
+
+
+def _check_json_depth(text: str, limit: int = MAX_JSON_DEPTH) -> None:
+    """Raise `RecursionError` when `text` nests arrays and objects past `limit`, before any
+    parse: every Python 3 parses a file that shallow, and how deep a file 3.x's C scanner
+    takes before it raises differs from one release to the next (3.15 raises on none).
+    Brackets inside a JSON string, `\\"` escapes included, are not counted."""
+    depth = 0
+    for m in _JSON_TOKEN.finditer(text):
+        c = m.group()
+        if c in "[{":
+            depth += 1
+            if depth > limit:
+                raise RecursionError("JSON nesting exceeds %d" % limit)
+        elif c in "]}":
+            depth -= 1
 
 
 def heartbeat(payload: dict) -> dict:
@@ -59,7 +80,7 @@ def read_heartbeat(path) -> dict | None:
     FIFO, a socket, a device, a folder or a link (`os.lstat`) is no heartbeat and is not
     opened; the open itself refuses a link and never waits (`O_NOFOLLOW|O_NONBLOCK`), a file
     swapped in after the `lstat` is checked again by `fstat`, and at most `MAX_BYTES` are
-    read. Any failure to decode or parse those bytes, `RecursionError` from a deep file
+    read. Any failure to decode or parse those bytes, a file nested past `MAX_JSON_DEPTH`
     included, is None, never a raise."""
     path = os.fspath(path)
     try:
@@ -79,7 +100,9 @@ def read_heartbeat(path) -> dict | None:
     if len(data) > MAX_BYTES:
         return None
     try:
-        obj = json.loads(data.decode("utf-8"))
+        text = data.decode("utf-8")
+        _check_json_depth(text)
+        obj = json.loads(text)
     except Exception:                   # the worker's bytes: RecursionError on a deep file too
         return None
     if not isinstance(obj, dict) or obj.get("schema") != SCHEMA:

@@ -327,6 +327,30 @@ class TestGate(Base):
         self.assertEqual(c.execute("SELECT count(*) FROM import_runs WHERE finished_at "
                                    "IS NOT NULL").fetchone()[0], 1)
 
+    def test_r13_the_depth_bound_is_the_same_on_every_3x(self):
+        """A result nested 64 or 256 deep imports; 257 deep is a RecursionError issue line."""
+        for depth, imported in ((64, True), (state_db.MAX_JSON_DEPTH, True),
+                                (state_db.MAX_JSON_DEPTH + 1, False)):
+            with self.subTest(depth=depth):
+                job_id = "20251213-100000-%d" % depth
+                root = self.tmp / ("gate-%d" % depth)
+                (root / job_id).mkdir(parents=True)
+                body = json.dumps(result(job_id))
+                inner = depth - 1                       # the result object is one level itself
+                (root / job_id / "result.json").write_text(
+                    body[:-1] + ', "s": "]]]\\"}}", "a": %s%s}' % ("[" * inner, "]" * inner))
+                c = state_db.open(str(self.tmp / ("state-%d.db" % depth)))
+                self.conns.append(c)
+                n = state_db.import_results(c, str(root), now=NOW)
+                issues = c.execute("SELECT path, detail FROM import_issues").fetchall()
+                if imported:
+                    self.assertEqual(n, 1)
+                    self.assertEqual(issues, [])
+                else:
+                    self.assertEqual(n, 0)
+                    self.assertEqual(len(issues), 1)
+                    self.assertTrue(issues[0][1].startswith("RecursionError"), issues[0][1])
+
     def test_r13_an_error_of_the_store_still_ends_the_run(self):
         root = self.tmp / "gate"
         (root / "20251213-100000-1").mkdir(parents=True)
