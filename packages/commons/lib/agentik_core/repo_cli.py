@@ -44,6 +44,7 @@ __all__ = [
 REPO_SCHEMA = "agentik.repo/1"
 TARGET_SCHEMA = "agentik.target/1"
 TARGET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
+_SURROGATE_BAD = re.compile(r"[\ud800-\udfff]")
 GIT_TIMEOUT = 10
 
 # Suite-owned filenames/folders checked in external targets (case-folded comparison).
@@ -151,12 +152,18 @@ def canonical_repo_identity(path: str, env: Optional[Dict[str, str]] = None) -> 
             except OSError:
                 st = os.stat(top_real)
                 dev_ino = (st.st_dev, st.st_ino)
+            primary_top = top_real
+            if os.path.basename(common_real) == ".git":
+                cand_primary = os.path.dirname(common_real)
+                if os.path.isdir(cand_primary):
+                    primary_top = repo_config.disk_case(os.path.realpath(cand_primary))
             return {
                 "is_git": True,
                 "dev": dev_ino[0],
                 "ino": dev_ino[1],
                 "common_dir": common_real,
                 "top": top_real,
+                "primary_top": primary_top,
                 "id": common_real,
             }
     st = os.stat(real)
@@ -166,6 +173,7 @@ def canonical_repo_identity(path: str, env: Optional[Dict[str, str]] = None) -> 
         "ino": st.st_ino,
         "common_dir": None,
         "top": real,
+        "primary_top": real,
         "id": real,
     }
 
@@ -223,37 +231,47 @@ def validate_instructions(top: str, posture: str) -> Dict[str, Any]:
     folded = {name.casefold() for name in entries}
     claude_state = "absent"
     agents_state = "absent"
+    claude_exact_regular = False
+    claude_has_symlink = False
 
-    claude_path = os.path.join(top, "CLAUDE.md")
-    if "CLAUDE.md" in entries:
+    for cname in sorted(e for e in entries if e.casefold() == "claude.md"):
+        cpath = os.path.join(top, cname)
         try:
-            cst = os.lstat(claude_path)
+            cst = os.lstat(cpath)
             if stat.S_ISLNK(cst.st_mode):
                 claude_state = "symlink"
-                errors.append("CLAUDE.md is a symbolic link; must be a regular file")
+                claude_has_symlink = True
+                errors.append("%s is a symbolic link, must be a regular file" % cname)
             elif stat.S_ISREG(cst.st_mode):
-                claude_state = "regular"
+                if cname == "CLAUDE.md":
+                    if not claude_has_symlink:
+                        claude_state = "regular"
+                    claude_exact_regular = True
+                elif claude_state == "absent":
+                    claude_state = "regular_wrong_case"
             else:
                 claude_state = "other"
-                errors.append("CLAUDE.md is not a regular file")
+                errors.append("%s is not a regular file" % cname)
         except OSError as exc:
             claude_state = "unreadable"
-            errors.append("cannot stat CLAUDE.md: %s" % (exc.strerror or exc))
+            errors.append("cannot stat %s: %s" % (cname, exc.strerror or exc))
 
-    agents_path = os.path.join(top, "AGENTS.md")
-    if "AGENTS.md" in entries:
+    if claude_has_symlink:
+        claude_exact_regular = False
+
+    for aname in sorted(e for e in entries if e.casefold() == "agents.md"):
+        apath = os.path.join(top, aname)
         try:
-            ast = os.lstat(agents_path)
+            ast = os.lstat(apath)
             if stat.S_ISREG(ast.st_mode):
-                agents_state = "regular"
+                if agents_state == "absent":
+                    agents_state = "regular" if aname == "AGENTS.md" else "regular_wrong_case"
             elif stat.S_ISLNK(ast.st_mode):
-                link_text = os.readlink(agents_path)
+                link_text = os.readlink(apath)
                 has_ledger = ("decisions.md" in folded) or ("decisions" in folded)
-                claude_exact_regular = (
-                    "CLAUDE.md" in entries
-                    and claude_state == "regular"
-                )
                 reasons: List[str] = []
+                if aname != "AGENTS.md":
+                    reasons.append("%s must be exact-case AGENTS.md" % aname)
                 if posture != "content":
                     reasons.append("role is %s, requires role: content" % posture)
                 if has_ledger:
@@ -264,15 +282,15 @@ def validate_instructions(top: str, posture: str) -> Dict[str, Any]:
                     reasons.append("CLAUDE.md must exist in exact case as a regular file")
                 if reasons:
                     agents_state = "symlink_refused"
-                    errors.append("AGENTS.md symlink refused: " + "; ".join(reasons))
+                    errors.append("%s symlink refused: %s" % (aname, ", ".join(reasons)))
                 else:
                     agents_state = "symlink_allowed"
             else:
                 agents_state = "other"
-                errors.append("AGENTS.md is not a regular file")
+                errors.append("%s is not a regular file" % aname)
         except OSError as exc:
             agents_state = "unreadable"
-            errors.append("cannot stat AGENTS.md: %s" % (exc.strerror or exc))
+            errors.append("cannot stat %s: %s" % (aname, exc.strerror or exc))
 
     return {
         "ok": len(errors) == 0,
@@ -424,14 +442,17 @@ def _inspect_repo(path: str, product_repos: Sequence[str], db_path: str,
 
 def _dedup_paths(paths: Sequence[str], env: Optional[Dict[str, str]] = None) -> List[str]:
     """Deduplicate input paths by git common-dir (st_dev, st_ino) + disk_case(realpath)."""
-    seen_keys = set()
+    key_to_idx: Dict[Tuple[int, int, str], int] = {}
     unique: List[str] = []
     for raw in paths:
         ident = canonical_repo_identity(raw, env=env)
         key = (ident["dev"], ident["ino"], ident["id"])
-        if key in seen_keys:
+        if key in key_to_idx:
+            idx = key_to_idx[key]
+            if ident["top"] == ident.get("primary_top") and unique[idx] != ident["top"]:
+                unique[idx] = ident["top"]
             continue
-        seen_keys.add(key)
+        key_to_idx[key] = len(unique)
         unique.append(ident["top"])
     return unique
 
@@ -485,6 +506,9 @@ def verify_external_checkout(ext_path: str, env: Optional[Dict[str, str]] = None
 
     # 2. Check suite files: tolerate HEAD-tracked upstream files; refuse untracked/newly-added
     tracked_head = _head_tracked_paths(top, env=env) if ident["is_git"] else set()
+    for tp in sorted(tracked_head):
+        if any(part.casefold() in FORBIDDEN_EXTERNAL_DIRS for part in tp.split("/")):
+            violations.append("forbidden directory or file tracked in git: %s" % tp)
     tracked_top_folded = {p.split("/", 1)[0].casefold() for p in tracked_head}
 
     for entry in top_entries:
@@ -493,6 +517,7 @@ def verify_external_checkout(ext_path: str, env: Optional[Dict[str, str]] = None
             violations.append("untracked suite file present: %s" % entry)
 
     # Also check git porcelain including ignored files for .claude/, .augment/, or untracked suite files
+    git_status_unknown = False
     if ident["is_git"]:
         rc, out, _ = _git_run(
             top,
@@ -509,10 +534,12 @@ def verify_external_checkout(ext_path: str, env: Optional[Dict[str, str]] = None
                     msg = "forbidden directory or file in git status (%s): %s" % (xy.strip() or "?", rel)
                     if msg not in violations and ("forbidden directory or file present: " + rel.split("/", 1)[0]) not in violations:
                         violations.append(msg)
-                elif first_part in SUITE_FILES and rel not in tracked_head and (xy in ("??", "!!") or xy[0] == "A"):
+                elif first_part in SUITE_FILES and rel not in tracked_head and (xy in ("??", "!!") or "A" in xy):
                     msg = "untracked suite file in git status (%s): %s" % (xy.strip(), rel)
                     if msg not in violations and ("untracked suite file present: " + rel.split("/", 1)[0]) not in violations:
                         violations.append(msg)
+        else:
+            git_status_unknown = True
 
     if violations:
         remedy = "git -C %s status --short --ignored" % shlex.quote(top)
@@ -524,6 +551,17 @@ def verify_external_checkout(ext_path: str, env: Optional[Dict[str, str]] = None
             "mounted": True,
             "violations": sorted(set(violations)),
             "remedy": remedy,
+        }
+
+    if git_status_unknown:
+        return {
+            "state": "unknown",
+            "exit_code": 3,
+            "path": top,
+            "common_dir": ident["common_dir"],
+            "mounted": True,
+            "violations": ["git status probe failed in %s" % top],
+            "remedy": "git -C %s status --short --ignored" % shlex.quote(top),
         }
 
     return {
@@ -609,12 +647,16 @@ def _parse_local(parser: argparse.ArgumentParser, argv: Sequence[str]):
         return None, (msg[-1] if msg else "invalid usage")
 
 
+def _has_surrogate(argv: Sequence[str]) -> bool:
+    return any(isinstance(a, str) and bool(_SURROGATE_BAD.search(a)) for a in argv)
+
+
 def _grade_repos(repos: Sequence[Dict[str, Any]]) -> int:
     outcomes: List[str] = []
     for r in repos:
         if not r["instructions"]["ok"]:
             outcomes.append("fail")
-        elif r.get("leases_unknown"):
+        elif r.get("leases_unknown") or (r.get("is_git") and r.get("clean") is None):
             outcomes.append("unknown")
         else:
             outcomes.append("ok")
@@ -631,17 +673,23 @@ def _render_repos(t: term.Term, repos: Sequence[Dict[str, Any]], header: str, ex
     passed = 0
     for r in repos:
         name = os.path.basename(r["top"]) or r["top"]
-        clean_txt = "clean" if r["clean"] is True else (
-            "dirty(%d)" % r["dirty_count"] if r["clean"] is False else "non-git"
-        )
+        if r["clean"] is True:
+            clean_txt = "clean"
+        elif r["clean"] is False:
+            clean_txt = "dirty(%d)" % r["dirty_count"]
+        elif r.get("is_git"):
+            clean_txt = "cleanliness:unknown"
+        else:
+            clean_txt = "non-git"
         lease_txt = "leases:%d" % len(r["leases"]) if r["leases"] else "leases:0"
         detail = "%s  %s  %s" % (r["posture"], clean_txt, lease_txt)
         if not r["instructions"]["ok"]:
             need += 1
-            rows.append(("fail", name, detail + "  " + "; ".join(r["instructions"]["errors"])))
-        elif r.get("leases_unknown"):
+            rows.append(("fail", name, detail + "  " + ", ".join(r["instructions"]["errors"])))
+        elif r.get("leases_unknown") or (r.get("is_git") and r.get("clean") is None):
             unknown += 1
-            rows.append(("unknown", name, detail + "  leases unknown"))
+            why_unk = "leases unknown" if r.get("leases_unknown") else "git status unknown"
+            rows.append(("unknown", name, detail + "  " + why_unk))
         else:
             passed += 1
             rows.append(("ok", name, detail))
@@ -656,6 +704,14 @@ def run_repo(argv: Sequence[str], *, out=None, err=None, env=None,
     env_map = os.environ if env is None else env
     now_ts = time.time() if now is None else now
     work_cwd = os.getcwd() if cwd is None else cwd
+    if _has_surrogate(argv):
+        json_mode = ("--json" in argv) or bool((global_flags or {}).get("json_mode", False))
+        t = _make_term(out=out, err=err, env=env_map, flags=global_flags, json_mode=json_mode)
+        return _emit_error(
+            t, REPO_SCHEMA, "repo", "invalid_encoding",
+            "arguments contain invalid UTF-8 bytes",
+            json_mode=json_mode, exit_code=2,
+        )
     parser = _build_repo_parser()
     ns, err_msg = _parse_local(parser, argv)
     json_mode = bool(getattr(ns, "json", False)) or bool((global_flags or {}).get("json_mode", False))
@@ -733,6 +789,14 @@ def run_target(argv: Sequence[str], *, out=None, err=None, env=None,
     """Execute `agentik target (add|status)`."""
     env_map = os.environ if env is None else env
     work_cwd = os.getcwd() if cwd is None else cwd
+    if _has_surrogate(argv):
+        json_mode = ("--json" in argv) or bool((global_flags or {}).get("json_mode", False))
+        t = _make_term(out=out, err=err, env=env_map, flags=global_flags, json_mode=json_mode)
+        return _emit_error(
+            t, TARGET_SCHEMA, "target", "invalid_encoding",
+            "arguments contain invalid UTF-8 bytes",
+            json_mode=json_mode, exit_code=2,
+        )
     parser = _build_target_parser()
     ns, err_msg = _parse_local(parser, argv)
     json_mode = bool(getattr(ns, "json", False)) or bool((global_flags or {}).get("json_mode", False))
@@ -803,14 +867,29 @@ def run_target(argv: Sequence[str], *, out=None, err=None, env=None,
                 return 1
             return _emit_error(
                 t, TARGET_SCHEMA, "target add", "dirty_external",
-                "; ".join(verdict["violations"]),
+                ", ".join(verdict["violations"]),
                 fix=verdict["remedy"] or "",
                 json_mode=False,
                 exit_code=1,
             )
 
         # Write stub ONLY inside <product-repo>/targets/<name>/ (0 files in external checkout)
-        stub_dir = os.path.join(prod_cfg.top, "targets", name)
+        targets_root = os.path.join(prod_cfg.top, "targets")
+        stub_dir = os.path.join(targets_root, name)
+        prod_st = os.stat(prod_cfg.top)
+        if (
+            (os.path.lexists(targets_root) and (
+                os.path.islink(targets_root) or not repo_config.within(os.path.realpath(targets_root), prod_st)
+            ))
+            or (os.path.lexists(stub_dir) and (
+                os.path.islink(stub_dir) or not repo_config.within(os.path.realpath(stub_dir), prod_st)
+            ))
+        ):
+            return _emit_error(
+                t, TARGET_SCHEMA, "target add", "symlink_escape",
+                "refused: targets/ stub path must not traverse a symbolic link outside %s" % prod_cfg.top,
+                json_mode=json_mode, exit_code=2,
+            )
         yaml_lines = [
             "schema: agentik.target/1",
             "name: %s" % name,
@@ -903,10 +982,10 @@ def run_target(argv: Sequence[str], *, out=None, err=None, env=None,
         for r in results:
             if r["state"] == "fail":
                 need += 1
-                rows.append(("fail", r["name"], "; ".join(r["violations"]), r.get("remedy") or ""))
+                rows.append(("fail", r["name"], ", ".join(r["violations"]), r.get("remedy") or ""))
             elif r["state"] == "unknown":
                 unknown += 1
-                rows.append(("unknown", r["name"], "; ".join(r["violations"])))
+                rows.append(("unknown", r["name"], ", ".join(r["violations"])))
             else:
                 passed += 1
                 rows.append(("ok", r["name"], r["path"]))

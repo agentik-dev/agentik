@@ -30,6 +30,7 @@ __all__ = [
 SEARCH_SCHEMA = "agentik.search/1"
 _SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv"})
 _TERM_TOKEN = re.compile(r"[A-Za-z0-9_]+")
+_SURROGATE_BAD = re.compile(r"[\ud800-\udfff]")
 _FTS_OPERATORS = frozenset({"AND", "OR", "NOT", "NEAR"})
 
 
@@ -159,7 +160,48 @@ def index_store(conn: sqlite3.Connection, *, records_repo: Optional[str] = None)
     return indexed
 
 
-def _matches_repo_scope(stored_repo: Optional[str], scope_ident: Dict[str, Any],
+def _has_unindexed_rows(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT EXISTS ("
+        "  SELECT 1 FROM work_items AS w WHERE NOT EXISTS ("
+        "    SELECT 1 FROM search_docs AS d WHERE d.kind = 'work_item' AND d.ref_id = w.id"
+        "  )"
+        ") OR EXISTS ("
+        "  SELECT 1 FROM findings AS f WHERE NOT EXISTS ("
+        "    SELECT 1 FROM search_docs AS d WHERE d.kind = 'finding' AND d.ref_id = f.id"
+        "  )"
+        ") OR EXISTS ("
+        "  SELECT 1 FROM review_artifacts AS a WHERE NOT EXISTS ("
+        "    SELECT 1 FROM search_docs AS d WHERE d.kind = 'artifact' AND d.ref_id = a.id"
+        "  )"
+        ")"
+    ).fetchone()
+    return bool(row and row[0])
+
+
+def _path_matches_ident(cand_path: str, scope_ident: Dict[str, Any],
+                        env: Optional[Dict[str, str]] = None) -> bool:
+    top = scope_ident["top"]
+    cid = scope_ident["id"]
+    p_top = scope_ident.get("primary_top") or top
+    want_dev_ino = (scope_ident["dev"], scope_ident["ino"])
+    if cand_path in (top, cid, p_top):
+        return True
+    if os.path.exists(cand_path):
+        try:
+            other = repo_cli.canonical_repo_identity(cand_path, env=env)
+            return (
+                (other["dev"], other["ino"]) == want_dev_ino
+                or other["id"] == cid
+                or other["top"] in (top, p_top)
+            )
+        except OSError:
+            return False
+    return repo_config.disk_case(os.path.realpath(cand_path)) in (top, cid, p_top)
+
+
+def _matches_repo_scope(conn: sqlite3.Connection, stored_repo: Optional[str],
+                        scope_ident: Dict[str, Any],
                         explicit_records_repo: Optional[str],
                         env: Optional[Dict[str, str]] = None) -> bool:
     """Strict repo scope matcher with zero cross-repo leaks."""
@@ -169,27 +211,33 @@ def _matches_repo_scope(stored_repo: Optional[str], scope_ident: Dict[str, Any],
         return stored_repo == explicit_records_repo
 
     top = scope_ident["top"]
-    cid = scope_ident["id"]
-    want_dev_ino = (scope_ident["dev"], scope_ident["ino"])
 
     # If stored_repo looks like a filesystem path, match strictly by canonical identity (never basename!)
     if os.path.isabs(stored_repo) or os.sep in stored_repo:
-        if stored_repo in (top, cid):
-            return True
-        if os.path.exists(stored_repo):
-            try:
-                other = repo_cli.canonical_repo_identity(stored_repo, env=env)
-                return (other["dev"], other["ino"]) == want_dev_ino or other["id"] == cid or other["top"] == top
-            except OSError:
-                return False
-        return repo_config.disk_case(os.path.realpath(stored_repo)) in (top, cid)
+        return _path_matches_ident(stored_repo, scope_ident, env=env)
 
     # Bare repo name (as import_hq writes os.path.basename(root) by default)
     allowed_names = {os.path.basename(top)}
     cdir = scope_ident.get("common_dir")
     if cdir and os.path.basename(cdir) == ".git":
         allowed_names.add(os.path.basename(os.path.dirname(cdir)))
-    return stored_repo in allowed_names
+    if stored_repo not in allowed_names:
+        return False
+
+    # Disambiguate bare names against import_runs.source_root so two repos sharing a basename never leak
+    source_roots = [
+        r[0] for r in conn.execute(
+            "SELECT DISTINCT source_root FROM import_runs WHERE source_root IS NOT NULL"
+        ).fetchall()
+        if isinstance(r[0], str) and r[0]
+    ]
+    roots_for_name = [
+        sr for sr in source_roots
+        if os.path.basename(sr.rstrip(os.sep)) == stored_repo
+    ]
+    if roots_for_name:
+        return any(_path_matches_ident(sr, scope_ident, env=env) for sr in roots_for_name)
+    return True
 
 
 def _artifact_in_scope(conn: sqlite3.Connection, art_path: Optional[str], work_item_id: Optional[int],
@@ -200,7 +248,7 @@ def _artifact_in_scope(conn: sqlite3.Connection, art_path: Optional[str], work_i
             "SELECT records_repo FROM work_items WHERE id = ?", (work_item_id,)
         ).fetchone()
         if row is not None:
-            return _matches_repo_scope(row[0], scope_ident, explicit_records_repo, env=env)
+            return _matches_repo_scope(conn, row[0], scope_ident, explicit_records_repo, env=env)
     if art_path and os.path.exists(art_path):
         try:
             top_st = os.stat(scope_ident["top"])
@@ -306,6 +354,13 @@ def run_search(argv: Sequence[str], *, out=None, err=None, env=None,
     """Execute `agentik search <query>`."""
     env_map = os.environ if env is None else env
     work_cwd = os.getcwd() if cwd is None else cwd
+    if any(isinstance(a, str) and bool(_SURROGATE_BAD.search(a)) for a in argv):
+        json_mode = ("--json" in argv) or bool((global_flags or {}).get("json_mode", False))
+        t = _make_term(out=out, err=err, env=env_map, flags=global_flags, json_mode=json_mode)
+        return _emit_error(
+            t, "invalid_encoding", "arguments contain invalid UTF-8 bytes",
+            json_mode=json_mode, exit_code=2,
+        )
     parser = _build_search_parser()
     ns, err_msg = _parse_local(parser, argv)
     json_mode = bool(getattr(ns, "json", False)) or bool((global_flags or {}).get("json_mode", False))
@@ -346,6 +401,25 @@ def run_search(argv: Sequence[str], *, out=None, err=None, env=None,
             fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
         )
 
+    if not ns.reindex:
+        need_sync = False
+        try:
+            need_sync = _has_unindexed_rows(conn)
+        except sqlite3.Error:
+            need_sync = False
+        if need_sync:
+            wconn = None
+            with contextlib.suppress(state_db.StateError, sqlite3.Error):
+                wconn = state_db.open(db_path, readonly=False)
+            if wconn is not None:
+                try:
+                    index_store(wconn)
+                except sqlite3.Error:
+                    wconn.close()
+                else:
+                    conn.close()
+                    conn = wconn
+
     hits: List[Dict[str, Any]] = []
     try:
         if ns.reindex:
@@ -373,7 +447,7 @@ def run_search(argv: Sequence[str], *, out=None, err=None, env=None,
                     "SELECT records_repo, key, title, status, source_path FROM work_items WHERE id = ?",
                     (ref_id,),
                 ).fetchone()
-                if not wi or not _matches_repo_scope(wi[0], scope_ident, ns.records_repo, env=env_map):
+                if not wi or not _matches_repo_scope(conn, wi[0], scope_ident, ns.records_repo, env=env_map):
                     continue
                 hits.append({
                     "source": "fts5",
@@ -390,7 +464,7 @@ def run_search(argv: Sequence[str], *, out=None, err=None, env=None,
                     "SELECT records_repo, ext_id, level, finding, source_path FROM findings WHERE id = ?",
                     (ref_id,),
                 ).fetchone()
-                if not fi or not _matches_repo_scope(fi[0], scope_ident, ns.records_repo, env=env_map):
+                if not fi or not _matches_repo_scope(conn, fi[0], scope_ident, ns.records_repo, env=env_map):
                     continue
                 hits.append({
                     "source": "fts5",

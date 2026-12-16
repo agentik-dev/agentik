@@ -187,6 +187,15 @@ def _core_verb(mod_name, fn_name):
     return _runner
 
 
+_I1_REFUSAL_SCHEMAS = {
+    "work": "agentik.rows/1",
+    "findings": "agentik.decisions.backlog/1",
+    "state": "agentik.snapshot/1",
+    "repo": "agentik.repo/1",
+    "target": "agentik.target/1",
+    "search": "agentik.search/1",
+}
+
 HARNESS_ONLY_VERBS = {
     "sync": cmd_sync,
     "band": cmd_band,
@@ -670,7 +679,15 @@ def main(argv=None, out=None, err=None, env=None):
             if exc.code:
                 msg = cap_err.getvalue().strip() or "invalid usage"
                 last_ln = msg.splitlines()[-1] if msg else "invalid usage"
-                return refuse(t, first, last_ln, fix="agentik harness %s --help" % first)
+                fix_cmd = "agentik harness %s --help" % first
+                if gflags.get("json_mode") and first in _I1_REFUSAL_SCHEMAS:
+                    t.json({
+                        "schema": _I1_REFUSAL_SCHEMAS[first],
+                        "ok": False,
+                        "error": {"code": "usage", "message": last_ln, "remedy": fix_cmd},
+                    })
+                    return 2
+                return refuse(t, first, last_ln, fix=fix_cmd)
             htext = cap_out.getvalue()
             if htext:
                 if "--version" in rest:

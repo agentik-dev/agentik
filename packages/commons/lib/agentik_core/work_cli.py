@@ -79,11 +79,13 @@ ROWS_22_KEYS = (
     "statements",
 )
 
-# C0/C1 controls, DEL, U+2028/U+2029, and zero-width/bidi controls
+# C0/C1 controls, DEL, U+2028/U+2029, zero-width/bidi controls, and UTF-16 surrogates
 _CONTROL_BAD = re.compile(
     r"[\x00-\x1f\x7f-\x9f\u061c\u180e\u200b-\u200f\u2028-\u202e"
-    r"\u2060-\u2064\u2066-\u206f\ufeff]"
+    r"\u2060-\u2064\u2066-\u206f\ud800-\udfff\ufeff]"
 )
+_SURROGATE_BAD = re.compile(r"[\ud800-\udfff]")
+_FROM_NICE_RE = re.compile(r"^(\S+)\s+n[0-9]+\b")
 _EMPTY_REPRO = frozenset({"", "none", "n/a", "na", "-", "tbd"})
 _LEVEL_ORDER = {"S1": 1, "S2": 2, "S3": 3, "S4": 4}
 _VALID_LEVELS = ("S1", "S2", "S3", "S4")
@@ -173,7 +175,7 @@ def _dirty_historical_paths(root: str, env: Optional[Dict[str, str]] = None) -> 
         env=env,
     )
     if rc2 != 0:
-        return []
+        return ["<git status failed>"]
     dirty: List[str] = []
     for entry in out.split("\0"):
         if len(entry) > 3:
@@ -250,33 +252,60 @@ def _commits_past(wt_path: str, base: Optional[str], env: Optional[Dict[str, str
         return None
 
 
+def _candidate_repo_dirs(conn: sqlite3.Connection, explicit_dirs: Optional[Sequence[str]],
+                         work_cwd: str) -> List[str]:
+    candidates: List[str] = []
+    seen = set()
+    raw_list: List[str] = list(explicit_dirs or []) + [work_cwd]
+    for sql in (
+        "SELECT DISTINCT repo_path FROM gate_jobs WHERE repo_path IS NOT NULL",
+        "SELECT DISTINCT checkout_path FROM checkout_leases WHERE checkout_path IS NOT NULL",
+        "SELECT DISTINCT source_root FROM import_runs WHERE source_root IS NOT NULL",
+    ):
+        for (p,) in conn.execute(sql).fetchall():
+            if isinstance(p, str) and p:
+                raw_list.append(p)
+    for p in raw_list:
+        if not p:
+            continue
+        if p not in seen:
+            seen.add(p)
+            candidates.append(p)
+        parent = os.path.dirname(os.path.abspath(p))
+        if os.path.basename(os.path.dirname(parent)) == "worktrees":
+            repo_top = os.path.dirname(os.path.dirname(os.path.dirname(parent)))
+            if repo_top and repo_top not in seen:
+                seen.add(repo_top)
+                candidates.append(repo_top)
+    return candidates
+
+
 def _latest_gate_job(conn: sqlite3.Connection, key: str, wt_path: Optional[str]) -> Optional[Dict[str, Any]]:
-    row = conn.execute(
-        "SELECT job_id, repo_path, head_sha, label, state, exit_code, started_at, ended_at, log_path "
-        "FROM gate_jobs WHERE label = ? "
-        "ORDER BY coalesce(ended_at, started_at, '') DESC, job_id DESC LIMIT 1",
-        (key,),
-    ).fetchone()
-    if row is None and wt_path:
-        row = conn.execute(
-            "SELECT job_id, repo_path, head_sha, label, state, exit_code, started_at, ended_at, log_path "
-            "FROM gate_jobs WHERE repo_path = ? "
-            "ORDER BY coalesce(ended_at, started_at, '') DESC, job_id DESC LIMIT 1",
-            (wt_path,),
-        ).fetchone()
-    if row is None:
-        return None
-    return {
-        "id": row[0],
-        "repo": row[1],
-        "head": row[2],
-        "label": row[3],
-        "state": row[4],
-        "exit": row[5],
-        "started_at": row[6],
-        "ended_at": row[7],
-        "log": row[8],
-    }
+    rows = conn.execute(
+        "SELECT rowid, job_id, repo_path, head_sha, label, state, exit_code, started_at, ended_at, log_path "
+        "FROM gate_jobs "
+        "ORDER BY max(coalesce(started_at, ''), coalesce(ended_at, '')) DESC, rowid DESC"
+    ).fetchall()
+    for r in rows:
+        _rid, job_id, rpath, head_sha, label, state, exit_code, started_at, ended_at, log_path = r
+        matched = (label == key)
+        if not matched and wt_path and rpath:
+            matched = (rpath == wt_path) or (
+                repo_config.disk_case(os.path.realpath(rpath)) == wt_path
+            )
+        if matched:
+            return {
+                "id": job_id,
+                "repo": rpath,
+                "head": head_sha,
+                "label": label,
+                "state": state,
+                "exit": exit_code,
+                "started_at": started_at,
+                "ended_at": ended_at,
+                "log": log_path,
+            }
+    return None
 
 
 def _row_to_22_keys(conn: sqlite3.Connection, item: Dict[str, Any],
@@ -291,14 +320,21 @@ def _row_to_22_keys(conn: sqlite3.Connection, item: Dict[str, Any],
     gate = _latest_gate_job(conn, item["key"], wt_path)
 
     raw_owed = item.get("owed")
-    owed: List[Any] = []
+    owed_boxes: List[Any] = []
     if isinstance(raw_owed, str) and raw_owed:
         with contextlib.suppress(ValueError):
             parsed = json.loads(raw_owed)
             if isinstance(parsed, list):
-                owed = parsed
+                owed_boxes = parsed
     elif isinstance(raw_owed, list):
-        owed = raw_owed
+        owed_boxes = raw_owed
+
+    open_owed = [
+        str(box.get("text") or "")
+        for box in owed_boxes
+        if isinstance(box, dict) and not box.get("done")
+    ]
+    owed_count = len(open_owed)
 
     status = item["status"]
     head_sha = (gate["head"] if gate and gate.get("head") else tip)
@@ -308,11 +344,10 @@ def _row_to_22_keys(conn: sqlite3.Connection, item: Dict[str, Any],
         next_text = status
     elif gate and gate.get("exit") not in (None, 0):
         next_text = "fix gate %s exit %s" % (gate["id"], gate["exit"])
-    else:
-        for box in owed:
-            if isinstance(box, dict) and not box.get("done"):
-                next_text = str(box.get("text") or "")
-                break
+    elif open_owed:
+        next_text = open_owed[0]
+
+    clean_branch = (item.get("branch") or "").strip("`").strip() or None
 
     row_obj = {
         "row": item["key"],
@@ -323,7 +358,7 @@ def _row_to_22_keys(conn: sqlite3.Connection, item: Dict[str, Any],
         "waits": [],
         "state": status,
         "stale": [],
-        "branch": item.get("branch") or (wt.get("branch") if wt else None),
+        "branch": clean_branch or (wt.get("branch") if wt else None),
         "worktree": wt_path,
         "tip": tip,
         "dirty": dirty,
@@ -332,7 +367,7 @@ def _row_to_22_keys(conn: sqlite3.Connection, item: Dict[str, Any],
         "head": head_sha,
         "gate": gate,
         "ruling": item.get("ruling"),
-        "owed": owed,
+        "owed": owed_count,
         "next": {"text": next_text, "command": next_cmd},
         "cut": None,
         "asks": [],
@@ -369,6 +404,19 @@ def _open_store(db_path: str, *, readonly: bool = False, create_parent: bool = F
         if parent:
             os.makedirs(parent, exist_ok=True)
     return state_db.open(db_path, readonly=readonly)
+
+
+def _has_surrogate(argv: Sequence[str]) -> bool:
+    return any(isinstance(a, str) and bool(_SURROGATE_BAD.search(a)) for a in argv)
+
+
+def _is_admitted_finding_origin(origin: Optional[str]) -> bool:
+    if not origin:
+        return False
+    clean = origin.replace("`", "").strip()
+    if "nice_to_have" in clean.casefold():
+        return True
+    return bool(_FROM_NICE_RE.match(clean))
 
 
 def s3_milestone_cap(planned: int) -> int:
@@ -454,6 +502,14 @@ def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
     env_map = os.environ if env is None else env
     now_ts = time.time() if now is None else now
     work_cwd = os.getcwd() if cwd is None else cwd
+    if _has_surrogate(argv):
+        json_mode = ("--json" in argv) or bool((global_flags or {}).get("json_mode", False))
+        t = _make_term(out=out, err=err, env=env_map, flags=global_flags, json_mode=json_mode)
+        return _emit_error(
+            t, ROWS_SCHEMA, "work", "invalid_encoding",
+            "arguments contain invalid UTF-8 bytes",
+            json_mode=json_mode, exit_code=2,
+        )
     parser = _build_work_parser()
     ns, err_msg = _parse_local(parser, argv)
     json_mode = bool(getattr(ns, "json", False)) or bool((global_flags or {}).get("json_mode", False))
@@ -527,9 +583,7 @@ def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
                 fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
             )
         try:
-            repo_dirs = list(ns.repo_dirs or [])
-            if not repo_dirs:
-                repo_dirs = [work_cwd]
+            repo_dirs = _candidate_repo_dirs(conn, ns.repo_dirs, work_cwd)
             worktrees = _discover_worktrees(repo_dirs, env=env_map)
 
             if ns.subcommand == "show":
@@ -696,7 +750,7 @@ def _backlog_item(rank: int, row: Dict[str, Any]) -> Dict[str, Any]:
         "title": row["finding"],
         "level": lvl,
         "placed_as": lvl or "S4",
-        "level_from": "table" if lvl else "default",
+        "level_from": "cell" if lvl else None,
         "after_step": None,
         "span": None,
         "area": row.get("area"),
@@ -716,6 +770,14 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
     del cwd
     env_map = os.environ if env is None else env
     now_ts = time.time() if now is None else now
+    if _has_surrogate(argv):
+        json_mode = ("--json" in argv) or bool((global_flags or {}).get("json_mode", False))
+        t = _make_term(out=out, err=err, env=env_map, flags=global_flags, json_mode=json_mode)
+        return _emit_error(
+            t, BACKLOG_SCHEMA, "findings", "invalid_encoding",
+            "arguments contain invalid UTF-8 bytes",
+            json_mode=json_mode, exit_code=2,
+        )
     parser = _build_findings_parser()
     ns, err_msg = _parse_local(parser, argv)
     json_mode = bool(getattr(ns, "json", False)) or bool((global_flags or {}).get("json_mode", False))
@@ -768,10 +830,12 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
             for r in rows:
                 by_repo.setdefault(r["records_repo"], []).append(r)
 
-            closed_counts = dict(conn.execute(
-                "SELECT records_repo, count(*) FROM findings "
-                "WHERE status IN ('closed', 'expired', 'promoted') GROUP BY records_repo"
-            ).fetchall())
+            closed_lines: Dict[str, List[int]] = {}
+            for crepo, cline in conn.execute(
+                "SELECT records_repo, coalesce(source_line, id) FROM findings "
+                "WHERE status IN ('closed', 'expired', 'promoted') ORDER BY id"
+            ).fetchall():
+                closed_lines.setdefault(crepo, []).append(int(cline))
 
             repos_out: List[Dict[str, Any]] = []
             for repo_name in sorted(by_repo):
@@ -783,7 +847,7 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
                     "order": None,
                     "steps": [],
                     "items": items,
-                    "closed": int(closed_counts.get(repo_name, 0)),
+                    "closed": list(closed_lines.get(repo_name, ())),
                 })
 
             if json_mode:
@@ -900,10 +964,18 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
                 if ns.planned is not None:
                     planned = ns.planned
                 else:
-                    planned = int(conn.execute(
-                        "SELECT count(*) FROM work_items WHERE records_repo = ? AND status = 'open'",
+                    open_wis = conn.execute(
+                        "SELECT w.id, w.origin FROM work_items AS w "
+                        "WHERE w.records_repo = ? AND w.status = 'open' "
+                        "AND NOT EXISTS ("
+                        "  SELECT 1 FROM findings AS f WHERE f.work_item_id = w.id"
+                        ")",
                         (repo_name,),
-                    ).fetchone()[0])
+                    ).fetchall()
+                    planned = sum(
+                        1 for _wid, orig in open_wis
+                        if not _is_admitted_finding_origin(orig)
+                    )
                 cap = s3_milestone_cap(planned)
                 current_s3 = int(conn.execute(
                     "SELECT count(*) FROM findings WHERE records_repo = ? AND level = 'S3' "
@@ -1028,6 +1100,14 @@ def run_state(argv: Sequence[str], *, out=None, err=None, env=None,
     env_map = os.environ if env is None else env
     now_ts = time.time() if now is None else now
     work_cwd = os.getcwd() if cwd is None else cwd
+    if _has_surrogate(argv):
+        json_mode = ("--json" in argv) or bool((global_flags or {}).get("json_mode", False))
+        t = _make_term(out=out, err=err, env=env_map, flags=global_flags, json_mode=json_mode)
+        return _emit_error(
+            t, SNAPSHOT_SCHEMA, "state", "invalid_encoding",
+            "arguments contain invalid UTF-8 bytes",
+            json_mode=json_mode, exit_code=2,
+        )
     parser = _build_state_parser()
     ns, err_msg = _parse_local(parser, argv)
     json_mode = bool(getattr(ns, "json", False)) or bool((global_flags or {}).get("json_mode", False))
@@ -1047,6 +1127,28 @@ def run_state(argv: Sequence[str], *, out=None, err=None, env=None,
             "%s is not a directory" % product_repo,
             json_mode=json_mode, exit_code=2,
         )
+    real_prod = repo_config.disk_case(os.path.realpath(product_repo))
+    try:
+        prod_st = os.stat(real_prod)
+    except OSError as exc:
+        return _emit_error(
+            t, SNAPSHOT_SCHEMA, "state export", "unreadable_directory",
+            "cannot stat %s: %s" % (real_prod, exc.strerror or exc),
+            json_mode=json_mode, exit_code=2,
+        )
+    state_dir = os.path.join(real_prod, "state")
+    snap_candidate = os.path.join(state_dir, "snapshot-open.json")
+    if (
+        (os.path.lexists(state_dir) and (
+            os.path.islink(state_dir) or not repo_config.within(os.path.realpath(state_dir), prod_st)
+        ))
+        or (os.path.lexists(snap_candidate) and os.path.islink(snap_candidate))
+    ):
+        return _emit_error(
+            t, SNAPSHOT_SCHEMA, "state export", "symlink_escape",
+            "refused: %s/state must not be a symbolic link or leave product repo" % real_prod,
+            json_mode=json_mode, exit_code=2,
+        )
     db_path = ns.db or _default_db_path(env_map)
     try:
         conn = _open_store(db_path, readonly=True)
@@ -1057,7 +1159,7 @@ def run_state(argv: Sequence[str], *, out=None, err=None, env=None,
         )
 
     try:
-        snap_path = state_db.export_snapshot(conn, product_repo)
+        snap_path = state_db.export_snapshot(conn, real_prod)
         with open(snap_path, "rb") as fh:
             body = json.loads(fh.read().decode("utf-8"))
         tombstones = _closure_tombstones(conn, now_ts)

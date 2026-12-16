@@ -98,6 +98,13 @@ class TestI1HarnessCliDispatch(unittest.TestCase):
                     rc_p = harness_cli.main([verb, "--plain", "--json"], out=out_p, err=err_p, env=env)
                     self.assertEqual(rc_p, 2)
 
+                    out_b, err_b = io.StringIO(), io.StringIO()
+                    rc_b = harness_cli.main([verb, "--bogus-flag", "--json"], out=out_b, err=err_b, env=env)
+                    self.assertEqual(rc_b, 2)
+                    self.assertEqual(err_b.getvalue(), "", msg="%s --bogus-flag --json wrote stderr" % verb)
+                    bdoc = json.loads(out_b.getvalue())
+                    self.assertFalse(bdoc["ok"])
+
     def test_end_to_end_dispatch_all_six_verbs(self):
         with tempfile.TemporaryDirectory() as tmp_s:
             tmp = Path(tmp_s).resolve()

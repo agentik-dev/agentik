@@ -256,6 +256,8 @@ class TestR1WorkCLI(BaseI1Test):
             self.assertEqual(tuple(row.keys()), EXPECTED_22_KEYS)
             self.assertEqual(row["row"], "demo-one")
             self.assertEqual(row["dirty"], 2)
+            self.assertIsInstance(row["owed"], int)
+            self.assertEqual(row["owed"], 1)
             self.assertEqual(row["tip"], head)
             self.assertIsNotNone(row["gate"])
             self.assertEqual(row["gate"]["id"], "20251213-100000-42")
@@ -263,6 +265,36 @@ class TestR1WorkCLI(BaseI1Test):
             self.assertEqual(row["gate"]["exit"], 0)
             if sub_argv[0] == "show":
                 self.assertEqual(tuple(doc["row"].keys()), EXPECTED_22_KEYS)
+
+        # Mutate linked worktree after import-rows and insert newer repo_path-keyed gate_jobs row
+        (wt / "dirty3.txt").write_text("dirty3\n", encoding="utf-8")
+        conn = state_db.open(str(self.db_path))
+        try:
+            res_path2 = self.tmp / "gate-result-2.json"
+            state_db.record_gate_result(conn, {
+                "id": "20251213-100100-01",
+                "repo": str(wt),
+                "command": ["make", "test"],
+                "exit": 1,
+                "started": NOW + 60.0,
+                "ended": NOW + 65.0,
+                "seconds": 5.0,
+                "log": str(self.tmp / "g2.log"),
+                "head": head,
+            }, str(res_path2))
+        finally:
+            conn.close()
+
+        o_live, e_live = io.StringIO(), io.StringIO()
+        rc_live = work_cli.run_work(
+            ["list", "--db", str(self.db_path), "--json"],
+            out=o_live, err=e_live, env=self.env, now=NOW + 70.0, cwd=str(self.tmp),
+        )
+        self.assertEqual(rc_live, 0, e_live.getvalue())
+        live_row = json.loads(o_live.getvalue())["rows"][0]
+        self.assertEqual(live_row["dirty"], 3)
+        self.assertEqual(live_row["gate"]["id"], "20251213-100100-01")
+        self.assertEqual(live_row["gate"]["exit"], 1)
 
         # Visible(Screen) == NO_COLOR byte-for-byte
         out_c, err_c = io.StringIO(), io.StringIO()
@@ -338,10 +370,12 @@ class TestR2FindingsCLI(BaseI1Test):
         repo_obj = doc["repos"][0]
         for k in ("repo", "nice", "handoff", "order", "steps", "items", "closed"):
             self.assertIn(k, repo_obj)
+        self.assertEqual(repo_obj["closed"], [])
         self.assertEqual(len(repo_obj["items"]), 4)
         item0 = repo_obj["items"][0]
         for k in ("id", "rank", "line", "title", "level", "placed_as", "level_from", "after_step", "span"):
             self.assertIn(k, item0)
+        self.assertEqual(item0["level_from"], "cell")
 
     def test_findings_level_reproducer_control_chars_and_s3_cap(self):
         # 2 planned open items -> 20% = 0.4 -> floor 1
@@ -363,12 +397,14 @@ class TestR2FindingsCLI(BaseI1Test):
         )
         self.assertEqual(rc, 2)
 
-        # Control chars in reason or reproducer -> exit 2
+        # Control chars and UTF-16 surrogates in reason or reproducer -> exit 2
         for bad_reason, bad_repro in (
             ("bad\nline", "ok repro"),
             ("bad\x1b[31mred", "ok repro"),
             ("ok reason", "bad\x00repro"),
             ("bidi\u202ehide", "ok repro"),
+            ("sep\u2028line", "ok repro"),
+            ("surrogate\udcffbyte", "ok repro"),
         ):
             out, err = io.StringIO(), io.StringIO()
             rc = work_cli.run_findings(
@@ -423,6 +459,52 @@ class TestR2FindingsCLI(BaseI1Test):
             out=out_s3_4, err=err_s3_4, env=self.env, now=NOW,
         )
         self.assertEqual(rc_s3_4, 2)
+
+        # 0 planned -> cap 0 -> exit 2; 4 planned -> floor 1; admitted findings excluded from denominator
+        out_zero, err_zero = io.StringIO(), io.StringIO()
+        self.assertEqual(
+            work_cli.run_findings(
+                ["level", "n4", "S3", "--reason", "zero planned", "--planned", "0",
+                 "--db", str(self.db_path)],
+                out=out_zero, err=err_zero, env=self.env, now=NOW,
+            ),
+            2,
+        )
+        # Add 7 more planned work_items (2 + 7 = 9 planned) plus 1 work_item admitted from finding n1
+        conn = state_db.open(str(self.db_path))
+        try:
+            for extra_i in range(3, 10):
+                conn.execute(
+                    "INSERT INTO work_items (records_repo, key, title, level, status, imported_at) "
+                    "VALUES ('demo-hq', ?, 'planned row', 'S2', 'open', ?)",
+                    ("w%d" % extra_i, state_db.iso(NOW)),
+                )
+            admitted_wid = conn.execute(
+                "INSERT INTO work_items (records_repo, key, title, level, origin, status, imported_at) "
+                "VALUES ('demo-hq', 'admitted-n1', 'from finding', 'S1', 'NICE_TO_HAVE.md n1', 'open', ?)",
+                (state_db.iso(NOW),),
+            ).lastrowid
+            conn.execute(
+                "UPDATE findings SET status = 'promoted', work_item_id = ? WHERE ext_id = 'n1'",
+                (admitted_wid,),
+            )
+            # Also add an import_hq-style admitted work_item with origin naming NICE_TO_HAVE.md (no work_item_id FK)
+            conn.execute(
+                "INSERT INTO work_items (records_repo, key, title, level, origin, status, imported_at) "
+                "VALUES ('demo-hq', 'admitted-imp', 'imported finding row', 'S3', 'NICE_TO_HAVE.md n99', 'open', ?)",
+                (state_db.iso(NOW),),
+            )
+            # Reset n3 back to S4 so active S3 count is 1 (n2 alone)
+            conn.execute("UPDATE findings SET level = 'S4' WHERE ext_id = 'n3'")
+        finally:
+            conn.close()
+        # 9 planned + 1 admitted finding -> denominator must be 9 (cap 1), NOT 10 (cap 2)!
+        out_excl, err_excl = io.StringIO(), io.StringIO()
+        rc_excl = work_cli.run_findings(
+            ["level", "n3", "S3", "--reason", "admitted excluded", "--db", str(self.db_path)],
+            out=out_excl, err=err_excl, env=self.env, now=NOW,
+        )
+        self.assertEqual(rc_excl, 2)
 
 
 class TestR3StateExportCLI(BaseI1Test):
@@ -479,6 +561,20 @@ class TestR3StateExportCLI(BaseI1Test):
         )
         self.assertEqual(rc2, 0)
         self.assertEqual(snap.read_bytes(), first_bytes)
+
+        # Symlinked state/ escaping product repo -> refused exit 2
+        escaped_prod = self.tmp / "escaped-product"
+        escaped_prod.mkdir()
+        outside_state = self.tmp / "outside-state"
+        outside_state.mkdir()
+        os.symlink(str(outside_state), str(escaped_prod / "state"))
+        out_esc, err_esc = io.StringIO(), io.StringIO()
+        rc_esc = work_cli.run_state(
+            ["export", str(escaped_prod), "--db", str(self.db_path)],
+            out=out_esc, err=err_esc, env=self.env, now=NOW,
+        )
+        self.assertEqual(rc_esc, 2)
+        self.assertFalse((outside_state / "snapshot-open.json").exists())
 
 
 class TestR4RepoCLI(BaseI1Test):
@@ -554,7 +650,18 @@ class TestR4RepoCLI(BaseI1Test):
         self.assertEqual(len(by_name["demo-managed"]["leases"]), 1)
         self.assertEqual(by_name["demo-managed"]["leases"][0]["session_id"], "sess-1")
 
-        # Flow YAML -> exit 2
+        # Passing linked worktree BEFORE main checkout still deduplicates to primary managed checkout
+        out_rev, err_rev = io.StringIO(), io.StringIO()
+        rc_rev = repo_cli.run_repo(
+            ["list", str(wt), str(managed), "--db", str(self.db_path), "--json"],
+            out=out_rev, err=err_rev, env=self.env, now=NOW + 10,
+        )
+        self.assertEqual(rc_rev, 0, err_rev.getvalue())
+        rev_repos = json.loads(out_rev.getvalue())["repos"]
+        self.assertEqual(len(rev_repos), 1)
+        self.assertEqual(rev_repos[0]["posture"], "managed")
+
+        # Flow YAML -> exit 2 (both status and list)
         bad_flow = self.tmp / "demo-flow"
         _init_git_repo(bad_flow)
         _write_config(bad_flow, "schema: agentik.repo/1\nrole: managed\nsession: {turns: 10}\n")
@@ -564,6 +671,12 @@ class TestR4RepoCLI(BaseI1Test):
             out=out_f, err=err_f, env=self.env, now=NOW,
         )
         self.assertEqual(rc_f, 2)
+        out_fl, err_fl = io.StringIO(), io.StringIO()
+        rc_fl = repo_cli.run_repo(
+            ["list", str(prod), str(bad_flow), "--db", str(self.db_path)],
+            out=out_fl, err=err_fl, env=self.env, now=NOW,
+        )
+        self.assertEqual(rc_fl, 2)
 
         # Unknown key -> exit 2
         bad_key = self.tmp / "demo-unknown-key"
@@ -645,6 +758,32 @@ class TestR4RepoCLI(BaseI1Test):
         os.symlink("CLAUDE.md", str(bad_case / "AGENTS.md"))
         out, err = io.StringIO(), io.StringIO()
         self.assertEqual(repo_cli.run_repo(["status", str(bad_case)], out=out, err=err, env=self.env, now=NOW), 1)
+
+        # 8. Lowercase symlink claude.md or agents.md on case-insensitive FS must fail (exit 1)
+        bad_low_sym = self.tmp / "d155-low-sym"
+        _init_git_repo(bad_low_sym)
+        _write_config(bad_low_sym, "schema: agentik.repo/1\nrole: managed\n")
+        (bad_low_sym / "REAL.md").write_text("# Real\n", encoding="utf-8")
+        os.symlink("REAL.md", str(bad_low_sym / "claude.md"))
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(repo_cli.run_repo(["status", str(bad_low_sym)], out=out, err=err, env=self.env, now=NOW), 1)
+
+        # 9. Mixed-case Decisions/ folder and absolute symlink target refused (exit 1)
+        bad_mixed_dec = self.tmp / "d155-mixed-dec"
+        _init_git_repo(bad_mixed_dec)
+        _write_config(bad_mixed_dec, "schema: agentik.repo/1\nrole: content\n")
+        (bad_mixed_dec / "CLAUDE.md").write_text("# Instructions\n", encoding="utf-8")
+        (bad_mixed_dec / "Decisions").mkdir()
+        os.symlink("CLAUDE.md", str(bad_mixed_dec / "AGENTS.md"))
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(repo_cli.run_repo(["status", str(bad_mixed_dec)], out=out, err=err, env=self.env, now=NOW), 1)
+
+        # 10. Unknown git cleanliness probe never exits 0 (grades exit 3)
+        with mock.patch.object(repo_cli, "_git_cleanliness", return_value=(None, None)):
+            out_u, err_u = io.StringIO(), io.StringIO()
+            rc_u = repo_cli.run_repo(["status", str(ok_repo)], out=out_u, err=err_u, env=self.env, now=NOW)
+            self.assertEqual(rc_u, 3)
+            self.assertIn("?", out_u.getvalue())
 
 
 class TestR5TargetCLI(BaseI1Test):
@@ -799,7 +938,7 @@ class TestR6SearchCLI(BaseI1Test):
         self.assertIn("alpha markdown", doc_md["hits"][0]["snippet"])
 
         # Malformed FTS5 syntax -> exit 2 (text and JSON, 0 stderr bytes in JSON)
-        for bad_q in ('"unterminated', "AND OR", "cobalt ("):
+        for bad_q in ('"unterminated', "NEAR/", "AND OR", "cobalt ("):
             o_bad, e_bad = io.StringIO(), io.StringIO()
             rc_bad = search_cli.run_search(
                 [bad_q, "--repo", str(repo_a), "--db", str(self.db_path), "--json"],
@@ -808,6 +947,50 @@ class TestR6SearchCLI(BaseI1Test):
             self.assertEqual(rc_bad, 2, msg="bad query %r should exit 2" % bad_q)
             self.assertEqual(e_bad.getvalue(), "")
             self.assertFalse(json.loads(o_bad.getvalue())["ok"])
+
+        # Same-basename distinct repos (private/app vs public/app) must leak 0 rows, and
+        # unindexed state_db rows must auto-index on search
+        priv_same = self.tmp / "private-zone" / "shared-app"
+        pub_same = self.tmp / "public-zone" / "shared-app"
+        _init_git_repo(priv_same, {
+            "history/rows/priv-1/row.md": (
+                "# Row priv-1: classified emerald token\n\n"
+                "| item | value |\n|---|---|\n| repo | shared-app |\n| level | S2 |\n| done | |\n"
+            ),
+        })
+        _init_git_repo(pub_same, {"README.md": "# Public\n"})
+        o_imp, e_imp = io.StringIO(), io.StringIO()
+        self.assertEqual(
+            work_cli.run_work(
+                ["import-rows", str(priv_same), "--db", str(self.db_path), "--json"],
+                out=o_imp, err=e_imp, env=self.env, now=NOW,
+            ),
+            0,
+        )
+        o_leak, e_leak = io.StringIO(), io.StringIO()
+        rc_leak = search_cli.run_search(
+            ["emerald", "--repo", str(pub_same), "--db", str(self.db_path), "--json"],
+            out=o_leak, err=e_leak, env=self.env,
+        )
+        self.assertEqual(rc_leak, 0, e_leak.getvalue())
+        self.assertEqual(json.loads(o_leak.getvalue())["hits"], [])
+
+        # Direct state_db seed without prior index_store call is auto-indexed on search
+        conn = state_db.open(str(self.db_path))
+        try:
+            state_db.park_finding(
+                conn, records_repo=str(repo_b), ext_id="n99", level="S3",
+                finding="Beta sapphire unindexed finding", now=NOW,
+            )
+        finally:
+            conn.close()
+        o_auto, e_auto = io.StringIO(), io.StringIO()
+        rc_auto = search_cli.run_search(
+            ["sapphire", "--repo", str(repo_b), "--db", str(self.db_path), "--json"],
+            out=o_auto, err=e_auto, env=self.env,
+        )
+        self.assertEqual(rc_auto, 0, e_auto.getvalue())
+        self.assertEqual(len(json.loads(o_auto.getvalue())["hits"]), 1)
 
 
 if __name__ == "__main__":
