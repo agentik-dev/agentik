@@ -276,6 +276,70 @@ class S4PathAndExpiry(unittest.TestCase):  # R1 S4
             self.assertEqual(ctx.exception.exit_code, 2)
 
 
+class S4ExpiryWindow(unittest.TestCase):  # row s4-prep-triage-gherkin-fixes R1 (H-B1)
+
+    def assert_refused(self, call, *args, **kwargs):
+        with self.assertRaises(TR.TriageError) as ctx:
+            call(*args, **kwargs)
+        self.assertEqual(ctx.exception.exit_code, 2)
+
+    def test_the_reports_three_probes_are_refused(self):
+        self.assert_refused(
+            TR.validate_finding, {"level": "S4", "path": "a.py", "expires_at": 10**12})
+        self.assert_refused(TR.validate_finding, {"level": "S4", "path": "a.py"})
+        self.assert_refused(
+            TR.s4_applies_to_task,
+            {"level": "S4", "path": "a.py", "created_at": 0, "expires_at": 10**12},
+            ["a.py"], now=10**11)
+
+    def test_s4_applies_with_an_expiry_and_no_date_is_refused(self):
+        self.assert_refused(
+            TR.s4_applies_to_task,
+            {"level": "S4", "path": "a.py", "expires_at": 2000}, ["a.py"], now=1000)
+
+    def test_the_window_bounds(self):
+        created = 1_700_000_000
+        for bad in (created, created + TR.S4_EXPIRY_SECONDS + 1):
+            finding = {"level": "S4", "path": "a.py", "created_at": created, "expires_at": bad}
+            with self.subTest(expires_at=bad):
+                self.assert_refused(TR.validate_finding, finding)
+                self.assert_refused(TR.s4_applies_to_task, finding, ["a.py"], now=created + 1)
+        edge = {"level": "S4", "path": "a.py", "created_at": created,
+                "expires_at": created + TR.S4_EXPIRY_SECONDS}
+        res = TR.validate_finding(edge)
+        self.assertEqual((res["created_at"], res["expires_at"]),
+                         (created, created + TR.S4_EXPIRY_SECONDS))
+        self.assertTrue(TR.s4_applies_to_task(edge, ["a.py"], now=created + 1))
+        self.assertFalse(TR.s4_applies_to_task(
+            edge, ["a.py"], now=created + TR.S4_EXPIRY_SECONDS))
+
+    def test_an_expiry_of_another_type_is_refused(self):
+        created = 1_600_000_000
+        for bad in (True, 1.5e9, "1700000000"):
+            finding = {"level": "S4", "path": "a.py", "created_at": created, "expires_at": bad}
+            with self.subTest(expires_at=bad):
+                self.assert_refused(TR.validate_finding, finding)
+                self.assert_refused(TR.s4_applies_to_task, finding, ["a.py"], now=created + 1)
+                self.assert_refused(
+                    TR.validate_finding, {"level": "S4", "path": "a.py", "expires_at": bad},
+                    now=created)
+
+    def test_now_stands_in_for_created_at(self):
+        now = 1_700_000_000
+        res = TR.validate_finding({"level": "S4", "path": "a.py"}, now=now)
+        self.assertEqual((res["created_at"], res["expires_at"]),
+                         (now, now + TR.S4_EXPIRY_SECONDS))
+        res = TR.validate_finding(
+            {"level": "S4", "path": "a.py", "expires_at": now + 60}, now=now)
+        self.assertEqual((res["created_at"], res["expires_at"]), (now, now + 60))
+        self.assertTrue(TR.s4_applies_to_task(res, ["a.py"], now=now + 59))
+        self.assertFalse(TR.s4_applies_to_task(res, ["a.py"], now=now + 60))
+        self.assert_refused(
+            TR.validate_finding,
+            {"level": "S4", "path": "a.py", "expires_at": now + TR.S4_EXPIRY_SECONDS + 1},
+            now=now)
+
+
 class SpecBoundNonDowngrade(unittest.TestCase):  # R2
 
     def test_is_spec_bound_triggers(self):
