@@ -22,7 +22,8 @@ readme = ["pyyaml"]
 agentik-session = "claude_session.cli:main"
 
 [tool.setuptools.packages.find]
-where = ["plugin/lib"]
+# The runner package is the bundle make build-plugins writes, plugin/lib/_vendor/.
+where = ["plugin/lib", "plugin/lib/_vendor"]
 include = ["claude_session*", "agentik_runner*", "agentik_term*"]
 
 # The one pin is plugin.json (design/04 §6); the package reads it.
@@ -32,4 +33,3 @@ version = { attr = "claude_session.__version__" }
 [tool.setuptools.package-data]
 claude_session = ["profiles.yaml"]
 agentik_term = ["messages.md"]
-agentik_runner = ["PIN"]

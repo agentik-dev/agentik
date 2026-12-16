@@ -60,7 +60,7 @@ test-floor:  ## run the suite under .venv-floor, on $(WORKERS) workers where it 
 	PATH="$(CURDIR)/.venv-floor/bin:$$PATH" ./.venv-floor/bin/python -m pytest -q -p no:cacheprovider --ignore=tests/test_bounded.py $$w; \
 	fl=$$?; [ -n "$$w" ] || echo "workers: absent in .venv-floor"; exit $$fl
 doctor:  ## check the tool, the plugin and its dependencies on this machine
-	PYTHONPATH=plugin/lib python3 -m claude_session doctor
+	PYTHONPATH=plugin/lib:plugin/lib/_vendor python3 -m claude_session doctor
 # The install's destination; a test overrides HOME or PREFIX. For a developer: the one guard a
 # clone can give, then the plugin's own verb, which holds the launcher's template and writes the
 # frozen tree, the launcher, its old-name link and the door (design/04 §6).
@@ -76,7 +76,7 @@ install:  ## refuse a dirty plugin tree, then the plugin's install-cli: freeze u
 skill:  ## symlink the plugin's skill into ~/.claude/skills (without installing the plugin)
 	mkdir -p ~/.claude/skills && ln -sfn "$(PWD)/plugin/skills/session" ~/.claude/skills/agentik-session
 lint:  ## byte-compile everything, then the README's top (GUIDE §10)
-	python3 -m compileall -q plugin/lib/claude_session plugin/lib/agentik_runner
+	python3 -m compileall -q plugin/lib/claude_session plugin/lib/_vendor
 	scripts/readme-top
 check:  ## the gate, one per tree (.check.lock), walled at 1800 s (the owner's ruling of 2026-11-10; a relay row's own wall, relay.verify_seconds in .claude/agentik/config.yaml, must allow it), held off above load 4 x cores
 	scripts/bounded --lock .check.lock --wall 1800 --load 4 -- $(MAKE) check-unlocked
@@ -94,7 +94,7 @@ doclint:  ## the doc gate (conventions §5), then HANDOFF.md and NICE_TO_HAVE.md
 	scripts/recordlint
 hygiene:  ## the vendored copies' pins, then the public-hygiene scan (conventions §5, §6)
 	shasum -a 256 -c --status scripts/vendored.sha256 || { shasum -a 256 -c scripts/vendored.sha256; exit 2; }
-	shasum -a 256 -c --status scripts/runner.sha256 || { shasum -a 256 -c scripts/runner.sha256; exit 2; }
+	cd plugin/lib/_vendor && { shasum -a 256 -c --status MANIFEST.sha256 || { shasum -a 256 -c MANIFEST.sha256; exit 2; }; }
 	scripts/hygiene
 hygiene-range:  ## the public-hygiene scan of a commit range, RANGE=<a>..<b>: what gate land and gate publish run on a branch's span and a merge message (packet lh1-land-hygiene)
 	@[ -n "$(RANGE)" ] || { echo "hygiene-range: RANGE=<a>..<b> names the span"; exit 2; }

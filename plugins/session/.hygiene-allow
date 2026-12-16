@@ -15,7 +15,7 @@ bugs/*.md: sibling
 design/review-adv6.md: lan
 # The tool's own state path (its name) and the plugins it loads by id.
 plugin/lib/claude_session/config.py: sibling,renamed
-plugin/lib/agentik_runner/launch.py: sibling,renamed
+plugin/lib/_vendor/agentik_runner/launch.py: sibling,renamed
 # The conf's old names (GUIDE §10): the old launcher link and the old state folder the
 # canonical install-cli falls back on, as install.py's OLD_NAME and config's OLD_APP (s52 a2 F2).
 plugin/lib/agentik-tool.conf: sibling,renamed
@@ -199,3 +199,6 @@ tests/test_rs2_service_profile.py: sibling
 tests/test_eg5_confirm.py: home
 # eg5-expect-hosts: the fake host's home, one line of 0af2f4601 reworded in 2c1a4e2bb: `HOME = "/Users/tester"`; no real account or machine.
 tests/test_eg2_gates_write.py: home
+# The range scan reads each commit's author and committer: the forge's no-reply addresses,
+# made to be published, are the identities this repository commits under (hq row hp1 R8).
+(commit identity)/*@users.noreply.github.com: identity

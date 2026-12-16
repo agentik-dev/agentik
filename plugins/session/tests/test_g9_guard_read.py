@@ -260,6 +260,7 @@ def test_g9_6_a_session_with_no_log(box, capsys, monkeypatch):
 _DRIVER = """
 import sys
 sys.path.insert(0, sys.argv[1])
+sys.path.insert(1, sys.argv[1] + "/_vendor")  # the vendored bundle (make build-plugins)
 BAD = ("subprocess.Popen", "os.system", "os.posix_spawn", "os.fork", "os.forkpty", "os.exec")
 def hook(event, args):
     if event in BAD:
@@ -430,6 +431,7 @@ def test_x1_only_a_folder_that_is_gone_is_called_gone(box, capsys, monkeypatch, 
 _READER = """
 import json, os, signal, sys
 sys.path.insert(0, sys.argv[1])
+sys.path.insert(1, sys.argv[1] + "/_vendor")  # the vendored bundle (make build-plugins)
 from claude_session import cli, instructionguard, lineguard
 what, cwd, payload = sys.argv[2:]
 signal.signal(signal.SIGALRM, signal.SIG_DFL)

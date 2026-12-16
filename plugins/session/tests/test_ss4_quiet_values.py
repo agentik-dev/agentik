@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from claude_session import resolver
-from test_ak5_plug import ROOT, S, SHIPPED, _env, repo_file, user_file
+from test_ak5_plug import LIB_PATH, S, SHIPPED, _env, repo_file, user_file
 from test_ss2_quiet_errors import EVENTS, VERBS, _DRIVER
 
 TOPIC = "-".join(("v3kp", "made", "up", "word"))       # built at run time, a made-up word
@@ -198,7 +198,7 @@ def test_no_verb_prints_the_new_shapes(box, case):
     _lay(box, case)
     for extra in ({}, {"CLAUDE_CODE_SESSION_ID": SID}, {"CLAUDE_SESSION_PROFILE": "zz-typed"}):
         p = subprocess.run([sys.executable, "-c", _DRIVER, *VERBS], cwd=str(cwd),
-                           env=_env(home, PYTHONPATH=str(ROOT / "plugin" / "lib"), **extra),
+                           env=_env(home, PYTHONPATH=LIB_PATH, **extra),
                            stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
         text = p.stdout.decode(errors="replace") + p.stderr.decode(errors="replace")
         # the overlay's nested list stops `describe config --json` in a traceback, as at the

@@ -1,0 +1,491 @@
+# Banned and flagged phrases for respeak narratives.
+# v1: v0 seed (project bans + well-documented AI-isms) merged with the reviewed
+# expansion in research/synthesis/corpus-expansion.md, which is traceable to
+# research/sources/deai-language-landscape.md (cited `deai §n`) and
+# research/sources/style-as-code-tooling.md (cited `sac §n`).
+# Attribution: `deai §1` condenses Wikipedia's "Signs of AI writing" (CC BY-SA
+# 4.0) and `deai §7` summarizes the antislop-sampler project (Apache-2.0); both
+# are sources of ideas and short phrases here, and no text or code from either
+# is reproduced.
+#
+# --- matching ---
+# Matching is case-insensitive. `phrase` is a literal; `pattern` is regex.
+# All patterns are RE2-safe (no lookahead, no backreferences) because the
+# planned compile target is Vale (sac §1).
+# `^` anchors mean PARAGRAPH-START scope, not file start. The compiler must
+# declare paragraph (or sentence) scope when emitting Vale rules; an
+# undeclared anchor silently means "start of file" (sac §1, gap 11).
+# Quotations and code blocks are exempt from every rule here, per
+# config style.quoting_exempt: true.
+#
+# --- severity ---
+# error = never emit. warn = flag for rewrite.
+#
+# --- optional per-entry fields (schema v1) ---
+# fix:        guidance for what to write instead.
+# exceptions: list of regexes; a match falling inside one of these contexts
+#             does not flag. Every surveyed linter has this (Vale
+#             `exceptions`, write-good `whitelist`, alex `allow` — sac §10).
+# provenance: `evidence` (default, omitted) or `owner-preference`. The latter
+#             marks entries the adopting project banned that no research catalog
+#             lists; they stand on the project's authority, not measurement (sac §9
+#             gap 8 asks for exactly this rationale link).
+# case_sensitive: true matches this entry's pattern with case as written,
+#             instead of the default case-insensitive match. It is for
+#             entries where capitalization IS the distinction (a given name
+#             against an all-caps brand); `exceptions:` cannot do this,
+#             because they compile with re.I.
+# tier:       `density` marks common-overuse words that flag by DENSITY
+#             against config style.budgets.warn_phrases_per_1000_words, not
+#             per hit. Kobak's "common but excess" tier says to flag these
+#             only at density (deai §2.1); Hemingway's budget semantics agree
+#             (sac §5). Absent `tier`, an entry flags per occurrence.
+
+version: 1
+
+categories:
+  user_banned:
+    note: Terms this project has banned from all narratives (severity error).
+    entries:
+      - phrase: load-bearing
+        severity: error
+        fix: say what breaks if it changes
+      - phrase: spine in a line
+        severity: error
+      - pattern: '\bthe spine\b'
+        severity: error
+        fix: name the actual structure (the core loop, the main path, the schema)
+        exceptions:
+          - '\b(leaf|super)[- ]?spines?\b'
+          - '\bspine(s)?\s+(switch|router|tier|layer|plane|ASN|loopback)'
+          - '\bspine[1-9]\b'
+          - '\b(the|each|every|a) spines?\s+(peers?|advertises?|drains?|reflects?|forwards?|receives?)'
+          - '\b(leaf|leaves|ToR|BGP|eBGP|iBGP|ECMP|fabric|prefix(es)?|routes?|uplinks?|Clos|switch(es)?|ASN|loopback)\b'
+        # Literal networking sense (leaf-spine fabrics: spine switches, spine1,
+        # spine ASN, a spine peering/advertising/draining/reflecting/forwarding/
+        # receiving) is legitimate domain language, not the structure metaphor.
+        # Literal networking prose false-positived here
+        # (sac §10 pattern: literal-terrain exceptions, same fix as `landscape`
+        # above). The metaphor ban itself stands — "the spine of the argument"
+        # still flags.
+        # The last exception is domain context (networking): any sentence
+        # carrying networking vocabulary (leaf, ToR, BGP, ECMP, fabric,
+        # prefixes, routes, uplinks, Clos, switches, ASN, loopback) alongside
+        # "the spine" is read as the literal fabric tier, not the metaphor —
+        # this is what lets "the spine hasn't got a neighbor statement" and
+        # "summarizing at the spine layer" pass. Projects outside networking
+        # keep the metaphor ban in full; this exception only fires when that
+        # vocabulary is present in the same sentence.
+      - pattern: '\b(the |an? )?honest (assessment|take|answer|read|status|update|summary|look)\b'
+        severity: error
+        fix: just give the assessment; honesty is assumed, not announced
+      - pattern: 'sharpest (part|point|edge|question)'
+        severity: error
+      - phrase: crisp
+        severity: warn
+        fix: short, exact, or specific — pick the one you mean
+        provenance: owner-preference
+        exceptions:
+          - '\bcrisp(y|ed|er|est)?\s+(skin|crust|bark|crackling|edges?|leaves|foliage|margins?|lettuce|greens?|apples?|pickles?)\b'
+          - '\b(skin|crust|bark|crackling|batter|pastry|lettuce|greens?|pickles?|cukes?|cucumbers?|ferments?|fermented)\b'
+          - '\bcrisp\s+(air|morning|mornings|evening|evenings|night|nights|day|days|autumn|fall|weather)\b'
+        # Food and texture senses are literal: cooking's
+        # techniques/bbq-whole-chicken.md rests the bird "uncovered to keep
+        # skin crisp", and yard writes "cukes ferment far crisper" (vego-3)
+        # and "crisped margins" for leaf scorch (taxa pages). The third
+        # exception is the weather sense (crisp air, a crisp morning), the
+        # same literal family. The self-grading adjective ("a crisp summary")
+        # still flags.
+        # No research catalog lists `crisp` as an AI tell; Microsoft's *human*
+        # style guide calls its own voice "crisp and clear" (sac §6). Kept on
+        # project authority; it belongs to the self_grading family (deai §4).
+
+  pleasantries:
+    entries: []  # in core-clarity
+
+  ai_cliches:
+    note: Statistically overrepresented LLM vocabulary; each reads as machine tell.
+    entries:
+      # --- v0 seed ---
+      - { phrase: delve, severity: error, fix: examine / look at / dig into }     # affirmed: r=28.0 (deai §2.1)
+      - phrase: tapestry
+        severity: error
+        exceptions:
+          - '\btapestry (lawn|hedge)s?\b'
+          - '\b(sempervivum|sedum|succulent|groundcover|moss|thyme) tapestry\b'
+        # Horticultural senses: a tapestry lawn and a tapestry hedge are named
+        # planting styles, and yard plants a "sempervivum tapestry" on
+        # beds/zone-alley-bed.md (design/arrangements/zone-alley-bed--sempervivum-tapestry.yaml).
+        # "a rich tapestry of" still flags.
+      - { pattern: '\ba testament to\b', severity: error, fix: shows / proves }
+      - { phrase: multifaceted, severity: error }
+      - { phrase: nestled, severity: error }
+      - { pattern: '\bboasts\b', severity: error, fix: has }                      # re-scored warn -> error: WP:AIPUFFERY strong tier + WP:AIVOCAB + Kobak rare-style list (deai §1.1, §1.2, §2.1)
+      - { pattern: 'plays? a (crucial|vital|pivotal|key) role', severity: error, fix: name the mechanism instead of grading its importance }
+      - { pattern: "it('s| is) (important|worth) (to note|noting)", severity: error, fix: "delete; if it matters, say it plainly" }
+      - { pattern: 'in today.s fast-paced world', severity: error }               # kept; the *attested* variants are the digital-age entries below (deai §7)
+      - pattern: '\bseamless(ly)?\b'
+        severity: error                     # re-scored warn -> error: Kobak rare style list, per-occurrence tier (deai §2.1)
+        exceptions:
+          - '\bSeamless HD( Project)?\b'
+        # The mod name: the Resident Evil 2 "Seamless HD Project", on gaming's
+        # library/best-hd-enhancements page. "works seamlessly" still flags.
+      - { pattern: '\bleverage[sd]?\b', severity: warn, fix: use }
+      - { pattern: '\brobust\b', severity: warn, fix: say what it survives, tier: density }   # common-but-excess tier (deai §2.1): flag at density, not per hit
+      - { pattern: '\bdive (in|into|deeper)\b', severity: warn }
+      - pattern: '\bunpack\b'
+        severity: warn
+        fix: explain
+        provenance: owner-preference   # no research catalog lists it
+      - pattern: '\bat the end of the day\b'
+        severity: error
+        provenance: owner-preference   # no research catalog lists it; nearest support is proselint's categorical corporate_speak check (sac §4)
+      - { pattern: 'not (just|only) [^.]{3,40}, but( also)?', severity: warn, fix: "contrastive inflation; make one claim at a time" }
+      - { pattern: '\belevat(e|es|ed|ing)\b', severity: warn }
+      - { pattern: '\bgame.?chang(er|ing)\b', severity: error }
+      - { pattern: '\bnavigat(e|ing) the (complexit|landscape)', severity: error }
+      - pattern: '\blandscape\b'
+        severity: warn
+        fix: field / market / codebase — the literal noun
+        tier: density                  # common-but-excess tier (deai §2.1)
+        exceptions:
+          - '\b(landscape (architect|architecture|architects|design|designer|painting|paintings|photography|gardening|mode|orientation)|natural landscape|rural landscape|urban landscape|the landscape of the (valley|hills|coast))\b'
+        # Literal-terrain and page-orientation uses are legitimate (sac §10).
+      - pattern: '\becosystem\b'
+        severity: warn
+        provenance: owner-preference   # no research catalog lists it (biology/platform senses are literal)
+      - pattern: '\bsynerg(y|ies|istic)\b'
+        severity: error
+        provenance: owner-preference   # no source ranks it; the most exposed seed entry (corpus-expansion §3.7)
+      - pattern: '\bholistic\b'
+        severity: warn
+        provenance: owner-preference   # no research catalog lists it
+      - { pattern: '\bstreamlin(e|ed|ing)\b', severity: warn }
+      - { pattern: '\bfostering\b', severity: error }                             # re-scored: the -ing form is in the 2024-25 era vocab list, WP:SUPERFICIAL, and Kobak's list (deai §1.1, §1.2, §2.1)
+      - { pattern: '\bfoster(s|ed)?\b', severity: warn }                          # bare forms stay warn
+      - { pattern: '\bempower(s|ing|ed)?\b', severity: warn }
+      - { pattern: '\bharness(es|ing)? the\b', severity: warn }
+      - { pattern: '\bunlock(s|ing)? the\b', severity: warn }
+      - pattern: '\bjourney\b'
+        severity: warn
+        fix: process / work — unless someone is traveling
+        exceptions:
+          - '\bJourney of the Cursed King\b'
+        # The subtitle of Dragon Quest VIII, a game title gaming's catalog
+        # prints in full. "the journey to a working build" still flags.
+      # --- v1 additions: WP:AIVOCAB (deai §1.2), Kobak 2025 excess-vocab list
+      #     (deai §2.1), WP:AIPUFFERY (deai §1.1), antislop corpus (deai §7) ---
+      - { pattern: '\bpivotal\b', severity: error, fix: name what it decides }    # deai §1.2 + §2.1 (Liang top-4 word)
+      - { pattern: '\bintricate(ly)?\b|\bintricac(y|ies)\b', severity: error }    # deai §1.2, §2.1 (Gray 2024: 2x in 2023)
+      - { pattern: '\bmeticulous(ly)?\b', severity: error, fix: careful(ly) }     # deai §1.2, §2.2 (arXiv:2508.01930)
+      - pattern: '\bunderscor(e|es|ed|ing)\b'
+        severity: error
+        fix: shows / stresses               # deai §2.1 (r=13.8)
+        exceptions:
+          - '\bunderscores?\s+character\b'
+          - '\bunderscores?\s+in\s+(the\s+|an?\s+)?(name|file|filename|path|url|slug|identifier)s?\b'
+          - '\b(hyphens?|dashes?|snake.?case|kebab.?case|filenames?|slugs?)\b'
+        # The literal character. podcasts catalog/shows/datanauts.md writes
+        # "hyphen, not underscore, and lowercase" about an episode filename;
+        # books-v2.md writes "no underscores in ints". The third exception is
+        # that context (another separator or a filename named in the same
+        # sentence), the same design as the spine rule's networking exception.
+        # "The numbers underscore the risk" still flags.
+      - pattern: '\bshowcas(e|es|ed|ing)\b'
+        severity: error
+        fix: shows                          # deai §2.1 (r=10.7)
+        exceptions:
+          - '\b(character|in.game) showcases?\b'
+        # Genshin's in-game Character Showcase, the panel Enka.Network reads,
+        # named on gaming's genshin primer. "showcases the range" still flags.
+      - { pattern: '\brevolutioniz(e|es|ed|ing)\b', severity: error }             # deai §2.1, §7
+      - { pattern: '\bvaluable insights\b', severity: error }                     # deai §1.1 WP:SUPERFICIAL
+      - { pattern: '\bdiverse array\b', severity: error, fix: list them }         # deai §1.1 WP:AIPUFFERY
+      - { pattern: '\brich cultural heritage\b', severity: error }                # deai §1.1 WP:AIPUFFERY
+      - { pattern: '\b(breathtaking|stunning natural beauty)\b', severity: error } # deai §1.1 WP:AIPUFFERY
+      - { pattern: '\bever.?(evolving|changing)\b', severity: error }             # deai §7 antislop
+      - { pattern: "(today's|in today's) digital (age|era)", severity: error }    # deai §7 antislop (attested forms of the fast-paced-world entry)
+      - pattern: '\bindelible( mark)?\b'
+        severity: error                     # deai §1.1 WP:AILEGACY + §7
+        exceptions:
+          - '\bIndelible Coterie\b'
+        # A Honkai: Star Rail event name, on gaming's hsr/kodakian page.
+        # "left an indelible mark" still flags.
+      - { pattern: '\bkaleidoscope\b', severity: error }                          # deai §7 antislop
+      - pattern: '\bsymphony of\b'
+        severity: error                     # deai §7 antislop
+        exceptions:
+          - '\bSymphony of the Night\b'
+        # The Castlevania title, which gaming's catalog prints on 21 pages.
+        # "a symphony of moving parts" still flags.
+      - { pattern: '\bdeep dive\b', severity: warn, fix: close look }             # deai §1.2 WP:AIVOCAB
+      - { pattern: '\bbolster(s|ed|ing)?\b', severity: warn, fix: support }       # deai §1.2 (2023-2025 era lists)
+      - { pattern: '\bgarner(s|ed|ing)?\b', severity: warn, fix: get / win }      # deai §1.2
+      - { pattern: '\binterplay\b', severity: warn }                              # deai §1.2, §2.1
+      - { pattern: '\bvibrant\b', severity: warn }                                # deai §1.1 puffery + §1.2 vocab
+      - { pattern: '\brealm(s)?\b', severity: warn, fix: field / area }           # deai §2.1 (Liang top-4), §7
+      - { pattern: '\bgroundbreaking\b', severity: warn, fix: say what it did first } # deai §1.1, §2.1
+      - { pattern: '\brenowned\b', severity: warn, fix: well-known / known for X } # deai §1.1, §2.1
+      - { pattern: '\bin the heart of\b', severity: warn }                        # deai §1.1 WP:AIPUFFERY
+      - { pattern: '\bcutting.?edge\b', severity: warn }                          # deai §7 antislop
+      - { pattern: '\bwhen it comes to\b', severity: warn, fix: for / about }     # deai §7 antislop
+      - { pattern: '\bunparalleled\b', severity: warn }                           # deai §2.1 style list
+      - { pattern: '\binvaluable\b', severity: warn }                             # deai §2.1 style list
+      - { pattern: '\bshed(ding|s)? light\b', severity: warn, fix: show / explain } # deai §2.1
+      - { pattern: '\bpav(e|es|ed|ing) the way\b', severity: warn }               # deai §2.1 ("paving")
+      - { pattern: '\bpoised to\b', severity: warn }                              # deai §2.1
+      - { pattern: '\btransformative\b', severity: warn }                         # deai §2.1
+      - { pattern: '\bburgeoning\b', severity: warn, fix: growing }               # deai §2.1
+      - { pattern: '\bunveil(s|ed|ing)?\b', severity: warn, fix: show / release } # deai §2.1
+      - { pattern: '\bembark(s|ed|ing)?\b', severity: warn, fix: start }          # deai §7 antislop
+      - { pattern: '\bnuanced?\b|\bnuances\b', severity: warn }                   # deai §2.1
+      - { pattern: '\b(align|resonate)s? with\b', severity: warn }                # deai §1.1 WP:SUPERFICIAL, §1.2 (2024-25 era)
+      - { pattern: '\bamidst\b', severity: warn, fix: amid / among }              # deai §2.1, §7
+      - { pattern: '\bakin to\b', severity: warn, fix: like }                     # deai §2.1
+      - { pattern: '\bunderpin(s|ned|ning)?\b', severity: warn }                  # deai §7 antislop
+      - { pattern: '\bdaunting\b', severity: warn }                               # deai §7 antislop
+      - { pattern: '\benduring\b', severity: warn }                               # deai §1.1 AILEGACY + §1.2 vocab
+      - { pattern: '\bcrucial\b', severity: warn, fix: say why it matters, tier: density }   # deai §2.1 (δ=0.037; common tier)
+      - { pattern: '\benhanc(e|es|ed|ing)\b', severity: warn, fix: improve, tier: density }  # deai §1.2 (2024-25 era), §2.1 common set
+      - { pattern: '^additionally,', severity: warn, fix: also, tier: density }   # deai §1.2 "Additionally (sentence-initial)"
+      - { pattern: '^(moreover|furthermore),', severity: warn, tier: density }    # deai §7 antislop; density-based per §2.1
+
+  hedging:
+    entries: []  # in core-clarity
+
+  self_narration:
+    entries: []  # in core-clarity
+
+  summary_inflation:
+    entries: []  # in core-clarity
+
+  significance_inflation:
+    note: >
+      Undue emphasis on significance/legacy — grading importance instead of
+      stating mechanism. Source: deai §1.1 (WP:AILEGACY / WP:AITREND, "strong"
+      tier) and deai §3 tone item 15; root-cause framing deai §1 ("less
+      specific and more exaggerated").
+    entries:
+      - { pattern: 'highlight(s|ing) (its|the) (importance|significance)', severity: error }
+      - { pattern: '\bkey turning point\b', severity: error }
+      - { pattern: '\bevolving landscape\b', severity: error }
+      - { pattern: 'symboliz(es|ing) (its |the )?(ongoing|enduring|lasting)', severity: error }
+      - { pattern: '(represents|marks) a (significant |major |notable )?shift', severity: warn }
+      - { pattern: '\bsetting the stage for\b', severity: warn }
+      - { pattern: '\bfocal point\b', severity: warn }
+      - { pattern: '\breflects broader\b', severity: warn }
+      - { pattern: '\bdeeply rooted\b', severity: warn }
+      - { pattern: '\b(marking|shaping) the\b', severity: warn }
+      - { pattern: "\\bit('s| is) essential to\\b", severity: warn }              # deai §7
+      - { pattern: '\bkey (factor|driver|moment|component|element)\b', severity: warn }  # deai §1.2 "key (adjective)"
+
+  participial_tails:
+    note: >
+      Sentence-final present-participle clauses bolted onto facts. Source: deai
+      §1.1 (WP:SUPERFICIAL, "strong"), §2.3 (Reinhart et al., PNAS 2025 —
+      measured overuse of present participial clauses), §3.10; fix per §6.3
+      ("chop sentence-final participles").
+    entries:
+      - { pattern: ',\s(highlighting|underscoring|emphasizing|reflecting|symbolizing|signifying|showcasing)\b',
+          severity: error, fix: "end the sentence at the fact, or make the claim its own sentence with an agent" }
+      - { pattern: ',\s(ensuring|fostering|cultivating|encompassing|enhancing)\b', severity: warn,
+          fix: "same — delete the clause or give it an agent" }
+      - { pattern: ',\scontributing to\b', severity: warn }
+
+  weasel_attribution:
+    entries: []  # in core-clarity
+
+  knowledge_cutoff:
+    entries: []  # in core-clarity
+
+  machine_artifacts:
+    note: >
+      Literal tool residue — never legitimate in output. Source: deai §1.4
+      (tool-specific artifacts) and §1.1 (WP:AIPLACEHOLDER). All error.
+    entries:
+      - { pattern: 'oai_citation|oaicite|contentReference|attributableIndex', severity: error }
+      - { pattern: 'citeturn\d|turn\d+(search|image|news)\d+', severity: error }
+      - { pattern: 'utm_source=(chatgpt\.com|openai|copilot\.com)', severity: error }
+      - { pattern: '\[cite: ?\d+\]|\(start_span\)|\(end_span\)', severity: error }
+      - { pattern: 'grok-card|grok_render_citation_card_json|referrer=grok\.com', severity: error }
+      - { pattern: '【\d+†', severity: error }
+      - { pattern: '\[attached_file:\d+\]|\[web:\d+\]|ppl-ai-file-upload', severity: error }
+      - { pattern: ':::writing\{', severity: error }
+      - { pattern: '\[(Your Name|Specific Topic)\]|INSERT_SOURCE_URL|PASTE_[A-Z_]*URL', severity: error }
+
+  negative_parallelism:
+    note: >
+      The "It's not X — it's Y" family. Source: deai §1.2 (WP:AIPARALLEL),
+      §3.13 ("reads as clearing up a misconception nobody had"); antislop ships
+      regex bans for this family (deai §5). The milder "not just X, but" form
+      is in ai_cliches; these are the stronger em-dash/triple forms.
+    entries:
+      - { pattern: "it('s| is) not [^.]{3,40}[,;]? ?(—|–|-)? ?it('s| is)\\b", severity: error,
+          fix: assert Y directly }
+      - { pattern: "\\bisn't [^.]{3,40}\\s*(—|–)\\s*it('s| is)\\b", severity: error }
+      - { pattern: '\bno \w+, no \w+, just \w+', severity: error }
+
+  condescension:
+    note: >
+      Minimizing difficulty at the reader. Source: sac §6 (Google style guide
+      avoid-list — "simply / it's easy / just / quickly in procedures"),
+      sac §2 (alex — condescending language: "obviously", "everyone knows"),
+      and sac §9 gap 9, which recommends exactly this category.
+    entries:
+      - { pattern: '\beveryone knows\b', severity: error }
+      - { pattern: '\bsimply (click|run|open|add|type|install|select)\b', severity: warn, fix: 'drop "simply"' }
+      - { pattern: '\bjust (click|run|open|add|type|install|select)\b', severity: warn, fix: 'drop "just"' }
+      - { pattern: "\\bit('s| is) (easy|simple|straightforward) to\\b", severity: warn }
+      - { pattern: '\bobviously\b', severity: warn }
+      - { pattern: '!', severity: warn, tier: density,
+          fix: "end with a period; budget is config style.budgets.exclamations_per_doc" }   # sac §6 Google; sac §9 gap 10
+
+  claude_reflexes:
+    note: >
+      Chat voice leaking into documents — Claude-specific conversational
+      reflexes. Source: deai §4 ("Claude conversational reflexes") plus
+      WP:CERTAINLY (deai §1.1) for the verbatim-listed items.
+    entries:
+      - { pattern: "you('re| are) absolutely right", severity: error }            # deai §1.1 lists it verbatim
+      - { pattern: '\b(great|good) catch\b', severity: warn }
+      - { pattern: '\bI appreciate you\b', severity: warn }
+      - { pattern: '\blet me be (direct|clear|blunt)\b', severity: warn, fix: just be it }
+      - { pattern: '^to be fair,', severity: warn }
+      - { pattern: '^that said,', severity: warn, tier: density, fix: one pivot per document }
+      - { pattern: '^(importantly|crucially|critically),', severity: warn, fix: "show the importance, do not announce it" }
+      - { pattern: '\bgenuinely\b', severity: warn }
+      - { pattern: '\bdeeply (personal|felt|human|moving)\b', severity: warn }
+      - { pattern: '\bquietly (one of )?the most\b', severity: warn }
+      - { pattern: '\bin many ways\b', severity: warn }
+      - { pattern: '\bat its core\b', severity: warn }
+      - { pattern: '^fundamentally,', severity: warn }
+      - { pattern: "the way I('d| would) think about (this|it)", severity: warn }
+
+  self_grading:
+    note: >
+      Editorial frames that announce the prose's quality instead of exhibiting
+      it — extensions of the user_banned family. Source: deai §4 ("Self-grading
+      editorial frames"; analysis of the project-ban generator).
+    entries:
+      - { pattern: '\bthe honest version\b', severity: error }                    # extends the project-banned "the honest (assessment|take|…)" root
+      - { pattern: '\bthe sharpest version\b', severity: error }                  # extends the project-banned "sharpest (part|point|…)" root
+      - { pattern: 'a sharper way to (say|put)', severity: warn }
+      - { pattern: "if I('m| am) being honest", severity: warn }
+      - { pattern: '\bto be blunt\b', severity: warn }
+      - { pattern: '^frankly,', severity: warn }
+      - { pattern: 'the real (question|story|work|issue) is', severity: warn }
+      - { pattern: 'the key insight( here)? is', severity: warn }
+      - { pattern: "here('s| is) the thing", severity: warn }
+      - { pattern: '^(the short version|tl;?dr):', severity: warn }
+      - { pattern: 'what actually matters( here)?', severity: warn }
+      - { pattern: '\btighter (framing|version|phrasing)\b', severity: warn }
+      - { pattern: 'a cleaner way to (put|say)', severity: warn }
+      - { pattern: '\bpunch(y|ier)\b', severity: warn }
+      - { pattern: "(this|that) (lands|doesn't land)\\b", severity: warn }
+      - { pattern: '\bdoes a lot of (the )?work\b', severity: warn }              # cousin of the project-banned "load-bearing"
+      - { pattern: '\bcarries the weight\b', severity: warn }
+      - { pattern: '\bearns (its place|the reader)', severity: warn }
+
+  anatomy_metaphors:
+    note: >
+      Structure-as-body metaphors — same generator as the project-banned
+      "spine"/"load-bearing" family. Source: deai §4 ("Structure-as-anatomy
+      metaphors", with proposed severities followed here).
+    entries:
+      - { pattern: '\bconnective tissue\b', severity: error }
+      - { pattern: '\bbeating heart of\b', severity: error }
+      - { pattern: '\bthe backbone of\b', severity: warn, fix: name the actual structure }
+      - { pattern: '\b(the skeleton of|skeletal structure)\b', severity: warn }
+      - { pattern: '\bthe scaffolding\b', severity: warn }
+      - { pattern: '\bheavy lifting\b', severity: warn }
+      - { pattern: '\bthrough.?line\b', severity: warn }
+      - { pattern: '\b(connective thread|thread that runs through)\b', severity: warn }
+      - { pattern: '(gives?|adds?) [^.]{0,25}\bmuscle\b', severity: warn }
+
+  formulaic_structure:
+    note: >
+      Rigid outline formulas. Source: deai §1.1 (WP:FACESCHALLENGES — "strong;
+      it's the rigid formula, not the topic"; "Awards and recognition" and
+      title-as-proper-noun leads, both "medium") and deai §3 structure items 2-4.
+    entries:
+      - { pattern: '\bfaces several challenges\b', severity: error }
+      - { pattern: '\bdespite these challenges\b', severity: error }
+      - { pattern: '\b(challenges and legacy|future (outlook|prospects))\b', severity: warn }
+      - { pattern: '\bawards and recognition\b', severity: warn }
+      - { pattern: '(is|refers to) a curated (compilation|list|selection)', severity: warn }
+
+  format_tells:
+    note: >
+      Punctuation/formatting fingerprints. Source: deai §1.3 (WP:AIDASH,
+      WP:AIEMOJI, WP:AILIST, curly quotes, thematic breaks) and §3 structure
+      items 5-9; §3.18 notes the July 2026 finding that Claude is the only
+      major model still above professional-writer em-dash rates — a
+      Claude-specific severity bump for this project.
+    entries:
+      - { pattern: ' — ', severity: warn, tier: density,
+          fix: "restructure the sentence; Claude-specific tell" }
+      - pattern: '[“”]'
+        severity: warn
+        tier: density
+        fix: "straight quotes; curly quotes signal pasted ChatGPT/DeepSeek text"
+        # Density for the same reason as the thematic break below: on books,
+        # 296 of these sit inside publisher blurbs the pass must not reword,
+        # so per-hit counting graded a page on text it could not touch. A page
+        # that pastes curly quotes throughout still trips the budget.
+      - { pattern: '^\s*[-•*]\s*\*\*[^*]+\*\*:', severity: warn, fix: "bold-label bullets read as AI; write prose" }
+      - { pattern: '(🧠|🧱|🚨|🧭|📌|🚀|✨|💡)', severity: error, fix: no emoji decoration }
+        # ✅ removed from the pattern 2026-09-01: paired ✅/❌ as boolean marks in
+        # capability tables is legitimate data, and ❌ was never matched (wiki
+        # field finding: the rule flagged 4 table cells, zero decorations).
+      - pattern: '^-{3,}$'
+        severity: warn
+        tier: density
+        fix: "thematic-break litter in prose; a template or footer rule is layout, so change the generator or leave it"
+        # Density, not per hit. Site generators and vendored footers emit one
+        # `---` per page: 539 of gaming's 565 hits are the catalog card rule,
+        # 356 of yard's are the shared footer, and podcasts, cooking and
+        # activities count the same footer. Per-hit counting made this rule
+        # the top warn on every site and pushed the 2026-09-21 pass into
+        # deleting layout it was not asked to touch. Counted against the
+        # density budget, a document that litters its own prose with breaks
+        # still trips it.
+
+  narrative_slop:
+    note: >
+      Stock narrative phrasing, for storytelling/ELI5 modes. Source: deai §7
+      (antislop corpus, "Narrative slop" family; author warns the list is
+      uncurated — errors here are limited to full stock phrases).
+    entries:
+      - { phrase: barely above a whisper, severity: error }
+      - { pattern: 'shivers? (down|up) (his|her|their|my|the) spine', severity: error }
+      - { phrase: with practiced ease, severity: error }
+      - { pattern: 'like a moth to a flame', severity: error }
+      - { pattern: 'little did (he|she|they) know', severity: error }
+      - { phrase: life would never be the same, severity: error }
+      - { phrase: for what seemed like an eternity, severity: error }
+      - { phrase: 'maybe, just maybe', severity: error }
+      - { phrase: 'for now, that was enough', severity: error }
+      - { phrase: reckless abandon, severity: error }
+      - { phrase: humble abode, severity: error }
+      - { pattern: '\b(palpable|cacophony|gossamer|rivulets|ministrations)\b', severity: warn }
+      - { pattern: '\b(thrummed|rasped|glinting|twinkled)\b', severity: warn }
+      - { pattern: '\b(conspiratorially|mischievously|quizzically|sagely|reassuringly)\b', severity: warn }
+
+  stock_names:
+    note: >
+      LLM default-name basin for invented examples. Source: deai §7, which
+      flags this as a "novel category". Matching may collide with real names
+      — hence warn for names real people carry, and `case_sensitive: true` on
+      the entry whose spellings a brand also uses.
+    entries:
+      - { pattern: '\b(Elara|Elysia|Eldoria|Atheria|Zephyria|Whisperwood|Oakhaven|Ravenswood|Kael)\b',
+          severity: error, fix: pick a name outside the LLM default basin }
+      - pattern: '\b(Lyra|Eira|Jaxon|Elias)\b'
+        severity: warn
+        fix: "fine for real people; avoid as invented-character defaults"
+        case_sensitive: true
+        # LYRA is a pencil brand, and home's catalog CSV lists LYRA colored
+        # pencils twice. Only the capitalized given-name spelling is a
+        # candidate for the LLM default-name basin, and `exceptions:` cannot
+        # separate the two because they compile with re.I. This entry is the
+        # one place the corpus asks for case-sensitive matching.

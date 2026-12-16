@@ -22,6 +22,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "plugin", "lib"))
+sys.path.insert(1, os.path.join(ROOT, "plugin", "lib", "_vendor"))
 
 from agentik_runner import service as sv  # noqa: E402
 from agentik_runner import stream_host as sh  # noqa: E402

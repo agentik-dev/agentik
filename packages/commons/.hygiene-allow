@@ -2,8 +2,8 @@
 # Every row sits under its reason (packet agentik-r1-commons, ruling 6).
 
 # agentik-commons exists to name its sibling agentik tools and plugins: the README,
-# the records and packets, the backlog, the sibling paragraph, the marketplace,
-# its check and that check's test, and the suite's manifest, whose dependencies
+# the records and packets, the backlog, the sibling paragraph, the marketplace's
+# check and that check's test, and the suite's manifest, whose dependencies
 # are three of them
 README.md: sibling
 NICE_TO_HAVE.md: sibling
@@ -12,8 +12,9 @@ history/NICE-2026-11-01.md: sibling
 history/NICE-overflow.md: sibling
 design/*.md: sibling
 docs/sibling.md: sibling
-.claude-plugin/marketplace.json: sibling
 scripts/marketplace-check: sibling
+# the local marketplace's writer names the marketplace's tools, as its check does (row mr3-build R34)
+scripts/local-marketplace: sibling
 tests/test_marketplace.py: sibling
 plugins/suite/.claude-plugin/plugin.json: sibling
 
@@ -59,6 +60,16 @@ GUIDE.md: renamed,sibling
 
 # the copyright line names its holder
 LICENSE: person
+
+# row s2-prep-repo-config: the strict config reader's known keys include the respeak tool's
+# section key, `respeak:` (ruling R3), which the sibling group reads; the module names it in
+# its key set and docstring, the test in a fixture and its assertion (the coordinator's R11)
+lib/agentik_core/repo_config.py: sibling
+tests/test_repo_config.py: sibling
+
+# row s2-prep-repo-config: this file's own comments name the keys its rows allow, so the comment
+# above spells the section key the sibling group reads (the coordinator's R13)
+.hygiene-allow: sibling
 
 # fk1-sources' first commits wrote the ssh form of the suite's hosting URL, user, host and
 # repo, which the email group reads; a URL's form, no address (the files now split it)
@@ -118,13 +129,3 @@ records: out
 # row mr2-commons: the component test's git fixture sets a made-up committer address under the
 # reserved .invalid domain, which the email group reads; no one's address (the coordinator's ruling)
 tests/test_mr2_component.py: email
-
-# row s2-prep-repo-config: the strict config reader's known keys include the respeak tool's
-# section key, `respeak:` (ruling R3), which the sibling group reads; the module names it in
-# its key set and docstring, the test in a fixture and its assertion (the coordinator's R11)
-lib/agentik_core/repo_config.py: sibling
-tests/test_repo_config.py: sibling
-
-# row s2-prep-repo-config: this file's own comments name the keys its rows allow, so the comment
-# above spells the section key the sibling group reads (the coordinator's R13)
-.hygiene-allow: sibling

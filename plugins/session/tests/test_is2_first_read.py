@@ -44,7 +44,7 @@ def test_r1_no_session_on_the_machine_is_a_note(bare_state):
 
 def test_r1_the_whole_doctor_counts_no_warn_for_it(bare_state):
     r = subprocess.run([sys.executable, "-m", "claude_session", "doctor", "--json"],
-                       env=dict(bare_state, PYTHONPATH=str(LIB)), capture_output=True,
+                       env=dict(bare_state, PYTHONPATH=str(LIB) + os.pathsep + str(LIB / "_vendor")), capture_output=True,
                        text=True, timeout=120, cwd=bare_state["HOME"])
     d = json.loads(r.stdout)
     [row] = [c for c in d["checks"] if c["name"] == "mod"]

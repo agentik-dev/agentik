@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from test_ak5_plug import BROKEN, ROOT, S, SID, X, _env, repo_file, user_file
+from test_ak5_plug import BROKEN, LIB_PATH, ROOT, S, SID, X, _env, repo_file, user_file
 
 TOPIC = "-".join(("q7vn", "made", "up", "topic"))      # built at run time, a made-up word
 MARK = TOPIC.split("-")[0]
@@ -64,7 +64,7 @@ def test_no_verb_prints_a_broken_file_text(box, where):
         _place(box, where, shape)
         for extra in ({}, {"CLAUDE_CODE_SESSION_ID": SID}):
             p = subprocess.run([sys.executable, "-c", _DRIVER, *VERBS], cwd=str(cwd),
-                               env=_env(home, PYTHONPATH=str(ROOT / "plugin" / "lib"), **extra),
+                               env=_env(home, PYTHONPATH=LIB_PATH, **extra),
                                stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
             both = p.stdout.decode(errors="replace") + p.stderr.decode(errors="replace")
             assert MARK not in both, (where, shape, extra, both)
@@ -173,7 +173,7 @@ def _save_box(tmp_path, n, where, raw: bytes):
 
 def _drive(home, cwd, argv, **extra):
     p = subprocess.run([sys.executable, "-c", _DRIVER, *argv], cwd=str(cwd),
-                       env=_env(home, PYTHONPATH=str(ROOT / "plugin" / "lib"), **extra),
+                       env=_env(home, PYTHONPATH=LIB_PATH, **extra),
                        stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
     return p.stdout.decode(errors="replace") + p.stderr.decode(errors="replace")
 

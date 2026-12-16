@@ -291,7 +291,7 @@ GITDIR = ".git"
 
 def spawn(repo, *argv, check="true"):
     """The verb in its own process, as a harness runs it (for the races and the signals)."""
-    env = dict(os.environ, PYTHONPATH=str(LIB), PYTHONDONTWRITEBYTECODE="1")
+    env = dict(os.environ, PYTHONPATH=str(LIB) + os.pathsep + str(LIB / "_vendor"), PYTHONDONTWRITEBYTECODE="1")
     return subprocess.Popen([sys.executable, "-c", MAIN, "commit", *argv, "--check", check,
                              "--message-file", str(repo.msg)], cwd=repo.path, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

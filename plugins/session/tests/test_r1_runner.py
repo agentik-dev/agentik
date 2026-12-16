@@ -1,9 +1,11 @@
-"""r1-m2-launch: the launch module is the runner core's, vendored by sha into plugin/lib.
+"""r1-m2-launch: the launch module is the runner core's, in the plugin's vendored bundle,
+plugin/lib/_vendor/ (the root's make build-plugins; mr3-build).
 
 One module object serves the CLI, the chain and the tests (a test that rebinds a global
 of it reaches every caller); the core's LaunchConfig protocol names nothing SessionConfig
-lacks; scripts/runner.sha256 lists exactly the vendored files and their digests hold; and
-no claude_session module imports a launch module of its own.
+lacks; the bundle's MANIFEST.sha256 lists exactly the bundled files and their digests hold
+(the root's build-plugins --check holds them equal to the source); and no claude_session
+module imports a launch module of its own.
 
 r1-m3-chain-args: chain's argument reader and process layer are the core's claude_args and
 process; chain re-exports each name as the same object, chain.Effects takes the eleven
@@ -30,13 +32,14 @@ from claude_session.sessionconfig import SessionConfig
 
 ROOT = Path(__file__).resolve().parent.parent
 LIB = ROOT / "plugin" / "lib"
-LIST = ROOT / "scripts" / "runner.sha256"
+VENDOR = LIB / "_vendor"
+LIST = VENDOR / "MANIFEST.sha256"
 
 
 def test_one_module_object():
     assert cli.launch is launch
     assert chain.launch is launch
-    assert Path(launch.__file__).resolve() == LIB / "agentik_runner" / "launch.py"
+    assert Path(launch.__file__).resolve() == VENDOR / "agentik_runner" / "launch.py"
 
 
 def test_session_config_has_every_name_launch_config_lists():
@@ -50,16 +53,14 @@ def test_session_config_has_every_name_launch_config_lists():
 
 
 def test_the_pin_list_is_exact_and_holds():
-    listed = sorted(line.split("  ", 1)[1] for line in LIST.read_text().splitlines() if line)
-    on_disk = sorted(str(p.relative_to(ROOT)) for p in (LIB / "agentik_runner").rglob("*")
+    listed = sorted(line.split("  ", 1)[1] for line in LIST.read_text().splitlines()
+                    if line and not line.startswith("#"))
+    on_disk = sorted(str(p.relative_to(VENDOR)) for p in (VENDOR / "agentik_runner").rglob("*")
                      if p.is_file() and "__pycache__" not in p.parts)
     assert listed == on_disk
-    assert "plugin/lib/agentik_runner/launch.py" in listed
-    subprocess.run(["shasum", "-a", "256", "-c", "--status", str(LIST.relative_to(ROOT))],
-                   cwd=ROOT, check=True)
-    pin = (LIB / "agentik_runner" / "PIN").read_text().split()
-    import agentik_runner
-    assert pin[:2] == ["agentik-runner", agentik_runner.__version__] and len(pin[2]) == 40
+    assert "agentik_runner/launch.py" in listed
+    subprocess.run(["shasum", "-a", "256", "-c", "--status", LIST.name], cwd=VENDOR, check=True)
+    assert "# agentik_runner packages/agentik_runner/agentik_runner" in LIST.read_text().splitlines()
 
 
 def _imports_own_launch(tree):
@@ -105,8 +106,8 @@ def test_every_moved_name_is_one_object_in_chain_and_the_core():
     for mod, names in MOVED.items():
         for name in names:
             assert getattr(chain, name) is getattr(mod, name), name
-    assert Path(process.__file__).resolve() == LIB / "agentik_runner" / "process.py"
-    assert Path(claude_args.__file__).resolve() == LIB / "agentik_runner" / "claude_args.py"
+    assert Path(process.__file__).resolve() == VENDOR / "agentik_runner" / "process.py"
+    assert Path(claude_args.__file__).resolve() == VENDOR / "agentik_runner" / "claude_args.py"
 
 
 def test_effects_takes_the_eleven_from_process_effects_and_keeps_its_six():
@@ -156,7 +157,7 @@ def _calls_patched(tree):
 
 def test_no_core_function_calls_a_name_tests_patch_on_chain():
     hits = []
-    for path in sorted((LIB / "agentik_runner").rglob("*.py")):
+    for path in sorted((VENDOR / "agentik_runner").rglob("*.py")):
         line = _calls_patched(ast.parse(path.read_text(encoding="utf-8"), str(path)))
         if line:
             hits.append(f"{path.relative_to(ROOT)}:{line}")
@@ -190,8 +191,8 @@ def _sources():
 
 def test_every_re_exported_name_is_one_object_in_session_and_the_core():
     assert land._runner is runner_land and train._runner is runner_train
-    assert Path(runner_land.__file__).resolve() == LIB / "agentik_runner" / "land.py"
-    assert Path(runner_train.__file__).resolve() == LIB / "agentik_runner" / "train.py"
+    assert Path(runner_land.__file__).resolve() == VENDOR / "agentik_runner" / "land.py"
+    assert Path(runner_train.__file__).resolve() == VENDOR / "agentik_runner" / "train.py"
     for mod, core in ((land, runner_land), (train, runner_train)):
         names = _listed(mod.__name__.rsplit(".", 1)[1])
         assert names and "*" not in names

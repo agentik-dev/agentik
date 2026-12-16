@@ -1,6 +1,6 @@
 # agentik-runner
 
-`agentik_runner` is the runner core of the agentik suite: a standard-library-only Python package (3.9 and later) that holds what runs work, the `claude` launch, worktrees, the check then the merge, and restarts. It ships no plugin and no installer of its own: each consumer vendors it by commit sha into its own `plugin/lib/agentik_runner/` with `scripts/vendor`, which writes a `PIN` naming the version and the full sha, and a `scripts/runner.sha256` list the consumer's `make hygiene` checks.
+`agentik_runner` is the runner core of the agentik suite: a standard-library-only Python package (3.9 and later) that holds what runs work, the `claude` launch, worktrees, the check then the merge, and restarts. It ships no plugin and no installer of its own: each consumer takes it as a bundle at its own `plugin/lib/_vendor/agentik_runner/`, which the suite's root `make build-plugins` writes and `make root-lints` holds equal to this folder.
 
 ## The modules
 
@@ -23,16 +23,9 @@
 
 ## Vendoring
 
-The core is never installed. From this repository's checkout:
+The core is never installed. The suite's root table `bundles.tsv` names each plugin that takes it, and the root's `make build-plugins` (`scripts/build-plugins`) writes the package into that plugin's `plugin/lib/_vendor/agentik_runner/`, every file mode 644, with `_vendor/MANIFEST.sha256` beside it: a `# agentik_runner packages/agentik_runner/agentik_runner` line, then each file's digest. The build reads the files git tracks in this folder and carries no time, commit id, user or host, so the same sources give the same bytes. The consumer commits the bundle; the root's `make root-lints` runs `scripts/build-plugins --check`, red where a rebuild would change a committed bundle, and the consumer's own check holds the bundle to its manifest.
 
-```
-scripts/vendor [--rev <commit>] <consumer>
-scripts/vendor --check [--rev <commit>] <consumer>
-```
-
-`vendor` reads `agentik_runner/` from a commit (default `refs/heads/main`) through git, never from files on disk, so an uncommitted edit is never copied. The consumer is a folder inside a git checkout, its top or a component's folder below it, that holds `plugin/lib/`; this folder and every folder below it, in any worktree of its repository, are refused (with this folder at its repository's top, every folder of every worktree of it), each folder known by identity on disk rather than by its path's text. It writes the files into `<consumer>/plugin/lib/agentik_runner/`, removes a file the commit lacks, writes `PIN` there (`agentik-runner <version> <full sha>`) and writes `<consumer>/scripts/runner.sha256` in `shasum -a 256 -c` form. A failed copy leaves the folder, `PIN` and the list as they were. `--check` writes nothing: it lists each file `behind`, `extra`, `stray` or `unreadable` and exits 1, or says the copy matches and exits 0. The consumer's `make hygiene` runs `shasum -a 256 -c scripts/runner.sha256`, so a hand edit of the vendored copy is red there; the consumer commits the copy, `PIN` and the list together, by path.
-
-The consumer imports the core as it imports its other vendored packages, `from agentik_runner import launch`, with its `plugin/lib` on the path.
+The consumer imports the core as it imports its other vendored packages, `from agentik_runner import launch`: its entry script puts `plugin/lib` and then `plugin/lib/_vendor` on the path.
 
 ## The import boundary and the Python floor
 
@@ -40,7 +33,7 @@ The consumer imports the core as it imports its other vendored packages, `from a
 
 ## Checks and versions
 
-`make check` is the gate: the tests and a byte-compile under both interpreters, the pins of the files synced from agentik-commons, and the public-hygiene scan. The version is `__version__` in `agentik_runner/__init__.py`. It steps by hand, one minor step in the last commit of a branch that changes the package, since the core has no `stamp` target. Each consumer's `PIN` names the version and the commit it vendored, and the suite's check reports a consumer whose pin is behind the newest release. A change lands in the core first; then each consumer vendors the core's new head and lands it with its own check at the new pin.
+`make check` is the gate: the tests and a byte-compile under both interpreters, the pins of the files synced from agentik-commons, and the public-hygiene scan. The version is `__version__` in `agentik_runner/__init__.py`. It steps by hand, one minor step in the last commit of a branch that changes the package, since the core has no `stamp` target. A change of the package rebuilds each consumer's bundle in the same branch (`make build-plugins`), and the root's `make check` runs each consumer's check with it.
 
 ## License
 

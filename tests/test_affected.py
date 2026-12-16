@@ -5,6 +5,7 @@ lock's (hq ADR 135; row mr4-gate ends row mr3a-affected's R3a staging exemption)
 import unittest
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
 
 from test_import import AFFECTED, IMPORT, Base, commit, git, make_repo
 
@@ -224,6 +225,37 @@ class TableFaultTest(Graph):
                 self.assertEqual(out.stdout, "", (state, args))
                 self.assertEqual(len(out.stderr.splitlines()), 1, out.stderr)
                 self.assertIn("components.tsv", out.stderr)
+
+
+class BundleInputsTest(unittest.TestCase):
+    """Row mr3-build: each input of the session and relay bundles selects both checks, by this
+    repository's own tables. The runner package through depends.tsv (session and relay depend on
+    runner); scripts/build-plugins and bundles.tsv as root paths off the inert list."""
+
+    ROOT = Path(__file__).resolve().parents[1]
+
+    def selected(self, path):
+        keep = SCRIPT.changed_paths
+        SCRIPT.changed_paths = lambda root, base: ([path], [])
+        try:
+            result, _at_root = SCRIPT.affected(self.ROOT, "unused")
+        finally:
+            SCRIPT.changed_paths = keep
+        return {name: why for name, _prefix, why, chosen in result if chosen}
+
+    def test_a_change_under_the_runner_package_selects_session_and_relay(self):
+        got = self.selected("packages/agentik_runner/agentik_runner/launch.py")
+        self.assertEqual((got.get("session"), got.get("relay")), ("depends on runner", "depends on runner"))
+
+    def test_a_change_of_scripts_build_plugins_selects_session_and_relay(self):
+        got = self.selected("scripts/build-plugins")
+        for name in ("session", "relay"):
+            self.assertEqual(got.get(name), "root: scripts/build-plugins")
+
+    def test_a_change_of_bundles_tsv_selects_session_and_relay(self):
+        got = self.selected("bundles.tsv")
+        for name in ("session", "relay"):
+            self.assertEqual(got.get(name), "root: bundles.tsv")
 
 
 if __name__ == "__main__":
