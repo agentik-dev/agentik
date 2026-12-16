@@ -27,7 +27,7 @@ import os
 import secrets
 import subprocess
 
-from . import adrlog, format2
+from . import adrlog, format2, recover
 from .common import Refusal, commit_texts, read_text, records_of
 from .ledger import display, format_of, where
 
@@ -272,8 +272,10 @@ def _write(planned, source, date, err):
         made.append((target, path, batch, texts, staged, warnings))
     written = []
     for k, (target, path, batch, texts, staged, warnings) in enumerate(made):
+        drafts = [draft for _number, draft, _text, _parsed in batch.items]
         try:
-            commit_texts(texts)
+            commit_texts(texts, journal=recover.path_of(_home(path)), removes=drafts,
+                         on_remove_error=format2._warn_unlink(VERB, err))
         except (Refusal, OSError) as exc:
             said = str(exc)
             said = said[len(VERB) + 2:] if said.startswith(VERB + ": ") else said
@@ -282,8 +284,6 @@ def _write(planned, source, date, err):
             raise Refusal("accept: wrote %s; not written: %s (%s: %s)" % (
                 ", ".join(t.ledger for t, _p, _b, _s, _w in written),
                 ", ".join(found[0].ledger for found in made[k:]), target.ledger, said))
-        for _number, draft, _text, _parsed in batch.items:
-            format2._unlink(draft, VERB, err)
         written.append((target, path, batch, staged, warnings))
     return written
 

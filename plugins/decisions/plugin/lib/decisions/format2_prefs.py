@@ -27,7 +27,7 @@ import difflib
 import os
 import re
 
-from . import ask, preferences, tree
+from . import ask, preferences, recover, tree
 from .common import Refusal, commit_texts, held, read_text, records_of
 from .format2_questions import _records
 from .ledger import display, format_of
@@ -310,7 +310,8 @@ def cmd_prefer(args, path, out, err):
             except OSError as exc:
                 raise Refusal("%s: unwritable: %s" % (folder, exc))
             # review r1 B1: the file as rendered, in LF, even where it held CRLF
-            commit_texts([(log, old + preferences.line(event) + "\n"), (target, text, True)])
+            commit_texts([(log, old + preferences.line(event) + "\n"), (target, text, True)],
+                         journal=recover.path_of(home))
         except Refusal:
             if made and os.path.isdir(folder):
                 try:

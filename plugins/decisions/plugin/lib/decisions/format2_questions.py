@@ -19,7 +19,7 @@ the answered line alone. Every outcome removes block N and writes its files by o
 import difflib
 import os
 
-from . import adr, ask, format2, questions
+from . import adr, ask, format2, questions, recover
 from .answer import pick, since
 from .common import Refusal, commit_texts, held, read_text, records_of
 from .ledger import display
@@ -61,7 +61,7 @@ def cmd_new(args, path, out, err):
         number = format2.next_number(path)
         texts = [(asked, ask.insert_question(old, ask.question(number, title, parts, options,
                                                                 report)))]
-        _committed(texts, None)
+        _committed(texts, None, journal=recover.path_of(home))
     out.write("new: %d, `## %d. %s` in %s\n" % (number, number, title, display(asked)))
     return 0
 
@@ -105,7 +105,7 @@ def answered_title(title):
     return '"%s"' % title if ":" in title else title
 
 
-def _committed(texts, folder):
+def _committed(texts, folder, journal=None):
     """s4f2 R4: `commit_texts(texts)`, `folder` made first where it is missing and removed
     again when the write fails, so a failed write leaves no empty folder."""
     made = folder is not None and not os.path.isdir(folder)
@@ -115,7 +115,7 @@ def _committed(texts, folder):
                 os.makedirs(folder)
             except OSError as exc:
                 raise Refusal("%s: unwritable: %s" % (display(folder), exc))
-        commit_texts(texts)
+        commit_texts(texts, journal=journal)
     except Refusal:
         if made and os.path.isdir(folder):
             try:
@@ -185,7 +185,7 @@ def cmd_answer(args, path, out, err):
         date = ask.today()
         if draft is not None and label == first:
             batch = _record(args, path, (asked, new_q), draft, label, source, date,
-                            codes, out, err)
+                            codes, out, err, journal=recover.path_of(home))
             if batch is None:
                 return 0
         else:
@@ -206,7 +206,8 @@ def cmd_answer(args, path, out, err):
                 if left is not None:
                     out.write("draft: %s\n" % display(left))
                 return 0
-            _committed(texts, os.path.dirname(left) if left is not None else None)
+            _committed(texts, os.path.dirname(left) if left is not None else None,
+                       journal=recover.path_of(home))
     if batch is not None:
         out.write("answer: %d, %s; ADR %d accepted\n" % (number, label, number))
         format2.recorded(out, batch)
@@ -254,7 +255,7 @@ def _left(number, title, first, area, draft, block, line, date, no_entry, folder
                             [format2.PROSE_PLACEHOLDER])
 
 
-def _record(args, path, question, draft, label, source, date, codes, out, err):
+def _record(args, path, question, draft, label, source, date, codes, out, err, journal=None):
     """R4, recorded: draft N accepted as `accept` accepts it, with block N removed, by one
     `commit_texts`; the caller holds the write lock. The batch, or None after a preview."""
     number = args.number
@@ -276,6 +277,6 @@ def _record(args, path, question, draft, label, source, date, codes, out, err):
     texts, _staged = format2.accepted_texts(
         path, batch, "the owner's answer to question %d, %s" % (number, source), date,
         "answer")
-    commit_texts([question] + texts)
-    format2._unlink(draft, "answer", err)
+    commit_texts([question] + texts, journal=journal, removes=[draft],
+                 on_remove_error=format2._warn_unlink("answer", err))
     return batch

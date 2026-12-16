@@ -19,7 +19,7 @@ import re
 import subprocess
 import unicodedata
 
-from . import adr, adrlog, lookup, questions
+from . import adr, adrlog, lookup, questions, recover
 from .ask import LOCK, NEW_WAIT
 from .common import GIT_TIMEOUT, Refusal, bounded, commit_texts, held, read_text, records_of
 from .ledger import EVERY_SESSION, HEADING, TREE_SESSION, Area, display, format_of, scalar, where
@@ -311,7 +311,7 @@ def cmd_render(args, path, out, err):
         return _render(args, path, out, err)
     home = records_of(os.path.dirname(os.path.abspath(path)), "render", write=True)
     with held(os.path.join(home, LOCK), WAIT, err):
-        return _render(args, path, out, err)
+        return _render(args, path, out, err, journal=recover.path_of(home))
 
 
 def file_bytes(path):
@@ -322,7 +322,7 @@ def file_bytes(path):
         return 0
 
 
-def _render(args, path, out, err):
+def _render(args, path, out, err, journal=None):
     from . import render  # render imports nothing of this module; read late all the same
     from . import format2_prefs  # it imports this module
     folder = folder_of(path)
@@ -358,12 +358,12 @@ def _render(args, path, out, err):
             texts.append(prefs[:2] + (True,))  # review r1 B1: in LF, as rendered
         if text == view:
             out.write("render: %s is fresh\n" % display(path))
-        return _written(args, View(text, state), path, texts, prefs, out, err)
+        return _written(args, View(text, state), path, texts, prefs, out, err, journal=journal)
     code = render.render_block(args, View(text, state), path, out, err)
     return 1 if stale or code else code
 
 
-def _written(args, ledger, path, texts, prefs, out, err):
+def _written(args, ledger, path, texts, prefs, out, err, journal=None):
     """s4f2 R1: plain `render`'s writes, `texts` and the block, by one `commit_texts`, so
     a refused or failed block leaves no file written. The block's lines are held until
     then and follow the lines of `texts`, as they did when each had its own write."""
@@ -372,14 +372,14 @@ def _written(args, ledger, path, texts, prefs, out, err):
     pending, held_out = list(texts), io.StringIO()
 
     def joined(writes):
-        commit_texts(pending + list(writes))
+        commit_texts(pending + list(writes), journal=journal)
         del pending[:]
     real = render.commit_texts
     render.commit_texts = joined
     try:
         code = render.render_block(args, ledger, path, held_out, err)
         if pending:
-            commit_texts(pending)
+            commit_texts(pending, journal=journal)
     except Exception:
         out.write(held_out.getvalue())  # the lines printed before a refusal, as before
         raise
@@ -1173,6 +1173,18 @@ def _lock(path, verb, err):
     return held(os.path.join(home, LOCK), WAIT, err)
 
 
+def _journal(path, verb):
+    """qa3 R1: `<records>/.new.journal`, beside the records folder's `.new.lock`."""
+    return recover.path_of(records_of(os.path.dirname(os.path.abspath(path)), verb, write=True))
+
+
+def _warn_unlink(verb, err):
+    """qa3 R2: the `_unlink` warning handler passed to `commit_texts` for a draft removal."""
+    return lambda draft, exc: err.write(
+        "%s: warning: %s is still there (%s); delete it by hand\n"
+        % (verb, display(draft), exc.strerror))
+
+
 def cmd_propose(args, path, out, err):
     """R3: a draft ADR in `decisions/proposed/` under R2's number; `--renumber N` gives
     draft N R2's number."""
@@ -1197,7 +1209,7 @@ def cmd_propose(args, path, out, err):
         text = with_after_source(SKELETON % (number, title, area, today(), number, title,
                                              PROSE_PLACEHOLDER), named)
         os.makedirs(place, exist_ok=True)
-        commit_texts([(draft, text)])
+        commit_texts([(draft, text)], journal=_journal(path, "propose"))
     out.write("propose: wrote %s, draft ADR %d; its number is provisional until `accept` or "
               "`reject` logs it\n" % (display(draft), number))
     return 0
@@ -1304,8 +1316,8 @@ def _renumber(number, path, out, err):
         name = os.path.basename(draft)
         moved = os.path.join(os.path.dirname(draft), "%04d%s" % (new, name[len(
             LEADING.match(name).group(1)):]))
-        commit_texts([(moved, text)])
-        _unlink(draft, "propose", err)
+        commit_texts([(moved, text)], journal=_journal(path, "propose"), removes=[draft],
+                     on_remove_error=_warn_unlink("propose", err))
     out.write("propose: draft ADR %d is now ADR %d, at %s\n" % (number, new, display(moved)))
     return 0
 
@@ -1524,9 +1536,9 @@ def cmd_accept(args, path, out, err):
             raise Refusal("accept: %s Nothing written." % " ".join(batch.refusals))
         warnings = preference_warnings(path, _batch_adrs(batch), "accept")
         texts, staged = accepted_texts(path, batch, source, date)
-        commit_texts(texts)
-        for _number, draft, _text, _parsed in batch.items:
-            _unlink(draft, "accept", err)
+        commit_texts(texts, journal=_journal(path, "accept"),
+                     removes=[draft for _number, draft, _text, _parsed in batch.items],
+                     on_remove_error=_warn_unlink("accept", err))
     _said(out, "accept", path, staged)
     recorded(out, batch)
     _warn(err, "accept", warnings)
@@ -1682,8 +1694,9 @@ def cmd_reject(args, path, out, err):
                              list(state.events) + [event])
         staged = _stage(path, read_text(path), after, "reject")
         commit_texts([(os.path.join(folder, os.path.basename(draft)), moved),
-                      _log_text(folder, [event])] + [(d, new) for d, _o, new in staged])
-        _unlink(draft, "reject", err)
+                      _log_text(folder, [event])] + [(d, new) for d, _o, new in staged],
+                     journal=_journal(path, "reject"), removes=[draft],
+                     on_remove_error=_warn_unlink("reject", err))
     _said(out, "reject", path, staged)
     out.write("reject: ADR %d %s is rejected, at %s; its number stays taken\n"
               % (number, parsed.title, display(os.path.join(folder, os.path.basename(draft)))))
