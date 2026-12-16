@@ -260,8 +260,15 @@ RUN_NAME_KEY = "records_repo"
 
 def _run_name(counts: Any) -> Optional[str]:
     """The records name an import run recorded in its `counts`, or None where it holds none:
-    a value that is no JSON object, a name that is no text and JSON nested past the parser's
-    depth leave the run unnamed."""
+    a value that is no JSON object, a name that is no text, JSON nested past the parser's
+    depth and bytes that are not UTF-8 leave the run unnamed (never a name holding a
+    replacement character). The selects fetch `counts` as bytes, so no value of the column
+    stops the read."""
+    if isinstance(counts, (bytes, bytearray, memoryview)):
+        try:
+            counts = bytes(counts).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
     try:
         doc = json.loads(counts) if isinstance(counts, str) else None
     except (ValueError, RecursionError):
@@ -288,7 +295,7 @@ def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
     root_common: Any = False  # not yet read
     seen = set()
     for recorded, counts in conn.execute(
-        "SELECT source_root, counts FROM import_runs WHERE source_root IS NOT NULL "
+        "SELECT source_root, CAST(counts AS BLOB) FROM import_runs WHERE source_root IS NOT NULL "
         "ORDER BY id DESC"
     ).fetchall():
         if not isinstance(recorded, str) or recorded in seen:
@@ -983,7 +990,7 @@ def _newest_import_roots(conn: sqlite3.Connection) -> Dict[str, str]:
     name's findings get null ranks rather than another repository's placement."""
     roots: Dict[str, str] = {}
     for src, counts in conn.execute(
-        "SELECT source_root, counts FROM import_runs WHERE source_root IS NOT NULL "
+        "SELECT source_root, CAST(counts AS BLOB) FROM import_runs WHERE source_root IS NOT NULL "
         "ORDER BY id DESC"
     ).fetchall():
         name = _run_name(counts)
