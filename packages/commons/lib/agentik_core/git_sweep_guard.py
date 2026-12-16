@@ -1,31 +1,40 @@
 """Say whether a shell line holds a sweeping `git add` or `git commit`.
 
 `check(line)` returns None to pass the line, or one line naming the refused form: `git add` (or
-`git stage`) with `-A`, `-u`, `--all`, `--update` or `--no-ignore-removal`, and `git commit` with
-`-a` or `--all`; a long name also as a prefix git accepts (`--al`), a short letter also inside a
-cluster of short flags read from its start (`-am`), where `m` or `F` ends the cluster. It reads no
-file and no environment variable and starts no process.
+`git stage`) with `-A`, `-u`, `--all`, `--update` or `--no-ignore-removal`, or with a pathspec
+that is exactly `.`, `./`, `:/` or a word of `*` alone (`*`, `**`, quoted or not), read after `--`
+too, since `--` ends the flags and never the operands; and `git commit` with `-a` or `--all`. A
+long name is also refused as a prefix git accepts (`--al`), and a short letter also inside a
+cluster of short flags read from its start (`-am`); inside `commit`, `m`, `F`, `C`, `c` and `t`
+end the cluster and take the rest of the word as their value, or the next word where nothing
+follows, and `u` and `S` end it and take only the rest. Before the subcommand, git's global
+options that take a value (`-C`, `-c`, `--attr-source` and the others) take the next word. It
+reads no file and no environment variable and starts no process.
 
 Its limits are the point. It is a cooperative guard against a typing mistake in a session a person
 drives, and it is not a security boundary: `agentik_core.settle`, a worker's sandbox and its
-`denyWrite` list, and the server's ruleset on `main` are the boundaries. It cuts the line into
-words as the shell does (quotes, a backslash, a backslash before a newline, `#` at the start of a
-word, the operators) and into simple commands at `;`, `&&` and `||`; it skips a redirection and
-its target, reads only a command whose first word is `git` and stops at a pipe or a lone `&`. A
-comment runs to its newline, and a backslash at its end joins nothing. A heredoc's body is never
-read: the lines after a `<<` or `<<-` up to its delimiter go first, with quoting ignored, so a
-`<<` inside a quoted word passes more, never less; the body starts after the opening line joined
-at each backslash before a newline, and the line that opens a heredoc ends its command. It passes every line it cannot read that way: an open quote, an environment assignment, `sudo`,
-`command`, `eval`, `sh -c`, a script, a subshell, a group, the right side of a pipe. A sweep
-written through shell indirection is therefore not refused here, and no later change extends this
-module to read shell indirection; it stays at most 80 lines of code.
+`denyWrite` list, and the server's ruleset on `main` are the boundaries. A line over 4,096 bytes
+passes unread, a heredoc's body counted. It cuts the line into words as the shell does (a space
+or a tab between words; quotes, a backslash, a backslash before a newline, `#` at the start of a
+word, the operators) and into simple commands at `;`, `&&`, `||`, a newline outside quotes and a
+lone `&`; it skips a redirection and its target, reads only a command whose first word is `git`
+and stops at a pipe. A comment runs to its newline, and a backslash at its end joins nothing. A
+heredoc's body is never read: the lines after a `<<` or `<<-` up to its delimiter go first, with
+quoting ignored, so a `<<` inside a quoted word passes more, never less; the body starts after the
+opening line joined at each backslash before a newline, and the newline after that line ends its
+command. It passes every line it cannot read that way: an open quote, an environment assignment,
+`sudo`, `command`, `eval`, `sh -c`, a script, a subshell, a group, the right side of a pipe. A
+sweep written through shell indirection is therefore not refused here, and no later change
+extends this module to read shell indirection; it stays at most 80 lines of code.
 """
 import re
 from typing import List, Optional
 
 # A line longer than this many bytes passes unread. The cost follows the tokens, so the densest
 # lines set it: at 4,096 bytes the slowest median of 200 calls was 1.7 ms (Python 3.9); at 8,192
-# it was 3.3 ms, too near 5 ms for a test that runs under a full check's load.
+# it was 3.3 ms, too near 5 ms for a test that runs under a full check's load. Over the test's
+# dense shapes, a newline, a lone `&` and `.` among them, the slowest at 4,096 bytes was 2.7 ms
+# (3.9) and 2.4 ms (3.12), `(a)` after `git add -v`, at a load average near 3.5.
 MAX_BYTES = 4096
 
 # The shell's tokens, tried in this order at each place; `bad` is an open quote or a lone `\`.
