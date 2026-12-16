@@ -691,15 +691,15 @@ _PROGRAM_TABLES: Mapping[str, _ArgTable] = {
     "[": _ArgTable(words=_TEST_WORDS, clusters=False),
 }
 
-# git's global options: no `-c`, `--config-env` or `--exec-path`.
+# git's global options: no `-c`, `--config-env` or `--exec-path`, and no `-C`, `--git-dir` or
+# `--work-tree`, each of which points git at a configuration the fence does not protect, where
+# `core.fsmonitor` or `diff.external` names a program.
 _GIT_GLOBAL = _ArgTable(
     flags="P",
-    values="C",
     long_flags=_longs(
         "no-pager no-optional-locks literal-pathspecs glob-pathspecs noglob-pathspecs "
         "icase-pathspecs no-replace-objects"
     ),
-    long_values=_longs("git-dir work-tree"),
     next_word=False,
 )
 
