@@ -1193,6 +1193,21 @@ class Gitlinks(Base):
         r.git("commit", "-q", "-m", "gone again")
         self.assertIn("plugins/submod", paths(run_settle(r), "gitlink"))
 
+    def test_r10_a_gitlink_marked_ignored_added_and_removed_inside_the_range(self):
+        # R10 (s2-hardening-post-8091-2): main's committed `.gitmodules` or the repository's
+        # own config marks `subs/z` ignored; the screen still sees the range's gitlink.
+        for i, (case, ignore, config) in enumerate(RenameFixtures.IGNORE_CASES):
+            with self.subTest(case=case):
+                r = Repo("gl-ignored-%d" % i)
+                text = RenameFixtures.gitmodules_text(["subs/z"], ignore).decode()
+                r.change({".gitmodules": text}, "main's gitmodules")
+                RenameFixtures.set_ignore_config(r, ["subs/z"], config)
+                r.side()
+                r.add_entry("160000", FAKE1, "subs/z", "a gitlink")
+                r.git("rm", "-q", "--cached", "subs/z")
+                r.git("commit", "-q", "-m", "gone again")
+                self.assertIn("subs/z", paths(run_settle(r), "gitlink"))
+
 
 class Environment(Base):
     """R3: a caller's GIT_* variable pointed at a clean repository changes nothing."""
@@ -1464,10 +1479,9 @@ class LocaleBytes(Base):
                 self.assertNotIn(b"Traceback", err)
 
 
-class RenameLimit(Base):
-    """R1 to R3 (s2-hardening-post-8091): settle bounds merge rename detection at 8,192,
-    refuses `rename-limit` before `merge-tree` when git would skip inexact rename detection on
-    either side, and keeps every `diff-tree` path screen linear (`--no-renames`)."""
+class RenameFixtures:
+    """The builders RenameLimit and RenameCount share: a `fast-import` repository of many
+    renames, git's own merge of it, and the trace's command names."""
 
     BRANCH = b'{"hooks": "branch"}\n'
     GATED = "plugins/y/hooks/hooks.json"
@@ -1480,11 +1494,54 @@ class RenameLimit(Base):
             lines[5] = "file %d line 5 changed\n" % i
         return "".join(lines).encode()
 
+    @staticmethod
+    def link_oid(j):
+        """A made-up 40-hex id for the j-th gitlink (a gitlink's id is whatever its author
+        writes; nothing reads its object)."""
+        return b"%040x" % (0xabc00000 + j)
+
+    @staticmethod
+    def gitmodules_text(paths, ignore=None):
+        """A `.gitmodules` naming each path as a submodule of the same name, with `ignore =
+        <ignore>` where it is given; the urls are made-up relative paths nothing reads."""
+        out = []
+        for p in paths:
+            out.append('[submodule "%s"]\n\tpath = %s\n\turl = ./none/%s\n' % (p, p, p))
+            if ignore:
+                out.append("\tignore = %s\n" % ignore)
+        return "".join(out).encode()
+
+    # R10 (s2-hardening-post-8091-2): the ways a repository can mark a gitlink ignored, each
+    # read by git's diff family unless `--ignore-submodules=none` is passed: the value of
+    # `.gitmodules`' `ignore` and the two keys of the repository's own config.
+    IGNORE_CASES = (("gitmodules ignore=all", "all", ()),
+                    ("gitmodules ignore=dirty", "dirty", ()),
+                    ("gitmodules ignore=untracked", "untracked", ()),
+                    ("config submodule.<name>.ignore=all", None, ("submodule.%s.ignore", "all")),
+                    ("config diff.ignoreSubmodules=all", None, ("diff.ignoreSubmodules", "all")))
+
+    @staticmethod
+    def set_ignore_config(r, paths, config):
+        """Write the case's key into the repository's own config (`%s` is each path)."""
+        if not config:
+            return
+        key, value = config
+        for p in (paths if "%s" in key else paths[:1]):
+            r.git("config", key % p if "%s" in key else key, value)
+
     def fast_renames(self, name, n, *, exact=0, on="main", branch_file="foo/hooks.json",
-                     extra_adds=0):
+                     extra_adds=0, added_links=0, deleted_links=0, links_deleted_on="main",
+                     type_changes=0, to_link=True, gitlink_end=False, gitmodules=None):
         """Build a repo where `on` ('main' or 'side') moves `n` files of `foo/` (`exact` of
-        them byte-identical, the rest modified) and adds `extra_adds` more files, while the
-        other side makes a commit after the fork point so `mb != main`."""
+        them byte-identical, the rest modified) and adds `extra_adds` more files and
+        `added_links` gitlinks (`subs/a*`), while the other side makes a commit after the fork
+        point so `mb != main`. `deleted_links` gitlinks (`subs/d*`) are seeded before the fork
+        and deleted by `links_deleted_on`. `type_changes` triples are made by `on`: `bar/t*`
+        turns from a file of blob X into a symbolic link of blob Y (into a gitlink of a made-up
+        id where `gitlink_end`; the reverse where `to_link` is false), an entry of the new
+        end's kind and id (`foo/e*`, seeded) is deleted and one of the old end's kind and id
+        (`zed/n*`) is added. `gitmodules` (bytes) is committed as `.gitmodules` before the fork;
+        a `branch_file` of None writes no file on the branch."""
         r = Repo(name, {LIST: self.PATTERN, "README.md": "hello\n"})
         stream, mark = [], [0]
 
@@ -1504,9 +1561,26 @@ class RenameLimit(Base):
 
         base = r.git("rev-parse", "main").encode()
         orig_marks = [blob(self.module_text(i, False)) for i in range(n)]
+        file_x = (b"100644", b":%d" % blob(b"x body\n"))
+        link_y = (b"120000", b":%d" % blob(b"target-y"))
+        if gitlink_end:
+            link_y = (b"160000", self.link_oid(2000))
+        old_end, new_end = (file_x, link_y) if to_link else (link_y, file_x)
+        seed = []
+        if gitmodules is not None:
+            seed.append(b"M 100644 :%d .gitmodules\n" % blob(gitmodules))
         m1 = commit(b"refs/heads/main", b"M1 seed foo", base,
-                    [b"M 100644 :%d foo/f%05d.py\n" % (orig_marks[i], i) for i in range(n)])
+                    seed
+                    + [b"M 100644 :%d foo/f%05d.py\n" % (orig_marks[i], i) for i in range(n)]
+                    + [b"M 160000 %s subs/d%05d\n" % (self.link_oid(1000 + j), j)
+                       for j in range(deleted_links)]
+                    + [b"M %s %s bar/t%d\n" % (old_end + (j,)) for j in range(type_changes)]
+                    + [b"M %s %s foo/e%d\n" % (new_end + (j,)) for j in range(type_changes)])
         move_ops = []
+        for j in range(type_changes):
+            move_ops.append(b"M %s %s bar/t%d\n" % (new_end + (j,)))
+            move_ops.append(b"D foo/e%d\n" % j)
+            move_ops.append(b"M %s %s zed/n%d\n" % (old_end + (j,)))
         for i in range(n):
             move_ops.append(b"D foo/f%05d.py\n" % i)
             dst_mark = orig_marks[i] if i < exact else blob(self.module_text(i, True))
@@ -1514,15 +1588,21 @@ class RenameLimit(Base):
         for j in range(extra_adds):
             move_ops.append(b"M 100644 :%d plugins/y/hooks/extra%05d.py\n"
                             % (blob(b"extra %d\n" % j), j))
+        for j in range(added_links):
+            move_ops.append(b"M 160000 %s subs/a%05d\n" % (self.link_oid(j), j))
+        link_dels = [b"D subs/d%05d\n" % j for j in range(deleted_links)]
+        main_dels = link_dels if links_deleted_on == "main" else []
+        side_dels = link_dels if links_deleted_on == "side" else []
+        branch_ops = ([] if branch_file is None else
+                      [b"M 100644 :%d %s\n" % (blob(self.BRANCH), branch_file.encode())])
         if on == "main":
-            commit(b"refs/heads/side", b"S1 branch file", m1,
-                   [b"M 100644 :%d %s\n" % (blob(self.BRANCH), branch_file.encode())])
-            commit(b"refs/heads/main", b"M2 renames on main", m1, move_ops)
+            commit(b"refs/heads/side", b"S1 branch file", m1, branch_ops + side_dels)
+            commit(b"refs/heads/main", b"M2 renames on main", m1, move_ops + main_dels)
         else:
             commit(b"refs/heads/main", b"M2 main advances", m1,
-                   [b"M 100644 :%d README.md\n" % blob(b"main moved\n")])
+                   [b"M 100644 :%d README.md\n" % blob(b"main moved\n")] + main_dels)
             commit(b"refs/heads/side", b"S1 renames on side", m1,
-                   move_ops + [b"M 100644 :%d %s\n" % (blob(self.BRANCH), branch_file.encode())])
+                   move_ops + branch_ops + side_dels)
         r.git("fast-import", "--quiet", stdin=b"".join(stream))
         return r
 
@@ -1539,6 +1619,19 @@ class RenameLimit(Base):
     @staticmethod
     def cmd_of(argv, top):
         return argv[argv.index(top) + 1]
+
+    def ran(self, trace, top, cmd, *args):
+        """The argvs of the trace that ran git `cmd` with each of `args`."""
+        return [a for a, _s in trace if self.cmd_of(a, top) == cmd and all(x in a for x in args)]
+
+    def limit_hits(self, ref):
+        return [(p, d) for why, p, d in ref if why == "rename-limit"]
+
+
+class RenameLimit(RenameFixtures, Base):
+    """R1 to R3 (s2-hardening-post-8091): settle bounds merge rename detection at 8,192,
+    refuses `rename-limit` before `merge-tree` when git would skip inexact rename detection on
+    either side, and keeps every `diff-tree` path screen linear (`--no-renames`)."""
 
     def test_r1_r3_bounded_limit_linear_screens_and_call_time_merge_config(self):
         self.assertEqual(settle.RENAME_LIMIT, 8192)
@@ -1705,6 +1798,287 @@ class RenameLimit(Base):
         rc, out = run_cli(r, extra_env={"HOME": str(home)})
         self.assertEqual(rc, 1, out)
         self.assertIn("settle: refused: rename-limit: main..side:", out)
+
+
+class RenameCount(RenameFixtures, Base):
+    """R1 to R3 (s2-hardening-post-8091-2): the rename count takes in every deleted, added or
+    type-changed entry git counts, gitlinks included; a gitlink is never an exact pair; and
+    where the count cannot be known (two or more merge bases, a raw-diff status outside A, D,
+    M and T) settle refuses before `merge-tree` runs."""
+
+    CAPPED = ("-c", "merge.directoryRenames=true",
+              "-c", "merge.renameLimit=%d", "-c", "diff.renameLimit=%d")
+
+    def capped(self, n):
+        return tuple(x % n if "%d" in x else x for x in self.CAPPED)
+
+    def refused_on(self, r, side, *words):
+        """settle refuses `rename-limit` once on main..side, naming `side` and `words`, and
+        runs no merge-tree."""
+        top = str(r.path.resolve())
+        ref, trace = traced(r)
+        self.assertEqual(self.ran(trace, top, "merge-tree"), [])
+        hits = self.limit_hits(ref)
+        self.assertEqual(len(hits), 1, ref)
+        self.assertEqual(hits[0][0], "main..side")
+        for word in (side,) + words:
+            self.assertIn(word, hits[0][1])
+        return hits[0][1]
+
+    def test_r1_8192_renames_and_one_added_gitlink_refused_at_the_real_limit(self):
+        r = self.fast_renames("rc-8192-link", 8192, added_links=1)
+        # git's own merge at 8,192 counts 8,192 x 8,193 and skips inexact rename detection
+        # with no message: the branch's file stays outside the gated folder.
+        self.assertEqual(self.merged_hooks(r, r.env, self.capped(8192)),
+                         (0, ["foo/hooks.json"]))
+        t0 = time.monotonic()
+        self.refused_on(r, "main", "8192", "8193")
+        print("\n[RC R1] settle 8192 renames and one gitlink: %.3f s"
+              % (time.monotonic() - t0))
+        rc, out = run_cli(r)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("settle: refused: rename-limit: main..side:", out)
+
+    def test_r1_lowered_limit_one_rename_beside_five_added_gitlinks(self):
+        r = self.fast_renames("rc-2-added-links", 1, added_links=5)
+        self.assertEqual(self.merged_hooks(r, r.env, self.capped(2)), (0, ["foo/hooks.json"]))
+        self.assertEqual(self.merged_hooks(r, r.env, self.capped(100)), (0, [self.GATED]))
+        with mock.patch.object(settle, "RENAME_LIMIT", 2):
+            self.refused_on(r, "main", "1 x 6")
+            self.assertEqual(verdict(r).code, settle.EXIT_REFUSED)
+
+    def test_r1_lowered_limit_one_rename_beside_five_deleted_gitlinks(self):
+        with self.subTest(case="main deletes the five gitlinks"):
+            r = self.fast_renames("rc-2-deleted-main", 1, deleted_links=5)
+            print("\n[RC R1] five gitlinks deleted on main, git's merge at 2: %r, at 100: %r"
+                  % (self.merged_hooks(r, r.env, self.capped(2)),
+                     self.merged_hooks(r, r.env, self.capped(100))))
+            with mock.patch.object(settle, "RENAME_LIMIT", 2):
+                self.refused_on(r, "main", "6 x 1")
+        with self.subTest(case="the branch deletes the five gitlinks"):
+            r = self.fast_renames("rc-2-deleted-side", 1, on="side", deleted_links=5,
+                                  links_deleted_on="side", branch_file="foo/notes.txt")
+            with mock.patch.object(settle, "RENAME_LIMIT", 2):
+                self.refused_on(r, "side", "6 x 2")
+
+    def test_r2_a_gitlink_naming_a_deleted_files_blob_is_no_exact_pair(self):
+        r = Repo("rc-link-vs-file", {LIST: self.PATTERN, "README.md": "hello\n"})
+        r.change({"foo/f0.py": "zero\n", "foo/f1.py": "one\n", "foo/f2.py": "two\n"})
+        r.side()
+        r.change({"foo/notes.txt": "branch\n"})
+        r.git("checkout", "-q", "main")
+        blob_x = r.git("rev-parse", "main:foo/f0.py")
+        r.write_files({"bar/g1.py": "one changed\n", "bar/g2.py": "two changed\n"})
+        for old in ("foo/f0.py", "foo/f1.py", "foo/f2.py"):
+            r.git("rm", "-q", "--", old)
+        r.git("add", "-f", "--", "bar/g1.py", "bar/g2.py")
+        r.git("update-index", "--add", "--cacheinfo", "160000,%s,bar/sub" % blob_x)
+        r.git("commit", "-q", "-m", "a gitlink at the id of the deleted file's blob")
+        # 3 x 3 > 4 is refused; a key that paired the gitlink with foo/f0.py (2 x 2 = 4) would
+        # accept it.
+        with mock.patch.object(settle, "RENAME_LIMIT", 2):
+            self.refused_on(r, "main", "3 x 3")
+
+    def test_r2_rename_counts_on_literal_entries(self):
+        counts, none, oid = settle.Settle._rename_counts, "0" * 40, "a" * 40
+        self.assertEqual(counts({"s/old": ("160000", "000000", oid, none, "D"),
+                                 "s/new": ("000000", "160000", none, oid, "A")}), (1, 1))
+        self.assertEqual(counts({"f/old": ("100644", "000000", oid, none, "D"),
+                                 "f/new": ("000000", "100755", none, oid, "A")}), (0, 0))
+
+    def test_r4_three_file_to_link_type_changes_on_main_refused(self):
+        r = Repo("rc-type-change", {LIST: self.PATTERN, "README.md": "hello\n"})
+        names = ["foo/t%d.py" % i for i in range(3)]
+        r.change({n: "body %d\n" % i for i, n in enumerate(names)})
+        r.side()
+        r.change({"foo/notes.txt": "branch\n"})
+        r.git("checkout", "-q", "main")
+        for i, n in enumerate(names):
+            (r.path / n).unlink()
+            os.symlink("target%d" % i, str(r.path / n))
+        r.git("add", "-f", "--", *names)
+        r.git("commit", "-q", "-m", "three files become links")
+        statuses = r.git("diff-tree", "-r", "--no-renames", "--name-status", "main~1", "main")
+        self.assertEqual(statuses.split(), ["T", names[0], "T", names[1], "T", names[2]])
+        with mock.patch.object(settle, "RENAME_LIMIT", 2):
+            self.refused_on(r, "main", "3 x 3")
+
+    def test_r4_a_deleted_link_and_an_added_file_of_one_blob_are_no_exact_pair(self):
+        r = Repo("rc-link-vs-file-added", {LIST: self.PATTERN, "README.md": "hello\n"})
+        r.change({"foo/f1.py": "one\n", "foo/f2.py": "two\n"})
+        os.symlink("target", str(r.path / "foo" / "link0"))
+        r.git("add", "-f", "--", "foo/link0")
+        r.git("commit", "-q", "-m", "a link")
+        r.side()
+        r.change({"foo/notes.txt": "branch\n"})
+        r.git("checkout", "-q", "main")
+        for old in ("foo/link0", "foo/f1.py", "foo/f2.py"):
+            r.git("rm", "-q", "--", old)
+        r.change({"bar/file0": "target", "bar/g1.py": "one changed\n",
+                  "bar/g2.py": "two changed\n"}, "a file of the link's blob")
+        self.assertEqual(r.git("rev-parse", "main~1:foo/link0"),
+                         r.git("rev-parse", "main:bar/file0"))
+        # 3 x 3 > 4 is refused; a key that paired the link with the file (2 x 2 = 4) would
+        # accept it.
+        with mock.patch.object(settle, "RENAME_LIMIT", 2):
+            self.refused_on(r, "main", "3 x 3")
+
+    def test_r9_rename_counts_never_pair_a_type_change(self):
+        counts, none, x, y = settle.Settle._rename_counts, "0" * 40, "a" * 40, "b" * 40
+        self.assertEqual(counts({"bar/t0": ("100644", "120000", x, y, "T"),
+                                 "foo/e0": ("120000", "000000", y, none, "D"),
+                                 "zed/n0": ("000000", "100644", none, x, "A")}), (2, 2))
+        self.assertEqual(counts({"bar/t0": ("120000", "100644", y, x, "T"),
+                                 "foo/e0": ("100644", "000000", x, none, "D"),
+                                 "zed/n0": ("000000", "120000", none, y, "A")}), (2, 2))
+        self.assertEqual(counts({"bar/t0": ("100644", "120000", x, y, "T")}), (1, 1))
+
+    def test_r9_type_changes_beside_entries_of_their_ends_refused_at_a_lowered_limit(self):
+        # x1: two files of blob X become links of blob Y, two links of Y are deleted and two
+        # files of X added; x3 is its mirror. One inexact rename beside them: git counts 3 x 3
+        # and skips inexact detection at 2; settle counts each type change on both sides and
+        # pairs none, 5 x 5 (5 x 6 on the branch, which also adds its own file).
+        for case, to_link in (("x1", True), ("x3", False)):
+            with self.subTest(case=case, on="main"):
+                r = self.fast_renames("rc-tc-%s-main" % case, 1, type_changes=2,
+                                      to_link=to_link)
+                self.assertEqual(self.merged_hooks(r, r.env, self.capped(2)),
+                                 (0, ["foo/hooks.json"]))
+                self.assertEqual(self.merged_hooks(r, r.env, self.capped(100)),
+                                 (0, [self.GATED]))
+                with mock.patch.object(settle, "RENAME_LIMIT", 2):
+                    self.refused_on(r, "main", "5 x 5")
+            with self.subTest(case=case, on="side"):
+                r = self.fast_renames("rc-tc-%s-side" % case, 1, on="side", type_changes=2,
+                                      to_link=to_link, branch_file="foo/notes.txt")
+                with mock.patch.object(settle, "RENAME_LIMIT", 2):
+                    self.refused_on(r, "side", "5 x 6")
+
+    def test_r9_8192_renames_and_one_type_change_triple_refused_at_the_real_limit(self):
+        r = self.fast_renames("rc-8192-tc", 8192, type_changes=1)
+        # git counts 8,193 x 8,193 and skips inexact rename detection at 8,192 with no
+        # message: the branch's file stays outside the gated folder.
+        self.assertEqual(self.merged_hooks(r, r.env, self.capped(8192)),
+                         (0, ["foo/hooks.json"]))
+        self.refused_on(r, "main", "8194 x 8194")
+        rc, out = run_cli(r)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("settle: refused: rename-limit: main..side:", out)
+
+    def test_r3_two_merge_bases_refused_one_merge_base_accepted(self):
+        def history(name, criss_cross):
+            r = Repo(name, {LIST: self.PATTERN, "README.md": "hello\n"})
+            r.side()
+            r.change({"side/s1.txt": "s1\n"}, "S1")
+            s1 = r.git("rev-parse", "HEAD")
+            r.git("checkout", "-q", "main")
+            r.change({"main/a1.txt": "a1\n"}, "A1")
+            a1 = r.git("rev-parse", "HEAD")
+            if criss_cross:
+                r.git("merge", "-q", "--no-ff", "-m", "main takes S1", s1)
+            else:
+                r.change({"side/s1.txt": "s1\n"}, "main writes S1's file")
+            r.git("checkout", "-q", "side")
+            r.git("merge", "-q", "--no-ff", "-m", "side takes A1", a1)
+            return r
+
+        with self.subTest(case="criss-cross: two merge bases"):
+            r = history("rc-criss-cross", True)
+            self.assertEqual(len(r.git("merge-base", "--all", "main", "side").split()), 2)
+            top = str(r.path.resolve())
+            ref, trace = traced(r)
+            self.assertEqual(self.ran(trace, top, "merge-tree"), [])
+            hits = [(p, d) for why, p, d in ref if why == "merge-base"]
+            self.assertEqual(len(hits), 1, ref)
+            self.assertEqual(hits[0][0], "main..side")
+            self.assertIn("2 merge bases", hits[0][1])
+            self.assertIn("virtual", hits[0][1])
+            self.assertEqual(self.limit_hits(ref), [])
+            rc, out = run_cli(r)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("settle: refused: merge-base: main..side:", out)
+        with self.subTest(case="the same files with one merge base"):
+            r = history("rc-one-base", False)
+            self.assertEqual(len(r.git("merge-base", "--all", "main", "side").split()), 1)
+            top = str(r.path.resolve())
+            ref, trace = traced(r)
+            self.assertEqual(ref, [])
+            self.assertEqual(len(self.ran(trace, top, "merge-base", "--all")), 1)
+            self.assertEqual(len(self.ran(trace, top, "merge-tree")), 1)
+
+    def test_r3_main_an_ancestor_runs_no_merge_base_all(self):
+        r = Repo("rc-ancestor", {LIST: self.PATTERN, "README.md": "hello\n"})
+        r.side()
+        r.change({"bar/b0.py": "x0\n"})
+        top = str(r.path.resolve())
+        ref, trace = traced(r)
+        self.assertEqual(ref, [])
+        self.assertEqual(self.ran(trace, top, "merge-base", "--all"), [])
+        self.assertEqual(self.ran(trace, top, "merge-tree"), [])
+
+    def test_r3_a_raw_diff_status_outside_a_d_m_t_refused_naming_it(self):
+        r = self.fast_renames("rc-status", 1, branch_file="foo/notes.txt")
+        main = r.git("rev-parse", "main")
+        orig = settle.Settle.raw_diff_entries
+        for status in ("X", "U"):
+            with self.subTest(status=status):
+                def fake(s, a, b, _st=status):
+                    if b == main:
+                        return {"foo/odd.py": ("100644", "100644", FAKE1, FAKE2, _st)}
+                    return orig(s, a, b)
+                with mock.patch.object(settle.Settle, "raw_diff_entries", fake):
+                    detail = self.refused_on(r, "main", "foo/odd.py")
+                self.assertIn("status %s" % status, detail)
+
+    def test_r10_gitlinks_marked_ignored_are_counted_at_a_lowered_limit(self):
+        # R1's case (one inexact rename beside five gitlinks main adds) with each way a
+        # repository marks the gitlinks ignored: git's merge reads none of them, counts 1 x 6
+        # and skips inexact detection at 2, so settle counts 1 x 6 as it does without them.
+        links = ["subs/a%05d" % j for j in range(5)]
+        for i, (case, ignore, config) in enumerate(self.IGNORE_CASES):
+            with self.subTest(case=case):
+                r = self.fast_renames("rc-ignored-added-%d" % i, 1, added_links=5,
+                                      gitmodules=self.gitmodules_text(links, ignore))
+                self.set_ignore_config(r, links, config)
+                self.assertEqual(self.merged_hooks(r, r.env, self.capped(2)),
+                                 (0, ["foo/hooks.json"]))
+                with mock.patch.object(settle, "RENAME_LIMIT", 2):
+                    self.refused_on(r, "main", "1 x 6")
+
+    def test_r10_a_branch_deleting_an_ignored_gitlink_beside_8192_renames_refused(self):
+        # main's `.gitmodules` (seeded before the fork) marks the gitlink `ignore = all`; the
+        # branch deletes it beside 8,192 inexact renames: 8,193 x 8,192 at the real limit.
+        link = "subs/d00000"
+        r = self.fast_renames("rc-ignored-8192", 8192, on="side", deleted_links=1,
+                              links_deleted_on="side", branch_file=None,
+                              gitmodules=self.gitmodules_text([link], "all"))
+        t0 = time.monotonic()
+        self.refused_on(r, "side", "8193 x 8192")
+        print("\n[RC R10] settle 8192 renames and one ignored gitlink deleted: %.3f s"
+              % (time.monotonic() - t0))
+        rc, out = run_cli(r)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("settle: refused: rename-limit: main..side:", out)
+
+    def test_r11_a_type_change_with_a_gitlink_end_is_counted(self):
+        # A pin: one inexact rename beside one triple whose type change has a gitlink end
+        # (file to gitlink, gitlink to file), on main and on the branch. Counted, it is 3 x 3
+        # on main (3 x 4 on the branch, which adds its own file); left out, 2 x 2 = 4 at a
+        # limit of 2 and 2 x 3 = 6 at 3 would be accepted.
+        for to_link, direction in ((True, "file to gitlink"), (False, "gitlink to file")):
+            for on, limit, words in (("main", 2, "3 x 3"), ("side", 3, "3 x 4")):
+                with self.subTest(direction=direction, on=on):
+                    r = self.fast_renames(
+                        "rc-tc-gitlink-%d-%s" % (to_link, on), 1, on=on, type_changes=1,
+                        to_link=to_link, gitlink_end=True,
+                        branch_file="foo/hooks.json" if on == "main" else "foo/notes.txt")
+                    raw = r.git("diff-tree", "-r", "--no-renames", "--ignore-submodules=none",
+                                "--raw", on + "~1", on)
+                    self.assertTrue([ln for ln in raw.splitlines()
+                                     if ln.endswith("\tbar/t0") and " T" in ln
+                                     and "160000" in ln], raw)
+                    with mock.patch.object(settle, "RENAME_LIMIT", limit):
+                        self.refused_on(r, on, words)
 
 
 class Grammar(unittest.TestCase):

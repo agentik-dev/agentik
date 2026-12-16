@@ -2233,7 +2233,46 @@ def _i3_parse_gen_block(text: str):
     return ("ok", entries, norm)
 
 
+def _i3_q(value, limit: int = 80) -> str:
+    """A value the drift line takes from a file, a configuration value, a reader's error or
+    a path, as Python's `repr`, cut to at most `limit` characters: it stands in quotes, and
+    every character `str.isprintable` refuses is a backslash escape (the fix row's R1)."""
+    s = value if isinstance(value, str) else str(value)
+    r = repr(s)
+    if len(r) <= limit:
+        return r
+    n = min(len(s), limit)
+    while n > 0:
+        r = repr(s[:n]) + "..."
+        if len(r) <= limit:
+            return r
+        n -= max(1, (len(r) - limit) // 10)
+    return "''..."
+
+
+def _i3_bounded(head: str, items: list, sep: str = "; ", tail: str = "") -> str:
+    """`head`, the items joined whole while the line, `tail` included, fits `MAX_OUT`
+    characters, and the first that does not fit and all after it as `and <n> more`. A line
+    that fits `MAX_OUT` whole is written whole; only one that does not is cut (R12)."""
+    whole = head + sep.join(items) + tail
+    if len(whole) <= MAX_OUT:
+        return whole
+    out, n = head, len(items)
+    for i, item in enumerate(items):
+        piece = (sep if i else "") + item
+        rest = n - i - 1
+        reserve = len("%sand %d more" % (sep, rest)) if rest else 0
+        if len(out) + len(piece) + reserve + len(tail) > MAX_OUT:
+            out += "%sand %d more" % (sep if i else "", n - i)
+            break
+        out += piece
+    return out + tail
+
+
 def _i3_check_ledger_drift(folder: str, label_prefix: str, issues: list[str]) -> None:
+    def named(fname: str) -> str:
+        return _i3_q(label_prefix + fname) if label_prefix else fname
+
     ledger_text = _i3_read_regular_text(os.path.join(folder, _I3_LEDGER_FILE))
     if ledger_text is None:
         return
@@ -2243,7 +2282,7 @@ def _i3_check_ledger_drift(folder: str, label_prefix: str, issues: list[str]) ->
     claude_text = _i3_read_regular_text(claude_path)
     agents_text = _i3_read_regular_text(agents_path)
     if claude_text is None and agents_text is None and not os.path.lexists(claude_path):
-        issues.append(f"{label_prefix}CLAUDE.md is missing while {label_prefix}{_I3_LEDGER_FILE} exists")
+        issues.append(f"{named('CLAUDE.md')} is missing while {named(_I3_LEDGER_FILE)} exists")
     blocks: dict[str, str] = {}
     for fname, ftext in (("CLAUDE.md", claude_text), ("AGENTS.md", agents_text)):
         if ftext is None:
@@ -2251,14 +2290,14 @@ def _i3_check_ledger_drift(folder: str, label_prefix: str, issues: list[str]) ->
         status, r_entries, norm = _i3_parse_gen_block(ftext)
         if status == "missing_markers":
             issues.append(
-                f"{label_prefix}{fname} is missing generated block (drift vs {label_prefix}{_I3_LEDGER_FILE})"
+                f"{named(fname)} is missing generated block (drift vs {named(_I3_LEDGER_FILE)})"
             )
         elif r_entries != expected_entries:
-            issues.append(f"{label_prefix}{fname} drifted from {label_prefix}{_I3_LEDGER_FILE} (run render --check)")
+            issues.append(f"{named(fname)} drifted from {named(_I3_LEDGER_FILE)} (run render --check)")
         elif norm is not None:
             blocks[fname] = norm
     if "CLAUDE.md" in blocks and "AGENTS.md" in blocks and blocks["CLAUDE.md"] != blocks["AGENTS.md"]:
-        issues.append(f"{label_prefix}AGENTS.md generated block drifted from {label_prefix}CLAUDE.md")
+        issues.append(f"{named('AGENTS.md')} generated block drifted from {named('CLAUDE.md')}")
 
 
 def _session_start_drift(payload: dict, env) -> str | None:
@@ -2320,7 +2359,7 @@ def _session_start_drift(payload: dict, env) -> str | None:
             if legacy_doc is not None and "schema" not in legacy_doc and "role" not in legacy_doc:
                 rc = None
             else:
-                issues.append(f".claude/agentik/config.yaml invalid ({rc_err.reason})")
+                issues.append(f".claude/agentik/config.yaml invalid ({_i3_q(rc_err.reason)})")
                 if isinstance(legacy_doc, dict):
                     raw_role = legacy_doc.get("role")
                     if raw_role in repo_config.ROLES:
@@ -2339,11 +2378,11 @@ def _session_start_drift(payload: dict, env) -> str | None:
                 or ".." in parts
             )
             if bad_rel:
-                issues.append(f"edit_gates path {gates_rel!r} must be a repo-relative path inside the checkout")
+                issues.append(f"edit_gates path {_i3_q(gates_rel)} must be a repo-relative path inside the checkout")
             else:
                 resolved_gates, checked_rel = content_fence.normalize_repo_path(repo_root, gates_rel)
                 if checked_rel is None:
-                    issues.append(f"{gates_rel} escapes the repository root")
+                    issues.append(f"{_i3_q(gates_rel)} escapes the repository root")
                 else:
                     gates_abs = os.path.join(repo_root, gates_rel)
                     exists = os.path.lexists(gates_abs)
@@ -2362,17 +2401,17 @@ def _session_start_drift(payload: dict, env) -> str | None:
                         )
                         tracked = ls_proc.returncode == 0
                     if exists and not is_reg:
-                        issues.append(f"{gates_rel} is not a regular file")
+                        issues.append(f"{_i3_q(gates_rel)} is not a regular file")
                     elif exists and not tracked:
-                        issues.append(f"{gates_rel} is untracked by git (track or remove it)")
+                        issues.append(f"{_i3_q(gates_rel)} is untracked by git (track or remove it)")
                     elif not exists and posture in ("managed", "product"):
-                        issues.append(f"{gates_rel} is missing in role: {posture} repository")
+                        issues.append(f"{_i3_q(gates_rel)} is missing in role: {posture} repository")
 
         # (b1) Draft 155 4-condition symlink check (and CLAUDE.md/AGENTS.md regular-file rule)
         if rc is not None:
             inst = content_fence.validate_instruction_files(repo_root)
             if not inst.ok:
-                issues.extend(inst.errors)
+                issues.extend(_i3_q(e) for e in inst.errors)
         else:
             for fname in ("CLAUDE.md", "AGENTS.md"):
                 fpath = os.path.join(repo_root, fname)
@@ -2392,14 +2431,18 @@ def _session_start_drift(payload: dict, env) -> str | None:
 
         if not issues:
             return None
-        return "agentik-session: repo drift: " + "; ".join(issues)
+        return _i3_bounded("agentik-session: repo drift: ", issues)
     except Exception:                                   # noqa: BLE001 - never breaks a hook
         return None
 
 
 def _i3_parse_utc_epoch(val) -> float | None:
-    if _num(val) and math.isfinite(val):
-        return float(val)
+    """`created_at` as epoch seconds, or None outside 0 to `spools.MAX_AT` (the fix row's R2):
+    a number is compared before any conversion to `float`, a parsed ISO stamp after."""
+    from agentik_core import spools
+
+    if _num(val):
+        return float(val) if spools.valid_at(val) else None
     if isinstance(val, str):
         s = val.strip()
         if not s:
@@ -2419,7 +2462,11 @@ def _i3_parse_utc_epoch(val) -> float | None:
             return None
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc).timestamp()
+        try:
+            epoch = dt.astimezone(timezone.utc).timestamp()
+        except (OverflowError, OSError, ValueError):
+            return None
+        return epoch if spools.valid_at(epoch) else None
     return None
 
 
@@ -2497,32 +2544,35 @@ def _unattached_handover_notice(payload: dict, env) -> str | None:
 
         found: dict[str, int] = {}
         for p in candidates:
-            doc = _i3_read_bounded_json(p)
-            if not doc or doc.get("handover_state") != "completed":
-                continue
-            succ = doc.get("successor_cid")
-            if not _i3_valid_cid(succ) or succ == cur_sid:
-                continue
-            ptr_cwd = doc.get("cwd") or doc.get("workspace")
-            if isinstance(ptr_cwd, str) and ptr_cwd and cur_real is not None:
-                if os.path.realpath(ptr_cwd) != cur_real:
+            try:                                        # each pointer judged on its own (R2)
+                doc = _i3_read_bounded_json(p)
+                if not doc or doc.get("handover_state") != "completed":
                     continue
-            created_epoch = _i3_parse_utc_epoch(
-                doc.get("created_at") or doc.get("handover_created_at")
-            )
-            if created_epoch is None or (now - created_epoch) <= 900.0:
+                succ = doc.get("successor_cid")
+                if not _i3_valid_cid(succ) or succ == cur_sid:
+                    continue
+                ptr_cwd = doc.get("cwd") or doc.get("workspace")
+                if isinstance(ptr_cwd, str) and ptr_cwd and cur_real is not None:
+                    if os.path.realpath(ptr_cwd) != cur_real:
+                        continue
+                created_epoch = _i3_parse_utc_epoch(
+                    doc.get("created_at") or doc.get("handover_created_at")
+                )
+                if created_epoch is None or (now - created_epoch) <= 900.0:
+                    continue
+                if _i3_successor_attached(roots, succ, doc):
+                    continue
+                mins = int((now - created_epoch) // 60)
+                found[succ] = max(found.get(succ, 0), mins)
+            except Exception:                           # noqa: BLE001 - skip this pointer alone
                 continue
-            if _i3_successor_attached(roots, succ, doc):
-                continue
-            mins = int((now - created_epoch) // 60)
-            found[succ] = max(found.get(succ, 0), mins)
 
         if not found:
             return None
-        parts = ", ".join(f"{succ} ({mins}m)" for succ, mins in sorted(found.items()))
-        return (
-            f"agentik-session: unattached handover (>15m): successor {parts} has 0 attached turns "
-            "(pointer untouched)"
+        return _i3_bounded(
+            "agentik-session: unattached handover (>15m): successor ",
+            [f"{succ} ({mins}m)" for succ, mins in sorted(found.items())],
+            ", ", " has 0 attached turns (pointer untouched)",
         )
     except Exception:                                   # noqa: BLE001 - never breaks a hook
         return None
