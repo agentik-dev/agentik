@@ -11,6 +11,7 @@ Python 3.9 floor; standard library alone.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
@@ -22,9 +23,11 @@ FIELDS = ("session_id", "agent_id", "event", "tool", "at", "pid", "cwd", "run_id
 SPOOL_PREFIX = "agentik-spool-"
 MAX_BYTES = 65536                       # a heartbeat is a few hundred bytes
 MAX_JSON_DEPTH = 256                    # a heartbeat nests two deep
+READ_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError)
+_STR_FIELDS = frozenset(FIELDS) - {"at", "pid"}
 
 
-_JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[\[\]{}]')
+_JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?$)|[\[\]{}]', re.S)
 
 
 def _check_json_depth(text: str, limit: int = MAX_JSON_DEPTH) -> None:
@@ -72,6 +75,25 @@ def write_heartbeat(path, payload: dict) -> None:
         raise
 
 
+def _valid_heartbeat(obj) -> bool:
+    if not isinstance(obj, dict) or obj.get("schema") != SCHEMA:
+        return False
+    for k in FIELDS:
+        v = obj.get(k)
+        if v is None:
+            continue
+        if k == "pid":
+            if not (isinstance(v, int) and not isinstance(v, bool)):
+                return False
+        elif k == "at":
+            if not ((isinstance(v, int) and not isinstance(v, bool))
+                    or (isinstance(v, float) and math.isfinite(v))):
+                return False
+        elif k in _STR_FIELDS and not isinstance(v, str):
+            return False
+    return True
+
+
 def read_heartbeat(path) -> dict | None:
     """The heartbeat object at `path`, or None when it is absent, unreadable, another format,
     or not a regular file.
@@ -80,8 +102,8 @@ def read_heartbeat(path) -> dict | None:
     FIFO, a socket, a device, a folder or a link (`os.lstat`) is no heartbeat and is not
     opened; the open itself refuses a link and never waits (`O_NOFOLLOW|O_NONBLOCK`), a file
     swapped in after the `lstat` is checked again by `fstat`, and at most `MAX_BYTES` are
-    read. Any failure to decode or parse those bytes, a file nested past `MAX_JSON_DEPTH`
-    included, is None, never a raise."""
+    read. Decode and parse errors in `READ_ERRORS` (a file nested past `MAX_JSON_DEPTH`
+    included) and any mistyped field return None; unexpected errors propagate."""
     path = os.fspath(path)
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
@@ -103,9 +125,9 @@ def read_heartbeat(path) -> dict | None:
         text = data.decode("utf-8")
         _check_json_depth(text)
         obj = json.loads(text)
-    except Exception:                   # the worker's bytes: RecursionError on a deep file too
+    except READ_ERRORS:
         return None
-    if not isinstance(obj, dict) or obj.get("schema") != SCHEMA:
+    if not _valid_heartbeat(obj):
         return None
     return obj
 
@@ -114,3 +136,102 @@ def make_spool(root) -> str:
     """A fresh spool folder under `root`, 0700 and this user's (`mkdtemp`); its path. The root
     must exist: no other folder is made."""
     return tempfile.mkdtemp(prefix="%s%d-" % (SPOOL_PREFIX, os.getuid()), dir=os.fspath(root))
+
+
+_SAFE_KEY = re.compile(r"^(?!\.+\Z)[A-Za-z0-9._-]{1,128}\Z")
+
+
+def _target_key(hb: dict, folder_name: str) -> str | None:
+    for candidate in (hb.get("session_id"), hb.get("run_id"), folder_name):
+        if isinstance(candidate, str) and _SAFE_KEY.match(candidate):
+            return candidate
+    return None
+
+
+def _hb_at(hb: dict) -> float:
+    v = hb.get("at")
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+        return float(v)
+    return float("-inf")
+
+
+def ingest_spools(spool_root, target_dir, *, tmp_root="/tmp") -> list:
+    """Ingest valid `agentik.heartbeat/1` files from per-user 0700 `<tmp_root>/agentik-spool-*/`
+    and `<spool_root>/<run_id>/` into `target_dir` via `read_heartbeat` and `write_heartbeat`.
+
+    Skips symlinks, non-directories, foreign-owned folders, non-0700 folders under `tmp_root`,
+    non-regular files, FIFOs, oversized (>65,536 B) or deeply nested (>256) JSON payloads, and
+    invalid heartbeats. Never imports the state store and never calls `fsync`. Returns the list
+    of ingested heartbeat dicts."""
+    uid = os.getuid()
+    candidates = []
+    seen_roots = set()
+
+    def _collect(base, require_tmp_spool: bool) -> None:
+        if not base:
+            return
+        base_str = os.fspath(base)
+        try:
+            real_base = os.path.realpath(base_str)
+            if real_base in seen_roots:
+                return
+            st_base = os.stat(real_base)
+            if not stat.S_ISDIR(st_base.st_mode):
+                return
+            entries = sorted(os.listdir(real_base))
+        except OSError:
+            return
+        seen_roots.add(real_base)
+        for name in entries:
+            if require_tmp_spool and not name.startswith(SPOOL_PREFIX):
+                continue
+            entry_path = os.path.join(real_base, name)
+            try:
+                st = os.lstat(entry_path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                continue
+            if st.st_uid != uid:
+                continue
+            if require_tmp_spool and stat.S_IMODE(st.st_mode) != 0o700:
+                continue
+            hb = read_heartbeat(os.path.join(entry_path, "heartbeat.json"))
+            if hb is None:
+                continue
+            key = _target_key(hb, name)
+            if key is None:
+                continue
+            candidates.append((key, hb))
+
+    _collect(tmp_root, True)
+    _collect(spool_root, False)
+
+    if not candidates:
+        return []
+
+    target_str = os.fspath(target_dir)
+    if os.path.lexists(target_str):
+        st_target = os.lstat(target_str)
+        if stat.S_ISLNK(st_target.st_mode) or not stat.S_ISDIR(st_target.st_mode):
+            return []
+    else:
+        os.makedirs(target_str, mode=0o700, exist_ok=True)
+
+    best: dict = {}
+    for key, hb in candidates:
+        prev = best.get(key)
+        if prev is None or _hb_at(hb) >= _hb_at(prev):
+            best[key] = hb
+
+    written = []
+    for key in sorted(best):
+        hb = best[key]
+        dest = os.path.join(target_str, "%s.json" % key)
+        existing = read_heartbeat(dest)
+        if existing is not None and _hb_at(existing) > _hb_at(hb):
+            written.append(existing)
+            continue
+        write_heartbeat(dest, hb)
+        written.append(hb)
+    return written

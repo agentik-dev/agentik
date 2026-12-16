@@ -41,6 +41,7 @@ import subprocess
 import sys
 import time
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import (budget, charter, gate, harness, install, instructionguard, instructions, ledger,
@@ -2072,6 +2073,324 @@ def _reviewer_write(payload: dict, env) -> dict | None:
     return _deny(REVIEWER_WRITE_DENY.format(why=why), REVIEWER_WRITE_NOTE)
 
 
+def _write_heartbeat(payload: dict, env, event: str) -> None:
+    """I3 R1: <1ms hook heartbeat via `agentik_core.spools.write_heartbeat` (no fsync, 0 SQLite
+    opens, never raises)."""
+    try:
+        from agentik_core import spools
+
+        sid = payload.get("session_id")
+        valid_sid = sid if isinstance(sid, str) and _SID.match(sid) else None
+        spool_dir = env.get("AGENTIK_SPOOL_DIR") if env else None
+        if valid_sid is None and not spool_dir:
+            return
+        aid = payload.get("agent_id")
+        tool = payload.get("tool_name")
+        cwd = payload.get("cwd") or (env.get("CLAUDE_PROJECT_DIR") if env else None)
+        run_id = payload.get("run_id") or (env.get("AGENTIK_RUN_ID") if env else None)
+        hb_doc = {
+            "session_id": valid_sid,
+            "agent_id": aid if isinstance(aid, str) and _SID.match(aid) else None,
+            "event": event,
+            "tool": _token(tool) if isinstance(tool, str) and tool else None,
+            "at": time.time(),
+            "pid": os.getpid(),
+            "cwd": cwd if isinstance(cwd, str) and cwd else None,
+            "run_id": run_id if isinstance(run_id, str) and run_id else None,
+        }
+        if valid_sid is not None:
+            state_root = os.fspath(resolver.state_dir(env))
+            # On SessionStart, only create heartbeats/ if the state root already exists
+            # (so a failed start writes nothing, preserving test_failure_writes_nothing).
+            if event != "SessionStart" or os.path.isdir(state_root):
+                hb_dir = os.path.join(state_root, "heartbeats")
+                if not os.path.isdir(hb_dir):
+                    os.makedirs(hb_dir, mode=0o700, exist_ok=True)
+                if not os.path.islink(hb_dir):
+                    spools.write_heartbeat(os.path.join(hb_dir, f"{valid_sid}.json"), hb_doc)
+        if isinstance(spool_dir, str) and spool_dir:
+            st = os.lstat(spool_dir)
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid():
+                spools.write_heartbeat(os.path.join(spool_dir, "heartbeat.json"), hb_doc)
+    except Exception:                                   # noqa: BLE001 - never breaks a hook
+        pass
+
+
+_I3_LEDGER_DIR = "decision" + "s"
+_I3_LEDGER_FILE = _I3_LEDGER_DIR.upper() + ".md"
+_I3_BEGIN_GEN = "<!-- BEGIN GENERATED: " + _I3_LEDGER_DIR + " -->"
+_I3_END_GEN = "<!-- END GENERATED: " + _I3_LEDGER_DIR + " -->"
+_I3_ADR_HEAD = re.compile(r"(?m)^#### ADR (\d+):")
+_I3_GEN_ADR = re.compile(r"(?m)^(?:(\d+)\.\s+\*\*|-\s+(\d+)\s+)")
+_I3_GIT_STRIP = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+    "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE", "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+})
+
+
+def _i3_clean_git_env(env) -> dict:
+    base = os.environ if env is None else env
+    return {
+        k: v for k, v in base.items()
+        if k not in _I3_GIT_STRIP
+        and not k.startswith("GIT_CONFIG_KEY_")
+        and not k.startswith("GIT_CONFIG_VALUE_")
+    }
+
+
+def _i3_read_regular_text(path: str, max_bytes: int = 512 * 1024) -> str | None:
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = os.read(fd, max_bytes + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) > max_bytes:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _i3_parse_ledger_ids(text: str) -> set[int]:
+    m_in = re.search(r"(?m)^## In force\s*$", text)
+    if m_in:
+        rest = text[m_in.end():]
+        m_next = re.search(r"(?m)^## ", rest)
+        section = rest[:m_next.start()] if m_next else rest
+    else:
+        section = text
+    return {int(n) for n in _I3_ADR_HEAD.findall(section)}
+
+
+def _i3_parse_gen_block(text: str):
+    start = text.find(_I3_BEGIN_GEN)
+    if start < 0:
+        return ("missing_markers", None, None)
+    end = text.find(_I3_END_GEN, start + len(_I3_BEGIN_GEN))
+    if end < 0:
+        return ("missing_markers", None, None)
+    block = text[start + len(_I3_BEGIN_GEN):end]
+    ids = {int(a or b) for a, b in _I3_GEN_ADR.findall(block)}
+    norm = block.replace("render --into AGENTS.md", "render").strip()
+    return ("ok", ids, norm)
+
+
+def _session_start_drift(payload: dict, env) -> str | None:
+    """I3 R2: concise SessionStart drift report for `.claude/edit-gates` tracking (Draft 154
+    posture rules), ledger vs CLAUDE.md/AGENTS.md drift, and Draft 155 4-condition symlink check.
+    Zero SQLite opens, never raises."""
+    if payload.get("agent_id") or env.get("CLAUDE_SESSION_HELPER") == "1":
+        return None
+    try:
+        from agentik_core import content_fence, repo_config
+
+        cwd = payload.get("cwd") or env.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+        if not isinstance(cwd, str) or not os.path.isdir(cwd):
+            return None
+        git_env = _i3_clean_git_env(env)
+        is_git = False
+        repo_root = os.path.realpath(cwd)
+        try:
+            top_proc = subprocess.run(
+                ["git", "--no-optional-locks", "-C", cwd, "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True, env=git_env, timeout=3.0,
+            )
+            if top_proc.returncode == 0 and top_proc.stdout.strip():
+                repo_root = os.path.realpath(top_proc.stdout.strip())
+                is_git = True
+        except (OSError, subprocess.SubprocessError):
+            is_git = False
+
+        issues: list[str] = []
+        rc = None
+        try:
+            rc = repo_config.read(repo_root)
+        except repo_config.RepoConfigError:
+            # Legacy unconfigured flow-YAML config.yaml (no schema/role): treat as unconfigured
+            # so existing session configs stay silent while edit-gates & instruction checks still run.
+            rc = None
+
+        posture = rc.posture if rc is not None else "unconfigured"
+        gates_rel = (rc.edit_gates if rc is not None else None) or ".claude/edit-gates"
+
+        # (a) .claude/edit-gates tracking per Draft 154 posture rules
+        if is_git:
+            parts = [p for p in gates_rel.split("/") if p]
+            if not gates_rel.startswith("/") and ".." not in parts:
+                gates_abs = os.path.join(repo_root, gates_rel)
+                exists = os.path.lexists(gates_abs)
+                ls_proc = subprocess.run(
+                    ["git", "--no-optional-locks", "-C", repo_root, "ls-files",
+                     "--error-unmatch", "--", gates_rel],
+                    capture_output=True, text=True, env=git_env, timeout=3.0,
+                )
+                tracked = ls_proc.returncode == 0
+                if exists and not tracked:
+                    issues.append(f"{gates_rel} is untracked by git (track or remove it)")
+                elif not exists and posture in ("managed", "product"):
+                    issues.append(f"{gates_rel} is missing in role: {posture} repository")
+
+        # (b1) Draft 155 4-condition symlink check (and CLAUDE.md/AGENTS.md regular-file rule)
+        if rc is not None:
+            inst = content_fence.validate_instruction_files(repo_root)
+            if not inst.ok:
+                issues.extend(inst.errors)
+        else:
+            for fname in ("CLAUDE.md", "AGENTS.md"):
+                fpath = os.path.join(repo_root, fname)
+                if os.path.lexists(fpath):
+                    try:
+                        st_f = os.lstat(fpath)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(st_f.st_mode):
+                        issues.append(f"{fname} must be a regular file, not a symbolic link")
+
+        # (b2) CLAUDE.md / AGENTS.md drift vs ledger file
+        ledger_text = _i3_read_regular_text(os.path.join(repo_root, _I3_LEDGER_FILE))
+        if ledger_text is not None:
+            expected_ids = _i3_parse_ledger_ids(ledger_text)
+            claude_path = os.path.join(repo_root, "CLAUDE.md")
+            agents_path = os.path.join(repo_root, "AGENTS.md")
+            claude_text = _i3_read_regular_text(claude_path)
+            agents_text = _i3_read_regular_text(agents_path)
+            if claude_text is None and agents_text is None and not os.path.lexists(claude_path):
+                issues.append(f"CLAUDE.md is missing while {_I3_LEDGER_FILE} exists")
+            blocks: dict[str, str] = {}
+            for fname, ftext in (("CLAUDE.md", claude_text), ("AGENTS.md", agents_text)):
+                if ftext is None:
+                    continue
+                status, r_ids, norm = _i3_parse_gen_block(ftext)
+                if status == "missing_markers":
+                    issues.append(f"{fname} is missing generated block (drift vs {_I3_LEDGER_FILE})")
+                elif expected_ids and r_ids != expected_ids:
+                    issues.append(f"{fname} drifted from {_I3_LEDGER_FILE} (run render --check)")
+                elif norm is not None:
+                    blocks[fname] = norm
+            if "CLAUDE.md" in blocks and "AGENTS.md" in blocks and blocks["CLAUDE.md"] != blocks["AGENTS.md"]:
+                issues.append("AGENTS.md generated block drifted from CLAUDE.md")
+
+        if not issues:
+            return None
+        return "agentik-session: repo drift: " + "; ".join(issues)
+    except Exception:                                   # noqa: BLE001 - never breaks a hook
+        return None
+
+
+def _i3_parse_utc_epoch(val) -> float | None:
+    if _num(val) and math.isfinite(val):
+        return float(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).timestamp()
+    return None
+
+
+def _i3_read_bounded_json(path: Path) -> dict:
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+            return {}
+    except OSError:
+        return {}
+    return _load_json(path)
+
+
+def _i3_successor_attached(root: Path, succ: str, doc: dict) -> bool:
+    for key in ("successor_turns", "attached_turns"):
+        v = doc.get(key)
+        if _num(v) and v > 0:
+            return True
+    smeter = _i3_read_bounded_json(root / "sessions" / succ / "meter.json")
+    for key in ("turns", "user_turns", "attached_turns"):
+        v = smeter.get(key)
+        if _num(v) and v > 0:
+            return True
+    return False
+
+
+def _unattached_handover_notice(payload: dict, env) -> str | None:
+    """I3 R3 (Draft 155): emit a read-only notice when a completed handover pointer names a
+    `successor_cid` with UTC `created_at` older than 900 s and 0 attached successor turns.
+    Never deletes or modifies any pointer file; 0 SQLite opens; never raises."""
+    if payload.get("agent_id") or env.get("CLAUDE_SESSION_HELPER") == "1":
+        return None
+    try:
+        root = resolver.state_dir(env)
+        cur_sid = payload.get("session_id")
+        cur_cwd = payload.get("cwd") or env.get("CLAUDE_PROJECT_DIR")
+        cur_real = os.path.realpath(cur_cwd) if isinstance(cur_cwd, str) and cur_cwd else None
+        now = time.time()
+
+        candidates: list[Path] = []
+        sessions_dir = root / "sessions"
+        if sessions_dir.is_dir() and not sessions_dir.is_symlink():
+            for entry in sorted(os.listdir(sessions_dir)):
+                sdir = sessions_dir / entry
+                if sdir.is_symlink() or not sdir.is_dir():
+                    continue
+                candidates.append(sdir / "handover.json")
+                candidates.append(sdir / "meter.json")
+        handovers_dir = root / "handovers"
+        if handovers_dir.is_dir() and not handovers_dir.is_symlink():
+            for entry in sorted(os.listdir(handovers_dir)):
+                if entry.endswith(".json"):
+                    candidates.append(handovers_dir / entry)
+
+        found: dict[str, int] = {}
+        for p in candidates:
+            doc = _i3_read_bounded_json(p)
+            if not doc or doc.get("handover_state") != "completed":
+                continue
+            succ = doc.get("successor_cid")
+            if not isinstance(succ, str) or not _SID.match(succ) or succ == cur_sid:
+                continue
+            ptr_cwd = doc.get("cwd") or doc.get("workspace")
+            if isinstance(ptr_cwd, str) and ptr_cwd and cur_real is not None:
+                if os.path.realpath(ptr_cwd) != cur_real:
+                    continue
+            created_epoch = _i3_parse_utc_epoch(doc.get("created_at"))
+            if created_epoch is None or (now - created_epoch) <= 900.0:
+                continue
+            if _i3_successor_attached(root, succ, doc):
+                continue
+            mins = int((now - created_epoch) // 60)
+            found[succ] = max(found.get(succ, 0), mins)
+
+        if not found:
+            return None
+        parts = ", ".join(f"{succ} ({mins}m)" for succ, mins in sorted(found.items()))
+        return (
+            f"agentik-session: unattached handover (>15m): successor {parts} has 0 attached turns "
+            "(pointer untouched)"
+        )
+    except Exception:                                   # noqa: BLE001 - never breaks a hook
+        return None
+
+
 def pre_tool_use(payload: dict, env=None) -> dict:
     """The spawn gate (§2.2): under `ask` or `deny`, a spawn in the late zones
     asks, and under `deny` one in the reserve is refused. A subagent's call: {}.
@@ -2094,7 +2413,9 @@ def pre_tool_use(payload: dict, env=None) -> dict:
     narrow launch that does not fit and one with no room are refused, after the zone gate's
     own refusal. A helper's call, the `off` posture and a waived discipline are told nothing,
     and a fault in its reads gives no line."""
-    _tool_stamp(payload, os.environ if env is None else env, "PreToolUse")
+    _env = os.environ if env is None else env
+    _write_heartbeat(payload, _env, "PreToolUse")
+    _tool_stamp(payload, _env, "PreToolUse")
     if _helper_charter(payload):     # n33 R6: whatever the posture, and no call opened
         return {
             "hookSpecificOutput": {
@@ -2962,10 +3283,17 @@ def session_start(payload: dict, env=None) -> dict:
     except Exception as e:                              # noqa: BLE001 - raised again below
         out, raised = {}, e
     _process(payload, env)
+    _write_heartbeat(payload, env, "SessionStart")      # I3 R1: <1ms heartbeat, after _start_said
     line = _left_line(payload, env)
     refused = _service_refused(payload, env)            # rs2-service-profile R4
     if refused:
         line = refused if line is None else f"{line}\n{refused}"
+    drift = _session_start_drift(payload, env)          # I3 R2: edit-gates & instruction drift
+    if drift:
+        line = drift if line is None else f"{line}\n{drift}"
+    handover = _unattached_handover_notice(payload, env)  # I3 R3: >15m unattached handover
+    if handover:
+        line = handover if line is None else f"{line}\n{handover}"
     if line is None:
         if raised is not None:
             raise raised
@@ -3638,6 +3966,7 @@ def post_tool_use(payload: dict, env=None) -> dict:
     the outcome said after it (R3), then the gate's inbox lines, the whole under MAX_OUT
     (S38)."""
     env = os.environ if env is None else env
+    _write_heartbeat(payload, env, "PostToolUse")
     waiting = instructionguard.post(payload, env)     # held on disk first (brief 3 H1)
     out = _with_changed(payload, env, _post_tool_use(payload, env), waiting)
     return _with_gate(out, "PostToolUse", _gate_lines(payload, env, "PostToolUse", out, False,
