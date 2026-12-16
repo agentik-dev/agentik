@@ -1839,6 +1839,26 @@ class RenameCount(RenameFixtures, Base):
         with mock.patch.object(settle, "RENAME_LIMIT", 2):
             self.refused_on(r, "main", "3 x 3")
 
+    def test_r4_a_deleted_link_and_an_added_file_of_one_blob_are_no_exact_pair(self):
+        r = Repo("rc-link-vs-file-added", {LIST: self.PATTERN, "README.md": "hello\n"})
+        r.change({"foo/f1.py": "one\n", "foo/f2.py": "two\n"})
+        os.symlink("target", str(r.path / "foo" / "link0"))
+        r.git("add", "-f", "--", "foo/link0")
+        r.git("commit", "-q", "-m", "a link")
+        r.side()
+        r.change({"foo/notes.txt": "branch\n"})
+        r.git("checkout", "-q", "main")
+        for old in ("foo/link0", "foo/f1.py", "foo/f2.py"):
+            r.git("rm", "-q", "--", old)
+        r.change({"bar/file0": "target", "bar/g1.py": "one changed\n",
+                  "bar/g2.py": "two changed\n"}, "a file of the link's blob")
+        self.assertEqual(r.git("rev-parse", "main~1:foo/link0"),
+                         r.git("rev-parse", "main:bar/file0"))
+        # 3 x 3 > 4 is refused; a key that paired the link with the file (2 x 2 = 4) would
+        # accept it.
+        with mock.patch.object(settle, "RENAME_LIMIT", 2):
+            self.refused_on(r, "main", "3 x 3")
+
     def test_r3_two_merge_bases_refused_one_merge_base_accepted(self):
         def history(name, criss_cross):
             r = Repo(name, {LIST: self.PATTERN, "README.md": "hello\n"})
