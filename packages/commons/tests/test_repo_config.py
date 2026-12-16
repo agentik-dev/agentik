@@ -520,6 +520,11 @@ class Limits(Tree):
         self.refused(BASE + "edit_gates: a\u0080b\n", 3, "U+0080")
         self.refused(BASE + "# a\u009f\n", 3, "U+009F")
 
+    def test_c0_and_del_controls_in_a_value_and_a_comment(self):
+        self.refused(BASE + "edit_gates: a\x00b\n", 3, "U+0000")
+        self.refused(BASE + "edit_gates: a\x1fb\n", 3, "U+001F")
+        self.refused(BASE + "# a\x7f\n", 3, "U+007F")
+
     def test_first_character_past_c1_passes(self):
         self.write(BASE + "edit_gates: a\u00a0b  # \u00e9\n")
         self.assertEqual(read(self.top).edit_gates, "a\u00a0b")
@@ -533,6 +538,15 @@ class Limits(Tree):
         self.write(nested(64))
         self.assertEqual(read(self.top).ceilings_source, "profile")
         self.refused(nested(65), 67, "nest")
+        seq64 = (BASE + "session:\n"
+                 + "".join(" " * i + f"k{i}:\n" for i in range(1, 63))
+                 + " " * 63 + "- 1\n")
+        self.write(seq64)
+        self.assertEqual(read(self.top).ceilings_source, "profile")
+        seq65 = (BASE + "session:\n"
+                 + "".join(" " * i + f"k{i}:\n" for i in range(1, 64))
+                 + " " * 64 + "- 1\n")
+        self.refused(seq65, 67, "nest")
 
     def test_5000_digit_integer_exits_2(self):
         text = BASE + "session:\n  ceilings:\n    turns: " + "9" * 5000 + "\n"
@@ -545,6 +559,8 @@ class Limits(Tree):
         self.assertEqual((rc, err), (0, ""))
         turns = json.loads(out)["sections"]["session"]["ceilings"]["turns"]
         self.assertEqual(turns, -int("9" * 4000))
+        self.write(BASE + "session:\n  ceilings:\n    turns: +" + "9" * 4000 + "\n")
+        self.assertEqual(read(self.top).sections["session"]["ceilings"]["turns"], int("9" * 4000))
         self.refused(BASE + "edit_gates: x\nstructural:\n  - +" + "1" * 4001 + "\n", 5, "digits")
 
     # R16 (B3)

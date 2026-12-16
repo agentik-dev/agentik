@@ -43,6 +43,8 @@ PATH = "\0path"  # the close that names step 6's line: the door stands off PATH 
 KEYS = ("name", "status", "detail", "remedy")
 FACT = {"setup.cmd.missing": "doctor.plan.path", "setup.path.missing": "doctor.plan.path",
         "setup.python.low": "doctor.plan.python", "setup.market.missing": "doctor.plan.market",
+        "setup.market.lacks": "doctor.plan.market.lacks",
+        "setup.market.lacks.local": "doctor.plan.market.lacks",
         "setup.plugin.missing": "doctor.plan.plugin", "setup.plugin.broken": "doctor.plan.broken",
         "setup.launcher.behind": "doctor.plan.behind", "setup.suite.behind": "doctor.plan.behind",
         "setup.launcher.unread": "doctor.plan.unread", "setup.suite.unread": "doctor.plan.unread",
