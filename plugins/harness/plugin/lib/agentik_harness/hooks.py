@@ -22,17 +22,20 @@ import shlex
 import sys
 import time
 
+from . import agy_banner, drivers
 from .band import (
     collect_band_snapshot,
     extract_agy_pid,
     extract_launch_id,
     extract_parent_cid,
     format_band_markdown,
+    handover_unattached_minutes,
     is_interactive_wrapper,
     modify_meter,
     parse_iso_epoch,
     patch_meter,
     read_meter,
+    resolve_agy_next_move,
     session_dir,
     state_dir,
     transcript_parent_cid,
@@ -73,6 +76,14 @@ HANDOVER_LATCH = "handover.latch"
 # `ask` prompts only where the owner has not chosen Always Allow, the documented
 # equivalent of the permission flow the tool had before the hook matched it.
 PASS_THROUGH = {"decision": "ask"}
+
+
+def _hook_contract(resolved, payload, env=None):
+    """Derive the normalized `(driver, session_id, role)` hook contract safely."""
+    try:
+        return drivers.contract_for_hook(resolved, payload, env=env)
+    except drivers.ContractError:
+        return drivers.Contract(resolved, None, None)
 
 
 def _save_meter_notifications(conversation_id, band_name, mark_name, env=None):
@@ -606,7 +617,8 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
         pref_cwd = cwd or os.getcwd()
     except OSError:
         pref_cwd = "."
-    cid = payload.get("conversationId") or "local"
+    contract = _hook_contract("agy", payload, env=env)
+    cid = contract.session_id or "local"
     tpath = payload.get("transcriptPath")
     agy_pid = extract_agy_pid(payload)
     launch_id = extract_launch_id(env)
@@ -663,7 +675,7 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
 
     if handover_state == "completed" and ctx_info.get("successor_cid"):
         succ = ctx_info["successor_cid"]
-        handed_at = float(ctx_info.get("handed_over_at") or 0)
+        handed_at = float(ctx_info.get("handed_over_at") or parse_iso_epoch(ctx_info.get("created_at")) or 0)
         key = [step, created]
         seen = [list(k) if isinstance(k, (list, tuple)) else [k, None]
                 for k in (ctx_info.get("stale_wakeup_steps") or [])]
@@ -698,6 +710,18 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
             "This conversation already handed over to `%s`. Answer the owner briefly and point them "
             "to the successor rather than continuing work here." % succ
         )
+        unattached_mins = handover_unattached_minutes(ctx_info, env=env, now=time.time())
+        if unattached_mins is not None:
+            callout += (
+                "\n\n**Unattached successor (`%s`, %dm > 15m)**: attach to `%s` or clear the "
+                "abandoned pointer with `agentik harness handover clear %s`."
+                % (succ[:8], unattached_mins, succ, cid)
+            )
+            notices.append(
+                "Successor `%s` has been unattached for %dm (> 15m); attach to it or run "
+                "`agentik harness handover clear %s` to clear the abandoned pointer."
+                % (succ, unattached_mins, cid)
+            )
 
     if band_name != "steady" and (event == "SessionStart" or band_name != prev_band):
         notices.append(
@@ -763,6 +787,13 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                 int(round(ctx_info.get("ceiling_tokens", 350000) / 1000.0)),
             )
         )
+
+    next_mv = resolve_agy_next_move(here=cid, env=env)
+    if next_mv.kind != "none" and next_mv.segment:
+        details = agy_banner.detail_lines(next_mv)
+        callout += "\n\n**%s**" % next_mv.segment
+        if details:
+            callout += "\n\n```\n%s\n```" % "\n".join(details)
 
     _save_meter_notifications(cid, band_name, mark_name, env=env)
     sys_text = " ".join(notices)
@@ -1012,10 +1043,29 @@ def _handle_post_tool_use(payload, env=None):
     return {}
 
 
-def _handle_post_invocation(payload):
-    cwd = payload.get("cwd") or os.getcwd()
-    _ = cwd
+def _handle_post_invocation(payload, env=None):
+    env = os.environ if env is None else env
+    contract = _hook_contract("agy", payload, env=env)
+    cid = contract.session_id
+    if cid and cid != "local" and valid_conversation_id(cid):
+        patch_meter(
+            cid,
+            {"agent_state": "idle", "tool_confirmation_pending": False},
+            env=env,
+            create=True,
+        )
     return {}
+
+
+def _stop_idle(cid, env):
+    if cid and cid != "local" and valid_conversation_id(cid):
+        patch_meter(
+            cid,
+            {"agent_state": "idle", "tool_confirmation_pending": False},
+            env=env,
+            create=False,
+        )
+    return {"decision": "stop"}
 
 
 def _handle_stop(payload, env=None):
@@ -1031,9 +1081,10 @@ def _handle_stop(payload, env=None):
         pref_cwd = cwd or os.getcwd()
     except OSError:
         pref_cwd = "."
-    cid = payload.get("conversationId")
+    contract = _hook_contract("agy", payload, env=env)
+    cid = contract.session_id
     tpath = payload.get("transcriptPath")
-    if not cid or not valid_conversation_id(cid):
+    if not cid or cid == "local" or not valid_conversation_id(cid):
         return {"decision": "stop"}
     agy_pid = extract_agy_pid(payload)
     launch_id = extract_launch_id(env)
@@ -1061,20 +1112,20 @@ def _handle_stop(payload, env=None):
         if meta_patch:
             patch_meter(cid, meta_patch, env=env, create=False)
     if payload.get("continuationActive"):
-        return {"decision": "stop"}
+        return _stop_idle(cid, env)
     meter = read_meter(cid, env) or {}
     if _is_swarm_worker(cid, tpath, meter, env):
         # Never auto-hand-over a /swarm worker: its board belongs to the coordinator.
-        return {"decision": "stop"}
+        return _stop_idle(cid, env)
     is_child, _ = _is_child_conversation(cid, payload, meter, env=env)
     if is_child:
-        return {"decision": "stop"}
+        return _stop_idle(cid, env)
     prefs, _ = load_merged_preferences(cwd=pref_cwd, env=env)
     ctx_cfg = prefs.get("context") or {}
     charter = resolve_handover_target(cwd, meter)
     fire, why = evaluate_stop_handover(payload, meter, ctx_cfg, env=env, charter=charter)
     if not fire:
-        return {"decision": "stop"}
+        return _stop_idle(cid, env)
     mode = _session_mode(env, meter)
     won = []
 
@@ -1106,7 +1157,7 @@ def _handle_stop(payload, env=None):
         except OSError:
             pass
     if doc is None or not won:
-        return {"decision": "stop"}
+        return _stop_idle(cid, env)
     reason = build_handover_instruction(cid, doc, ctx_cfg, mode, charter=charter, kind=why, env=env)
     return {"decision": "continue", "reason": reason}
 
@@ -1169,16 +1220,20 @@ def handle_auggie_hook_event(event, payload, env=None):
     if event in ("SessionStart", "UserPromptSubmit", "PreInvocation", "Stop"):
         payload.setdefault("hook_event_name", event)
         line = render_statusline(payload, color=True, host="auggie", env=env)
+        contract = _hook_contract("auggie", payload, env=env)
         sid = str(
-            payload.get("session_id")
-            or payload.get("conversation_id")
-            or payload.get("conversationId")
+            contract.session_id
             or env.get("AUGMENT_SESSION_ID")
             or os.path.basename(cwd.rstrip(os.sep))
             or "default"
         )
-        safe_sid = _SAFE_ID_RE.sub("_", sid)[:96] or "default"
-        cpath = os.path.join(state_dir(env), "statusline", "auggie-%s.json" % safe_sid)
+        safe_sid = (
+            contract.session_id
+            if contract.session_id
+            else (_SAFE_ID_RE.sub("_", sid)[:96] or "default")
+        )
+        cache_name = ("%s.json" % safe_sid) if safe_sid.startswith("auggie-") else ("auggie-%s.json" % safe_sid)
+        cpath = os.path.join(state_dir(env), "statusline", cache_name)
         notice = ""
         if os.path.isfile(cpath):
             try:
@@ -1212,8 +1267,8 @@ def handle_auggie_hook_event(event, payload, env=None):
     return {"continue": True}
 
 
-def handle_hook_event(event, payload, env=None, host="auto"):
-    resolved = host
+def handle_hook_event(event, payload, env=None, host="auto", driver=None):
+    resolved = driver if driver is not None else host
     if resolved == "auto":
         if event == "UserPromptSubmit" or (
             isinstance(payload, dict)
@@ -1222,7 +1277,11 @@ def handle_hook_event(event, payload, env=None, host="auto"):
         ):
             resolved = "auggie"
         else:
-            resolved = "agy"
+            try:
+                inferred = drivers.read_contract(env).driver
+            except drivers.ContractError:
+                inferred = None
+            resolved = inferred if inferred in ("agy", "auggie") else "agy"
 
     if resolved == "auggie":
         return handle_auggie_hook_event(event, payload, env=env)
@@ -1234,7 +1293,7 @@ def handle_hook_event(event, payload, env=None, host="auto"):
     if event == "PostToolUse":
         return _handle_post_tool_use(payload, env=env)
     if event == "PostInvocation":
-        return _handle_post_invocation(payload)
+        return _handle_post_invocation(payload, env=env)
     if event == "Stop":
         return _handle_stop(payload, env=env)
     _ = check_files
@@ -1244,11 +1303,14 @@ def handle_hook_event(event, payload, env=None, host="auto"):
 def cmd_hook(args, out, err):
     _ = err
     env = getattr(args, "_env", None)
-    host = getattr(args, "host", "auto") or "auto"
+    host = getattr(args, "driver", None) or getattr(args, "host", "auto") or "auto"
     raw = sys.stdin.read()
     try:
         payload = json.loads(raw) if raw.strip() else {}
-    except ValueError:
+        drivers._check_doc_depth(payload)
+    except (ValueError, RecursionError):
+        payload = {}
+    if not isinstance(payload, dict):
         payload = {}
     resp = handle_hook_event(args.event, payload, env=env, host=host)
     out.write(json.dumps(resp) + "\n")

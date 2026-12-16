@@ -272,7 +272,8 @@ class HostDetectionAndSetupTest(SuitePlaneBase):
         self.assertEqual(rc, 0, out + err)
         res = json.loads(out)
         self.assertTrue(res["ok"])
-        self.assertTrue(os.path.isfile(os.path.join(self.work, ".augment", "rules", "agentik.md")))
+        self.assertFalse(os.path.exists(os.path.join(self.work, ".augment")))
+        self.assertTrue(os.path.isfile(os.path.join(self.home, ".augment", "settings.json")))
         self.assertTrue(os.path.isfile(os.path.join(self.bindir, "agentik-harness")))
 
     def test_setup_update_and_remove_host_claude_preserves_marketplace_flow(self):

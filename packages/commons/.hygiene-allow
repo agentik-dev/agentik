@@ -142,3 +142,9 @@ tests/test_settle.py: sibling,email
 # row s2-prep-settle-ancestry R9: the replay's fixtures name a ledger and its folder, and commit as
 # made-up authors at the reserved .invalid domain, which the email group reads
 tests/test_ancestry.py: sibling,email
+
+# row s2-cli-work-repo-search (I1): Draft 155 checks DECISIONS.md/decisions/ presence and R2
+# preserves backlog-schema parity (agentik.decisions.backlog/1), which the sibling group reads
+lib/agentik_core/repo_cli.py: sibling
+lib/agentik_core/work_cli.py: sibling
+tests/test_i1_work_repo_search.py: sibling

@@ -1,0 +1,1298 @@
+"""agentik_core.work_cli: `agentik work` (R1), `agentik findings` (R2), and `agentik state export` (R3).
+
+Opens `state_db` with 1500 ms busy timeout (0 hook opens), refuses dirty historical paths
+(exit 2) before `import_hq`, emits 22-key `agentik.rows/1` JSON joined live with worktree
+dirty counts and latest `gate_jobs` status, enforces finding severity rules (S1/S2 reproducer,
+control-char refusal exit 2, 20% S3 milestone cap with floor 1 when planned > 0), and writes
+deterministic `state/snapshot-open.json` (`agentik.snapshot/1`) with 90-day closure tombstones.
+
+Python 3.9 floor; standard library + agentik_core + agentik_term.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import re
+import shlex
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from agentik_term import term
+
+from . import repo_config, search_cli, state_db
+
+__all__ = [
+    "ROWS_SCHEMA",
+    "ROWS_22_KEYS",
+    "BACKLOG_SCHEMA",
+    "SNAPSHOT_SCHEMA",
+    "TOMBSTONE_DAYS",
+    "s3_milestone_cap",
+    "run_work",
+    "run_findings",
+    "run_state",
+    "cmd_work",
+    "cmd_findings",
+    "cmd_state",
+]
+
+ROWS_SCHEMA = "agentik.rows/1"
+WORK_IMPORT_SCHEMA = "agentik.work.import/1"
+WORK_CLOSE_SCHEMA = "agentik.work.close/1"
+BACKLOG_SCHEMA = "agentik.decisions.backlog/1"
+FINDINGS_LEVEL_SCHEMA = "agentik.findings.level/1"
+SNAPSHOT_SCHEMA = state_db.SNAPSHOT_SCHEMA
+
+TOMBSTONE_DAYS = 90
+DAY = state_db.DAY
+GIT_TIMEOUT = 10
+
+ROWS_22_KEYS = (
+    "row",
+    "repo",
+    "level",
+    "from",
+    "depends_on",
+    "waits",
+    "state",
+    "stale",
+    "branch",
+    "worktree",
+    "tip",
+    "dirty",
+    "past",
+    "record",
+    "head",
+    "gate",
+    "ruling",
+    "owed",
+    "next",
+    "cut",
+    "asks",
+    "statements",
+)
+
+# C0/C1 controls, DEL, U+2028/U+2029, zero-width/bidi controls, and UTF-16 surrogates
+_CONTROL_BAD = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u180e\u200b-\u200f\u2028-\u202e"
+    r"\u2060-\u2064\u2066-\u206f\ud800-\udfff\ufeff]"
+)
+_SURROGATE_BAD = re.compile(r"[\ud800-\udfff]")
+_FROM_NICE_RE = re.compile(r"^(\S+)\s+n[0-9]+\b")
+_EMPTY_REPRO = frozenset({"", "none", "n/a", "na", "-", "tbd"})
+_LEVEL_ORDER = {"S1": 1, "S2": 2, "S3": 3, "S4": 4}
+_VALID_LEVELS = ("S1", "S2", "S3", "S4")
+_VALID_CLOSE_STATUSES = ("closed", "withdrawn", "dropped", "landed", "pushed")
+
+
+def _make_term(out=None, err=None, env=None, flags: Optional[Dict[str, Any]] = None,
+               json_mode: bool = False) -> term.Term:
+    env_map = os.environ if env is None else env
+    fl = flags if isinstance(flags, dict) else {}
+    return term.Term(
+        no_color=bool(fl.get("no_color", False)),
+        quiet=bool(json_mode or fl.get("json_mode", False)),
+        env=env_map,
+        out=sys.stdout if out is None else out,
+        err=sys.stderr if err is None else err,
+        plain=bool(fl.get("plain", False)),
+        force_color=bool(fl.get("force_color", False)),
+        ascii_mode=bool(fl.get("ascii_mode", False)),
+        accessible=bool(fl.get("accessible", False)),
+        accessible_env="AGENTIK_ACCESSIBLE",
+    )
+
+
+def _default_db_path(env: Optional[Dict[str, str]] = None) -> str:
+    env_map = os.environ if env is None else env
+    if env_map.get("AGENTIK_STATE_DB"):
+        return os.path.expanduser(env_map["AGENTIK_STATE_DB"])
+    state_home = env_map.get("XDG_STATE_HOME")
+    if not state_home:
+        home = env_map.get("HOME") or os.path.expanduser("~")
+        state_home = os.path.join(home, ".local", "state")
+    return os.path.join(state_home, "agentik", "state.db")
+
+
+def _emit_error(t: term.Term, schema: str, label: str, code: str, message: str,
+                *, fix: str = "", json_mode: bool = False, exit_code: int = 2,
+                extra: Optional[Dict[str, Any]] = None) -> int:
+    if json_mode:
+        err_obj: Dict[str, Any] = {"code": code, "message": message, "remedy": fix or None}
+        if extra:
+            err_obj.update(extra)
+        t.json({"schema": schema, "ok": False, "error": err_obj})
+        return exit_code
+    t.refusal_card(
+        label=label,
+        state="refused" if exit_code == 2 else "failed",
+        why=message,
+        fix=fix,
+        next_command=bool(fix),
+        err=True,
+    )
+    return exit_code
+
+
+def _git_run(repo_dir: str, args: Sequence[str], env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
+    cmd = ["git", "--no-optional-locks", "-C", repo_dir] + list(args)
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=dict(os.environ if env is None else env),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            timeout=GIT_TIMEOUT,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 127, "", str(exc)
+
+
+def _dirty_historical_paths(root: str, env: Optional[Dict[str, str]] = None) -> List[str]:
+    """Return any staged, unstaged, or untracked paths under history/ or NICE_TO_HAVE.md."""
+    real_root = repo_config.disk_case(os.path.realpath(root))
+    rc, top_out, _ = _git_run(real_root, ["rev-parse", "--show-toplevel"], env=env)
+    if rc != 0 or not top_out.strip():
+        return []
+    top = repo_config.disk_case(os.path.realpath(top_out.strip()))
+    rel_prefix = os.path.relpath(real_root, top).replace(os.sep, "/")
+    if rel_prefix == ".":
+        targets = ["history", "NICE_TO_HAVE.md"]
+    else:
+        targets = [rel_prefix + "/history", rel_prefix + "/NICE_TO_HAVE.md"]
+    rc2, out, _ = _git_run(
+        top,
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--"] + targets,
+        env=env,
+    )
+    if rc2 != 0:
+        return ["<git status failed>"]
+    dirty: List[str] = []
+    for entry in out.split("\0"):
+        if len(entry) > 3:
+            dirty.append(entry[3:])
+    return sorted(set(dirty))
+
+
+def _discover_worktrees(repo_dirs: Sequence[str], env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+    """List live git worktrees across `repo_dirs` with their branch, HEAD sha, and dirty count."""
+    seen_paths = set()
+    trees: List[Dict[str, Any]] = []
+    for rdir in repo_dirs:
+        if not rdir or not os.path.isdir(rdir):
+            continue
+        rc, out, _ = _git_run(rdir, ["worktree", "list", "--porcelain"], env=env)
+        if rc != 0:
+            continue
+        cur: Dict[str, Any] = {}
+        blocks: List[Dict[str, Any]] = []
+        for ln in out.splitlines() + [""]:
+            if not ln.strip():
+                if cur.get("path"):
+                    blocks.append(cur)
+                cur = {}
+                continue
+            if ln.startswith("worktree "):
+                cur["path"] = repo_config.disk_case(os.path.realpath(ln[len("worktree "):].strip()))
+            elif ln.startswith("HEAD "):
+                cur["head"] = ln[len("HEAD "):].strip()
+            elif ln.startswith("branch "):
+                ref = ln[len("branch "):].strip()
+                cur["branch"] = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+        for b in blocks:
+            wpath = b["path"]
+            if wpath in seen_paths or not os.path.isdir(wpath):
+                continue
+            seen_paths.add(wpath)
+            rc_s, st_out, _ = _git_run(
+                wpath,
+                ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
+                env=env,
+            )
+            dirty = len([e for e in st_out.split("\0") if e]) if rc_s == 0 else None
+            b["dirty"] = dirty
+            b["basename"] = os.path.basename(wpath)
+            trees.append(b)
+    return trees
+
+
+def _match_worktree(item: Dict[str, Any], worktrees: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    branch = (item.get("branch") or "").strip("`").strip()
+    key = item["key"]
+    for wt in worktrees:
+        if branch and wt.get("branch") == branch:
+            return wt
+    for wt in worktrees:
+        if wt.get("branch") == key or wt.get("basename") == key:
+            return wt
+    return None
+
+
+def _commits_past(wt_path: str, base: Optional[str], env: Optional[Dict[str, str]] = None) -> Optional[int]:
+    if not base:
+        return None
+    clean_base = base.strip("`").strip()
+    if not clean_base or " " in clean_base or clean_base.startswith("-"):
+        return None
+    rc, out, _ = _git_run(wt_path, ["rev-list", "--count", "%s..HEAD" % clean_base], env=env)
+    if rc != 0:
+        return None
+    try:
+        return int(out.strip())
+    except ValueError:
+        return None
+
+
+def _candidate_repo_dirs(conn: sqlite3.Connection, explicit_dirs: Optional[Sequence[str]],
+                         work_cwd: str) -> List[str]:
+    candidates: List[str] = []
+    seen = set()
+    raw_list: List[str] = list(explicit_dirs or []) + [work_cwd]
+    for sql in (
+        "SELECT DISTINCT repo_path FROM gate_jobs WHERE repo_path IS NOT NULL",
+        "SELECT DISTINCT checkout_path FROM checkout_leases WHERE checkout_path IS NOT NULL",
+        "SELECT DISTINCT source_root FROM import_runs WHERE source_root IS NOT NULL",
+    ):
+        for (p,) in conn.execute(sql).fetchall():
+            if isinstance(p, str) and p:
+                raw_list.append(p)
+    for p in raw_list:
+        if not p:
+            continue
+        if p not in seen:
+            seen.add(p)
+            candidates.append(p)
+        parent = os.path.dirname(os.path.abspath(p))
+        if os.path.basename(os.path.dirname(parent)) == "worktrees":
+            repo_top = os.path.dirname(os.path.dirname(os.path.dirname(parent)))
+            if repo_top and repo_top not in seen:
+                seen.add(repo_top)
+                candidates.append(repo_top)
+    return candidates
+
+
+def _latest_gate_job(conn: sqlite3.Connection, key: str, wt_path: Optional[str]) -> Optional[Dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT rowid, job_id, repo_path, head_sha, label, state, exit_code, started_at, ended_at, log_path "
+        "FROM gate_jobs "
+        "ORDER BY max(coalesce(started_at, ''), coalesce(ended_at, '')) DESC, rowid DESC"
+    ).fetchall()
+    for r in rows:
+        _rid, job_id, rpath, head_sha, label, state, exit_code, started_at, ended_at, log_path = r
+        matched = (label == key)
+        if not matched and wt_path and rpath:
+            matched = (rpath == wt_path) or (
+                repo_config.disk_case(os.path.realpath(rpath)) == wt_path
+            )
+        if matched:
+            return {
+                "id": job_id,
+                "repo": rpath,
+                "head": head_sha,
+                "label": label,
+                "state": state,
+                "exit": exit_code,
+                "started_at": started_at,
+                "ended_at": ended_at,
+                "log": log_path,
+            }
+    return None
+
+
+def _row_to_22_keys(conn: sqlite3.Connection, item: Dict[str, Any],
+                    worktrees: Sequence[Dict[str, Any]],
+                    env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Project one `work_items` record joined with live worktree + latest `gate_jobs` to 22-key `agentik.rows/1`."""
+    wt = _match_worktree(item, worktrees)
+    wt_path = wt["path"] if wt else None
+    tip = wt.get("head") if wt else None
+    dirty = wt.get("dirty") if wt else None
+    past = _commits_past(wt_path, item.get("base"), env=env) if wt_path else None
+    gate = _latest_gate_job(conn, item["key"], wt_path)
+
+    raw_owed = item.get("owed")
+    owed_boxes: List[Any] = []
+    if isinstance(raw_owed, str) and raw_owed:
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(raw_owed)
+            if isinstance(parsed, list):
+                owed_boxes = parsed
+    elif isinstance(raw_owed, list):
+        owed_boxes = raw_owed
+
+    open_owed = [
+        str(box.get("text") or "")
+        for box in owed_boxes
+        if isinstance(box, dict) and not box.get("done")
+    ]
+    owed_count = len(open_owed)
+
+    status = item["status"]
+    head_sha = (gate["head"] if gate and gate.get("head") else tip)
+    next_text = ""
+    next_cmd = None
+    if status != "open":
+        next_text = status
+    elif gate and gate.get("exit") not in (None, 0):
+        next_text = "fix gate %s exit %s" % (gate["id"], gate["exit"])
+    elif open_owed:
+        next_text = open_owed[0]
+
+    clean_branch = (item.get("branch") or "").strip("`").strip() or None
+
+    row_obj = {
+        "row": item["key"],
+        "repo": item["records_repo"],
+        "level": item.get("level") or item.get("level_raw") or "",
+        "from": item.get("origin") or "",
+        "depends_on": [],
+        "waits": [],
+        "state": status,
+        "stale": [],
+        "branch": clean_branch or (wt.get("branch") if wt else None),
+        "worktree": wt_path,
+        "tip": tip,
+        "dirty": dirty,
+        "past": past,
+        "record": item.get("source_path"),
+        "head": head_sha,
+        "gate": gate,
+        "ruling": item.get("ruling"),
+        "owed": owed_count,
+        "next": {"text": next_text, "command": next_cmd},
+        "cut": None,
+        "asks": [],
+        "statements": [],
+    }
+    return row_obj
+
+
+def _query_work_items(conn: sqlite3.Connection, *, status: Optional[str] = None,
+                      all_items: bool = False, records_repo: Optional[str] = None,
+                      key: Optional[str] = None) -> List[Dict[str, Any]]:
+    clauses: List[str] = []
+    params: List[Any] = []
+    if key is not None:
+        clauses.append("key = ?")
+        params.append(key)
+    elif status is not None:
+        clauses.append("status = ?")
+        params.append(status)
+    elif not all_items:
+        clauses.append("status = 'open'")
+    if records_repo is not None:
+        clauses.append("records_repo = ?")
+        params.append(records_repo)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    cur = conn.execute("SELECT * FROM work_items" + where + " ORDER BY id", tuple(params))
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def _open_store(db_path: str, *, readonly: bool = False, create_parent: bool = False) -> sqlite3.Connection:
+    if create_parent and not readonly:
+        parent = os.path.dirname(os.path.abspath(db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+    return state_db.open(db_path, readonly=readonly)
+
+
+def _has_surrogate(argv: Sequence[str]) -> bool:
+    return any(isinstance(a, str) and bool(_SURROGATE_BAD.search(a)) for a in argv)
+
+
+def _is_admitted_finding_origin(origin: Optional[str]) -> bool:
+    if not origin:
+        return False
+    clean = origin.replace("`", "").strip()
+    if "nice_to_have" in clean.casefold():
+        return True
+    return bool(_FROM_NICE_RE.match(clean))
+
+
+def s3_milestone_cap(planned: int) -> int:
+    """20% S3 milestone cap, with floor 1 when planned > 0 and 0 when planned <= 0."""
+    if planned <= 0:
+        return 0
+    return max(1, planned // 5)
+
+
+def _parse_local(parser: argparse.ArgumentParser, argv: Sequence[str]):
+    cap_out, cap_err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(cap_out), contextlib.redirect_stderr(cap_err):
+            ns = parser.parse_args(list(argv))
+            return ns, None
+    except SystemExit:
+        msg = cap_err.getvalue().strip().splitlines()
+        return None, (msg[-1] if msg else "invalid usage")
+
+
+def _build_work_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="agentik work", add_help=False)
+    p.add_argument("--json", action="store_true", default=False)
+    subs = p.add_subparsers(dest="subcommand")
+
+    p_imp = subs.add_parser("import-rows", add_help=False)
+    p_imp.add_argument("root", nargs="?", default=None)
+    p_imp.add_argument("--db", default=None)
+    p_imp.add_argument("--records-repo", default=None)
+    p_imp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    for sub_name in ("list", "status"):
+        p_ls = subs.add_parser(sub_name, add_help=False)
+        p_ls.add_argument("--all", action="store_true", default=False)
+        p_ls.add_argument("--status", default=None)
+        p_ls.add_argument("--repo", default=None)
+        p_ls.add_argument("--repo-dir", action="append", dest="repo_dirs", default=None)
+        p_ls.add_argument("--db", default=None)
+        p_ls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_show = subs.add_parser("show", add_help=False)
+    p_show.add_argument("key")
+    p_show.add_argument("--repo", default=None)
+    p_show.add_argument("--repo-dir", action="append", dest="repo_dirs", default=None)
+    p_show.add_argument("--db", default=None)
+    p_show.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_close = subs.add_parser("close", add_help=False)
+    p_close.add_argument("key")
+    p_close.add_argument("--status", default="closed")
+    p_close.add_argument("--repo", default=None)
+    p_close.add_argument("--db", default=None)
+    p_close.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    return p
+
+
+def _render_work_rows(t: term.Term, header: str, rows: Sequence[Dict[str, Any]]) -> None:
+    if not rows:
+        t.empty_section(header, start_cmd="agentik work import-rows", count_note="0 work items")
+        return
+    display_rows = []
+    for r in rows:
+        parts = [r["level"] or "-", r["repo"], r["state"]]
+        if r["dirty"] is not None:
+            parts.append("dirty:%d" % r["dirty"])
+        if r["gate"]:
+            g = r["gate"]
+            parts.append("gate:%s(%s)" % (g["id"], g["state"] if g["exit"] is None else "exit %d" % g["exit"]))
+        status_tok = "ok"
+        if r["gate"] and r["gate"].get("exit") not in (None, 0):
+            status_tok = "fail"
+        elif r["state"] == "unknown":
+            status_tok = "unknown"
+        display_rows.append((status_tok, r["row"], "  ".join(parts)))
+    t.reading(header=header, grade="healthy", rows=display_rows, passed=len(rows))
+
+
+def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
+             now: Optional[float] = None, cwd: Optional[str] = None,
+             global_flags: Optional[Dict[str, Any]] = None) -> int:
+    """Execute `agentik work (import-rows|list|status|show|close)`."""
+    env_map = os.environ if env is None else env
+    now_ts = time.time() if now is None else now
+    work_cwd = os.getcwd() if cwd is None else cwd
+    if _has_surrogate(argv):
+        json_mode = ("--json" in argv) or bool((global_flags or {}).get("json_mode", False))
+        t = _make_term(out=out, err=err, env=env_map, flags=global_flags, json_mode=json_mode)
+        return _emit_error(
+            t, ROWS_SCHEMA, "work", "invalid_encoding",
+            "arguments contain invalid UTF-8 bytes",
+            json_mode=json_mode, exit_code=2,
+        )
+    parser = _build_work_parser()
+    ns, err_msg = _parse_local(parser, argv)
+    json_mode = bool(getattr(ns, "json", False)) or bool((global_flags or {}).get("json_mode", False))
+    t = _make_term(out=out, err=err, env=env_map, flags=global_flags, json_mode=json_mode)
+
+    if err_msg or ns is None or not ns.subcommand:
+        return _emit_error(
+            t, ROWS_SCHEMA, "work", "usage",
+            err_msg or "expected subcommand: import-rows, list, status, show, or close",
+            fix="agentik work --help", json_mode=json_mode, exit_code=2,
+        )
+
+    db_path = ns.db or _default_db_path(env_map)
+
+    if ns.subcommand == "import-rows":
+        root = ns.root or work_cwd
+        if not os.path.isdir(root):
+            return _emit_error(
+                t, WORK_IMPORT_SCHEMA, "work import-rows", "not_a_directory",
+                "%s is not a directory" % root, json_mode=json_mode, exit_code=2,
+            )
+        dirty_hist = _dirty_historical_paths(root, env=env_map)
+        if dirty_hist:
+            shown = ", ".join(dirty_hist[:5])
+            if len(dirty_hist) > 5:
+                shown += " (+%d more)" % (len(dirty_hist) - 5)
+            return _emit_error(
+                t, WORK_IMPORT_SCHEMA, "work import-rows", "dirty_history",
+                "refused: dirty staged, unstaged, or untracked historical paths: %s" % shown,
+                fix="git -C %s status -- history NICE_TO_HAVE.md" % shlex.quote(os.path.realpath(root)),
+                json_mode=json_mode,
+                exit_code=2,
+                extra={"paths": dirty_hist},
+            )
+        try:
+            conn = _open_store(db_path, readonly=False, create_parent=True)
+        except state_db.StateError as exc:
+            return _emit_error(
+                t, WORK_IMPORT_SCHEMA, "work import-rows", "store_unavailable", exc.reason,
+                json_mode=json_mode, exit_code=2,
+            )
+        try:
+            counts = state_db.import_hq(conn, root, now_ts, records_repo=ns.records_repo)
+            real_root = repo_config.disk_case(os.path.realpath(root))
+            repo_name = ns.records_repo or os.path.basename(real_root)
+            search_cli.index_store(conn, records_repo=repo_name)
+        finally:
+            conn.close()
+        if json_mode:
+            t.json({"schema": WORK_IMPORT_SCHEMA, "ok": True, "root": real_root, "counts": counts})
+            return 0
+        t.reading(
+            header="work import-rows",
+            grade="healthy",
+            rows=[
+                ("ok", "rows_read", str(counts["rows_read"])),
+                ("ok", "work_items_added", str(counts["work_items_added"])),
+                ("ok", "findings_added", str(counts["findings_added"])),
+                ("ok" if counts["issues"] == 0 else "warn", "issues", str(counts["issues"])),
+            ],
+            passed=counts["rows_read"],
+        )
+        return 0
+
+    if ns.subcommand in ("list", "status", "show"):
+        try:
+            conn = _open_store(db_path, readonly=True)
+        except state_db.StateError as exc:
+            return _emit_error(
+                t, ROWS_SCHEMA, "work " + ns.subcommand, "store_unavailable", exc.reason,
+                fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
+            )
+        try:
+            repo_dirs = _candidate_repo_dirs(conn, ns.repo_dirs, work_cwd)
+            worktrees = _discover_worktrees(repo_dirs, env=env_map)
+
+            if ns.subcommand == "show":
+                items = _query_work_items(conn, key=ns.key, records_repo=ns.repo)
+                if not items:
+                    return _emit_error(
+                        t, ROWS_SCHEMA, "work show", "not_found",
+                        "work item %r not found" % ns.key,
+                        fix="agentik work list --all", json_mode=json_mode, exit_code=2,
+                    )
+                if len(items) > 1 and not ns.repo:
+                    repos_found = ", ".join(sorted(i["records_repo"] for i in items))
+                    return _emit_error(
+                        t, ROWS_SCHEMA, "work show", "ambiguous_key",
+                        "work item %r exists in multiple repos (%s); pass --repo" % (ns.key, repos_found),
+                        fix="agentik work show %s --repo <repo>" % ns.key,
+                        json_mode=json_mode, exit_code=2,
+                    )
+                row_22 = _row_to_22_keys(conn, items[0], worktrees, env=env_map)
+                if json_mode:
+                    t.json({
+                        "schema": ROWS_SCHEMA,
+                        "ok": True,
+                        "row": row_22,
+                        "rows": [row_22],
+                        "skipped": [],
+                        "trains": [],
+                        "asks": [],
+                    })
+                    return 0
+                _render_work_rows(t, "work show: %s" % ns.key, [row_22])
+                return 0
+
+            items = _query_work_items(
+                conn,
+                status=ns.status,
+                all_items=bool(ns.all),
+                records_repo=ns.repo,
+            )
+            projected = [_row_to_22_keys(conn, it, worktrees, env=env_map) for it in items]
+            if json_mode:
+                payload: Dict[str, Any] = {
+                    "schema": ROWS_SCHEMA,
+                    "ok": True,
+                    "rows": projected,
+                    "skipped": [],
+                    "trains": [],
+                    "asks": [],
+                }
+                if ns.subcommand == "status":
+                    payload["summary"] = {
+                        "total": len(projected),
+                        "dirty": sum(1 for r in projected if r["dirty"] and r["dirty"] > 0),
+                        "with_gate": sum(1 for r in projected if r["gate"] is not None),
+                    }
+                t.json(payload)
+                return 0
+            _render_work_rows(t, "work " + ns.subcommand, projected)
+            return 0
+        finally:
+            conn.close()
+
+    if ns.subcommand == "close":
+        if ns.status not in _VALID_CLOSE_STATUSES:
+            return _emit_error(
+                t, WORK_CLOSE_SCHEMA, "work close", "invalid_status",
+                "status %r must be one of: %s" % (ns.status, ", ".join(_VALID_CLOSE_STATUSES)),
+                json_mode=json_mode, exit_code=2,
+            )
+        try:
+            conn = _open_store(db_path, readonly=False)
+        except state_db.StateError as exc:
+            return _emit_error(
+                t, WORK_CLOSE_SCHEMA, "work close", "store_unavailable", exc.reason,
+                json_mode=json_mode, exit_code=2,
+            )
+        try:
+            items = _query_work_items(conn, key=ns.key, records_repo=ns.repo)
+            if not items:
+                return _emit_error(
+                    t, WORK_CLOSE_SCHEMA, "work close", "not_found",
+                    "work item %r not found" % ns.key,
+                    fix="agentik work list --all", json_mode=json_mode, exit_code=2,
+                )
+            if len(items) > 1 and not ns.repo:
+                repos_found = ", ".join(sorted(i["records_repo"] for i in items))
+                return _emit_error(
+                    t, WORK_CLOSE_SCHEMA, "work close", "ambiguous_key",
+                    "work item %r exists in multiple repos (%s); pass --repo" % (ns.key, repos_found),
+                    fix="agentik work close %s --repo <repo>" % ns.key,
+                    json_mode=json_mode, exit_code=2,
+                )
+            target = items[0]
+            closed_at = state_db.iso(now_ts)
+            done_date = target.get("done_date") or closed_at[:10]
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE work_items SET status = ?, closed_at = ?, done_date = ? WHERE id = ?",
+                    (ns.status, closed_at, done_date, target["id"]),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            if json_mode:
+                t.json({
+                    "schema": WORK_CLOSE_SCHEMA,
+                    "ok": True,
+                    "key": target["key"],
+                    "records_repo": target["records_repo"],
+                    "status": ns.status,
+                    "closed_at": closed_at,
+                })
+                return 0
+            t.reading(
+                header="work close",
+                grade="healthy",
+                rows=[("ok", target["key"], "%s at %s" % (ns.status, closed_at))],
+                passed=1,
+            )
+            return 0
+        finally:
+            conn.close()
+
+    return _emit_error(
+        t, ROWS_SCHEMA, "work", "usage", "unknown subcommand %r" % ns.subcommand,
+        fix="agentik work --help", json_mode=json_mode, exit_code=2,
+    )
+
+
+def _build_findings_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="agentik findings", add_help=False)
+    p.add_argument("--json", action="store_true", default=False)
+    subs = p.add_subparsers(dest="subcommand")
+
+    p_list = subs.add_parser("list", add_help=False)
+    p_list.add_argument("--repo", default=None)
+    p_list.add_argument("--level", default=None)
+    p_list.add_argument("--status", default=None)
+    p_list.add_argument("--all", action="store_true", default=False)
+    p_list.add_argument("--db", default=None)
+    p_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_level = subs.add_parser("level", add_help=False)
+    p_level.add_argument("finding_id")
+    p_level.add_argument("level")
+    p_level.add_argument("--reason", required=True)
+    p_level.add_argument("--reproducer", default=None)
+    p_level.add_argument("--planned", type=int, default=None)
+    p_level.add_argument("--repo", default=None)
+    p_level.add_argument("--db", default=None)
+    p_level.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    return p
+
+
+def _backlog_item(rank: int, row: Dict[str, Any]) -> Dict[str, Any]:
+    lvl = row.get("level")
+    return {
+        "id": row["ext_id"],
+        "rank": rank,
+        "line": int(row["source_line"]) if row.get("source_line") is not None else 0,
+        "title": row["finding"],
+        "level": lvl,
+        "placed_as": lvl or "S4",
+        "level_from": "cell" if lvl else None,
+        "after_step": None,
+        "span": None,
+        "area": row.get("area"),
+        "section": row.get("section"),
+        "evidence": row.get("evidence"),
+        "origin": row.get("origin"),
+        "status": row["status"],
+        "parked_at": row["parked_at"],
+        "expires_at": row.get("expires_at"),
+    }
+
+
+def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
+                 now: Optional[float] = None, cwd: Optional[str] = None,
+                 global_flags: Optional[Dict[str, Any]] = None) -> int:
+    """Execute `agentik findings (list|level)`."""
+    del cwd
+    env_map = os.environ if env is None else env
+    now_ts = time.time() if now is None else now
+    if _has_surrogate(argv):
+        json_mode = ("--json" in argv) or bool((global_flags or {}).get("json_mode", False))
+        t = _make_term(out=out, err=err, env=env_map, flags=global_flags, json_mode=json_mode)
+        return _emit_error(
+            t, BACKLOG_SCHEMA, "findings", "invalid_encoding",
+            "arguments contain invalid UTF-8 bytes",
+            json_mode=json_mode, exit_code=2,
+        )
+    parser = _build_findings_parser()
+    ns, err_msg = _parse_local(parser, argv)
+    json_mode = bool(getattr(ns, "json", False)) or bool((global_flags or {}).get("json_mode", False))
+    t = _make_term(out=out, err=err, env=env_map, flags=global_flags, json_mode=json_mode)
+
+    if err_msg or ns is None or not ns.subcommand:
+        return _emit_error(
+            t, BACKLOG_SCHEMA, "findings", "usage",
+            err_msg or "expected subcommand: list or level",
+            fix="agentik findings --help", json_mode=json_mode, exit_code=2,
+        )
+
+    db_path = ns.db or _default_db_path(env_map)
+
+    if ns.subcommand == "list":
+        if ns.level is not None and ns.level not in _VALID_LEVELS:
+            return _emit_error(
+                t, BACKLOG_SCHEMA, "findings list", "invalid_level",
+                "--level must be one of S1, S2, S3, S4",
+                json_mode=json_mode, exit_code=2,
+            )
+        try:
+            conn = _open_store(db_path, readonly=True)
+        except state_db.StateError as exc:
+            return _emit_error(
+                t, BACKLOG_SCHEMA, "findings list", "store_unavailable", exc.reason,
+                fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
+            )
+        try:
+            clauses: List[str] = []
+            params: List[Any] = []
+            if ns.repo:
+                clauses.append("records_repo = ?")
+                params.append(ns.repo)
+            if ns.level:
+                clauses.append("level = ?")
+                params.append(ns.level)
+            if ns.status:
+                clauses.append("status = ?")
+                params.append(ns.status)
+            elif not ns.all:
+                clauses.append("status IN ('parked', 'open')")
+            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            cur = conn.execute("SELECT * FROM findings" + where + " ORDER BY id", tuple(params))
+            cols = [d[0] for d in cur.description]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+            rows.sort(key=lambda r: (_LEVEL_ORDER.get(r.get("level") or "", 5), r["id"]))
+
+            by_repo: Dict[str, List[Dict[str, Any]]] = {}
+            for r in rows:
+                by_repo.setdefault(r["records_repo"], []).append(r)
+
+            closed_lines: Dict[str, List[int]] = {}
+            for crepo, cline in conn.execute(
+                "SELECT records_repo, coalesce(source_line, id) FROM findings "
+                "WHERE status IN ('closed', 'expired', 'promoted') ORDER BY id"
+            ).fetchall():
+                closed_lines.setdefault(crepo, []).append(int(cline))
+
+            repos_out: List[Dict[str, Any]] = []
+            for repo_name in sorted(by_repo):
+                items = [_backlog_item(idx + 1, row) for idx, row in enumerate(by_repo[repo_name])]
+                repos_out.append({
+                    "repo": repo_name,
+                    "nice": "NICE_TO_HAVE.md",
+                    "handoff": None,
+                    "order": None,
+                    "steps": [],
+                    "items": items,
+                    "closed": list(closed_lines.get(repo_name, ())),
+                })
+
+            if json_mode:
+                t.json({
+                    "schema": BACKLOG_SCHEMA,
+                    "ok": True,
+                    "repos": repos_out,
+                    "skipped": [],
+                })
+                return 0
+
+            if not rows:
+                t.empty_section("findings", start_cmd="agentik work import-rows", count_note="0 findings")
+                return 0
+
+            disp = [
+                ("ok", "%s (%s)" % (r["ext_id"], r.get("level") or "S4?"), "%s  %s" % (r["records_repo"], r["finding"]))
+                for r in rows
+            ]
+            t.reading(header="findings", grade="healthy", rows=disp, passed=len(rows))
+            return 0
+        finally:
+            conn.close()
+
+    if ns.subcommand == "level":
+        fid = ns.finding_id
+        new_level = ns.level
+        reason = ns.reason
+        reproducer = ns.reproducer
+
+        if new_level not in _VALID_LEVELS:
+            return _emit_error(
+                t, FINDINGS_LEVEL_SCHEMA, "findings level", "invalid_level",
+                "level %r must be one of S1, S2, S3, S4" % new_level,
+                json_mode=json_mode, exit_code=2,
+            )
+        if not reason or not reason.strip():
+            return _emit_error(
+                t, FINDINGS_LEVEL_SCHEMA, "findings level", "missing_reason",
+                "--reason must be non-empty text",
+                json_mode=json_mode, exit_code=2,
+            )
+        for field_name, val in (("id", fid), ("reason", reason), ("reproducer", reproducer)):
+            if val is not None and _CONTROL_BAD.search(val):
+                return _emit_error(
+                    t, FINDINGS_LEVEL_SCHEMA, "findings level", "control_character",
+                    "%s contains a forbidden control or formatting character" % field_name,
+                    json_mode=json_mode, exit_code=2,
+                )
+        if new_level in ("S1", "S2"):
+            clean_repro = (reproducer or "").strip()
+            if clean_repro.casefold() in _EMPTY_REPRO:
+                return _emit_error(
+                    t, FINDINGS_LEVEL_SCHEMA, "findings level", "reproducer_required",
+                    "%s severity requires non-empty --reproducer text" % new_level,
+                    fix="agentik findings level %s %s --reason %s --reproducer '<steps>'" % (
+                        shlex.quote(fid), new_level, shlex.quote(reason.strip())
+                    ),
+                    json_mode=json_mode,
+                    exit_code=2,
+                )
+        if ns.planned is not None and ns.planned < 0:
+            return _emit_error(
+                t, FINDINGS_LEVEL_SCHEMA, "findings level", "invalid_planned",
+                "--planned must be non-negative",
+                json_mode=json_mode, exit_code=2,
+            )
+
+        try:
+            conn = _open_store(db_path, readonly=False)
+        except state_db.StateError as exc:
+            return _emit_error(
+                t, FINDINGS_LEVEL_SCHEMA, "findings level", "store_unavailable", exc.reason,
+                json_mode=json_mode, exit_code=2,
+            )
+        try:
+            params: List[Any] = [fid]
+            repo_clause = ""
+            if ns.repo:
+                repo_clause = " AND records_repo = ?"
+                params.append(ns.repo)
+            cur = conn.execute(
+                "SELECT * FROM findings WHERE ext_id = ?" + repo_clause + " ORDER BY id",
+                tuple(params),
+            )
+            cols = [d[0] for d in cur.description]
+            matches = [dict(zip(cols, r)) for r in cur.fetchall()]
+            if not matches and fid.isdigit():
+                cur2 = conn.execute(
+                    "SELECT * FROM findings WHERE id = ?" + repo_clause,
+                    tuple([int(fid)] + ([ns.repo] if ns.repo else [])),
+                )
+                matches = [dict(zip(cols, r)) for r in cur2.fetchall()]
+            if not matches:
+                return _emit_error(
+                    t, FINDINGS_LEVEL_SCHEMA, "findings level", "not_found",
+                    "finding %r not found" % fid,
+                    fix="agentik findings list --all", json_mode=json_mode, exit_code=2,
+                )
+            if len(matches) > 1 and not ns.repo:
+                repos_found = ", ".join(sorted(m["records_repo"] for m in matches))
+                return _emit_error(
+                    t, FINDINGS_LEVEL_SCHEMA, "findings level", "ambiguous_finding",
+                    "finding %r exists in multiple repos (%s); pass --repo" % (fid, repos_found),
+                    fix="agentik findings level %s %s --repo <repo> --reason ..." % (fid, new_level),
+                    json_mode=json_mode, exit_code=2,
+                )
+
+            target = matches[0]
+            repo_name = target["records_repo"]
+            prev_level = target.get("level")
+
+            if new_level == "S3":
+                if ns.planned is not None:
+                    planned = ns.planned
+                else:
+                    open_wis = conn.execute(
+                        "SELECT w.id, w.origin FROM work_items AS w "
+                        "WHERE w.records_repo = ? AND w.status = 'open' "
+                        "AND NOT EXISTS ("
+                        "  SELECT 1 FROM findings AS f WHERE f.work_item_id = w.id"
+                        ")",
+                        (repo_name,),
+                    ).fetchall()
+                    planned = sum(
+                        1 for _wid, orig in open_wis
+                        if not _is_admitted_finding_origin(orig)
+                    )
+                cap = s3_milestone_cap(planned)
+                current_s3 = int(conn.execute(
+                    "SELECT count(*) FROM findings WHERE records_repo = ? AND level = 'S3' "
+                    "AND status IN ('parked', 'open', 'promoted') AND id != ?",
+                    (repo_name, target["id"]),
+                ).fetchone()[0])
+                if current_s3 >= cap:
+                    return _emit_error(
+                        t, FINDINGS_LEVEL_SCHEMA, "findings level", "s3_cap_exceeded",
+                        "S3 milestone cap exceeded (%d/%d active S3 findings for %d planned items)"
+                        % (current_s3, cap, planned),
+                        fix="agentik findings list --level S3 --repo %s" % repo_name,
+                        json_mode=json_mode,
+                        exit_code=2,
+                        extra={"current_s3": current_s3, "cap": cap, "planned": planned},
+                    )
+
+            new_expires = (
+                target.get("expires_at") or state_db.iso(now_ts + state_db.S4_DAYS * DAY)
+                if new_level == "S4"
+                else None
+            )
+            new_evidence = reproducer.strip() if (reproducer and reproducer.strip()) else target.get("evidence")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "UPDATE findings SET level = ?, evidence = ?, expires_at = ? WHERE id = ?",
+                    (new_level, new_evidence, new_expires, target["id"]),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+
+            search_cli.index_store(conn, records_repo=repo_name)
+
+            if json_mode:
+                t.json({
+                    "schema": FINDINGS_LEVEL_SCHEMA,
+                    "ok": True,
+                    "id": target["ext_id"],
+                    "records_repo": repo_name,
+                    "previous_level": prev_level,
+                    "level": new_level,
+                    "reason": reason.strip(),
+                    "reproducer": new_evidence,
+                    "expires_at": new_expires,
+                })
+                return 0
+            t.reading(
+                header="findings level",
+                grade="healthy",
+                rows=[("ok", target["ext_id"], "%s -> %s (%s)" % (prev_level or "none", new_level, reason.strip()))],
+                passed=1,
+            )
+            return 0
+        finally:
+            conn.close()
+
+    return _emit_error(
+        t, BACKLOG_SCHEMA, "findings", "usage", "unknown subcommand %r" % ns.subcommand,
+        fix="agentik findings --help", json_mode=json_mode, exit_code=2,
+    )
+
+
+def _build_state_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="agentik state", add_help=False)
+    p.add_argument("--json", action="store_true", default=False)
+    subs = p.add_subparsers(dest="subcommand")
+
+    p_exp = subs.add_parser("export", add_help=False)
+    p_exp.add_argument("product_repo", nargs="?", default=None)
+    p_exp.add_argument("--db", default=None)
+    p_exp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    return p
+
+
+def _closure_tombstones(conn: sqlite3.Connection, now_ts: float) -> List[Dict[str, Any]]:
+    cutoff_iso = state_db.iso(now_ts - TOMBSTONE_DAYS * DAY)
+    cutoff_date = cutoff_iso[:10]
+    cur = conn.execute(
+        "SELECT id, records_repo, key, status, closed_at, done_date "
+        "FROM work_items WHERE status != 'open' ORDER BY id"
+    )
+    tombstones: List[Dict[str, Any]] = []
+    for wid, repo, key, status, closed_at, done_date in cur.fetchall():
+        stamp = closed_at or done_date
+        if not stamp:
+            continue
+        in_window = (stamp >= cutoff_iso) if ("T" in stamp) else (stamp >= cutoff_date)
+        if in_window:
+            tombstones.append({
+                "id": wid,
+                "records_repo": repo,
+                "key": key,
+                "status": status,
+                "closed_at": closed_at,
+                "done_date": done_date,
+            })
+    return tombstones
+
+
+def _write_atomic_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            os.fchmod(fh.fileno(), mode)
+            fh.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def run_state(argv: Sequence[str], *, out=None, err=None, env=None,
+              now: Optional[float] = None, cwd: Optional[str] = None,
+              global_flags: Optional[Dict[str, Any]] = None) -> int:
+    """Execute `agentik state export`."""
+    env_map = os.environ if env is None else env
+    now_ts = time.time() if now is None else now
+    work_cwd = os.getcwd() if cwd is None else cwd
+    if _has_surrogate(argv):
+        json_mode = ("--json" in argv) or bool((global_flags or {}).get("json_mode", False))
+        t = _make_term(out=out, err=err, env=env_map, flags=global_flags, json_mode=json_mode)
+        return _emit_error(
+            t, SNAPSHOT_SCHEMA, "state", "invalid_encoding",
+            "arguments contain invalid UTF-8 bytes",
+            json_mode=json_mode, exit_code=2,
+        )
+    parser = _build_state_parser()
+    ns, err_msg = _parse_local(parser, argv)
+    json_mode = bool(getattr(ns, "json", False)) or bool((global_flags or {}).get("json_mode", False))
+    t = _make_term(out=out, err=err, env=env_map, flags=global_flags, json_mode=json_mode)
+
+    if err_msg or ns is None or ns.subcommand != "export":
+        return _emit_error(
+            t, SNAPSHOT_SCHEMA, "state", "usage",
+            err_msg or "expected subcommand: export",
+            fix="agentik state --help", json_mode=json_mode, exit_code=2,
+        )
+
+    product_repo = ns.product_repo or work_cwd
+    if not os.path.isdir(product_repo):
+        return _emit_error(
+            t, SNAPSHOT_SCHEMA, "state export", "not_a_directory",
+            "%s is not a directory" % product_repo,
+            json_mode=json_mode, exit_code=2,
+        )
+    real_prod = repo_config.disk_case(os.path.realpath(product_repo))
+    try:
+        prod_st = os.stat(real_prod)
+    except OSError as exc:
+        return _emit_error(
+            t, SNAPSHOT_SCHEMA, "state export", "unreadable_directory",
+            "cannot stat %s: %s" % (real_prod, exc.strerror or exc),
+            json_mode=json_mode, exit_code=2,
+        )
+    state_dir = os.path.join(real_prod, "state")
+    snap_candidate = os.path.join(state_dir, "snapshot-open.json")
+    if (
+        (os.path.lexists(state_dir) and (
+            os.path.islink(state_dir) or not repo_config.within(os.path.realpath(state_dir), prod_st)
+        ))
+        or (os.path.lexists(snap_candidate) and os.path.islink(snap_candidate))
+    ):
+        return _emit_error(
+            t, SNAPSHOT_SCHEMA, "state export", "symlink_escape",
+            "refused: %s/state must not be a symbolic link or leave product repo" % real_prod,
+            json_mode=json_mode, exit_code=2,
+        )
+    db_path = ns.db or _default_db_path(env_map)
+    try:
+        conn = _open_store(db_path, readonly=True)
+    except state_db.StateError as exc:
+        return _emit_error(
+            t, SNAPSHOT_SCHEMA, "state export", "store_unavailable", exc.reason,
+            fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
+        )
+
+    try:
+        snap_path = state_db.export_snapshot(conn, real_prod)
+        with open(snap_path, "rb") as fh:
+            body = json.loads(fh.read().decode("utf-8"))
+        tombstones = _closure_tombstones(conn, now_ts)
+        body["closed_tombstones"] = tombstones
+        data = (json.dumps(body, indent=1, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+        _write_atomic_bytes(snap_path, data, mode=0o644)
+    finally:
+        conn.close()
+
+    if json_mode:
+        t.json({
+            "schema": SNAPSHOT_SCHEMA,
+            "ok": True,
+            "path": snap_path,
+            "work_items": len(body["work_items"]),
+            "findings": len(body["findings"]),
+            "closed_tombstones": len(tombstones),
+        })
+        return 0
+
+    t.reading(
+        header="state export",
+        grade="healthy",
+        rows=[
+            ("ok", "path", snap_path),
+            ("ok", "open_work_items", str(len(body["work_items"]))),
+            ("ok", "parked_s3_findings", str(len(body["findings"]))),
+            ("ok", "closed_tombstones", str(len(tombstones))),
+        ],
+        passed=1,
+    )
+    return 0
+
+
+def cmd_work(args, out, err) -> int:
+    """Adapter for `agentik_harness.cli` dispatch."""
+    argv: List[str] = []
+    sub = getattr(args, "work_cmd", None)
+    if sub:
+        argv.append(sub)
+    if sub == "import-rows":
+        if getattr(args, "root", None):
+            argv.append(args.root)
+        if getattr(args, "records_repo", None):
+            argv.extend(["--records-repo", args.records_repo])
+    elif sub in ("list", "status"):
+        if getattr(args, "all", False):
+            argv.append("--all")
+        if getattr(args, "status", None):
+            argv.extend(["--status", args.status])
+        if getattr(args, "repo", None):
+            argv.extend(["--repo", args.repo])
+        for rd in (getattr(args, "repo_dirs", None) or []):
+            argv.extend(["--repo-dir", rd])
+    elif sub == "show":
+        argv.append(args.key)
+        if getattr(args, "repo", None):
+            argv.extend(["--repo", args.repo])
+        for rd in (getattr(args, "repo_dirs", None) or []):
+            argv.extend(["--repo-dir", rd])
+    elif sub == "close":
+        argv.append(args.key)
+        if getattr(args, "status", None):
+            argv.extend(["--status", args.status])
+        if getattr(args, "repo", None):
+            argv.extend(["--repo", args.repo])
+    if getattr(args, "db", None):
+        argv.extend(["--db", args.db])
+    if getattr(args, "json", False):
+        argv.append("--json")
+    return run_work(
+        argv,
+        out=out,
+        err=err,
+        env=getattr(args, "_env", None),
+        global_flags=getattr(args, "_global_flags", None),
+    )
+
+
+def cmd_findings(args, out, err) -> int:
+    """Adapter for `agentik_harness.cli` dispatch."""
+    argv: List[str] = []
+    sub = getattr(args, "findings_cmd", None)
+    if sub:
+        argv.append(sub)
+    if sub == "list":
+        if getattr(args, "repo", None):
+            argv.extend(["--repo", args.repo])
+        if getattr(args, "level", None):
+            argv.extend(["--level", args.level])
+        if getattr(args, "status", None):
+            argv.extend(["--status", args.status])
+        if getattr(args, "all", False):
+            argv.append("--all")
+    elif sub == "level":
+        argv.append(args.finding_id)
+        argv.append(args.level)
+        argv.extend(["--reason", args.reason])
+        if getattr(args, "reproducer", None) is not None:
+            argv.extend(["--reproducer", args.reproducer])
+        if getattr(args, "planned", None) is not None:
+            argv.extend(["--planned", str(args.planned)])
+        if getattr(args, "repo", None):
+            argv.extend(["--repo", args.repo])
+    if getattr(args, "db", None):
+        argv.extend(["--db", args.db])
+    if getattr(args, "json", False):
+        argv.append("--json")
+    return run_findings(
+        argv,
+        out=out,
+        err=err,
+        env=getattr(args, "_env", None),
+        global_flags=getattr(args, "_global_flags", None),
+    )
+
+
+def cmd_state(args, out, err) -> int:
+    """Adapter for `agentik_harness.cli` dispatch."""
+    argv: List[str] = []
+    sub = getattr(args, "state_cmd", None)
+    if sub:
+        argv.append(sub)
+    if sub == "export" and getattr(args, "product_repo", None):
+        argv.append(args.product_repo)
+    if getattr(args, "db", None):
+        argv.extend(["--db", args.db])
+    if getattr(args, "json", False):
+        argv.append("--json")
+    return run_state(
+        argv,
+        out=out,
+        err=err,
+        env=getattr(args, "_env", None),
+        global_flags=getattr(args, "_global_flags", None),
+    )
