@@ -445,10 +445,18 @@ def test_f1_a_job_that_runs_git_is_green(counted):
     held_nowhere(counted.root, (GHP, HEADER[1]))
 
 
-def test_f1_a_check_is_queued_and_green(counted):
+BARRIER = group(("remote.origin.pushurl", ""), ("remote.origin.pushurl", "relay-denies-push"))
+
+
+def test_f1_a_check_is_queued_and_green(counted, monkeypatch):
+    for k, v in unattended.push_deny(group(PLAIN, HEADER), ["origin"]).items():
+        monkeypatch.setenv(k, v)
     rec = counted.record(counted.check())
     assert (rec["exit"], rec["clean"]) == (0, True)
-    assert {k: v for k, v in rec["env"].items() if k in group(PLAIN, PLAIN)} == {}
+    # ss1-...-2 R1: the entry renumbers once (the token's pair goes), the check once more (the
+    # plain pair goes): the barrier's two pairs alone, from 0, digested.
+    assert {k: v for k, v in rec["env"].items() if land.git_config_env(k)} \
+        == {k: digest(v) for k, v in BARRIER.items()}
     held_nowhere(counted.root, (GHP, HEADER[1]))
 
 
@@ -482,6 +490,19 @@ def test_r1_the_proof_reads_the_group_as_the_job_did(box, monkeypatch):
     assert caller(HEADER, PLAIN) == void("COUNT")
     rec(HEADER)
     assert caller(HEADER) == void("COUNT")
+
+    # ss1-...-2 R2: the barrier's pairs compare as any name.
+    def barred(*pairs):
+        for k in group(*[PLAIN] * 4):
+            monkeypatch.delenv(k, raising=False)
+        for k, v in unattended.push_deny(group(*pairs) if pairs else {}, ["origin"]).items():
+            monkeypatch.setenv(k, v)
+        return land.kept_for_run(box.root, str(box.tree))
+    box.rewrite(gid, env={**bare, **{k: digest(v) for k, v in BARRIER.items()}})
+    assert barred() == barred(PLAIN, HEADER) == barred(HEADER) == (gid, "")
+    assert caller() == caller(PLAIN) == void("COUNT")        # the record barred, the caller not
+    box.rewrite(gid, env=bare)
+    assert barred() == barred(PLAIN) == void("COUNT")        # the caller barred, the record not
 
 
 REMOTES = ["xox" + "o-hugs-and-kisses", "gh" + "o_streams.and_more_here",
