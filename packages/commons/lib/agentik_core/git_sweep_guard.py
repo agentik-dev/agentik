@@ -34,8 +34,8 @@ from typing import List, Optional
 # A line longer than this many bytes passes unread. The cost follows the tokens, so the densest
 # lines set it: at 4,096 bytes the slowest median of 200 calls was 1.7 ms (Python 3.9); at 8,192
 # it was 3.3 ms, too near 5 ms for a test that runs under a full check's load. Over the test's
-# dense shapes, a newline, a lone `&` and `.` among them, the slowest at 4,096 bytes was 2.7 ms
-# (3.9) and 2.4 ms (3.12), `(a)` after `git add -v`, at a load average near 3.5.
+# dense shapes, a newline, a lone `&` and `.` among them, the slowest at 4,096 bytes was 3.2 ms
+# (3.9) and 2.9 ms (3.12), `(a)` after `git add -v`, at a load average near 5 to 7.
 MAX_BYTES = 4096
 
 # The shell's tokens, tried in this order at each place; `bad` is an open quote or a lone `\`.
