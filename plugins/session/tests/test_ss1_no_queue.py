@@ -46,6 +46,11 @@ class NoQueueProbeTest(unittest.TestCase):
         for d in (self.home, self.state, self.cfg, self.out):
             d.mkdir(parents=True)
         self.env = {
+            **{
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("CLAUDE", "GIT_", "MAKE", "RELAY_", "AGENTIK_"))
+            },
             "HOME": str(self.home),
             "XDG_STATE_HOME": str(self.state),
             "XDG_CONFIG_HOME": str(self.cfg),
@@ -55,6 +60,7 @@ class NoQueueProbeTest(unittest.TestCase):
             "GIT_AUTHOR_EMAIL": "demo-author",
             "GIT_COMMITTER_NAME": "demo-author",
             "GIT_COMMITTER_EMAIL": "demo-author",
+            "LC_CTYPE": os.environ.get("LC_CTYPE") or "UTF-8",
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "TMPDIR": str(self.top),
         }
@@ -237,6 +243,7 @@ class NoQueueProbeTest(unittest.TestCase):
 
         # Simulate wall cut (124) and runner died (125): strict_code != 0 maps to exit 1.
         for code in (124, 125):
+            shutil.rmtree(gate._queue(self.root), ignore_errors=True)
             with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(
                 gate, "spawn_serve", lambda root, popen=None: False
             ), mock.patch.object(

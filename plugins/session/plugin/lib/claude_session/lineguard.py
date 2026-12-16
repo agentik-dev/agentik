@@ -1719,7 +1719,7 @@ def _push(c, k, ctx, cell):
 _RUN_TAKES = ("--session", "--lock", "--wall", "--timeout", "--label", "--within", "--cpu",
               "--mem")
 _RUN_FLAGS = ("--help", "--wait", "--fresh", "--check", "--in-job", "--priority", "--light",
-              "--jvm")
+              "--jvm", "--no-queue", "--json")
 
 
 def _run_repo(words: list):

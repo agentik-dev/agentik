@@ -1397,6 +1397,28 @@ def position(root, gid: str, alive=_alive, now=None) -> int:
     return ids.index(gid) + 1 if gid in ids else 0
 
 
+def busy_slot(root, key: str, priority: bool, now: float, alive=_alive) -> dict | None:
+    """ss1 R7 (hq ADR 154): read under `queue.lock` through `enqueue`'s `unless`: where any
+    entry of `key` is queued or running, `{"busy": True, "position": p, "ahead": [ids]}`, `<p>`
+    the place `pick_order` would give an entry of this call's priority queued now; else None."""
+    es = [e for e in entries(root) if not result_path(root, e["id"]).exists()]
+    byid = {e["id"]: e for e in es}
+    run_list = _running_ids(root, alive)
+    run = set(run_list)
+    running_key = [gid for gid in run_list if gid in byid and entry_key(byid[gid]) == key]
+    waiting = [e for e in es if e["id"] not in run]
+    waiting_key = [e["id"] for e in pick_order(waiting, now) if entry_key(e) == key]
+    ahead = running_key + waiting_key
+    if not ahead:
+        return None
+    nxt = 1 + max((_counter(e["id"]) for e in es), default=0)
+    probe_id = time.strftime("%Y%m%d-%H%M%S", time.localtime(now)) + f"-{nxt}"
+    probe = {"id": probe_id, "key": key, "queued": now,
+             **({"priority": True} if priority else {})}
+    pos = [x["id"] for x in pick_order([*waiting, probe], now)].index(probe_id) + 1
+    return {"busy": True, "position": pos, "ahead": ahead}
+
+
 def _started_at(root, gid: str):
     """When an entry started: its directory's mtime, made at the start and touched again
     only by its result; a directory not there yet reads the runner's file."""

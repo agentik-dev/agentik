@@ -2747,6 +2747,10 @@ def cmd_gate(args) -> int:
     if command[:1] == ["--"]:
         command = command[1:]
     within = _gate_within(args)
+    if args.json and not args.no_queue:
+        _die("gate run: --json is for --no-queue", 2)
+    if args.no_queue and (within is not None or args.wait):
+        _die("gate run: --no-queue probes or waits itself; not with --wait or --within", 2)
     if args.light:                                        # hw5 F2
         if args.check or args.in_job:
             _die("gate run: --light is for a short job; a check is never light", 2)
@@ -2762,7 +2766,7 @@ def cmd_gate(args) -> int:
         if isinstance(checked, int):
             return checked
         command = checked
-        if not args.fresh and _gate_kept(root, args.repo):     # hw1 W3: nothing queued
+        if not args.fresh and not args.no_queue and _gate_kept(root, args.repo):     # hw1 W3: nothing queued
             return 0
     own = _own_entry(root, env)
     if args.wait and own and os.path.isdir(args.repo) \
@@ -2776,7 +2780,7 @@ def cmd_gate(args) -> int:
         to = gate.chain_for(root, env, to, named=args.session is not None) or to
     except gate.GateError:
         to = None                    # refused below, as at the pin, where no job is open
-    hit = None if args.fresh else gate.open_entry(
+    hit = None if (args.fresh or args.no_queue) else gate.open_entry(
         root, args.repo, command, tree, to=to,
         locks=[gate.lock_path(p) for p in args.lock or []])
     if hit is not None and own is not None and hit[0]["id"] == own["id"]:
@@ -2788,6 +2792,17 @@ def cmd_gate(args) -> int:
         if within is not None:
             return _gate_within_wait(root, e, within)
         return _gate_wait(root, e["id"], None, False) if args.wait else 0
+    busy_box: list = []
+    now = time.time()
+    slot_key = gate.repo_key(os.path.realpath(args.repo)) \
+        if (args.no_queue and os.path.isdir(args.repo)) else None
+
+    def unless_busy():
+        b = gate.busy_slot(root, slot_key, args.priority, now)
+        if b is not None:
+            busy_box.append(b)
+        return b
+
     try:
         caller = gate.resolve_caller(args, env)
         wall = args.wall if args.wall is not None else \
@@ -2795,24 +2810,46 @@ def cmd_gate(args) -> int:
             _gate_wall(env, root, command, args.repo) if args.check or args.in_job else \
             _gate_wall(env)                          # p1b change 3: a check's own history
         e = gate.enqueue(root, args.repo, command, dict(env), args.lock or [], wall,
-                         args.label or "", caller, time.time(),
+                         args.label or "", caller, now,
                          named=args.session is not None, tree=tree,  # nw2 R1: a session, no chain
                          priority=args.priority, light=args.light,   # hw5 F1, F2
                          rerun=True,          # build 2, S1: the verb's job alone may be rerun
                          cpu=args.cpu, mem_mb=args.mem, jvm=args.jvm,   # hw6 B1
-                         classes=gate._config(env).get("classes"))
+                         classes=gate._config(env).get("classes"),
+                         unless=unless_busy if args.no_queue else None)
     except gate.GateError as err:
         _die(f"gate run: {err}", 2)
+    if busy_box:
+        b = busy_box[0]
+        if args.json:
+            print(json.dumps(b), flush=True)
+        else:
+            print(f"busy: {len(b['ahead'])} of this repo's jobs ahead, position {b['position']}; "
+                  "queued nothing", flush=True)
+        return 3
     gate.spawn_serve(root)
-    # hw1 W1: under --within the queued line goes to stderr, so stdout is the one outcome.
+    # hw1 W1: under --within (and ss1 R7: --no-queue) the queued line goes to stderr, so stdout is the one outcome.
     print(f"queued {e['id']} position {gate.position(root, e['id'])} repo {e['repo']} "
           f"caller {caller[:8] if caller else 'none'}; result {gate.result_path(root, e['id'])}",
-          flush=True, file=sys.stderr if within is not None else sys.stdout)
+          flush=True, file=sys.stderr if (within is not None or args.no_queue) else sys.stdout)
     # Packet FW2 R5: the estimate on stderr, so run's stdout stays the queued line alone.
     got = gate.key_estimates(root, e["command"]).get(e["key"])     # nw2 R7: this command's
     if got is not None:
         print(f"est {gate.est_text(got[0])} min: the median of this repo's last {got[1]} greens",
               file=sys.stderr, flush=True)
+    if args.no_queue:
+        rc, result = gate.wait(root, e["id"], follow=True)
+        if rc != 0 or result is None:
+            _die(f"gate run: {e['id']} has no result under {gate.gate_dir(root)}", 1)
+        code = gate.strict_code(result)
+        if args.json:
+            print(json.dumps({"busy": False, **result}), flush=True)
+        else:
+            print(gate.wait_line(result), flush=True)
+            if code != 0:
+                for ln in gate.log_lines(result.get("log"))[-gate.TAIL:]:
+                    print(ln)
+        return 0 if code == 0 else 1
     if within is not None:
         return _gate_within_wait(root, e, within)
     return _gate_wait(root, e["id"], None, False) if args.wait else 0
@@ -3698,6 +3735,14 @@ def build_parser() -> argparse.ArgumentParser:
     gr.add_argument("--within", metavar="SECONDS",
                     help="wait at most SECONDS, 1 to 100: the result's line and the job's exit, "
                          "else 'queued <id>' and exit 75; not with --wait")
+    gr.add_argument("--no-queue", action="store_true",
+                    help="probe the repo's slot (exits 2, 1, 3, 0 in that order): exit 2 on bad "
+                         "usage, exit 3 without queueing when an entry of this repo's key is "
+                         "queued or running, else queue without taking a kept check, wait and "
+                         "exit 0 on green or 1 on red; not with --wait or --within")
+    gr.add_argument("--json", action="store_true",
+                    help="with --no-queue, print {\"busy\": true, \"position\": p, \"ahead\": "
+                         "[ids]} when busy")
     gr.add_argument("--fresh", action="store_true",
                     help="queue it even where a kept check, or an open job of the same clean "
                          "tree and command, would be returned")
