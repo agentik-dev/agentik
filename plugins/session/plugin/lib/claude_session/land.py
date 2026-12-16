@@ -3,8 +3,9 @@
 One check proves a landing (packet nw5-check-proof, design/31 items 21 to 24; row ss1). The
 check step runs `run_check`, the one function `gate run <worktree> --check` runs too: `make
 check` without the eight names `main` drops, the fresh mark, git's inherited config variables
-(`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_PARAMETERS`), or
-a name a pattern of `gate.check_drop` matches (the job's mark kept), `PWD` the folder's real
+(`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_PARAMETERS`) but
+the unattended child's push barrier's pairs, renumbered from 0 (ss1-...-2 R1), or a name a
+pattern of `gate.check_drop` matches (the job's mark kept), `PWD` the folder's real
 path, writing `check.json` in the job's folder at its start (`exit` null, `uid` the process user
 id, `tools` the 16-hex digests of the resolved real paths and first version lines of `make`,
 `git`, `python3` and `go`, `env` each name's value digest) and at its end; a skip-worktree or
@@ -15,9 +16,10 @@ read main, `kept_check` reads the newest record of this repo's key for the head'
 job of the check's own form or a landing of the branch, and takes it when it is exit 0, clean
 and not cut, of the head (or of one the job's own trailed commits follow), in this worktree,
 with that main, the same links, the same `uid`, the same `tools`, and the same environment less
-`PATH` (a record from before `uid` and `tools` compares `PATH` too; a record that digests git's
-config variables is refused), within `gate.check_age`, and no newer record or result of this
-worktree whose exit is not 0, whatever its job, newer red `make check` of that tree, red check
+`PATH` (a record from before `uid` and `tools` compares `PATH` too; the barrier's pairs compare
+as any name, so a record that digests another git config variable is refused), within
+`gate.check_age`, and no newer record or result of this worktree whose exit is not 0, whatever
+its job, newer red `make check` of that tree, red check
 job of this worktree or red result naming the branch (this plugin's own landing or train aside)
 follows it. The dirt is read with no fsmonitor. A kept record skips the run, says `check: kept
 <id>` and ends the land line, ok or red, with `, check <id>`, after every other ending. `gate
@@ -68,15 +70,41 @@ def git_config_env(name):
             and name.rsplit("_", 1)[-1].isascii() and name.rsplit("_", 1)[-1].isdigit())
 
 
+def barrier_pairs(env):
+    """ss1-...-2 R1: of `env`'s counted git config pairs, those `gate._push_barrier` recognises,
+    each with its key and its value and numbered below a count git reads (`gate.GIT_NUMBER`),
+    renumbered from 0 in the order of their numbers, values untouched, with `GIT_CONFIG_COUNT`
+    their number; {} where none is, or where the count is no number."""
+    from . import gate
+    count = env.get(gate.GIT_COUNT)
+    if not (isinstance(count, str) and gate.GIT_NUMBER.fullmatch(count)):
+        return {}
+    n = int(count)
+    nums = sorted({int(m.group(2)) for m in (gate.GIT_PAIR.fullmatch(str(k)) for k in env) if m})
+    kept = [i for i in nums if i < n and f"GIT_CONFIG_KEY_{i}" in env
+            and f"GIT_CONFIG_VALUE_{i}" in env and gate._push_barrier(env, i)]
+    out = {}
+    for j, i in enumerate(kept):
+        out[f"GIT_CONFIG_KEY_{j}"] = env[f"GIT_CONFIG_KEY_{i}"]
+        out[f"GIT_CONFIG_VALUE_{j}"] = env[f"GIT_CONFIG_VALUE_{i}"]
+    if kept:
+        out[gate.GIT_COUNT] = str(len(kept))
+    return out
+
+
 def bare_env(drop=()):
     """This process's environment less the eight names, the fresh mark, git's inherited config
-    variables (ss1 R5), each name `drop` matches and what an entry withholds (`gate.withheld`,
-    gs1-gate-env), so a caller with a token set reads what its job read; the gate's job mark is
-    kept, since a check's own `gate run` reads it."""
+    variables but the push barrier's pairs, which `barrier_pairs` keeps renumbered whatever
+    `drop` holds (ss1 R5, ss1-...-2 R1), each name `drop` matches and what an entry withholds
+    (`gate.withheld`, gs1-gate-env), so a caller with a token set reads what its job read; the
+    gate's job mark is kept, since a check's own `gate run` reads it."""
     from . import gate
-    return {k: v for k, v in gate.split_env(os.environ)[0].items()
-            if k not in DROPPED and k != FRESH and not git_config_env(k)
-            and (k == gate.JOB_MARK or not dropped(k, drop))}
+    kept = gate.split_env(os.environ)[0]
+    out = {k: v for k, v in kept.items()
+           if k not in DROPPED and k != FRESH and not git_config_env(k)
+           and (k == gate.JOB_MARK or not dropped(k, drop))}
+    out.update(barrier_pairs(kept))
+    return out
 
 
 def check_env(tree, drop):
@@ -96,8 +124,9 @@ def env_digest(env):
 
 def held_digest():
     """`env_digest` of what `bare_env` withholds from this process's environment, git's config
-    variables aside (since `bare_env` drops them whole: ss1 R5), for `env_differs` alone; no
-    file is given it."""
+    variables aside (`bare_env` renumbers the pairs it keeps, so a withheld pair's name is not
+    the check's, and a record that digests one is refused: ss1 R5, ss1-...-2 R2), for
+    `env_differs` alone; no file is given it."""
     from . import gate
     out = [k for k in gate.split_env(os.environ)[1] if not git_config_env(k)]
     return env_digest({k: os.environ[k] for k in out})
@@ -116,7 +145,8 @@ def env_differs(was, now, held=None, ignore=()):
     are not compared (hw6 B5), so a record written before them still proves its tree. Nor is
     what a record from before gs1-gate-env (G3) holds of the withheld: a name withheld by its
     name, or one that `held`, `held_digest()`, holds with the record's own digest; an old
-    record that digests git's config variables is refused (ss1 R5)."""
+    record's git config names compare as any name: the push barrier's pairs match where both
+    sides hold them, and any other is refused (ss1 R5, ss1-...-2 R2)."""
     from . import gate
     held = held or {}
     skipped = set(ignore)
@@ -387,7 +417,8 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     record of this key for the head's tree under its own job's form is the one taken; it compares
     `uid`, the four `tools` digests (real path and first version line; an unreadable tool or
     differing digest refuses) and the environment less `PATH` (older records without `uid` or
-    `tools` compare `PATH` too; any record digesting git's config variables is refused); any
+    `tools` compare `PATH` too; the push barrier's pairs compare as any name, and a record
+    digesting any other git config variable is refused, ss1-...-2 R2); any
     newer red of this worktree voids it, whatever its job (brief 3, R1). `main` False skips the
     one test that is a landing's alone, main where it was (hw1 W3, for `gate run --check`)."""
     import time
