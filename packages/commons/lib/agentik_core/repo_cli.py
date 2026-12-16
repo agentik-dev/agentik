@@ -976,7 +976,7 @@ def run_target(argv: Sequence[str], *, out=None, err=None, env=None,
             )
         yaml_lines = [
             "schema: agentik.target/1",
-            "name: %s" % name,
+            "name: %s" % _yaml_quote(name),
             "checkout_path: %s" % _yaml_quote(verdict["path"]),
         ]
         if verdict.get("common_dir"):
