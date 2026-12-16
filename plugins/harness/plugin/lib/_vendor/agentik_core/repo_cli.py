@@ -158,38 +158,59 @@ def _git_run(repo_dir: str, args: Sequence[str], env: Optional[Dict[str, str]] =
     return rc, os.fsdecode(out), err
 
 
+def _rev_parse_paths(real: str, env: Optional[Dict[str, str]] = None) -> Optional[Tuple[str, str]]:
+    """(the top, the common git directory) as git prints them, or None outside a work tree.
+
+    Each value is one line that ends at a line feed alone, so a carriage return, a form feed or
+    U+2028 in a folder's name stays in the path. Where a path holds a line feed, the two lines
+    cannot be told apart, and git is asked for each value alone."""
+    rc, out, _ = _git_run(real, ["rev-parse", "--show-toplevel", "--git-common-dir"], env=env)
+    if rc != 0:
+        return None
+    parts = out.split("\n")
+    if len(parts) == 3 and parts[2] == "":
+        top, common = parts[0], parts[1]
+    else:
+        rc_top, top, _ = _git_run(real, ["rev-parse", "--show-toplevel"], env=env)
+        rc_common, common, _ = _git_run(real, ["rev-parse", "--git-common-dir"], env=env)
+        if rc_top != 0 or rc_common != 0 or not top.endswith("\n") or not common.endswith("\n"):
+            return None
+        top, common = top[:-1], common[:-1]
+    if not top or not common:
+        return None
+    return top, common
+
+
 def canonical_repo_identity(path: str, env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Resolve canonical repository identity using git common-dir (st_dev, st_ino) + disk_case(realpath)."""
     real = repo_config.disk_case(os.path.realpath(path))
-    rc, out, _ = _git_run(real, ["rev-parse", "--show-toplevel", "--git-common-dir"], env=env)
-    if rc == 0:
-        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-        if len(lines) >= 2:
-            raw_top, raw_common = lines[0], lines[1]
-            top_abs = raw_top if os.path.isabs(raw_top) else os.path.join(real, raw_top)
-            common_abs = raw_common if os.path.isabs(raw_common) else os.path.join(real, raw_common)
-            top_real = repo_config.disk_case(os.path.realpath(top_abs))
-            common_real = repo_config.disk_case(os.path.realpath(common_abs))
-            try:
-                st = os.stat(common_real)
-                dev_ino = (st.st_dev, st.st_ino)
-            except OSError:
-                st = os.stat(top_real)
-                dev_ino = (st.st_dev, st.st_ino)
-            primary_top = top_real
-            if os.path.basename(common_real) == ".git":
-                cand_primary = os.path.dirname(common_real)
-                if os.path.isdir(cand_primary):
-                    primary_top = repo_config.disk_case(os.path.realpath(cand_primary))
-            return {
-                "is_git": True,
-                "dev": dev_ino[0],
-                "ino": dev_ino[1],
-                "common_dir": common_real,
-                "top": top_real,
-                "primary_top": primary_top,
-                "id": common_real,
-            }
+    paths = _rev_parse_paths(real, env=env)
+    if paths is not None:
+        raw_top, raw_common = paths
+        top_abs = raw_top if os.path.isabs(raw_top) else os.path.join(real, raw_top)
+        common_abs = raw_common if os.path.isabs(raw_common) else os.path.join(real, raw_common)
+        top_real = repo_config.disk_case(os.path.realpath(top_abs))
+        common_real = repo_config.disk_case(os.path.realpath(common_abs))
+        try:
+            st = os.stat(common_real)
+            dev_ino = (st.st_dev, st.st_ino)
+        except OSError:
+            st = os.stat(top_real)
+            dev_ino = (st.st_dev, st.st_ino)
+        primary_top = top_real
+        if os.path.basename(common_real) == ".git":
+            cand_primary = os.path.dirname(common_real)
+            if os.path.isdir(cand_primary):
+                primary_top = repo_config.disk_case(os.path.realpath(cand_primary))
+        return {
+            "is_git": True,
+            "dev": dev_ino[0],
+            "ino": dev_ino[1],
+            "common_dir": common_real,
+            "top": top_real,
+            "primary_top": primary_top,
+            "id": common_real,
+        }
     st = os.stat(real)
     return {
         "is_git": False,
@@ -223,7 +244,7 @@ def _git_worktrees(top: str, is_git: bool, env: Optional[Dict[str, str]] = None)
     if rc != 0:
         return [top]
     trees: List[str] = []
-    for ln in out.splitlines():
+    for ln in out.split("\n"):
         if ln.startswith("worktree "):
             wt = ln[len("worktree "):].strip()
             if wt:
@@ -330,12 +351,18 @@ def _read_target_stub(stub_dir: str, name: str) -> Optional[Dict[str, Any]]:
         return None
     with open(yaml_path, "rb") as fh:
         text = fh.read().decode("utf-8")
-    doc, _ = repo_config.load(text, yaml_path)
+    doc, where = repo_config.load(text, yaml_path)
     for key in ("name", "checkout_path", "common_dir"):
         val = doc.get(key)
-        if val is not None and not isinstance(val, str):
-            raise repo_config.RepoConfigError(
-                yaml_path, None, "%s is a %s, not a string" % (key, type(val).__name__))
+        if val is None or isinstance(val, str):
+            continue
+        if key == "name" and isinstance(val, (bool, int, float)):
+            # An earlier `target add` wrote the name unquoted (`name: 007`): the name is the
+            # scalar's own characters, never the number or boolean YAML reads in them.
+            doc[key] = _plain_scalar_text(text, where[(key,)])
+            continue
+        raise repo_config.RepoConfigError(
+            yaml_path, where.get((key,)), "%s is a %s, not a string" % (key, type(val).__name__))
     return {
         "name": doc.get("name") or name,
         "stub_dir": repo_config.disk_case(os.path.realpath(stub_dir)),
@@ -345,6 +372,18 @@ def _read_target_stub(stub_dir: str, name: str) -> Optional[Dict[str, Any]]:
         "branch_policy": "pr" if doc.get("branch_policy") is None else doc.get("branch_policy"),
         "worktree": "required" if doc.get("worktree") is None else doc.get("worktree"),
     }
+
+
+def _plain_scalar_text(text: str, line: int) -> str:
+    """The plain scalar on a top-level `key: value` line of `text` (1-based `line`), as written:
+    its trailing comment and spaces cut, as `repo_config.load` cuts them before it reads one."""
+    raw = text.split("\n")[line - 1]
+    if raw.endswith("\r"):
+        raw = raw[:-1]
+    m = repo_config._KEY.match(raw.lstrip(" ").rstrip(" "))
+    rest = ((m.group(2) or "") if m else "").strip(" ")
+    cut = rest.find(" #")
+    return rest[:cut].rstrip(" ") if cut >= 0 else rest
 
 
 def _unreadable_stub(stub_dir: str, name: str, exc: BaseException) -> Dict[str, Any]:
@@ -386,6 +425,16 @@ def discover_targets(product_repo: str) -> Dict[str, Dict[str, Any]]:
     if rc.role == "product" and rc.targets:
         for name, cfg in sorted(rc.targets.items()):
             if name not in found and isinstance(cfg, dict):
+                wrong = [k for k in ("checkout_path", "path", "common_dir")
+                         if cfg.get(k) is not None and not isinstance(cfg.get(k), str)]
+                if wrong:
+                    # One entry with a path that is not a string fails itself alone, as a
+                    # refused stub does: no caller passes it to `os.path`.
+                    exc = repo_config.RepoConfigError(
+                        os.path.join(real_prod, rc.path or ""), None, "targets: %s: %s is a %s, not a string"
+                        % (name, wrong[0], type(cfg.get(wrong[0])).__name__))
+                    found[name] = _unreadable_stub(os.path.join(targets_dir, name), name, exc)
+                    continue
                 found[name] = {
                     "name": name,
                     "stub_dir": os.path.join(targets_dir, name),
