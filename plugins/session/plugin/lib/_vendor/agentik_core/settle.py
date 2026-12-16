@@ -18,7 +18,8 @@ quadratic O(N^2) memory and CPU in git's rename matrix (a denial of service on t
 because `merge-tree` reports a skipped rename pass by nothing, settle counts deleted x added
 entries (less exact one-to-one pairs) from `--no-renames` raw diffs on each side first and
 refuses `rename-limit` without running `merge-tree` when either side exceeds 8192^2. Every entry
-git counts is counted, gitlinks included; a gitlink is never an exact pair, nor a type-changed
+git counts is counted, gitlinks included, whatever a `.gitmodules` or config marks ignored (the
+raw diffs pass `--ignore-submodules=none`); a gitlink is never an exact pair, nor a type-changed
 entry part of one, so the count is an upper bound of git's; where the count cannot be known
 settle refuses before `merge-tree` runs: two or more merge bases (git merges from a virtual base
 settle does not count) are refused `merge-base`, and a raw-diff status outside A, D, M and T
@@ -402,9 +403,13 @@ class Settle:
         return self._blobs[oid]
 
     def raw_diff_entries(self, a, b):
-        """path -> (src mode, dst mode, src oid, dst oid, status) from `--no-renames`."""
+        """path -> (src mode, dst mode, src oid, dst oid, status) from `--no-renames`. With
+        `--ignore-submodules=none`, no `ignore` value of `.gitmodules` (in the tree, the index
+        or the checkout), no `submodule.<name>.ignore` and no `diff.ignoreSubmodules` hides a
+        gitlink from the rename count or the gitlink screen; git's merge reads none of them."""
         out = self.git("diff-tree", "-r", "-z", "--no-renames", "--no-ext-diff",
-                       "--no-textconv", "--raw", a, b, listing=True)
+                       "--no-textconv", "--ignore-submodules=none", "--raw", a, b,
+                       listing=True)
         toks = out.split(b"\0")
         res, i = {}, 0
         while i < len(toks) - 1:
