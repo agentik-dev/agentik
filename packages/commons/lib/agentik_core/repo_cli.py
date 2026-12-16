@@ -133,7 +133,10 @@ def _git_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     return base
 
 
-def _git_run(repo_dir: str, args: Sequence[str], env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
+def _git_run_bytes(repo_dir: str, args: Sequence[str],
+                   env: Optional[Dict[str, str]] = None) -> Tuple[int, bytes, str]:
+    """Run git and return its standard output as bytes, untranslated: a path that holds a
+    carriage return or is not UTF-8 reaches the caller as git wrote it."""
     cmd = ["git", "--no-optional-locks", "-C", repo_dir] + list(args)
     try:
         proc = subprocess.run(
@@ -141,12 +144,18 @@ def _git_run(repo_dir: str, args: Sequence[str], env: Optional[Dict[str, str]] =
             env=_git_env(env),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            universal_newlines=True,
             timeout=GIT_TIMEOUT,
         )
-        return proc.returncode, proc.stdout, proc.stderr
+        return proc.returncode, proc.stdout, proc.stderr.decode("utf-8", "replace")
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return 127, "", str(exc)
+        return 127, b"", str(exc)
+
+
+def _git_run(repo_dir: str, args: Sequence[str], env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
+    """Run git; its output is decoded as `os.fsdecode` does, with no newline translation, so
+    no decode error leaves this function."""
+    rc, out, err = _git_run_bytes(repo_dir, args, env=env)
+    return rc, os.fsdecode(out), err
 
 
 def canonical_repo_identity(path: str, env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
