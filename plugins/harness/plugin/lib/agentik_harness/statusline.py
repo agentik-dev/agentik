@@ -942,7 +942,12 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
         ep_7d = _parse_reset_epoch(fill.get("until") or fill.get("resetsAt"))
 
     bname = _classify_fractions(used_5h, used_7d, ep_5h, ep_7d, prefs, now)
-    if used_5h is not None and used_7d is not None:
+    if used_5h is None and used_7d is None:
+        # neither window from the payload nor band.json: the band is unread, and this line
+        # omits its segment, so a fresh session or a login with no windows shows no warning
+        # before its first answer (qa2-harness-sanitization R6, as hq settled it)
+        bname, quota_txt = "unknown", None
+    elif used_5h is not None and used_7d is not None:
         rst_ep = ep_5h if ep_5h is not None else ep_7d
         rst = _fmt_duration((rst_ep - now) if rst_ep is not None else None) if rst_ep else ""
         rst_part = (", %s" % rst) if rst else ""
@@ -957,8 +962,6 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
         rst = _fmt_duration((ep_5h - now) if ep_5h is not None else None) if ep_5h else ""
         rst_part = (", %s" % rst) if rst else ""
         quota_txt = "%s (5h %d%%%s)" % (bname, int(round(used_5h * 100)), rst_part)
-    else:
-        quota_txt = bname
 
     helpers_n = 0
     subagents = payload.get("subagents") if isinstance(payload.get("subagents"), list) else []
@@ -1079,8 +1082,8 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
             bname = classify_auggie_band(frac, prefs=prefs)["band"]
             quota_txt = "%s (auggie %d%%)" % (bname, int(round(frac * 100)))
         else:
-            bname = "steady"
-            quota_txt = "%s (auggie ?)" % bname
+            bname = "unknown"  # no figure read: never `steady` (qa2-harness-sanitization R6)
+            quota_txt = bname
 
     try:
         os.makedirs(cache_dir, exist_ok=True)
@@ -1175,7 +1178,7 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None,
     )
     band_tok = (
         term.TokenBroken if bname == "reserve"
-        else (term.TokenWarn if bname in ("conserve", "paced") else term.TokenOK)
+        else (term.TokenWarn if bname in ("conserve", "paced", "unknown") else term.TokenOK)
     )
 
     ctx_k = int(round(tokens / 1000.0))
@@ -1194,8 +1197,9 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None,
         term.paint_token(state_lbl, state_tok, mode),
         model_label,
         "ctx %s" % term.paint_token(ctx_body, mark_tok, mode),
-        "band %s" % term.paint_token(quota_txt, band_tok, mode),
     ]
+    if quota_txt is not None:  # None: Claude Code with no window read (R6)
+        parts.append("band %s" % term.paint_token(quota_txt, band_tok, mode))
 
     handover_txt = st.get("handover_txt")
     if handover_txt:

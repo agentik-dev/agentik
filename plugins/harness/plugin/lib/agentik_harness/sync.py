@@ -5,6 +5,7 @@ import fcntl
 import json
 import math
 import os
+import shlex
 import stat
 
 from agentik_term import term
@@ -141,6 +142,60 @@ def _is_agentik_command(cmd_str):
     return isinstance(cmd_str, str) and any(tok in cmd_str for tok in _LEGACY_AGENTIK_TOKENS)
 
 
+_STATUSLINE_LAUNCHERS = ("agentik-harness", "claude-" + "session", "claude-" + "code-session")
+_STATUSLINE_SCRIPT = "/hooks/band-statusline.sh"
+
+
+_SHELL_PUNCTUATION = frozenset("();<>|&")
+
+
+def _has_list_operator(cmd_str):
+    """Whether shlex, splitting shell punctuation out, reads a list or pipe operator (`&&`, `||`,
+    `|`, `;`, `&`) in `cmd_str` (row qa2-harness-sanitization R11). A redirection's `>&`, `<&`
+    or `&>` is no list; an operator inside quotes is a word. Raises ValueError as shlex does."""
+    lex = shlex.shlex(cmd_str, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    for tok in lex:
+        if not tok or not set(tok) <= _SHELL_PUNCTUATION:
+            continue
+        bare = tok.replace(">&", "").replace("<&", "").replace("&>", "")
+        if "|" in bare or ";" in bare or "&" in bare:
+            return True
+    return False
+
+
+def _is_agentik_statusline(cmd_str):
+    """Whether a `statusLine` command is one of agentik's own forms, read by shlex (row
+    qa2-harness-sanitization R7, SPEC 5.4): `agentik-harness` or one of the session component's
+    two earlier launcher names (_STATUSLINE_LAUNCHERS) then `statusline`;
+    `agentik harness statusline`; a python then
+    `-m claude_session.statusline`; `bash` or `sh` then one word naming CLAUDE_PLUGIN_ROOT and
+    ending in `/hooks/band-statusline.sh`. Any other command is the user's own, and so is a
+    shell list or pipeline whatever its first words (R11)."""
+    if not isinstance(cmd_str, str):
+        return False
+    try:
+        words = shlex.split(cmd_str)
+        if _has_list_operator(cmd_str):
+            return False
+    except ValueError:
+        return False
+    if not words:
+        return False
+    base, rest = os.path.basename(words[0]), words[1:]
+    if base in _STATUSLINE_LAUNCHERS:
+        return rest[:1] == ["statusline"]
+    if base == "agentik":
+        return rest[:2] == ["harness", "statusline"]
+    if base.startswith("python"):
+        return rest[:2] == ["-m", "claude_session.statusline"]
+    if base in ("bash", "sh"):
+        return (len(rest) == 1 and "CLAUDE_PLUGIN_ROOT" in rest[0]
+                and rest[0].endswith(_STATUSLINE_SCRIPT))
+    return False
+
+
 def _user_refresh_interval(val):
     """`val` when it is a finite number of at least 1 (not a bool), else None (row hb1 R2, F4)."""
     if isinstance(val, bool) or not isinstance(val, (int, float)):
@@ -172,6 +227,16 @@ def _sync_claude_statusline_locked(settings_path, launcher_cmd, dry_run, force, 
             return "unreadable"
 
     cur = doc.get("statusLine")
+    # Row qa2-harness-sanitization R7 (SPEC 5.4, ADR 5): a statusLine that is no object, one of
+    # another type, or a command that is not one of agentik's forms is the user's own and stays
+    # unless --force; an object with no command and no other type is filled. A statusLine of
+    # null is no object (R13): only a missing key is filled.
+    if not force and "statusLine" in doc:
+        if not isinstance(cur, dict) or cur.get("type", "command") != "command":
+            return "preserved_custom"
+        given = cur.get("command")
+        if given not in (None, "") and not _is_agentik_statusline(given):
+            return "preserved_custom"
     # Row hb1 F4: every key of the user's statusLine besides type and command stays (padding,
     # for one); only type, command and the interval are set.
     desired = dict(cur) if isinstance(cur, dict) else {}
@@ -185,11 +250,8 @@ def _sync_claude_statusline_locked(settings_path, launcher_cmd, dry_run, force, 
         desired["refreshInterval"] = kept
     else:
         desired["refreshInterval"] = DEFAULT_REFRESH_INTERVAL
-    if isinstance(cur, dict):
-        if cur == desired:
-            return "fresh"
-        if not force and cur.get("command") and not _is_agentik_command(cur.get("command")):
-            return "preserved_custom"
+    if isinstance(cur, dict) and cur == desired:
+        return "fresh"
 
     updated = dict(doc)
     updated["statusLine"] = desired

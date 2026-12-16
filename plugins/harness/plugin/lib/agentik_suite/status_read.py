@@ -448,7 +448,8 @@ def _revisions(part, srcs, hand):
         return
     src = read[0]
     waiting, unreadable, fields = status.revisions(src["answer"])
-    if fields or src["changed"]:  # a pin failed, or a schema above 1: no count
+    fields += [f for f in status.answer_faults(src["answer"]) if f not in fields]
+    if fields or src["changed"]:  # a pin failed, a schema not the check's at 1 or below: no count
         src["changed"] = True
         src["fields"].extend(f for f in fields if f not in src["fields"])
         return
@@ -457,7 +458,7 @@ def _revisions(part, srcs, hand):
         hand.append({"part": "owner", "kind": "revision_waiting", "name": e["key"],
                      "remedy": status.intake(e["path"])})
     for path in unreadable:
-        hand.append({"part": "owner", "kind": "revision_unreadable", "name": status.clean(path, None),
+        hand.append({"part": "owner", "kind": "revision_unreadable", "name": status.clean(path, status.PATH_MAX),
                      "remedy": status.SPEC_REMEDY})
 
 

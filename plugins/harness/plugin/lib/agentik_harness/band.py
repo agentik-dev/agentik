@@ -1,8 +1,10 @@
-"""Usage-window pacing (`steady`, `paced`, `conserve`, `reserve`) and context metering."""
+"""Usage-window pacing (`steady`, `paced`, `conserve`, `reserve`, and `unknown` where no figure is
+read) and context metering."""
 
 import contextlib
 import datetime
 import json
+import math
 import os
 import re
 import shutil
@@ -291,7 +293,7 @@ def parse_iso_epoch(ts):
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=datetime.timezone.utc)
         return dt.timestamp()
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         return None
 
 
@@ -316,10 +318,14 @@ def read_agy_usage(refresh=False, ttl_seconds=180, env=None, now=None):
 
     override = env.get("AGENTIK_AGY_USAGE_JSON")
     if override:
-        if os.path.isfile(override):
-            with open(override, encoding="utf-8") as fh:
-                return json.load(fh), "override"
-        return json.loads(override), "override"
+        # an override that does not parse is no figure, never a raise (qa2-harness-sanitization R5)
+        try:
+            if os.path.isfile(override):
+                with open(override, encoding="utf-8") as fh:
+                    return json.load(fh), "override"
+            return json.loads(override), "override"
+        except (OSError, ValueError, RecursionError):
+            return None, "unreadable"
 
     sdir = state_dir(env)
     cache_path = os.path.join(sdir, "agy-usage.json")
@@ -329,7 +335,7 @@ def read_agy_usage(refresh=False, ttl_seconds=180, env=None, now=None):
             if age <= ttl_seconds:
                 with open(cache_path, encoding="utf-8") as fh:
                     return json.load(fh), "cache"
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
 
     search_path = env.get("PATH", "")
@@ -358,14 +364,14 @@ def read_agy_usage(refresh=False, ttl_seconds=180, env=None, now=None):
             except OSError:
                 pass
             return data, "live"
-    except (OSError, subprocess.TimeoutExpired, ValueError):
+    except (OSError, subprocess.TimeoutExpired, ValueError, RecursionError):
         pass
 
     if os.path.isfile(cache_path):
         try:
             with open(cache_path, encoding="utf-8") as fh:
                 return json.load(fh), "stale-cache"
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
     return None, "unavailable"
 
@@ -1243,22 +1249,67 @@ def classify_auggie_band(used_ratio, prefs=None):
     }
 
 
+USAGE_GROUPS = ("gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly")
+UNKNOWN_ACTION = ("usage unread: run `agentik harness band --refresh`; no parallel workers and "
+                  "routine work only until it reads a figure")
+
+
 def _extract_groups(raw):
+    """{id: group} of each group and bucket with an id; a shape this does not know gives none."""
     if not isinstance(raw, dict):
         return {}
     cmd = raw.get("command")
     data = cmd.get("data") if isinstance(cmd, dict) else raw.get("data", raw)
     groups = data.get("groups") if isinstance(data, dict) else []
     by_id = {}
-    for g in groups or []:
+    for g in groups if isinstance(groups, list) else []:
         if not isinstance(g, dict):
             continue
         if g.get("id"):
             by_id[str(g["id"])] = g
-        for b in g.get("buckets") or []:
+        buckets = g.get("buckets")
+        for b in buckets if isinstance(buckets, list) else []:
             if isinstance(b, dict) and b.get("id"):
                 by_id[str(b["id"])] = b
     return by_id
+
+
+def _remaining_fraction(group):
+    """A group's `remaining_fraction` where it is a finite number from 0 to 1 (not a bool), else
+    None: a missing or malformed figure is no figure, never nothing used (R5)."""
+    val = group.get("remaining_fraction")
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        num = float(val)
+    except OverflowError:
+        return None
+    return num if math.isfinite(num) and 0.0 <= num <= 1.0 else None
+
+
+def _unknown_band(wanted, models):
+    """The answer where usage gives no figure (qa2-harness-sanitization R5): fail closed, no
+    parallel spend on a window nobody can read."""
+    fast = models.get("workhorse_fast", "flash_lite")
+    return {
+        "band": "unknown",
+        "bucket": wanted,
+        "buckets": {},
+        "source_available": False,
+        "used_5h": None,
+        "used_7d": None,
+        "pace_delta_7d": None,
+        "reset_5h": None,
+        "reset_7d": None,
+        "reset_5h_in": None,
+        "sleep_seconds": 0,
+        "max_workers": 0,
+        "cooldown_seconds": 0,
+        "design_model": fast,
+        "build_model": fast,
+        "routine_only": True,
+        "action": UNKNOWN_ACTION,
+    }
 
 
 def _eval_quota_pair(b5, bw, pacing, models, alignment, now):
@@ -1357,7 +1408,9 @@ def _eval_quota_pair(b5, bw, pacing, models, alignment, now):
 
 
 def classify_band(raw_usage, prefs=None, now=None, model=None):
-    """Compute band (`steady`, `paced`, `conserve`, `reserve`), model routing, and sleep timer."""
+    """Compute band (`steady`, `paced`, `conserve`, `reserve`), model routing, and sleep timer;
+    `unknown` where the answer gives no figure: no answer, none of USAGE_GROUPS, or a present
+    group whose `remaining_fraction` is no number from 0 to 1 (R5). Never raises on content."""
     now = time.time() if now is None else float(now)
     prefs = prefs or {}
     pacing = prefs.get("pacing") or {}
@@ -1366,6 +1419,9 @@ def classify_band(raw_usage, prefs=None, now=None, model=None):
     wanted = bucket_for_model(model)
 
     groups = _extract_groups(raw_usage)
+    present = [groups[k] for k in USAGE_GROUPS if groups.get(k)]
+    if not present or any(_remaining_fraction(g) is None for g in present):
+        return _unknown_band(wanted, models)
     buckets = {}
     if groups.get("gemini-5h") or groups.get("gemini-weekly"):
         buckets["gemini"] = _eval_quota_pair(
@@ -1376,26 +1432,6 @@ def classify_band(raw_usage, prefs=None, now=None, model=None):
             groups.get("3p-5h"), groups.get("3p-weekly"), pacing, models, alignment, now
         )
 
-    if not buckets:
-        return {
-            "band": "steady",
-            "bucket": wanted,
-            "buckets": {},
-            "source_available": False,
-            "used_5h": None,
-            "used_7d": None,
-            "pace_delta_7d": None,
-            "reset_5h": None,
-            "reset_7d": None,
-            "reset_5h_in": None,
-            "sleep_seconds": 0,
-            "max_workers": int(alignment.get("max_parallel_workers", 1)),
-            "cooldown_seconds": 0,
-            "design_model": models.get("frontier", "pro"),
-            "build_model": models.get("workhorse", "flash"),
-            "routine_only": False,
-            "action": "continue",
-        }
 
     active_key = wanted if wanted in buckets else ("gemini" if "gemini" in buckets else "claude")
     chosen = buckets[active_key]
@@ -1806,12 +1842,13 @@ def cmd_band(args, out, err):
     c = snap["context"]
     aug = snap.get("auggie_usage") or {}
     grade_map = {"steady": "healthy", "paced": "degraded", "conserve": "degraded", "reserve": "unhealthy"}
+    band_state = {"steady": "ok", "reserve": "fail", "unknown": "unknown"}
     grade = grade_map.get(b["band"], "unknown")
     ctx_k = int(round(c.get("estimated_tokens", 0) / 1000.0))
     ceil_k = int(round(c.get("ceiling_tokens", 350000) / 1000.0))
     pct = int(round(c.get("ratio", 0.0) * 100))
     rows = [
-        {"state": "ok" if b["band"] == "steady" else ("fail" if b["band"] == "reserve" else "warn"),
+        {"state": band_state.get(b["band"], "warn"),
          "label": "band",
          "finding": "%s (%s)" % (b["band"], b.get("bucket") or "auto")},
         {"state": "ok" if c.get("mark") == "OK" else ("fail" if c.get("mark") == "RESPAWN" else "warn"),
