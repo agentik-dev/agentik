@@ -168,6 +168,18 @@ class TestDumpEscapesWhatLoadRefuses(unittest.TestCase):
             self.assertEqual(ys.load("a: 1\nb: [x, y]\nc:\n  d: two\n"),
                              {"a": 1, "b": ["x", "y"], "c": {"d": "two"}})
 
+    def test_r11_a_value_ending_in_a_line_feed_round_trips(self):
+        # The fix row's R11: a plain value with a final line feed is quoted and escaped, so the
+        # line feed is kept and `dump`'s text holds it raw nowhere inside a value.
+        for s in ("x\n", "\n", "x\r\n", ".claude/edit-gates\n"):
+            for obj, lines in (({"a": s}, 1), ({"a": [s, "z"]}, 1),
+                               ({"a": [{"k": s, "n": 1}, {"k": "plain"}]}, 3)):
+                with self.subTest(value=s, shape=type(obj["a"]).__name__):
+                    text = dump(obj)
+                    self.assertEqual(text.count("\n"), lines, text)
+                    self.assertTrue(text.endswith("\n"), text)
+                    self.assertEqual(load(text), obj)
+
     def test_every_refused_character_is_a_backslash_u_escape(self):
         for ch in ("\x7f", "\x85", "\x9b", "\u2028", "\u2029"):
             with self.subTest(ch="U+%04X" % ord(ch)):

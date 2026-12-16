@@ -211,6 +211,31 @@ class TestIngestSpools(unittest.TestCase):
         )
         self.assertEqual(spools.read_heartbeat(self.target_dir / "run-a.json")["tool"], "Edit")
 
+    def test_r13_m08_of_two_spools_with_one_name_the_newer_heartbeat_wins(self):
+        # The fix row's R13 (review 1's M08): a temp spool and a run folder of one name share a
+        # target; the newer `at` wins whichever is read first (the temp root is read first).
+        for first_at, second_at, want in ((700.0, 600.0, "Read"), (600.0, 700.0, "Edit")):
+            with self.subTest(first_at=first_at):
+                shutil.rmtree(str(self.target_dir), True)
+                shutil.rmtree(str(self.tmp_root))
+                self.tmp_root.mkdir()
+                shutil.rmtree(str(self.spool_root))
+                self.spool_root.mkdir()
+                tmp_spool = Path(spools.make_spool(str(self.tmp_root)))
+                spools.write_heartbeat(tmp_spool / "heartbeat.json",
+                                       _hb(session_id="s-same", at=first_at, tool="Read"))
+                run_spool = self.spool_root / tmp_spool.name
+                run_spool.mkdir()
+                spools.write_heartbeat(run_spool / "heartbeat.json",
+                                       _hb(session_id="s-same", at=second_at, tool="Edit"))
+                ingested = spools.ingest_spools(
+                    str(self.spool_root), str(self.target_dir), tmp_root=str(self.tmp_root)
+                )
+                self.assertEqual([h["tool"] for h in ingested], [want])
+                self.assertEqual(os.listdir(self.target_dir), [tmp_spool.name + ".json"])
+                got = spools.read_heartbeat(self.target_dir / (tmp_spool.name + ".json"))
+                self.assertEqual(got["tool"], want)
+
     def test_missing_roots_return_empty(self):
         ingested = spools.ingest_spools(
             str(self.tmp / "nope-spools"),

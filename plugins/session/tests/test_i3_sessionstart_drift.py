@@ -542,6 +542,43 @@ class TestDriftLineEscapedAndBounded(_HermeticCase):
         self.assertEqual(hooks._i3_bounded(head, items[:3]), head + "; ".join(items[:3]))
         self.assertEqual(hooks._i3_bounded(head, ["a", "b"], ", ", " tail"), head + "a, b tail")
 
+    def test_r12_a_line_that_fits_max_out_is_written_whole(self):
+        # The fix row's R12: whole while the line fits; only a line over `MAX_OUT` is cut. The
+        # last issues are short, so a reserve for `and <n> more` would cut a line that fits.
+        head = "agentik-session: repo drift: "
+        for sep, tail in (("; ", ""), (", ", " has 0 attached turns (pointer untouched)")):
+            for total in (hooks.MAX_OUT - 1, hooks.MAX_OUT, hooks.MAX_OUT + 1):
+                items = ["issue %02d " % i + "x" * 40 for i in range(10)] + ["a", "b"]
+                pad = total - len(head + sep.join(items) + tail)
+                items[9] += "y" * pad
+                whole = head + sep.join(items) + tail
+                self.assertEqual(len(whole), total)
+                with self.subTest(sep=sep, total=total):
+                    line = hooks._i3_bounded(head, items, sep, tail)
+                    if total <= hooks.MAX_OUT:
+                        self.assertEqual(line, whole)
+                    else:
+                        self.assertLessEqual(len(line), hooks.MAX_OUT)
+                        self.assertTrue(line.endswith(" more" + tail), line[-60:])
+                        kept = line[len(head):len(line) - len(tail)].split(sep)
+                        self.assertEqual(kept[:-1], items[:len(kept) - 1])
+                        self.assertEqual(kept[-1], "and %d more" % (len(items) - len(kept) + 1))
+
+    def test_r13_x4_an_instruction_file_error_is_quoted_and_cut(self):
+        # The fix row's R13 (review 1's X4): each of `inst.errors` stands as its `repr`, cut to 80.
+        _write_repo_config(self.repo, "schema: agentik.repo/1\nrole: content\n")
+        (self.repo / "CLAUDE.md").write_text("x\n", encoding="utf-8")
+        os.symlink("other\n\x1b[2J" + "t" * 600, str(self.repo / "AGENTS.md"))
+        line = self._drift()
+        self._assert_bounded(line)
+        self.assertIn("AGENTS.md", line)
+        self.assertNotIn("\x1b", line)
+        self.assertNotIn("t" * 81, line)
+        issue = line[len("agentik-session: repo drift: "):]
+        self.assertIn(issue[0], "'\"")
+        self.assertLessEqual(len(issue), 80)
+        self.assertTrue(issue.endswith("..."), issue)
+
     def test_the_value_cut_is_repr_of_at_most_80_characters(self):
         for value in ("plain", "x" * 500, "\x00" * 500, "\U0010ffff" * 100, "it's \"q\""):
             with self.subTest(value=value[:5]):
@@ -592,6 +629,23 @@ class TestPointerTimestampsBounded(_HermeticCase):
         self._pointer("early", "0001-01-01T00:00:00+01:00")   # astimezone overflows
         self._pointer("good", good, succ="succ-good")
         self.assertIn("succ-good (20m)", self._notice())
+
+    def test_r13_x6_a_raise_inside_one_pointer_skips_that_pointer_alone(self):
+        # The fix row's R13 (review 1's X6): the per-pointer `try` holds whichever check raises.
+        good = (datetime.now(timezone.utc) - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for name in ("a-good", "m-bad", "z-good"):
+            self._pointer(name, good)
+        real = hooks._i3_successor_attached
+
+        def attached(roots, succ, doc):
+            if succ == "succ-m-bad":
+                raise OverflowError("made-up failure of one pointer")
+            return real(roots, succ, doc)
+
+        with mock.patch.object(hooks, "_i3_successor_attached", side_effect=attached):
+            notice = self._notice()
+        self.assertIn("succ-a-good (20m), succ-z-good (20m)", notice)
+        self.assertNotIn("succ-m-bad", notice)
 
     def test_parse_refuses_out_of_range(self):
         from agentik_core import spools
