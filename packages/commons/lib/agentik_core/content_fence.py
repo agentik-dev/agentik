@@ -477,7 +477,8 @@ class _ArgTable:
     `--name=value` and are refused alone; each is matched whole, never by prefix. `words` maps an exact option
     word (no cluster splitting, as `find -name`) to the number of words it consumes after it;
     with `clusters=False` no other word starting with `-` is accepted, `--` included. `numeric` accepts
-    `-<digits>`. Operands are bounded by `min_operands` and `max_operands`. With `one_letter` a
+    `-<digits>`. Operands are bounded by `min_operands` and `max_operands`; where `max_operands`
+    is set, every word after the first operand counts as an operand, whatever it begins with. With `one_letter` a
     short option word holds one option letter, with its value attached where the letter takes
     one: a word of two or more option letters is refused. With `next_word=False` no option takes
     the next word as its value: a value letter at a word's end, a `long_values` word without `=`
@@ -878,6 +879,10 @@ def _scan_args(table: _ArgTable, args: Sequence[str], *, stop_at_operand: bool =
             if stop_at_operand:
                 return operands, i
             operands += 1
+            # A program that bounds its operands stops reading options at the first one (`uniq`
+            # takes the word after its input as its output file): every later word is an operand.
+            if table.max_operands is not None:
+                only_operands = True
             i += 1
             continue
         if a == "--":
