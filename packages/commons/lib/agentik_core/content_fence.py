@@ -794,16 +794,192 @@ def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
     return sorted(paths), None
 
 
+_StatRecord = Tuple[object, ...]
+
+# Files of the git directory that git itself rewrites on a read (`git status` refreshes the
+# index) or that hold only history and content (`objects/`, `logs/`), left out of the snapshot.
+_GIT_DIR_SKIP_DIRS = frozenset({"objects", "logs"})
+
+
+@dataclasses.dataclass(frozen=True)
+class ProtectedSnapshot:
+    """Stat records, taken before a command, of the paths planes 1 and 2 match and of the git
+    directory's files. Keys of `tree` are `/`-separated paths below the top; keys of `git_files`
+    are such paths where the git directory is below the top, else absolute paths."""
+
+    top: str
+    tree: Mapping[str, _StatRecord]
+    git_files: Mapping[str, _StatRecord]
+
+
+def _stat_record(path: str) -> Optional[_StatRecord]:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return ("link", os.readlink(path))
+        except OSError:
+            return ("link", None)
+    if stat.S_ISDIR(st.st_mode):
+        kind = "dir"
+    elif stat.S_ISREG(st.st_mode):
+        kind = "file"
+    else:
+        kind = "other"
+    return (kind, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ino)
+
+
+def _protected_plane(fence: ContentFence, rel: str) -> Optional[Tuple[str, str]]:
+    hit1 = fence._match_any([rel], fence.edit_gates)
+    if hit1 is not None:
+        return "plane1_edit_gates", hit1
+    hit2 = fence._match_any([rel], fence.protect_design)
+    if hit2 is not None:
+        return "plane2_protect_design", hit2
+    return None
+
+
+def _git_dirs(top: str) -> List[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", top, "rev-parse", "--absolute-git-dir", "--git-common-dir"],
+            capture_output=True,
+            env=_clean_git_env(),
+            timeout=15.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    dirs: List[str] = []
+    for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+        if not line:
+            continue
+        path = line if os.path.isabs(line) else os.path.join(top, line)
+        real = os.path.realpath(path)
+        if real not in dirs:
+            dirs.append(real)
+    return dirs
+
+
+def _git_file_key(top: str, path: str) -> str:
+    if _is_within(path, top) and path != top:
+        return "/".join(p for p in path[len(top.rstrip(os.sep)) + 1:].split(os.sep) if p)
+    return path
+
+
+def _snapshot_git_dir(top: str, base: str, out: Dict[str, _StatRecord]) -> None:
+    for dirpath, dirnames, filenames in os.walk(base):
+        rel_dir = os.path.relpath(dirpath, base)
+        parts = [] if rel_dir == os.curdir else rel_dir.split(os.sep)
+        at_git_top = not parts or (len(parts) == 2 and parts[0] == "worktrees")
+        if at_git_top:
+            dirnames[:] = [d for d in dirnames if d not in _GIT_DIR_SKIP_DIRS]
+        names = list(filenames) + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]
+        for name in names:
+            if name.endswith(".lock") or (at_git_top and name == "index"):
+                continue
+            path = os.path.join(dirpath, name)
+            rec = _stat_record(path)
+            if rec is not None:
+                out[_git_file_key(top, path)] = rec
+
+
+def snapshot_protected(repo_root: str, fence: Optional[ContentFence] = None) -> ProtectedSnapshot:
+    """Record every path below the top that plane 1 or plane 2 matches (ignored and untracked
+    ones included, links not followed, `.git` not entered) and every file of the git directory
+    and the common directory except `objects/`, `logs/`, `index` and `*.lock`: by type, mode,
+    size, `st_mtime_ns` and inode, a link by its target text."""
+    active_fence = ContentFence.from_repo(repo_root) if fence is None else fence
+    top = active_fence.repo_root
+    tree: Dict[str, _StatRecord] = {}
+    for dirpath, dirnames, filenames in os.walk(top):
+        if dirpath == top:
+            dirnames[:] = [d for d in dirnames if d != ".git"]
+            rel_dir = ""
+        else:
+            rel_dir = "/".join(p for p in os.path.relpath(dirpath, top).split(os.sep) if p)
+        for name in list(dirnames) + list(filenames):
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            if _protected_plane(active_fence, rel) is None:
+                continue
+            rec = _stat_record(os.path.join(dirpath, name))
+            if rec is not None:
+                tree[rel] = rec
+    git_files: Dict[str, _StatRecord] = {}
+    for base in _git_dirs(top):
+        _snapshot_git_dir(top, base, git_files)
+    return ProtectedSnapshot(top=top, tree=tree, git_files=git_files)
+
+
+def _snapshot_changes(
+    fence: ContentFence, before: ProtectedSnapshot, after: ProtectedSnapshot
+) -> List[FenceDecision]:
+    out: List[FenceDecision] = []
+
+    def _how(key: str, old: Mapping[str, _StatRecord], new: Mapping[str, _StatRecord]) -> Optional[str]:
+        if key not in old:
+            return "added"
+        if key not in new:
+            return "removed"
+        return "changed" if old[key] != new[key] else None
+
+    for key in sorted(set(before.tree) | set(after.tree)):
+        how = _how(key, before.tree, after.tree)
+        if how is None:
+            continue
+        hit = _protected_plane(fence, key)
+        plane, pat = hit if hit is not None else ("plane1_edit_gates", None)
+        out.append(
+            FenceDecision(
+                allowed=False,
+                plane=plane,
+                rel_path=key,
+                resolved_path=os.path.join(after.top, *key.split("/")),
+                matched_pattern=pat,
+                reason=f"{key!r} {how} by the command ({plane})",
+            )
+        )
+    for key in sorted(set(before.git_files) | set(after.git_files)):
+        how = _how(key, before.git_files, after.git_files)
+        if how is None:
+            continue
+        out.append(
+            FenceDecision(
+                allowed=False,
+                plane="plane1_edit_gates",
+                rel_path=key,
+                resolved_path=key if os.path.isabs(key) else os.path.join(after.top, *key.split("/")),
+                matched_pattern=None,
+                reason=f"git directory file {key!r} {how} by the command (plane1_edit_gates)",
+            )
+        )
+    return out
+
+
 def screen_git_changes(
     repo_root: str,
     fence: Optional[ContentFence] = None,
+    *,
+    before: Optional[ProtectedSnapshot] = None,
 ) -> ScreenResult:
-    """Screen live git diff/status changes against the 3-plane `ContentFence`.
+    """Screen a command's changes against the 3-plane `ContentFence`.
 
     Catches any shell-written edit to Plane 1 (governance/edit-gates), Plane 2 (`protect_design`),
     or paths outside Plane 3 (`allow_write`). Fails closed if `git status` fails.
+
+    With `before` (a `snapshot_protected` taken before the command), each plane 1 or plane 2
+    path and each git directory file added, removed or changed since then is refused too, so a
+    commit inside the command, a skip-worktree bit, an ignored path and a write below `.git/`
+    are seen. With `before=None` the screen sees only what `git status` and `git diff HEAD` list.
     """
     active_fence = ContentFence.from_repo(repo_root) if fence is None else fence
+    snap_violations: List[FenceDecision] = []
+    if before is not None:
+        after = snapshot_protected(active_fence.repo_root, active_fence)
+        snap_violations = _snapshot_changes(active_fence, before, after)
     changed, git_err = _git_changed_paths(active_fence.repo_root)
     if git_err is not None:
         return ScreenResult(
@@ -818,16 +994,25 @@ def screen_git_changes(
                     matched_pattern=None,
                     reason=git_err,
                 ),
-            ),
+            )
+            + tuple(snap_violations),
         )
     violations: List[FenceDecision] = []
     for rel in changed:
         decision = active_fence.check_write(rel)
         if not decision.allowed:
             violations.append(decision)
+    named = {v.rel_path for v in violations}
+    checked = list(changed)
+    for v in snap_violations:
+        if v.rel_path not in named:
+            named.add(v.rel_path)
+            violations.append(v)
+        if v.rel_path not in checked:
+            checked.append(v.rel_path)
     return ScreenResult(
         ok=len(violations) == 0,
-        checked_paths=tuple(changed),
+        checked_paths=tuple(checked),
         violations=tuple(violations),
     )
 
@@ -1049,8 +1234,12 @@ def run_foreground_check(
     """Run a check command in the foreground in `repo_root` with bounded timeout and 0 worktrees.
 
     The timeout is bounded to `min(timeout_sec, content.check_timeout_sec)` when `repo_root` has
-    `role: content` (default `120` seconds, maximum `600` seconds). Kills the child process group
-    on timeout and creates zero detached worktrees.
+    `role: content` (default `120` seconds, maximum `600` seconds). The command runs in its own
+    process group; at the bound and on every return path the group and every descendant read
+    from the process table are killed, and after the bound's kill output is read for at most
+    `_KILL_GRACE_SEC`. A child that left the group and whose parent has already exited is out of
+    reach. In a `role: content` repository the plane 1 and plane 2 paths and the git directory
+    are snapshotted before the command and screened after it. Creates zero detached worktrees.
     """
     if (
         isinstance(timeout_sec, bool)
@@ -1081,6 +1270,9 @@ def run_foreground_check(
     run_env = dict(os.environ if env is None else env)
 
     before_wt = _count_worktrees(real_root)
+    before_snap: Optional[ProtectedSnapshot] = None
+    if screen_after and fence is not None and os.path.lexists(os.path.join(real_root, ".git")):
+        before_snap = snapshot_protected(real_root, fence)
     t0 = time.monotonic()
     timed_out = False
     stdout_text = ""
@@ -1135,7 +1327,7 @@ def run_foreground_check(
 
     screen: Optional[ScreenResult] = None
     if screen_after and fence is not None and os.path.lexists(os.path.join(real_root, ".git")):
-        screen = screen_git_changes(real_root, fence=fence)
+        screen = screen_git_changes(real_root, fence=fence, before=before_snap)
 
     ok = (
         not timed_out
