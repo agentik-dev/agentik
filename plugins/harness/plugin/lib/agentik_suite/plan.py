@@ -31,7 +31,8 @@ import sys
 import agentik_install
 
 MARKETPLACE = "agentik"
-SOURCE = "agentik-dev/agentik-commons"
+SOURCE = "agentik-dev/agentik"
+FORMER_SOURCES = ("agentik-dev/agentik-commons",)
 FLOOR = (3, 9)
 DOOR = agentik_install.DOOR
 SUITE = "agentik-harness"  # the command the door hands a word it has no tool for

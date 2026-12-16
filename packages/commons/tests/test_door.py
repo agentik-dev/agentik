@@ -17,8 +17,9 @@ DOOR = ROOT / "bin" / "agentik"
 SYSTEM = "/usr/bin:/bin"
 # a stub prints its own name, then each arg between brackets, then exits with {code}
 STUB = '#!/bin/sh\nprintf "%s" "${{0##*/}}"\nfor a in "$@"; do printf "[%s]" "$a"; done\necho\nexit {code}\n'
-ENTRY = "agentik-dev/agentik-harness"
-NEXT = "next: git clone https://github.com/%s && agentik-harness/setup" % ENTRY
+ENTRY = "agentik-dev/agentik"
+NEXT = "next: git clone https://github.com/%s && agentik/plugins/harness/setup" % ENTRY
+FORMER_CLONES = ("agentik-commons/setup", "agentik-harness/setup")
 USAGE = "usage: agentik [<verb or tool> [args...]] | agentik help [<verb or tool>] | agentik --version"
 SETUP = "#!/bin/sh\necho setup ran\n"
 
@@ -102,15 +103,15 @@ class DoorTest(unittest.TestCase):
         # the next: line, pasted into a shell in any folder: a stub git that makes the clone
         with open(os.path.join(self.stubs, "git"), "w") as fh:
             fh.write('#!/bin/sh\n[ "$1 $2" = "clone https://github.com/%s" ] || exit 9\n'
-                     'mkdir agentik-harness && printf "#!/bin/sh\\nexit 0\\n" > agentik-harness/setup\n'
-                     'chmod +x agentik-harness/setup\n' % ENTRY)
+                     'mkdir -p agentik/plugins/harness && printf "#!/bin/sh\\nexit 0\\n" > agentik/plugins/harness/setup\n'
+                     'chmod +x agentik/plugins/harness/setup\n' % ENTRY)
         os.chmod(os.path.join(self.stubs, "git"), 0o755)
         work = os.path.join(self.home, "anywhere")
         os.mkdir(work)
         p = subprocess.run(["sh", "-c", NEXT[len("next: "):]], cwd=work, capture_output=True, text=True,
                            env={"HOME": self.home, "PATH": "%s:%s" % (self.stubs, SYSTEM)}, timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertTrue(os.path.isfile(os.path.join(work, "agentik-harness", "setup")))
+        self.assertTrue(os.path.isfile(os.path.join(work, "agentik", "plugins", "harness", "setup")))
 
     # acceptance 7
     def test_7_no_suite_the_doors_own_answers(self):
@@ -119,7 +120,7 @@ class DoorTest(unittest.TestCase):
             self.assertEqual((code, err), (0, NEXT + "\n"), args)
             self.assertTrue(out.startswith(USAGE + "\n"), args)
             self.assertIn("no agentik-* tool on PATH", out)
-        self.assertEqual(self.run_door("--version"), (0, "agentik 0.4.0 (no suite installed)\n", ""))
+        self.assertEqual(self.run_door("--version"), (0, "agentik 0.5.0 (no suite installed)\n", ""))
         for args in (("--json",), ("--version", "--json"), ("-q", "x"), ("help", "--json"),
                      ("help", "x", "y")):
             self.assertEqual(self.run_door(*args), (2, "", USAGE + "\n"), args)
@@ -146,7 +147,7 @@ class DoorTest(unittest.TestCase):
         self.assertTrue(os.access(DOOR, os.X_OK))
         self.assertEqual(subprocess.run(["sh", "-n", str(DOOR)]).returncode, 0)
         self.assertLess(len(data.splitlines()), 120)
-        self.assertRegex(data.decode("ascii"), r"(?m)^VERSION=0\.4\.0$")
+        self.assertRegex(data.decode("ascii"), r"(?m)^VERSION=0\.5\.0$")
         self.assertFalse(re.search(rb"[^\t\n\x20-\x7e]", data), "an escape byte or a mark")
 
     def unset_path(self, shell):
@@ -294,9 +295,9 @@ class DoorLine(unittest.TestCase):
                            cwd=cwd, timeout=60)
         return p.stderr.splitlines()[-1]
 
-    def clone(self, where):
-        path = os.path.join(where, "setup")
-        os.makedirs(where, exist_ok=True)
+    def clone(self, where, rel="plugins/harness/setup"):
+        path = os.path.join(where, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as fh:
             fh.write(SETUP)
         os.chmod(path, 0o755)
@@ -312,56 +313,54 @@ class DoorLine(unittest.TestCase):
         self.assertEqual(self.door(self.tmp, "--help"), NEXT)
 
     def test_a_clone_here_is_its_setup_by_its_path(self):
-        clone = self.clone(os.path.join(self.tmp, "agentik-commons"))
+        clone = self.clone(os.path.join(self.tmp, "agentik"))
         for args in (("nosuch",), ("--help",)):
             line = self.door(self.tmp, *args)
-            self.assertEqual(line, "next: %s/setup" % clone, args)
+            self.assertEqual(line, "next: %s/plugins/harness/setup" % clone, args)
             self.assertEqual(self.runs(line, self.tmp), (0, "setup ran\n"))
             self.assertEqual(self.runs(line, "/"), (0, "setup ran\n"))
 
     def test_in_the_clone_itself(self):
-        clone = self.clone(os.path.join(self.tmp, "agentik-commons"))
+        clone = self.clone(os.path.join(self.tmp, "agentik"))
         line = self.door(clone)
-        self.assertEqual(line, "next: %s/setup" % clone)
+        self.assertEqual(line, "next: %s/plugins/harness/setup" % clone)
         self.assertEqual(self.runs(line, clone), (0, "setup ran\n"))
 
     def test_a_path_with_a_space_is_given_from_here(self):
         where = os.path.join(self.tmp, "a b")
-        self.clone(os.path.join(where, "agentik-commons"))
+        self.clone(os.path.join(where, "agentik"))
         line = self.door(where)
-        self.assertEqual(line, "next: agentik-commons/setup")
+        self.assertEqual(line, "next: agentik/plugins/harness/setup")
         self.assertEqual(self.runs(line, where), (0, "setup ran\n"))
 
     def test_a_setup_that_cannot_run_goes_through_sh(self):
-        for where, shown in ((self.tmp, "%s/agentik-commons/setup" % self.tmp),
-                             (os.path.join(self.tmp, "a b"), "agentik-commons/setup")):
-            os.makedirs(os.path.join(where, "agentik-commons"))
-            with open(os.path.join(where, "agentik-commons", "setup"), "w") as fh:
+        for where, shown in ((self.tmp, "%s/agentik/plugins/harness/setup" % self.tmp),
+                             (os.path.join(self.tmp, "a b"), "agentik/plugins/harness/setup")):
+            target = os.path.join(where, "agentik", "plugins", "harness", "setup")
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w") as fh:
                 fh.write(SETUP)
             for args in (("nosuch",), ("--help",)):
                 line = self.door(where, *args)
                 self.assertEqual(line, "next: sh " + shown, args)
                 self.assertEqual(self.runs(line, where), (0, "setup ran\n"))
 
-    def test_a_harness_clone_here_and_in_clone(self):
-        clone = self.clone(os.path.join(self.tmp, "agentik-harness"))
-        for args in (("nosuch",), ("--help",)):
-            line = self.door(self.tmp, *args)
-            self.assertEqual(line, "next: %s/setup" % clone, args)
-            self.assertEqual(self.runs(line, self.tmp), (0, "setup ran\n"))
-        line = self.door(clone)
-        self.assertEqual(line, "next: %s/setup" % clone)
-        self.assertEqual(self.runs(line, clone), (0, "setup ran\n"))
-        self.clone(os.path.join(self.tmp, "agentik-commons"))
-        self.assertEqual(self.door(self.tmp), "next: %s/setup" % clone)
+    def test_former_clones_are_ignored(self):
+        for rel in FORMER_CLONES:
+            folder, _, script = rel.partition("/")
+            clone = self.clone(os.path.join(self.tmp, folder), rel=script)
+            for args in (("nosuch",), ("--help",)):
+                self.assertEqual(self.door(self.tmp, *args), NEXT, (rel, args))
+            self.assertEqual(self.door(clone), NEXT, rel)
 
     def test_a_folder_with_no_setup_stands_in_the_way(self):
-        os.makedirs(os.path.join(self.tmp, "agentik-harness", "notes"))
+        os.makedirs(os.path.join(self.tmp, "agentik", "notes"))
         for args in (("nosuch",), ("--help",)):
             p = subprocess.run([str(DOOR), *args], capture_output=True, text=True, env=self.env, cwd=self.tmp,
                                timeout=60)
             lines = p.stderr.splitlines()
             self.assertEqual([x for x in lines if x.startswith("next:")], [], lines)
+            self.assertIn("agentik", lines[-1])
             self.assertIn("stands in the way", lines[-1])
             self.assertLessEqual(len(lines[-1]), 76 + len("agentik: "))
 
