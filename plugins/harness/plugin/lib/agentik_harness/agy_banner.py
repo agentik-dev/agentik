@@ -273,9 +273,26 @@ def _segment(head, summary, others):
     return head + summary + tail
 
 
+def _meter_handed(meter, here):
+    """R4: the meter is `here`'s and shows a handover (`handover_state` != 'none' or truthy `successor_cid`)."""
+    try:
+        cid = meter.get("conversation_id") if isinstance(meter, dict) else None
+    except Exception:
+        return False
+    if cid != here:
+        return False
+    try:
+        if "handover_state" in meter and meter["handover_state"] != "none":
+            return True
+        return bool(meter.get("successor_cid"))
+    except Exception:
+        return True
+
+
 def _next_move(sessions, here):
     here_ok = _valid_cid(here)
     here_records = []
+    here_handed = False
     candidates = {}
     excluded = set()
     for meter, doc in _pairs(sessions):
@@ -284,10 +301,15 @@ def _next_move(sessions, here):
         if busy is not None:
             # R15: a meter that reads busy excludes its conversation before any other branch.
             excluded.add(busy)
+        if here_ok and _meter_handed(meter, here):
+            # R4: a meter of `here` showing a handover gives no `here` move.
+            here_handed = True
         if record is None:
             continue
         cid = record["conversation_id"]
         if here_ok and cid == here:
+            if record["state"] == "handed":
+                here_handed = True
             here_records.append(record)
             continue
         if not _attachable(meter, record):
@@ -297,7 +319,7 @@ def _next_move(sessions, here):
             candidates[cid] = record
     for cid in excluded:
         candidates.pop(cid, None)
-    here_record = max(here_records, key=_here_key) if here_records else None
+    here_record = None if here_handed else (max(here_records, key=_here_key) if here_records else None)
     if here_record is not None and here_record["state"] != "blocked":
         # R16: a newer running, stopped or handed record of `here` gives no `here` move.
         here_record = None
@@ -319,8 +341,11 @@ def _next_move(sessions, here):
 def next_move(sessions, here=None):
     """One Studio Next Move from `(meter, record)` pairs; `here` is the conversation shown.
 
-    The newest record of `here`, where it is blocked, gives kind `here` (no command),
-    whatever its meter holds.
+    The newest record of `here`, where it is blocked and `here` has not handed over, gives kind
+    `here` (no command); a busy meter of `here` with no handover still gives the `here` move.
+    Where any pair holds a `handed` record of `here` (at any `since`) or a meter of `here` with
+    `handover_state` present and not `"none"` or a truthy `successor_cid`, `here` gets no `here`
+    move and the attach branch runs instead (`here` still never attaches).
     Otherwise the oldest blocked conversation whose meter shows nothing running since (R6),
     other than `here`, gives kind `attach` with its `agy -r` paste line; a conversation
     with any pair that is not attachable (a busy meter, a newer record) never attaches,
