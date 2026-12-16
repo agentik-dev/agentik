@@ -21,7 +21,7 @@ import os
 
 from . import adr, ask, format2, questions, recover
 from .answer import pick, since
-from .common import Refusal, commit_texts, held, read_text, records_of
+from .common import Refusal, commit_texts, read_text, records_of
 from .ledger import display
 
 __all__ = ["cmd_new", "cmd_answer", "draft_text", "left_text"]
@@ -55,7 +55,7 @@ def cmd_new(args, path, out, err):
     """R2: question N in the question file. c3 R2: `new` drafts no ADR."""
     title, parts, options, report = ask.question_parts(args, path)
     home, asked = _records(path, "new")
-    with held(os.path.join(home, ask.LOCK), ask.NEW_WAIT, err):
+    with recover.hold(home, ask.LOCK, ask.NEW_WAIT, err, "new"):
         old = read_text(asked) if os.path.exists(asked) else ask.FRESH
         ask.check_open(old, asked)
         number = format2.next_number(path)
@@ -152,7 +152,7 @@ def cmd_answer(args, path, out, err):
     folder = format2.folder_of(path)
     home, asked = _records(path, "answer")
     batch = left = answered = None
-    with held(os.path.join(home, ask.LOCK), ask.NEW_WAIT, err):
+    with recover.hold(home, ask.LOCK, ask.NEW_WAIT, err, "answer"):
         format2._sound(path, "answer")
         if not os.path.exists(asked):
             raise Refusal("answer: no %s beside the ledger; nothing written" % display(asked))

@@ -238,9 +238,15 @@ def marker_lines(found):
 
 def problems_of(path, folder, cwd=None):
     """R5: the lint of the ADR folder (`adrlog.lint`, I1 to I4), then the question file's
-    own lint where the records keep one, as format 1 reads it; one line each."""
-    problems = list(adrlog.lint(folder))
+    own lint where the records keep one, as format 1 reads it; one line each. qa3 R3: a
+    journal left by a stopped write comes first."""
+    problems = []
     home = records_of(os.path.dirname(os.path.abspath(path)), "lint")
+    if home is not None:
+        stopped = recover.problem(home, cwd)
+        if stopped is not None:
+            problems.append(stopped)
+    problems += list(adrlog.lint(folder))
     beside = os.path.join(home, questions.NAME) if home is not None else None
     if beside is not None and os.path.isfile(beside):
         name = display(beside, cwd)
@@ -310,7 +316,7 @@ def cmd_render(args, path, out, err):
     if args.check or args.lint:
         return _render(args, path, out, err)
     home = records_of(os.path.dirname(os.path.abspath(path)), "render", write=True)
-    with held(os.path.join(home, LOCK), WAIT, err):
+    with recover.hold(home, LOCK, WAIT, err, "render"):
         return _render(args, path, out, err, journal=recover.path_of(home))
 
 
@@ -1168,9 +1174,10 @@ def slug(title):
 
 
 def _lock(path, verb, err):
-    """The write lock, `.new.lock` in the records folder, as `new` and `render` take it."""
+    """The write lock, `.new.lock` in the records folder, as `new` and `render` take it;
+    qa3 R3 refuses when `.new.journal` is present."""
     home = records_of(os.path.dirname(os.path.abspath(path)), verb, write=True)
-    return held(os.path.join(home, LOCK), WAIT, err)
+    return recover.hold(home, LOCK, WAIT, err, verb)
 
 
 def _journal(path, verb):
