@@ -259,10 +259,12 @@ RUN_NAME_KEY = "records_repo"
 
 
 def _run_name(counts: Any) -> Optional[str]:
-    """The records name an import run recorded in its `counts`, or None where it holds none."""
+    """The records name an import run recorded in its `counts`, or None where it holds none:
+    a value that is no JSON object, a name that is no text and JSON nested past the parser's
+    depth leave the run unnamed."""
     try:
         doc = json.loads(counts) if isinstance(counts, str) else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     name = doc.get(RUN_NAME_KEY) if isinstance(doc, dict) else None
     return name if isinstance(name, str) and name else None
