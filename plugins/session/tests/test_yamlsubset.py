@@ -141,3 +141,26 @@ class _UnittestYAMLSubset(unittest.TestCase):
     def test_dump_refuses_nested_lists(self):
         with self.assertRaises(ValueError):
             dump({"a": [[1]]})
+
+
+# The fix row s2-sessionstart-drift-spools-2, R4: every character the delegated `load` refuses
+# raw (C0, DEL, C1, U+2028, U+2029) is written by `dump` as an escape, so `load(dump(x)) == x`.
+REFUSED_RAW = ([chr(c) for c in range(0x00, 0x20)] + [chr(c) for c in range(0x7F, 0xA0)]
+               + ["\u2028", "\u2029"])
+
+
+class TestDumpEscapesWhatLoadRefuses(unittest.TestCase):
+    def test_round_trip_in_a_scalar_a_flat_list_and_a_list_of_flat_mappings(self):
+        for ch in REFUSED_RAW:
+            s = "x" + ch + "y"
+            for obj in ({"a": s}, {"a": [s, "z"]}, {"a": [{"k": s, "n": 1}, {"k": "plain"}]}):
+                with self.subTest(ch="U+%04X" % ord(ch), shape=type(obj["a"]).__name__):
+                    text = dump(obj)
+                    self.assertNotIn(ch, text.replace("\n", "") if ch == "\n" else text)
+                    self.assertEqual(text.count("\n"), len(text.splitlines()))
+                    self.assertEqual(load(text), obj)
+
+    def test_every_refused_character_is_a_backslash_u_escape(self):
+        for ch in ("\x7f", "\x85", "\x9b", "\u2028", "\u2029"):
+            with self.subTest(ch="U+%04X" % ord(ch)):
+                self.assertEqual(dump({"a": ch}), 'a: "\\u%04x"\n' % ord(ch))
