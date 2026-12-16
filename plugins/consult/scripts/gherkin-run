@@ -75,6 +75,12 @@ PARAMETER = re.compile(r"<([^<>]*)>")
 NO_TITLE = "The tags here precede no Feature, Scenario or Examples line."
 HOLDS_STEPS = ("background", "scenario", "outline")
 _DONE_ENV = "_GHERKIN_RUN_DONE"
+# The mark _run_in_child puts first in its child's arguments; only a run that carries it acts
+# as the child, and only on a channel that parses and names an open pipe.
+_CHILD_MARK = "--_gherkin-run-child"
+_CHANNEL = re.compile(r"\A([0-9]{1,9}):([0-9a-f]{32})\Z")
+# stat.S_ISFIFO's test, written out: the runner imports only the modules gr1's shape test lists.
+_S_IFMT, _S_IFIFO = 0o170000, 0o010000
 # The after hook a scenario with no step of its own gets, so a report reader fails it too.
 NO_STEP = {"match": {"location": "gherkin-run: no step of its own"},
            "result": {"status": "failed", "duration": 0,
@@ -567,7 +573,8 @@ def _run_in_child(argv):
     token = os.urandom(16).hex()
     child_env = dict(os.environ)
     child_env[_DONE_ENV] = "%d:%s" % (w_fd, token)
-    cmd = [sys.executable] + _interp_flags() + [os.path.abspath(__file__)] + list(argv)
+    cmd = ([sys.executable] + _interp_flags() + [os.path.abspath(__file__), _CHILD_MARK]
+           + list(argv))
     proc = None
     try:
         try:
@@ -688,11 +695,33 @@ def _run_direct(argv):
     return 0 if ok else 1
 
 
+def _child_channel(channel):
+    """The record's descriptor and token where `channel` parses and names an open pipe, else
+    None."""
+    match = _CHANNEL.match(channel or "")
+    if not match:
+        return None
+    w_fd = int(match.group(1))
+    try:
+        if os.fstat(w_fd).st_mode & _S_IFMT != _S_IFIFO:
+            return None
+    except (OSError, OverflowError):
+        return None
+    return w_fd, match.group(2)
+
+
 def main(argv):
     channel = os.environ.pop(_DONE_ENV, None)
-    if channel is not None:
-        fd_text, _, token = channel.partition(":")
-        w_fd = int(fd_text)
+    if argv[:1] == [_CHILD_MARK]:
+        argv = argv[1:]
+        if sys.argv[1:2] == [_CHILD_MARK]:
+            del sys.argv[1]
+        found = _child_channel(channel)
+        if found is None:
+            print("gherkin-run: the child's record channel is not an open pipe this run's "
+                  "parent named; run gherkin-run without %s" % _CHILD_MARK, file=sys.stderr)
+            return 2
+        w_fd, token = found
         os.set_inheritable(w_fd, False)
         try:
             code = _run_direct(argv)

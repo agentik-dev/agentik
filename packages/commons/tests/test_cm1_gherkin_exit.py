@@ -334,5 +334,107 @@ def spawn_and_exit(ctx):
             os.kill(child_pid, 0)
 
 
+# The mark the parent puts first in its child's arguments (row s4-prep-triage-gherkin-fixes R2).
+CHILD_MARK = "--_gherkin-run-child"
+TOKEN = "0123456789abcdef" * 2
+DONE_ENV = "_GHERKIN_RUN_DONE"
+
+
+class InheritedMarkerTest(GherkinExitBase):
+    """R2 (H-B2): an inherited _GHERKIN_RUN_DONE never turns off the child process."""
+
+    def no_traceback(self, p):
+        self.assertNotIn("Traceback", p.stderr)
+
+    def test_inherited_value_keeps_the_child_guard(self):
+        self.write(
+            "features/die.feature",
+            "Feature: Die\n  Scenario: early zero\n    Given the step calls os._exit 0\n",
+        )
+        for value in ("1:x", "9:x", "zz"):
+            with self.subTest(value=value):
+                p = self.run_tool("features", **{DONE_ENV: value})
+                self.assertEqual(p.returncode, 1, (p.stdout, p.stderr))
+                self.assertIn(
+                    "gherkin-run: the run ended before its end (exit 0); a step ended the process",
+                    p.stderr,
+                )
+                self.no_traceback(p)
+
+    def test_inherited_value_passing_run_exits_0_with_every_line(self):
+        self.write(
+            "features/good.feature",
+            "Feature: Good\n"
+            "  Scenario: first\n    Given a passing step\n"
+            "  Scenario: second\n    Given a passing step\n",
+        )
+        p = self.run_tool("features", **{DONE_ENV: "1:x"})
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        self.assertEqual(
+            p.stdout.splitlines(),
+            ["features/good.feature:2 passed first", "features/good.feature:4 passed second"],
+        )
+
+    def test_a_step_sees_neither_the_variable_nor_the_mark(self):
+        self.write(
+            "features/steps/seen.py",
+            "import json, os, sys\nfrom gherkin_run import step\n"
+            '@step(r"the step writes what it sees")\n'
+            "def seen(ctx):\n"
+            '    with open("seen.json", "w", encoding="utf-8") as fh:\n'
+            '        json.dump({"env": dict(os.environ), "argv": sys.argv}, fh)\n',
+        )
+        self.write(
+            "features/seen.feature",
+            "Feature: Seen\n  Scenario: looks\n    Given the step writes what it sees\n",
+        )
+        p = self.run_tool("features", **{DONE_ENV: "1:x"})
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        self.assertEqual(p.stdout.splitlines(), ["features/seen.feature:2 passed looks"])
+        seen = json.loads(Path(self.top, "seen.json").read_text(encoding="utf-8"))
+        self.assertNotIn(DONE_ENV, seen["env"])
+        self.assertNotIn(CHILD_MARK, seen["argv"])
+        self.assertFalse(any(TOKEN in a or "_gherkin-run-child" in a for a in seen["argv"]))
+        self.assertEqual(seen["argv"][1:], ["features"])
+
+    def run_marked(self, value, pass_fds=()):
+        environ = dict(os.environ, HOME=self.top, PYTHONDONTWRITEBYTECODE="1")
+        environ.pop("PYTHONOPTIMIZE", None)
+        if value is None:
+            environ.pop(DONE_ENV, None)
+        else:
+            environ[DONE_ENV] = value
+        self.write(
+            "features/good.feature",
+            "Feature: Good\n  Scenario: first\n    Given a passing step\n",
+        )
+        return subprocess.run(
+            [sys.executable, str(RUNNER), CHILD_MARK, "features"], cwd=self.top,
+            capture_output=True, text=True, env=environ, timeout=15, pass_fds=pass_fds)
+
+    def assert_refused_mark(self, p):
+        self.assertEqual(p.returncode, 2, (p.stdout, p.stderr))
+        self.no_traceback(p)
+        lines = p.stderr.splitlines()
+        self.assertEqual(len(lines), 1, p.stderr)
+        self.assertTrue(lines[0].startswith("gherkin-run: the child's record channel "), lines)
+        self.assertFalse(Path(self.top, "ran.txt").exists())
+
+    def test_the_mark_with_a_malformed_value_exits_2(self):
+        for value in (None, "zz", "1:x", "1:" + TOKEN[:-1], "x:" + TOKEN, "1:" + TOKEN.upper()):
+            with self.subTest(value=value):
+                self.assert_refused_mark(self.run_marked(value))
+
+    def test_the_mark_with_a_closed_descriptor_exits_2(self):
+        self.assert_refused_mark(self.run_marked("97:" + TOKEN))
+
+    def test_the_mark_with_a_regular_files_descriptor_exits_2(self):
+        with open(os.path.join(self.top, "record.txt"), "wb") as fh:
+            fd = fh.fileno()
+            p = self.run_marked("%d:%s" % (fd, TOKEN), pass_fds=(fd,))
+        self.assert_refused_mark(p)
+        self.assertEqual(Path(self.top, "record.txt").read_bytes(), b"")
+
+
 if __name__ == "__main__":
     unittest.main()
