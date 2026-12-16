@@ -426,11 +426,19 @@ def _baseline(s, e):
     return _put(s, it._replace(status="planned", baseline=e.result))
 
 
+def _before_wake(s):
+    """Refused while a window limit's wake is still ahead, in any mode (R17: an owner stop from a
+    pause keeps the wake, and the account is inside its limit until then)."""
+    if s.wake_at is not None and s.clock < s.wake_at:
+        raise Refused("the wake is at %d" % s.wake_at)
+
+
 def _spawn(s, e):
     it = _get(s, e.key)
     _need(it, "planned")
     if s.mode != "running":
         raise Refused("the mode is %s" % s.mode)
+    _before_wake(s)
     if not (it.fast_path or it.packet):
         raise Refused("%s has no packet" % e.key)
     if it.hardening and not it.truth_table:
@@ -501,6 +509,7 @@ def _start_review(s, e):
         raise Refused("%s has had its two reviews" % e.key)
     if s.mode == "draining" and s.reason in ACCOUNT_STOPS:  # Night.tla:806
         raise Refused("the account stopped: %s" % s.reason)
+    _before_wake(s)
     return _put(s, it._replace(status="reviewing"))
 
 
@@ -662,7 +671,7 @@ def _lease_released(s, e):
 def _owner_stop(s, e):
     if s.mode not in ("running", "paused"):
         raise Refused("the mode is %s" % s.mode)
-    return s._replace(mode="draining", reason="owner-stop", wake_at=None)
+    return s._replace(mode="draining", reason="owner-stop")  # a pause's wake is kept (R17)
 
 
 def _drain(s, e):

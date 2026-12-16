@@ -598,7 +598,7 @@ class AccountStop(unittest.TestCase):  # R14: Night.tla:806, an account stop sta
 class OwnerStopKeepsTheWake(unittest.TestCase):  # R17: R6's wake over R9's drain
 
     def stopped_in_a_pause(self):
-        """Review 2's trace: a review in flight at a window hit (reset 60), then the owner's stop."""
+        """Review 2's trace: a review in flight at a window hit (reset 60), then the owner stops."""
         return run(checked(), T.StartReview(A), T.RateLimit("window", reset=60), T.OwnerStop())
 
     def test_r17_an_owner_stop_from_a_pause_keeps_the_wake(self):
