@@ -1164,13 +1164,21 @@ class TestR22ANameNoRunTells(RunNames):
         self.assertEqual(rc, 2, out + err)
         self.assertEqual(json.loads(out)["error"]["taken_by"], str(self.b))
 
-    def test_a_name_with_its_own_runs_still_imports(self):
+    def test_a_name_whose_unnamed_runs_meet_another_repository_imports_once_by_flag(self):
         other = self.tmp / "b" / "other"
         _init_repo(other, {"history/rows/ox/row.md": _row("ox")})
         self.assertEqual(self.import_rows(self.a)[:2], (0, "ok"))
         self.assertEqual(self.import_rows(other, "--records-repo", "beta")[:2], (0, "ok"))
         self.unname_every_run()
         self.assertEqual(self.import_rows(self.c)[:2], (2, "records_repo_taken"))
+        # R24: `proj`'s runs are all unnamed and `b/other`'s unnamed run is of another
+        # repository, so the store cannot tell who wrote `proj` (J1's shape): refused.
+        before = self.counts()
+        self.assertEqual(self.import_rows(self.a)[:2], (2, "records_repo_taken"))
+        self.assertEqual(self.counts(), before)
+        # The way out, once: the run then records `proj`, and that named run accounts for
+        # the name's rows, so a plain import passes again.
+        self.assertEqual(self.import_rows(self.a, "--records-repo", "proj")[:2], (0, "ok"))
         self.assertEqual(self.import_rows(self.a)[:2], (0, "ok"))
         self.assertEqual(self.rows_under("proj"), ["ax"])
 
