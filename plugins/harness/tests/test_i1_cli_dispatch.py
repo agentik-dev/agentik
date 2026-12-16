@@ -63,7 +63,7 @@ def _init_git_repo(path: Path, files: dict | None = None) -> None:
 
 
 class TestI1HarnessCliDispatch(unittest.TestCase):
-    def test_verbs_registered_and_version_0_5_19(self):
+    def test_verbs_registered_and_version_0_5_22(self):
         for verb in I1_VERBS:
             self.assertIn(verb, harness_cli.HARNESS_ONLY_VERBS)
             self.assertIn(verb, harness_cli.HARNESS_ONLY_SUMMARIES)
@@ -71,8 +71,8 @@ class TestI1HarnessCliDispatch(unittest.TestCase):
 
         plugin_json = Path(__file__).resolve().parents[1] / "plugin" / ".claude-plugin" / "plugin.json"
         declared = json.loads(plugin_json.read_text(encoding="utf-8"))["version"]
-        self.assertEqual(VERSION, "0.5.19")
-        self.assertEqual(declared, "0.5.19")
+        self.assertEqual(VERSION, "0.5.22")
+        self.assertEqual(declared, "0.5.22")
 
     def test_help_zero_network_io_and_plain_json_refusal(self):
         with tempfile.TemporaryDirectory() as tmp_s:
