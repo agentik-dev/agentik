@@ -26,7 +26,8 @@ nothing, no basename matching, `*`, `?` and brackets within one part, a part tha
 `**` spans any number of parts (zero included), case folded. A pattern, or a path the document
 would hold, carrying `"`, `\\` or a control character raises `SettingsError` (fail closed), and
 so does a gated path, the worktree root or the state folder holding `*`, `?` or `[`, which the
-sandbox would read as a glob. Each path the document carries is checked as given and on its
+sandbox would read as a glob, or starting with `~`. A tracked path the document does not name
+is checked only for its form (relative, no `./`, `..` or trailing `/`), never for its spelling. Each path the document carries is checked as given and on its
 real path, in `_real`, so a link cannot carry one of them in.
 
 Standard library only; Python 3.9.
@@ -95,12 +96,19 @@ def _check(text, what):
 
 
 def _relative(s):
-    """A pattern or path as it matches, or None for one that matches nothing."""
+    """A pattern line as it matches, or None for one that matches nothing."""
     while s.startswith("./"):
         s = s[2:]
     if not s or s.startswith("/") or s.startswith("~") or ".." in s.split("/"):
         return None
     return s.rstrip("/") or None
+
+
+def _plain(f):
+    """A tracked path as git lists it: relative, no `./` prefix, no `..` part, no trailing `/`.
+    Its spelling is checked only where the document names it (`_refuse`)."""
+    return bool(f) and not f.startswith(("/", "./")) and not f.endswith("/") \
+        and ".." not in f.split("/")
 
 
 def _is_glob(p):
@@ -141,10 +149,13 @@ def _is_feature(rel):
 
 
 def _refuse(path, what):
-    """A path that holds a character the settings cannot carry, or a glob one, fails closed."""
+    """A path that holds a character the settings cannot carry, a glob one, or a leading `~`
+    fails closed."""
     _check(path, what)
     if _is_glob(path):
         raise SettingsError("%s %r would read as a glob in the settings" % (what, path))
+    if path.startswith("~"):
+        raise SettingsError("%s %r would read as a home path in the settings" % (what, path))
 
 
 def _real(path, what):
@@ -197,11 +208,10 @@ def compile(worktree, *, patterns, files, state_dir, remotes=("origin",)):
     active = _active(patterns)
     gated = {LIST_REL}
     for f in files:
-        rel = _relative(f)
-        if rel is None or rel != f:
+        if not _plain(f):
             raise SettingsError("tracked path %r is not a plain relative path" % (f,))
-        if _is_list(rel) or _is_feature(rel) or any(_match(rel, p) for p in active):
-            gated.add(rel)
+        if _is_list(f) or _is_feature(f) or any(_match(f, p) for p in active):
+            gated.add(f)
     gated.update(p for p in active if not _is_glob(p))
     deny_write = sorted(_deny_paths(root, gated) | {state})
 
