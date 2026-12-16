@@ -845,8 +845,10 @@ class PureBareEnvBarrierTest(unittest.TestCase):
     def test_what_keeps_nothing(self):
         uncounted = {**_group(COLOR), "GIT_CONFIG_KEY_1": DENY[0], "GIT_CONFIG_VALUE_1": DENY[1]}
         self.assertEqual(self._git(uncounted), {})
-        for count in ("x", "", "-1", "٢"):
-            self.assertEqual(self._git(_group(EMPTY, DENY, count=count)), {}, count)
+        # R8: a count absent keeps nothing; a count present that no reader reads keeps the
+        # barrier (`test_an_unreadable_count_keeps_the_barrier`).
+        absent = {k: v for k, v in _group(EMPTY, DENY).items() if k != "GIT_CONFIG_COUNT"}
+        self.assertEqual(self._git(absent), {})
         self.assertEqual(self._git({}), {})
         self.assertEqual(self._git({**_group(COLOR), "GIT_CONFIG_PARAMETERS": "'a.b=c'"}), {})
 
@@ -858,6 +860,95 @@ class PureBareEnvBarrierTest(unittest.TestCase):
         self.assertEqual(self._git(other), _group(DENY))
         self.assertEqual(self._git(_group(EMPTY)), _group(EMPTY))
         self.assertEqual(self._git(_group(DENY, count=" +1")), _group(DENY))
+
+    def test_an_unreadable_count_keeps_the_barrier(self):
+        """ss1-...-2 R8: a `GIT_CONFIG_COUNT` present that `gate.GIT_NUMBER` does not read
+        keeps every complete pair `gate._push_barrier` recognises, whatever its number, in
+        the order of their numbers, renumbered from 0; a lone half is never kept."""
+        for count in ("4x", "-1", "x", "", "\u0662", "00000000002"):
+            self.assertEqual(self._git(_group(EMPTY, DENY, count=count)), _group(EMPTY, DENY),
+                             count)
+        mixed = _group(COLOR, EMPTY, TOKEN, DENY, COLOR, count="4x")
+        self.assertEqual(self._git(mixed), _group(EMPTY, DENY))
+        lone_key = {"GIT_CONFIG_COUNT": "4x", "GIT_CONFIG_KEY_0": EMPTY[0]}
+        self.assertEqual(self._git(lone_key), {})
+        lone_value = {"GIT_CONFIG_COUNT": "4x", "GIT_CONFIG_VALUE_0": DENY[1]}
+        self.assertEqual(self._git(lone_value), {})
+        self.assertEqual(self._git({**lone_key, "GIT_CONFIG_KEY_1": DENY[0],
+                                    "GIT_CONFIG_VALUE_1": DENY[1]}), _group(DENY))
+
+    def test_push_deny_over_a_count_of_eleven_digits_keeps_the_barrier(self):
+        """ss1-...-2 R8: `push_deny` after a caller count of 9999999998 or more writes a count
+        `gate.GIT_NUMBER` does not read, and pairs numbered past its ten digits."""
+        for count in ("9999999998", "9999999999", "12345678901"):
+            env = unattended.push_deny({"GIT_CONFIG_COUNT": count}, ["origin"])
+            self.assertEqual(self._git(env), _group(EMPTY, DENY), count)
+        env = unattended.push_deny({**_group(COLOR, count="12345678901")}, ["origin", "fork"])
+        fork = [("remote.fork.pushurl", v) for v in ("", unattended.DENIED_PUSH_URL)]
+        self.assertEqual(self._git(env), _group(EMPTY, DENY, *fork))
+
+    def test_the_barrier_outlives_every_check_drop_pattern(self):
+        """Review 1, N3: `bare_env` under `gate.check_drop` patterns that match git's config
+        names keeps the barrier's pairs whole."""
+        env = {"PATH": "/usr/bin:/bin",
+               **unattended.push_deny({**_group(COLOR), "GIT_CONFIG_PARAMETERS": "'a.b=c'"},
+                                      ["origin"])}
+        for drop in (("GIT_CONFIG_*",), ("GIT_*",), ("*",)):
+            with mock.patch.dict(os.environ, env, clear=True):
+                got = land.bare_env(drop)
+            self.assertEqual({k: v for k, v in got.items() if land.git_config_env(k)},
+                             _group(EMPTY, DENY), drop)
+        self.assertEqual(got, _group(EMPTY, DENY))
+
+
+class BarrierPushUnderAnUnreadableCountTest(unittest.TestCase):
+    """ss1-...-2 R8: where the caller's count is one `gate.GIT_NUMBER` does not read, a push in
+    `check_env`'s environment to a bare repository in a temp folder is refused."""
+
+    def setUp(self):
+        self.top = Path(os.path.realpath(tempfile.mkdtemp(prefix="ss1-r8-")))
+        self.addCleanup(shutil.rmtree, self.top, True)
+        (self.top / "home").mkdir()
+        self.base = {
+            "HOME": str(self.top / "home"),
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "demo-author",
+            "GIT_AUTHOR_EMAIL": "demo-author",
+            "GIT_COMMITTER_NAME": "demo-author",
+            "GIT_COMMITTER_EMAIL": "demo-author",
+            "PATH": f"{Path(REAL_GIT).parent}:/usr/bin:/bin",
+            "LC_ALL": "C",
+        }
+        self.bare = self.top / "bare.git"
+        self.repo = self.top / "demo"
+        self._git(self.top, "init", "-q", "--bare", str(self.bare))
+        self._git(self.top, "init", "-q", "-b", "main", str(self.repo))
+        self._git(self.repo, "commit", "-q", "--allow-empty", "-m", "base")
+        self._git(self.repo, "remote", "add", "origin", str(self.bare))
+
+    def _git(self, cwd, *args, env=None):
+        return subprocess.run([REAL_GIT, *args], cwd=str(cwd), env=env or self.base,
+                              capture_output=True, text=True, check=env is None)
+
+    def test_the_check_refuses_the_push(self):
+        cases = [unattended.push_deny({"GIT_CONFIG_COUNT": c}, ["origin"])
+                 for c in ("9999999998", "9999999999", "12345678901")]
+        cases.append(_group(EMPTY, DENY, count="00000000002"))
+        for caller in cases:
+            with mock.patch.dict(os.environ, {**self.base, **caller}, clear=True):
+                env = land.check_env(str(self.repo), ())
+            label = caller["GIT_CONFIG_COUNT"]
+            self.assertEqual({k: v for k, v in env.items() if land.git_config_env(k)},
+                             _group(EMPTY, DENY), label)
+            urls = self._git(self.repo, "config", "--get-all", "remote.origin.pushurl", env=env)
+            self.assertEqual(urls.stdout.splitlines(), ["", unattended.DENIED_PUSH_URL], label)
+            push = self._git(self.repo, "push", "origin", "HEAD:refs/heads/probe", env=env)
+            self.assertNotEqual(push.returncode, 0, label)
+            self.assertIn(unattended.DENIED_PUSH_URL, push.stderr, label)
+            ref = self._git(self.bare, "show-ref", "--verify", "-q", "refs/heads/probe",
+                            env={**self.base})
+            self.assertNotEqual(ref.returncode, 0, label)
 
 
 if __name__ == "__main__":
