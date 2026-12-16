@@ -260,6 +260,47 @@ class TestSessionStartDrift(_HermeticCase):
         sys_msg, _ = self._msg_and_ctx(self._run_start("d-agents"))
         self.assertIn("AGENTS.md", sys_msg)
 
+        # Amended ADR title in ledger while CLAUDE.md holds stale title -> drift warning
+        _write_ledger(self.repo, [(1, "First rule"), (2, "Amended second rule")])
+        _write_instruction(self.repo, "CLAUDE.md", [(1, "First rule"), (2, "Second rule")])
+        _write_instruction(
+            self.repo, "AGENTS.md", [(1, "First rule"), (2, "Amended second rule")], into_agents=True
+        )
+        sys_msg, _ = self._msg_and_ctx(self._run_start("d-title"))
+        self.assertIn("CLAUDE.md", sys_msg)
+
+        # Tree-scoped section (`### Every session of the tree`) is omitted from repo block
+        (self.repo / _LEDGER_FILE).write_text(
+            "---\nformat: 2\n---\n# Ledger\n\n## In force\n\n"
+            "### Every session of the tree\n\n#### ADR 5: Tree rule\n\nTree body.\n\n"
+            "### Rules\n\n#### ADR 1: First rule\n\nBody.\n",
+            encoding="utf-8",
+        )
+        _write_instruction(self.repo, "CLAUDE.md", [(1, "First rule")])
+        _write_instruction(self.repo, "AGENTS.md", [(1, "First rule")], into_agents=True)
+        sys_msg, _ = self._msg_and_ctx(self._run_start("d-tree-clean"))
+        self.assertNotIn("drift", sys_msg.lower())
+
+    def test_invalid_repo_config_and_escaping_edit_gates_fail_closed(self):
+        # Invalid `agentik.repo/1` manifest declaring `role: managed` without edit-gates
+        _write_repo_config(
+            self.repo,
+            "schema: agentik.repo/1\nrole: managed\ngate: {wall: 10}\n",
+        )
+        sys_msg, ctx = self._msg_and_ctx(self._run_start("d-bad-cfg"))
+        self.assertIn("config.yaml", sys_msg)
+        self.assertIn("edit-gates", sys_msg)
+        self.assertIn("missing", sys_msg.lower())
+        self.assertIn("config.yaml", ctx)
+
+        # Escaping `edit_gates` path in `role: managed`
+        _write_repo_config(
+            self.repo,
+            "schema: agentik.repo/1\nrole: managed\nedit_gates: ../escape\n",
+        )
+        sys_msg2, _ = self._msg_and_ctx(self._run_start("d-escape-gates"))
+        self.assertIn("edit_gates", sys_msg2)
+
     def test_draft155_content_symlink_four_conditions(self):
         # Allowed case: role: content, no ledger file/dir, AGENTS.md -> CLAUDE.md, regular CLAUDE.md
         _write_repo_config(self.repo, "schema: agentik.repo/1\nrole: content\n")
@@ -365,6 +406,60 @@ class TestUnattachedHandoverNotice(_HermeticCase):
         self.assertNotIn("succ-recent", sys_msg)
         self.assertNotIn("succ-requested", sys_msg)
         self.assertNotIn("succ-attached", sys_msg)
+
+    def test_exact_15m_boundary_harness_state_dir_and_nano_timestamps(self):
+        # 14m59s ago (899s) -> no notice; 15m01s ago (901s) in sibling agentik-harness state dir
+        # with dotted CID and 9-digit RFC3339 fractional seconds -> notice shown; pointer untouched.
+        ts_899 = (datetime.now(timezone.utc) - timedelta(seconds=899)).strftime(
+            "%Y-%m-%dT%H:%M:%S.123456789Z"
+        )
+        ts_901 = (datetime.now(timezone.utc) - timedelta(seconds=901)).strftime(
+            "%Y-%m-%dT%H:%M:%S.123456789Z"
+        )
+        h_sessions = self.xdg_state / "agentik-harness" / "sessions"
+        p_under = h_sessions / "pred.under" / "meter.json"
+        p_over = h_sessions / "pred.over" / "meter.json"
+        p_att = h_sessions / "pred.att" / "meter.json"
+        for p, doc in (
+            (
+                p_under,
+                {
+                    "handover_state": "completed",
+                    "successor_cid": "succ.899",
+                    "created_at": ts_899,
+                    "workspace": str(self.repo),
+                },
+            ),
+            (
+                p_over,
+                {
+                    "handover_state": "completed",
+                    "successor_cid": "succ.901",
+                    "created_at": ts_901,
+                    "workspace": str(self.repo),
+                },
+            ),
+            (
+                p_att,
+                {
+                    "handover_state": "completed",
+                    "successor_cid": "succ.att",
+                    "successor_attached_at": ts_899,
+                    "created_at": ts_901,
+                    "workspace": str(self.repo),
+                },
+            ),
+        ):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(doc), encoding="utf-8")
+
+        before_over = p_over.read_bytes()
+        out = hooks.session_start({"session_id": "cur-3", "cwd": str(self.repo)}, env=self.env)
+        sys_msg = out.get("systemMessage") or ""
+        self.assertNotIn("succ.899", sys_msg)
+        self.assertNotIn("succ.att", sys_msg)
+        self.assertIn("succ.901", sys_msg)
+        self.assertEqual(p_over.read_bytes(), before_over)
 
 
 class TestYamlsubsetDelegation(unittest.TestCase):

@@ -239,7 +239,10 @@ def load(
             elif ch in "[]{}":
                 fail(ln, "nested flow collection")
             elif ch == ",":
-                parts.append("".join(cur).strip(" "))
+                item = "".join(cur).strip(" ")
+                if not item:
+                    fail(ln, "empty flow item")
+                parts.append(item)
                 cur = []
             else:
                 cur.append(ch)

@@ -138,7 +138,7 @@ def make_spool(root) -> str:
     return tempfile.mkdtemp(prefix="%s%d-" % (SPOOL_PREFIX, os.getuid()), dir=os.fspath(root))
 
 
-_SAFE_KEY = re.compile(r"^(?!\.+\Z)[A-Za-z0-9._-]{1,128}\Z")
+_SAFE_KEY = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\Z")
 
 
 def _target_key(hb: dict, folder_name: str) -> str | None:
@@ -194,7 +194,10 @@ def ingest_spools(spool_root, target_dir, *, tmp_root="/tmp") -> list:
                 continue
             if st.st_uid != uid:
                 continue
-            if require_tmp_spool and stat.S_IMODE(st.st_mode) != 0o700:
+            if require_tmp_spool:
+                if stat.S_IMODE(st.st_mode) != 0o700:
+                    continue
+            elif st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
                 continue
             hb = read_heartbeat(os.path.join(entry_path, "heartbeat.json"))
             if hb is None:
@@ -211,12 +214,15 @@ def ingest_spools(spool_root, target_dir, *, tmp_root="/tmp") -> list:
         return []
 
     target_str = os.fspath(target_dir)
-    if os.path.lexists(target_str):
-        st_target = os.lstat(target_str)
-        if stat.S_ISLNK(st_target.st_mode) or not stat.S_ISDIR(st_target.st_mode):
-            return []
-    else:
-        os.makedirs(target_str, mode=0o700, exist_ok=True)
+    try:
+        if os.path.lexists(target_str):
+            st_target = os.lstat(target_str)
+            if stat.S_ISLNK(st_target.st_mode) or not stat.S_ISDIR(st_target.st_mode):
+                return []
+        else:
+            os.makedirs(target_str, mode=0o700, exist_ok=True)
+    except OSError:
+        return []
 
     best: dict = {}
     for key, hb in candidates:
@@ -228,10 +234,18 @@ def ingest_spools(spool_root, target_dir, *, tmp_root="/tmp") -> list:
     for key in sorted(best):
         hb = best[key]
         dest = os.path.join(target_str, "%s.json" % key)
+        try:
+            if os.path.lexists(dest) and stat.S_ISDIR(os.lstat(dest).st_mode):
+                continue
+        except OSError:
+            continue
         existing = read_heartbeat(dest)
         if existing is not None and _hb_at(existing) > _hb_at(hb):
             written.append(existing)
             continue
-        write_heartbeat(dest, hb)
+        try:
+            write_heartbeat(dest, hb)
+        except OSError:
+            continue
         written.append(hb)
     return written

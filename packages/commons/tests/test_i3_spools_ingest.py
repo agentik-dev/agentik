@@ -98,10 +98,42 @@ class TestIngestSpools(unittest.TestCase):
         spools.write_heartbeat(real_hb, _hb(session_id="s-linkfile"))
         (good_spool / "heartbeat.json").symlink_to(real_hb)
 
+        # Leading-dot session_id in a tmp spool must not pick `.hidden` as target key;
+        # it falls back to the safe `agentik-spool-...` folder name, while a leading-dot
+        # run folder under spool_root with leading-dot session_id/run_id is skipped completely.
+        dot_run = self.spool_root / ".dot-run"
+        dot_run.mkdir(mode=0o700)
+        spools.write_heartbeat(
+            dot_run / "heartbeat.json",
+            _hb(session_id=".hidden", run_id=".dot-run", at=10.0),
+        )
+        writable_run = self.spool_root / "run-world-writable"
+        writable_run.mkdir(mode=0o777)
+        os.chmod(writable_run, 0o777)
+        spools.write_heartbeat(
+            writable_run / "heartbeat.json",
+            _hb(session_id="s-world-writable", run_id="run-world-writable", at=11.0),
+        )
+
         ingested = spools.ingest_spools(
             str(self.spool_root), str(self.target_dir), tmp_root=str(self.tmp_root)
         )
         self.assertEqual(ingested, [])
+
+    def test_skips_directory_destination_collision_without_raising(self):
+        ok1 = self.spool_root / "run-collision"
+        ok2 = self.spool_root / "run-clean"
+        ok1.mkdir()
+        ok2.mkdir()
+        spools.write_heartbeat(ok1 / "heartbeat.json", _hb(session_id="s-collide", at=100.0))
+        spools.write_heartbeat(ok2 / "heartbeat.json", _hb(session_id="s-clean", at=200.0))
+        (self.target_dir / "s-collide.json").mkdir(parents=True)
+
+        ingested = spools.ingest_spools(
+            str(self.spool_root), str(self.target_dir), tmp_root=str(self.tmp_root)
+        )
+        self.assertEqual([h["session_id"] for h in ingested], ["s-clean"])
+        self.assertIsNotNone(spools.read_heartbeat(self.target_dir / "s-clean.json"))
 
     def test_skips_fifo_oversized_65537_and_deep_json(self):
         # 1. FIFO heartbeat.json: must never block
@@ -249,6 +281,12 @@ class TestRepoConfigSuiteAndDelegation(unittest.TestCase):
                     allow_flow=True,
                     allow_block_list_mappings=True,
                 )
+
+        # Leading or consecutive commas in flow lists must be refused
+        for bad_flow in ("a: [, 1]\n", "a: [1, , 2]\n", "a: [1, ]\n"):
+            with self.assertRaises(repo_config.RepoConfigError) as cm_flow:
+                repo_config.load(bad_flow, "<test>", allow_flow=True)
+            self.assertIn("empty flow item", cm_flow.exception.reason)
 
 
 if __name__ == "__main__":

@@ -65,7 +65,10 @@ def _split_flow(body: str, ln: int) -> list[str]:
         elif ch in "[]{}":
             raise YAMLSubsetError(ln, "nested flow collection")
         elif ch == ",":
-            parts.append(cur.strip())
+            item = cur.strip()
+            if not item:
+                raise YAMLSubsetError(ln, "empty flow item")
+            parts.append(item)
             cur = ""
         else:
             cur += ch
