@@ -41,16 +41,17 @@ _QUOTED = re.compile(r"""'([^']*)'|"((?:[^"\\]|\\.)*)"|\\\n|\\(.)""", re.S)
 _QUOTING = re.compile(r"""['"\\]""")
 # Git's global options that take the next word as their value.
 _GLOBAL_WITH_VALUE = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
-                      "--config-env")
+                      "--config-env", "--attr-source")
 # Inside add and commit, options whose next word is data, never a flag.
-_DATA_OPTIONS = ("-m", "-F", "--message", "--file", "--author", "--date", "--pathspec-from-file")
-# Per subcommand: the name it is read as, its refused short letters, and its refused long names,
-# each also refused as a prefix, since git takes an unambiguous prefix of a long option.
-_ADD = ("add", "Au", ("all", "update", "no-ignore-removal"))
-_SWEEPS = {"add": _ADD, "stage": _ADD, "commit": ("commit", "a", ("all",))}
-# The pathspecs of add that take every change below the top or the folder; a word of `*` alone
-# is one too. They are read after `--` as well: `--` ends the flags, never the operands.
-_SWEEPING_PATHS = (".", "./", ":/")
+_DATA_OPTIONS = ("-m", "-F", "--message", "--file", "--author", "--date", "--pathspec-from-file",
+                 "--reuse-message", "--reedit-message", "--template", "--fixup", "--squash",
+                 "--cleanup", "--trailer")
+# Per subcommand: the name it is read as, its refused short letters, its refused long names, each
+# also refused as a prefix, since git takes an unambiguous prefix of a long option, and the
+# letters that end a cluster of short flags and take a value: the rest of the word, or the next
+# word where nothing follows, except for `u` and `S`, whose value is optional.
+_ADD = ("add", "Au", ("all", "update", "no-ignore-removal"), "mF")
+_SWEEPS = {"add": _ADD, "stage": _ADD, "commit": ("commit", "a", ("all",), "mFCctuS")}
 # A heredoc's `<<` or `<<-` (not `<<<`) and its delimiter word, bare, '…' or "…".
 _HEREDOC = re.compile(r"""(?<!<)<<(?!<)(-?)\s*(?:'([^']*)'|"([^"]*)"|\\?([^\s;&|<>()'"\\]+))""")
 
@@ -105,12 +106,14 @@ def _read_git(words: List[str]) -> Optional[str]:
         i += 2 if words[i] in _GLOBAL_WITH_VALUE else 1
     if i >= len(words) or words[i] not in _SWEEPS:
         return None
-    sub, letters, names = _SWEEPS[words[i]]
+    sub, letters, names, values = _SWEEPS[words[i]]
     skip, flags = False, True
     for word in words[i + 1:]:
         if skip:
             skip = False
-        elif sub == "add" and (word in _SWEEPING_PATHS or set(word) == {"*"}):
+        # A pathspec of add that takes every change below the top or the folder, read after
+        # `--` too: `--` ends the flags, never the operands.
+        elif sub == "add" and (word in (".", "./", ":/") or set(word) == {"*"}):
             return "git add " + word
         elif word == "--" or not flags:
             flags = False
@@ -122,9 +125,9 @@ def _read_git(words: List[str]) -> Optional[str]:
                     return "git %s --%s" % (sub, name)
         elif word.startswith("-"):
             for n, letter in enumerate(word[1:], 2):
-                if letter in "mF":
-                    skip = n == len(word)
-                    break
                 if letter in letters:
                     return "git %s -%s" % (sub, letter)
+                if letter in values:
+                    skip = n == len(word) and letter not in "uS"
+                    break
     return None
