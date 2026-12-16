@@ -949,7 +949,7 @@ class TestR6SearchCLI(BaseI1Test):
             self.assertFalse(json.loads(o_bad.getvalue())["ok"])
 
         # Same-basename distinct repos (private/app vs public/app) must leak 0 rows, and
-        # unindexed state_db rows must auto-index on search
+        # a plain search over unindexed state_db rows says so and writes nothing
         priv_same = self.tmp / "private-zone" / "shared-app"
         pub_same = self.tmp / "public-zone" / "shared-app"
         _init_git_repo(priv_same, {
@@ -975,13 +975,15 @@ class TestR6SearchCLI(BaseI1Test):
         self.assertEqual(rc_leak, 0, e_leak.getvalue())
         self.assertEqual(json.loads(o_leak.getvalue())["hits"], [])
 
-        # Direct state_db seed without prior index_store call is auto-indexed on search
+        # Direct state_db seed without prior index_store call: a plain search reads only and
+        # says `unindexed`; `--reindex` is the one search that writes, and then finds it
         conn = state_db.open(str(self.db_path))
         try:
             state_db.park_finding(
                 conn, records_repo=str(repo_b), ext_id="n99", level="S3",
                 finding="Beta sapphire unindexed finding", now=NOW,
             )
+            docs_before = conn.execute("SELECT count(*) FROM search_docs").fetchone()[0]
         finally:
             conn.close()
         o_auto, e_auto = io.StringIO(), io.StringIO()
@@ -990,7 +992,21 @@ class TestR6SearchCLI(BaseI1Test):
             out=o_auto, err=e_auto, env=self.env,
         )
         self.assertEqual(rc_auto, 0, e_auto.getvalue())
-        self.assertEqual(len(json.loads(o_auto.getvalue())["hits"]), 1)
+        doc_auto = json.loads(o_auto.getvalue())
+        self.assertEqual(doc_auto["hits"], [])
+        self.assertIs(doc_auto["unindexed"], True)
+        conn = state_db.open(str(self.db_path), readonly=True)
+        try:
+            self.assertEqual(conn.execute("SELECT count(*) FROM search_docs").fetchone()[0], docs_before)
+        finally:
+            conn.close()
+        o_re, e_re = io.StringIO(), io.StringIO()
+        rc_re = search_cli.run_search(
+            ["sapphire", "--repo", str(repo_b), "--db", str(self.db_path), "--reindex", "--json"],
+            out=o_re, err=e_re, env=self.env,
+        )
+        self.assertEqual(rc_re, 0, e_re.getvalue())
+        self.assertEqual(len(json.loads(o_re.getvalue())["hits"]), 1)
 
 
 if __name__ == "__main__":
