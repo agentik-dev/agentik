@@ -145,6 +145,10 @@ ERRORS = [
     ("now inf", {"now": float("inf")}, "now"),
     ("now negative", {"now": -1}, "now"),
     ("now none", {"now": None}, "now"),
+    ("now float", {"now": 1.5}, "now"),
+    ("now whole float", {"now": 200.0}, "now"),
+    ("now 2**53 + 1", {"now": 2 ** 53 + 1}, "now"),
+    ("now 10**5000", {"now": 10 ** 5000}, "now"),
     ("block kind escape", dict(BLOCK, event="block", kind=ESC + "question"), "kind"),
     ("block kind unknown", dict(BLOCK, event="block", kind="choice"), "kind"),
     ("block kind missing", dict(BLOCK, event="block", kind=None), "kind"),
@@ -320,6 +324,10 @@ class RecordTest(unittest.TestCase):
             ("since inf", {"since": float("inf")}, "set"),
             ("since -1", {"since": -1}, "set"),
             ("since none", {"since": None}, "set"),
+            ("since float", {"since": 100.5}, "set"),
+            ("since whole float", {"since": 100.0}, "set"),
+            ("since 2**53 + 1", {"since": 2 ** 53 + 1}, "set"),
+            ("since 10**5000", {"since": 10 ** 5000}, "set"),
             ("kind outside", {"kind": "choice"}, "set"),
             ("repo relative", {"repo": "srv/example"}, "set"),
         ]
@@ -355,32 +363,45 @@ class RecordTest(unittest.TestCase):
                 out = ab.load_record(doc)
                 self.assertEqual(out, rec(state))
                 self.assertIn("extra", doc)
-        with self.subTest("float since"):
-            self.assertEqual(ab.load_record(rec("running", since=100.5))["since"], 100.5)
+        with self.subTest("since at the bounds"):
+            self.assertEqual(ab.load_record(rec("running", since=0))["since"], 0)
+            self.assertEqual(ab.load_record(rec("running", since=2 ** 53))["since"], 2 ** 53)
 
     def test_r4_junk_never_raises(self):
         junk = [None, [], ["schema"], "x", "", 3, 3.5, True, b"{}", {1: 2}, {"schema": ab.SCHEMA},
                 set(), object(), Boom(), HostileDict(rec("running")),
                 rec("running", conversation_id=Boom()), rec("running", since=Boom()),
                 dict(rec("running"), state=Boom()), rec("blocked", summary=Boom()),
-                rec("running", since=10 ** 400)]
+                rec("running", since=10 ** 400), rec("running", since=10 ** 5000)]
         for i, value in enumerate(junk):
             with self.subTest(i=i):
-                out = ab.load_record(value)
-                if i == len(junk) - 1:
-                    self.assertEqual(out, rec("running", since=10 ** 400))
-                else:
-                    self.assertIsNone(out)
+                self.assertIsNone(ab.load_record(value))
                 self.assertIsNone(ab.load_record(rec("running"), Boom()))
 
     def test_r4_json_round_trip(self):
         outs = []
         for (frm, event) in sorted(TABLE):
             outs.append(ab.step(PREV[frm], event, CID, NOW, **ARGS[event]))
-            outs.append(ab.step(PREV[frm], event, CID, 300.25, **ARGS[event]))
+            outs.append(ab.step(PREV[frm], event, CID, 2 ** 53, **ARGS[event]))
         for i, out in enumerate(outs):
             with self.subTest(i=i):
                 self.assertEqual(ab.load_record(json.loads(json.dumps(out))), out)
+
+    def test_r14_times_are_bounded_integers(self):
+        cases = [(0, True), (2 ** 53, True), (2 ** 53 + 1, False), (10 ** 5000, False),
+                 (1.5, False), (200.0, False), (-1, False), (True, False)]
+        for i, (now, ok) in enumerate(cases):
+            with self.subTest(i=i, type=type(now).__name__):
+                if ok:
+                    out = ab.step(None, "stop", CID, now)
+                    self.assertEqual(out["since"], now)
+                    self.assertEqual(ab.load_record(json.loads(json.dumps(out))), out)
+                    self.assertEqual(ab.load_record(rec("blocked", since=now)), rec("blocked", since=now))
+                else:
+                    with self.assertRaises(ab.BlockerError) as cm:
+                        ab.step(None, "stop", CID, now)
+                    self.assertIn("now", str(cm.exception))
+                    self.assertIsNone(ab.load_record(rec("blocked", since=now)))
 
 
 class MoveTest(unittest.TestCase):
@@ -478,7 +499,7 @@ class MoveTest(unittest.TestCase):
         sessions = [
             (meter(cid="conv-a"), rec("blocked", cid="conv-a", since=300)),
             (meter(cid="conv-c"), rec("blocked", cid="conv-c", since=200)),
-            (meter(cid="conv-b"), rec("blocked", cid="conv-b", since=200.0)),
+            (meter(cid="conv-b"), rec("blocked", cid="conv-b", since=200)),
             (meter(cid="conv-d", agent_state="working"), rec("blocked", cid="conv-d", since=10)),
             (meter(cid="conv-e"), rec("stopped", cid="conv-e", since=1)),
         ]
@@ -506,6 +527,44 @@ class MoveTest(unittest.TestCase):
             self.assertEqual((move.kind, move.conversation_id, move.others), ("attach", CID, 0))
         with self.subTest("none move"):
             self.assertEqual(ab.next_move([]), ab.NextMove("none", None, None, None, None, 0))
+
+    def test_r13_one_busy_pair_excludes_the_conversation(self):
+        blocked = rec("blocked", since=100)
+        idle = (meter(), blocked)
+        busy_cases = [
+            ("busy meter", (meter(agent_state="working"), blocked)),
+            ("subagent", (meter(running_subagents=2), blocked)),
+            ("live wave", (meter(swarm_active=True, swarm_worker_names=["worker-1"]), blocked)),
+            ("tool confirmation", (meter(tool_confirmation_pending=True), blocked)),
+            ("newer start", (meter(), rec("running", since=150))),
+            ("handed", (meter(), rec("handed", since=150))),
+        ]
+        for name, busy in busy_cases:
+            for order, sessions in (("busy first", [busy, idle]), ("busy last", [idle, busy]),
+                                    ("repeated", [idle, idle, busy, idle, idle])):
+                with self.subTest(name, order=order):
+                    self.assertEqual(ab.next_move(sessions),
+                                     ab.NextMove("none", None, None, None, None, 0))
+                    other = (meter(cid=CID2), rec("blocked", cid=CID2, since=500))
+                    move = ab.next_move(sessions + [other])
+                    self.assertEqual((move.kind, move.conversation_id, move.others),
+                                     ("attach", CID2, 0))
+                    move = ab.next_move([other] + sessions)
+                    self.assertEqual((move.kind, move.conversation_id, move.others),
+                                     ("attach", CID2, 0))
+
+    def test_r13_repeated_idle_pairs_count_once_whatever_the_order(self):
+        older = rec("blocked", since=100)
+        newer = rec("blocked", since=120, **NEW_BLOCK)
+        other = (meter(cid=CID2), rec("blocked", cid=CID2, since=500))
+        moves = set()
+        for sessions in ([(meter(), older), (meter(), newer), other],
+                         [other, (meter(), newer), (meter(), older)],
+                         [(meter(), older), other, (meter(), older), (meter(), newer)]):
+            move = ab.next_move(sessions)
+            self.assertEqual((move.kind, move.conversation_id, move.others), ("attach", CID, 1))
+            moves.add(move)
+        self.assertEqual(len(moves), 1)
 
     def test_inputs_unchanged(self):
         sessions = [(meter(), rec("blocked", since=100)),
