@@ -1,5 +1,6 @@
-"""Row cn1-consult-inprocess-m2, R1 to R6: each test names its ruling by the word its `-k`
-selects (inprocess_guard, inprocess_verdict, inprocess_raises, inprocess_prints, spec_kind).
+"""Row cn1-consult-inprocess-m2, R1 to R8: each test names its ruling by the word its `-k`
+selects (inprocess_guard, inprocess_verdict, inprocess_raises, inprocess_prints, inprocess_loads,
+inprocess_returns, spec_kind).
 
 The five script checkers run in check's own process from the plugin's copies under
 `checkers/`; a guard on `subprocess.Popen` holds that none of them starts as a child. Each
@@ -12,6 +13,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import unittest
@@ -204,6 +206,50 @@ class Prints(Base):
         self.assertNotIn("PRINTED", json.dumps(got))
         self.assertEqual([r["status"] for r in rows_of(got, "recordlint")], ["ok"])
         self.assertEqual(code, 0, got["checks"])
+
+    def test_inprocess_loads_what_a_checker_prints_at_load_never_reaches_checks_output(self):
+        """R7: the capture opens before a checker's module is loaded."""
+        from consult import inprocess
+        top = self.repo()
+        where = os.path.join(self.tmp, "checkers")
+        shutil.copytree(CHECKERS, where)
+        with open(os.path.join(where, "recordlint"), "a", encoding="utf-8") as fh:
+            fh.write("\nimport sys as _sys\nprint('LOAD-NOISE-OUT')\n"
+                     "_sys.stderr.write('LOAD-NOISE-ERR\\n')\n")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(inprocess.LOADED, clear=True), \
+                mock.patch.object(inprocess, "CHECKERS", where), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code, got = self.in_process([top], {})
+        self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
+        self.assertNotIn("LOAD-NOISE", json.dumps(got))
+        self.assertEqual([r["status"] for r in rows_of(got, "recordlint")], ["ok"])
+        self.assertEqual(code, 0, got["checks"])
+
+
+class Returns(Base):
+    """R8: whatever a checker's `main` returns is read safely: a value that is not an int is
+    one fail row naming the checker and the value's type, never a crash of `check`."""
+
+    one_row = Raises.one_row
+
+    def returned(self, value, type_name):
+        top = self.repo()
+        for checker_id in ("hygiene", "description-bytes"):
+            with mock.patch.object(loaded(SCRIPT[checker_id]), "main", return_value=value):
+                self.one_row(top, checker_id, [checker_id, type_name])
+
+    def test_inprocess_returns_none_is_one_fail_row(self):
+        self.returned(None, "NoneType")
+
+    def test_inprocess_returns_a_string_is_one_fail_row(self):
+        self.returned("clean", "str")
+
+    def test_inprocess_returns_a_bool_is_one_fail_row(self):
+        self.returned(False, "bool")
+
+    def test_inprocess_returns_a_float_is_one_fail_row(self):
+        self.returned(0.0, "float")
 
 
 class SpecKind(ReviewBase):
