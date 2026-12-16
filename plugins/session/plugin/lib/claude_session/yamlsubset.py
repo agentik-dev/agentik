@@ -229,7 +229,9 @@ def load(text: str) -> dict:
 # --- dump ---------------------------------------------------------------------
 
 _PLAIN = re.compile(r"^[A-Za-z_./][A-Za-z0-9_./@+-]*$")
-_RESERVED = {"null", "~", "true", "false", "yes", "no", "on", "off",
+_CONTROL = getattr(_repo_config, "_CONTROL", None) or re.compile(
+    "[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029]")
+_RESERVED = {"null","~", "true", "false", "yes", "no", "on", "off",
              "Null", "NULL", "True", "TRUE", "False", "FALSE"}
 
 
@@ -245,7 +247,9 @@ def _dump_scalar(v) -> str:
     s = str(v)
     if _PLAIN.match(s) and s not in _RESERVED:
         return s
-    return json.dumps(s, ensure_ascii=False)
+    # Each character `load` refuses raw (`repo_config._CONTROL`: C0, DEL, C1, U+2028, U+2029)
+    # is written as a `\uXXXX` escape, so `load(dump(x)) == x` (the fix row's R4).
+    return _CONTROL.sub(lambda m: "\\u%04x" % ord(m.group()), json.dumps(s, ensure_ascii=False))
 
 
 def dump(obj: dict) -> str:
