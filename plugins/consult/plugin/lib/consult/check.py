@@ -130,7 +130,8 @@ def in_process(repo, checker, run, env):
     """The rows of one run of a script checker in this process (cn1-consult-inprocess-m2 R1,
     R2): the call's verdict as data, or its main's exit and printed lines read as a child's were.
     An exception, or a SystemExit outside the checker's passing and finding exits, is one fail
-    row naming the checker and the exception's class; what the call printed is not shown."""
+    row naming the checker and the exception's class, and a main that returns anything but an
+    int is one naming the value's type (R8); what the load and the call printed is not shown."""
     command = list(run.argv)
     out, err = io.StringIO(), io.StringIO()
     try:
@@ -153,6 +154,10 @@ def in_process(repo, checker, run, env):
     except Exception as exc:
         return [row(repo, run, "fail", "%s raised %s, so it gave no verdict"
                     % (checker.id, type(exc).__name__), command=command)], True
+    if not isinstance(got, table.Found) and (not isinstance(got, int) or isinstance(got, bool)):
+        # a main's verdict is its exit code; any other value is read as no verdict (R8)
+        return [row(repo, run, "fail", "%s's main returned %s, not an exit code, so it gave no "
+                    "verdict" % (checker.id, type(got).__name__), command=command)], True
     if isinstance(got, table.Found):
         rows = [row(repo, run, status, detail, line=line, command=command)
                 for status, detail, line in got.rows]
