@@ -59,7 +59,8 @@ def read_heartbeat(path) -> dict | None:
     FIFO, a socket, a device, a folder or a link (`os.lstat`) is no heartbeat and is not
     opened; the open itself refuses a link and never waits (`O_NOFOLLOW|O_NONBLOCK`), a file
     swapped in after the `lstat` is checked again by `fstat`, and at most `MAX_BYTES` are
-    read."""
+    read. Any failure to decode or parse those bytes, `RecursionError` from a deep file
+    included, is None, never a raise."""
     path = os.fspath(path)
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
@@ -79,7 +80,7 @@ def read_heartbeat(path) -> dict | None:
         return None
     try:
         obj = json.loads(data.decode("utf-8"))
-    except ValueError:
+    except Exception:                   # the worker's bytes: RecursionError on a deep file too
         return None
     if not isinstance(obj, dict) or obj.get("schema") != SCHEMA:
         return None
