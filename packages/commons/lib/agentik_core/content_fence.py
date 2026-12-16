@@ -30,6 +30,7 @@ import signal
 import stat
 import subprocess
 import time
+import unicodedata
 from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import repo_config
@@ -194,12 +195,13 @@ def _match_segments(parts: Tuple[str, ...], pats: Tuple[str, ...]) -> bool:
     return dp(0, 0)
 
 
-def glob_match(rel_path: str, pattern: str, *, case_sensitive: bool = True) -> bool:
+def glob_match(rel_path: str, pattern: str, *, case_sensitive: bool = True, nfc: bool = False) -> bool:
     """Segment-aware glob matching supporting `**` across 0 or more segments.
 
     `*`, `?`, and `[...]` match within a single path segment only. A standalone `**` segment
     matches zero or more directory segments. Trailing `/` on `pattern` matches everything under
-    that directory.
+    that directory. With `nfc` the path and the pattern are put in Unicode NFC (after the case
+    fold) before they compare, so either normal form of a name matches.
     """
     pat_parts = _clean_pattern(pattern)
     if pat_parts is None or not rel_path:
@@ -215,6 +217,9 @@ def glob_match(rel_path: str, pattern: str, *, case_sensitive: bool = True) -> b
     if not case_sensitive:
         rel_parts = tuple(p.casefold() for p in rel_parts)
         pat_parts = tuple(p.casefold() for p in pat_parts)
+    if nfc:
+        rel_parts = tuple(unicodedata.normalize("NFC", p) for p in rel_parts)
+        pat_parts = tuple(unicodedata.normalize("NFC", p) for p in pat_parts)
     return _match_segments(rel_parts, pat_parts)
 
 
@@ -359,10 +364,12 @@ class ContentFence:
             edit_gates_fail_closed=fail_closed,
         )
 
-    def _match_any(self, candidates: Sequence[str], patterns: Sequence[str]) -> Optional[str]:
+    def _match_any(
+        self, candidates: Sequence[str], patterns: Sequence[str], *, nfc: bool = False
+    ) -> Optional[str]:
         for pat in patterns:
             for cand in candidates:
-                if glob_match(cand, pat, case_sensitive=self.case_sensitive):
+                if glob_match(cand, pat, case_sensitive=self.case_sensitive, nfc=nfc):
                     return pat
         return None
 
@@ -394,7 +401,8 @@ class ContentFence:
             candidates.append(lex_rel)
 
         # Plane 1: edit-gated paths
-        hit1 = self._match_any(candidates, self.edit_gates)
+        # Planes 1 and 2 compare in NFC; plane 3 does not, so a form it misses is denied.
+        hit1 = self._match_any(candidates, self.edit_gates, nfc=True)
         if hit1 is not None:
             return FenceDecision(
                 allowed=False,
@@ -406,7 +414,7 @@ class ContentFence:
             )
 
         # Plane 2: protect_design (beats Plane 3)
-        hit2 = self._match_any(candidates, self.protect_design)
+        hit2 = self._match_any(candidates, self.protect_design, nfc=True)
         if hit2 is not None:
             return FenceDecision(
                 allowed=False,
@@ -1080,10 +1088,10 @@ def _stat_record(path: str) -> Optional[_StatRecord]:
 
 
 def _protected_plane(fence: ContentFence, rel: str) -> Optional[Tuple[str, str]]:
-    hit1 = fence._match_any([rel], fence.edit_gates)
+    hit1 = fence._match_any([rel], fence.edit_gates, nfc=True)
     if hit1 is not None:
         return "plane1_edit_gates", hit1
-    hit2 = fence._match_any([rel], fence.protect_design)
+    hit2 = fence._match_any([rel], fence.protect_design, nfc=True)
     if hit2 is not None:
         return "plane2_protect_design", hit2
     return None
