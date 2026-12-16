@@ -324,8 +324,7 @@ class FillTieTest(_Band, HarnessBase):
         self.assertIn("(5h 14%, 4h00m)", line)
         # With no payload figure at all, the untied entry fills neither window.
         line = self.bare()
-        self.assertNotIn("5h", line.rsplit("band", 1)[1])
-        self.assertNotIn("wk", line.rsplit("band", 1)[1])
+        self.assertNotIn("band", line)  # qa2 R6: no window read, so no band segment
 
     def test_an_entry_of_a_map_that_does_not_name_the_session_fills_nothing(self):
         other = self.band_entry(P=80.0, P7=60.0)
@@ -351,14 +350,14 @@ class FillTieTest(_Band, HarnessBase):
     def test_l16_a_session_a_single_login_band_does_not_name_is_not_filled(self):
         self.write_band(dict(self.band_entry(P=40.0, P7=30.0),
                              sessions={"cc-other": "2026-12-11T05:00Z"}))
-        self.assertNotIn("5h", self.bare().rsplit("band", 1)[1])
+        self.assertNotIn("band", self.bare())  # qa2 R6: no window read, so no band segment
         self.assertNotIn("wk", self.bare(five=(14, FIVE_RESET)).rsplit("band", 1)[1])
 
     def test_l16_a_map_value_that_is_no_key_ties_nothing(self):
         for value in (None, 7, "", ["2026-12-11T05:00Z"]):
             with self.subTest(value=value):
                 self.write_band(dict(self.band_entry(P=40.0, P7=30.0), sessions={SID: value}))
-                self.assertNotIn("wk", self.bare().rsplit("band", 1)[1])
+                self.assertNotIn("band", self.bare())  # qa2 R6: no window read, so no band segment
 
 
 class ClockTest(_Band, HarnessBase):
@@ -384,8 +383,7 @@ class ClockTest(_Band, HarnessBase):
         self.write_band(dict(entry, accounts={"a": entry}, sessions={SID: "a"}))
         line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
                                  color=False, now=NOW)
-        self.assertNotIn("5h", line.rsplit("band", 1)[1])
-        self.assertNotIn("wk", line.rsplit("band", 1)[1])
+        self.assertNotIn("band", line)  # qa2 R6: no window read, so no band segment
 
 
 class WeekReadAtTest(_Band, HarnessBase):
@@ -472,8 +470,7 @@ class GuardEachTest(_Band, HarnessBase):
         self.write_band(dict(entry, accounts={"a": entry}, sessions={SID: "a"}))
         line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
                                  color=False, now=NOW)
-        self.assertNotIn("5h", line.rsplit("band", 1)[1])
-        self.assertNotIn("wk", line.rsplit("band", 1)[1])
+        self.assertNotIn("band", line)  # qa2 R6: no window read, so no band segment
 
     def test_h2_an_entry_whose_at_is_ahead_is_not_own_and_fresh(self):
         for ahead in (1, 30, 59):
@@ -488,5 +485,4 @@ class GuardEachTest(_Band, HarnessBase):
         self.write_band(dict(entry, accounts={"a": entry}, sessions={SID: "b"}))
         line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
                                  color=False, now=NOW)
-        self.assertNotIn("5h", line.rsplit("band", 1)[1])
-        self.assertNotIn("wk", line.rsplit("band", 1)[1])
+        self.assertNotIn("band", line)  # qa2 R6: no window read, so no band segment

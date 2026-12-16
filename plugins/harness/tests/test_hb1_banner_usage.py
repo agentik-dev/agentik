@@ -179,8 +179,9 @@ class FreshestUsageTest(HarnessBase):
                 entry.update(fields)
                 self.write_band(entry)
                 self.assertIn(want, self.render())
-                # With no payload figure the band fills, and still never raises.
-                self.assertIn("band ", self.render(rate_limits=False))
+                # With no payload figure the line still never raises; an entry that fills no
+                # window leaves no band segment (qa2-harness-sanitization R6).
+                self.assertIn("ctx ", self.render(rate_limits=False))
 
     def test_odd_band_shapes_never_raise(self):
         entry = self.band_entry()
@@ -193,7 +194,7 @@ class FreshestUsageTest(HarnessBase):
             with self.subTest(doc=str(doc)[-40:]):
                 self.write_band(doc)
                 self.assertIn("band ", self.render())
-                self.assertIn("band ", self.render(rate_limits=False))
+                self.assertIn("ctx ", self.render(rate_limits=False))  # qa2 R6: no band segment
         adir = os.path.join(self.state, "-".join(("claude", "code", "session")), "admission")
         self.write(os.path.join(adir, "band.json"), "[" * 100000 + "]" * 100000)
         self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
