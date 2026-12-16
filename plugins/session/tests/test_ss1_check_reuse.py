@@ -22,6 +22,7 @@ for _p in (SESSION_ROOT / "plugin" / "lib", SESSION_ROOT / "plugin" / "lib" / "_
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from agentik_runner import train as runner_train  # noqa: E402
 from claude_session import cli, gate, land, resolver, train, unattended  # noqa: E402
 
 RUNNER = SESSION_ROOT / "plugin" / "lib" / "agentik-session"
@@ -77,6 +78,12 @@ class HermeticBox:
             "GIT_COMMITTER_EMAIL": "demo-author",
             "PATH": f"{self.bin_a}:/usr/bin:/bin",
             "TMPDIR": str(self.top),
+            "LC_CTYPE": "UTF-8",
+            **(
+                {"__CF_USER_TEXT_ENCODING": os.environ["__CF_USER_TEXT_ENCODING"]}
+                if "__CF_USER_TEXT_ENCODING" in os.environ
+                else {}
+            ),
         }
         self.repo = self.top / "demo"
         self.repo.mkdir()
@@ -90,7 +97,7 @@ class HermeticBox:
         )
         (self.repo / "Makefile").write_text(mk, encoding="utf-8")
         (self.repo / ".gitignore").write_text(
-            ".claude/worktrees/\n.venv\n.venv-floor\n", encoding="utf-8"
+            "/.claude/worktrees/\n/.venv\n/.venv-floor\n", encoding="utf-8"
         )
         self.git(self.repo, "add", "Makefile", ".gitignore")
         self.git(self.repo, "commit", "-qm", "base")
@@ -345,14 +352,15 @@ class CheckLinksAndBatchMergeTest(unittest.TestCase):
             def links(self, tree=None):
                 return ["unignored-venv", "missing-parent/.venv", "dir-only/.venv"]
 
-        err_buf = io.StringIO()
-        with redirect_stderr(err_buf):
-            try:
-                train.scratch_add(str(repo), str(scratch), m0, linked, checks=CustomChecks())
-            finally:
-                train.scratch_remove(str(repo), str(scratch), linked)
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as err_fh:
+            with mock.patch.object(sys, "stderr", err_fh):
+                try:
+                    train.scratch_add(str(repo), str(scratch), m0, linked, checks=CustomChecks())
+                finally:
+                    runner_train.scratch_remove(str(repo), str(scratch), linked)
+            err_fh.seek(0)
+            err_text = err_fh.read()
         self.assertEqual(linked, [])
-        err_text = err_buf.getvalue()
         for skipped in ("unignored-venv", "missing-parent/.venv", "dir-only/.venv"):
             self.assertIn(skipped, err_text)
 
@@ -376,8 +384,10 @@ class CheckReuseAndEnvScrubTest(unittest.TestCase):
 
         # Landing under bin_b (different PATH, same resolved tool realpaths & versions)
         env_b = {**self.box.base_env, "PATH": f"{self.box.bin_b}:/bin:/usr/bin"}
-        with mock.patch.dict(os.environ, env_b, clear=True):
-            rc_dry, out_dry, err_dry = _cli_run(
+        p_dry = subprocess.run(
+            [
+                sys.executable,
+                str(RUNNER),
                 "gate",
                 "land",
                 "--dry-run",
@@ -385,9 +395,15 @@ class CheckReuseAndEnvScrubTest(unittest.TestCase):
                 "work",
                 self.box.sha,
                 str(self.box.msg),
-            )
-        self.assertEqual(rc_dry, 0, err_dry)
-        self.assertIn(f"check: would take {gid}", out_dry.splitlines())
+            ],
+            cwd=str(self.box.top),
+            env=env_b,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(p_dry.returncode, 0, p_dry.stderr)
+        self.assertIn(f"check: would take {gid}", p_dry.stdout.splitlines())
 
         lid = "20261215-120000-2"
         gate.entry_dir(self.box.root, lid).mkdir(parents=True, exist_ok=True)
@@ -573,16 +589,6 @@ class CheckReuseAndEnvScrubTest(unittest.TestCase):
             )
         self.assertEqual((kept, why), (None, "tool: go unreadable"))
 
-class PureChildEnvTest(unittest.TestCase):
-    def test_r4_child_env_preserves_and_defaults_agentik_cpus(self):
-        self.assertEqual(
-            unattended.child_env({}, "claude-opus-4-6", 20, [])["AGENTIK_CPUS"], "1"
-        )
-        self.assertEqual(
-            unattended.child_env({"AGENTIK_CPUS": "3"}, "claude-opus-4-6", 20, [])["AGENTIK_CPUS"],
-            "3",
-        )
-
     def test_r5_check_drops_git_config_vars_and_entry_keeps_push_barrier(self):
         barrier = unattended.push_deny(
             {
@@ -628,6 +634,17 @@ class PureChildEnvTest(unittest.TestCase):
                 ours,
             )
         self.assertEqual((kept, why), (None, "environment: GIT_CONFIG_COUNT differs"))
+
+
+class PureChildEnvTest(unittest.TestCase):
+    def test_r4_child_env_preserves_and_defaults_agentik_cpus(self):
+        self.assertEqual(
+            unattended.child_env({}, "claude-opus-4-6", 20, [])["AGENTIK_CPUS"], "1"
+        )
+        self.assertEqual(
+            unattended.child_env({"AGENTIK_CPUS": "3"}, "claude-opus-4-6", 20, [])["AGENTIK_CPUS"],
+            "3",
+        )
 
 
 if __name__ == "__main__":
