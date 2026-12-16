@@ -160,9 +160,10 @@ def reduced(s):
 def edge_faults(s, event, t):
     """The edge properties: a terminal item unchanged; a MergeDone only from the engine's live
     lease; another session's live lease kept unless its holder releases it; and the pause's
-    (R6, R14): a Wake only at its time; the wake never earlier while paused; no item enters a
-    build or a review while paused or draining for an account stop; a continuation's Spawn keeps
-    its cut and base."""
+    (R6, R14, R17): a Wake only at its time; the wake never earlier while paused; no item enters a
+    build or a review while paused or draining for an account stop, nor in any mode before a
+    wake; an owner stop from a pause keeps its wake; a continuation's Spawn keeps its cut and
+    base."""
     faults = []
     after = {it.key: it for it in t.items}
     for it in s.items:
@@ -177,6 +178,14 @@ def edge_faults(s, event, t):
             now = after[it.key].status
             if now != it.status and now in ("building", "reviewing"):
                 faults.append("%s entered %s while %s %s" % (it.key, now, s.mode, s.reason))
+    if s.wake_at is not None and s.clock < s.wake_at:  # R17: in any mode
+        for it in s.items:
+            now = after[it.key].status
+            if now != it.status and now in ("building", "reviewing"):
+                faults.append("%s entered %s at %d before the wake at %d" % (
+                    it.key, now, s.clock, s.wake_at))
+    if isinstance(event, T.OwnerStop) and s.mode == "paused" and t.wake_at != s.wake_at:
+        faults.append("an owner stop moved the wake, %r to %r" % (s.wake_at, t.wake_at))
     if isinstance(event, T.Spawn) and s.item(event.key).continuation:
         was, now = s.item(event.key), after[event.key]
         if (now.cut, now.base) != (was.cut, was.base):
@@ -333,11 +342,14 @@ class Exhaustive(unittest.TestCase):
 
     def test_coverage(self):
         statuses, modes, applied = set(), set(), set()
+        stopped_in_a_pause = False  # R17: an owner stop's drain waiting on a window's wake
         for name in CONFIGS:
             found = search(name)
             applied |= found.applied
             for s in found.states:
                 modes.add(s.mode)
+                stopped_in_a_pause |= (s.mode == "draining" and s.reason == "owner-stop"
+                                       and s.wake_at is not None and s.clock < s.wake_at)
                 statuses.update(it.status for it in s.items)
             self.assertGreaterEqual(len(found.states), STATE_FLOOR[name], name)
             print("\n%s: %d states, %d distinct edges, %d edges applied, %.1f s" % (
@@ -346,6 +358,7 @@ class Exhaustive(unittest.TestCase):
         self.assertEqual(statuses, set(T.STATUSES))
         self.assertEqual(modes, set(T.MODES))
         self.assertEqual(applied, {cls.__name__ for cls in T.EVENTS})
+        self.assertTrue(stopped_in_a_pause, "no owner stop waits on a wake")
 
     def test_progress_every_item_can_end(self):  # Night.tla:799
         for name in CONFIGS:

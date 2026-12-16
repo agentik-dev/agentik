@@ -595,6 +595,59 @@ class AccountStop(unittest.TestCase):  # R14: Night.tla:806, an account stop sta
                          [])
 
 
+class OwnerStopKeepsTheWake(unittest.TestCase):  # R17: R6's wake over R9's drain
+
+    def stopped_in_a_pause(self):
+        """Review 2's trace: a review in flight at a window hit (reset 60), then the owner's stop."""
+        return run(checked(), T.StartReview(A), T.RateLimit("window", reset=60), T.OwnerStop())
+
+    def test_r17_an_owner_stop_from_a_pause_keeps_the_wake(self):
+        s = self.stopped_in_a_pause()
+        self.assertEqual((s.mode, s.reason, s.clock, s.wake_at, s.item(A).status),
+                         ("draining", "owner-stop", 0, 180, "checked"))
+        self.assertEqual(T.invariants(s), [])
+
+    def test_r17_no_review_starts_before_the_wake(self):
+        s = self.stopped_in_a_pause()
+        self.assertIsNone(T.step(s))
+        with self.assertRaises(T.Refused):
+            T.apply(s, T.StartReview(A))
+        s = T.apply(s, T.Tick(179))
+        self.assertIsNone(T.step(s))
+        with self.assertRaises(T.Refused):
+            T.apply(s, T.StartReview(A))
+
+    def test_r17_at_the_wake_the_drain_goes_on(self):
+        s = run(self.stopped_in_a_pause(), T.Tick(180))
+        self.assertEqual(T.step(s), T.StartReview(A))
+        s = run(s, T.StartReview(A), T.ReviewDone(A), T.Merge(A), T.MergeDone(A))
+        self.assertEqual(T.step(s), T.Stop())
+        self.assertEqual((T.apply(s, T.Stop()).mode, s.item(A).status), ("stopped", "landed"))
+
+    def test_r17_the_drain_halts_waiting_work_before_the_wake(self):
+        s = run(building(), T.Commit(A), T.RateLimit("window", reset=60), T.OwnerStop())
+        self.assertEqual((s.item(A).status, s.wake_at), ("planned", 180))
+        self.assertEqual(T.step(s), T.Halt())
+        s = T.apply(s, T.Halt())
+        self.assertEqual((s.item(A).status, s.item(A).reason), ("skipped", "owner-stop"))
+
+    def test_r17_no_spawn_and_no_review_before_a_wake_in_any_mode(self):
+        for mode, reason in (("running", ""), ("draining", "owner-stop"),
+                             ("draining", "wall-clock")):
+            p = planned()._replace(mode=mode, reason=reason, wake_at=5)
+            c = checked()._replace(mode=mode, reason=reason, wake_at=5)
+            with self.assertRaises(T.Refused):
+                T.apply(p, T.Spawn(A))
+            with self.assertRaises(T.Refused):
+                T.apply(c, T.StartReview(A))
+            self.assertNotIn(T.step(p), (T.Spawn(A),))
+            self.assertNotIn(T.step(c), (T.StartReview(A),))
+            p, c = T.apply(p, T.Tick(5)), T.apply(c, T.Tick(5))
+            if mode == "running":
+                self.assertEqual(T.apply(p, T.Spawn(A)).item(A).status, "building")
+            self.assertEqual(T.apply(c, T.StartReview(A)).item(A).status, "reviewing")
+
+
 class BaseBinding(unittest.TestCase):  # R16: Night.tla:756 reads the staged base
 
     def test_r16_a_landing_onto_a_main_its_build_never_stood_on_is_named(self):
@@ -750,7 +803,7 @@ class Mode(unittest.TestCase):  # R9
 
     def test_r9_owner_stop_drains_a_paused_engine(self):
         s = run(T.State(), T.RateLimit("window"), T.OwnerStop())
-        self.assertEqual((s.mode, s.reason, s.wake_at), ("draining", "owner-stop", None))
+        self.assertEqual((s.mode, s.reason, s.wake_at), ("draining", "owner-stop", 1800))
 
     def test_r9_owner_stop_refused_while_draining(self):
         with self.assertRaises(T.Refused):
