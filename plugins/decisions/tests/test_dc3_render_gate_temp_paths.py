@@ -266,6 +266,52 @@ class R4Lint(Base):
         self.assertEqual(self.lint()[1], [])
 
 
+class R8HomeRoot(Base):
+    """R8: a home of `/` is the root, so every absolute target is below it, as at the base,
+    and no answer depends on the working folder. `_gate_line` and `_stray` alone: they write
+    nothing, so nothing is written under `/.claude`; red at the first build's head."""
+
+    # review 1's two targets, each made up and never created; the base's answer with `HOME`
+    # of `/` read as the root, the folder layer
+    TARGETS = (("/spoold-nowhere/DECISIONS.md",
+                ("/spoold-nowhere/.claude/edit-gates", "DECISIONS.md")),
+               ("/opt/spoold/notes/CLAUDE.md",
+                ("/opt/spoold/notes/.claude/edit-gates", "CLAUDE.md")))
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.dict(os.environ, {"HOME": "/"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        self.folders = ("/", self.scratch)
+
+    def answers(self, call):
+        """`call()` from each working folder, in order."""
+        found = []
+        for folder in self.folders:
+            os.chdir(folder)
+            found.append(call())
+        return found
+
+    def test_r8_review_1s_targets_get_the_bases_answer_from_each_working_folder(self):
+        for target, base in self.TARGETS:
+            with self.subTest(target=target):
+                self.assertEqual(self.answers(lambda: render._gate_line(target)),
+                                 [base, base])
+
+    def test_r8_a_target_under_a_working_folders_claude_is_not_the_owners(self):
+        target = os.path.join(self.scratch, ".claude", "CLAUDE.md")
+        self.assertEqual(self.answers(lambda: render._gate_line(target)),
+                         [(os.path.join(self.scratch, ".claude", GATES), "CLAUDE.md")] * 2)
+
+    def test_r8_no_absolute_line_is_stray_under_a_home_of_root(self):
+        for target, _ in self.TARGETS:
+            with self.subTest(target=target):
+                self.assertEqual(self.answers(lambda: render._stray(target, "")),
+                                 [False, False])
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()
