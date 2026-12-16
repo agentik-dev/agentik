@@ -13,8 +13,9 @@ The document (hq ADR 136, design/57 section 5.1 item 2):
   the state folder; each tracked path a gate pattern names (a glob is expanded here against
   the tracked paths, so no glob reaches the document); each `.claude/edit-gates` at any depth
   (the worktree's own whether tracked or not); each tracked `features/*.feature` at any depth
-  (hq ADR 137); a literal pattern for an absent file as its path. A gated path that is a link
-  is denied as itself and as its target;
+  (hq ADR 137); a literal pattern for an absent file as its path; the worktree's own `.git`
+  entry, the pointer file or the folder, so a worker cannot point the worktree at another git
+  folder. A gated path that is a link is denied as itself and as its target;
 - `permissions.deny`: the seven session guard rules' replacements (design/57 section 5.2),
   then one `Edit(//<path>)` rule for each denied path, since the file tools run outside the
   sandbox. An `Edit` rule covers every built-in tool that edits files; a `Write(...)` rule is
@@ -84,6 +85,10 @@ PUSHURL_KEY = "remote.%s.pushurl"
 PUSHURL_VALUE = "agentik-denies-push"
 
 LIST_REL = ".claude/edit-gates"
+# The worktree's git entry: a pointer file in a linked worktree, a folder in a checkout. A
+# worker that rewrote it could point the worktree at a git folder of its own making, whose
+# configuration runs in the next unsandboxed git call there.
+GIT_ENTRY = ".git"
 _GLOB = frozenset("*?[")
 _FORBIDDEN = frozenset('"\\') | frozenset(chr(c) for c in range(32)) | {"\x7f"}
 
@@ -206,7 +211,7 @@ def compile(worktree, *, patterns, files, state_dir, remotes=("origin",)):
     root = _real(worktree, "worktree")
     state = _real(state_dir, "state_dir")
     active = _active(patterns)
-    gated = {LIST_REL}
+    gated = {LIST_REL, GIT_ENTRY}
     for f in files:
         if not _plain(f):
             raise SettingsError("tracked path %r is not a plain relative path" % (f,))
