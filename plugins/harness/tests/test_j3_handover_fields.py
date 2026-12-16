@@ -269,6 +269,15 @@ class DeepNestingTest(PointerFieldBase):
                     continue
                 self.assert_ends(resp, "%s: %s" % (field, judged))
                 with open(self.meter_path, "rb") as fh:
-                    self.assertEqual(fh.read(), before, judged)
+                    after = fh.read()
+                if field == "stale_wakeup_steps":
+                    # The hook's record of the ended wakeup replaces the deep value, so that
+                    # write succeeds: the pointer stays and the key is kept (R1's "ends once").
+                    doc = json.loads(after)
+                    self.assertEqual(doc["successor_cid"], SUCC, judged)
+                    self.assertEqual(doc["stale_wakeup_steps"],
+                                     [[5, parse_iso_epoch(self.stamp)]], judged)
+                else:
+                    self.assertEqual(after, before, judged)
                 self.assertEqual([n for n in os.listdir(session_dir(CID)) if ".tmp." in n], [],
                                  judged)

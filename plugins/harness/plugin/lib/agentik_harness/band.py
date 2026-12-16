@@ -1391,7 +1391,9 @@ def update_meter(conversation_id, transcript_path=None, workspace=None, model_na
         meter_path = os.path.join(session_dir(cid, env), "meter.json")
         doc = modify_meter(cid, merge, env=env)
         if doc is None:
-            doc = merge({})
+            # A failed write (a newer parser loads a field too deep for the indented encoder)
+            # leaves the file as it was; the caller still judges by the meter as loaded.
+            doc = merge(read_meter(cid, env) or {})
     else:
         meter_path = None
         doc = merge({})
