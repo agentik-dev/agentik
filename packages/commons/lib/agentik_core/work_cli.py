@@ -53,6 +53,7 @@ SNAPSHOT_SCHEMA = state_db.SNAPSHOT_SCHEMA
 TOMBSTONE_DAYS = 90
 DAY = state_db.DAY
 GIT_TIMEOUT = 10
+_GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
 
 ROWS_22_KEYS = (
     "row",
@@ -141,12 +142,19 @@ def _emit_error(t: term.Term, schema: str, label: str, code: str, message: str,
     return exit_code
 
 
+def _git_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """A copy of `env` without git's location variables: a caller inside a git hook (which
+    exports `GIT_DIR`) is answered for the folder it names, never for the hook's repository."""
+    base = os.environ if env is None else env
+    return {k: v for k, v in base.items() if k not in _GIT_LOCATION_VARS}
+
+
 def _git_run(repo_dir: str, args: Sequence[str], env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
     cmd = ["git", "--no-optional-locks", "-C", repo_dir] + list(args)
     try:
         proc = subprocess.run(
             cmd,
-            env=dict(os.environ if env is None else env),
+            env=_git_env(env),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
@@ -181,6 +189,48 @@ def _dirty_historical_paths(root: str, env: Optional[Dict[str, str]] = None) -> 
         if len(entry) > 3:
             dirty.append(entry[3:])
     return sorted(set(dirty))
+
+
+def _common_git_dir(path: str, env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """The real path of `path`'s common git directory (one for every linked worktree of a
+    repository), or None where git finds no repository there."""
+    if not os.path.isdir(path):
+        return None
+    rc, out, _ = _git_run(path, ["rev-parse", "--git-common-dir"], env=env)
+    found = out.strip()
+    if rc != 0 or not found:
+        return None
+    return os.path.realpath(os.path.join(path, found))
+
+
+def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
+                        env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """An import root recorded under the folder name `name` that is another repository than
+    `root`, where the store holds items or findings under that name; else None. Two roots are
+    one repository when their real paths are equal or their common git directories are; a
+    recorded root that no longer resolves is another unless its real path is `root`'s."""
+    held = conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM work_items WHERE records_repo = ?) "
+        "OR EXISTS (SELECT 1 FROM findings WHERE records_repo = ?)", (name, name),
+    ).fetchone()[0]
+    if not held:
+        return None
+    real_root = os.path.realpath(root)
+    root_common: Any = False  # not yet read
+    for (recorded,) in conn.execute(
+        "SELECT source_root FROM import_runs WHERE source_root IS NOT NULL "
+        "GROUP BY source_root ORDER BY max(id) DESC"
+    ).fetchall():
+        if not isinstance(recorded, str) or os.path.basename(recorded) != name:
+            continue
+        real_recorded = os.path.realpath(recorded)
+        if real_recorded == real_root:
+            continue
+        if root_common is False:
+            root_common = _common_git_dir(real_root, env=env)
+        if root_common is None or _common_git_dir(real_recorded, env=env) != root_common:
+            return recorded
+    return None
 
 
 def _discover_worktrees(repo_dirs: Sequence[str], env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
@@ -495,6 +545,29 @@ def _render_work_rows(t: term.Term, header: str, rows: Sequence[Dict[str, Any]])
     t.reading(header=header, grade="healthy", rows=display_rows, passed=len(rows))
 
 
+def _emit_work_list(t: term.Term, subcommand: str, projected: List[Dict[str, Any]],
+                    json_mode: bool) -> int:
+    if json_mode:
+        payload: Dict[str, Any] = {
+            "schema": ROWS_SCHEMA,
+            "ok": True,
+            "rows": projected,
+            "skipped": [],
+            "trains": [],
+            "asks": [],
+        }
+        if subcommand == "status":
+            payload["summary"] = {
+                "total": len(projected),
+                "dirty": sum(1 for r in projected if r["dirty"] and r["dirty"] > 0),
+                "with_gate": sum(1 for r in projected if r["gate"] is not None),
+            }
+        t.json(payload)
+        return 0
+    _render_work_rows(t, "work " + subcommand, projected)
+    return 0
+
+
 def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
              now: Optional[float] = None, cwd: Optional[str] = None,
              global_flags: Optional[Dict[str, Any]] = None) -> int:
@@ -552,9 +625,21 @@ def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
                 json_mode=json_mode, exit_code=2,
             )
         try:
-            counts = state_db.import_hq(conn, root, now_ts, records_repo=ns.records_repo)
             real_root = repo_config.disk_case(os.path.realpath(root))
             repo_name = ns.records_repo or os.path.basename(real_root)
+            taken_by = None if ns.records_repo else _records_name_taken(
+                conn, repo_name, real_root, env=env_map)
+            if taken_by is not None:
+                return _emit_error(
+                    t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
+                    "refused: the records name %r already holds rows of another repository "
+                    "(imported from %s)" % (repo_name, taken_by),
+                    fix="agentik work import-rows %s --records-repo <another name>"
+                    % shlex.quote(real_root),
+                    json_mode=json_mode, exit_code=2,
+                    extra={"records_repo": repo_name, "taken_by": taken_by},
+                )
+            counts = state_db.import_hq(conn, root, now_ts, records_repo=ns.records_repo)
             search_cli.index_store(conn, records_repo=repo_name)
         finally:
             conn.close()
@@ -575,6 +660,14 @@ def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
         return 0
 
     if ns.subcommand in ("list", "status", "show"):
+        if not os.path.lexists(db_path):  # a read creates no store: none is an empty answer
+            if ns.subcommand == "show":
+                return _emit_error(
+                    t, ROWS_SCHEMA, "work show", "not_found",
+                    "work item %r not found: no store at %s" % (ns.key, db_path),
+                    fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
+                )
+            return _emit_work_list(t, ns.subcommand, [], json_mode)
         try:
             conn = _open_store(db_path, readonly=True)
         except state_db.StateError as exc:
@@ -624,25 +717,7 @@ def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
                 records_repo=ns.repo,
             )
             projected = [_row_to_22_keys(conn, it, worktrees, env=env_map) for it in items]
-            if json_mode:
-                payload: Dict[str, Any] = {
-                    "schema": ROWS_SCHEMA,
-                    "ok": True,
-                    "rows": projected,
-                    "skipped": [],
-                    "trains": [],
-                    "asks": [],
-                }
-                if ns.subcommand == "status":
-                    payload["summary"] = {
-                        "total": len(projected),
-                        "dirty": sum(1 for r in projected if r["dirty"] and r["dirty"] > 0),
-                        "with_gate": sum(1 for r in projected if r["gate"] is not None),
-                    }
-                t.json(payload)
-                return 0
-            _render_work_rows(t, "work " + ns.subcommand, projected)
-            return 0
+            return _emit_work_list(t, ns.subcommand, projected, json_mode)
         finally:
             conn.close()
 
@@ -799,6 +874,12 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
                 "--level must be one of S1, S2, S3, S4",
                 json_mode=json_mode, exit_code=2,
             )
+        if not os.path.lexists(db_path):  # a read creates no store: none is an empty answer
+            if json_mode:
+                t.json({"schema": BACKLOG_SCHEMA, "ok": True, "repos": [], "skipped": []})
+                return 0
+            t.empty_section("findings", start_cmd="agentik work import-rows", count_note="0 findings")
+            return 0
         try:
             conn = _open_store(db_path, readonly=True)
         except state_db.StateError as exc:
