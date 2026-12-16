@@ -256,19 +256,41 @@ def hold(home, lock, wait, err, verb):
         yield
 
 
-def problem(home, cwd=None):
-    """R3: the one problem `problems_of` lists for a journal in `home`, or None."""
+def problem(home, cwd=None, bounds=None):
+    """R3: the one problem `problems_of` lists for a journal in `home`, or None.
+    qa3-decisions-recovery-2 R3: with `bounds`, the journal is read as the repair reads it,
+    and no file it names is read: one R1 refuses is named so, and one whose completion R2
+    would ask for says that the repair asks at the person's own terminal."""
     from .ledger import display
     journal = path_of(home)
     if not os.path.lexists(journal):
         return None
     try:
-        files, _removes = load(journal)
+        files, removes = load(journal)
     except Fault as exc:
         return "%s: a stopped write whose journal %s; %s names it" % (
             display(journal, cwd), exc, REPAIR)
-    return "%s: a stopped write of %d file%s; %s completes it" % (
-        display(journal, cwd), len(files), "" if len(files) == 1 else "s", REPAIR)
+    tail = ""
+    if bounds is not None:
+        try:
+            bounds.screen(files, removes)
+        except Outside as exc:
+            fault = bounds.said(exc.path, cwd)
+        except Fault as exc:
+            fault = str(exc)
+        except OSError as exc:
+            fault = "a folder it names cannot be read (%s)" % (exc.strerror or exc)
+        else:
+            fault = None
+        if fault is not None:
+            return ("%s: a stopped write whose journal render --repair refuses: %s; read it and "
+                    "remove it by hand" % (display(journal, cwd), fault))
+        pending = [target for target, temp, _want in files if os.path.lexists(temp)] + \
+            [path for path, _want in removes if os.path.lexists(path)]
+        if any(bounds.gated(path) for path in pending):
+            tail = " at a terminal of your own"
+    return "%s: a stopped write of %d file%s; %s completes it%s" % (
+        display(journal, cwd), len(files), "" if len(files) == 1 else "s", REPAIR, tail)
 
 
 def _bytes_of(path):

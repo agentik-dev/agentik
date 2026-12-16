@@ -237,14 +237,15 @@ def marker_lines(found):
             if line.strip() in (render.BEGIN, render.END)]
 
 
-def problems_of(path, folder, cwd=None):
+def problems_of(path, folder, cwd=None, into=None):
     """R5: the lint of the ADR folder (`adrlog.lint`, I1 to I4), then the question file's
     own lint where the records keep one, as format 1 reads it; one line each. qa3 R3: a
-    journal left by a stopped write comes first."""
+    journal left by a stopped write comes first. qa3-decisions-recovery-2 R3: it is read as
+    `render --repair` with the same `into` would read it."""
     problems = []
     home = records_of(os.path.dirname(os.path.abspath(path)), "lint")
     if home is not None:
-        stopped = recover.problem(home, cwd)
+        stopped = recover.problem(home, cwd, journal_bounds(path, home, into))
         if stopped is not None:
             problems.append(stopped)
     problems += list(adrlog.lint(folder))
@@ -458,7 +459,7 @@ def _render(args, path, out, err, journal=None):
     from . import render  # render imports nothing of this module; read late all the same
     from . import format2_prefs  # it imports this module
     folder = folder_of(path)
-    problems = problems_of(path, folder)
+    problems = problems_of(path, folder, into=getattr(args, "into", None))
     if args.check or args.lint:
         # d55 R5: I6 and the preferences log's events, beside the ledger's own problems
         problems += format2_prefs.problems(path, "render")

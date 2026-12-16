@@ -9,6 +9,7 @@ terminal, the environment and the ancestors are `batchaccept.HOST`'s, replaced i
 so no test opens the real `/dev/tty` or runs `ps`. One class, and one ledger copy for several
 cases, keep the file under 3 s. Rows R1 to R3 are the row's."""
 
+import copy
 import io
 import json
 import os
@@ -57,6 +58,18 @@ def no_hooks(folder, names):
     return ["hooks"] if os.path.basename(folder) == ".git" else []
 
 
+def once(real):
+    """`real`, answered once per real folder and arguments within a test."""
+    found = {}
+
+    def answer(folder, *args, **kwargs):
+        key = (os.path.realpath(folder), args, tuple(sorted(kwargs.items())))
+        if key not in found:
+            found[key] = real(folder, *args, **kwargs)
+        return copy.deepcopy(found[key])
+    return answer
+
+
 class Yes:
     source = "a test's yes"
 
@@ -73,6 +86,14 @@ class RepairBounds(Fixture):
         self.home = os.path.realpath(os.environ["HOME"])
         self.terminals, self.opened = [], 0
         self.person()
+        # every command asks git again for its checkout's top and its records; within one
+        # test no checkout moves and no git setting changes, so one answer per folder
+        # stands, and the file runs under 3 s (R5)
+        for name, real in (("decisions.ledger.git_top", decisions.ledger.git_top),
+                           ("decisions.common._resolved", decisions.common._resolved)):
+            patch = mock.patch(name, once(real))
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def ledger(self, name):
         """The fixture's copy, without git's sample hooks."""
