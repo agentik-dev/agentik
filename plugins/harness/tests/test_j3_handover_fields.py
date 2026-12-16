@@ -3,21 +3,26 @@
 The pointer is the handed-over conversation's own `sessions/<cid>/meter.json`. A field the hook
 cannot read never raises: an unreadable `handed_over_at` (or, where it is absent, `created_at`)
 reads as "the handover holds for this wakeup", so a system wakeup at invocation 0 with a live
-successor ends, as with a well-formed pointer (R1). A pointer whose top value is not a mapping
-reads as no pointer (R2).
+successor ends, as with a well-formed pointer (R1); a missing or null `handed_over_at` reads
+`created_at`, while `0`, `""` and `false` are present values (R7). A pointer whose top value is
+not a mapping reads as no pointer (R2), and so does a file the JSON parser refuses whole, as one
+nested too deep to decode (R6).
 """
 
 import json
 import os
 import time
 
-from agentik_harness.band import parse_iso_epoch, read_meter, session_dir
+from agentik_harness.band import modify_meter, parse_iso_epoch, read_meter, session_dir
 from agentik_harness.hooks import handle_hook_event
 from tests.test_hooks_handover import CID, SUCC, HookHandoverBase
 
 # The value a field takes is written into the file's text as is, so a test can hold JSON
 # tokens `json.dumps` does not write (`1e999`, an integer of 400 digits).
 _SLOT = "__the_field_under_test__"
+
+# A list nested deeper than the parser can decode: `json.load` raises `RecursionError` (R6).
+_DEEP = "[" * 100000 + "]" * 100000
 
 
 def iso(epoch):
@@ -109,6 +114,20 @@ class HandedOverAtTest(PointerFieldBase):
                 self.write_pointer("created_at", literal, drop=("handed_over_at",))
                 self.assert_ends(self.wakeup(), label)
 
+    def test_absent_means_missing_or_null_and_falsy_values_are_present(self):
+        # R7: with `created_at` after the wakeup's record, a missing or null `handed_over_at`
+        # reads `created_at` and the wakeup runs; `0`, `""` and `false` are present values,
+        # so the handover holds and the wakeup ends.
+        self.good["created_at"] = iso(self.now - 120)
+        self.write_pointer(drop=("handed_over_at",))
+        self.assert_runs(self.wakeup(), "handed_over_at missing")
+        self.write_pointer("handed_over_at", "null")
+        self.assert_runs(self.wakeup(), "handed_over_at null")
+        for label, literal in (("0", "0"), ("an empty string", '""'), ("false", "false")):
+            with self.subTest(label):
+                self.write_pointer("handed_over_at", literal)
+                self.assert_ends(self.wakeup(), label)
+
     def test_record_before_a_readable_handover_still_runs(self):
         # Unchanged: a wakeup stamped before the handover is not stale.
         self.write_pointer("handed_over_at", repr(round(self.now - 120, 3)))
@@ -167,3 +186,41 @@ class PointerTopValueTest(PointerFieldBase):
                     resp = handle_hook_event(event, payload, host="agy")
                     self.assertIsInstance(resp, dict)
                     self.assertNotEqual(resp.get("terminationBehavior"), "terminate")
+
+
+class DeepNestingTest(PointerFieldBase):
+    """R6: a pointer file the JSON parser refuses whole (here, lists nested 100,000 deep) reads
+    as no pointer, and no hook raises."""
+
+    EVENTS = ("PreInvocation", "SessionStart", "PostInvocation", "Stop")
+
+    def deep_files(self):
+        return (("handed_over_at", lambda: self.write_pointer("handed_over_at", _DEEP)),
+                ("stale_wakeup_steps", lambda: self.write_pointer("stale_wakeup_steps", _DEEP)),
+                ("the top value", lambda: self.write(self.meter_path, _DEEP)))
+
+    def test_read_meter_answers_none(self):
+        for label, write in self.deep_files():
+            with self.subTest(label):
+                write()
+                self.assertIsNone(read_meter(CID), label)
+
+    def test_modify_meter_reads_the_file_as_unreadable(self):
+        for label, write in self.deep_files():
+            with self.subTest(label):
+                write()
+                seen = []
+                doc = modify_meter(CID, lambda prev: seen.append(prev) or dict(prev, mark="OK"))
+                self.assertEqual(seen, [{}], label)
+                self.assertEqual(doc, {"mark": "OK"}, label)
+
+    def test_no_hook_raises(self):
+        for label, write in self.deep_files():
+            for event in self.EVENTS:
+                with self.subTest(label=label, event=event):
+                    write()
+                    payload = {"conversationId": CID, "cwd": self.repo, "transcriptPath": self.tpath,
+                               "invocationNum": 0}
+                    if event == "Stop":
+                        payload = self.stop_payload()
+                    self.assertIsInstance(handle_hook_event(event, payload, host="agy"), dict)
