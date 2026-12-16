@@ -135,6 +135,8 @@ UNATTENDED_PIN = {
     ),
 }
 
+EXECUTE_NEXT_ACT = "then execute that `Next act` at once without waiting for confirmation"
+
 REMOVED_PARK_PHRASES = (
     "stop immediately",
     "waiting for the owner's instruction",
@@ -223,7 +225,7 @@ class RespawnHandoverTest(HarnessBase):
         self.assertEqual(doc["request"]["tags"], ["agentik", "respawn", "unattended"])
         self.assertFalse(os.path.isdir(os.path.join(self.state, "agentik-harness", "sessions")))
 
-    def test_charter_declared_interactive_mode_uses_orient_and_park(self):
+    def test_charter_declared_interactive_mode_executes_next_act(self):
         self.write(self.charter, "# Sitting\n\n- **Mode:** interactive\n\n## Next act\nWait.\n")
         os.environ["ANTIGRAVITY_CONVERSATION_ID"] = PRED
         rc, out, err = self.run_cli("respawn", "--charter", self.charter, "--dry-run")
@@ -234,7 +236,8 @@ class RespawnHandoverTest(HarnessBase):
         prompt = doc["initial_prompt"]
         self.assertIn("3-line readiness summary", prompt)
         self.assertIn("`Loaded from %s`" % PRED[:8], prompt)
-        self.assertIn("Make zero file edits and start zero helpers.", prompt)
+        self.assertIn(EXECUTE_NEXT_ACT, prompt)
+        self.assertNotIn("zero file edits", prompt.casefold())
         self.assertEqual(
             doc["predecessor_update"],
             {"conversationId": PRED, "annotations": {"tags": ["agentik", "handed-over"]}},
@@ -347,10 +350,10 @@ class RespawnHandoverTest(HarnessBase):
         self.assertEqual(stat.S_IMODE(os.stat(ip_path).st_mode), 0o600)
         with open(ip_path, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), succ["initial_prompt"])
-        # R1: the paste line's -i is exactly the successor's orient-and-park prompt
+        # R1: the paste line's -i is exactly the successor's prompt, which executes `Next act`
         expected = "cd %s && agy -r %s -i %s" % (self.repo, SUCC, shlex.quote(succ["initial_prompt"]))
         self.assertIn("\n    %s\n" % expected, out)
-        self.assertIn("Make zero file edits and start zero helpers.", succ["initial_prompt"])
+        self.assertIn(EXECUTE_NEXT_ACT, succ["initial_prompt"])
         self.assertIn(shlex.quote(succ["initial_prompt"]), out)
         self.assertNotIn("and orient (3-line summary", out)
 
@@ -367,7 +370,12 @@ class RespawnHandoverTest(HarnessBase):
             doc["attach_command"],
             "cd %s && agy -r %s -i %s" % (self.repo, SUCC, shlex.quote(prompt)),
         )
-        self.assertIn("Make zero file edits and start zero helpers.", doc["attach_command"])
+        self.assertIn(EXECUTE_NEXT_ACT, doc["attach_command"])
+        # the shell reads the -i prompt back as one word, byte for byte
+        self.assertEqual(
+            shlex.split(doc["attach_command"]),
+            ["cd", self.repo, "&&", "agy", "-r", SUCC, "-i", prompt],
+        )
 
     def test_unattended_charter_live_archives_and_reports_json(self):
         self.live_env()
@@ -411,11 +419,14 @@ class RespawnHandoverTest(HarnessBase):
         self.assertIn("ConversationService unavailable", err)
         self.assertIn("ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN is unset", err)
         self.assertIn("start the successor yourself:\n    cd ", out)
-        # R2(a): an interactive fallback orients and parks; it never invites unasked work
+        # R2(a): an interactive fallback starts the successor with the interactive prompt, which
+        # summarizes, then executes the handover's `Next act` unless an owner's decision blocks it
         prompt = cc.build_handover_prompt("interactive", handover_path=path, predecessor_cid=PRED)
         expected = "cd %s && agy -i %s" % (self.repo, shlex.quote(prompt))
         self.assertIn("\n    %s\n" % expected, out)
-        self.assertIn("Make zero file edits and start zero helpers.", out)
+        self.assertIn(EXECUTE_NEXT_ACT, out)
+        self.assertIn("3-line readiness summary", out)
+        self.assertNotIn("zero file edits", out.casefold())
         self.assertNotIn("and continue", out)
         meter = read_meter(PRED)
         self.assertEqual(meter["handover_state"], "written_unspawned")
@@ -451,7 +462,7 @@ class RespawnHandoverTest(HarnessBase):
         self.assertIn("CreateConversation returned no conversation id", err)
         meter = read_meter(PRED)
         self.assertEqual(meter["handover_state"], "written_unspawned")
-        self.assertIn("Make zero file edits", meter["fallback_command"])
+        self.assertIn(EXECUTE_NEXT_ACT, meter["fallback_command"])
         self.assertNotIn("successor_cid", meter)
 
     def test_http_protocol_error_is_returned_and_respawn_writes_unspawned(self):
@@ -883,7 +894,7 @@ class RespawnHandoverTest(HarnessBase):
                 self.assertEqual(len(first.by_method("CreateConversation")), 1)
                 prompt = (read_meter(succ) or {}).get("initial_prompt")
                 self.assertTrue(prompt, "the successor's meter holds no initial_prompt")
-                self.assertIn("Make zero file edits and start zero helpers.", prompt)
+                self.assertIn(EXECUTE_NEXT_ACT, prompt)
                 retry = FakeLS(new_cid="succ-f1-second")
                 with mock.patch.object(cc, "call_conversation_service", retry):
                     rc, out, err = self.run_cli("respawn", "--ephemeral")
