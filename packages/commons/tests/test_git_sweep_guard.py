@@ -279,6 +279,17 @@ CASES = {
     "commit -u takes no next word": ("git commit -u -a", COMMIT_A),
     "commit -S takes no next word": ("git commit -S -a", COMMIT_A),
     "add -uall: u is add's sweep": ("git add -uall", ADD_U),
+    # row 2, R10: a line that ends in a lone backslash is read, as at the base
+    "add -A then a lone backslash at the end": ("git add -A \\", ADD_A),
+    "commit -am then a lone backslash at the end": ("git commit -am x\\", COMMIT_A),
+    "add -A then a backslash joined to it at the end": ("git add -A\\", ADD_A),
+    "commit -a -m then a lone backslash at the end": ("git commit -a -m x \\", COMMIT_A),
+    "add -A after ; then a lone backslash at the end": ("git status; git add -A \\", ADD_A),
+    "add . then a lone backslash at the end": ("git add . \\", ADD_DOT),
+    "add -A then an escaped space at the end": ("git add -A \\ ", ADD_A),
+    "commit -am then an escaped space at the end": ("git commit -am x\\ ", COMMIT_A),
+    "add -A then an escaped backslash at the end": ("git add -A \\\\", ADD_A),
+    "commit -am then an escaped backslash at the end": ("git commit -am x\\\\", COMMIT_A),
 }
 
 # R5: a line over MAX_BYTES passes unread, a heredoc's body counted (a pin, green at the base)
