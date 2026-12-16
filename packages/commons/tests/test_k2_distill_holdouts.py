@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -516,9 +517,7 @@ class TestHoldoutsRunner(_Base):
         ext_steps.mkdir()
         (ext_steps / "steps.py").write_text(steps, encoding="utf-8")
         sdir = self.product_repo / "holdouts" / "app" / "steps"
-        for child in sdir.iterdir():
-            child.unlink()
-        sdir.rmdir()
+        shutil.rmtree(sdir)
         os.symlink(str(ext_steps), str(sdir))
         with self.assertRaises(holdouts.HoldoutError):
             holdouts.run_holdouts(
