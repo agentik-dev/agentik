@@ -140,19 +140,49 @@ def scratch_path(repo, gid):
     return path
 
 
+def _safe_link_parent(base, name):
+    if not isinstance(name, str) or not name or os.path.isabs(name) or "\\" in name \
+            or "\0" in name:
+        return False
+    parts = name.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False
+    cur = base
+    for part in parts[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur) or not os.path.isdir(cur):
+            return False
+    return True
+
+
 def scratch_add(repo, path, m0, linked, checks=None):
-    """R3: the scratch worktree at M0, then the links, each name put in `linked` once made."""
+    """R3: the scratch worktree at M0, then the safe, ignored links the main checkout holds,
+    each name put in `linked` once made (ss1 R1)."""
     if checks is None:
         checks = land.PlainChecks()
     at("worktree")
     code = land.run(repo, "git", "worktree", "add", "-q", "--detach", path, m0)
     if code != 0:
         raise land.Red("worktree", code, "git worktree add exit %d: no scratch worktree" % code)
-    for name in checks.links():
-        src, dst = os.path.join(repo, name), os.path.join(path, name)
-        if os.path.lexists(src) and not os.path.lexists(dst):
+    for name in checks.links(repo):
+        try:
+            if not _safe_link_parent(path, name):
+                note("links: %s not linked (parent folder absent in %s)" % (name, path))
+                continue
+            src, dst = os.path.join(repo, name), os.path.join(path, name)
+            if not os.path.lexists(src):
+                note("links: %s not linked (absent in %s)" % (name, repo))
+                continue
+            if os.path.lexists(dst):
+                note("links: %s not linked (already present in %s)" % (name, path))
+                continue
+            if land.read(path, "check-ignore", "-q", "--", name)[0] != 0:
+                note("links: %s not linked (not ignored in %s)" % (name, path))
+                continue
             os.symlink(os.path.realpath(src), dst)
             linked.append(name)
+        except Exception as err:
+            note("links: %s not linked (%s: %s)" % (name, type(err).__name__, err))
 
 
 def listed(repo, path):
