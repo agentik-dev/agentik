@@ -606,6 +606,183 @@ class TestPointerTimestampsBounded(_HermeticCase):
         self.assertEqual(parse("1970-01-01T00:00:00Z"), 0.0)
 
 
+class TestR7HeartbeatWriterGuards(_HermeticCase):
+    """The fix row's R7: the heartbeat writer's guards the cold read's mutants M13 to M20
+    removed, each seen to hold."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = resolver.state_dir(self.env)
+        self.hb_dir = self.state / "heartbeats"
+
+    def _spool(self, mode=0o700):
+        spool = self.tmp / "spool"
+        spool.mkdir()
+        os.chmod(spool, mode)
+        return spool
+
+    def _write(self, payload, event="PreToolUse", env=None):
+        hooks._write_heartbeat(dict({"cwd": str(self.repo)}, **payload), env or self.env, event)
+
+    def test_m13_a_session_id_the_pattern_refuses_names_no_file(self):
+        self._write({"session_id": "a b"})
+        self.assertEqual(os.listdir(self.hb_dir) if self.hb_dir.exists() else [], [])
+
+    def test_m14_a_subagent_never_writes_the_session_heartbeat(self):
+        self._write({"session_id": "s1", "agent_id": "ag-1"})
+        self.assertFalse((self.hb_dir / "s1.json").exists())
+        self._write({"session_id": "s1"})
+        self.assertTrue((self.hb_dir / "s1.json").exists())
+
+    def test_m15_a_heartbeats_folder_that_is_a_link_is_not_written_through(self):
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        self.state.mkdir(parents=True)
+        self.hb_dir.symlink_to(elsewhere)
+        self._write({"session_id": "s1"})
+        self.assertEqual(os.listdir(elsewhere), [])
+
+    def test_m16_session_start_never_creates_the_state_root(self):
+        self._write({"session_id": "s1"}, "SessionStart")
+        self.assertFalse(self.state.exists())
+
+    def test_m19_the_heartbeats_folder_is_made_0700(self):
+        self._write({"session_id": "s1"})
+        self.assertEqual(stat.S_IMODE(self.hb_dir.stat().st_mode), 0o700)
+
+    def test_m17_a_spool_folder_of_another_user_is_not_written(self):
+        spool = self._spool()
+        env = dict(self.env, AGENTIK_SPOOL_DIR=str(spool))
+        with mock.patch.object(hooks.os, "getuid", return_value=os.getuid() + 1):
+            self._write({}, env=env)
+        self.assertFalse((spool / "heartbeat.json").exists())
+        self._write({}, env=env)
+        self.assertTrue((spool / "heartbeat.json").exists())
+
+    def test_m18_a_group_writable_spool_folder_is_not_written(self):
+        spool = self._spool(0o770)
+        self._write({}, env=dict(self.env, AGENTIK_SPOOL_DIR=str(spool)))
+        self.assertFalse((spool / "heartbeat.json").exists())
+
+    def test_m20_an_agent_id_the_pattern_refuses_is_written_as_null(self):
+        spool = self._spool()
+        env = dict(self.env, AGENTIK_SPOOL_DIR=str(spool))
+        for aid, want in (("a b", None), ("ag-1", "ag-1")):
+            self._write({"session_id": "s1", "agent_id": aid}, env=env)
+            doc = json.loads((spool / "heartbeat.json").read_text(encoding="utf-8"))
+            self.assertEqual(doc["agent_id"], want)
+
+
+class TestR7DriftAndHandoverGuards(_HermeticCase):
+    """The fix row's R7: the drift check's and the handover notice's guards the cold read's
+    mutants M21, M22, M26, M28, M29, M31 to M33, M35 and M38 to M43 removed."""
+
+    def _drift(self, cwd=None, env=None, payload=None):
+        p = dict({"session_id": "r7", "cwd": str(cwd or self.repo)}, **(payload or {}))
+        return hooks._session_start_drift(p, env or self.env) or ""
+
+    def _notice(self, env=None, payload=None):
+        p = dict({"session_id": "cur", "cwd": str(self.repo)}, **(payload or {}))
+        return hooks._unattached_handover_notice(p, env or self.env) or ""
+
+    def _pointer(self, name, **fields):
+        doc = {"handover_state": "completed", "successor_cid": "succ-" + name, "cwd": str(self.repo),
+               "created_at": (datetime.now(timezone.utc) - timedelta(minutes=20)).strftime(
+                   "%Y-%m-%dT%H:%M:%SZ")}
+        doc.update(fields)
+        p = resolver.state_dir(self.env) / "sessions" / name / "handover.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(doc), encoding="utf-8")
+        return p
+
+    def test_m21_m22_a_helper_is_told_neither_line(self):
+        _write_repo_config(self.repo, _MANAGED)
+        self._pointer("p1")
+        self.assertIn("is missing in role: managed", self._drift())
+        self.assertIn("succ-p1", self._notice())
+        helper = dict(self.env, CLAUDE_SESSION_HELPER="1")
+        self.assertEqual(self._drift(env=helper), "")
+        self.assertEqual(self._drift(payload={"agent_id": "ag-1"}), "")
+        self.assertEqual(self._notice(env=helper), "")
+        self.assertEqual(self._notice(payload={"agent_id": "ag-1"}), "")
+
+    def test_m26_an_edit_gates_path_leaving_by_a_link_is_reported(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        os.symlink(str(outside), str(self.repo / "out"))
+        _write_repo_config(self.repo, _MANAGED + "edit_gates: out/gates\n")
+        self.assertIn("'out/gates' escapes the repository root", self._drift())
+
+    def test_m28_m32_the_edit_gates_check_outside_git_and_with_an_inherited_git_dir(self):
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        _write_repo_config(plain, _MANAGED)
+        self.assertIn("'.claude/edit-gates' is missing in role: managed", self._drift(plain))
+        gates = self.repo / ".claude" / "edit-gates"
+        gates.parent.mkdir(parents=True)
+        gates.write_text("x\n", encoding="utf-8")
+        env = dict(self.env, GIT_DIR=str(self.tmp / "nowhere"))
+        self.assertIn("is untracked by git", self._drift(env=env))
+
+    def test_m29_m33_instruction_files_out_of_step_are_reported(self):
+        _write_ledger(self.repo, [(1, "One"), (2, "Two")])
+        _write_instruction(self.repo, "CLAUDE.md", [(1, "One")])
+        self.assertIn("CLAUDE.md drifted from %s" % _LEDGER_FILE, self._drift())
+        _write_instruction(self.repo, "CLAUDE.md", [(1, "One"), (2, "Two")])
+        _write_instruction(self.repo, "AGENTS.md", [(1, "One"), (2, "Two")])
+        self.assertEqual(self._drift(), "")
+        agents = self.repo / "AGENTS.md"
+        agents.write_text(agents.read_text(encoding="utf-8").replace("(Rules)", "(Other)"),
+                          encoding="utf-8")
+        self.assertIn("AGENTS.md generated block drifted from CLAUDE.md", self._drift())
+
+    def test_m31_a_claude_md_link_in_an_unconfigured_repo_is_reported(self):
+        _write_repo_config(self.repo, "gate: {wall: 10}\n")      # legacy: neither schema nor role
+        (self.repo / "REAL.md").write_text("# real\n", encoding="utf-8")
+        os.symlink("REAL.md", str(self.repo / "CLAUDE.md"))
+        self.assertIn("CLAUDE.md must be a regular file, not a symbolic link", self._drift())
+
+    def test_m35_m38_m40_pointers_not_to_report(self):
+        self._pointer("bad", successor_cid="a b")
+        self._pointer("other", cwd=str(self.tmp))
+        self._pointer("consumed")
+        meter = resolver.state_dir(self.env) / "sessions" / "succ-consumed" / "meter.json"
+        meter.parent.mkdir(parents=True)
+        meter.write_text(json.dumps({"initial_prompt_consumed": True}), encoding="utf-8")
+        self.assertEqual(self._notice(), "")
+        self._pointer("good")
+        self.assertEqual(self._notice(), hooks._i3_bounded(
+            "agentik-session: unattached handover (>15m): successor ", ["succ-good (20m)"],
+            ", ", " has 0 attached turns (pointer untouched)"))
+
+    def test_m39_a_created_at_with_no_zone_is_utc(self):
+        stamp = (datetime.now(timezone.utc) - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M")
+        self._pointer("naive", created_at=stamp)
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "Etc/GMT+9"                 # nine hours behind UTC
+        time.tzset()
+        try:
+            notice = self._notice()
+        finally:
+            if old_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+        self.assertIn("succ-naive (", notice)
+
+    def test_m41_m42_m43_pointers_too_big_linked_or_too_deep_are_not_read(self):
+        self._pointer("big", pad="x" * 70000)
+        self._pointer("deep", deep=json.loads("[" * 300 + "]" * 300))
+        real = self.tmp / "real-session"
+        real.mkdir()
+        (real / "handover.json").write_text(json.dumps({
+            "handover_state": "completed", "successor_cid": "succ-linked", "cwd": str(self.repo),
+            "created_at": "2026-01-01T00:00:00Z"}), encoding="utf-8")
+        os.symlink(str(real), str(resolver.state_dir(self.env) / "sessions" / "linked"))
+        self.assertEqual(self._notice(), "")
+
+
 class TestBareProofMasksPidInHeartbeatsAlone(unittest.TestCase):
     """The fix row, R5: `pid` is masked in a heartbeat alone, as `VARIES` was at the pin
     before the original row everywhere else."""

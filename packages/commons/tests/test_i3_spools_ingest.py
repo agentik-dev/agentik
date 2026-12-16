@@ -303,6 +303,53 @@ class TestSpoolContentNeverNamesOrBreaksIngestion(unittest.TestCase):
                          sorted([tmp_spool.name + ".json", "run-7.json"]))
         self.assertEqual(spools.read_heartbeat(self.target_dir / "run-7.json")["run_id"], "other")
 
+    # R7 of the fix row: the guards the cold read's mutants M01, M04, M06 and M12 removed.
+
+    def test_r7_a_spool_folder_of_another_user_is_not_read(self):
+        tmp_spool = Path(spools.make_spool(str(self.tmp_root)))
+        spools.write_heartbeat(tmp_spool / "heartbeat.json", _hb(at=10.0))
+        spools.write_heartbeat(self._raw_spool("run-1", "") / "heartbeat.json", _hb(at=11.0))
+        with mock.patch.object(spools.os, "getuid", return_value=os.getuid() + 1):
+            self.assertEqual(self._ingest(), [])
+        self.assertFalse(self.target_dir.exists())
+        self.assertEqual(len(self._ingest()), 2)
+
+    def test_r7_a_temp_root_folder_without_the_spool_prefix_is_not_read(self):
+        other = self.tmp_root / "not-a-spool"
+        other.mkdir(mode=0o700)
+        os.chmod(other, 0o700)
+        spools.write_heartbeat(other / "heartbeat.json", _hb(at=10.0))
+        self.assertEqual(self._ingest(), [])
+        self.assertFalse(self.target_dir.exists())
+
+    def test_r7_a_target_folder_that_is_a_link_is_not_written_through(self):
+        real = self.tmp / "real-target"
+        real.mkdir()
+        self.target_dir.symlink_to(real)
+        spools.write_heartbeat(self._raw_spool("run-1", "") / "heartbeat.json", _hb(at=10.0))
+        self.assertEqual(self._ingest(), [])
+        self.assertEqual(os.listdir(real), [])
+
+    def test_r7_a_file_swapped_for_a_fifo_after_the_lstat_is_refused_by_fstat(self):
+        fifo = self.tmp / "fifo.json"
+        os.mkfifo(str(fifo), 0o600)
+        reader = os.open(str(fifo), os.O_RDONLY | os.O_NONBLOCK)
+        writer = os.open(str(fifo), os.O_WRONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        os.write(writer, json.dumps(spools.heartbeat(_hb(at=10.0))).encode("utf-8"))
+        regular = self.tmp / "regular"
+        regular.write_text("x", encoding="utf-8")
+        real_lstat = os.lstat
+
+        def swapped(p, *a, **k):              # the lstat saw a regular file; the open finds a FIFO
+            if os.fspath(p) == str(fifo):
+                return real_lstat(str(regular))
+            return real_lstat(p, *a, **k)
+
+        with mock.patch.object(spools.os, "lstat", swapped):
+            self.assertIsNone(spools.read_heartbeat(fifo))
+
 
 class TestRepoConfigSuiteAndDelegation(unittest.TestCase):
     def setUp(self):

@@ -160,6 +160,14 @@ class TestDumpEscapesWhatLoadRefuses(unittest.TestCase):
                     self.assertEqual(text.count("\n"), len(text.splitlines()))
                     self.assertEqual(load(text), obj)
 
+    def test_r7_m46_the_fallback_reader_parses_when_agentik_core_is_absent(self):
+        from unittest import mock
+        import claude_session.yamlsubset as ys
+        with mock.patch.object(ys, "_repo_config", None), mock.patch.dict(
+                sys.modules, {"agentik_core": None, "agentik_core.repo_config": None}):
+            self.assertEqual(ys.load("a: 1\nb: [x, y]\nc:\n  d: two\n"),
+                             {"a": 1, "b": ["x", "y"], "c": {"d": "two"}})
+
     def test_every_refused_character_is_a_backslash_u_escape(self):
         for ch in ("\x7f", "\x85", "\x9b", "\u2028", "\u2029"):
             with self.subTest(ch="U+%04X" % ord(ch)):
