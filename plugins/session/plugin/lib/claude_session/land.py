@@ -75,22 +75,35 @@ def git_config_env(name):
 _PAIR_NAME = re.compile(r"GIT_CONFIG_(?:KEY|VALUE)_(0|[1-9][0-9]*)")
 
 
+def _number_order(digits):
+    """A pair number's sort key, by length, then text: numeric order for digits with no
+    leading zero, and no integer conversion, whose digit limit (Python 3.11 on) a name of
+    4301 digits passes (ss1-...-2 R10)."""
+    return len(digits), digits
+
+
 def barrier_pairs(env):
-    """ss1-...-2 R1, R8: of `env`'s git config pairs, those `gate._push_barrier` recognises,
-    each with its key and its value, renumbered from 0 in the numeric order of their numbers,
-    values untouched, with `GIT_CONFIG_COUNT` their number. Where the count is one git reads
-    (`gate.GIT_NUMBER`), only pairs numbered below it count; where it is present and no such
-    count (`4x`, `-1`, eleven digits), every such pair counts whatever its number, so the
-    barrier fails closed; where it is absent, none does. A lone half is never kept; {} where
-    no pair is kept."""
+    """ss1-...-2 R1, R8, R9, R10: of `env`'s git config pairs, those `gate._push_barrier`
+    recognises, each with its key and its value, renumbered from 0 in the numeric order of
+    their numbers, values untouched, with `GIT_CONFIG_COUNT` their number. Where the count is
+    one git reads (`gate.GIT_NUMBER`), only pairs numbered below it count; where it is present
+    and no such count (`4x`, `-1`, eleven digits, a token's shape), every such pair counts
+    whatever its number, so the barrier fails closed; where it is absent, none does. A lone
+    half is never kept; {} where no pair is kept. `env` is the caller's own environment, read
+    before `gate.split_env` withholds a name by its value's shape (a remote named like a
+    token, a count of a secret's shape); only a pair `_push_barrier` recognises leaves it.
+    Numbers are compared as digit strings, never converted, so no name raises."""
     from . import gate
     if gate.GIT_COUNT not in env:
         return {}
     count = env[gate.GIT_COUNT]
-    n = int(count) if isinstance(count, str) and gate.GIT_NUMBER.fullmatch(count) else None
-    nums = sorted({int(m.group(1)) for m in (_PAIR_NAME.fullmatch(str(k)) for k in env) if m})
-    kept = [i for i in nums if (n is None or i < n) and f"GIT_CONFIG_KEY_{i}" in env
-            and f"GIT_CONFIG_VALUE_{i}" in env and gate._push_barrier(env, i)]
+    n = (_number_order(str(int(count)))
+         if isinstance(count, str) and gate.GIT_NUMBER.fullmatch(count) else None)
+    nums = sorted({m.group(1) for m in (_PAIR_NAME.fullmatch(str(k)) for k in env) if m},
+                  key=_number_order)
+    kept = [i for i in nums if (n is None or _number_order(i) < n)
+            and f"GIT_CONFIG_KEY_{i}" in env and f"GIT_CONFIG_VALUE_{i}" in env
+            and gate._push_barrier(env, i)]
     out = {}
     for j, i in enumerate(kept):
         out[f"GIT_CONFIG_KEY_{j}"] = env[f"GIT_CONFIG_KEY_{i}"]
@@ -105,13 +118,15 @@ def bare_env(drop=()):
     variables but the push barrier's pairs, which `barrier_pairs` keeps renumbered whatever
     `drop` holds (ss1 R5, ss1-...-2 R1), each name `drop` matches and what an entry withholds
     (`gate.withheld`, gs1-gate-env), so a caller with a token set reads what its job read; the
-    gate's job mark is kept, since a check's own `gate run` reads it."""
+    gate's job mark is kept, since a check's own `gate run` reads it. The barrier's pairs and
+    count are read from this process's own environment, not from what `gate.split_env` left
+    of it, which withholds a name by its value's shape (ss1-...-2 R9)."""
     from . import gate
     kept = gate.split_env(os.environ)[0]
     out = {k: v for k, v in kept.items()
            if k not in DROPPED and k != FRESH and not git_config_env(k)
            and (k == gate.JOB_MARK or not dropped(k, drop))}
-    out.update(barrier_pairs(kept))
+    out.update(barrier_pairs(dict(os.environ)))
     return out
 
 
