@@ -145,7 +145,10 @@ def _owners(path):
 
 
 def _below(path, folder):
-    """`path` is strictly below `folder`, by its spelling or by both real paths."""
+    """`path` is strictly below `folder`, by its spelling or by both real paths. dc3 R8: an
+    empty `folder`, a home of `/` with its separator stripped, is the root, never the
+    working folder."""
+    folder = folder or os.sep
     pairs = ((os.path.abspath(path), os.path.abspath(folder)),
              (os.path.realpath(path), os.path.realpath(folder)))
     return any(p.startswith(f.rstrip(os.sep) + os.sep) for p, f in pairs)
@@ -164,7 +167,7 @@ def _gate_line(target, base=None):
     # that is a link into a checkout (a dotfiles one) stays the owner's; the spelled pair
     # alone (r1 F2), so a config folder that links into a checkout does not take a file
     # spelled inside that checkout.
-    owners = (_owner_folder(), os.path.join(home, ".claude"))
+    owners = (_owner_folder(), os.path.join(home or os.sep, ".claude"))  # dc3 R8
     if any(spelled.startswith(os.path.abspath(f).rstrip(os.sep) + os.sep) for f in owners) \
             and not GATE_EXEMPT.intersection(spelled.split(os.sep)[:-1]):
         return os.path.join(_owner_folder(), GATES), (
