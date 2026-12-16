@@ -10,7 +10,7 @@ date: 2026-12-16
 ## Statements
 - 30.1 `agentik session gate` MUST run every check of a candidate commit in a detached linked worktree that the gate owns.
 - 30.2 A consumer `pre-push` hook MUST NOT export the candidate with `git archive` to check it.
-- 30.3 `agentik session gate` MUST remove `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT` and each `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` from the environment of every check command before it runs.
+- 30.3 `agentik session gate` MUST remove `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT` and each `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` from the environment of every check command before it runs, except a `remote.<r>.pushurl` pair of an unattended run's push barrier, which it keeps and renumbers from 0.
 - 30.4 `agentik session gate` MUST run every check command with `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null`.
 - 30.5 `agentik session gate` MUST run every check command with `core.attributesFile` and `core.excludesFile` set to `/dev/null`.
 - 30.6 `agentik session gate` MUST run every check command with `GOWORK=off`.
