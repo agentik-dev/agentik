@@ -60,7 +60,7 @@ check "listed: update respeak@agentik" "plugin update respeak@agentik;" "$(calls
 run_install '[{"name":"other","source":"directory","path":"/elsewhere"}]'; rc=$?
 check "unknown: exit 2" 2 "$rc"
 check "unknown: nothing but the list ran" "" "$(calls)"
-check "unknown: prints the marketplace line" 1 "$(grep -c '^  claude plugin marketplace add agentik-dev/agentik-commons$' "$work/out")"
+check "unknown: prints the marketplace line" 1 "$(grep -c '^  claude plugin marketplace add agentik-dev/agentik$' "$work/out")"
 
 # 4. No claude CLI at CLAUDE: exit 2, name it, run nothing.
 run_install '[]' '[]' "$work/bin/no-such-claude"; rc=$?

@@ -38,7 +38,7 @@ SETTING_KEYS = {"key", "value", "default", "type", "choices", "summary", "source
 CHANGE_KEYS = {"kind", "command", "path", "block", "note"}
 WARNING_KEYS = {"key", "reason", "value", "path", "line"}
 LAYER_KEYS = {"name", "path", "present", "travels"}
-MARKET_REMEDY = "claude plugin marketplace add agentik-dev/agentik-commons"
+MARKET_REMEDY = "claude plugin marketplace add agentik-dev/agentik"
 
 STUB = """#!/bin/sh
 case "$*" in
