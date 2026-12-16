@@ -954,8 +954,43 @@ def _is_readonly_simple_argv(argv: Sequence[str]) -> bool:
     return table is not None and _args_fit(table, args)
 
 
+_SEPARATORS = frozenset({"|", "||", "&&", ";"})
+_OPERATOR_CHARS = "|&;<>()"
+_EXPANDING_CHARS = frozenset("*?[{~$")
+
+
+def _expands_in_sh(text: str) -> bool:
+    """True where `/bin/sh` would expand a word of `text`: `*`, `?`, `[`, `{` or `~` outside
+    quotes, or `$` outside single quotes. A backslash outside single quotes takes the next
+    character as a plain one, as the shell does."""
+    quote = ""
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+        elif ch == "\\":
+            i += 1
+        elif quote == '"':
+            if ch == '"':
+                quote = ""
+            elif ch == "$":
+                return True
+        elif ch in "'\"":
+            quote = ch
+        elif ch in _EXPANDING_CHARS:
+            return True
+        i += 1
+    return False
+
+
 def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
-    """Return True if `cmd` is a read-only shell validator with no output redirections or writes."""
+    """Return True if `cmd` is a read-only shell validator with no output redirections or writes.
+
+    A string is judged as `/bin/sh` would run it, or refused: `#` is a plain character, a word
+    the shell would expand (a glob, a brace list, `~`, a `$`) refuses the string, and so does an
+    operator other than the separators `|`, `||`, `&&` and `;`."""
     if isinstance(cmd, (list, tuple)):
         return _is_readonly_simple_argv([str(x) for x in cmd])
     if not isinstance(cmd, str) or not cmd.strip():
@@ -963,9 +998,12 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
     text = cmd.strip()
     if any( bad in text for bad in ("`", "$(", "${", "<(", ">(", "\n", "\r") ):
         return False
+    if _expands_in_sh(text):
+        return False
     try:
-        lexer = shlex.shlex(text, posix=True, punctuation_chars="|&;<>()")
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=_OPERATOR_CHARS)
         lexer.whitespace_split = True
+        lexer.commenters = ""
         tokens = list(lexer)
     except ValueError:
         return False
@@ -975,13 +1013,13 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
     segments: List[List[str]] = []
     cur: List[str] = []
     for tok in tokens:
-        if tok in ("|", "||", "&&", ";"):
+        if tok in _SEPARATORS:
             if not cur:
                 return False
             segments.append(cur)
             cur = []
             continue
-        if any(ch in tok for ch in "<>()") or tok == "&":
+        if any(ch in tok for ch in "<>()") or (tok and all(ch in _OPERATOR_CHARS for ch in tok)):
             return False
         cur.append(tok)
     if not cur:
