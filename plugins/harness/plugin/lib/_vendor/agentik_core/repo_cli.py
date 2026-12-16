@@ -238,15 +238,24 @@ def _git_cleanliness(top: str, is_git: bool, env: Optional[Dict[str, str]] = Non
 
 
 def _git_worktrees(top: str, is_git: bool, env: Optional[Dict[str, str]] = None) -> List[str]:
+    """The repository's work trees, each path as git wrote it: the list is read at NUL (`-z`)
+    and no path is stripped, so a line feed, a carriage return, a form feed or U+2028 in a
+    folder's name stays in it. A git too old for `-z` (before 2.36) is read by lines, as
+    before."""
     if not is_git:
         return [top]
-    rc, out, _ = _git_run(top, ["worktree", "list", "--porcelain"], env=env)
-    if rc != 0:
-        return [top]
+    rc, raw, _ = _git_run_bytes(top, ["worktree", "list", "--porcelain", "-z"], env=env)
+    if rc == 0:
+        fields = [os.fsdecode(f) for f in raw.split(b"\0")]
+    else:
+        rc, out, _ = _git_run(top, ["worktree", "list", "--porcelain"], env=env)
+        if rc != 0:
+            return [top]
+        fields = [ln.strip() for ln in out.split("\n")]
     trees: List[str] = []
-    for ln in out.split("\n"):
-        if ln.startswith("worktree "):
-            wt = ln[len("worktree "):].strip()
+    for field in fields:
+        if field.startswith("worktree "):
+            wt = field[len("worktree "):]
             if wt:
                 trees.append(repo_config.disk_case(os.path.realpath(wt)))
     return trees or [top]
@@ -351,7 +360,7 @@ def _read_target_stub(stub_dir: str, name: str) -> Optional[Dict[str, Any]]:
         return None
     with open(yaml_path, "rb") as fh:
         text = fh.read().decode("utf-8")
-    doc, where = repo_config.load(text, yaml_path)
+    doc, where = _load_stub(text, yaml_path)
     for key in ("name", "checkout_path", "common_dir"):
         val = doc.get(key)
         if val is None or isinstance(val, str):
@@ -372,6 +381,28 @@ def _read_target_stub(stub_dir: str, name: str) -> Optional[Dict[str, Any]]:
         "branch_policy": "pr" if doc.get("branch_policy") is None else doc.get("branch_policy"),
         "worktree": "required" if doc.get("worktree") is None else doc.get("worktree"),
     }
+
+
+def _load_stub(text: str, yaml_path: str):
+    """`repo_config.load` of a stub. Where the load is refused at a top-level `name:` line whose
+    plain scalar is a name `target add` admits (an earlier `add` wrote `name: 1.5e999`, a float
+    beyond a double's range), the stub is read again with that scalar quoted, and the name is
+    the scalar's characters as written. Every other refusal stands."""
+    try:
+        return repo_config.load(text, yaml_path)
+    except repo_config.RepoConfigError as exc:
+        lines = text.split("\n")
+        ln = exc.line
+        if ln is None or not 1 <= ln <= len(lines):
+            raise
+        m = repo_config._KEY.match(lines[ln - 1].rstrip("\r").rstrip(" "))
+        if not m or m.group(1) != "name":
+            raise
+        written = _plain_scalar_text(text, ln)
+        if not TARGET_NAME_RE.match(written):
+            raise
+        lines[ln - 1] = "name: " + _yaml_quote(written)
+        return repo_config.load("\n".join(lines), yaml_path)
 
 
 def _plain_scalar_text(text: str, line: int) -> str:
