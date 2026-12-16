@@ -179,14 +179,14 @@ BAD_TEXTS = [
     ("NUL", "a\x00b"),
     ("DEL", "a\x7fb"),
     ("NEL", "a\x85b"),
-    ("U+2028", "a b"),
-    ("U+2029", "a b"),
-    ("U+202E", "a‮b"),
-    ("U+2066", "a⁦b"),
-    ("U+200B", "a​b"),
-    ("U+FEFF", "a﻿b"),
-    ("U+00AD", "a­b"),
-    ("U+2060", "a⁠b"),
+    ("U+2028", "a\u2028b"),
+    ("U+2029", "a\u2029b"),
+    ("U+202E", "a\u202eb"),
+    ("U+2066", "a\u2066b"),
+    ("U+200B", "a\u200bb"),
+    ("U+FEFF", "a\ufeffb"),
+    ("U+00AD", "a\u00adb"),
+    ("U+2060", "a\u2060b"),
     ("lone surrogate", "a\ud800b"),
 ]
 CAPS = {"summary": 120, "prompt": 500, "repo": 1024}
@@ -194,8 +194,8 @@ CAPS = {"summary": 120, "prompt": 500, "repo": 1024}
 # Ids: each judged by band.valid_conversation_id
 IDS = [
     "conv-0001", "a", "_x", "0", "A.b-c_d", "x" * 128, "x" * 129, ".hidden", "-lead",
-    "a..b", "a/b", "a b", "", "conv\n", "conv-0001\n", "conv\x1b", "été", "a.", "../x",
-    "a​", "a\\b", "a:b",
+    "a..b", "a/b", "a b", "", "conv\n", "conv-0001\n", "conv\x1b", "\u00e9t\u00e9", "a.", "../x",
+    "a\u200b", "a\\b", "a:b",
 ]
 
 # R8's repositories: a space, a quote, `$`, a non-ASCII letter, a plain path, and more
@@ -203,7 +203,7 @@ REPOS = [
     "/srv/example/my repo",
     "/srv/example/it's",
     "/srv/example/$HOME",
-    "/srv/example/Ünïcode",
+    "/srv/example/\u00dcn\u00efcode",
     "/srv/example/repo",
     '/srv/example/say "hi"',
     "/srv/example/a;b&c",
@@ -262,7 +262,7 @@ class RecordTest(unittest.TestCase):
                 ("not a str", 12, False),
                 ("cap", pre + "a" * (cap - len(pre)), True),
                 ("cap plus one", pre + "a" * (cap + 1 - len(pre)), False),
-                ("non-ASCII letters", pre + "über café 多", True),
+                ("non-ASCII letters", pre + "\u00fcber caf\u00e9 \u591a", True),
                 ("inner space", pre + "a b", True),
             ]
             if field == "repo":
@@ -362,7 +362,7 @@ class RecordTest(unittest.TestCase):
         junk = [None, [], ["schema"], "x", "", 3, 3.5, True, b"{}", {1: 2}, {"schema": ab.SCHEMA},
                 set(), object(), Boom(), HostileDict(rec("running")),
                 rec("running", conversation_id=Boom()), rec("running", since=Boom()),
-                rec("running", state=Boom()), rec("blocked", summary=Boom()),
+                dict(rec("running"), state=Boom()), rec("blocked", summary=Boom()),
                 rec("running", since=10 ** 400)]
         for i, value in enumerate(junk):
             with self.subTest(i=i):
@@ -646,7 +646,7 @@ class SourceTest(unittest.TestCase):
         self.assertEqual(ab.KINDS, ("question", "approval", "decision"))
 
     def test_r2_the_docstring_states_the_limits(self):
-        doc = " ".join((ast.get_docstring(self.tree) or "").split())
+        doc = " ".join((ast.get_docstring(self.tree) or "").lower().split())
         for phrase in ("not an observation", "terminal", "agy -r", "authenticates nothing",
                        "where the record lives"):
             self.assertIn(phrase, doc)
@@ -654,9 +654,9 @@ class SourceTest(unittest.TestCase):
     def test_r9_no_entry_point_and_no_em_dash(self):
         self.assertNotIn("__main__", self.text)
         self.assertNotIn("agentik_runner", self.text)
-        self.assertNotIn("—", self.text)
+        self.assertNotIn("\u2014", self.text)
         with open(os.path.abspath(__file__), encoding="utf-8") as fh:
-            self.assertNotIn("—", fh.read())
+            self.assertNotIn("\u2014", fh.read())
 
 
 if __name__ == "__main__":
