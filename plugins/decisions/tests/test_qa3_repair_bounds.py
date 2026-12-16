@@ -7,13 +7,14 @@ The fixture is `test_qa3_recovery.Fixture` (hermetic: `HOME` a temp folder), a l
 read's inputs (S1 to S5, T1), under the test's temp folder W and the test's `HOME`. The
 terminal, the environment and the ancestors are `batchaccept.HOST`'s, replaced in each test,
 so no test opens the real `/dev/tty` or runs `ps`. One class, and one ledger copy for several
-cases, keep the file under 3 s. Rows R1 to R3 are the row's."""
+cases, keep the file under 3 s. Rows R1 to R3, and R7 of review 1, are the row's."""
 
 import copy
 import io
 import json
 import os
 import shutil
+import unicodedata
 from unittest import mock
 
 import decisions
@@ -30,6 +31,10 @@ REFUSES = "is not a file a write of"
 TREE_ADR = prose(20, "Every session reads the queue's bound before it starts a job.",
                  status="proposed", area=TREE_SESSION, title="Read the bound first")
 EMPTY_BLOCK = render.BEGIN + "\n" + render.END + "\n"
+# hq ADR 144's structural set, as the root's gate writer puts it in a checkout's list
+STRUCTURAL = ("CLAUDE.md", "AGENTS.md", "DECISIONS.md", "decisions/log.jsonl",
+              "decisions/answered.md", "decisions/[0-9]*.md", "decisions/archive/*",
+              "PREFERENCES.md", "preferences/log.jsonl")
 
 
 def everything(*roots):
@@ -401,3 +406,87 @@ class RepairBounds(Fixture):
                 code, out, err = self.run_cli("render", flag)
                 self.assertEqual(code, 1, out + err)
                 self.assertIn(asks, out.splitlines())
+
+    # R7 (review 1, B1): a draft or OPEN-QUESTIONS.md, which R2 does not gate by its name,
+    # asks wherever a list that can reach it may name it
+
+    def gate(self, folder, *lines, data=None):
+        """`folder`'s `.claude/edit-gates` with each of `lines` added, or holding `data`."""
+        path = os.path.join(folder, ".claude", "edit-gates")
+        old = read_bytes(path) if os.path.exists(path) else b""
+        put(path, data if data is not None else
+            old + "".join(line + "\n" for line in lines).encode("utf-8"))
+        return path
+
+    def asks_once(self, at, target):
+        """A journal replacing `target` from a planted temp file asks the terminal once, and
+        a wrong code leaves every file of the checkout and the home as it was, the journal
+        and the temp file included."""
+        temp = os.path.join(os.path.dirname(target), PREFIX + "a")
+        self.plant(at, files=[(target, temp, b"# Bytes the journal's author chose\n")])
+        self.person(answer=lambda written: b"AAAAAA\n")
+        before = everything(at, self.home)
+        opened = self.opened
+        code, out, err = self.run_cli("render", "--repair")
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("not the code", flat(out + err))
+        self.assertEqual(self.opened - opened, 1)
+        self.assertEqual(self.terminals[-1].reads, 1)
+        self.assertIn(os.path.basename(target).encode("utf-8"), self.terminals[-1].written)
+        self.assertEqual(everything(at, self.home), before)
+
+    def draft_of(self, at, name="0031-n.md"):
+        return os.path.join(at, "decisions", "proposed", name)
+
+    def test_r7_the_checkouts_list_in_the_other_case_names_the_questions(self):
+        at = self.ledger("x")
+        self.gate(at, "open-questions.md")
+        self.asks_once(at, os.path.join(at, "OPEN-QUESTIONS.md"))
+
+    def test_r7_the_checkouts_list_in_the_other_case_names_a_draft(self):
+        at = self.ledger("x")
+        self.gate(at, "Decisions/Proposed/*")
+        self.asks_once(at, self.draft_of(at))
+
+    def test_r7_the_users_list_names_the_questions_by_its_absolute_path(self):
+        at = self.ledger("x")
+        self.gate(self.home, os.path.join(at, "OPEN-QUESTIONS.md"))
+        self.asks_once(at, os.path.join(at, "OPEN-QUESTIONS.md"))
+
+    def test_r7_a_folder_list_two_folders_above_names_a_draft(self):
+        at = self.ledger(os.path.join("p", "q", "x"))
+        self.gate(os.path.join(self.tmp, "p"), "q/x/decisions/proposed/0031-n.md")
+        self.asks_once(at, self.draft_of(at))
+
+    def test_r7_a_line_in_nfd_names_a_draft_in_nfc(self):
+        at = self.ledger("x")
+        self.gate(at, unicodedata.normalize("NFD", "decisions/proposed/0031-café.md"))
+        self.asks_once(at, self.draft_of(at, unicodedata.normalize("NFC", "0031-café.md")))
+
+    def test_r7_a_brace_line_names_a_draft(self):
+        at = self.ledger("x")
+        self.gate(at, "decisions/proposed/{0031-n,x}.md")
+        self.asks_once(at, self.draft_of(at))
+
+    def test_r7_a_list_past_the_cap_names_a_draft(self):
+        at = self.ledger("x")
+        self.gate(at, data=b"# a line the reader never reads\n" * 2100)   # 67,200 B
+        self.asks_once(at, self.draft_of(at))
+
+    def test_r7_an_unreadable_folder_list_names_a_draft(self):
+        at = self.ledger(os.path.join("p", "x"))
+        path = self.gate(os.path.join(self.tmp, "p"), "nothing/here.md")
+        os.chmod(path, 0)
+        self.addCleanup(os.chmod, path, 0o600)
+        self.asks_once(at, self.draft_of(at))
+
+    def test_r7_a_worktree_draft_by_its_members_spelling(self):
+        at = self.ledger(os.path.join("m", ".claude", "worktrees", "n"))
+        self.gate(self.tmp, "m/decisions/proposed/0031-n.md")
+        self.asks_once(at, self.draft_of(at))
+
+    def test_r7_lists_of_the_structural_set_ask_nothing(self):
+        self.ledger("x")
+        self.gate(os.getcwd(), data="".join(line + "\n" for line in STRUCTURAL).encode("utf-8"))
+        self.gate(self.home, "~/.claude/CLAUDE.md", "~/notes/*.md")
+        self.completes(PROPOSE, gated=False)
