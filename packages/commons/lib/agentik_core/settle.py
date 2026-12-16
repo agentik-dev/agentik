@@ -56,6 +56,12 @@ NAMED_OVERRIDES = (
 GIT_ARGS = ("--no-replace-objects", "--no-optional-locks",
             "-c", "core.attributesFile=/dev/null", "-c", "core.fsmonitor=false",
             "-c", "core.commitGraph=false", "-c", "core.quotePath=false")
+# The merge with main (R4, R5 of the second row): every rename detected, with no limit, whatever
+# the repository's configuration or a landing's global one holds.
+RENAME_LIMIT = 2 ** 31 - 1
+MERGE_CONFIG = ("-c", "merge.directoryRenames=true", "-c", "merge.renames=true",
+                "-c", "merge.renameLimit=%d" % RENAME_LIMIT,
+                "-c", "diff.renameLimit=%d" % RENAME_LIMIT)
 
 # Attributes that change what a file holds on disk, how a review's diff shows it, or how a merge
 # writes it; and those refused on a list file alone.
@@ -452,7 +458,10 @@ class Settle:
         other exit is refused `merge`, and None is returned (fail closed). R4 (second row): it
         runs with merge.directoryRenames=true on its own command line, so every rename a
         landing's merge could make is in the tree whatever the repository's configuration holds
-        (the global one is off here, and a landing's merge may read one that sets it)."""
+        (the global one is off here, and a landing's merge may read one that sets it). R5
+        (second row): renames on, and both rename limits at git's largest, on the same command
+        line, so no merge.renames, merge.renameLimit or diff.renameLimit, the repository's or a
+        global one, changes the tree, and so the paths screened (git's 0 is its default 7000)."""
         objects = _decode(self.git("rev-parse", "--path-format=absolute", "--git-path",
                                    "objects").strip())
         if ":" in objects or objects.startswith('"'):
@@ -462,7 +471,7 @@ class Settle:
                         GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
         code, out = run_git(self.repo, ("merge-tree", "--write-tree", "--no-messages", main, tip),
                             self.env, ok=None, attr_source=self.empty, trace=self.trace,
-                            config=("-c", "merge.directoryRenames=true"))
+                            config=MERGE_CONFIG)
         oid = _decode(out).split("\n", 1)[0].strip()
         if code not in (0, 1) or len(oid) not in (40, 64) or oid.strip("0123456789abcdef"):
             self.refuse("merge", "%s..%s" % (self.main_name, self.branch),
