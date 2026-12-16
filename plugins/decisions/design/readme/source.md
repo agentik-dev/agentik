@@ -90,7 +90,7 @@ Development runs under the pyenv virtualenv `agentik-decisions` on Python 3.12, 
 | `analyze [churn] [REPO...] [--since Nd\|YYYY-MM-DD] [--until YYYY-MM-DD] [--json]` | churn from git, 14 days by default: the share of lines in charters, designs and the backlog, commits touching only those a landing, commits a charter, `NICE_TO_HAVE.md`'s rows filed and closed, the block's bytes; `not measured:` where it cannot; writes nothing |
 | `audit [REPO...] [--tree FILE] [--json]` | retire and rewrite candidates, every `Every session` entry first with its block bytes; writes nothing |
 | `audit --edits C [REPO]` | each commit after C that touches instruction text without an `instruct:` subject |
-| `--version` | `agentik-decisions 0.53.10`, the version `doctor` compares with the one on PATH |
+| `--version` | `agentik-decisions 0.54.1`, the version `doctor` compares with the one on PATH |
 
 Over a hand-kept `CLAUDE.md`, `init` and `render` say what its own lines load; `/decisions:audit-claude-md` audits them.
 
@@ -101,6 +101,7 @@ The verbs that write a format-2 ledger:
 | `init --format 2` | `DECISIONS.md` with `format: 2`, `decisions/proposed/`, an empty `decisions/log.jsonl`, the block, and `decisions/log.jsonl merge=union` in `.gitattributes` |
 | `propose --title T --area A` | a draft ADR in `decisions/proposed/` under the next free number; `--renumber N` gives draft N a free one |
 | `accept N... --source S [--preview]` | the drafts, all or none: each moves to `decisions/` with one log line and its digest, and `DECISIONS.md` and the block are rendered; `--preview` prints the batch and the diffs and writes nothing |
+| `accept LEDGER:N[,N...]... [--preview]` | the batch form, from any folder: each target a format-2 ledger's file and its drafts. Each ledger's batch is printed in the order given, then `batch: sha256 <hex>` over each named draft and each ledger's `decisions/log.jsonl`, in that order; `--preview` writes nothing. Else, with every lock held and the digest computed again, the batch is written, all ledgers or none, only on a code shown at `/dev/tty` and typed back there; it is refused in an agent's session (an agent's variable or ancestor process). Each ADR's `source` names the terminal and the digest's first 12 characters. No bare `N`, `--ledger` or `--source`; each ledger, and each folder its lock is in, named once |
 | `reject N --reason R` | draft N frozen as rejected and logged; its number stays taken |
 | `new ...` | question N in `OPEN-QUESTIONS.md`, as format 1 writes it, under the next free number, and no line in `DECISIONS.md` |
 | `answer N (--pick L \| --other T) --source S [--area A \| --no-entry] [--preview]` | the owner's answer; question N leaves. A pick of the first option over draft N accepts the draft as `accept` does. Any other pick appends `- N. Title: LABEL (DATE; S)` to `decisions/answered.md` and leaves draft N, its decision moved into its context, for the next batch; with no draft, `--area A` writes one. `--no-entry` writes the answered line alone |
@@ -348,7 +349,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.53.10`, rendered `2026-12-14`, `2037` unittest cases.
+Status: version `0.54.1`, rendered `2026-12-14`, `2037` unittest cases.
 
 | Surface | State |
 |---|---|

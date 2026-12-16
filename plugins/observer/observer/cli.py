@@ -2,8 +2,9 @@
 
     agentik-observer [--version] <verb> [options]
 
-The verbs are `status`, `report`, `watch`, `inspect`, `findings` and `doctor`; `watch`
-lives in `observer/watch.py`. Exit codes report the task: 0 OK/warn, 1 check or
+The verbs are `status`, `report`, `watch`, `inspect`, `findings`, `doctor` and `describe`;
+`watch` lives in `observer/watch.py`, and `describe --json` is the suite's fixed read (the
+guide's section 11.3). Exit codes report the task: 0 OK/warn, 1 check or
 write failure, 2 usage or bad arguments, 3 unknown/unreadable state root probe.
 
 `status`, `report` and `watch` take two test hooks, `--ps <file>` (a saved `ps
@@ -23,7 +24,29 @@ from observer import __version__, cursor, guard, headline, record, report, resou
 from observer.agentik_term import term
 
 PROG = "agentik-observer"
-VERBS = ("status", "report", "watch", "inspect", "findings", "doctor")
+# each first-level verb and help's line for it, in help's order; `describe --json` keeps both
+VERB_LINES = (
+    ("status", "one read: table of live sessions, verdicts, and evidence"),
+    ("report", "twelve-line read, your moves first"),
+    ("watch", "live terminal screen, redraws every N seconds"),
+    ("inspect", "untruncated diagnostic block for matching sessions"),
+    ("findings", "tool sighting lines from the record"),
+    ("doctor", "state roots, tools, and config check"),
+    ("describe", "what the suite reads of the tool, as JSON"),
+)
+VERBS = tuple(name for name, _line in VERB_LINES)
+SUMMARY = "Tells which open agent sessions make progress, wait on you, or are stuck."
+# why the observer runs each program of guard.PROGRAMS; `ps` alone is needed to read at all
+NEEDS_WHY = {
+    "ps": "lists the live sessions' processes",
+    "git": "reads each session's checkout: its commits and status",
+    "agentik-agents": "lists each live seat and helper",
+    "lsof": "finds each session process's working folder",
+    "agentik-harness": "refreshes the Antigravity band",
+    "agy": "reads Antigravity's usage",
+    "df": "reads the free space of the disks it watches",
+    "agentik-spec": "reads each checkout's waiting requirements as moves",
+}
 AGENTS = "agentik-agents"
 SPEC = "agentik-spec"
 _COMMAND_OPENINGS = ("agentik-observer ", "agentik ")
@@ -217,7 +240,29 @@ def build_parser():
     doctor.add_argument("--agents-root", metavar="DIR",
                         help="override the agentik-agents state directory")
     _add_global_flags(doctor)
+
+    describe = sub.add_parser("describe", help="what the suite reads of the tool, as JSON",
+                              description="One agentik.describe/1 object: the tool, its version, "
+                                          "its verbs and the programs it needs. Writes nothing; "
+                                          "runs only as `describe --json`.")
+    describe.add_argument("--json", action="store_true", help="the object; needed")
+    _add_global_flags(describe)
     return parser
+
+
+def describe_answer():
+    """The guide's section 11.3: the one object the suite reads of the tool. `reads` names no
+    read: the observer has no config read and its `doctor --json` is not section 11.5's
+    object, so the suite asks `doctor --json`, then `doctor`, as it does with none named."""
+    return {
+        "schema": "agentik.describe/1", "ok": True, "tool": "observer", "version": __version__,
+        "summary": SUMMARY,
+        "repo": "agentik-dev/agentik-observer", "plugin": "observer@agentik",
+        "needs": [{"name": name, "kind": "program", "why": NEEDS_WHY[name],
+                   "optional": name != "ps"} for name in guard.PROGRAMS],
+        "verbs": [{"name": name, "summary": line, "top": False} for name, line in VERB_LINES],
+        "reads": [],
+    }
 
 
 def config_path():
@@ -779,12 +824,7 @@ def _help_index_text():
         "usage: %s <verb> [options]" % PROG,
         "",
         "verbs:",
-        "  status     one read: table of live sessions, verdicts, and evidence",
-        "  report     twelve-line read, your moves first",
-        "  watch      live terminal screen, redraws every N seconds",
-        "  inspect    untruncated diagnostic block for matching sessions",
-        "  findings   tool sighting lines from the record",
-        "  doctor     state roots, tools, and config check",
+    ] + ["  %-11s%s" % (name, line) for name, line in VERB_LINES] + [
         "",
         "global:",
         "  --plain       plain text surface, zero ANSI escapes",
@@ -837,8 +877,36 @@ def _subparser_map(parser):
     return {}
 
 
+def _describe_form(raw_argv):
+    """Judge `describe` on the raw argv; the exit code, or None where the verb is not `describe`
+    or the argv is `describe --json`.
+
+    The form is judged before the global flags are taken out, so a global flag before or after
+    the verb is another word (the guide's 11.3, "the one fixed argv"). Help wins first: `--help`
+    or `-h` anywhere beside the verb prints the verb's help with exit 0, before any global-flag
+    conflict is judged; every other argv exits 2 on one line naming `describe --json`.
+    """
+    verb = next((word for word in raw_argv if not word.startswith("-")), None)
+    if verb != "describe" or raw_argv == ["describe", "--json"]:
+        return None
+    try:
+        flags, _rest = term.parse_global_flags(raw_argv, env=os.environ)
+        writer = make_term(flags=flags)
+    except ValueError:
+        writer = make_term()
+    if any(word in ("-h", "--help") for word in raw_argv):
+        writer.help_page(_subparser_map(build_parser())["describe"].format_help(),
+                         version=__version__, tool_name=PROG, command_openings=_COMMAND_OPENINGS)
+        return term.EXIT_OK
+    refusal(label="usage", state="describe runs only as: %s describe --json" % PROG, t=writer)
+    return term.EXIT_USAGE
+
+
 def main(argv=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    judged = _describe_form(raw_argv)
+    if judged is not None:
+        return judged
     try:
         flags, rest = term.parse_global_flags(raw_argv, env=os.environ)
     except ValueError as exc:
@@ -909,6 +977,14 @@ def main(argv=None):
     if len(rest) >= 2 and rest[0] in subs and any(h in ("-h", "--help") for h in rest[1:]):
         t.help_page(subs[rest[0]].format_help(), version=__version__, tool_name=PROG,
                     command_openings=_COMMAND_OPENINGS)
+        return term.EXIT_OK
+
+    if rest[0] == "describe":
+        # the one fixed argv, read before any state root is probed (the guide's section 11.3)
+        if rest != ["describe"] or not flags["json_mode"]:
+            refusal(label="usage", state="describe runs only as: %s describe --json" % PROG, t=t)
+            return term.EXIT_USAGE
+        t.json(describe_answer())
         return term.EXIT_OK
 
     try:

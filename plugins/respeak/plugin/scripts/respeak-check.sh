@@ -3,7 +3,7 @@
 # configuration: the style check, run by hand or in CI. No hook runs it.
 #
 #   respeak-check.sh [--verify <git-ref>] [--prose-keys KEYS] [--allow-strings]
-#                    [--allow-restructure] [--quiet] [FILE...]
+#                    [--allow-restructure] [--packs A,B] [--quiet] [FILE...]
 #
 # With no FILE, every Markdown file git knows about under the current
 # directory is checked: tracked files plus untracked files that are not
@@ -27,14 +27,18 @@
 #               never gated. --prose-keys, --allow-strings, and
 #               --allow-restructure set the same things for one run, for every
 #               file, on top of the configuration.
+# --packs A,B   Measure against these corpus packs for this run, in place of
+#               the committed style.packs; the committed
+#               style.extra_corpora still follow them.
 #
-# RESPEAK_CONFIG and the session provider (CLAUDE_CODE_SESSION_ID,
-# XDG_STATE_HOME) are ignored here on purpose: this command answers what the
-# committed configuration says, not what one session or one shell chose.
-# Every gate.* key comes from the plugin defaults and the committed project
-# file (its scopes included), so a folder file or an ignored local file
-# cannot soften the verdict either; each key dropped from another layer is
-# named in the report. A file the gate cannot judge is an ERROR, never a
+# RESPEAK_CONFIG, RESPEAK_PACKS and the session provider
+# (CLAUDE_CODE_SESSION_ID, XDG_STATE_HOME) are ignored here on purpose: this
+# command answers what the committed configuration says, not what one session
+# or one shell chose. Every gate.* key, style.packs and style.extra_corpora
+# come from the plugin defaults and the committed project file (its scopes
+# included), so a folder file, an ignored local file or the user file cannot
+# soften the verdict either; each key dropped from another layer is named in
+# the report. A file the gate cannot judge is an ERROR, never a
 # pass: no python, a resolver failure, a measure setup error, or a measure
 # past RESPEAK_GATE_DEADLINE seconds (default 15). A file over
 # RESPEAK_GATE_MAX_BYTES (default 2097152) blocks as too large to gate.
@@ -44,11 +48,11 @@
 # per-file counts do not add up to the files named.
 # bash 3.2 compatible.
 set -u
-unset RESPEAK_CONFIG CLAUDE_CODE_SESSION_ID XDG_STATE_HOME 2>/dev/null || true
+unset RESPEAK_CONFIG RESPEAK_PACKS CLAUDE_CODE_SESSION_ID XDG_STATE_HOME 2>/dev/null || true
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 plugin_root_default="$(cd "$script_dir/.." && pwd)"
 
-ref=""; quiet=0; files=(); cli_keys=""; cli_strings=0; cli_restructure=0
+ref=""; quiet=0; files=(); cli_keys=""; cli_strings=0; cli_restructure=0; cli_packs=""; packs_given=0
 plain=0; json_mode=0; ascii_mode=0; gflags=()
 help_mode=0; version_mode=0; describe_mode=0; bad_opt=""
 
@@ -57,6 +61,8 @@ while [ $# -gt 0 ]; do
     --verify) [ $# -ge 2 ] || { bad_opt="--verify needs a git ref"; break; }; ref="$2"; shift 2 ;;
     --prose-keys) [ $# -ge 2 ] || { bad_opt="--prose-keys needs a key list"; break; }; cli_keys="$2"; shift 2 ;;
     --allow-strings) cli_strings=1; shift ;;
+    --packs) [ $# -ge 2 ] || { bad_opt="--packs needs a list of packs"; break; }; cli_packs="$2"; packs_given=1; shift 2 ;;
+    --packs=*) cli_packs="${1#--packs=}"; packs_given=1; shift ;;
     --allow-restructure) cli_restructure=1; shift ;;
     --quiet) quiet=1; shift ;;
     --plain) plain=1; gflags+=("$1"); shift ;;
@@ -69,6 +75,11 @@ while [ $# -gt 0 ]; do
     *) files+=("$1"); shift ;;
   esac
 done
+
+# A --packs that names no pack is a setup error, never a run against no rules.
+if [ -z "$bad_opt" ] && [ "$packs_given" -eq 1 ] && [ -z "$(printf '%s' "$cli_packs" | tr -d ', \t\n')" ]; then
+  bad_opt="--packs names no pack"
+fi
 
 # Zero-I/O help/version/describe when passed as sole verb.
 if [ -z "$bad_opt" ] && [ "${#files[@]}" -eq 1 ]; then
@@ -203,7 +214,7 @@ say() { [ "$quiet" -eq 1 ] || [ "$json_mode" -eq 1 ] || echo "$*"; }
 git_failure() {
   "$RESPEAK_PY" "$resolver" gate --for "$1" --committed 2>&1 >/dev/null | grep -m1 'respeak-config: git failed'
 }
-tmp="$(mktemp 2>/dev/null)" || { echo "respeak-check: mktemp failed" >&2; exit 2; }; trap 'rm -f "$tmp" "$tmp.before" "$tmp.cfg" "$tmp.records" "$tmp.sg"; rm -rf "$tmp.corpus"' EXIT
+tmp="$(mktemp 2>/dev/null)" || { echo "respeak-check: mktemp failed" >&2; exit 2; }; trap 'rm -f "$tmp" "$tmp.before" "$tmp.cfg" "$tmp.records" "$tmp.sg"' EXIT
 passed=0; skipped=0; blocked=0; errors=0; missing=0; verified=0; vfailed=0
 : > "$tmp.records"
 
@@ -214,7 +225,7 @@ gate_one() {
     *.md|*.markdown|*.mdx) ;;
     *) return 0 ;;
   esac
-  local decision verdict fail_on report status size max_bytes deadline corpus
+  local decision verdict fail_on report status size max_bytes deadline sg_args
   decision="$("$RESPEAK_PY" "$resolver" gate --for "$1" --committed --write-config "$tmp.cfg" 2>/dev/null)" \
     || { echo "respeak gate: resolver failed; no verdict for $1 (committed)"; return 3; }
   verdict="$(printf '%s' "$decision" | "$RESPEAK_PY" -c '
@@ -250,17 +261,14 @@ for x in d.get("dropped") or []:
   case "$deadline" in ''|*[!0-9]*|0) deadline=15 ;; esac
   ascii_flag=""
   [ "$ascii_mode" -eq 1 ] && ascii_flag="--ascii"
-  # The measure reads suggestions.yaml beside the corpus it is given: a
-  # project's own file goes beside a copy of the plugin's corpus (wish-list n20).
-  corpus="$CLAUDE_PLUGIN_ROOT/corpus/banned-phrases.yaml"
-  if [ -s "$tmp.sg" ]; then
-    rm -rf "$tmp.corpus"
-    mkdir "$tmp.corpus" && cp "$corpus" "$tmp.corpus/banned-phrases.yaml" && cp "$(cat "$tmp.sg")" "$tmp.corpus/suggestions.yaml" \
-      || { echo "respeak gate: could not stage $(cat "$tmp.sg"); no verdict for $1 (committed)"; return 3; }
-    corpus="$tmp.corpus/banned-phrases.yaml"
-  fi
+  # The measure reads the packs the committed configuration names, or this
+  # run's --packs; a project's own suggestions.yaml replaces their joined
+  # one (wish-list n20).
+  sg_args=()
+  [ -s "$tmp.sg" ] && sg_args=(--suggestions "$(cat "$tmp.sg")")
+  [ "$packs_given" -eq 1 ] && sg_args+=(--packs "$cli_packs")
   report="$(bash "$script_dir/respeak-deadline.sh" "$deadline" "$RESPEAK_PY" "$script_dir/respeak-measure.py" "$1" \
-    --fail-on "$fail_on" --config "$tmp.cfg" --corpus "$corpus" \
+    --fail-on "$fail_on" --config "$tmp.cfg" ${sg_args[@]+"${sg_args[@]}"} \
     $ascii_flag --plain 2>&1 </dev/null)"
   status=$?
   # A passing file's suggest block (design/41): candidates to read, never a

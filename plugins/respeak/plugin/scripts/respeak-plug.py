@@ -51,6 +51,9 @@ VERBS = (
     ("describe", "Print what the tool is, what it needs and what it reads, as JSON."),
     ("doctor", "Check the tool and what it needs."),
     ("config", "Explain, resolve, gate or validate the layered configuration."),
+    ("render", "Render a file for a reader through the narrator, then measure it."),
+    ("check", "Run the style gate over the project's gated files."),
+    ("measure", "Measure documents against the style corpus."),
 )
 
 # respeak-config.py's layer kinds, by the contract's names. `invocation` is no layer of a read.
@@ -127,9 +130,8 @@ SUMMARIES = {
     "modes.*.procedural.one_instruction_per_sentence": "Whether each procedural sentence holds one instruction.",
     "modes.*.procedural.numbered_steps": "Whether a process is written as numbered steps, not bullets.",
     "modes.*.procedural.safety_lines_first": "Whether a safety line comes before the step it guards.",
-    "style.banned_phrases": "The corpus file of phrases a render never uses.",
-    "style.replacements": "The corpus file of plainer words that replace flagged ones.",
-    "style.rules": "The corpus folder of style rules the scanner applies.",
+    "style.packs": "The corpus packs a render and the scanner read, joined in order.",
+    "style.extra_corpora": "Pack folders read after style.packs; a user or a project adds them.",
     "style.no_pleasantries": "Whether a render leaves out greetings and pleasantries.",
     "style.no_self_narration": "Whether a render leaves out an account of its own process.",
     "style.person": "Whether a render is written as I, you or they: first, second or third person.",
