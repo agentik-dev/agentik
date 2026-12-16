@@ -147,11 +147,11 @@ def _owners(path):
 def _below(path, folder):
     """`path` is strictly below `folder`, by its spelling or by both real paths. dc3 R8: an
     empty `folder`, a home of `/` with its separator stripped, is the root, never the
-    working folder."""
+    working folder. dc3 R9: strict at the root too, so `/` is not below itself."""
     folder = folder or os.sep
     pairs = ((os.path.abspath(path), os.path.abspath(folder)),
              (os.path.realpath(path), os.path.realpath(folder)))
-    return any(p.startswith(f.rstrip(os.sep) + os.sep) for p, f in pairs)
+    return any(p != f and p.startswith(f.rstrip(os.sep) + os.sep) for p, f in pairs)
 
 
 def _gate_line(target, base=None):
@@ -310,6 +310,8 @@ def _lower_layer(line, home):
     while layer is None and _below(folder, home):
         if os.path.isfile(os.path.join(folder, ".claude", GATES)):
             layer = folder
+        if os.path.dirname(folder) == folder:
+            break  # dc3 R9: the walk up ends at the root
         folder = os.path.dirname(folder)
     return layer
 
