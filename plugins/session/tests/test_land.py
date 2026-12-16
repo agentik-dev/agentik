@@ -112,7 +112,7 @@ class LandCase(unittest.TestCase):
             fh.write(text)
         if mode:
             os.chmod(path, mode)
-        if rel.startswith(".git/hooks/"):
+        if name.startswith(".git/hooks/"):
             self._enable_test_hooks()
         return path
 
