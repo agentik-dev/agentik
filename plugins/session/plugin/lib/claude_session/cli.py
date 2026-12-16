@@ -3131,6 +3131,7 @@ def _gate_land(root, args, env) -> int:
             job_env[land.FRESH] = "1"
         e = gate.enqueue(root, repo, command, job_env, [], wall, f"land {branch}", caller,
                          time.time(), named=args.session is not None, priority=True,  # hw5 F1
+                         cpu=getattr(args, "cpu", None),
                          classes=gate._config(env).get("classes"))                   # hw6 B1
     except gate.GateError as err:
         _die(f"gate land: {err}", 2)
@@ -3221,6 +3222,7 @@ def _gate_train(root, args, env) -> int:
         e = gate.enqueue(root, repo, command, dict(env), [], wall,
                          "train " + "+".join(words[1::3]), caller, time.time(),
                          named=args.session is not None, priority=True,
+                         cpu=getattr(args, "cpu", None),
                          classes=gate._config(env).get("classes"))
     except gate.GateError as err:
         _die(f"gate train: {err}", 2)
@@ -3805,6 +3807,9 @@ def build_parser() -> argparse.ArgumentParser:
     gl.add_argument("--fresh", action="store_true",
                     help="run the landing's own make check even where a kept check of the "
                          "same tree would prove it")
+    gl.add_argument("--cpu", type=_positive_int, metavar="N",
+                    help="the job's cores; else the profile's gate.classes, the job's history, "
+                         "or 4")
     gl.add_argument("--in-job", action="store_true", help=argparse.SUPPRESS)
     gn = gsub.add_parser("train", aliases=["batch-merge"],        # mh1c R1: design/48 1.1
                          help="train, or batch-merge, the same verb: land two or more ready "
@@ -3824,6 +3829,9 @@ def build_parser() -> argparse.ArgumentParser:
     gn.add_argument("--install", action="store_true",
                     help="after the push, or an ok train line with no --push, install the "
                          "plugin as gate land --install does")
+    gn.add_argument("--cpu", type=_positive_int, metavar="N",
+                    help="the job's cores; else the profile's gate.classes, the job's history, "
+                         "or 4")
     gn.add_argument("--in-job", action="store_true", help=argparse.SUPPRESS)
     gp = gsub.add_parser("publish", help="prove main's head checked green by a gate result, run "
                                           "the repo's hygiene on it and its range, and push that "

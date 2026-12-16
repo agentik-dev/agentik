@@ -1160,9 +1160,14 @@ def history_class(root, real: str, command) -> dict:
             if len(rows) == HISTORY:
                 break
     out = {}
-    cpu = max((math.ceil(r["cpu_seconds"] / r["seconds"]) for r in rows
-               if _number(r.get("cpu_seconds")) and _number(r.get("seconds"))
-               and r["seconds"] > 0), default=None)
+    cpus = []
+    for r in rows:
+        if _number(r.get("cpu_seconds")) and _number(r.get("seconds")) and r["seconds"] > 0:
+            raw = math.ceil(r["cpu_seconds"] / r["seconds"])
+            if _whole(r.get("cpu")) and raw == r["cpu"]:
+                continue
+            cpus.append(raw)
+    cpu = max(cpus, default=None)
     peak = max((r["peak_mb"] for r in rows if _number(r.get("peak_mb"))), default=None)
     if cpu is not None:
         out["cpu"] = max(1, int(cpu))
