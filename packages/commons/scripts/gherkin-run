@@ -48,6 +48,7 @@ import inspect
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import traceback
@@ -70,6 +71,7 @@ CELL_ESCAPES = {"|": "|", "\\": "\\", "n": "\n"}
 PARAMETER = re.compile(r"<([^<>]*)>")
 NO_TITLE = "The tags here precede no Feature, Scenario or Examples line."
 HOLDS_STEPS = ("background", "scenario", "outline")
+_DONE_ENV = "_GHERKIN_RUN_DONE"
 # The after hook a scenario with no step of its own gets, so a report reader fails it too.
 NO_STEP = {"match": {"location": "gherkin-run: no step of its own"},
            "result": {"status": "failed", "duration": 0,
@@ -507,16 +509,37 @@ def _load(steps_dir):
     return None
 
 
-def main(argv):
+def _interp_flags():
+    """Interpreter flags forwarded to the child so -I, -E, -s and -B hold there."""
+    flags = []
+    if sys.flags.isolated:
+        flags.append("-I")
+    else:
+        if sys.flags.ignore_environment:
+            flags.append("-E")
+        if sys.flags.no_user_site:
+            flags.append("-s")
+    if sys.flags.dont_write_bytecode:
+        flags.append("-B")
+    if sys.flags.no_site:
+        flags.append("-S")
+    if getattr(sys.flags, "safe_path", False) and not sys.flags.isolated:
+        flags.append("-P")
+    if sys.pycache_prefix:
+        flags.extend(["-X", "pycache_prefix=" + sys.pycache_prefix])
+    return flags
+
+
+def _parse_argv(argv):
+    """Parse CLI arguments: ('help', None), ('usage', why), or ('ok', (steps_dir, given, out, paths))."""
     steps_dir, out, paths, i = "features/steps", None, [], 0
     while i < len(argv):
         arg = argv[i]
         if arg in ("-h", "--help"):
-            print(__doc__.strip())
-            return 0
+            return "help", None
         if arg in ("--steps", "--out"):
             if i + 1 >= len(argv) or not argv[i + 1]:
-                return _usage("%s takes a value" % arg)
+                return "usage", "%s takes a value" % arg
             if arg == "--steps":
                 steps_dir = argv[i + 1]
             else:
@@ -524,14 +547,72 @@ def main(argv):
             i += 2
             continue
         if arg.startswith("-") or not arg:
-            return _usage("unknown argument %r" % arg)
+            return "usage", "unknown argument %r" % arg
         paths.append(arg)
         i += 1
     if not paths:
-        return _usage("no feature file or folder named")
+        return "usage", "no feature file or folder named"
     given = out
     if out:
         out = os.path.abspath(out)
+    return "ok", (steps_dir, given, out, paths)
+
+
+def _run_in_child(argv):
+    """Run parse and steps in a child interpreter and require its completion record (R6)."""
+    r_fd, w_fd = os.pipe()
+    token = os.urandom(16).hex()
+    child_env = dict(os.environ)
+    child_env[_DONE_ENV] = "%d:%s" % (w_fd, token)
+    cmd = [sys.executable] + _interp_flags() + [os.path.abspath(__file__)] + list(argv)
+    try:
+        try:
+            proc = subprocess.Popen(cmd, env=child_env, pass_fds=(w_fd,))
+        finally:
+            os.close(w_fd)
+            w_fd = -1
+        try:
+            code = proc.wait()
+        except KeyboardInterrupt:
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            raise
+        os.set_blocking(r_fd, False)
+        chunks = []
+        while True:
+            try:
+                part = os.read(r_fd, 64)
+            except BlockingIOError:
+                break
+            if not part:
+                break
+            chunks.append(part)
+            if sum(len(c) for c in chunks) >= 128:
+                break
+        record = b"".join(chunks).decode("ascii", "replace").strip()
+    finally:
+        if w_fd >= 0:
+            os.close(w_fd)
+        os.close(r_fd)
+    if record == "%s %d" % (token, code):
+        return code
+    print("gherkin-run: the run ended before its end (exit %d); a step ended the process" % code,
+          file=sys.stderr)
+    return 1
+
+
+def _run_direct(argv):
+    kind, parsed = _parse_argv(argv)
+    if kind == "help":
+        print(__doc__.strip())
+        return 0
+    if kind == "usage":
+        return _usage(parsed)
+    steps_dir, given, out, paths = parsed
+    if out:
         if _an_input(out, paths, steps_dir):
             print("gherkin-run: %s: --out names an input of this run: a named feature file, "
                   "or a .feature or .py file in a named folder or the steps folder" % given,
@@ -597,6 +678,49 @@ def main(argv):
         print("gherkin-run: %s: %s" % (given, problem), file=sys.stderr)
         return 2
     return 0 if ok else 1
+
+
+def main(argv):
+    channel = os.environ.pop(_DONE_ENV, None)
+    if channel is not None:
+        fd_text, _, token = channel.partition(":")
+        w_fd = int(fd_text)
+        os.set_inheritable(w_fd, False)
+        try:
+            code = _run_direct(argv)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.write(w_fd, ("%s %d\n" % (token, code)).encode("ascii"))
+            return code
+        finally:
+            try:
+                os.close(w_fd)
+            except OSError:
+                pass
+    kind, parsed = _parse_argv(argv)
+    if kind == "help":
+        print(__doc__.strip())
+        return 0
+    if kind == "usage":
+        return _usage(parsed)
+    steps_dir, given, out, paths = parsed
+    if out:
+        if _an_input(out, paths, steps_dir):
+            print("gherkin-run: %s: --out names an input of this run: a named feature file, "
+                  "or a .feature or .py file in a named folder or the steps folder" % given,
+                  file=sys.stderr)
+            return 2
+        try:
+            if os.path.lexists(out) and not os.path.isdir(out):
+                os.unlink(out)
+        except OSError as exc:
+            print("gherkin-run: %s: %s" % (given, exc.strerror), file=sys.stderr)
+            return 2
+    if sys.flags.optimize:
+        print("gherkin-run: Python runs with asserts stripped (-O or PYTHONOPTIMIZE), so a "
+              "step's assert would never fail; run it without them.", file=sys.stderr)
+        return 2
+    return _run_in_child(argv)
 
 
 if __name__ == "__main__":
