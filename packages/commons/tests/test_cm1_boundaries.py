@@ -20,9 +20,264 @@ ALLOWED = {
 OPTIONAL_PACKAGES = frozenset({"agentik_gherkin"})
 
 
+def _is_stdlib(top_name):
+    """True when `top_name` is a standard-library module (R2)."""
+    if hasattr(sys, "stdlib_module_names"):
+        return top_name in sys.stdlib_module_names
+    if top_name in sys.builtin_module_names:
+        return True
+    try:
+        spec = importlib.util.find_spec(top_name)
+    except (ImportError, ValueError, AttributeError):
+        return False
+    if spec is None:
+        return False
+    if spec.origin in ("built-in", "frozen"):
+        return True
+    paths = sysconfig.get_paths()
+    roots = {os.path.realpath(paths[k]) for k in ("stdlib", "platstdlib") if paths.get(k)}
+
+    def _under_stdlib(path_str):
+        real = os.path.realpath(path_str)
+        parts = Path(real).parts
+        if "site-packages" in parts or "dist-packages" in parts:
+            return False
+        return any(real == r or real.startswith(r.rstrip(os.sep) + os.sep) for r in roots)
+
+    if isinstance(spec.origin, str):
+        return _under_stdlib(spec.origin)
+    if spec.submodule_search_locations:
+        locs = list(spec.submodule_search_locations)
+        return bool(locs) and all(_under_stdlib(loc) for loc in locs)
+    return False
+
+
+def _resolve_relative_name(base_parts, raw_name):
+    """Resolve a dotted relative name like `.foo` against `base_parts`, or return None."""
+    dots = 0
+    while dots < len(raw_name) and raw_name[dots] == ".":
+        dots += 1
+    rest = raw_name[dots:]
+    drop = dots - 1
+    if drop > len(base_parts):
+        return None
+    kept = base_parts[: len(base_parts) - drop]
+    if rest:
+        kept = kept + rest.split(".")
+    return ".".join(kept)
+
+
+def _find_cycles(nodes, edges):
+    """Return sorted cycle descriptions naming each cycle's modules in order (R3)."""
+    seen_cycles = set()
+    findings = []
+
+    def _canonical(cycle_nodes):
+        if not cycle_nodes:
+            return ()
+        best = min(range(len(cycle_nodes)), key=lambda i: cycle_nodes[i])
+        return tuple(cycle_nodes[best:] + cycle_nodes[:best])
+
+    # Run DFS from each node in deterministic order to enumerate elementary cycles.
+    state = {}  # 0=unvisited, 1=on-stack, 2=done
+    stack = []
+    stack_pos = {}
+
+    def _dfs(u):
+        state[u] = 1
+        stack_pos[u] = len(stack)
+        stack.append(u)
+        for v in edges.get(u, ()):
+            st = state.get(v, 0)
+            if st == 1:
+                cycle = stack[stack_pos[v]:]
+                canon = _canonical(cycle)
+                if canon not in seen_cycles:
+                    seen_cycles.add(canon)
+                    chain = " -> ".join(list(canon) + [canon[0]])
+                    findings.append(f"cycle: {chain}")
+            elif st == 0:
+                _dfs(v)
+        stack.pop()
+        del stack_pos[u]
+        state[u] = 2
+
+    for node in nodes:
+        if state.get(node, 0) == 0:
+            _dfs(node)
+    return findings
+
+
 def check_boundaries(lib_dir):
     """Return a list of boundary, dynamic-import, layout, or cycle findings under `lib_dir`."""
-    return []
+    lib_path = Path(lib_dir)
+    findings = []
+
+    if not lib_path.is_dir():
+        return [f"lib folder missing: {lib_path}"]
+
+    # R1: check top-level entries under lib/.
+    for entry in sorted(lib_path.iterdir(), key=lambda p: p.name):
+        if entry.name == "__pycache__":
+            continue
+        if entry.is_dir():
+            if entry.name not in ALLOWED:
+                findings.append(f"undeclared package under lib/: {entry.name}")
+        elif entry.name.endswith(".py"):
+            findings.append(f"lone module under lib/: {entry.name}")
+
+    for pkg in sorted(ALLOWED):
+        if not (lib_path / pkg).is_dir() and pkg not in OPTIONAL_PACKAGES:
+            findings.append(f"missing package folder under lib/: {pkg}")
+
+    # Discover all Python modules inside the declared packages.
+    modules = {}
+    for pkg in sorted(ALLOWED):
+        pkg_dir = lib_path / pkg
+        if not pkg_dir.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(pkg_dir):
+            dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+            for fname in sorted(filenames):
+                if not fname.endswith(".py"):
+                    continue
+                py_file = Path(dirpath) / fname
+                rel = py_file.relative_to(lib_path)
+                if fname == "__init__.py":
+                    mod_name = ".".join(rel.parts[:-1])
+                    pkg_parts = list(rel.parts[:-1])
+                else:
+                    mod_name = ".".join(list(rel.parts[:-1]) + [py_file.stem])
+                    pkg_parts = list(rel.parts[:-1])
+                modules[mod_name] = (pkg, pkg_parts, py_file)
+
+    # R2: parse each module with ast (never importing or running it) and collect edges.
+    edges = {m: [] for m in modules}
+    for mod_name in sorted(modules):
+        pkg, pkg_parts, py_file = modules[mod_name]
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+        importlib_aliases = {"importlib"}
+        import_module_aliases = {"import_module"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "importlib":
+                        importlib_aliases.add(alias.asname or "importlib")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "importlib":
+                for alias in node.names:
+                    if alias.name == "import_module":
+                        import_module_aliases.add(alias.asname or "import_module")
+
+        targets = []  # list of (module_name, lineno)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    targets.append((alias.name, node.lineno))
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    drop = node.level - 1
+                    if drop > len(pkg_parts):
+                        findings.append(
+                            f"{mod_name}:{node.lineno}: relative import escapes lib/"
+                        )
+                        continue
+                    base_parts = pkg_parts[: len(pkg_parts) - drop]
+                    if node.module:
+                        base_parts = base_parts + node.module.split(".")
+                    base = ".".join(base_parts)
+                else:
+                    base = node.module or ""
+                for alias in node.names:
+                    if alias.name == "*":
+                        if base:
+                            targets.append((base, node.lineno))
+                        continue
+                    cand = f"{base}.{alias.name}" if base else alias.name
+                    if cand in modules:
+                        targets.append((cand, node.lineno))
+                    elif base:
+                        targets.append((base, node.lineno))
+                    else:
+                        targets.append((alias.name, node.lineno))
+            elif isinstance(node, ast.Call):
+                call_kind = None
+                if isinstance(node.func, ast.Name):
+                    if node.func.id == "__import__":
+                        call_kind = "__import__"
+                    elif node.func.id in import_module_aliases:
+                        call_kind = "importlib.import_module"
+                elif isinstance(node.func, ast.Attribute):
+                    if node.func.attr == "__import__":
+                        call_kind = "__import__"
+                    elif node.func.attr == "import_module" and (
+                        isinstance(node.func.value, ast.Name)
+                        and node.func.value.id in importlib_aliases
+                    ):
+                        call_kind = "importlib.import_module"
+                if call_kind is None:
+                    continue
+                name_arg = node.args[0] if node.args else None
+                if name_arg is None:
+                    for kw in node.keywords:
+                        if kw.arg == "name":
+                            name_arg = kw.value
+                            break
+                if (
+                    isinstance(name_arg, ast.Constant)
+                    and isinstance(name_arg.value, str)
+                    and name_arg.value
+                ):
+                    raw = name_arg.value
+                    if raw.startswith("."):
+                        pkg_arg = node.args[1] if len(node.args) >= 2 else None
+                        if pkg_arg is None:
+                            for kw in node.keywords:
+                                if kw.arg == "package":
+                                    pkg_arg = kw.value
+                                    break
+                        if isinstance(pkg_arg, ast.Constant) and isinstance(pkg_arg.value, str):
+                            resolved = _resolve_relative_name(pkg_arg.value.split("."), raw)
+                            if resolved:
+                                targets.append((resolved, node.lineno))
+                            else:
+                                findings.append(
+                                    f"{mod_name}:{node.lineno}: invalid relative {call_kind}({raw!r})"
+                                )
+                        else:
+                            findings.append(
+                                f"{mod_name}:{node.lineno}: dynamic {call_kind} with non-literal package"
+                            )
+                    else:
+                        targets.append((raw, node.lineno))
+                else:
+                    findings.append(
+                        f"{mod_name}:{node.lineno}: dynamic {call_kind} with non-literal argument"
+                    )
+
+        seen_edges = set()
+        for target, lineno in targets:
+            top = target.split(".")[0]
+            if top == pkg:
+                pass
+            elif top in ALLOWED:
+                if top not in ALLOWED[pkg]:
+                    findings.append(
+                        f"{mod_name}:{lineno}: {pkg} may not import {target}"
+                    )
+            elif not _is_stdlib(top):
+                findings.append(
+                    f"{mod_name}:{lineno}: non-stdlib import {target} in {pkg}"
+                )
+            if target in modules and target not in seen_edges:
+                seen_edges.add(target)
+                edges[mod_name].append(target)
+
+    # R3: cycle detection across the three packages' module graph.
+    for mod_name in edges:
+        edges[mod_name].sort()
+    findings.extend(_find_cycles(sorted(modules), edges))
+    return findings
 
 
 def _write(root, rel, text):
