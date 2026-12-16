@@ -425,6 +425,16 @@ def discover_targets(product_repo: str) -> Dict[str, Dict[str, Any]]:
     if rc.role == "product" and rc.targets:
         for name, cfg in sorted(rc.targets.items()):
             if name not in found and isinstance(cfg, dict):
+                wrong = [k for k in ("checkout_path", "path", "common_dir")
+                         if cfg.get(k) is not None and not isinstance(cfg.get(k), str)]
+                if wrong:
+                    # One entry with a path that is not a string fails itself alone, as a
+                    # refused stub does: no caller passes it to `os.path`.
+                    exc = repo_config.RepoConfigError(
+                        os.path.join(real_prod, rc.path or ""), None, "targets: %s: %s is a %s, not a string"
+                        % (name, wrong[0], type(cfg.get(wrong[0])).__name__))
+                    found[name] = _unreadable_stub(os.path.join(targets_dir, name), name, exc)
+                    continue
                 found[name] = {
                     "name": name,
                     "stub_dir": os.path.join(targets_dir, name),
