@@ -998,12 +998,43 @@ def _expands_in_sh(text: str) -> bool:
     return False
 
 
+_SEPARATOR_CHARS = frozenset("|&;")
+
+
+def _separator_in_a_word(text: str) -> bool:
+    """True where `|`, `&` or `;` stands inside quotes or after a backslash: `/bin/sh` reads it as
+    a plain character of a word, where the reader would split on it."""
+    quote = ""
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+            elif ch in _SEPARATOR_CHARS:
+                return True
+        elif ch == "\\":
+            i += 1
+            if i < n and text[i] in _SEPARATOR_CHARS:
+                return True
+        elif quote == '"':
+            if ch == '"':
+                quote = ""
+            elif ch in _SEPARATOR_CHARS:
+                return True
+        elif ch in "'\"":
+            quote = ch
+        i += 1
+    return False
+
+
 def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
     """Return True if `cmd` is a read-only shell validator with no output redirections or writes.
 
     A string is judged as `/bin/sh` would run it, or refused: `#` is a plain character, a word
     the shell would expand (a glob, a brace list, `~`, a `$`) refuses the string, and so does an
-    operator other than the separators `|`, `||`, `&&` and `;`."""
+    operator other than the separators `|`, `||`, `&&` and `;`, and a `|`, `&` or `;` inside quotes
+    or after a backslash."""
     if isinstance(cmd, (list, tuple)):
         return _is_readonly_simple_argv([str(x) for x in cmd])
     if not isinstance(cmd, str) or not cmd.strip():
@@ -1011,7 +1042,7 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
     text = cmd.strip()
     if any( bad in text for bad in ("`", "$(", "${", "<(", ">(", "\n", "\r") ):
         return False
-    if _expands_in_sh(text):
+    if _expands_in_sh(text) or _separator_in_a_word(text):
         return False
     try:
         lexer = shlex.shlex(text, posix=True, punctuation_chars=_OPERATOR_CHARS)
