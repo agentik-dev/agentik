@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "lib") not in sys.path:
@@ -312,7 +313,7 @@ class TestGate(Base):
         (root / good_id / "result.json").write_text(json.dumps(result(good_id)))
         (root / "20251213-100000-2").mkdir()
         bad = root / "20251213-100000-2" / "result.json"
-        depth = 100000                                  # past the recursion limit on every 3.x
+        depth = 30000                                   # past C recursion & MAX_JSON_DEPTH, <= 64 KiB
         bad.write_text('{"id": "20251213-100000-2", "a": %s%s}' % ("[" * depth, "]" * depth))
         c = self.open()
         try:
@@ -362,6 +363,147 @@ class TestGate(Base):
             state_db.import_results(c, str(root), now=NOW)
         self.assertEqual(c.execute("SELECT count(*) FROM import_runs").fetchone()[0], 0)
         self.assertEqual(c.execute("SELECT count(*) FROM import_issues").fetchone()[0], 0)
+
+
+    def test_r5_bounded_read_at_65536_bytes_without_json_loads(self):
+        c = self.open()
+        exact_root = self.tmp / "gate-exact"
+        (exact_root / "20251213-100000-1").mkdir(parents=True)
+        base_doc = result("20251213-100000-1")
+        base_doc["label"] = ""
+        overhead = len(json.dumps(base_doc).encode("utf-8"))
+        base_doc["label"] = "x" * (65536 - overhead)
+        exact_bytes = json.dumps(base_doc).encode("utf-8")
+        self.assertEqual(len(exact_bytes), 65536)
+        (exact_root / "20251213-100000-1" / "result.json").write_bytes(exact_bytes)
+        self.assertEqual(state_db.import_results(c, str(exact_root), now=NOW), 1)
+        self.assertEqual(c.execute("SELECT count(*) FROM import_issues").fetchone()[0], 0)
+
+        over_root = self.tmp / "gate-over"
+        (over_root / "20251213-100000-2").mkdir(parents=True)
+        base_doc["label"] = "x" * (65537 - overhead)
+        over_bytes = json.dumps(base_doc).encode("utf-8")
+        self.assertEqual(len(over_bytes), 65537)
+        over_path = over_root / "20251213-100000-2" / "result.json"
+        over_path.write_bytes(over_bytes)
+        c2 = state_db.open(str(self.tmp / "state-over.db"))
+        self.conns.append(c2)
+        loads_calls = []
+        with mock.patch.object(state_db.json, "loads", side_effect=loads_calls.append):
+            self.assertEqual(state_db.import_results(c2, str(over_root), now=NOW), 0)
+        self.assertEqual(loads_calls, [])
+        issues = c2.execute("SELECT kind, path, detail FROM import_issues").fetchall()
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0][0], "gate: unreadable result.json")
+        self.assertEqual(issues[0][1], str(over_path))
+        self.assertIn("65536", issues[0][2])
+
+        # A huge file is read only up to 65,537 bytes, never whole.
+        huge_root = self.tmp / "gate-huge"
+        (huge_root / "20251213-100000-3").mkdir(parents=True)
+        huge_path = huge_root / "20251213-100000-3" / "result.json"
+        huge_path.write_bytes(b'{"id":"x","label":"' + (b"y" * 200000) + b'"}')
+        read_sizes = []
+        real_open = open
+
+        def tracking_open(file, *args, **kw):
+            fh = real_open(file, *args, **kw)
+            if str(file) == str(huge_path):
+                real_read = fh.read
+
+                def tracked_read(n=-1):
+                    data = real_read(n)
+                    read_sizes.append((n, len(data)))
+                    return data
+
+                fh.read = tracked_read
+            return fh
+
+        with mock.patch("builtins.open", side_effect=tracking_open):
+            self.assertEqual(state_db.import_results(c2, str(huge_root), now=NOW), 0)
+        self.assertEqual(read_sizes, [(65537, 65537)])
+
+    def test_r5_when_checks_finite_and_years_1_to_9999_without_overflow(self):
+        self.assertEqual(
+            state_db._ROW_REFUSED,
+            (sqlite3.IntegrityError, sqlite3.DataError, sqlite3.InterfaceError,
+             OverflowError, ValueError, TypeError),
+        )
+        self.assertEqual(state_db._when(-62135596800), "0001-01-01T00:00:00Z")
+        self.assertEqual(state_db._when(253402300799), "9999-12-31T23:59:59Z")
+        for bad in (-62135596801, 253402300800, -62135596800.1, float("inf"), float("-inf"),
+                    float("nan"), 1e300, 10 ** 400, -(10 ** 400)):
+            with self.subTest(bad=bad):
+                try:
+                    got = state_db._when(bad)
+                except ValueError:
+                    continue
+                except OverflowError as err:
+                    self.fail("_when(%r) raised OverflowError instead of ValueError: %s"
+                              % (bad, err))
+                self.fail("_when(%r) returned %r instead of raising ValueError" % (bad, got))
+
+        c = self.open()
+        root = self.tmp / "gate-bounds"
+        (root / "20251213-100000-good").mkdir(parents=True)
+        good_doc = dict(result("20251213-100000-good"),
+                        started=-62135596800, ended=253402300799)
+        (root / "20251213-100000-good" / "result.json").write_text(json.dumps(good_doc))
+        for idx, raw_t in enumerate(("-62135596801", "253402300800", "1" + "0" * 350)):
+            jid = "20251213-100000-bad%d" % idx
+            (root / jid).mkdir(parents=True)
+            (root / jid / "result.json").write_text(
+                '{"id": "%s", "started": %s}' % (jid, raw_t))
+        self.assertEqual(state_db.import_results(c, str(root), now=NOW), 1)
+        row = c.execute("SELECT started_at, ended_at FROM gate_jobs").fetchone()
+        self.assertEqual(row, ("0001-01-01T00:00:00Z", "9999-12-31T23:59:59Z"))
+        details = [r[0] for r in c.execute("SELECT detail FROM import_issues ORDER BY id")]
+        self.assertEqual(len(details), 3)
+        for d in details:
+            self.assertTrue(d.startswith("ValueError:"), d)
+
+    def test_r5_programming_error_propagates_and_rolls_back(self):
+        root = self.tmp / "gate-rollback"
+        for gid in ("20251213-100000-1", "20251213-100000-2"):
+            (root / gid).mkdir(parents=True)
+            (root / gid / "result.json").write_text(json.dumps(result(gid)))
+        real_gate_row = state_db._gate_row
+        calls = []
+
+        def boom_on_second(data, p):
+            calls.append(p)
+            if len(calls) == 2:
+                raise KeyError("simulated conversion bug")
+            return real_gate_row(data, p)
+
+        c = self.open()
+        with mock.patch.object(state_db, "_gate_row", side_effect=boom_on_second):
+            with self.assertRaises(KeyError):
+                state_db.import_results(c, str(root), now=NOW)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(c.execute("SELECT count(*) FROM gate_jobs").fetchone()[0], 0)
+        self.assertEqual(c.execute("SELECT count(*) FROM import_runs").fetchone()[0], 0)
+        self.assertEqual(c.execute("SELECT count(*) FROM import_issues").fetchone()[0], 0)
+
+        for err_cls in (TypeError, AttributeError):
+            with self.subTest(err=err_cls.__name__):
+                with mock.patch.object(state_db.json, "loads", side_effect=err_cls("bug")):
+                    with self.assertRaises(err_cls):
+                        state_db.import_results(c, str(root), now=NOW)
+                self.assertEqual(c.execute("SELECT count(*) FROM import_runs").fetchone()[0], 0)
+
+    def test_r5_unterminated_escaped_quotes_scan_linearly(self):
+        import time
+        c = self.open()
+        root = self.tmp / "gate-redos"
+        for idx, suffix in enumerate((b"", b"\\", b"\n")):
+            d = root / ("20251213-100000-r%d" % idx)
+            d.mkdir(parents=True)
+            (d / "result.json").write_bytes(b'"' + b'\\"' * 32000 + suffix)
+        t0 = time.monotonic()
+        self.assertEqual(state_db.import_results(c, str(root), now=NOW), 0)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual(c.execute("SELECT count(*) FROM import_issues").fetchone()[0], 3)
 
 
 # ---- R5: leases, asks, review artifacts -------------------------------------------------------

@@ -196,6 +196,8 @@ CASES = {
     "add -A after a heredoc whose delimiter is <<\\EOF": (
         "cat <<\\EOF\nx\nEOF\ngit add -A", ADD_A),
     "a long name continued inside its word": ("git commit --al\\\nl -m x", COMMIT_ALL),
+    "a body line -a after a heredoc opener ending in an escaped backslash": (
+        "git commit -F - <<'EOF' -m \\\\\n-a\nEOF", None),
 }
 
 

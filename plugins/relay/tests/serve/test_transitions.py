@@ -609,11 +609,17 @@ class OwnerStopKeepsTheWake(unittest.TestCase):  # R17: R6's wake over R9's drai
 
     def test_r17_no_review_starts_before_the_wake(self):
         s = self.stopped_in_a_pause()
-        self.assertIsNone(T.step(s))
         with self.assertRaises(T.Refused):
             T.apply(s, T.StartReview(A))
+        # Adv A3: owner-stop before wake_at halts checked work and stops immediately.
+        self.assertEqual(T.step(s), T.Halt())
+        halted = T.apply(s, T.Halt())
+        self.assertEqual((halted.item(A).status, halted.item(A).reason), ("held", "owner-stop"))
+        self.assertEqual(T.invariants(halted), [])
+        self.assertEqual(T.step(halted), T.Stop())
+        self.assertEqual(T.apply(halted, T.Stop()).mode, "stopped")
         s = T.apply(s, T.Tick(179))
-        self.assertIsNone(T.step(s))
+        self.assertEqual(T.step(s), T.Halt())
         with self.assertRaises(T.Refused):
             T.apply(s, T.StartReview(A))
 
@@ -642,6 +648,8 @@ class OwnerStopKeepsTheWake(unittest.TestCase):  # R17: R6's wake over R9's drai
                 T.apply(c, T.StartReview(A))
             self.assertNotIn(T.step(p), (T.Spawn(A),))
             self.assertNotIn(T.step(c), (T.StartReview(A),))
+            if (mode, reason) == ("draining", "wall-clock"):
+                self.assertIsNone(T.step(c))
             p, c = T.apply(p, T.Tick(5)), T.apply(c, T.Tick(5))
             if mode == "running":
                 self.assertEqual(T.apply(p, T.Spawn(A)).item(A).status, "building")

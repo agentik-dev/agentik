@@ -60,7 +60,7 @@ OLD_MARKETPLACE = "claude-code-decisions"
 OLD_PLUGIN = "decisions@claude-code-decisions"
 ALIAS = "decisions"
 SESSION_STATE = ("agentik-session", "claude-code-session")
-MARKETPLACE_HINT = "claude plugin marketplace add agentik-dev/agentik-commons"
+MARKETPLACE_HINT = "claude plugin marketplace add agentik-dev/agentik"
 PLUGIN_HINT = "claude plugin install decisions@agentik"
 LINT_HINT = "agentik decisions render --lint"
 # fk4 R6: where the owner says which respeak stands when several are installed

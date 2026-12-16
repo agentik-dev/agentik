@@ -52,16 +52,25 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.wt = os.path.join(self.tmp, "real-worktree")
         self.state = os.path.join(self.tmp, "state", "agentik")
+        self.git_common = os.path.join(self.tmp, "real-common-git")
+        self.git_dir = os.path.join(self.git_common, "worktrees", "wt")
         os.makedirs(self.wt)
         os.makedirs(self.state)
+        os.makedirs(self.git_dir)
         # The links the caller may hand in: the document holds the real paths.
         self.wt_link = os.path.join(self.tmp, "wt-link")
         self.state_link = os.path.join(self.tmp, "state-link")
+        self.git_common_link = os.path.join(self.tmp, "git-common-link")
+        self.git_dir_link = os.path.join(self.tmp, "git-dir-link")
         os.symlink(self.wt, self.wt_link)
         os.symlink(self.state, self.state_link)
+        os.symlink(self.git_common, self.git_common_link)
+        os.symlink(self.git_dir, self.git_dir_link)
 
     def compile(self, patterns=("Makefile", "scripts/**"), files=FILES, **kw):
         kw.setdefault("state_dir", self.state_link)
+        kw.setdefault("git_dir", self.git_dir_link)
+        kw.setdefault("git_common_dir", self.git_common_link)
         return ss.compile(kw.pop("worktree", self.wt_link), patterns=list(patterns),
                           files=list(files), **kw)
 
@@ -438,6 +447,111 @@ class R9GitEntry(Base):
         dw = self.deny_write(self.compile())
         self.assertIn(self.at(".git"), dw)
         self.assertIn(target, dw)
+
+
+class R10GitDirectories(Base):
+    """R7 and Settled Open 1 (s2-hardening-post-8091, hq ADR 157): `git_dir` and
+    `git_common_dir` are required keyword-only real-path inputs, and their twelve git control
+    entries join `denyWrite` and `permissions.deny` alongside `<worktree>/.git`."""
+
+    COMMON_ENTRIES = (
+        "hooks", "config", "config.worktree", "info", "packed-refs", "HEAD",
+        "refs/heads/main", "refs/tags",
+    )
+    WORKTREE_ENTRIES = ("config", "config.worktree", "commondir", "gitdir")
+
+    def test_r10_git_dir_and_git_common_dir_have_no_default(self):
+        with self.assertRaises(TypeError):
+            ss.compile(self.wt, patterns=[], files=[], state_dir=self.state,
+                       git_common_dir=self.git_common)
+        with self.assertRaises(TypeError):
+            ss.compile(self.wt, patterns=[], files=[], state_dir=self.state,
+                       git_dir=self.git_dir)
+        with self.assertRaises(TypeError):
+            ss.compile(self.wt, self.git_dir, self.git_common, patterns=[], files=[],
+                       state_dir=self.state)
+
+    def test_r10_git_dir_and_git_common_dir_pass_real(self):
+        with self.assertRaises(ss.SettingsError):
+            self.compile(git_dir="relative/gitdir")
+        with self.assertRaises(ss.SettingsError):
+            self.compile(git_common_dir="relative/common")
+        for arg in ("git_dir", "git_common_dir"):
+            for bad in ("~/git", "g*d", "g?d", "g[1]d", 'g"d', "g\\d", "g\td"):
+                with self.subTest(arg=arg, given=bad), self.assertRaises(ss.SettingsError):
+                    full = bad if bad.startswith("~") else os.path.join(self.tmp, bad)
+                    self.compile(**{arg: full})
+                if not bad.startswith("~"):
+                    real = os.path.join(self.tmp, "target-" + arg + "-" + bad)
+                    os.makedirs(real, exist_ok=True)
+                    plain_link = os.path.join(self.tmp, "link-" + arg + "-%d" % abs(hash(bad)))
+                    if os.path.lexists(plain_link):
+                        os.unlink(plain_link)
+                    os.symlink(real, plain_link)
+                    with self.subTest(arg=arg, target=bad), self.assertRaises(ss.SettingsError):
+                        self.compile(**{arg: plain_link})
+
+    def test_r10_linked_worktree_emits_all_git_entries_whether_present_or_absent(self):
+        c = self.compile(patterns=[])
+        dw = self.deny_write(c)
+        perms = c.settings["permissions"]["deny"]
+        self.assertIn(self.at(".git"), dw)
+        for rel in self.COMMON_ENTRIES:
+            want = os.path.join(self.git_common, rel)
+            self.assertIn(want, dw)
+            self.assertIn("Edit(/%s)" % want, perms)
+        for rel in self.WORKTREE_ENTRIES:
+            want = os.path.join(self.git_dir, rel)
+            self.assertIn(want, dw)
+            self.assertIn("Edit(/%s)" % want, perms)
+        for link_prefix in (self.git_common_link + os.sep, self.git_dir_link + os.sep):
+            self.assertFalse([p for p in dw if p.startswith(link_prefix)], dw)
+        # Worker commit paths remain open.
+        for writable in (
+            os.path.join(self.git_common, "objects"),
+            os.path.join(self.git_common, "refs", "heads", "work"),
+            os.path.join(self.git_dir, "index"),
+            os.path.join(self.git_dir, "HEAD"),
+        ):
+            self.assertNotIn(writable, dw)
+
+    def test_r10_linked_entries_in_git_dirs_deny_both_node_and_target(self):
+        ext_hooks = os.path.join(self.tmp, "shared-hooks")
+        ext_refs = os.path.join(self.tmp, "shared-refs")
+        ext_wt_cfg = os.path.join(self.tmp, "shared-wt-config")
+        os.makedirs(ext_hooks)
+        os.makedirs(os.path.join(ext_refs, "heads"))
+        with open(ext_wt_cfg, "w") as fh:
+            fh.write("")
+        os.symlink(ext_hooks, os.path.join(self.git_common, "hooks"))
+        os.symlink(ext_refs, os.path.join(self.git_common, "refs"))
+        os.symlink(ext_wt_cfg, os.path.join(self.git_dir, "config.worktree"))
+        dw = self.deny_write(self.compile(patterns=[]))
+        self.assertIn(os.path.join(self.git_common, "hooks"), dw)
+        self.assertIn(ext_hooks, dw)
+        self.assertIn(os.path.join(ext_refs, "heads", "main"), dw)
+        self.assertIn(os.path.join(ext_refs, "tags"), dw)
+        self.assertIn(os.path.join(self.git_dir, "config.worktree"), dw)
+        self.assertIn(ext_wt_cfg, dw)
+
+    def test_r10_main_checkout_with_git_folder_emits_all_entries_sorted_without_duplicates(self):
+        dot_git = self.at(".git")
+        os.makedirs(dot_git)
+        a = self.compile(worktree=self.wt, git_dir=dot_git, git_common_dir=dot_git, patterns=[])
+        b = self.compile(worktree=self.wt, git_dir=dot_git, git_common_dir=dot_git, patterns=[])
+        dw = self.deny_write(a)
+        self.assertEqual(dw, sorted(set(dw)))
+        self.assertEqual(json.dumps(a.settings, sort_keys=True),
+                         json.dumps(b.settings, sort_keys=True))
+        self.assertIn(dot_git, dw)
+        for rel in set(self.COMMON_ENTRIES) | set(self.WORKTREE_ENTRIES):
+            self.assertIn(os.path.join(dot_git, rel), dw)
+
+    def test_r10_docstring_names_the_denied_git_entries(self):
+        doc = ss.__doc__ or ""
+        for entry in ("hooks", "config", "config.worktree", "info", "packed-refs", "HEAD",
+                      "refs/heads/main", "refs/tags", "commondir", "gitdir"):
+            self.assertIn(entry, doc)
 
 
 if __name__ == "__main__":

@@ -12,8 +12,13 @@ fsck's duplicateEntries), a nested `.git`, a symbolic link at or above a gated p
 repository, a gitlink, or an attribute that changes what a file holds, how a review's diff shows
 it or how a merge writes it. Links are judged, and trees checked for a path held twice, in the
 tip, each commit of the range and the tree the merge with main would make (`git merge-tree
---write-tree`, every directory rename made), whose paths that differ from main's are screened
-against the patterns as the range's are; a merge git cannot make is refused. A changed build recipe
+--write-tree`, every directory rename made up to `RENAME_LIMIT` = 8192), whose paths that differ
+from main's are screened against the patterns as the range's are; an unbounded rename limit is
+quadratic O(N^2) memory and CPU in git's rename matrix (a denial of service on the gate), and
+because `merge-tree` reports a skipped rename pass by nothing, settle counts deleted x added
+paths (less exact one-to-one blob pairs) from `--no-renames` raw diffs on each side first and
+refuses `rename-limit` without running `merge-tree` when either side exceeds 8192^2; a merge git
+cannot make is refused. A changed build recipe
 (design/57 section 5.1 item 3) is reported in Verdict.build_triggers and one
 `settle: build-trigger: <path>` line each; it refuses nothing.
 
@@ -35,6 +40,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -56,12 +62,17 @@ NAMED_OVERRIDES = (
 GIT_ARGS = ("--no-replace-objects", "--no-optional-locks",
             "-c", "core.attributesFile=/dev/null", "-c", "core.fsmonitor=false",
             "-c", "core.commitGraph=false", "-c", "core.quotePath=false")
-# The merge with main (R4, R5 of the second row): every rename detected, with no limit, whatever
-# the repository's configuration or a landing's global one holds.
-RENAME_LIMIT = 2 ** 31 - 1
-MERGE_CONFIG = ("-c", "merge.directoryRenames=true", "-c", "merge.renames=true",
-                "-c", "merge.renameLimit=%d" % RENAME_LIMIT,
-                "-c", "diff.renameLimit=%d" % RENAME_LIMIT)
+# The merge with main (hq ADR 136): renames on, bounded at 8,192 on merge-tree's own command
+# line so git's O(N^2) rename matrix cannot exhaust memory or CPU on the gate; a merge whose
+# deleted x added paths (less exact pairs) exceed RENAME_LIMIT^2 on either side fails closed
+# as `rename-limit` before merge-tree runs.
+RENAME_LIMIT = 8192
+
+
+def merge_config(limit=None):
+    n = RENAME_LIMIT if limit is None else limit
+    return ("-c", "merge.directoryRenames=true", "-c", "merge.renames=true",
+            "-c", "merge.renameLimit=%d" % n, "-c", "diff.renameLimit=%d" % n)
 
 # Attributes that change what a file holds on disk, how a review's diff shows it, or how a merge
 # writes it; and those refused on a list file alone.
@@ -377,8 +388,8 @@ class Settle:
             self._blobs[oid] = self.git("cat-file", "blob", oid)
         return self._blobs[oid]
 
-    def raw_diff(self, a, b):
-        """path -> (src mode, dst mode, dst oid, status) between two tree-ishes."""
+    def raw_diff_entries(self, a, b):
+        """path -> (src mode, dst mode, src oid, dst oid, status) from `--no-renames`."""
         out = self.git("diff-tree", "-r", "-z", "--no-renames", "--no-ext-diff",
                        "--no-textconv", "--raw", a, b, listing=True)
         toks = out.split(b"\0")
@@ -388,10 +399,15 @@ class Settle:
             if not meta.startswith(b":"):
                 i += 1
                 continue
-            src, dst, _so, doid, status = meta[1:].decode().split(" ")
-            res[_decode(toks[i + 1])] = (src, dst, doid, status)
+            src, dst, soid, doid, status = meta[1:].decode().split(" ")
+            res[_decode(toks[i + 1])] = (src, dst, soid, doid, status)
             i += 2
         return res
+
+    def raw_diff(self, a, b):
+        """path -> (src mode, dst mode, dst oid, status) between two tree-ishes."""
+        return {p: (src, dst, doid, st)
+                for p, (src, dst, _soid, doid, st) in self.raw_diff_entries(a, b).items()}
 
     def refuse(self, reason, path, detail=""):
         item = (reason, path, detail)
@@ -426,7 +442,8 @@ class Settle:
             for k in keys:
                 _s, dst, doid, _st = diffs[0][k]
                 changed.setdefault(k, set()).add((dst, doid))
-        for k, (_s, dst, doid, _st) in self.raw_diff(mb, tip).items():
+        mb_tip = self.raw_diff_entries(mb, tip)
+        for k, (_s, dst, _soid, doid, _st) in mb_tip.items():
             changed.setdefault(k, set()).add((dst, doid))
 
         main_t, tip_t = self.tree(main), self.tree(tip)
@@ -436,7 +453,10 @@ class Settle:
         self.stats = {"commits": len(commits), "changed": len(changed), "tip_paths": len(tip_t)}
         self.build_triggers = sorted(p for p in changed if build_trigger(p))
         # R2 (second row): with main an ancestor of the tip the merge's tree is the tip's.
-        merge = None if mb == main else self.merge_tree(main, tip)
+        # H1 R2: before merge-tree, fail closed when either side exceeds RENAME_LIMIT^2.
+        merge = None
+        if mb != main and self.within_rename_limit(mb, main, mb_tip):
+            merge = self.merge_tree(main, tip)
 
         self.screen_worktree()
         self.screen_gitlinks(tip_t, changed)
@@ -450,19 +470,52 @@ class Settle:
         self.stats["seconds"] = round(time.monotonic() - started, 3)
         return self.refusals
 
+    @staticmethod
+    def _rename_counts(entries):
+        """(sources, destinations) left for inexact rename detection after one-to-one exact
+        blob pairs are removed, matching git's `too_many_rename_candidates` upper bound."""
+        dels, adds = Counter(), Counter()
+        for src, dst, soid, doid, status in entries.values():
+            if status in ("D", "T") and src not in ("000000", GITLINK):
+                dels[(src == SYMLINK, soid)] += 1
+            if status in ("A", "T") and dst not in ("000000", GITLINK):
+                adds[(dst == SYMLINK, doid)] += 1
+        exact = sum(min(n, adds[k]) for k, n in dels.items())
+        return sum(dels.values()) - exact, sum(adds.values()) - exact
+
+    def within_rename_limit(self, mb, main, mb_tip):
+        """Refuse `rename-limit` and return False if deleted x added paths (less exact pairs)
+        on either side of the merge exceed `RENAME_LIMIT`^2, so `merge-tree` never runs where
+        git would silently skip inexact rename detection."""
+        limit = RENAME_LIMIT
+        cap = limit * limit
+        span = "%s..%s" % (self.main_name, self.branch)
+        ok = True
+        for side, entries in ((self.main_name, self.raw_diff_entries(mb, main)),
+                              (self.branch, mb_tip)):
+            sources, dests = self._rename_counts(entries)
+            if sources * dests > cap:
+                self.refuse(
+                    "rename-limit", span,
+                    "%s has %d deleted and %d added paths after exact pairs "
+                    "(%d x %d > %d^2), so git would skip inexact rename detection"
+                    % (side, sources, dests, sources, dests, limit),
+                )
+                ok = False
+        return ok
+
     def merge_tree(self, main, tip):
         """R2 (second row): the tree `git merge-tree --write-tree` makes of main and the tip, as a
         landing that merges a branch behind main would write it: no ref, index or worktree is
         written, and its objects go to a temporary object folder that every later call of the run
         reads beside the repository's. Attributes are off (the empty tree is their source), so no
         merge driver or filter runs. A conflicted merge (exit 1) gives the tree it wrote; any
-        other exit is refused `merge`, and None is returned (fail closed). R4 (second row): it
-        runs with merge.directoryRenames=true on its own command line, so every rename a
-        landing's merge could make is in the tree whatever the repository's configuration holds
-        (the global one is off here, and a landing's merge may read one that sets it). R5
-        (second row): renames on, and both rename limits at git's largest, on the same command
-        line, so no merge.renames, merge.renameLimit or diff.renameLimit, the repository's or a
-        global one, changes the tree, and so the paths screened (git's 0 is its default 7000)."""
+        other exit is refused `merge`, and None is returned (fail closed). It runs with
+        merge.directoryRenames=true, merge.renames=true and merge.renameLimit and diff.renameLimit
+        bounded at RENAME_LIMIT (8192, built at call time) on its own command line: an unbounded
+        limit is an O(N^2) memory and CPU denial of service in git's rename matrix, and any merge
+        exceeding 8192^2 candidate pairs on either side was already refused by
+        `within_rename_limit` before reaching this call."""
         objects = _decode(self.git("rev-parse", "--path-format=absolute", "--git-path",
                                    "objects").strip())
         if ":" in objects or objects.startswith('"'):
@@ -472,7 +525,7 @@ class Settle:
                         GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
         code, out = run_git(self.repo, ("merge-tree", "--write-tree", "--no-messages", main, tip),
                             self.env, ok=None, attr_source=self.empty, trace=self.trace,
-                            config=MERGE_CONFIG)
+                            config=merge_config())
         oid = _decode(out).split("\n", 1)[0].strip()
         if code not in (0, 1) or len(oid) not in (40, 64) or oid.strip("0123456789abcdef"):
             self.refuse("merge", "%s..%s" % (self.main_name, self.branch),
