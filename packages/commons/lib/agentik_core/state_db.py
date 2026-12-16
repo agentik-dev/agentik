@@ -779,14 +779,20 @@ def _parse_row(text: str, key: str) -> tuple:
 
 
 def _put_item(conn, repo: str, rec: dict, rel: str, digest: str, now: float) -> bool:
-    """Insert or refresh one work item; whether a row was added. An unchanged file is left."""
-    old = conn.execute("SELECT id, source_sha256 FROM work_items WHERE records_repo = ? "
-                       "AND key = ?", (repo, rec["key"])).fetchone()
+    """Insert or refresh one work item; whether a row was added. An unchanged file is left.
+    A closure the store made (status not open, no `done` cell stored) is kept while the
+    file's `done` cell stays empty; a row its own file closed reopens when the cell empties."""
+    old = conn.execute("SELECT id, source_sha256, status, done_raw, closed_at, done_date "
+                       "FROM work_items WHERE records_repo = ? AND key = ?",
+                       (repo, rec["key"])).fetchone()
     if old and old[1] == digest:
         return False
-    closed = None if rec["status"] == "open" else (rec["done_date"] or iso(now))
+    status, done_date = rec["status"], rec["done_date"]
+    closed = None if status == "open" else (done_date or iso(now))
+    if old and old[2] != "open" and old[3] is None and rec["done_raw"] is None:
+        status, closed, done_date = old[2], old[4], old[5]
     vals = (rec["title"], rec["level"], rec["level_raw"], rec["origin"], rec["base"],
-            rec["branch"], rec["shape"], rec["status"], rec["done_date"], rec["done_raw"],
+            rec["branch"], rec["shape"], status, done_date, rec["done_raw"],
             rec["ruling"], rec["owed"], rel, digest, iso(now), closed)
     if old:
         conn.execute("UPDATE work_items SET title = ?, level = ?, level_raw = ?, origin = ?, "

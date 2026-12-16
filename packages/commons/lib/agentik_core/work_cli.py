@@ -753,17 +753,42 @@ def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
                 )
             target = items[0]
             closed_at = state_db.iso(now_ts)
-            done_date = target.get("done_date") or closed_at[:10]
+            # The status is read and written in one write transaction: only an open row closes.
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute(
-                    "UPDATE work_items SET status = ?, closed_at = ?, done_date = ? WHERE id = ?",
-                    (ns.status, closed_at, done_date, target["id"]),
-                )
-                conn.execute("COMMIT")
+                stored = conn.execute(
+                    "SELECT status, closed_at, done_date FROM work_items WHERE id = ?",
+                    (target["id"],),
+                ).fetchone()
+                if stored is not None and stored[0] == "open":
+                    conn.execute(
+                        "UPDATE work_items SET status = ?, closed_at = ?, done_date = ? "
+                        "WHERE id = ? AND status = 'open'",
+                        (ns.status, closed_at, stored[2] or closed_at[:10], target["id"]),
+                    )
+                    conn.execute("COMMIT")
+                else:
+                    conn.execute("ROLLBACK")
             except BaseException:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+            if stored is None:
+                return _emit_error(
+                    t, WORK_CLOSE_SCHEMA, "work close", "not_found",
+                    "work item %r not found" % ns.key,
+                    fix="agentik work list --all", json_mode=json_mode, exit_code=2,
+                )
+            unchanged = stored[0] != "open"
+            if unchanged and stored[0] != ns.status:
+                return _emit_error(
+                    t, WORK_CLOSE_SCHEMA, "work close", "already_closed",
+                    "work item %r is already %s (closed_at %s); nothing written"
+                    % (target["key"], stored[0], stored[1] or stored[2] or "unknown"),
+                    json_mode=json_mode, exit_code=2,
+                    extra={"status": stored[0], "closed_at": stored[1]},
+                )
+            shown_at = stored[1] if unchanged else closed_at
             if json_mode:
                 t.json({
                     "schema": WORK_CLOSE_SCHEMA,
@@ -771,13 +796,16 @@ def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
                     "key": target["key"],
                     "records_repo": target["records_repo"],
                     "status": ns.status,
-                    "closed_at": closed_at,
+                    "closed_at": shown_at,
+                    "unchanged": unchanged,
                 })
                 return 0
             t.reading(
-                header="work close",
+                header="work close: %s %s%s" % (
+                    target["key"], ns.status, ", unchanged" if unchanged else ""),
                 grade="healthy",
-                rows=[("ok", target["key"], "%s at %s" % (ns.status, closed_at))],
+                rows=[("ok", target["key"], "%s at %s%s" % (
+                    ns.status, shown_at, " (unchanged)" if unchanged else ""))],
                 passed=1,
             )
             return 0
