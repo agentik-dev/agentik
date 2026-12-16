@@ -34,9 +34,10 @@ PIN_UNCHANGED = {
 # b1 R1: each table without the verb `statements`, which holds the others unchanged.
 # s4f3, the coordinator's read: DETAIL moves with `find`'s help, which names the archived
 # ledger's lines with no number. c1 R1: each table without `trace` and `milestone`, and
-# `log` without --milestone; qa3 R3: `lint` gains `--recover`
+# `log` without --milestone; qa3 R3: `lint` gains `--recover`; qa3-decisions-recovery-2
+# R4: render's --repair says it acts on the ledger's own files and asks at the terminal
 PIN_SOURCES = {
-    "DETAIL": "ff4f9fb9792fe858e6ff69aa1115471bbe491dde71a4a566f9d5e53c7cb08e35",
+    "DETAIL": "cd9830316179e797b72725b7989c5dca9ce409c41289048b145a911d131be34b",
     "EXITS": "03a66c2733e89458577d5928f5f30f3d00c16675680e76e90721b485fb26e8f9",
     "GROUPS": "52ff3568b0b90892472d79f931686ff6218f8d7ea11663c68574517e2df3ca57",
 }

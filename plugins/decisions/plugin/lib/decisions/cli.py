@@ -119,7 +119,9 @@ render [--scope tree] [--into PATH] [--check | --lint | --fold-tails | --repair]
     file's loaded bytes beside its ceiling, and --ceiling fails a file over it;
     --fold-tails first writes each tail in force in form T2, once HEAD holds the ledger;
     --repair completes a stopped format-2 write from its journal, sweeps stray temp files
-    and drops duplicate adr log lines and blank lines, then renders""",
+    and drops duplicate adr log lines and blank lines, then renders; it acts only on the
+    ledger's own files, and asks for a code at your own terminal before it changes an
+    edit-gated one""",
     "log": """\
 log [N | --area A]
     a format-2 ledger's events from decisions/log.jsonl, oldest first, one line each: all,
