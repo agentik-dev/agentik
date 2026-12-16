@@ -592,7 +592,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
                 ],
             }, mf)
         with open(os.path.join(pdir, "known_marketplaces.json"), "w", encoding="utf-8") as mkf:
-            json.dump({"agentik": {"source": {"source": "github", "repo": "agentik-dev/agentik-commons"},
+            json.dump({"agentik": {"source": {"source": "github", "repo": "agentik-dev/agentik"},
                                    "installLocation": mk_loc}}, mkf)
         with open(os.path.join(self.home, "versions.json"), "w", encoding="utf-8") as vf:
             json.dump({"session@agentik": "1.0.0", "harness@agentik": "0.2.8"}, vf)

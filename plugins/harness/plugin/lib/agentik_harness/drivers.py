@@ -14,9 +14,11 @@ change or clear them. This module is no authentication and no security boundary:
 the boundaries. A role of `driver` never shows that a person is present. Setting `AGENTIK_DRIVER`
 or `AGENTIK_ROLE` marks a process as an agent's for the session plugin's owner confirmation
 (`claude_session/gatesconfirm.py`, its `SESSION_MARKERS`), so `apply_contract` is for processes an
-agent host starts.
+agent host starts. An Auggie session id outside the id rule is mapped to a fixed SHA-256 hashed id;
+a hashed id names a file and is not Auggie's own id.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -97,6 +99,14 @@ def _check_session_id(value, name):
     raise ContractError("%s: not a valid session id" % name)
 
 
+def _auggie_session_id(value, name):
+    if not isinstance(value, str):
+        raise ContractError("%s: not a valid session id" % name)
+    if _SESSION_ID_RE.match(value) and ".." not in value:
+        return value
+    return "auggie-" + hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
+
+
 def _inferred_driver(env):
     """The one driver whose host variables are set, or None for none or for two or more."""
     found = [d for d in DRIVERS if any(_value(env, v) is not None for v in _HOST_VARS[d])]
@@ -113,6 +123,8 @@ def _session_id(env, driver):
     for name in _HOST_SESSION_VARS[driver]:
         value = _value(env, name)
         if value is not None:
+            if driver == "auggie":
+                return _auggie_session_id(value, name)
             return _check_session_id(value, name)
     return None
 
@@ -127,21 +139,26 @@ def read_contract(env=None):
 
     Each of the three variables, where set, gives its field. An unset `AGENTIK_DRIVER` is inferred
     from the host variables of exactly one driver; none, or those of two or more, give None. An
-    unset `AGENTIK_SESSION_ID` is the known driver's own session variable. The role is never
-    inferred."""
+    unset `AGENTIK_SESSION_ID` is the known driver's own session variable; an Auggie host variable
+    outside the id rule is hashed rather than refused. The role is never inferred and requires an
+    explicit `AGENTIK_DRIVER`."""
     env = _environ(env)
     value = _value(env, "AGENTIK_DRIVER")
     driver = _inferred_driver(env) if value is None else _check_driver(value, "AGENTIK_DRIVER")
-    return Contract(driver, _session_id(env, driver), _role(env))
+    role = _role(env)
+    if role is not None and value is None:
+        raise ContractError("AGENTIK_ROLE: requires an explicit AGENTIK_DRIVER")
+    return Contract(driver, _session_id(env, driver), role)
 
 
 def contract_for_hook(host, payload, env=None):
     """The contract of a process started by `<launcher> hook --host <host> <Event>`.
 
     The driver is `host`. The session id is the payload's first present, non-empty field of
-    `session_id`, `conversation_id`, `conversationId`. The environment's session id (where the
-    payload gives none) and role are taken only where `AGENTIK_DRIVER` equals `host`, so a host
-    started inside another host's session never takes that session's id or role."""
+    `session_id`, `conversation_id`, `conversationId`; an Auggie payload string outside the id
+    rule is hashed rather than refused. The environment's session id (where the payload gives none)
+    and role are taken only where `AGENTIK_DRIVER` equals `host`, so a host started inside another
+    host's session never takes that session's id or role."""
     if not (isinstance(host, str) and host in DRIVERS):
         raise ContractError("host: not a known driver")
     env = _environ(env)
@@ -151,7 +168,10 @@ def contract_for_hook(host, payload, env=None):
         value = fields.get(name)
         if value is None or value == "":
             continue
-        session_id = _check_session_id(value, "payload field %s" % name)
+        if host == "auggie":
+            session_id = _auggie_session_id(value, "payload field %s" % name)
+        else:
+            session_id = _check_session_id(value, "payload field %s" % name)
         break
     role = None
     if env.get("AGENTIK_DRIVER") == host:
@@ -163,7 +183,8 @@ def contract_for_hook(host, payload, env=None):
 
 def apply_contract(contract, env=None):
     """A new dict: a copy of `env` with the three variables removed and each field of `contract`
-    that is not None set. Only the three variables are removed."""
+    that is not None set. Only the three variables are removed. A role with no driver raises
+    ContractError naming `AGENTIK_ROLE` before copying `env`."""
     if not (isinstance(contract, tuple) and len(contract) == 3):
         raise ContractError("contract: not a (driver, session_id, role) triple")
     driver, session_id, role = contract
@@ -172,6 +193,8 @@ def apply_contract(contract, env=None):
         None if session_id is None else _check_session_id(session_id, "AGENTIK_SESSION_ID"),
         None if role is None else _check_role(role, "AGENTIK_ROLE"),
     )
+    if values[0] is None and values[2] is not None:
+        raise ContractError("AGENTIK_ROLE: requires an explicit AGENTIK_DRIVER")
     out = dict(_environ(env))
     for name in VARS:
         out.pop(name, None)

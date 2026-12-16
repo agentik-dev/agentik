@@ -38,7 +38,7 @@ PLUGIN = "spec@agentik"
 MIN_PYTHON = (3, 9)
 INSTALL_HINT = "/spec:install-cli"
 PATH_LINE = 'export PATH="$HOME/.local/bin:$PATH"'
-MARKETPLACE_HINT = "claude plugin marketplace add agentik-dev/agentik-commons"
+MARKETPLACE_HINT = "claude plugin marketplace add agentik-dev/agentik"
 PLUGIN_HINT = "claude plugin install spec@agentik"
 ENABLE_HINT = "claude plugin enable spec@agentik"
 MARKETPLACE_LIST = ("plugin", "marketplace", "list", "--json")

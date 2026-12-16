@@ -321,6 +321,8 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `setup.need.module`: `{name}` needs it, and none of `{tried}` has `{module}`; setup goes on without it
 - `setup.market.ok`: known to Claude Code
 - `setup.market.missing`: not known to Claude Code; setup would add it
+- `setup.market.lacks.local`: the folder `{path}` does not list `{names}`; run make local-marketplace in the suite's checkout
+- `setup.market.lacks`: does not list `{names}`; run claude plugin marketplace update agentik
 - `setup.plugin.ok`: installed at version `{version}`
 - `setup.plugin.missing`: not installed; setup would install it
 - `setup.plugin.broken`: listed at version `{version}`, but its folder is gone; setup would install it again
@@ -707,6 +709,7 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `doctor.settings.unchecked`: watcher `{name}` in `{path}` needs both match and start, so status --check skips it
 - `doctor.plan.path`: not on PATH
 - `doctor.plan.market`: not known to Claude Code
+- `doctor.plan.market.lacks`: does not list `{names}`
 - `doctor.plan.plugin`: not installed
 - `doctor.plan.absent`: default set, not installed: `{names}`
 - `doctor.plan.python`: Python `{version}` at `{path}`, older than the `{floor}` minimum
