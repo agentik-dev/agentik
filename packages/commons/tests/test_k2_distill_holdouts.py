@@ -241,6 +241,17 @@ class TestDistillMilestone(unittest.TestCase):
 
     def test_r1_refuses_bare_req_and_invalid_non_spec(self):
         with self.assertRaises(distill.DistillError):
+            distill.format_delta_bullet({"text": "Fixes R1.1 bug"})
+        with self.assertRaises(distill.DistillError):
+            distill.format_delta_bullet("Bad_Key:R1.1 Fixes bug")
+        with self.assertRaises(distill.DistillError):
+            distill.format_delta_bullet("UPPER:R1.1 Fixes bug")
+        with self.assertRaises(distill.DistillError):
+            distill.format_delta_bullet("0bad:R1.1 Fixes bug")
+        _, verrs = distill.validate_distillation_markdown("- Fixes R1.1 bug [non-spec]\n", require_tagged_bullets=True)
+        self.assertTrue(any("bare requirement" in e for e in verrs), verrs)
+
+        with self.assertRaises(distill.DistillError):
             distill.distill_milestone(
                 self.conn, self.product_repo, 1, items=[{"text": "Fixes R1.1 bug"}]
             )
@@ -268,6 +279,12 @@ class TestDistillMilestone(unittest.TestCase):
             )
         with self.assertRaises(distill.DistillError):
             distill.distill_milestone(self.conn, self.product_repo, "../evil", items=[])
+        with self.assertRaises(distill.DistillError):
+            distill.distill_milestone(self.conn, self.product_repo, "1.R1.1", items=[])
+        with self.assertRaises(distill.DistillError):
+            distill.distill_milestone(self.conn, self.product_repo, 1, items=["bad \ud800 surrogate"])
+        with self.assertRaises(distill.DistillError):
+            distill.distill_milestone(self.conn, self.product_repo, 1, items=["bad \x85 c1"])
 
     def test_r1_refuses_symlink_destinations_without_partial_writes(self):
         decoy = self.tmp / "decoy.txt"
@@ -304,6 +321,63 @@ class TestDistillMilestone(unittest.TestCase):
             distill.distill_milestone(self.conn, self.product_repo, 1, items=["Task one [non-spec]"])
         self.assertEqual(decoy.read_text(encoding="utf-8"), "untouched\n")
         self.assertFalse((self.product_repo / "STATE.md").exists())
+        (self.product_repo / "state" / "snapshot-open.json").unlink()
+
+        # Intermediate symlink ancestor in out_dir pointing outside product_repo
+        outside_dir = self.tmp / "outside-target"
+        (outside_dir / "sub").mkdir(parents=True)
+        os.symlink(str(outside_dir), str(self.product_repo / "escape-link"))
+        with self.assertRaises(distill.SymlinkError):
+            distill.distill_milestone(
+                self.conn,
+                self.product_repo,
+                1,
+                items=["Task one [non-spec]"],
+                out_dir=self.product_repo / "escape-link" / "sub",
+            )
+        self.assertFalse((outside_dir / "sub" / "STATE.md").exists())
+        (self.product_repo / "escape-link").unlink()
+
+        # Read-only state/ directory leaves zero partial writes on STATE.md or DELTA-m1.md
+        os.chmod(str(self.product_repo / "state"), 0o555)
+        try:
+            with self.assertRaises(OSError):
+                distill.distill_milestone(self.conn, self.product_repo, 1, items=["Task one [non-spec]"])
+            self.assertFalse((self.product_repo / "STATE.md").exists())
+            self.assertFalse((self.product_repo / "DELTA-m1.md").exists())
+        finally:
+            os.chmod(str(self.product_repo / "state"), 0o755)
+
+    def test_r1_html_comments_em_dash_and_db_metadata_sanitization(self):
+        state_db.park_finding(
+            self.conn,
+            records_repo="demo-records",
+            ext_id="R1.1",
+            level="S3",
+            finding="Keep parser safe \u2014 check Bad_Key:R2.2 notes",
+            now=NOW,
+            area="R3.3",
+        )
+        res = distill.distill_milestone(
+            self.conn,
+            self.product_repo,
+            3,
+            items=[
+                "<!-- core:R1.1 --> Updated P1 helper in docs/specs/",
+                "Tidied layout \u2014 fast path <!-- [non-spec] -->",
+            ],
+        )
+        delta_text = Path(res["delta_path"]).read_text(encoding="utf-8")
+        state_text = Path(res["state_path"]).read_text(encoding="utf-8")
+        self.assertNotIn("\u2014", delta_text)
+        self.assertNotIn("\u2014", state_text)
+        # Masked lines must carry visible [non-spec] outside HTML comments
+        masked_delta = re.sub(r"<!--.*?-->", " ", delta_text)
+        for line in masked_delta.splitlines():
+            if line.startswith("- "):
+                self.assertIn("[non-spec]", line)
+        _, s_errs = distill.validate_distillation_markdown(state_text, require_tagged_bullets=False)
+        self.assertEqual(s_errs, [])
 
     def test_r1_default_items_from_db_and_out_dir(self):
         self._seed_store()
@@ -386,6 +460,23 @@ class TestHoldoutsRunner(_Base):
         resolved2 = holdouts.resolve_target(self.product_repo, "widget-cfg", conn=self.conn)
         self.assertEqual(Path(resolved2["checkout"]).resolve(), target_repo.resolve())
 
+        # Resolve via <product-repo>/targets/<name>/target.yaml stub (checkout_path + common_dir)
+        stub_dir = self.product_repo / "targets" / "widget-stub"
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        (stub_dir / "target.yaml").write_text(
+            f"name: widget-stub\ncheckout_path: {target_repo}\ncommon_dir: {common}\n",
+            encoding="utf-8",
+        )
+        resolved3 = holdouts.resolve_target(self.product_repo, "widget-stub", conn=self.conn)
+        self.assertEqual(Path(resolved3["checkout"]).resolve(), target_repo.resolve())
+
+        # Corrupt config.yaml fails closed even when state.db has a lease
+        (self.product_repo / ".claude" / "agentik" / "config.yaml").write_text(
+            "schema: wrong\nrole: invalid\n", encoding="utf-8"
+        )
+        with self.assertRaises(holdouts.UnknownTargetError):
+            holdouts.resolve_target(self.product_repo, "widget", conn=self.conn)
+
     def test_r2_passing_holdout_runs_in_target_checkout_with_cpus_1(self):
         target_repo = self.tmp / "app-checkout"
         _init_git_repo(target_repo)
@@ -409,14 +500,30 @@ class TestHoldoutsRunner(_Base):
         )
         self._write_holdout("app", feature, steps)
 
+        caller_env = dict(os.environ)
+        caller_env["AGENTIK_CPUS"] = "8"
         res = holdouts.run_holdouts(
-            self.product_repo, "app", conn=self.conn, gherkin_run=GHERKIN_RUN
+            self.product_repo, "app", conn=self.conn, gherkin_run=GHERKIN_RUN, env=caller_env
         )
         self.assertEqual(res["passed"], 1)
         self.assertEqual(res["failed"], 0)
         self.assertEqual(res["total"], 1)
         self.assertEqual(res["failed_tags"], [])
         self.assertEqual(res["attempts"], 1)
+
+        # Symlinked holdouts/<target>/steps directory is refused closed
+        ext_steps = self.tmp / "ext-steps"
+        ext_steps.mkdir()
+        (ext_steps / "steps.py").write_text(steps, encoding="utf-8")
+        sdir = self.product_repo / "holdouts" / "app" / "steps"
+        for child in sdir.iterdir():
+            child.unlink()
+        sdir.rmdir()
+        os.symlink(str(ext_steps), str(sdir))
+        with self.assertRaises(holdouts.HoldoutError):
+            holdouts.run_holdouts(
+                self.product_repo, "app", conn=self.conn, gherkin_run=GHERKIN_RUN
+            )
 
     def test_r2_blind_failure_returns_only_counts_and_allowed_tags(self):
         target_repo = self.tmp / "app-fail"
@@ -513,7 +620,7 @@ class TestHoldoutsRunner(_Base):
         self._register_target_config("app", target_repo, common_dir=_git_common_dir(target_repo))
         counter = target_repo / "runs.count"
 
-        # Case 1: always fails, caller requests retries=5 -> capped at 1 retry (2 total attempts)
+        # Case 1: retries > 1 or retries < 0 or bool is strictly refused
         feature = (
             "@spec-4.1\n"
             "Feature: Flaky\n"
@@ -531,8 +638,19 @@ class TestHoldoutsRunner(_Base):
             "    assert False, 'still failing'\n"
         )
         self._write_holdout("app", feature, steps)
+        for bad_retries in (2, 5, -1, True):
+            with self.assertRaises((holdouts.HoldoutError, ValueError)):
+                holdouts.run_holdouts(
+                    self.product_repo,
+                    "app",
+                    conn=self.conn,
+                    retries=bad_retries,
+                    gherkin_run=GHERKIN_RUN,
+                )
+        self.assertFalse(counter.exists())
+
         res = holdouts.run_holdouts(
-            self.product_repo, "app", conn=self.conn, retries=5, gherkin_run=GHERKIN_RUN
+            self.product_repo, "app", conn=self.conn, retries=1, gherkin_run=GHERKIN_RUN
         )
         self.assertEqual(res["attempts"], 2)
         self.assertEqual(int(counter.read_text()), 2)
@@ -560,9 +678,19 @@ class TestHoldoutsRunner(_Base):
         self.assertEqual(res2["failed_tags"], [])
 
     def test_r4_parse_report_preserves_check_json_depth(self):
-        deep = "[" * (state_db.MAX_JSON_DEPTH + 10) + "]" * (state_db.MAX_JSON_DEPTH + 10)
-        with self.assertRaises(holdouts.HoldoutError):
-            holdouts.parse_blind_report(deep)
+        # Embed deep nesting inside an ignored metadata field of a valid feature object so
+        # Python 3.15's non-recursive json.loads would succeed if _check_json_depth were removed.
+        nested_over = "[" * (state_db.MAX_JSON_DEPTH - 1) + "]" * (state_db.MAX_JSON_DEPTH - 1)
+        deep_report = '[{"elements": [], "meta": ' + nested_over + "}]"
+        with self.assertRaises(holdouts.HoldoutError) as ctx:
+            holdouts.parse_blind_report(deep_report)
+        self.assertIn("JSON depth", str(ctx.exception))
+
+        # Exact MAX_JSON_DEPTH (outer list = 1, object = 2, nested = MAX_JSON_DEPTH - 2) passes
+        nested_exact = "[" * (state_db.MAX_JSON_DEPTH - 2) + "]" * (state_db.MAX_JSON_DEPTH - 2)
+        ok_report = '[{"elements": [], "meta": ' + nested_exact + "}]"
+        parsed = holdouts.parse_blind_report(ok_report)
+        self.assertEqual(parsed["total"], 0)
 
 
 if __name__ == "__main__":

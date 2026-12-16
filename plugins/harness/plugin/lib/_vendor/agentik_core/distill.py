@@ -4,10 +4,11 @@ Writes three files atomically and deterministically under a product repository (
   1. `STATE.md`: milestone summary with zero requirement citations outside structured bullets.
   2. `DELTA-m<M>.md`: top-level `- ` bullets (`M1..Mn`) carrying EITHER funnel-qualified
      `<key>:R<n>.<k>` tag(s) OR `[non-spec]` (never both, never bare `R<n>.<k>`).
-  3. `state/snapshot-open.json`: `agentik.snapshot/1` written via `state_db.export_snapshot`.
+  3. `state/snapshot-open.json`: `agentik.snapshot/1` generated via `state_db.export_snapshot`.
 
-Refuses symlink destinations (`lstat`/`O_NOFOLLOW`) before touching any file, and writes files
-via `O_CREAT | O_EXCL` temporary files plus `os.replace`.
+Refuses symlink destinations (`lstat`/`O_NOFOLLOW`) across all target files and intermediate
+segments before touching any file, stages all three outputs via `O_CREAT | O_EXCL | O_NOFOLLOW`
+temporary files, and commits via `os.replace` so refusals or errors leave zero partial output.
 
 Python 3.9 floor; standard library only.
 """
@@ -17,7 +18,9 @@ import contextlib
 import os
 import re
 import secrets
+import shutil
 import stat
+import tempfile
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from agentik_core import state_db
@@ -27,13 +30,18 @@ MILESTONE_PREFIX_RE = re.compile(r"^[mM]([0-9][A-Za-z0-9._-]*)$")
 KEY_RE = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 QUAL_REQ_EXACT_RE = re.compile(r"^[a-z][a-z0-9-]{0,63}:R\d+\.\d+$")
 QUAL_REQ_FIND_RE = re.compile(r"(?<![a-z0-9-])([a-z][a-z0-9-]{0,63}):(R\d+\.\d+)\b")
+ANY_PREFIX_REQ_FIND_RE = re.compile(r"([A-Za-z0-9_:-]*):(R\d+\.\d+)\b")
+ANY_REQ_TOKEN_RE = re.compile(r"R\d+\.\d+")
 BARE_REQ_FIND_RE = re.compile(r"(?<![A-Za-z0-9_:-])(R\d+\.\d+)\b")
 NON_SPEC_MARKER_RE = re.compile(r"\[non-spec\]", re.IGNORECASE)
 TOP_LIST_ITEM_RE = re.compile(r"^( {0,1})(?:[-*+]|\d+[.)])\s+(.+?)\s*$")
-CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029]")
+CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 HEADING_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 HR_LINE_RE = re.compile(r"^ {0,3}(?:-\s*){3,}$|^ {0,3}(?:\*\s*){3,}$|^ {0,3}(?:_\s*){3,}$")
+EM_DASH = "\u2014"
+_OS_ROOT_LINKS = frozenset({"private/tmp", "private/var", "private/etc"})
 
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
@@ -63,40 +71,82 @@ def normalize_milestone(milestone: Any) -> str:
     prefixed = MILESTONE_PREFIX_RE.match(raw)
     if prefixed:
         raw = prefixed.group(1)
-    if raw in (".", "..") or not MILESTONE_RE.match(raw):
+    if raw in (".", "..") or not MILESTONE_RE.match(raw) or ANY_REQ_TOKEN_RE.search(raw):
         raise DistillError("invalid milestone identifier: %r" % (milestone,))
     return raw
 
 
-def _collapse_line(text: str, label: str) -> str:
+def _mask_html_comments(text: str) -> str:
+    return HTML_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+
+
+def _collapse_line(text: Any, label: str) -> str:
     if not isinstance(text, str):
         raise DistillError("%s must be a string" % label)
     if CTRL_RE.search(text):
-        raise DistillError("%s contains control characters" % label)
-    cleaned = " ".join(text.split())
-    if not cleaned:
+        raise DistillError("%s contains control or surrogate characters" % label)
+    normalized = text.replace(EM_DASH, "--")
+    cleaned = " ".join(normalized.split())
+    if not cleaned or not " ".join(_mask_html_comments(cleaned).split()):
         raise DistillError("%s must not be empty" % label)
     return cleaned
 
 
-def _neutralize_bare_reqs(text: str) -> str:
-    """Neutralize unqualified `R<n>.<k>` tokens in derived operational summaries."""
+def _neutralize_bare_reqs(text: str, *, allow_qual_reqs: bool = True) -> str:
+    """Neutralize bare `R<n>.<k>` and malformed `<bad>:R<n>.<k>` tokens in derived DB summaries."""
+    if not allow_qual_reqs:
+        return ANY_REQ_TOKEN_RE.sub(lambda m: "req-" + m.group(0)[1:], text)
+
+    def _fix_prefixed(match: "re.Match[str]") -> str:
+        prefix, req = match.group(1), match.group(2)
+        if KEY_RE.fullmatch(prefix):
+            return "%s:%s" % (prefix, req)
+        return "%s:req-%s" % (prefix, req[1:])
+
+    step1 = ANY_PREFIX_REQ_FIND_RE.sub(_fix_prefixed, text)
     parts: List[str] = []
     pos = 0
-    for match in QUAL_REQ_FIND_RE.finditer(text):
-        before = text[pos:match.start()]
+    for match in QUAL_REQ_FIND_RE.finditer(step1):
+        before = step1[pos:match.start()]
         parts.append(BARE_REQ_FIND_RE.sub(lambda m: "req-" + m.group(1)[1:], before))
         parts.append(match.group(0))
         pos = match.end()
-    parts.append(BARE_REQ_FIND_RE.sub(lambda m: "req-" + m.group(1)[1:], text[pos:]))
+    parts.append(BARE_REQ_FIND_RE.sub(lambda m: "req-" + m.group(1)[1:], step1[pos:]))
     return "".join(parts)
+
+
+def _sanitize_db_field(value: Any, fallback: str, *, allow_qual_reqs: bool) -> str:
+    raw = fallback if value is None else str(value)
+    raw = CTRL_RE.sub(" ", raw).replace(EM_DASH, "--")
+    raw = HTML_COMMENT_RE.sub(" ", raw)
+    collapsed = " ".join(raw.split()) or fallback
+    return _neutralize_bare_reqs(collapsed, allow_qual_reqs=allow_qual_reqs)
+
+
+def _scan_req_tokens(text: str) -> Tuple[List[str], List[str], List[str]]:
+    """Return `(valid_quals, bad_prefixed, bare_reqs)` matching Studio's comment-masked view."""
+    masked = HTML_COMMENT_RE.sub(" ", text)
+    bad_prefixed: List[str] = []
+    valid_quals: List[str] = []
+    for match in ANY_PREFIX_REQ_FIND_RE.finditer(masked):
+        prefix, req = match.group(1), match.group(2)
+        token = "%s:%s" % (prefix, req)
+        if KEY_RE.fullmatch(prefix):
+            if token not in valid_quals:
+                valid_quals.append(token)
+        elif token not in bad_prefixed:
+            bad_prefixed.append(token)
+
+    without_prefixed = ANY_PREFIX_REQ_FIND_RE.sub(" ", masked)
+    bare_reqs = list(dict.fromkeys(BARE_REQ_FIND_RE.findall(without_prefixed)))
+    return valid_quals, bad_prefixed, bare_reqs
 
 
 def format_delta_bullet(item: Any) -> str:
     """Format one delta item as a top-level `- ` bullet matching Studio's parser grammar.
 
     Every bullet carries EITHER funnel-qualified `<key>:R<n>.<k>` tag(s) OR `[non-spec]`,
-    never both and never a bare `R<n>.<k>` citation.
+    never both and never a bare or malformed `R<n>.<k>` citation.
     """
     reqs: List[str] = []
     non_spec_flag = False
@@ -138,19 +188,23 @@ def format_delta_bullet(item: Any) -> str:
     # Strip any accidental leading bullet marker so we emit exactly one `- `.
     if text.startswith("- "):
         text = text[2:].strip()
-        if not text:
+        if not text or not " ".join(_mask_html_comments(text).split()):
             raise DistillError("delta item text must not be empty")
 
-    text_quals = ["%s:%s" % (k, r) for k, r in QUAL_REQ_FIND_RE.findall(text)]
-    without_qual = QUAL_REQ_FIND_RE.sub(" ", text)
-    bare_reqs = list(dict.fromkeys(BARE_REQ_FIND_RE.findall(without_qual)))
+    text_quals, bad_prefixed, bare_reqs = _scan_req_tokens(text)
+    if bad_prefixed:
+        raise DistillError(
+            "delta item cites malformed funnel requirement(s) (%s); expected <key>:R<n>.<k>"
+            % (", ".join(bad_prefixed),)
+        )
     if bare_reqs:
         raise DistillError(
             "delta item cites bare requirement(s) (%s); qualify each as <key>:R<n>.<k>"
             % (", ".join(bare_reqs),)
         )
 
-    has_inline_non_spec = bool(NON_SPEC_MARKER_RE.search(text))
+    masked_text = HTML_COMMENT_RE.sub(" ", text)
+    has_inline_non_spec = bool(NON_SPEC_MARKER_RE.search(masked_text))
     combined_quals = list(reqs)
     for tq in text_quals:
         if tq not in combined_quals:
@@ -176,14 +230,18 @@ def format_delta_bullet(item: Any) -> str:
 def validate_distillation_markdown(
     text: str, *, require_tagged_bullets: bool = False
 ) -> Tuple[int, List[str]]:
-    """Verify 0 unstructured citations outside bullets and 0 invalid-non-spec bullets."""
-    lines = text.splitlines()
+    """Verify 0 em-dashes, 0 unstructured citations outside bullets, and 0 invalid-non-spec."""
+    errors: List[str] = []
+    if EM_DASH in text:
+        errors.append("forbidden U+2014 em-dash in distillation markdown")
+
+    masked = _mask_html_comments(text)
+    lines = masked.splitlines()
     in_fence = False
     fence_char = ""
     fence_len = 0
     outside: List[Tuple[int, str]] = []
     bullets: List[Tuple[int, str]] = []
-    errors: List[str] = []
 
     for idx, line in enumerate(lines, 1):
         if in_fence:
@@ -217,20 +275,20 @@ def validate_distillation_markdown(
             outside.append((idx, stripped))
 
     for line_no, otext in outside:
-        o_qual = QUAL_REQ_FIND_RE.findall(otext)
-        o_bare = BARE_REQ_FIND_RE.findall(QUAL_REQ_FIND_RE.sub(" ", otext))
-        if o_qual or o_bare:
+        o_quals, o_bad, o_bare = _scan_req_tokens(otext)
+        if o_quals or o_bad or o_bare:
             errors.append("unstructured requirement citation on line %d" % line_no)
 
     for line_no, btext in bullets:
-        b_qual = QUAL_REQ_FIND_RE.findall(btext)
-        b_bare = BARE_REQ_FIND_RE.findall(QUAL_REQ_FIND_RE.sub(" ", btext))
+        b_quals, b_bad, b_bare = _scan_req_tokens(btext)
         has_ns = bool(NON_SPEC_MARKER_RE.search(btext))
-        if b_qual and has_ns:
+        if b_quals and has_ns:
             errors.append("invalid-non-spec on line %d" % line_no)
+        if b_bad:
+            errors.append("malformed requirement citation on line %d" % line_no)
         if b_bare:
             errors.append("bare requirement citation on line %d" % line_no)
-        if require_tagged_bullets and not (bool(b_qual) ^ has_ns):
+        if require_tagged_bullets and not (bool(b_quals) ^ has_ns):
             errors.append("bullet on line %d must carry qualified req or [non-spec]" % line_no)
 
     return len(bullets), errors
@@ -243,57 +301,91 @@ def _lstat_if_exists(path: str) -> Optional[os.stat_result]:
         return None
 
 
+def _refuse_symlink_ancestors(path: str) -> None:
+    """Refuse any symlink strict-ancestor component (allowing depth-1 OS `/tmp` -> `private/tmp`)."""
+    norm = os.path.abspath(path)
+    parts = [p for p in norm.split(os.sep) if p]
+    cur = os.sep
+    for depth, part in enumerate(parts[:-1], 1):
+        cur = os.path.join(cur, part)
+        st = _lstat_if_exists(cur)
+        if st is None:
+            break
+        if stat.S_ISLNK(st.st_mode):
+            if depth == 1:
+                with contextlib.suppress(OSError):
+                    if os.readlink(cur) in _OS_ROOT_LINKS:
+                        continue
+            raise SymlinkError("refusing symlink directory destination: %s" % cur)
+
+
 def _refuse_symlink_dir(path: str, *, must_exist: bool) -> None:
-    st = _lstat_if_exists(path)
+    norm = os.path.abspath(path)
+    _refuse_symlink_ancestors(norm)
+    st = _lstat_if_exists(norm)
     if st is None:
         if must_exist:
-            raise FileNotFoundError(path)
+            raise FileNotFoundError(norm)
         return
     if stat.S_ISLNK(st.st_mode):
-        raise SymlinkError("refusing symlink directory destination: %s" % path)
+        raise SymlinkError("refusing symlink directory destination: %s" % norm)
     if not stat.S_ISDIR(st.st_mode):
-        raise DistillError("destination is not a directory: %s" % path)
+        raise DistillError("destination is not a directory: %s" % norm)
 
 
 def _refuse_symlink_file(path: str) -> None:
-    st = _lstat_if_exists(path)
+    norm = os.path.abspath(path)
+    _refuse_symlink_ancestors(norm)
+    st = _lstat_if_exists(norm)
     if st is None:
         return
     if stat.S_ISLNK(st.st_mode):
-        raise SymlinkError("refusing symlink file destination: %s" % path)
+        raise SymlinkError("refusing symlink file destination: %s" % norm)
     if not stat.S_ISREG(st.st_mode):
-        raise DistillError("destination is not a regular file: %s" % path)
+        raise DistillError("destination is not a regular file: %s" % norm)
 
 
 def _ensure_real_dir(path: str) -> None:
-    """Ensure `path` exists as a non-symlink directory, refusing symlinks at each created segment."""
-    path = os.path.abspath(path)
-    st = _lstat_if_exists(path)
+    """Ensure `path` exists as a non-symlink directory, refusing symlinks at each segment."""
+    norm = os.path.abspath(path)
+    _refuse_symlink_ancestors(norm)
+    st = _lstat_if_exists(norm)
     if st is not None:
         if stat.S_ISLNK(st.st_mode):
-            raise SymlinkError("refusing symlink directory destination: %s" % path)
+            raise SymlinkError("refusing symlink directory destination: %s" % norm)
         if not stat.S_ISDIR(st.st_mode):
-            raise DistillError("destination is not a directory: %s" % path)
+            raise DistillError("destination is not a directory: %s" % norm)
         return
-    parent = os.path.dirname(path)
-    if parent and parent != path:
-        _ensure_real_dir(parent)
-    os.mkdir(path, 0o755)
-    st2 = os.lstat(path)
+    parent = os.path.dirname(norm)
+    if parent and parent != norm:
+        st_parent = _lstat_if_exists(parent)
+        if st_parent is None:
+            _ensure_real_dir(parent)
+        elif stat.S_ISLNK(st_parent.st_mode):
+            # Allowed only when parent is an OS depth-1 root link like /tmp -> private/tmp.
+            parts = [p for p in parent.split(os.sep) if p]
+            if not (len(parts) == 1 and os.readlink(parent) in _OS_ROOT_LINKS):
+                raise SymlinkError("refusing symlink directory destination: %s" % parent)
+        elif not stat.S_ISDIR(st_parent.st_mode):
+            raise DistillError("destination is not a directory: %s" % parent)
+    os.mkdir(norm, 0o755)
+    st2 = os.lstat(norm)
     if stat.S_ISLNK(st2.st_mode) or not stat.S_ISDIR(st2.st_mode):
-        raise SymlinkError("refusing symlink directory destination: %s" % path)
+        raise SymlinkError("refusing symlink directory destination: %s" % norm)
 
 
-def _write_atomic_nofollow(dest_path: str, data: bytes, mode: int = 0o644) -> None:
-    """Atomically write `data` to `dest_path` using O_CREAT|O_EXCL|O_NOFOLLOW + os.replace."""
+def _probe_dir_nofollow(folder: str) -> None:
+    _refuse_symlink_dir(folder, must_exist=True)
+    dir_fd = os.open(folder, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+    os.close(dir_fd)
+
+
+def _stage_atomic_nofollow(dest_path: str, data: bytes, mode: int = 0o644) -> str:
+    """Write `data` to a sibling `O_CREAT|O_EXCL|O_NOFOLLOW` temp file and return its path."""
     dest_path = os.path.abspath(dest_path)
     parent = os.path.dirname(dest_path)
-    _refuse_symlink_dir(parent, must_exist=True)
+    _probe_dir_nofollow(parent)
     _refuse_symlink_file(dest_path)
-
-    # Probe parent directory with O_NOFOLLOW when available to guard against directory swaps.
-    dir_fd = os.open(parent, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-    os.close(dir_fd)
 
     base = os.path.basename(dest_path)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW
@@ -317,8 +409,7 @@ def _write_atomic_nofollow(dest_path: str, data: bytes, mode: int = 0o644) -> No
             handle.flush()
             os.fchmod(handle.fileno(), mode)
             os.fsync(handle.fileno())
-        _refuse_symlink_file(dest_path)
-        os.replace(tmp_path, dest_path)
+        return tmp_path
     except BaseException:
         if fd >= 0:
             with contextlib.suppress(OSError):
@@ -327,6 +418,27 @@ def _write_atomic_nofollow(dest_path: str, data: bytes, mode: int = 0o644) -> No
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
         raise
+
+
+def _commit_staged_writes(staged: Sequence[Tuple[str, str]]) -> None:
+    """Re-verify symlink-free destinations and atomically `os.replace` all staged files."""
+    for _tmp_path, dest_path in staged:
+        _probe_dir_nofollow(os.path.dirname(dest_path))
+        _refuse_symlink_file(dest_path)
+    for tmp_path, dest_path in staged:
+        os.replace(tmp_path, dest_path)
+
+
+def _export_snapshot_bytes(conn) -> bytes:
+    """Render canonical `agentik.snapshot/1` bytes via `state_db.export_snapshot` in isolation."""
+    stage_root = tempfile.mkdtemp(prefix="agentik-distill-snap-")
+    try:
+        os.chmod(stage_root, 0o700)
+        snap_file = state_db.export_snapshot(conn, stage_root)
+        with open(snap_file, "rb") as handle:
+            return handle.read()
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
 
 
 def _query_rows(conn, sql: str) -> List[Dict[str, Any]]:
@@ -342,23 +454,25 @@ def _derive_default_items(
 ) -> List[str]:
     derived: List[str] = []
     for item in open_items:
-        key = str(item.get("key") or "item")
-        level = str(item.get("level") or "S4")
-        title = _neutralize_bare_reqs(" ".join(str(item.get("title") or key).split()))
+        key = _sanitize_db_field(item.get("key"), "item", allow_qual_reqs=False)
+        level = _sanitize_db_field(item.get("level"), "S4", allow_qual_reqs=False)
+        title = _sanitize_db_field(item.get("title") or key, key, allow_qual_reqs=True)
         line = "Work item %s (%s): %s" % (key, level, title)
-        if QUAL_REQ_FIND_RE.search(line):
-            line = NON_SPEC_MARKER_RE.sub("", line).strip()
+        quals, _, _ = _scan_req_tokens(line)
+        if quals:
+            line = " ".join(NON_SPEC_MARKER_RE.sub("", line).split())
             derived.append(format_delta_bullet(line))
         else:
             derived.append(format_delta_bullet({"text": line, "non_spec": True}))
 
     for finding in parked_s3:
-        ext_id = str(finding.get("ext_id") or "finding")
-        area = str(finding.get("area") or "general")
-        body = _neutralize_bare_reqs(" ".join(str(finding.get("finding") or ext_id).split()))
+        ext_id = _sanitize_db_field(finding.get("ext_id"), "finding", allow_qual_reqs=False)
+        area = _sanitize_db_field(finding.get("area"), "general", allow_qual_reqs=False)
+        body = _sanitize_db_field(finding.get("finding") or ext_id, ext_id, allow_qual_reqs=True)
         line = "Parked S3 finding %s (%s): %s" % (ext_id, area, body)
-        if QUAL_REQ_FIND_RE.search(line):
-            line = NON_SPEC_MARKER_RE.sub("", line).strip()
+        quals, _, _ = _scan_req_tokens(line)
+        if quals:
+            line = " ".join(NON_SPEC_MARKER_RE.sub("", line).split())
             derived.append(format_delta_bullet(line))
         else:
             derived.append(format_delta_bullet({"text": line, "non_spec": True}))
@@ -397,13 +511,14 @@ def _render_state_markdown(
     if open_items:
         lines.extend(["", "## Open Work Items", ""])
         for item in open_items:
-            key = str(item.get("key") or "item")
-            level = str(item.get("level") or "unleveled")
-            status = str(item.get("status") or "open")
-            title = _neutralize_bare_reqs(" ".join(str(item.get("title") or key).split()))
+            key = _sanitize_db_field(item.get("key"), "item", allow_qual_reqs=False)
+            level = _sanitize_db_field(item.get("level"), "unleveled", allow_qual_reqs=False)
+            status = _sanitize_db_field(item.get("status"), "open", allow_qual_reqs=False)
+            title = _sanitize_db_field(item.get("title") or key, key, allow_qual_reqs=True)
             raw = "%s (%s, %s): %s" % (key, level, status, title)
-            if QUAL_REQ_FIND_RE.search(raw):
-                raw = NON_SPEC_MARKER_RE.sub("", raw).strip()
+            quals, _, _ = _scan_req_tokens(raw)
+            if quals:
+                raw = " ".join(NON_SPEC_MARKER_RE.sub("", raw).split())
                 lines.append("- %s" % raw)
             else:
                 if not NON_SPEC_MARKER_RE.search(raw):
@@ -413,12 +528,13 @@ def _render_state_markdown(
     if parked_s3:
         lines.extend(["", "## Parked S3 Findings", ""])
         for finding in parked_s3:
-            ext_id = str(finding.get("ext_id") or "finding")
-            area = str(finding.get("area") or "general")
-            body = _neutralize_bare_reqs(" ".join(str(finding.get("finding") or ext_id).split()))
+            ext_id = _sanitize_db_field(finding.get("ext_id"), "finding", allow_qual_reqs=False)
+            area = _sanitize_db_field(finding.get("area"), "general", allow_qual_reqs=False)
+            body = _sanitize_db_field(finding.get("finding") or ext_id, ext_id, allow_qual_reqs=True)
             raw = "%s (%s): %s" % (ext_id, area, body)
-            if QUAL_REQ_FIND_RE.search(raw):
-                raw = NON_SPEC_MARKER_RE.sub("", raw).strip()
+            quals, _, _ = _scan_req_tokens(raw)
+            if quals:
+                raw = " ".join(NON_SPEC_MARKER_RE.sub("", raw).split())
                 lines.append("- %s" % raw)
             else:
                 if not NON_SPEC_MARKER_RE.search(raw):
@@ -447,8 +563,10 @@ def distill_milestone(
 ) -> Dict[str, Any]:
     """Atomically distill `STATE.md`, `DELTA-m<M>.md`, and `state/snapshot-open.json`.
 
-    Validates all inputs and checks every destination path for symbolic links before writing
-    any file, so a refusal never leaves partial output behind.
+    Validates all inputs, checks every destination path and intermediate directory for symbolic
+    links, renders `state/snapshot-open.json` via `state_db.export_snapshot`, stages all three
+    `O_CREAT|O_EXCL|O_NOFOLLOW` temp files, and commits them via `os.replace` so any refusal or
+    error leaves zero partial output behind.
     """
     milestone_id = normalize_milestone(milestone)
     repo_path = os.path.abspath(os.fspath(product_repo))
@@ -491,20 +609,30 @@ def distill_milestone(
             "rendered DELTA-m%s.md failed validation: %s" % (milestone_id, "; ".join(delta_errs))
         )
 
+    snapshot_bytes = _export_snapshot_bytes(conn)
+
     if out_dir is not None:
         _ensure_real_dir(dest_dir)
-    _refuse_symlink_dir(snapshot_dir, must_exist=False)
+    _ensure_real_dir(snapshot_dir)
     _refuse_symlink_file(snapshot_path)
 
-    _write_atomic_nofollow(state_path, state_md.encode("utf-8"), 0o644)
-    _write_atomic_nofollow(delta_path, delta_md.encode("utf-8"), 0o644)
-    written_snapshot = state_db.export_snapshot(conn, dest_dir)
+    staged: List[Tuple[str, str]] = []
+    try:
+        staged.append((_stage_atomic_nofollow(state_path, state_md.encode("utf-8"), 0o644), state_path))
+        staged.append((_stage_atomic_nofollow(delta_path, delta_md.encode("utf-8"), 0o644), delta_path))
+        staged.append((_stage_atomic_nofollow(snapshot_path, snapshot_bytes, 0o644), snapshot_path))
+        _commit_staged_writes(staged)
+        staged.clear()
+    finally:
+        for tmp_path, _dest in staged:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
 
     return {
         "milestone": milestone_id,
         "state_path": state_path,
         "delta_path": delta_path,
-        "snapshot_path": os.path.abspath(written_snapshot),
+        "snapshot_path": os.path.abspath(snapshot_path),
         "delta_count": len(bullets),
         "open_work_items": len(open_items),
         "parked_s3_findings": len(parked_s3),

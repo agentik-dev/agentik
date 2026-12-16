@@ -1,12 +1,13 @@
 """agentik_core.holdouts: post-build blind holdouts runner.
 
-Resolves `<target>` strictly from canonical `state.db` / product-manifest / git-common-dir
-registration (unknown target fails closed exit 1), invokes `gherkin-run --steps ... --out ...`
-with `cwd=<target_checkout>` and `AGENTIK_CPUS=1`, supports optional ciphertext decryption in
-a mode-0700 supervisor temp directory wiped in `finally`, enforces `state_db._check_json_depth`
-before parsing reports (Python 3.15 safety), caps automatic retries at 1, and returns ONLY
-counts (`passed`, `failed`, `total`) and failed `@spec-N.K` / `<key>:R<n>.<k>` tags with zero
-leaked assertion diffs or scenario text.
+Resolves `<target>` strictly from canonical `state.db` / product-manifest / target-stub /
+git-common-dir registration (unknown target fails closed exit 1), invokes
+`gherkin-run --steps ... --out ...` with `cwd=<target_checkout>` and `AGENTIK_CPUS=1`,
+supports optional ciphertext decryption in a mode-0700 supervisor temp directory wiped in
+`finally`, enforces `state_db._check_json_depth` before parsing reports (Python 3.15 safety),
+caps automatic retries at 1 (refusing `retries > 1`), and returns ONLY counts
+(`passed`, `failed`, `total`) and failed `@spec-N.K` / `<key>:R<n>.<k>` tags with zero leaked
+assertion diffs or scenario text.
 
 Python 3.9 floor; standard library only.
 """
@@ -17,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -43,9 +45,26 @@ class UnknownTargetError(HoldoutError):
     exit_code = 1
 
 
+class HoldoutUsageError(HoldoutError, ValueError):
+    """Raised when caller arguments violate holdout runner bounds (such as `retries > 1`)."""
+
+    exit_code = 2
+
+
 def _scrubbed_git_env(base_env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     src = os.environ if base_env is None else base_env
     return {k: v for k, v in src.items() if not k.startswith("GIT_")}
+
+
+def _same_git_dir(dir_a: str, dir_b: str) -> bool:
+    if not os.path.isdir(dir_a) or not os.path.isdir(dir_b):
+        return False
+    try:
+        if os.path.samestat(os.stat(dir_a), os.stat(dir_b)):
+            return True
+    except OSError:
+        return False
+    return os.path.realpath(dir_a) == os.path.realpath(dir_b)
 
 
 def _git_repo_identity(checkout: str) -> Optional[Tuple[str, str]]:
@@ -76,10 +95,12 @@ def _git_repo_identity(checkout: str) -> Optional[Tuple[str, str]]:
     lines = [ln.strip() for ln in proc.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
     if len(lines) < 2:
         return None
-    top, common = lines[0], lines[1]
+    raw_top, raw_common = lines[0], lines[1]
+    top = raw_top if os.path.isabs(raw_top) else os.path.join(checkout, raw_top)
+    common = raw_common if os.path.isabs(raw_common) else os.path.join(checkout, raw_common)
     if not os.path.isdir(top) or not os.path.isdir(common):
         return None
-    return os.path.realpath(top), os.path.realpath(common)
+    return repo_config.disk_case(os.path.realpath(top)), repo_config.disk_case(os.path.realpath(common))
 
 
 def _lookup_state_db_target(conn, target: str) -> Tuple[Optional[str], Optional[str]]:
@@ -98,7 +119,11 @@ def _lookup_state_db_target(conn, target: str) -> Tuple[Optional[str], Optional[
                 if "checkout_path" in cols
                 else ("checkout" if "checkout" in cols else ("path" if "path" in cols else None))
             )
-            common_col = "git_common_dir" if "git_common_dir" in cols else None
+            common_col = (
+                "git_common_dir"
+                if "git_common_dir" in cols
+                else ("common_dir" if "common_dir" in cols else None)
+            )
             if key_col and (path_col or common_col):
                 sel = [c for c in (path_col, common_col) if c]
                 row = conn.execute(
@@ -106,13 +131,14 @@ def _lookup_state_db_target(conn, target: str) -> Tuple[Optional[str], Optional[
                     (target,),
                 ).fetchone()
                 if row:
-                    chk = row[0] if path_col else None
-                    cmn = row[1] if (path_col and common_col) else (row[0] if common_col else None)
+                    chk = str(row[0]) if (path_col and row[0]) else None
+                    raw_cmn = row[1] if (path_col and common_col) else (row[0] if common_col else None)
+                    cmn = str(raw_cmn) if raw_cmn else None
                     return chk, cmn
-    except Exception:
-        pass
+    except sqlite3.Error as exc:
+        raise UnknownTargetError("state.db target query failed") from exc
 
-    # Standard state.db v1 tables: checkout_leases (`purpose = 'target:<name>'`) then gate_jobs.
+    # Canonical state.db v1 target lease registration: `purpose = 'target:<name>'`.
     try:
         row = conn.execute(
             "SELECT checkout_path FROM checkout_leases WHERE purpose = ? "
@@ -121,41 +147,29 @@ def _lookup_state_db_target(conn, target: str) -> Tuple[Optional[str], Optional[
         ).fetchone()
         if row and row[0]:
             return str(row[0]), None
-    except Exception:
-        pass
-
-    try:
-        row = conn.execute(
-            "SELECT repo_path FROM gate_jobs WHERE label = ? AND repo_path IS NOT NULL "
-            "ORDER BY rowid DESC LIMIT 1",
-            (target,),
-        ).fetchone()
-        if row and row[0]:
-            return str(row[0]), None
-    except Exception:
-        pass
+    except sqlite3.Error as exc:
+        raise UnknownTargetError("state.db target lease query failed") from exc
 
     return None, None
 
 
 def _lookup_checkout_by_common_dir(conn, expected_common: str) -> Optional[str]:
-    if conn is None:
+    if conn is None or not os.path.isdir(expected_common):
         return None
-    want = os.path.realpath(expected_common)
     try:
         rows = conn.execute(
             "SELECT checkout_path FROM checkout_leases ORDER BY acquired_at DESC"
         ).fetchall()
-    except Exception:
+    except sqlite3.Error:
         return None
     for (chk,) in rows:
         ident = _git_repo_identity(str(chk))
-        if ident is not None and ident[1] == want:
+        if ident is not None and _same_git_dir(ident[1], expected_common):
             return ident[0]
     return None
 
 
-def _resolve_relative(base_dir: str, raw_path: Optional[str]) -> Optional[str]:
+def _resolve_relative(base_dir: str, raw_path: Any) -> Optional[str]:
     if not raw_path or not isinstance(raw_path, str):
         return None
     if os.path.isabs(raw_path):
@@ -163,43 +177,99 @@ def _resolve_relative(base_dir: str, raw_path: Optional[str]) -> Optional[str]:
     return os.path.join(base_dir, raw_path)
 
 
+def _extract_target_paths(base_dir: str, mapping: Mapping[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    raw_chk = (
+        mapping.get("checkout_path")
+        or mapping.get("checkout")
+        or mapping.get("path")
+        or mapping.get("repo")
+    )
+    raw_cmn = mapping.get("git_common_dir") or mapping.get("common_dir")
+    return _resolve_relative(base_dir, raw_chk), _resolve_relative(base_dir, raw_cmn)
+
+
+def _read_product_target_stub(repo_root: str, target: str) -> Tuple[Optional[str], Optional[str]]:
+    """Read `<product-repo>/targets/<target>/target.yaml` (`I1` target stub) failing closed."""
+    targets_dir = os.path.join(repo_root, "targets")
+    try:
+        tst = os.lstat(targets_dir)
+    except FileNotFoundError:
+        return None, None
+    if stat.S_ISLNK(tst.st_mode) or not stat.S_ISDIR(tst.st_mode):
+        raise UnknownTargetError("invalid product targets directory")
+
+    stub_dir = os.path.join(targets_dir, target)
+    try:
+        dst = os.lstat(stub_dir)
+    except FileNotFoundError:
+        return None, None
+    if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+        raise UnknownTargetError("invalid target stub directory: %s" % target)
+
+    yaml_path = os.path.join(stub_dir, "target.yaml")
+    try:
+        yst = os.lstat(yaml_path)
+    except FileNotFoundError:
+        return None, None
+    if stat.S_ISLNK(yst.st_mode) or not stat.S_ISREG(yst.st_mode):
+        raise UnknownTargetError("invalid target stub manifest: %s" % target)
+
+    try:
+        with open(yaml_path, "rb") as handle:
+            text = handle.read().decode("utf-8")
+        doc, _ = repo_config.load(text, yaml_path)
+    except (OSError, UnicodeDecodeError, repo_config.RepoConfigError):
+        raise UnknownTargetError("invalid target stub manifest: %s" % target) from None
+
+    if not isinstance(doc, dict):
+        raise UnknownTargetError("invalid target stub manifest: %s" % target)
+    declared_name = doc.get("name")
+    if declared_name is not None and str(declared_name) != target:
+        raise UnknownTargetError("target stub name mismatch: %s" % target)
+    return _extract_target_paths(repo_root, doc)
+
+
 def resolve_target(product_repo, target: str, *, conn=None) -> Dict[str, str]:
     """Resolve `<target>` strictly from canonical `state.db` / product manifest / git-common-dir.
 
     Raises `UnknownTargetError` (exit 1) whenever the target is invalid, unregistered, missing,
-    not a git checkout, or fails its registered `git-common-dir` check.
+    not a git checkout, has a corrupt manifest/stub, or fails its `git-common-dir` check.
     """
     if not isinstance(target, str) or not TARGET_RE.match(target) or target in (".", ".."):
         raise UnknownTargetError("unknown holdout target: %r" % (target,))
 
     repo_root = os.path.abspath(os.fspath(product_repo))
-    if not os.path.isdir(repo_root):
-        raise UnknownTargetError("product repository does not exist")
+    try:
+        rst = os.lstat(repo_root)
+    except FileNotFoundError:
+        raise UnknownTargetError("product repository does not exist") from None
+    if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode):
+        raise UnknownTargetError("product repository is not a real directory")
 
-    manifest_checkout: Optional[str] = None
-    manifest_common: Optional[str] = None
     try:
         cfg = repo_config.read(repo_root)
     except repo_config.RepoConfigError:
-        cfg = None
+        raise UnknownTargetError("invalid product repository configuration") from None
 
-    if cfg is not None and cfg.posture == "product" and isinstance(cfg.targets, dict):
+    manifest_checkout: Optional[str] = None
+    manifest_common: Optional[str] = None
+    if cfg.posture == "product" and isinstance(cfg.targets, dict):
         entry = cfg.targets.get(target)
         if isinstance(entry, dict):
-            raw_chk = entry.get("checkout") or entry.get("path") or entry.get("repo")
-            raw_cmn = entry.get("git_common_dir")
-            manifest_checkout = _resolve_relative(repo_root, raw_chk)
-            manifest_common = _resolve_relative(repo_root, raw_cmn)
+            manifest_checkout, manifest_common = _extract_target_paths(repo_root, entry)
 
+    stub_checkout, stub_common = _read_product_target_stub(repo_root, target)
     db_checkout, db_common = _lookup_state_db_target(conn, target)
 
-    expected_common = manifest_common or db_common
-    candidate_checkout = manifest_checkout or db_checkout
+    expected_commons = [c for c in (manifest_common, stub_common, db_common) if c is not None]
+    candidate_checkouts = [c for c in (manifest_checkout, stub_checkout, db_checkout) if c is not None]
 
-    if candidate_checkout is None and expected_common is not None:
-        candidate_checkout = _lookup_checkout_by_common_dir(conn, expected_common)
-        if candidate_checkout is None and os.path.basename(expected_common.rstrip(os.sep)) == ".git":
-            candidate_checkout = os.path.dirname(expected_common.rstrip(os.sep))
+    candidate_checkout = candidate_checkouts[0] if candidate_checkouts else None
+    if candidate_checkout is None and expected_commons:
+        primary_common = expected_commons[0]
+        candidate_checkout = _lookup_checkout_by_common_dir(conn, primary_common)
+        if candidate_checkout is None and os.path.basename(primary_common.rstrip(os.sep)) == ".git":
+            candidate_checkout = os.path.dirname(primary_common.rstrip(os.sep))
 
     if candidate_checkout is None:
         raise UnknownTargetError("unregistered holdout target: %s" % target)
@@ -209,17 +279,17 @@ def resolve_target(product_repo, target: str, *, conn=None) -> Dict[str, str]:
         raise UnknownTargetError("registered target is not a valid git checkout: %s" % target)
     toplevel, actual_common = ident
 
-    if expected_common is not None:
-        if not os.path.isdir(expected_common) or os.path.realpath(expected_common) != actual_common:
+    for exp_common in expected_commons:
+        if not _same_git_dir(exp_common, actual_common):
             raise UnknownTargetError(
                 "target git-common-dir mismatch for registered target: %s" % target
             )
 
-    if db_checkout is not None and manifest_checkout is not None:
-        db_ident = _git_repo_identity(db_checkout)
-        if db_ident is None or db_ident[1] != actual_common:
+    for extra_chk in candidate_checkouts[1:]:
+        extra_ident = _git_repo_identity(extra_chk)
+        if extra_ident is None or not _same_git_dir(extra_ident[1], actual_common):
             raise UnknownTargetError(
-                "state.db registration disagrees with product target: %s" % target
+                "conflicting target registrations for: %s" % target
             )
 
     return {
@@ -395,9 +465,27 @@ def _discover_features(folder: str) -> List[str]:
             continue
         fp = os.path.join(folder, name)
         st = os.lstat(fp)
+        if stat.S_ISLNK(st.st_mode):
+            raise HoldoutError("holdout feature file cannot be a symbolic link")
         if stat.S_ISREG(st.st_mode):
             found.append(fp)
     return found
+
+
+def _verify_real_steps_dir(steps_dir: str, target: str) -> None:
+    try:
+        sst = os.lstat(steps_dir)
+    except FileNotFoundError:
+        raise HoldoutError("holdout steps directory not found for target: %s" % target) from None
+    if stat.S_ISLNK(sst.st_mode) or not stat.S_ISDIR(sst.st_mode):
+        raise HoldoutError("holdout steps path is not a real directory for target: %s" % target)
+    for name in sorted(os.listdir(steps_dir)):
+        if not name.endswith(".py"):
+            continue
+        fp = os.path.join(steps_dir, name)
+        fst = os.lstat(fp)
+        if stat.S_ISLNK(fst.st_mode):
+            raise HoldoutError("holdout steps file cannot be a symbolic link")
 
 
 def run_holdouts(
@@ -412,11 +500,14 @@ def run_holdouts(
 ) -> Dict[str, Any]:
     """Execute blind holdouts for `<target>` and return ONLY counts and failed allowed tags.
 
-    Automatic retries are strictly capped at `MAX_RETRIES` (1). Any optional ciphertext
-    decryption runs inside a mode-0700 supervisor temp directory wiped in `finally`.
+    Automatic retries are strictly capped at `MAX_RETRIES` (1); passing `retries > 1` or
+    `retries < 0` raises `HoldoutUsageError` (`HoldoutError` + `ValueError`). Any optional
+    ciphertext decryption runs inside a mode-0700 supervisor temp directory wiped in `finally`.
     """
     if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
-        raise ValueError("retries must be a non-negative integer")
+        raise HoldoutUsageError("retries must be a non-negative integer")
+    if retries > MAX_RETRIES:
+        raise HoldoutUsageError("retries cannot exceed %d" % MAX_RETRIES)
 
     resolved = resolve_target(product_repo, target, conn=conn)
     target_checkout = resolved["checkout"]
@@ -431,7 +522,7 @@ def run_holdouts(
         raise HoldoutError("holdout suite path is not a real directory for target: %s" % target)
 
     runner_path = _locate_gherkin_run(gherkin_run)
-    max_attempts = 1 + min(retries, MAX_RETRIES)
+    max_attempts = 1 + retries
 
     tmp_dir = tempfile.mkdtemp(prefix="agentik-holdouts-")
     try:
@@ -456,8 +547,7 @@ def run_holdouts(
             raise HoldoutError("no runnable .feature holdouts found for target: %s" % target)
 
         steps_dir = os.path.join(run_dir, "steps")
-        if not os.path.isdir(steps_dir):
-            raise HoldoutError("holdout steps directory not found for target: %s" % target)
+        _verify_real_steps_dir(steps_dir, target)
 
         child_env = dict(os.environ if env is None else env)
         child_env["AGENTIK_CPUS"] = "1"
@@ -483,7 +573,16 @@ def run_holdouts(
                 check=False,
             )
             # Blindness invariant: stdout and stderr are never returned or logged.
-            if proc.returncode == 2 or not os.path.isfile(report_path):
+            try:
+                rst = os.lstat(report_path)
+            except FileNotFoundError:
+                rst = None
+            if (
+                proc.returncode not in (0, 1)
+                or rst is None
+                or stat.S_ISLNK(rst.st_mode)
+                or not stat.S_ISREG(rst.st_mode)
+            ):
                 raise HoldoutError("holdout runner refused or produced no report")
 
             try:

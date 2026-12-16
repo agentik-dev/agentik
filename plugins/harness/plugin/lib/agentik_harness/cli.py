@@ -188,6 +188,24 @@ def _load_agentik_core():
     return distill, holdouts, state_db
 
 
+def _default_state_db_path(repo, explicit_db, env_map):
+    if explicit_db:
+        return os.path.expanduser(explicit_db)
+    if env_map.get("AGENTIK_STATE_DB"):
+        return os.path.expanduser(env_map["AGENTIK_STATE_DB"])
+    repo_db = os.path.join(repo, "state", "state.db")
+    if os.path.isfile(repo_db):
+        return repo_db
+    state_home = env_map.get("XDG_STATE_HOME")
+    if not state_home:
+        home = env_map.get("HOME") or os.path.expanduser("~")
+        state_home = os.path.join(home, ".local", "state")
+    xdg_db = os.path.join(state_home, "agentik", "state.db")
+    if os.path.isfile(xdg_db) or os.path.isdir(os.path.dirname(xdg_db)):
+        return xdg_db
+    return repo_db
+
+
 def cmd_milestone(args, out, err):
     """Handle `agentik milestone distill <M>`."""
     t = term_from_args(args, out=out, err=err)
@@ -195,13 +213,16 @@ def cmd_milestone(args, out, err):
     json_mode = bool(getattr(args, "json", False) or gflags.get("json_mode", False))
     action = getattr(args, "milestone_action", None)
     if action != "distill":
+        if json_mode:
+            t.json({"ok": False, "error": "missing subcommand: distill"})
+            return 2
         return refuse(
             t, "milestone", "missing subcommand: distill", fix="agentik milestone distill --help"
         )
 
     env_map = os.environ if getattr(args, "_env", None) is None else args._env
     repo = args.repo or os.getcwd()
-    db_path = args.db or env_map.get("AGENTIK_STATE_DB") or os.path.join(repo, "state", "state.db")
+    db_path = _default_state_db_path(repo, args.db, env_map)
 
     distill, _holdouts, state_db = _load_agentik_core()
 
@@ -278,6 +299,9 @@ def cmd_holdouts(args, out, err):
     json_mode = bool(getattr(args, "json", False) or gflags.get("json_mode", False))
     action = getattr(args, "holdouts_action", None)
     if action != "run":
+        if json_mode:
+            t.json({"ok": False, "error": "missing subcommand: run"})
+            return 2
         return refuse(
             t, "holdouts", "missing subcommand: run", fix="agentik holdouts run --help"
         )
@@ -285,8 +309,11 @@ def cmd_holdouts(args, out, err):
     env_map = os.environ if getattr(args, "_env", None) is None else args._env
     repo = args.repo or os.getcwd()
     explicit_db = args.db or env_map.get("AGENTIK_STATE_DB")
-    default_db = os.path.join(repo, "state", "state.db")
-    db_path = explicit_db or (default_db if os.path.isfile(default_db) else None)
+    if explicit_db:
+        db_path = os.path.expanduser(explicit_db)
+    else:
+        cand = _default_state_db_path(repo, None, env_map)
+        db_path = cand if os.path.isfile(cand) else None
 
     _distill, holdouts, state_db = _load_agentik_core()
 

@@ -81,11 +81,11 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
         self.assertIn("milestone", harness_cli.HARNESS_ONLY_SUMMARIES)
         self.assertIn("holdouts", harness_cli.HARNESS_ONLY_VERBS)
         self.assertIn("holdouts", harness_cli.HARNESS_ONLY_SUMMARIES)
-        self.assertEqual(VERSION, "0.5.22")
         manifest = json.loads(
             (HARNESS_ROOT / "plugin" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
         )
-        self.assertEqual(manifest["version"], "0.5.22")
+        self.assertEqual(manifest["version"], VERSION)
+        self.assertGreaterEqual(tuple(int(p) for p in VERSION.split(".")[:3]), (0, 5, 23))
 
     def test_r3_help_pages_zero_side_effects(self):
         for argv in (
@@ -97,6 +97,13 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
             rc, out, err = self._run(argv)
             self.assertEqual(rc, 0, f"{argv} failed: {err}")
             self.assertTrue(out.strip())
+        for argv in (
+            ["milestone", "--json"],
+            ["holdouts", "--json"],
+        ):
+            rc_m, out_m, _err_m = self._run(argv)
+            self.assertEqual(rc_m, 2)
+            self.assertFalse(json.loads(out_m)["ok"])
         self.assertFalse(self.db_path.exists())
 
     def test_r3_milestone_distill_cli_writes_artifacts(self):
@@ -295,8 +302,8 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
         self.assertNotIn("SECRET_DIFF_PAYLOAD_999", combined)
         self.assertNotIn("secret-tag", combined)
 
-        # Human output on failure also leaks nothing and caps --retries 5 at 1 retry (2 attempts)
-        rc3, out3, err3 = self._run(
+        # Human output on failure leaks nothing; --retries 1 runs 2 attempts; --retries > 1 is refused
+        rc_bad_retry, out_bad_retry, _err_bad_retry = self._run(
             [
                 "holdouts",
                 "run",
@@ -307,6 +314,25 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
                 str(self.db_path),
                 "--retries",
                 "5",
+                "--gherkin-run",
+                GHERKIN_RUN,
+                "--json",
+            ]
+        )
+        self.assertEqual(rc_bad_retry, 2)
+        self.assertFalse(json.loads(out_bad_retry)["ok"])
+
+        rc3, out3, err3 = self._run(
+            [
+                "holdouts",
+                "run",
+                "app",
+                "--repo",
+                str(self.repo),
+                "--db",
+                str(self.db_path),
+                "--retries",
+                "1",
                 "--gherkin-run",
                 GHERKIN_RUN,
             ]
