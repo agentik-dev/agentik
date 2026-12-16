@@ -106,6 +106,88 @@ class FakeLS(object):
         return [p for m, p in self.calls if m == method]
 
 
+UNATTENDED_PIN = {
+    ("charter", False): (
+        "Resume the unattended Agentik sitting from its charter without compacting prior context.\n"
+        "1. Read the sitting charter at `/x/charter.md` (`Done-ness`, `Handover`, `Waits on the owner`, `Next act`).\n"
+        "2. Check `agentik harness band` and `DECISIONS.md` / `AGENTS.md`, then execute `Next act`.\n"
+        "Predecessor conversation: `pred-1234abcd` (handed over; do not resume it)."
+    ),
+    ("charter", True): (
+        "Resume the unattended Agentik sitting from its charter without compacting prior context.\n"
+        "1. Read the sitting charter at `/x/charter.md` (`Done-ness`, `Handover`, `Waits on the owner`, `Next act`).\n"
+        "2. Read the structured handover state at `/x/state.json`.\n"
+        "3. Check `agentik harness band` and `DECISIONS.md` / `AGENTS.md`, then execute `Next act`.\n"
+        "Predecessor conversation: `pred-1234abcd` (handed over; do not resume it)."
+    ),
+    ("handover", False): (
+        "Resume the unattended Agentik work from the predecessor handover without compacting prior context.\n"
+        "1. Read the handover at `/x/handover.md` (`Goal`, `Completed`, `Working tree and branches`, `Next act`).\n"
+        "2. Check `agentik harness band` and `DECISIONS.md` / `AGENTS.md`, then execute `Next act`.\n"
+        "Predecessor conversation: `pred-1234abcd` (handed over; do not resume it)."
+    ),
+    ("handover", True): (
+        "Resume the unattended Agentik work from the predecessor handover without compacting prior context.\n"
+        "1. Read the handover at `/x/handover.md` (`Goal`, `Completed`, `Working tree and branches`, `Next act`).\n"
+        "2. Read the structured handover state at `/x/state.json`.\n"
+        "3. Check `agentik harness band` and `DECISIONS.md` / `AGENTS.md`, then execute `Next act`.\n"
+        "Predecessor conversation: `pred-1234abcd` (handed over; do not resume it)."
+    ),
+}
+
+REMOVED_PARK_PHRASES = (
+    "stop immediately",
+    "waiting for the owner's instruction",
+    "zero file edits",
+    "zero helpers",
+)
+
+
+class HandoverPromptTest(HarnessBase):
+    """j3 R1 and R2: the interactive successor executes `Next act`; unattended is unchanged."""
+
+    def test_interactive_prompt_executes_next_act_and_pauses_only_on_an_owner_decision(self):
+        for state in (None, "/x/state.json"):
+            with self.subTest(state=state):
+                prompt = cc.build_handover_prompt(
+                    "interactive", handover_path="/x/handover.md", state_path=state,
+                    predecessor_cid="pred-1234abcd")
+                self.assertIn("`/x/handover.md`", prompt)
+                if state:
+                    self.assertIn("`/x/state.json`", prompt)
+                for want in ("`agentik harness band`", "`Next act`", "3-line readiness summary",
+                             "`Loaded from pred-123`", "without waiting", "`Waits on the owner`",
+                             "owner's decision"):
+                    self.assertIn(want, prompt)
+                folded = prompt.casefold()
+                for gone in REMOVED_PARK_PHRASES:
+                    self.assertNotIn(gone.casefold(), folded)
+                # R2: no loop and no further rotation started by the successor itself
+                for gone in ("loop", "respawn", "rotat"):
+                    self.assertNotIn(gone, folded)
+                self.assertNotIn("\n", prompt)
+                self.assertNotIn("Predecessor conversation", prompt)
+
+    def test_unattended_prompt_is_pinned_byte_for_byte(self):
+        for (kind, with_state), want in sorted(UNATTENDED_PIN.items()):
+            with self.subTest(kind=kind, state=with_state):
+                kw = {"charter_path": "/x/charter.md"} if kind == "charter" else {
+                    "handover_path": "/x/handover.md"}
+                if with_state:
+                    kw["state_path"] = "/x/state.json"
+                got = cc.build_handover_prompt("unattended", predecessor_cid="pred-1234abcd", **kw)
+                self.assertEqual(got, want)
+
+    def test_respawn_mode_help_names_the_executing_successor(self):
+        from agentik_harness import cli
+        parser = cli.build_parser()
+        sub = [a for a in parser._actions if a.choices and "respawn" in (a.choices or {})][0]
+        mode = [a for a in sub.choices["respawn"]._actions if a.dest == "mode"][0]
+        self.assertNotIn("orient-and-park", mode.help)
+        self.assertIn("interactive: successor prints a readiness summary, then runs Next act", mode.help)
+        self.assertIn("unattended: successor runs Next act", mode.help)
+
+
 class RespawnHandoverTest(HarnessBase):
 
     def setUp(self):
