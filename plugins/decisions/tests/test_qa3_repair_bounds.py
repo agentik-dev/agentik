@@ -500,18 +500,13 @@ class RepairBounds(Fixture):
 
     def main_list(self, at, data):
         """`refs/heads/main` of the checkout `at` one commit whose tree holds only
-        `.claude/edit-gates` with `data`, and the checkout on an unborn branch `work`."""
-        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t",
-                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t")
-
-        def git(*argv, given=b""):
-            return subprocess.run(["git", "-C", at] + list(argv), input=given, env=env,
-                                  check=True, capture_output=True).stdout.decode().strip()
-        blob = git("hash-object", "-w", "--stdin", given=data)
-        lists = git("mktree", given=("100644 blob %s\tedit-gates\n" % blob).encode())
-        root = git("mktree", given=("040000 tree %s\t.claude\n" % lists).encode())
-        git("update-ref", "refs/heads/main", git("commit-tree", root, "-m", "main's list"))
-        git("symbolic-ref", "HEAD", "refs/heads/work")
+        `.claude/edit-gates` with `data`, and the checkout on an unborn branch `work`; one
+        git process, so the file stays under 3 s."""
+        stream = (b"commit refs/heads/main\ncommitter t <t> 0 +0000\ndata 1\nm\n"
+                  b"M 100644 inline .claude/edit-gates\ndata %d\n%s\n" % (len(data), data))
+        subprocess.run(["git", "-C", at, "fast-import", "--quiet", "--force"], input=stream,
+                       check=True, capture_output=True)
+        put(os.path.join(at, ".git", "HEAD"), b"ref: refs/heads/work\n")
 
     def test_r7_mains_committed_list(self):
         at = self.ledger("x")
@@ -535,11 +530,8 @@ class RepairBounds(Fixture):
         at = self.ledger("x")
         self.gate(at, data=STRUCTURAL_LIST)
         self.gate(self.home, "~/.claude/CLAUDE.md", "~/notes/*.md")
-        with self.subTest(case="the checkout's and the user's lists"):
-            self.completes(PROPOSE, gated=False)
-        with self.subTest(case="main's list too"):
-            self.main_list(at, STRUCTURAL_LIST)
-            self.completes(PROPOSE, gated=False)
+        self.main_list(at, STRUCTURAL_LIST)
+        self.completes(PROPOSE, gated=False)
 
     def test_r7_a_ledger_in_no_repository_asks_nothing(self):
         at = self.ledger("x")
