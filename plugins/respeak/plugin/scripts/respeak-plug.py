@@ -39,7 +39,7 @@ TOOL = "respeak"
 # respeak-config.sh's own sentence when no python3 has PyYAML.
 NEED_MESSAGE = ("respeak-config: no python3 with PyYAML found (tried python3, /usr/bin/python3, "
                 "brew pythons); set RESPEAK_PYTHON=/path/to/python3 or install PyYAML")
-MARKET_REMEDY = "claude plugin marketplace add agentik-dev/agentik-commons"
+MARKET_REMEDY = "claude plugin marketplace add agentik-dev/agentik"
 PLUGIN_REMEDY = "claude plugin install respeak@agentik"
 # The suite's id for this plugin. The id from before agentik-r1 carries the line's `; old id`
 # note, read first; any other id on the doctor's `plugin` line is a fork's install, kept out of

@@ -16,9 +16,9 @@ before anything at its target is listed. It is block YAML alone:
             block levels, an integer of more than 4,000 digits, a float that is not finite
 
 The known top-level keys are `schema`, `role`, `edit_gates`, `structural`, `targets` (under
-`role: product` alone) and the tool sections `session`, `respeak`, `relay`, `gate` and
-`tiers`, whose inner keys are their tools' and are not judged here. Standard library only;
-the reader writes nothing and reads no environment variable.
+`role: product` alone), `content` (under `role: content` alone) and the tool sections `session`,
+`respeak`, `relay`, `gate` and `tiers`, whose inner keys are their tools' and are not judged
+here. Standard library only; the reader writes nothing and reads no environment variable.
 """
 
 from __future__ import annotations
@@ -35,6 +35,10 @@ SCHEMA = "agentik.repo/1"
 ROLES = ("product", "managed", "content")
 SECTIONS = ("session", "respeak", "relay", "gate", "tiers")
 KNOWN = ("schema", "role", "edit_gates", "structural") + SECTIONS
+CONTENT_KEYS = ("protect_design", "allow_write", "check_timeout_sec")
+CONTENT_TIMEOUT_MIN = 5
+CONTENT_TIMEOUT_MAX = 600
+CONTENT_TIMEOUT_DEFAULT = 120
 PARTS = (".claude", "agentik", "config.yaml")
 MAX_DEPTH = 64          # block levels, the top mapping counted as 1: the reader recurses per level
 MAX_DIGITS = 4000       # an integer's digits: under 3.11's default int conversion limit of 4,300
@@ -339,12 +343,23 @@ def load(text: str, path: str) -> Tuple[Dict[str, Any], Dict[KeyPath, int]]:
 
 # --- R3: the key set ----------------------------------------------------------------------
 
+def _valid_content_glob(pattern: str) -> bool:
+    s = pattern.strip()
+    while s.startswith("./"):
+        s = s[2:]
+    if not s or s.startswith("/") or s.startswith("~"):
+        return False
+    parts = [p for p in s.rstrip("/").split("/") if p]
+    return bool(parts) and "." not in parts and ".." not in parts
+
+
 def check(doc: Dict[str, Any], where: Dict[KeyPath, int], path: str) -> None:
     """Refuse an unknown key or a known key's bad value, in the file's order."""
     def fail(at: KeyPath, reason: str):
         raise RepoConfigError(path, where.get(at), reason)
 
     product = doc.get("role") == "product"
+    content_role = doc.get("role") == "content"
     for key, v in doc.items():
         at = (key,)
         if key == "mode":
@@ -357,6 +372,29 @@ def check(doc: Dict[str, Any], where: Dict[KeyPath, int], path: str) -> None:
             for name, t in (v or {}).items():
                 if not isinstance(t, dict):
                     fail(at + (name,), f"the target {name!r} must be a block mapping")
+        elif key == "content":
+            if not content_role:
+                fail(at, "an unknown key 'content': it belongs to a `role: content` manifest")
+            if v is not None and not isinstance(v, dict):
+                fail(at, "`content` must be a block mapping")
+            for ckey, cv in (v or {}).items():
+                cat = at + (ckey,)
+                if ckey not in CONTENT_KEYS:
+                    fail(cat, f"an unknown key {ckey!r} under `content`")
+                if ckey in ("protect_design", "allow_write"):
+                    if cv is not None and not isinstance(cv, list):
+                        fail(cat, f"`content.{ckey}` must be a block list of glob strings")
+                    for i, item in enumerate(cv or ()):
+                        if not isinstance(item, str) or not _valid_content_glob(item):
+                            fail(cat + (i,),
+                                 f"`content.{ckey}` must be a block list of valid repo-relative glob strings")
+                elif ckey == "check_timeout_sec":
+                    if isinstance(cv, bool) or not isinstance(cv, int):
+                        fail(cat, "`content.check_timeout_sec` must be an integer between "
+                             f"{CONTENT_TIMEOUT_MIN} and {CONTENT_TIMEOUT_MAX}")
+                    if not (CONTENT_TIMEOUT_MIN <= cv <= CONTENT_TIMEOUT_MAX):
+                        fail(cat, f"`content.check_timeout_sec` must be between "
+                             f"{CONTENT_TIMEOUT_MIN} and {CONTENT_TIMEOUT_MAX}")
         elif key not in KNOWN:
             fail(at, f"an unknown key {key!r}")
         elif key == "schema":
@@ -394,8 +432,13 @@ class RepoConfig:
     edit_gates: Optional[str]         # the list file's path from the top
     structural: Tuple[str, ...]
     targets: Optional[Dict[str, Dict[str, Any]]]     # under role: product alone
-    sections: Dict[str, Dict[str, Any]]              # session, respeak, relay, gate, tiers
+    sections: Dict[str, Dict[str, Any]]              # session, respeak, relay, gate, tiers, content
     ceilings_source: str              # config where session: sets ceilings, else profile
+
+    @property
+    def content(self) -> Optional[Dict[str, Any]]:
+        """The normalized `content` block under `role: content`, else None."""
+        return self.sections.get("content")
 
 
 def read(top: str) -> RepoConfig:
@@ -417,6 +460,16 @@ def read(top: str) -> RepoConfig:
         check(doc, where, path)
     role = doc.get("role")
     sections = {k: doc[k] for k in SECTIONS if doc.get(k) is not None}
+    if role == "content":
+        raw_content = doc.get("content") or {}
+        timeout_val = raw_content.get("check_timeout_sec")
+        sections["content"] = {
+            "protect_design": list(raw_content.get("protect_design") or ()),
+            "allow_write": list(raw_content.get("allow_write") or ()),
+            "check_timeout_sec": (
+                CONTENT_TIMEOUT_DEFAULT if timeout_val is None else timeout_val
+            ),
+        }
     session = sections.get("session", {})
     ceilings = any(session.get(k) is not None for k in ("ceilings", "ceilings_1m"))
     targets = (doc["targets"] or {}) if "targets" in doc else None

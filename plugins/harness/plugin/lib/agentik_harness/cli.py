@@ -13,7 +13,7 @@ from agentik_term import term
 
 from . import VERSION
 from .band import cmd_band
-from .conversations_client import cmd_respawn, cmd_spawn
+from .conversations_client import cmd_handover, cmd_respawn, cmd_spawn
 from .decisions_bridge import cmd_ask, cmd_render
 from .exec_run import cmd_exec
 from .hooks import cmd_hook
@@ -45,6 +45,7 @@ HARNESS_ONLY_SUMMARIES = {
     "ask": "emit open owner questions as Antigravity ask_question or Claude JSON",
     "spawn": "start a new Antigravity conversation via ConversationService",
     "respawn": "start a successor conversation from a sitting charter or an out-of-tree handover",
+    "handover": "clear an abandoned conversation handover pointer",
     "statusline": "render the unified single-line Agentik TUI status bar for Antigravity, Claude Code, and Auggie",
     "hook": "handle Antigravity and Auggie lifecycle hooks",
     "run-bounded": "run a noisy command, spill full output under XDG state, print at most 4 KB",
@@ -56,6 +57,12 @@ HARNESS_ONLY_SUMMARIES = {
     "message": "runs agentik session line, arguments passed through",
     "check-queue": "runs agentik session gate, arguments passed through",
     "batch-merge": "runs agentik session gate train, arguments passed through",
+    "work": "import, list, inspect, and close SQLite-backed work items",
+    "findings": "list and update severity levels on SQLite-backed findings",
+    "state": "export deterministic SQLite operational state snapshots",
+    "repo": "list and verify repository postures, instruction files, and leases",
+    "target": "register and verify external target stubs with zero target footprint",
+    "search": "search repo-scoped SQLite FTS5 records and optional Markdown",
 }
 
 # design/48 section 1.1 (row mh1b R2): a standard-term verb that hands every word after it,
@@ -376,6 +383,23 @@ def cmd_holdouts(args, out, err):
     return rc
 
 
+def _core_verb(mod_name, fn_name):
+    def _runner(args, out, err):
+        import importlib
+        mod = importlib.import_module("agentik_core." + mod_name)
+        return getattr(mod, fn_name)(args, out, err)
+    return _runner
+
+
+_I1_REFUSAL_SCHEMAS = {
+    "work": "agentik.rows/1",
+    "findings": "agentik.decisions.backlog/1",
+    "state": "agentik.snapshot/1",
+    "repo": "agentik.repo/1",
+    "target": "agentik.target/1",
+    "search": "agentik.search/1",
+}
+
 HARNESS_ONLY_VERBS = {
     "sync": cmd_sync,
     "band": cmd_band,
@@ -385,6 +409,7 @@ HARNESS_ONLY_VERBS = {
     "ask": cmd_ask,
     "spawn": cmd_spawn,
     "respawn": cmd_respawn,
+    "handover": cmd_handover,
     "statusline": cmd_statusline,
     "hook": cmd_hook,
     "run-bounded": cmd_run_bounded,
@@ -393,6 +418,12 @@ HARNESS_ONLY_VERBS = {
     "exec": cmd_exec,
     "milestone": cmd_milestone,
     "holdouts": cmd_holdouts,
+    "work": _core_verb("work_cli", "cmd_work"),
+    "findings": _core_verb("work_cli", "cmd_findings"),
+    "state": _core_verb("work_cli", "cmd_state"),
+    "repo": _core_verb("repo_cli", "cmd_repo"),
+    "target": _core_verb("repo_cli", "cmd_target"),
+    "search": _core_verb("search_cli", "cmd_search"),
 }
 for _alias in EXEC_ALIASES:
     HARNESS_ONLY_VERBS[_alias] = _alias_exec(_alias)
@@ -404,6 +435,27 @@ for _v in SUITE_VERB_SUMMARIES:
         VERBS[_v] = _suite_verb(_v)
 
 
+class _DriverFlagAction(argparse.Action):
+    """Store both `driver` and `host` attributes so `--driver` and deprecated `--host` alias cleanly."""
+
+    def __call__(self, _parser, namespace, values, _option_string=None):
+        setattr(namespace, "driver", values)
+        setattr(namespace, "host", values)
+
+
+def _add_driver_flag(subparser, choices, default, help_text=None):
+    subparser.add_argument(
+        "--driver",
+        "--host",
+        dest="host",
+        action=_DriverFlagAction,
+        choices=choices,
+        default=default,
+        help=help_text,
+    )
+    subparser.set_defaults(driver=default, host=default)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="agentik harness",
@@ -413,7 +465,7 @@ def build_parser():
     subs = parser.add_subparsers(dest="verb", metavar="<verb>")
 
     p_sync = subs.add_parser("sync", help=HARNESS_ONLY_SUMMARIES["sync"])
-    p_sync.add_argument("--host", choices=("agy", "claude", "auggie", "all"), default="all")
+    _add_driver_flag(p_sync, choices=("agy", "claude", "auggie", "all"), default="all")
     p_sync.add_argument("--plugin-dir", default=None, help="override Antigravity plugin destination")
     p_sync.add_argument("--dry-run", action="store_true")
     p_sync.add_argument("--check", action="store_true",
@@ -427,7 +479,7 @@ def build_parser():
         p_band = subs.add_parser(band_verb, help=HARNESS_ONLY_SUMMARIES[band_verb])
         p_band.add_argument("--repo", default=None)
         p_band.add_argument("--model", default=None)
-        p_band.add_argument("--host", choices=("auto", "agy", "claude", "auggie"), default=None)
+        _add_driver_flag(p_band, choices=("auto", "agy", "claude", "auggie"), default=None)
         p_band.add_argument("--refresh", action="store_true")
         p_band.add_argument("--json", action="store_true")
 
@@ -499,12 +551,21 @@ def build_parser():
     p_respawn.add_argument("--dry-run", action="store_true")
     p_respawn.add_argument("--json", action="store_true")
 
+    p_ho = subs.add_parser(
+        "handover",
+        help=HARNESS_ONLY_SUMMARIES["handover"],
+        description="Explicit Draft 155 cleanup verb for an abandoned conversation handover pointer.",
+    )
+    p_ho.add_argument("action", choices=("clear",), help="handover pointer action")
+    p_ho.add_argument("conversation_id", metavar="CID", help="conversation id whose pointer to clear")
+    p_ho.add_argument("--json", action="store_true")
+
     p_sline = subs.add_parser("statusline", help=HARNESS_ONLY_SUMMARIES["statusline"])
-    p_sline.add_argument("--host", choices=("auto", "agy", "claude", "auggie"), default="auto")
+    _add_driver_flag(p_sline, choices=("auto", "agy", "claude", "auggie"), default="auto")
     p_sline.add_argument("--no-color", action="store_true")
 
     p_hook = subs.add_parser("hook", help=HARNESS_ONLY_SUMMARIES["hook"])
-    p_hook.add_argument("--host", choices=("auto", "agy", "auggie"), default="auto")
+    _add_driver_flag(p_hook, choices=("auto", "agy", "auggie"), default="auto")
     p_hook.add_argument(
         "event",
         choices=(
@@ -549,9 +610,11 @@ def build_parser():
             "delegates to `agentik-session run` or `claude`; on Auggie, runs `auggie`."
         ),
     )
-    p_sess.add_argument(
-        "--host", choices=("auto", "agy", "claude", "auggie"), default=None,
-        help="target host (default: $AGENTIK_HOST, then defaults.host in config, else auto)",
+    _add_driver_flag(
+        p_sess,
+        choices=("auto", "agy", "claude", "auggie"),
+        default=None,
+        help_text="target driver (default: $AGENTIK_DRIVER, $AGENTIK_HOST, defaults.host in config, else auto)",
     )
     p_sess.add_argument(
         "--profile", default=None, metavar="NAME",
@@ -598,9 +661,11 @@ def build_parser():
             "stamping `<state_root>/runs/<run_id>.json` for `agentik observer`."
         ),
     )
-    p_exec.add_argument(
-        "--host", choices=("auto", "claude", "agy", "auggie"), default=None,
-        help="target host for subscription lane (default: $AGENTIK_HOST > defaults.host > auto)",
+    _add_driver_flag(
+        p_exec,
+        choices=("auto", "claude", "agy", "auggie"),
+        default=None,
+        help_text="target driver for subscription lane (default: $AGENTIK_DRIVER > $AGENTIK_HOST > defaults.host > auto)",
     )
     p_exec.add_argument(
         "--lane", choices=("subscription", "api", "local"), default=None,
@@ -668,6 +733,102 @@ def build_parser():
         p_alias = subs.add_parser(alias, help=HARNESS_ONLY_SUMMARIES[alias], add_help=False)
         p_alias.add_argument("words", nargs=argparse.REMAINDER, metavar="ARGS")
 
+    p_work = subs.add_parser("work", help=HARNESS_ONLY_SUMMARIES["work"])
+    p_work.add_argument("--json", action="store_true", default=False)
+    wsubs = p_work.add_subparsers(dest="work_cmd", metavar="<subcommand>")
+    p_wimp = wsubs.add_parser("import-rows", help="import clean historical rows and findings into state.db")
+    p_wimp.add_argument("root", nargs="?", default=None)
+    p_wimp.add_argument("--db", default=None)
+    p_wimp.add_argument("--records-repo", default=None)
+    p_wimp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    for wsub in ("list", "status"):
+        p_wls = wsubs.add_parser(wsub, help="show SQLite work items joined with live worktrees and gate_jobs")
+        p_wls.add_argument("--all", action="store_true", default=False)
+        p_wls.add_argument("--status", default=None)
+        p_wls.add_argument("--repo", default=None)
+        p_wls.add_argument("--repo-dir", action="append", dest="repo_dirs", default=None)
+        p_wls.add_argument("--db", default=None)
+        p_wls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_wshow = wsubs.add_parser("show", help="inspect one work item by key")
+    p_wshow.add_argument("key")
+    p_wshow.add_argument("--repo", default=None)
+    p_wshow.add_argument("--repo-dir", action="append", dest="repo_dirs", default=None)
+    p_wshow.add_argument("--db", default=None)
+    p_wshow.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_wclose = wsubs.add_parser("close", help="close a work item and record UTC closed_at")
+    p_wclose.add_argument("key")
+    p_wclose.add_argument("--status", default="closed")
+    p_wclose.add_argument("--repo", default=None)
+    p_wclose.add_argument("--db", default=None)
+    p_wclose.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_find = subs.add_parser("findings", help=HARNESS_ONLY_SUMMARIES["findings"])
+    p_find.add_argument("--json", action="store_true", default=False)
+    fsubs = p_find.add_subparsers(dest="findings_cmd", metavar="<subcommand>")
+    p_fls = fsubs.add_parser("list", help="list findings in backlog-compatible JSON or screen format")
+    p_fls.add_argument("--repo", default=None)
+    p_fls.add_argument("--level", default=None)
+    p_fls.add_argument("--status", default=None)
+    p_fls.add_argument("--all", action="store_true", default=False)
+    p_fls.add_argument("--db", default=None)
+    p_fls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_flvl = fsubs.add_parser("level", help="update finding severity level (S1..S4) with guardrails")
+    p_flvl.add_argument("finding_id")
+    p_flvl.add_argument("level")
+    p_flvl.add_argument("--reason", required=True)
+    p_flvl.add_argument("--reproducer", default=None)
+    p_flvl.add_argument("--planned", type=int, default=None)
+    p_flvl.add_argument("--repo", default=None)
+    p_flvl.add_argument("--db", default=None)
+    p_flvl.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_state = subs.add_parser("state", help=HARNESS_ONLY_SUMMARIES["state"])
+    p_state.add_argument("--json", action="store_true", default=False)
+    ssubs = p_state.add_subparsers(dest="state_cmd", metavar="<subcommand>")
+    p_sexp = ssubs.add_parser("export", help="export deterministic state/snapshot-open.json")
+    p_sexp.add_argument("product_repo", nargs="?", default=None)
+    p_sexp.add_argument("--db", default=None)
+    p_sexp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_repo = subs.add_parser("repo", help=HARNESS_ONLY_SUMMARIES["repo"])
+    p_repo.add_argument("--json", action="store_true", default=False)
+    rsubs = p_repo.add_subparsers(dest="repo_cmd", metavar="<subcommand>")
+    p_rls = rsubs.add_parser("list", help="list deduplicated repositories with posture and lease status")
+    p_rls.add_argument("paths", nargs="*")
+    p_rls.add_argument("--product-repo", action="append", dest="product_repos", default=None)
+    p_rls.add_argument("--db", default=None)
+    p_rls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_rst = rsubs.add_parser("status", help="check posture, Draft 155 instruction files, leases, and cleanliness")
+    p_rst.add_argument("path", nargs="?", default=None)
+    p_rst.add_argument("--product-repo", action="append", dest="product_repos", default=None)
+    p_rst.add_argument("--db", default=None)
+    p_rst.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_tgt = subs.add_parser("target", help=HARNESS_ONLY_SUMMARIES["target"])
+    p_tgt.add_argument("--json", action="store_true", default=False)
+    tsubs = p_tgt.add_subparsers(dest="target_cmd", metavar="<subcommand>")
+    p_tadd = tsubs.add_parser("add", help="register an external target stub under <product-repo>/targets/<name>/")
+    p_tadd.add_argument("name")
+    p_tadd.add_argument("checkout_path")
+    p_tadd.add_argument("--product-repo", default=None)
+    p_tadd.add_argument("--branch-policy", default="pr")
+    p_tadd.add_argument("--worktree", default="required")
+    p_tadd.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_tst = tsubs.add_parser("status", help="verify external target stubs and checkouts")
+    p_tst.add_argument("name", nargs="?", default=None)
+    p_tst.add_argument("--product-repo", default=None)
+    p_tst.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_srch = subs.add_parser("search", help=HARNESS_ONLY_SUMMARIES["search"])
+    p_srch.add_argument("query", nargs="*")
+    p_srch.add_argument("--repo", default=None)
+    p_srch.add_argument("--records-repo", default=None)
+    p_srch.add_argument("--db", default=None)
+    p_srch.add_argument("--markdown", action="store_true", default=False)
+    p_srch.add_argument("--reindex", action="store_true", default=False)
+    p_srch.add_argument("--limit", type=int, default=20)
+    p_srch.add_argument("--json", action="store_true", default=False)
+
     p_desc = subs.add_parser("describe", help=SUITE_VERB_SUMMARIES["describe"])
     p_desc.add_argument("words", nargs="*")
     p_desc.add_argument("--json", action="store_true")
@@ -692,7 +853,7 @@ def _insert_passthrough_separator(argv):
     """
     sess_own = (
         {"--auto-rotate", "--headless", "--exec", "--harness-help", "--park", "-h", "--help"},
-        {"--host", "--quiet-seconds", "--max-rotations", "--agy", "--profile", "-m", "--model", "-i", "--prompt"},
+        {"--driver", "--host", "--quiet-seconds", "--max-rotations", "--agy", "--profile", "-m", "--model", "-i", "--prompt"},
     )
     own = {
         "session": sess_own,
@@ -806,7 +967,15 @@ def main(argv=None, out=None, err=None, env=None):
             if exc.code:
                 msg = cap_err.getvalue().strip() or "invalid usage"
                 last_ln = msg.splitlines()[-1] if msg else "invalid usage"
-                return refuse(t, first, last_ln, fix="agentik harness %s --help" % first)
+                fix_cmd = "agentik harness %s --help" % first
+                if gflags.get("json_mode") and first in _I1_REFUSAL_SCHEMAS:
+                    t.json({
+                        "schema": _I1_REFUSAL_SCHEMAS[first],
+                        "ok": False,
+                        "error": {"code": "usage", "message": last_ln, "remedy": fix_cmd},
+                    })
+                    return 2
+                return refuse(t, first, last_ln, fix=fix_cmd)
             htext = cap_out.getvalue()
             if htext:
                 if "--version" in rest:
