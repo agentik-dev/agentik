@@ -507,7 +507,8 @@ class Render(Fixture):
 
         def replace(src, dst):
             calls.append(dst)
-            if len(calls) == 2:
+            # qa3 R1: call 1 is .new.journal, call 2 DECISIONS.md, call 3 PREFERENCES.md
+            if len(calls) == 3:
                 raise OSError(28, "No space left on device")
             return real(src, dst)
         with mock.patch("os.replace", side_effect=replace):
