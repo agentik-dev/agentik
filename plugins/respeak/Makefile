@@ -100,7 +100,7 @@ install:
 	known="$$(printf '%s' "$$mkts" | $(PYTHON) -c 'import json,sys; print(any(m.get("name")=="agentik" for m in json.load(sys.stdin)))')" || exit 2; \
 	if [ "$$known" != True ]; then \
 	  echo "install: the agentik marketplace is not known to claude; add it, then run make install again:"; \
-	  echo "  claude plugin marketplace add agentik-dev/agentik-commons"; \
+	  echo "  claude plugin marketplace add agentik-dev/agentik"; \
 	  exit 2; \
 	fi; \
 	listed="$$($(CLAUDE) plugin list --json | $(PYTHON) -c 'import json,sys; print(any(p.get("id")=="respeak@agentik" for p in json.load(sys.stdin)))')" || exit 2; \
