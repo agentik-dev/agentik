@@ -67,6 +67,20 @@ class TestHeartbeat(Base):
         other.write_text(json.dumps({"schema": "something/1"}))
         self.assertIsNone(spools.read_heartbeat(str(other)))
 
+    def test_r14_a_deep_file_is_no_heartbeat(self):
+        """A file nested 30,000 deep, under MAX_BYTES, gives None on every 3.x, never a raise."""
+        spool = spools.make_spool(str(self.tmp))
+        p = os.path.join(spool, "hb.json")
+        depth = 30000
+        with open(p, "w") as f:
+            f.write("[" * depth + "]" * depth)
+        self.assertLessEqual(os.path.getsize(p), spools.MAX_BYTES)
+        self.assertIsNone(spools.read_heartbeat(p))
+        with open(p, "w") as f:
+            f.write('{"schema":"agentik.heartbeat/1","x":' + "[" * depth + "]" * depth + "}")
+        self.assertLessEqual(os.path.getsize(p), spools.MAX_BYTES)
+        self.assertIsNone(spools.read_heartbeat(p))
+
     def test_r11_a_fifo_is_no_heartbeat_and_never_blocks(self):
         spool = spools.make_spool(str(self.tmp))
         p = os.path.join(spool, "hb.json")
