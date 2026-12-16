@@ -18,11 +18,12 @@ from tests.test_s5a_convert_skill import bullets, commands, frontmatter, problem
 from tests.test_s5b_author_skill import run_form, spans
 from tests.test_s5c_merge_choices import rows
 from tests.test_s5c_merge_page import EXAMPLE, Example, edits
+from tests.test_sp1_skill_tools import TOOLS as SKILL_TOOLS
 
 SKILL = os.path.join(ROOT, "plugin", "skills", "merge", "SKILL.md")
 PAGE = os.path.join(ROOT, "docs", "spec-merge.md")
-TOOLS = ["Bash(agentik spec *)", "Bash(agentik-spec *)", "Read", "Edit", "Grep", "Glob",
-         "AskUserQuestion", "Skill"]
+# row sp1 R4: the verbs the skill runs, never a writing verb it forbids
+TOOLS = SKILL_TOOLS["merge"]
 NEVER = ("Never answer a proposal for the person: each answer is the person's own choice and "
          "words.",
          "Never leave a proposal out of the batch: every open proposal is put, each once.",

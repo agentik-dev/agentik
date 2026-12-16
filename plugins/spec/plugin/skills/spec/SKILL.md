@@ -1,7 +1,7 @@
 ---
 name: spec
 description: Find the behaviour statements in force for an area, read their history and proof, and cite one in a test; use when building or reviewing code under SPEC.md.
-allowed-tools: Bash(agentik spec *), Bash(agentik-spec *), Read, Grep, Glob
+allowed-tools: Bash(agentik spec statements *), Bash(agentik-spec statements *), Bash(agentik spec log *), Bash(agentik-spec log *), Bash(agentik spec render --check), Bash(agentik-spec render --check), Bash(agentik spec trace *), Bash(agentik-spec trace *), Bash(agentik spec status bakery), Bash(agentik-spec status bakery), Read, Grep, Glob
 ---
 
 # Read and cite the spec statements

@@ -9,12 +9,12 @@ import os
 import shlex
 
 from tests.test_s2_intake import ROOT, Checkout
-from tests.test_s4b_page import QUEUE, example, page
+from tests.test_s4b_page import QUEUE, example, page, with_log
 
 DOCS = os.path.join(ROOT, "docs")
 OLD_ANSWER = "- P3: taken as R12.3\n"
-NEW_ANSWERS = ("- P1: answered: The count includes the worktree in progress.\n"
-               "- P2: declined: The report keeps to the worktrees it removed.\n")
+NEW_ANSWERS = ("- P4: answered: The count includes the worktree in progress.\n"
+               "- P5: declined: The report keeps to the worktrees it removed.\n")
 
 
 def doc(name):
@@ -47,6 +47,7 @@ class TheClosesExample(Checkout):
         with open(QUEUE, "rb") as fh:
             first = fh.read().decode("utf-8")
         self.write(self.live, first)
+        with_log(self)
         p = self.run_tool("intake", "requirements/queue.md")
         self.assertEqual(p.returncode, 0, p.stderr)
         for argv, _printed in example():

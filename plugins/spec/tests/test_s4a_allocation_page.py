@@ -10,6 +10,7 @@ import os
 import shlex
 
 from tests.test_s2_intake import ROOT, Checkout
+from tests.test_s4b_page import with_log
 
 PAGE = os.path.join(ROOT, "docs", "spec-allocation.md")
 QUEUE = os.path.join(ROOT, "docs", "examples", "queue.md")
@@ -17,6 +18,9 @@ R12_1 = "- R12.1: While a check runs, the queue shall start the clean-up job bes
 R12_3 = ("- R12.3: If the clean-up job is stopped, then the queue shall resume from the first "
          "worktree not yet removed at its next run.\n")
 QUESTION = "- ?1 (Q1): Is 30 minutes short enough for a build machine with a small disk?\n"
+# revision 1 answers P3, which the example's log raised at revision 1, so no intake closes it;
+# revision 2 drops the line (row sp1 R11)
+ANSWERED = "## Answered\n\n- P3: taken as R12.3\n\n"
 FINDINGS = (": owed since revision ", ": not in force: ", ": unread: ")
 
 
@@ -65,7 +69,7 @@ class TheWorkedExample(Checkout):
                                                      "priority.")),
                        (R12_3, R12_3 + "- R12.4: When the clean-up job finishes, the queue "
                                        "shall log how many worktrees it removed.\n"),
-                       (QUESTION, ""))
+                       (QUESTION, ""), (ANSWERED, ""))
         three = revision(two, 3, ("revision: 2\n", "revision: 3\n"),
                          ("Given 600 merged worktrees and a limit that covers 500",
                           "Given 800 merged worktrees and a limit that covers 500"),
@@ -75,6 +79,7 @@ class TheWorkedExample(Checkout):
                         [("4.2", {"record": 6, "kind": "rewords", "statement": "6.1"})])]
         self.live = os.path.join(self.req, "queue.md")
         self.lives = [self.live]
+        with_log(self)
         blocks = example()
         self.assertEqual(len(blocks), 3)
         ran = 0
