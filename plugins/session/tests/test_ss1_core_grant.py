@@ -103,6 +103,7 @@ class CoreGrantTest(unittest.TestCase):
             ("a:\n  - x: 1\n    k:\n", 3, "key with no value"),
             ("a:\n  - k: 1\n   m: 2\n", 3, "bad indentation"),
             ("a:\n  - k: 1\n      m: 2\n", 3, "bad indentation"),
+            ("a:\n  -   k: 1\n    m: 2\n", 2, "bad indentation"),
             ("a:\n  - k: 1\n\tm: 2\n", 3, "tab"),
         ]
         for text, want_line, reason in refusals:
@@ -244,6 +245,18 @@ class CoreGrantTest(unittest.TestCase):
         write_results([{"cpu_seconds": 9.5, "seconds": 10.0, "peak_mb": 800}])
         self.assertEqual(gate.history_class(self.root, real, cmd), {"cpu": 1, "mem_mb": 1000})
         self.assertEqual(gate.job_class(self.root, real, cmd), {"cpu": 1, "mem_mb": 1000})
+
+        # Malformed cpu/seconds/cpu_seconds never raise and fall back cleanly.
+        write_results(
+            [
+                {"cpu_seconds": 10.0, "seconds": 10.0, "cpu": True},
+                {"cpu_seconds": 10.0, "seconds": 10.0, "cpu": 0},
+                {"cpu_seconds": 10.0, "seconds": 10.0, "cpu": "1"},
+                {"cpu_seconds": 10.0, "seconds": 0},
+                {"cpu_seconds": -5.0, "seconds": 10.0, "cpu": 2},
+            ]
+        )
+        self.assertEqual(gate.history_class(self.root, real, cmd), {"cpu": 1})
 
 
 if __name__ == "__main__":

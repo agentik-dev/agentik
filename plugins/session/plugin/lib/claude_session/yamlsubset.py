@@ -214,6 +214,8 @@ def load(text: str) -> dict:
                 raise YAMLSubsetError(ln, "empty list item")
             m = _KEY.match(item)
             if m:
+                if body[2:3] == " ":
+                    raise YAMLSubsetError(ln, "bad indentation")
                 out.append(seq_mapping(indent, m, ln))
                 continue
             # a `{k: v}` item is one flat mapping, the shape of `inputs`

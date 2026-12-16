@@ -157,6 +157,8 @@ def tool_digest(name, env):
     if proc.returncode != 0:
         return TOOL_UNREADABLE
     first = out.decode("utf-8", "surrogateescape").split("\n", 1)[0].rstrip("\r")
+    if not first.strip():
+        return TOOL_UNREADABLE
     return hashlib.sha256(f"{real}\n{first}".encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
@@ -422,7 +424,7 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     if not isinstance(was, dict):
         return None, "%s holds no environment" % gid
     now_env = check_env(tree, drop)
-    has_identity = "uid" in rec and "tools" in rec
+    has_identity = "uid" in rec or "tools" in rec
     if has_identity:
         uid = rec.get("uid")
         if type(uid) is not int or uid != os.getuid():

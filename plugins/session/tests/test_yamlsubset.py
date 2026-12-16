@@ -55,6 +55,7 @@ REFUSED = [
     ("a:\n  - k:\n    m: 1\n", "key with no value"),
     ("a:\n  - k: 1\n   m: 2\n", "bad indentation"),
     ("a:\n  - k: 1\n      m: 2\n", "bad indentation"),
+    ("a:\n  -   k: 1\n    m: 2\n", "bad indentation"),
     ("a:\n  - k: 1\n\tm: 2\n", "tab"),
     ("a: \"open\n", "unterminated quote"),
     ("  a: 1\n", "bad indentation"),

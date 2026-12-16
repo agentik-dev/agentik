@@ -325,6 +325,37 @@ class CheckLinksAndBatchMergeTest(unittest.TestCase):
         )
         self.assertEqual(len(notes_big), 1)
 
+        # CRLF line endings (2-col and 3-col, blank line) and leading UTF-8 BOM read cleanly;
+        # embedded CR inside a prefix is still rejected; FIFO and symlink fall back with 1 note.
+        (d / "components.tsv").write_bytes(
+            b"\xef\xbb\xbf# bom header\r\n\r\na\tplugins/a\r\nb\tplugins/b\tsrc\r\n"
+            b"badcr\tplugins/x\ry\tsrc\r\n"
+        )
+        notes_crlf = []
+        self.assertEqual(
+            resolver.gate_config(self.box.base_env, notes_crlf.append, tree=str(d))["check_links"],
+            [
+                ".venv",
+                ".venv-floor",
+                "plugins/a/.venv",
+                "plugins/a/.venv-floor",
+                "plugins/b/.venv",
+                "plugins/b/.venv-floor",
+            ],
+        )
+        self.assertEqual(len(notes_crlf), 1)
+        self.assertIn("line 5", notes_crlf[0])
+
+        d_fifo = self.box.top / "tsv-fifo"
+        d_fifo.mkdir()
+        os.mkfifo(str(d_fifo / "components.tsv"))
+        notes_fifo = []
+        self.assertEqual(
+            resolver.gate_config(self.box.base_env, notes_fifo.append, tree=str(d_fifo))["check_links"],
+            [".venv", ".venv-floor"],
+        )
+        self.assertEqual(len(notes_fifo), 1)
+
         # User-set gate.check_links wins alone even when components.tsv exists.
         (d / "components.tsv").write_bytes(row)
         prof = self.box.home / ".claude" / "agentik" / "profiles.yaml"
@@ -529,7 +560,31 @@ class CheckReuseAndEnvScrubTest(unittest.TestCase):
 
         # Old record without uid or tools compares PATH as before.
         cpath = gate.entry_dir(self.box.root, gid) / "check.json"
-        old = json.loads(cpath.read_text(encoding="utf-8"))
+        orig = json.loads(cpath.read_text(encoding="utf-8"))
+        # Malformed uid (str, bool) or partial record (tools present without uid, or uid without tools) refused.
+        same_env = {**self.box.base_env, "PATH": f"{self.box.bin_a}:/usr/bin:/bin", "AGENTIK_MODE_FLAG": "alpha"}
+        for bad_rec, want_why in (
+            ({**orig, "uid": str(os.getuid())}, f"{gid} ran as another user"),
+            ({**orig, "uid": True}, f"{gid} ran as another user"),
+            ({k: v for k, v in orig.items() if k != "uid"}, f"{gid} ran as another user"),
+            ({k: v for k, v in orig.items() if k != "tools"}, "tool: make unreadable"),
+            ({**orig, "tools": ["make"]}, "tool: make unreadable"),
+            ({**orig, "tools": {**orig["tools"], "git": "0123456789abcde"}}, "tool: git unreadable"),
+        ):
+            cpath.write_text(json.dumps(bad_rec), encoding="utf-8")
+            with mock.patch.dict(os.environ, same_env, clear=True):
+                kept, why = land.kept_check(
+                    self.box.root,
+                    str(self.box.repo),
+                    str(self.box.tree),
+                    "work",
+                    self.box.sha,
+                    self.box.sha,
+                    ours,
+                )
+            self.assertEqual((kept, why), (None, want_why))
+
+        old = dict(orig)
         old.pop("uid", None)
         old.pop("tools", None)
         cpath.write_text(json.dumps(old), encoding="utf-8")
@@ -569,6 +624,16 @@ class CheckReuseAndEnvScrubTest(unittest.TestCase):
                 ours,
             )
         self.assertEqual((kept, why), (None, "tool: go unreadable"))
+
+        # Tool printing empty output on exit 0 -> unreadable.
+        empty_bin = self.box.top / "bin-empty"
+        empty_bin.mkdir()
+        for name in ("make", "git", "python3"):
+            (empty_bin / name).symlink_to(self.box.bin_real / name)
+        _exe(empty_bin / "go", "#!/bin/sh\nexit 0\n")
+        self.assertEqual(
+            land.tool_digest("go", {"PATH": str(empty_bin)}), land.TOOL_UNREADABLE
+        )
 
         # Unreadable at the record (go version failed during run_check) -> refused even when go is ok now.
         gid2 = "20261215-120000-6"

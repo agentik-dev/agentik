@@ -138,7 +138,11 @@ def component_check_links(tree, log=None) -> list[str]:
         return out
     seen = set(out)
     text = b"".join(chunks).decode("utf-8", "surrogateescape")
+    if text.startswith("\ufeff"):
+        text = text[1:]
     for lineno, line in enumerate(text.split("\n"), 1):
+        if line.endswith("\r"):
+            line = line[:-1]
         if not line or line.startswith("#"):
             continue
         fields = line.split("\t")
