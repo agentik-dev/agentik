@@ -1,13 +1,14 @@
 """A spawned worker's `--settings` document: Claude Code's Bash sandbox required, writes denied.
 
-`compile(worktree, patterns=..., files=..., state_dir=..., remotes=...)` turns what the caller
-read (the union of the gate patterns of main's list and the worktree's, the worktree's tracked
-paths, the machine's state folder and the worktree's remotes) into a `Compiled`: the settings
+`compile(worktree, *, patterns=..., files=..., state_dir=..., git_dir=..., git_common_dir=...,
+remotes=...)` turns what the caller read (the union of the gate patterns of main's list and the
+worktree's, the worktree's tracked paths, the machine's state folder, the worktree's git
+directory, the common git directory and the worktree's remotes) into a `Compiled`: the settings
 document and the git configuration that blocks a push. It reads no file and runs no command;
 the one call that touches the disk is `os.path.realpath`, so the document names real paths.
 The same inputs give the same bytes of `json.dumps(settings, sort_keys=True)`.
 
-The document (hq ADR 136, design/57 section 5.1 item 2):
+The document (hq ADRs 136 and 157, design/57 section 5.1 item 2):
 - the sandbox enabled, required (`failIfUnavailable`) and with no unsandboxed command;
 - `sandbox.filesystem.denyWrite`: literal absolute real paths alone, sorted, no duplicates:
   the state folder; each tracked path a gate pattern names (a glob is expanded here against
@@ -15,7 +16,9 @@ The document (hq ADR 136, design/57 section 5.1 item 2):
   (the worktree's own whether tracked or not); each tracked `features/*.feature` at any depth
   (hq ADR 137); a literal pattern for an absent file as its path; the worktree's own `.git`
   entry, the pointer file or the folder, so a worker cannot point the worktree at another git
-  folder. A gated path that is a link is denied as itself and as its target;
+  folder; in `git_common_dir`, `hooks`, `config`, `config.worktree`, `info`, `packed-refs`,
+  `HEAD`, `refs/heads/main` and `refs/tags`; and in `git_dir`, `config`, `config.worktree`,
+  `commondir` and `gitdir`. A denied path that is a link is denied as itself and as its target;
 - `permissions.deny`: the seven session guard rules' replacements (design/57 section 5.2),
   then one `Edit(//<path>)` rule for each denied path, since the file tools run outside the
   sandbox. An `Edit` rule covers every built-in tool that edits files; a `Write(...)` rule is
@@ -26,8 +29,8 @@ skipped, a leading `./` dropped, a line that starts with `/` or `~` or holds a `
 nothing, no basename matching, `*`, `?` and brackets within one part, a part that is exactly
 `**` spans any number of parts (zero included), case folded. A pattern, or a path the document
 would hold, carrying `"`, `\\` or a control character raises `SettingsError` (fail closed), and
-so does a gated path, the worktree root or the state folder holding `*`, `?` or `[`, which the
-sandbox would read as a glob, or starting with `~`. A tracked path the document does not name
+so does a gated path, the worktree root, the git directories or the state folder holding `*`,
+`?` or `[`, which the sandbox would read as a glob, or starting with `~`. A tracked path the document does not name
 is checked only for its form (relative, no `./`, `..` or trailing `/`), never for its spelling. Each path the document carries is checked as given and on its
 real path, in `_real`, so a link cannot carry one of them in.
 
@@ -89,6 +92,13 @@ LIST_REL = ".claude/edit-gates"
 # worker that rewrote it could point the worktree at a git folder of its own making, whose
 # configuration runs in the next unsandboxed git call there.
 GIT_ENTRY = ".git"
+# hq ADR 157: git control entries denied in the common directory and the worktree's own git
+# directory while leaving objects, index and the worker's branch ref writable.
+COMMON_GIT_ENTRIES = (
+    "hooks", "config", "config.worktree", "info", "packed-refs", "HEAD",
+    "refs/heads/main", "refs/tags",
+)
+WORKTREE_GIT_ENTRIES = ("config", "config.worktree", "commondir", "gitdir")
 _GLOB = frozenset("*?[")
 _FORBIDDEN = frozenset('"\\') | frozenset(chr(c) for c in range(32)) | {"\x7f"}
 
@@ -206,10 +216,13 @@ def _deny_paths(root, rels):
     return out
 
 
-def compile(worktree, *, patterns, files, state_dir, remotes=("origin",)):
+def compile(worktree, *, patterns, files, state_dir, git_dir, git_common_dir,
+            remotes=("origin",)):
     """The worker's settings document and push block; see the module's text."""
     root = _real(worktree, "worktree")
     state = _real(state_dir, "state_dir")
+    gdir = _real(git_dir, "git_dir")
+    common = _real(git_common_dir, "git_common_dir")
     active = _active(patterns)
     gated = {LIST_REL, GIT_ENTRY}
     for f in files:
@@ -218,7 +231,12 @@ def compile(worktree, *, patterns, files, state_dir, remotes=("origin",)):
         if _is_list(f) or _is_feature(f) or any(_match(f, p) for p in active):
             gated.add(f)
     gated.update(p for p in active if not _is_glob(p))
-    deny_write = sorted(_deny_paths(root, gated) | {state})
+    deny_write = sorted(
+        _deny_paths(root, gated)
+        | _deny_paths(common, COMMON_GIT_ENTRIES)
+        | _deny_paths(gdir, WORKTREE_GIT_ENTRIES)
+        | {state}
+    )
 
     settings = {}
     for path, value, _source in KEYS:
