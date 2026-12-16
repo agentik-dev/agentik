@@ -303,6 +303,13 @@ CASES = {
     "add . after a double-quoted backslash and newline": ('git add "\\\n".', ADD_DOT),
     "commit --all split by a backslash and a newline before a double-quoted part":
         ('git commit -\\\n"-all"', COMMIT_ALL),
+    # row 2, R12: a backslash and a newline between the two characters of || is read as ||
+    "add -A after || split by a backslash and a newline": ("false |\\\n| git add -A", ADD_A),
+    "commit -am after || split by a backslash and a newline":
+        ("false |\\\n| git commit -am x", COMMIT_A),
+    "add . with two backslash-newline pairs inside double quotes": ('git add ".\\\n\\\n"', ADD_DOT),
+    "add . with two backslash-newline pairs after it": ("git add .\\\n\\\n", ADD_DOT),
+    "add -A split by a backslash and a newline after the dash": ("git add -\\\nA", ADD_A),
 }
 
 # R5: a line over MAX_BYTES passes unread, a heredoc's body counted (a pin, green at the base)
