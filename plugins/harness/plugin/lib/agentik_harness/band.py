@@ -386,6 +386,14 @@ def modify_meter(conversation_id, fn, env=None, create=True):
             os.replace(tmp, mpath)
         except OSError:
             return None
+        except RecursionError:
+            # A doc nested too deep for the indented encoder (a newer parser loads deeper than
+            # 3.9's does) is a failed write; the meter on disk is left as it was.
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return None
     return doc
 
 
