@@ -15,6 +15,13 @@ The fix round after the first review, R10 to R15:
 - R14: pins for each field of the snapshot's record, its folders and a removed path.
 - R15: planes 1 and 2 put a name in NFD before the case fold and in NFC after it.
 
+The hardening round after the third review, R19 to R23:
+- R19: no table of a git subcommand takes the next word as a value.
+- R20: in a table that bounds its operands, every word after the first operand is an operand.
+- R21: a `$` inside double quotes refuses the string, a backslash before it or not.
+- R22: git's global table holds no `-C`, `--git-dir` or `--work-tree`.
+- R23: a backslash inside double quotes escapes the quote for the separator reader.
+
 Every child process a test starts records its pid in the test's temp folder; the cleanup ends
 any still alive.
 """
@@ -320,6 +327,8 @@ class TestR4ValidatorAllowList(unittest.TestCase):
         "sort -o design/a.md design/a.md",
         "git diff --ext-diff",
         "git log --output=design/x",
+        # R22 (review 3): `-C` left git's global table; this line was `True` before.
+        "git -C content log -1 --format=%H",
     )
     ALLOWED = (
         "git status",
@@ -330,7 +339,6 @@ class TestR4ValidatorAllowList(unittest.TestCase):
         "git symbolic-ref --short HEAD",
         "git grep -n hello",
         "git log --oneline -5",
-        "git -C content log -1 --format=%H",
         "ls -la content",
         "grep -rn hello content | wc -l",
         "find content -name '*.md'",
@@ -494,6 +502,8 @@ class TestR11ValueWordsAsGitTakesThem(unittest.TestCase):
         "git show --max-parents --output=design/x",
         "git shortlog -n --output=design/x HEAD",
         "git shortlog --committer --output=design/x HEAD",
+        # R19 (review 3): a value is taken attached or as `--name=value` alone; `True` before.
+        "git log -n 3 --since 2020-01-01",
     )
     ALLOWED = (
         "git shortlog -sn HEAD",
@@ -501,7 +511,7 @@ class TestR11ValueWordsAsGitTakesThem(unittest.TestCase):
         "git log -1 -U5 --stat",
         "git log -1 --format=%H",
         "git log --min-parents=2 --max-parents=3 --oneline",
-        "git log -n 3 --since 2020-01-01",
+        "git log -n3 --since=2020-01-01",
     )
 
     def test_refused(self):
@@ -707,18 +717,23 @@ class TestR16OneLetterInTheRevisionTables(unittest.TestCase):
         "git log -pR",
         "git show -sn 3",
         "git rev-list -in 1 HEAD",
+        # R19 (review 3): a value is taken attached or as `--name=value` alone; each `True` before.
+        "git log -p -n 3",
+        "git log -n 3 -i --grep=x",
+        "git log -S needle --oneline",
+        "git rev-list -n 1 HEAD",
     )
     ALLOWED = (
-        "git log -p -n 3",
+        "git log -p -n3",
         "git log -n3 --oneline",
-        "git log -n 3 -i --grep=x",
+        "git log -n3 -i --grep=x",
         "git log -Sneedle -p",
-        "git log -S needle --oneline",
+        "git log -Sneedle --oneline",
         "git log -Gp",
         "git log -1 -U5 --stat",
         "git log -M50% -1",
         "git show -s",
-        "git rev-list -n 1 HEAD",
+        "git rev-list -n1 HEAD",
         "git shortlog -sn HEAD",
         "git diff -pR",
     )
@@ -817,6 +832,166 @@ class TestR18OtherWhiteSpace(unittest.TestCase):
 
     def test_list_form_judged_as_before(self):
         self.assertTrue(cf.is_readonly_validator(["cat", "content/a\xa0b.md"]))
+
+
+class TestR19NoGitTableConsumesAWord(unittest.TestCase):
+    # git's own first option pass in `log` and `show` removes words the validator paired with a
+    # value word, so no table of a git subcommand takes the next word as a value: a short option
+    # takes it attached, a long one as `--name=value`, and an option that would take the next
+    # word refuses the command.
+    REFUSED = (
+        "git log -S --source -S --output=design/a.md",
+        "git log -S --quiet -G --output=design/a.md",
+        "git show -S --use-mailmap -S --output=design/a.md",
+        # The report's six middle words.
+        "git log -S -q -S --output=design/a.md",
+        "git log -S --quiet -S --output=design/a.md",
+        "git show -S --source -S --output=design/a.md",
+        "git log -G --use-mailmap -S --output=design/a.md",
+        "git show -S --decorate -G --output=design/a.md",
+        "git log --grep --no-decorate -S --output=design/a.md",
+    )
+    # One next-word line for each subcommand table that held a value word.
+    NEXT_WORD = (
+        "git blame -L 1,3 a.md",
+        "git blame --contents a.md a.md",
+        "git branch --sort committerdate",
+        "git check-attr --source HEAD diff a.md",
+        "git describe --match v1 HEAD",
+        "git diff -S needle",
+        "git diff --diff-filter M",
+        "git for-each-ref --sort refname",
+        "git grep -e needle",
+        "git grep --max-depth 1 needle",
+        "git log -n 3",
+        "git log --grep word",
+        "git ls-files -x a.md",
+        "git ls-files --exclude a.md",
+        "git ls-tree --format x HEAD",
+        "git name-rev --refs main HEAD",
+        "git rev-list -n 1 HEAD",
+        "git rev-list --max-count 1 HEAD",
+        "git rev-parse --git-path hooks",
+        "git shortlog --group author HEAD",
+        "git show -S needle",
+        "git show --author a",
+    )
+    PINS = (
+        "git log -Sword",
+        "git log -n3",
+        "git log -3",
+        "git log --grep=word --author=a",
+    )
+
+    def test_refused(self):
+        for line in self.REFUSED:
+            with self.subTest(line=line):
+                self.assertFalse(cf.is_readonly_validator(line))
+
+    def test_next_word_value_refused_in_every_table(self):
+        for line in self.NEXT_WORD:
+            with self.subTest(line=line):
+                self.assertFalse(cf.is_readonly_validator(line))
+
+    def test_list_form_judged_as_a_string(self):
+        self.assertFalse(cf.is_readonly_validator(["git", "log", "-S", "--source", "-S", "--output=design/a.md"]))
+        self.assertFalse(cf.is_readonly_validator(["git", "log", "-n", "3"]))
+
+    def test_attached_and_equals_values_allowed(self):
+        for line in self.PINS:
+            with self.subTest(line=line):
+                self.assertTrue(cf.is_readonly_validator(line))
+
+
+class TestR20OperandsBoundedWhateverTheyBeginWith(unittest.TestCase):
+    # `uniq` stops reading options at its first operand: a word after it is its output file.
+    REFUSED = (
+        "uniq content/a.md -c",
+        "uniq content/a.md -f/../design/a.md",
+        "uniq content/a.md --count",
+        "cat content/a.md | uniq - -c",
+    )
+    ALLOWED = (
+        "uniq -c content/a.md",
+        "uniq -c -f 1 content/a.md",
+        "cat content/a.md | uniq -c -",
+        "git symbolic-ref --short HEAD",
+    )
+
+    def test_refused(self):
+        for line in self.REFUSED:
+            with self.subTest(line=line):
+                self.assertFalse(cf.is_readonly_validator(line))
+
+    def test_each_option_word_after_the_operand_refused(self):
+        # The sweep `uniq content/a.md <word>` over uniq's option letters, its two-letter
+        # clusters and its long options: uniq wrote a file named as the word for 65 lines, each
+        # one of these.
+        letters = "cdiuDzfs"
+        words = ["-" + a for a in letters] + ["-" + a + b for a in letters for b in letters]
+        words += ["--" + n for n in (
+            "count repeated ignore-case unique zero-terminated all-repeated group "
+            "skip-fields skip-chars check-chars"
+        ).split()]
+        self.assertEqual(len(words), 82)
+        for word in words:
+            with self.subTest(word=word):
+                self.assertFalse(cf.is_readonly_validator("uniq content/a.md " + word))
+
+    def test_list_form_judged_as_a_string(self):
+        self.assertFalse(cf.is_readonly_validator(["uniq", "content/a.md", "-c"]))
+
+    def test_options_before_the_operand_allowed(self):
+        for line in self.ALLOWED:
+            with self.subTest(line=line):
+                self.assertTrue(cf.is_readonly_validator(line))
+
+
+class TestR21DollarInDoubleQuotes(unittest.TestCase):
+    # Inside double quotes `/bin/sh` removes a backslash before `$`, where the reader keeps it.
+    REFUSED = (
+        'cat "a\\$b"',
+        'sort -k "\\$HOME" a',
+    )
+
+    def test_refused(self):
+        for line in self.REFUSED:
+            with self.subTest(line=line):
+                self.assertFalse(cf.is_readonly_validator(line))
+
+    def test_other_backslashes_in_double_quotes_judged_as_before(self):
+        self.assertTrue(cf.is_readonly_validator('grep -n "a\\\\b" content/a.md'))
+        self.assertTrue(cf.is_readonly_validator("grep -n '\\$HOME' content/a.md"))
+
+
+class TestR22GitPointedElsewhere(unittest.TestCase):
+    # `-C`, `--git-dir` and `--work-tree` point git at a configuration the fence does not protect.
+    REFUSED = (
+        "git -C content/x status",
+        "git --git-dir=content/x status",
+        "git --git-dir content/x status",
+        "git --work-tree=content status",
+        "git --work-tree content status",
+        "git -Ccontent/x status",
+    )
+
+    def test_refused(self):
+        for line in self.REFUSED:
+            with self.subTest(line=line):
+                self.assertFalse(cf.is_readonly_validator(line))
+
+    def test_list_form_judged_as_a_string(self):
+        self.assertFalse(cf.is_readonly_validator(["git", "-C", "content/x", "status"]))
+
+    def test_other_global_options_allowed(self):
+        self.assertTrue(cf.is_readonly_validator("git --no-pager -P status"))
+
+
+class TestR23BackslashQuoteInDoubleQuotes(unittest.TestCase):
+    def test_escaped_quote_then_separator_refused(self):
+        # `"a\";b"` is one word to `/bin/sh`; read with the backslash as a plain character, the
+        # `;` would stand outside the quotes.
+        self.assertFalse(cf.is_readonly_validator('cat "a\\";b"'))
 
 
 if __name__ == "__main__":
