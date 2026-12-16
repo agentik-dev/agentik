@@ -12,7 +12,7 @@ date: 2026-12-16
 - 29.2 `gate._prune` MUST NOT prune the gate results below the greater of 64 records or twice the count of live worktrees.
 - 29.3 The consumer `pre-push` hook MUST keep a ring of check records at least the greater of 64 or twice the count of live worktrees, in place of a fixed ring of 32.
 - 29.4 The consumer `pre-push` hook MUST evict the records of merged or deleted branches, least recently used first, before any record of an active unmerged worktree.
-- 29.5 `agentik session gate wait` MUST be the only gate verb that waits for a job.
+- 29.5 `agentik session gate` MUST offer no subcommand other than `wait` that takes a job's id to wait on.
 - 29.6 `agentik session gate run` MUST exit 0 once it queues a job, when neither `--no-queue` nor `--within` is given.
 - 29.7 `agentik session gate run --within` MUST exit 75 when its wait ends before the job does.
 - 29.8 `agentik session gate run --no-queue` MUST NOT read a stored result.
