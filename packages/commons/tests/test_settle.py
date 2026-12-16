@@ -1815,6 +1815,30 @@ class RenameCount(RenameFixtures, Base):
         with mock.patch.object(settle, "RENAME_LIMIT", 2):
             self.refused_on(r, "main", "3 x 3")
 
+    def test_r2_rename_counts_on_literal_entries(self):
+        counts, none, oid = settle.Settle._rename_counts, "0" * 40, "a" * 40
+        self.assertEqual(counts({"s/old": ("160000", "000000", oid, none, "D"),
+                                 "s/new": ("000000", "160000", none, oid, "A")}), (1, 1))
+        self.assertEqual(counts({"f/old": ("100644", "000000", oid, none, "D"),
+                                 "f/new": ("000000", "100755", none, oid, "A")}), (0, 0))
+
+    def test_r4_three_file_to_link_type_changes_on_main_refused(self):
+        r = Repo("rc-type-change", {LIST: self.PATTERN, "README.md": "hello\n"})
+        names = ["foo/t%d.py" % i for i in range(3)]
+        r.change({n: "body %d\n" % i for i, n in enumerate(names)})
+        r.side()
+        r.change({"foo/notes.txt": "branch\n"})
+        r.git("checkout", "-q", "main")
+        for i, n in enumerate(names):
+            (r.path / n).unlink()
+            os.symlink("target%d" % i, str(r.path / n))
+        r.git("add", "-f", "--", *names)
+        r.git("commit", "-q", "-m", "three files become links")
+        statuses = r.git("diff-tree", "-r", "--no-renames", "--name-status", "main~1", "main")
+        self.assertEqual(statuses.split(), ["T", names[0], "T", names[1], "T", names[2]])
+        with mock.patch.object(settle, "RENAME_LIMIT", 2):
+            self.refused_on(r, "main", "3 x 3")
+
     def test_r3_two_merge_bases_refused_one_merge_base_accepted(self):
         def history(name, criss_cross):
             r = Repo(name, {LIST: self.PATTERN, "README.md": "hello\n"})
