@@ -468,7 +468,8 @@ class _ArgTable:
     of the word or the next word; `attached` are short letters whose optional value is only the
     rest of the word. A short cluster is split and judged letter by letter. `long_flags` take no
     value, `long_values` take one (`--name=value` or `--name value`), `long_optional` take one
-    only as `--name=value`; each is matched whole, never by prefix. `words` maps an exact option
+    only as `--name=value` and stand alone without it, `long_eq` take one only as
+    `--name=value` and are refused alone; each is matched whole, never by prefix. `words` maps an exact option
     word (no cluster splitting, as `find -name`) to the number of words it consumes after it;
     with `clusters=False` no other word starting with `-` is accepted, `--` included. `numeric` accepts
     `-<digits>`. Operands are bounded by `min_operands` and `max_operands`.
@@ -480,6 +481,7 @@ class _ArgTable:
     long_flags: FrozenSet[str] = frozenset()
     long_values: FrozenSet[str] = frozenset()
     long_optional: FrozenSet[str] = frozenset()
+    long_eq: FrozenSet[str] = frozenset()
     words: Tuple[Tuple[str, int], ...] = ()
     clusters: bool = True
     numeric: bool = False
@@ -499,6 +501,7 @@ def _merge(*tables: _ArgTable, **over: object) -> _ArgTable:
         long_flags=frozenset().union(*(t.long_flags for t in tables)),
         long_values=frozenset().union(*(t.long_values for t in tables)),
         long_optional=frozenset().union(*(t.long_optional for t in tables)),
+        long_eq=frozenset().union(*(t.long_eq for t in tables)),
         numeric=any(t.numeric for t in tables),
     )
     return dataclasses.replace(base, **over)
@@ -687,10 +690,12 @@ _GIT_GLOBAL = _ArgTable(
     long_values=_longs("git-dir work-tree"),
 )
 
+# git reads `-U<n>` attached only, and `--format`, `--min-parents` and `--max-parents` only as
+# `--name=value`: the next word is its own option there, so it is judged, never consumed.
 _GIT_DIFF = _ArgTable(
     flags="pRuzawbWs",
-    values="USGI",
-    attached="MCBl",
+    values="SGI",
+    attached="UMCBl",
     long_flags=_longs(
         "patch no-patch raw patch-with-raw patch-with-stat numstat shortstat summary name-only "
         "name-status full-index binary no-color text minimal patience histogram no-renames "
@@ -721,9 +726,9 @@ _GIT_LOG = _merge(
             "parents children timestamp objects left-only right-only cherry dense sparse"
         ),
         long_values=_longs(
-            "max-count skip since until after before author committer grep format date "
-            "min-parents max-parents"
+            "max-count skip since until after before author committer grep date"
         ),
+        long_eq=_longs("format min-parents max-parents"),
         long_optional=_longs("pretty decorate branches tags remotes expand-tabs"),
     ),
 )
@@ -813,10 +818,13 @@ _GIT_TABLES: Mapping[str, _ArgTable] = {
         long_values=_longs("git-path default resolve-git-dir path-format since until after before"),
         long_optional=_longs("abbrev-ref short branches tags remotes"),
     ),
+    # In shortlog `-n` and `--committer` take no value (`--numbered`, the committer's name).
     "shortlog": _merge(
         _GIT_LOG,
-        _ArgTable(flags="sec", attached="w", long_flags=_longs("numbered summary email committer"),
+        _ArgTable(flags="secn", attached="w", long_flags=_longs("numbered summary email committer"),
                   long_values=_longs("group")),
+        values=_GIT_LOG.values.replace("n", ""),
+        long_values=(_GIT_LOG.long_values - _longs("committer")) | _longs("group"),
     ),
     "show": _GIT_LOG,
     "status": _ArgTable(
@@ -870,7 +878,7 @@ def _scan_args(table: _ArgTable, args: Sequence[str], *, stop_at_operand: bool =
         if a.startswith("--"):
             name, eq, _value = a.partition("=")
             if eq:
-                if name in table.long_values or name in table.long_optional:
+                if name in table.long_values or name in table.long_optional or name in table.long_eq:
                     i += 1
                     continue
                 return None

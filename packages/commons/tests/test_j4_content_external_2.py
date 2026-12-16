@@ -485,8 +485,18 @@ class TestR11ValueWordsAsGitTakesThem(unittest.TestCase):
         "git log -1 --format --output=design/x",
         "git log -1 --min-parents --output=design/x",
         "git log -1 --max-parents --output=design/x",
+        # The other words git wrote the file for, run once each against git (build 2's script).
+        "git rev-list --format --output=design/x HEAD",
+        "git rev-list --min-parents --output=design/x HEAD",
+        "git rev-list --max-parents --output=design/x HEAD",
+        "git show --format --output=design/x",
+        "git show --min-parents --output=design/x",
+        "git show --max-parents --output=design/x",
+        "git shortlog -n --output=design/x HEAD",
+        "git shortlog --committer --output=design/x HEAD",
     )
     ALLOWED = (
+        "git shortlog -sn HEAD",
         "git diff -U3",
         "git log -1 -U5 --stat",
         "git log -1 --format=%H",
