@@ -219,6 +219,34 @@ class LandGitSafeTest(unittest.TestCase):
         with open(arg_out, encoding="utf-8") as fh:
             self.assertEqual(json.loads(fh.read()), ["alpha", "beta"])
 
+    def test_m34_a_worktree_nested_under_the_landed_one_is_read_with_git_safe(self):
+        """ss1-...-2 R4, M34: `nested`'s status read of a worktree under the landed one carries
+        `GIT_SAFE`; the landing is refused and runs no hook or fsmonitor."""
+        fx = PoisonedRepo()
+        self.addCleanup(fx.close)
+        wt, sha, msg = fx.add_car("feat", {"a.txt": "feat\n"})
+        inner = os.path.join(wt, "inner")
+        fx.raw_git(fx.repo, "worktree", "add", "-q", "-b", "inner", inner, "main")
+        job_env = fx.poison_config_and_job_env()
+        p = subprocess.run(
+            [sys.executable, "-c", DRIVE_LAND, fx.repo, "feat", sha, msg],
+            cwd=fx.top,
+            env=job_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("holds other worktrees", p.stdout + p.stderr)
+        self.assertIn(inner + ": clean", p.stdout + p.stderr)    # nested's status read ran
+        for argv in fx.logged_argvs():
+            self.assertEqual(
+                tuple(argv[:4]),
+                ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"),
+                argv,
+            )
+        self.assertEqual(os.listdir(fx.marks), [])
+
     def test_r6_two_car_batch_merge_runs_no_hook_or_fsmonitor_and_logs_git_safe_on_every_argv(self):
         fx = PoisonedRepo(stamped=True)
         self.addCleanup(fx.close)

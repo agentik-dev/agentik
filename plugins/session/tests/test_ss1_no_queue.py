@@ -266,6 +266,101 @@ class NoQueueProbeTest(unittest.TestCase):
                 )
                 self.assertEqual(rc_c, 1, (code, out_c))
 
+    def _snapshot(self, folder: Path) -> dict:
+        return {
+            str(p.relative_to(folder)): p.read_bytes() if p.is_file() else None
+            for p in sorted(folder.rglob("*"))
+        } if folder.exists() else {}
+
+    def test_r3_no_queue_with_in_job_is_a_usage_error(self):
+        """ss1-...-2 R3: `--no-queue` with `--in-job` exits 2 before the slot is probed and
+        before any `make` runs, busy slot or free, green Makefile or red."""
+        fake = self.top / "fake-bin"
+        fake.mkdir()
+        (fake / "make").write_text(
+            f'#!/bin/sh\necho "$@" >> "{self.out}/make-ran"\nexec /usr/bin/make "$@"\n',
+            encoding="utf-8",
+        )
+        (fake / "make").chmod(0o755)
+        gid = "20261216-120000-41"
+        env = {**self.env, "PATH": f"{fake}:{self.env['PATH']}", gate.JOB_MARK: gid}
+        green = (self.wt / "Makefile").read_text(encoding="utf-8")
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            gate, "spawn_serve", lambda root, popen=None: False
+        ):
+            for name, text in (("green", green), ("red", "check:\n\t@exit 9\n")):
+                (self.wt / "Makefile").write_text(text, encoding="utf-8")
+                self._git(self.wt, "add", "Makefile")
+                self._git(self.wt, "commit", "-q", "--allow-empty", "-m", name)
+                for busy in (True, False):
+                    shutil.rmtree(gate._queue(self.root), ignore_errors=True)
+                    if busy:
+                        gate.enqueue(self.root, str(self.repo), ["/usr/bin/true"],
+                                     dict(self.env), [], 60, "existing", None, time.time())
+                    before = self._snapshot(gate._queue(self.root))
+                    for argv in (["--check", "--in-job", "--no-queue"],
+                                 ["--in-job", "--no-queue"]):
+                        rc, out, err = _cli_run("gate", "run", str(self.wt), *argv)
+                        where = (busy, name, argv)
+                        self.assertEqual((rc, out), (2, ""), (where, err))
+                        self.assertEqual(len(err.strip().splitlines()), 1, (where, err))
+                        self.assertIn("--no-queue", err, where)
+                        self.assertIn("--in-job", err, where)
+                        self.assertFalse((self.out / "make-ran").exists(), where)
+                        self.assertFalse((self.out / "count").exists(), where)
+                        self.assertFalse(
+                            (gate.entry_dir(self.root, gid) / land.CHECK_FILE).exists(), where)
+                        self.assertEqual(self._snapshot(gate._queue(self.root)), before, where)
+
+    def _probe(self, *argv):
+        """`gate run <repo> --no-queue -- /usr/bin/true`, nothing served and the wait at once:
+        a call that queues returns 0 rather than waiting without end."""
+        done = {"id": "20261216-120000-99", "repo": str(self.repo), "exit": 0, "seconds": 0.0,
+                "cut": None, "log": str(self.top / "no.log")}
+        with mock.patch.object(gate, "spawn_serve", lambda root, popen=None: False), \
+                mock.patch.object(gate, "wait", return_value=(0, done)):
+            return _cli_run("gate", "run", str(self.repo), "--no-queue", *argv,
+                            "--", "/usr/bin/true")
+
+    def test_m18_no_queue_never_takes_an_open_entry(self):
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            tree = gate.clean_tree(os.path.realpath(str(self.repo)))
+            self.assertIsNotNone(tree)
+            e = gate.enqueue(self.root, str(self.repo), ["/usr/bin/true"], dict(self.env), [],
+                             60, "", None, time.time(), tree=tree)
+            rc, out, err = self._probe()
+            self.assertEqual(rc, 3, out + err)
+            self.assertNotIn("open ", out + err)
+            self.assertEqual(
+                out, "busy: 1 of this repo's jobs ahead, position 2; queued nothing\n")
+            self.assertEqual([x["id"] for x in gate.entries(self.root)], [e["id"]])
+
+    def test_m23_a_running_entry_alone_makes_the_slot_busy(self):
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            e = gate.enqueue(self.root, str(self.repo), ["/usr/bin/true"], dict(self.env), [],
+                             60, "", None, time.time())
+            (gate.gate_dir(self.root) / "runner.json").write_text(json.dumps(
+                {"pid": os.getpid(), "running": [{"id": e["id"], "pgid": os.getpid()}]}),
+                encoding="utf-8")
+            self.assertEqual(gate._running_ids(self.root), [e["id"]])
+            rc, out, err = self._probe("--json")
+            self.assertEqual(rc, 3, out + err)
+            self.assertEqual(json.loads(out)["ahead"], [e["id"]])
+            self.assertEqual([x["id"] for x in gate.entries(self.root)], [e["id"]])
+
+    def test_m26_an_entry_with_its_result_does_not_make_the_slot_busy(self):
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            e = gate.enqueue(self.root, str(self.repo), ["/usr/bin/true"], dict(self.env), [],
+                             60, "", None, time.time())
+            gate.result_path(self.root, e["id"]).parent.mkdir(parents=True, exist_ok=True)
+            gate.result_path(self.root, e["id"]).write_text(
+                json.dumps({"id": e["id"], "exit": 0}), encoding="utf-8")
+            key = gate.repo_key(os.path.realpath(str(self.repo)))
+            self.assertIsNone(gate.busy_slot(self.root, key, False, time.time()))
+            rc, out, err = self._probe()
+            self.assertEqual(rc, 0, out + err)
+            self.assertNotIn("busy", out)
+
     def test_r7_help_names_no_queue_and_its_four_exits(self):
         with mock.patch.dict(os.environ, self.env, clear=True):
             rc, out, _ = _cli_run("gate", "run", "--help")
