@@ -487,10 +487,45 @@ class CompileAuggieTest(unittest.TestCase):
                 self.assertIn(launcher, json.dumps(compile_auggie_settings(None, launcher)))
 
 
+class DeepDocumentTest(unittest.TestCase):
+    """R12 (review 1's B1): the compiler reads any document the base `sync` writes, and a document
+    its JSON copy cannot take raises ValueError, never RecursionError or TypeError."""
+
+    def test_a_foreign_key_nested_900_deep_is_kept_equal(self):
+        depth = 900
+        text = '{"hooks": {}, "deep": ' + "[" * depth + "]" * depth + "}"
+        doc = json.loads(text)
+        out = compile_auggie_settings(doc, LAUNCHER)
+        self.assertEqual(json.dumps(out["deep"]), json.dumps(doc["deep"]))
+        self.assertEqual(json.dumps(doc), json.dumps(json.loads(text)))
+        self.assertEqual(sorted(out["hooks"]), sorted(AUGGIE_EVENTS))
+        self.assertEqual(list(out), ["hooks", "deep"])
+
+    def test_values_json_cannot_hold_raise_value_error(self):
+        too_deep = []
+        for _ in range(100000):
+            too_deep = [too_deep]
+        circular = []
+        circular.append(circular)
+        table = [
+            ("an object", {"x": object()}),
+            ("a set", {"x": {1, 2}}),
+            ("bytes", {"x": b"raw"}),
+            ("a circular list", {"x": circular}),
+            ("too deep for the copy", {"x": too_deep}),
+            ("under a hook entry", {"hooks": {"Stop": [{"hooks": [{"command": object()}]}]}}),
+        ]
+        for name, doc in table:
+            with self.subTest(name):
+                with self.assertRaises(ValueError) as cm:
+                    compile_auggie_settings(doc, LAUNCHER)
+                self.assertNotIsInstance(cm.exception, RecursionError)
+
+
 class SourceTest(unittest.TestCase):
     """R1 and R8, read from the module's source."""
 
-    STDLIB = {"collections", "copy", "os", "re"}
+    STDLIB = {"collections", "json", "os", "re"}
 
     def setUp(self):
         self.text = SOURCE.read_text(encoding="utf-8")
