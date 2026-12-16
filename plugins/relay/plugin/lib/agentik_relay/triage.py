@@ -309,6 +309,26 @@ def s4_expires_at(created_at: int) -> int:
     return _require_non_neg_int(created_at, "created_at") + S4_EXPIRY_SECONDS
 
 
+def _s4_window(created_at: Any, expires_at: Any) -> Tuple[int, int]:
+    """The one check of an S4 finding's date and expiry (row s4-prep-triage-gherkin-fixes R1).
+
+    The date is required; an absent expiry is the date plus `S4_EXPIRY_SECONDS`; a given one is a
+    non-negative int above the date and at most `S4_EXPIRY_SECONDS` after it. Else `TriageError`.
+    """
+    if created_at is None:
+        raise TriageError("S4 finding requires created_at (or now, where validated)")
+    created = _require_non_neg_int(created_at, "created_at")
+    latest = created + S4_EXPIRY_SECONDS
+    if expires_at is None:
+        return created, latest
+    expires = _require_non_neg_int(expires_at, "expires_at")
+    if expires <= created or expires > latest:
+        raise TriageError(
+            "S4 expires_at must lie within 30 days (%d s) of created_at" % S4_EXPIRY_SECONDS
+        )
+    return created, expires
+
+
 def s4_applies_to_task(
     finding: Mapping[str, Any],
     modified_paths: Iterable[str],
@@ -323,13 +343,7 @@ def s4_applies_to_task(
     now_ts = _require_non_neg_int(now, "now")
     if _validate_level(finding.get("level")) != "S4":
         return False
-    expires_at = finding.get("expires_at")
-    if expires_at is None:
-        if finding.get("created_at") is None:
-            raise TriageError("S4 finding requires created_at or expires_at")
-        expires_at = s4_expires_at(finding["created_at"])
-    else:
-        expires_at = _require_non_neg_int(expires_at, "expires_at")
+    _created_at, expires_at = _s4_window(finding.get("created_at"), finding.get("expires_at"))
     if now_ts >= expires_at:
         return False
     raw_path = _extract_raw_path(finding)
@@ -575,28 +589,11 @@ def validate_finding(
         out["expiry_seconds"] = S4_EXPIRY_SECONDS
 
         created_at = finding.get("created_at")
-        expires_at = finding.get("expires_at")
         if created_at is None and now is not None:
             created_at = _require_non_neg_int(now, "now")
-        if created_at is not None:
-            created_at = _require_non_neg_int(created_at, "created_at")
-            max_exp = created_at + S4_EXPIRY_SECONDS
-            if expires_at is None:
-                expires_at = max_exp
-            else:
-                expires_at = _require_non_neg_int(expires_at, "expires_at")
-                if expires_at <= created_at or expires_at > max_exp:
-                    raise TriageError(
-                        "S4 expires_at must lie within 30 days (%d s) of created_at"
-                        % S4_EXPIRY_SECONDS
-                    )
-            out["created_at"] = created_at
-            out["expires_at"] = expires_at
-        elif expires_at is not None:
-            expires_at = _require_non_neg_int(expires_at, "expires_at")
-            if expires_at == 0:
-                raise TriageError("S4 expires_at must be positive")
-            out["expires_at"] = expires_at
+        created_at, expires_at = _s4_window(created_at, finding.get("expires_at"))
+        out["created_at"] = created_at
+        out["expires_at"] = expires_at
 
     return out
 
