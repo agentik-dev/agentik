@@ -208,6 +208,16 @@ class TestR1R2ForegroundBound(_Base):
         self.assertFalse(res.timed_out)
         self.assertTrue(self.wait_gone(pid), "background sleep %d alive after ok=True" % pid)
 
+    def test_r2_group_kill_holds_when_the_process_table_cannot_be_read(self):
+        with mock.patch.object(cf, "_process_table", return_value=[]):
+            res = cf.run_foreground_check(
+                self.repo, "sleep 45 >/dev/null 2>&1 & echo $!", timeout_sec=5, env=self.env
+            )
+        pid = int(res.stdout.strip())
+        self.record_pid(pid, "r2c")
+        self.assertTrue(res.ok, res)
+        self.assertTrue(self.wait_gone(pid), "background sleep %d alive with no process table" % pid)
+
 
 class TestR3ScreenRoutes(_Base):
     def setUp(self):
