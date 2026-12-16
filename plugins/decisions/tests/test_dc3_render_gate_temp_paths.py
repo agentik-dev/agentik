@@ -487,6 +487,36 @@ class B1SpelledHome(Spellings):
                 self.assertFalse(os.path.exists(self.owner))
                 os.remove(found[0])
 
+    def test_b1_an_absent_config_folder_in_nfc_takes_its_nfd_spelling(self):
+        self.nfd_home()
+        config = os.path.join(self.scratch, "caf\u00e9", "conf")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": config}):
+            found = self.gate(os.path.join(self.scratch, "cafe\u0301", "conf", "CLAUDE.md"))
+        self.assertEqual(found, (os.path.join(config, "edit-gates"), ""))
+        self.assertFalse(os.path.exists(self.owner))
+
+    def test_b1_an_absent_folder_is_not_below_itself_in_another_spelling(self):
+        folder = os.path.join(self.scratch, "Gone", "conf")
+        spelled = os.path.join(self.scratch, "gONE", "conf")
+        if not names_the_same(self.home, self.spellings().get("case", "")):
+            self.skipTest("this volume tells letter case apart")
+        self.assertTrue(render._below(os.path.join(spelled, "x.md"), folder))
+        self.assertFalse(render._below(spelled, folder))
+        self.assertFalse(render._below(folder, folder))
+
+    def test_b1_a_scratch_link_to_home_spelled_another_way_lists_in_the_folders_list(self):
+        # the link's own text spells the home folder in the other case, so its real path
+        # does too: the real path's folders are matched by the file system as well
+        for name, home in self.spellings().items():
+            with self.subTest(spelling=name):
+                link = os.path.join(self.scratch, "notes-%s" % name)
+                os.symlink(os.path.join(home, "notes"), link)
+                self.assertEqual(self.gate(os.path.join(link, "CLAUDE.md")),
+                                 (os.path.join(link, GATES), ""))
+                self.assertEqual(self.lines(os.path.join(self.notes, GATES)), ["CLAUDE.md"])
+                self.assertFalse(os.path.exists(self.owner))
+                self.clear()
+
     def test_b1_a_render_into_home_spelled_another_way_lists_and_says_so(self):
         ledger = os.path.join(self.scratch, "spoold", "DECISIONS.md")
         os.makedirs(os.path.dirname(ledger))
