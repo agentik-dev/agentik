@@ -14,6 +14,7 @@ created."""
 import io
 import os
 import shutil
+import signal
 import tempfile
 from unittest import mock
 
@@ -34,6 +35,10 @@ SCRATCH = ("/private/tmp/spoold-scratch/s/1/scratchpad/CLAUDE.md",
            "/private/var/folders/zz/spoold0000gn/T/spoold/CLAUDE.md",
            "/spoold-nowhere/CLAUDE.md",
            "/private/tmp/spoold-scratch/s/1/scratchpad/decisions/[0-9]*.md")
+
+
+class Hung(Exception):
+    """A call cut by the test's timer; not an `OSError`, which `gate_warnings` drops."""
 
 
 def no_process(*args, **kwargs):
@@ -268,8 +273,10 @@ class R4Lint(Base):
 
 class R8HomeRoot(Base):
     """R8: a home of `/` is the root, so every absolute target is below it, as at the base,
-    and no answer depends on the working folder. `_gate_line` and `_stray` alone: they write
-    nothing, so nothing is written under `/.claude`; red at the first build's head."""
+    and no answer depends on the working folder. `_gate_line`, `_stray` and `gate_warnings`
+    alone: they write nothing, so nothing is written under `/.claude`; R8's red at the first
+    build's head. R9: the root is not below itself, so a file directly in it is the owner's
+    and `--lint`'s walk up ends there; red at the second build's head."""
 
     # review 1's two targets, each made up and never created; the base's answer with `HOME`
     # of `/` read as the root, the folder layer
@@ -310,6 +317,44 @@ class R8HomeRoot(Base):
             with self.subTest(target=target):
                 self.assertEqual(self.answers(lambda: render._stray(target, "")),
                                  [False, False])
+
+    def test_r9_a_file_directly_in_a_home_of_root_is_the_owners_as_tilde(self):
+        # review 2's B2: the home folder itself is not below the home folder
+        target = "/spoold-root.md"
+        moved = os.path.join(self.scratch, "cfg")
+        for config, owner in ((None, "/.claude"), (moved, moved)):
+            with self.subTest(config=config):
+                if config is not None:
+                    os.environ["CLAUDE_CONFIG_DIR"] = config
+                self.assertEqual(self.answers(lambda: render._gate_line(target)),
+                                 [(os.path.join(owner, "edit-gates"), "~/spoold-root.md")] * 2)
+        self.assertFalse(os.path.exists(os.path.join(moved, "edit-gates")))
+
+    def test_r9_lint_ends_under_a_home_of_root_from_each_working_folder(self):
+        # review 2's B1: `_lower_layer` walks up from an owner's line and stops at the root;
+        # the owner's list is moved to the scratch folder, so nothing is read or written
+        # under `/.claude`, and an in-process timer turns a hang into a failure
+        moved = os.path.join(self.scratch, "cfg")
+        self.write(os.path.join(moved, "edit-gates"), "# list\n/spoold-nowhere/x.md\n")
+        os.environ["CLAUDE_CONFIG_DIR"] = moved
+        ledger = os.path.join(self.scratch, "DECISIONS.md")
+
+        def hung(signum, frame):
+            raise Hung("gate_warnings did not end within 5 s")
+
+        old = signal.signal(signal.SIGALRM, hung)
+        self.addCleanup(signal.signal, signal.SIGALRM, old)
+        self.addCleanup(signal.setitimer, signal.ITIMER_REAL, 0)
+
+        def lint():
+            signal.setitimer(signal.ITIMER_REAL, 5)
+            try:
+                return render.gate_warnings(ledger)
+            except Hung as why:
+                return str(why)
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+        self.assertEqual(self.answers(lint), [[], []])
 
 
 if __name__ == "__main__":
