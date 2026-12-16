@@ -29,10 +29,11 @@ from typing import List, Optional
 MAX_BYTES = 4096
 
 # The shell's tokens, tried in this order at each place; `bad` is an open quote or a lone `\`.
+# The blanks are a space and a tab; a newline and a lone `&` (not `&>`, `>&` or `|&`) end a command.
 _TOKENS = re.compile(r"""
-    (?P<space>(?:\s|\\\n)+) |(?P<comment>\#[^\n]*) | (?P<sep>&&|\|\||;;?)
-  | (?P<redirect>\d*(?:&>>?|<<<|<<-?|>>|<>|>\||[<>]&?)) | (?P<stop>\|&?|&) | (?P<paren>[()])
-  | (?P<word>(?:[^\s;&|<>()'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+) | (?P<bad>.)
+    (?P<space>(?:[ \t]|\\\n)+) |(?P<comment>\#[^\n]*) | (?P<sep>&&|\|\||;;?|\n|&(?!>))
+  | (?P<redirect>\d*(?:&>>?|<<<|<<-?|>>|<>|>\||[<>]&?)) | (?P<stop>\|&?) | (?P<paren>[()])
+  | (?P<word>(?:[^ \t\n;&|<>()'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+) | (?P<bad>.)
 """, re.S | re.X)
 # Quote removal, and a backslash before a newline joins a word's two parts; a backslash inside
 # double quotes is kept, which changes no word read here.
@@ -58,7 +59,7 @@ def check(line: str) -> Optional[str]:
     text = _without_heredoc_bodies(line) if "<<" in line else line
     # A backslash before a newline is a space between words and part of a word inside one; a
     # comment's text runs to the newline, so a backslash at its end joins nothing.
-    tokens = [(m.lastgroup, m.group()) for m in _TOKENS.finditer(text + "\n;")
+    tokens = [(m.lastgroup, m.group()) for m in _TOKENS.finditer(text + "\n")
               if m.lastgroup not in ("space", "comment")]
     if any(kind == "bad" for kind, _ in tokens):
         return None
@@ -78,21 +79,18 @@ def check(line: str) -> Optional[str]:
 
 
 def _without_heredoc_bodies(text: str) -> str:
-    """`text` with each heredoc's body and end line removed, quoting ignored; where a line opens a
-    heredoc, a `;` line takes the body's place, since the shell ends the command at that line. A
-    line that ends in a backslash outside a comment (its last token a lone `\\`) is joined to the
-    next first, so a body starts after the joined line; a body's own lines are never joined."""
+    """`text` with each heredoc's body and end line removed, quoting ignored; the newline after
+    the line that opens a heredoc ends its command. A line that ends in a backslash outside a
+    comment (its last token a lone `\\`) is joined to the next first, so a body starts after the
+    joined line; a body's own lines are never joined."""
     lines, kept = text.split("\n")[::-1], []
     while lines:
         kept.append(last := lines.pop())
         while lines and last.endswith("\\") and [*_TOKENS.finditer(last)][-1].lastgroup == "bad":
             kept[-1] += "\n" + (last := lines.pop())
-        opened = _HEREDOC.findall(kept[-1])
-        for dash, *end in opened:
+        for dash, *end in _HEREDOC.findall(kept[-1]):
             while lines and (lines.pop().lstrip("\t") if dash else lines.pop()) != "".join(end):
                 pass
-        if opened:
-            kept.append(";")
     return "\n".join(kept)
 
 
