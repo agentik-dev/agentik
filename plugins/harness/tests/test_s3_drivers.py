@@ -1,0 +1,534 @@
+"""Row s3-prep-driver-auggie: one standard-library module reads and sets the host-agnostic driver
+contract (`AGENTIK_DRIVER`, `AGENTIK_SESSION_ID`, `AGENTIK_ROLE`) and compiles the harness's hooks
+into a user-level Auggie `settings.json` document (R1 to R10). Each table runs as subtests; no test
+reads or writes a home folder, starts a process or imports `sync`."""
+
+import ast
+import copy
+import json
+import os
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from agentik_harness import band
+from agentik_harness import drivers
+from agentik_harness.drivers import (
+    AUGGIE_EVENTS,
+    DRIVERS,
+    ROLES,
+    VARS,
+    Contract,
+    ContractError,
+    apply_contract,
+    compile_auggie_settings,
+    contract_for_hook,
+    read_contract,
+)
+
+SOURCE = Path(drivers.__file__).resolve()
+LAUNCHER = "/opt/example/bin/agentik-harness"
+OTHER = "/srv/example/tools/agentik-harness"
+EM_DASH = "\u2014"
+
+# What the harness's `sync` writes at the base (c937c107) into an absent `~/.augment/settings.json`
+# with LAUNCHER: produced once by a probe in a temporary home, pasted here (R7).
+BASE_SYNC_TEXT = """{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/example/bin/agentik-harness hook --host auggie SessionStart",
+            "timeout": 8000
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/example/bin/agentik-harness hook --host auggie UserPromptSubmit",
+            "timeout": 8000
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/example/bin/agentik-harness hook --host auggie Stop",
+            "timeout": 8000
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/example/bin/agentik-harness hook --host auggie PreToolUse",
+            "timeout": 8000
+          }
+        ]
+      }
+    ]
+  }
+}
+"""
+
+
+def bad_spellings(word):
+    """At least six invalid spellings of a valid value: case, a space, a newline, a NUL, a Cyrillic
+    look-alike, a prefix (and a longer form)."""
+    cyr = {"a": "\u0430", "c": "\u0441", "e": "\u0435", "o": "\u043e", "r": "\u0440", "i": "\u0456"}
+    first = next(i for i, ch in enumerate(word) if ch in cyr)
+    look = word[:first] + cyr[word[first]] + word[first + 1:]
+    return {
+        "upper": word.upper(),
+        "title": word.title(),
+        "lead space": " " + word,
+        "trail space": word + " ",
+        "newline": word + "\n",
+        "nul": word + "\x00",
+        "cyrillic": look,
+        "prefix": word[:-1],
+        "longer": word + "x",
+    }
+
+
+class ValuesTest(unittest.TestCase):
+    """R1 and R3: the names the module exports, its value sets, and the checks of each value."""
+
+    def test_the_exported_names_and_values(self):
+        self.assertEqual(sorted(drivers.__all__), sorted([
+            "DRIVERS", "ROLES", "VARS", "AUGGIE_EVENTS", "Contract", "ContractError",
+            "read_contract", "contract_for_hook", "apply_contract", "compile_auggie_settings",
+        ]))
+        self.assertEqual(DRIVERS, ("claude", "auggie", "agy"))
+        self.assertEqual(ROLES, ("driver", "worker", "service"))
+        self.assertEqual(VARS, ("AGENTIK_DRIVER", "AGENTIK_SESSION_ID", "AGENTIK_ROLE"))
+        self.assertEqual(AUGGIE_EVENTS, ("SessionStart", "UserPromptSubmit", "Stop", "PreToolUse"))
+        self.assertEqual(Contract._fields, ("driver", "session_id", "role"))
+        self.assertTrue(issubclass(ContractError, ValueError))
+
+    def test_each_valid_driver_and_role_reads(self):
+        for d in DRIVERS:
+            with self.subTest(driver=d):
+                self.assertEqual(read_contract({"AGENTIK_DRIVER": d}).driver, d)
+        for r in ROLES:
+            with self.subTest(role=r):
+                self.assertEqual(read_contract({"AGENTIK_ROLE": r}).role, r)
+
+    def test_invalid_spellings_raise_naming_the_variable_never_the_value(self):
+        table = [("AGENTIK_DRIVER", d) for d in DRIVERS] + [("AGENTIK_ROLE", r) for r in ROLES]
+        for var, word in table:
+            for kind, value in bad_spellings(word).items():
+                with self.subTest(var=var, word=word, kind=kind):
+                    with self.assertRaises(ContractError) as cm:
+                        read_contract({var: value})
+                    msg = str(cm.exception)
+                    self.assertIn(var, msg)
+                    self.assertNotIn(value, msg)
+                    field = "driver" if var == "AGENTIK_DRIVER" else "role"
+                    with self.assertRaises(ContractError) as cm:
+                        apply_contract(Contract(**{"driver": None, "session_id": None, "role": None,
+                                                   field: value}), {})
+                    self.assertIn(var, str(cm.exception))
+                    self.assertNotIn(value, str(cm.exception))
+
+    def test_session_ids_take_the_verdict_of_valid_conversation_id(self):
+        table = [
+            ("a" * 128, True), ("a" * 129, False), (".x", False), ("_x", True), ("a..b", False),
+            ("a/b", False), ("a b", False), ("", False), ("caf\u00e9", False), ("x", True),
+            ("A_1.2-3", True), ("-x", False), ("x\n", False), ("x\x00", False), ("x.", True),
+            ("a..", False), ("0f8e7d6c-1b2a-4c3d-9e8f-7a6b5c4d3e2f", True), ("\u0430bc", False),
+        ]
+        self.assertGreaterEqual(len(table), 14)
+        for sid, valid in table:
+            with self.subTest(sid=sid):
+                self.assertEqual(band.valid_conversation_id(sid), valid)
+                if sid == "":
+                    self.assertIsNone(read_contract({"AGENTIK_SESSION_ID": sid}).session_id)
+                elif valid:
+                    self.assertEqual(read_contract({"AGENTIK_SESSION_ID": sid}).session_id, sid)
+                else:
+                    with self.assertRaises(ContractError) as cm:
+                        read_contract({"AGENTIK_SESSION_ID": sid})
+                    self.assertIn("AGENTIK_SESSION_ID", str(cm.exception))
+                    self.assertNotIn(sid, str(cm.exception))
+                if valid:
+                    self.assertEqual(apply_contract(Contract(None, sid, None), {}),
+                                     {"AGENTIK_SESSION_ID": sid})
+                else:
+                    with self.assertRaises(ContractError):
+                        apply_contract(Contract(None, sid, None), {})
+
+
+class ReadContractTest(unittest.TestCase):
+    """R4: the three variables, inference from exactly one host's variables, empty values."""
+
+    def test_the_table(self):
+        uuid = "0f8e7d6c-1b2a-4c3d-9e8f-7a6b5c4d3e2f"
+        table = [
+            ("nothing", {}, Contract(None, None, None)),
+            ("claude session id", {"CLAUDE_CODE_SESSION_ID": uuid}, Contract("claude", uuid, None)),
+            ("CLAUDECODE", {"CLAUDECODE": "1"}, Contract("claude", None, None)),
+            ("augment session id", {"AUGMENT_SESSION_ID": "aug1"}, Contract("auggie", "aug1", None)),
+            ("auggie session id", {"AUGGIE_SESSION_ID": "aug2"}, Contract("auggie", "aug2", None)),
+            ("augment before auggie", {"AUGMENT_SESSION_ID": "aug1", "AUGGIE_SESSION_ID": "aug2"},
+             Contract("auggie", "aug1", None)),
+            ("antigravity conversation", {"ANTIGRAVITY_CONVERSATION_ID": "cv1"},
+             Contract("agy", "cv1", None)),
+            ("antigravity address", {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:1"},
+             Contract("agy", None, None)),
+            ("claude and auggie", {"CLAUDE_CODE_SESSION_ID": uuid, "AUGMENT_SESSION_ID": "aug1"},
+             Contract(None, None, None)),
+            ("claude and agy", {"CLAUDECODE": "1", "ANTIGRAVITY_LS_ADDRESS": "x"},
+             Contract(None, None, None)),
+            ("auggie and agy", {"AUGGIE_SESSION_ID": "aug2", "ANTIGRAVITY_CONVERSATION_ID": "cv1"},
+             Contract(None, None, None)),
+            ("all three", {"CLAUDECODE": "1", "AUGGIE_SESSION_ID": "a", "ANTIGRAVITY_LS_ADDRESS": "x"},
+             Contract(None, None, None)),
+            ("explicit driver over another host's", {"AGENTIK_DRIVER": "auggie",
+                                                     "CLAUDE_CODE_SESSION_ID": uuid},
+             Contract("auggie", None, None)),
+            ("explicit driver takes its own id", {"AGENTIK_DRIVER": "agy",
+                                                  "CLAUDE_CODE_SESSION_ID": uuid,
+                                                  "ANTIGRAVITY_CONVERSATION_ID": "cv1"},
+             Contract("agy", "cv1", None)),
+            ("explicit id over the host's", {"AGENTIK_SESSION_ID": "s1",
+                                             "CLAUDE_CODE_SESSION_ID": uuid},
+             Contract("claude", "s1", None)),
+            ("id with no driver", {"AGENTIK_SESSION_ID": "s1"}, Contract(None, "s1", None)),
+            ("role never inferred", {"CLAUDE_CODE_SESSION_ID": uuid}, Contract("claude", uuid, None)),
+            ("all three set", {"AGENTIK_DRIVER": "claude", "AGENTIK_SESSION_ID": "s1",
+                               "AGENTIK_ROLE": "worker"}, Contract("claude", "s1", "worker")),
+            ("empty driver reads unset", {"AGENTIK_DRIVER": "", "AUGMENT_SESSION_ID": "aug1"},
+             Contract("auggie", "aug1", None)),
+            ("empty id reads unset", {"AGENTIK_SESSION_ID": "", "AUGMENT_SESSION_ID": "aug1"},
+             Contract("auggie", "aug1", None)),
+            ("empty role reads unset", {"AGENTIK_ROLE": ""}, Contract(None, None, None)),
+            ("empty host variable", {"CLAUDECODE": "", "AUGMENT_SESSION_ID": "aug1"},
+             Contract("auggie", "aug1", None)),
+            ("empty augment falls to auggie", {"AUGMENT_SESSION_ID": "", "AUGGIE_SESSION_ID": "aug2"},
+             Contract("auggie", "aug2", None)),
+        ]
+        for name, env, want in table:
+            with self.subTest(name):
+                before = dict(env)
+                self.assertEqual(read_contract(env), want)
+                self.assertEqual(env, before)
+
+    def test_an_invalid_host_session_id_names_its_variable(self):
+        with self.assertRaises(ContractError) as cm:
+            read_contract({"CLAUDE_CODE_SESSION_ID": "../x"})
+        self.assertIn("CLAUDE_CODE_SESSION_ID", str(cm.exception))
+        self.assertNotIn("../x", str(cm.exception))
+
+    def test_none_reads_the_environment_at_call_time(self):
+        with mock.patch.dict(os.environ, {"AGENTIK_DRIVER": "agy", "AGENTIK_ROLE": "service"},
+                             clear=True):
+            self.assertEqual(read_contract(), Contract("agy", None, "service"))
+        with mock.patch.dict(os.environ, {"AUGGIE_SESSION_ID": "z9"}, clear=True):
+            self.assertEqual(read_contract(None), Contract("auggie", "z9", None))
+
+
+class HookContractTest(unittest.TestCase):
+    """R5: what a process `hook --host <host> <Event>` starts is; nested hosts; payload shapes."""
+
+    def test_the_table(self):
+        nested = {"AGENTIK_DRIVER": "claude", "AGENTIK_SESSION_ID": "c1", "AGENTIK_ROLE": "driver",
+                  "CLAUDE_CODE_SESSION_ID": "c1"}
+        own = {"AGENTIK_DRIVER": "auggie", "AGENTIK_SESSION_ID": "w1", "AGENTIK_ROLE": "worker"}
+        table = [
+            ("payload id", "auggie", {"session_id": "p1"}, {}, Contract("auggie", "p1", None)),
+            ("conversation_id", "auggie", {"conversation_id": "p2"}, {},
+             Contract("auggie", "p2", None)),
+            ("conversationId", "agy", {"conversationId": "p3"}, {}, Contract("agy", "p3", None)),
+            ("session_id first", "auggie", {"session_id": "a", "conversation_id": "b",
+                                            "conversationId": "c"}, {}, Contract("auggie", "a", None)),
+            ("empty skipped", "auggie", {"session_id": "", "conversation_id": "b"}, {},
+             Contract("auggie", "b", None)),
+            ("null skipped", "auggie", {"session_id": None, "conversationId": "c"}, {},
+             Contract("auggie", "c", None)),
+            ("nested in claude, no payload id", "auggie", {}, nested, Contract("auggie", None, None)),
+            ("nested in claude, payload id", "auggie", {"session_id": "p1"}, nested,
+             Contract("auggie", "p1", None)),
+            ("nested in agy", "auggie", {}, {"ANTIGRAVITY_CONVERSATION_ID": "cv1"},
+             Contract("auggie", None, None)),
+            ("host variable without the driver variable", "auggie", {},
+             {"AUGMENT_SESSION_ID": "aug1"}, Contract("auggie", None, None)),
+            ("own driver, no payload id", "auggie", {}, own, Contract("auggie", "w1", "worker")),
+            ("own driver, payload id", "auggie", {"session_id": "p1"}, own,
+             Contract("auggie", "p1", "worker")),
+            ("own driver, host variable", "auggie", {},
+             {"AGENTIK_DRIVER": "auggie", "AUGMENT_SESSION_ID": "aug1"},
+             Contract("auggie", "aug1", None)),
+            ("invalid driver variable is ignored", "auggie", {},
+             {"AGENTIK_DRIVER": "Auggie", "AGENTIK_ROLE": "worker"}, Contract("auggie", None, None)),
+            ("claude host", "claude", {"session_id": "s"}, {}, Contract("claude", "s", None)),
+        ]
+        for name, host, payload, env, want in table:
+            with self.subTest(name):
+                p_before, e_before = copy.deepcopy(payload), dict(env)
+                self.assertEqual(contract_for_hook(host, payload, env), want)
+                self.assertEqual((payload, env), (p_before, e_before))
+
+    def test_payload_shapes_that_read_as_empty(self):
+        own = {"AGENTIK_DRIVER": "auggie", "AGENTIK_SESSION_ID": "w1"}
+        for payload in (None, [], ["session_id"], "session_id", 5, ("a", "b")):
+            with self.subTest(payload=payload):
+                self.assertEqual(contract_for_hook("auggie", payload, {}),
+                                 Contract("auggie", None, None))
+                self.assertEqual(contract_for_hook("auggie", payload, own),
+                                 Contract("auggie", "w1", None))
+
+    def test_invalid_fields_raise_naming_the_field(self):
+        table = [
+            ("session_id", 5), ("session_id", ["a"]), ("conversation_id", {"x": 1}),
+            ("conversationId", True), ("session_id", "../etc"), ("conversation_id", "a b"),
+            ("conversationId", "x" * 129),
+        ]
+        for field, value in table:
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(ContractError) as cm:
+                    contract_for_hook("auggie", {field: value}, {})
+                self.assertIn(field, str(cm.exception))
+                if isinstance(value, str):
+                    self.assertNotIn(value, str(cm.exception))
+
+    def test_a_host_outside_the_drivers_raises(self):
+        for host in ("Auggie", "codex", "", None, "auggie "):
+            with self.subTest(host=host):
+                with self.assertRaises(ContractError):
+                    contract_for_hook(host, {"session_id": "s"}, {})
+
+    def test_an_invalid_role_of_the_own_driver_raises(self):
+        with self.assertRaises(ContractError) as cm:
+            contract_for_hook("auggie", {}, {"AGENTIK_DRIVER": "auggie", "AGENTIK_ROLE": "Worker"})
+        self.assertIn("AGENTIK_ROLE", str(cm.exception))
+
+
+class ApplyContractTest(unittest.TestCase):
+    """R6: a new dict, the three variables replaced, the round trip over the product."""
+
+    def test_the_round_trip_over_the_product(self):
+        ids = ("s1", "0f8e7d6c-1b2a-4c3d-9e8f-7a6b5c4d3e2f", "a" * 128, None)
+        for d in DRIVERS + (None,):
+            for r in ROLES + (None,):
+                for sid in ids:
+                    c = Contract(d, sid, r)
+                    with self.subTest(contract=c):
+                        self.assertEqual(read_contract(apply_contract(c, {})), c)
+
+    def test_only_the_three_variables_are_removed(self):
+        env = {"AGENTIK_DRIVER": "claude", "AGENTIK_SESSION_ID": "old", "AGENTIK_ROLE": "driver",
+               "AGENTIK_OTHER": "keep", "PATH": "/usr/bin", "CLAUDECODE": "1"}
+        before = dict(env)
+        out = apply_contract(Contract("auggie", None, "worker"), env)
+        self.assertEqual(env, before)
+        self.assertIsNot(out, env)
+        self.assertEqual(out, {"AGENTIK_DRIVER": "auggie", "AGENTIK_ROLE": "worker",
+                               "AGENTIK_OTHER": "keep", "PATH": "/usr/bin", "CLAUDECODE": "1"})
+        self.assertEqual(apply_contract(Contract(None, None, None), env),
+                         {"AGENTIK_OTHER": "keep", "PATH": "/usr/bin", "CLAUDECODE": "1"})
+
+    def test_none_copies_the_environment_at_call_time(self):
+        with mock.patch.dict(os.environ, {"X_KEEP": "1", "AGENTIK_ROLE": "driver"}, clear=True):
+            out = apply_contract(Contract("agy", "s2", None))
+            self.assertEqual(out, {"X_KEEP": "1", "AGENTIK_DRIVER": "agy", "AGENTIK_SESSION_ID": "s2"})
+            self.assertEqual(os.environ.get("AGENTIK_ROLE"), "driver")
+            self.assertIsInstance(out, dict)
+
+
+def owned(launcher, event):
+    return {"type": "command", "command": "%s hook --host auggie %s" % (launcher, event),
+            "timeout": 8000}
+
+
+def foreign(cmd):
+    return {"type": "command", "command": cmd, "timeout": 5}
+
+
+class CompileAuggieTest(unittest.TestCase):
+    """R7: the compiler keeps every foreign entry and owns only its five-token commands."""
+
+    def compile_checked(self, doc, launcher=LAUNCHER):
+        before = copy.deepcopy(doc)
+        out = compile_auggie_settings(doc, launcher)
+        self.assertEqual(doc, before)
+        self.assertEqual(compile_auggie_settings(out, launcher), out)
+        return out
+
+    def test_the_literal_text_of_the_base(self):
+        out = self.compile_checked(None)
+        self.assertEqual(json.dumps(out, indent=2) + "\n", BASE_SYNC_TEXT)
+        self.assertEqual(json.dumps(compile_auggie_settings({}, LAUNCHER), indent=2) + "\n",
+                         BASE_SYNC_TEXT)
+
+    def test_the_cases(self):
+        lint = foreign("/opt/example/bin/lint-hook --fast")
+        doc_foreign = {"model": "x", "hooks": {"Stop": [{"hooks": [lint]}],
+                                               "PostToolUse": [{"matcher": "Bash", "hooks": [lint]}]}}
+        mixed = {"hooks": {"Stop": [{"matcher": "m", "hooks": [owned("/old/agentik-harness", "Stop"),
+                                                               lint]}]}}
+        own_cmd = {"hooks": {"SessionStart": [
+            {"command": "/old/bin/agentik-harness hook --host auggie SessionStart"},
+            {"command": "/opt/example/bin/notify start"},
+        ]}}
+        not_dict = {"hooks": {"Stop": ["text", 3, None, {"hooks": ["raw", owned(OTHER, "Stop")]}]}}
+        four = foreign("/x/agentik-harness hook --host auggie")
+        six = foreign("/x/agentik-harness hook --host auggie Stop --extra")
+        other_host = foreign("/x/agentik-harness hook --host claude Stop")
+        unknown_event = foreign("/x/agentik-harness hook --host auggie PostToolUse")
+        lookalike = {"hooks": {"Stop": [{"hooks": [four, six, other_host, unknown_event]}]}}
+        other_key = {"hooks": {"PostToolUse": [{"hooks": [owned(OTHER, "PreToolUse")]}]}}
+        empty_group = {"hooks": {"Stop": [{"hooks": []}]}}
+        table = [
+            ("foreign hooks kept", doc_foreign, {
+                "model": "x",
+                "Stop": [{"hooks": [lint]}],
+                "PostToolUse": [{"matcher": "Bash", "hooks": [lint]}],
+            }),
+            ("a mixed group keeps its foreign entry", mixed,
+             {"Stop": [{"matcher": "m", "hooks": [lint]}]}),
+            ("a group with its own command", own_cmd,
+             {"SessionStart": [{"command": "/opt/example/bin/notify start"}]}),
+            ("items that are not dicts", not_dict,
+             {"Stop": ["text", 3, None, {"hooks": ["raw"]}]}),
+            ("four, six tokens, another host, an unknown event", lookalike,
+             {"Stop": [{"hooks": [four, six, other_host, unknown_event]}]}),
+            ("an owned entry under another key", other_key, {"PostToolUse": []}),
+            ("an empty group is kept", empty_group, {"Stop": [{"hooks": []}]}),
+        ]
+        for name, doc, kept in table:
+            with self.subTest(name):
+                out = self.compile_checked(doc)
+                hooks = out["hooks"]
+                for key, value in out.items():
+                    if key != "hooks":
+                        self.assertEqual(value, kept[key])
+                for ev in AUGGIE_EVENTS:
+                    group = {"hooks": [owned(LAUNCHER, ev)]}
+                    if ev == "PreToolUse":
+                        group = {"matcher": ".*", "hooks": group["hooks"]}
+                    want = list(kept.get(ev, [])) + [group]
+                    self.assertEqual(hooks[ev], want)
+                for key in hooks:
+                    if key not in AUGGIE_EVENTS:
+                        self.assertEqual(hooks[key], kept[key])
+                self.assertEqual(list(hooks)[:len(doc["hooks"])], list(doc["hooks"]))
+
+    def test_a_launcher_change_leaves_only_the_new_entries(self):
+        first = self.compile_checked({"hooks": {"Stop": [{"hooks": [foreign("/opt/example/x")]}]}})
+        second = self.compile_checked(first, OTHER)
+        text = json.dumps(second)
+        self.assertNotIn(LAUNCHER, text)
+        self.assertEqual(text.count(OTHER), 4)
+        self.assertEqual(second["hooks"]["Stop"][0], {"hooks": [foreign("/opt/example/x")]})
+        self.assertEqual(second, compile_auggie_settings(
+            {"hooks": {"Stop": [{"hooks": [foreign("/opt/example/x")]}]}}, OTHER))
+
+    def test_status_line_forms(self):
+        table = [
+            ("owned string", "/opt/example/bin/agentik-harness statusline", False),
+            ("owned string, bare name", "agentik-harness statusline --host auggie", False),
+            ("owned dict", {"type": "command", "command": "/x/agentik-harness statusline"}, False),
+            ("foreign string", "/opt/example/bin/my-line agentik-harness", True),
+            ("foreign dict", {"type": "command", "command": "/opt/example/bin/my-line"}, True),
+            ("dict with no command", {"type": "command"}, True),
+            ("dict with a list command", {"command": ["/x/agentik-harness"]}, True),
+            ("a number", 7, True),
+            ("an empty string", "", True),
+            ("a name ending in it", "/x/not-agentik-harness", True),
+        ]
+        for name, value, kept in table:
+            with self.subTest(name):
+                out = self.compile_checked({"statusLine": value, "theme": "dark"})
+                self.assertEqual(out["theme"], "dark")
+                if kept:
+                    self.assertEqual(out["statusLine"], value)
+                else:
+                    self.assertNotIn("statusLine", out)
+
+    def test_value_errors(self):
+        docs = [
+            ("doc a list", []), ("doc a string", "{}"), ("hooks a list", {"hooks": []}),
+            ("hooks null", {"hooks": None}), ("event a dict", {"hooks": {"Stop": {"hooks": []}}}),
+            ("foreign event a string", {"hooks": {"Custom": "x"}}),
+        ]
+        for name, doc in docs:
+            with self.subTest(name):
+                before = copy.deepcopy(doc)
+                with self.assertRaises(ValueError):
+                    compile_auggie_settings(doc, LAUNCHER)
+                self.assertEqual(doc, before)
+        launchers = [
+            "agentik-harness", "bin/agentik-harness", "~/bin/agentik-harness",
+            "/opt/my dir/agentik-harness", "/opt/$HOME/agentik-harness", "/opt/x;y/agentik-harness",
+            "/opt/../bin/agentik-harness", "/opt/bin/agentik", "/opt/bin/agentik-harness2",
+            "/opt/bin/agentik-harness/", "/opt/\u0430/agentik-harness", "/opt/bin/agentik-harness\n",
+            "", None, 5,
+        ]
+        for launcher in launchers:
+            with self.subTest(launcher=launcher):
+                with self.assertRaises(ValueError):
+                    compile_auggie_settings(None, launcher)
+        for launcher in ("/a/agentik-harness", "/opt/x_1.2+3-4/agentik-harness", "/a/./agentik-harness"):
+            with self.subTest(launcher=launcher):
+                self.assertIn(launcher, json.dumps(compile_auggie_settings(None, launcher)))
+
+
+class SourceTest(unittest.TestCase):
+    """R1 and R8, read from the module's source."""
+
+    STDLIB = {"collections", "copy", "os", "re"}
+
+    def setUp(self):
+        self.text = SOURCE.read_text(encoding="utf-8")
+        self.tree = ast.parse(self.text)
+
+    def test_imports_are_standard_library(self):
+        names = set()
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Import):
+                names.update(a.name.split(".")[0] for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                names.add(node.module.split(".")[0])
+        self.assertTrue(names <= self.STDLIB, names - self.STDLIB)
+        self.assertNotIn("agentik_runner", self.text)
+
+    def test_nothing_runs_at_import(self):
+        for node in self.tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                continue
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Attribute):
+                    self.assertNotIn(sub.attr, ("environ", "getenv", "system", "popen"))
+                if isinstance(sub, ast.Name):
+                    self.assertNotIn(sub.id, ("open", "subprocess"))
+
+    def test_no_main_text_no_em_dash_plain_mode(self):
+        self.assertNotIn("__main__", self.text)
+        self.assertNotIn(EM_DASH, self.text)
+        self.assertNotIn(EM_DASH, Path(__file__).read_text(encoding="utf-8"))
+        self.assertFalse(os.access(str(SOURCE), os.X_OK))
+
+    def test_the_docstring_states_the_limits(self):
+        doc = ast.get_docstring(self.tree) or ""
+        for phrase in ("any process", "no authentication", "136", "person", "gatesconfirm"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, doc)
+
+
+if __name__ == "__main__":
+    unittest.main()
