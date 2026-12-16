@@ -48,6 +48,9 @@ _DATA_OPTIONS = ("-m", "-F", "--message", "--file", "--author", "--date", "--pat
 # each also refused as a prefix, since git takes an unambiguous prefix of a long option.
 _ADD = ("add", "Au", ("all", "update", "no-ignore-removal"))
 _SWEEPS = {"add": _ADD, "stage": _ADD, "commit": ("commit", "a", ("all",))}
+# The pathspecs of add that take every change below the top or the folder; a word of `*` alone
+# is one too. They are read after `--` as well: `--` ends the flags, never the operands.
+_SWEEPING_PATHS = (".", "./", ":/")
 # A heredoc's `<<` or `<<-` (not `<<<`) and its delimiter word, bare, '…' or "…".
 _HEREDOC = re.compile(r"""(?<!<)<<(?!<)(-?)\s*(?:'([^']*)'|"([^"]*)"|\\?([^\s;&|<>()'"\\]+))""")
 
@@ -103,12 +106,14 @@ def _read_git(words: List[str]) -> Optional[str]:
     if i >= len(words) or words[i] not in _SWEEPS:
         return None
     sub, letters, names = _SWEEPS[words[i]]
-    skip = False
+    skip, flags = False, True
     for word in words[i + 1:]:
         if skip:
             skip = False
-        elif word == "--":
-            return None
+        elif sub == "add" and (word in _SWEEPING_PATHS or set(word) == {"*"}):
+            return "git add " + word
+        elif word == "--" or not flags:
+            flags = False
         elif word in _DATA_OPTIONS:
             skip = True
         elif word.startswith("--"):
