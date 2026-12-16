@@ -12,6 +12,6 @@ date: 2026-12-16
 - 22.2 `agentik relay pilot status --check` MUST exit 1, authorizing no retirement, while the coordinator and triage share of model tokens is above 20%.
 - 22.3 `agentik relay pilot status --check` MUST exit 1, authorizing no retirement, while the review and retry share of model tokens is above 35%.
 - 22.4 `agentik relay pilot status --check` MUST exit 1, authorizing no retirement, while the first-review and holdout block rate is above 35%.
-- 22.5 `agentik relay pilot status --check` MUST exit 1, authorizing no retirement, while a statement in force in the relay's `SPEC.md` has no recorded disposition.
+- 22.5 `agentik relay pilot status --check` MUST exit 1, authorizing no retirement, while a statement in force of the Go relay's spec records 1 to 16 has no recorded disposition.
 - 22.6 `agentik relay pilot status --check` MUST exit 1, authorizing no retirement, while a process of the Go relay, `session unattended`, the runner's streamed service or the scribe agent is live.
 - 22.7 `agentik relay pilot status --check` MUST exit 1, authorizing no retirement, while a search of the active tree finds a caller of the Go relay, `session unattended`, the runner's streamed service or the scribe agent.
