@@ -806,6 +806,16 @@ DENY = ("remote.origin.pushurl", unattended.DENIED_PUSH_URL)
 TOKEN = ("http.https" + "://example.invalid/.extraheader",
          "AUTHORIZATION: bearer " + "gh" + "p_" + "Aa1" * 13 + "Z")
 COLOR = ("color.ui", "never")
+# R9: remote names and counts of a secret's shape (`gate.SECRET_VALUE`), made-up values.
+GH_REMOTE = "gh" + "p_" + "Aa1" * 6
+SK_REMOTE = "sk" + "-ant-" + "Aa1" * 6
+LONG_COUNTS = ("9999999997", "9999999999", "12345678901")
+SECRET_COUNTS = ("gh" + "p_" + "Aa1" * 13 + "Z", "2 " + "gh" + "p_" + "Aa1" * 13 + "Z",
+                 "https://u:p" + "@example.invalid/2")
+
+
+def _barrier(*remotes):
+    return [(f"remote.{r}.pushurl", v) for r in remotes for v in ("", unattended.DENIED_PUSH_URL)]
 
 
 class PureBareEnvBarrierTest(unittest.TestCase):
@@ -887,6 +897,61 @@ class PureBareEnvBarrierTest(unittest.TestCase):
         fork = [("remote.fork.pushurl", v) for v in ("", unattended.DENIED_PUSH_URL)]
         self.assertEqual(self._git(env), _group(EMPTY, DENY, *fork))
 
+    def test_a_remote_named_like_a_token_keeps_its_barrier_under_a_long_count(self):
+        """ss1-...-2 R9: `barrier_pairs` reads the caller's own environment, so a pair
+        `gate.split_env` withholds by its value's shape, under a name `gate.GIT_PAIR` does not
+        read, is still the barrier's."""
+        for count in LONG_COUNTS:
+            for remotes in ([GH_REMOTE], [SK_REMOTE], ["origin", GH_REMOTE, SK_REMOTE]):
+                env = unattended.push_deny({"GIT_CONFIG_COUNT": count}, remotes)
+                self.assertEqual(self._git(env), _group(*_barrier(*remotes)), (count, remotes))
+
+    def test_a_count_of_a_secrets_shape_keeps_the_barrier(self):
+        """ss1-...-2 R9: a `GIT_CONFIG_COUNT` `gate.split_env` withholds is present in the
+        caller's environment and no count `gate.GIT_NUMBER` reads, so the barrier is kept."""
+        for count in SECRET_COUNTS:
+            self.assertEqual(self._git(_group(EMPTY, DENY, count=count)), _group(EMPTY, DENY))
+            mixed = _group(COLOR, EMPTY, TOKEN, DENY, count=count)
+            self.assertEqual(self._git(mixed), _group(EMPTY, DENY))
+
+    def test_a_token_pair_never_reaches_the_check_under_a_long_or_secret_count(self):
+        """ss1-...-2 R9: reading the caller's own environment lets no pair but the barrier's
+        through, whatever the count and wherever the token's pair is numbered."""
+        for count in LONG_COUNTS:
+            before = str(int(count) - 1)
+            caller = {"GIT_CONFIG_COUNT": count, "GIT_CONFIG_KEY_0": TOKEN[0],
+                      "GIT_CONFIG_VALUE_0": TOKEN[1], f"GIT_CONFIG_KEY_{before}": TOKEN[0],
+                      f"GIT_CONFIG_VALUE_{before}": TOKEN[1]}
+            env = unattended.push_deny(caller, [GH_REMOTE])
+            env.update({"GIT_CONFIG_KEY_99999999999": TOKEN[0],
+                        "GIT_CONFIG_VALUE_99999999999": TOKEN[1]})
+            got = self._git(env)
+            self.assertEqual(got, _group(*_barrier(GH_REMOTE)), count)
+            self.assertNotIn(TOKEN[1], got.values(), count)
+        for count in SECRET_COUNTS:
+            got = self._git(_group(TOKEN, EMPTY, DENY, TOKEN, count=count))
+            self.assertEqual(got, _group(EMPTY, DENY))
+            self.assertNotIn(TOKEN[1], got.values())
+
+    def test_a_name_of_thousands_of_digits_raises_nothing(self):
+        """ss1-...-2 R10: pair numbers are ordered by length, then text, never converted to an
+        integer, so no name's digits pass the integer conversion's limit (Python 3.11 on)."""
+        for digits in (4301, 10000):
+            big = "1" * digits
+            extra = {f"GIT_CONFIG_KEY_{big}": COLOR[0], f"GIT_CONFIG_VALUE_{big}": COLOR[1],
+                     f"GIT_CONFIG_KEY_{big}2": DENY[0]}
+            for count in ("2", "4x", "12345678901"):
+                self.assertEqual(self._git({**_group(EMPTY, DENY, count=count), **extra}),
+                                 _group(EMPTY, DENY), (digits, count))
+            self.assertEqual(self._git({**_group(COLOR, count="1"), **extra}), {}, digits)
+        # Under a count no reader reads, a barrier pair of any number is kept, in numeric order.
+        ordered = {**_group(EMPTY, count="4x"),
+                   "GIT_CONFIG_KEY_1" + "0" * 10000: DENY[0],
+                   "GIT_CONFIG_VALUE_1" + "0" * 10000: DENY[1],
+                   "GIT_CONFIG_KEY_" + "9" * 4301: EMPTY[0],
+                   "GIT_CONFIG_VALUE_" + "9" * 4301: EMPTY[1]}
+        self.assertEqual(self._git(ordered), _group(EMPTY, EMPTY, DENY))
+
     def test_the_barrier_outlives_every_check_drop_pattern(self):
         """Review 1, N3: `bare_env` under `gate.check_drop` patterns that match git's config
         names keeps the barrier's pairs whole."""
@@ -949,6 +1014,33 @@ class BarrierPushUnderAnUnreadableCountTest(unittest.TestCase):
             ref = self._git(self.bare, "show-ref", "--verify", "-q", "refs/heads/probe",
                             env={**self.base})
             self.assertNotEqual(ref.returncode, 0, label)
+
+    def test_the_check_refuses_a_push_to_a_remote_named_like_a_token(self):
+        """ss1-...-2 R9: under a long count or a count of a secret's shape, the check holds
+        each remote's two pairs, whatever its name looks like, and a push to it is refused."""
+        for remote in (GH_REMOTE, SK_REMOTE):
+            self._git(self.repo, "remote", "add", remote, str(self.bare))
+        cases = [(unattended.push_deny({"GIT_CONFIG_COUNT": c}, remotes), remotes)
+                 for c in LONG_COUNTS
+                 for remotes in ([GH_REMOTE], [SK_REMOTE], ["origin", GH_REMOTE, SK_REMOTE])]
+        cases += [(_group(EMPTY, DENY, count=c), ["origin"]) for c in SECRET_COUNTS]
+        for caller, remotes in cases:
+            with mock.patch.dict(os.environ, {**self.base, **caller}, clear=True):
+                env = land.check_env(str(self.repo), ())
+            label = (len(caller["GIT_CONFIG_COUNT"]), remotes)
+            self.assertEqual({k: v for k, v in env.items() if land.git_config_env(k)},
+                             _group(*_barrier(*remotes)), label)
+            for remote in remotes:
+                urls = self._git(self.repo, "config", "--get-all", f"remote.{remote}.pushurl",
+                                 env=env)
+                self.assertEqual(urls.stdout.splitlines(), ["", unattended.DENIED_PUSH_URL],
+                                 label)
+                push = self._git(self.repo, "push", remote, "HEAD:refs/heads/probe", env=env)
+                self.assertNotEqual(push.returncode, 0, label)
+                self.assertIn(unattended.DENIED_PUSH_URL, push.stderr, label)
+                ref = self._git(self.bare, "show-ref", "--verify", "-q", "refs/heads/probe",
+                                env={**self.base})
+                self.assertNotEqual(ref.returncode, 0, label)
 
 
 if __name__ == "__main__":
