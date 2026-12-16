@@ -24,6 +24,7 @@ MODULE = LIB / "agentik_core" / "git_sweep_guard.py"
 ADD_A, ADD_U, ADD_ALL = "git add -A", "git add -u", "git add --all"
 COMMIT_A, COMMIT_ALL = "git commit -a", "git commit --all"
 ADD_UPDATE, ADD_NO_IGNORE_REMOVAL = "git add --update", "git add --no-ignore-removal"
+ADD_DOT, ADD_DOT_SLASH, ADD_TOP, ADD_STAR = "git add .", "git add ./", "git add :/", "git add *"
 
 # name: (line, the refused form, or None where the line passes)
 CASES = {
@@ -115,7 +116,9 @@ CASES = {
     "add --al, a prefix of --all": ("git add --al", ADD_ALL),
     "add --upd, a prefix of --update": ("git add --upd", ADD_UPDATE),
     "commit --al, a prefix of --all": ("git commit --al -m x", COMMIT_ALL),
-    "add --no-all is not a sweep": ("git add --no-all .", None),
+    # row 2, R2: the flag is no sweep, but the pathspec . is (was: pass)
+    "add --no-all is not a sweep": ("git add --no-all .", ADD_DOT),
+    "add --no-all with a named path passes": ("git add --no-all src/a.py", None),
     "commit -mall passes: all is the message": ("git commit -mall", None),
     "commit -Fa.txt passes: a.txt is the file": ("git commit -Fa.txt", None),
     "commit -vm takes the next word: -a is the message": ("git commit -vm -a", None),
@@ -151,9 +154,9 @@ CASES = {
     # R11, B5: a backslash before a newline joins the two lines
     "a continued -C line": ("git -C /work/tree \\\n  commit -am wip", COMMIT_A),
     "a continued add line": ("git \\\n add -A", ADD_A),
-    # R11: an unescaped newline and a lone & are no separators until the owner answers
-    "a newline before add -A": ("git status\ngit add -A", None),
-    "a lone & before add -A": ("git status & git add -A", None),
+    # row 2, R1: a newline outside quotes and a lone & end a command (was: no separators)
+    "a newline before add -A": ("git status\ngit add -A", ADD_A),
+    "a lone & before add -A": ("git status & git add -A", ADD_A),
     # R12: a heredoc's body is never read; its end line ends the command
     "a heredoc body that says --all": (
         "git commit -F - <<'EOF'\nTeach log to take --all\nEOF", None),
@@ -188,17 +191,134 @@ CASES = {
         "git commit -a\n  -F - <<'EOF'\nmsg\nEOF", COMMIT_A),
     "add -A after a comment that ends in a backslash": ("# stage the fix \\\ngit add -A", ADD_A),
     "add -A after a comment": ("# stage the fix\ngit add -A", ADD_A),
-    # the two below pass while an unescaped newline separates nothing (the owner's answer)
+    # row 2, R1: the comment's newline ends git status, so the next line is read (was: pass)
     "add -A after git status's comment that ends in a backslash": (
-        "git status # then stage \\\ngit add -A", None),
-    "add -A after git status's comment": ("git status # then stage\ngit add -A", None),
+        "git status # then stage \\\ngit add -A", ADD_A),
+    "add -A after git status's comment": ("git status # then stage\ngit add -A", ADD_A),
     "add -A after a here-string's line": ("cat <<<x\ntrue; git add -A", ADD_A),
     "add -A after a heredoc whose delimiter is <<\\EOF": (
         "cat <<\\EOF\nx\nEOF\ngit add -A", ADD_A),
     "a long name continued inside its word": ("git commit --al\\\nl -m x", COMMIT_ALL),
     "a body line -a after a heredoc opener ending in an escaped backslash": (
         "git commit -F - <<'EOF' -m \\\\\n-a\nEOF", None),
+    # row 2, R1: a command ends at a newline outside quotes and at a lone &; the next line's
+    # flags are its own (G-B2's lines, O3's Item 4 lines)
+    "grep -A on the line after add": ("git add README.md\ngrep -A 3 foo bar", None),
+    "ls -u on the line after add": ("git add f.py\nls -u", None),
+    "ls -a on the line after commit": ("git commit -m x\nls -a", None),
+    "git log -a on the line after commit": ("git commit -m 'x'\ngit log -a", None),
+    "add -A on the second of three lines": ("cd /w\ngit add -A\ngit commit -m x", ADD_A),
+    "true then a lone & then add -A": ("true & git add -A", ADD_A),
+    "ls -A on the line after add": ("git add named.txt\nls -A", None),
+    "git log --all on the line after add": ("git add named.txt\ngit log --oneline --all", None),
+    "git diff -u on the line after add": ("git add named.txt\ngit diff --cached -u", None),
+    "git status -uall on the line after commit": ("git commit -m m\ngit status -uall", None),
+    "ls -a on the line after commit with a path": ("git commit -m m named.txt\nls -a", None),
+    "add -A then a lone &": ("git add -A &", ADD_A),
+    "sleep then a lone & then add -A": ("sleep 0 & git add -A", ADD_A),
+    "a newline inside a quoted message": ("git commit -m 'a\n-a' x.py", None),
+    "a newline inside a double-quoted message": ('git commit -m "a\n-a" x.py', None),
+    "&& at a line's end then add -A": ("git status &&\ngit add -A", ADD_A),
+    "|| at a line's end then commit -am": ("git status ||\ngit commit -am x", COMMIT_A),
+    # R1 lists this line as passing; draft 156's fourth bound and the kept case "commit -a after
+    # a message" refuse it (the record's decide line)
+    "commit -a after a quoted message": ("git commit -m 'x' -a", COMMIT_A),
+    "&> keeps its meaning": ("git add &>log -A", ADD_A),
+    ">& keeps its meaning": ("git commit -m x >&2 -a", COMMIT_A),
+    "|& still stops the reading": ("git status |& git add -A", None),
+    # R1: the blanks are a space and a tab; a carriage return or a no-break space is in a word
+    "tabs between the words": ("git\tadd\t-A", ADD_A),
+    "a no-break space joins add to -A": ("git add -A", None),
+    "a carriage return is part of git's word": ("git\r add -A", None),
+    # row 2, R2: add and stage refuse a pathspec of exactly ., ./, :/ or * alone, after -- too
+    "add .": ("git add .", ADD_DOT),
+    "add :/": ("git add :/", ADD_TOP),
+    "add a quoted *": ("git add '*'", ADD_STAR),
+    "add a double-quoted *": ('git add "*"', ADD_STAR),
+    "add an unquoted *": ("git add *", ADD_STAR),
+    "add **": ("git add '**'", "git add **"),
+    "add -- .": ("git add -- .", ADD_DOT),
+    "stage .": ("git stage .", ADD_DOT),
+    "-C before add .": ("git -C work add .", ADD_DOT),
+    "add . after a flag and a path": ("git add -v src/a.py .", ADD_DOT),
+    "add ./": ("git add ./", ADD_DOT_SLASH),
+    "add -- ./": ("git add -- ./", ADD_DOT_SLASH),
+    "add .gitignore": ("git add .gitignore", None),
+    "add src/.": ("git add src/.", None),
+    "add ./src": ("git add ./src", None),
+    "add a quoted *.py": ("git add '*.py'", None),
+    "add -- -A: a path after --": ("git add -- -A", None),
+    "git log .": ("git log .", None),
+    "commit -m .": ("git commit -m .", None),
+    "--pathspec-from-file's value .": ("git add --pathspec-from-file .", None),
+    "add ?": ("git add '?'", None),
+    "add :/*": ("git add ':/*'", None),
+    # row 2, R3: --attr-source takes the next word
+    "--attr-source before add -A": ("git --attr-source HEAD add -A", ADD_A),
+    "--attr-source before add --al": ("git --attr-source HEAD add --al", ADD_ALL),
+    "--attr-source before commit -am": ("git --attr-source HEAD commit -am m", COMMIT_A),
+    "--attr-source before stage -u": ("git --attr-source HEAD stage -u", ADD_U),
+    "--attr-source's value named add": ("git --attr-source add status -A", None),
+    # row 2, R4: inside commit, C, c, t take a value as m and F do; u and S take only the rest
+    "commit -C with its value attached": ("git commit -Ca1b2c3d", None),
+    "commit -c with its value attached": ("git commit -cHEAD", None),
+    "commit -C takes the next word": ("git commit -C -a", None),
+    "commit -uall then -m": ("git commit -uall -m m", None),
+    "commit -m then -uall": ("git commit -m m -uall", None),
+    "commit -t with its file attached": ("git commit -ta.txt -m m", None),
+    "commit -S with its key attached": ("git commit -Sa", None),
+    "commit --reuse-message value -a": ("git commit --reuse-message -a", None),
+    "commit --reedit-message value -a": ("git commit --reedit-message -a", None),
+    "commit --template value -a": ("git commit --template -a", None),
+    "commit --fixup value -a": ("git commit --fixup -a", None),
+    "commit --squash value -a": ("git commit --squash -a", None),
+    "commit --cleanup value -a": ("git commit --cleanup -a", None),
+    "commit --trailer value -a": ("git commit --trailer -a", None),
+    "commit -va": ("git commit -va", COMMIT_A),
+    "commit -aC: a before C": ("git commit -aC x", COMMIT_A),
+    "commit -u takes no next word": ("git commit -u -a", COMMIT_A),
+    "commit -S takes no next word": ("git commit -S -a", COMMIT_A),
+    "add -uall: u is add's sweep": ("git add -uall", ADD_U),
+    # row 2, R10: a line that ends in a lone backslash is read, as at the base
+    "add -A then a lone backslash at the end": ("git add -A \\", ADD_A),
+    "commit -am then a lone backslash at the end": ("git commit -am x\\", COMMIT_A),
+    "add -A then a backslash joined to it at the end": ("git add -A\\", ADD_A),
+    "commit -a -m then a lone backslash at the end": ("git commit -a -m x \\", COMMIT_A),
+    "add -A after ; then a lone backslash at the end": ("git status; git add -A \\", ADD_A),
+    "add . then a lone backslash at the end": ("git add . \\", ADD_DOT),
+    "add -A then an escaped space at the end": ("git add -A \\ ", ADD_A),
+    "commit -am then an escaped space at the end": ("git commit -am x\\ ", COMMIT_A),
+    "add -A then an escaped backslash at the end": ("git add -A \\\\", ADD_A),
+    "commit -am then an escaped backslash at the end": ("git commit -am x\\\\", COMMIT_A),
+    # row 2, R11: a backslash before a newline inside double quotes is removed, as bash removes it
+    "add . with a backslash and a newline inside double quotes": ('git add ".\\\n"', ADD_DOT),
+    "add --all with a backslash and a newline inside double quotes":
+        ('git add "--all\\\n"', ADD_ALL),
+    "commit --all with a backslash and a newline inside double quotes":
+        ('git commit "--all\\\n" -m x', COMMIT_ALL),
+    "add . joined to a lone backslash at the end": ("git add .\\", ADD_DOT),
+    "add . with a backslash and a newline inside single quotes": ("git add '.\\\n'", None),
+    "add with an escaped backslash before a newline inside double quotes":
+        ('git add ".\\\\\n"', None),
+    "add . after a double-quoted backslash and newline": ('git add "\\\n".', ADD_DOT),
+    "commit --all split by a backslash and a newline before a double-quoted part":
+        ('git commit -\\\n"-all"', COMMIT_ALL),
+    # row 2, R12: a backslash and a newline between the two characters of || is read as ||
+    "add -A after || split by a backslash and a newline": ("false |\\\n| git add -A", ADD_A),
+    "commit -am after || split by a backslash and a newline":
+        ("false |\\\n| git commit -am x", COMMIT_A),
+    "add . with two backslash-newline pairs inside double quotes": ('git add ".\\\n\\\n"', ADD_DOT),
+    "add . with two backslash-newline pairs after it": ("git add .\\\n\\\n", ADD_DOT),
+    "add -A split by a backslash and a newline after the dash": ("git add -\\\nA", ADD_A),
 }
+
+# R5: a line over MAX_BYTES passes unread, a heredoc's body counted (a pin, green at the base)
+HEREDOC_HEAD, HEREDOC_TAIL = "git commit -a -F - <<'EOF'\n", "\nEOF"
+
+
+def heredoc_line(size):
+    """`git commit -a -F -` with a heredoc whose body brings the line to `size` bytes."""
+    return HEREDOC_HEAD + "x" * (size - len(HEREDOC_HEAD) - len(HEREDOC_TAIL)) + HEREDOC_TAIL
 
 
 def build_line(size):
@@ -210,7 +330,7 @@ def build_line(size):
 
 # The review's dense-punctuation shapes (B6) and more: quoted words, redirections, parentheses
 # and one-letter words, each repeated alone and after `git add -v`, whose words are all read.
-DENSE_UNITS = ("a;", "a|", "a|b>c ", "'a' ", "a>b ", "(a)", "(", "a ", "-a ")
+DENSE_UNITS = ("a;", "a|", "a|b>c ", "'a' ", "a>b ", "(a)", "(", "a ", "-a ", "a\n", "a&", ". ")
 DENSE_HEADS = ("", "git add -v ")
 
 
@@ -256,7 +376,7 @@ class TableTest(unittest.TestCase):
                 else:
                     self.assertIsInstance(got, str)
                     self.assertNotIn("\n", got)
-                    self.assertEqual(got.split(":")[0], form)
+                    self.assertEqual(got.split(": ")[0], form)
 
 
 class LimitsTest(unittest.TestCase):
@@ -319,6 +439,17 @@ class SpeedTest(unittest.TestCase):
         self.assertIsNone(git_sweep_guard.check(build_line(size + 1)))
         wide = "git add -A " + "é" * (size // 2)
         self.assertIsNone(git_sweep_guard.check(wide))
+
+    def test_the_cap_counts_a_heredoc_body_and_a_long_message(self):
+        """R5, a pin green at the base: g-report's cap probe, at 4,090 and 4,100 bytes."""
+        self.assertEqual(git_sweep_guard.MAX_BYTES, 4096)
+        for size, form in ((4090, COMMIT_A), (4100, None)):
+            line = heredoc_line(size)
+            with self.subTest(size):
+                self.assertEqual(len(line.encode("utf-8")), size)
+                got = git_sweep_guard.check(line)
+                self.assertEqual(got and got.split(": ")[0], form)
+        self.assertIsNone(git_sweep_guard.check("git commit -a -m '%s'" % ("x" * 4096)))
 
 
 if __name__ == "__main__":
