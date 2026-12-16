@@ -470,7 +470,7 @@ class _ArgTable:
     value, `long_values` take one (`--name=value` or `--name value`), `long_optional` take one
     only as `--name=value`; each is matched whole, never by prefix. `words` maps an exact option
     word (no cluster splitting, as `find -name`) to the number of words it consumes after it;
-    with `clusters=False` no other word starting with `-` is accepted. `numeric` accepts
+    with `clusters=False` no other word starting with `-` is accepted, `--` included. `numeric` accepts
     `-<digits>`. Operands are bounded by `min_operands` and `max_operands`.
     """
 
@@ -853,7 +853,8 @@ def _scan_args(table: _ArgTable, args: Sequence[str], *, stop_at_operand: bool =
             i += 1
             continue
         if a == "--":
-            if stop_at_operand:
+            # A table of exact words (`find`, `test`) reads on after `--`, so it is refused.
+            if stop_at_operand or not table.clusters:
                 return None
             only_operands = True
             i += 1
