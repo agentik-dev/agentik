@@ -70,18 +70,26 @@ def git_config_env(name):
             and name.rsplit("_", 1)[-1].isascii() and name.rsplit("_", 1)[-1].isdigit())
 
 
+# A counted pair's name with any number of digits: `gate.GIT_PAIR` stops at ten, and
+# `unattended.push_deny` writes past it after a caller count of 9999999998 or more (R8).
+_PAIR_NAME = re.compile(r"GIT_CONFIG_(?:KEY|VALUE)_(0|[1-9][0-9]*)")
+
+
 def barrier_pairs(env):
-    """ss1-...-2 R1: of `env`'s counted git config pairs, those `gate._push_barrier` recognises,
-    each with its key and its value and numbered below a count git reads (`gate.GIT_NUMBER`),
-    renumbered from 0 in the order of their numbers, values untouched, with `GIT_CONFIG_COUNT`
-    their number; {} where none is, or where the count is no number."""
+    """ss1-...-2 R1, R8: of `env`'s git config pairs, those `gate._push_barrier` recognises,
+    each with its key and its value, renumbered from 0 in the numeric order of their numbers,
+    values untouched, with `GIT_CONFIG_COUNT` their number. Where the count is one git reads
+    (`gate.GIT_NUMBER`), only pairs numbered below it count; where it is present and no such
+    count (`4x`, `-1`, eleven digits), every such pair counts whatever its number, so the
+    barrier fails closed; where it is absent, none does. A lone half is never kept; {} where
+    no pair is kept."""
     from . import gate
-    count = env.get(gate.GIT_COUNT)
-    if not (isinstance(count, str) and gate.GIT_NUMBER.fullmatch(count)):
+    if gate.GIT_COUNT not in env:
         return {}
-    n = int(count)
-    nums = sorted({int(m.group(2)) for m in (gate.GIT_PAIR.fullmatch(str(k)) for k in env) if m})
-    kept = [i for i in nums if i < n and f"GIT_CONFIG_KEY_{i}" in env
+    count = env[gate.GIT_COUNT]
+    n = int(count) if isinstance(count, str) and gate.GIT_NUMBER.fullmatch(count) else None
+    nums = sorted({int(m.group(1)) for m in (_PAIR_NAME.fullmatch(str(k)) for k in env) if m})
+    kept = [i for i in nums if (n is None or i < n) and f"GIT_CONFIG_KEY_{i}" in env
             and f"GIT_CONFIG_VALUE_{i}" in env and gate._push_barrier(env, i)]
     out = {}
     for j, i in enumerate(kept):
