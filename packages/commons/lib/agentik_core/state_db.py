@@ -387,20 +387,48 @@ def _when(t):
     return t if isinstance(t, str) else None
 
 
+EXIT_MIN, EXIT_MAX = -2 ** 63, 2 ** 63 - 1   # an exit code SQLite's INTEGER holds
+SECONDS_SPAN = TIME_MAX - TIME_MIN          # the most a gate's `seconds` can be, either sign
+
+
+def _refused(field: str, value, why: str) -> ValueError:
+    """The `ValueError` for a value `field` cannot hold, naming the value's type and at most a
+    short form of it: an integer is named by its bits, never by `repr`, so one of thousands
+    of digits neither makes the message long nor fails it."""
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 64:
+        shown = "an integer of %d bits" % value.bit_length()
+    else:
+        shown = repr(value)
+        shown = shown if len(shown) <= 40 else shown[:37] + "..."
+    return ValueError("%s of type %s is %s: %s" % (field, type(value).__name__, why, shown))
+
+
 def _gate_row(result: dict, path: str) -> tuple:
+    """One `gate_jobs` row from a result's keys, before any write. `exit` is an integer of
+    signed 64 bits (state `exit`, or `cut`) or `null`/absent (state `lost`), and any other
+    value raises `ValueError`; a numeric `seconds` is finite and within `SECONDS_SPAN` or
+    raises `ValueError`, and a non-number is NULL."""
     gid = result.get("id")
     if not isinstance(gid, str) or not gid:
         raise ValueError("a gate result without a string id")
     rc = result.get("exit")
-    rc = rc if isinstance(rc, int) and not isinstance(rc, bool) else None
+    if rc is not None:
+        if not isinstance(rc, int) or isinstance(rc, bool):
+            raise _refused("exit", rc, "not an integer")
+        if not EXIT_MIN <= rc <= EXIT_MAX:
+            raise _refused("exit", rc, "outside signed 64 bits")
     state = "cut" if result.get("cut") else ("exit" if rc is not None else "lost")
     command = result.get("command")
     caller = result.get("caller")
     if caller is not None and not isinstance(caller, str):
         caller = json.dumps(caller, sort_keys=True)
     seconds = result.get("seconds")
-    seconds = seconds if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) \
-        else None
+    if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+        if (isinstance(seconds, float) and not math.isfinite(seconds)) \
+                or abs(seconds) > SECONDS_SPAN:
+            raise _refused("seconds", seconds, "not finite or beyond the clock's span")
+    else:
+        seconds = None
     text = lambda k: result.get(k) if isinstance(result.get(k), str) else None  # noqa: E731
     return (gid, text("repo"), text("head"), text("label"),
             json.dumps(command) if isinstance(command, list) else None, state, rc,
@@ -424,7 +452,9 @@ def _upsert_gate(conn, row: tuple) -> None:
 def record_gate_result(conn, result: dict, path) -> None:
     """Write `result` to `path` (0600, a temp file in its folder, `os.replace`) as the gate
     writes it, then upsert its `gate_jobs` row; a database failure raises after the file
-    stands (hq ADR 138: both forms)."""
+    stands (hq ADR 138: both forms). The row is converted first, so a result `_gate_row`
+    refuses (no string `id`, an `exit` or `seconds` the store cannot hold) raises
+    `ValueError` and writes neither the file nor the row."""
     path = os.fspath(path)
     row = _gate_row(result, path)
     _write_atomic(path, (json.dumps(result, indent=1) + "\n").encode("utf-8"), 0o600)
@@ -493,7 +523,11 @@ def import_results(conn, gate_root, *, now: float | None = None) -> int:
     that does not read, parse or convert (a number out of SQLite's or the clock's range among
     them, and a file nested past `MAX_JSON_DEPTH`) is one `import_issues` line naming it,
     and every good file of the run is still imported; an error of the store itself ends the
-    run and rolls it back. A second run adds no row."""
+    run and rolls it back. An `exit` converts only as an integer of signed 64 bits, or as
+    `null`/absent for state `lost`; a numeric `seconds` only where finite and within
+    `SECONDS_SPAN`; any other `exit`, or such a `seconds`, is the file's issue line and
+    writes no row, and an earlier row of that job stands. A second run adds no row, and
+    writes its own issue line for each file it refuses."""
     gate_root = os.fspath(gate_root)
     now = time.time() if now is None else now
     n = 0
