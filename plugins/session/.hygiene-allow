@@ -203,7 +203,9 @@ tests/test_eg2_gates_write.py: home
 # made to be published, are the identities this repository commits under (hq row hp1 R8).
 (commit identity)/*@users.noreply.github.com: identity
 # row s2-sessionstart-drift-spools: vendored verbatim from commons by make build-plugins;
-# each of these three files already carries a sibling allow row in packages/commons/.hygiene-allow
+# each of these five files already carries a sibling allow row in packages/commons/.hygiene-allow
 plugin/lib/_vendor/agentik_core/ancestry.py: sibling
+plugin/lib/_vendor/agentik_core/repo_cli.py: sibling
 plugin/lib/_vendor/agentik_core/repo_config.py: sibling
 plugin/lib/_vendor/agentik_core/settle.py: sibling
+plugin/lib/_vendor/agentik_core/work_cli.py: sibling

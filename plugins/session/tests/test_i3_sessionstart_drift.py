@@ -116,38 +116,37 @@ class TestHookHeartbeats(_HermeticCase):
         hb_path = state_root / "heartbeats" / f"{sid}.json"
 
         fsync_calls = []
-        with mock.patch("os.fsync", side_effect=fsync_calls.append):
-            for ev, tool in (("SessionStart", None), ("PreToolUse", "Read"), ("PostToolUse", "Read")):
-                hooks._write_heartbeat(
-                    {"session_id": sid, "cwd": str(self.repo), "tool_name": tool}, self.env, ev
-                )
-        self.assertEqual(fsync_calls, [])
+        with mock.patch.dict(sys.modules, {"sqlite3": None}):
+            with mock.patch("os.fsync", side_effect=fsync_calls.append):
+                for ev, tool in (("SessionStart", None), ("PreToolUse", "Read"), ("PostToolUse", "Read")):
+                    hooks._write_heartbeat(
+                        {"session_id": sid, "cwd": str(self.repo), "tool_name": tool}, self.env, ev
+                    )
+            self.assertEqual(fsync_calls, [])
 
-        hooks.session_start({"session_id": sid, "cwd": str(self.repo)}, env=self.env)
-        self.assertTrue(hb_path.is_file(), "session_start did not write heartbeat")
-        hb1 = json.loads(hb_path.read_text(encoding="utf-8"))
-        self.assertEqual(hb1["schema"], "agentik.heartbeat/1")
-        self.assertEqual(hb1["session_id"], sid)
-        self.assertEqual(hb1["event"], "SessionStart")
-        self.assertEqual(stat.S_IMODE(hb_path.stat().st_mode), 0o600)
+            hooks.session_start({"session_id": sid, "cwd": str(self.repo)}, env=self.env)
+            self.assertTrue(hb_path.is_file(), "session_start did not write heartbeat")
+            hb1 = json.loads(hb_path.read_text(encoding="utf-8"))
+            self.assertEqual(hb1["schema"], "agentik.heartbeat/1")
+            self.assertEqual(hb1["session_id"], sid)
+            self.assertEqual(hb1["event"], "SessionStart")
+            self.assertEqual(stat.S_IMODE(hb_path.stat().st_mode), 0o600)
 
-        hooks.pre_tool_use(
-            {"session_id": sid, "cwd": str(self.repo), "tool_name": "Read", "tool_input": {}},
-            env=self.env,
-        )
-        hb2 = json.loads(hb_path.read_text(encoding="utf-8"))
-        self.assertEqual(hb2["event"], "PreToolUse")
-        self.assertEqual(hb2["tool"], "Read")
+            hooks.pre_tool_use(
+                {"session_id": sid, "cwd": str(self.repo), "tool_name": "Read", "tool_input": {}},
+                env=self.env,
+            )
+            hb2 = json.loads(hb_path.read_text(encoding="utf-8"))
+            self.assertEqual(hb2["event"], "PreToolUse")
+            self.assertEqual(hb2["tool"], "Read")
 
-        hooks.post_tool_use(
-            {"session_id": sid, "cwd": str(self.repo), "tool_name": "Read", "tool_input": {}},
-            env=self.env,
-        )
-        hb3 = json.loads(hb_path.read_text(encoding="utf-8"))
-        self.assertEqual(hb3["event"], "PostToolUse")
-        self.assertEqual(hb3["tool"], "Read")
-
-        self.assertNotIn("sqlite3", sys.modules)
+            hooks.post_tool_use(
+                {"session_id": sid, "cwd": str(self.repo), "tool_name": "Read", "tool_input": {}},
+                env=self.env,
+            )
+            hb3 = json.loads(hb_path.read_text(encoding="utf-8"))
+            self.assertEqual(hb3["event"], "PostToolUse")
+            self.assertEqual(hb3["tool"], "Read")
 
     def test_heartbeat_write_failure_never_raises(self):
         sid = "i3-hb-fail"

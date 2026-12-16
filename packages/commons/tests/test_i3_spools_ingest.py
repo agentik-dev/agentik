@@ -62,7 +62,8 @@ class TestIngestSpools(unittest.TestCase):
         )
 
         fsync_calls = []
-        with mock.patch("os.fsync", side_effect=fsync_calls.append):
+        with mock.patch("os.fsync", side_effect=fsync_calls.append), \
+                mock.patch.dict(sys.modules, {"sqlite3": None}):
             ingested = spools.ingest_spools(
                 str(self.spool_root), str(self.target_dir), tmp_root=str(self.tmp_root)
             )
@@ -76,7 +77,6 @@ class TestIngestSpools(unittest.TestCase):
         self.assertEqual(got_tmp["at"], 100.0)
         self.assertEqual(got_run["run_id"], "run-001")
         self.assertEqual(stat.S_IMODE((self.target_dir / "s-tmp.json").stat().st_mode), 0o600)
-        self.assertNotIn("sqlite3", sys.modules)
 
     def test_skips_non_0700_tmp_spool_and_symlinks(self):
         # World/group-readable spool under tmp_root must be skipped
