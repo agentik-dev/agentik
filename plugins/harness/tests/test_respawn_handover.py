@@ -170,6 +170,16 @@ class HandoverPromptTest(HarnessBase):
                 self.assertNotIn("\n", prompt)
                 self.assertNotIn("Predecessor conversation", prompt)
 
+    def test_interactive_prompt_ends_the_summary_on_execute_and_names_the_blocking_decision(self):
+        # R8: a pause names the decision; R9: the pause follows the instruction to execute directly
+        for state in (None, "/x/state.json"):
+            with self.subTest(state=state):
+                prompt = cc.build_handover_prompt(
+                    "interactive", handover_path="/x/handover.md", state_path=state,
+                    predecessor_cid="pred-1234abcd")
+                self.assertIn("say which decision", prompt)
+                self.assertIn("at once without waiting for confirmation. Pause only", prompt)
+
     def test_unattended_prompt_is_pinned_byte_for_byte(self):
         for (kind, with_state), want in sorted(UNATTENDED_PIN.items()):
             with self.subTest(kind=kind, state=with_state):
