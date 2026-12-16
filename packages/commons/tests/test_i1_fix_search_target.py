@@ -819,5 +819,54 @@ class TestR17ConfigTargetPathNotAString(_TargetVerbs):
             self.assertEqual([r["posture"] for r in doc["repos"]], ["external", "unconfigured"], kind)
 
 
+class TestR18WorktreeListAsWritten(Base):
+    """`repo status` of a checkout whose name or a parent's holds a line break shows the write
+    lease of that checkout alone, never the lease of the repository beside it."""
+
+    # (case, the folder above the checkout, the checkout's own name, the sibling's name)
+    CASES = [
+        ("cr ends the own name", "", "c\r", "c"),
+        ("lf inside the own name", "", "a\nb", "a"),
+        ("lf ends the own name", "", "c\n", "c"),
+        ("lf inside a parent's name", "p\nq", "r", "p"),
+        ("lf ends a parent's name", "s\n", "r", "s"),
+        ("ff ends the own name", "", "c\f", "c"),
+        ("u+2028 ends the own name", "", "c ", "c"),
+    ]
+
+    def test_a_checkout_shows_its_own_lease_alone(self):
+        template = self.tmp / "template"
+        _init_repo(template, {"t.md": "x\n"})
+        conn = self.new_store()
+        cases = []
+        for i, (how, parent, own, sibling) in enumerate(self.CASES):
+            base = self.tmp / ("case-%d" % i)
+            checkout = (base / parent / own) if parent else (base / own)
+            beside = base / sibling
+            for path in (checkout, beside):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(str(template), str(path), symlinks=True)
+            self.assertTrue(state_db.take_lease(conn, str(checkout), "own", "build", 600, NOW))
+            self.assertTrue(state_db.take_lease(conn, str(beside), "other", "build", 600, NOW))
+            cases.append((how, checkout))
+        conn.close()
+        for how, checkout in cases:
+            with self.subTest(case=how):
+                out, err = io.StringIO(), io.StringIO()
+                rc = repo_cli.run_repo(["status", str(checkout), "--db", str(self.db), "--json"],
+                                       out=out, err=err, env=self.env, now=NOW)
+                self.assertNotIn("Traceback", err.getvalue())
+                self.assertEqual(rc, 0, err.getvalue())
+                leases = json.loads(out.getvalue())["repo"]["leases"]
+                self.assertEqual([lease["session_id"] for lease in leases], ["own"])
+
+
+class TestR19StubNameBeyondADouble(TestR15StubNameAsWritten):
+    """R15's reading for a name that reads as a float beyond a double's range: the base's
+    `add` wrote it unquoted, and the reader refuses that scalar as a float that overflows."""
+
+    NAMES = ["1.5e999", "9.e999", "1.8e308"]
+
+
 if __name__ == "__main__":
     unittest.main()
