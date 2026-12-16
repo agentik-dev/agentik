@@ -30,7 +30,8 @@ import signal
 import stat
 import subprocess
 import time
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+import unicodedata
+from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import repo_config
 
@@ -64,83 +65,6 @@ _SYSTEM_BIN_DIRS = frozenset({
     "/usr/bin",
     "/usr/local/bin",
     "/opt/homebrew/bin",
-})
-
-_READONLY_BINS = frozenset({
-    "cat",
-    "cmp",
-    "comm",
-    "cut",
-    "date",
-    "diff",
-    "echo",
-    "egrep",
-    "false",
-    "fgrep",
-    "file",
-    "grep",
-    "head",
-    "html5validator",
-    "jq",
-    "linkchecker",
-    "ls",
-    "lychee",
-    "markdownlint",
-    "md5",
-    "md5sum",
-    "printf",
-    "pwd",
-    "rg",
-    "sha256sum",
-    "shasum",
-    "stat",
-    "tail",
-    "test",
-    "tr",
-    "true",
-    "uname",
-    "uniq",
-    "vale",
-    "wc",
-    "which",
-    "xmllint",
-    "[",
-})
-
-_READONLY_GIT_SUBCMDS = frozenset({
-    "blame",
-    "cat-file",
-    "check-attr",
-    "check-ignore",
-    "describe",
-    "diff",
-    "for-each-ref",
-    "grep",
-    "log",
-    "ls-files",
-    "ls-tree",
-    "merge-base",
-    "name-rev",
-    "rev-list",
-    "rev-parse",
-    "shortlog",
-    "show",
-    "status",
-    "symbolic-ref",
-    "var",
-    "version",
-})
-
-_FIND_WRITE_FLAGS = frozenset({
-    "-delete",
-    "-exec",
-    "-execdir",
-    "-fls",
-    "-fprint",
-    "-fprint0",
-    "-fprintf",
-    "-ok",
-    "-okdir",
 })
 
 _PC_CASE_SENSITIVE = 11
@@ -271,12 +195,13 @@ def _match_segments(parts: Tuple[str, ...], pats: Tuple[str, ...]) -> bool:
     return dp(0, 0)
 
 
-def glob_match(rel_path: str, pattern: str, *, case_sensitive: bool = True) -> bool:
+def glob_match(rel_path: str, pattern: str, *, case_sensitive: bool = True, nfc: bool = False) -> bool:
     """Segment-aware glob matching supporting `**` across 0 or more segments.
 
     `*`, `?`, and `[...]` match within a single path segment only. A standalone `**` segment
     matches zero or more directory segments. Trailing `/` on `pattern` matches everything under
-    that directory.
+    that directory. With `nfc` the path and the pattern are put in Unicode NFD before the case
+    fold and in NFC after it, so every spelling canonically equal to a name matches.
     """
     pat_parts = _clean_pattern(pattern)
     if pat_parts is None or not rel_path:
@@ -289,9 +214,17 @@ def glob_match(rel_path: str, pattern: str, *, case_sensitive: bool = True) -> b
     rel_parts = tuple(p for p in norm_rel.split("/") if p)
     if not rel_parts or "." in rel_parts or ".." in rel_parts:
         return False
+    if nfc:
+        # NFD before the fold: the fold turns a combining mark (U+0345) into a letter, so a
+        # spelling in neither form would otherwise fold apart from the name it equals.
+        rel_parts = tuple(unicodedata.normalize("NFD", p) for p in rel_parts)
+        pat_parts = tuple(unicodedata.normalize("NFD", p) for p in pat_parts)
     if not case_sensitive:
         rel_parts = tuple(p.casefold() for p in rel_parts)
         pat_parts = tuple(p.casefold() for p in pat_parts)
+    if nfc:
+        rel_parts = tuple(unicodedata.normalize("NFC", p) for p in rel_parts)
+        pat_parts = tuple(unicodedata.normalize("NFC", p) for p in pat_parts)
     return _match_segments(rel_parts, pat_parts)
 
 
@@ -436,10 +369,12 @@ class ContentFence:
             edit_gates_fail_closed=fail_closed,
         )
 
-    def _match_any(self, candidates: Sequence[str], patterns: Sequence[str]) -> Optional[str]:
+    def _match_any(
+        self, candidates: Sequence[str], patterns: Sequence[str], *, nfc: bool = False
+    ) -> Optional[str]:
         for pat in patterns:
             for cand in candidates:
-                if glob_match(cand, pat, case_sensitive=self.case_sensitive):
+                if glob_match(cand, pat, case_sensitive=self.case_sensitive, nfc=nfc):
                     return pat
         return None
 
@@ -471,7 +406,8 @@ class ContentFence:
             candidates.append(lex_rel)
 
         # Plane 1: edit-gated paths
-        hit1 = self._match_any(candidates, self.edit_gates)
+        # Planes 1 and 2 compare in NFC; plane 3 does not, so a form it misses is denied.
+        hit1 = self._match_any(candidates, self.edit_gates, nfc=True)
         if hit1 is not None:
             return FenceDecision(
                 allowed=False,
@@ -483,7 +419,7 @@ class ContentFence:
             )
 
         # Plane 2: protect_design (beats Plane 3)
-        hit2 = self._match_any(candidates, self.protect_design)
+        hit2 = self._match_any(candidates, self.protect_design, nfc=True)
         if hit2 is not None:
             return FenceDecision(
                 allowed=False,
@@ -529,178 +465,614 @@ def _is_valid_env_name(key: str) -> bool:
     return bool(key) and (key[0].isalpha() or key[0] == "_") and all(c.isalnum() or c == "_" for c in key)
 
 
+@dataclasses.dataclass(frozen=True)
+class _ArgTable:
+    """The option words one allowed program, or one git subcommand, accepts.
+
+    `flags` are short letters with no value; `values` are short letters whose value is the rest
+    of the word or the next word; `attached` are short letters whose optional value is only the
+    rest of the word. A short cluster is split and judged letter by letter. `long_flags` take no
+    value, `long_values` take one (`--name=value` or `--name value`), `long_optional` take one
+    only as `--name=value` and stand alone without it, `long_eq` take one only as
+    `--name=value` and are refused alone; each is matched whole, never by prefix. `words` maps an exact option
+    word (no cluster splitting, as `find -name`) to the number of words it consumes after it;
+    with `clusters=False` no other word starting with `-` is accepted, `--` included. `numeric` accepts
+    `-<digits>`. Operands are bounded by `min_operands` and `max_operands`; where `max_operands`
+    is set, every word after the first operand counts as an operand, whatever it begins with. With `one_letter` a
+    short option word holds one option letter, with its value attached where the letter takes
+    one: a word of two or more option letters is refused. With `next_word=False` no option takes
+    the next word as its value: a value letter at a word's end, a `long_values` word without `=`
+    and a `words` entry that consumes words each refuse, so every word is judged by itself.
+    """
+
+    flags: str = ""
+    values: str = ""
+    attached: str = ""
+    long_flags: FrozenSet[str] = frozenset()
+    long_values: FrozenSet[str] = frozenset()
+    long_optional: FrozenSet[str] = frozenset()
+    long_eq: FrozenSet[str] = frozenset()
+    words: Tuple[Tuple[str, int], ...] = ()
+    clusters: bool = True
+    numeric: bool = False
+    min_operands: int = 0
+    max_operands: Optional[int] = None
+    one_letter: bool = False
+    next_word: bool = True
+
+
+def _longs(names: str) -> FrozenSet[str]:
+    return frozenset("--" + n for n in names.split())
+
+
+def _merge(*tables: _ArgTable, **over: object) -> _ArgTable:
+    base = _ArgTable(
+        flags="".join(t.flags for t in tables),
+        values="".join(t.values for t in tables),
+        attached="".join(t.attached for t in tables),
+        long_flags=frozenset().union(*(t.long_flags for t in tables)),
+        long_values=frozenset().union(*(t.long_values for t in tables)),
+        long_optional=frozenset().union(*(t.long_optional for t in tables)),
+        long_eq=frozenset().union(*(t.long_eq for t in tables)),
+        numeric=any(t.numeric for t in tables),
+    )
+    return dataclasses.replace(base, **over)
+
+
+_NUMERIC_OPT_RE = re.compile(r"-[0-9]+")
+
+_TEST_WORDS = tuple(
+    (w, 0)
+    for w in (
+        "-a -b -c -d -e -f -g -h -k -L -n -o -p -r -s -S -t -u -w -x -z -O -G "
+        "-eq -ne -lt -le -gt -ge -nt -ot -ef"
+    ).split()
+)
+
+_FIND_WORDS = tuple(
+    [(w, 1) for w in (
+        "-name -iname -path -ipath -wholename -iwholename -type -maxdepth -mindepth -newer "
+        "-mtime -mmin -atime -amin -ctime -cmin -size -perm -regex -iregex -user -group -links "
+        "-inum -samefile -lname -ilname"
+    ).split()]
+    + [(w, 0) for w in (
+        "-empty -print -print0 -prune -not -o -a -and -or -depth -follow -xdev -nouser "
+        "-nogroup -true -false -L -H -P -E -x -s -d"
+    ).split()]
+)
+
+_GREP = _ArgTable(
+    flags="rRnilLcvwxEFGHhoqsaIzUZbT",
+    values="efABCmdD",
+    long_flags=_longs(
+        "recursive dereference-recursive line-number ignore-case no-ignore-case "
+        "files-with-matches files-without-match count invert-match word-regexp line-regexp "
+        "extended-regexp fixed-strings basic-regexp perl-regexp with-filename no-filename "
+        "only-matching quiet silent no-messages text null null-data byte-offset line-buffered "
+        "initial-tab"
+    ),
+    long_values=_longs(
+        "regexp file after-context before-context context max-count include exclude "
+        "exclude-dir exclude-from directories devices binary-files label"
+    ),
+    long_optional=_longs("color colour"),
+)
+
+_SUM = _ArgTable(
+    flags="bctwz",
+    long_flags=_longs("binary check text tag quiet status strict warn zero ignore-missing"),
+)
+
+# The allowed programs. Dropped from the earlier set (they write, run a program of the
+# caller's choice, or have no table here): env, date, file, html5validator, linkchecker,
+# lychee, markdownlint, vale, xmllint.
+_PROGRAM_TABLES: Mapping[str, _ArgTable] = {
+    "cat": _ArgTable(
+        flags="benstuvAET",
+        long_flags=_longs("number number-nonblank squeeze-blank show-all show-ends show-tabs show-nonprinting"),
+    ),
+    "cmp": _ArgTable(
+        flags="lsbhxz",
+        values="in",
+        long_flags=_longs("verbose silent quiet print-bytes"),
+        long_values=_longs("ignore-initial bytes"),
+    ),
+    "comm": _ArgTable(flags="123iz", long_flags=_longs("check-order nocheck-order")),
+    "cut": _ArgTable(
+        flags="nswz",
+        values="bcfd",
+        long_flags=_longs("complement only-delimited zero-terminated"),
+        long_values=_longs("bytes characters fields delimiter output-delimiter"),
+    ),
+    "diff": _ArgTable(
+        flags="uaqrNbBiwstTEdpy",
+        values="UCxXIL",
+        long_flags=_longs(
+            "brief recursive new-file unidirectional-new-file text ignore-case ignore-all-space "
+            "ignore-space-change ignore-blank-lines ignore-tab-expansion report-identical-files "
+            "side-by-side minimal speed-large-files expand-tabs initial-tab suppress-common-lines "
+            "show-c-function strip-trailing-cr no-dereference"
+        ),
+        long_values=_longs("exclude exclude-from label ignore-matching-lines from-file to-file width tabsize"),
+        long_optional=_longs("unified context color normal"),
+    ),
+    "echo": _ArgTable(flags="neE"),
+    "egrep": _GREP,
+    "false": _ArgTable(),
+    "fgrep": _GREP,
+    "find": _ArgTable(words=_FIND_WORDS, clusters=False),
+    "grep": _GREP,
+    "head": _ArgTable(
+        flags="qv", values="nc", numeric=True,
+        long_flags=_longs("quiet silent verbose"), long_values=_longs("lines bytes"),
+    ),
+    "jq": _ArgTable(
+        flags="rcensSjaMCR",
+        long_flags=_longs(
+            "raw-output compact-output exit-status null-input slurp sort-keys join-output "
+            "ascii-output monochrome-output color-output raw-input tab seq stream"
+        ),
+        long_values=_longs("indent"),
+    ),
+    "ls": _ArgTable(
+        flags="1@ABCFGHLOPRSTUWabcdefghiklmnopqrstuvwx",
+        long_flags=_longs("all almost-all human-readable recursive directory classify reverse"),
+        long_optional=_longs("color"),
+    ),
+    "md5": _ArgTable(flags="qrnp", values="s"),
+    "md5sum": _SUM,
+    "printf": _ArgTable(),
+    "pwd": _ArgTable(flags="LP", max_operands=0),
+    "rg": _ArgTable(
+        flags="iIlLcvwxFSsuHNoqaUP0",
+        values="egtTmABCMEfrj",
+        long_flags=_longs(
+            "hidden no-ignore no-ignore-vcs files type-list json line-number no-line-number "
+            "ignore-case smart-case case-sensitive fixed-strings word-regexp line-regexp "
+            "invert-match count count-matches files-with-matches files-without-match "
+            "no-filename with-filename only-matching quiet follow multiline no-heading heading "
+            "vimgrep null text trim stats sort-files no-messages column byte-offset"
+        ),
+        long_values=_longs(
+            "glob iglob type type-not max-count after-context before-context context regexp "
+            "max-depth sort sortr max-columns threads encoding replace max-filesize file"
+        ),
+        long_optional=_longs("color"),
+    ),
+    "sha256sum": _SUM,
+    "shasum": _ArgTable(
+        flags="bctUp0w",
+        values="a",
+        long_flags=_longs("binary check text tag status warn quiet strict"),
+        long_values=_longs("algorithm"),
+    ),
+    "sort": _ArgTable(
+        flags="bdfgiMnrRsuVcChmz",
+        values="ktS",
+        long_flags=_longs(
+            "ignore-leading-blanks dictionary-order ignore-case general-numeric-sort "
+            "ignore-nonprinting month-sort numeric-sort reverse random-sort stable unique "
+            "version-sort human-numeric-sort merge zero-terminated"
+        ),
+        long_values=_longs("key field-separator buffer-size"),
+        long_optional=_longs("check"),
+    ),
+    "stat": _ArgTable(
+        flags="FLnqrslx",
+        values="ftc",
+        long_flags=_longs("dereference file-system terse"),
+        long_values=_longs("format printf"),
+    ),
+    "tail": _ArgTable(
+        flags="qrv", values="nc", numeric=True,
+        long_flags=_longs("quiet silent verbose"), long_values=_longs("lines bytes"),
+    ),
+    "test": _ArgTable(words=_TEST_WORDS, clusters=False),
+    "tr": _ArgTable(flags="cdsCu", long_flags=_longs("complement delete squeeze-repeats truncate-set1")),
+    "true": _ArgTable(),
+    "uname": _ArgTable(
+        flags="amnoprsv",
+        long_flags=_longs(
+            "all kernel-name nodename kernel-release kernel-version machine processor "
+            "hardware-platform operating-system"
+        ),
+        max_operands=0,
+    ),
+    "uniq": _ArgTable(
+        flags="cdiuDz",
+        values="fs",
+        long_flags=_longs("count repeated ignore-case unique zero-terminated"),
+        long_values=_longs("skip-fields skip-chars check-chars"),
+        long_optional=_longs("all-repeated group"),
+        max_operands=1,
+    ),
+    "wc": _ArgTable(flags="clmwL", long_flags=_longs("bytes lines chars words max-line-length")),
+    "which": _ArgTable(flags="as"),
+    "[": _ArgTable(words=_TEST_WORDS, clusters=False),
+}
+
+# git's global options: no `-c`, `--config-env` or `--exec-path`, and no `-C`, `--git-dir` or
+# `--work-tree`, each of which points git at a configuration the fence does not protect, where
+# `core.fsmonitor` or `diff.external` names a program.
+_GIT_GLOBAL = _ArgTable(
+    flags="P",
+    long_flags=_longs(
+        "no-pager no-optional-locks literal-pathspecs glob-pathspecs noglob-pathspecs "
+        "icase-pathspecs no-replace-objects"
+    ),
+    next_word=False,
+)
+
+# git reads `-U<n>` attached only, and `--format`, `--min-parents` and `--max-parents` only as
+# `--name=value`: the next word is its own option there, so it is judged, never consumed.
+_GIT_DIFF = _ArgTable(
+    flags="pRuzawbWs",
+    values="SGI",
+    attached="UMCBl",
+    long_flags=_longs(
+        "patch no-patch raw patch-with-raw patch-with-stat numstat shortstat summary name-only "
+        "name-status full-index binary no-color text minimal patience histogram no-renames "
+        "exit-code quiet check cached staged no-ext-diff no-textconv ignore-space-change "
+        "ignore-all-space ignore-space-at-eol ignore-cr-at-eol ignore-blank-lines no-prefix "
+        "no-index merge-base pickaxe-all irreversible-delete ita-invisible-in-index "
+        "compact-summary function-context"
+    ),
+    long_values=_longs("diff-filter src-prefix dst-prefix diff-algorithm"),
+    long_optional=_longs(
+        "stat unified color word-diff dirstat abbrev relative find-renames find-copies "
+        "submodule color-moved ignore-submodules"
+    ),
+)
+
+_GIT_LOG = _merge(
+    _GIT_DIFF,
+    _ArgTable(
+        flags="iEF",
+        values="n",
+        numeric=True,
+        long_flags=_longs(
+            "oneline all graph no-decorate follow first-parent merges no-merges reverse "
+            "left-right cherry-pick cherry-mark topo-order date-order author-date-order "
+            "abbrev-commit no-abbrev-commit no-walk boundary ancestry-path "
+            "simplify-by-decoration full-history all-match invert-grep regexp-ignore-case "
+            "extended-regexp fixed-strings basic-regexp source use-mailmap log-size count "
+            "parents children timestamp objects left-only right-only cherry dense sparse"
+        ),
+        long_values=_longs(
+            "max-count skip since until after before author committer grep date"
+        ),
+        long_eq=_longs("format min-parents max-parents"),
+        long_optional=_longs("pretty decorate branches tags remotes expand-tabs"),
+    ),
+    # git's revision parser reads `-n`, `-i`, `-E` and `-F` as whole words: a cluster holding one
+    # is an unknown word to git, which reads on, so `--output=` after it is opened for writing.
+    one_letter=True,
+)
+
+_GIT_TABLES: Mapping[str, _ArgTable] = {
+    "blame": _ArgTable(
+        flags="ltsewnfpbc",
+        values="LS",
+        attached="MC",
+        long_flags=_longs(
+            "porcelain line-porcelain incremental root show-stats show-name show-number "
+            "show-email score-debug minimal"
+        ),
+        long_values=_longs("date contents ignore-rev ignore-revs-file since"),
+        long_optional=_longs("abbrev"),
+    ),
+    "branch": _ArgTable(
+        flags="arlvi",
+        long_flags=_longs("list verbose all remotes show-current ignore-case omit-empty no-color no-abbrev"),
+        long_values=_longs("points-at sort format"),
+        long_optional=_longs("contains no-contains merged no-merged color abbrev"),
+        max_operands=0,
+    ),
+    "cat-file": _ArgTable(
+        flags="tsep",
+        long_flags=_longs("batch-all-objects follow-symlinks buffer unordered"),
+        long_optional=_longs("batch batch-check"),
+    ),
+    "check-attr": _ArgTable(flags="az", long_flags=_longs("all stdin cached"), long_values=_longs("source")),
+    "check-ignore": _ArgTable(flags="qvnz", long_flags=_longs("quiet verbose non-matching stdin no-index")),
+    "describe": _ArgTable(
+        long_flags=_longs("tags all long always exact-match contains first-parent"),
+        long_values=_longs("match exclude candidates"),
+        long_optional=_longs("abbrev dirty broken"),
+    ),
+    "diff": _GIT_DIFF,
+    "for-each-ref": _ArgTable(
+        long_flags=_longs("shell perl python tcl ignore-case omit-empty stdin"),
+        long_values=_longs("format sort count points-at exclude"),
+        long_optional=_longs("merged no-merged contains no-contains color"),
+    ),
+    "grep": _ArgTable(
+        flags="nilLcvwhHEFGPIazrqoWp",
+        values="efABCm",
+        long_flags=_longs(
+            "cached untracked no-index no-exclude-standard exclude-standard recurse-submodules "
+            "line-number column count files-with-matches name-only files-without-match "
+            "full-name heading break all-match and or not text ignore-case word-regexp "
+            "invert-match extended-regexp fixed-strings basic-regexp perl-regexp only-matching "
+            "quiet function-context show-function null no-color no-textconv"
+        ),
+        long_values=_longs("max-depth threads context after-context before-context max-count"),
+        long_optional=_longs("color"),
+    ),
+    "log": _GIT_LOG,
+    "ls-files": _ArgTable(
+        flags="cdmoiskutvfz",
+        values="xX",
+        long_flags=_longs(
+            "cached deleted modified others ignored stage unmerged killed directory "
+            "no-empty-directory exclude-standard full-name error-unmatch recurse-submodules eol "
+            "deduplicate"
+        ),
+        long_values=_longs("exclude exclude-from exclude-per-directory format with-tree"),
+        long_optional=_longs("abbrev"),
+    ),
+    "ls-tree": _ArgTable(
+        flags="drtlz",
+        long_flags=_longs("name-only name-status object-only full-name full-tree long"),
+        long_values=_longs("format"),
+        long_optional=_longs("abbrev"),
+    ),
+    "merge-base": _ArgTable(flags="a", long_flags=_longs("all octopus independent is-ancestor fork-point")),
+    "name-rev": _ArgTable(
+        long_flags=_longs("tags all name-only no-undefined always annotate-stdin"),
+        long_values=_longs("refs exclude"),
+    ),
+    "rev-list": _GIT_LOG,
+    "rev-parse": _ArgTable(
+        flags="q",
+        long_flags=_longs(
+            "show-toplevel git-dir absolute-git-dir git-common-dir is-inside-work-tree "
+            "is-bare-repository is-inside-git-dir is-shallow-repository show-prefix show-cdup "
+            "verify quiet symbolic symbolic-full-name all show-superproject-working-tree "
+            "local-env-vars sq sq-quote revs-only no-revs flags no-flags show-object-format"
+        ),
+        long_values=_longs("git-path default resolve-git-dir path-format since until after before"),
+        long_optional=_longs("abbrev-ref short branches tags remotes"),
+    ),
+    # In shortlog `-n` and `--committer` take no value (`--numbered`, the committer's name).
+    "shortlog": _merge(
+        _GIT_LOG,
+        _ArgTable(flags="secn", attached="w", long_flags=_longs("numbered summary email committer"),
+                  long_values=_longs("group")),
+        values=_GIT_LOG.values.replace("n", ""),
+        long_values=(_GIT_LOG.long_values - _longs("committer")) | _longs("group"),
+    ),
+    "show": _GIT_LOG,
+    "status": _ArgTable(
+        flags="sbvz",
+        attached="u",
+        long_flags=_longs("short branch long verbose no-renames renames show-stash ahead-behind no-ahead-behind null"),
+        long_optional=_longs("porcelain untracked-files ignored ignore-submodules find-renames"),
+    ),
+    "symbolic-ref": _ArgTable(
+        flags="q", long_flags=_longs("quiet short no-recurse"), min_operands=1, max_operands=1,
+    ),
+    "var": _ArgTable(flags="l"),
+    "version": _ArgTable(long_flags=_longs("build-options"), max_operands=0),
+}
+
+# No table of a git subcommand takes the next word as a value: git's own first option pass in
+# `log` and `show` removes words before the revision parser reads, so a pair the validator made
+# is not the pair git reads. A value is taken attached (`-Sword`, `-n3`) or as `--name=value`.
+_GIT_TABLES = {sub: dataclasses.replace(t, next_word=False) for sub, t in _GIT_TABLES.items()}
+
+_GIT_WORKTREE_LIST = _ArgTable(flags="vz", long_flags=_longs("porcelain verbose"), max_operands=0, next_word=False)
+
+
+def _scan_args(table: _ArgTable, args: Sequence[str], *, stop_at_operand: bool = False) -> Optional[Tuple[int, int]]:
+    """Judge `args` against `table`: `(operand_count, index)` or None where a word is refused.
+
+    With `stop_at_operand` the scan ends at the first operand and `index` is its position."""
+    words = dict(table.words)
+    n = len(args)
+    i = 0
+    operands = 0
+    only_operands = False
+    while i < n:
+        a = args[i]
+        if only_operands or a == "-" or not a.startswith("-"):
+            if stop_at_operand:
+                return operands, i
+            operands += 1
+            # A program that bounds its operands stops reading options at the first one (`uniq`
+            # takes the word after its input as its output file): every later word is an operand.
+            if table.max_operands is not None:
+                only_operands = True
+            i += 1
+            continue
+        if a == "--":
+            # A table of exact words (`find`, `test`) reads on after `--`, so it is refused.
+            if stop_at_operand or not table.clusters:
+                return None
+            only_operands = True
+            i += 1
+            continue
+        if a in words:
+            if words[a] and not table.next_word:
+                return None
+            i += 1 + words[a]
+            if i > n:
+                return None
+            continue
+        if table.numeric and _NUMERIC_OPT_RE.fullmatch(a):
+            i += 1
+            continue
+        if a.startswith("--"):
+            name, eq, _value = a.partition("=")
+            if eq:
+                if name in table.long_values or name in table.long_optional or name in table.long_eq:
+                    i += 1
+                    continue
+                return None
+            if name in table.long_flags or name in table.long_optional:
+                i += 1
+                continue
+            if name in table.long_values:
+                if not table.next_word or i + 1 >= n:
+                    return None
+                i += 2
+                continue
+            return None
+        if not table.clusters:
+            return None
+        if table.one_letter and len(a) > 2 and a[1] in table.flags:
+            return None
+        step = 1
+        for j in range(1, len(a)):
+            ch = a[j]
+            if ch in table.flags:
+                continue
+            if ch in table.attached:
+                break
+            if ch in table.values:
+                if j + 1 == len(a):
+                    if not table.next_word or i + 1 >= n:
+                        return None
+                    step = 2
+                break
+            return None
+        i += step
+    return operands, i
+
+
+def _args_fit(table: _ArgTable, args: Sequence[str]) -> bool:
+    res = _scan_args(table, args)
+    if res is None:
+        return False
+    operands = res[0]
+    if operands < table.min_operands:
+        return False
+    return table.max_operands is None or operands <= table.max_operands
+
+
 def _is_readonly_simple_argv(argv: Sequence[str]) -> bool:
+    """One simple command judged against the allow list: its program, then each word."""
     if not argv:
         return False
-    # Skip leading environment assignments (FOO=bar cmd ...)
-    idx = 0
-    while idx < len(argv) and "=" in argv[idx] and not argv[idx].startswith("-"):
-        key = argv[idx].split("=", 1)[0]
-        if _is_valid_env_name(key):
-            idx += 1
-        else:
-            break
-    if idx >= len(argv):
-        return False
-    words = list(argv[idx:])
-    raw_prog = words[0]
+    raw_prog = argv[0]
     if not raw_prog:
+        return False
+    # An environment assignment before a command is refused (`NAME=value cmd`).
+    if "=" in raw_prog and _is_valid_env_name(raw_prog.split("=", 1)[0]):
         return False
     if "/" in raw_prog or (os.altsep and os.altsep in raw_prog):
         if os.path.dirname(raw_prog) not in _SYSTEM_BIN_DIRS:
             return False
     prog = os.path.basename(raw_prog)
-    args = words[1:]
-
-    if prog == "env":
-        if not args:
-            return True
-        i = 0
-        null_only = False
-        while i < len(args):
-            tok = args[i]
-            if tok == "--":
-                i += 1
-                break
-            if tok in ("-i", "--ignore-environment"):
-                i += 1
-                continue
-            if tok in ("-0", "--null"):
-                null_only = True
-                i += 1
-                continue
-            if tok == "-u":
-                if i + 1 >= len(args):
-                    return False
-                i += 2
-                continue
-            if tok.startswith("--unset="):
-                i += 1
-                continue
-            if tok.startswith("-"):
-                return False
-            if "=" in tok and _is_valid_env_name(tok.split("=", 1)[0]):
-                i += 1
-                continue
-            break
-        rem = args[i:]
-        if not rem:
-            return True
-        if null_only:
-            return False
-        return _is_readonly_simple_argv(rem)
+    args = list(argv[1:])
 
     if prog == "command":
-        if not args:
-            return False
-        i = 0
-        query_only = False
-        while i < len(args):
-            tok = args[i]
-            if tok == "--":
-                i += 1
-                break
-            if tok in ("-v", "-V", "-pv", "-vp", "-pV", "-Vp"):
-                query_only = True
-                i += 1
-                continue
-            if tok == "-p":
-                i += 1
-                continue
-            if tok.startswith("-"):
-                return False
-            break
-        rem = args[i:]
-        if not rem:
-            return False
-        if query_only:
-            return True
-        return _is_readonly_simple_argv(rem)
+        return len(args) == 2 and args[0] in ("-v", "-V") and bool(args[1]) and not args[1].startswith("-")
 
     if prog == "git":
-        # Walk git global options (-C dir, --no-pager, etc.), refusing -c/--config-env/--exec-path
-        i = 0
-        while i < len(args):
-            tok = args[i]
-            if tok in ("-c", "--config-env", "--exec-path") or tok.startswith(
-                ("-c", "--config-env=", "--exec-path=")
-            ):
-                return False
-            if tok in ("-C", "--git-dir", "--work-tree", "--namespace"):
-                if i + 1 >= len(args):
-                    return False
-                i += 2
-                continue
-            if tok.startswith("-"):
-                i += 1
-                continue
-            subcmd = tok
-            rest = args[i + 1:]
-            if any(a == "--output" or a.startswith("--output=") for a in rest):
-                return False
-            if subcmd in _READONLY_GIT_SUBCMDS:
-                return True
-            if subcmd == "worktree" and rest and rest[0] == "list":
-                return True
-            if subcmd == "branch":
-                return not any(
-                    a in ("-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy", "--force")
-                    for a in rest
-                )
+        res = _scan_args(_GIT_GLOBAL, args, stop_at_operand=True)
+        if res is None or res[1] >= len(args):
             return False
-        return False
+        sub, rest = args[res[1]], args[res[1] + 1:]
+        if sub == "worktree":
+            return bool(rest) and rest[0] == "list" and _args_fit(_GIT_WORKTREE_LIST, rest[1:])
+        table = _GIT_TABLES.get(sub)
+        return table is not None and _args_fit(table, rest)
 
-    if prog == "find":
-        return not any(a in _FIND_WRITE_FLAGS for a in args)
+    table = _PROGRAM_TABLES.get(prog)
+    return table is not None and _args_fit(table, args)
 
-    if prog == "sort":
-        return not any(a == "-o" or a.startswith("-o") or a == "--output" or a.startswith("--output=") for a in args)
 
-    if prog == "markdownlint":
-        return not any(a in ("-f", "--fix") for a in args)
+_SEPARATORS = frozenset({"|", "||", "&&", ";"})
+_OPERATOR_CHARS = "|&;<>()"
+_EXPANDING_CHARS = frozenset("*?[{~$")
 
-    if prog == "xmllint":
-        return not any(a == "-o" or a.startswith("-o") or a == "--output" or a.startswith("--output=") for a in args)
 
-    if prog == "rg":
-        return not any(a == "--pre" or a.startswith("--pre=") for a in args)
+def _expands_in_sh(text: str) -> bool:
+    """True where `/bin/sh` would expand a word of `text`: `*`, `?`, `[`, `{` or `~` outside
+    quotes, or `$` outside single quotes, a backslash before it or not. A backslash outside
+    single quotes takes the next character as a plain one, as the shell does."""
+    quote = ""
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+        elif ch == "\\":
+            # Inside double quotes `/bin/sh` removes a backslash before `$` and the reader keeps
+            # it, so the word judged would not be the word run.
+            if quote == '"' and i + 1 < n and text[i + 1] == "$":
+                return True
+            i += 1
+        elif quote == '"':
+            if ch == '"':
+                quote = ""
+            elif ch == "$":
+                return True
+        elif ch in "'\"":
+            quote = ch
+        elif ch in _EXPANDING_CHARS:
+            return True
+        i += 1
+    return False
 
-    if prog == "uniq":
-        pos_count = 0
-        i = 0
-        after_dd = False
-        while i < len(args):
-            a = args[i]
-            if after_dd:
-                pos_count += 1
-                i += 1
-            elif a == "--":
-                after_dd = True
-                i += 1
-            elif a in ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"):
-                i += 2
-            elif a.startswith("-") and a != "-":
-                i += 1
-            else:
-                pos_count += 1
-                i += 1
-        return pos_count <= 1
 
-    return prog in _READONLY_BINS
+_SEPARATOR_CHARS = frozenset("|&;")
+_SH_BLANKS = " \t\n"
+
+
+def _separator_in_a_word(text: str) -> bool:
+    """True where `|`, `&` or `;` stands inside quotes or after a backslash: `/bin/sh` reads it as
+    a plain character of a word, where the reader would split on it."""
+    quote = ""
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                quote = ""
+            elif ch in _SEPARATOR_CHARS:
+                return True
+        elif ch == "\\":
+            i += 1
+            if i < n and text[i] in _SEPARATOR_CHARS:
+                return True
+        elif quote == '"':
+            if ch == '"':
+                quote = ""
+            elif ch in _SEPARATOR_CHARS:
+                return True
+        elif ch in "'\"":
+            quote = ch
+        i += 1
+    return False
 
 
 def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
-    """Return True if `cmd` is a read-only shell validator with no output redirections or writes."""
+    """Return True if `cmd` is a read-only shell validator with no output redirections or writes.
+
+    A string is judged as `/bin/sh` would run it, or refused: `#` is a plain character, a word
+    the shell would expand (a glob, a brace list, `~`, a `$`) refuses the string, and so does an
+    operator other than the separators `|`, `||`, `&&` and `;`, and a `|`, `&` or `;` inside quotes
+    or after a backslash. The string is trimmed of spaces, tabs and newlines alone; any other
+    white-space character in it refuses it."""
     if isinstance(cmd, (list, tuple)):
         return _is_readonly_simple_argv([str(x) for x in cmd])
-    if not isinstance(cmd, str) or not cmd.strip():
+    if not isinstance(cmd, str):
         return False
-    text = cmd.strip()
+    # `/bin/sh` splits on space, tab and newline alone: any other white space is part of a word.
+    text = cmd.strip(_SH_BLANKS)
+    if not text or any(ch.isspace() and ch not in _SH_BLANKS for ch in text):
+        return False
     if any( bad in text for bad in ("`", "$(", "${", "<(", ">(", "\n", "\r") ):
         return False
+    if _expands_in_sh(text) or _separator_in_a_word(text):
+        return False
     try:
-        lexer = shlex.shlex(text, posix=True, punctuation_chars="|&;<>()")
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=_OPERATOR_CHARS)
         lexer.whitespace_split = True
+        lexer.commenters = ""
         tokens = list(lexer)
     except ValueError:
         return False
@@ -710,13 +1082,13 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
     segments: List[List[str]] = []
     cur: List[str] = []
     for tok in tokens:
-        if tok in ("|", "||", "&&", ";"):
+        if tok in _SEPARATORS:
             if not cur:
                 return False
             segments.append(cur)
             cur = []
             continue
-        if any(ch in tok for ch in "<>()") or tok == "&":
+        if any(ch in tok for ch in "<>()") or (tok and all(ch in _OPERATOR_CHARS for ch in tok)):
             return False
         cur.append(tok)
     if not cur:
@@ -794,16 +1166,193 @@ def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
     return sorted(paths), None
 
 
+_StatRecord = Tuple[object, ...]
+
+# Files of the git directory that git itself rewrites on a read (`git status` refreshes the
+# index) or that hold only history and content (`objects/`, `logs/`), left out of the snapshot.
+_GIT_DIR_SKIP_DIRS = frozenset({"objects", "logs"})
+
+
+@dataclasses.dataclass(frozen=True)
+class ProtectedSnapshot:
+    """Stat records, taken before a command, of the paths planes 1 and 2 match and of the git
+    directory's files. Keys of `tree` are `/`-separated paths below the top; keys of `git_files`
+    are such paths where the git directory is below the top, else absolute paths."""
+
+    top: str
+    tree: Mapping[str, _StatRecord]
+    git_files: Mapping[str, _StatRecord]
+
+
+def _stat_record(path: str) -> Optional[_StatRecord]:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return ("link", os.readlink(path))
+        except OSError:
+            return ("link", None)
+    if stat.S_ISDIR(st.st_mode):
+        kind = "dir"
+    elif stat.S_ISREG(st.st_mode):
+        kind = "file"
+    else:
+        kind = "other"
+    # The change time too: a process can put the mtime back, never the ctime.
+    return (kind, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+
+
+def _protected_plane(fence: ContentFence, rel: str) -> Optional[Tuple[str, str]]:
+    hit1 = fence._match_any([rel], fence.edit_gates, nfc=True)
+    if hit1 is not None:
+        return "plane1_edit_gates", hit1
+    hit2 = fence._match_any([rel], fence.protect_design, nfc=True)
+    if hit2 is not None:
+        return "plane2_protect_design", hit2
+    return None
+
+
+def _git_dirs(top: str) -> List[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", top, "rev-parse", "--absolute-git-dir", "--git-common-dir"],
+            capture_output=True,
+            env=_clean_git_env(),
+            timeout=15.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    dirs: List[str] = []
+    for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+        if not line:
+            continue
+        path = line if os.path.isabs(line) else os.path.join(top, line)
+        real = os.path.realpath(path)
+        if real not in dirs:
+            dirs.append(real)
+    return dirs
+
+
+def _git_file_key(top: str, path: str) -> str:
+    if _is_within(path, top) and path != top:
+        return "/".join(p for p in path[len(top.rstrip(os.sep)) + 1:].split(os.sep) if p)
+    return path
+
+
+def _snapshot_git_dir(top: str, base: str, out: Dict[str, _StatRecord]) -> None:
+    for dirpath, dirnames, filenames in os.walk(base):
+        rel_dir = os.path.relpath(dirpath, base)
+        parts = [] if rel_dir == os.curdir else rel_dir.split(os.sep)
+        at_git_top = not parts or (len(parts) == 2 and parts[0] == "worktrees")
+        if at_git_top:
+            dirnames[:] = [d for d in dirnames if d not in _GIT_DIR_SKIP_DIRS]
+        names = list(filenames) + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]
+        for name in names:
+            if name.endswith(".lock") or (at_git_top and name == "index"):
+                continue
+            path = os.path.join(dirpath, name)
+            rec = _stat_record(path)
+            if rec is not None:
+                out[_git_file_key(top, path)] = rec
+
+
+def snapshot_protected(repo_root: str, fence: Optional[ContentFence] = None) -> ProtectedSnapshot:
+    """Record every path below the top that plane 1 or plane 2 matches (ignored and untracked
+    ones included, links not followed, `.git` not entered) and every file of the git directory
+    and the common directory except `objects/`, `logs/`, `index` and `*.lock`: by type, mode,
+    size, `st_mtime_ns`, `st_ctime_ns` and inode, a link by its target text."""
+    active_fence = ContentFence.from_repo(repo_root) if fence is None else fence
+    top = active_fence.repo_root
+    tree: Dict[str, _StatRecord] = {}
+    for dirpath, dirnames, filenames in os.walk(top):
+        if dirpath == top:
+            dirnames[:] = [d for d in dirnames if d != ".git"]
+            rel_dir = ""
+        else:
+            rel_dir = "/".join(p for p in os.path.relpath(dirpath, top).split(os.sep) if p)
+        for name in list(dirnames) + list(filenames):
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            if _protected_plane(active_fence, rel) is None:
+                continue
+            rec = _stat_record(os.path.join(dirpath, name))
+            if rec is not None:
+                tree[rel] = rec
+    git_files: Dict[str, _StatRecord] = {}
+    for base in _git_dirs(top):
+        _snapshot_git_dir(top, base, git_files)
+    return ProtectedSnapshot(top=top, tree=tree, git_files=git_files)
+
+
+def _snapshot_changes(
+    fence: ContentFence, before: ProtectedSnapshot, after: ProtectedSnapshot
+) -> List[FenceDecision]:
+    out: List[FenceDecision] = []
+
+    def _how(key: str, old: Mapping[str, _StatRecord], new: Mapping[str, _StatRecord]) -> Optional[str]:
+        if key not in old:
+            return "added"
+        if key not in new:
+            return "removed"
+        return "changed" if old[key] != new[key] else None
+
+    for key in sorted(set(before.tree) | set(after.tree)):
+        how = _how(key, before.tree, after.tree)
+        if how is None:
+            continue
+        hit = _protected_plane(fence, key)
+        plane, pat = hit if hit is not None else ("plane1_edit_gates", None)
+        out.append(
+            FenceDecision(
+                allowed=False,
+                plane=plane,
+                rel_path=key,
+                resolved_path=os.path.join(after.top, *key.split("/")),
+                matched_pattern=pat,
+                reason=f"{key!r} {how} by the command ({plane})",
+            )
+        )
+    for key in sorted(set(before.git_files) | set(after.git_files)):
+        how = _how(key, before.git_files, after.git_files)
+        if how is None:
+            continue
+        out.append(
+            FenceDecision(
+                allowed=False,
+                plane="plane1_edit_gates",
+                rel_path=key,
+                resolved_path=key if os.path.isabs(key) else os.path.join(after.top, *key.split("/")),
+                matched_pattern=None,
+                reason=f"git directory file {key!r} {how} by the command (plane1_edit_gates)",
+            )
+        )
+    return out
+
+
 def screen_git_changes(
     repo_root: str,
     fence: Optional[ContentFence] = None,
+    *,
+    before: Optional[ProtectedSnapshot] = None,
 ) -> ScreenResult:
-    """Screen live git diff/status changes against the 3-plane `ContentFence`.
+    """Screen a command's changes against the 3-plane `ContentFence`.
 
     Catches any shell-written edit to Plane 1 (governance/edit-gates), Plane 2 (`protect_design`),
     or paths outside Plane 3 (`allow_write`). Fails closed if `git status` fails.
+
+    With `before` (a `snapshot_protected` taken before the command), each plane 1 or plane 2
+    path and each git directory file added, removed or changed since then is refused too, so a
+    commit inside the command, a skip-worktree bit, an ignored path and a write below `.git/`
+    are seen. With `before=None` the screen sees only what `git status` and `git diff HEAD` list.
     """
     active_fence = ContentFence.from_repo(repo_root) if fence is None else fence
+    snap_violations: List[FenceDecision] = []
+    if before is not None:
+        after = snapshot_protected(active_fence.repo_root, active_fence)
+        snap_violations = _snapshot_changes(active_fence, before, after)
     changed, git_err = _git_changed_paths(active_fence.repo_root)
     if git_err is not None:
         return ScreenResult(
@@ -818,16 +1367,25 @@ def screen_git_changes(
                     matched_pattern=None,
                     reason=git_err,
                 ),
-            ),
+            )
+            + tuple(snap_violations),
         )
     violations: List[FenceDecision] = []
     for rel in changed:
         decision = active_fence.check_write(rel)
         if not decision.allowed:
             violations.append(decision)
+    named = {v.rel_path for v in violations}
+    checked = list(changed)
+    for v in snap_violations:
+        if v.rel_path not in named:
+            named.add(v.rel_path)
+            violations.append(v)
+        if v.rel_path not in checked:
+            checked.append(v.rel_path)
     return ScreenResult(
         ok=len(violations) == 0,
-        checked_paths=tuple(changed),
+        checked_paths=tuple(checked),
         violations=tuple(violations),
     )
 
@@ -959,6 +1517,85 @@ def _count_worktrees(repo_root: str) -> Optional[int]:
     return sum(1 for line in proc.stdout.splitlines() if line.startswith("worktree "))
 
 
+_KILL_GRACE_SEC = 1.0
+_PS = "/bin/ps"
+
+
+def _process_table() -> List[Tuple[int, int, int]]:
+    """Return `(pid, ppid, pgid)` rows from `/bin/ps`, or `[]` when it cannot be read."""
+    try:
+        proc = subprocess.run(
+            [_PS, "-A", "-o", "pid=,ppid=,pgid="],
+            capture_output=True,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    rows: List[Tuple[int, int, int]] = []
+    for line in proc.stdout.decode("ascii", errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) == 3 and all(p.isdigit() for p in parts):
+            rows.append((int(parts[0]), int(parts[1]), int(parts[2])))
+    return rows
+
+
+def _command_tree(pid: int, *, include_root: bool) -> List[int]:
+    """The command's descendants, followed transitively from `pid` and from its group's members.
+
+    `include_root` is False once the command has been reaped, so a reused pid is never a root;
+    the group's members are roots while the group exists, and a pid cannot be reused while a
+    group of that id exists.
+    """
+    rows = _process_table()
+    children: Dict[int, List[int]] = {}
+    roots: List[int] = [pid] if include_root else []
+    for p, pp, pg in rows:
+        children.setdefault(pp, []).append(p)
+        if pg == pid and p != pid:
+            roots.append(p)
+    seen = set()
+    order: List[int] = []
+    stack = list(roots)
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        order.append(cur)
+        stack.extend(children.get(cur, ()))
+    me = os.getpid()
+    return [p for p in order if p > 1 and p != me and (include_root or p != pid)]
+
+
+def _signal_pids(pids: Iterable[int], sig: int) -> None:
+    for p in pids:
+        try:
+            os.kill(p, sig)
+        except OSError:
+            pass
+
+
+def _end_command(pid: int, *, reaped: bool) -> None:
+    """End the command's process group and every descendant read from the process table.
+
+    The tree is stopped first, so no member forks while it is read again, then killed.
+    """
+    try:
+        os.killpg(pid, signal.SIGSTOP)
+    except OSError:
+        pass
+    first = _command_tree(pid, include_root=not reaped)
+    _signal_pids(first, signal.SIGSTOP)
+    second = _command_tree(pid, include_root=not reaped)
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    _signal_pids(dict.fromkeys(first + second), signal.SIGKILL)
+
+
 def run_foreground_check(
     repo_root: str,
     cmd: Union[str, Sequence[str]],
@@ -970,8 +1607,12 @@ def run_foreground_check(
     """Run a check command in the foreground in `repo_root` with bounded timeout and 0 worktrees.
 
     The timeout is bounded to `min(timeout_sec, content.check_timeout_sec)` when `repo_root` has
-    `role: content` (default `120` seconds, maximum `600` seconds). Kills the child process group
-    on timeout and creates zero detached worktrees.
+    `role: content` (default `120` seconds, maximum `600` seconds). The command runs in its own
+    process group; at the bound and on every return path the group and every descendant read
+    from the process table are killed, and after the bound's kill output is read for at most
+    `_KILL_GRACE_SEC`. A child that left the group and whose parent has already exited is out of
+    reach. In a `role: content` repository the plane 1 and plane 2 paths and the git directory
+    are snapshotted before the command and screened after it. Creates zero detached worktrees.
     """
     if (
         isinstance(timeout_sec, bool)
@@ -1002,6 +1643,9 @@ def run_foreground_check(
     run_env = dict(os.environ if env is None else env)
 
     before_wt = _count_worktrees(real_root)
+    before_snap: Optional[ProtectedSnapshot] = None
+    if screen_after and fence is not None and os.path.lexists(os.path.join(real_root, ".git")):
+        before_snap = snapshot_protected(real_root, fence)
     t0 = time.monotonic()
     timed_out = False
     stdout_text = ""
@@ -1016,24 +1660,37 @@ def run_foreground_check(
         stderr=subprocess.PIPE,
         start_new_session=True,
     )
+    out_b: Optional[bytes] = b""
+    err_b: Optional[bytes] = b""
     try:
-        out_b, err_b = proc.communicate(timeout=effective_timeout)
-        stdout_text = out_b.decode("utf-8", errors="replace")
-        stderr_text = err_b.decode("utf-8", errors="replace")
-        returncode = int(proc.returncode)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        returncode = 124
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
+            out_b, err_b = proc.communicate(timeout=effective_timeout)
+            returncode = int(proc.returncode)
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            returncode = 124
+            out_b, err_b = exc.stdout, exc.stderr
+            _end_command(proc.pid, reaped=False)
             try:
-                proc.kill()
-            except OSError:
-                pass
-        out_b, err_b = proc.communicate()
-        stdout_text = out_b.decode("utf-8", errors="replace")
-        stderr_text = err_b.decode("utf-8", errors="replace")
+                out_b, err_b = proc.communicate(timeout=_KILL_GRACE_SEC)
+            except subprocess.TimeoutExpired as exc2:
+                # A process outside the tree still holds a pipe: keep what was read, close
+                # the pipes, and reap the command with the same limit.
+                out_b, err_b = exc2.stdout, exc2.stderr
+                for pipe in (proc.stdout, proc.stderr):
+                    try:
+                        if pipe is not None:
+                            pipe.close()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=_KILL_GRACE_SEC)
+                except subprocess.TimeoutExpired:
+                    pass
+    finally:
+        _end_command(proc.pid, reaped=proc.returncode is not None)
+    stdout_text = (out_b or b"").decode("utf-8", errors="replace")
+    stderr_text = (err_b or b"").decode("utf-8", errors="replace")
 
     elapsed = time.monotonic() - t0
     after_wt = _count_worktrees(real_root)
@@ -1043,7 +1700,7 @@ def run_foreground_check(
 
     screen: Optional[ScreenResult] = None
     if screen_after and fence is not None and os.path.lexists(os.path.join(real_root, ".git")):
-        screen = screen_git_changes(real_root, fence=fence)
+        screen = screen_git_changes(real_root, fence=fence, before=before_snap)
 
     ok = (
         not timed_out
