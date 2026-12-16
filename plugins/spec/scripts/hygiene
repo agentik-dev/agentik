@@ -23,9 +23,23 @@ glob's `*` stays inside one path segment; a `secret` exception outside
 records) the `sibling` group is not evaluated; the rest still scan there.
 `secret` is matched case-sensitively, the others ignore case. `secret` holds
 token shapes alone (keys by their vendor's prefix, a JWT, a key block's first
-line); a URL's userinfo, a `password=` assignment, a bearer or basic header and a
-key block's body are left to the issue reporter's own scrub, since in a tree's
-scan they would hit code.
+line, a payment key, a webhook's URL); a URL's userinfo, a `password=` assignment,
+a bearer or basic header and a key block's body are left to the issue reporter's
+own scrub, since in a tree's scan they would hit code.
+
+A pattern of SHAPES counts a match only where its test keeps it, so a value that
+names no one is no hit: `home` reads a Linux `/home/<user>` or Windows
+`<drive>:\\Users\\<user>` folder unless the user is a made-up or stock one
+(PLACEHOLDER_USERS); `lan` reads a dotted quad outside loopback, `0/8`, RFC 1918,
+RFC 5737, the benchmark range, multicast and reserved space and not shaped as a
+version (three one-digit parts), and an IPv6 ULA or link-local address with a host
+part (RFC 3849's documentation range is neither); `email` reads an address with no
+dotted domain only where an address stands (in angle brackets, after `ssh`, `scp`,
+`sftp`, `rsync` or `mosh`, or before a remote path), never on a reserved host
+(`example`, `.invalid`, `.test`, `localhost`) or a one-letter one (a fixture's). `lan` also reads `.lan`,
+`.internal`, `.home.arpa` and `.ts.net` host names, and `email` an address spelled
+out with `(at)` and `(dot)`. `account` holds an account's public identifiers: an AWS ARN's
+account id, an age recipient, an SSH public key.
 
 The `renamed` group (agentik-r1 section 6.1) finds the names the tools had before
 agentik-r1 as whole names, never inside a longer word or slug (a URL that runs on
@@ -93,11 +107,15 @@ comes in pieces, each led by the last 4 KiB of the one before, counted once and 
 `oversize`) count on their path under the path rules above, and a new file's path
 is a line; a removed or context line never counts. A binary's new blob is scanned
 as the tree scan scans a binary. Each line of each message is scanned under every
-group but `sibling` and `renamed` (public tool names); a `Co-Authored-By:` or
+group but `sibling` and `renamed` (public tool names); on a `Co-Authored-By:` or
 `Signed-off-by:` line in the trailer block (the last paragraph, never the subject's)
-skips the generic `email` pattern alone, an identity git publishes in the header
-anyway, while a private list's row scans it; its rows name `(commit message)` and
-no allowlist row covers them. `renamed` reads live files and is not scanned on
+the generic `email` patterns skip a no-reply address alone, read whole (a vendor's
+`noreply@`, a forge's `<id>+<login>@users.noreply.github.com`), while a private list's row scans the whole line; its rows name
+`(commit message)` and no allowlist row covers them. Each commit's author and
+committer (name and address), each distinct one once, is one `identity` line on
+`(commit identity)` unless an allow row `(commit identity)/<address-glob>: identity`
+names its address; an identity with an empty address or one on a test's reserved
+host (`example`, `.invalid`, `.test`) is no line, and the private list's rows scan its name and address instead. `renamed` reads live files and is not scanned on
 history. The allowlist is the range tip's `.hygiene-allow` blob (none when the tip
 has none), never the working tree's, unless `--allow` names a file: one policy for
 every commit, so a row added and dropped inside the range blesses nothing; a range
@@ -144,7 +162,9 @@ GROUPS = (
     ("home", (r"/Users/[a-z]+", r"~/cod[e]/")),
     ("lan", (r"192\.168\.", r"\b10\.\d+\.\d+\.\d+",
              r"\b172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+",
-             r"\b[a-z0-9-]+\.loca[l](?![\w.-])")),
+             # an mDNS host, and a private network's (never a method, `.internal(`)
+             r"\b[a-z0-9-]+\.(?:loca[l](?![\w.-])"
+             r"|(?:la[n]|interna[l]|home\.arp[a]|ts\.ne[t])(?![\w(-]|\.[\w-]))")),
     ("sibling", (r"respea[k]", r"decision[s]",
                  r"claude-code-sessio[n]", r"claude-code-agent[s]")),
     ("secret", (r"sk-an[t]-[A-Za-z0-9_-]+", r"gh[p]_[A-Za-z0-9]{20,}",
@@ -155,17 +175,141 @@ GROUPS = (
                 r"xox[baprs]-[A-Za-z0-9-]{20,}", TOKEN_START + r"s[k]-[A-Za-z0-9]{20,}",
                 TOKEN_START + r"s[k]-pro[j]-[A-Za-z0-9_-]{20,}", r"AIz[a][A-Za-z0-9_-]{35}",
                 r"np[m]_[A-Za-z0-9]{36}", r"glpa[t]-[A-Za-z0-9_-]{20,}",
-                TOKEN_START + r"h[f]_[A-Za-z0-9]{30,}")),
+                TOKEN_START + r"h[f]_[A-Za-z0-9]{30,}",
+                TOKEN_START + r"[sr]k_(?:liv[e]|tes[t])_[A-Za-z0-9]{16,}",
+                r"hooks\.slac[k]\.com/services/[A-Z0-9]{8,}/[A-Z0-9]{8,}/[A-Za-z0-9]{16,}")),
     ("email", (r"\b[A-Za-z0-9._%+-]+[@][A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b",)),
     ("renamed", (r"(?<![\w-])claude-cod[e]-(?:session|decision[s]|respea[k]|agents)(?![\w-])",
                  r"agent-rela[y]", r"claude-sessio[n]",
                  r"claude-(?:api-agent|local|fanout|costs|agents)\b",
                  r"\blocalri[g]\b", r"\bagentrout[e]\b",
                  r"(?-i:`(?:relay|decision[s]) [a-z])")),
+    # an account's public identifiers: an AWS account's ARN, an age recipient, an SSH public key
+    ("account", (r"\barn:aw[s][\w-]*:[\w-]*:[\w-]*:\d{12}:",
+                 r"\bag[e]1[ac-hj-np-z02-9]{58}(?![a-z0-9])",
+                 r"\b(?:ssh-(?:ed25519|rsa|dss)|ecdsa-sha2-nistp\d+) AAA[A][0-9A-Za-z+/]{16,}")),
 )
 CASE_SENSITIVE = ("secret",)
+# Hosts and addresses that name no one: reserved for documentation (RFC 2606, 5737, 6761).
+RESERVED_HOST = re.compile(r"(?:^|\.)(?:example(?:\.(?:com|net|org))?|invalid|test|localhost)\Z",
+                           re.IGNORECASE)
+# A no-reply address, a vendor's or a forge's, made to be published.
+# Read whole: a local part `noreply` or `no-reply`, or a forge's id-and-login address; a
+# plus-addressed, dotted or look-alike private address still counts.
+NOREPLY = re.compile(r"^no-?repl[y]@[^@]+$|^\d+\+[\w-]+@users\.norepl[y]\.github\.com$",
+                     re.IGNORECASE)
+# A test's reserved host, for a commit identity: RESERVED_HOST less `localhost`.
+TEST_HOST = re.compile(r"(?:^|\.)(?:example(?:\.(?:com|net|org))?|invalid|test)\Z", re.IGNORECASE)
+# The made-up and the stock users of a Linux or Windows home folder: they name no one.
+PLACEHOLDER_USERS = frozenset((
+    "a", "b", "x", "y", "u", "me", "you", "user", "username", "name", "someone", "somebody",
+    "alice", "bob", "carol", "dave", "eve", "jdoe", "example", "owner", "dev", "developer",
+    "code", "test", "tester", "demo", "runner", "ubuntu", "debian", "ec2-user", "admin",
+    "node", "vscode", "codespace", "linuxbrew", "git", "app", "default", "public", "nobody",
+    "guest", "foo", "bar", "baz"))
+
+
+class Shape:
+    """A pattern whose match is a hit only where `keep` accepts it, so a reserved or made-up
+    value is none; it answers `search` and `finditer` as a compiled pattern does, so a group
+    holds it beside its regex. With `needles`, a line holding none of them, case folded, is
+    not searched: each match holds one, and a substring test costs a regex's tenth."""
+
+    def __init__(self, pattern, keep, flags=re.IGNORECASE, needles=()):
+        self.rx = re.compile(pattern, flags) if isinstance(pattern, str) else pattern
+        self.keep, self.needles = keep, needles
+        self.fold = any(n.lower() != n.upper() for n in needles)
+
+    def holds(self, line):
+        if not self.needles:
+            return True
+        text = line.lower() if self.fold else line
+        for n in self.needles:
+            if n in text:
+                return True
+        return False
+
+    def finditer(self, line):
+        if not self.holds(line):
+            return iter(())
+        return (m for m in self.rx.finditer(line) if self.keep(m))
+
+    def search(self, line):
+        if self.holds(line):
+            for m in self.rx.finditer(line):
+                if self.keep(m):
+                    return m
+        return None
+
+
+def after(m, chars):
+    """True where the match does not follow a word character or one of `chars`: a pattern's
+    leading look-behind, kept out of the pattern so that its first character starts it."""
+    return m.start() == 0 or not (m.string[m.start() - 1].isalnum()
+                                  or m.string[m.start() - 1] in "_" + chars)
+
+
+def home_user(m):
+    """A home folder's user that is not made up or stock, the Linux one not inside a path."""
+    if m.group(1) is not None and not after(m, ".~-"):
+        return False
+    if m.group(1) is None and not after(m, ""):
+        return False
+    return (m.group(1) or m.group(2)).lower() not in PLACEHOLDER_USERS
+
+
+def public_v4(m):
+    """A dotted quad that names a host: no loopback, `0/8`, RFC 1918 (the other rows'),
+    RFC 5737 or benchmark range, no multicast, reserved or mask value, and no version's shape
+    (`21.0.5.1`: three one-digit parts, as a public resolver's `8.8.8.8` too)."""
+    if not after(m, "."):
+        return False
+    o = [int(x) for x in m.groups()]
+    if max(o) > 255 or any(len(x) > 1 and x[0] == "0" for x in m.groups()):
+        return False
+    if all(len(x) == 1 for x in m.groups()[1:]):
+        return False
+    a, b, c = o[0], o[1], o[2]
+    return not (a in (0, 10, 127) or a >= 224 or (a, b) == (192, 168)
+                or (a == 172 and 16 <= b <= 31) or (a == 198 and b in (18, 19))
+                or (a, b, c) in ((192, 0, 2), (198, 51, 100), (203, 0, 113), (192, 0, 0)))
+
+
+def private_v6(m):
+    """A ULA or link-local address with a host part: never the bare range (`fd00::`)."""
+    text = m.group()
+    return (after(m, ":") and ":::" not in text and ("::" in text or text.count(":") == 7)
+            and bool(re.search(r"[1-9a-f]", m.group(2), re.IGNORECASE)))
+
+
+SHAPES = (
+    # a Linux or Windows home folder, as `/Users/` is the macOS one, unless its user is made up
+    ("home", Shape(r"/hom[e]/([a-z_][\w.-]*)|[a-z]:(?:\\{1,2}|/)User[s](?:\\{1,2}|/)([a-z_][\w.-]*)",
+                   home_user, needles=("/hom" + "e/", "user" + "s"))),
+    # a dotted quad that names a host (CGNAT, link-local, public), as RFC 1918's rows do
+    ("lan", Shape(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\w]|\.\d)", public_v4)),
+    # an IPv6 ULA or link-local address
+    ("lan", Shape(r"(f[cd][0-9a-f]{2}|f[e][89ab][0-9a-f])((?::[0-9a-f]{0,4}){2,7})(?![\w:])",
+                  private_v6, needles=("fc", "fd", "fe"))),
+    # an address with no dotted domain (`user@host`) where only an address stands: in angle
+    # brackets, after an ssh-family command or in its URL (`ssh://`), or before a remote path
+    # (`:~/x`, `:/x`, `:dir/x`); a
+    # plugin's `name@marketplace` or a package's `name@tag` stands elsewhere
+    # (at most ten options before the address: an unbounded run is quadratic on a line of
+    # repeated `ssh -a `, review N6)
+    ("email", Shape(r"(?:<|\b(?:ssh|sftp|scp|rsync)://|\b(?:ssh|scp|sftp|rsync|mosh)\s+(?:-\S+\s+(?:[^\s@-][^\s@]*\s+)?){0,10})"
+                    r"[\w.%+-]+@([a-z][\w-]*)>?"
+                    r"|(?<![\w.%+@/-])[\w.%+-]+@([a-z][\w-]*):(?:[~/]|[\w.-]+/)",
+                    lambda m: len(m.group(1) or m.group(2)) > 1
+                    and not RESERVED_HOST.search(m.group(1) or m.group(2))
+                    and (m.group(0)[0] != "<" or m.group(0)[-1] == ">"), needles=("@",))),
+    # an address spelled out against a scraper, with `(at)` and `(dot)`
+    ("email", Shape(r"\b[\w.+-]+\s*[(\[{<]a[t][)\]}>]\s*[\w-]+"
+                    r"(?:\s*[(\[{<]do[t][)\]}>]\s*[\w-]+)+", lambda m: True,
+                    needles=("(a" + "t)", "[a" + "t]", "{a" + "t}", "<a" + "t>"))),
+)
 COMPILED = [(name, re.compile("|".join(pats), 0 if name in CASE_SENSITIVE else re.IGNORECASE))
-            for name, pats in GROUPS]
+            for name, pats in GROUPS] + list(SHAPES)
 GROUP_NAMES = [name for name, _ in GROUPS]
 PRIVATE_ENV = "AGENTIK_HYGIENE_PRIVATE"
 PRIVATE_NAME = os.path.join("agentik", "hygiene-private.tsv")
@@ -198,6 +342,9 @@ USAGE = ("usage: hygiene [--json] [--allow FILE] [--repo DIR] [--require-private
 MESSAGE = "(commit message)"
 MESSAGE_SKIP = ("sibling", "renamed")
 TRAILER = re.compile(r"(?:co-authored-by|signed-off-by):", re.IGNORECASE)
+# A commit's author and committer: one row per identity no allow row names, on this path
+IDENTITY = "(commit identity)"
+IDENTITY_GROUP = "identity"
 SHORT = 12
 ALLOW_FILE = ".hygiene-allow"
 # hq design/28 section 3 items 5, 7 and 10: the one declaration, read as the resolver
@@ -223,7 +370,8 @@ START, END = b"\x00\x01", b"\x00\x02"
 LOG = ("-c", "core.quotePath=false", "-c", "log.showSignature=false", "log", "-p",
        "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--diff-merges=off",
        "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--root", "--no-relative",
-       "--submodule=short", "--encoding=UTF-8", "--format=%x00%x01%H%n%B%x00%x02")
+       "--submodule=short", "--encoding=UTF-8",
+       "--format=%x00%x01%H%x00%an%x00%ae%x00%cn%x00%ce%n%B%x00%x02")
 
 
 class UsageError(Exception):
@@ -803,13 +951,17 @@ def scan_commits(repo, rng, entries, compiled, declared=False, switched_off=None
     tip does not, is one more, on `.hygiene-allow`. Git failing, the log or a blob, is
     a Failure."""
     compiled = [(name, rx) for name, rx in compiled if name not in LIVE_ONLY]
-    order = list(dict.fromkeys(name for name, _ in compiled))
+    order = list(dict.fromkeys(name for name, _ in compiled)) + [IDENTITY_GROUP]
     if declared:
         order.append(RECORDS_GROUP)
     message_rx = [(name, rx) for name, rx in compiled if name not in MESSAGE_SKIP]
-    # A trailer line skips the generic email pattern alone; a private row always scans.
+    # A trailer line's address counts unless it is a no-reply one (a vendor's, a forge's);
+    # a private row always scans.
     generic_email = {id(rx) for name, rx in COMPILED if name == "email"}
-    trailer_rx = [(name, rx) for name, rx in message_rx if id(rx) not in generic_email]
+    trailer_rx = [(name, rx if id(rx) not in generic_email
+                   else Shape(rx, lambda m: not NOREPLY.search(m.group().strip("<>"))))
+                  for name, rx in message_rx]
+    private_rx = [(name, rx) for name, rx in compiled if id(rx) not in GENERIC]
     rules, rows, hit, allow_changed = {}, {}, [], []
     para, prev, paras = [], [], 0  # the message's open paragraph, the one a blank closed
 
@@ -820,7 +972,22 @@ def scan_commits(repo, rng, entries, compiled, declared=False, switched_off=None
         return rules[path]
 
     def outside(path, name):
-        return path == MESSAGE or name == RECORDS_GROUP or not allowed(path, name, entries)
+        return (path in (MESSAGE, IDENTITY) or name == RECORDS_GROUP
+                or not allowed(path, name, entries))
+
+    def identity(sha, fields):
+        """The commit's author and committer, each distinct one once: a row unless an allow
+        row `(commit identity)/<address-glob>: identity` names its address, or the address is
+        empty or on a test's reserved host (`example`, `.invalid`, `.test`; never `localhost`
+        or an address with no `@`, which name someone), whose name and address the private
+        rows scan instead."""
+        for name, mail in dict.fromkeys(fields):
+            if not mail or ("@" in mail and TEST_HOST.search(mail.rpartition("@")[2])):
+                found = matches("%s <%s>" % (name, mail), private_rx)
+                if found:
+                    count(sha, IDENTITY, found)
+            elif not allowed(IDENTITY + "/" + mail, IDENTITY_GROUP, entries):
+                count(sha, IDENTITY, (IDENTITY_GROUP,))
 
     record = []  # the open diff's (sha, path) while it may count as a record
 
@@ -900,8 +1067,10 @@ def scan_commits(repo, rng, entries, compiled, declared=False, switched_off=None
                 if piece.startswith(START):
                     settle_record()
                     end_message()  # a message git never closed is settled as it stands
-                    sha, mode = piece[len(START):].decode("ascii", "replace")[:SHORT], "msg"
+                    head = piece[len(START):].decode("utf-8", "replace").split("\0")
+                    sha, mode = head[0][:SHORT], "msg"
                     scanned += 1
+                    identity(sha, list(zip(head[1::2], head[2::2])))
                 elif mode == "msg":
                     first = piece.decode("utf-8", "replace")
                     kind, where, rxs = "msg", MESSAGE, message_rx
@@ -1011,7 +1180,7 @@ def main(argv):
             allow = os.path.join(repo, allow)
         private = load_private(private_path(), opts["require_private"])
         compiled = COMPILED + private
-        known = [name for name, _ in compiled]
+        known = [name for name, _ in compiled] + [IDENTITY_GROUP]
         if opts["commits"] is not None:
             tip, bases = range_ends(repo, opts["commits"])
         if opts["commits"] is not None and opts["allow"] is None:
