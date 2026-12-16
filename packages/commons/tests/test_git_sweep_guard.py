@@ -290,6 +290,16 @@ CASES = {
     "commit -am then an escaped space at the end": ("git commit -am x\\ ", COMMIT_A),
     "add -A then an escaped backslash at the end": ("git add -A \\\\", ADD_A),
     "commit -am then an escaped backslash at the end": ("git commit -am x\\\\", COMMIT_A),
+    # row 2, R11: a backslash before a newline inside double quotes is removed, as bash removes it
+    "add . with a backslash and a newline inside double quotes": ('git add ".\\\n"', ADD_DOT),
+    "add --all with a backslash and a newline inside double quotes":
+        ('git add "--all\\\n"', ADD_ALL),
+    "commit --all with a backslash and a newline inside double quotes":
+        ('git commit "--all\\\n" -m x', COMMIT_ALL),
+    "add . joined to a lone backslash at the end": ("git add .\\", ADD_DOT),
+    "add . with a backslash and a newline inside single quotes": ("git add '.\\\n'", None),
+    "add with an escaped backslash before a newline inside double quotes":
+        ('git add ".\\\\\n"', None),
 }
 
 # R5: a line over MAX_BYTES passes unread, a heredoc's body counted (a pin, green at the base)
