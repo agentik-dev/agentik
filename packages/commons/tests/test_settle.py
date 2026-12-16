@@ -1486,12 +1486,16 @@ class RenameFixtures:
         return b"%040x" % (0xabc00000 + j)
 
     def fast_renames(self, name, n, *, exact=0, on="main", branch_file="foo/hooks.json",
-                     extra_adds=0, added_links=0, deleted_links=0, links_deleted_on="main"):
+                     extra_adds=0, added_links=0, deleted_links=0, links_deleted_on="main",
+                     type_changes=0, to_link=True):
         """Build a repo where `on` ('main' or 'side') moves `n` files of `foo/` (`exact` of
         them byte-identical, the rest modified) and adds `extra_adds` more files and
         `added_links` gitlinks (`subs/a*`), while the other side makes a commit after the fork
         point so `mb != main`. `deleted_links` gitlinks (`subs/d*`) are seeded before the fork
-        and deleted by `links_deleted_on`."""
+        and deleted by `links_deleted_on`. `type_changes` triples are made by `on`: `bar/t*`
+        turns from a file of blob X into a symbolic link of blob Y (the reverse where `to_link`
+        is false), an entry of the new end's kind and id (`foo/e*`, seeded) is deleted and one
+        of the old end's kind and id (`zed/n*`) is added."""
         r = Repo(name, {LIST: self.PATTERN, "README.md": "hello\n"})
         stream, mark = [], [0]
 
@@ -1511,11 +1515,19 @@ class RenameFixtures:
 
         base = r.git("rev-parse", "main").encode()
         orig_marks = [blob(self.module_text(i, False)) for i in range(n)]
+        file_x, link_y = (b"100644", blob(b"x body\n")), (b"120000", blob(b"target-y"))
+        old_end, new_end = (file_x, link_y) if to_link else (link_y, file_x)
         m1 = commit(b"refs/heads/main", b"M1 seed foo", base,
                     [b"M 100644 :%d foo/f%05d.py\n" % (orig_marks[i], i) for i in range(n)]
                     + [b"M 160000 %s subs/d%05d\n" % (self.link_oid(1000 + j), j)
-                       for j in range(deleted_links)])
+                       for j in range(deleted_links)]
+                    + [b"M %s :%d bar/t%d\n" % (old_end + (j,)) for j in range(type_changes)]
+                    + [b"M %s :%d foo/e%d\n" % (new_end + (j,)) for j in range(type_changes)])
         move_ops = []
+        for j in range(type_changes):
+            move_ops.append(b"M %s :%d bar/t%d\n" % (new_end + (j,)))
+            move_ops.append(b"D foo/e%d\n" % j)
+            move_ops.append(b"M %s :%d zed/n%d\n" % (old_end + (j,)))
         for i in range(n):
             move_ops.append(b"D foo/f%05d.py\n" % i)
             dst_mark = orig_marks[i] if i < exact else blob(self.module_text(i, True))
@@ -1858,6 +1870,48 @@ class RenameCount(RenameFixtures, Base):
         # accept it.
         with mock.patch.object(settle, "RENAME_LIMIT", 2):
             self.refused_on(r, "main", "3 x 3")
+
+    def test_r9_rename_counts_never_pair_a_type_change(self):
+        counts, none, x, y = settle.Settle._rename_counts, "0" * 40, "a" * 40, "b" * 40
+        self.assertEqual(counts({"bar/t0": ("100644", "120000", x, y, "T"),
+                                 "foo/e0": ("120000", "000000", y, none, "D"),
+                                 "zed/n0": ("000000", "100644", none, x, "A")}), (2, 2))
+        self.assertEqual(counts({"bar/t0": ("120000", "100644", y, x, "T"),
+                                 "foo/e0": ("100644", "000000", x, none, "D"),
+                                 "zed/n0": ("000000", "120000", none, y, "A")}), (2, 2))
+        self.assertEqual(counts({"bar/t0": ("100644", "120000", x, y, "T")}), (1, 1))
+
+    def test_r9_type_changes_beside_entries_of_their_ends_refused_at_a_lowered_limit(self):
+        # x1: two files of blob X become links of blob Y, two links of Y are deleted and two
+        # files of X added; x3 is its mirror. One inexact rename beside them: git counts 3 x 3
+        # and skips inexact detection at 2; settle counts each type change on both sides and
+        # pairs none, 5 x 5 (5 x 6 on the branch, which also adds its own file).
+        for case, to_link in (("x1", True), ("x3", False)):
+            with self.subTest(case=case, on="main"):
+                r = self.fast_renames("rc-tc-%s-main" % case, 1, type_changes=2,
+                                      to_link=to_link)
+                self.assertEqual(self.merged_hooks(r, r.env, self.capped(2)),
+                                 (0, ["foo/hooks.json"]))
+                self.assertEqual(self.merged_hooks(r, r.env, self.capped(100)),
+                                 (0, [self.GATED]))
+                with mock.patch.object(settle, "RENAME_LIMIT", 2):
+                    self.refused_on(r, "main", "5 x 5")
+            with self.subTest(case=case, on="side"):
+                r = self.fast_renames("rc-tc-%s-side" % case, 1, on="side", type_changes=2,
+                                      to_link=to_link, branch_file="foo/notes.txt")
+                with mock.patch.object(settle, "RENAME_LIMIT", 2):
+                    self.refused_on(r, "side", "5 x 6")
+
+    def test_r9_8192_renames_and_one_type_change_triple_refused_at_the_real_limit(self):
+        r = self.fast_renames("rc-8192-tc", 8192, type_changes=1)
+        # git counts 8,193 x 8,193 and skips inexact rename detection at 8,192 with no
+        # message: the branch's file stays outside the gated folder.
+        self.assertEqual(self.merged_hooks(r, r.env, self.capped(8192)),
+                         (0, ["foo/hooks.json"]))
+        self.refused_on(r, "main", "8194 x 8194")
+        rc, out = run_cli(r)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("settle: refused: rename-limit: main..side:", out)
 
     def test_r3_two_merge_bases_refused_one_merge_base_accepted(self):
         def history(name, criss_cross):
