@@ -274,6 +274,65 @@ def spawn_and_exit(ctx):
         report = json.loads(Path(self.top, "out/report.json").read_text(encoding="utf-8"))
         self.assertEqual(len(report[0]["elements"]), 2)
 
+    def test_closing_all_extra_fds_exits_1_without_traceback(self):
+        self.write(
+            "features/steps/closefds.py",
+            "import os\nfrom gherkin_run import step\n"
+            '@step(r"the step closes extra fds")\n'
+            "def close_all(ctx):\n    os.closerange(3, 256)\n",
+        )
+        self.write(
+            "features/close.feature",
+            "Feature: Close\n  Scenario: closed pipe\n    Given the step closes extra fds\n",
+        )
+        p = self.run_tool("features")
+        self.assertEqual(p.returncode, 1, (p.stdout, p.stderr))
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertIn(
+            "gherkin-run: the run ended before its end (exit 0); a step ended the process",
+            p.stderr,
+        )
+
+    def test_sigint_to_process_group_leaves_no_orphan_or_traceback_pair(self):
+        self.write(
+            "features/steps/slow.py",
+            "import os, time\nfrom gherkin_run import step\n"
+            '@step(r"a slow step")\n'
+            "def slow(ctx):\n"
+            '    open("child.pid", "w", encoding="utf-8").write(str(os.getpid()))\n'
+            "    time.sleep(15)\n",
+        )
+        self.write(
+            "features/slow.feature",
+            "Feature: Slow\n  Scenario: interrupted\n    Given a slow step\n",
+        )
+        environ = dict(os.environ, HOME=self.top, PYTHONDONTWRITEBYTECODE="1")
+        environ.pop("PYTHONOPTIMIZE", None)
+        proc = subprocess.Popen(
+            [sys.executable, str(RUNNER), "features"],
+            cwd=self.top,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=environ,
+            start_new_session=True,
+        )
+        pid_path = Path(self.top, "child.pid")
+        for _ in range(100):
+            if pid_path.exists() and pid_path.read_text(encoding="utf-8").strip():
+                break
+            time.sleep(0.02)
+        self.assertTrue(pid_path.exists(), "child step never started")
+        child_pid = int(pid_path.read_text(encoding="utf-8").strip())
+        self._pids.append(child_pid)
+        time.sleep(0.05)
+        os.killpg(proc.pid, signal.SIGINT)
+        _, err = proc.communicate(timeout=5)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertLessEqual(err.count("Traceback (most recent call last):"), 1, err)
+        with self.assertRaises(OSError):
+            os.kill(child_pid, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

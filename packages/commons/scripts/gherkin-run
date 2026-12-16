@@ -568,21 +568,14 @@ def _run_in_child(argv):
     child_env = dict(os.environ)
     child_env[_DONE_ENV] = "%d:%s" % (w_fd, token)
     cmd = [sys.executable] + _interp_flags() + [os.path.abspath(__file__)] + list(argv)
+    proc = None
     try:
         try:
             proc = subprocess.Popen(cmd, env=child_env, pass_fds=(w_fd,))
         finally:
             os.close(w_fd)
             w_fd = -1
-        try:
-            code = proc.wait()
-        except KeyboardInterrupt:
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-            raise
+        code = proc.wait()
         os.set_blocking(r_fd, False)
         chunks = []
         while True:
@@ -596,6 +589,18 @@ def _run_in_child(argv):
             if sum(len(c) for c in chunks) >= 128:
                 break
         record = b"".join(chunks).decode("ascii", "replace").strip()
+    except KeyboardInterrupt:
+        if proc is not None:
+            try:
+                proc.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.8)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        return 130
     finally:
         if w_fd >= 0:
             os.close(w_fd)
@@ -693,7 +698,10 @@ def main(argv):
             code = _run_direct(argv)
             sys.stdout.flush()
             sys.stderr.flush()
-            os.write(w_fd, ("%s %d\n" % (token, code)).encode("ascii"))
+            try:
+                os.write(w_fd, ("%s %d\n" % (token, code)).encode("ascii"))
+            except OSError:
+                pass
             return code
         finally:
             try:

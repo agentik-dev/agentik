@@ -22,6 +22,8 @@ OPTIONAL_PACKAGES = frozenset({"agentik_gherkin"})
 
 def _is_stdlib(top_name):
     """True when `top_name` is a standard-library module (R2)."""
+    if not top_name or top_name == "__main__" or not top_name.isidentifier():
+        return False
     if hasattr(sys, "stdlib_module_names"):
         return top_name in sys.stdlib_module_names
     if top_name in sys.builtin_module_names:
@@ -54,16 +56,21 @@ def _is_stdlib(top_name):
 
 def _resolve_relative_name(base_parts, raw_name):
     """Resolve a dotted relative name like `.foo` against `base_parts`, or return None."""
+    if not base_parts or any(not p for p in base_parts):
+        return None
     dots = 0
     while dots < len(raw_name) and raw_name[dots] == ".":
         dots += 1
     rest = raw_name[dots:]
     drop = dots - 1
-    if drop > len(base_parts):
+    if drop < 0 or drop >= len(base_parts):
         return None
     kept = base_parts[: len(base_parts) - drop]
     if rest:
-        kept = kept + rest.split(".")
+        rest_parts = rest.split(".")
+        if any(not p for p in rest_parts):
+            return None
+        kept = kept + rest_parts
     return ".".join(kept)
 
 
@@ -118,9 +125,11 @@ def check_boundaries(lib_dir):
 
     # R1: check top-level entries under lib/.
     for entry in sorted(lib_path.iterdir(), key=lambda p: p.name):
-        if entry.name == "__pycache__":
+        if entry.name in ("__pycache__", ".DS_Store"):
             continue
-        if entry.is_dir():
+        if entry.is_symlink() and not entry.exists():
+            findings.append(f"dangling symlink under lib/: {entry.name}")
+        elif entry.is_dir():
             if entry.name not in ALLOWED:
                 findings.append(f"undeclared package under lib/: {entry.name}")
         elif entry.name.endswith(".py"):
@@ -130,44 +139,72 @@ def check_boundaries(lib_dir):
         if not (lib_path / pkg).is_dir() and pkg not in OPTIONAL_PACKAGES:
             findings.append(f"missing package folder under lib/: {pkg}")
 
-    # Discover all Python modules inside the declared packages.
+    # Discover all Python modules inside the declared packages (following symlinked subpackages safely).
     modules = {}
+
+    def _walk_pkg(pkg, cur_dir, ancestors):
+        try:
+            entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
+        except OSError as exc:
+            findings.append(f"{pkg}: cannot read directory {cur_dir}: {exc}")
+            return
+        for entry in entries:
+            if entry.name in ("__pycache__", ".DS_Store"):
+                continue
+            entry_path = Path(entry.path)
+            rel = entry_path.relative_to(lib_path)
+            if entry.is_symlink() and not os.path.exists(entry.path):
+                findings.append(f"dangling symlink in {pkg}: {rel}")
+                continue
+            if os.path.isdir(entry.path):
+                real = os.path.realpath(entry.path)
+                if real in ancestors:
+                    findings.append(f"symlink directory cycle in {pkg}: {rel}")
+                    continue
+                _walk_pkg(pkg, entry_path, ancestors | {real})
+            elif entry.name.endswith(".py"):
+                if entry.name == "__init__.py":
+                    mod_name = ".".join(rel.parts[:-1])
+                    pkg_parts = list(rel.parts[:-1])
+                else:
+                    mod_name = ".".join(list(rel.parts[:-1]) + [entry_path.stem])
+                    pkg_parts = list(rel.parts[:-1])
+                modules[mod_name] = (pkg, pkg_parts, entry_path)
+
     for pkg in sorted(ALLOWED):
         pkg_dir = lib_path / pkg
         if not pkg_dir.is_dir():
             continue
-        for dirpath, dirnames, filenames in os.walk(pkg_dir):
-            dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
-            for fname in sorted(filenames):
-                if not fname.endswith(".py"):
-                    continue
-                py_file = Path(dirpath) / fname
-                rel = py_file.relative_to(lib_path)
-                if fname == "__init__.py":
-                    mod_name = ".".join(rel.parts[:-1])
-                    pkg_parts = list(rel.parts[:-1])
-                else:
-                    mod_name = ".".join(list(rel.parts[:-1]) + [py_file.stem])
-                    pkg_parts = list(rel.parts[:-1])
-                modules[mod_name] = (pkg, pkg_parts, py_file)
+        _walk_pkg(pkg, pkg_dir, frozenset({os.path.realpath(pkg_dir)}))
 
     # R2: parse each module with ast (never importing or running it) and collect edges.
     edges = {m: [] for m in modules}
     for mod_name in sorted(modules):
         pkg, pkg_parts, py_file = modules[mod_name]
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        try:
+            source = py_file.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(py_file))
+        except (OSError, UnicodeDecodeError, SyntaxError, ValueError) as exc:
+            findings.append(f"{mod_name}: cannot parse {py_file.name}: {exc}")
+            continue
 
         importlib_aliases = {"importlib"}
         import_module_aliases = {"import_module"}
+        dunder_import_aliases = {"__import__"}
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name == "importlib":
                         importlib_aliases.add(alias.asname or "importlib")
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "importlib":
-                for alias in node.names:
-                    if alias.name == "import_module":
-                        import_module_aliases.add(alias.asname or "import_module")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                if node.module == "importlib":
+                    for alias in node.names:
+                        if alias.name == "import_module":
+                            import_module_aliases.add(alias.asname or "import_module")
+                elif node.module == "builtins":
+                    for alias in node.names:
+                        if alias.name == "__import__":
+                            dunder_import_aliases.add(alias.asname or "__import__")
 
         targets = []  # list of (module_name, lineno)
         for node in ast.walk(tree):
@@ -177,9 +214,9 @@ def check_boundaries(lib_dir):
             elif isinstance(node, ast.ImportFrom):
                 if node.level > 0:
                     drop = node.level - 1
-                    if drop > len(pkg_parts):
+                    if drop >= len(pkg_parts):
                         findings.append(
-                            f"{mod_name}:{node.lineno}: relative import escapes lib/"
+                            f"{mod_name}:{node.lineno}: relative import escapes top-level package"
                         )
                         continue
                     base_parts = pkg_parts[: len(pkg_parts) - drop]
@@ -203,7 +240,7 @@ def check_boundaries(lib_dir):
             elif isinstance(node, ast.Call):
                 call_kind = None
                 if isinstance(node.func, ast.Name):
-                    if node.func.id == "__import__":
+                    if node.func.id in dunder_import_aliases:
                         call_kind = "__import__"
                     elif node.func.id in import_module_aliases:
                         call_kind = "importlib.import_module"
@@ -217,18 +254,86 @@ def check_boundaries(lib_dir):
                         call_kind = "importlib.import_module"
                 if call_kind is None:
                     continue
+                if any(isinstance(a, ast.Starred) for a in node.args) or any(
+                    kw.arg is None for kw in node.keywords
+                ):
+                    findings.append(
+                        f"{mod_name}:{node.lineno}: dynamic {call_kind} with unpacked arguments"
+                    )
+                    continue
                 name_arg = node.args[0] if node.args else None
                 if name_arg is None:
                     for kw in node.keywords:
                         if kw.arg == "name":
                             name_arg = kw.value
                             break
-                if (
-                    isinstance(name_arg, ast.Constant)
-                    and isinstance(name_arg.value, str)
-                    and name_arg.value
-                ):
-                    raw = name_arg.value
+                if not (isinstance(name_arg, ast.Constant) and isinstance(name_arg.value, str)):
+                    findings.append(
+                        f"{mod_name}:{node.lineno}: dynamic {call_kind} with non-literal argument"
+                    )
+                    continue
+                raw = name_arg.value
+                if call_kind == "__import__":
+                    level_arg = node.args[4] if len(node.args) >= 5 else None
+                    if level_arg is None:
+                        for kw in node.keywords:
+                            if kw.arg == "level":
+                                level_arg = kw.value
+                                break
+                    level_val = 0
+                    if level_arg is not None:
+                        if not (
+                            isinstance(level_arg, ast.Constant)
+                            and type(level_arg.value) is int
+                            and level_arg.value >= 0
+                        ):
+                            findings.append(
+                                f"{mod_name}:{node.lineno}: dynamic __import__ with non-literal or negative level"
+                            )
+                            continue
+                        level_val = level_arg.value
+                    if level_val > 0:
+                        drop = level_val - 1
+                        if drop >= len(pkg_parts):
+                            findings.append(
+                                f"{mod_name}:{node.lineno}: relative __import__ escapes top-level package"
+                            )
+                            continue
+                        base_parts = pkg_parts[: len(pkg_parts) - drop]
+                        if raw:
+                            if raw.startswith(".") or any(not p for p in raw.split(".")):
+                                findings.append(
+                                    f"{mod_name}:{node.lineno}: invalid relative __import__({raw!r})"
+                                )
+                                continue
+                            base_parts = base_parts + raw.split(".")
+                        resolved_base = ".".join(base_parts)
+                    else:
+                        if not raw or raw.startswith(".") or any(not p for p in raw.split(".")):
+                            findings.append(
+                                f"{mod_name}:{node.lineno}: invalid __import__({raw!r})"
+                            )
+                            continue
+                        resolved_base = raw
+                    targets.append((resolved_base, node.lineno))
+                    fromlist_arg = node.args[3] if len(node.args) >= 4 else None
+                    if fromlist_arg is None:
+                        for kw in node.keywords:
+                            if kw.arg == "fromlist":
+                                fromlist_arg = kw.value
+                                break
+                    if isinstance(fromlist_arg, (ast.Tuple, ast.List)):
+                        for elt in fromlist_arg.elts:
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                cand = f"{resolved_base}.{elt.value}"
+                                if cand in modules:
+                                    targets.append((cand, node.lineno))
+                else:
+                    if not raw:
+                        findings.append(
+                            f"{mod_name}:{node.lineno}: invalid {call_kind}({raw!r})"
+                        )
+                        continue
                     if raw.startswith("."):
                         pkg_arg = node.args[1] if len(node.args) >= 2 else None
                         if pkg_arg is None:
@@ -248,12 +353,12 @@ def check_boundaries(lib_dir):
                             findings.append(
                                 f"{mod_name}:{node.lineno}: dynamic {call_kind} with non-literal package"
                             )
+                    elif any(not p for p in raw.split(".")):
+                        findings.append(
+                            f"{mod_name}:{node.lineno}: invalid {call_kind}({raw!r})"
+                        )
                     else:
                         targets.append((raw, node.lineno))
-                else:
-                    findings.append(
-                        f"{mod_name}:{node.lineno}: dynamic {call_kind} with non-literal argument"
-                    )
 
         seen_edges = set()
         for target, lineno in targets:
@@ -416,6 +521,34 @@ class PlantedTreesTest(unittest.TestCase):
         findings = check_boundaries(self.lib)
         self.assertTrue(findings, "expected finding when agentik_core is missing")
         self.assertTrue(any("agentik_core" in f for f in findings), findings)
+
+    def test_relative_import_beyond_top_level_is_finding(self):
+        _make_base_tree(self.lib)
+        _write(self.lib, "agentik_term/escape.py", "from .. import os\n")
+        _write(self.lib, "agentik_core/escape.py", "from .. import agentik_term\n")
+        findings = check_boundaries(self.lib)
+        self.assertEqual(len(findings), 2, findings)
+        self.assertTrue(all("relative import escapes" in f for f in findings), findings)
+
+    def test_syntax_error_and_bad_encoding_are_findings(self):
+        _make_base_tree(self.lib)
+        _write(self.lib, "agentik_term/broken.py", "def bad(:\n    pass\n")
+        (self.lib / "agentik_core/bad_utf8.py").write_bytes(b"# \xff\xfe\n")
+        findings = check_boundaries(self.lib)
+        self.assertEqual(len(findings), 2, findings)
+        self.assertTrue(all("cannot parse" in f for f in findings), findings)
+
+    def test_symlinked_subpackage_and_symlink_cycle_are_checked(self):
+        _make_base_tree(self.lib)
+        ext = Path(self.tmp.name) / "ext_sub"
+        ext.mkdir()
+        (ext / "__init__.py").write_text("", encoding="utf-8")
+        (ext / "sneak.py").write_text("import agentik_core\n", encoding="utf-8")
+        os.symlink(ext, self.lib / "agentik_term/sub")
+        os.symlink(self.lib / "agentik_core", self.lib / "agentik_core/loop")
+        findings = check_boundaries(self.lib)
+        self.assertTrue(any("agentik_core" in f and "sneak" in f for f in findings), findings)
+        self.assertTrue(any("symlink directory cycle" in f for f in findings), findings)
 
 
 if __name__ == "__main__":
