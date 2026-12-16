@@ -253,7 +253,8 @@ def _common_git_dir(path: str, env: Optional[Dict[str, str]] = None) -> Optional
 
 
 # `import_runs` has no column for the records name a run wrote under (schema version 1), so
-# `work import-rows` writes it into the run's `counts` JSON under this key after the import.
+# `state_db.import_hq`, given the name, keeps it in the run's `counts` JSON under this key, in
+# the transaction that writes the run.
 RUN_NAME_KEY = "records_repo"
 
 
@@ -265,29 +266,6 @@ def _run_name(counts: Any) -> Optional[str]:
         return None
     name = doc.get(RUN_NAME_KEY) if isinstance(doc, dict) else None
     return name if isinstance(name, str) and name else None
-
-
-def _record_run_name(conn: sqlite3.Connection, source_root: str, now_ts: float, name: str) -> None:
-    """Write `name` into the `counts` of the import run `import_hq` just made of `source_root`."""
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        run = conn.execute(
-            "SELECT id, counts FROM import_runs WHERE source_root = ? AND started_at = ? "
-            "ORDER BY id DESC LIMIT 1", (source_root, state_db.iso(now_ts)),
-        ).fetchone()
-        if run is not None:
-            try:
-                doc = json.loads(run[1]) if run[1] else {}
-            except ValueError:
-                doc = {}
-            doc = doc if isinstance(doc, dict) else {}
-            doc[RUN_NAME_KEY] = name
-            conn.execute("UPDATE import_runs SET counts = ? WHERE id = ?",
-                         (json.dumps(doc, sort_keys=True), run[0]))
-    except BaseException:
-        conn.execute("ROLLBACK")
-        raise
-    conn.execute("COMMIT")
 
 
 def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
@@ -760,13 +738,25 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                 )
             # The name the check read is the name the import writes: the folder's as the
             # disk spells it, so another letter case of the path is the same name.
+            # The run and its name are one transaction: a lock met here writes neither.
             counts = state_db.import_hq(conn, real_root, now_ts, records_repo=repo_name)
-            _record_run_name(conn, os.path.realpath(real_root), now_ts, repo_name)
-            search_cli.index_store(conn, records_repo=repo_name)
+            # The rows are written from here on: a lock met at the index is no refusal.
+            index_skipped = ""
+            try:
+                search_cli.index_store(conn, records_repo=repo_name)
+            except sqlite3.OperationalError as exc:
+                if not _store_busy(exc):
+                    raise
+                index_skipped = ("not refreshed: the store was busy past %d ms (%s); the rows "
+                                 "are written, and the next import refreshes the index"
+                                 % (state_db.BUSY_TIMEOUT_MS, exc))
         finally:
             conn.close()
         if json_mode:
-            t.json({"schema": WORK_IMPORT_SCHEMA, "ok": True, "root": real_root, "counts": counts})
+            doc = {"schema": WORK_IMPORT_SCHEMA, "ok": True, "root": real_root, "counts": counts}
+            if index_skipped:
+                doc["search_index"] = index_skipped
+            t.json(doc)
             return 0
         t.reading(
             header="work import-rows",
@@ -776,7 +766,7 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                 ("ok", "work_items_added", str(counts["work_items_added"])),
                 ("ok", "findings_added", str(counts["findings_added"])),
                 ("ok" if counts["issues"] == 0 else "warn", "issues", str(counts["issues"])),
-            ],
+            ] + ([("warn", "search_index", index_skipped)] if index_skipped else []),
             passed=counts["rows_read"],
         )
         return 0
