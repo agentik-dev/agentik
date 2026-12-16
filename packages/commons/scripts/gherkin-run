@@ -37,6 +37,9 @@ hook. A scenario with no step of its own fails; a Background's steps do not coun
 line a scenario on standard output: <uri>:<line> passed|failed <name>.
 
 Exit 0 when every scenario passed, 1 when one did not, 2 on a refusal or a usage error.
+A run whose feature files hold no runnable scenario is refused with exit 2 before the steps
+folder is read. Parse and steps run in a child process that writes a completion record as
+its last act, so a step that ends or replaces the process exits 1 instead of 0.
 The runner refuses to run with asserts stripped (python -O or PYTHONOPTIMIZE). A report
 left at --out by an earlier run is removed first, and a --out that cannot be written is
 exit 2 before any step runs. A step that raises fails its scenario, whatever it raises but
