@@ -423,7 +423,7 @@ class TestR6TargetAddRoundTrip(Base):
         _init_repo(ext, {"src.py": "x = 1\n"})
 
         for flag, value in (("--branch-policy", "pr\nworktree: none"), ("--worktree", "a\tb"),
-                            ("--branch-policy", "a b"), ("--worktree", "x "),
+                            ("--branch-policy", "a\u2028b"), ("--worktree", "x\u2029"),
                             ("--branch-policy", "a\x85b"), ("--worktree", "a\x7fb")):
             rc, out, err = self._add(prod, "bad", ext, flag, value)
             self.assertEqual(rc, 2, out + err)
@@ -434,7 +434,7 @@ class TestR6TargetAddRoundTrip(Base):
         self.assertEqual(json.loads(out)["error"]["code"], "invalid_value")
         self.assertFalse((prod / "targets").exists())
 
-        for i, value in enumerate(('a"b', "a\\b", "# x", "k: v", " lead", "trail ", "é")):
+        for i, value in enumerate(('a"b', "a\\b", "# x", "k: v", " lead", "trail ", "\u00e9", "", "null")):
             name = "v%d" % i
             rc, out, err = self._add(prod, name, ext, "--branch-policy", value, "--worktree", value)
             self.assertEqual(rc, 0, out + err)

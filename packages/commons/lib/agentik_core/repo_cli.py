@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from agentik_term import term
@@ -327,8 +328,27 @@ def _read_target_stub(stub_dir: str, name: str) -> Optional[Dict[str, Any]]:
         "target_yaml": yaml_path,
         "checkout_path": doc.get("checkout_path"),
         "common_dir": doc.get("common_dir"),
-        "branch_policy": doc.get("branch_policy") or "pr",
-        "worktree": doc.get("worktree") or "required",
+        "branch_policy": "pr" if doc.get("branch_policy") is None else doc.get("branch_policy"),
+        "worktree": "required" if doc.get("worktree") is None else doc.get("worktree"),
+    }
+
+
+def _unreadable_stub(stub_dir: str, name: str, exc: BaseException) -> Dict[str, Any]:
+    """A stub whose `target.yaml` the reader refuses, or which is not UTF-8: an entry that
+    carries the reader's reason, so one bad stub fails only itself (F-B9)."""
+    if isinstance(exc, UnicodeDecodeError):
+        reason = "%s: not UTF-8 (%s)" % (os.path.join(stub_dir, "target.yaml"), exc.reason)
+    else:
+        reason = str(exc)
+    return {
+        "name": name,
+        "stub_dir": repo_config.disk_case(os.path.realpath(stub_dir)),
+        "target_yaml": os.path.join(stub_dir, "target.yaml"),
+        "checkout_path": None,
+        "common_dir": None,
+        "branch_policy": None,
+        "worktree": None,
+        "error": {"code": "invalid_target_yaml", "reason": reason},
     }
 
 
@@ -341,7 +361,11 @@ def discover_targets(product_repo: str) -> Dict[str, Dict[str, Any]]:
         for entry in sorted(os.listdir(targets_dir)):
             sub = os.path.join(targets_dir, entry)
             if os.path.isdir(sub) and not os.path.islink(sub):
-                stub = _read_target_stub(sub, entry)
+                try:
+                    stub = _read_target_stub(sub, entry)
+                except (repo_config.RepoConfigError, UnicodeDecodeError, OSError) as exc:
+                    found.setdefault(entry, _unreadable_stub(sub, entry, exc))
+                    continue
                 if stub is not None:
                     found[stub["name"]] = stub
     rc = repo_config.read(real_prod)
@@ -612,6 +636,15 @@ def _yaml_quote(val: str) -> str:
     return '"%s"' % escaped
 
 
+def _control_char(val: str) -> Optional[str]:
+    """The first character of Unicode category `Cc`, or U+2028 or U+2029, in `val`; None where
+    there is none. `repo_config.load` refuses each on a line, so none may enter `target.yaml`."""
+    for ch in val:
+        if ch in "\u2028\u2029" or unicodedata.category(ch) == "Cc":
+            return ch
+    return None
+
+
 def _build_repo_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="agentik repo", add_help=False)
     p.add_argument("--json", action="store_true", default=False)
@@ -856,6 +889,16 @@ def run_target(argv: Sequence[str], *, out=None, err=None, env=None,
                 "invalid target name %r: use lowercase letters, digits, dots, dashes, underscores" % name,
                 json_mode=json_mode, exit_code=2,
             )
+        for what, val in (("the checkout path", ns.checkout_path),
+                          ("--branch-policy", ns.branch_policy),
+                          ("--worktree", ns.worktree)):
+            bad = _control_char(val)
+            if bad is not None:
+                return _emit_error(
+                    t, TARGET_SCHEMA, "target add", "invalid_value",
+                    "%s holds a control character or line separator (U+%04X)" % (what, ord(bad)),
+                    json_mode=json_mode, exit_code=2,
+                )
         verdict = verify_external_checkout(ns.checkout_path, env=env_map)
         if verdict["exit_code"] == 3:
             if json_mode:
@@ -889,6 +932,16 @@ def run_target(argv: Sequence[str], *, out=None, err=None, env=None,
                 json_mode=False,
                 exit_code=1,
             )
+
+        for what, val in (("the checkout's real path", verdict.get("path") or ""),
+                          ("the checkout's common git directory", verdict.get("common_dir") or "")):
+            bad = _control_char(val)
+            if bad is not None:
+                return _emit_error(
+                    t, TARGET_SCHEMA, "target add", "invalid_value",
+                    "%s holds a control character or line separator (U+%04X)" % (what, ord(bad)),
+                    json_mode=json_mode, exit_code=2,
+                )
 
         # Write stub ONLY inside <product-repo>/targets/<name>/ (0 files in external checkout)
         targets_root = os.path.join(prod_cfg.top, "targets")
@@ -965,12 +1018,31 @@ def run_target(argv: Sequence[str], *, out=None, err=None, env=None,
                     json_mode=json_mode, exit_code=2,
                 )
             selected = [targets[ns.name]]
+            if selected[0].get("error"):
+                return _emit_error(
+                    t, TARGET_SCHEMA, "target status", "invalid_target_yaml",
+                    selected[0]["error"]["reason"], json_mode=json_mode, exit_code=2,
+                )
         else:
             selected = [targets[k] for k in sorted(targets)]
 
         results: List[Dict[str, Any]] = []
         outcomes: List[str] = []
         for stub in selected:
+            if stub.get("error"):
+                results.append({
+                    "name": stub["name"],
+                    "stub_dir": stub["stub_dir"],
+                    "state": "fail",
+                    "exit_code": 1,
+                    "path": None,
+                    "mounted": None,
+                    "violations": ["invalid_target_yaml: %s" % stub["error"]["reason"]],
+                    "remedy": None,
+                    "error": dict(stub["error"]),
+                })
+                outcomes.append("fail")
+                continue
             verdict = verify_external_checkout(stub.get("checkout_path") or "", env=env_map)
             row = dict(verdict, name=stub["name"], stub_dir=stub["stub_dir"])
             results.append(row)
