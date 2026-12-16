@@ -16,11 +16,13 @@ import io
 import os
 import re
 import shlex
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from agentik_term import term
@@ -46,6 +48,9 @@ TARGET_SCHEMA = "agentik.target/1"
 TARGET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
 _SURROGATE_BAD = re.compile(r"[\ud800-\udfff]")
 GIT_TIMEOUT = 10
+# Left out of every git call's environment: each names a repository, a work tree or an index
+# other than the folder `-C` gives (a hook's git exports them).
+GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
 
 # Suite-owned filenames/folders checked in external targets (case-folded comparison).
 # .claude and .augment are ALWAYS refused in external targets; the rest are refused
@@ -118,54 +123,94 @@ def _emit_error(t: term.Term, schema: str, label: str, code: str, message: str,
     return exit_code
 
 
-def _git_run(repo_dir: str, args: Sequence[str], env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
+def _git_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """A copy of the caller's environment without git's location variables, so git answers
+    for the folder it is given (`-C`), not for a repository a hook or a caller exported (F-B4).
+    The caller's mapping is not changed."""
+    base = dict(os.environ if env is None else env)
+    for name in GIT_LOCATION_VARS:
+        base.pop(name, None)
+    return base
+
+
+def _git_run_bytes(repo_dir: str, args: Sequence[str],
+                   env: Optional[Dict[str, str]] = None) -> Tuple[int, bytes, str]:
+    """Run git and return its standard output as bytes, untranslated: a path that holds a
+    carriage return or is not UTF-8 reaches the caller as git wrote it."""
     cmd = ["git", "--no-optional-locks", "-C", repo_dir] + list(args)
     try:
         proc = subprocess.run(
             cmd,
-            env=dict(os.environ if env is None else env),
+            env=_git_env(env),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            universal_newlines=True,
             timeout=GIT_TIMEOUT,
         )
-        return proc.returncode, proc.stdout, proc.stderr
+        return proc.returncode, proc.stdout, proc.stderr.decode("utf-8", "replace")
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return 127, "", str(exc)
+        return 127, b"", str(exc)
+
+
+def _git_run(repo_dir: str, args: Sequence[str], env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
+    """Run git; its output is decoded as `os.fsdecode` does, with no newline translation, so
+    no decode error leaves this function."""
+    rc, out, err = _git_run_bytes(repo_dir, args, env=env)
+    return rc, os.fsdecode(out), err
+
+
+def _rev_parse_paths(real: str, env: Optional[Dict[str, str]] = None) -> Optional[Tuple[str, str]]:
+    """(the top, the common git directory) as git prints them, or None outside a work tree.
+
+    Each value is one line that ends at a line feed alone, so a carriage return, a form feed or
+    U+2028 in a folder's name stays in the path. Where a path holds a line feed, the two lines
+    cannot be told apart, and git is asked for each value alone."""
+    rc, out, _ = _git_run(real, ["rev-parse", "--show-toplevel", "--git-common-dir"], env=env)
+    if rc != 0:
+        return None
+    parts = out.split("\n")
+    if len(parts) == 3 and parts[2] == "":
+        top, common = parts[0], parts[1]
+    else:
+        rc_top, top, _ = _git_run(real, ["rev-parse", "--show-toplevel"], env=env)
+        rc_common, common, _ = _git_run(real, ["rev-parse", "--git-common-dir"], env=env)
+        if rc_top != 0 or rc_common != 0 or not top.endswith("\n") or not common.endswith("\n"):
+            return None
+        top, common = top[:-1], common[:-1]
+    if not top or not common:
+        return None
+    return top, common
 
 
 def canonical_repo_identity(path: str, env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Resolve canonical repository identity using git common-dir (st_dev, st_ino) + disk_case(realpath)."""
     real = repo_config.disk_case(os.path.realpath(path))
-    rc, out, _ = _git_run(real, ["rev-parse", "--show-toplevel", "--git-common-dir"], env=env)
-    if rc == 0:
-        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-        if len(lines) >= 2:
-            raw_top, raw_common = lines[0], lines[1]
-            top_abs = raw_top if os.path.isabs(raw_top) else os.path.join(real, raw_top)
-            common_abs = raw_common if os.path.isabs(raw_common) else os.path.join(real, raw_common)
-            top_real = repo_config.disk_case(os.path.realpath(top_abs))
-            common_real = repo_config.disk_case(os.path.realpath(common_abs))
-            try:
-                st = os.stat(common_real)
-                dev_ino = (st.st_dev, st.st_ino)
-            except OSError:
-                st = os.stat(top_real)
-                dev_ino = (st.st_dev, st.st_ino)
-            primary_top = top_real
-            if os.path.basename(common_real) == ".git":
-                cand_primary = os.path.dirname(common_real)
-                if os.path.isdir(cand_primary):
-                    primary_top = repo_config.disk_case(os.path.realpath(cand_primary))
-            return {
-                "is_git": True,
-                "dev": dev_ino[0],
-                "ino": dev_ino[1],
-                "common_dir": common_real,
-                "top": top_real,
-                "primary_top": primary_top,
-                "id": common_real,
-            }
+    paths = _rev_parse_paths(real, env=env)
+    if paths is not None:
+        raw_top, raw_common = paths
+        top_abs = raw_top if os.path.isabs(raw_top) else os.path.join(real, raw_top)
+        common_abs = raw_common if os.path.isabs(raw_common) else os.path.join(real, raw_common)
+        top_real = repo_config.disk_case(os.path.realpath(top_abs))
+        common_real = repo_config.disk_case(os.path.realpath(common_abs))
+        try:
+            st = os.stat(common_real)
+            dev_ino = (st.st_dev, st.st_ino)
+        except OSError:
+            st = os.stat(top_real)
+            dev_ino = (st.st_dev, st.st_ino)
+        primary_top = top_real
+        if os.path.basename(common_real) == ".git":
+            cand_primary = os.path.dirname(common_real)
+            if os.path.isdir(cand_primary):
+                primary_top = repo_config.disk_case(os.path.realpath(cand_primary))
+        return {
+            "is_git": True,
+            "dev": dev_ino[0],
+            "ino": dev_ino[1],
+            "common_dir": common_real,
+            "top": top_real,
+            "primary_top": primary_top,
+            "id": common_real,
+        }
     st = os.stat(real)
     return {
         "is_git": False,
@@ -193,15 +238,24 @@ def _git_cleanliness(top: str, is_git: bool, env: Optional[Dict[str, str]] = Non
 
 
 def _git_worktrees(top: str, is_git: bool, env: Optional[Dict[str, str]] = None) -> List[str]:
+    """The repository's work trees, each path as git wrote it: the list is read at NUL (`-z`)
+    and no path is stripped, so a line feed, a carriage return, a form feed or U+2028 in a
+    folder's name stays in it. A git too old for `-z` (before 2.36) is read by lines, as
+    before."""
     if not is_git:
         return [top]
-    rc, out, _ = _git_run(top, ["worktree", "list", "--porcelain"], env=env)
-    if rc != 0:
-        return [top]
+    rc, raw, _ = _git_run_bytes(top, ["worktree", "list", "--porcelain", "-z"], env=env)
+    if rc == 0:
+        fields = [os.fsdecode(f) for f in raw.split(b"\0")]
+    else:
+        rc, out, _ = _git_run(top, ["worktree", "list", "--porcelain"], env=env)
+        if rc != 0:
+            return [top]
+        fields = [ln.strip() for ln in out.split("\n")]
     trees: List[str] = []
-    for ln in out.splitlines():
-        if ln.startswith("worktree "):
-            wt = ln[len("worktree "):].strip()
+    for field in fields:
+        if field.startswith("worktree "):
+            wt = field[len("worktree "):]
             if wt:
                 trees.append(repo_config.disk_case(os.path.realpath(wt)))
     return trees or [top]
@@ -306,15 +360,87 @@ def _read_target_stub(stub_dir: str, name: str) -> Optional[Dict[str, Any]]:
         return None
     with open(yaml_path, "rb") as fh:
         text = fh.read().decode("utf-8")
-    doc, _ = repo_config.load(text, yaml_path)
+    doc, where = _load_stub(text, yaml_path)
+    for key in ("name", "checkout_path", "common_dir"):
+        val = doc.get(key)
+        if val is None or isinstance(val, str):
+            continue
+        if key == "name" and isinstance(val, (bool, int, float)):
+            # An earlier `target add` wrote the name unquoted (`name: 007`): the name is the
+            # scalar's own characters, never the number or boolean YAML reads in them.
+            doc[key] = _plain_scalar_text(text, where[(key,)])
+            continue
+        raise repo_config.RepoConfigError(
+            yaml_path, where.get((key,)), "%s is a %s, not a string" % (key, type(val).__name__))
     return {
-        "name": str(doc.get("name") or name),
+        "name": doc.get("name") or name,
         "stub_dir": repo_config.disk_case(os.path.realpath(stub_dir)),
         "target_yaml": yaml_path,
         "checkout_path": doc.get("checkout_path"),
         "common_dir": doc.get("common_dir"),
-        "branch_policy": doc.get("branch_policy") or "pr",
-        "worktree": doc.get("worktree") or "required",
+        "branch_policy": "pr" if doc.get("branch_policy") is None else doc.get("branch_policy"),
+        "worktree": "required" if doc.get("worktree") is None else doc.get("worktree"),
+    }
+
+
+# `repo_config.load`'s reason for a float beyond a double's range: the one refusal the stub's
+# second read answers.
+_FLOAT_OVERFLOW = "a float that is not finite: it overflows a double"
+
+
+def _load_stub(text: str, yaml_path: str):
+    """`repo_config.load` of a stub. Where the load is refused because the plain scalar of a
+    top-level `name:` line is a float beyond a double's range, and that scalar is a name
+    `target add` admits (an earlier `add` wrote `name: 1.5e999`), the stub is read again with
+    that scalar quoted, and the name is the scalar's characters as written. Every other
+    refusal stands, a tab or control character on the `name:` line among them."""
+    try:
+        return repo_config.load(text, yaml_path)
+    except repo_config.RepoConfigError as exc:
+        if exc.reason != _FLOAT_OVERFLOW:
+            raise
+        lines = text.split("\n")
+        ln = exc.line
+        if ln is None or not 1 <= ln <= len(lines):
+            raise
+        m = repo_config._KEY.match(lines[ln - 1].rstrip("\r").rstrip(" "))
+        if not m or m.group(1) != "name":
+            raise
+        written = _plain_scalar_text(text, ln)
+        if not TARGET_NAME_RE.match(written):
+            raise
+        lines[ln - 1] = "name: " + _yaml_quote(written)
+        return repo_config.load("\n".join(lines), yaml_path)
+
+
+def _plain_scalar_text(text: str, line: int) -> str:
+    """The plain scalar on a top-level `key: value` line of `text` (1-based `line`), as written:
+    its trailing comment and spaces cut, as `repo_config.load` cuts them before it reads one."""
+    raw = text.split("\n")[line - 1]
+    if raw.endswith("\r"):
+        raw = raw[:-1]
+    m = repo_config._KEY.match(raw.lstrip(" ").rstrip(" "))
+    rest = ((m.group(2) or "") if m else "").strip(" ")
+    cut = rest.find(" #")
+    return rest[:cut].rstrip(" ") if cut >= 0 else rest
+
+
+def _unreadable_stub(stub_dir: str, name: str, exc: BaseException) -> Dict[str, Any]:
+    """A stub whose `target.yaml` the reader refuses, or which is not UTF-8: an entry that
+    carries the reader's reason, so one bad stub fails only itself (F-B9)."""
+    if isinstance(exc, UnicodeDecodeError):
+        reason = "%s: not UTF-8 (%s)" % (os.path.join(stub_dir, "target.yaml"), exc.reason)
+    else:
+        reason = str(exc)
+    return {
+        "name": name,
+        "stub_dir": repo_config.disk_case(os.path.realpath(stub_dir)),
+        "target_yaml": os.path.join(stub_dir, "target.yaml"),
+        "checkout_path": None,
+        "common_dir": None,
+        "branch_policy": None,
+        "worktree": None,
+        "error": {"code": "invalid_target_yaml", "reason": reason},
     }
 
 
@@ -327,13 +453,27 @@ def discover_targets(product_repo: str) -> Dict[str, Dict[str, Any]]:
         for entry in sorted(os.listdir(targets_dir)):
             sub = os.path.join(targets_dir, entry)
             if os.path.isdir(sub) and not os.path.islink(sub):
-                stub = _read_target_stub(sub, entry)
+                try:
+                    stub = _read_target_stub(sub, entry)
+                except (repo_config.RepoConfigError, UnicodeDecodeError, OSError) as exc:
+                    found.setdefault(entry, _unreadable_stub(sub, entry, exc))
+                    continue
                 if stub is not None:
                     found[stub["name"]] = stub
     rc = repo_config.read(real_prod)
     if rc.role == "product" and rc.targets:
         for name, cfg in sorted(rc.targets.items()):
             if name not in found and isinstance(cfg, dict):
+                wrong = [k for k in ("checkout_path", "path", "common_dir")
+                         if cfg.get(k) is not None and not isinstance(cfg.get(k), str)]
+                if wrong:
+                    # One entry with a path that is not a string fails itself alone, as a
+                    # refused stub does: no caller passes it to `os.path`.
+                    exc = repo_config.RepoConfigError(
+                        os.path.join(real_prod, rc.path or ""), None, "targets: %s: %s is a %s, not a string"
+                        % (name, wrong[0], type(cfg.get(wrong[0])).__name__))
+                    found[name] = _unreadable_stub(os.path.join(targets_dir, name), name, exc)
+                    continue
                 found[name] = {
                     "name": name,
                     "stub_dir": os.path.join(targets_dir, name),
@@ -388,7 +528,7 @@ def _active_leases_for_repo(db_path: str, worktrees: Sequence[str], now: float) 
         return [], False
     try:
         conn = state_db.open(db_path, readonly=True)
-    except state_db.StateError:
+    except (state_db.StateError, sqlite3.Error, OSError):
         return [], True
     leases: List[Dict[str, Any]] = []
     seen = set()
@@ -398,6 +538,9 @@ def _active_leases_for_repo(db_path: str, worktrees: Sequence[str], now: float) 
             if h and h["checkout_path"] not in seen:
                 seen.add(h["checkout_path"])
                 leases.append(h)
+    except (state_db.StateError, sqlite3.Error, OSError):
+        # A `--db` that is no store (no lease table, or not a database): the leases are unknown.
+        return [], True
     finally:
         conn.close()
     return leases, False
@@ -593,6 +736,15 @@ def _write_atomic_text(path: str, content: str, mode: int = 0o644) -> None:
 def _yaml_quote(val: str) -> str:
     escaped = val.replace("\\", "\\\\").replace('"', '\\"')
     return '"%s"' % escaped
+
+
+def _control_char(val: str) -> Optional[str]:
+    """The first character of Unicode category `Cc`, or U+2028 or U+2029, in `val`; None where
+    there is none. `repo_config.load` refuses each on a line, so none may enter `target.yaml`."""
+    for ch in val:
+        if ch in "\u2028\u2029" or unicodedata.category(ch) == "Cc":
+            return ch
+    return None
 
 
 def _build_repo_parser() -> argparse.ArgumentParser:
@@ -839,6 +991,16 @@ def run_target(argv: Sequence[str], *, out=None, err=None, env=None,
                 "invalid target name %r: use lowercase letters, digits, dots, dashes, underscores" % name,
                 json_mode=json_mode, exit_code=2,
             )
+        for what, val in (("the checkout path", ns.checkout_path),
+                          ("--branch-policy", ns.branch_policy),
+                          ("--worktree", ns.worktree)):
+            bad = _control_char(val)
+            if bad is not None:
+                return _emit_error(
+                    t, TARGET_SCHEMA, "target add", "invalid_value",
+                    "%s holds a control character or line separator (U+%04X)" % (what, ord(bad)),
+                    json_mode=json_mode, exit_code=2,
+                )
         verdict = verify_external_checkout(ns.checkout_path, env=env_map)
         if verdict["exit_code"] == 3:
             if json_mode:
@@ -873,6 +1035,16 @@ def run_target(argv: Sequence[str], *, out=None, err=None, env=None,
                 exit_code=1,
             )
 
+        for what, val in (("the checkout's real path", verdict.get("path") or ""),
+                          ("the checkout's common git directory", verdict.get("common_dir") or "")):
+            bad = _control_char(val)
+            if bad is not None:
+                return _emit_error(
+                    t, TARGET_SCHEMA, "target add", "invalid_value",
+                    "%s holds a control character or line separator (U+%04X)" % (what, ord(bad)),
+                    json_mode=json_mode, exit_code=2,
+                )
+
         # Write stub ONLY inside <product-repo>/targets/<name>/ (0 files in external checkout)
         targets_root = os.path.join(prod_cfg.top, "targets")
         stub_dir = os.path.join(targets_root, name)
@@ -892,7 +1064,7 @@ def run_target(argv: Sequence[str], *, out=None, err=None, env=None,
             )
         yaml_lines = [
             "schema: agentik.target/1",
-            "name: %s" % name,
+            "name: %s" % _yaml_quote(name),
             "checkout_path: %s" % _yaml_quote(verdict["path"]),
         ]
         if verdict.get("common_dir"):
@@ -948,12 +1120,31 @@ def run_target(argv: Sequence[str], *, out=None, err=None, env=None,
                     json_mode=json_mode, exit_code=2,
                 )
             selected = [targets[ns.name]]
+            if selected[0].get("error"):
+                return _emit_error(
+                    t, TARGET_SCHEMA, "target status", "invalid_target_yaml",
+                    selected[0]["error"]["reason"], json_mode=json_mode, exit_code=2,
+                )
         else:
             selected = [targets[k] for k in sorted(targets)]
 
         results: List[Dict[str, Any]] = []
         outcomes: List[str] = []
         for stub in selected:
+            if stub.get("error"):
+                results.append({
+                    "name": stub["name"],
+                    "stub_dir": stub["stub_dir"],
+                    "state": "fail",
+                    "exit_code": 1,
+                    "path": None,
+                    "mounted": None,
+                    "violations": ["invalid_target_yaml: %s" % stub["error"]["reason"]],
+                    "remedy": None,
+                    "error": dict(stub["error"]),
+                })
+                outcomes.append("fail")
+                continue
             verdict = verify_external_checkout(stub.get("checkout_path") or "", env=env_map)
             row = dict(verdict, name=stub["name"], stub_dir=stub["stub_dir"])
             results.append(row)

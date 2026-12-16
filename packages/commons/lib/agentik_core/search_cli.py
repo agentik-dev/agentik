@@ -13,6 +13,7 @@ import io
 import os
 import re
 import sqlite3
+import stat
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -28,7 +29,7 @@ __all__ = [
 ]
 
 SEARCH_SCHEMA = "agentik.search/1"
-_SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv"})
+_REGULAR_MODES = frozenset({"100644", "100755"})
 _TERM_TOKEN = re.compile(r"[A-Za-z0-9_]+")
 _SURROGATE_BAD = re.compile(r"[\ud800-\udfff]")
 _FTS_OPERATORS = frozenset({"AND", "OR", "NOT", "NEAR"})
@@ -74,7 +75,7 @@ def _emit_error(t: term.Term, code: str, message: str, *, fix: str = "",
         return exit_code
     t.refusal_card(
         label="search",
-        state="refused" if exit_code == 2 else "failed",
+        state="refused" if exit_code == 2 else ("unknown" if exit_code == 3 else "failed"),
         why=message,
         fix=fix,
         next_command=bool(fix),
@@ -179,76 +180,67 @@ def _has_unindexed_rows(conn: sqlite3.Connection) -> bool:
     return bool(row and row[0])
 
 
-def _path_matches_ident(cand_path: str, scope_ident: Dict[str, Any],
-                        env: Optional[Dict[str, str]] = None) -> bool:
-    top = scope_ident["top"]
-    cid = scope_ident["id"]
-    p_top = scope_ident.get("primary_top") or top
-    want_dev_ino = (scope_ident["dev"], scope_ident["ino"])
-    if cand_path in (top, cid, p_top):
-        return True
-    if os.path.exists(cand_path):
+def _repo_id_of(path: str, env: Optional[Dict[str, str]] = None,
+                cache: Optional[Dict[str, Optional[str]]] = None) -> Optional[str]:
+    """The common git directory's real path of the repository holding `path` (a folder's own
+    real path where it is no checkout); None where `path` does not resolve to a folder."""
+    if cache is not None and path in cache:
+        return cache[path]
+    rid: Optional[str] = None
+    if os.path.isabs(path) and os.path.isdir(path):
         try:
-            other = repo_cli.canonical_repo_identity(cand_path, env=env)
-            return (
-                (other["dev"], other["ino"]) == want_dev_ino
-                or other["id"] == cid
-                or other["top"] in (top, p_top)
-            )
+            rid = repo_cli.canonical_repo_identity(path, env=env)["id"]
         except OSError:
-            return False
-    return repo_config.disk_case(os.path.realpath(cand_path)) in (top, cid, p_top)
+            rid = None
+    if cache is not None:
+        cache[path] = rid
+    return rid
 
 
 def _matches_repo_scope(conn: sqlite3.Connection, stored_repo: Optional[str],
                         scope_ident: Dict[str, Any],
                         explicit_records_repo: Optional[str],
-                        env: Optional[Dict[str, str]] = None) -> bool:
-    """Strict repo scope matcher with zero cross-repo leaks."""
+                        env: Optional[Dict[str, str]] = None,
+                        cache: Optional[Dict[str, Optional[str]]] = None) -> bool:
+    """Whether a row whose `records_repo` is `stored_repo` belongs to the caller's repository,
+    told by the common git directory's real path, never by a folder name (F-B1)."""
     if not stored_repo:
         return False
     if explicit_records_repo is not None:
         return stored_repo == explicit_records_repo
 
-    top = scope_ident["top"]
+    want = scope_ident["id"]
 
-    # If stored_repo looks like a filesystem path, match strictly by canonical identity (never basename!)
+    # A path: in scope when its own repository is the caller's.
     if os.path.isabs(stored_repo) or os.sep in stored_repo:
-        return _path_matches_ident(stored_repo, scope_ident, env=env)
+        return _repo_id_of(stored_repo, env=env, cache=cache) == want
 
-    # Bare repo name (as import_hq writes os.path.basename(root) by default)
-    allowed_names = {os.path.basename(top)}
-    cdir = scope_ident.get("common_dir")
-    if cdir and os.path.basename(cdir) == ".git":
-        allowed_names.add(os.path.basename(os.path.dirname(cdir)))
-    if stored_repo not in allowed_names:
-        return False
-
-    # Disambiguate bare names against import_runs.source_root so two repos sharing a basename never leak
-    source_roots = [
+    # A bare name (import_hq's default is the root's folder name): the store cannot tell which
+    # root wrote the row, so every recorded import root of that name must be the caller's
+    # repository; a root that no longer resolves counts as another repository.
+    roots_for_name = [
         r[0] for r in conn.execute(
             "SELECT DISTINCT source_root FROM import_runs WHERE source_root IS NOT NULL"
         ).fetchall()
         if isinstance(r[0], str) and r[0]
+        and os.path.basename(r[0].rstrip(os.sep)) == stored_repo
     ]
-    roots_for_name = [
-        sr for sr in source_roots
-        if os.path.basename(sr.rstrip(os.sep)) == stored_repo
-    ]
-    if roots_for_name:
-        return any(_path_matches_ident(sr, scope_ident, env=env) for sr in roots_for_name)
-    return True
+    if not roots_for_name:
+        return False
+    return all(_repo_id_of(sr, env=env, cache=cache) == want for sr in roots_for_name)
 
 
 def _artifact_in_scope(conn: sqlite3.Connection, art_path: Optional[str], work_item_id: Optional[int],
                        scope_ident: Dict[str, Any], explicit_records_repo: Optional[str],
-                       env: Optional[Dict[str, str]] = None) -> bool:
+                       env: Optional[Dict[str, str]] = None,
+                       cache: Optional[Dict[str, Optional[str]]] = None) -> bool:
     if work_item_id is not None:
         row = conn.execute(
             "SELECT records_repo FROM work_items WHERE id = ?", (work_item_id,)
         ).fetchone()
         if row is not None:
-            return _matches_repo_scope(conn, row[0], scope_ident, explicit_records_repo, env=env)
+            return _matches_repo_scope(conn, row[0], scope_ident, explicit_records_repo,
+                                       env=env, cache=cache)
     if art_path and os.path.exists(art_path):
         try:
             top_st = os.stat(scope_ident["top"])
@@ -270,57 +262,92 @@ def _extract_markdown_terms(query: str) -> List[str]:
     return terms
 
 
-def _scan_ephemeral_markdown(top: str, repo_id: str, query: str, limit: int) -> List[Dict[str, Any]]:
-    """Ephemeral in-memory scan of *.md files strictly inside `top` (never follows escaping symlinks)."""
+def _tracked_markdown(top: str, env: Optional[Dict[str, str]] = None) -> List[str]:
+    """The `.md` entries of the checkout's index whose mode is a regular file (`100644` or
+    `100755`): no link (`120000`), no nested repository or submodule (`160000`), nothing
+    under `.git`, nothing untracked or ignored (F-B2). The list is read as bytes and split at
+    NUL, each path taken with `os.fsdecode`, so a carriage return or a byte that is not UTF-8
+    is kept as git wrote it. The order is the paths' byte order, a folder's files not before
+    its subfolders'."""
+    rc, out, _ = repo_cli._git_run_bytes(top, ["ls-files", "--stage", "-z"], env=env)
+    if rc != 0:
+        return []
+    found = set()
+    for entry in out.split(b"\0"):
+        meta, tab, raw = entry.partition(b"\t")
+        if not tab or not raw:
+            continue
+        mode = meta.split(b" ", 1)[0].decode("ascii", "replace")
+        if mode not in _REGULAR_MODES or not raw.lower().endswith(b".md"):
+            continue
+        found.add(raw)
+    return [os.fsdecode(raw) for raw in sorted(found)]
+
+
+def _read_tracked_file(top: str, rel: str) -> Optional[str]:
+    """The text of `<top>/<rel>`, opened with no link followed: `lstat` says a regular file,
+    no parent folder is a link (the real path is the top joined with the entry), and the open
+    uses `O_NOFOLLOW`. None where any of these does not hold."""
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return None
+    full = os.path.join(top, *parts)
+    try:
+        if not stat.S_ISREG(os.lstat(full).st_mode):
+            return None
+        if os.path.realpath(full) != full:
+            return None
+        fd = os.open(full, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            return fh.read(262144).decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _scan_ephemeral_markdown(top: str, repo_id: str, query: str, limit: int,
+                             env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+    """Ephemeral in-memory scan of the checkout's tracked `.md` files; a folder that is no git
+    checkout gets no scan. Hits come in the tracked paths' byte order, one per file, and stop
+    at `limit`."""
     terms = _extract_markdown_terms(query)
     if not terms:
         return []
-    try:
-        top_stat = os.stat(top)
-    except OSError:
-        return []
 
     hits: List[Dict[str, Any]] = []
-    for dirpath, dirnames, filenames in os.walk(top, followlinks=False):
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if d not in _SKIP_DIRS and not os.path.islink(os.path.join(dirpath, d))
-        )
-        for fname in sorted(filenames):
-            if not fname.casefold().endswith(".md"):
-                continue
-            full = os.path.join(dirpath, fname)
-            real = os.path.realpath(full)
-            if not repo_config.within(real, top_stat):
-                continue
-            if not os.path.isfile(real):
-                continue
-            try:
-                with open(real, "rb") as fh:
-                    text = fh.read(262144).decode("utf-8", "replace")
-            except OSError:
-                continue
-            rel = os.path.relpath(full, top).replace(os.sep, "/")
-            title = fname
-            for lineno, line in enumerate(text.splitlines(), 1):
-                if lineno == 1 and line.startswith("# "):
-                    title = line[2:].strip() or fname
-                low = line.casefold()
-                if all(t_tok in low for t_tok in terms):
-                    hits.append({
-                        "source": "markdown",
-                        "kind": "markdown",
-                        "id": "%s:%d" % (rel, lineno),
-                        "repo_id": repo_id,
-                        "title": title,
-                        "snippet": line.strip()[:200],
-                        "path": rel,
-                        "line": lineno,
-                        "score": 0.0,
-                    })
-                    if len(hits) >= limit:
-                        return hits
-                    break
+    for rel in _tracked_markdown(top, env=env):
+        text = _read_tracked_file(top, rel)
+        if text is None:
+            continue
+        fname = rel.rsplit("/", 1)[-1]
+        title = fname
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if lineno == 1 and line.startswith("# "):
+                title = line[2:].strip() or fname
+            low = line.casefold()
+            if all(t_tok in low for t_tok in terms):
+                hits.append({
+                    "source": "markdown",
+                    "kind": "markdown",
+                    "id": "%s:%d" % (rel, lineno),
+                    "repo_id": repo_id,
+                    "title": title,
+                    "snippet": line.strip()[:200],
+                    "path": rel,
+                    "line": lineno,
+                    "score": 0.0,
+                })
+                if len(hits) >= limit:
+                    return hits
+                break
     return hits
 
 
@@ -330,7 +357,11 @@ def _build_search_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", default=None)
     p.add_argument("--records-repo", default=None)
     p.add_argument("--db", default=None)
-    p.add_argument("--markdown", action="store_true", default=False)
+    p.add_argument(
+        "--markdown", action="store_true", default=False,
+        help="also scan the checkout's tracked Markdown files; their hits come in the tracked "
+             "paths' byte order (a folder's files not before its subfolders'), cut at --limit",
+    )
     p.add_argument("--reindex", action="store_true", default=False)
     p.add_argument("--limit", type=int, default=20)
     p.add_argument("--json", action="store_true", default=False)
@@ -346,6 +377,132 @@ def _parse_local(parser: argparse.ArgumentParser, argv: Sequence[str]):
     except SystemExit:
         msg = cap_err.getvalue().strip().splitlines()
         return None, (msg[-1] if msg else "invalid usage")
+
+
+class _MalformedQuery(Exception):
+    """SQLite refused the MATCH text."""
+
+
+def _store_hits(conn: sqlite3.Connection, query: str, limit: int, scope_ident: Dict[str, Any],
+                records_repo: Optional[str], env: Optional[Dict[str, str]]) -> List[Dict[str, Any]]:
+    """The FTS5 hits in the caller's scope, at most `limit`."""
+    try:
+        raw_matches = conn.execute(
+            "SELECT s.rowid, bm25(search), d.kind, d.ref_id "
+            "FROM search AS s "
+            "JOIN search_docs AS d ON d.id = s.rowid "
+            "WHERE search MATCH ? "
+            "ORDER BY bm25(search), s.rowid",
+            (query,),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        raise _MalformedQuery(str(exc)) from None
+
+    cache: Dict[str, Optional[str]] = {}
+    hits: List[Dict[str, Any]] = []
+    for _rowid, score, kind, ref_id in raw_matches:
+        if len(hits) >= limit:
+            break
+        if kind == "work_item":
+            wi = conn.execute(
+                "SELECT records_repo, key, title, status, source_path FROM work_items WHERE id = ?",
+                (ref_id,),
+            ).fetchone()
+            if not wi or not _matches_repo_scope(conn, wi[0], scope_ident, records_repo,
+                                                 env=env, cache=cache):
+                continue
+            hits.append({
+                "source": "fts5",
+                "kind": "work_item",
+                "id": wi[1],
+                "repo_id": scope_ident["id"],
+                "title": wi[2] or wi[1],
+                "snippet": "%s (%s)" % (wi[2] or wi[1], wi[3]),
+                "path": wi[4],
+                "score": float(score) if score is not None else 0.0,
+            })
+        elif kind == "finding":
+            fi = conn.execute(
+                "SELECT records_repo, ext_id, level, finding, source_path FROM findings WHERE id = ?",
+                (ref_id,),
+            ).fetchone()
+            if not fi or not _matches_repo_scope(conn, fi[0], scope_ident, records_repo,
+                                                 env=env, cache=cache):
+                continue
+            hits.append({
+                "source": "fts5",
+                "kind": "finding",
+                "id": fi[1],
+                "repo_id": scope_ident["id"],
+                "title": "%s [%s]" % (fi[1], fi[2] or "unleveled"),
+                "snippet": fi[3],
+                "path": fi[4],
+                "score": float(score) if score is not None else 0.0,
+            })
+        elif kind == "artifact":
+            art = conn.execute(
+                "SELECT work_item_id, path, sha256 FROM review_artifacts WHERE id = ?",
+                (ref_id,),
+            ).fetchone()
+            if not art or not _artifact_in_scope(conn, art[1], art[0], scope_ident, records_repo,
+                                                 env=env, cache=cache):
+                continue
+            hits.append({
+                "source": "fts5",
+                "kind": "artifact",
+                "id": str(ref_id),
+                "repo_id": scope_ident["id"],
+                "title": os.path.basename(art[1] or ""),
+                "snippet": art[1] or "",
+                "path": art[1],
+                "score": float(score) if score is not None else 0.0,
+            })
+    return hits
+
+
+class _NotAStore(sqlite3.DatabaseError):
+    """The file at `--db` holds no `schema_version` table: no agentik store."""
+
+
+def _is_busy(exc: BaseException) -> bool:
+    """A held write lock, told from other errors by an `OperationalError` naming it."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).casefold()
+    return "locked" in msg or "busy" in msg
+
+
+def _require_store(conn: sqlite3.Connection, db_path: str) -> None:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'"
+    ).fetchone()
+    if row is None:
+        raise _NotAStore("no schema_version table: %s is no agentik store" % db_path)
+
+
+def _search_store(db_path: str, reindex: bool, query: str, limit: int,
+                  scope_ident: Dict[str, Any], records_repo: Optional[str],
+                  env: Optional[Dict[str, str]]) -> Tuple[List[Dict[str, Any]], bool]:
+    """(the FTS5 hits, whether rows have no search document). A plain search opens the store
+    read-only and writes nothing; `--reindex` first checks, read-only, that an existing file is
+    a store, so a file that is none is never migrated into one."""
+    if reindex and os.path.exists(db_path):
+        probe_conn = state_db.open(db_path, readonly=True)
+        try:
+            _require_store(probe_conn, db_path)
+        finally:
+            probe_conn.close()
+    conn = state_db.open(db_path, readonly=not reindex)
+    try:
+        _require_store(conn, db_path)
+        unindexed = False
+        if reindex:
+            index_store(conn)
+        else:
+            unindexed = _has_unindexed_rows(conn)
+        return _store_hits(conn, query, limit, scope_ident, records_repo, env), unindexed
+    finally:
+        conn.close()
 
 
 def run_search(argv: Sequence[str], *, out=None, err=None, env=None,
@@ -393,112 +550,40 @@ def run_search(argv: Sequence[str], *, out=None, err=None, env=None,
     scope_ident = repo_cli.canonical_repo_identity(repo_dir, env=env_map)
     db_path = ns.db or _default_db_path(env_map)
 
-    try:
-        conn = state_db.open(db_path, readonly=not ns.reindex)
-    except state_db.StateError as exc:
-        return _emit_error(
-            t, "store_unavailable", exc.reason,
-            fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
-        )
-
-    if not ns.reindex:
-        need_sync = False
-        try:
-            need_sync = _has_unindexed_rows(conn)
-        except sqlite3.Error:
-            need_sync = False
-        if need_sync:
-            wconn = None
-            with contextlib.suppress(state_db.StateError, sqlite3.Error):
-                wconn = state_db.open(db_path, readonly=False)
-            if wconn is not None:
-                try:
-                    index_store(wconn)
-                except sqlite3.Error:
-                    wconn.close()
-                else:
-                    conn.close()
-                    conn = wconn
-
     hits: List[Dict[str, Any]] = []
-    try:
-        if ns.reindex:
-            index_store(conn)
+    unindexed = False
+    # A plain search only reads: an absent store is an empty answer, and nothing is created
+    # or written (F-B3). `--reindex` is the one search that writes.
+    if ns.reindex or os.path.exists(db_path):
         try:
-            raw_matches = conn.execute(
-                "SELECT s.rowid, bm25(search), d.kind, d.ref_id "
-                "FROM search AS s "
-                "JOIN search_docs AS d ON d.id = s.rowid "
-                "WHERE search MATCH ? "
-                "ORDER BY bm25(search), s.rowid",
-                (query,),
-            ).fetchall()
-        except sqlite3.OperationalError as exc:
+            hits, unindexed = _search_store(db_path, ns.reindex, query, ns.limit, scope_ident,
+                                            ns.records_repo, env_map)
+        except _MalformedQuery as exc:
             return _emit_error(
                 t, "invalid_fts5_query", "malformed FTS5 query: %s" % exc,
                 fix='agentik search "plain terms"', json_mode=json_mode, exit_code=2,
             )
+        except state_db.StateError as exc:
+            return _emit_error(
+                t, "store_unavailable", exc.reason,
+                fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
+            )
+        except (sqlite3.Error, OSError) as exc:
+            if _is_busy(exc):
+                return _emit_error(
+                    t, "store_busy",
+                    "the store %s is busy: another writer held it past the busy timeout (%s)"
+                    % (db_path, exc),
+                    fix="agentik search --reindex", json_mode=json_mode, exit_code=3,
+                )
+            return _emit_error(
+                t, "store_unavailable", "the store %s cannot be read: %s" % (db_path, exc),
+                json_mode=json_mode, exit_code=2,
+            )
 
-        for _rowid, score, kind, ref_id in raw_matches:
-            if len(hits) >= ns.limit:
-                break
-            if kind == "work_item":
-                wi = conn.execute(
-                    "SELECT records_repo, key, title, status, source_path FROM work_items WHERE id = ?",
-                    (ref_id,),
-                ).fetchone()
-                if not wi or not _matches_repo_scope(conn, wi[0], scope_ident, ns.records_repo, env=env_map):
-                    continue
-                hits.append({
-                    "source": "fts5",
-                    "kind": "work_item",
-                    "id": wi[1],
-                    "repo_id": scope_ident["id"],
-                    "title": wi[2] or wi[1],
-                    "snippet": "%s (%s)" % (wi[2] or wi[1], wi[3]),
-                    "path": wi[4],
-                    "score": float(score) if score is not None else 0.0,
-                })
-            elif kind == "finding":
-                fi = conn.execute(
-                    "SELECT records_repo, ext_id, level, finding, source_path FROM findings WHERE id = ?",
-                    (ref_id,),
-                ).fetchone()
-                if not fi or not _matches_repo_scope(conn, fi[0], scope_ident, ns.records_repo, env=env_map):
-                    continue
-                hits.append({
-                    "source": "fts5",
-                    "kind": "finding",
-                    "id": fi[1],
-                    "repo_id": scope_ident["id"],
-                    "title": "%s [%s]" % (fi[1], fi[2] or "unleveled"),
-                    "snippet": fi[3],
-                    "path": fi[4],
-                    "score": float(score) if score is not None else 0.0,
-                })
-            elif kind == "artifact":
-                art = conn.execute(
-                    "SELECT work_item_id, path, sha256 FROM review_artifacts WHERE id = ?",
-                    (ref_id,),
-                ).fetchone()
-                if not art or not _artifact_in_scope(conn, art[1], art[0], scope_ident, ns.records_repo, env=env_map):
-                    continue
-                hits.append({
-                    "source": "fts5",
-                    "kind": "artifact",
-                    "id": str(ref_id),
-                    "repo_id": scope_ident["id"],
-                    "title": os.path.basename(art[1] or ""),
-                    "snippet": art[1] or "",
-                    "path": art[1],
-                    "score": float(score) if score is not None else 0.0,
-                })
-    finally:
-        conn.close()
-
-    if ns.markdown and len(hits) < ns.limit:
+    if ns.markdown and len(hits) < ns.limit and scope_ident["is_git"]:
         md_hits = _scan_ephemeral_markdown(
-            scope_ident["top"], scope_ident["id"], query, ns.limit - len(hits)
+            scope_ident["top"], scope_ident["id"], query, ns.limit - len(hits), env=env_map,
         )
         hits.extend(md_hits)
 
@@ -510,10 +595,14 @@ def run_search(argv: Sequence[str], *, out=None, err=None, env=None,
             "repo_id": scope_ident["id"],
             "records_repo": ns.records_repo or os.path.basename(scope_ident["top"]),
             "markdown_scanned": bool(ns.markdown),
+            "unindexed": unindexed,
             "hits": hits,
         })
         return 0
 
+    if unindexed:
+        t.put("search: rows without a search document are not searched; run agentik search --reindex\n",
+              err=True)
     if not hits:
         t.empty_section("search: %s" % query, count_note="0 hits in %s" % os.path.basename(scope_ident["top"]))
         return 0

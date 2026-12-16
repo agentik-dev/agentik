@@ -162,8 +162,8 @@ def edge_faults(s, event, t):
     lease; another session's live lease kept unless its holder releases it; and the pause's
     (R6, R14, R17): a Wake only at its time; the wake never earlier while paused; no item enters a
     build or a review while paused or draining for an account stop, nor in any mode before a
-    wake; an owner stop from a pause keeps its wake; a continuation's Spawn keeps its cut and
-    base."""
+    wake; an owner stop from a pause keeps its wake; an owner stop's Halt before the wake holds
+    each checked item; a continuation's Spawn keeps its cut and base."""
     faults = []
     after = {it.key: it for it in t.items}
     for it in s.items:
@@ -184,6 +184,15 @@ def edge_faults(s, event, t):
             if now != it.status and now in ("building", "reviewing"):
                 faults.append("%s entered %s at %d before the wake at %d" % (
                     it.key, now, s.clock, s.wake_at))
+    if (isinstance(event, T.Halt) and s.mode == "draining" and s.reason == "owner-stop"
+            and s.wake_at is not None and s.clock < s.wake_at):  # K1's R3: no review to come
+        for it in s.items:
+            if it.status == "checked" and (after[it.key].status, after[it.key].reason) != (
+                    "held", "owner-stop"):
+                faults.append("an owner stop's halt before the wake left %s %s" % (
+                    it.key, after[it.key].status))
+        if any(it.status == "checked" for it in t.items):
+            faults.append("an owner stop's halt before the wake left an item checked")
     if isinstance(event, T.OwnerStop) and s.mode == "paused" and t.wake_at != s.wake_at:
         faults.append("an owner stop moved the wake, %r to %r" % (s.wake_at, t.wake_at))
     if isinstance(event, T.Spawn) and s.item(event.key).continuation:
@@ -343,6 +352,7 @@ class Exhaustive(unittest.TestCase):
     def test_coverage(self):
         statuses, modes, applied = set(), set(), set()
         stopped_in_a_pause = False  # R17: an owner stop's drain waiting on a window's wake
+        halted_checked = False  # K1's R3: such a drain's Halt with an item checked
         for name in CONFIGS:
             found = search(name)
             applied |= found.applied
@@ -351,6 +361,14 @@ class Exhaustive(unittest.TestCase):
                 stopped_in_a_pause |= (s.mode == "draining" and s.reason == "owner-stop"
                                        and s.wake_at is not None and s.clock < s.wake_at)
                 statuses.update(it.status for it in s.items)
+                if (not halted_checked and s.mode == "draining" and s.reason == "owner-stop"
+                        and s.wake_at is not None and s.clock < s.wake_at
+                        and any(it.status == "checked" for it in s.items)):
+                    try:
+                        T.apply(s, T.Halt())
+                        halted_checked = True
+                    except T.Refused:
+                        pass
             self.assertGreaterEqual(len(found.states), STATE_FLOOR[name], name)
             print("\n%s: %d states, %d distinct edges, %d edges applied, %.1f s" % (
                 name, len(found.states), sum(len(x) for x in found.succ), found.edges,
@@ -359,6 +377,7 @@ class Exhaustive(unittest.TestCase):
         self.assertEqual(modes, set(T.MODES))
         self.assertEqual(applied, {cls.__name__ for cls in T.EVENTS})
         self.assertTrue(stopped_in_a_pause, "no owner stop waits on a wake")
+        self.assertTrue(halted_checked, "no owner stop's halt before the wake meets a checked item")
 
     def test_progress_every_item_can_end(self):  # Night.tla:799
         for name in CONFIGS:

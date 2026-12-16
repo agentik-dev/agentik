@@ -13,7 +13,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +30,35 @@ BARE_REQ_FIND_RE = re.compile(r"(?<![A-Za-z0-9_:-])(R\d+\.\d+)\b")
 NON_SPEC_MARKER_RE = re.compile(r"\[non-spec\]", re.IGNORECASE)
 TOP_LIST_ITEM_RE = re.compile(r"^( {0,1})(?:[-*+]|\d+[.)])\s+(.+?)\s*$")
 GHERKIN_RUN = str(ROOT / "scripts" / "gherkin-run")
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _gone_within(alive, seconds: float) -> bool:
+    deadline = time.monotonic() + seconds
+    while alive():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 def _init_git_repo(path: Path) -> None:
@@ -400,6 +431,58 @@ class TestDistillMilestone(unittest.TestCase):
             self.assertTrue(bool(quals) ^ bool(NON_SPEC_MARKER_RE.search(btext)))
 
 
+    def _destinations(self):
+        return (self.product_repo / "STATE.md", self.product_repo / "DELTA-m4.md",
+                self.product_repo / "state" / "snapshot-open.json")
+
+    def _leftovers(self):
+        found = []
+        for folder in (self.product_repo, self.product_repo / "state"):
+            if folder.is_dir():
+                found += [n for n in os.listdir(folder) if n.endswith((".tmp", ".keep"))]
+        return found
+
+    def _distill_with_failing_replace(self, nth):
+        real_replace = os.replace
+        calls = []
+        dests = {str(d) for d in self._destinations()}
+
+        def replace(src, dst, *args, **kwargs):  # the commit's replaces: a .tmp onto a destination
+            if os.fspath(src).endswith(".tmp") and os.fspath(dst) in dests:
+                calls.append(dst)
+                if len(calls) == nth:
+                    raise OSError(5, "planted failure of replace %d" % nth)
+            return real_replace(src, dst, *args, **kwargs)
+
+        with mock.patch.object(distill.os, "replace", replace):
+            with self.assertRaises(distill.DistillError):
+                distill.distill_milestone(
+                    self.conn, self.product_repo, 4,
+                    items=[{"text": "Added a writer", "reqs": ["core:R1.1"]}])
+        self.assertEqual(len(calls), nth)
+
+    def test_r5_a_failed_replace_restores_the_three_present_files(self):
+        self._seed_store()
+        (self.product_repo / "state").mkdir()
+        before = []
+        for i, dest in enumerate(self._destinations()):
+            dest.write_bytes(b"old bytes %d\n" % i)
+            before.append(dest.read_bytes())
+        for nth in (1, 2, 3):
+            with self.subTest(replace=nth):
+                self._distill_with_failing_replace(nth)
+                self.assertEqual([d.read_bytes() for d in self._destinations()], before)
+                self.assertEqual(self._leftovers(), [])
+
+    def test_r5_a_failed_replace_leaves_no_file_where_none_was(self):
+        self._seed_store()
+        for nth in (1, 2, 3):
+            with self.subTest(replace=nth):
+                self._distill_with_failing_replace(nth)
+                self.assertEqual([d.exists() for d in self._destinations()], [False] * 3)
+                self.assertEqual(self._leftovers(), [])
+
+
 class TestHoldoutsRunner(_Base):
     def _register_target_config(self, target_name: str, target_checkout: Path, common_dir: str | None = None):
         cfg_dir = self.product_repo / ".claude" / "agentik"
@@ -675,6 +758,58 @@ class TestHoldoutsRunner(_Base):
         self.assertEqual(res2["passed"], 1)
         self.assertEqual(res2["failed"], 0)
         self.assertEqual(res2["failed_tags"], [])
+
+    def _bg_run(self, steps_body, **kwargs):
+        target_repo = self.tmp / "app-bg"
+        _init_git_repo(target_repo)
+        self._register_target_config("app", target_repo, common_dir=_git_common_dir(target_repo))
+        feature = "Feature: Background\n  Scenario: leaves a process\n    Then the step acts\n"
+        steps = (
+            "import os, subprocess, time\n"
+            "from gherkin_run import step\n\n"
+            "@step(r'the step acts')\n"
+            "def acts(ctx):\n" + steps_body
+        )
+        self._write_holdout("app", feature, steps)
+        began = time.monotonic()
+        try:
+            return holdouts.run_holdouts(
+                self.product_repo, "app", conn=self.conn, gherkin_run=GHERKIN_RUN, **kwargs)
+        finally:
+            self.elapsed = time.monotonic() - began
+
+    def _read_pid(self, name):
+        # No cleanup kills it: a pid read back may be another's by then; a sleep ends itself.
+        return int((self.tmp / name).read_text(encoding="utf-8"))
+
+    def test_r4_a_process_left_in_the_group_neither_holds_the_run_nor_outlives_it(self):
+        res = self._bg_run(
+            "    p = subprocess.Popen(['/bin/sleep', '30'])\n"
+            "    open(%r, 'w').write(str(p.pid))\n" % str(self.tmp / "bg.pid"))
+        self.assertLess(self.elapsed, 5)
+        self.assertEqual((res["ok"], res["passed"], res["total"]), (True, 1, 1))
+        pid = self._read_pid("bg.pid")
+        self.assertTrue(_gone_within(lambda: _pid_alive(pid), 2), pid)
+
+    def test_r4_a_process_in_a_session_of_its_own_does_not_hold_the_run(self):
+        res = self._bg_run(
+            "    p = subprocess.Popen(['/bin/sleep', '20'], start_new_session=True)\n"
+            "    open(%r, 'w').write(str(p.pid))\n" % str(self.tmp / "own.pid"))
+        self._read_pid("own.pid")
+        self.assertLess(self.elapsed, 5)
+        self.assertTrue(res["ok"])
+
+    def test_r4_a_run_past_its_bound_raises_and_leaves_no_process_of_its_group(self):
+        with self.assertRaises(holdouts.HoldoutError) as ctx:
+            self._bg_run(
+                "    open(%r, 'w').write(str(os.getpgrp()))\n"
+                "    time.sleep(30)\n" % str(self.tmp / "group.pid"),
+                timeout=1)
+        self.assertLess(self.elapsed, 5)
+        self.assertIn("bound of 1 s", str(ctx.exception))
+        self.assertNotIsInstance(ctx.exception, holdouts.HoldoutUsageError)
+        pgid = int((self.tmp / "group.pid").read_text(encoding="utf-8"))
+        self.assertTrue(_gone_within(lambda: _group_alive(pgid), 2), pgid)
 
     def test_r4_parse_report_preserves_check_json_depth(self):
         # Embed deep nesting inside an ignored metadata field of a valid feature object so

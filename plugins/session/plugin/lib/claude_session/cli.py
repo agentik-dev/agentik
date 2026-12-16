@@ -2751,6 +2751,9 @@ def cmd_gate(args) -> int:
         _die("gate run: --json is for --no-queue", 2)
     if args.no_queue and (within is not None or args.wait):
         _die("gate run: --no-queue probes or waits itself; not with --wait or --within", 2)
+    if args.no_queue and args.in_job:                     # ss1-...-2 R3: before the check runs
+        _die("gate run: --no-queue probes the slot; not with --in-job, the check job's own form",
+             2)
     if args.light:                                        # hw5 F2
         if args.check or args.in_job:
             _die("gate run: --light is for a short job; a check is never light", 2)
