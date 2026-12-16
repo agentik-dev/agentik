@@ -373,5 +373,72 @@ for _row in ("state", "worktree", "gated"):
                 setattr(R7Table, _t.__name__, _t)
 
 
+class R8UngatedNames(Base):
+    """A path the document does not name never refuses `compile`; the spelling checks (a glob
+    character, a leading `~`) hold for the state folder and the gated paths alone."""
+
+    def test_r8_an_ungated_tilde_name_compiles_at_the_top_and_below(self):
+        c = self.compile(patterns=["Makefile"], files=FILES + ("~notes.md", "docs/~old.md"))
+        dw = self.deny_write(c)
+        self.assertIn(self.at("Makefile"), dw)
+        self.assertNotIn(self.at("~notes.md"), dw)
+        self.assertNotIn(self.at("docs/~old.md"), dw)
+
+    def test_r8_a_tilde_pattern_matches_nothing_and_its_file_compiles(self):
+        dw = self.deny_write(self.compile(patterns=["~notes.md", "Makefile"],
+                                          files=("Makefile", "~notes.md")))
+        self.assertNotIn(self.at("~notes.md"), dw)
+        self.assertIn(self.at("Makefile"), dw)
+
+    def test_r8_a_gated_tilde_name_is_refused_with_its_name(self):
+        out = []
+        with self.assertRaises(ss.SettingsError) as caught:
+            out.append(self.compile(patterns=["*.md"], files=("Makefile", "~notes.md")))
+        self.assertEqual(out, [])
+        self.assertIn("~notes.md", str(caught.exception))
+
+    def test_r8_a_tracked_path_that_is_not_plain_is_still_refused(self):
+        for bad in ("/abs/x.md", "./x.md", "a/../x.md", "..", "docs/", ""):
+            with self.subTest(path=bad), self.assertRaises(ss.SettingsError):
+                self.compile(patterns=["Makefile"], files=("Makefile", bad))
+
+
+class R9GitEntry(Base):
+    """A worker cannot point its worktree at another git directory: the worktree's `.git`
+    entry, a file in a linked worktree or a folder in a checkout, is denied by its real path."""
+
+    def test_r9_a_worktree_whose_git_is_a_file_denies_it(self):
+        # The pointer a linked worktree holds, written by hand: no git runs here.
+        with open(self.at(".git"), "w") as fh:
+            fh.write("gitdir: %s\n" % os.path.join(self.tmp, "main", ".git", "worktrees", "wt"))
+        c = self.compile()
+        dw = self.deny_write(c)
+        self.assertIn(self.at(".git"), dw)
+        self.assertIn("Edit(/%s)" % self.at(".git"), c.settings["permissions"]["deny"])
+        self.assertFalse([p for p in dw if p.startswith(self.wt_link + os.sep)], dw)
+
+    def test_r9_the_probe_pointer_rewrite_is_the_denied_write(self):
+        # The reviewer's probe plants a git folder inside the worktree, then rewrites the
+        # pointer: the planted folder is the worker's to write, the pointer is not.
+        with open(self.at(".git"), "w") as fh:
+            fh.write("gitdir: /elsewhere\n")
+        dw = self.deny_write(self.compile())
+        self.assertIn(self.at(".git"), dw)
+        self.assertFalse([p for p in dw if p.startswith(self.at(".cache-x"))], dw)
+
+    def test_r9_a_checkout_whose_git_is_a_folder_denies_the_folder(self):
+        os.makedirs(self.at(".git"))
+        self.assertIn(self.at(".git"), self.deny_write(self.compile()))
+
+    def test_r9_a_linked_git_entry_denies_itself_and_its_target(self):
+        target = os.path.join(self.tmp, "pointer-elsewhere")
+        with open(target, "w") as fh:
+            fh.write("gitdir: /elsewhere\n")
+        os.symlink(target, self.at(".git"))
+        dw = self.deny_write(self.compile())
+        self.assertIn(self.at(".git"), dw)
+        self.assertIn(target, dw)
+
+
 if __name__ == "__main__":
     unittest.main()
