@@ -13,7 +13,8 @@ beside its ceiling (`tree.CEILINGS`), and exit 1 over it only under `--ceiling`;
 warns on stderr, its exit unchanged, on a title outside the ten, on a rule word in a
 hand-written line outside the block, and (d38) on a line of the ledger's checkout's
 edit-gates list that reaches outside the checkout or of the owner's list that a checkout's
-or a folder's list owns.
+or a folder's list owns, and (dc3) on a `/` line of the owner's list that lies outside the
+home folder and any checkout, which no verb lists.
 
 The lint runs first in every mode, over the ledger and the OPEN-QUESTIONS.md
 beside it: each problem prints `file:line: message` and the exit is 1. `--lint` stops there,
@@ -314,7 +315,10 @@ def gate_warnings(path):
     """d38 R2, for `--lint`: a line of the ledger's checkout's list that is absolute, starts
     with `~` or `..`, or whose first segment names a folder beside the checkout; a `/` or
     `~/` line of the owner's list, outside its config folder, that lies in a checkout or
-    under a folder below the home folder that holds its own list."""
+    under a folder below the home folder that holds its own list. dc3 R4: a `/` line of the
+    owner's list outside its config folder, the home folder and every checkout, which no
+    verb lists, so a line an older version left is found; a line the warning before names
+    gets that one alone."""
     found, top = [], _checkout_top(os.path.abspath(path))
     keep = "a checkout's list holds its own files, relative to its top level"
     if top is not None:
@@ -337,7 +341,24 @@ def gate_warnings(path):
             found.append("%s:%d: `%s` lies under %s, a layer with a list of its own; the "
                          "owner's list holds the user-scoped files" % (real_tilde(owner), n,
                                                                       line, real_tilde(layer)))
+            continue
+        try:
+            stray = _stray(line, home)
+        except (OSError, ValueError):
+            continue  # r1 F1
+        if stray:
+            found.append("%s:%d: `%s` lies outside the home folder and any checkout; no verb "
+                         "lists such a file, and deleting the line lifts its gate"
+                         % (real_tilde(owner), n, line))
     return found
+
+
+def _stray(line, home):
+    """dc3 R4: an owner's `/` line that no verb lists (R1): outside the owner's config folder
+    and `~/.claude`, not below the home folder and in no checkout, by real or spelled path."""
+    if not line.startswith("/") or _owners(line) or _below(line, home):
+        return False
+    return _checkout_top(os.path.realpath(line)) is None and _checkout_top(line) is None
 
 
 def short_tail(text):
