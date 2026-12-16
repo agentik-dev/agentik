@@ -27,6 +27,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -661,25 +662,75 @@ def listed(path):
     forms = _spellings(path)
     home = os.path.expanduser("~").rstrip(os.sep)
     homes = {home, os.path.realpath(home)} if home else set()
-    for gates, bases in sorted(_lists(forms).items()):
-        lines = _lines(gates)
-        if lines is None:
+    found = _lists(forms)
+    for gates, bases in sorted(found.items()):
+        if _names(_lines(gates), bases, forms, homes):
             return True
-        if not lines:
-            continue
-        names = {_folded(form) for form in forms}
-        for base in bases:
-            for form in forms:
-                if form.startswith(base.rstrip(os.sep) + os.sep):
-                    names.add(_folded(form[len(base.rstrip(os.sep)) + 1:]))
-        for line in lines:
-            patterns = _patterns(line, homes)
-            if patterns is None:
-                return True
-            if any(name == pattern or fnmatch.fnmatchcase(name, pattern)
-                   for pattern in patterns for name in names):
-                return True
+    # hq's ruling at build 2: `main`'s committed list of each checkout whose top is a folder
+    # above `path`, a list of that top's folder, as the session's reader unions the two
+    tops = sorted({os.path.dirname(os.path.dirname(gates)) for gates in found
+                   if os.path.basename(os.path.dirname(gates)) == ".claude"})
+    for top in tops:
+        if os.path.lexists(os.path.join(top, ".git")) and \
+                _names(_main_lines(top), {top}, forms, homes):
+            return True
     return False
+
+
+def _names(lines, bases, forms, homes):
+    """R7: True where `lines`, a list's lines relative to each of `bases`, may name a file
+    spelled as `forms`; None, a list that cannot be ruled out, names it."""
+    if lines is None:
+        return True
+    if not lines:
+        return False
+    names = {_folded(form) for form in forms}
+    for base in bases:
+        for form in forms:
+            if form.startswith(base.rstrip(os.sep) + os.sep):
+                names.add(_folded(form[len(base.rstrip(os.sep)) + 1:]))
+    for line in lines:
+        patterns = _patterns(line, homes)
+        if patterns is None:
+            return True
+        if any(name == pattern or fnmatch.fnmatchcase(name, pattern)
+               for pattern in patterns for name in names):
+            return True
+    return False
+
+
+MAIN_LIST = "refs/heads/main:.claude/" + GATES
+# git's words, under LC_ALL=C, where the ref or the path is absent or no repository holds the
+# folder: no lines then; any other failure cannot be ruled out
+MAIN_ABSENT = ("fatal: invalid object name 'refs/heads/main'",
+               "fatal: path '.claude/%s' does not exist in 'refs/heads/main'" % GATES,
+               "fatal: not a git repository (or any of the parent directories)")
+
+
+def _main_lines(top):
+    """The lines of `refs/heads/main:.claude/edit-gates` in the repository of `top`, by one
+    `git show` through the plugin's own bounded git call, git's repository variables left
+    out of its environment: [] where the ref or the path is absent or `top` is in no
+    repository; None where git fails another way, the content is no file's (a tree), is
+    not UTF-8 or is past LIST_CAP."""
+    from .common import GIT_TIMEOUT, bounded_err
+    from .tree import REPO_VARIABLES
+    env = {k: v for k, v in os.environ.items()
+           if k not in REPO_VARIABLES and k not in ("LANGUAGE", "LC_ALL")}
+    env["LC_ALL"] = "C"
+    try:
+        code, out, err = bounded_err(["git", "show", MAIN_LIST], GIT_TIMEOUT, cwd=top,
+                                     env=env)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    if code != 0:
+        said = err.strip()
+        return [] if any(said.startswith(absent) for absent in MAIN_ABSENT) else None
+    if out.startswith("tree %s\n" % MAIN_LIST) or "�" in out or \
+            len(out.encode("utf-8")) > LIST_CAP:
+        return None
+    return [line.strip() for line in out.splitlines()
+            if line.strip() and not line.strip().startswith("#")]
 
 
 def complete(home, out, bounds, confirm, verb="render --repair"):
