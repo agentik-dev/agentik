@@ -330,12 +330,18 @@ def _read_target_stub(stub_dir: str, name: str) -> Optional[Dict[str, Any]]:
         return None
     with open(yaml_path, "rb") as fh:
         text = fh.read().decode("utf-8")
-    doc, _ = repo_config.load(text, yaml_path)
+    doc, where = repo_config.load(text, yaml_path)
     for key in ("name", "checkout_path", "common_dir"):
         val = doc.get(key)
-        if val is not None and not isinstance(val, str):
-            raise repo_config.RepoConfigError(
-                yaml_path, None, "%s is a %s, not a string" % (key, type(val).__name__))
+        if val is None or isinstance(val, str):
+            continue
+        if key == "name" and isinstance(val, (bool, int, float)):
+            # An earlier `target add` wrote the name unquoted (`name: 007`): the name is the
+            # scalar's own characters, never the number or boolean YAML reads in them.
+            doc[key] = _plain_scalar_text(text, where[(key,)])
+            continue
+        raise repo_config.RepoConfigError(
+            yaml_path, where.get((key,)), "%s is a %s, not a string" % (key, type(val).__name__))
     return {
         "name": doc.get("name") or name,
         "stub_dir": repo_config.disk_case(os.path.realpath(stub_dir)),
@@ -345,6 +351,18 @@ def _read_target_stub(stub_dir: str, name: str) -> Optional[Dict[str, Any]]:
         "branch_policy": "pr" if doc.get("branch_policy") is None else doc.get("branch_policy"),
         "worktree": "required" if doc.get("worktree") is None else doc.get("worktree"),
     }
+
+
+def _plain_scalar_text(text: str, line: int) -> str:
+    """The plain scalar on a top-level `key: value` line of `text` (1-based `line`), as written:
+    its trailing comment and spaces cut, as `repo_config.load` cuts them before it reads one."""
+    raw = text.split("\n")[line - 1]
+    if raw.endswith("\r"):
+        raw = raw[:-1]
+    m = repo_config._KEY.match(raw.lstrip(" ").rstrip(" "))
+    rest = ((m.group(2) or "") if m else "").strip(" ")
+    cut = rest.find(" #")
+    return rest[:cut].rstrip(" ") if cut >= 0 else rest
 
 
 def _unreadable_stub(stub_dir: str, name: str, exc: BaseException) -> Dict[str, Any]:
