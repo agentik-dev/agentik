@@ -242,14 +242,14 @@ def _dirty_historical_paths(root: str, env: Optional[Dict[str, str]] = None) -> 
 
 def _common_git_dir(path: str, env: Optional[Dict[str, str]] = None) -> Optional[str]:
     """The real path of `path`'s common git directory (one for every linked worktree of a
-    repository), or None where git finds no repository there."""
+    repository), as the disk spells it, or None where git finds no repository there."""
     if not os.path.isdir(path):
         return None
     rc, out, _ = _git_run(path, ["rev-parse", "--git-common-dir"], env=env)
     found = out.strip()
     if rc != 0 or not found:
         return None
-    return os.path.realpath(os.path.join(path, found))
+    return repo_config.disk_case(os.path.realpath(os.path.join(path, found)))
 
 
 # `import_runs` has no column for the records name a run wrote under (schema version 1), so
@@ -284,7 +284,8 @@ def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
     repository than `root`, whether that run recorded its name), where the store holds items
     or findings under that name; else None. A run that recorded no name (made before names
     were recorded, or outside `work import-rows`) is read as written under its folder's name. Two roots are one repository
-    when their real paths are equal or their common git directories are; a recorded root that
+    when their real paths are equal or their common git directories are, each spelled as the
+    disk spells it (a run that recorded its root in another letter case is its own); a recorded root that
     no longer resolves is another unless its real path is `root`'s. Where the name holds items
     or findings and no run is read under it, the store cannot tell which repository wrote
     them: (None, False)."""
@@ -294,7 +295,7 @@ def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
     ).fetchone()[0]
     if not held:
         return None
-    real_root = os.path.realpath(root)
+    real_root = repo_config.disk_case(os.path.realpath(root))
     root_common: Any = False  # not yet read
     seen = set()
     read_under = False
@@ -306,13 +307,13 @@ def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
             continue
         run_name = _run_name(counts)
         named = run_name is not None
+        real_recorded = repo_config.disk_case(os.path.realpath(recorded))
         if not named:
-            run_name = os.path.basename(repo_config.disk_case(os.path.realpath(recorded)))
+            run_name = os.path.basename(real_recorded)
         if run_name != name:
             continue
         read_under = True
         seen.add(recorded)
-        real_recorded = os.path.realpath(recorded)
         if real_recorded == real_root:
             continue
         if root_common is False:
