@@ -438,47 +438,55 @@ class RepairBounds(Fixture):
     def draft_of(self, at, name="0031-n.md"):
         return os.path.join(at, "decisions", "proposed", name)
 
-    def test_r7_the_checkouts_list_in_the_other_case_names_the_questions(self):
-        at = self.ledger("x")
-        self.gate(at, "open-questions.md")
-        self.asks_once(at, os.path.join(at, "OPEN-QUESTIONS.md"))
+    def unlisted(self, at):
+        """After one of R7's cases: the checkout's list as the copy held it, no user's list,
+        no journal and no temp file."""
+        self.unplant(at, *temps_in(at))
+        mine = os.path.join(at, ".claude", "edit-gates")
+        if self._kept is None:
+            self.unplant(at, mine)
+        else:
+            put(mine, self._kept)
+        self.unplant(at, os.path.join(self.home, ".claude", "edit-gates"))
 
-    def test_r7_the_checkouts_list_in_the_other_case_names_a_draft(self):
+    def test_r7_the_checkouts_and_the_users_lists(self):
         at = self.ledger("x")
-        self.gate(at, "Decisions/Proposed/*")
-        self.asks_once(at, self.draft_of(at))
+        mine = os.path.join(at, ".claude", "edit-gates")
+        self._kept = read_bytes(mine) if os.path.exists(mine) else None
+        questions, draft = os.path.join(at, "OPEN-QUESTIONS.md"), self.draft_of(at)
+        nfc = self.draft_of(at, unicodedata.normalize("NFC", "0031-café.md"))
+        for case, folder, lines, data, target in (
+                ("the checkout's list names the questions in the other case", at,
+                 ("open-questions.md",), None, questions),
+                ("the checkout's list names a draft in the other case", at,
+                 ("Decisions/Proposed/*",), None, draft),
+                ("the user's list names the questions by its absolute path", self.home,
+                 (questions,), None, questions),
+                ("a line in NFD names a draft in NFC", at,
+                 (unicodedata.normalize("NFD", "decisions/proposed/0031-café.md"),), None,
+                 nfc),
+                ("a brace line names a draft", at, ("decisions/proposed/{0031-n,x}.md",), None,
+                 draft),
+                ("a list past the cap", at, (),
+                 b"# a line the reader never reads\n" * 2100, draft)):    # 67,200 B
+            with self.subTest(case=case):
+                self.gate(folder, *lines, data=data)
+                try:
+                    self.asks_once(at, target)
+                finally:
+                    self.unlisted(at)
 
-    def test_r7_the_users_list_names_the_questions_by_its_absolute_path(self):
-        at = self.ledger("x")
-        self.gate(self.home, os.path.join(at, "OPEN-QUESTIONS.md"))
-        self.asks_once(at, os.path.join(at, "OPEN-QUESTIONS.md"))
-
-    def test_r7_a_folder_list_two_folders_above_names_a_draft(self):
+    def test_r7_folder_lists_above_the_checkout(self):
         at = self.ledger(os.path.join("p", "q", "x"))
-        self.gate(os.path.join(self.tmp, "p"), "q/x/decisions/proposed/0031-n.md")
-        self.asks_once(at, self.draft_of(at))
-
-    def test_r7_a_line_in_nfd_names_a_draft_in_nfc(self):
-        at = self.ledger("x")
-        self.gate(at, unicodedata.normalize("NFD", "decisions/proposed/0031-café.md"))
-        self.asks_once(at, self.draft_of(at, unicodedata.normalize("NFC", "0031-café.md")))
-
-    def test_r7_a_brace_line_names_a_draft(self):
-        at = self.ledger("x")
-        self.gate(at, "decisions/proposed/{0031-n,x}.md")
-        self.asks_once(at, self.draft_of(at))
-
-    def test_r7_a_list_past_the_cap_names_a_draft(self):
-        at = self.ledger("x")
-        self.gate(at, data=b"# a line the reader never reads\n" * 2100)   # 67,200 B
-        self.asks_once(at, self.draft_of(at))
-
-    def test_r7_an_unreadable_folder_list_names_a_draft(self):
-        at = self.ledger(os.path.join("p", "x"))
-        path = self.gate(os.path.join(self.tmp, "p"), "nothing/here.md")
-        os.chmod(path, 0)
-        self.addCleanup(os.chmod, path, 0o600)
-        self.asks_once(at, self.draft_of(at))
+        with self.subTest(case="a folder list two folders above names a draft"):
+            path = self.gate(os.path.join(self.tmp, "p"), "q/x/decisions/proposed/0031-n.md")
+            self.asks_once(at, self.draft_of(at))
+            self.unplant(at, path, *temps_in(at))
+        with self.subTest(case="a folder list of mode 0"):
+            path = self.gate(os.path.join(self.tmp, "p", "q"), "nothing/here.md")
+            os.chmod(path, 0)
+            self.addCleanup(os.chmod, path, 0o600)
+            self.asks_once(at, self.draft_of(at))
 
     def test_r7_a_worktree_draft_by_its_members_spelling(self):
         at = self.ledger(os.path.join("m", ".claude", "worktrees", "n"))
