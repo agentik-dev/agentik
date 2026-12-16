@@ -171,13 +171,131 @@ def step(record, event, cid, now, kind=None, summary=None, prompt=None, repo=Non
     return out
 
 
+_SEGMENT_MAX = 96
+_REPO_NAME_MAX = 24
+_ELLIPSIS = "..."
+_NO_MOVE = NextMove("none", None, None, None, None, 0)
+_EMPTY_FLAGS = (
+    "swarm_active", "swarm_worker", "tool_confirmation_pending", "swarm_worker_names",
+    "parent_cid", "successor_cid",
+)
+
+
+def _finite_number(value):
+    if type(value) is int:
+        return True
+    return type(value) is float and math.isfinite(value)
+
+
+def _nothing_runs(meter, record):
+    """R6: the meter shows nothing running since the blocked record, or False."""
+    if not isinstance(meter, dict) or meter.get("conversation_id") != record["conversation_id"]:
+        return False
+    if "handover_state" in meter and meter["handover_state"] != "none":
+        return False
+    for name in _EMPTY_FLAGS:
+        if bool(meter.get(name)):
+            return False
+    if "running_subagents" in meter:
+        subs = meter["running_subagents"]
+        if type(subs) is not int or subs != 0:
+            return False
+    if "agent_state" not in meter:
+        return True
+    state = meter["agent_state"]
+    if type(state) is str and state == "idle":
+        return True
+    updated = meter.get("updated_at_epoch")
+    return _finite_number(updated) and updated < record["since"]
+
+
+def _attachable(meter, record):
+    try:
+        return record["state"] == "blocked" and _nothing_runs(meter, record) is True
+    except Exception:
+        return False
+
+
+def _pairs(sessions):
+    out = []
+    for item in sessions:
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            out.append((item[0], item[1]))
+    return out
+
+
+def _repo_name(repo):
+    name = repo.rstrip("/").rsplit("/", 1)[-1] or "/"
+    return name[:_REPO_NAME_MAX]
+
+
+def _segment(head, summary, others):
+    tail = " (+%d)" % others if others > 0 else ""
+    room = _SEGMENT_MAX - len(head) - len(tail)
+    if len(summary) > room:
+        summary = summary[:max(room - len(_ELLIPSIS), 0)] + _ELLIPSIS
+    return head + summary + tail
+
+
+def _next_move(sessions, here):
+    here_ok = _valid_cid(here)
+    here_record = None
+    candidates = {}
+    for meter, doc in _pairs(sessions):
+        record = load_record(doc)
+        if record is None:
+            continue
+        cid = record["conversation_id"]
+        if here_ok and cid == here:
+            if here_record is None and record["state"] == "blocked":
+                here_record = record
+            continue
+        if cid not in candidates and _attachable(meter, record):
+            candidates[cid] = record
+    if here_record is not None:
+        others = len(candidates)
+        segment = _segment("NEXT here: ", here_record["summary"], others)
+        return NextMove("here", here, segment, None, here_record["prompt"], others)
+    if not candidates:
+        return _NO_MOVE
+    record = min(candidates.values(), key=lambda r: (r["since"], r["conversation_id"]))
+    cid = record["conversation_id"]
+    others = len(candidates) - 1
+    head = "NEXT %s %s %s: " % (record["kind"], _repo_name(record["repo"]), cid[:8])
+    segment = _segment(head, record["summary"], others)
+    command = resume_command(record["repo"], cid)
+    return NextMove("attach", cid, segment, command, record["prompt"], others)
+
+
 def next_move(sessions, here=None):
-    raise NotImplementedError
+    """One Studio Next Move from `(meter, record)` pairs; `here` is the conversation shown.
+
+    A blocked record of `here` gives kind `here` (no command), whatever its meter holds.
+    Otherwise the oldest blocked conversation whose meter shows nothing running since (R6),
+    other than `here`, gives kind `attach` with its `agy -r` paste line. Otherwise kind
+    `none`. `others` counts the remaining attachable conversations. It never raises.
+    """
+    try:
+        return _next_move(sessions, here)
+    except Exception:
+        return _NO_MOVE
 
 
 def resume_command(repo, cid):
-    raise NotImplementedError
+    """The paste line `cd <quoted repo> && agy -r <cid>`, with no `-i`: the person sends the prompt."""
+    if not _valid_field("repo", repo):
+        raise BlockerError("repo: missing or refused")
+    if not _valid_cid(cid):
+        raise BlockerError("cid: not a valid conversation id")
+    return "cd %s && agy -r %s" % (shlex.quote(repo), cid)
 
 
 def detail_lines(move):
-    raise NotImplementedError
+    """The lines under the segment: the paste line and the prompt to send, or the prompt alone."""
+    if not isinstance(move, NextMove):
+        return []
+    if move.kind == "attach":
+        return [move.command, "then send: " + move.prompt]
+    if move.kind == "here":
+        return ["send: " + move.prompt]
+    return []
