@@ -1657,6 +1657,22 @@ class RenameLimit(Base):
                 self.assertEqual(v.code, settle.EXIT_REFUSED)
                 self.assertEqual([x.reason for x in v.refusals], ["rename-limit"])
 
+            with self.subTest(case="a deleted file and an added symlink sharing blob bytes are no exact pair"):
+                r = Repo("r2-file-vs-link", {LIST: self.PATTERN, "README.md": "hello\n"})
+                r.change({"foo/f0.py": "target", "foo/f1.py": "one\n", "foo/f2.py": "two\n"})
+                r.side()
+                r.change({"foo/notes.txt": "branch\n"})
+                r.git("checkout", "-q", "main")
+                r.write_files({"bar/g1.py": "one changed\n", "bar/g2.py": "two changed\n"})
+                os.symlink("target", str(r.path / "bar" / "link0"))
+                for old in ("foo/f0.py", "foo/f1.py", "foo/f2.py"):
+                    r.git("rm", "-q", "--", old)
+                r.git("add", "-f", "--", "bar/link0", "bar/g1.py", "bar/g2.py")
+                r.git("commit", "-q", "-m", "replace f0 with a symlink of equal blob oid")
+                v = verdict(r)
+                self.assertEqual(v.code, settle.EXIT_REFUSED)
+                self.assertEqual([x.reason for x in v.refusals], ["rename-limit"])
+
     def test_r2_8193_inexact_renames_on_main_refused_fail_closed(self):
         n = 8193
         r = self.fast_renames("r2-8193", n, branch_file="foo/hooks.json")

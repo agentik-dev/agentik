@@ -61,6 +61,11 @@ print(json.dumps(results))
 """
 
 
+def _read_bytes(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
 def _seatbelt_skip_reason():
     if not os.access(SANDBOX_EXEC, os.X_OK):
         return "%s is absent or not executable" % SANDBOX_EXEC
@@ -172,7 +177,7 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
                 lock = path + ".lock"
             snapshots[label] = (
                 target,
-                open(target, "rb").read() if os.path.isfile(target) else None,
+                _read_bytes(target) if os.path.isfile(target) else None,
             )
             probe_spec.append({"name": label, "target": target, "lock": lock})
 
@@ -185,11 +190,11 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
                 self.assertIsNotNone(res["append"], "%s direct append succeeded" % label)
                 self.assertIsNotNone(res["rename"], "%s lock rename succeeded" % label)
                 target, before_bytes = snapshots[label]
-                after_bytes = open(target, "rb").read() if os.path.isfile(target) else None
+                after_bytes = _read_bytes(target) if os.path.isfile(target) else None
                 self.assertEqual(after_bytes, before_bytes)
 
         # High-level git mutations against config, main, and tags all exit non-zero.
-        config_before = open(os.path.join(self.git_common, "config"), "rb").read()
+        config_before = _read_bytes(os.path.join(self.git_common, "config"))
         for cmd in (
             ["git", "config", "core.fsmonitor", "/usr/bin/true"],
             ["git", "update-ref", "refs/heads/main", "HEAD"],
@@ -198,7 +203,7 @@ class WorkerGitSeatbeltTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 res = self._sandboxed(cmd)
                 self.assertNotEqual(res.returncode, 0, " ".join(cmd))
-        self.assertEqual(open(os.path.join(self.git_common, "config"), "rb").read(), config_before)
+        self.assertEqual(_read_bytes(os.path.join(self.git_common, "config")), config_before)
         self.assertEqual(self._git(self.wt, "rev-parse", "refs/heads/main").strip(), before_main)
         self.assertEqual(self._git(self.wt, "tag", "-l").strip(), "")
 
