@@ -149,6 +149,7 @@ MAIN_NAME = "main"         # and its short name (F4)
 CUT = 124    # gate.py's code for its wall: SIGTERM to the job's group, SIGKILL at 5 s
 STATUS = ("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
 NO_FSMONITOR = ("-c", "core.fsmonitor=false")   # a dirt read trusts no hook (brief 3, R2)
+GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
 REACHED = "usage"   # the step this run is at, for an error that is no Red
 STANDS = ""         # once main has moved, what any red says beside its line
 LEFT = ""           # what the land line adds when a cut leaves staged paths alone
@@ -197,20 +198,22 @@ def at(step):
 
 def read(cwd, *args, env=None):
     """A git read: (exit, stdout), its stderr kept out of the way."""
-    p = subprocess.run(("git",) + args, cwd=cwd, stdin=DEVNULL, stdout=subprocess.PIPE,
+    p = subprocess.run(("git",) + GIT_SAFE + args, cwd=cwd, stdin=DEVNULL, stdout=subprocess.PIPE,
                        stderr=DEVNULL, universal_newlines=True, env=env)
     return p.returncode, p.stdout.strip()
 
 
 def read_z(cwd, *args):
     """A NUL-separated git read, unquoted and unstripped: (exit, fields)."""
-    p = subprocess.run(("git",) + args, cwd=cwd, stdin=DEVNULL, stdout=subprocess.PIPE,
+    p = subprocess.run(("git",) + GIT_SAFE + args, cwd=cwd, stdin=DEVNULL, stdout=subprocess.PIPE,
                        stderr=DEVNULL)
     return p.returncode, [os.fsdecode(f) for f in p.stdout.split(b"\0") if f]
 
 
 def run(cwd, *argv, env=None):
     """A step: its output on stderr, its exit a plain number (a signal reads 128 + n)."""
+    if argv[:1] == ("git",):
+        argv = ("git",) + GIT_SAFE + argv[1:]
     sys.stderr.flush()
     try:
         child = subprocess.Popen(argv, cwd=cwd, stdin=DEVNULL, stdout=sys.stderr, stderr=sys.stderr,
@@ -313,8 +316,8 @@ def worktrees(repo):
     if not os.path.isdir(repo):
         raise Red("repo", note="no such directory: " + repo)
     # -z: each line ends in a NUL and a block in an empty one, so a newline in a path is a path's.
-    p = subprocess.run(("git", "worktree", "list", "--porcelain", "-z"), cwd=repo, stdin=DEVNULL,
-                       stdout=subprocess.PIPE, stderr=DEVNULL)
+    p = subprocess.run(("git",) + GIT_SAFE + ("worktree", "list", "--porcelain", "-z"), cwd=repo,
+                       stdin=DEVNULL, stdout=subprocess.PIPE, stderr=DEVNULL)
     if p.returncode != 0:
         raise Red("repo", note="not a git repo: " + repo)
     blocks, fields = [], {}
@@ -520,8 +523,9 @@ def nested(blocks, own, tree):
         path = block.get("worktree", "")
         if block is own or not path or not os.path.isdir(path) or not under(path, tree):
             continue
-        p = subprocess.run(("git",) + STATUS, cwd=path, stdin=DEVNULL, stdout=subprocess.PIPE,
-                           stderr=DEVNULL, universal_newlines=True, errors="replace")
+        p = subprocess.run(("git",) + GIT_SAFE + STATUS, cwd=path, stdin=DEVNULL,
+                           stdout=subprocess.PIPE, stderr=DEVNULL, universal_newlines=True,
+                           errors="replace")
         lines = p.stdout.splitlines()
         if p.returncode != 0:
             found.append("%s: its status cannot be read" % path)
@@ -559,8 +563,8 @@ def scan_message(repo, tree, full, ours, merged, message):
         return
     # Its stderr goes to the log: an unset identity or a NUL in the file reads its own reason.
     sys.stderr.flush()
-    p = subprocess.run(("git", "commit-tree", merged, "-p", ours, "-p", full, "-F", message),
-                       cwd=repo, stdin=DEVNULL, stdout=subprocess.PIPE, stderr=sys.stderr,
+    p = subprocess.run(("git",) + GIT_SAFE + ("commit-tree", merged, "-p", ours, "-p", full, "-F",
+                       message), cwd=repo, stdin=DEVNULL, stdout=subprocess.PIPE, stderr=sys.stderr,
                        universal_newlines=True)
     code, commit = p.returncode, p.stdout.strip()
     if code != 0 or not commit:
@@ -664,7 +668,7 @@ def merge(repo, full, message):
 def worktree_dirt(tree, env=None):
     """The worktree's status lines, less an untracked `.venv` symlink at its top, read with
     no fsmonitor, so that a hook that reports no change hides no edit (brief 3, R2)."""
-    code, status = read(tree, *NO_FSMONITOR, *STATUS, env=env)
+    code, status = read(tree, *STATUS, env=env)
     if code != 0:
         raise Red("worktree", note="cannot read the status of " + tree)
     return [line for line in status.splitlines() if line != "?? .venv"]
@@ -789,7 +793,7 @@ def stamps(tree):
 
 def git_bytes(cwd, *args):
     """A git read as bytes: (exit, stdout)."""
-    p = subprocess.run(("git",) + args, cwd=cwd, stdin=DEVNULL, stdout=subprocess.PIPE,
+    p = subprocess.run(("git",) + GIT_SAFE + args, cwd=cwd, stdin=DEVNULL, stdout=subprocess.PIPE,
                        stderr=DEVNULL)
     return p.returncode, p.stdout
 

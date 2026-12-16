@@ -442,10 +442,20 @@ def test_r11_gate_a_train_holds_a_light_entry_and_is_check_like():
 
 # Build 2, the fix round after review 1: T1 to T6.
 
-def git_stub(tmp_path, case):
+def git_stub(tmp_path, case, keep_hooks=False):
     d = tmp_path / "bin"
-    d.mkdir()
-    (d / "git").write_text('#!/bin/sh\n%s\nexec %s "$@"\n' % (case, shutil.which("git")))
+    d.mkdir(exist_ok=True)
+    flags = "-c core.fsmonitor=false" + ("" if keep_hooks else " -c core.hooksPath=/dev/null")
+    (d / "git").write_text(
+        '#!/bin/sh\n'
+        'HAD_SAFE=0\n'
+        'if [ "$1" = "-c" ] && [ "$2" = "core.fsmonitor=false" ] && '
+        '[ "$3" = "-c" ] && [ "$4" = "core.hooksPath=/dev/null" ]; then\n'
+        '  HAD_SAFE=1; shift 4\n'
+        'fi\n'
+        '%s\n'
+        'if [ "$HAD_SAFE" = 1 ]; then set -- %s "$@"; fi\n'
+        'exec %s "$@"\n' % (case, flags, shutil.which("git")))
     os.chmod(str(d / "git"), 0o755)
     return {"PATH": "%s:%s" % (d, os.environ["PATH"])}
 
@@ -454,6 +464,7 @@ def post_checkout(t, body):
     h = t.repo / ".git" / "hooks" / "post-checkout"
     h.write_text('#!/bin/sh\ncase "$PWD" in *train-*) %s ;; esac\nexit 0\n' % body)
     os.chmod(str(h), 0o755)
+    return git_stub(t.tmp, ":", keep_hooks=True)
 
 
 def cut_at(t, mark, env=None):
@@ -472,9 +483,9 @@ def cut_at(t, mark, env=None):
 def test_t1_a_failing_post_checkout_hook_leaves_no_scratch(tmp_path):
     t = Train(tmp_path, stamp=False)
     plain_cars(t)
-    post_checkout(t, "exit 1")
+    env = post_checkout(t, "exit 1")
     before = t.snap()
-    rc, out, err = t.train()
+    rc, out, err = t.train(env=env)
     assert (rc, out) == (1, "train crate: red worktree exit 1, none landed\n"), err
     assert t.snap() == before and not t.scratch().exists()
 
@@ -483,9 +494,9 @@ def test_t1_a_cut_in_worktree_add_leaves_no_scratch(tmp_path):
     t = Train(tmp_path, stamp=False)
     plain_cars(t)
     mark = tmp_path / "in-add"
-    post_checkout(t, "touch %s; sleep 30" % mark)
+    env = post_checkout(t, "touch %s; sleep 30" % mark)
     before = t.snap()
-    rc, out, err = cut_at(t, mark)
+    rc, out, err = cut_at(t, mark, env)
     assert (rc, out) == (124, "train crate: red cut exit 124, none landed\n"), err
     assert t.snap() == before and not t.scratch().exists()
 
