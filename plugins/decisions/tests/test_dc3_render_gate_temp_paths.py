@@ -5,7 +5,9 @@ wherever the system's temp folder is.
 
 Rows: `r1` the layers that do not change; `r2` the bug at the writing verbs; `r3` the
 scratch spellings as a table; `r4` the `render --lint` warning on a stray line of the
-owner's list. Every class rests on the hermetic base, with `tempfile.tempdir` pinned to a
+owner's list; `b1` and `b2` the batch read's blocks, a home folder's file spelled another way
+(letter case, the firmlink, NFD) placed by the file system; `m07` to `m17` the scratch
+links that kill its surviving mutants. Every class rests on the hermetic base, with `tempfile.tempdir` pinned to a
 folder that holds none of the targets, so the s4f4 temp exemption covers none of them. A
 checkout is a folder holding a `.git` folder; no test starts a process. The project is the
 made-up spool daemon `spoold`; every path outside the temp folders is made up and never
@@ -51,7 +53,7 @@ class Base(Hermetic):
 
     def setUp(self):
         super().setUp()
-        root = os.path.realpath(tempfile.mkdtemp(prefix="decisions-dc3-"))
+        root = self.root = os.path.realpath(tempfile.mkdtemp(prefix="decisions-dc3-"))
         self.addCleanup(shutil.rmtree, root, True)
         self.scratch = os.path.join(root, "scratch")
         pinned = os.path.join(root, "pinned")
@@ -100,6 +102,15 @@ class Base(Hermetic):
         code, out, err = self.run_cli(*argv)
         self.assertEqual(code, 0, out + err)
         return out
+
+    def lint(self):
+        """(exit, the stderr lines naming an edit-gates list) of `render --lint`."""
+        ledger = os.path.join(self.scratch, "spoold", "DECISIONS.md")
+        if not os.path.exists(ledger):
+            os.makedirs(os.path.dirname(ledger))
+            shutil.copy(SAMPLE, ledger)
+        code, _, err = self.run_cli("render", "--lint", "--ledger", ledger)
+        return code, [l for l in err.splitlines() if "edit-gates" in l]
 
 
 class R1Unchanged(Base):
@@ -238,14 +249,6 @@ class R4Lint(Base):
 
     STRAY = ("/private/tmp/spoold-scratch/s/1/scratchpad/a.md", "/spoold-nowhere/CLAUDE.md")
 
-    def lint(self):
-        ledger = os.path.join(self.scratch, "spoold", "DECISIONS.md")
-        if not os.path.exists(ledger):
-            os.makedirs(os.path.dirname(ledger))
-            shutil.copy(SAMPLE, ledger)
-        code, _, err = self.run_cli("render", "--lint", "--ledger", ledger)
-        return code, [l for l in err.splitlines() if "edit-gates" in l]
-
     def test_r4_two_stray_lines_get_the_new_warning_and_a_checkouts_line_the_old(self):
         before = self.lint()[0]
         repo = os.path.join(self.scratch, "pear")
@@ -355,6 +358,224 @@ class R8HomeRoot(Base):
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)
         self.assertEqual(self.answers(lint), [[], []])
+
+
+FIRMLINK = "/System/Volumes/Data"
+
+
+def names_the_same(one, other):
+    """`one` and `other` both exist and are one file or folder."""
+    try:
+        return os.path.samefile(one, other)
+    except OSError:
+        return False
+
+
+class Spellings(Base):
+    """The home folder by other spellings that name it on this volume: its own name in the
+    other letter case, and its real path through the `/System/Volumes/Data` firmlink; each
+    test skips a spelling the volume does not take. An NFC home beside it, `h\u00f4me`,
+    spelled in NFD."""
+
+    def setUp(self):
+        super().setUp()
+        self.notes = os.path.join(self.home, "notes")
+        os.makedirs(self.notes)
+        self.agents = os.path.join(self.home, "AGENTS.md")
+        self.write(self.agents, "# Agents\n")
+        self.nfc = os.path.join(self.root, "h\u00f4me")
+        self.nfd = os.path.join(self.root, "ho\u0302me")
+        os.makedirs(os.path.join(self.nfc, "notes"))
+
+    def spellings(self, home=None):
+        """{name: spelling} of the home folder, the spellings this volume takes alone."""
+        home = home or self.home
+        found = {"case": os.path.join(os.path.dirname(home),
+                                      os.path.basename(home).swapcase()),
+                 "firmlink": FIRMLINK + os.path.realpath(home)}
+        found = {k: v for k, v in found.items() if v != home and names_the_same(v, home)}
+        if not found:
+            self.skipTest("this volume takes no other spelling of the home folder")
+        return found
+
+    def nfd_home(self):
+        if not names_the_same(self.nfd, self.nfc):
+            self.skipTest("this volume tells NFD from NFC")
+
+    def expand(self, line, home=None):
+        return (home or self.home) + line[1:] if line.startswith("~/") else line
+
+    def clear(self):
+        for gates in self.lists(self.home, self.scratch, self.nfc):
+            os.remove(gates)
+
+
+class B1SpelledHome(Spellings):
+    """Batch read B1 and its note 6: a target below the home folder, or the home folder or
+    the config folder spelled another way, is placed by the file system, never by its
+    spelling; red at the third build's head, where each goes on no list."""
+
+    def test_b1_a_target_below_home_spelled_another_way_lists_in_its_folders_list(self):
+        for name, home in self.spellings().items():
+            for folder in ("notes", os.path.join("new", "deeper")):  # held, then absent
+                with self.subTest(spelling=name, folder=folder):
+                    target = os.path.join(home, folder, "CLAUDE.md")
+                    self.assertEqual(self.gate(target),
+                                     (os.path.join(home, folder, GATES), ""))
+                    canonical = os.path.join(self.home, folder, GATES)
+                    self.assertEqual(self.lines(canonical), ["CLAUDE.md"])
+                    self.assertFalse(os.path.exists(self.owner))
+                    self.clear()
+
+    def test_b1_a_file_directly_in_home_spelled_another_way_is_the_owners(self):
+        for name, home in self.spellings().items():
+            with self.subTest(spelling=name):
+                found = self.gate(os.path.join(home, "AGENTS.md"))
+                self.assertTrue(names_the_same(found[0], self.owner), found)
+                lines = self.lines(self.owner)
+                self.assertEqual(len(lines), 1, lines)
+                self.assertTrue(names_the_same(self.expand(lines[0]), self.agents), lines)
+                self.clear()
+
+    def test_b1_the_owners_folder_spelled_another_way_is_the_owners(self):
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        os.makedirs(os.path.join(self.home, ".claude"))
+        for name, home in self.spellings().items():
+            with self.subTest(spelling=name):
+                found = self.gate(os.path.join(home, ".claude", "CLAUDE.md"))
+                self.assertTrue(names_the_same(found[0], self.owner), found)
+                self.assertEqual(len(self.lines(self.owner)), 1)
+                self.assertEqual(self.lists(), [self.owner])
+                self.clear()
+
+    def test_b1_home_spelled_another_way_still_places_the_usual_spelling(self):
+        for name, home in self.spellings().items():
+            with self.subTest(spelling=name), mock.patch.dict(os.environ, {"HOME": home}):
+                self.assertEqual(self.gate(os.path.join(self.notes, "CLAUDE.md")),
+                                 (os.path.join(self.notes, GATES), ""))
+                self.assertEqual(self.lines(os.path.join(self.notes, GATES)), ["CLAUDE.md"])
+                found = self.gate(self.agents)
+                self.assertTrue(names_the_same(found[0], self.owner), found)
+                self.assertEqual(len(self.lines(self.owner)), 1)
+                self.clear()
+
+    def test_b1_nfd_and_nfc_spellings_of_home_are_one_folder(self):
+        self.nfd_home()
+        for home, spelled in ((self.nfc, self.nfd), (self.nfd, self.nfc)):
+            with self.subTest(home=ascii(home)), mock.patch.dict(os.environ, {"HOME": home}):
+                target = os.path.join(spelled, "notes", "CLAUDE.md")
+                self.assertEqual(self.gate(target),
+                                 (os.path.join(spelled, "notes", GATES), ""))
+                self.assertEqual(self.lines(os.path.join(self.nfc, "notes", GATES)),
+                                 ["CLAUDE.md"])
+                self.clear()
+
+    def test_b1_a_config_folder_outside_home_spelled_another_way_is_the_owners(self):
+        # note 6: the config folder held, then absent below a held folder
+        made = os.path.join(self.scratch, "conf")
+        os.makedirs(made)
+        for config, spelled in ((made, os.path.join(self.scratch, "CONF")),
+                                (os.path.join(self.scratch, "Gone", "conf"),
+                                 os.path.join(self.scratch, "gONE", "conf"))):
+            if not names_the_same(made, os.path.join(self.scratch, "CONF")):
+                self.skipTest("this volume tells letter case apart")
+            with self.subTest(config=config), \
+                    mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": config}):
+                found = self.gate(os.path.join(spelled, "CLAUDE.md"))
+                self.assertEqual(found, (os.path.join(config, "edit-gates"), ""))
+                self.assertEqual(len(self.lines(found[0])), 1)
+                self.assertFalse(os.path.exists(self.owner))
+                os.remove(found[0])
+
+    def test_b1_a_render_into_home_spelled_another_way_lists_and_says_so(self):
+        ledger = os.path.join(self.scratch, "spoold", "DECISIONS.md")
+        os.makedirs(os.path.dirname(ledger))
+        shutil.copy(SAMPLE, ledger)
+        for name, home in self.spellings().items():
+            with self.subTest(spelling=name):
+                target = os.path.join(home, "notes", "CLAUDE.md")
+                self.write(target, "# Notes\n" + MARKED)
+                out = self.ok("render", "--into", target, "--ledger", ledger)
+                self.assertIn(SAID, out)
+                self.assertEqual(self.lines(os.path.join(self.notes, GATES)), ["CLAUDE.md"])
+                self.clear()
+
+
+class B2SpelledLint(Spellings):
+    """Batch read B2: `render --lint` gives no stray-line warning for a live owner's line
+    that names a home folder's or a config folder's file in another spelling, so it never
+    tells the owner to lift a working gate; red at the third build's head."""
+
+    def test_b2_an_owners_line_naming_a_home_file_another_way_is_not_stray(self):
+        lines = []
+        for home in self.spellings().values():
+            lines += [os.path.join(home, "notes", "CLAUDE.md"), os.path.join(home, "AGENTS.md")]
+        self.write(self.owner, render.GATES_HEAD + "\n".join(lines) + "\n")
+        self.assertEqual(self.lint()[1], [])
+
+    def test_b2_an_owners_line_in_nfd_under_an_nfc_home_is_not_stray(self):
+        self.nfd_home()
+        with mock.patch.dict(os.environ, {"HOME": self.nfc}):
+            self.write(os.path.join(self.nfc, GATES), "%s\n%s\n" % (
+                os.path.join(self.nfd, "notes", "CLAUDE.md"),
+                os.path.join(self.nfd, "AGENTS.md")))
+            self.assertEqual(self.lint()[1], [])
+
+    def test_b2_an_owners_line_under_a_config_folder_spelled_another_way_is_not_stray(self):
+        config = os.path.join(self.scratch, "conf")
+        spelled = os.path.join(self.scratch, "CONF")
+        os.makedirs(config)
+        if not names_the_same(config, spelled):
+            self.skipTest("this volume tells letter case apart")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": config}):
+            self.write(os.path.join(config, "edit-gates"),
+                       os.path.join(spelled, "CLAUDE.md") + "\n")
+            self.assertEqual(self.lint()[1], [])
+
+
+class Links(Base):
+    """A file link from the scratch folder into a place a verb lists: each passes at the
+    third build's head and fails under the batch read's surviving mutant it names."""
+
+    def link(self, real, text="# Notes\n"):
+        self.write(real, text)
+        spelled = os.path.join(self.scratch, "link-%s" % os.path.basename(real))
+        os.symlink(real, spelled)
+        return spelled
+
+    def test_m07_a_link_into_a_config_folder_outside_home_is_the_owners(self):
+        config = os.path.join(self.scratch, "conf")
+        spelled = self.link(os.path.join(config, "CLAUDE.md"))
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": config}):
+            found = self.gate(spelled)
+        self.assertEqual(found, (os.path.join(config, "edit-gates"), ""))
+        lines = self.lines(found[0])
+        self.assertEqual([os.path.realpath(l) for l in lines],
+                         [os.path.join(config, "CLAUDE.md")])
+        self.assertFalse(os.path.exists(self.owner))
+
+    def test_m17_a_link_to_a_file_directly_in_home_is_the_owners(self):
+        real = os.path.join(self.home, "AGENTS.md")
+        found = self.gate(self.link(real))
+        self.assertEqual(found, (self.owner, ""))
+        lines = self.lines(self.owner)
+        self.assertEqual(len(lines), 1, lines)
+        line = self.home + lines[0][1:] if lines[0].startswith("~/") else lines[0]
+        self.assertEqual(os.path.realpath(line), os.path.realpath(real))
+
+    def test_m13_an_owners_line_under_a_config_folder_outside_home_is_not_stray(self):
+        config = os.path.join(self.scratch, "conf")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": config}):
+            self.write(os.path.join(config, "edit-gates"),
+                       os.path.join(config, "CLAUDE.md") + "\n")
+            self.assertEqual(self.lint()[1], [])
+
+    def test_m15_m16_an_owners_line_linking_into_a_checkout_is_not_stray(self):
+        repo = os.path.join(self.scratch, "pear")
+        os.makedirs(os.path.join(repo, ".git"))
+        spelled = self.link(os.path.join(repo, "AGENTS.md"))
+        self.write(self.owner, spelled + "\n")
+        self.assertEqual(self.lint()[1], [])
 
 
 if __name__ == "__main__":
