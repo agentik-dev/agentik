@@ -134,9 +134,9 @@ def in_process(repo, checker, run, env):
     command = list(run.argv)
     out, err = io.StringIO(), io.StringIO()
     try:
-        mod = inprocess.load(run.script)
+        # the capture opens before the load, so a checker's print at load is captured too (R7)
         with inprocess.as_child(child_env(env), repo.top, out, err):
-            got = checker.call(mod, run)
+            got = checker.call(inprocess.load(run.script), run)
     except inprocess.NotStarted as exc:
         return [row(repo, run, "unknown", "could not start: %s" % exc, command=command)], True
     except table.Usage as exc:
