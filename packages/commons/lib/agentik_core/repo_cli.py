@@ -158,38 +158,59 @@ def _git_run(repo_dir: str, args: Sequence[str], env: Optional[Dict[str, str]] =
     return rc, os.fsdecode(out), err
 
 
+def _rev_parse_paths(real: str, env: Optional[Dict[str, str]] = None) -> Optional[Tuple[str, str]]:
+    """(the top, the common git directory) as git prints them, or None outside a work tree.
+
+    Each value is one line that ends at a line feed alone, so a carriage return, a form feed or
+    U+2028 in a folder's name stays in the path. Where a path holds a line feed, the two lines
+    cannot be told apart, and git is asked for each value alone."""
+    rc, out, _ = _git_run(real, ["rev-parse", "--show-toplevel", "--git-common-dir"], env=env)
+    if rc != 0:
+        return None
+    parts = out.split("\n")
+    if len(parts) == 3 and parts[2] == "":
+        top, common = parts[0], parts[1]
+    else:
+        rc_top, top, _ = _git_run(real, ["rev-parse", "--show-toplevel"], env=env)
+        rc_common, common, _ = _git_run(real, ["rev-parse", "--git-common-dir"], env=env)
+        if rc_top != 0 or rc_common != 0 or not top.endswith("\n") or not common.endswith("\n"):
+            return None
+        top, common = top[:-1], common[:-1]
+    if not top or not common:
+        return None
+    return top, common
+
+
 def canonical_repo_identity(path: str, env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Resolve canonical repository identity using git common-dir (st_dev, st_ino) + disk_case(realpath)."""
     real = repo_config.disk_case(os.path.realpath(path))
-    rc, out, _ = _git_run(real, ["rev-parse", "--show-toplevel", "--git-common-dir"], env=env)
-    if rc == 0:
-        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-        if len(lines) >= 2:
-            raw_top, raw_common = lines[0], lines[1]
-            top_abs = raw_top if os.path.isabs(raw_top) else os.path.join(real, raw_top)
-            common_abs = raw_common if os.path.isabs(raw_common) else os.path.join(real, raw_common)
-            top_real = repo_config.disk_case(os.path.realpath(top_abs))
-            common_real = repo_config.disk_case(os.path.realpath(common_abs))
-            try:
-                st = os.stat(common_real)
-                dev_ino = (st.st_dev, st.st_ino)
-            except OSError:
-                st = os.stat(top_real)
-                dev_ino = (st.st_dev, st.st_ino)
-            primary_top = top_real
-            if os.path.basename(common_real) == ".git":
-                cand_primary = os.path.dirname(common_real)
-                if os.path.isdir(cand_primary):
-                    primary_top = repo_config.disk_case(os.path.realpath(cand_primary))
-            return {
-                "is_git": True,
-                "dev": dev_ino[0],
-                "ino": dev_ino[1],
-                "common_dir": common_real,
-                "top": top_real,
-                "primary_top": primary_top,
-                "id": common_real,
-            }
+    paths = _rev_parse_paths(real, env=env)
+    if paths is not None:
+        raw_top, raw_common = paths
+        top_abs = raw_top if os.path.isabs(raw_top) else os.path.join(real, raw_top)
+        common_abs = raw_common if os.path.isabs(raw_common) else os.path.join(real, raw_common)
+        top_real = repo_config.disk_case(os.path.realpath(top_abs))
+        common_real = repo_config.disk_case(os.path.realpath(common_abs))
+        try:
+            st = os.stat(common_real)
+            dev_ino = (st.st_dev, st.st_ino)
+        except OSError:
+            st = os.stat(top_real)
+            dev_ino = (st.st_dev, st.st_ino)
+        primary_top = top_real
+        if os.path.basename(common_real) == ".git":
+            cand_primary = os.path.dirname(common_real)
+            if os.path.isdir(cand_primary):
+                primary_top = repo_config.disk_case(os.path.realpath(cand_primary))
+        return {
+            "is_git": True,
+            "dev": dev_ino[0],
+            "ino": dev_ino[1],
+            "common_dir": common_real,
+            "top": top_real,
+            "primary_top": primary_top,
+            "id": common_real,
+        }
     st = os.stat(real)
     return {
         "is_git": False,
@@ -223,7 +244,7 @@ def _git_worktrees(top: str, is_git: bool, env: Optional[Dict[str, str]] = None)
     if rc != 0:
         return [top]
     trees: List[str] = []
-    for ln in out.splitlines():
+    for ln in out.split("\n"):
         if ln.startswith("worktree "):
             wt = ln[len("worktree "):].strip()
             if wt:
