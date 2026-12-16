@@ -228,7 +228,8 @@ def load(text: str) -> dict:
 
 # --- dump ---------------------------------------------------------------------
 
-_PLAIN = re.compile(r"^[A-Za-z_./][A-Za-z0-9_./@+-]*$")
+# `\Z`, not `$`: `$` also matches before a final line feed, which would leave it raw (R11).
+_PLAIN = re.compile(r"^[A-Za-z_./][A-Za-z0-9_./@+-]*\Z")
 _CONTROL = getattr(_repo_config, "_CONTROL", None) or re.compile(
     "[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029]")
 _RESERVED = {"null","~", "true", "false", "yes", "no", "on", "off",
