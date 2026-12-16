@@ -75,7 +75,7 @@ def _emit_error(t: term.Term, code: str, message: str, *, fix: str = "",
         return exit_code
     t.refusal_card(
         label="search",
-        state="refused" if exit_code == 2 else "failed",
+        state="refused" if exit_code == 2 else ("unknown" if exit_code == 3 else "failed"),
         why=message,
         fix=fix,
         next_command=bool(fix),
@@ -453,6 +453,51 @@ def _store_hits(conn: sqlite3.Connection, query: str, limit: int, scope_ident: D
     return hits
 
 
+class _NotAStore(sqlite3.DatabaseError):
+    """The file at `--db` holds no `schema_version` table: no agentik store."""
+
+
+def _is_busy(exc: BaseException) -> bool:
+    """A held write lock, told from other errors by an `OperationalError` naming it."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    msg = str(exc).casefold()
+    return "locked" in msg or "busy" in msg
+
+
+def _require_store(conn: sqlite3.Connection, db_path: str) -> None:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'"
+    ).fetchone()
+    if row is None:
+        raise _NotAStore("no schema_version table: %s is no agentik store" % db_path)
+
+
+def _search_store(db_path: str, reindex: bool, query: str, limit: int,
+                  scope_ident: Dict[str, Any], records_repo: Optional[str],
+                  env: Optional[Dict[str, str]]) -> Tuple[List[Dict[str, Any]], bool]:
+    """(the FTS5 hits, whether rows have no search document). A plain search opens the store
+    read-only and writes nothing; `--reindex` first checks, read-only, that an existing file is
+    a store, so a file that is none is never migrated into one."""
+    if reindex and os.path.exists(db_path):
+        probe_conn = state_db.open(db_path, readonly=True)
+        try:
+            _require_store(probe_conn, db_path)
+        finally:
+            probe_conn.close()
+    conn = state_db.open(db_path, readonly=not reindex)
+    try:
+        _require_store(conn, db_path)
+        unindexed = False
+        if reindex:
+            index_store(conn)
+        else:
+            unindexed = _has_unindexed_rows(conn)
+        return _store_hits(conn, query, limit, scope_ident, records_repo, env), unindexed
+    finally:
+        conn.close()
+
+
 def run_search(argv: Sequence[str], *, out=None, err=None, env=None,
                cwd: Optional[str] = None,
                global_flags: Optional[Dict[str, Any]] = None) -> int:
@@ -504,29 +549,30 @@ def run_search(argv: Sequence[str], *, out=None, err=None, env=None,
     # or written (F-B3). `--reindex` is the one search that writes.
     if ns.reindex or os.path.exists(db_path):
         try:
-            conn = state_db.open(db_path, readonly=not ns.reindex)
+            hits, unindexed = _search_store(db_path, ns.reindex, query, ns.limit, scope_ident,
+                                            ns.records_repo, env_map)
+        except _MalformedQuery as exc:
+            return _emit_error(
+                t, "invalid_fts5_query", "malformed FTS5 query: %s" % exc,
+                fix='agentik search "plain terms"', json_mode=json_mode, exit_code=2,
+            )
         except state_db.StateError as exc:
             return _emit_error(
                 t, "store_unavailable", exc.reason,
                 fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
             )
-        try:
-            if ns.reindex:
-                index_store(conn)
-            else:
-                try:
-                    unindexed = _has_unindexed_rows(conn)
-                except sqlite3.Error:
-                    unindexed = False
-            try:
-                hits = _store_hits(conn, query, ns.limit, scope_ident, ns.records_repo, env_map)
-            except _MalformedQuery as exc:
+        except (sqlite3.Error, OSError) as exc:
+            if _is_busy(exc):
                 return _emit_error(
-                    t, "invalid_fts5_query", "malformed FTS5 query: %s" % exc,
-                    fix='agentik search "plain terms"', json_mode=json_mode, exit_code=2,
+                    t, "store_busy",
+                    "the store %s is busy: another writer held it past the busy timeout (%s)"
+                    % (db_path, exc),
+                    fix="agentik search --reindex", json_mode=json_mode, exit_code=3,
                 )
-        finally:
-            conn.close()
+            return _emit_error(
+                t, "store_unavailable", "the store %s cannot be read: %s" % (db_path, exc),
+                json_mode=json_mode, exit_code=2,
+            )
 
     if ns.markdown and len(hits) < ns.limit and scope_ident["is_git"]:
         md_hits = _scan_ephemeral_markdown(

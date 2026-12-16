@@ -16,6 +16,7 @@ import io
 import os
 import re
 import shlex
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -46,6 +47,9 @@ TARGET_SCHEMA = "agentik.target/1"
 TARGET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
 _SURROGATE_BAD = re.compile(r"[\ud800-\udfff]")
 GIT_TIMEOUT = 10
+# Left out of every git call's environment: each names a repository, a work tree or an index
+# other than the folder `-C` gives (a hook's git exports them).
+GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
 
 # Suite-owned filenames/folders checked in external targets (case-folded comparison).
 # .claude and .augment are ALWAYS refused in external targets; the rest are refused
@@ -118,12 +122,22 @@ def _emit_error(t: term.Term, schema: str, label: str, code: str, message: str,
     return exit_code
 
 
+def _git_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """A copy of the caller's environment without git's location variables, so git answers
+    for the folder it is given (`-C`), not for a repository a hook or a caller exported (F-B4).
+    The caller's mapping is not changed."""
+    base = dict(os.environ if env is None else env)
+    for name in GIT_LOCATION_VARS:
+        base.pop(name, None)
+    return base
+
+
 def _git_run(repo_dir: str, args: Sequence[str], env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
     cmd = ["git", "--no-optional-locks", "-C", repo_dir] + list(args)
     try:
         proc = subprocess.run(
             cmd,
-            env=dict(os.environ if env is None else env),
+            env=_git_env(env),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
@@ -388,7 +402,7 @@ def _active_leases_for_repo(db_path: str, worktrees: Sequence[str], now: float) 
         return [], False
     try:
         conn = state_db.open(db_path, readonly=True)
-    except state_db.StateError:
+    except (state_db.StateError, sqlite3.Error, OSError):
         return [], True
     leases: List[Dict[str, Any]] = []
     seen = set()
@@ -398,6 +412,9 @@ def _active_leases_for_repo(db_path: str, worktrees: Sequence[str], now: float) 
             if h and h["checkout_path"] not in seen:
                 seen.add(h["checkout_path"])
                 leases.append(h)
+    except (state_db.StateError, sqlite3.Error, OSError):
+        # A `--db` that is no store (no lease table, or not a database): the leases are unknown.
+        return [], True
     finally:
         conn.close()
     return leases, False
