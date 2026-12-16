@@ -238,15 +238,24 @@ def _git_cleanliness(top: str, is_git: bool, env: Optional[Dict[str, str]] = Non
 
 
 def _git_worktrees(top: str, is_git: bool, env: Optional[Dict[str, str]] = None) -> List[str]:
+    """The repository's work trees, each path as git wrote it: the list is read at NUL (`-z`)
+    and no path is stripped, so a line feed, a carriage return, a form feed or U+2028 in a
+    folder's name stays in it. A git too old for `-z` (before 2.36) is read by lines, as
+    before."""
     if not is_git:
         return [top]
-    rc, out, _ = _git_run(top, ["worktree", "list", "--porcelain"], env=env)
-    if rc != 0:
-        return [top]
+    rc, raw, _ = _git_run_bytes(top, ["worktree", "list", "--porcelain", "-z"], env=env)
+    if rc == 0:
+        fields = [os.fsdecode(f) for f in raw.split(b"\0")]
+    else:
+        rc, out, _ = _git_run(top, ["worktree", "list", "--porcelain"], env=env)
+        if rc != 0:
+            return [top]
+        fields = [ln.strip() for ln in out.split("\n")]
     trees: List[str] = []
-    for ln in out.split("\n"):
-        if ln.startswith("worktree "):
-            wt = ln[len("worktree "):].strip()
+    for field in fields:
+        if field.startswith("worktree "):
+            wt = field[len("worktree "):]
             if wt:
                 trees.append(repo_config.disk_case(os.path.realpath(wt)))
     return trees or [top]
