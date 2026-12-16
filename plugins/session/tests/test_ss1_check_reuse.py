@@ -849,8 +849,24 @@ class PureBareEnvBarrierTest(unittest.TestCase):
 
     def test_numbers_are_read_as_numbers(self):
         pairs = [COLOR] * 11
-        pairs[2], pairs[10] = DENY, EMPTY
-        self.assertEqual(self._git(_group(*pairs)), _group(DENY, EMPTY))
+        pairs[2], pairs[10] = EMPTY, DENY       # ss1-...-3 R3: an empty pair after DENY goes
+        self.assertEqual(self._git(_group(*pairs)), _group(EMPTY, DENY))
+
+    def test_a_stale_empty_pair_after_its_remotes_refusal_goes(self):
+        """ss1-...-3 R3: an empty pair after the last refused pair of the same remote is
+        dropped; the remote compares as git compares a key, its two ends in any case and its
+        name exactly. An empty pair of a remote with no refused pair, or one between two
+        refused pairs of its remote, is kept."""
+        fork_empty = ("remote.fork.pushurl", "")
+        for pairs, want in (
+                ((EMPTY, DENY, EMPTY), (EMPTY, DENY)),
+                ((EMPTY, DENY, EMPTY, DENY), (EMPTY, DENY, EMPTY, DENY)),
+                ((EMPTY, DENY, fork_empty), (EMPTY, DENY, fork_empty)),
+                ((EMPTY, DENY, ("REMOTE.origin.PushURL", "")), (EMPTY, DENY)),
+                ((EMPTY, DENY, ("remote.Origin.pushurl", "")),
+                 (EMPTY, DENY, ("remote.Origin.pushurl", "")))):
+            self.assertEqual(self._git(_group(*pairs)), _group(*want), pairs)
+            self.assertEqual(self._git(_group(*pairs, count="4x")), _group(*want), pairs)
 
     def test_what_keeps_nothing(self):
         uncounted = {**_group(COLOR), "GIT_CONFIG_KEY_1": DENY[0], "GIT_CONFIG_VALUE_1": DENY[1]}
@@ -1041,6 +1057,36 @@ class BarrierPushUnderAnUnreadableCountTest(unittest.TestCase):
                 ref = self._git(self.bare, "show-ref", "--verify", "-q", "refs/heads/probe",
                                 env={**self.base})
                 self.assertNotEqual(ref.returncode, 0, label)
+
+    def test_a_stale_empty_pair_after_the_barrier_opens_no_push(self):
+        """ss1-...-3 R3 (review 3, section S): the barrier at 0 and 1, a stale empty pair of the
+        same remote at 10000000000, under the counts `4x` and `00000000002`: the check holds
+        the barrier's two pairs, git's list is `''` then the refused URL, and the push is
+        refused with no ref made. Under the count `2` the stale pair is uncounted, as before."""
+        self.maxDiff = None
+        self._git(self.repo, "remote", "add", GH_REMOTE, str(self.bare))
+        got, want = [], []
+        for remote in (GH_REMOTE, "origin"):
+            key = f"remote.{remote}.pushurl"
+            for count in ("4x", "00000000002", "2"):
+                bare = self.top / f"bare-{remote[:4]}-{count}.git"      # one per case
+                self._git(self.top, "init", "-q", "--bare", str(bare))
+                self._git(self.repo, "remote", "set-url", remote, str(bare))
+                caller = {**_group(*_barrier(remote), count=count),
+                          "GIT_CONFIG_KEY_10000000000": key, "GIT_CONFIG_VALUE_10000000000": ""}
+                with mock.patch.dict(os.environ, {**self.base, **caller}, clear=True):
+                    env = land.check_env(str(self.repo), ())
+                urls = self._git(self.repo, "config", "--get-all", key, env=env)
+                push = self._git(self.repo, "push", remote, "HEAD:refs/heads/probe", env=env)
+                ref = self._git(bare, "show-ref", "--verify", "-q", "refs/heads/probe",
+                                env={**self.base})
+                got.append(((remote[:4], count),
+                            {k: v for k, v in env.items() if land.git_config_env(k)},
+                            urls.stdout.splitlines(), push.returncode != 0,
+                            unattended.DENIED_PUSH_URL in push.stderr, ref.returncode == 0))
+                want.append(((remote[:4], count), _group(*_barrier(remote)),
+                             ["", unattended.DENIED_PUSH_URL], True, True, False))
+        self.assertEqual(got, want)
 
 
 if __name__ == "__main__":

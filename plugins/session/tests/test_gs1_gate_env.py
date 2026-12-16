@@ -573,6 +573,10 @@ CARRIED = {
     "token-count": (_group(EMPTY, DENY, count=SECRET_COUNTS[0]), ["origin"]),
     "url-count": (_group(EMPTY, DENY, count=SECRET_COUNTS[2]), ["origin"]),
     "contrast-4x": (_group(EMPTY, DENY, count="4x"), ["origin"]),
+    # ss1-...-3 R3 (review 3, section S): a stale empty pair of the remote after its barrier.
+    "stale-empty-pair-4x": ({**_group(*_barrier(GH_REMOTE), count="4x"),
+                             "GIT_CONFIG_KEY_10000000000": f"remote.{GH_REMOTE}.pushurl",
+                             "GIT_CONFIG_VALUE_10000000000": ""}, [GH_REMOTE]),
 }
 REPRODUCTION_1 = unattended.push_deny(_group(COLOR, count="12345678901"), ["origin"])
 
