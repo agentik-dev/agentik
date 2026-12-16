@@ -758,8 +758,10 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                     json_mode=json_mode, exit_code=2,
                     extra={"records_repo": repo_name, "taken_by": taken_by},
                 )
-            counts = state_db.import_hq(conn, root, now_ts, records_repo=ns.records_repo)
-            _record_run_name(conn, os.path.realpath(root), now_ts, repo_name)
+            # The name the check read is the name the import writes: the folder's as the
+            # disk spells it, so another letter case of the path is the same name.
+            counts = state_db.import_hq(conn, real_root, now_ts, records_repo=repo_name)
+            _record_run_name(conn, os.path.realpath(real_root), now_ts, repo_name)
             search_cli.index_store(conn, records_repo=repo_name)
         finally:
             conn.close()
