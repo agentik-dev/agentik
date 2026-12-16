@@ -11,7 +11,7 @@ date: 2026-12-16
 - 15.1 `agentik decisions accept --preview` with no ledger named MUST take every ledger of the component prefixes the repository registers and of the product repository that encloses it.
 - 15.2 `agentik decisions accept --preview` MUST take explicit ledger files, each with a range of ADR numbers.
 - 15.3 `agentik decisions accept --preview` MUST fold every ledger of the batch in memory and write no file.
-- 15.4 `agentik decisions accept --preview` MUST refuse a batch after which a loaded instruction file passes its scope's ceiling: 4096 bytes for a product ledger, 3072 for a component ledger, 6144 for the user ledger and 1536 for a tree file.
+- 15.4 `agentik decisions accept --preview` MUST refuse a batch after which a loaded instruction file passes its scope's ceiling in `tree.CEILINGS`: 4096 bytes for an hq's file, 3072 for a repo's, 6144 for the global file and 2048 for a tree's file.
 - 15.5 `agentik decisions accept --preview` MUST read a superseding draft's clause mappings from the draft file itself when no manifest is given.
 - 15.6 `agentik decisions accept --preview` MUST refuse a manifest entry for any ADR but a component ADR that the batch affirms or retires and that no draft of the batch changes.
 - 15.7 `agentik decisions accept --preview` MUST print a SHA-256 digest of the batch over every draft file, the head of each ledger's log and the manifest file.
