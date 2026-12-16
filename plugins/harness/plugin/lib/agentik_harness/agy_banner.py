@@ -246,6 +246,12 @@ def _record_key(record):
     return (record["since"], record["kind"], record["summary"], record["prompt"], record["repo"])
 
 
+def _here_key(record):
+    """R16: the newest record of `here` decides; at one `since` the state, then the text."""
+    return (record["since"], record["state"]) + tuple(
+        record.get(name, "") for name in ("kind", "summary", "prompt", "repo", "successor_cid"))
+
+
 def _pairs(sessions):
     out = []
     for item in sessions:
@@ -269,7 +275,7 @@ def _segment(head, summary, others):
 
 def _next_move(sessions, here):
     here_ok = _valid_cid(here)
-    here_record = None
+    here_records = []
     candidates = {}
     excluded = set()
     for meter, doc in _pairs(sessions):
@@ -282,8 +288,7 @@ def _next_move(sessions, here):
             continue
         cid = record["conversation_id"]
         if here_ok and cid == here:
-            if here_record is None and record["state"] == "blocked":
-                here_record = record
+            here_records.append(record)
             continue
         if not _attachable(meter, record):
             # R13: one pair of a conversation that is not attachable excludes it, in any order.
@@ -292,6 +297,10 @@ def _next_move(sessions, here):
             candidates[cid] = record
     for cid in excluded:
         candidates.pop(cid, None)
+    here_record = max(here_records, key=_here_key) if here_records else None
+    if here_record is not None and here_record["state"] != "blocked":
+        # R16: a newer running, stopped or handed record of `here` gives no `here` move.
+        here_record = None
     if here_record is not None:
         others = len(candidates)
         segment = _segment("NEXT here: ", here_record["summary"], others)
@@ -310,7 +319,8 @@ def _next_move(sessions, here):
 def next_move(sessions, here=None):
     """One Studio Next Move from `(meter, record)` pairs; `here` is the conversation shown.
 
-    A blocked record of `here` gives kind `here` (no command), whatever its meter holds.
+    The newest record of `here`, where it is blocked, gives kind `here` (no command),
+    whatever its meter holds.
     Otherwise the oldest blocked conversation whose meter shows nothing running since (R6),
     other than `here`, gives kind `attach` with its `agy -r` paste line; a conversation
     with any pair that is not attachable (a busy meter, a newer record) never attaches,
