@@ -383,14 +383,22 @@ def _read_target_stub(stub_dir: str, name: str) -> Optional[Dict[str, Any]]:
     }
 
 
+# `repo_config.load`'s reason for a float beyond a double's range: the one refusal the stub's
+# second read answers.
+_FLOAT_OVERFLOW = "a float that is not finite: it overflows a double"
+
+
 def _load_stub(text: str, yaml_path: str):
-    """`repo_config.load` of a stub. Where the load is refused at a top-level `name:` line whose
-    plain scalar is a name `target add` admits (an earlier `add` wrote `name: 1.5e999`, a float
-    beyond a double's range), the stub is read again with that scalar quoted, and the name is
-    the scalar's characters as written. Every other refusal stands."""
+    """`repo_config.load` of a stub. Where the load is refused because the plain scalar of a
+    top-level `name:` line is a float beyond a double's range, and that scalar is a name
+    `target add` admits (an earlier `add` wrote `name: 1.5e999`), the stub is read again with
+    that scalar quoted, and the name is the scalar's characters as written. Every other
+    refusal stands, a tab or control character on the `name:` line among them."""
     try:
         return repo_config.load(text, yaml_path)
     except repo_config.RepoConfigError as exc:
+        if exc.reason != _FLOAT_OVERFLOW:
+            raise
         lines = text.split("\n")
         ln = exc.line
         if ln is None or not 1 <= ln <= len(lines):
