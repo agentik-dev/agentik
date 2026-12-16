@@ -23,8 +23,15 @@ from spec import cli  # noqa: E402
 
 SKILL = os.path.join(ROOT, "plugin", "skills", "convert", "SKILL.md")
 PAGE = os.path.join(ROOT, "docs", "spec-convert.md")
-TOOLS = ["Bash(agentik spec *)", "Bash(agentik-spec *)", "Bash(agentik decisions *)", "Read",
-         "Grep", "Glob"]
+# row sp1 R4: the verbs the skill runs, never a writing verb it forbids
+TOOLS = ["Bash(agentik spec statements *)", "Bash(agentik-spec statements *)",
+         "Bash(agentik spec status *)", "Bash(agentik-spec status *)",
+         "Bash(agentik spec intake *)", "Bash(agentik-spec intake *)",
+         "Bash(agentik spec raise *)", "Bash(agentik-spec raise *)",
+         "Bash(agentik spec allocation *)", "Bash(agentik-spec allocation *)",
+         "Bash(agentik spec propose *)", "Bash(agentik-spec propose *)",
+         "Bash(agentik spec accept *)", "Bash(agentik-spec accept *)",
+         "Bash(agentik decisions propose *)", "Read", "Grep", "Glob"]
 NEVER = ("Never edit the live requirements file, `requirements/<key>.md`: the product side alone "
          "writes it.",
          "Never answer a product question yourself: an unclear id is sent back with "

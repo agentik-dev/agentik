@@ -1,7 +1,7 @@
 ---
 name: author
 description: Interview a person on the product side and write the requirements file the lint passes; use to start or change requirements/<key>.md.
-allowed-tools: Bash(agentik spec *), Bash(agentik-spec *), Read, Write, Edit, Grep, Glob, AskUserQuestion, Skill
+allowed-tools: Bash(agentik spec lint *), Bash(agentik-spec lint *), Bash(agentik spec intake *), Bash(agentik-spec intake *), Read, Write, Edit, Grep, Glob, AskUserQuestion, Skill
 ---
 
 # Write a requirements file with a person
