@@ -22,14 +22,20 @@ import unittest
 
 HERE = os.path.dirname(__file__)
 MEASURE_PATH = os.path.join(HERE, "..", "plugin", "scripts", "respeak-measure.py")
-CORPUS_PATH = os.path.join(HERE, "..", "plugin", "corpus", "banned-phrases.yaml")
+# The shipped corpus is its packs, joined in the default order (row rs1-respeak-packs).
+PACK_DIRS = [os.path.join(HERE, "..", "plugin", "corpus", "packs", p) for p in ("core-clarity", "agentik-house")]
+CORPUS_ARGS = ["--packs", ",".join(PACK_DIRS)]
+
+
+def pack_files(name):
+    return [os.path.join(d, name) for d in PACK_DIRS if os.path.isfile(os.path.join(d, name))]
 
 _spec = importlib.util.spec_from_file_location("respeak_measure", MEASURE_PATH)
 assert _spec is not None and _spec.loader is not None
 rm = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(rm)
 
-CORPUS = rm.load_yaml(CORPUS_PATH)
+CORPUS = rm.join_docs([rm.load_yaml(p) for p in pack_files("banned-phrases.yaml")])
 
 
 def write_tmp(text, suffix=".md"):
@@ -128,8 +134,10 @@ class TestLiteralSenseExceptions(unittest.TestCase):
         """A bare exception is a rule nobody can review: each of these
         entries carries a comment naming the page or sense behind it, and
         the YAML loader drops comments, so this checks the raw text."""
-        with open(CORPUS_PATH, encoding="utf-8") as f:
-            raw = f.read()
+        raw = ""
+        for p in pack_files("banned-phrases.yaml"):
+            with open(p, encoding="utf-8") as f:
+                raw += f.read()
         for rule in LITERAL_SENSES:
             with self.subTest(rule=rule):
                 self.assertIn(rule, raw)
@@ -141,10 +149,10 @@ class TestLiteralSenseExceptions(unittest.TestCase):
     def test_error_sense_passes_the_gate_end_to_end(self):
         """The unit checks above read the buckets; this one pins the exit
         code the gate hook acts on, for an error-severity entry."""
-        literal = run_measure(["-", "--corpus", CORPUS_PATH, "--fail-on", "error"],
+        literal = run_measure(["-", *CORPUS_ARGS, "--fail-on", "error"],
                               stdin=LITERAL_SENSES[r'\bsymphony of\b'][0][0])
         self.assertEqual(literal.returncode, 0, literal.stdout + literal.stderr)
-        cliche = run_measure(["-", "--corpus", CORPUS_PATH, "--fail-on", "error"],
+        cliche = run_measure(["-", *CORPUS_ARGS, "--fail-on", "error"],
                              stdin=LITERAL_SENSES[r'\bsymphony of\b'][1])
         self.assertEqual(cliche.returncode, 1, cliche.stdout + cliche.stderr)
 
@@ -163,7 +171,7 @@ class TestFormatTellDensityTier(unittest.TestCase):
         os.unlink(self.doc)
 
     def report(self):
-        r = run_measure([self.doc, "--corpus", CORPUS_PATH, "--json"])
+        r = run_measure([self.doc, *CORPUS_ARGS, "--json"])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return json.loads(r.stdout)[0]
 
@@ -381,9 +389,8 @@ LEDGER_OVERMATCH = {
 }
 
 
-SUGGEST_PATH = os.path.join(HERE, "..", "plugin", "corpus", "suggestions.yaml")
-SUGGEST = rm.load_yaml(SUGGEST_PATH)
-FULL = rm.load_corpus(CORPUS_PATH)
+SUGGEST = rm.join_docs([rm.load_yaml(p) for p in pack_files("suggestions.yaml")])
+FULL = rm.load_packs(PACK_DIRS)
 
 # The phrases made of the hit's own words, which pass (design/41 §2 item 6).
 FIXED_PHRASES = [r'\bheld to (ransom|account)\b', r'\bpa(ys|id) (attention|off|a visit|tribute)\b',
@@ -419,12 +426,12 @@ class TestLedgerIdiomSuggestions(unittest.TestCase):
         return SUGGEST["categories"]["ledger_idiom"]
 
     def test_the_file_validates_and_holds_suggest_entries_alone(self):
-        rm.validate_corpus(SUGGEST, SUGGEST_PATH, suggest_only=True)
+        rm.validate_corpus(SUGGEST, "suggestions.yaml", suggest_only=True)
 
     def test_the_file_is_at_most_5120_bytes(self):
         # 4096 B until design/41 item 8's move and wish-list n15's anchored
         # exceptions; the narrator reads the file whole into each narrative.
-        self.assertLessEqual(os.path.getsize(SUGGEST_PATH), 5120)
+        self.assertLessEqual(sum(os.path.getsize(p) for p in pack_files("suggestions.yaml")), 5120)
 
     def test_the_note_is_at_most_400_bytes(self):
         note = self.category().get("note") or ""
@@ -540,7 +547,7 @@ class TestItem8MovesToSuggest(unittest.TestCase):
     def measure(self, text, *flags):
         doc = write_tmp(text)
         self.addCleanup(os.unlink, doc)
-        return run_measure([doc, "--corpus", CORPUS_PATH, "--json"] + list(flags))
+        return run_measure([doc, *CORPUS_ARGS, "--json"] + list(flags))
 
     def test_suggestions_holds_each_moved_entry_with_a_keep(self):
         cats = SUGGEST["categories"]
@@ -588,7 +595,6 @@ class TestItem8MovesToSuggest(unittest.TestCase):
 # rn4 review 1: the fix a suggest hit prints says what the Subject test says.
 HELD_FIX = '"waits for", "is kept back" or "must meet"; name a holder only where the source names one; never "Y holds X"'
 STAYS_FIX = '"belongs to" or "is decided by"; name a decider only where the source names one'
-REPLACEMENTS_PATH = os.path.join(HERE, "..", "plugin", "corpus", "replacements.yaml")
 
 
 class TestSuggestFixesMatchTheSubjectTest(unittest.TestCase):
@@ -599,7 +605,7 @@ class TestSuggestFixesMatchTheSubjectTest(unittest.TestCase):
         doc = write_tmp("The hotfix is held for the release manager.\n"
                         "The rollback stays with the on-call lead until the incident closes.\n")
         self.addCleanup(os.unlink, doc)
-        r = run_measure([doc, "--corpus", CORPUS_PATH])
+        r = run_measure([doc, *CORPUS_ARGS])
         lines = [l for l in r.stdout.splitlines() if l.startswith("  [ledger_idiom]")]
         self.assertEqual(len(lines), 2, r.stdout)
         self.assertTrue(lines[0].endswith(('release manager." \u2192 ' + HELD_FIX, 'release manager." > ' + HELD_FIX)), lines[0])
@@ -609,7 +615,7 @@ class TestSuggestFixesMatchTheSubjectTest(unittest.TestCase):
 
     def test_no_replacement_rewrites_a_suggest_phrase(self):
         import re
-        froms = [str(p["from"]) for p in rm.load_yaml(REPLACEMENTS_PATH)["replacements"]]
+        froms = [str(p["from"]) for p in rm.join_docs([rm.load_yaml(p) for p in pack_files("replacements.yaml")])["replacements"]]
         for c in SUGGEST["categories"].values():
             for e in c["entries"]:
                 flags = 0 if e.get("case_sensitive") else re.IGNORECASE
@@ -654,16 +660,15 @@ class TestNarratorReadsSuggestions(unittest.TestCase):
         self.assertLessEqual(abs(len(step.encode("utf-8")) - 998), 200)   # 998 B at 0.14.0
 
     def test_the_skill_reads_the_file_where_it_renders_itself(self):
-        self.assertIn("`corpus/suggestions.yaml`", self.read("skills/respeak/SKILL.md"))
+        self.assertIn("`suggestions.yaml`", self.read("skills/respeak/SKILL.md"))
 
     def test_the_description_names_the_corpus_size(self):
         import re
-        m = re.search(r"reads about (\d+) KB of style corpus", self.read("agents/respeak.md"))
+        m = re.search(r"reads ([\d,]+) bytes of style corpus", self.read("agents/respeak.md"))
         self.assertIsNotNone(m)
-        total = sum(os.path.getsize(os.path.join(self.PLUGIN, "corpus", f)) for f in (
-            "banned-phrases.yaml", "suggestions.yaml", "replacements.yaml",
-            os.path.join("style", "tone-mapping.md")))
-        self.assertLessEqual(abs(total - int(m.group(1)) * 1024), 2048, total)
+        total = sum(os.path.getsize(os.path.join(root, f)) for d in PACK_DIRS
+                    for root, _dirs, files in os.walk(d) for f in files)
+        self.assertEqual(total, int(m.group(1).replace(",", "")))
 
 
 if __name__ == "__main__":

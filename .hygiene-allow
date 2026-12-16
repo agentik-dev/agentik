@@ -8,3 +8,7 @@ tests/test_import.py: email
 
 # The copyright line names the owner, as in every component's LICENSE.
 LICENSE: person
+
+# The range scan reads each own commit's author and committer: the forge's no-reply addresses,
+# made to be published, are the identities this repository commits under.
+(commit identity)/*@users.noreply.github.com: identity

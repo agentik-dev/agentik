@@ -325,6 +325,88 @@ class CommitsTest(unittest.TestCase):
         code, d = self.scan()
         self.assertEqual((code, self.outside(d)), (1, {("(commit message)", "person"): 1}))
 
+    # A commit's identities, and the addresses of its trailer lines.
+
+    def commit_as(self, author, committer=None, files=None):
+        """A commit by `author` (name, address), committed by `committer` or the author."""
+        committer = committer or author
+        env = dict(os.environ, **GIT_ENV)
+        env.update({"GIT_AUTHOR_NAME": author[0], "GIT_AUTHOR_EMAIL": author[1],
+                    "GIT_COMMITTER_NAME": committer[0], "GIT_COMMITTER_EMAIL": committer[1]})
+        for rel, text in (files or {}).items():
+            Path(self.repo, rel).write_text(text)
+            subprocess.run(["git", "-C", self.repo, "add", "--", rel], check=True, env=env)
+        subprocess.run(["git", "-C", self.repo, "commit", "-q", "--allow-empty", "-m", "work"],
+                       check=True, env=env)
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def test_c25_an_identity_no_allow_row_names_is_a_row(self):
+        made_up = ("Jqz Example", "jqz" + "@made-up-family.net")
+        host = ("jqz", "jqz" + "@fileserver01")
+        sha = self.commit_as(made_up, host)
+        self.commit_as(("t", MAIL))  # a reserved host's identity, as every test's: no row
+        code, d = self.scan()
+        self.assertEqual((code, self.outside(d)), (1, {("(commit identity)", "identity"): 2}))
+        self.assertEqual(d["commits"]["hit"], [sha[:12]])
+        out = run(self.repo, "--commits", "main..work")[1]
+        for value in made_up + host:
+            self.assertNotIn(value.lower(), out.lower())
+
+    def test_c25_an_allow_row_names_an_identity_by_its_address(self):
+        noreply = ("Jqz", "12345+jqz" + "@users.noreply.github.com")
+        self.commit_as(noreply, files={
+            ".hygiene-allow": "(commit identity)/*" + "@users.noreply.github.com: identity\n"})
+        self.commit_as(noreply)
+        code, d = self.scan()
+        self.assertEqual((code, d["files"]), (0, []))
+        # the row is a known group's even where the private list makes the read strict
+        self.assertEqual(run(self.repo, "--require-private", "--commits", "main..work")[0], 0)
+        other = self.commit_as(("Jqz", "jqz" + "@made-up-family.net"))
+        code, d = self.scan()
+        self.assertEqual((code, d["commits"]["hit"]), (1, [other[:12]]))
+
+    def test_c26_a_private_row_reads_a_reserved_identitys_name(self):
+        sha = self.commit_as(("Glimmer" + "wick", MAIL))
+        code, d = self.scan()
+        self.assertEqual((code, self.outside(d)), (1, {("(commit identity)", "person"): 1}))
+        self.assertEqual(d["commits"]["hit"], [sha[:12]])
+
+    def test_c27_a_trailers_address_counts_unless_it_is_a_no_reply_one(self):
+        hit = self.commit({}, "s\n\nCo-Authored-By: Jqz <jqz.a" + "@made-up-family.com>")
+        bare = self.commit({}, "s\n\nSigned-off-by: Jqz <jqz" + "@fileserver01>")
+        self.commit({}, "s\n\nCo-Authored-By: Vendor <noreply" + "@vendor.example.com>\n"
+                    "Signed-off-by: Jqz <12345+jqz" + "@users.noreply.github.com>\n"
+                    "Co-Authored-By: Bot <no-reply" + "@forge.example.org>")
+        code, d = self.scan()
+        self.assertEqual((code, self.outside(d)), (1, {("(commit message)", "email"): 2}))
+        self.assertEqual(set(d["commits"]["hit"]), {hit[:12], bare[:12]})
+
+    def test_c25_an_identity_on_localhost_or_with_no_at_is_a_row(self):
+        """Review B4: only an empty address or a test's reserved host (`example`, `.invalid`,
+        `.test`) is no row; an address on `localhost` or with no `@` names someone."""
+        local = self.commit_as(("Jqz Example", "jqz" + "@localhost"))
+        bare = self.commit_as(("Jqz Example", "jqz"))
+        self.commit_as(("t", MAIL))
+        code, d = self.scan()
+        self.assertEqual((code, self.outside(d)), (1, {("(commit identity)", "identity"): 2}))
+        self.assertEqual(set(d["commits"]["hit"]), {local[:12], bare[:12]})
+        out = run(self.repo, "--commits", "main..work")[1]
+        self.assertNotIn("jqz", out.lower())
+        self.commit_as(("t", MAIL), files={".hygiene-allow": "(commit identity)/jqz" + "@localhost: "
+                                           "identity\n(commit identity)/jqz: identity\n"})
+        code, d = self.scan()
+        self.assertEqual((code, d["files"]), (0, []))
+
+    def test_c27_a_private_address_with_a_no_reply_part_counts(self):
+        """Review B5: the no-reply exemption reads the whole address, so plus-addressing, a
+        dotted local part or a look-alike host is a deliverable private address."""
+        shas = [self.commit({}, "s\n\nCo-Authored-By: Jqz <jqz+noreply" + "@made-up-family.net>"),
+                self.commit({}, "s\n\nSigned-off-by: Jqz <jqz.noreply" + "@made-up-family.net>"),
+                self.commit({}, "s\n\nSigned-off-by: Jqz <jqz" + "@users.noreply.made-up.net>")]
+        code, d = self.scan()
+        self.assertEqual((code, self.outside(d)), (1, {("(commit message)", "email"): 3}))
+        self.assertEqual(set(d["commits"]["hit"]), {s[:12] for s in shas})
+
 
 if __name__ == "__main__":
     unittest.main()

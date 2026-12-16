@@ -27,7 +27,11 @@ esac
 
 // TestAR80_1_OSBand (AR80 rulings 1, 7): OSBand runs the file with the
 // session on its argv and the request on stdin and reads its one object;
-// exit 3, a 200 ms Timeout, `not json` and two objects err. Reset reads
+// exit 3, a 200 ms Timeout, `not json` and two objects err. A case that
+// expects the file's answer runs under a Timeout of 10 s, since a forked
+// shell under -race on a loaded machine may take more than 200 ms (check
+// 8051); only the slow case keeps 200 ms, against a file that sleeps 5 s,
+// and only it is held to 3 s, the proof the limit cut it. Reset reads
 // band.json's resetsAt under the state home, the old folder when the new
 // is absent, and errs on none, no resetsAt or a time not RFC 3339. The
 // `band` key is pace by default, off, or an error naming its line;
@@ -39,7 +43,8 @@ func TestAR80_1_OSBand(t *testing.T) {
 		t.Fatal(err)
 	}
 	mode := func(m string) { os.WriteFile(filepath.Join(dir, "mode"), []byte(m), 0o600) }
-	b := OSBand{File: file, Timeout: 200 * time.Millisecond}
+	b := OSBand{File: file, Timeout: 10 * time.Second}
+	short := OSBand{File: file, Timeout: 200 * time.Millisecond}
 	req := BandRequest{Model: "claude-opus-5-5", SubagentType: "relay-row", Background: true, ToolUseID: "2026-10-14-2/r1/1"}
 
 	mode("ok")
@@ -61,10 +66,15 @@ func TestAR80_1_OSBand(t *testing.T) {
 	}
 	for _, c := range []struct{ mode, want string }{{"exit3", "exit 3"}, {"slow", "deadline"}, {"notjson", "not one JSON object"}, {"two", "more than one"}} {
 		mode(c.mode)
+		ask := b
+		if c.mode == "slow" {
+			ask = short
+		}
 		began := time.Now()
-		_, err := b.Ask(context.Background(), "sess-1", req)
-		if err == nil || !strings.Contains(err.Error(), c.want) || time.Since(began) > 3*time.Second {
-			t.Fatalf("%s: %v after %s, want an error naming %q within 3 s", c.mode, err, time.Since(began), c.want)
+		_, err := ask.Ask(context.Background(), "sess-1", req)
+		took := time.Since(began)
+		if err == nil || !strings.Contains(err.Error(), c.want) || (c.mode == "slow" && took > 3*time.Second) {
+			t.Fatalf("%s: %v after %s, want an error naming %q (the slow case within 3 s)", c.mode, err, took, c.want)
 		}
 	}
 
