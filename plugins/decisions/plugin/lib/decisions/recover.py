@@ -1,0 +1,577 @@
+"""Row qa3-decisions-recovery: the redo journal of a format-2 write, and `render --repair`.
+
+R1: a format-2 write passes `commit_texts` the journal path of its records folder,
+`<records>/.new.journal`, beside that folder's `.new.lock`. Every temp file is written and
+fsynced first; then the journal, one JSON object naming each target with its temp file and
+the sha256 of the bytes written, and each draft the write removes with the sha256 of its
+bytes, is written to its own temp file, fsynced, renamed into place and its folder fsynced;
+then the targets are replaced, the drafts removed (R2), and the journal removed. A stop
+between two replacements leaves the journal, which names what is left to do.
+
+R3: the hold of a format-2 write refuses, writing nothing, while the journal is there.
+R4: `render --repair` reads it under R5's bounds, checks every entry before it acts on any,
+completes the write, removes stray temp files 60 s old or older from the folders a write of
+the ledger writes in, and removes the log lines a `merge=union` merge wrote twice (R6).
+"""
+
+import contextlib
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+import time
+import unicodedata
+
+from .common import TEMP_PREFIX, Refusal, file_mode, held
+
+__all__ = ["NAME", "SCHEMA", "Fault", "path_of", "digest", "stage", "load", "check",
+           "refuse_stopped", "hold", "problem", "complete", "strays", "sweep", "deduplicated"]
+
+NAME = ".new.journal"
+SCHEMA = "agentik.decisions.journal/1"
+# R5: the journal's bounds
+MAX_BYTES = 1048576
+MAX_ENTRIES = 4096
+KEYS = ("schema", "pid", "files", "removes")
+FILE_KEYS = ("target", "temp", "sha256")
+REMOVE_KEYS = ("path", "sha256")
+HEX = re.compile(r"[0-9a-f]{64}\Z")
+BREAKS = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]")
+# R4 step 2: the age at which a temp file the journal does not name is a stray
+STRAY_AGE = 60
+REPAIR = "agentik decisions render --repair"
+# macOS APFS firmlink root and Darwin `_PC_CASE_SENSITIVE` (11 in <sys/unistd.h>)
+FIRMLINK = "/System/Volumes/Data"
+DARWIN_CASE_SENSITIVE = 11
+
+
+class Fault(ValueError):
+    """R5: the first fault of a journal, one phrase."""
+
+
+def _now():
+    return time.time()
+
+
+def path_of(home):
+    """The journal of the records folder `home`, beside its `.new.lock`."""
+    return os.path.join(home, NAME)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _fsync_folder(folder):
+    """The folder's entries made durable; a system that cannot fsync a folder is passed."""
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def stage(journal, files, removes):
+    """R1 step 2 (first half): write the journal to its own temp file beside `journal`,
+    fsync it and set its mode; return its temp path. Removes the temp file on any error
+    before returning."""
+    text = json.dumps({"schema": SCHEMA, "pid": os.getpid(),
+                       "files": [{"target": t, "temp": p, "sha256": s} for t, p, s in files],
+                       "removes": [{"path": p, "sha256": s} for p, s in removes]},
+                      ensure_ascii=True) + "\n"
+    folder = os.path.dirname(journal)
+    fd, temp = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(text.encode("ascii"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp, file_mode(journal))
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+    return temp
+
+
+def _unique(pairs):
+    found = {}
+    for key, value in pairs:
+        if key in found:
+            raise Fault("holds the key %r twice" % key)
+        found[key] = value
+    return found
+
+
+def _constant(name):
+    raise Fault("holds NaN or Infinity")
+
+
+def _keys(found, keys, where):
+    if not isinstance(found, dict):
+        raise Fault("%s is not an object" % where)
+    extra = [key for key in found if key not in keys]
+    if extra:
+        raise Fault("%s holds an unknown key %r" % (where, extra[0]))
+    missing = [key for key in keys if key not in found]
+    if missing:
+        raise Fault("%s has no key %r" % (where, missing[0]))
+
+
+def _path(value, where):
+    if not isinstance(value, str):
+        raise Fault("%s is not a string" % where)
+    if BREAKS.search(value):
+        raise Fault("%s holds a control character" % where)
+    if not os.path.isabs(value):
+        raise Fault("%s is relative" % where)
+    if value != os.path.normpath(value) or value.startswith("//"):
+        raise Fault("%s is not in normal form" % where)
+    return value
+
+
+def _sha(value, where):
+    if not isinstance(value, str) or not HEX.match(value):
+        raise Fault("%s is not 64 lowercase hex characters" % where)
+    return value
+
+
+def check(data):
+    """R5: (files [(target, temp, sha256)], removes [(path, sha256)]) of the journal's bytes
+    `data`, or the first Fault."""
+    if len(data) > MAX_BYTES:
+        raise Fault("is over 1,048,576 B")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Fault("is not UTF-8")
+    try:
+        found = json.loads(text, object_pairs_hook=_unique, parse_constant=_constant)
+    except Fault:
+        raise
+    except (ValueError, RecursionError):
+        raise Fault("is not one JSON object")
+    if not isinstance(found, dict):
+        raise Fault("is not one JSON object")
+    _keys(found, KEYS, "the journal")
+    if found["schema"] != SCHEMA:
+        raise Fault("schema is not %s" % SCHEMA)
+    if type(found["pid"]) is not int:
+        raise Fault("pid is not an integer")
+    for part in ("files", "removes"):
+        if not isinstance(found[part], list):
+            raise Fault("%s is not a list" % part)
+        if len(found[part]) > MAX_ENTRIES:
+            raise Fault("%s holds more than 4,096 entries" % part)
+    files, removes, targets, temps, gone = [], [], set(), set(), set()
+    for index, entry in enumerate(found["files"]):
+        where = "files[%d]" % index
+        _keys(entry, FILE_KEYS, where)
+        target = _path(entry["target"], where + ".target")
+        temp = _path(entry["temp"], where + ".temp")
+        if os.path.dirname(temp) != os.path.dirname(target):
+            raise Fault("%s.temp is not in its target's folder" % where)
+        if not os.path.basename(temp).startswith(TEMP_PREFIX):
+            raise Fault("%s.temp is not named %s*" % (where, TEMP_PREFIX))
+        files.append((target, temp, _sha(entry["sha256"], where + ".sha256")))
+        if target in targets:
+            raise Fault("names the target %s twice" % target)
+        if temp in temps:
+            raise Fault("names the temp file %s twice" % temp)
+        targets.add(target)
+        temps.add(temp)
+    for index, entry in enumerate(found["removes"]):
+        where = "removes[%d]" % index
+        _keys(entry, REMOVE_KEYS, where)
+        path = _path(entry["path"], where + ".path")
+        removes.append((path, _sha(entry["sha256"], where + ".sha256")))
+        if path in targets:
+            raise Fault("names %s as a target and a removal" % path)
+        if path in gone:
+            raise Fault("names the removal %s twice" % path)
+        gone.add(path)
+    return files, removes
+
+
+def load(journal):
+    """R5: `check` of the journal at `journal`, read with no link followed: a link, a folder
+    or any other file that is not regular is a Fault."""
+    try:
+        found = os.lstat(journal)
+    except OSError as exc:
+        raise Fault("cannot be read (%s)" % (exc.strerror or exc))
+    if not stat.S_ISREG(found.st_mode):
+        raise Fault("is not a regular file")
+    if found.st_size > MAX_BYTES:
+        raise Fault("is over 1,048,576 B")
+    try:
+        fd = os.open(journal, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as handle:
+            data = handle.read(MAX_BYTES + 1)
+    except OSError as exc:
+        raise Fault("cannot be read (%s)" % (exc.strerror or exc))
+    return check(data)
+
+
+def _shown(path):
+    from .ledger import display
+    return display(path)
+
+
+def refuse_stopped(home, verb):
+    """R3: a Refusal naming the journal and the repair when `home` holds one."""
+    journal = path_of(home)
+    if os.path.lexists(journal):
+        raise Refusal("%s: %s holds a stopped write; `%s` completes it; nothing written"
+                      % (verb, _shown(journal), REPAIR))
+
+
+@contextlib.contextmanager
+def hold(home, lock, wait, err, verb):
+    """R3: `common.held` on the records folder's lock, refused while its journal is there."""
+    with held(os.path.join(home, lock), wait, err):
+        refuse_stopped(home, verb)
+        yield
+
+
+def problem(home, cwd=None):
+    """R3: the one problem `problems_of` lists for a journal in `home`, or None."""
+    from .ledger import display
+    journal = path_of(home)
+    if not os.path.lexists(journal):
+        return None
+    try:
+        files, _removes = load(journal)
+    except Fault as exc:
+        return "%s: a stopped write whose journal %s; %s names it" % (
+            display(journal, cwd), exc, REPAIR)
+    return "%s: a stopped write of %d file%s; %s completes it" % (
+        display(journal, cwd), len(files), "" if len(files) == 1 else "s", REPAIR)
+
+
+def _bytes_of(path):
+    """The sha256 of the regular file at `path`, read with no link followed; None when absent."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        raise Fault("%s is a symbolic link" % path)
+    if not stat.S_ISREG(info.st_mode):
+        raise Fault("%s is not a regular file" % path)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as handle:
+        return digest(handle.read())
+
+
+def _strip_firmlink(path):
+    """Strip macOS's `/System/Volumes/Data` firmlink prefix when present."""
+    if path == FIRMLINK:
+        return "/"
+    if path.startswith(FIRMLINK + "/"):
+        return path[len(FIRMLINK):]
+    return path
+
+
+def _check_no_symlink_parent(path):
+    """B3: refuse any symbolic link in any parent directory of `path`."""
+    parent = os.path.dirname(path)
+    if _strip_firmlink(os.path.realpath(parent)) != _strip_firmlink(parent):
+        raise Fault("%s has a symbolic link in its parent path" % path)
+    cur = parent
+    while True:
+        try:
+            info = os.lstat(cur)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(info.st_mode):
+                raise Fault("%s has a symbolic link in its parent path" % path)
+        up = os.path.dirname(cur)
+        if up == cur:
+            break
+        cur = up
+
+
+def _case_insensitive(folder, cache):
+    """True when the volume holding existing directory `folder` is case-insensitive."""
+    try:
+        st = os.lstat(folder)
+    except OSError:
+        return False
+    key = (st.st_dev, st.st_ino)
+    if key in cache:
+        return cache[key]
+    result = None
+    if sys.platform == "darwin":
+        try:
+            val = os.pathconf(folder, DARWIN_CASE_SENSITIVE)
+            if val in (0, 1):
+                result = (val == 0)
+        except (OSError, ValueError):
+            pass
+    if result is None:
+        dev = st.st_dev
+        cur = folder
+        while result is None:
+            try:
+                names = os.listdir(cur)
+            except OSError:
+                names = ()
+            for name in names:
+                if not name.isascii():
+                    continue
+                swapped = name.swapcase()
+                if swapped == name:
+                    continue
+                try:
+                    s1 = os.lstat(os.path.join(cur, name))
+                except OSError:
+                    continue
+                if s1.st_dev != dev:
+                    continue
+                try:
+                    s2 = os.lstat(os.path.join(cur, swapped))
+                except FileNotFoundError:
+                    result = False
+                    break
+                except OSError:
+                    continue
+                result = (s1.st_dev, s1.st_ino) == (s2.st_dev, s2.st_ino)
+                break
+            if result is not None:
+                break
+            up = os.path.dirname(cur)
+            if up == cur:
+                break
+            try:
+                if os.lstat(up).st_dev != dev:
+                    break
+            except OSError:
+                break
+            cur = up
+    result = bool(result)
+    cache[key] = result
+    return result
+
+
+def _path_identity(path, cache):
+    """B2: canonical filesystem identity of `path`: `(st_dev, st_ino)` of the deepest
+    existing ancestor plus normalized relative tail (NFC, and casefolded on case-insensitive
+    volumes), with macOS `/System/Volumes/Data` firmlink stripping."""
+    cur = path
+    tail = []
+    while True:
+        try:
+            st = os.lstat(cur)
+            break
+        except FileNotFoundError:
+            up = os.path.dirname(cur)
+            if up == cur:
+                return (None, None, tuple(reversed(tail)))
+            tail.append(os.path.basename(cur))
+            cur = up
+    if sys.platform == "darwin" and cur == FIRMLINK and tail:
+        stripped = _strip_firmlink(path)
+        if stripped != path:
+            return _path_identity(stripped, cache)
+    if not tail:
+        return (st.st_dev, st.st_ino, ())
+    tail.reverse()
+    ci = _case_insensitive(cur, cache) if stat.S_ISDIR(st.st_mode) else False
+    if ci:
+        norm_tail = tuple(
+            unicodedata.normalize("NFC", unicodedata.normalize("NFC", seg).casefold())
+            for seg in tail)
+    elif sys.platform == "darwin":
+        norm_tail = tuple(unicodedata.normalize("NFC", seg) for seg in tail)
+    else:
+        norm_tail = tuple(tail)
+    return (st.st_dev, st.st_ino, norm_tail)
+
+
+def complete(home, out, verb="render --repair"):
+    """R4 step 1: the journal of `home` read under R5's bounds and every entry checked before
+    any is acted on; then each target replaced from its temp file, each draft removed, the
+    journal removed, one line printed for each file completed. A Refusal, with nothing
+    written, on the first fault. The set of temp paths the journal named; None when there
+    was no journal."""
+    journal = path_of(home)
+    if not os.path.lexists(journal):
+        return None
+    shown = _shown(journal)
+
+    def refused(fault):
+        return Refusal("%s: %s: %s; nothing written" % (verb, shown, fault))
+    try:
+        files, removes = load(journal)
+    except Fault as exc:
+        raise refused(exc)
+    replace, remove = [], []
+    ci_cache = {}
+    seen_targets, seen_temps, seen_removes = set(), set(), set()
+    try:
+        for target, temp, want in files:
+            for path in (temp, target):
+                _check_no_symlink_parent(path)
+                if os.path.islink(path):
+                    raise refused("%s is a symbolic link" % path)
+            target_id = _path_identity(target, ci_cache)
+            temp_id = _path_identity(temp, ci_cache)
+            if target_id in seen_targets:
+                raise refused("names the target %s twice" % target)
+            if temp_id in seen_temps:
+                raise refused("names the temp file %s twice" % temp)
+            if target_id == temp_id or target_id in seen_temps:
+                raise refused("names %s as a target and a temp file" % target)
+            if temp_id in seen_targets:
+                raise refused("names %s as a target and a temp file" % temp)
+            seen_targets.add(target_id)
+            seen_temps.add(temp_id)
+            if os.path.lexists(target) and not stat.S_ISREG(os.lstat(target).st_mode):
+                raise refused("%s is not a regular file" % target)
+            if os.path.lexists(temp):
+                if _bytes_of(temp) != want:
+                    raise refused("the temp file %s holds other bytes than the journal "
+                                  "names" % temp)
+                replace.append((target, temp))
+            elif _bytes_of(target) != want:
+                raise refused("%s has changed since the stopped write, and its temp file "
+                              "is gone" % target)
+        for path, want in removes:
+            _check_no_symlink_parent(path)
+            if os.path.islink(path):
+                raise refused("%s is a symbolic link" % path)
+            path_id = _path_identity(path, ci_cache)
+            if path_id in seen_targets:
+                raise refused("names %s as a target and a removal" % path)
+            if path_id in seen_temps:
+                raise refused("names %s as a temp file and a removal" % path)
+            if path_id in seen_removes:
+                raise refused("names the removal %s twice" % path)
+            seen_removes.add(path_id)
+            found = _bytes_of(path)
+            if found is None:
+                continue
+            if found != want:
+                raise refused("%s has changed since the stopped write" % path)
+            remove.append(path)
+    except Fault as exc:
+        raise refused(exc)
+    except OSError as exc:
+        raise refused("a file it names cannot be read (%s)" % (exc.strerror or exc))
+    for target, temp in replace:
+        try:
+            os.replace(temp, target)
+        except OSError as exc:
+            raise Refusal("%s: %s: unwritable: %s" % (verb, _shown(target), exc))
+        out.write("%s: completed %s\n" % (verb, _shown(target)))
+    for path in remove:
+        try:
+            os.remove(path)
+        except OSError as exc:
+            raise Refusal("%s: %s: cannot be removed: %s" % (verb, _shown(path), exc))
+        out.write("%s: completed the removal of %s\n" % (verb, _shown(path)))
+    if not replace and not remove:
+        out.write("%s: removed %s\n" % (verb, shown))
+    os.remove(journal)
+    return {temp for _target, temp, _want in files}
+
+
+def strays(folders, named=()):
+    """R4 step 2: [(path, age in seconds)] of each regular file named with TEMP_PREFIX in
+    `folders`, not a link, not in `named`, by folder and name."""
+    found, seen, now = [], set(), _now()
+    for folder in folders:
+        real = os.path.realpath(folder)
+        if real in seen or not os.path.isdir(real):
+            continue
+        seen.add(real)
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(folder, name)
+            if not name.startswith(TEMP_PREFIX) or path in named \
+                    or os.path.join(real, name) in named:
+                continue
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                found.append((path, now - info.st_mtime))
+    return found
+
+
+def sweep(folders, named, out, verb="render --repair"):
+    """R4 step 2: each stray 60 s old or older removed with one line; each younger one kept
+    and named. The count removed."""
+    removed = 0
+    for path, age in strays(folders, named):
+        if age >= STRAY_AGE:
+            try:
+                os.remove(path)
+            except OSError as exc:
+                out.write("%s: %s cannot be removed (%s)\n" % (verb, _shown(path),
+                                                                exc.strerror or exc))
+                continue
+            out.write("%s: removed %s, a stray temp file %d s old\n" % (verb, _shown(path),
+                                                                         age))
+            removed += 1
+        else:
+            out.write("%s: kept %s, a temp file %d s old, under %d s\n"
+                      % (verb, _shown(path), max(age, 0), STRAY_AGE))
+    return removed
+
+
+def _is_blank(part):
+    """Match `adrlog.read`'s blank-line check: valid UTF-8 whose `str.strip()` is empty."""
+    try:
+        return not part.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return False
+
+
+def deduplicated(data):
+    """R6: (the log's bytes without each line whose bytes equal an earlier line's and whose
+    event carries `adr`, and without each blank line; [(line, first line or None)] of the
+    lines left out, 1-based, None for a blank one). Every other line is kept byte for byte."""
+    parts = data.split(b"\n")
+    ended = parts[-1] == b""
+    if ended:
+        parts.pop()
+    kept, gone, first = [], [], {}
+    for number, part in enumerate(parts, 1):
+        if _is_blank(part):
+            gone.append((number, None))
+            continue
+        if part in first and _carries_adr(part):
+            gone.append((number, first[part]))
+            continue
+        first.setdefault(part, number)
+        kept.append(part)
+    if not gone:
+        return data, []
+    text = b"\n".join(kept) + (b"\n" if kept and (ended or gone[-1][0] == len(parts))
+                               else b"")
+    return text, gone
+
+
+def _carries_adr(part):
+    try:
+        event = json.loads(part.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return isinstance(event, dict) and "adr" in event

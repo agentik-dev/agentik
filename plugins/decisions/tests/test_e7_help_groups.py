@@ -19,9 +19,9 @@ ADR_SUMMARY = "propose, accept and reject a format-2 ledger's ADRs and preferenc
 
 # The group pages as e8 R1 (n287) gives each verb one summary: sha256 of `help <group>`'s
 # stdout (e979ac9's were f41be194, 32e9e6f7 and 85d38352); c1 R1: the ledger page's `log`
-# form names no --milestone
+# form names no --milestone; qa3 R3: `lint` gains `--recover`
 PIN_PAGES = {
-    "ledger": "8a24135cadc8b1ba2c7e305e8576d82df0fa946f3919d613134e0b378d7b76a9",
+    "ledger": "f32f7ffba651a6ff4b26768e2ff5a4138ce9e000b66d5640cc6b2183f69b024b",
     "records": "81fee8409ce86f743042551b80099937fa6a93bb11d7c84887ed9cc80bcf309e",
     "system": "7b62fdf3a246ce25060f54aa93d4a41a019b5192ad4c3a8fa95f693192144c8b",
 }
