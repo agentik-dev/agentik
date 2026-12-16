@@ -1400,9 +1400,11 @@ def read_meter(conversation_id=None, env=None):
         return None
     try:
         with open(meter_path, encoding="utf-8") as fh:
-            return json.load(fh)
+            doc = json.load(fh)
     except (OSError, ValueError):
         return None
+    # A top value that is not a mapping is no meter, as `modify_meter` already reads it.
+    return doc if isinstance(doc, dict) else None
 
 
 def _count_open_questions(cwd):
