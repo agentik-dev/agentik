@@ -86,6 +86,7 @@ _CONTROL_BAD = re.compile(
     r"\u2060-\u2064\u2066-\u206f\ud800-\udfff\ufeff]"
 )
 _SURROGATE_BAD = re.compile(r"[\ud800-\udfff]")
+_ROW_ID_RE = re.compile(r"[0-9]{1,18}")  # ASCII digits alone, within SQLite's INTEGER
 _FROM_NICE_RE = re.compile(r"^(\S+)\s+n[0-9]+\b")
 _EMPTY_REPRO = frozenset({"", "none", "n/a", "na", "-", "tbd"})
 _LEVEL_ORDER = {"S1": 1, "S2": 2, "S3": 3, "S4": 4}
@@ -133,13 +134,59 @@ def _emit_error(t: term.Term, schema: str, label: str, code: str, message: str,
         return exit_code
     t.refusal_card(
         label=label,
-        state="refused" if exit_code == 2 else "failed",
+        state="refused" if exit_code == 2 else ("unknown" if exit_code == 3 else "failed"),
         why=message,
         fix=fix,
         next_command=bool(fix),
         err=True,
     )
     return exit_code
+
+
+def _store_busy(exc: BaseException) -> bool:
+    """A lock another connection held past the busy timeout, told from other store errors."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    text = str(exc).lower()
+    return "locked" in text or "busy" in text
+
+
+def _store_failure(ctx: Dict[str, Any], exc: BaseException) -> int:
+    """One refusal for a store or file error a verb met past its parsing: exit 3 `store_busy`
+    for a held lock, else exit 2 (`store_unavailable`, or the verb's code for a file error)."""
+    t, json_mode, label, schema = ctx["t"], ctx["json_mode"], ctx["label"], ctx["schema"]
+    db_path = ctx.get("db") or "the store"
+    if _store_busy(exc):
+        return _emit_error(
+            t, schema, label, "store_busy",
+            "the store %s is busy: another connection held its write lock past %d ms (%s); "
+            "nothing written, run it again" % (db_path, state_db.BUSY_TIMEOUT_MS, exc),
+            json_mode=json_mode, exit_code=3,
+        )
+    if isinstance(exc, sqlite3.Error):
+        return _emit_error(
+            t, schema, label, "store_unavailable",
+            "the store %s cannot be used: %s" % (db_path, exc),
+            json_mode=json_mode, exit_code=2,
+        )
+    where = getattr(exc, "filename", None) or db_path
+    return _emit_error(
+        t, schema, label, ctx.get("os_code", "store_unavailable"),
+        "%s: %s" % (where, getattr(exc, "strerror", None) or exc),
+        json_mode=json_mode, exit_code=2,
+    )
+
+
+def _guarded(body, argv: Sequence[str], **kwargs: Any) -> int:
+    """Run one verb's `body`; an `sqlite3.Error` or `OSError` it raises past its parsing ends
+    in one refusal through `_emit_error`, never a traceback."""
+    ctx: Dict[str, Any] = {}
+    try:
+        return body(argv, ctx, **kwargs)
+    except (sqlite3.Error, OSError) as exc:
+        if "t" not in ctx:
+            raise
+        return _store_failure(ctx, exc)
 
 
 def _git_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -453,7 +500,18 @@ def _open_store(db_path: str, *, readonly: bool = False, create_parent: bool = F
         parent = os.path.dirname(os.path.abspath(db_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-    return state_db.open(db_path, readonly=readonly)
+    conn = state_db.open(db_path, readonly=readonly)
+    if readonly:
+        try:
+            held = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                                "AND name = 'schema_version'").fetchone()
+        except BaseException:
+            conn.close()
+            raise
+        if not held:
+            conn.close()
+            raise state_db.Unavailable("%s holds no store (no schema_version table)" % db_path)
+    return conn
 
 
 def _has_surrogate(argv: Sequence[str]) -> bool:
@@ -571,6 +629,15 @@ def _emit_work_list(t: term.Term, subcommand: str, projected: List[Dict[str, Any
 def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
              now: Optional[float] = None, cwd: Optional[str] = None,
              global_flags: Optional[Dict[str, Any]] = None) -> int:
+    """Execute `agentik work (import-rows|list|status|show|close)`; a store or file error
+    is one refusal."""
+    return _guarded(_run_work, argv, out=out, err=err, env=env, now=now, cwd=cwd,
+                    global_flags=global_flags)
+
+
+def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, env=None,
+              now: Optional[float] = None, cwd: Optional[str] = None,
+              global_flags: Optional[Dict[str, Any]] = None) -> int:
     """Execute `agentik work (import-rows|list|status|show|close)`."""
     env_map = os.environ if env is None else env
     now_ts = time.time() if now is None else now
@@ -596,6 +663,9 @@ def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
         )
 
     db_path = ns.db or _default_db_path(env_map)
+    ctx.update(t=t, json_mode=json_mode, db=db_path, label="work " + ns.subcommand,
+               schema={"import-rows": WORK_IMPORT_SCHEMA, "close": WORK_CLOSE_SCHEMA}.get(
+                   ns.subcommand, ROWS_SCHEMA))
 
     if ns.subcommand == "import-rows":
         root = ns.root or work_cwd
@@ -869,6 +939,14 @@ def _backlog_item(rank: int, row: Dict[str, Any]) -> Dict[str, Any]:
 def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
                  now: Optional[float] = None, cwd: Optional[str] = None,
                  global_flags: Optional[Dict[str, Any]] = None) -> int:
+    """Execute `agentik findings (list|level)`; a store or file error is one refusal."""
+    return _guarded(_run_findings, argv, out=out, err=err, env=env, now=now, cwd=cwd,
+                    global_flags=global_flags)
+
+
+def _run_findings(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, env=None,
+                  now: Optional[float] = None, cwd: Optional[str] = None,
+                  global_flags: Optional[Dict[str, Any]] = None) -> int:
     """Execute `agentik findings (list|level)`."""
     del cwd
     env_map = os.environ if env is None else env
@@ -894,6 +972,8 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
         )
 
     db_path = ns.db or _default_db_path(env_map)
+    ctx.update(t=t, json_mode=json_mode, db=db_path, label="findings " + ns.subcommand,
+               schema=FINDINGS_LEVEL_SCHEMA if ns.subcommand == "level" else BACKLOG_SCHEMA)
 
     if ns.subcommand == "list":
         if ns.level is not None and ns.level not in _VALID_LEVELS:
@@ -1033,6 +1113,9 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
                 json_mode=json_mode, exit_code=2,
             )
         try:
+            # The lookup, the S3 count, the cap and the write run in one write transaction, so
+            # that a second admitter waits for the first and counts what it wrote.
+            conn.execute("BEGIN IMMEDIATE")
             params: List[Any] = [fid]
             repo_clause = ""
             if ns.repo:
@@ -1044,7 +1127,7 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
             )
             cols = [d[0] for d in cur.description]
             matches = [dict(zip(cols, r)) for r in cur.fetchall()]
-            if not matches and fid.isdigit():
+            if not matches and _ROW_ID_RE.fullmatch(fid):
                 cur2 = conn.execute(
                     "SELECT * FROM findings WHERE id = ?" + repo_clause,
                     tuple([int(fid)] + ([ns.repo] if ns.repo else [])),
@@ -1108,16 +1191,11 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
                 else None
             )
             new_evidence = reproducer.strip() if (reproducer and reproducer.strip()) else target.get("evidence")
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    "UPDATE findings SET level = ?, evidence = ?, expires_at = ? WHERE id = ?",
-                    (new_level, new_evidence, new_expires, target["id"]),
-                )
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+            conn.execute(
+                "UPDATE findings SET level = ?, evidence = ?, expires_at = ? WHERE id = ?",
+                (new_level, new_evidence, new_expires, target["id"]),
+            )
+            conn.execute("COMMIT")
 
             search_cli.index_store(conn, records_repo=repo_name)
 
@@ -1142,7 +1220,11 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
             )
             return 0
         finally:
-            conn.close()
+            try:
+                if conn.in_transaction:  # a refusal inside the transaction writes nothing
+                    conn.execute("ROLLBACK")
+            finally:
+                conn.close()
 
     return _emit_error(
         t, BACKLOG_SCHEMA, "findings", "usage", "unknown subcommand %r" % ns.subcommand,
@@ -1205,6 +1287,14 @@ def _write_atomic_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
 def run_state(argv: Sequence[str], *, out=None, err=None, env=None,
               now: Optional[float] = None, cwd: Optional[str] = None,
               global_flags: Optional[Dict[str, Any]] = None) -> int:
+    """Execute `agentik state export`; a store or file error is one refusal."""
+    return _guarded(_run_state, argv, out=out, err=err, env=env, now=now, cwd=cwd,
+                    global_flags=global_flags)
+
+
+def _run_state(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, env=None,
+               now: Optional[float] = None, cwd: Optional[str] = None,
+               global_flags: Optional[Dict[str, Any]] = None) -> int:
     """Execute `agentik state export`."""
     env_map = os.environ if env is None else env
     now_ts = time.time() if now is None else now
@@ -1258,7 +1348,15 @@ def run_state(argv: Sequence[str], *, out=None, err=None, env=None,
             "refused: %s/state must not be a symbolic link or leave product repo" % real_prod,
             json_mode=json_mode, exit_code=2,
         )
+    if (os.path.lexists(state_dir) and not os.path.isdir(state_dir)) or os.path.isdir(snap_candidate):
+        return _emit_error(
+            t, SNAPSHOT_SCHEMA, "state export", "export_target_invalid",
+            "refused: %s must be a folder and %s a file" % (state_dir, snap_candidate),
+            json_mode=json_mode, exit_code=2,
+        )
     db_path = ns.db or _default_db_path(env_map)
+    ctx.update(t=t, json_mode=json_mode, db=db_path, label="state export", schema=SNAPSHOT_SCHEMA,
+               os_code="export_target_invalid")
     try:
         conn = _open_store(db_path, readonly=True)
     except state_db.StateError as exc:
