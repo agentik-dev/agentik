@@ -751,6 +751,29 @@ def test_r1r2_a_queued_check_refuses_the_callers_pushes_and_the_caller_takes_it(
     held_nowhere(box.root, tuple(SECRET_COUNTS))
 
 
+def test_r9_a_caller_under_another_barrier_or_none_is_refused_the_record(box, monkeypatch):
+    """ss1-...-3 R9 (review 1, N7), a pin: after a queued check under a carried barrier is
+    green and kept for its caller, a caller under another barrier and a caller under none
+    are each refused its record, by the first git config name that differs."""
+    caller, remotes = CARRIED["token-count"]
+    own = check_group(monkeypatch, caller, box.tree)
+    assert own == _group(*_barrier(*remotes))
+    gid = box.check()
+    assert land.kept_for_run(box.root, str(box.tree)) == (gid, "")
+    others = {"another-remote": (_group(*_barrier(GH_REMOTE)), "GIT_CONFIG_KEY_0"),
+              "two-remotes": (CARRIED["long-count-two-remotes"][0], "GIT_CONFIG_COUNT"),
+              "none": ({}, "GIT_CONFIG_COUNT")}
+    got, want = {}, {}
+    for name, (env, first) in others.items():
+        now = check_group(monkeypatch, env, box.tree)
+        assert first == next(k for k in sorted({*own, *now}) if own.get(k) != now.get(k))
+        got[name] = land.kept_for_run(box.root, str(box.tree))
+        want[name] = (None, f"environment: {first} differs")
+    assert got == want
+    check_group(monkeypatch, caller, box.tree)                  # the caller again takes it
+    assert land.kept_for_run(box.root, str(box.tree)) == (gid, "")
+
+
 @pytest.mark.parametrize("value", [
     "smtp" + URL + AT + "ex.invalid:pw-91" + AT + "mail.invalid",
     "x smtps" + URL + AT + "ex.invalid:p" + AT + "w" + AT + "mail.invalid:465/y"])
