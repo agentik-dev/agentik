@@ -9,8 +9,10 @@ before anything at its target is listed. It is block YAML alone:
 
   accepted  block mappings by indentation; scalars (null, booleans, integers, floats, plain
             and quoted strings); block lists of scalars (`- x`); `#` comments
-  refused   a `{` or `[` flow value, a tab, an anchor, alias or tag, a multi-line scalar, a
-            document marker or directive, a duplicate key, an unknown key
+  refused   a `{` or `[` flow value, a plain scalar opening with `]`, `}` or `,`, a tab, a
+            control character (C0, DEL or C1) or a line separator (U+2028, U+2029) anywhere,
+            a comment included, an anchor, alias or tag, a multi-line scalar, a document
+            marker or directive, a duplicate key, an unknown key
 
 The known top-level keys are `schema`, `role`, `edit_gates`, `structural`, `targets` (under
 `role: product` alone) and the tool sections `session`, `respeak`, `relay`, `gate` and
@@ -42,7 +44,14 @@ _INDICATOR = {"{": "a flow value (`{`): write it as a block mapping",
               "&": "an anchor", "*": "an alias", "!": "a tag",
               "|": "a multi-line scalar", ">": "a multi-line scalar",
               "%": "a reserved indicator (`%`)", "@": "a reserved indicator (`@`)",
-              "`": "a reserved indicator (a backquote)", "?": "a complex key"}
+              "`": "a reserved indicator (a backquote)", "?": "a complex key",
+              "]": "a flow indicator (`]`) opening a plain scalar: quote the string",
+              "}": "a flow indicator (`}`) opening a plain scalar: quote the string",
+              ",": "a flow indicator (`,`) opening a plain scalar: quote the string"}
+# Every character another reader may take as a line break or that YAML does not print: C0
+# but the tab (refused on its own) and the newline (split on), DEL, C1 (NEL among them), and
+# U+2028 and U+2029, so no comment can hide a line from this reader that another one reads.
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 KeyPath = Tuple[Any, ...]
 
@@ -150,8 +159,10 @@ def load(text: str, path: str) -> Tuple[Dict[str, Any], Dict[KeyPath, int]]:
             raw = raw[:-1]
         if "\t" in raw:
             raise RepoConfigError(path, ln, "a tab: indent with spaces")
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
-            raise RepoConfigError(path, ln, "a control character")
+        bad = _CONTROL.search(raw)
+        if bad:
+            raise RepoConfigError(path, ln, "a control character or line separator "
+                                  f"(U+{ord(bad.group()):04X})")
         body = raw.lstrip(" ")
         if not body or body.startswith("#"):
             continue
