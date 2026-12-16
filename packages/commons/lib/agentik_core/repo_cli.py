@@ -331,8 +331,13 @@ def _read_target_stub(stub_dir: str, name: str) -> Optional[Dict[str, Any]]:
     with open(yaml_path, "rb") as fh:
         text = fh.read().decode("utf-8")
     doc, _ = repo_config.load(text, yaml_path)
+    for key in ("name", "checkout_path", "common_dir"):
+        val = doc.get(key)
+        if val is not None and not isinstance(val, str):
+            raise repo_config.RepoConfigError(
+                yaml_path, None, "%s is a %s, not a string" % (key, type(val).__name__))
     return {
-        "name": str(doc.get("name") or name),
+        "name": doc.get("name") or name,
         "stub_dir": repo_config.disk_case(os.path.realpath(stub_dir)),
         "target_yaml": yaml_path,
         "checkout_path": doc.get("checkout_path"),
