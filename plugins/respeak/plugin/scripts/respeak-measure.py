@@ -2,7 +2,8 @@
 """Measure one or more Markdown documents against the respeak style gates.
 
 Usage: respeak-measure.py <doc.md|-> [<doc2.md> ...]        ('-' = stdin, once)
-                           [--corpus <banned-phrases.yaml>]
+                           [--packs <a,b> | --corpus <banned-phrases.yaml>]
+                           [--suggestions <suggestions.yaml>]
                            [--config <respeak.config.yaml>]
                            [--fail-on {none,error,warn}]
                            [--max-sentence-words N] [--json]
@@ -69,6 +70,23 @@ entry's exception excuses only a hit whose span its own match overlaps, so
 "paid off" in one clause excuses nothing in the next. Its optional `keep:`
 (at most 120 characters) names when the word stays; the narrator reads it,
 the scanner ignores it. `tier: density` on a suggest entry is a setup error.
+
+The corpus is a list of packs (row rs1-respeak-packs). A pack is a folder
+holding any of `banned-phrases.yaml`, `suggestions.yaml`,
+`replacements.yaml` and `style/`; a name with no `/` is the shipped pack
+`<plugin>/corpus/packs/<name>/`, anything else is a folder path. The packs
+are, first found: `--packs a,b`, `$RESPEAK_PACKS` (how `agentik-respeak
+measure|check|render --packs` reaches every measure under it), the
+configuration's `style.packs`, then the plugin's own `style.packs`; the
+configuration's `style.extra_corpora` follow. A selection that names no
+pack (`--packs ''`, `','`, `style.packs: []` with no extra corpora) is exit 2,
+never a measure against no rules. Each file of one name is joined
+in pack order: a category in several packs keeps the first one's fields and
+its entries in pack order, and a list (`replacements`) is concatenated. One
+entry identity (category with phrase or pattern) in two packs is exit 2.
+`--suggestions <file>` replaces the joined suggestions.yaml: a project's own
+`.claude/respeak/suggestions.yaml`, as respeak-check.sh passes it.
+`--corpus <file>` reads that one file and its sibling instead of packs.
 
 Per-entry `case_sensitive: true` compiles that entry's pattern (or phrase)
 and its exceptions without re.I, so a rule can flag the placeholder name
@@ -513,19 +531,25 @@ def validate_corpus(corpus, path, suggest_only=False):
                     raise SetupError(f"{path}: {cat}[{i}] exception {x!r}: {exc}")
 
 
-def load_corpus(path):
+def load_corpus(path, suggestions=None):
     """The corpus at `path`, validated, with its sibling suggestions.yaml
-    merged in when one exists. A category named in both keeps both files'
-    entries."""
+    (or the file `suggestions`, when given) merged in when one exists. A
+    category named in both keeps both files' entries."""
     corpus = load_yaml(path)
     validate_corpus(corpus, path)
-    sibling = os.path.join(os.path.dirname(os.path.abspath(path)), SUGGESTIONS_FILE)
-    if os.path.abspath(path) == sibling or not os.path.exists(sibling):
+    sibling = suggestions or os.path.join(os.path.dirname(os.path.abspath(path)), SUGGESTIONS_FILE)
+    if os.path.abspath(path) == os.path.abspath(sibling) or not os.path.exists(sibling):
         return corpus
     extra = load_yaml(sibling)
     if not extra:
         return corpus                        # an empty or comment-only file: no suggestions
     validate_corpus(extra, sibling, suggest_only=True)
+    return merge_suggestions(corpus, extra)
+
+
+def merge_suggestions(corpus, extra):
+    """`extra`'s categories joined into `corpus`'s, as load_corpus joins a
+    sibling suggestions.yaml."""
     cats = corpus["categories"]
     for cat, cdef in extra["categories"].items():
         if cat in cats:
@@ -533,6 +557,134 @@ def load_corpus(path):
         else:
             cats[cat] = cdef
     return corpus
+
+
+BANNED_FILE = "banned-phrases.yaml"
+PACKS_ENV = "RESPEAK_PACKS"
+
+
+def plugin_root():
+    return os.environ.get("CLAUDE_PLUGIN_ROOT") or os.path.dirname(HERE)
+
+
+def pack_dir(name):
+    """A pack's folder: a bare name is a shipped pack, anything else a path."""
+    if not isinstance(name, str) or not name.strip():
+        raise SetupError(f"pack {name!r} is not a name or a folder")
+    name = name.strip()
+    if "/" in name or name.startswith("~") or name.startswith("."):
+        return os.path.abspath(os.path.expanduser(name))
+    return os.path.join(plugin_root(), "corpus", "packs", name)
+
+
+def join_docs(docs):
+    """Join loaded corpus files of one name, in pack order. A category in
+    several keeps the first one's place and fields, its entries in pack order;
+    a category new to a later pack goes after the category before it there.
+    A top-level list is concatenated; another key keeps its first value."""
+    out, names, cats = {}, [], {}
+    for doc in docs:
+        if not doc:
+            continue
+        if not isinstance(doc, dict):
+            raise SetupError("a pack file's top level is not a mapping")
+        for key, val in doc.items():
+            if key == "categories":
+                out.setdefault("categories", None)
+                if not isinstance(val, dict):
+                    raise SetupError("a pack file's 'categories' is not a mapping")
+                prev = None
+                for cat, cdef in val.items():
+                    if not isinstance(cdef, dict):
+                        raise SetupError(f"category {cat!r} is not a mapping")
+                    if cat in cats:
+                        have = cats[cat]
+                        for k, v in cdef.items():
+                            if k == "entries":
+                                have["entries"] = list(have.get("entries") or []) + list(v or [])
+                            else:
+                                have.setdefault(k, v)
+                    else:
+                        cats[cat] = dict(cdef)
+                        names.insert(names.index(prev) + 1 if prev is not None else 0, cat)
+                    prev = cat
+            elif isinstance(val, list):
+                out[key] = list(out.get(key) or []) + val
+            else:
+                out.setdefault(key, val)
+    if "categories" in out:
+        out["categories"] = {c: cats[c] for c in names}
+    return out
+
+
+def load_packs(dirs, suggestions=None):
+    """The corpus of the packs at `dirs`, in order: their banned-phrases.yaml
+    joined, then their suggestions.yaml joined (or the file `suggestions`,
+    when given) merged in as load_corpus merges a sibling."""
+    owner, banned, sugg = {}, [], []
+    for d in dirs:
+        if not os.path.isdir(d):
+            raise SetupError(f"pack {d}: no such folder")
+        for name, into, only in ((BANNED_FILE, banned, False), (SUGGESTIONS_FILE, sugg, True)):
+            path = os.path.join(d, name)
+            if not os.path.isfile(path):
+                continue
+            doc = load_yaml(path)
+            if not doc:
+                continue
+            validate_corpus(doc, path, suggest_only=only)
+            for cat, cdef in doc["categories"].items():
+                for e in cdef["entries"]:
+                    ident = (cat, e.get("phrase") or e.get("pattern"))
+                    if ident in owner and owner[ident] != d:
+                        raise SetupError(f"{cat} {ident[1]!r} is in two packs: {owner[ident]} and {d}")
+                    owner[ident] = d
+            into.append(doc)
+    corpus = join_docs(banned)
+    corpus.setdefault("categories", {})
+    if suggestions:
+        extra = load_yaml(suggestions)
+        if extra:
+            validate_corpus(extra, suggestions, suggest_only=True)
+    else:
+        extra = join_docs(sugg)
+    if extra and extra.get("categories"):
+        merge_suggestions(corpus, extra)
+    return corpus
+
+
+def _str_list(val, where):
+    if isinstance(val, str):
+        val = [p for p in val.split(",") if p.strip()]
+    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+        raise SetupError(f"{where} must be a list of pack names or folders")
+    return val
+
+
+def selected_packs(packs_opt, config):
+    """The pack folders a run reads: --packs, else $RESPEAK_PACKS, else the
+    configuration's style.packs, else the plugin's; then style.extra_corpora."""
+    style = (config or {}).get("style") if isinstance(config, dict) else None
+    style = style if isinstance(style, dict) else {}
+    if packs_opt is not None:
+        names = _str_list(packs_opt, "--packs")
+        if not names:
+            raise SetupError("--packs names no pack")
+    elif os.environ.get(PACKS_ENV):
+        names = _str_list(os.environ[PACKS_ENV], PACKS_ENV)
+        if not names:
+            raise SetupError("$%s names no pack" % PACKS_ENV)
+    elif "packs" in style:
+        names = _str_list(style["packs"] or [], "style.packs")
+    else:
+        plug = load_yaml(os.path.join(plugin_root(), "config", "respeak.config.yaml"))
+        pstyle = plug.get("style") if isinstance(plug, dict) else None
+        names = _str_list((pstyle or {}).get("packs") or [], "the plugin's style.packs")
+    extra = _str_list(style.get("extra_corpora") or [], "style.extra_corpora")
+    if not names + extra:
+        # A selection of no pack would measure against no rules and pass.
+        raise SetupError("the selection names no pack: style.packs and style.extra_corpora are empty")
+    return [pack_dir(n) for n in names + extra]
 
 
 def excused(e, exc_res, text, m, bounds=None):
@@ -841,7 +993,9 @@ def _help_text():
         "usage: respeak-measure <doc.md|-> [doc2.md ...] [options]",
         "",
         "options:",
-        "  --corpus PATH               Banned phrases YAML corpus",
+        "  --packs A,B                 Corpus packs, names or folders (default: style.packs)",
+        "  --corpus PATH               One banned phrases YAML file in place of the packs",
+        "  --suggestions PATH          A suggestions YAML in place of the packs' joined one",
         "  --config PATH               Resolved respeak config YAML",
         "  --fail-on {none,error,warn} Exit 1 at or above severity (default: none)",
         "  --max-sentence-words N      Sentence word threshold (default: 25)",
@@ -901,6 +1055,8 @@ def main(argv=None):
     ap = _MeasureParser(prog="respeak-measure", add_help=False)
     ap.add_argument("docs", nargs="+")
     ap.add_argument("--corpus", default=None)
+    ap.add_argument("--packs", default=None)
+    ap.add_argument("--suggestions", default=None)
     ap.add_argument("--config", default=None, metavar="PATH",
                     help="the resolved configuration for this document (style.budgets, "
                          "gate.allow). Without it neither applies and a project that has "
@@ -931,13 +1087,15 @@ def main(argv=None):
     # turn a broken corpus into a blocked file.
     try:
         args = ap.parse_args(rest)
-        corpus_path = args.corpus or os.path.join(
-            os.environ.get("CLAUDE_PLUGIN_ROOT", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-            "corpus", "banned-phrases.yaml")
-        corpus = load_corpus(corpus_path)
         config = load_yaml(args.config) if args.config else None
         if config is not None and not isinstance(config, dict):
             raise SetupError(f"{args.config}: top level is not a mapping")
+        if args.corpus and args.packs is not None:
+            raise SetupError("--corpus and --packs are exclusive")
+        if args.corpus:
+            corpus = load_corpus(args.corpus, suggestions=args.suggestions)
+        else:
+            corpus = load_packs(selected_packs(args.packs, config), suggestions=args.suggestions)
         if args.docs.count("-") > 1:
             raise SetupError("'-' (stdin) may be given once")
         if args.baseline is not None:

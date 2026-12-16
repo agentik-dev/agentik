@@ -31,7 +31,7 @@ The contract, with worked examples, is docs/config-layers.md. In one screen:
 Nearest to the target wins. Maps deep-merge and scalars replace; lists
 replace, except gate.allow and gate.exclude, which append. Project-only keys
 (gate.enabled, gate.include, gate.exclude, never_compress, the style.* corpus
-pointers, version, schema) are dropped with a warning when a user, ancestor,
+pointers and style.packs, version, schema) are dropped with a warning when a user, ancestor,
 folder, or scope layer sets them. `narrative.profile: NAME` in a layer expands
 that profile's fields underneath the layer's own explicit keys.
 
@@ -98,6 +98,7 @@ PROJECT_ONLY = (
     "gate.enabled", "gate.include", "gate.exclude",
     "never_compress",
     "style.banned_phrases", "style.replacements", "style.rules", "style.vocabulary",
+    "style.packs",
 )
 PROJECT_KINDS = {"plugin", "project", "project-local", "env", "invocation"}
 CANONICAL_KINDS = ("plugin", "userconfig", "user", "project", "project-local", "invocation")
@@ -107,6 +108,10 @@ CANONICAL_KINDS = ("plugin", "userconfig", "user", "project", "project-local", "
 # included. A folder file, an ignored local file, the user file, the session
 # provider, RESPEAK_CONFIG and --set cannot move it (review ADV6-1, ADV6-2).
 COMMITTED_GATE_KINDS = ("plugin", "project")
+# The keys that choose the corpus are held the same way (review 1 of row
+# rs1-respeak-packs, F2 and F5): an ignored local file, a folder file or the
+# user file cannot change what the committed verdict measures against.
+COMMITTED_STYLE_KEYS = ("style.packs", "style.extra_corpora")
 # ...and "committed" means git tracks it: under --committed the project file
 # is the nearest one in the index, read from the index; an untracked or
 # ignored one is skipped and named in `dropped` (review ADV10-1).
@@ -117,7 +122,8 @@ class SetupError(Exception):
     """A request the resolver cannot answer (exit 2), never a verdict."""
 
 # Lists that accumulate across layers instead of replacing.
-APPEND_LISTS = ("gate.allow", "gate.exclude")
+# style.extra_corpora: a user's packs, then a project's, read after style.packs.
+APPEND_LISTS = ("gate.allow", "gate.exclude", "style.extra_corpora")
 
 # Fields a profile contributes when a layer says `narrative.profile: NAME`.
 PROFILE_KEYS = ("tech_level", "default_mode",
@@ -387,7 +393,7 @@ class Resolution:
         self.plugin_root = plugin_root
         self.launch_dir = launch_dir
         self.provider = provider    # the accepted session provider block, or None
-        self.dropped = None         # gate keys --committed dropped, as "<layer>: <key>"
+        self.dropped = None         # gate and pack keys --committed dropped, as "<layer>: <key>"
 
     def provider_line(self):
         p = self.provider
@@ -804,7 +810,8 @@ def merge(dst, src, prefix, layer, origins, warnings, dropped=None):
             warnings.append("%s: %s is project-only; ignored" % (layer.label, key))
             continue
         if (dropped is not None and layer.grade not in COMMITTED_GATE_KINDS
-                and (key.startswith("gate.") or (key == "gate" and not isinstance(v, dict)))):
+                and (key.startswith("gate.") or (key == "gate" and not isinstance(v, dict))
+                     or any(key == c or key.startswith(c + ".") for c in COMMITTED_STYLE_KEYS))):
             dropped.append("%s: %s" % (layer.label, key))
             continue
         if key in APPEND_LISTS and isinstance(v, list):
@@ -1431,7 +1438,7 @@ def main(argv=None):
     add_common(p)
     p.add_argument("--write-config", default=None, help="also write the resolved config (YAML) here")
     p.add_argument("--committed", action="store_true",
-                   help="the CI verdict: gate.* keys from the plugin defaults and the project file "
+                   help="the CI verdict: gate.*, style.packs and style.extra_corpora from the plugin defaults and the project file "
                         "with its scopes only; every other layer's are dropped and listed in `dropped`. "
                         "The project file is the nearest one git tracks, read from the index; "
                         "outside a git work tree this exits 2")
