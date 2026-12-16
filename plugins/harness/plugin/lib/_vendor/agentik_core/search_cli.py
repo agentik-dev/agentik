@@ -265,21 +265,23 @@ def _extract_markdown_terms(query: str) -> List[str]:
 def _tracked_markdown(top: str, env: Optional[Dict[str, str]] = None) -> List[str]:
     """The `.md` entries of the checkout's index whose mode is a regular file (`100644` or
     `100755`): no link (`120000`), no nested repository or submodule (`160000`), nothing
-    under `.git`, nothing untracked or ignored (F-B2)."""
-    rc, out, _ = repo_cli._git_run(top, ["ls-files", "--stage", "-z"], env=env)
+    under `.git`, nothing untracked or ignored (F-B2). The list is read as bytes and split at
+    NUL, each path taken with `os.fsdecode`, so a carriage return or a byte that is not UTF-8
+    is kept as git wrote it. The order is the paths' byte order, a folder's files not before
+    its subfolders'."""
+    rc, out, _ = repo_cli._git_run_bytes(top, ["ls-files", "--stage", "-z"], env=env)
     if rc != 0:
         return []
-    seen: List[str] = []
-    for entry in out.split("\0"):
-        meta, tab, rel = entry.partition("\t")
-        if not tab or not rel:
+    found = set()
+    for entry in out.split(b"\0"):
+        meta, tab, raw = entry.partition(b"\t")
+        if not tab or not raw:
             continue
-        mode = meta.split(" ", 1)[0]
-        if mode not in _REGULAR_MODES or not rel.casefold().endswith(".md"):
+        mode = meta.split(b" ", 1)[0].decode("ascii", "replace")
+        if mode not in _REGULAR_MODES or not raw.lower().endswith(b".md"):
             continue
-        if rel not in seen:
-            seen.append(rel)
-    return seen
+        found.add(raw)
+    return [os.fsdecode(raw) for raw in sorted(found)]
 
 
 def _read_tracked_file(top: str, rel: str) -> Optional[str]:
@@ -314,7 +316,8 @@ def _read_tracked_file(top: str, rel: str) -> Optional[str]:
 def _scan_ephemeral_markdown(top: str, repo_id: str, query: str, limit: int,
                              env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
     """Ephemeral in-memory scan of the checkout's tracked `.md` files; a folder that is no git
-    checkout gets no scan."""
+    checkout gets no scan. Hits come in the tracked paths' byte order, one per file, and stop
+    at `limit`."""
     terms = _extract_markdown_terms(query)
     if not terms:
         return []
@@ -354,7 +357,11 @@ def _build_search_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", default=None)
     p.add_argument("--records-repo", default=None)
     p.add_argument("--db", default=None)
-    p.add_argument("--markdown", action="store_true", default=False)
+    p.add_argument(
+        "--markdown", action="store_true", default=False,
+        help="also scan the checkout's tracked Markdown files; their hits come in the tracked "
+             "paths' byte order (a folder's files not before its subfolders'), cut at --limit",
+    )
     p.add_argument("--reindex", action="store_true", default=False)
     p.add_argument("--limit", type=int, default=20)
     p.add_argument("--json", action="store_true", default=False)
