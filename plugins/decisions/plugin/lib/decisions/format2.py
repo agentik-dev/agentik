@@ -310,15 +310,51 @@ def _sweep_folders(path, home, into=None):
     return folders
 
 
+def _repair_log(folder, journal, out):
+    """qa3 R6 (n297): remove from `decisions/log.jsonl` each line whose bytes equal an
+    earlier line's and whose event carries `adr`, and each blank line, writing by one
+    journaled `commit_texts` with every other line byte for byte. Returns the count
+    removed."""
+    log = os.path.join(folder, adrlog.LOG)
+    if not os.path.isfile(log):
+        return 0
+    try:
+        with open(log, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        raise Refusal("render --repair: %s: unreadable: %s; nothing written"
+                      % (display(log), exc))
+    cleaned, gone = recover.deduplicated(data)
+    if not gone:
+        return 0
+    try:
+        text = cleaned.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise Refusal("render --repair: %s: not UTF-8 (%s); nothing written"
+                      % (display(log), exc))
+    commit_texts([(log, text, True)], journal=journal)
+    for line_no, first in gone:
+        if first is None:
+            out.write("render --repair: removed %s:%d, a blank line\n"
+                      % (adrlog.LOG, line_no))
+        else:
+            out.write("render --repair: removed %s:%d, the same bytes as line %d\n"
+                      % (adrlog.LOG, line_no, first))
+    return len(gone)
+
+
 def _repair(args, path, home, out, err):
-    """qa3 R4: complete a stopped write from its journal, remove stray temp files 60 s old
-    or older, then run plain `render` under the same write lock."""
+    """qa3 R4, R6: complete a stopped write from its journal, remove stray temp files 60 s
+    old or older, deduplicate `decisions/log.jsonl`, then run plain `render` under the same
+    write lock."""
+    journal = recover.path_of(home)
     named = recover.complete(home, out)
     strays = recover.sweep(_sweep_folders(path, home, getattr(args, "into", None)),
                            named or (), out)
-    if named is None and strays == 0:
+    removed_log = _repair_log(folder_of(path), journal, out)
+    if named is None and strays == 0 and removed_log == 0:
         out.write("render --repair: nothing to repair\n")
-    return _render(args, path, out, err, journal=recover.path_of(home))
+    return _render(args, path, out, err, journal=journal)
 
 
 def cmd_render(args, path, out, err):

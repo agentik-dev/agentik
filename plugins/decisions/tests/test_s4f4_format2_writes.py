@@ -187,6 +187,7 @@ class P1Union(Base):
         self.assertEqual(self.accepts(log), [10, 3, 5, 10])
         self.assertIsNone(folded)
         self.assertEqual((code != 0, conflicts), (True, ["CLAUDE.md", "DECISIONS.md"]))
-        # the union writes ADR 10's accept line twice, and the lint names the second
+        # the union writes ADR 10's accept line twice, and the lint names the second (qa3 R6)
         self.assertEqual(lint, ["log.jsonl:4: a second digest line for ADR 10, whose first "
-                                "is line 1"])
+                                "is line 1; the same bytes as line 1, which agentik decisions "
+                                "render --repair removes"])
