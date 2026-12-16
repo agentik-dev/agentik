@@ -2,7 +2,7 @@
 
     python3 -I -m agentik_core.repo_config <top>
 
-prints the checkout's reading as JSON and exits 0, or prints `<path>:<line>: <reason>` on
+prints the checkout's reading as strict JSON and exits 0, or prints `<path>:<line>: <reason>` on
 stderr and exits 2. The file is found by case-exact directory entries under the top's real
 path, spelled in the disk's case, and an entry whose real path leaves the top is refused
 before anything at its target is listed. It is block YAML alone:
@@ -12,7 +12,8 @@ before anything at its target is listed. It is block YAML alone:
   refused   a `{` or `[` flow value, a plain scalar opening with `]`, `}` or `,`, a tab, a
             control character (C0, DEL or C1) or a line separator (U+2028, U+2029) anywhere,
             a comment included, an anchor, alias or tag, a multi-line scalar, a document
-            marker or directive, a duplicate key, an unknown key
+            marker or directive, a duplicate key, an unknown key, nesting deeper than 64
+            block levels, an integer of more than 4,000 digits, a float that is not finite
 
 The known top-level keys are `schema`, `role`, `edit_gates`, `structural`, `targets` (under
 `role: product` alone) and the tool sections `session`, `respeak`, `relay`, `gate` and
@@ -35,6 +36,8 @@ ROLES = ("product", "managed", "content")
 SECTIONS = ("session", "respeak", "relay", "gate", "tiers")
 KNOWN = ("schema", "role", "edit_gates", "structural") + SECTIONS
 PARTS = (".claude", "agentik", "config.yaml")
+MAX_DEPTH = 64          # block levels, the top mapping counted as 1: the reader recurses per level
+MAX_DIGITS = 4000       # an integer's digits: under 3.11's default int conversion limit of 4,300
 
 _KEY = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*) *:(?: +(.*))?$")
 _INT = re.compile(r"^[-+]?[0-9]+$")
@@ -194,7 +197,7 @@ def load(text: str, path: str) -> Tuple[Dict[str, Any], Dict[KeyPath, int]]:
         plain = tok[:cut].rstrip(" ") if cut >= 0 else tok
         if ": " in plain or plain.endswith(":"):
             fail(ln, "a mapping inside a scalar: quote the string")
-        return True, scalar(plain)
+        return True, scalar(plain, ln)
 
     def quoted(tok: str, ln: int) -> str:
         q, i, end = tok[0], 1, -1
@@ -224,7 +227,7 @@ def load(text: str, path: str) -> Tuple[Dict[str, Any], Dict[KeyPath, int]]:
             fail(ln, "a bad double-quoted string")
         return ""                                   # not reached
 
-    def scalar(tok: str) -> Any:
+    def scalar(tok: str, ln: int) -> Any:
         if tok in ("null", "Null", "NULL", "~"):
             return None
         if tok in ("true", "True", "TRUE"):
@@ -232,10 +235,24 @@ def load(text: str, path: str) -> Tuple[Dict[str, Any], Dict[KeyPath, int]]:
         if tok in ("false", "False", "FALSE"):
             return False
         if _INT.match(tok):
-            return int(tok)
+            digits = len(tok.lstrip("+-"))
+            if digits > MAX_DIGITS:
+                fail(ln, f"an integer of {digits} digits: at most {MAX_DIGITS}")
+            try:
+                return int(tok)
+            except ValueError:                      # a lower limit set in this interpreter
+                fail(ln, "an integer this interpreter will not convert")
         if _FLOAT.match(tok):
-            return float(tok)
+            f = float(tok)
+            if f != f or abs(f) == float("inf"):  # inf or nan, without importing math
+                fail(ln, "a float that is not finite: it overflows a double")
+            return f
         return tok
+
+    def nest(key_path: KeyPath) -> None:
+        """A block opening at `lines[pos]` below `key_path` sits at level len(key_path) + 1."""
+        if len(key_path) >= MAX_DEPTH:
+            fail(lines[pos][0], f"nesting deeper than {MAX_DEPTH} block levels")
 
     def continued(indent: int) -> None:
         """A line deeper than a key or item that already holds its value is refused."""
@@ -249,6 +266,7 @@ def load(text: str, path: str) -> Tuple[Dict[str, Any], Dict[KeyPath, int]]:
 
     def seq(key_path: KeyPath, indent: int) -> List[Any]:
         nonlocal pos
+        nest(key_path)
         out: List[Any] = []
         while pos < len(lines):
             ln, ind, body = lines[pos]
@@ -272,6 +290,7 @@ def load(text: str, path: str) -> Tuple[Dict[str, Any], Dict[KeyPath, int]]:
 
     def mapping(key_path: KeyPath, indent: int) -> Dict[str, Any]:
         nonlocal pos
+        nest(key_path)
         out: Dict[str, Any] = {}
         while pos < len(lines):
             ln, ind, body = lines[pos]
@@ -309,7 +328,10 @@ def load(text: str, path: str) -> Tuple[Dict[str, Any], Dict[KeyPath, int]]:
         fail(lines[0][0], "bad indentation")
     if is_item(lines[0][2]):
         fail(lines[0][0], "the top level must be a mapping")
-    doc = mapping((), 0)
+    try:
+        doc = mapping((), 0)
+    except RecursionError:                          # a caller's stack already near its limit
+        fail(lines[min(pos, len(lines) - 1)][0], "nesting too deep for this interpreter")
     if pos < len(lines):
         fail(lines[pos][0], "bad indentation")
     return doc, where
@@ -418,7 +440,12 @@ def main(argv: List[str]) -> int:
     except RepoConfigError as e:
         print(str(e).replace("\n", " "), file=sys.stderr)
         return 2
-    print(json.dumps(dataclasses.asdict(rc), sort_keys=False))
+    try:
+        out = json.dumps(dataclasses.asdict(rc), sort_keys=False, allow_nan=False)
+    except ValueError as e:
+        print(f"{rc.path or rc.top}: not strict JSON: {e}", file=sys.stderr)
+        return 2
+    print(out)
     return 0
 
 
