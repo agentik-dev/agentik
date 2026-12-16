@@ -5,3 +5,6 @@
 LICENSE: person
 records: out
 agentik_runner/launch.py: sibling,renamed
+# The range scan reads each commit's author and committer: the forge's no-reply addresses,
+# made to be published, are the identities this repository commits under (hq row hp1 R8).
+(commit identity)/*@users.noreply.github.com: identity

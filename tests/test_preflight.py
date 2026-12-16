@@ -6,11 +6,13 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import time
 import unittest
 
-from test_affected import SCRIPT
-from test_import import AFFECTED, ENV, IMPORT, PY, Base, commit, git, make_repo
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # its siblings, run by name
+from test_affected import SCRIPT  # noqa: E402
+from test_import import AFFECTED, ENV, IMPORT, PY, Base, commit, git, make_repo  # noqa: E402
 
 
 def _exe(path, body="exit 0"):

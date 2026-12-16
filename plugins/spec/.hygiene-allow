@@ -40,3 +40,6 @@ tests/test_s5b_author_skill.py: sibling  # the test holds the sentence of the sk
 plugin/skills/merge/SKILL.md: sibling  # the merge skill names the plain-language skill it renders its batch through
 tests/test_s5c_merge_skill.py: sibling  # the test holds the sentence of the skill that names the plain-language skill
 tests/test_sp1_skill_tools.py: sibling  # the test holds each skill's allowed-tools list, which names the ledger tool's verbs, and the ledger tool's wide entries no list may hold
+# The range scan reads each commit's author and committer: the forge's no-reply addresses,
+# made to be published, are the identities this repository commits under (hq row hp1 R8).
+(commit identity)/*@users.noreply.github.com: identity

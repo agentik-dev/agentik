@@ -14,16 +14,18 @@ agentik-observer does, deterministically, with no model and no tokens.
 
 ## What it does
 
-The design gives five verbs.
-In version `0.6.0` all five work, and a band above each session's prompt shows the watch's headline.
+The tool has seven verbs.
+In version `0.11.1` all seven work, and a band above each session's prompt shows the watch's headline.
 
 | verb | what it does | writes |
 |---|---|---|
 | `status [--json] [--all]` | one read: a row per live session, its verdict and evidence, helpers under their seat | nothing |
 | `report [--peek] [--since T] [--json]` | the twelve-line read, your moves first, each with its paste line (the exact line to feed in, whole) under it; moves the last-look cursor unless `--peek` | the cursor; the record; `headline.json` |
 | `watch [--every N]` | draws the live screen every N seconds (default 60) in your own terminal: the headline, YOU with each move's paste line, SESSIONS, CHANGES and TOOLS; appends to the record when a verdict changes, a session leaves or a new tool sighting appears; never moves the cursor | the record; `headline.json` |
+| `inspect TARGET [--all] [--json]` | one read: the full, untruncated details of the sessions a sid prefix, a worker name or a repo name matches | nothing |
 | `findings [--json] [--since T]` | the record's tool lines: each sighting of a tool it reads misbehaving, for agentik-hq | nothing |
 | `doctor [--json]` | the state roots it can read, the tools it finds, the config path | nothing |
+| `describe --json` | one `agentik.describe/1` object, what the suite reads of the tool: its version, its verbs and the programs it needs; `describe` alone exits 2 | nothing |
 
 `status`, `report` and `watch` also take two test hooks: `--ps FILE` reads a saved `ps -axo pid,ppid,etime,command` listing instead of running `ps`, and `--now ISO` sets the clock.
 `watch` reads the `--ps` file again at every read, starts its clock at `--now` and moves it `--every` seconds per read, and takes a third hook, `--ticks N`, which stops it after N reads.
@@ -96,7 +98,7 @@ It costs no tokens and never moves `report`'s cursor.
 
 ```
 $ agentik observer doctor
-agentik-observer 0.6.0
+agentik-observer 0.11.1
 root      state                  path
 session   readable, 12 sessions  ~/.local/state/agentik-session
 relay     readable, 3 nights     ~/.local/state/agentik-relay
@@ -204,7 +206,7 @@ make check
 ## Conventions shared with the sibling plugins
 
 This plugin is one of five built to the same conventions, the agentik guide (`GUIDE.md` in agentik-commons).
-`scripts/agentik` (the front door), `scripts/hygiene` (the name and path lint), `scripts/bounded`, `scripts/recordlint`, `scripts/plugin-version-check` and `scripts/plugin-description-bytes` are vendored from agentik-commons by its `scripts/sync`, their sha256 pinned in `scripts/vendored.sha256`, which `make check` verifies (it runs the first three; the last three are not in the gate yet); `scripts/doclint` (charters, packets, links) is byte-identical across them, pinned by hash in the Makefile.
+`scripts/agentik` (the front door), `scripts/hygiene` (the name and path lint), `scripts/bounded`, `scripts/recordlint`, `scripts/plugin-version-check` and `scripts/plugin-description-bytes` are vendored from agentik-commons by its `scripts/sync`, their sha256 pinned in `scripts/vendored.sha256`, which `make check` verifies (it runs `scripts/bounded` and `scripts/hygiene`; `scripts/recordlint NICE_TO_HAVE.md`, run by hand, holds the wish list's table; `scripts/plugin-version-check` and `scripts/plugin-description-bytes` are not in the gate yet); `scripts/doclint` (charters, packets, links) is byte-identical across them, pinned by hash in the Makefile.
 `scripts/hygiene` keeps only generic patterns. The private ones (a person, a private repo, a host, a domain) live outside it, in `$AGENTIK_HYGIENE_PRIVATE` or `~/.config/agentik/hygiene-private.tsv`, `group<TAB>regex` rows.
 Without it the scan warns once and runs the generic groups; `--require-private` exits 2.
 `scripts/bounded` holds `make check` to one run per tree and a 840 s wall, and holds its start under the load rule of GUIDE.md §5: while the 1-minute load is above 4 per core and the CPU's idle share is 25% or less, `bounded` holds the start, polling every 30 s, and after 600 s or at the wall, whichever comes first, exits 2 without running the command; an idle share above 25% at the first reading lets the command start at any load (two readings in a row once it waits), and an unreadable one leaves the load alone to decide.
@@ -231,11 +233,12 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.6.0`, watching both Claude Code and Antigravity (`agy`) sessions with headless `/swarm` hierarchy, PID-to-CID correlation, project-tree grouping, multi-bucket `USAGE / QUOTA` gauges, unified verdicts, `cd <repo> && agy -r <cid>` paste lines, and `headline.json` shared with Claude Code's band and `agentik harness statusline`; each Claude Code session reads its own login's reset; slice 5 added the band above every session's prompt; slice 4 completed `status`, `report`, `findings` and `watch` over the fixtures.
+Status: version `0.11.1`, watching both Claude Code and Antigravity (`agy`) sessions with headless `/swarm` hierarchy, PID-to-CID correlation, project-tree grouping, multi-bucket `USAGE / QUOTA` gauges, unified verdicts, `cd <repo> && agy -r <cid>` paste lines, and `headline.json` shared with Claude Code's band and `agentik harness statusline`; each Claude Code session reads its own login's reset; slice 5 added the band above every session's prompt; slice 4 completed `status`, `report`, `findings` and `watch` over the fixtures.
 
 | surface | state |
 |---|---|
-| The command line: five verbs, `--help`, `--version` | Working |
+| The command line: seven verbs, `--help`, `--version` | Working |
+| `describe --json`: the suite's read of the tool | Working |
 | `doctor` and the state-root resolver | Working |
 | The guard: children, writes, appends, the transcript tail | Working |
 | The sources and the verdicts | Working over the fixtures |

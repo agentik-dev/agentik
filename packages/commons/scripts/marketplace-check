@@ -11,7 +11,11 @@ plugins, each named once: session, relay, decisions, spec, agents, consult,
 observer, harness and respeak. Each `source` is the string `./<prefix>/plugin`,
 `<prefix>` the name's row of the top's `components.tsv`; any other source, an
 object included, is one problem line. Every `version` is plugin.json's: an
-entry holding one is a problem line.
+entry holding one is a problem line. With no `--local` the nine are the rows of
+`components.tsv` whose `<prefix>/plugin/.claude-plugin/plugin.json` git tracks,
+in the table's order: the entries' names and those rows are one set, so a row
+with a tracked plugin.json and no entry is one `plugins lacks` line (row
+hp1-hygiene-docs-mr3b R3); a git that cannot list the top is one line.
 
 Under `--local` (the file `make local-marketplace` writes) each of the nine is
 required in the object form, `{"source": "git-subdir", "url": ..., "path": ...}`,
@@ -44,6 +48,7 @@ said no (each on one stderr line), 2 usage or no readable file. Stdlib only.
 import json
 import os
 import re
+import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
 
@@ -73,6 +78,21 @@ def url_ok(url, tool):
     return (parts.scheme == "file" and parts.netloc == "" and path.startswith("/")
             and path.rstrip("/").rsplit("/", 1)[-1] == "agentik-" + tool
             and not parts.query and not parts.fragment)
+
+
+def tracked_plugins(top, rows):
+    """The names of rows (components.tsv's, in its order) whose
+    `<prefix>/plugin/.claude-plugin/plugin.json` git tracks at top, or None where
+    git cannot list it."""
+    want = {name: prefix + "/plugin/.claude-plugin/plugin.json" for name, prefix in rows.items()}
+    try:
+        out = subprocess.run(["git", "-C", top, "ls-files", "-z", "--full-name", "--",
+                              *want.values()], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    have = set(out.decode("utf-8", "replace").split("\0"))
+    return tuple(name for name, path in want.items() if path in have)
 
 
 def rows_of(top):
@@ -161,19 +181,25 @@ def problems(data, local):
     if not isinstance(plugins, list):
         return out + ["plugins is not a list"]
     names = [p.get("name") if isinstance(p, dict) else None for p in plugins]
-    out += ["plugins lacks %s" % tool for tool in TOOLS if tool not in names]
-    repeated = sorted({n for n in names if isinstance(n, str) and names.count(n) > 1})
-    out += ["plugin name %s appears %d times" % (n, names.count(n)) for n in repeated]
+    tools = TOOLS
     rows = None
     if not local:
         rows = rows_of(TOP)
         if rows is None:
             out.append("cannot read %s" % os.path.join(TOP, "components.tsv"))
             rows = {}
-        unknown = [str(n) for n in names if n not in TOOLS]  # a name may be a list or a dict
+        tools = tracked_plugins(TOP, rows)   # R3: the rows whose plugin.json git tracks
+        if tools is None:
+            out.append("git cannot list the tracked plugin.json files of %s" % TOP)
+            tools = TOOLS
+    out += ["plugins lacks %s" % tool for tool in tools if tool not in names]
+    repeated = sorted({n for n in names if isinstance(n, str) and names.count(n) > 1})
+    out += ["plugin name %s appears %d times" % (n, names.count(n)) for n in repeated]
+    if not local:
+        unknown = [str(n) for n in names if n not in tools]  # a name may be a list or a dict
         if unknown:
             out.append("plugins holds %s, not among the %d: %s"
-                       % (", ".join(unknown), len(TOOLS), ", ".join(TOOLS)))
+                       % (", ".join(unknown), len(tools), ", ".join(tools)))
     for i, plugin in enumerate(plugins):
         if not isinstance(plugin, dict):
             out.append("plugins[%d] is not an object" % i)
@@ -191,7 +217,7 @@ def problems(data, local):
             out += lines
         else:
             prefix = rows.get(tool) if isinstance(tool, str) else None
-            if prefix is None and tool in TOOLS:
+            if prefix is None and tool in tools:
                 out.append("%s: components.tsv has no row %s" % (where, tool))
             elif prefix is not None and plugin.get("source") != "./%s/plugin" % prefix:
                 out.append("%s: source is not './%s/plugin', its row of components.tsv"

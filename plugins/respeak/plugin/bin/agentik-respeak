@@ -5,6 +5,10 @@
 #   describe config --json [KEY]     every setting, its value and the file and line that set it (JSON)
 #   doctor [--all] [--json]          scripts/respeak-doctor.sh, reading or JSON
 #   config <verb> ...                scripts/respeak-config.sh with the words after `config`
+#   render|check|measure [--packs a,b] ...
+#                                    scripts/respeak-render.sh, respeak-check.sh or respeak-measure.py
+#                                    with the other words; --packs goes to check as its own --packs,
+#                                    to render and measure as $RESPEAK_PACKS
 #   version | --version | help | --help | -h
 #
 # Exports CLAUDE_PLUGIN_ROOT (its own root for the three reads, a caller's for the scripts) and
@@ -97,6 +101,10 @@ agentik-respeak: respeak's command for the agentik suite.
   doctor [--all] [--json]         Check the tool and what it needs.
   config <explain|resolve|gate|validate> ...
                                   Explain, resolve, gate or validate the layered configuration.
+  render [--packs A,B] --mode M --source F --out F
+                                  Render a file for a reader through the narrator, then measure it.
+  check [--packs A,B] [FILE ...]  Run the style gate over the project's gated files.
+  measure [--packs A,B] DOC ...   Measure documents against the style corpus.
   version, --version              Print the name and the plugin's version.
   help, --help, -h                Print this help.
 
@@ -113,6 +121,38 @@ EOF
     exec bash "$scripts/respeak-doctor.sh" ${rest[@]+"${rest[@]}"} ${gflags[@]+"${gflags[@]}"} ;;
   config)
     exec bash "$scripts/respeak-config.sh" ${rest[@]+"${rest[@]}"} ${gflags[@]+"${gflags[@]}"} ;;
+  render|check|measure)
+    # --packs a,b replaces the configuration's style.packs for every measure under the verb.
+    pass=(); i=0; packs=""; packs_given=0
+    while [ "$i" -lt "${#rest[@]}" ]; do
+      case "${rest[$i]}" in
+        --packs)
+          i=$((i + 1))
+          [ "$i" -lt "${#rest[@]}" ] || { echo "x agentik-respeak  --packs needs a list; see agentik-respeak --help" >&2; exit 2; }
+          packs="${rest[$i]}"; packs_given=1 ;;
+        --packs=*) packs="${rest[$i]#--packs=}"; packs_given=1 ;;
+        *) pass+=("${rest[$i]}") ;;
+      esac
+      i=$((i + 1))
+    done
+    # The committed verdict takes no list from the environment (respeak-check.sh
+    # unsets RESPEAK_PACKS), so check gets its own --packs.
+    if [ "$packs_given" -eq 1 ]; then
+      if [ -z "$(printf '%s' "$packs" | tr -d ', \t\n')" ]; then
+        echo "x agentik-respeak  --packs names no pack; see agentik-respeak --help" >&2
+        exit 2
+      fi
+      if [ "$verb" = check ]; then
+        pass+=(--packs "$packs")
+      else
+        RESPEAK_PACKS="$packs"; export RESPEAK_PACKS
+      fi
+    fi
+    case "$verb" in
+      render) exec bash "$scripts/respeak-render.sh" ${pass[@]+"${pass[@]}"} ;;
+      check) exec bash "$scripts/respeak-check.sh" ${pass[@]+"${pass[@]}"} ${gflags[@]+"${gflags[@]}"} ;;
+      *) exec "$scripts/py" respeak-measure.py ${pass[@]+"${pass[@]}"} ${gflags[@]+"${gflags[@]}"} ;;
+    esac ;;
   *)
     plug ${gflags[@]+"${gflags[@]}"} "${args[@]}" ;;
 esac

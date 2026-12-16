@@ -42,9 +42,9 @@ A denied tool is never retried: a denied step 3 or 5 is skipped, the render unme
    The agent writes that file. Only where the Agent tool is refused, render here with
    Read and Write: (1) in one message, Read the source, the file the contract names if
    it exists, and from `${CLAUDE_PLUGIN_ROOT}/` `agents/respeak.md`,
-   `config/respeak.config.yaml`, `corpus/banned-phrases.yaml`, `corpus/suggestions.yaml`,
-   `corpus/replacements.yaml` and `corpus/style/tone-mapping.md`, with the project's `.claude/respeak/` copies;
-   read nothing after it. (2) Make the pass and Write the file once. (3) Answer in one
+   `config/respeak.config.yaml`, and from each `corpus/packs/<pack>/` of `style.packs` then `style.extra_corpora`
+   (`core-clarity`, `agentik-house` where none is named) its `banned-phrases.yaml`, `suggestions.yaml`, `replacements.yaml`
+   and `style/tone-mapping.md`, a project's `.claude/respeak/` copy in place of the joined file; read nothing after it. (2) Make the pass and Write the file once. (3) Answer in one
    short line. No Edit, no second rewrite, no measure and no verifier there.
 5. **The check.** Trust no narrative unmeasured. Feed it to the scanner on stdin, or
    name the file the agent wrote in place of `-`:

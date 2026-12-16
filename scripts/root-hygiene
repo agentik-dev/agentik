@@ -121,13 +121,14 @@ SCANNER = HERE.parent / "packages" / "commons" / "scripts" / "hygiene"
 ALLOW = ".hygiene-allow"
 DECLARATION = "records: out"
 MESSAGE = "(commit message)"
+IDENTITY = "(commit identity)"  # a commit's author and committer, the root scan's rows alone
 SIBLING = "sibling"
 READ_CAP = 4 * 1024 * 1024
 PROBE = 8192
 SCRATCH_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
                "GIT_ATTR_NOSYSTEM": "1"}   # hq R40
 SCRATCH_ID = ["-c", "user.name=root-hygiene", "-c", "user.email=scratch",
-              "-c", "commit.gpgsign=false"]
+              "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
 GATES = HERE / "root-gates"
 LIST = ".claude/edit-gates"
 GATE_GROUP = "edit-gates"
@@ -459,7 +460,7 @@ def scan_commit(ctx, repo, sha, merge):
         result = scan(folder, ctx.private + ["--allow", ctx.allows[prefix],
                                              "--commits", sha + "^!"], env)
         rows += [dict(r, path=prefix + r["path"]) for r in result["files"]
-                 if r["path"] != MESSAGE]
+                 if r["path"] not in (MESSAGE, IDENTITY)]
     return rows
 
 

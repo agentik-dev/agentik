@@ -334,12 +334,17 @@ echo "== claude-local: refuses to add a second router =="
 # The decoy is an `agentroute --serve` this suite starts and stops, so the guard always has a
 # router to collide with, whatever else runs on this machine. NOT --help/--version: both exit
 # before the router logic. Any other argument reaches the guard, which dies before exec.
+# /usr/bin/python3 re-execs itself before it runs a script, and pgrep can miss a process while
+# it execs: "before" is read once the decoy's script runs (its .ready file), never while the
+# decoy may still exec, else "after" can come up empty under load (ft1, gate jobs 7920, 7946).
 mkdir -p "$TMP/decoy/bin"
-printf '#!/usr/bin/python3\nimport time\ntime.sleep(600)\n' > "$TMP/decoy/bin/agentroute"
+printf '#!/usr/bin/python3\nimport time\nopen(__file__ + ".ready", "w").close()\ntime.sleep(600)\n' > "$TMP/decoy/bin/agentroute"
 chmod +x "$TMP/decoy/bin/agentroute"
 "$TMP/decoy/bin/agentroute" --serve & DECOY_PID=$!
 disown "$DECOY_PID"
-for _ in $(seq 1 40); do pgrep -f "$TMP/decoy/bin/agentroute --serve" >/dev/null && break; sleep 0.05; done
+for _ in $(seq 1 600); do [ -e "$TMP/decoy/bin/agentroute.ready" ] && break; sleep 0.05; done
+check "$( [ -e "$TMP/decoy/bin/agentroute.ready" ] && echo 0 || echo 1 )" \
+  "the decoy router runs its script (its .ready file, inside 30 s)" "no $TMP/decoy/bin/agentroute.ready"
 before="$(pgrep -f '/agentroute --serve' | sort)"
 : > "$FAKE_CLAUDE_LOG"
 out="$(CLAUDE_LOCAL_NO_PREFLIGHT=1 AGENTROUTE_LISTEN=127.0.0.1:$DEAD "$CLAUDE_LOCAL" --not-a-real-flag 2>&1)"; rc=$?
