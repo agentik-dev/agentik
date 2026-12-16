@@ -705,6 +705,19 @@ class TestImport(Base):
                  for t in ("work_items", "findings")]
         self.assertEqual(before, after)
 
+    def test_a_run_records_the_name_it_was_given_as_it_is_written(self):
+        c = self.open()
+        root = self.make_root()
+        first = state_db.import_hq(c, str(root), NOW)
+        second = state_db.import_hq(c, str(root), NOW, records_repo="made-up-name")
+        self.assertNotIn("records_repo", first)
+        self.assertNotIn("records_repo", second)
+        runs = [json.loads(counts) for (counts,) in
+                c.execute("SELECT counts FROM import_runs ORDER BY id")]
+        self.assertNotIn("records_repo", runs[0])
+        self.assertEqual(runs[1]["records_repo"], "made-up-name")
+        self.assertEqual({k: v for k, v in runs[1].items() if k != "records_repo"}, second)
+
     def test_r6_snapshot_open_items_and_parked_s3(self):
         c = self.open()
         root = self.make_root()
