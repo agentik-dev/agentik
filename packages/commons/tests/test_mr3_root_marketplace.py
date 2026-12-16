@@ -213,5 +213,66 @@ class CheckTheRootFile(unittest.TestCase):
         self.assertEqual(err.splitlines(), ["marketplace-check: %s: plugins lacks harness" % out])
 
 
+class EveryTrackedPluginHasItsEntry(unittest.TestCase):
+    """Row hp1-hygiene-docs-mr3b, R3: with no `--local` the entries' names and the rows of
+    components.tsv whose `<prefix>/plugin/.claude-plugin/plugin.json` git tracks are one set: a
+    row with a tracked plugin.json and no entry is one problem line, exit 1; `--local` is as
+    before. Run on a copy of the script at a scratch top, never the root's file."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.top = Path(os.path.realpath(tmp.name))
+        scripts = self.top / "packages" / "commons" / "scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "marketplace-check").write_bytes(CHECK.read_bytes())
+        (scripts / "marketplace-check").chmod(0o755)
+        table = (TOP / "components.tsv").read_text() + "extra\tplugins/extra\tsrc-extra\n"
+        (self.top / "components.tsv").write_text(table)
+        subprocess.run(["git", "init", "-q", str(self.top)], check=True, capture_output=True)
+        prefixes = rows(self.top)
+        for name in NINE + ["extra"]:
+            manifest = self.top / prefixes[name] / "plugin" / ".claude-plugin" / "plugin.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(json.dumps({"name": name}))
+        self.track(*[name for name in NINE])
+        self.data = json.loads(FILE.read_text())
+
+    def track(self, *names):
+        prefixes = rows(self.top)
+        paths = [prefixes[n] + "/plugin/.claude-plugin/plugin.json" for n in names]
+        subprocess.run(["git", "-C", str(self.top), "add", "-f", "--", *paths], check=True,
+                       capture_output=True)
+
+    def check(self, data, *args):
+        path = self.top / "m.json"
+        path.write_text(json.dumps(data))
+        p = subprocess.run([str(self.top / "packages/commons/scripts/marketplace-check"), *args,
+                            str(path)], capture_output=True, text=True, cwd=str(self.top))
+        return p.returncode, p.stdout, p.stderr.splitlines(), path
+
+    def test_a_tracked_plugin_with_no_entry_is_one_problem_line(self):
+        self.track("extra")
+        code, out, err, path = self.check(self.data)
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertEqual(err, ["marketplace-check: %s: plugins lacks extra" % path])
+
+    def test_a_tracked_plugin_with_its_entry_is_valid(self):
+        self.track("extra")
+        self.data["plugins"].append({"name": "extra", "source": "./plugins/extra/plugin"})
+        code, out, err, path = self.check(self.data)
+        self.assertEqual((code, err), (0, []))
+        self.assertEqual(out, "marketplace-check: %s: agentik, 10 plugins, valid\n" % path)
+
+    def test_a_plugin_json_git_does_not_track_needs_no_entry_and_takes_none(self):
+        code, out, err, path = self.check(self.data)
+        self.assertEqual((code, err), (0, []))
+        self.data["plugins"].append({"name": "extra", "source": "./plugins/extra/plugin"})
+        code, out, err, path = self.check(self.data)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(err), 1, err)
+        self.assertIn("plugins holds extra, not among the 9", err[0])
+
+
 if __name__ == "__main__":
     unittest.main()
