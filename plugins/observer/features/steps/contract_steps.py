@@ -61,8 +61,9 @@ def package_top():
 def fixture_home(ctx, kind):
     """bare: no state root, so doctor's run is not ok. session: the session state root holds one
     session folder. full: as session, and the relay
-    and harness state roots hold one folder each, and the observer's config file is present, so a
-    read taken only on those paths is run too."""
+    and harness state roots hold one folder each, the observer's config file is present, and stubs
+    of agentik-spec and agentik-agents are first on PATH, so a read taken only on those paths is
+    run too. A stub exits 0 and prints nothing."""
     base = os.path.realpath(tempfile.mkdtemp(prefix="observer-contract-"))
     ctx.cleanup(lambda: shutil.rmtree(base, ignore_errors=True))
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
@@ -81,6 +82,14 @@ def fixture_home(ctx, kind):
         os.makedirs(config)
         with open(os.path.join(config, "config.yaml"), "w", encoding="utf-8") as f:
             f.write("# a fixture: the observer reads no key of it yet\n")
+        bin_dir = os.path.join(base, "bin")
+        os.makedirs(bin_dir)
+        for name in ("agentik-spec", "agentik-agents"):
+            stub = os.path.join(bin_dir, name)
+            with open(stub, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\nexit 0\n")
+            os.chmod(stub, 0o755)
+        env["PATH"] = bin_dir + os.pathsep + env["PATH"]
     ctx.base, ctx.env, ctx.top = base, env, package_top()
 
 
