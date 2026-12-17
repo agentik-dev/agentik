@@ -1,0 +1,146 @@
+"""Steps of features/serve.feature: agentik-relay-serve's entry (plugin/lib/agentik-relay-serve)
+run as a child over a fixture checkout. The stub `claude` hands its streamed input to the tests'
+stand-in child (tests/serve/stand_in_child.py), which answers once and writes a stop request; the
+stub `agentik` is the tests' stand-in, printing the fixture's profile, lines and gates."""
+
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+from features.steps import common
+from gherkin_run import step
+
+PROFILE = {"profile": "service", "permission_mode": "dontAsk", "allowed_tools": ["Read", "Glob"],
+           "disallowed_tools": ["AskUserQuestion"]}
+CONFIGS = {
+    "absent": None,
+    "a relay section with no serve": "relay:\n  look: 5\n",
+    "serve off": "relay:\n  serve: off\n",
+    "serve on": ("relay:\n  serve:\n    enabled: on\n    floor: 0\n    settle: 0\n    grace: 0.3\n"
+                 "    look: 5\n"),
+}
+
+
+def chain_home(ctx):
+    return os.path.join(ctx.env["XDG_STATE_HOME"], "agentik-relay", "serve", "proj")
+
+
+def lock(ctx):
+    return os.path.join(chain_home(ctx), "supervisor.lock")
+
+
+def private_home(ctx):
+    top = os.path.join(ctx.env["XDG_STATE_HOME"], "agentik-relay")
+    for d in (top, os.path.join(top, "serve"), chain_home(ctx)):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+
+
+@step(r"a fixture checkout named proj whose configuration is (absent|a relay section with no serve|serve off|serve on)")
+def checkout(ctx, config):
+    tmp = common.fixture(ctx)
+    ctx.checkout = os.path.join(tmp, "proj")
+    os.makedirs(ctx.checkout)
+    subprocess.run(["git", "init", "-q", ctx.checkout], check=True, env=ctx.env)
+    if CONFIGS[config] is not None:
+        common.write(os.path.join(ctx.checkout, ".claude", "agentik", "config.yaml"), CONFIGS[config])
+    common.write(os.path.join(ctx.env["HOME"], ".config", "agentik", "relay", "config.yaml"),
+                 "serve:\n  model: made-model\n")
+    fx, kid = os.path.join(tmp, "fx"), os.path.join(tmp, "child")
+    os.makedirs(fx)
+    os.makedirs(kid)
+    for name, obj in (("profile", PROFILE), ("lines", {"checkout": ctx.checkout, "to": []}),
+                      ("gates", {"chain": "proj", "jobs": []})):
+        common.write(os.path.join(fx, name + ".json"), json.dumps(obj))
+    shutil.copy(common.AGENTIK_STAND_IN, os.path.join(ctx.bin, "agentik"))
+    common.stub_claude(ctx, 'exec "%s" -B "%s" "$@"' % (sys.executable, common.STAND_IN))
+    ctx.env.update({"FIXTURES": fx, "STAND_IN_DIR": kid, "STAND_IN_MODE": "stop-after-1",
+                    "STAND_IN_STOP": os.path.join(chain_home(ctx), "stop"), "CLAUDE_SESSION_DEPTH": "1"})
+
+
+@step(r"the chain's lock file is (absent|left at mode 0644)")
+def lock_before(ctx, before):
+    if before == "absent":
+        return
+    private_home(ctx)
+    common.write(lock(ctx), "", 0o644)
+    assert common.mode_of(lock(ctx)) == 0o644
+
+
+@step(r"another process holds the chain's lock")
+def held(ctx):
+    private_home(ctx)
+    fd = os.open(lock(ctx), os.O_RDWR | os.O_CREAT, 0o600)
+    ctx.cleanup(lambda: os.close(fd))
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@step(r"the chain's lock path is a symbolic link to a file outside the state folder")
+def linked(ctx):
+    private_home(ctx)
+    ctx.target = common.write(os.path.join(ctx.tmp, "elsewhere", "target"), "keep\n", 0o644)
+    os.symlink(ctx.target, lock(ctx))
+
+
+@step(r"serve runs over the checkout(?: until its first answer)?")
+def run_serve(ctx):
+    entry = os.path.join(common.lib(), "agentik-relay-serve")
+    began = time.monotonic()
+    ctx.p = subprocess.run([sys.executable, "-I", "-B", entry, "serve", ctx.checkout, "--profile", "service",
+                            "--foreground"], capture_output=True, text=True, env=ctx.env, cwd=ctx.checkout,
+                           timeout=common.CHILD_WALL)
+    ctx.took = time.monotonic() - began
+
+
+@step(r"serve exits (\d+)")
+def exits(ctx, code):
+    assert ctx.p.returncode == int(code), ("exit", ctx.p.returncode, ctx.p.stderr[-800:])
+    assert "Traceback" not in ctx.p.stderr, ctx.p.stderr[-800:]
+
+
+@step(r"serve exits 2 naming the serve on switch")
+def exits_not_served(ctx):
+    exits(ctx, "2")
+    assert "serve: on" in ctx.p.stderr, ctx.p.stderr
+
+
+@step(r"serve exits 2 saying the lock is held by another process")
+def exits_held(ctx):
+    exits(ctx, "2")
+    assert "lock is held by another process" in ctx.p.stderr, ctx.p.stderr
+
+
+@step(r"serve returned within (\d+) seconds")
+def within(ctx, seconds):
+    assert ctx.took < int(seconds), ctx.took
+
+
+@step(r"the stub claude was never called")
+def never_called(ctx):
+    assert common.claude_calls(ctx) == [], common.claude_calls(ctx)
+    assert os.listdir(ctx.env["STAND_IN_DIR"]) == [], os.listdir(ctx.env["STAND_IN_DIR"])
+
+
+@step(r"serve made no state folder for the chain")
+def no_state(ctx):
+    assert not os.path.lexists(chain_home(ctx)), os.listdir(ctx.env["XDG_STATE_HOME"])
+
+
+@step(r"the chain's lock file is a plain file of mode 0600")
+def lock_after(ctx):
+    assert common.claude_calls(ctx), "the stub claude was never called"
+    st = os.lstat(lock(ctx))
+    assert not os.path.islink(lock(ctx)) and os.path.isfile(lock(ctx)), lock(ctx)
+    assert common.mode_of(lock(ctx)) == 0o600, oct(st.st_mode)
+
+
+@step(r"the link's target is unchanged")
+def target_kept(ctx):
+    assert os.path.islink(lock(ctx)), lock(ctx)
+    with open(ctx.target) as f:
+        assert f.read() == "keep\n"
+    assert common.mode_of(ctx.target) == 0o644, oct(common.mode_of(ctx.target))
