@@ -51,10 +51,12 @@ ANSWER = "answer"  # the first noun that makes `inbox` the answer's front door (
 WRITER = "reply"  # the verb the writer lists in its describe and runs (R4, R6)
 SENDER = "line"  # the verb the sender lists in its describe (row in5c-answer-line R4)
 SENTENCE = "question %s holds text on its answer line"  # the pointer's text, sent, never shown (R5)
-# row s2-live-wiring-reply-tty R5: the decisions plugin's session markers and send's `claude` test,
-# copied, since no plugin imports another's module
+# row s2-live-wiring-reply-tty R5 (review 1 N4): the decisions plugin's session test, its markers,
+# its agents' variable families and process names, copied, since no plugin imports another's module
 MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AGENTIK_ROLE")
-AGENT = "claude"
+FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_")
+OWNER_NAMES = ("CLAUDE_CONFIG_DIR",)  # the one CLAUDE_* name the owner's shell sets
+AGENTS = ("claude", "agy", "antigravity", "auggie")
 PS = "/bin/ps"  # by full path: no PATH entry chooses it
 
 
@@ -656,19 +658,22 @@ HOST = {"ancestors": _ancestors, "tty": _open_tty}
 
 def _at_terminal(cmd):
     """R5: a Refusal, exit 2, where `--yes` would write from inside an agent's session (one of
-    MARKERS in the environment, or a `claude` process this one or above it, or a listing that
-    cannot say) or where `/dev/tty` does not open; the device opened is closed at once."""
-    key = next((k for k in MARKERS if k in cmd.env), None)
+    MARKERS or a variable of FAMILIES in the environment, or one of AGENTS this process or above
+    it, or a listing that cannot say) or where `/dev/tty` does not open; the device opened is
+    closed at once."""
+    key = next((k for k in sorted(cmd.env) if k not in OWNER_NAMES
+                and (k in MARKERS or k.startswith(FAMILIES))), None)
     if key is not None:
         why = "the environment holds %s" % key
     else:
         names = HOST["ancestors"]()
         if names is None:
             why = "this process's ancestors cannot be read"
-        elif AGENT in names:
-            why = "an ancestor process is `%s`" % AGENT
         else:
-            why = None
+            # a name as the decisions plugin folds it: a login shell's `-` dropped, any case
+            agent = next((b for b in (os.path.basename(n.strip()).lstrip("-").casefold()
+                                      for n in names) if b in AGENTS), None)
+            why = None if agent is None else "an ancestor process is `%s`" % agent
     if why is not None:
         raise cmd.Refusal("inside_session", "err.inbox.answer.inside", None, why=why)
     try:

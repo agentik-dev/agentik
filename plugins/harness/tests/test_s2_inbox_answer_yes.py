@@ -142,5 +142,31 @@ class R5AnswerYes(Base):
         self.assertEqual(self.tty_log, ["open", "close"])
 
 
+class N4AgentFamilies(Base):
+    """Review 1 N4: inbox's session test refuses what the decisions plugin's refuses: each
+    variable of an agent's families (but the owner's `CLAUDE_CONFIG_DIR`) and each agent's
+    process name above it."""
+
+    def test_answer_yes_refused_with_family_variable(self):
+        for name in ("GEMINI_CLI", "CLAUDE_CODE_ENTRYPOINT", "ANTIGRAVITY_AGENT", "AUGMENT_AGENT"):
+            with self.subTest(name=name):
+                err = self.refused("--say", "north", "--yes", **{name: "1"})
+                self.assertIn(name, err)
+        self.assertEqual(self.tty_log, [])
+
+    def test_answer_yes_refused_with_each_agent_ancestor(self):
+        for agent in ("agy", "antigravity", "auggie", "-claude", "Claude"):
+            with self.subTest(agent=agent):
+                self.host(["zsh", agent, "login"])
+                err = self.refused("--pick", "North gate", "--yes")
+                self.assertIn("`%s`" % agent.lstrip("-").casefold(), err)
+        self.assertEqual(self.tty_log, [])
+
+    def test_owner_config_dir_passes_on(self):
+        rc, out, err = self.answer("--say", "north", "--yes", CLAUDE_CONFIG_DIR="/nowhere")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.started, [[self.exe, inbox.WRITER, "3", "--say=north", "--yes"]])
+
+
 if __name__ == "__main__":
     unittest.main()
