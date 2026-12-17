@@ -36,7 +36,7 @@ import unicodedata
 from .common import TEMP_PREFIX, Refusal, file_mode, held
 
 __all__ = ["NAME", "SCHEMA", "Fault", "path_of", "digest", "stage", "load", "check",
-           "refuse_stopped", "hold", "problem", "complete", "strays", "sweep", "deduplicated"]
+           "refuse_stopped", "hold", "problem", "examine", "complete", "strays", "sweep", "deduplicated"]
 
 NAME = ".new.journal"
 SCHEMA = "agentik.decisions.journal/1"
@@ -550,18 +550,21 @@ def _holds(path, want):
         return False
 
 
-def complete(home, out, bounds, confirm, verb="render --repair"):
-    """R4 step 1: the journal of `home` read under R5's bounds and every entry checked before
-    any is acted on; then each target replaced from its temp file, each draft removed, the
-    journal removed, one line printed for each file completed. A Refusal, with nothing
-    written, on the first fault. The set of temp paths the journal named; None when there
-    was no journal. qa3-decisions-recovery-2 R1: `bounds.screen` first, before any file the
-    journal names is read; a path it refuses refuses the whole journal, which stays. R2, as
-    R8 narrows it: after every check, before the first replacement or removal, `confirm(sha256
-    of the journal, [each file it changes, as shown])` is called once where any is; an entry
-    already done asks nothing. R9: an entry whose target already holds the journal's bytes is
-    never renamed; after `confirm`, its temp file's name is removed (one unlink, no link
-    followed, the target untouched), so every rename is of an entry `confirm` named."""
+class Examined:
+    """What `examine` found: the journal, its bytes and sha256, its entries, and the work
+    left (`replace` [(target, temp, want)], `remove`, `spent`, `changed` as shown)."""
+
+    def __init__(self, journal, shown, data, files, replace, remove, spent, changed):
+        self.journal, self.shown, self.data, self.files = journal, shown, data, files
+        self.replace, self.remove, self.spent = replace, remove, spent
+        self.changed = changed
+        self.sha256 = digest(data)
+
+
+def examine(home, bounds, verb="render --repair"):
+    """R4 step 1's reading, writing nothing: the journal of `home` read under R5's bounds and
+    every entry checked; an `Examined`, or None where there is no journal. A Refusal on the
+    first fault. qa4 step 2: the helper's preview of a repair reads it too."""
     journal = path_of(home)
     if not os.path.lexists(journal):
         return None
@@ -610,7 +613,7 @@ def complete(home, out, bounds, confirm, verb="render --repair"):
                     raise refused("the temp file %s holds other bytes than the journal "
                                   "names" % temp)
                 if _bytes_of(target) != want:
-                    replace.append((target, temp))
+                    replace.append((target, temp, want))
                     changes.append(target)
                 else:
                     spent.append(temp)
@@ -640,8 +643,30 @@ def complete(home, out, bounds, confirm, verb="render --repair"):
         raise refused(exc)
     except OSError as exc:
         raise refused("a file it names cannot be read (%s)" % (exc.strerror or exc))
-    if changed:
-        confirm(digest(data), [_shown(path) for path in changed])
+    return Examined(journal, shown, data, files, replace, remove, spent,
+                    [_shown(path) for path in changed])
+
+
+def complete(home, out, bounds, confirm, verb="render --repair"):
+    """R4 step 1: the journal of `home` read under R5's bounds and every entry checked before
+    any is acted on; then each target replaced from its temp file, each draft removed, the
+    journal removed, one line printed for each file completed. A Refusal, with nothing
+    written, on the first fault. The set of temp paths the journal named; None when there
+    was no journal. qa3-decisions-recovery-2 R1: `bounds.screen` first, before any file the
+    journal names is read; a path it refuses refuses the whole journal, which stays. R2, as
+    R8 narrows it: after every check, before the first replacement or removal, `confirm(sha256
+    of the journal, [each file it changes, as shown])` is called once where any is; an entry
+    already done asks nothing. R9: an entry whose target already holds the journal's bytes is
+    never renamed; after `confirm`, its temp file's name is removed (one unlink, no link
+    followed, the target untouched), so every rename is of an entry `confirm` named."""
+    found = examine(home, bounds, verb)
+    if found is None:
+        return None
+    journal, shown, files = found.journal, found.shown, found.files
+    replace = [(target, temp) for target, temp, _want in found.replace]
+    remove, spent = found.remove, found.spent
+    if found.changed:
+        confirm(found.sha256, found.changed)
     for temp in spent:
         try:
             os.unlink(temp)
