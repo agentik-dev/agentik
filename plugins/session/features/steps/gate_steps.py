@@ -267,19 +267,24 @@ def nothing_queued(ctx):
     assert not os.path.exists(ctx.ran), "the command ran"
 
 
-@step(r"its standard output is one JSON object, busy, with the position the job would take")
-def one_object(ctx):
+@step(r"its standard output is one JSON object, busy, with the held job alone ahead and the "
+      r"position (\d+) the job would take")
+def one_object(ctx, pos):
     out = ctx.p.stdout.strip()
     assert out and len(out.splitlines()) == 1, ("not one line", ctx.p.stdout)
     doc = json.loads(out)
     assert isinstance(doc, dict) and doc.get("busy") is True, ("not busy", doc)
-    assert isinstance(doc.get("position"), int) and doc["position"] >= 1, ("no position", doc)
-    assert ctx.held in doc.get("ahead", []), ("the held job is not ahead", doc)
+    assert doc.get("ahead") == [ctx.held], ("the jobs ahead", doc)
+    # review 1 F4: the place exactly, one plain job ahead, so the next place (gate.busy_slot)
+    assert doc.get("position") == int(pos), ("the position", doc)
 
 
-@step(r"its standard output says busy and that nothing was queued")
-def busy_text(ctx):
-    assert ctx.p.stdout.startswith("busy: ") and "queued nothing" in ctx.p.stdout, ctx.p.stdout
+@step(r"its standard output says busy, one job ahead at position (\d+), and that nothing was "
+      r"queued")
+def busy_text(ctx, pos):
+    out = ctx.p.stdout
+    assert out.startswith("busy: ") and "queued nothing" in out, out
+    assert "busy: 1 of this repo's jobs ahead, position %d;" % int(pos) in out, out
 
 
 @step(r"no wait was taken on the held job: it is still queued, and no result line of it shows")
