@@ -76,7 +76,9 @@ while time.time() < end:
     if found and not typed and not done:
         code = found.group(1)
         wrong = b"Z" * len(code) if code != b"Z" * len(code) else b"Y" * len(code)
-        lines = {"the code": [code], "a wrong code": [wrong, code]}[spec["answer"]]
+        near = code[:-1] + (b"2" if code[-1:] != b"2" else b"3")
+        lines = {"the code": [code], "a wrong code": [wrong, code], "an empty line": [b"", code],
+                 "the code with one character changed": [near, code]}[spec["answer"]]
         typed = [line.decode("ascii") for line in lines]
         os.write(fd, b"".join(line + b"\n" for line in lines))
     if done and not data:
@@ -159,7 +161,8 @@ class Home:
 
     def at_terminal(self, argv, cwd, parent="typist", answer="the code", env=None):
         """`argv` run by `DRIVER`, saved as bin/`parent`, on a pseudo-terminal; the prompt it
-        reads answered with `answer` ("the code" or "a wrong code"). A dict: `exit`,
+        reads answered with `answer` ("the code"; or "a wrong code", "an empty line" or "the code
+        with one character changed", each then the code). A dict: `exit`,
         `terminal` (the bytes the terminal got, typed lines echoed), `typed`, `stdout`,
         `stderr` and `orphan_parent`, the driver's parent once it left its own."""
         self.count += 1

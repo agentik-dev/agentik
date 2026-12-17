@@ -154,8 +154,8 @@ def previewed(ctx):
         ("a ledger is not previewed", p.stdout[-600:])
 
 
-@step(r"the terminal challenge runs in a child at a terminal, and (the code|a wrong code) is "
-      r"typed(?:, then the right one)?")
+@step(r"the terminal challenge runs in a child at a terminal, and (the code with one character "
+      r"changed|the code|a wrong code|an empty line) is typed(?:, then the right one)?")
 def challenge(ctx, answer):
     home = ctx.home
     ctx.r = home.at_terminal([sys.executable, "-c", CHALLENGE], home.top, answer=answer)
