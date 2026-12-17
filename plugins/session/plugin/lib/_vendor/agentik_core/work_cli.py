@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -53,6 +54,8 @@ SNAPSHOT_SCHEMA = state_db.SNAPSHOT_SCHEMA
 TOMBSTONE_DAYS = 90
 DAY = state_db.DAY
 GIT_TIMEOUT = 10
+BACKLOG_TIMEOUT = 30
+_GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
 
 ROWS_22_KEYS = (
     "row",
@@ -85,6 +88,7 @@ _CONTROL_BAD = re.compile(
     r"\u2060-\u2064\u2066-\u206f\ud800-\udfff\ufeff]"
 )
 _SURROGATE_BAD = re.compile(r"[\ud800-\udfff]")
+_ROW_ID_RE = re.compile(r"[0-9]{1,18}")  # ASCII digits alone, within SQLite's INTEGER
 _FROM_NICE_RE = re.compile(r"^(\S+)\s+n[0-9]+\b")
 _EMPTY_REPRO = frozenset({"", "none", "n/a", "na", "-", "tbd"})
 _LEVEL_ORDER = {"S1": 1, "S2": 2, "S3": 3, "S4": 4}
@@ -132,7 +136,7 @@ def _emit_error(t: term.Term, schema: str, label: str, code: str, message: str,
         return exit_code
     t.refusal_card(
         label=label,
-        state="refused" if exit_code == 2 else "failed",
+        state="refused" if exit_code == 2 else ("unknown" if exit_code == 3 else "failed"),
         why=message,
         fix=fix,
         next_command=bool(fix),
@@ -141,12 +145,65 @@ def _emit_error(t: term.Term, schema: str, label: str, code: str, message: str,
     return exit_code
 
 
+def _store_busy(exc: BaseException) -> bool:
+    """A lock another connection held past the busy timeout, told from other store errors."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    text = str(exc).lower()
+    return "locked" in text or "busy" in text
+
+
+def _store_failure(ctx: Dict[str, Any], exc: BaseException) -> int:
+    """One refusal for a store or file error a verb met past its parsing: exit 3 `store_busy`
+    for a held lock, else exit 2 (`store_unavailable`, or the verb's code for a file error)."""
+    t, json_mode, label, schema = ctx["t"], ctx["json_mode"], ctx["label"], ctx["schema"]
+    db_path = ctx.get("db") or "the store"
+    if _store_busy(exc):
+        return _emit_error(
+            t, schema, label, "store_busy",
+            "the store %s is busy: another connection held its write lock past %d ms (%s); "
+            "nothing written, run it again" % (db_path, state_db.BUSY_TIMEOUT_MS, exc),
+            json_mode=json_mode, exit_code=3,
+        )
+    if isinstance(exc, sqlite3.Error):
+        return _emit_error(
+            t, schema, label, "store_unavailable",
+            "the store %s cannot be used: %s" % (db_path, exc),
+            json_mode=json_mode, exit_code=2,
+        )
+    where = getattr(exc, "filename", None) or db_path
+    return _emit_error(
+        t, schema, label, ctx.get("os_code", "store_unavailable"),
+        "%s: %s" % (where, getattr(exc, "strerror", None) or exc),
+        json_mode=json_mode, exit_code=2,
+    )
+
+
+def _guarded(body, argv: Sequence[str], **kwargs: Any) -> int:
+    """Run one verb's `body`; an `sqlite3.Error` or `OSError` it raises past its parsing ends
+    in one refusal through `_emit_error`, never a traceback."""
+    ctx: Dict[str, Any] = {}
+    try:
+        return body(argv, ctx, **kwargs)
+    except (sqlite3.Error, OSError) as exc:
+        if "t" not in ctx:
+            raise
+        return _store_failure(ctx, exc)
+
+
+def _git_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """A copy of `env` without git's location variables: a caller inside a git hook (which
+    exports `GIT_DIR`) is answered for the folder it names, never for the hook's repository."""
+    base = os.environ if env is None else env
+    return {k: v for k, v in base.items() if k not in _GIT_LOCATION_VARS}
+
+
 def _git_run(repo_dir: str, args: Sequence[str], env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
     cmd = ["git", "--no-optional-locks", "-C", repo_dir] + list(args)
     try:
         proc = subprocess.run(
             cmd,
-            env=dict(os.environ if env is None else env),
+            env=_git_env(env),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
@@ -181,6 +238,180 @@ def _dirty_historical_paths(root: str, env: Optional[Dict[str, str]] = None) -> 
         if len(entry) > 3:
             dirty.append(entry[3:])
     return sorted(set(dirty))
+
+
+def _common_git_dir(path: str, env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """The real path of `path`'s common git directory (one for every linked worktree of a
+    repository), as the disk spells it, or None where git finds no repository there."""
+    if not os.path.isdir(path):
+        return None
+    rc, out, _ = _git_run(path, ["rev-parse", "--git-common-dir"], env=env)
+    found = out.strip()
+    if rc != 0 or not found:
+        return None
+    return repo_config.disk_case(os.path.realpath(os.path.join(path, found)))
+
+
+# `import_runs` has no column for the records name a run wrote under (schema version 1), so
+# `state_db.import_hq`, given the name, keeps it in the run's `counts` JSON under this key, in
+# the transaction that writes the run.
+RUN_NAME_KEY = "records_repo"
+
+
+def _run_name(counts: Any) -> Optional[str]:
+    """The records name an import run recorded in its `counts`, or None where it holds none:
+    a value that is no JSON object, a name that is no text, JSON nested past the parser's
+    depth and bytes that are not UTF-8 leave the run unnamed (never a name holding a
+    replacement character). The selects fetch `counts` as bytes, so no value of the column
+    stops the read."""
+    if isinstance(counts, (bytes, bytearray, memoryview)):
+        try:
+            counts = bytes(counts).decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    try:
+        doc = json.loads(counts) if isinstance(counts, str) else None
+    except (ValueError, RecursionError):
+        return None
+    name = doc.get(RUN_NAME_KEY) if isinstance(doc, dict) else None
+    return name if isinstance(name, str) and name else None
+
+
+def _records_name_taken(conn: sqlite3.Connection, name: str, root: str,
+                        env: Optional[Dict[str, str]] = None
+                        ) -> Optional[Tuple[Optional[str], bool, bool]]:
+    """(an import root of a run that wrote under the records name `name` that is another
+    repository than `root`, whether that run recorded its name, False), where the store holds
+    items or findings under that name; else None. A run that recorded no name (made before
+    names were recorded, or outside `work import-rows`) is read as written under its folder's
+    name. Two roots are one repository when their real paths are equal or their common git
+    directories are, each spelled as the disk spells it (a run that recorded its root in
+    another letter case is its own); a recorded root that no longer resolves is another unless
+    its real path is `root`'s. Each distinct recorded root is spelled and its repository read
+    once. Where the name holds items or findings and no run is read under it, the store cannot
+    tell which repository wrote them: (None, False, False). A run with no name accounts for the
+    name's rows only where the store holds no unnamed run of another repository, since that
+    run may have written under any name: where the name's own runs are all unnamed and such a
+    run exists, (that run's root, False, True)."""
+    held = conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM work_items WHERE records_repo = ?) "
+        "OR EXISTS (SELECT 1 FROM findings WHERE records_repo = ?)", (name, name),
+    ).fetchone()[0]
+    if not held:
+        return None
+    real_root = repo_config.disk_case(os.path.realpath(root))
+    root_common: Any = False  # not yet read
+    spelled: Dict[str, str] = {}  # a recorded root -> its real path as the disk spells it
+    other: Dict[str, bool] = {}  # a recorded root -> whether it is another repository
+
+    def spell(recorded: str) -> str:
+        if recorded not in spelled:
+            spelled[recorded] = repo_config.disk_case(os.path.realpath(recorded))
+        return spelled[recorded]
+
+    def is_other(recorded: str) -> bool:
+        nonlocal root_common
+        if recorded not in other:
+            real_recorded = spell(recorded)
+            if real_recorded == real_root:
+                other[recorded] = False
+            else:
+                if root_common is False:
+                    root_common = _common_git_dir(real_root, env=env)
+                other[recorded] = (root_common is None
+                                   or _common_git_dir(real_recorded, env=env) != root_common)
+        return other[recorded]
+
+    runs = [(recorded, _run_name(counts)) for recorded, counts in conn.execute(
+        "SELECT source_root, CAST(counts AS BLOB) FROM import_runs WHERE source_root IS NOT NULL "
+        "ORDER BY id DESC"
+    ).fetchall() if isinstance(recorded, str)]
+    told_by_name = False  # a run of this repository that recorded `name`
+    told_unnamed = False  # a run of this repository with no name, read under `name`
+    for recorded, run_name in runs:
+        named = run_name is not None
+        if (run_name if named else os.path.basename(spell(recorded))) != name:
+            continue
+        if is_other(recorded):
+            return recorded, named, False
+        if named:
+            told_by_name = True
+        else:
+            told_unnamed = True
+    if told_by_name:
+        return None
+    if not told_unnamed:
+        return None, False, False
+    for recorded, run_name in runs:
+        if run_name is None and is_other(recorded):
+            return recorded, False, True
+    return None
+
+
+class _NameTaken(Exception):
+    """Raised by the name check inside `state_db.import_hq`'s transaction: it rolls back."""
+
+    def __init__(self, taken_by: Tuple[Optional[str], bool, bool]):
+        super().__init__(taken_by[0] or "")
+        self.taken_by = taken_by
+
+
+def _refuse_name_taken(t: term.Term, json_mode: bool, repo_name: str, real_root: str,
+                       taken_by: Tuple[Optional[str], bool, bool]) -> int:
+    """The refusal of a plain import under a records name another repository holds, or one
+    the store cannot tell the repository of."""
+    if taken_by[2]:
+        # The name's runs are this repository's and recorded no name, and another
+        # repository's run recorded none either: it may have written under this name.
+        return _emit_error(
+            t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
+            "refused: the records name %r holds rows, and the store holds import runs that "
+            "recorded no name of more than one repository (%s among them, made before runs "
+            "recorded one), so it cannot tell which repository wrote them. Where they are this "
+            "root's, import it with --records-repo %s once (its run then records the name); "
+            "else choose another name"
+            % (repo_name, taken_by[0], shlex.quote(repo_name)),
+            fix="agentik work import-rows %s --records-repo <a name>" % shlex.quote(real_root),
+            json_mode=json_mode, exit_code=2,
+            extra={"records_repo": repo_name, "taken_by": taken_by[0], "taken_by_named": False},
+        )
+    if taken_by[0] is None:
+        # Rows under the name and no run read under it: they came from an import under a
+        # name given by flag before runs recorded one, of a repository the store cannot name.
+        return _emit_error(
+            t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
+            "refused: the records name %r holds rows, and no import run is read under it (none "
+            "recorded that name, and none with no name has that folder name), so the store "
+            "cannot tell which repository wrote them; import this root under a name of its own"
+            % repo_name,
+            fix="agentik work import-rows %s --records-repo <a name>" % shlex.quote(real_root),
+            json_mode=json_mode, exit_code=2,
+            extra={"records_repo": repo_name, "taken_by": None, "taken_by_named": False},
+        )
+    if taken_by[1]:
+        return _emit_error(
+            t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
+            "refused: the records name %r already holds rows of another repository "
+            "(imported from %s)" % (repo_name, taken_by[0]),
+            fix="agentik work import-rows %s --records-repo <another name>"
+            % shlex.quote(real_root),
+            json_mode=json_mode, exit_code=2,
+            extra={"records_repo": repo_name, "taken_by": taken_by[0], "taken_by_named": True},
+        )
+    # A store from before runs recorded their name: the store cannot tell what that run wrote
+    # under, so no import makes the plain one pass again, and the remedy is a placeholder: the
+    # message's two cases are the caller's to choose.
+    return _emit_error(
+        t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
+        "refused: the records name %r may hold rows of another repository: the import run of "
+        "%s recorded no name (it was made before runs recorded one), so it is read as written "
+        "under its folder's name. Where that root wrote under another name, import this root "
+        "with --records-repo %s, each time; where it wrote under %r, choose another name"
+        % (repo_name, taken_by[0], shlex.quote(repo_name), repo_name),
+        fix="agentik work import-rows %s --records-repo <a name>" % shlex.quote(real_root),
+        json_mode=json_mode, exit_code=2,
+        extra={"records_repo": repo_name, "taken_by": taken_by[0], "taken_by_named": False},
+    )
 
 
 def _discover_worktrees(repo_dirs: Sequence[str], env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
@@ -403,7 +634,18 @@ def _open_store(db_path: str, *, readonly: bool = False, create_parent: bool = F
         parent = os.path.dirname(os.path.abspath(db_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-    return state_db.open(db_path, readonly=readonly)
+    conn = state_db.open(db_path, readonly=readonly)
+    if readonly:
+        try:
+            held = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                                "AND name = 'schema_version'").fetchone()
+        except BaseException:
+            conn.close()
+            raise
+        if not held:
+            conn.close()
+            raise state_db.Unavailable("%s holds no store (no schema_version table)" % db_path)
+    return conn
 
 
 def _has_surrogate(argv: Sequence[str]) -> bool:
@@ -495,9 +737,41 @@ def _render_work_rows(t: term.Term, header: str, rows: Sequence[Dict[str, Any]])
     t.reading(header=header, grade="healthy", rows=display_rows, passed=len(rows))
 
 
+def _emit_work_list(t: term.Term, subcommand: str, projected: List[Dict[str, Any]],
+                    json_mode: bool) -> int:
+    if json_mode:
+        payload: Dict[str, Any] = {
+            "schema": ROWS_SCHEMA,
+            "ok": True,
+            "rows": projected,
+            "skipped": [],
+            "trains": [],
+            "asks": [],
+        }
+        if subcommand == "status":
+            payload["summary"] = {
+                "total": len(projected),
+                "dirty": sum(1 for r in projected if r["dirty"] and r["dirty"] > 0),
+                "with_gate": sum(1 for r in projected if r["gate"] is not None),
+            }
+        t.json(payload)
+        return 0
+    _render_work_rows(t, "work " + subcommand, projected)
+    return 0
+
+
 def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
              now: Optional[float] = None, cwd: Optional[str] = None,
              global_flags: Optional[Dict[str, Any]] = None) -> int:
+    """Execute `agentik work (import-rows|list|status|show|close)`; a store or file error
+    is one refusal."""
+    return _guarded(_run_work, argv, out=out, err=err, env=env, now=now, cwd=cwd,
+                    global_flags=global_flags)
+
+
+def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, env=None,
+              now: Optional[float] = None, cwd: Optional[str] = None,
+              global_flags: Optional[Dict[str, Any]] = None) -> int:
     """Execute `agentik work (import-rows|list|status|show|close)`."""
     env_map = os.environ if env is None else env
     now_ts = time.time() if now is None else now
@@ -523,6 +797,9 @@ def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
         )
 
     db_path = ns.db or _default_db_path(env_map)
+    ctx.update(t=t, json_mode=json_mode, db=db_path, label="work " + ns.subcommand,
+               schema={"import-rows": WORK_IMPORT_SCHEMA, "close": WORK_CLOSE_SCHEMA}.get(
+                   ns.subcommand, ROWS_SCHEMA))
 
     if ns.subcommand == "import-rows":
         root = ns.root or work_cwd
@@ -552,14 +829,40 @@ def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
                 json_mode=json_mode, exit_code=2,
             )
         try:
-            counts = state_db.import_hq(conn, root, now_ts, records_repo=ns.records_repo)
             real_root = repo_config.disk_case(os.path.realpath(root))
             repo_name = ns.records_repo or os.path.basename(real_root)
-            search_cli.index_store(conn, records_repo=repo_name)
+            # The name the check read is the name the import writes: the folder's as the
+            # disk spells it, so another letter case of the path is the same name.
+            # The check, the run and its name are one transaction: a lock met here writes
+            # nothing, and no other import writes between the check and the run.
+
+            def name_check(c: sqlite3.Connection) -> None:
+                taken = _records_name_taken(c, repo_name, real_root, env=env_map)
+                if taken is not None:
+                    raise _NameTaken(taken)
+
+            try:
+                counts = state_db.import_hq(conn, real_root, now_ts, records_repo=repo_name,
+                                            check=None if ns.records_repo else name_check)
+            except _NameTaken as refused:
+                return _refuse_name_taken(t, json_mode, repo_name, real_root, refused.taken_by)
+            # The rows are written from here on: a lock met at the index is no refusal.
+            index_skipped = ""
+            try:
+                search_cli.index_store(conn, records_repo=repo_name)
+            except sqlite3.OperationalError as exc:
+                if not _store_busy(exc):
+                    raise
+                index_skipped = ("not refreshed: the store was busy past %d ms (%s); the rows "
+                                 "are written, and the next import refreshes the index"
+                                 % (state_db.BUSY_TIMEOUT_MS, exc))
         finally:
             conn.close()
         if json_mode:
-            t.json({"schema": WORK_IMPORT_SCHEMA, "ok": True, "root": real_root, "counts": counts})
+            doc = {"schema": WORK_IMPORT_SCHEMA, "ok": True, "root": real_root, "counts": counts}
+            if index_skipped:
+                doc["search_index"] = index_skipped
+            t.json(doc)
             return 0
         t.reading(
             header="work import-rows",
@@ -569,12 +872,20 @@ def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
                 ("ok", "work_items_added", str(counts["work_items_added"])),
                 ("ok", "findings_added", str(counts["findings_added"])),
                 ("ok" if counts["issues"] == 0 else "warn", "issues", str(counts["issues"])),
-            ],
+            ] + ([("warn", "search_index", index_skipped)] if index_skipped else []),
             passed=counts["rows_read"],
         )
         return 0
 
     if ns.subcommand in ("list", "status", "show"):
+        if not os.path.lexists(db_path):  # a read creates no store: none is an empty answer
+            if ns.subcommand == "show":
+                return _emit_error(
+                    t, ROWS_SCHEMA, "work show", "not_found",
+                    "work item %r not found: no store at %s" % (ns.key, db_path),
+                    fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
+                )
+            return _emit_work_list(t, ns.subcommand, [], json_mode)
         try:
             conn = _open_store(db_path, readonly=True)
         except state_db.StateError as exc:
@@ -624,25 +935,7 @@ def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
                 records_repo=ns.repo,
             )
             projected = [_row_to_22_keys(conn, it, worktrees, env=env_map) for it in items]
-            if json_mode:
-                payload: Dict[str, Any] = {
-                    "schema": ROWS_SCHEMA,
-                    "ok": True,
-                    "rows": projected,
-                    "skipped": [],
-                    "trains": [],
-                    "asks": [],
-                }
-                if ns.subcommand == "status":
-                    payload["summary"] = {
-                        "total": len(projected),
-                        "dirty": sum(1 for r in projected if r["dirty"] and r["dirty"] > 0),
-                        "with_gate": sum(1 for r in projected if r["gate"] is not None),
-                    }
-                t.json(payload)
-                return 0
-            _render_work_rows(t, "work " + ns.subcommand, projected)
-            return 0
+            return _emit_work_list(t, ns.subcommand, projected, json_mode)
         finally:
             conn.close()
 
@@ -678,17 +971,42 @@ def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
                 )
             target = items[0]
             closed_at = state_db.iso(now_ts)
-            done_date = target.get("done_date") or closed_at[:10]
+            # The status is read and written in one write transaction: only an open row closes.
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute(
-                    "UPDATE work_items SET status = ?, closed_at = ?, done_date = ? WHERE id = ?",
-                    (ns.status, closed_at, done_date, target["id"]),
-                )
-                conn.execute("COMMIT")
+                stored = conn.execute(
+                    "SELECT status, closed_at, done_date FROM work_items WHERE id = ?",
+                    (target["id"],),
+                ).fetchone()
+                if stored is not None and stored[0] == "open":
+                    conn.execute(
+                        "UPDATE work_items SET status = ?, closed_at = ?, done_date = ? "
+                        "WHERE id = ? AND status = 'open'",
+                        (ns.status, closed_at, stored[2] or closed_at[:10], target["id"]),
+                    )
+                    conn.execute("COMMIT")
+                else:
+                    conn.execute("ROLLBACK")
             except BaseException:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+            if stored is None:
+                return _emit_error(
+                    t, WORK_CLOSE_SCHEMA, "work close", "not_found",
+                    "work item %r not found" % ns.key,
+                    fix="agentik work list --all", json_mode=json_mode, exit_code=2,
+                )
+            unchanged = stored[0] != "open"
+            if unchanged and stored[0] != ns.status:
+                return _emit_error(
+                    t, WORK_CLOSE_SCHEMA, "work close", "already_closed",
+                    "work item %r is already %s (closed_at %s); nothing written"
+                    % (target["key"], stored[0], stored[1] or stored[2] or "unknown"),
+                    json_mode=json_mode, exit_code=2,
+                    extra={"status": stored[0], "closed_at": stored[1]},
+                )
+            shown_at = stored[1] if unchanged else closed_at
             if json_mode:
                 t.json({
                     "schema": WORK_CLOSE_SCHEMA,
@@ -696,13 +1014,16 @@ def run_work(argv: Sequence[str], *, out=None, err=None, env=None,
                     "key": target["key"],
                     "records_repo": target["records_repo"],
                     "status": ns.status,
-                    "closed_at": closed_at,
+                    "closed_at": shown_at,
+                    "unchanged": unchanged,
                 })
                 return 0
             t.reading(
-                header="work close",
+                header="work close: %s %s%s" % (
+                    target["key"], ns.status, ", unchanged" if unchanged else ""),
                 grade="healthy",
-                rows=[("ok", target["key"], "%s at %s" % (ns.status, closed_at))],
+                rows=[("ok", target["key"], "%s at %s%s" % (
+                    ns.status, shown_at, " (unchanged)" if unchanged else ""))],
                 passed=1,
             )
             return 0
@@ -741,18 +1062,131 @@ def _build_findings_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _backlog_item(rank: int, row: Dict[str, Any]) -> Dict[str, Any]:
+def _newest_import_roots(conn: sqlite3.Connection) -> Dict[str, str]:
+    """Each records name's newest import root: the `source_root` of the newest import run that
+    recorded it wrote under that name. A run that recorded no name tells no root, so its
+    name's findings get null ranks rather than another repository's placement."""
+    roots: Dict[str, str] = {}
+    for src, counts in conn.execute(
+        "SELECT source_root, CAST(counts AS BLOB) FROM import_runs WHERE source_root IS NOT NULL "
+        "ORDER BY id DESC"
+    ).fetchall():
+        name = _run_name(counts)
+        if name is not None and isinstance(src, str) and src:
+            roots.setdefault(name, src)
+    return roots
+
+
+def _backlog_view(root: str, env: Dict[str, str]) -> Tuple[Optional[Dict[str, Any]], str]:
+    """(the repository object of `agentik-decisions backlog --json <root>`, "") or (None, why).
+    The tool is found on `env`'s PATH and run with git's location variables left out."""
+    tool = shutil.which("agentik-decisions", path=env.get("PATH") or os.defpath)
+    if not tool:
+        return None, "agentik-decisions is not on PATH"
+    try:
+        proc = subprocess.run(
+            [tool, "backlog", "--json", root],
+            env=_git_env(env),
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=BACKLOG_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "agentik-decisions backlog took over %d s" % BACKLOG_TIMEOUT
+    except OSError as exc:
+        return None, "agentik-decisions backlog did not start: %s" % (exc.strerror or exc)
+    if proc.returncode != 0:
+        return None, "agentik-decisions backlog exited %d" % proc.returncode
+    try:
+        doc = json.loads(proc.stdout)
+    except (ValueError, RecursionError):
+        return None, "agentik-decisions backlog printed no JSON"
+    repos = doc.get("repos") if isinstance(doc, dict) else None
+    if not (isinstance(repos, list) and len(repos) == 1 and isinstance(repos[0], dict)):
+        return None, "agentik-decisions backlog held no view of %s" % root
+    fault = _view_fault(repos[0])
+    if fault:
+        return None, "agentik-decisions backlog held no view of %s: %s" % (root, fault)
+    return repos[0], ""
+
+
+def _positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+# How deep `order` and a step may nest. The decisions tool writes both flat; the answer prints
+# them through a printer that recurses, so a value nested deeper than this is a fault.
+VIEW_DEPTH = 16
+
+
+def _deeper_than(value: Any, limit: int) -> bool:
+    """Whether lists and objects nest in `value` past `limit` levels, read without recursion."""
+    stack = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            node = list(node.values())
+        elif not isinstance(node, list):
+            continue
+        if depth >= limit:
+            return True
+        stack.extend((child, depth + 1) for child in node)
+    return False
+
+
+def _view_fault(view: Dict[str, Any]) -> str:
+    """What makes one repository's backlog view unusable, or "" where its types hold: `items`
+    and `steps` lists of objects, each item's `rank` an integer above 0 (never a boolean),
+    its `id`, `title`, `placed_as` and `span` text, `after_step` an integer, the latter two
+    or null; `handoff` text or null, `order` an object or null, neither it nor a step nested
+    past `VIEW_DEPTH` levels."""
+    items, steps = view.get("items"), view.get("steps")
+    if not isinstance(items, list):
+        return "items is no list"
+    if not (isinstance(steps, list) and all(isinstance(s, dict) for s in steps)):
+        return "steps is no list of objects"
+    if not (view.get("handoff") is None or isinstance(view.get("handoff"), str)):
+        return "handoff is no text"
+    if not (view.get("order") is None or isinstance(view.get("order"), dict)):
+        return "order is no object"
+    if _deeper_than([view.get("order")] + steps, VIEW_DEPTH + 1):
+        return "order or a step nests past %d levels" % VIEW_DEPTH
+    for item in items:
+        if not isinstance(item, dict):
+            return "an item is no object"
+        if not _positive_int(item.get("rank")):
+            return "a rank is no integer above 0"
+        if "id" in item and not isinstance(item["id"], str):
+            return "an id is no text"
+        if not (isinstance(item.get("title"), str) and isinstance(item.get("placed_as"), str)):
+            return "a title or placed_as is no text"
+        after, span = item.get("after_step"), item.get("span")
+        if not (after is None or _positive_int(after)) or not (span is None or isinstance(span, str)):
+            return "an after_step or span is of another type"
+    return ""
+
+
+def _backlog_item(row: Dict[str, Any], placed: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """One finding in the backlog schema: `rank`, `title`, `placed_as`, `after_step` and `span`
+    are the backlog's where it holds the finding (`placed`), else no rank and the store's text;
+    `level`, `level_from` and `line` are the store's."""
     lvl = row.get("level")
+    got = placed or {}
     return {
         "id": row["ext_id"],
-        "rank": rank,
+        "rank": got.get("rank"),
         "line": int(row["source_line"]) if row.get("source_line") is not None else 0,
-        "title": row["finding"],
+        "title": got["title"] if "title" in got else row["finding"],
         "level": lvl,
-        "placed_as": lvl or "S4",
+        "placed_as": got["placed_as"] if "placed_as" in got else (lvl or "S4"),
         "level_from": "cell" if lvl else None,
-        "after_step": None,
-        "span": None,
+        "after_step": got.get("after_step"),
+        "span": got.get("span"),
         "area": row.get("area"),
         "section": row.get("section"),
         "evidence": row.get("evidence"),
@@ -766,6 +1200,14 @@ def _backlog_item(rank: int, row: Dict[str, Any]) -> Dict[str, Any]:
 def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
                  now: Optional[float] = None, cwd: Optional[str] = None,
                  global_flags: Optional[Dict[str, Any]] = None) -> int:
+    """Execute `agentik findings (list|level)`; a store or file error is one refusal."""
+    return _guarded(_run_findings, argv, out=out, err=err, env=env, now=now, cwd=cwd,
+                    global_flags=global_flags)
+
+
+def _run_findings(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, env=None,
+                  now: Optional[float] = None, cwd: Optional[str] = None,
+                  global_flags: Optional[Dict[str, Any]] = None) -> int:
     """Execute `agentik findings (list|level)`."""
     del cwd
     env_map = os.environ if env is None else env
@@ -791,6 +1233,8 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
         )
 
     db_path = ns.db or _default_db_path(env_map)
+    ctx.update(t=t, json_mode=json_mode, db=db_path, label="findings " + ns.subcommand,
+               schema=FINDINGS_LEVEL_SCHEMA if ns.subcommand == "level" else BACKLOG_SCHEMA)
 
     if ns.subcommand == "list":
         if ns.level is not None and ns.level not in _VALID_LEVELS:
@@ -799,6 +1243,12 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
                 "--level must be one of S1, S2, S3, S4",
                 json_mode=json_mode, exit_code=2,
             )
+        if not os.path.lexists(db_path):  # a read creates no store: none is an empty answer
+            if json_mode:
+                t.json({"schema": BACKLOG_SCHEMA, "ok": True, "repos": [], "skipped": []})
+                return 0
+            t.empty_section("findings", start_cmd="agentik work import-rows", count_note="0 findings")
+            return 0
         try:
             conn = _open_store(db_path, readonly=True)
         except state_db.StateError as exc:
@@ -837,15 +1287,27 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
             ).fetchall():
                 closed_lines.setdefault(crepo, []).append(int(cline))
 
+            roots = _newest_import_roots(conn) if json_mode else {}
             repos_out: List[Dict[str, Any]] = []
             for repo_name in sorted(by_repo):
-                items = [_backlog_item(idx + 1, row) for idx, row in enumerate(by_repo[repo_name])]
+                view: Optional[Dict[str, Any]] = None
+                root = roots.get(repo_name)
+                if root and os.path.isdir(root):
+                    view, why = _backlog_view(root, env_map)
+                    if view is None:
+                        (err if err is not None else sys.stderr).write(
+                            "findings list: %s: no placement, ranks are null: %s\n"
+                            % (repo_name, why))
+                placed = {i["id"]: i for i in (view or {}).get("items", []) if "id" in i}
+                items = [_backlog_item(row, placed.get(row["ext_id"])) for row in by_repo[repo_name]]
+                # the backlog's order first; the findings it does not hold follow by level and id
+                items.sort(key=lambda i: (i["rank"] is None, i["rank"] or 0))
                 repos_out.append({
                     "repo": repo_name,
                     "nice": "NICE_TO_HAVE.md",
-                    "handoff": None,
-                    "order": None,
-                    "steps": [],
+                    "handoff": view.get("handoff") if view else None,
+                    "order": view.get("order") if view else None,
+                    "steps": list(view["steps"]) if view else [],
                     "items": items,
                     "closed": list(closed_lines.get(repo_name, ())),
                 })
@@ -924,6 +1386,9 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
                 json_mode=json_mode, exit_code=2,
             )
         try:
+            # The lookup, the S3 count, the cap and the write run in one write transaction, so
+            # that a second admitter waits for the first and counts what it wrote.
+            conn.execute("BEGIN IMMEDIATE")
             params: List[Any] = [fid]
             repo_clause = ""
             if ns.repo:
@@ -935,7 +1400,7 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
             )
             cols = [d[0] for d in cur.description]
             matches = [dict(zip(cols, r)) for r in cur.fetchall()]
-            if not matches and fid.isdigit():
+            if not matches and _ROW_ID_RE.fullmatch(fid):
                 cur2 = conn.execute(
                     "SELECT * FROM findings WHERE id = ?" + repo_clause,
                     tuple([int(fid)] + ([ns.repo] if ns.repo else [])),
@@ -999,16 +1464,11 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
                 else None
             )
             new_evidence = reproducer.strip() if (reproducer and reproducer.strip()) else target.get("evidence")
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                conn.execute(
-                    "UPDATE findings SET level = ?, evidence = ?, expires_at = ? WHERE id = ?",
-                    (new_level, new_evidence, new_expires, target["id"]),
-                )
-                conn.execute("COMMIT")
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+            conn.execute(
+                "UPDATE findings SET level = ?, evidence = ?, expires_at = ? WHERE id = ?",
+                (new_level, new_evidence, new_expires, target["id"]),
+            )
+            conn.execute("COMMIT")
 
             search_cli.index_store(conn, records_repo=repo_name)
 
@@ -1033,7 +1493,11 @@ def run_findings(argv: Sequence[str], *, out=None, err=None, env=None,
             )
             return 0
         finally:
-            conn.close()
+            try:
+                if conn.in_transaction:  # a refusal inside the transaction writes nothing
+                    conn.execute("ROLLBACK")
+            finally:
+                conn.close()
 
     return _emit_error(
         t, BACKLOG_SCHEMA, "findings", "usage", "unknown subcommand %r" % ns.subcommand,
@@ -1096,6 +1560,14 @@ def _write_atomic_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
 def run_state(argv: Sequence[str], *, out=None, err=None, env=None,
               now: Optional[float] = None, cwd: Optional[str] = None,
               global_flags: Optional[Dict[str, Any]] = None) -> int:
+    """Execute `agentik state export`; a store or file error is one refusal."""
+    return _guarded(_run_state, argv, out=out, err=err, env=env, now=now, cwd=cwd,
+                    global_flags=global_flags)
+
+
+def _run_state(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, env=None,
+               now: Optional[float] = None, cwd: Optional[str] = None,
+               global_flags: Optional[Dict[str, Any]] = None) -> int:
     """Execute `agentik state export`."""
     env_map = os.environ if env is None else env
     now_ts = time.time() if now is None else now
@@ -1149,7 +1621,15 @@ def run_state(argv: Sequence[str], *, out=None, err=None, env=None,
             "refused: %s/state must not be a symbolic link or leave product repo" % real_prod,
             json_mode=json_mode, exit_code=2,
         )
+    if (os.path.lexists(state_dir) and not os.path.isdir(state_dir)) or os.path.isdir(snap_candidate):
+        return _emit_error(
+            t, SNAPSHOT_SCHEMA, "state export", "export_target_invalid",
+            "refused: %s must be a folder and %s a file" % (state_dir, snap_candidate),
+            json_mode=json_mode, exit_code=2,
+        )
     db_path = ns.db or _default_db_path(env_map)
+    ctx.update(t=t, json_mode=json_mode, db=db_path, label="state export", schema=SNAPSHOT_SCHEMA,
+               os_code="export_target_invalid")
     try:
         conn = _open_store(db_path, readonly=True)
     except state_db.StateError as exc:

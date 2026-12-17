@@ -779,14 +779,20 @@ def _parse_row(text: str, key: str) -> tuple:
 
 
 def _put_item(conn, repo: str, rec: dict, rel: str, digest: str, now: float) -> bool:
-    """Insert or refresh one work item; whether a row was added. An unchanged file is left."""
-    old = conn.execute("SELECT id, source_sha256 FROM work_items WHERE records_repo = ? "
-                       "AND key = ?", (repo, rec["key"])).fetchone()
+    """Insert or refresh one work item; whether a row was added. An unchanged file is left.
+    A closure the store made (status not open, no `done` cell stored) is kept while the
+    file's `done` cell stays empty; a row its own file closed reopens when the cell empties."""
+    old = conn.execute("SELECT id, source_sha256, status, done_raw, closed_at, done_date "
+                       "FROM work_items WHERE records_repo = ? AND key = ?",
+                       (repo, rec["key"])).fetchone()
     if old and old[1] == digest:
         return False
-    closed = None if rec["status"] == "open" else (rec["done_date"] or iso(now))
+    status, done_date = rec["status"], rec["done_date"]
+    closed = None if status == "open" else (done_date or iso(now))
+    if old and old[2] != "open" and old[3] is None and rec["done_raw"] is None:
+        status, closed, done_date = old[2], old[4], old[5]
     vals = (rec["title"], rec["level"], rec["level_raw"], rec["origin"], rec["base"],
-            rec["branch"], rec["shape"], rec["status"], rec["done_date"], rec["done_raw"],
+            rec["branch"], rec["shape"], status, done_date, rec["done_raw"],
             rec["ruling"], rec["owed"], rel, digest, iso(now), closed)
     if old:
         conn.execute("UPDATE work_items SET title = ?, level = ?, level_raw = ?, origin = ?, "
@@ -849,16 +855,22 @@ def _import_nice(conn, run_id: int, repo: str, root: str, now: float) -> int:
     return added
 
 
-def import_hq(conn, root, now: float, *, records_repo: str | None = None) -> dict:
+def import_hq(conn, root, now: float, *, records_repo: str | None = None,
+              check=None) -> dict:
     """Read `<root>/history/rows/*/row.md` into `work_items` and `<root>/NICE_TO_HAVE.md` into
     parked `findings`, each with its path (relative to `root`) and SHA-256; the counts. Open
     or closed comes from the `done` cell alone. A malformed record is an `import_issues` line;
     a second run over unchanged files adds nothing. `records_repo` defaults to the root's
-    folder name."""
+    folder name; one given is kept under that key in the run's stored counts, written in the
+    transaction that writes the run. `check`, where given, is called with `conn` after
+    `BEGIN IMMEDIATE` and before the run is written; what it raises rolls the transaction
+    back and reaches the caller, nothing written."""
     root = os.path.realpath(os.fspath(root))
     repo = records_repo or os.path.basename(root)
     counts = {"work_items_added": 0, "findings_added": 0, "rows_read": 0}
     with _immediate(conn):
+        if check is not None:
+            check(conn)
         run_id = _run_start(conn, root, now)
         rows = os.path.join(root, "history", "rows")
         for key in sorted(os.listdir(rows)) if os.path.isdir(rows) else []:
@@ -882,5 +894,6 @@ def import_hq(conn, root, now: float, *, records_repo: str | None = None) -> dic
         counts["findings_added"] = _import_nice(conn, run_id, repo, root, now)
         counts["issues"] = conn.execute("SELECT count(*) FROM import_issues WHERE run_id = ?",
                                         (run_id,)).fetchone()[0]
-        _run_end(conn, run_id, now, counts)
+        _run_end(conn, run_id, now,
+                 dict(counts, records_repo=records_repo) if records_repo else counts)
     return counts
