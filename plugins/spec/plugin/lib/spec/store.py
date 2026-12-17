@@ -56,6 +56,7 @@ GATES_HEAD = ("# The edit gates: an edit tool or a shell write to a file below i
               "# one line a path or pattern, relative to this checkout's top.\n")
 ATTRIBUTES = ".gitattributes"
 MERGE_LINE = "spec/log.jsonl merge=union"
+INFO_MOST = 1048576  # bytes; a larger info/attributes is read as holding a rule
 PLACEHOLDER = ("Replace this line with one line a statement, `- %d.1 sentence` holding one "
                "RFC 2119 keyword, closed by `(rewords A.B)` or `(replaces A.B)` where it "
                "takes another's place, or `- retires A.B`, closed by `(unbuilt)` where A.B "
@@ -133,6 +134,66 @@ def git(folder, *args):
         raise Refusal("git cannot run (%s)" % (exc.strerror or exc), "no_checkout")
     out = os.fsdecode(p.stdout)
     return p.returncode, out[:-1] if out.endswith("\n") else out
+
+
+def log_path(store):
+    """The store's `spec/log.jsonl` as a path from its checkout's top, `/` between parts."""
+    return os.path.relpath(store.log, store.checkout).replace(os.sep, "/")
+
+
+def covered(store):
+    """True where the store's log merges by union from tracked rules alone: git, reading the
+    index's `.gitattributes` files with no system and no user attributes file, answers
+    `merge` `union` for it, and the repository's `info/attributes` holds no line that is
+    neither blank nor a comment. A git failure, a timeout or any other answer is False, so
+    the verb writes the merge line as before."""
+    env = _git_env()
+    env.pop("GIT_ATTR_SOURCE", None)
+    env["GIT_ATTR_NOSYSTEM"] = "1"
+    base = ["git", "--no-replace-objects", "-C", store.checkout]
+    log = log_path(store)
+    try:
+        info = subprocess.run(base + ["rev-parse", "--git-path", "info/attributes"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, env=env, timeout=GIT_TIMEOUT)
+        if info.returncode != 0:
+            return False
+        said = os.fsdecode(info.stdout).rstrip("\n")
+        if not said:
+            return False
+        local = os.path.join(store.checkout, said)
+        if os.path.lexists(local):
+            if not stat.S_ISREG(os.lstat(local).st_mode):
+                return False
+            with open(local, "rb") as handle:
+                data = handle.read(INFO_MOST + 1)
+            if len(data) > INFO_MOST:
+                return False
+            for line in data.split(b"\n"):
+                line = line.lstrip(b" \t\r")
+                if line and not line.startswith(b"#"):
+                    return False
+        attr = subprocess.run(base + ["-c", "core.attributesFile=%s" % os.devnull,
+                                      "check-attr", "--cached", "-z", "merge", "--", log],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, env=env, timeout=GIT_TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return False
+    if attr.returncode != 0:
+        return False
+    return os.fsdecode(attr.stdout).split("\0") == [log, "merge", "union", ""]
+
+
+def merge_line(store):
+    """[(path, text)] of the store's own `.gitattributes` with the merge line appended, where
+    its text lacks that exact line; else []."""
+    attributes = os.path.join(store.top, ATTRIBUTES)
+    old = read_text(attributes) if os.path.lexists(attributes) else ""
+    if MERGE_LINE in (line.strip() for line in old.split("\n")):
+        return []
+    if old and not old.endswith("\n"):
+        old += "\n"
+    return [(attributes, old + MERGE_LINE + "\n")]
 
 
 def bounded_err(argv, timeout, **kwargs):
@@ -950,21 +1011,23 @@ def cmd_propose(store, opts, out, err):
                 raise Refusal("propose: %s Nothing written." % " ".join(refusals), "refused",
                               exit=1)
         texts = [(draft, text)]
+        union = False
         if first:
             texts.append((store.view, speclog.live_view(FIRST_VIEW, speclog._fold({}, []))))
-            attributes = os.path.join(store.top, ATTRIBUTES)
-            old = read_text(attributes) if os.path.lexists(attributes) else ""
-            if MERGE_LINE not in (line.strip() for line in old.split("\n")):
-                if old and not old.endswith("\n"):
-                    old += "\n"
-                texts.append((attributes, old + MERGE_LINE + "\n"))
+            union = covered(store)
+            if not union:
+                texts.extend(merge_line(store))
         made = make_folders(store, (store.spec, store.drafts), "propose")
         try:
             commit_texts(texts)
         except BaseException:
             remove_folders(made)
             raise
-    if first:
+    if first and union:
+        reqlint.write(out, "propose: made the spec store at %s: %s and %s/; %s already merges "
+                      "by union, so no %s was written\n"
+                      % (shown(store.top), VIEW, FOLDER, shown(log_path(store)), ATTRIBUTES))
+    elif first:
         reqlint.write(out, "propose: made the spec store at %s: %s, %s/ and the merge line "
                       "in %s\n" % (shown(store.top), VIEW, FOLDER, ATTRIBUTES))
     reqlint.write(out, "propose: wrote %s, draft spec record %d; its number is provisional "
