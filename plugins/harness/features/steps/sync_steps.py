@@ -7,7 +7,6 @@ import json
 import os
 import stat
 import subprocess
-import sys
 import time
 
 from gherkin_run import step
@@ -100,14 +99,16 @@ def replaced_atomically(ctx):
     assert after == ctx.real_dir, (ctx.real_dir, after)
 
 
-@step(r"another process holds each sync lock file under the state folder exclusively")
-def hold_locks(ctx):
+@step(r"another process holds each sync lock file under the state folder (exclusively|shared)")
+def hold_locks(ctx, how):
+    # A shared holder blocks an exclusive request as an exclusive holder does, and lets a shared
+    # one through: the shared row tells the statement's exclusive lock from a shared one.
     paths = glob.glob(os.path.join(ctx.state, "**", "sync-*.lock"), recursive=True)
     assert paths, "no sync lock file under the state folder"
     ctx.held = []
     for path in paths:
         fd = os.open(path, os.O_RDWR)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX if how == "exclusively" else fcntl.LOCK_SH)
         ctx.held.append(fd)
 
     def release():
@@ -120,17 +121,27 @@ def hold_locks(ctx):
 
 @step(r"sync starts for the claude driver")
 def start_sync(ctx):
-    argv = [sys.executable, "-m", "agentik_harness.cli_entry", "sync", "--driver", "claude",
-            "--json", ctx.top]
-    ctx.proc = subprocess.Popen(argv, cwd=fx.TOP, env=ctx.env, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True)
+    # The child logs each flock it asks for as it asks, so the next step knows when sync has
+    # reached the lock rather than guessing how long the interpreter takes to start.
+    argv = fx.audited_harness_argv("sync", "--driver", "claude", "--json", ctx.top)
+    ctx.proc = subprocess.Popen(argv, cwd=fx.TOP, env=fx.audit_env(ctx, "fcntl.flock"),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     ctx.cleanup(lambda: ctx.proc.poll() is None and ctx.proc.kill())
 
 
-@step(r"sync has not finished after one second")
+@step(r"sync asks for the lock and is still waiting two seconds later")
 def still_waiting(ctx):
-    time.sleep(1.0)
-    assert ctx.proc.poll() is None, ("sync finished while the lock was held", ctx.proc.returncode)
+    deadline = time.monotonic() + 60
+    while not [e for e in fx.audit_events(ctx) if e[2] != fcntl.LOCK_UN]:
+        assert ctx.proc.poll() is None, ("sync finished and never asked for a lock",
+                                         ctx.proc.returncode, ctx.proc.stderr.read()[-400:])
+        assert time.monotonic() < deadline, "sync asked for no lock within 60 s"
+        time.sleep(0.05)
+    try:
+        ctx.proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        return
+    raise AssertionError(("sync finished while the lock was held", ctx.proc.returncode))
 
 
 @step(r"sync exits 0 once the lock is released")
