@@ -1660,13 +1660,14 @@ def _starts_at(c, k: int, ctx) -> list:
 
 
 def _bare(name: str):
-    """Review 1 fix 6 (L1): a bare repo operand as the verbs resolve it (`land.resolve_repo`),
-    or None where it resolves to no one checkout. Review 2's N6: a Red alone is that miss; any
-    other fault reaches `_judge`'s caller, which refuses (R14)."""
-    from . import land                       # only for a bare operand: the hook seldom pays it
+    """Review 1 fix 6 (L1): a bare repo operand as the verbs resolve it (`land.resolve_repo`,
+    read from its defining module, `agentik_runner.land`), or None where it resolves to no one
+    checkout. Review 2's N6: a Red alone is that miss; any other fault reaches `_judge`'s
+    caller, which refuses (R14)."""
+    from agentik_runner import land as runner_land   # only for a bare operand: seldom paid
     try:
-        return land.resolve_repo(name)
-    except land.Red:                         # no one checkout: judged where it stands
+        return runner_land.resolve_repo(name)
+    except runner_land.Red:                  # no one checkout: judged where it stands
         return None
 
 

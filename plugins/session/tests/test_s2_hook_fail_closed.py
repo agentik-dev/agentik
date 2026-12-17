@@ -389,14 +389,15 @@ class Review2B1Test(unittest.TestCase):
 
     def test_r2b1_bare_operand_fault_refuses(self):
         """N6: a Red is the verbs' own miss and judges the operand where it stands, as before;
-        any other fault in `land.resolve_repo` reaches lineguard's R14 refusal."""
-        from claude_session import land
+        any other fault in `land.resolve_repo` reaches lineguard's R14 refusal. Patched in its
+        defining module, where `_bare` reads it (session's `land` only re-exports it)."""
+        from agentik_runner import land as runner_land
 
         def red(name):
-            raise land.Red("repo", 1, "no checkout")
-        with mock.patch.object(land, "resolve_repo", red):
+            raise runner_land.Red("repo", 1, "no checkout")
+        with mock.patch.object(runner_land, "resolve_repo", red):
             self.assertIsNone(lineguard._bare("somerepo"))         # the control
-        with mock.patch.object(land, "resolve_repo", shadow):
+        with mock.patch.object(runner_land, "resolve_repo", shadow):
             with self.assertRaises(NameError):
                 lineguard._bare("somerepo")
 
