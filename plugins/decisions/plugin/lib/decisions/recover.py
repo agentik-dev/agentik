@@ -16,18 +16,18 @@ the ledger writes in, and removes the log lines a `merge=union` merge wrote twic
 Row qa3-decisions-recovery-2, R1: a journal is acted on only where every target, temp file
 and removal is a file a format-2 write of the ledger on the command line makes (`Bounds`),
 and none is an edit-gates list; else it is refused whole before any file it names is read.
-R2: a repair that would change an edit-gated file calls `confirm` once, the batch `accept`'s
-terminal code, before its first replacement. R3: `problem` reads a journal as the repair would.
+R2, as R8 (the owner's choice (a)) narrows it: a repair that would change any file, a draft
+and `OPEN-QUESTIONS.md` included, calls `confirm` once, the batch `accept`'s terminal code,
+before its first replacement or removal; no edit-gates list is read for it and no git command
+runs. R3: `problem` reads a journal as the repair would.
 """
 
 import contextlib
-import fnmatch
 import hashlib
 import json
 import os
 import re
 import stat
-import subprocess
 import sys
 import tempfile
 import time
@@ -260,8 +260,9 @@ def hold(home, lock, wait, err, verb):
 def problem(home, cwd=None, bounds=None):
     """R3: the one problem `problems_of` lists for a journal in `home`, or None.
     qa3-decisions-recovery-2 R3: with `bounds`, the journal is read as the repair reads it,
-    and no file it names is read: one R1 refuses is named so, and one whose completion R2
-    would ask for says that the repair asks at the person's own terminal."""
+    and no file it names is read: one R1 refuses is named so, and one that holds a change
+    (R8: a temp file or a removal still there) says that the repair asks at the person's own
+    terminal."""
     from .ledger import display
     journal = path_of(home)
     if not os.path.lexists(journal):
@@ -288,7 +289,7 @@ def problem(home, cwd=None, bounds=None):
                     "remove it by hand" % (display(journal, cwd), fault))
         pending = [target for target, temp, _want in files if os.path.lexists(temp)] + \
             [path for path, _want in removes if os.path.lexists(path)]
-        if any(bounds.gated(path) for path in pending):
+        if pending:
             tail = " at a terminal of your own"
     return "%s: a stopped write of %d file%s; %s completes it%s" % (
         display(journal, cwd), len(files), "" if len(files) == 1 else "s", REPAIR, tail)
@@ -532,205 +533,9 @@ class Bounds:
             found[path] = False
         return found
 
-    def gated(self, path):
-        """R2: `path`, a target or removal `screen` passed, is edit-gated: by its name, or by
-        a line of its layer's list (`listed`)."""
-        try:
-            by_name = self.kind(path)[0]
-        except Fault:
-            by_name = True
-        return by_name or listed(path)
-
     def said(self, path, cwd=None):
         from .ledger import display
         return "%s is not a file a write of %s makes" % (path, display(self.ledger, cwd))
-
-
-# The session plugin's edit gate (`claude_session.instructionguard.LIST_CAP`, its eg1 R4)
-# reads no line of a list longer than this and gates every file under the list's folder
-# instead; the number is copied, since no plugin imports another's module.
-LIST_CAP = 64 * 1024
-GLOBSTAR = re.compile(r"(?<![^/])\*\*/")
-GLOBSTARS = 6                       # more `**/` in one line than this counts as naming
-
-
-def _folded(text):
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
-
-
-def _spellings(path):
-    """R7: `path`'s absolute spelling and its real path, and, for each spelled inside a
-    worktree `<member>/.claude/worktrees/<n>/`, `<member>/<rest>`, as the session's reader
-    matches a worktree's file against the folder lists above its member."""
-    found = [os.path.abspath(path), os.path.realpath(path)]
-    for each in list(found):
-        parts = each.split(os.sep)
-        for i in range(len(parts) - 3):
-            if _folded(parts[i + 1]) == ".claude" and _folded(parts[i + 2]) == "worktrees" \
-                    and parts[i + 3]:
-                found.append(os.sep.join(parts[:i + 1] + parts[i + 4:]))
-    return list(dict.fromkeys(found))
-
-
-def _lists(forms):
-    """R7: [(a list file, the folders its lines are relative to)]: `.claude/edit-gates` in
-    every folder above each spelling up to the root, and the user's list, whose folder is
-    the home folder, by its spelling and its real path."""
-    from . import render
-    found = {}
-    for form in forms:
-        folder = os.path.dirname(form)
-        while True:
-            found.setdefault(os.path.join(folder, ".claude", GATES), set()).add(folder)
-            up = os.path.dirname(folder)
-            if up == folder:
-                break
-            folder = up
-    home = os.path.expanduser("~").rstrip(os.sep)
-    homes = {home, os.path.realpath(home)} if home else set()
-    for owner in (render._owner_folder(), os.path.join(home or os.sep, ".claude")):
-        found.setdefault(os.path.join(owner, GATES), set()).update(homes)
-    return found
-
-
-def _lines(gates):
-    """The lines of the list `gates` that may name a file, [] where there is no list, or
-    None where it cannot be ruled out: it exists and cannot be read, is no regular file, is
-    not UTF-8, or is past LIST_CAP."""
-    if not os.path.lexists(gates):
-        return []
-    try:
-        fd = os.open(gates, os.O_RDONLY | os.O_NONBLOCK)   # a pipe never holds the read
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return None
-            raw = b""
-            while len(raw) <= LIST_CAP:
-                more = os.read(fd, LIST_CAP + 1 - len(raw))
-                if not more:
-                    break
-                raw += more
-        finally:
-            os.close(fd)
-        if len(raw) > LIST_CAP:
-            return None
-        text = raw.decode("utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
-    return [line.strip() for line in text.splitlines()
-            if line.strip() and not line.strip().startswith("#")]
-
-
-def _patterns(line, homes):
-    """The forms R7 matches `line` in, folded, or None where a line cannot be ruled out (a
-    brace list, too many `**/`): the line less a leading `./`; `~/` read against the home
-    folder, and as relative to it; each `**/` matching no folder as well as any; an absolute
-    line with no glob by its real path too, as the session's reader reads the user's list."""
-    if "{" in line:
-        return None
-    while line.startswith("./"):
-        line = line[2:]
-    lines = {line}
-    if line.startswith("~/"):
-        lines.add(line[2:])
-        lines.update(os.path.join(home, line[2:]) for home in homes)
-    for each in list(lines):
-        if each.startswith(os.sep) and not set("*?[").intersection(each):
-            lines.add(os.path.realpath(each))
-    out = set()
-    for each in lines:
-        pieces = GLOBSTAR.split(each)
-        if len(pieces) - 1 > GLOBSTARS:
-            return None
-        for mask in range(2 ** (len(pieces) - 1)):
-            joined = pieces[0]
-            for i, piece in enumerate(pieces[1:]):
-                joined += ("" if mask >> i & 1 else "**/") + piece
-            out.add(_folded(joined))
-    return out
-
-
-def listed(path):
-    """qa3-decisions-recovery-2 R7: a list that can reach `path` holds a line that may name
-    it. The lists are `.claude/edit-gates` in every folder above `path`, along its absolute
-    spelling and its real path, and the user's list. A line names it where, both sides in
-    NFC and case folded, `fnmatch.fnmatchcase` matches the line against either spelling or
-    either made relative to the folder that holds the list's `.claude` (the home folder for
-    the user's list), `*` crossing `/`; a line holding `{` names it, and so does a list that
-    cannot be ruled out (`_lines`). Wider than the session's reader on purpose: the repair
-    asks too often, never too seldom."""
-    forms = _spellings(path)
-    home = os.path.expanduser("~").rstrip(os.sep)
-    homes = {home, os.path.realpath(home)} if home else set()
-    found = _lists(forms)
-    for gates, bases in sorted(found.items()):
-        if _names(_lines(gates), bases, forms, homes):
-            return True
-    # hq's ruling at build 2: `main`'s committed list of each checkout whose top is a folder
-    # above `path`, a list of that top's folder, as the session's reader unions the two
-    tops = sorted({os.path.dirname(os.path.dirname(gates)) for gates in found
-                   if os.path.basename(os.path.dirname(gates)) == ".claude"})
-    for top in tops:
-        if os.path.lexists(os.path.join(top, ".git")) and \
-                _names(_main_lines(top), {top}, forms, homes):
-            return True
-    return False
-
-
-def _names(lines, bases, forms, homes):
-    """R7: True where `lines`, a list's lines relative to each of `bases`, may name a file
-    spelled as `forms`; None, a list that cannot be ruled out, names it."""
-    if lines is None:
-        return True
-    if not lines:
-        return False
-    names = {_folded(form) for form in forms}
-    for base in bases:
-        for form in forms:
-            if form.startswith(base.rstrip(os.sep) + os.sep):
-                names.add(_folded(form[len(base.rstrip(os.sep)) + 1:]))
-    for line in lines:
-        patterns = _patterns(line, homes)
-        if patterns is None:
-            return True
-        if any(name == pattern or fnmatch.fnmatchcase(name, pattern)
-               for pattern in patterns for name in names):
-            return True
-    return False
-
-
-MAIN_LIST = "refs/heads/main:.claude/" + GATES
-# git's words, under LC_ALL=C, where the ref or the path is absent or no repository holds the
-# folder: no lines then; any other failure cannot be ruled out
-MAIN_ABSENT = ("fatal: invalid object name 'refs/heads/main'",
-               "fatal: path '.claude/%s' does not exist in 'refs/heads/main'" % GATES,
-               "fatal: not a git repository (or any of the parent directories)")
-
-
-def _main_lines(top):
-    """The lines of `refs/heads/main:.claude/edit-gates` in the repository of `top`, by one
-    `git show` through the plugin's own bounded git call, git's repository variables left
-    out of its environment: [] where the ref or the path is absent or `top` is in no
-    repository; None where git fails another way, the content is no file's (a tree), is
-    not UTF-8 or is past LIST_CAP."""
-    from .common import GIT_TIMEOUT, bounded_err
-    from .tree import REPO_VARIABLES
-    env = {k: v for k, v in os.environ.items()
-           if k not in REPO_VARIABLES and k not in ("LANGUAGE", "LC_ALL")}
-    env["LC_ALL"] = "C"
-    try:
-        code, out, err = bounded_err(["git", "show", MAIN_LIST], GIT_TIMEOUT, cwd=top,
-                                     env=env)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
-    if code != 0:
-        said = err.strip()
-        return [] if any(said.startswith(absent) for absent in MAIN_ABSENT) else None
-    if out.startswith("tree %s\n" % MAIN_LIST) or "�" in out or \
-            len(out.encode("utf-8")) > LIST_CAP:
-        return None
-    return [line.strip() for line in out.splitlines()
-            if line.strip() and not line.strip().startswith("#")]
 
 
 def complete(home, out, bounds, confirm, verb="render --repair"):
@@ -739,10 +544,10 @@ def complete(home, out, bounds, confirm, verb="render --repair"):
     journal removed, one line printed for each file completed. A Refusal, with nothing
     written, on the first fault. The set of temp paths the journal named; None when there
     was no journal. qa3-decisions-recovery-2 R1: `bounds.screen` first, before any file the
-    journal names is read; a path it refuses refuses the whole journal, which stays. R2:
-    after every check, before the first replacement or removal, `confirm(sha256 of the
-    journal, [each edit-gated file it changes, as shown])` is called once where any is; an
-    entry already done asks nothing."""
+    journal names is read; a path it refuses refuses the whole journal, which stays. R2, as
+    R8 narrows it: after every check, before the first replacement or removal, `confirm(sha256
+    of the journal, [each file it changes, as shown])` is called once where any is; an entry
+    already done asks nothing."""
     journal = path_of(home)
     if not os.path.lexists(journal):
         return None
@@ -814,13 +619,13 @@ def complete(home, out, bounds, confirm, verb="render --repair"):
             if found != want:
                 raise refused("%s has changed since the stopped write" % path)
             remove.append(path)
-        gated = [path for path in changes + remove if bounds.gated(path)]
+        changed = changes + remove
     except Fault as exc:
         raise refused(exc)
     except OSError as exc:
         raise refused("a file it names cannot be read (%s)" % (exc.strerror or exc))
-    if gated:
-        confirm(digest(data), [_shown(path) for path in gated])
+    if changed:
+        confirm(digest(data), [_shown(path) for path in changed])
     for target, temp in replace:
         try:
             os.replace(temp, target)
