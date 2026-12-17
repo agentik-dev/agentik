@@ -1371,7 +1371,8 @@ def _wait_id(c) -> str | None:
 def _helper_wait(payload: dict, env) -> dict | None:
     """Packet nw3-helper-wait R2 to R8: a helper's Bash under `say` or `refuse` whose line
     holds a long sleep or a second wait on one job: the denial (`refuse`) or the passing call's
-    context (`say`); None otherwise, under `allow`, for the main thread and on any fault. A
+    context (`say`); None otherwise, under `allow` and for the main thread; a fault raises on to
+    `_gated`, which denies the call, named (Q5), and gives None on another tool. A
     first wait is recorded only where the call passes. hw2 H1, after nw3's two and in this
     order: a background shell, `gate run --wait`, a `gate wait` with no bound of WAIT_BOUND s or
     less, the line's sleeps adding to a minute, a sleep on a line whose masked text holds a loop
@@ -1478,6 +1479,8 @@ def _helper_wait(payload: dict, env) -> dict | None:
                 out["systemMessage"] = HELPER_WAIT_SAY
             return out
     except Exception:                                   # noqa: BLE001  (R8: a fault passes)
+        if _fails_closed(payload.get("tool_name")):     # Q5: on the four tools, to _gated
+            raise
         return None
     return None
 
@@ -1489,7 +1492,8 @@ MAIN_WAIT = ("agentik-session: a foreground wait holds this session's turn, so t
 
 def _main_wait(payload: dict, env) -> dict | None:
     """mw1: the main thread's foreground Bash under `say` or `refuse`, judged by three of
-    `_helper_wait`'s clauses: denied, or told as context; None otherwise and on a fault."""
+    `_helper_wait`'s clauses: denied, or told as context; None otherwise. A fault raises on to
+    `_gated` (Q5) on the four tools, and gives None on another."""
     ti = payload.get("tool_input")
     try:
         if payload.get("agent_id") or ti.get("run_in_background") is True:
@@ -1511,6 +1515,8 @@ def _main_wait(payload: dict, env) -> dict | None:
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext":
                                        MAIN_WAIT.format(clause)}} if clause else None
     except Exception:                                   # noqa: BLE001  (a fault passes)
+        if _fails_closed(payload.get("tool_name")):     # Q5: on the four tools, to _gated
+            raise
         return None
 
 
@@ -4249,8 +4255,8 @@ def _hhmm(at) -> str:
 def _jobs_out_line(payload: dict, env) -> str | None:
     """rc2 R4: for the main thread's foreground respawn close (rc1's predicate; a background
     one met rc1's refusal first), while a record under `jobs/` has no `asked`: the line, and
-    each such record gains `asked`. None for every other call, when every record was asked,
-    and on any fault, so this guard's failure passes the call."""
+    each such record gains `asked`. None for every other call and when every record was asked.
+    A fault raises on to `_gated`, which denies the call, named (Q5); on another tool, None."""
     try:
         ti = payload.get("tool_input")
         if (payload.get("agent_id") or payload.get("tool_name") != "Bash"
@@ -4283,6 +4289,8 @@ def _jobs_out_line(payload: dict, env) -> str | None:
                 store._write_private(p, json.dumps({**rec, "asked": now}))
         return line
     except Exception:                                   # noqa: BLE001
+        if _fails_closed(payload.get("tool_name")):     # Q5: on the four tools, to _gated
+            raise
         return None
 
 

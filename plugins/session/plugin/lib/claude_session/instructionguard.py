@@ -113,6 +113,7 @@ from .shellreader import (BRACE_BOUND, BRACE_MARK, GIT_ALL, GIT_KINDS, GIT_WRITE
                           _Braces, _home, _loose, _resolve, _strict, _tilde, into)
 TOOLS = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path",
          "NotebookEdit": "notebook_path", "Bash": "command"}
+FAILS_CLOSED = frozenset({"Bash", "Edit", "Write", "MultiEdit"})   # the hook's FAIL_CLOSED_TOOLS
 SKILL = "decision" "s:instruct"           # spelled in two pieces for the hygiene scan
 REASON = ("agentik-session: `{path}` is gated: an edit of it is refused in every permission "
           "mode. Make the change through the `" + SKILL + "` skill, which shows the owner the "
@@ -1426,7 +1427,9 @@ def _target(payload: dict) -> str | None:
 
 def check(payload: dict, env) -> dict:
     """The PreToolUse answer for one call: {} when it touches no gated file, else `deny` with
-    §7.2's reason. Fails open: an error gives {} and one `open` line."""
+    §7.2's reason. An error writes one `open` line; on FAILS_CLOSED it then raises, so the
+    hook's `_gated` denies the call, named (the owner's Q5 overturns R4's fail-open there);
+    on another tool it gives {}."""
     tool = payload.get("tool_name")
     if not isinstance(tool, str) or tool not in TOOLS:
         return {}
@@ -1456,6 +1459,8 @@ def check(payload: dict, env) -> dict:
                                        "permissionDecisionReason": text}}
     except Exception as e:                              # noqa: BLE001 - R4: fail open
         log(payload, env, "open", path, why=type(e).__name__)
+        if tool in FAILS_CLOSED:                        # Q5: the hook's _gated denies, named
+            raise
         return {}
 
 
