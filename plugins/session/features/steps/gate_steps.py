@@ -380,13 +380,15 @@ def nothing_unsafe(ctx):
     assert not bad, ("a flag or verb that reverses or skips", bad)
 
 
-@step(r"the flags of each subcommand that merges are exactly these:")
+@step(r"the gate's subcommands and the flags of each are exactly these:")
 def flags_pinned(ctx):
-    """review 1 F5: a flag added to land, train, batch-merge or publish reds this, to be read by
-    hand and the table moved; the word scan stays a second check."""
+    """review 1 F5, review 2 F4: a subcommand or a flag added to any of them reds this, to be read
+    by hand and the table moved; the word scan stays a second check."""
     rows = ctx.table
     assert rows and rows[0] == ["verb", "flags"], ("a verb and flags table", rows)
     want = {verb: sorted(flags.split()) for verb, flags in rows[1:]}
+    assert sorted(want) == sorted(ctx.verbs["verbs"]), \
+        ("the subcommands differ", sorted(want), sorted(ctx.verbs["verbs"]))
     got = {verb: sorted(f for a in ctx.verbs["verbs"][verb] for f in a["flags"]) for verb in want}
     diff = {v: {"added": sorted(set(got[v]) - set(want[v])),
                 "gone": sorted(set(want[v]) - set(got[v]))} for v in want if got[v] != want[v]}
