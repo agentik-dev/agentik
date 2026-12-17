@@ -38,6 +38,7 @@ from agentik_runner.land import (
     CUT, DROPPED, FRESH, MAIN, MAKE_VARS, NO_FSMONITOR, STOPS, USAGE, has_target, job_steps,
     log_size, note, on_cut, precedence, range_scan, read, read_z, Red, require_main, resolve_repo,
     run, run_scan, tail_lines, tree_scan, unscanned, version_in, worktree_dirt, worktrees,
+    git_config_env, sanitized_git_env,
 )
 
 # ---- one check proves a landing (packet nw5-check-proof, design/31 items 21 to 24) ---------
@@ -47,8 +48,8 @@ CHECK_TOOLS = ("make", "git", "python3", "go")
 TOOL_TIMEOUT = 10
 TOOL_UNREADABLE = "unreadable"
 _HEX16 = re.compile(r"^[0-9a-f]{16}\Z")
-# The landing's own git settings, which `_runner.run` gives every script it starts, the check
-# among them: never compared (`env_differs`).
+# The landing's own git settings, which `sanitized_git_env` gives every child of a gate job,
+# the check among them: never compared (`env_differs`); `substituted` reads a record's.
 PINNED = (_runner.NO_REPLACE, _runner.GRAFTS)
 
 
@@ -64,13 +65,6 @@ def dropped(name, drop):
     """Whether `name` is one of `drop`, a name or a shell pattern, case kept (brief 2, R2)."""
     import fnmatch
     return any(fnmatch.fnmatchcase(name, p) for p in drop)
-
-
-def git_config_env(name):
-    """Whether `name` is one of git's inherited config variables (hq ADR 154, ss1 R5)."""
-    return name in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS") \
-        or (name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
-            and name.rsplit("_", 1)[-1].isascii() and name.rsplit("_", 1)[-1].isdigit())
 
 
 # A counted pair's name with any number of digits: `gate.GIT_PAIR` stops at ten, and
@@ -156,19 +150,10 @@ def bare_env(drop=()):
     its job's record (R2)."""
     from . import gate
     kept = gate.split_env(os.environ)[0]
-    return git_bare({k: v for k, v in kept.items()
-                     if k not in DROPPED and k != FRESH
-                     and (k == gate.JOB_MARK or not dropped(k, drop))}, os.environ)
-
-
-def git_bare(env, barrier_from):
-    """`env` less git's inherited config variables (`git_config_env`), then the push
-    barrier's pairs `barrier_pairs` reads from `barrier_from`, renumbered from 0: the one git
-    rule of `bare_env` and of every gate job's environment (`gate.grant_env`, row
-    s2-gate-command-env R1), so a command-form job reads what a check reads."""
-    out = {k: v for k, v in env.items() if not git_config_env(k)}
-    out.update(barrier_pairs(dict(barrier_from)))
-    return out
+    return sanitized_git_env({k: v for k, v in kept.items()
+                              if k not in DROPPED and k != FRESH
+                              and (k == gate.JOB_MARK or not dropped(k, drop))},
+                             barrier_pairs(dict(os.environ)))
 
 
 def check_env(tree, drop):

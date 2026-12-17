@@ -511,7 +511,6 @@ def main(argv, log=None, root=None, gid=None, checks=None):
     signal.signal(signal.SIGTERM, land.on_cut)
     for drop in land.DROPPED:
         os.environ.pop(drop, None)
-    land.pin_objects()
     name = "?"
     try:
         why = shape(argv)

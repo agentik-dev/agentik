@@ -145,9 +145,12 @@ Where main moved during the check, settle runs again on the main read after it. 
 merge, main's tree must be the tree settle screened (`settle: tree <id>`), else `red
 settle-tree exit 1`, the note naming both trees, and this run's merge is taken back by `git
 reset --merge` only where HEAD is still that merge and nothing is staged beyond it (R4). Every
-git call of the landing's, and every script it starts, runs with GIT_NO_REPLACE_OBJECTS=1 and
-GIT_GRAFT_FILE naming an empty file, as settle's do, so no `refs/replace` entry and no
-`info/grafts` line stands in for the commit merged or its parents (review 1, B2 and note 1).
+git call of the landing's, and every script it starts, runs in `sanitized_git_env`'s
+environment, as settle's reads do: GIT_NO_REPLACE_OBJECTS=1 and GIT_GRAFT_FILE naming an empty
+file, so no `refs/replace` entry and no `info/grafts` line stands in for the commit merged or its
+parents (review 1, B2 and note 1), and no GIT_REPLACE_REF_BASE, GIT_OBJECT_DIRECTORY or
+GIT_ALTERNATE_OBJECT_DIRECTORIES (the owner's ruling on update 19, Part 1.2). Nothing writes
+this process's environment: each child's is built from it.
 """
 
 import os
@@ -188,6 +191,9 @@ REGULAR = ("100644", "100755")    # the modes the job writes (review 1, F1 to F3
 # settle reads them: no `refs/replace` entry stands in for the commit merged.
 NO_REPLACE = "GIT_NO_REPLACE_OBJECTS"
 GRAFTS = "GIT_GRAFT_FILE"   # review 1, B2: settle's reads take no grafts, so none of ours do
+REPLACE_BASE = "GIT_REPLACE_REF_BASE"
+# Update 19, Part 1.2 (a): the names that point git at other objects or other replace refs.
+SCRUBBED = (REPLACE_BASE, "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
 TREE_LINE = "settle: tree "      # settle's line naming the tree it screened (R1)
 REFUSED_LINE = "settle: refused: "
 _ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
@@ -217,20 +223,33 @@ def at(step):
     REACHED = step
 
 
-def git_env(env=None):
-    """The environment of a git call of the landing's, or a script it starts: `env`
-    (os.environ where None) with GIT_NO_REPLACE_OBJECTS=1 (R4) and GIT_GRAFT_FILE the empty
-    /dev/null (review 1, B2 and note 1), so git reads every commit's parents as they are."""
-    out = dict(os.environ if env is None else env)
+def git_config_env(name):
+    """Whether `name` is one of git's inherited config variables (hq ADR 154, ss1 R5)."""
+    return name in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS") \
+        or (name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+            and name.rsplit("_", 1)[-1].isascii() and name.rsplit("_", 1)[-1].isdigit())
+
+
+def sanitized_git_env(env, keep=None):
+    """The one git rule of every gate job's children (the owner's ruling on update 19, Part
+    1.2 (a)): `env` less git's inherited config variables (`git_config_env`) and `SCRUBBED`'s
+    names, then `keep`'s pairs (the push barrier's, as its caller reads them: session's
+    `land.barrier_pairs`), with GIT_NO_REPLACE_OBJECTS=1 and GIT_GRAFT_FILE /dev/null. A new
+    mapping; `env` is never written."""
+    out = {k: v for k, v in env.items() if not git_config_env(k) and k not in SCRUBBED}
+    out.update(keep or {})
     out[NO_REPLACE] = "1"
     out[GRAFTS] = os.devnull
     return out
 
 
-def pin_objects():
-    """git_env's two variables in this process's environment, for the run (review 1, note 1):
-    a seam's check started outside run() inherits them too."""
-    os.environ.update({NO_REPLACE: "1", GRAFTS: os.devnull})
+def git_env(env=None):
+    """The environment of a git call of the landing's, or a script it starts:
+    `sanitized_git_env` of `env` (os.environ where None), its git config pairs kept, since a
+    gate job's environment holds the push barrier's alone (`gate.grant_env`), and a caller's
+    `env` was built by the same rule (session's `land.check_env`)."""
+    base = os.environ if env is None else env
+    return sanitized_git_env(base, {k: v for k, v in base.items() if git_config_env(k)})
 
 
 def read(cwd, *args, env=None):
@@ -1772,7 +1791,6 @@ def main(argv, log=None, dry=False, root=None, gid=None, fresh=None, checks=None
     # MAKEFILES too (land5 review 2, F1): make reads the files it names before the Makefile.
     for name in DROPPED:
         os.environ.pop(name, None)
-    pin_objects()
     name = "?"
     try:
         if len(argv) != 4:

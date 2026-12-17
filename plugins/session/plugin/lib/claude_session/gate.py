@@ -1988,13 +1988,16 @@ def grant_env(e: dict) -> dict:
     """hw6 B5: the job's environment, its id, and its class as granted: `AGENTIK_CPUS`,
     `AGENTIK_MEM_MB`, and `GOMAXPROCS` where the job's environment holds none. Row
     s2-gate-command-env R1: git's inherited config variables go but the push barrier's pairs,
-    by `land.git_bare`, the rule a check's `land.bare_env` runs `make check` with, so a command
-    job (`-- make check` among them) reads what a `--check` job reads; the entry's `env` holds
-    the barrier its caller read (`entry_env`)."""
+    by `land.sanitized_git_env`, the rule a check's `land.bare_env` runs `make check` with, so a
+    command job (`-- make check` among them) reads what a `--check` job reads; the entry's `env`
+    holds the barrier its caller read (`entry_env`). The owner's ruling on update 19, Part 1.2
+    (a): the same rule sets GIT_NO_REPLACE_OBJECTS=1 and GIT_GRAFT_FILE /dev/null and drops
+    GIT_REPLACE_REF_BASE, GIT_OBJECT_DIRECTORY and GIT_ALTERNATE_OBJECT_DIRECTORIES, for every
+    job kind (`--check`, a command, `land`, `batch-merge`, `publish`)."""
     from . import land
     g = e.get("grant") if _class_ok(e.get("grant")) else entry_class(e)
     held = e.get("env") or {}
-    env = {**land.git_bare(held, held), JOB_MARK: e["id"], "AGENTIK_CPUS": str(g["cpu"]),
+    env = {**land.sanitized_git_env(held, land.barrier_pairs(held)), JOB_MARK: e["id"], "AGENTIK_CPUS": str(g["cpu"]),
            "AGENTIK_MEM_MB": str(g["mem_mb"])}
     env.setdefault("GOMAXPROCS", str(g["cpu"]))
     return env
