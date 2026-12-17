@@ -46,7 +46,8 @@ tag-manual: manual
 - 12.1 `agentik decisions` MUST NOT change any verb's behaviour on a ledger without `format: 2`, except to fix a bug that a test reproduces on the code before the fix, so that `migrate` imports each entry as an ADR in prose, or because the verb or flag leaves the tool for every ledger.
 - 13.1 `agentik decisions migrate` MUST move a format-1 ledger by its own `--plan` and `--import` steps, starting no other program to do it.
 - 14.1 `agentik decisions propose` MUST write a draft ADR in a linked worktree.
-- 14.2 `agentik decisions accept` MUST refuse to run outside the main checkout.
+- 18.1 `agentik decisions accept` without `--preview` MUST refuse to run outside the main checkout.
+- 18.2 `agentik decisions accept --preview` MUST run in any checkout and write nothing there.
 
 ### Lint
 - 11.1 `render --check` MUST exit 1 when an ADR named in `decisions/log.jsonl` is missing or its SHA-256 differs from its digest in force: its `release` line's digest where it has one, else its `convert` line's after an import, else its `accept`, `reject` or `import` line's.
