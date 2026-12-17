@@ -114,6 +114,13 @@ def s4_finding(ctx, path, day):
                    "summary": "a comment is out of date"}
 
 
+@step(r"an S4 finding on (\S+) made at day (\d+) expiring at day (\d+)")
+def s4_finding_expiring(ctx, path, day, expiry):
+    """The finding's own expires_at (F7 of review 2): honoured within 30 days of its date, refused past them."""
+    s4_finding(ctx, path, day)
+    ctx.finding["expires_at"] = 1700000000 + int(expiry) * DAY
+
+
 @step(r"a task changing (\S+) asks for the finding at day (\d+(?:\.\d+)?)")
 def s4_task(ctx, path, day):
     """A day may carry a fraction: day 30 and 30.5 tell a 30-day expiry from a 31-day one (F4 of review 1)."""
@@ -124,6 +131,11 @@ def s4_task(ctx, path, day):
 def s4_applies(ctx, applies):
     assert ctx.got["refused"] is None, ctx.got
     assert ctx.got["got"] is (applies == "applies"), ctx.got
+
+
+@step(r"the finding is refused for an expiry past 30 days")
+def s4_refused_expiry(ctx):
+    assert ctx.got["refused"] and "expires_at must lie within 30 days" in ctx.got["refused"], ctx.got
 
 
 @step(r"a finding with (.+) is read for its binding")
