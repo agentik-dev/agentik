@@ -173,6 +173,13 @@ def run_check_noqueue(ctx):
     gate(ctx, "inline", "run", repo(ctx), "--check", "--no-queue", env=getattr(ctx, "env", None))
 
 
+@step(r"`gate run --no-queue -- make check` runs in the worktree")
+def run_command_noqueue(ctx):
+    """The command form: the check run as a command, not as `--check` (30.3, review-1 F1)."""
+    gate(ctx, "inline", "run", repo(ctx), "--no-queue", "--", "make", "check",
+         env=getattr(ctx, "env", None))
+
+
 @step(r"`gate run --check` runs in the worktree, neither --no-queue nor --fresh given")
 def run_check_plain(ctx):
     gate(ctx, "inline", "run", repo(ctx), "--check")
