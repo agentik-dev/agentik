@@ -414,6 +414,115 @@ def _refuse_name_taken(t: term.Term, json_mode: bool, repo_name: str, real_root:
     )
 
 
+def _printed(text: Any) -> Optional[str]:
+    """`text` (or bytes) as one printable line: bytes that are not UTF-8 and lone surrogates
+    as backslash escapes, a NUL as `\\x00`."""
+    if text is None:
+        return None
+    if isinstance(text, (bytes, bytearray, memoryview)):
+        raw = bytes(text)
+    else:
+        try:
+            raw = str(text).encode("utf-8", "surrogateescape")
+        except UnicodeEncodeError:
+            raw = str(text).encode("utf-8", "backslashreplace")
+    return raw.decode("utf-8", "backslashreplace").replace("\0", "\\x00")
+
+
+def _not_text(path: str) -> Optional[str]:
+    """Why `path` cannot be a stored root (holds a NUL, or is not UTF-8), or None."""
+    if "\0" in path:
+        return "holds a NUL"
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return "is not UTF-8"
+    return None
+
+
+def _refuse_encoding(t: term.Term, json_mode: bool, real_root: str, why: str) -> int:
+    """R12: the given root's real path, or its repository's, is not text; nothing written."""
+    return _emit_error(
+        t, WORK_IMPORT_SCHEMA, "work import-rows", "invalid_encoding",
+        "refused: %s (%s): the store keeps a root as UTF-8 text with no NUL; nothing written"
+        % (_printed(why), _printed(real_root)),
+        fix="rename the folder %s to a UTF-8 name with no NUL, then import it again"
+        % _printed(real_root),
+        json_mode=json_mode, exit_code=2,
+    )
+
+
+def _runs_of_one_second(conn: sqlite3.Connection, name: str) -> Optional[Tuple[str, List[str]]]:
+    """The first second in which two import runs that recorded no name started where `name`
+    holds rows of that second, and their roots as text; read after the rollback."""
+    try:
+        found = conn.execute(
+            "SELECT started_at, CAST(source_root AS BLOB) FROM import_runs "
+            "WHERE kind = 'rows' AND records_repo IS NULL AND started_at IN "
+            "(SELECT imported_at FROM work_items WHERE records_repo = ? "
+            "UNION SELECT parked_at FROM findings WHERE records_repo = ?) "
+            "ORDER BY started_at, id", (name, name)).fetchall()
+    except sqlite3.Error:
+        return None
+    by_second: Dict[str, List[str]] = {}
+    for second, raw in found:
+        by_second.setdefault(second, []).append(_printed(raw or b"") or "")
+    for second in sorted(by_second):
+        if len(by_second[second]) > 1:
+            return second, by_second[second]
+    return None
+
+
+def _refuse_taken(t: term.Term, json_mode: bool, conn: sqlite3.Connection, real_root: str,
+                  refused: "state_db.RecordsNameTaken") -> int:
+    """Section 5's `records_repo_taken`: a name bound to another repository (plain or by
+    flag), or held (`gone`, `shared`, `unknown`; a plain import alone), each in its words."""
+    name, bound, held = refused.name, refused.bound_identity, refused.held
+    detail = refused.held_detail
+    root_q = shlex.quote(real_root)
+    extra = {"records_repo": name, "bound_to": _printed(bound),
+             "identity": _printed(refused.identity), "held": held,
+             "held_detail": _printed(detail)}
+    if not held:
+        where = _printed(bound)
+        if not os.path.isdir(bound):
+            where += ", which no longer exists: moved, renamed or deleted"
+        message = ("refused: the records name %s is bound to the repository at %s; this root's "
+                   "is %s" % (name, where, _printed(refused.identity)))
+        if bound == real_root:
+            message += ("; the folder became a git repository after its first import, so its "
+                        "repository is now read from git")
+        return _emit_error(
+            t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
+            message + "; import this root under another name",
+            fix="agentik work import-rows %s --records-repo <another name>" % root_q,
+            json_mode=json_mode, exit_code=2, extra=extra,
+        )
+    pair = _runs_of_one_second(conn, name)
+    if held == "gone":
+        why = ("holds rows an import from %s wrote, and that folder no longer exists: a removed "
+               "worktree, or a moved or deleted repository; the store cannot tell whether the "
+               "rows are this root's" % _printed(detail))
+    elif held == "shared":
+        why = ("holds rows of two repositories, %s, written before a name was bound to one; "
+               "the store cannot tell which is this root's"
+               % " and ".join(_printed(line) for line in (detail or "").split("\n")))
+    else:
+        why = ("holds rows, and no import run tells which repository wrote them: %s"
+               % _printed(detail))
+    if pair is not None and pair[0] not in (detail or ""):
+        why += ("; two import runs that recorded no name started in one second (%s): %s"
+                % (pair[0], " and ".join(pair[1])))
+    return _emit_error(
+        t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
+        "refused: the records name %s %s; where the rows are this root's, import it once "
+        "with --records-repo %s, which claims the name, else import it under another name"
+        % (name, why, shlex.quote(name)),
+        fix="agentik work import-rows %s --records-repo %s" % (root_q, shlex.quote(name)),
+        json_mode=json_mode, exit_code=2, extra=extra,
+    )
+
+
 def _discover_worktrees(repo_dirs: Sequence[str], env: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
     """List live git worktrees across `repo_dirs` with their branch, HEAD sha, and dirty count."""
     seen_paths = set()
@@ -808,6 +917,28 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                 t, WORK_IMPORT_SCHEMA, "work import-rows", "not_a_directory",
                 "%s is not a directory" % root, json_mode=json_mode, exit_code=2,
             )
+        # Section 4, before the lock: the root's real path as the disk spells it and its
+        # repository (one git call), each refused where it is not text before anything
+        # prints the root.
+        real_root = os.path.realpath(root)
+        bad = _not_text(real_root)
+        if bad is None:
+            real_root = repo_config.disk_case(real_root)
+            bad = _not_text(real_root)
+        if bad is not None:
+            return _refuse_encoding(t, json_mode, real_root, "the root's real path %s" % bad)
+        try:
+            identity = state_db.repo_identity(real_root, env=env_map)
+        except state_db.InvalidEncoding as exc:
+            return _refuse_encoding(t, json_mode, real_root, exc.reason)
+        except state_db.RepoUnreadable as exc:
+            return _emit_error(
+                t, WORK_IMPORT_SCHEMA, "work import-rows", "repo_unreadable",
+                "refused: git cannot tell which repository %s belongs to (%s); nothing written"
+                % (real_root, _printed(exc.reason)),
+                fix="git -C %s rev-parse --git-common-dir" % shlex.quote(real_root),
+                json_mode=json_mode, exit_code=2,
+            )
         dirty_hist = _dirty_historical_paths(root, env=env_map)
         if dirty_hist:
             shown = ", ".join(dirty_hist[:5])
@@ -829,24 +960,14 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                 json_mode=json_mode, exit_code=2,
             )
         try:
-            real_root = repo_config.disk_case(os.path.realpath(root))
             repo_name = ns.records_repo or os.path.basename(real_root)
-            # The name the check read is the name the import writes: the folder's as the
-            # disk spells it, so another letter case of the path is the same name.
-            # The check, the run and its name are one transaction: a lock met here writes
-            # nothing, and no other import writes between the check and the run.
-
-            def name_check(c: sqlite3.Connection) -> None:
-                taken = _records_name_taken(c, repo_name, real_root, env=env_map)
-                if taken is not None:
-                    raise _NameTaken(taken)
-
+            # Under the lock the binding alone decides (`state_db._bind_name`): the name's
+            # record, read by its key, against the identity read above; a refusal rolls back.
             try:
                 counts = state_db.import_hq(conn, real_root, now_ts, records_repo=repo_name,
-                                            claim=bool(ns.records_repo),
-                                            check=None if ns.records_repo else name_check)
-            except _NameTaken as refused:
-                return _refuse_name_taken(t, json_mode, repo_name, real_root, refused.taken_by)
+                                            identity=identity, claim=bool(ns.records_repo))
+            except state_db.RecordsNameTaken as refused:
+                return _refuse_taken(t, json_mode, conn, real_root, refused)
             except state_db.StateError as exc:
                 return _emit_error(t, WORK_IMPORT_SCHEMA, "work import-rows", exc.code,
                                    exc.reason, json_mode=json_mode, exit_code=2)

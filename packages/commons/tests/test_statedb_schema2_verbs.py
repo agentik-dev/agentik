@@ -306,6 +306,7 @@ class TestR9Held(VerbBase):
     def test_r9_shared_names_both_repositories(self):
         a = self.records(self.tmp / "sh" / "a" / "proj")
         b = self.records(self.tmp / "sh" / "b" / "proj")
+        (b / "NICE_TO_HAVE.md").write_text(NICE + s2.MORE)   # its own row, n2
         self.schema1([["open"], ["import", str(a), NOW, "proj"],
                       ["import", str(b), NOW + 10, "proj"]])
         error = self.refused("import-rows", str(a))
