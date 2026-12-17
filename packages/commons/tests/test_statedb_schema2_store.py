@@ -387,6 +387,26 @@ class TestR4Unreadable(Base):
         self.assertIn("holds a NUL", str(cm.exception))
         self.assertIn("\\xff\\x00x", str(cm.exception))
 
+    def test_r4_a_root_with_any_lone_surrogate(self):
+        # Every lone surrogate, high or low, inside surrogateescape's U+DC80..U+DCFF or
+        # outside it, alone and beside a NUL: InvalidEncoding, never UnicodeEncodeError, and
+        # a message that is itself text.
+        for ch in ("\ud800", "\udbff", "\udc00", "\udc7f", "\udc80", "\udfff"):
+            for tail, why in (("x", "is not UTF-8"), ("\0x", "holds a NUL")):
+                root = str(self.tmp) + "/" + ch + tail
+                with self.subTest(ch="U+%04X" % ord(ch), nul="\0" in tail):
+                    with self.assertRaises(state_db.InvalidEncoding) as cm:
+                        state_db.repo_identity(root, env=self.fake("exit1"))
+                    self.assertEqual(cm.exception.code, "invalid_encoding")
+                    self.assertIn(why, str(cm.exception))
+                    str(cm.exception).encode("utf-8")
+
+    def test_r4_a_root_that_is_text_still_passes(self):
+        folder = self.records(self.tmp / "caf\u00e9 \u00fcber")
+        ident = state_db.repo_identity(str(folder), env=self.fake("notrepo"))
+        self.assertEqual(ident.kind, "folder")
+        self.assertTrue(os.path.samefile(ident.identity, str(folder)))
+
     def test_r4_location_variables_change_no_identity(self):
         repo = self.records(self.tmp / "top" / "proj", repo=True)
         (repo / "sub").mkdir()
