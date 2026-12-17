@@ -21,9 +21,9 @@ TERMINAL = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
 # A git command that discards work (review 1 F2, review 2 F2), read word by word rather than by one
 # pattern: git's global options may stand between `git` and its subcommand (`-C <d>`, `-c <k=v>`,
 # `--git-dir=<d>`, ...); then a checkout or switch of paths or forced (`--`, `.`, `-f`, `--force`,
-# `--discard-changes`, `-p`, `-m`), a checkout naming a path (`checkout HEAD <file>`,
-# `checkout <file>`: two operands, or one that holds `/` or `.`), any restore, a hard reset, a
-# clean, a stash dropped or cleared.
+# `--discard-changes`, `-p`, `-m`), a checkout with any operand (`checkout <file>`,
+# `checkout HEAD <file>`, `checkout .`: a refusal prints no branch switch, so every operand counts;
+# spotcheck F1), any checkout-index, any restore, a hard reset, a clean, a stash dropped or cleared.
 GIT_TAKES_VALUE = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
                    "--config-env", "--exec-path")
 CHECKOUT_DISCARDS = ("--", ".", "-f", "--force", "--discard-changes", "-p", "--patch",
@@ -63,9 +63,9 @@ def discarding(line):
         said = " ".join(["git", sub] + rest)
         if sub in ("checkout", "switch") and any(x in CHECKOUT_DISCARDS for x in rest):
             return said
-        if sub == "checkout" and (len(operands) >= 2 or any("/" in x or "." in x for x in operands)):
+        if sub == "checkout" and operands:
             return said
-        if sub in ("restore", "clean") or (sub == "reset" and "--hard" in rest):
+        if sub in ("checkout-index", "restore", "clean") or (sub == "reset" and "--hard" in rest):
             return said
         if sub == "stash" and operands[:1] in (["drop"], ["clear"]):
             return said
