@@ -18,11 +18,58 @@ from world import world  # noqa: E402
 from gherkin_run import step  # noqa: E402
 
 TERMINAL = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
-# A git command that discards work: a checkout or switch of paths (`--`, `.`) or forced, any
-# restore, a hard reset, a clean, a stash dropped or cleared (review 1 F2: matched by pattern,
-# not by R3's four forms as fixed strings).
-DISCARDS = re.compile(r"\bgit\s+(?:(?:checkout|switch)\b.*?\s(?:--|-f|--force|--discard-changes|\.)"
-                      r"(?=\s|$)|restore\b|reset\b.*?\s--hard\b|clean\b|stash\s+(?:drop|clear)\b)")
+# A git command that discards work (review 1 F2, review 2 F2), read word by word rather than by one
+# pattern: git's global options may stand between `git` and its subcommand (`-C <d>`, `-c <k=v>`,
+# `--git-dir=<d>`, ...); then a checkout or switch of paths or forced (`--`, `.`, `-f`, `--force`,
+# `--discard-changes`, `-p`, `-m`), a checkout naming a path (`checkout HEAD <file>`,
+# `checkout <file>`: two operands, or one that holds `/` or `.`), any restore, a hard reset, a
+# clean, a stash dropped or cleared.
+GIT_TAKES_VALUE = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
+                   "--config-env", "--exec-path")
+CHECKOUT_DISCARDS = ("--", ".", "-f", "--force", "--discard-changes", "-p", "--patch",
+                     "--overwrite-ignore", "--merge", "-m")
+
+
+def _words(line):
+    """The line's words, stripped of quotes, brackets and backticks; a word that closes a clause
+    (a trailing comma, semicolon or colon, or a closing backtick) is followed by None."""
+    out = []
+    for raw in line.split():
+        w = raw.strip("`'\"()").rstrip(",;:")
+        if w:
+            out.append(w)
+        if raw.rstrip("`'\")").endswith((",", ";", ":")) or (raw.endswith("`") and len(raw) > 1):
+            out.append(None)
+    return out
+
+
+def discarding(line):
+    """The first git command in `line` that discards work, as its words, or None."""
+    ws = _words(line)
+    for i, w in enumerate(ws):
+        if w is None or not (w == "git" or w.endswith("/git")):
+            continue
+        j = i + 1
+        while j < len(ws) and ws[j] is not None and ws[j].startswith("-"):
+            j += 1 if "=" in ws[j] or ws[j] not in GIT_TAKES_VALUE else 2
+        if j >= len(ws) or ws[j] is None:
+            continue
+        sub, rest = ws[j], []
+        for x in ws[j + 1:]:
+            if x is None:
+                break
+            rest.append(x)
+        operands = [x for x in rest if not x.startswith("-")]
+        said = " ".join(["git", sub] + rest)
+        if sub in ("checkout", "switch") and any(x in CHECKOUT_DISCARDS for x in rest):
+            return said
+        if sub == "checkout" and (len(operands) >= 2 or any("/" in x or "." in x for x in operands)):
+            return said
+        if sub in ("restore", "clean") or (sub == "reset" and "--hard" in rest):
+            return said
+        if sub == "stash" and operands[:1] in (["drop"], ["clear"]):
+            return said
+    return None
 CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 CHILD = r'''
@@ -215,5 +262,5 @@ def one_prompt(ctx):
 def no_discard(ctx):
     text = ctx.got["err"] + "\n" + ctx.got["terminal"]
     for line in text.splitlines():
-        hit = DISCARDS.search(line)
-        assert not hit, ("a discarding command", hit and hit.group(0), line)
+        hit = discarding(line)
+        assert not hit, ("a discarding command", hit, line)
