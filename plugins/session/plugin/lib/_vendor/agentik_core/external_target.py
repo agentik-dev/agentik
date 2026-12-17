@@ -281,10 +281,14 @@ def _load_target_prompt(target_dir: str, config: Mapping[str, Any]) -> Tuple[Opt
         if not os.path.isfile(real_cand):
             raise ExternalTargetError(f"{cand}: prompt stub is not a regular file")
         try:
-            with open(real_cand, "r", encoding="utf-8") as fh:
-                text = fh.read().strip()
+            with open(real_cand, "rb") as fh:
+                raw = fh.read()
         except OSError as exc:
             raise ExternalTargetError(f"{cand}: cannot read prompt stub: {exc}")
+        try:
+            text = raw.decode("utf-8").strip()
+        except UnicodeDecodeError as exc:
+            raise ExternalTargetError(f"{cand}: prompt stub is not valid UTF-8: {exc}") from None
         return real_cand, text
     return None, ""
 
