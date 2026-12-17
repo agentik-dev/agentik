@@ -4,6 +4,10 @@
   and `--no-ext-diff --ignore-submodules=all` where the subcommand takes them.
 - R10 (the fence's side): plane 1's git paths are read by settle's predicate, `git_control_path`,
   so a spelling git takes as `.git` on a case-folding volume is plane 1 here as in settle.
+- R9: the read-only validator judges a git command against a closed template per subcommand:
+  exact option words, `--name=value` with a value shape, `-n <N>` and a few others with a
+  digits-only next word; no prefix, no cluster, no attached short value. A sweep takes each
+  subcommand's options from git itself and asserts each one outside the template is refused.
 
 Every nested repository a test needs is made by the test with plain git, a temp home and
 `GIT_CONFIG_GLOBAL=/dev/null`. Every script a test configures writes only inside the test's
@@ -11,7 +15,9 @@ temp folder.
 """
 
 import os
+import re
 import stat
+import string
 import subprocess
 import sys
 import unittest
@@ -165,6 +171,213 @@ class TestR10OnePredicate(_RepoBase):
 
     def test_the_gitlink_mode_is_settles(self):
         self.assertEqual(cf._GITLINK_MODE, settle.GITLINK)
+
+
+# The forms the suite's own sessions use, and the predecessor's controls that hold under R9.
+R9_ACCEPTED = (
+    "git status",
+    "git status --short",
+    "git status --porcelain=v1 -z",
+    "git diff",
+    "git diff --stat",
+    "git diff --cached --name-only",
+    "git diff --unified=3",
+    "git diff -p -R",
+    "git log --oneline",
+    "git log -n 5",
+    "git log -n 20 --oneline",
+    "git log -p -n 3",
+    "git log -n 3 -i --grep=x",
+    "git log --format=%H -n 1",
+    "git log --stat --unified=5 -n 1",
+    "git log --since=2020-01-01 --oneline",
+    "git log --min-parents=2 --max-parents=3 --oneline",
+    "git log --grep=word --author=a",
+    "git log --max-count=3 --oneline",
+    "git log --decorate --oneline --graph --all",
+    "git log --oneline -- content/a.md",
+    "git show HEAD",
+    "git show abc1234",
+    "git show -s",
+    "git show --stat HEAD",
+    "git rev-list --max-count=1 HEAD",
+    "git shortlog -s -n HEAD",
+    "git branch",
+    "git branch --list -v",
+    "git symbolic-ref HEAD",
+    "git symbolic-ref --short HEAD",
+    "git grep -n hello",
+    "git blame -L 1,3 content/a.md",
+    "git rev-parse --show-toplevel",
+    "git rev-parse --abbrev-ref HEAD",
+    "git ls-files",
+    "git ls-tree -r --name-only HEAD",
+    "git worktree list",
+    "git --no-pager -P status",
+    "git status && git diff --stat",
+)
+
+# Forms `ffe299042` accepted that R9 refuses: an attached short value, a cluster, `-<n>`.
+R9_NEWLY_REFUSED = (
+    "git log --oneline -5",
+    "git log -3",
+    "git log -1 --format=%H",
+    "git log -n3 --oneline",
+    "git log -n3 --since=2020-01-01",
+    "git log -p -n3",
+    "git log -n3 -i --grep=x",
+    "git log -1 -U5 --stat",
+    "git log -Sneedle -p",
+    "git log -Sword",
+    "git log -Gp",
+    "git log -M50% -1",
+    "git rev-list -n1 HEAD",
+    "git shortlog -sn HEAD",
+    "git diff -U3",
+    "git diff -pR",
+    "git --no-pager -PP status",
+)
+
+_SUBS = ("blame", "branch", "cat-file", "check-attr", "check-ignore", "describe", "diff",
+         "for-each-ref", "grep", "log", "ls-files", "ls-tree", "merge-base", "name-rev",
+         "rev-list", "rev-parse", "shortlog", "show", "status", "symbolic-ref", "var", "version",
+         "worktree list")
+_DIFF_FAMILY = ("diff", "log", "show", "rev-list")
+_OPTION_RE = re.compile(r"(?<![\w-])(--?[A-Za-z0-9][A-Za-z0-9-]*)")
+
+
+class TestR9ClosedTemplates(unittest.TestCase):
+    def test_session_forms_accepted(self):
+        for text in R9_ACCEPTED:
+            with self.subTest(text=text):
+                self.assertTrue(cf.is_readonly_validator(text), text)
+        self.assertTrue(cf.is_readonly_validator(["git", "diff", "--name-only"]))
+        self.assertTrue(cf.is_readonly_validator(["git", "log", "-n", "2", "--oneline"]))
+
+    def test_forms_the_base_accepted_now_refused(self):
+        for text in R9_NEWLY_REFUSED:
+            with self.subTest(text=text):
+                self.assertFalse(cf.is_readonly_validator(text), text)
+
+    def test_the_lock_forms_refused_in_every_subcommand(self):
+        for sub in _SUBS:
+            for word in ("-aboVAL", "-U5", "-5", "--outp=x", "--outp", "--output=x", "-n3",
+                         "-pR", "-sn", "-vv5", "-"):
+                with self.subTest(sub=sub, word=word):
+                    self.assertFalse(cf.is_readonly_validator("git %s %s" % (sub, word)))
+                    self.assertFalse(cf.is_readonly_validator(["git"] + sub.split() + [word]))
+
+    def test_a_count_takes_digits_alone(self):
+        for text in ("git log -n x", "git log -n --output=a", "git log -n -1", "git log -n",
+                     "git log -n 3x", "git log --max-count=x", "git blame -L --output=a a.md",
+                     "git log -n 3 --since 2020-01-01", "git log -n 3 --output=a"):
+            with self.subTest(text=text):
+                self.assertFalse(cf.is_readonly_validator(text), text)
+
+    def test_template_values_are_shaped(self):
+        t = cf._GIT_TEMPLATES["log"]
+        self.assertIn("--oneline", t.flags)
+        self.assertEqual(set(t.next), {"-n"})
+        for word in t.flags:
+            with self.subTest(word=word):
+                self.assertTrue(word.startswith("-") and "=" not in word or word.count("=") == 1)
+
+
+def _accepts(t, word):
+    """What the template says of one option word alone."""
+    if word in t.flags:
+        return True
+    name, eq, val = word.partition("=")
+    return bool(eq) and name in t.eq and re.fullmatch(t.eq[name], val) is not None
+
+
+class TestR9SweepAgainstGit(unittest.TestCase):
+    """Each subcommand's options, read from git itself, refused unless the template names them."""
+
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        cls.tmp = tempfile.mkdtemp(prefix="j4d-sweep-")
+        cls.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        cls.env.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", HOME=cls.tmp)
+        cls.repo = os.path.join(cls.tmp, "r")
+        subprocess.run(["git", "-C", cls.tmp, "init", "-q", cls.repo], check=True, env=cls.env)
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        shutil.rmtree(cls.tmp, True)
+
+    def git_words(self, sub, *flag):
+        out = subprocess.run(["git", "-C", self.repo, *sub.split(), *flag], capture_output=True,
+                             text=True, env=self.env, stdin=subprocess.DEVNULL)
+        return out.stdout + out.stderr
+
+    def options(self, sub):
+        found = set()
+        sources = [sub] + (["diff"] if sub in _DIFF_FAMILY else [])
+        for src in sources:
+            found.update(self.git_words(src, "--git-completion-helper-all").split())
+            found.update(_OPTION_RE.findall(self.git_words(src, "-h")))
+        return {o.rstrip("=") for o in found if o.startswith("-") and o not in ("-", "--")}
+
+    def assertRefusedUnlessTemplated(self, sub, t, word):
+        if _accepts(t, word):
+            return
+        self.assertFalse(cf.is_readonly_validator(["git"] + sub.split() + [word]), (sub, word))
+
+    def test_every_option_outside_the_template_refused(self):
+        counted = 0
+        for sub in _SUBS:
+            t = cf._GIT_TEMPLATES[sub]
+            opts = self.options(sub)
+            self.assertTrue(opts or sub == "var", sub)
+            for o in sorted(opts):
+                for word in (o, o + "=1", o + "=x", o + "1"):
+                    with self.subTest(sub=sub, word=word):
+                        self.assertRefusedUnlessTemplated(sub, t, word)
+                        counted += 1
+        self.assertGreater(counted, 1000)
+
+    def test_every_short_letter_and_cluster_outside_the_template_refused(self):
+        letters = string.ascii_letters + string.digits
+        for sub in _SUBS:
+            t = cf._GIT_TEMPLATES[sub]
+            shorts = sorted(w for w in t.flags if len(w) == 2 and w[0] == "-" and w[1] != "-")
+            for c in letters:
+                for word in ("-" + c, "-%s5" % c, "-%sfoo" % c):
+                    with self.subTest(sub=sub, word=word):
+                        self.assertRefusedUnlessTemplated(sub, t, word)
+            for a in shorts:
+                for b in shorts:
+                    with self.subTest(sub=sub, word=a + b[1]):
+                        self.assertFalse(cf.is_readonly_validator(["git"] + sub.split() + [a + b[1]]))
+
+    def test_no_prefix_of_a_long_option_is_taken(self):
+        for sub in _SUBS:
+            t = cf._GIT_TEMPLATES[sub]
+            longs = {w.partition("=")[0] for w in t.flags if w.startswith("--")} | set(t.eq)
+            longs |= {o for o in self.options(sub) if o.startswith("--")}
+            for name in sorted(longs):
+                for k in range(3, len(name)):
+                    pre = name[:k]
+                    for word in (pre, pre + "=1"):
+                        if _accepts(t, word):
+                            continue
+                        with self.subTest(sub=sub, word=word):
+                            self.assertFalse(cf.is_readonly_validator(["git"] + sub.split() + [word]))
+
+    def test_global_options_closed(self):
+        for c in string.ascii_letters + string.digits:
+            word = "-" + c
+            if word == "-P":
+                continue
+            with self.subTest(word=word):
+                self.assertFalse(cf.is_readonly_validator(["git", word, "status"]))
+        for word in ("--no-pag", "--no-pager=1", "-PP", "--paginate", "-p", "--exec-path=/x",
+                     "--namespace=x", "--bare", "--attr-source=HEAD"):
+            with self.subTest(word=word):
+                self.assertFalse(cf.is_readonly_validator(["git", word, "status"]))
 
 
 if __name__ == "__main__":
