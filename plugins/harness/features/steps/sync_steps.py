@@ -14,8 +14,8 @@ from gherkin_run import step
 from features.steps import fixture as fx
 
 
-def sync(ctx):
-    p = fx.harness(ctx, "sync", "--driver", "claude", "--json", ctx.top)
+def sync(ctx, driver="claude"):
+    p = fx.harness(ctx, "sync", "--driver", driver, "--json", ctx.top)
     assert "Traceback" not in p.stderr, p.stderr[-1500:]
     return p
 
@@ -25,9 +25,9 @@ def repo_to_sync(ctx):
     ctx.top = fx.repo(ctx, "proj", {"README.md": "# proj\n"})
 
 
-@step(r"sync has run for the claude driver")
-def synced(ctx):
-    p = sync(ctx)
+@step(r"sync has run for the (claude|agy) driver")
+def synced(ctx, driver):
+    p = sync(ctx, driver)
     assert p.returncode == 0, (p.returncode, p.stdout[-400:], p.stderr[-400:])
     actions = json.loads(p.stdout)["actions"]
     ctx.targets = [a["target"] for a in actions if os.path.isfile(a["target"])]
@@ -35,9 +35,9 @@ def synced(ctx):
     ctx.mtimes = {t: os.stat(t).st_mtime_ns for t in ctx.targets}
 
 
-@step(r"sync runs for the claude driver")
-def run_sync(ctx):
-    ctx.p = sync(ctx)
+@step(r"sync runs for the (claude|agy) driver")
+def run_sync(ctx, driver):
+    ctx.p = sync(ctx, driver)
 
 
 @step(r"sync exits 0")
