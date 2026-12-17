@@ -672,16 +672,23 @@ def repo_identity(root, env=None, timeout=None) -> Identity:
                                                       why[-1] if why else ""))
 
 
+def _text_bytes(text: str) -> bytes:
+    """The bytes a text stands for: a lone surrogate in U+DC80..U+DCFF as its byte, and any
+    other lone surrogate as its `\\uXXXX` escape, so that showing it never raises."""
+    try:
+        return text.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "backslashreplace")
+
+
 def _check_text(what: str, text: str) -> None:
     if "\0" in text:
-        raise InvalidEncoding("%s holds a NUL: %s" % (
-            what, _shown(text.encode("utf-8", "surrogateescape"))))
+        raise InvalidEncoding("%s holds a NUL: %s" % (what, _shown(_text_bytes(text))))
     try:
         text.encode("utf-8")
     except UnicodeEncodeError:
         raise InvalidEncoding("%s is not UTF-8: %s" % (
-            what, text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace"))
-            ) from None
+            what, _text_bytes(text).decode("utf-8", "backslashreplace"))) from None
 
 
 def _dot_git_above(root: str) -> bool:
