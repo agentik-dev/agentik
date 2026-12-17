@@ -3,6 +3,7 @@
 import contextlib
 import datetime
 import json
+import math
 import os
 import re
 import shutil
@@ -307,6 +308,33 @@ def handover_unattached_minutes(meter, env=None, now=None):
     if age <= 900.0:
         return None
     return max(15, int(age // 60))
+
+
+def meter_number(value, default=0):
+    """A pointer field read as a number: `value` where it is an `int` or `float` (not `bool`) that
+    converts to a finite float, else `default`, the site's reading of an absent field. It never
+    raises, and it never renders a value it refuses."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    try:
+        if not math.isfinite(float(value)):
+            return default
+    except (OverflowError, ValueError):
+        return default
+    return value
+
+
+def meter_text(value):
+    """A pointer field read as text: `value` where it is a `str`, else `None` (read as absent)."""
+    return value if isinstance(value, str) else None
+
+
+def meter_roster(value):
+    """A pointer field read as a roster: the `str` names of a list, in order; anything else is an
+    empty roster."""
+    if not isinstance(value, list):
+        return []
+    return [name for name in value if isinstance(name, str)]
 
 
 _SAFE_CID_RE = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
