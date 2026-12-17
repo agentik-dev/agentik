@@ -332,6 +332,19 @@ def settle_car(repo, car, ours):
     return land.require_settle(repo, car.copy, ours)
 
 
+def merged_tree(scratch, car, new, screened):
+    """Review 1, B2: the scratch head after the car's merge has the tree settle screened for
+    that car, every car and not the last alone; else red `settle-tree` at the car, before the
+    check, and none landed (main is not yet moved)."""
+    at("settle-tree", car)
+    code, now = land.read(scratch, "rev-parse", "--verify", "-q", new + "^{tree}")
+    if code == 0 and now == screened:
+        return
+    raise land.Red("settle-tree", 1, "the merge of %s at %s makes tree %s, not %s, the tree "
+                   "settle screened for %s" % (car.copy, new, now or "(unread)", screened,
+                                               car.branch))
+
+
 def settled_tree(repo, car, m0, s, screened):
     """R5: after the fast-forward, main's tree is the last car's verdict tree; else red
     `settle-tree` at that car, main reset to M0 only where main is still the scratch head and
@@ -433,6 +446,7 @@ def train(repo, cars, name, log=None, root=None, gid=None, checks=None):
             ready_car(scratch, car, s, stamped)
             screened = settle_car(repo, car, s)
             s = merge_car(scratch, car, s, stamped)
+            merged_tree(scratch, car, s, screened)
         if stamped:
             version_step(scratch)
         unscanned = scans(scratch, "%s..%s" % (m0, s))
@@ -497,6 +511,7 @@ def main(argv, log=None, root=None, gid=None, checks=None):
     signal.signal(signal.SIGTERM, land.on_cut)
     for drop in land.DROPPED:
         os.environ.pop(drop, None)
+    land.pin_objects()
     name = "?"
     try:
         why = shape(argv)

@@ -360,14 +360,19 @@ class Settle:
         return _decode(oid)
 
     def branch_ref(self):
+        """The tip as git is to read it. A full commit id (40 or 64 lower-case hex digits) is
+        that commit itself, checked before any name: a branch `refs/heads/<id>` never stands in
+        for the commit a landing merges (review 1, B1). Then a `refs/` name, then a branch."""
         b = self.branch
+        if len(b) in (40, 64) and all(c in "0123456789abcdef" for c in b):
+            if self.resolve(b) != b:
+                raise GitError("tip %s is no commit" % b)
+            return b
         if b.startswith("refs/"):
             return b
         heads = "refs/heads/" + b
         if self._ref_exists(heads):
             return heads
-        if len(b) in (40, 64) and all(c in "0123456789abcdef" for c in b):
-            return b
         raise GitError("no branch refs/heads/%s" % b)
 
     def main_commit(self):
