@@ -30,6 +30,9 @@ if str(ROOT / "lib") not in sys.path:
 
 from agentik_core import state_db, work_cli  # noqa: E402
 
+# The repository a finding parked with no import names (schema 2's `park_finding`).
+PARKED_BY = state_db.Identity("/made-up/records", "folder")
+
 NOW = 1765620000.0  # 2025-12-13T10:00:00Z
 DAY = 86400.0
 GIT_BIN_DIR = os.path.dirname(shutil.which("git") or "/usr/bin/git")
@@ -382,7 +385,7 @@ class TestR6CapInsideTheTransaction(Base):
         conn = state_db.open(str(self.db))
         try:
             for fid in ("n1", "n2", "n3"):
-                state_db.park_finding(conn, records_repo="proj", ext_id=fid, level="S4",
+                state_db.park_finding(conn, records_repo="proj", identity=PARKED_BY, ext_id=fid, level="S4",
                                       finding="finding " + fid, now=NOW)
         finally:
             conn.close()
@@ -1274,12 +1277,19 @@ class TestR24UnnamedRunsOfTwoRepositories(RunNames):
         d = self.tmp / "d" / "beta"
         _init_repo(d, {"README.md": "nothing yet\n"})
         self.assertEqual(self.import_rows(d)[:2], (0, "ok"))  # no row and no finding yet
-        self.assertEqual(self.import_rows(self.b, "--records-repo", "beta")[:2], (0, "ok"))
-        self.unname()
+        # Schema 2: that import bound `beta` to `d` although it wrote nothing, so the flag
+        # import of another repository under `beta` is the store's refusal, nothing written,
+        # and `d`'s later rows are imported under its name.
+        before = self.counts()
+        self.assertEqual(self.import_rows(self.b, "--records-repo", "beta")[:2],
+                         (2, "records_repo_taken"))
+        self.assertEqual(self.counts(), before)
         _commit_file(d, "NICE_TO_HAVE.md", _nice(("n1", "S4", "finding of dx")))
         (d / "history" / "rows" / "dx").mkdir(parents=True)
         _commit_file(d, "history/rows/dx/row.md", _row("dx"))
-        self.assert_refused_and_unwritten(d)
+        self.assertEqual(self.import_rows(d)[:2], (0, "ok"))
+        self.assertEqual(self.rows_under("beta"), ["dx"])
+        self.assertEqual(self.findings_under("beta"), [("n1", "finding of dx")])
 
     def test_f2_runs_whose_counts_are_not_utf8(self):
         self.assertEqual(self.import_rows(self.c, "--records-repo", "gamma")[:2], (0, "ok"))
