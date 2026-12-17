@@ -28,6 +28,7 @@ import math
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -159,8 +160,9 @@ TOOLS = ("agentik-agents", "agentik")
 # The old names are not wanted (packet ia1-new-machine R3): one whose link stands on PATH is a note.
 OLD_NAMES = ("agentroute", "claude-local", "localrig", "claude-agents")
 # A link on PATH whose target is gone is a warn (packet ob11-doctor-agents): the two tools' rows,
-# each old name's, and claude-fanout's, a link install-cli writes while the API lane is on, which
-# gives a row only then.
+# each old name's, and claude-fanout's. claude-fanout gives a row only for a dangling link, with
+# the lane on or off; its fix is install-cli while install-cli's read of the API lane is on, and
+# `rm <path>` while it is off, since install-cli then leaves that path alone (review 1, B1).
 CHECKS = [{"name": t, "kind": "on_path", "missing": "note", "remedy": REMEDY, "dangling": True}
           for t in TOOLS] + [
     {"name": t, "kind": "old_name"} for t in OLD_NAMES] + [
@@ -676,10 +678,27 @@ def _dangling(c, path):
             "detail": "%s is a link to %s, which does not exist" % (path, target), "remedy": REMEDY}
 
 
+def _fanout_lane_on():
+    """Whether install-cli would write claude-fanout here: its own read of the API lane. Any
+    fault is off, whose fix, rm, works either way."""
+    try:
+        import agents_install
+        with open(os.devnull, "w") as sink:
+            return bool(agents_install.lane_on(sink))
+    except Exception:  # noqa: BLE001  the doctor reports, it does not gate
+        return False
+
+
 def check_dangling(c):
-    """claude-fanout's row: a warn where its link on PATH is dangling, else none."""
-    row = _dangling(c, _first_on_path(c["name"]))
-    return [row] if row else []
+    """claude-fanout's row: a warn where its link on PATH is dangling, else none. Its fix is
+    install-cli where the lane is on, else `rm <path>`."""
+    path = _first_on_path(c["name"])
+    row = _dangling(c, path)
+    if not row:
+        return []
+    if not _fanout_lane_on():
+        row["remedy"] = "rm %s" % shlex.quote(path)
+    return [row]
 
 
 def check_on_path(c):

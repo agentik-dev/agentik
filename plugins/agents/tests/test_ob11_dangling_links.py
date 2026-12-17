@@ -60,6 +60,12 @@ class DanglingLinks(unittest.TestCase):
         api = mock.patch.object(agents_plug, "api_checks", lambda *a, **k: [])
         api.start()
         self.addCleanup(api.stop)
+        # install-cli's read of the API lane, off unless a case turns it on: no case reads the
+        # real account
+        self.lane = mock.Mock(return_value=False)
+        seam = mock.patch.object(agents_plug, "_fanout_lane_on", self.lane, create=True)
+        seam.start()
+        self.addCleanup(seam.stop)
 
     def live(self, folder, name):
         """A link at `name` in `folder` to an executable file in the frozen tree."""
@@ -127,9 +133,20 @@ class DanglingLinks(unittest.TestCase):
                     "detail": "%s (an old name's link, until 2026-12-31)" % link,
                     "remedy": None}])
 
-    def test_r3_dangling_fanout_is_a_warn(self):
+    def test_r3_dangling_fanout_lane_off_says_rm(self):
+        # install-cli leaves a claude-fanout path alone while the lane is off, so its fix is rm
+        link, target = self.dangling(self.first, "claude-fanout")
+        self.assertEqual(self.rows("claude-fanout"), [{
+            "name": "claude-fanout", "status": "warn",
+            "detail": "%s is a link to %s, which does not exist" % (link, target),
+            "remedy": "rm %s" % link}])
+        self.assertTrue(self.lane.called)
+
+    def test_r3_dangling_fanout_lane_on_says_install_cli(self):
+        self.lane.return_value = True
         link, target = self.dangling(self.first, "claude-fanout")
         self.expect_warn("claude-fanout", link, target)
+        self.assertTrue(self.lane.called)
 
     def test_r3_absent_fanout_gives_no_row(self):
         self.assertIn("claude-fanout", [c["name"] for c in agents_plug.CHECKS])
