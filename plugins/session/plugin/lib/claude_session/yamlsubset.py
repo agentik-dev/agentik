@@ -16,6 +16,7 @@ twin of a resolved file is as deterministic as its JSON.
 from __future__ import annotations
 
 import json
+import math
 import re
 
 try:
@@ -35,6 +36,27 @@ _KEY = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*)\s*:(?:\s+(.*))?$")
 _INT = re.compile(r"^[-+]?[0-9]+$")
 _FLOAT = re.compile(r"^[-+]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?$")
 _BARE_REFUSED = ("&", "*", "!", "|", ">", "%", "@", "`")
+_NOT_FINITE = object()
+
+
+def _number(tok: str):
+    """The one number test `dump` and the fallback reader share, the reader's rule for a plain
+    token (`repo_config.scalar`; the two patterns are pinned to it by a test): the `int` where
+    `_INT` matches the whole token, the `float` where `_FLOAT` does and the value is finite, and
+    None for a string. `_NOT_FINITE` marks a token that spells a number that is not finite
+    (`.5e999`, `1e999`, `inf`, `NaN`): it is read as no number, and `dump` quotes it. A token
+    holding `_` is never a number, though Python's `int` and `float` accept `1_000`."""
+    if "_" in tok:
+        return None
+    if _INT.fullmatch(tok):
+        return int(tok)
+    try:
+        f = float(tok)
+    except ValueError:
+        return None
+    if not math.isfinite(f):
+        return _NOT_FINITE
+    return f if _FLOAT.fullmatch(tok) else None
 
 
 def _strip_comment(text: str) -> str:
@@ -107,10 +129,9 @@ def _scalar(tok: str, ln: int):
         return True
     if tok in ("false", "False", "FALSE"):
         return False
-    if _INT.match(tok):
-        return int(tok)
-    if _FLOAT.match(tok):
-        return float(tok)
+    number = _number(tok)
+    if number is not None and number is not _NOT_FINITE:
+        return number
     if ": " in tok or tok.endswith(":"):
         raise YAMLSubsetError(ln, "mapping inside a scalar")
     return tok
@@ -243,13 +264,21 @@ def _dump_scalar(v) -> str:
         return "true"
     if v is False:
         return "false"
+    if isinstance(v, float) and math.isfinite(v):
+        # `repr`, with `.0` before an exponent that has no `.` (`1e+20` is written `1.0e+20`),
+        # so the text is a `_FLOAT` form and a finite float comes back a float, sign and all.
+        text = repr(float(v))
+        return text if _FLOAT.fullmatch(text) else text.replace("e", ".0e", 1)
     if isinstance(v, (int, float)):
         return json.dumps(v)
     s = str(v)
-    if _PLAIN.match(s) and s not in _RESERVED:
+    if _PLAIN.match(s) and s not in _RESERVED and _number(s) is None:
         return s
-    # Each character `load` refuses raw (`repo_config._CONTROL`: C0, DEL, C1, U+2028, U+2029)
-    # is written as a `\uXXXX` escape, so `load(dump(x)) == x` (the fix row's R4).
+    # A string is quoted where the reader would convert it (a null or boolean spelling, an
+    # `_INT` or `_FLOAT` form such as `.5`, or a number that is not finite), so `load(dump(x))`
+    # gives back the string. Each character `load` refuses raw (`repo_config._CONTROL`: C0,
+    # DEL, C1, U+2028, U+2029) is written as a `\uXXXX` escape, so `load(dump(x)) == x` holds
+    # for every string (the fix row's R4).
     return _CONTROL.sub(lambda m: "\\u%04x" % ord(m.group()), json.dumps(s, ensure_ascii=False))
 
 
