@@ -12,6 +12,10 @@ statement and per reversal owed.
 refuses, and otherwise appends M's accept line: the date, each folder's commit, one digest
 over the `.feature` files read, the log's length and the statements proven.
 
+Both verbs read the tests by `trace`'s examination, `os.lstat`: a symbolic link below a
+folder read (a folder, or a `.feature` entry) is refused by name and never followed, and
+`milestone accept` refuses folders that exist and hold no scenario.
+
 The module starts no process but git, through `store.bounded_err` and
 `store.main_tree_only`, and runs no test or runner.
 
@@ -31,6 +35,8 @@ VERB = "milestone open"
 ACCEPT = "milestone accept"
 # The removals a milestone owes a reversing test for.
 OWED = ("replaces", "retires")
+# The sentence of a symbolic link below a folder read: refused by name, never followed.
+LINKED = "The path is a symbolic link; the milestone refuses a link and does not follow it."
 
 
 def number(text):
@@ -203,12 +209,30 @@ def _ours(call, *args):
     return _as(VERB, call, *args)
 
 
+def _tests(verb, folders):
+    """(tests, problems, links) of `trace.read_tests` over `folders` by its `os.lstat`
+    examination: `links` the symbolic links below a folder, each refused, not read."""
+    links = []
+    tests, problems = _as(verb, trace.read_tests, folders, None, links.append)
+    return tests, problems, links
+
+
+def _unlinked(folder):
+    """`gherkin.feature_paths` of `folder` by the `os.lstat` examination, which leaves each
+    symbolic link out; `_tests` has named them."""
+    return gherkin.feature_paths(folder, None, lambda link: None)
+
+
 def read(path):
     """(base, `trace.Settings`, tests, problems) of the store at `path`: everything the
-    view reads that can be refused, so `--title` reads it before the lock."""
+    view reads that can be refused, so `--title` reads it before the lock. A symbolic link
+    below a folder read is a Refusal naming each."""
     base = os.path.dirname(os.path.abspath(path))
     found = _ours(trace.settings, read_text(path), base)
-    tests, problems = _ours(trace.read_tests, found.folders)
+    tests, problems, links = _tests(VERB, found.folders)
+    if links:
+        raise Refusal("%s: %s" % (VERB, "; ".join(
+            "%s:1: %s" % (display(link, base), LINKED) for link in links)))
     return base, found, tests, problems
 
 
@@ -551,10 +575,11 @@ class Acceptance:
         self.title = title
         source, manual, no_results = options
         self.manual, self.no_results = manual is not None, no_results
-        tests, problems = _as(ACCEPT, trace.read_tests, found.folders)
+        tests, problems, links = _tests(ACCEPT, found.folders)
+        problems = ["%s:1: %s" % (link, LINKED) for link in links] + problems
         folders = [(folder, name) for (folder, _), name in
                    zip(found.folders, _names(read_text(path), found)) if os.path.isdir(folder)]
-        paths = [file for folder, _ in folders for file in gherkin.feature_paths(folder)]
+        paths = [file for folder, _ in folders for file in _unlinked(folder)]
         hashes = {}
         for file in paths:
             try:
@@ -571,6 +596,10 @@ class Acceptance:
             self.states, self.notes = _as(ACCEPT, cucumber.outcomes, tests, reports, paths)
         # Reason 2: a file the reader refuses, or another problem of a folder read.
         self.reasons += [trace.relative(problem, base) for problem in problems]
+        if folders and not tests:
+            self.reasons.append("no scenario was read under %s; a milestone that reads none "
+                                "is refused" % ", ".join(display(folder, base)
+                                                         for folder, _ in folders))
         # Reason 3, then 4: the milestone's tests.
         self.mine = sorted((each for each in self.links if number in each.tags.milestones),
                            key=lambda each: (each.test.path, each.test.line))
@@ -610,7 +639,7 @@ class Acceptance:
             # Each repo at a gitlink below the folder is asked, files read or none.
             for link, recorded in _links(folder, base) if top is not None else ():
                 owners.ask(link, recorded)
-            for file in gherkin.feature_paths(folder):
+            for file in _unlinked(folder):
                 word = owners.word(file, top, changed)
                 if word:
                     self.reasons.append("%s is %s" % (display(file, base), word))
