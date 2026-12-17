@@ -8,7 +8,7 @@ against patterns(refs/heads/main's lists) and patterns(<branch>'s lists), every
 `.claude/edit-gates` at any depth, after an in-tree realpath through each tree's symbolic links
 and with case folding as APFS applies it; the branch is refused where it changes a matching file,
 drops a pattern of main, holds two names equal after folding, one path twice in a tree (git
-fsck's duplicateEntries), a nested `.git`, a symbolic link at or above a gated path or out of the
+fsck's duplicateEntries), a nested `.git`, a changed `.gitmodules` at any depth, a symbolic link at or above a gated path or out of the
 repository, a gitlink, or an attribute that changes what a file holds, how a review's diff shows
 it or how a merge writes it. Links are judged, and trees checked for a path held twice, in the
 tip, each commit of the range and the tree the merge with main would make (`git merge-tree
@@ -143,6 +143,25 @@ def fold(s):
 
 def git_fold(component):
     return fold(component.translate(HFS_IGNORABLE)).rstrip(". ")
+
+
+GIT_DIR_NAMES = (".git", "git~1")              # git~1: the NTFS short name git refuses too
+GITMODULES_NAMES = (".gitmodules", "gitmod~1")
+
+
+def git_control_path(path):
+    """The reason a `/`-separated path below the top is git's own, at any depth, or None: one
+    predicate for settle and agentik_core.content_fence (row s3-content-external-postures-3,
+    R10). `nested-git` where a part is `.git` as git compares it on a case-folding volume
+    (git_fold: case folded, NFC, HFS-ignorable code points and trailing dots and spaces dropped),
+    so a git directory, a `gitdir:` file or a symbolic link named `.git`; `gitmodules` where the
+    last part is `.gitmodules` so compared. A gitlink is a mode, GITLINK, not a path."""
+    parts = path.split("/")
+    if any(git_fold(p) in GIT_DIR_NAMES for p in parts):
+        return "nested-git"
+    if git_fold(parts[-1]) in GITMODULES_NAMES:
+        return "gitmodules"
+    return None
 
 
 def scrubbed_env(base=None):
@@ -613,7 +632,7 @@ class Settle:
                     self.refuse("gitlink", path, "a 160000 entry (%s) in a commit of the range"
                                 % oid[:12])
 
-    # Case folding, the list's spelling, a nested .git.
+    # Case folding, the list's spelling, a nested .git, a changed .gitmodules (git_control_path).
     def screen_names(self, tip_t, changed):
         names = set(tip_t)
         for p in list(tip_t):
@@ -628,12 +647,14 @@ class Settle:
                             "equal after case folding: %s" % ", ".join(group))
         for p in sorted(set(tip_t) | set(changed)):
             parts = p.split("/")
-            for k in range(1, len(parts) + 1):
-                comp = parts[k - 1]
-                if git_fold(comp) in (".git", "git~1"):
-                    self.refuse("nested-git", p, "the part %r is git's own folder on a "
-                                "case-folding volume" % comp)
-                    break
+            reason = git_control_path(p)
+            if reason == "nested-git":
+                comp = next(c for c in parts if git_fold(c) in GIT_DIR_NAMES)
+                self.refuse("nested-git", p, "the part %r is git's own folder on a "
+                            "case-folding volume" % comp)
+            elif reason == "gitmodules" and p in changed:
+                self.refuse("gitmodules", p, "git's submodule list, which names a program's "
+                            "repository; written by no branch")
             if is_list_path(p) and "/".join(parts[-2:]) != LIST:
                 self.refuse("list-spelling", p, "a spelling of %s that is not lowercase" % LIST)
 

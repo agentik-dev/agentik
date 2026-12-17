@@ -34,6 +34,10 @@ import unicodedata
 from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import repo_config
+from . import settle
+
+# The index's mode of a gitlink, as settle names it (R10: one predicate, one constant).
+_GITLINK_MODE = settle.GITLINK
 
 EDIT_GATES_CAP = 64 * 1024
 DEFAULT_TIMEOUT_SEC = repo_config.CONTENT_TIMEOUT_DEFAULT
@@ -81,6 +85,40 @@ _LEDGER_NAMES = frozenset({_LEDGER_DIR, _LEDGER_DIR + ".md"})
 def _clean_git_env(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     base = os.environ if env is None else env
     return {k: v for k, v in base.items() if k not in _GIT_ENV_STRIP}
+
+
+# The owner's design lock (row s3-content-external-postures-3, R8): every git command the fence
+# runs itself names no program a repository's configuration could set. `--no-optional-locks`
+# keeps a read from rewriting the index; the two `-c` pairs reach a nested repository too, since
+# git passes them to its children; a subcommand that takes them gets `--no-ext-diff` and
+# `--ignore-submodules=all`, so git never starts in a gitlink's work tree.
+_GIT_PROBE_GLOBAL = (
+    "--no-optional-locks",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.pager=cat",
+    "-c", "core.quotePath=false",
+)
+_GIT_PROBE_SUB_OPTIONS = {
+    "status": ("--ignore-submodules=all",),
+    "diff": ("--no-ext-diff", "--ignore-submodules=all"),
+}
+
+
+def _git_probe_argv(top: str, sub: str, *args: str) -> List[str]:
+    return ["git", *_GIT_PROBE_GLOBAL, "-C", top, sub, *_GIT_PROBE_SUB_OPTIONS.get(sub, ()), *args]
+
+
+def _run_git_probe(top: str, sub: str, *args: str, timeout: float, text: bool = False):
+    """The one runner of the fence's own git commands: `git <the lock's options> -C top sub ...`,
+    under _clean_git_env(), with no stdin. Raises what subprocess.run raises."""
+    return subprocess.run(
+        _git_probe_argv(top, sub, *args),
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        env=_clean_git_env(),
+        timeout=timeout,
+        text=text,
+    )
 
 
 def _volume_folds_case(path: str) -> bool:
@@ -423,6 +461,19 @@ class ContentFence:
                 reason=f"denied by plane 1 (edit-gates pattern {hit1!r})",
             )
 
+        # Plane 1 too: git's own paths at any depth, by settle's predicate (R10), in the spellings
+        # git takes as `.git` or `.gitmodules` on a case-folding volume.
+        git_hit = _git_control_hit(candidates)
+        if git_hit is not None:
+            return FenceDecision(
+                allowed=False,
+                plane="plane1_edit_gates",
+                rel_path=rel,
+                resolved_path=resolved,
+                matched_pattern=None,
+                reason=f"denied by plane 1 ({git_hit[1]!r} is git's own path: {git_hit[0]})",
+            )
+
         # Plane 2: protect_design (beats Plane 3)
         hit2 = self._match_any(candidates, self.protect_design, nfc=True)
         if hit2 is not None:
@@ -696,177 +747,283 @@ _PROGRAM_TABLES: Mapping[str, _ArgTable] = {
     "[": _ArgTable(words=_TEST_WORDS, clusters=False),
 }
 
-# git's global options: no `-c`, `--config-env` or `--exec-path`, and no `-C`, `--git-dir` or
-# `--work-tree`, each of which points git at a configuration the fence does not protect, where
-# `core.fsmonitor` or `diff.external` names a program.
-_GIT_GLOBAL = _ArgTable(
-    flags="P",
-    long_flags=_longs(
-        "no-pager no-optional-locks literal-pathspecs glob-pathspecs noglob-pathspecs "
-        "icase-pathspecs no-replace-objects"
-    ),
-    next_word=False,
+# R9 (row s3-content-external-postures-3, the owner's design lock): git is judged against a closed
+# template per subcommand, never an open option table. A template names exact option words, each
+# `--name=` that takes a value with the value's shape, and the few options that take the next
+# word, whose shape is digits or a line range, so that word can never be an option itself. No
+# prefix of a long option, no cluster of short ones, no short option with its value attached
+# (`-U5`, `-n3`) and no `-<n>` is taken. An option a template does not name is refused, whatever
+# git would do with it; write containment stays the worker sandbox's `denyWrite` and settle's.
+_COUNT = r"[0-9]{1,9}"
+_SIGNED = r"-?[0-9]{1,9}"
+_ANY = r"(?s).*"
+_PLAIN = r"[^\x00-\x1f]*"
+
+
+def _words(text: str) -> FrozenSet[str]:
+    return frozenset(text.split())
+
+
+@dataclasses.dataclass(frozen=True)
+class _GitTemplate:
+    """A git subcommand's closed grammar: `flags` are exact words; `eq` maps an option name to
+    the shape (a regular expression, matched whole) of the value it takes as `--name=value`;
+    `next` maps an option word to the shape of the one next word it takes. Operands are words
+    not starting with `-`, and every word after `--`; where `max_operands` is set, every word
+    after the first operand counts as one."""
+
+    flags: FrozenSet[str] = frozenset()
+    eq: Mapping[str, str] = dataclasses.field(default_factory=dict)
+    next: Mapping[str, str] = dataclasses.field(default_factory=dict)
+    min_operands: int = 0
+    max_operands: Optional[int] = None
+
+
+def _template(*parts: _GitTemplate, **over: object) -> _GitTemplate:
+    eq: Dict[str, str] = {}
+    nxt: Dict[str, str] = {}
+    for p in parts:
+        eq.update(p.eq)
+        nxt.update(p.next)
+    base = _GitTemplate(
+        flags=frozenset().union(*(p.flags for p in parts)), eq=eq, next=nxt,
+    )
+    return dataclasses.replace(base, **over)
+
+
+_GIT_GLOBAL_FLAGS = _words(
+    "-P --no-pager --no-optional-locks --literal-pathspecs --glob-pathspecs --noglob-pathspecs "
+    "--icase-pathspecs --no-replace-objects"
 )
 
-# git reads `-U<n>` attached only, and `--format`, `--min-parents` and `--max-parents` only as
-# `--name=value`: the next word is its own option there, so it is judged, never consumed.
-_GIT_DIFF = _ArgTable(
-    flags="pRuzawbWs",
-    values="SGI",
-    attached="UMCBl",
-    long_flags=_longs(
-        "patch no-patch raw patch-with-raw patch-with-stat numstat shortstat summary name-only "
-        "name-status full-index binary no-color text minimal patience histogram no-renames "
-        "exit-code quiet check cached staged no-ext-diff no-textconv ignore-space-change "
-        "ignore-all-space ignore-space-at-eol ignore-cr-at-eol ignore-blank-lines no-prefix "
-        "no-index merge-base pickaxe-all irreversible-delete ita-invisible-in-index "
-        "compact-summary function-context"
+# The diff machinery `diff`, `log`, `show` and `rev-list` share. No `--output`, `--ext-diff`,
+# `--textconv` or `--submodule`: each writes a file or starts a program.
+_GIT_DIFF_T = _GitTemplate(
+    flags=_words(
+        "-p --patch -s --no-patch --raw --patch-with-raw --patch-with-stat --stat --numstat "
+        "--shortstat --summary --compact-summary --name-only --name-status --full-index --binary "
+        "--no-color --color --text -a -R -w -b --ignore-all-space --ignore-space-change "
+        "--ignore-space-at-eol --ignore-cr-at-eol --ignore-blank-lines --minimal --patience "
+        "--histogram --no-renames -M --find-renames -C --find-copies --no-ext-diff --no-textconv "
+        "--no-prefix --function-context -W --exit-code --quiet --check --word-diff --color-words "
+        "--relative --ignore-submodules=all -z --abbrev"
     ),
-    long_values=_longs("diff-filter src-prefix dst-prefix diff-algorithm"),
-    long_optional=_longs(
-        "stat unified color word-diff dirstat abbrev relative find-renames find-copies "
-        "submodule color-moved ignore-submodules"
+    eq={
+        "--stat": r"[0-9]{1,6}(,[0-9]{1,6}){0,2}",
+        "--unified": _COUNT,
+        "--diff-filter": r"[ACDMRTUXBacdmrtuxb*]{1,20}",
+        "--abbrev": _COUNT,
+        "--color": r"always|never|auto",
+        "--word-diff": r"plain|color|porcelain|none",
+        "--diff-algorithm": r"default|myers|minimal|patience|histogram",
+        "--find-renames": r"[0-9]{1,3}%?",
+        "--find-copies": r"[0-9]{1,3}%?",
+        "--relative": _PLAIN,
+        "--src-prefix": _PLAIN,
+        "--dst-prefix": _PLAIN,
+    },
+)
+
+# The revision walk of `log`, `show`, `rev-list` and `shortlog`.
+_GIT_REVS_T = _GitTemplate(
+    flags=_words(
+        "--all --branches --tags --remotes --first-parent --merges --no-merges --reverse "
+        "--topo-order --date-order --author-date-order --no-walk --left-right --boundary "
+        "--ancestry-path --full-history --simplify-by-decoration --all-match --invert-grep -i "
+        "--regexp-ignore-case -E --extended-regexp -F --fixed-strings --basic-regexp --cherry-pick "
+        "--cherry-mark --left-only --right-only --cherry --dense --sparse"
+    ),
+    eq={
+        "--max-count": _COUNT, "--skip": _COUNT, "--min-parents": _COUNT,
+        "--max-parents": _COUNT, "--since": _PLAIN, "--until": _PLAIN, "--after": _PLAIN,
+        "--before": _PLAIN, "--author": _PLAIN, "--committer": _PLAIN, "--grep": _PLAIN,
+    },
+)
+
+_GIT_LOG_T = _template(
+    _GIT_DIFF_T,
+    _GIT_REVS_T,
+    _GitTemplate(
+        flags=_words(
+            "--oneline --graph --decorate --no-decorate --follow --abbrev-commit "
+            "--no-abbrev-commit --source --use-mailmap --parents --children --pretty --log-size "
+            "--date-order"
+        ),
+        eq={
+            "--format": _PLAIN, "--pretty": _PLAIN, "--date": _PLAIN,
+            "--decorate": r"short|full|auto|no",
+        },
+        next={"-n": _COUNT},
     ),
 )
 
-_GIT_LOG = _merge(
-    _GIT_DIFF,
-    _ArgTable(
-        flags="iEF",
-        values="n",
-        numeric=True,
-        long_flags=_longs(
-            "oneline all graph no-decorate follow first-parent merges no-merges reverse "
-            "left-right cherry-pick cherry-mark topo-order date-order author-date-order "
-            "abbrev-commit no-abbrev-commit no-walk boundary ancestry-path "
-            "simplify-by-decoration full-history all-match invert-grep regexp-ignore-case "
-            "extended-regexp fixed-strings basic-regexp source use-mailmap log-size count "
-            "parents children timestamp objects left-only right-only cherry dense sparse"
+_GIT_TEMPLATES: Mapping[str, _GitTemplate] = {
+    "blame": _GitTemplate(
+        flags=_words(
+            "-l -t -s -e -w -n -f -p -c -b -M -C --porcelain --line-porcelain --incremental --root "
+            "--show-stats --show-name --show-number --show-email --minimal"
         ),
-        long_values=_longs(
-            "max-count skip since until after before author committer grep date"
-        ),
-        long_eq=_longs("format min-parents max-parents"),
-        long_optional=_longs("pretty decorate branches tags remotes expand-tabs"),
+        eq={"--date": _PLAIN, "--abbrev": _COUNT},
+        next={"-L": r"[0-9]{1,9}(,[+-]?[0-9]{1,9})?"},
     ),
-    # git's revision parser reads `-n`, `-i`, `-E` and `-F` as whole words: a cluster holding one
-    # is an unknown word to git, which reads on, so `--output=` after it is opened for writing.
-    one_letter=True,
-)
-
-_GIT_TABLES: Mapping[str, _ArgTable] = {
-    "blame": _ArgTable(
-        flags="ltsewnfpbc",
-        values="LS",
-        attached="MC",
-        long_flags=_longs(
-            "porcelain line-porcelain incremental root show-stats show-name show-number "
-            "show-email score-debug minimal"
+    "branch": _GitTemplate(
+        flags=_words(
+            "--list -l -v --verbose -a --all -r --remotes --show-current -i --ignore-case "
+            "--no-color --no-abbrev --omit-empty --merged --no-merged --contains --no-contains"
         ),
-        long_values=_longs("date contents ignore-rev ignore-revs-file since"),
-        long_optional=_longs("abbrev"),
-    ),
-    "branch": _ArgTable(
-        flags="arlvi",
-        long_flags=_longs("list verbose all remotes show-current ignore-case omit-empty no-color no-abbrev"),
-        long_values=_longs("points-at sort format"),
-        long_optional=_longs("contains no-contains merged no-merged color abbrev"),
+        eq={"--sort": _PLAIN, "--format": _PLAIN, "--points-at": _PLAIN, "--abbrev": _COUNT,
+            "--color": r"always|never|auto"},
         max_operands=0,
     ),
-    "cat-file": _ArgTable(
-        flags="tsep",
-        long_flags=_longs("batch-all-objects follow-symlinks buffer unordered"),
-        long_optional=_longs("batch batch-check"),
-    ),
-    "check-attr": _ArgTable(flags="az", long_flags=_longs("all stdin cached"), long_values=_longs("source")),
-    "check-ignore": _ArgTable(flags="qvnz", long_flags=_longs("quiet verbose non-matching stdin no-index")),
-    "describe": _ArgTable(
-        long_flags=_longs("tags all long always exact-match contains first-parent"),
-        long_values=_longs("match exclude candidates"),
-        long_optional=_longs("abbrev dirty broken"),
-    ),
-    "diff": _GIT_DIFF,
-    "for-each-ref": _ArgTable(
-        long_flags=_longs("shell perl python tcl ignore-case omit-empty stdin"),
-        long_values=_longs("format sort count points-at exclude"),
-        long_optional=_longs("merged no-merged contains no-contains color"),
-    ),
-    "grep": _ArgTable(
-        flags="nilLcvwhHEFGPIazrqoWp",
-        values="efABCm",
-        long_flags=_longs(
-            "cached untracked no-index no-exclude-standard exclude-standard recurse-submodules "
-            "line-number column count files-with-matches name-only files-without-match "
-            "full-name heading break all-match and or not text ignore-case word-regexp "
-            "invert-match extended-regexp fixed-strings basic-regexp perl-regexp only-matching "
-            "quiet function-context show-function null no-color no-textconv"
+    "cat-file": _GitTemplate(
+        flags=_words(
+            "-t -s -e -p --batch --batch-check --batch-all-objects --follow-symlinks --buffer "
+            "--unordered"
         ),
-        long_values=_longs("max-depth threads context after-context before-context max-count"),
-        long_optional=_longs("color"),
+        eq={"--batch": _PLAIN, "--batch-check": _PLAIN},
     ),
-    "log": _GIT_LOG,
-    "ls-files": _ArgTable(
-        flags="cdmoiskutvfz",
-        values="xX",
-        long_flags=_longs(
-            "cached deleted modified others ignored stage unmerged killed directory "
-            "no-empty-directory exclude-standard full-name error-unmatch recurse-submodules eol "
-            "deduplicate"
+    "check-attr": _GitTemplate(flags=_words("-a --all --stdin -z --cached"), eq={"--source": _PLAIN}),
+    "check-ignore": _GitTemplate(
+        flags=_words("-q --quiet -v --verbose -n --non-matching --stdin -z --no-index"),
+    ),
+    "describe": _GitTemplate(
+        flags=_words("--tags --all --long --always --exact-match --contains --first-parent --abbrev"),
+        eq={"--match": _PLAIN, "--exclude": _PLAIN, "--candidates": _COUNT, "--abbrev": _COUNT},
+    ),
+    "diff": _template(_GIT_DIFF_T, _GitTemplate(flags=_words("--cached --staged --merge-base --no-index"))),
+    "for-each-ref": _GitTemplate(
+        flags=_words(
+            "--shell --perl --python --tcl --ignore-case --omit-empty --merged --no-merged "
+            "--contains --no-contains"
         ),
-        long_values=_longs("exclude exclude-from exclude-per-directory format with-tree"),
-        long_optional=_longs("abbrev"),
+        eq={"--format": _PLAIN, "--sort": _PLAIN, "--count": _COUNT, "--points-at": _PLAIN,
+            "--merged": _PLAIN, "--no-merged": _PLAIN, "--contains": _PLAIN,
+            "--no-contains": _PLAIN, "--exclude": _PLAIN, "--color": r"always|never|auto"},
     ),
-    "ls-tree": _ArgTable(
-        flags="drtlz",
-        long_flags=_longs("name-only name-status object-only full-name full-tree long"),
-        long_values=_longs("format"),
-        long_optional=_longs("abbrev"),
-    ),
-    "merge-base": _ArgTable(flags="a", long_flags=_longs("all octopus independent is-ancestor fork-point")),
-    "name-rev": _ArgTable(
-        long_flags=_longs("tags all name-only no-undefined always annotate-stdin"),
-        long_values=_longs("refs exclude"),
-    ),
-    "rev-list": _GIT_LOG,
-    "rev-parse": _ArgTable(
-        flags="q",
-        long_flags=_longs(
-            "show-toplevel git-dir absolute-git-dir git-common-dir is-inside-work-tree "
-            "is-bare-repository is-inside-git-dir is-shallow-repository show-prefix show-cdup "
-            "verify quiet symbolic symbolic-full-name all show-superproject-working-tree "
-            "local-env-vars sq sq-quote revs-only no-revs flags no-flags show-object-format"
+    "grep": _GitTemplate(
+        flags=_words(
+            "-n --line-number -i --ignore-case -l --files-with-matches -L --files-without-match "
+            "-c --count -v --invert-match -w --word-regexp -h -H -E --extended-regexp -F "
+            "--fixed-strings -G --basic-regexp -P --perl-regexp -I -a --text -z --null -q --quiet "
+            "-o --only-matching --cached --untracked --no-index --full-name --column --heading "
+            "--break --name-only --all-match --and --or --not --no-color --no-textconv -W "
+            "--function-context -p --show-function --exclude-standard --no-exclude-standard"
         ),
-        long_values=_longs("git-path default resolve-git-dir path-format since until after before"),
-        long_optional=_longs("abbrev-ref short branches tags remotes"),
+        eq={"--max-depth": _SIGNED, "--context": _COUNT, "--after-context": _COUNT,
+            "--before-context": _COUNT, "--max-count": _COUNT, "--threads": _COUNT,
+            "--color": r"always|never|auto"},
+        next={"-A": _COUNT, "-B": _COUNT, "-C": _COUNT, "-m": _COUNT},
     ),
-    # In shortlog `-n` and `--committer` take no value (`--numbered`, the committer's name).
-    "shortlog": _merge(
-        _GIT_LOG,
-        _ArgTable(flags="secn", attached="w", long_flags=_longs("numbered summary email committer"),
-                  long_values=_longs("group")),
-        values=_GIT_LOG.values.replace("n", ""),
-        long_values=(_GIT_LOG.long_values - _longs("committer")) | _longs("group"),
+    "log": _GIT_LOG_T,
+    "ls-files": _GitTemplate(
+        flags=_words(
+            "-c --cached -d --deleted -m --modified -o --others -i --ignored -s --stage -u "
+            "--unmerged -k --killed -t -v -f -z --directory --no-empty-directory --exclude-standard "
+            "--full-name --error-unmatch --eol --deduplicate --abbrev"
+        ),
+        eq={"--exclude": _PLAIN, "--exclude-per-directory": _PLAIN, "--format": _PLAIN,
+            "--with-tree": _PLAIN, "--abbrev": _COUNT},
     ),
-    "show": _GIT_LOG,
-    "status": _ArgTable(
-        flags="sbvz",
-        attached="u",
-        long_flags=_longs("short branch long verbose no-renames renames show-stash ahead-behind no-ahead-behind null"),
-        long_optional=_longs("porcelain untracked-files ignored ignore-submodules find-renames"),
+    "ls-tree": _GitTemplate(
+        flags=_words(
+            "-d -r -t -l --long -z --name-only --name-status --object-only --full-name --full-tree "
+            "--abbrev"
+        ),
+        eq={"--format": _PLAIN, "--abbrev": _COUNT},
     ),
-    "symbolic-ref": _ArgTable(
-        flags="q", long_flags=_longs("quiet short no-recurse"), min_operands=1, max_operands=1,
+    "merge-base": _GitTemplate(flags=_words("-a --all --octopus --independent --is-ancestor --fork-point")),
+    "name-rev": _GitTemplate(
+        flags=_words("--tags --all --name-only --no-undefined --always --annotate-stdin"),
+        eq={"--refs": _PLAIN, "--exclude": _PLAIN},
     ),
-    "var": _ArgTable(flags="l"),
-    "version": _ArgTable(long_flags=_longs("build-options"), max_operands=0),
+    "rev-list": _template(_GIT_LOG_T, _GitTemplate(flags=_words("--count --objects --timestamp"))),
+    "rev-parse": _GitTemplate(
+        flags=_words(
+            "-q --quiet --verify --show-toplevel --git-dir --absolute-git-dir --git-common-dir "
+            "--is-inside-work-tree --is-bare-repository --is-inside-git-dir "
+            "--is-shallow-repository --show-prefix --show-cdup --symbolic --symbolic-full-name "
+            "--all --branches --tags --remotes --show-superproject-working-tree --sq --revs-only "
+            "--no-revs --flags --no-flags --show-object-format --abbrev-ref --short"
+        ),
+        eq={"--abbrev-ref": r"strict|loose", "--short": _COUNT,
+            "--path-format": r"absolute|relative", "--branches": _PLAIN, "--tags": _PLAIN,
+            "--remotes": _PLAIN},
+    ),
+    # In shortlog `-n` is `--numbered`, `-c` and `--committer` a choice of name; none takes a value.
+    "shortlog": _template(
+        _GitTemplate(flags=_GIT_REVS_T.flags,
+                     eq={k: v for k, v in _GIT_REVS_T.eq.items() if k != "--committer"}),
+        _GitTemplate(
+            flags=_words("-s --summary -n --numbered -e --email -c --committer"),
+            eq={"--group": _PLAIN, "--format": _PLAIN},
+        ),
+    ),
+    "show": _GIT_LOG_T,
+    "status": _GitTemplate(
+        flags=_words(
+            "-s --short -b --branch --long -v --verbose --porcelain -z --null --show-stash "
+            "--ahead-behind --no-ahead-behind --renames --no-renames --ignored -u --untracked-files"
+        ),
+        eq={"--porcelain": r"v1|v2|1|2", "--untracked-files": r"no|normal|all",
+            "--ignored": r"traditional|no|matching",
+            "--ignore-submodules": r"none|untracked|dirty|all"},
+    ),
+    "symbolic-ref": _GitTemplate(flags=_words("-q --quiet --short --no-recurse"), min_operands=1, max_operands=1),
+    "var": _GitTemplate(flags=_words("-l")),
+    "version": _GitTemplate(flags=_words("--build-options"), max_operands=0),
+    "worktree list": _GitTemplate(flags=_words("-v --verbose --porcelain -z"), max_operands=0),
 }
 
-# No table of a git subcommand takes the next word as a value: git's own first option pass in
-# `log` and `show` removes words before the revision parser reads, so a pair the validator made
-# is not the pair git reads. A value is taken attached (`-Sword`, `-n3`) or as `--name=value`.
-_GIT_TABLES = {sub: dataclasses.replace(t, next_word=False) for sub, t in _GIT_TABLES.items()}
 
-_GIT_WORKTREE_LIST = _ArgTable(flags="vz", long_flags=_longs("porcelain verbose"), max_operands=0, next_word=False)
+def _git_fits(t: _GitTemplate, args: Sequence[str]) -> bool:
+    """True where every word of `args` is a word `t` names, in its shape."""
+    n = len(args)
+    i = 0
+    operands = 0
+    only_operands = False
+    while i < n:
+        a = args[i]
+        if only_operands or not a.startswith("-"):
+            operands += 1
+            if t.max_operands is not None:
+                only_operands = True
+            i += 1
+            continue
+        if a == "--":
+            only_operands = True
+            i += 1
+            continue
+        if a in t.flags:
+            i += 1
+            continue
+        if a in t.next:
+            if i + 1 >= n or re.fullmatch(t.next[a], args[i + 1]) is None:
+                return False
+            i += 2
+            continue
+        name, eq, value = a.partition("=")
+        if eq and name in t.eq and re.fullmatch(t.eq[name], value) is not None:
+            i += 1
+            continue
+        return False
+    if operands < t.min_operands:
+        return False
+    return t.max_operands is None or operands <= t.max_operands
+
+
+def _is_readonly_git(args: Sequence[str]) -> bool:
+    i = 0
+    while i < len(args) and args[i] in _GIT_GLOBAL_FLAGS:
+        i += 1
+    if i >= len(args) or args[i].startswith("-"):
+        return False
+    sub, rest = args[i], list(args[i + 1:])
+    if sub == "worktree":
+        if not rest or rest[0] != "list":
+            return False
+        sub, rest = "worktree list", rest[1:]
+    t = _GIT_TEMPLATES.get(sub)
+    return t is not None and _git_fits(t, rest)
 
 
 def _scan_args(table: _ArgTable, args: Sequence[str], *, stop_at_operand: bool = False) -> Optional[Tuple[int, int]]:
@@ -975,14 +1132,7 @@ def _is_readonly_simple_argv(argv: Sequence[str]) -> bool:
         return len(args) == 2 and args[0] in ("-v", "-V") and bool(args[1]) and not args[1].startswith("-")
 
     if prog == "git":
-        res = _scan_args(_GIT_GLOBAL, args, stop_at_operand=True)
-        if res is None or res[1] >= len(args):
-            return False
-        sub, rest = args[res[1]], args[res[1] + 1:]
-        if sub == "worktree":
-            return bool(rest) and rest[0] == "list" and _args_fit(_GIT_WORKTREE_LIST, rest[1:])
-        table = _GIT_TABLES.get(sub)
-        return table is not None and _args_fit(table, rest)
+        return _is_readonly_git(args)
 
     table = _PROGRAM_TABLES.get(prog)
     return table is not None and _args_fit(table, args)
@@ -1103,8 +1253,9 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
 
 
 def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
-    """Return `(paths, git_error)` for live uncached modified, staged, or untracked paths."""
-    env = _clean_git_env()
+    """Return `(paths, git_error)` for live uncached modified, staged, or untracked paths. A
+    gitlink's own work tree is not entered (`--ignore-submodules=all`, R8); a gitlink staged is
+    named by the snapshot's index read."""
     paths: List[str] = []
     seen = set()
 
@@ -1115,22 +1266,8 @@ def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
 
     # Working tree & untracked via git status --porcelain=v1 -z
     try:
-        proc = subprocess.run(
-            [
-                "git",
-                "--no-optional-locks",
-                "-c",
-                "core.quotePath=false",
-                "-C",
-                repo_root,
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-                "--no-renames",
-            ],
-            capture_output=True,
-            env=env,
+        proc = _run_git_probe(
+            repo_root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
             timeout=15.0,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -1144,23 +1281,8 @@ def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
 
     # Diff against HEAD (if HEAD exists; unborn HEAD returns non-zero while status above succeeded)
     try:
-        diff_proc = subprocess.run(
-            [
-                "git",
-                "--no-optional-locks",
-                "-c",
-                "core.quotePath=false",
-                "-C",
-                repo_root,
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                "HEAD",
-            ],
-            capture_output=True,
-            env=env,
-            timeout=15.0,
+        diff_proc = _run_git_probe(
+            repo_root, "diff", "--name-only", "--no-renames", "-z", "HEAD", timeout=15.0
         )
     except (OSError, subprocess.SubprocessError):
         diff_proc = None
@@ -1213,10 +1335,21 @@ def _stat_record(path: str) -> Optional[_StatRecord]:
     return (kind, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
 
 
-def _protected_plane(fence: ContentFence, rel: str) -> Optional[Tuple[str, str]]:
+def _git_control_hit(candidates: Sequence[str]) -> Optional[Tuple[str, str]]:
+    """(settle's reason, the candidate) for the first candidate settle.git_control_path names."""
+    for cand in candidates:
+        reason = settle.git_control_path(cand)
+        if reason:
+            return reason, cand
+    return None
+
+
+def _protected_plane(fence: ContentFence, rel: str) -> Optional[Tuple[str, Optional[str]]]:
     hit1 = fence._match_any([rel], fence.edit_gates, nfc=True)
     if hit1 is not None:
         return "plane1_edit_gates", hit1
+    if _git_control_hit([rel]) is not None:
+        return "plane1_edit_gates", None
     hit2 = fence._match_any([rel], fence.protect_design, nfc=True)
     if hit2 is not None:
         return "plane2_protect_design", hit2
@@ -1225,12 +1358,7 @@ def _protected_plane(fence: ContentFence, rel: str) -> Optional[Tuple[str, str]]
 
 def _git_dirs(top: str) -> List[str]:
     try:
-        proc = subprocess.run(
-            ["git", "--no-optional-locks", "-C", top, "rev-parse", "--absolute-git-dir", "--git-common-dir"],
-            capture_output=True,
-            env=_clean_git_env(),
-            timeout=15.0,
-        )
+        proc = _run_git_probe(top, "rev-parse", "--absolute-git-dir", "--git-common-dir", timeout=15.0)
     except (OSError, subprocess.SubprocessError):
         return []
     if proc.returncode != 0:
@@ -1272,16 +1400,7 @@ def _snapshot_git_dir(top: str, base: str, out: Dict[str, _StatRecord]) -> None:
 def _index_gitlinks(top: str) -> Optional[FrozenSet[str]]:
     """The paths below `top` that the index holds with mode 160000; None where the read fails."""
     try:
-        proc = subprocess.run(
-            [
-                "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.pager=cat",
-                "-C", top, "ls-files", "--stage", "-z",
-            ],
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
-            env=_clean_git_env(),
-            timeout=15.0,
-        )
+        proc = _run_git_probe(top, "ls-files", "--stage", "-z", timeout=15.0)
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
@@ -1293,7 +1412,7 @@ def _index_gitlinks(top: str) -> Optional[FrozenSet[str]]:
         meta, tab, path = entry.partition("\t")
         if not tab:
             return None
-        if meta.split(" ", 1)[0] == "160000":
+        if meta.split(" ", 1)[0] == _GITLINK_MODE:
             links.add(path)
     return frozenset(links)
 
@@ -1590,13 +1709,7 @@ def validate_instruction_files(repo_root: str) -> InstructionCheckResult:
 def _count_worktrees(repo_root: str) -> Optional[int]:
     if not os.path.lexists(os.path.join(repo_root, ".git")):
         return None
-    proc = subprocess.run(
-        ["git", "--no-optional-locks", "-C", repo_root, "worktree", "list", "--porcelain"],
-        capture_output=True,
-        text=True,
-        env=_clean_git_env(),
-        timeout=10.0,
-    )
+    proc = _run_git_probe(repo_root, "worktree", "list", "--porcelain", timeout=10.0, text=True)
     if proc.returncode != 0:
         return None
     return sum(1 for line in proc.stdout.splitlines() if line.startswith("worktree "))
