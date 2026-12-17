@@ -94,9 +94,13 @@ def _clean_git_env(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
 # git passes them to its children; a subcommand that takes them gets `--no-ext-diff` and
 # `--ignore-submodules=all`, so git never starts in a gitlink's work tree. R12: no hook runs
 # (`core.hooksPath` names no folder; `git diff` refreshing the index fires `post-index-change`),
-# and no filter driver: the global attributes file is off, and the status and diff probes read
-# the tree's attributes from the empty tree (`GIT_ATTR_SOURCE`, as `settle.run_git` does), so a
-# `.gitattributes` the session writes routes nothing to a configured `clean` or `process`.
+# and no filter driver: the global attributes file is off. Brief 4 (the sign-off's F1): the
+# status and diff probes read attributes from HEAD's tree (`GIT_ATTR_SOURCE`; the empty tree
+# where HEAD is unborn), so git's builtin conversions (`text`, `eol`) hold and a fresh clone's
+# racily clean files compare equal, while a `.gitattributes` the session writes is not read; and
+# they pass, for every hook and filter driver the configuration names (one read, with includes),
+# `hook.<n>.enabled=false` and the driver's programs blanked (`settle.programs_off`), since a
+# configuration hook (git 2.54) is not stopped by `core.hooksPath`.
 _GIT_PROBE_GLOBAL = (
     "--no-optional-locks",
     "-c", "core.fsmonitor=false",
@@ -116,22 +120,23 @@ _EMPTY_TREE = {
 }
 
 
-def _git_probe_argv(top: str, sub: str, *args: str) -> List[str]:
-    return ["git", *_GIT_PROBE_GLOBAL, "-C", top, sub, *_GIT_PROBE_SUB_OPTIONS.get(sub, ()), *args]
+def _git_probe_argv(top: str, sub: str, *args: str, config: Sequence[str] = ()) -> List[str]:
+    return ["git", *_GIT_PROBE_GLOBAL, *config, "-C", top, sub,
+            *_GIT_PROBE_SUB_OPTIONS.get(sub, ()), *args]
 
 
 def _run_git_probe(
     top: str, sub: str, *args: str, timeout: float, text: bool = False,
-    attr_source: Optional[str] = None,
+    attr_source: Optional[str] = None, config: Sequence[str] = (),
 ):
-    """The one runner of the fence's own git commands: `git <the lock's options> -C top sub ...`,
-    under _clean_git_env(), with no stdin; `attr_source` sets `GIT_ATTR_SOURCE` for the call.
-    Raises what subprocess.run raises."""
+    """The one runner of the fence's own git commands: `git <the lock's options> <config> -C top
+    sub ...`, under _clean_git_env(), with no stdin; `attr_source` sets `GIT_ATTR_SOURCE` for the
+    call. Raises what subprocess.run raises."""
     env = _clean_git_env()
     if attr_source is not None:
         env["GIT_ATTR_SOURCE"] = attr_source
     return subprocess.run(
-        _git_probe_argv(top, sub, *args),
+        _git_probe_argv(top, sub, *args, config=config),
         capture_output=True,
         stdin=subprocess.DEVNULL,
         env=env,
@@ -152,6 +157,35 @@ def _empty_tree(top: str) -> Tuple[Optional[str], Optional[str]]:
         err = proc.stderr.decode("utf-8", errors="replace").strip() or f"object format {fmt!r}"
         return None, f"git rev-parse failed: {err}"
     return _EMPTY_TREE[fmt], None
+
+
+def _probe_settings(top: str) -> Tuple[Optional[str], List[str], Optional[str]]:
+    """`(attribute source, -c pairs, error)` for the status and diff probes (brief 4, F1): HEAD's
+    tree, or the empty tree where HEAD is unborn; and `settle.programs_off` of the hook and filter
+    names one `git config --includes` read lists. Any failed read is the error."""
+    empty, err = _empty_tree(top)
+    if err is not None:
+        return None, [], err
+    try:
+        head = _run_git_probe(top, "rev-parse", "--verify", "--quiet", "HEAD^{tree}", timeout=15.0)
+        names = _run_git_probe(top, *settle.PROGRAM_NAMES_ARGS, timeout=15.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, [], f"git rev-parse or config failed: {exc}"
+    oid = head.stdout.decode("utf-8", errors="replace").strip()
+    if head.returncode == 1 and not oid:
+        source = empty
+    elif head.returncode == 0 and len(oid) == len(empty) and not oid.strip("0123456789abcdef"):
+        source = oid
+    else:
+        return None, [], f"git rev-parse HEAD^{{tree}} failed: exit {head.returncode}"
+    if names.returncode not in (0, 1):
+        err = names.stderr.decode("utf-8", errors="replace").strip() or f"exit {names.returncode}"
+        return None, [], f"git config failed: {err}"
+    try:
+        off = settle.programs_off(settle.config_names(names.stdout))
+    except ValueError as exc:
+        return None, [], str(exc)
+    return source, off, None
 
 
 def _volume_folds_case(path: str) -> bool:
@@ -1288,9 +1322,10 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
 def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
     """Return `(paths, git_error)` for live uncached modified, staged, or untracked paths. A
     gitlink's own work tree is not entered (`--ignore-submodules=all`, R8); a gitlink staged is
-    named by the snapshot's index read. Both reads take their attributes from the empty tree
-    (R12), so no filter driver runs; a file a filter or a `text`/`eol` attribute normalizes is
-    compared as its bytes stand. Where the object format cannot be read the screen fails closed."""
+    named by the snapshot's index read. Both reads take their attributes from HEAD's tree with
+    every configured filter driver blanked and hook off (`_probe_settings`), so no program runs
+    (R12), a `text`/`eol` file compares as git converts it, and a file a filter normalizes is
+    compared as its bytes stand. Where a setting cannot be read the screen fails closed."""
     paths: List[str] = []
     seen = set()
 
@@ -1299,7 +1334,7 @@ def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
             seen.add(p)
             paths.append(p)
 
-    empty, err = _empty_tree(repo_root)
+    source, off, err = _probe_settings(repo_root)
     if err is not None:
         return [], err
 
@@ -1307,7 +1342,7 @@ def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
     try:
         proc = _run_git_probe(
             repo_root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
-            timeout=15.0, attr_source=empty,
+            timeout=15.0, attr_source=source, config=off,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return [], f"git status failed: {exc}"
@@ -1322,7 +1357,7 @@ def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
     try:
         diff_proc = _run_git_probe(
             repo_root, "diff", "--name-only", "--no-renames", "-z", "HEAD", timeout=15.0,
-            attr_source=empty,
+            attr_source=source, config=off,
         )
     except (OSError, subprocess.SubprocessError):
         diff_proc = None

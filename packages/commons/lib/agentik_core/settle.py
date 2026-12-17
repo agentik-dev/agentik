@@ -164,6 +164,47 @@ def git_control_path(path):
     return None
 
 
+# Brief 4 of row s3-content-external-postures-3 (F1, R12): git names a configuration hook
+# (`hook.<n>.command`, git 2.54) and a filter driver (`filter.<n>.clean`, `.smudge`, `.process`)
+# by name, and no one setting turns every one off; `core.hooksPath` stops neither. So each git
+# call of settle and of the content fence's screen passes, for every name one config read (with
+# includes) lists, `hook.<n>.enabled=false` and the driver's programs blanked, `required` off.
+PROGRAM_NAMES_ARGS = ("config", "--includes", "-z", "--name-only", "--get-regexp",
+                      r"^(hook|filter)\.")
+
+
+def config_names(out):
+    """The keys `git config -z --name-only` printed (bytes), one per NUL."""
+    return [k for k in _decode(out).split("\0") if k.strip("\n")]
+
+
+def programs_off(names):
+    """The `-c` pairs that turn off each hook and filter driver `names` (keys `hook.<n>.<var>`,
+    `filter.<n>.<var>`) holds: `hook.<n>.enabled=false`; `filter.<n>.clean=`, `.smudge=` and
+    `.process=` blank and `.required=false`. A name `-c` would split (one holding `=`) or one
+    holding a newline raises ValueError, so a caller fails closed."""
+    hooks, filters = [], []
+    for key in names:
+        section, dot, rest = key.partition(".")
+        name, dot2, _var = rest.rpartition(".")
+        if not dot or not dot2 or not name:
+            continue
+        if "=" in name or "\n" in name or "\0" in name:
+            raise ValueError("a configured %s name git -c cannot carry: %r" % (section, name))
+        kind = section.lower()
+        if kind == "hook" and name not in hooks:
+            hooks.append(name)
+        elif kind == "filter" and name not in filters:
+            filters.append(name)
+    out = []
+    for name in hooks:
+        out += ["-c", "hook.%s.enabled=false" % name]
+    for name in filters:
+        for var, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")):
+            out += ["-c", "filter.%s.%s=%s" % (name, var, value)]
+    return out
+
+
 def scrubbed_env(base=None):
     """Every GIT_* variable removed (the named overrides, every GIT_CONFIG_*, GIT_ATTR_SOURCE and
     the rest), then the system and global configuration switched off and replacement off."""
@@ -351,12 +392,26 @@ class Settle:
         self.merge_conflicted = False   # the merge with main exited 1 (R6, second row)
         self.empty = None
         self.stats = {}
+        self._programs_off = None
 
     # -- git
 
     def git(self, *args, stdin=None, ok=(0,), listing=False):
         return run_git(self.repo, args, self.env, stdin=stdin, ok=ok, trace=self.trace,
-                       attr_source=self.empty if listing else None)[1]
+                       attr_source=self.empty if listing else None,
+                       config=self.programs_off())[1]
+
+    def programs_off(self):
+        """The `-c` pairs PROGRAM_NAMES_ARGS's one read gives (brief 4, F1); a name `-c` cannot
+        carry raises GitError."""
+        if self._programs_off is None:
+            _code, out = run_git(self.repo, PROGRAM_NAMES_ARGS, self.env, ok=(0, 1),
+                                 trace=self.trace)
+            try:
+                self._programs_off = tuple(programs_off(config_names(out)))
+            except ValueError as exc:
+                raise GitError(str(exc))
+        return self._programs_off
 
     def resolve(self, ref):
         oid = self.git("rev-parse", "--verify", "--quiet", "--end-of-options",
@@ -599,7 +654,7 @@ class Settle:
                         GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
         code, out = run_git(self.repo, ("merge-tree", "--write-tree", "--no-messages", main, tip),
                             self.env, ok=None, attr_source=self.empty, trace=self.trace,
-                            config=merge_config())
+                            config=merge_config() + self.programs_off())
         oid = _decode(out).split("\n", 1)[0].strip()
         if code not in (0, 1) or len(oid) not in (40, 64) or oid.strip("0123456789abcdef"):
             self.refuse("merge", "%s..%s" % (self.main_name, self.branch),
