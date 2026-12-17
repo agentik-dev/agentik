@@ -9,6 +9,7 @@ since the sweep check and the push check run only where lineguard's rules cover 
 and never run.
 """
 import ast
+import json
 import os
 import sys
 import tempfile
@@ -351,6 +352,35 @@ class ImportTest(unittest.TestCase):
             with self.subTest(path.name):
                 self.assertFalse(names & {"lineguard", "shellreader", "instructionguard"},
                                  names)
+
+
+class EarlierRulesTest(unittest.TestCase):
+    """The check of the branch's first cut: the hook's earlier Bash rules for a helper (hw2's
+    sleep in a loop, hw9's heavy run) still run, in their text, with the new checks wired."""
+
+    def _helpers(self, box, heavy):
+        from claude_session import resolver, store
+        sdir = resolver.session_dir(resolver.state_dir(box.env), "s1")
+        s = {"profile": "frontier", "posture": "signal",
+             "helpers": {"wait": "refuse", "heavy": heavy, "heavy_read": 0}}
+        store._write_private(sdir / "resolved.json", json.dumps({"session": s}))
+        resolver.save_request(sdir, box.cwd, "frontier", None)
+
+    def test_sleep_loop_still_denied(self):
+        with Box() as box:
+            self._helpers(box, ["make *"])
+            for line in ("while :; do sleep 5; done", "for i in 1 2 3; do sleep 30; done"):
+                with self.subTest(line=line):
+                    got, reason = decision(box.run(line, **HELPER))
+                    self.assertEqual(got, "deny")
+                    self.assertIn("an agent is never the wait (a sleep in a loop)", reason)
+
+    def test_heavy_run_still_told(self):
+        with Box() as box:
+            self._helpers(box, ["make *"])
+            out = box.run("make check", **HELPER)
+            said = (out.get("hookSpecificOutput") or {}).get("additionalContext") or ""
+            self.assertIn("this run is listed as heavy for this repo", said)
 
 
 if __name__ == "__main__":

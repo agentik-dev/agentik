@@ -1928,11 +1928,12 @@ def _deny(reason: str, note: str | None) -> dict:
 # `--git-dir <dir>`, or a gate verb's first operand (`session gate <verb> <dir>`, past its
 # options, an option's operand skipped as lineguard's `_RUN_TAKES` and `_LAND_TAKES` list
 # them), bare or in one pair of quotes
-_WORD = r"""("[^"\n]*"|'[^'\n]*'|[^\s;&|()<>'"]+)"""
+_TARGET_WORD = r"""("[^"\n]*"|'[^'\n]*'|[^\s;&|()<>'"]+)"""
 _TARGET = re.compile(r"""(?:(?<![\w-])(?:-C|cd|--git-dir)[ \t]+|(?<![\w-])(?:GIT_DIR|--git-dir)="""
                      r"""|\bsession[ \t]+gate[ \t]+[\w-]+[ \t]+(?:--(?:session|lock|wall|timeout|"""
-                     r"""label|within|cpu|mem)(?:=|[ \t]+)""" + _WORD.replace("(", "(?:", 1)
-                     + r"""[ \t]+|-[^\s;&|()<>]*[ \t]+)*)(?!-)""" + _WORD)
+                     r"""label|within|cpu|mem)(?:=|[ \t]+)"""
+                     + _TARGET_WORD.replace("(", "(?:", 1)
+                     + r"""[ \t]+|-[^\s;&|()<>]*[ \t]+)*)(?!-)""" + _TARGET_WORD)
 
 
 def _covered(payload: dict, env, rule: str) -> bool:
