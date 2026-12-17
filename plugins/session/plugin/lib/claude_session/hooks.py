@@ -1924,6 +1924,49 @@ def _deny(reason: str, note: str | None) -> dict:
     return out
 
 
+# s2-hook-fail-closed-on-error R1 (the owner's Q5 on update 19): on these tools' calls a gating
+# rule that raises denies the call, named, in the spawn gate's wording (wfg r1); this overturns
+# rc1 R1's and g2b R4's fail-open there. A stamp, a heartbeat or a log write is no gate.
+FAIL_CLOSED_TOOLS = frozenset({"Bash", "Edit", "Write", "MultiEdit"})
+GUARD_FAILED = ("agentik-session: {tool} denied: the guard {rule} failed ({cls}) and fails "
+                "closed. Retry once; if it repeats, report this line.")
+
+
+class _GuardFailed(Exception):
+    """R1: a gating rule raised on a FAIL_CLOSED_TOOLS call; `out` is the call's denial."""
+
+    def __init__(self, out: dict):
+        super().__init__("a gating rule failed")
+        self.out = out
+
+
+def _fails_closed(tool) -> bool:
+    return isinstance(tool, str) and tool in FAIL_CLOSED_TOOLS
+
+
+def _guard_failed(tool: str, rule: str, exc: BaseException) -> dict:
+    """R1's denial of a `tool` call whose gating `rule` raised `exc`."""
+    return _deny(GUARD_FAILED.format(tool=tool, rule=rule, cls=type(exc).__name__),
+                 f"agentik-session: denied a {tool} call: the guard {rule} failed.")
+
+
+def _gated(tool, rule: str, fn, *args, failed=None):
+    """R1's one wrapper: `fn(*args)`. Where it raises on a FAIL_CLOSED_TOOLS call, `failed(e)`
+    runs first for its record alone (lineguard's R14 mark and log), then _GuardFailed carries
+    the call's denial; on another tool the exception goes on as before."""
+    try:
+        return fn(*args)
+    except Exception as e:                              # noqa: BLE001  (Q5: fails closed)
+        if not _fails_closed(tool):
+            raise
+        if failed is not None:
+            try:
+                failed(e)
+            except Exception:                           # noqa: BLE001 - a record, no gate
+                pass
+        raise _GuardFailed(_guard_failed(tool, rule, e)) from None
+
+
 # A folder a line names by `git -C <dir>`, `cd <dir>`, a `GIT_DIR=<dir>` prefix, git's
 # `--git-dir <dir>`, or a gate verb's first operand (`session gate <verb> <dir>`, past its
 # options, an option's operand skipped as lineguard's `_RUN_TAKES` and `_LAND_TAKES` list
@@ -2656,11 +2699,23 @@ def pre_tool_use(payload: dict, env=None) -> dict:
     whether the helper fits (room.py) is said as context and to the person; under `deny` a
     narrow launch that does not fit and one with no room are refused, after the zone gate's
     own refusal. A helper's call, the `off` posture and a waived discipline are told nothing,
-    and a fault in its reads gives no line."""
+    and a fault in its reads gives no line.
+    (s2-hook-fail-closed R1) On a FAIL_CLOSED_TOOLS call each gating rule runs through
+    `_gated`: one that raises denies the call with GUARD_FAILED, the rule and the exception's
+    class named; on another tool its exception goes on as before."""
+    try:
+        return _pre_tool_use(payload, env)
+    except _GuardFailed as failed:
+        return failed.out
+
+
+def _pre_tool_use(payload: dict, env) -> dict:
+    """pre_tool_use's body: its rules in its order, each gating rule through `_gated`."""
     _env = os.environ if env is None else env
     _write_heartbeat(payload, _env, "PreToolUse")
     _tool_stamp(payload, _env, "PreToolUse")
-    if _helper_charter(payload):     # n33 R6: whatever the posture, and no call opened
+    tool = payload.get("tool_name") or ""
+    if _gated(tool, "_helper_charter", _helper_charter, payload):   # n33 R6: any posture
         return {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
@@ -2669,10 +2724,9 @@ def pre_tool_use(payload: dict, env=None) -> dict:
             },
             "systemMessage": "agentik-session: denied a helper's charter open or close.",
         }
-    held = _reviewer_write(payload, os.environ if env is None else env)   # sr2 R4
+    held = _gated(tool, "_reviewer_write", _reviewer_write, payload, _env)   # sr2 R4
     if held is not None:
         return held
-    tool = payload.get("tool_name") or ""
     warn = None
     if tool in SPAWNING_TOOLS:       # wfd, wfg: any posture, a helper's too, no call opened
         try:
@@ -2691,44 +2745,31 @@ def pre_tool_use(payload: dict, env=None) -> dict:
         if posture not in ("signal", "ask"):
             warn = None
     if tool == "Bash":               # rc1 R1: any posture, a helper's too, no call opened
-        try:
-            background = _background_close(payload)
-        except Exception:                               # noqa: BLE001  (R1: fails open)
-            background = False
-        if background:
+        if _gated(tool, "_background_close", _background_close, payload):   # Q5: fails closed
             return _deny(BACKGROUND_CLOSE_DENY,
                          "agentik-session: denied a RESPAWN close run in the background.")
     if tool == "Bash":               # g8: the stray-write refusals, a helper's too, no call opened
-        try:
-            line = lineguard.check(payload, os.environ if env is None else env)
-        except Exception as e:                          # noqa: BLE001  (R14: an error refuses)
-            line = lineguard.failed(payload, os.environ if env is None else env, e)
+        line = _gated(tool, "lineguard.check", lineguard.check, payload, _env,   # R14's record
+                      failed=lambda e: lineguard.failed(payload, _env, e))
         if line:
             return line
     if tool == "Bash":               # s2 bash-hook R5: beside lineguard, a helper's too
-        try:
-            line = _bash_checks(payload, os.environ if env is None else env)
-        except Exception as e:                          # noqa: BLE001  (R5: an error refuses)
-            line = (f"agentik-session: the Bash line checks failed ({type(e).__name__}) and "
-                    "fail closed. Retry once; if it repeats, report this line.")
+        line = _gated(tool, "_bash_checks", _bash_checks, payload, _env)
         if line:
             return _deny(line, "agentik-session: denied a Bash line before it ran.")
     if tool in instructionguard.TOOLS:   # g2b: an edit or a Bash write of a gated file is refused
-        try:
-            guard = instructionguard.check(payload, os.environ if env is None else env)
-        except Exception:                               # noqa: BLE001  (R4: fails open)
-            guard = {}
-        if guard:
+        guard = _gated(tool, "instructionguard.check", instructionguard.check, payload, _env)
+        if guard:                    # Q5 overturns g2b R4's fail-open on the four tools
             return guard             # a refused call opens none
     if tool == "Bash":               # rc2 R4: any posture, the main thread's alone, no call opened
-        line = _jobs_out_line(payload, os.environ if env is None else env)   # never raises
+        line = _gated(tool, "_jobs_out_line", _jobs_out_line, payload, _env)
         if line:
             return _deny(line, "agentik-session: asked once before a RESPAWN close while a "
                                "background job is not known to have ended.")
     said = None
     if tool == "Bash":               # nw3: under helpers.wait, a helper's, mw1 the main thread's
-        said = (_helper_wait(payload, os.environ if env is None else env)
-                or _main_wait(payload, os.environ if env is None else env))
+        said = (_gated(tool, "_helper_wait", _helper_wait, payload, _env)
+                or _gated(tool, "_main_wait", _main_wait, payload, _env))
         if said and "permissionDecision" in said["hookSpecificOutput"]:
             return said              # refuse: a refused call opens none
     _open_call(payload, os.environ if env is None else env)
