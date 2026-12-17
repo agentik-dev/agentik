@@ -601,11 +601,13 @@ def test_land4_f2_a_renumber_never_writes_through_a_link(c, tmp_path):
     (c.tree / "docs").mkdir()
     os.symlink(str(outside / "n8.txt"), str(c.tree / "docs" / "link-n8.md"))
     sha = c.work({NICE: nice(*rows7(), row(8, "b8"))})
-    c.on_main({NICE: nice(*rows7(), row(8, "m8"))})
+    main = c.on_main({NICE: nice(*rows7(), row(8, "m8"))})
     rc, out, err = c.land(sha)
-    assert rc == 0, (out, err)
-    assert os.listdir(str(outside)) == []
-    assert os.readlink(str(c.repo / "docs" / "link-n8.md")) == str(outside / "n8.txt")
+    # The ready step renumbers inside the repository; settle then refuses the link out of it.
+    assert (rc, out) == (1, "land crate: red settle exit 1, as %s\n" % c.head()), err
+    assert c.main() == main
+    assert os.listdir(str(outside)) == [] and not os.path.lexists(str(outside / "n8.txt"))
+    assert not os.path.lexists(str(c.repo / "docs" / "link-n8.md"))
 
 
 @pytest.mark.parametrize("side", ["branch", "main"])
