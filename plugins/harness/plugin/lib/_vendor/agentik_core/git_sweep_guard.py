@@ -17,16 +17,18 @@ drives, and it is not a security boundary: `agentik_core.settle`, a worker's san
 passes unread, a heredoc's body counted. It cuts the line into words as the shell does (a space
 or a tab between words; quotes, a backslash, a backslash before a newline, removed outside single
 quotes, `#` at the start of a word, the operators) and into simple commands at `;`, `&&`, `||`,
-`|`, `|&`, a newline outside quotes and a lone `&`, so the command on the right side of a pipe is
-read too; it skips a redirection and its target and reads only a command whose first word is
-`git`. A comment runs to its newline, and a
-backslash at its end joins nothing. A heredoc's body is never read: the lines after a `<<` or
+`|`, `|&`, a newline outside quotes and a lone `&`, so the right side of a pipe is read too; it
+skips a redirection and its target, and an assignment (`NAME=value`) before the command's first
+word, as the shell does, and reads only a command whose first word is `git`. A `$'...'` word runs
+to its closing quote, a backslash escaping a quote inside it. A comment runs to its newline, and
+a backslash at its end joins nothing. A heredoc's body is never read: the lines after a `<<` or
 `<<-` up to its delimiter go first, with quoting ignored, so a `<<` inside a quoted word passes
-more, never less; the body starts after the opening line joined at each backslash before a
-newline, and the newline after that line ends its command. It passes every line it cannot read
-that way: an open quote, an environment assignment, `sudo`, `command`, `eval`, `sh -c`, a
-script, a subshell, a group. A sweep written through shell indirection
-is therefore not refused here, and no later change extends this module to read shell
+more, never less; the delimiter is the word after the `<<`, of quoted, escaped and bare parts,
+with its quotes and backslashes removed as the shell removes them; the body starts after the
+opening line joined at each backslash before a newline, and the newline after that line ends its
+command. It passes every line it cannot read that way: an open quote, `sudo`, `command`, `eval`,
+`sh -c`, a script, a subshell, a group. A sweep written through shell indirection is therefore
+not refused here, and no later change extends this module to read shell
 indirection; it stays at most 80 lines of code.
 """
 import re
@@ -46,8 +48,8 @@ MAX_BYTES = 4096
 _TOKENS = re.compile(r"""
     (?P<space>(?:[ \t]|\\\n)+) |(?P<comment>\#[^\n]*) | (?P<sep>&&|\|(?:\\\n)*\||\|&?|;;?|\n|&(?!>))
   | (?P<redirect>\d*(?:&>>?|<<<|<<-?|>>|<>|>\||[<>]&?)) | (?P<paren>[()])
-  | (?P<word>(?:[^ \t\n;&|<>()'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+) | (?P<bad>.)
-""", re.S | re.X)
+  | (?P<word>(?:\$'(?:[^'\\]|\\.)*'|[^ \t\n;&|<>()'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+)
+  | (?P<bad>.)""", re.S | re.X)
 # Quote removal. A backslash before a newline is removed outside quotes and inside double quotes,
 # as the shell removes it, and kept inside single quotes. Any other backslash inside double quotes
 # is kept: the shell removes one only before a backslash, `"`, `$` or a backquote, which no refused
@@ -69,8 +71,10 @@ _DATA_OPTIONS = ("-m", "-F", "--message", "--file", "--author", "--date", "--pat
 # word where nothing follows, except for `u` and `S`, whose value is optional.
 _ADD = ("add", "Au", ("all", "update", "no-ignore-removal"), "mF")
 _SWEEPS = {"add": _ADD, "stage": _ADD, "commit": ("commit", "a", ("all",), "mFCctuS")}
-# A heredoc's `<<` or `<<-` (not `<<<`) and its delimiter word, bare, '…' or "…".
-_HEREDOC = re.compile(r"""(?<!<)<<(?!<)(-?)\s*(?:'([^']*)'|"([^"]*)"|\\?([^\s;&|<>()'"\\]+))""")
+# A heredoc's `<<` or `<<-` (not `<<<`) and its delimiter word, of bare, '…', "…" and escaped
+# parts; the delimiter is the word with its quotes and backslashes removed (by `_QUOTED`), as bash
+# removes them.
+_HEREDOC = re.compile(r"""(?<!<)<<(?!<)(-?)\s*((?:'[^']*'|"[^"]*"|\\.|[^\s;&|<>()'"\\])+)""")
 
 
 def check(line: str) -> Optional[str]:
@@ -108,16 +112,19 @@ def _without_heredoc_bodies(text: str) -> str:
         kept.append(last := lines.pop())
         while lines and last.endswith("\\") and [*_TOKENS.finditer(last)][-1].lastgroup == "bad":
             kept[-1] += "\n" + (last := lines.pop())
-        for dash, *end in _HEREDOC.findall(kept[-1]):
-            while lines and (lines.pop().lstrip("\t") if dash else lines.pop()) != "".join(end):
+        for dash, word in _HEREDOC.findall(kept[-1]):
+            end = _QUOTED.sub(r"\1\2\3\4\5", word)
+            while lines and (lines.pop().lstrip("\t") if dash else lines.pop()) != end:
                 pass
     return "\n".join(kept)
 
 
 def _read_git(words: List[str]) -> Optional[str]:
-    if not words or words[0] != "git":
+    # An assignment before the command's first word (`NAME=value`) is skipped, as bash skips it
+    at = next((n for n, w in enumerate(words) if not re.match(r"[A-Za-z_]\w*=", w)), len(words))
+    if at == len(words) or words[at] != "git":
         return None
-    i = 1
+    i = at + 1
     while i < len(words) and words[i].startswith("-"):
         i += 2 if words[i] in _GLOBAL_WITH_VALUE else 1
     if i >= len(words) or words[i] not in _SWEEPS:

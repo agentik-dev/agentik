@@ -150,7 +150,9 @@ class BashTest(unittest.TestCase):
                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_AUTHOR_NAME": "Test Author",
                    "GIT_AUTHOR_EMAIL": "author@example.invalid",
                    "GIT_COMMITTER_NAME": "Test Author",
-                   "GIT_COMMITTER_EMAIL": "author@example.invalid", "LC_ALL": "C"}
+                   "GIT_COMMITTER_EMAIL": "author@example.invalid", "LC_ALL": "C",
+                   # `git status | git add -A`: status takes no index lock the add would meet
+                   "GIT_OPTIONAL_LOCKS": "0"}
             version = subprocess.run(["/bin/bash", "-c", "echo ${BASH_VERSINFO[0]}"], env=env,
                                      capture_output=True, text=True, timeout=30).stdout.strip()
             for line in ALL_LINES:

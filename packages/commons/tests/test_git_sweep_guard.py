@@ -86,7 +86,8 @@ CASES = {
     "a flag after the pipe is not git's": ("git add src/a.py | grep -A 2 x", None),
     # the passing shapes R4 names
     "an open quote": ("git add -A 'oops", None),
-    "an environment assignment": ("GIT_DIR=.git git add -A", None),
+    # bash-hook R3: an assignment before git is skipped, as bash skips it (was: pass)
+    "an environment assignment": ("GIT_DIR=.git git add -A", ADD_A),
     "sudo": ("sudo git add -A", None),
     "command": ("command git add -A", None),
     "eval": ("eval git add -A", None),
