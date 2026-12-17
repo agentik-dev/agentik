@@ -6,7 +6,7 @@ s2-live-wiring-bash-hook, R6 to R8).
 - a helper's push (R6), where the call carries `agent_id`: the line holds, as a whole word,
   `push`, `send-pack` or `http-push`; or `gate publish`; or `gate land` (`train`,
   `batch-merge`) and then `--push` or its abbreviation; or `gh` and then `pr` and `merge`, `repo`
-  and `sync`, or `api` and a method other than `GET` (`-X`, `--method`), or, with no method
+  and `sync`, or `api` and any method other than `GET` (`-X`, `--method`, each one named), or, with no method
   named, a field (which makes it a POST) on a path that moves a branch or a file. The stash's
   own `push` passes. The words are read anywhere in the line, quoted or not, so a line that only names a
   push (`echo push`, `grep push notes.md`) is refused too: that over-refusal is accepted.
@@ -88,9 +88,10 @@ def _pushes(line: str) -> bool:
     api = _after(line, _GH, _API)
     if not api:
         return False
-    method = _API_METHOD.search(line, api)
-    if method:
-        return method.group(1).lower() != "get"
+    # every method named is read, since gh takes the last: any one but GET is a write
+    methods = [m.group(1).lower() for m in _API_METHOD.finditer(line, api)]
+    if methods:
+        return any(m != "get" for m in methods)
     return bool(_API_FIELD.search(line, api) and _API_PATH.search(line, api))
 
 

@@ -207,6 +207,18 @@ class PushHookTest(unittest.TestCase):
             self.assertEqual(got, "deny")
             self.assertIn("a helper never pushes", reason)
 
+    def test_helper_gh_api_any_write_method_denied(self):
+        """Review 1 B1: every method a `gh api` line names is read (gh takes the last), and
+        any one but GET refuses."""
+        with Box() as box:
+            for line in ("gh api --method GET -X POST repos/o/r/merges",
+                         "gh api -X GET repos/o/r/pulls/1/merge -X PUT",
+                         "gh api -X GET --method=PUT repos/o/r/pulls/1/merge -f merge_method=squash"):
+                with self.subTest(line=line):
+                    got, reason = decision(box.run(line, **HELPER))
+                    self.assertEqual(got, "deny")
+                    self.assertIn("a helper never pushes", reason)
+
     def test_helper_read_only_gh_passes(self):
         with Box() as box:
             for line in HELPER_READS:
