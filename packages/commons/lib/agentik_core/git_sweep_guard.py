@@ -17,14 +17,15 @@ drives, and it is not a security boundary: `agentik_core.settle`, a worker's san
 passes unread, a heredoc's body counted. It cuts the line into words as the shell does (a space
 or a tab between words; quotes, a backslash, a backslash before a newline, removed outside single
 quotes, `#` at the start of a word, the operators) and into simple commands at `;`, `&&`, `||`,
-a newline outside quotes and a lone `&`; it skips a redirection and its target, reads only a
-command whose first word is `git` and stops at a pipe. A comment runs to its newline, and a
+`|`, `|&`, a newline outside quotes and a lone `&`, so the command on the right side of a pipe is
+read too; it skips a redirection and its target and reads only a command whose first word is
+`git`. A comment runs to its newline, and a
 backslash at its end joins nothing. A heredoc's body is never read: the lines after a `<<` or
 `<<-` up to its delimiter go first, with quoting ignored, so a `<<` inside a quoted word passes
 more, never less; the body starts after the opening line joined at each backslash before a
 newline, and the newline after that line ends its command. It passes every line it cannot read
 that way: an open quote, an environment assignment, `sudo`, `command`, `eval`, `sh -c`, a
-script, a subshell, a group, the right side of a pipe. A sweep written through shell indirection
+script, a subshell, a group. A sweep written through shell indirection
 is therefore not refused here, and no later change extends this module to read shell
 indirection; it stays at most 80 lines of code.
 """
@@ -39,12 +40,12 @@ from typing import List, Optional
 MAX_BYTES = 4096
 
 # The shell's tokens, tried in this order at each place; `bad` is an open quote or a lone `\`.
-# The blanks are a space and a tab; a newline and a lone `&` (not `&>`, `>&` or `|&`) end a command.
-# A backslash and a newline between the two characters of `||` are removed, as the shell removes
-# them; inside `&&` or `|&` the `&` after the join is a lone `&`, which ends a command too.
+# The blanks are a space and a tab; a newline, `|`, `|&` and a lone `&` (not `&>` or `>&`) end a
+# command. A backslash and a newline between the two characters of `||` are removed, as the shell
+# removes them; inside `&&` or `|&` the `&` after the join is a lone `&`, which ends a command too.
 _TOKENS = re.compile(r"""
-    (?P<space>(?:[ \t]|\\\n)+) |(?P<comment>\#[^\n]*) | (?P<sep>&&|\|(?:\\\n)*\||;;?|\n|&(?!>))
-  | (?P<redirect>\d*(?:&>>?|<<<|<<-?|>>|<>|>\||[<>]&?)) | (?P<stop>\|&?) | (?P<paren>[()])
+    (?P<space>(?:[ \t]|\\\n)+) |(?P<comment>\#[^\n]*) | (?P<sep>&&|\|(?:\\\n)*\||\|&?|;;?|\n|&(?!>))
+  | (?P<redirect>\d*(?:&>>?|<<<|<<-?|>>|<>|>\||[<>]&?)) | (?P<paren>[()])
   | (?P<word>(?:[^ \t\n;&|<>()'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+) | (?P<bad>.)
 """, re.S | re.X)
 # Quote removal. A backslash before a newline is removed outside quotes and inside double quotes,
@@ -85,15 +86,13 @@ def check(line: str) -> Optional[str]:
     if any(kind == "bad" for kind, _ in tokens):
         return None
     command: List[str] = []
-    stopped = drop = False
+    drop = False
     for kind, text in tokens:
         if kind == "sep":
             if (refused := _read_git(command)) is not None:
                 return refused + ": a sweep takes every change; name the paths instead"
-            command, stopped = [], False
-        elif kind == "stop":
-            stopped = True
-        elif kind in ("word", "paren") and not (drop or stopped):
+            command = []
+        elif kind in ("word", "paren") and not drop:
             command.append(_QUOTED.sub(r"\1\2\3\4\5", text) if _QUOTED.search(text) else text)
         drop = kind == "redirect"
     return None
