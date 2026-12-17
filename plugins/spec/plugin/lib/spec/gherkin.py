@@ -10,7 +10,7 @@ description text there, as in the official parser's states. No step and no cell 
 and a doc string is skipped only after a step. Standard library only, at the 3.9 floor.
 
     tests(path, text) -> [Test]
-    read_folder(folder) -> ([Test], [problem line])
+    read_folder(folder, onlink=None) -> ([Test], [problem line])
 """
 
 import os
@@ -196,14 +196,19 @@ def _inside(top, path):
     return real == top or real.startswith(top.rstrip(os.sep) + os.sep)
 
 
-def feature_paths(folder, onerror=None):
+def feature_paths(folder, onerror=None, onlink=None):
     """The sorted paths of the `*.feature` files below `folder` that `read_folder` reads
     or tries to read. A linked folder is not entered, and a linked file that resolves
     outside `folder` is left out. Each regular file is named once, under its own
     path, so a file link whose target is named is left out, and of several hard links the
     first by path is named; a FIFO, socket or device is left out unopened; a path that
     cannot be examined is kept, so that its read names the error. `onerror` gets each
-    `OSError` of a subfolder that cannot be listed."""
+    `OSError` of a subfolder that cannot be listed. With `onlink`, each entry below `folder`
+    is examined by `os.lstat`, and each symbolic link that is a folder or a `*.feature`
+    entry is passed to `onlink` by its path and left out, never followed; `folder` itself
+    may be reached through a link."""
+    if onlink is not None:
+        return _unlinked_paths(folder, onerror, onlink)
     top = os.path.realpath(folder)
     paths, files = [], {}
     for here, _, names in os.walk(folder, onerror=onerror):
@@ -222,14 +227,41 @@ def feature_paths(folder, onerror=None):
     return sorted(paths)
 
 
-def read_folder(folder):
+def _unlinked_paths(folder, onerror, onlink):
+    """`feature_paths` with `onlink`: the walk by `os.lstat`, each link passed to `onlink`."""
+    paths, files, links = [], {}, []
+    for here, dirs, names in os.walk(folder, onerror=onerror):
+        links += [os.path.join(here, name) for name in dirs
+                  if os.path.islink(os.path.join(here, name))]
+        for name in names:
+            path = os.path.join(here, name)
+            if not name.endswith(".feature"):
+                continue
+            try:
+                info = os.lstat(path)
+            except OSError:
+                paths.append(path)
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                links.append(path)
+            elif stat.S_ISREG(info.st_mode):
+                files.setdefault((info.st_dev, info.st_ino), []).append(path)
+    for path in sorted(links):
+        onlink(path)
+    paths += [min(group) for group in files.values()]
+    return sorted(paths)
+
+
+def read_folder(folder, onlink=None):
     """(tests, problems) of every `*.feature` file below `folder`, sorted by path. A file
     that cannot be read or is refused is one `path:line: sentence` problem, and the other
     files are still read; a subfolder that cannot be listed, and a `folder` that is absent
     or no folder, is one problem too. A linked folder is not entered, and a linked file that
     resolves outside `folder` is not read; each regular file is read once, under its
     own path, and what is no regular file is not opened. Each file is split on `\\n` alone, as the official
-    parser splits it, so `common.read_text`'s newline translation is not used here."""
+    parser splits it, so `common.read_text`'s newline translation is not used here. With
+    `onlink`, each symbolic link below `folder` is passed to it as `feature_paths` passes it,
+    and is not read."""
     if not os.path.isdir(folder):
         why = "is not a folder" if os.path.lexists(folder) else "does not exist"
         return [], ["%s:1: The folder %s." % (folder, why)]
@@ -240,7 +272,7 @@ def read_folder(folder):
         problems.append("%s:1: The folder cannot be read: %s." % (exc.filename, why))
 
     found = []
-    for path in feature_paths(folder, unlisted):
+    for path in feature_paths(folder, unlisted, onlink):
         try:
             with open(path, "rb") as handle:
                 raw = handle.read()

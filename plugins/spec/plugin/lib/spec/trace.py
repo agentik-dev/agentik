@@ -6,7 +6,9 @@ it. The front matter of `SPEC.md` may rename each tag and name the folders read.
 each test's tags with `gherkin.read_folder` and the log with `speclog.fold`, prints, and
 stores nothing: it writes no file and starts no process. With
 `--results` it reads each test's result from Cucumber JSON reports with
-`cucumber.read`, and a statement in force reads `proven` or `contradicted`.
+`cucumber.read`, and a statement in force reads `proven` or `contradicted`. Each entry below a
+folder read is examined by `os.lstat`: a symbolic link (a folder, or a `.feature` entry) is
+refused by name and never followed, and exits 1, in the view and in `--lint`.
 
     cmd_trace(args, path, out, err) -> exit code
 """
@@ -35,6 +37,8 @@ MILESTONE = re.compile(r"(?:0|[1-9][0-9]{0,8})\Z")
 DIGITS = re.compile(r"[0-9]+\Z")
 # How a removal reads in its line.
 REMOVED = {"replaces": "replaced", "retires": "retired"}
+# The sentence of a symbolic link below a folder read: refused by name, never followed.
+LINKED = "The path is a symbolic link; trace refuses a link and does not follow it."
 
 
 class Settings(NamedTuple):
@@ -199,10 +203,11 @@ def link(test, names, state, numbers):
                 tuple(unknown))
 
 
-def read_tests(folders, cwd=None):
+def read_tests(folders, cwd=None, onlink=None):
     """([gherkin.Test], [problem line]) of `folders`, each a (path, named) pair: a default
     folder that does not exist gives nothing, and a named one a Refusal naming the key, its
-    folder shown from `cwd` (the working folder where None)."""
+    folder shown from `cwd` (the working folder where None). `onlink` is passed to
+    `gherkin.read_folder`."""
     found, problems = [], []
     for folder, given in folders:
         if not os.path.isdir(folder):
@@ -210,7 +215,7 @@ def read_tests(folders, cwd=None):
                 raise Refusal("trace: the key features names %s, which is not a folder"
                               % display(folder, cwd))
             continue
-        tests, faults = gherkin.read_folder(folder)
+        tests, faults = gherkin.read_folder(folder, onlink)
         found += tests
         problems += faults
     return found, problems
@@ -442,13 +447,24 @@ def cmd_trace(args, path, out, err):
     found = settings(read_text(path), base)
     state = fold(path)
     numbers = accepted(state)
+    refused = []
+
+    def refuse(path):
+        refused.append("%s:1: %s" % (path, LINKED))
+
     if target:
-        tests, problems = gherkin.read_folder(os.path.abspath(target))
+        folder = os.path.abspath(target)
+        tests, problems = gherkin.read_folder(folder, refuse)
     else:
-        tests, problems = read_tests(found.folders)
+        tests, problems = read_tests(found.folders, onlink=refuse)
+    problems = refused + problems
     links = [link(test, found.tags, state, numbers) for test in tests]
     if target is not None:
         return lint(problems, links, found.tags, state, base, out, err)
+    if refused:
+        for problem in problems:
+            err.write(relative(problem, base) + "\n")
+        return 1
     states, notes = outcomes_of(found, tests, results)
     for problem in problems:
         err.write(relative(problem, base) + "\n")

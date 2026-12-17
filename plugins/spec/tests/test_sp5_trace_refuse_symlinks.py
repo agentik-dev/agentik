@@ -1,0 +1,99 @@
+"""sp5: `trace` and `trace --lint` refuse a symbolic link under a folder they read, by name,
+never following it and never passing over it in silence; a store reached through a linked
+path still traces. The fixture is
+test_sb2_trace's temp repo of the made-up print daemon `spoold`."""
+
+import os
+
+from tests.test_sb2_trace import DUMPS, OUTPUT, Base, opened
+
+LINK = "is a symbolic link"
+# A feature whose one scenario carries a tag `trace --lint` refuses, so that a read of it shows.
+FAULT = """Feature: Faults
+
+  @spec-x
+  Scenario: A malformed citation
+    Then nothing
+"""
+
+
+class Linked(Base):
+    """R1: a linked `.feature` file, or a linked folder, under a folder that is read."""
+
+    def setUp(self):
+        super().setUp()
+        self.fixture()
+        opened(self.repo, 2)
+        self.away = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(self.away)
+        with open(os.path.join(self.away, "away.feature"), "w", encoding="utf-8") as handle:
+            handle.write(FAULT)
+
+    def link(self, target, rel):
+        os.makedirs(os.path.dirname(os.path.join(self.repo, rel)), exist_ok=True)
+        os.symlink(target, os.path.join(self.repo, rel))
+
+    def assertRefused(self, rel, *argv):
+        """Each form of `trace` exits non-zero with a line naming `rel` as a link, and reads
+        nothing through it."""
+        for form in (("trace",) + argv, ("trace", "--lint") + argv,
+                     ("trace", "--lint", "features") + argv):
+            with self.subTest(form=form):
+                code, out, err = self.run_cli(*form)
+                self.assertNotEqual(code, 0, out + err)
+                said = [line for line in (out + err).splitlines() if LINK in line]
+                self.assertTrue(said, out + err)
+                self.assertTrue(all(line.startswith(rel + ":") for line in said), said)
+                self.assertNotIn("malformed", out + err)
+                self.assertNotIn("away.feature:4", out + err)
+
+    def test_r1_a_link_inside_the_folder_to_a_file_there(self):
+        self.link("dumps.feature", "features/alias.feature")
+        self.assertRefused("features/alias.feature")
+
+    def test_r1_a_link_to_a_file_outside(self):
+        self.link(os.path.join(self.away, "away.feature"), "features/away.feature")
+        self.assertRefused("features/away.feature")
+
+    def test_r1_a_linked_folder_holding_a_feature(self):
+        self.link(self.away, "features/mirror")
+        self.assertRefused("features/mirror")
+
+    def test_r1_a_dangling_link(self):
+        self.link(os.path.join(self.away, "gone.feature"), "features/gone.feature")
+        self.assertRefused("features/gone.feature")
+
+    def test_r1_a_link_under_a_second_folder(self):
+        self.front("features: features, holdouts")
+        self.write("holdouts/held.feature", DUMPS)
+        self.link(os.path.join("..", "features", "dumps.feature"), "holdouts/twin.feature")
+        for form in (("trace",), ("trace", "--lint"), ("trace", "--lint", "holdouts")):
+            with self.subTest(form=form):
+                code, out, err = self.run_cli(*form)
+                self.assertNotEqual(code, 0, out + err)
+                self.assertIn("holdouts/twin.feature:1: ", out + err)
+                self.assertIn(LINK, out + err)
+
+    def test_r1_a_link_of_another_name_is_not_read_and_not_refused(self):
+        self.link(os.path.join(self.away, "away.feature"), "features/notes.txt")
+        self.assertEqual(self.run_cli("trace"), (0, OUTPUT, ""))
+
+
+class LinkedRoot(Base):
+    """R2: a store whose checkout is reached through a linked path still traces."""
+
+    def test_r2_a_repo_through_a_linked_path(self):
+        self.fixture()
+        opened(self.repo, 2)
+        mirror = os.path.join(self.tmp, "mirror")
+        os.symlink(self.tmp, mirror)
+        through = os.path.join(mirror, "spoold")
+        self.assertEqual(self.run_cli("trace", "--repo", through), (0, OUTPUT, ""))
+        code, out, err = self.run_cli("trace", "--lint", "--repo", through)
+        self.assertEqual((code, out), (0, ""), err)
+        self.assertNotIn(LINK, err)
+        code, out, err = self.run_cli("trace", "--lint", os.path.join(through, "features"))
+        self.assertEqual((code, out), (0, ""), err)
+        os.chdir(through)
+        self.assertEqual(self.run_cli("trace"), (0, OUTPUT, ""))
+
