@@ -549,6 +549,10 @@ def _is_swarm_worker(cid, transcript_path, meter, env=None):
 
 
 _UNREADABLE_SUCCESSOR = "a successor whose id is not readable"
+_DONE_WAKEUP = (
+    "This conversation's handover completed with no successor; Agentik terminated a stale "
+    "scheduled or system wakeup."
+)
 
 
 def _handover_latched(doc):
@@ -758,7 +762,9 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
     succ, succ_unreadable = _successor_reading(ctx_info)
     # The pointer holds where the state names a completed handover, or where a successor is
     # recorded whose id the hook cannot read (R10, R11); such an id is never shown or followed.
+    # A completed handover with no successor (a done pointer) names none (R12).
     if handover_state == "completed" or succ_unreadable:
+        no_successor = not succ and not succ_unreadable
         named = "`%s`" % succ if succ else _UNREADABLE_SUCCESSOR
         handed_at = _handover_epoch(ctx_info)
         key = [step, created]
@@ -781,8 +787,10 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                     {
                         "systemMessage": {
                             "systemMessage": (
-                                "This conversation handed over to %s; Agentik terminated a stale "
-                                "scheduled or system wakeup. Do nothing further here." % named
+                                (_DONE_WAKEUP if no_successor else
+                                 "This conversation handed over to %s; Agentik terminated a stale "
+                                 "scheduled or system wakeup." % named)
+                                + " Do nothing further here."
                             ),
                             "metadata": {"user_markdown": banner + callout},
                         }
@@ -790,10 +798,11 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                 ],
                 "terminationBehavior": "terminate",
             }
-        notices.append(
-            "This conversation already handed over to %s. Answer the owner briefly and point them "
-            "to the successor rather than continuing work here." % named
-        )
+        if not no_successor:
+            notices.append(
+                "This conversation already handed over to %s. Answer the owner briefly and point "
+                "them to the successor rather than continuing work here." % named
+            )
         unattached_mins = (
             handover_unattached_minutes(ctx_info, env=env, now=time.time()) if succ else None
         )
