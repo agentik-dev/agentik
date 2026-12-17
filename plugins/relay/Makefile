@@ -26,12 +26,12 @@ GOTEST := go test $(strip -race $(GOTEST_P) -timeout 15m)
 JAVA ?= $(shell test -x /opt/homebrew/opt/openjdk/bin/java && echo /opt/homebrew/opt/openjdk/bin/java || command -v java)
 TLA_JAR = design/tla/.tools/tla2tools.jar
 
-.PHONY: help check check-unlocked test py-test vet fmt lint doclint hygiene descriptions validate binary-version-check build install doctor readme readme-status readme-stamp clean tla tla-tools
+.PHONY: help check check-unlocked test py-test acceptance trace vet fmt lint doclint hygiene descriptions validate binary-version-check build install doctor readme readme-status readme-stamp clean tla tla-tools
 help:
 	@grep -E '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | sed 's/:.*## /\t/'
 check:  ## the gate, bounded (conventions §5): one per tree (.check.lock), an 840 s wall, held above load 4 x cores only when the CPU confirms the load
 	$(PY) -B scripts/bounded --lock .check.lock --wall 840 --load 4 -- $(UNLOCKED) check-unlocked
-check-unlocked: test py-test vet fmt doclint hygiene plugin-version-check binary-version-check descriptions validate  ## the gate's body: test, vet, fmt, doclint, hygiene, the binary's stamp, descriptions, validate, README freshness
+check-unlocked: test py-test acceptance vet fmt doclint hygiene plugin-version-check binary-version-check descriptions validate  ## the gate's body: test, vet, fmt, doclint, hygiene, the binary's stamp, descriptions, validate, README freshness
 	@if [ ! -f design/readme/source.md ]; then echo "readme: skipped, absent design/readme/source.md"; \
 	elif shasum -c --status design/readme/rendered.sha256; then echo "readme: fresh"; \
 	else echo "readme: stale, run make readme"; exit 2; fi
@@ -44,6 +44,25 @@ test:  ## go test (no network, no quota): every package but internal/night and i
 py-test:  ## the Python side's tests (rl1-serve R11) under the floor, then under python3.12 where one runs (each says which ran)
 	$(FLOOR) -B -m unittest discover -s tests/serve
 	@if [ -n "$(PY312)" ]; then echo "py-test: $(PY312)"; "$(PY312)" -B -m unittest discover -s tests/serve; else echo "py-test: no python3.12 runs here; the floor alone ran"; fi
+# The feature files under features/, whose tags cite statements of spec/, run by agentik-commons'
+# scripts/gherkin-run under py-test's interpreters, the floor, then python3.12 where one runs (each
+# says which ran); each run writes its Cucumber JSON report to ACCEPTANCE_REPORT.
+ACCEPTANCE_REPORT = dist/acceptance-cucumber.json
+acceptance:  ## the feature files (features/) under the floor, then under python3.12 where one runs (each says which ran), the report at dist/
+	@echo "acceptance: the floor, $(FLOOR)"
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(FLOOR) scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features
+	@if [ -n "$(PY312)" ]; then echo "acceptance: $(PY312)"; PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib "$(PY312)" scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features; else echo "acceptance: no python3.12 runs here; the floor alone ran"; fi
+# Not in check: acceptance, then the spec tool's reading of its report, a line a statement. The
+# report is read even after a red run, so a contradicted line shows; trace is red where the runner
+# was, where `agentik spec` is not on PATH, and where a line reads contradicted, since
+# `trace --results` itself exits 0 on one.
+trace:  ## acceptance, then agentik spec trace over its report: red on a contradicted line (not in check)
+	@agentik spec trace --help >/dev/null 2>&1 || { echo "trace: unrun, no agentik spec on PATH" >&2; exit 2; }
+	@$(UNLOCKED) --no-print-directory acceptance; rc=$$?; \
+	out=$$(agentik spec trace --results $(ACCEPTANCE_REPORT)) || rc=1; printf '%s\n' "$$out"; \
+	if printf '%s\n' "$$out" | grep -Eq '^[^ ]+ +contradicted( |$$)'; then \
+	echo "trace: a statement reads contradicted" >&2; [ $$rc -ne 0 ] || rc=1; fi; \
+	exit $$rc
 vet:  ## go vet, then the README's top (GUIDE §10)
 	go vet ./...
 	$(PY) -B scripts/readme-top

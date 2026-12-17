@@ -5,3 +5,4 @@
 .claude/worktrees/
 design/tla/.tools/
 .check.lock
+dist/
