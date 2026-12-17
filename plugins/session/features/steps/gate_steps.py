@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from world import world  # noqa: E402
@@ -19,8 +20,17 @@ from world import world  # noqa: E402
 from gherkin_run import step  # noqa: E402
 
 GATE = r'''
-import sys
+import os, sys
 from claude_session import cli, gate
+log = os.environ.get("FEATURE_GATE_WAITS")
+if log:                     # 29.5 (review 1 F3): each wait the verb takes, and on which job's id
+    def logged(fn):
+        def wrapped(root, gid, *a, **k):
+            with open(log, "a") as f:
+                f.write("%s %s\n" % (fn.__name__, gid))
+            return fn(root, gid, *a, **k)
+        return wrapped
+    gate.wait, gate.wait_chain = logged(gate.wait), logged(gate.wait_chain)
 if sys.argv[1] == "held":
     gate.spawn_serve = lambda root, popen=None: False
 else:
@@ -106,7 +116,9 @@ def repo(ctx):
 
 
 def gate(ctx, mode, *argv, env=None, timeout=60):
+    start = time.monotonic()
     p = world(ctx).child(GATE, mode, "gate", *argv, env=env, timeout=timeout)
+    ctx.elapsed = time.monotonic() - start
     ctx.p = p
     return p
 
@@ -197,7 +209,16 @@ def run_noqueue_busy(ctx, as_json):
 def asked_of_held(ctx, words):
     argv = [repo(ctx) if x == "<worktree>" else ctx.held if x == "<id>" else x
             for x in words.split()]
-    gate(ctx, "held", *argv, timeout=20)
+    ctx.waits = os.path.join(ctx.out, "waits")
+    gate(ctx, "held", *argv, env={"FEATURE_GATE_WAITS": ctx.waits}, timeout=20)
+
+
+def waits_taken(ctx):
+    """The (function, job id) of each wait the verb took, read from the child's log."""
+    if not os.path.exists(ctx.waits):
+        return []
+    with open(ctx.waits) as f:
+        return [tuple(ln.split(" ", 1)) for ln in f.read().splitlines() if ln]
 
 
 @step(r"the gate's parser is read")
@@ -267,17 +288,21 @@ def no_wait(ctx):
     assert ctx.held in st["queued"] and ctx.held not in st["done"], ("the held job moved", st)
     shown = ctx.p.stdout + ctx.p.stderr
     assert not re.search(r"gate %s .*: exit " % re.escape(ctx.held), shown), shown[-600:]
+    held = [w for w in waits_taken(ctx) if w[1] == ctx.held]
+    assert not held, ("a wait was taken on the held job", held)
 
 
-@step(r"it is refused, or returns at once")
-def refused_or_at_once(ctx):
+@step(r"it is refused, or returns within (\d+) seconds")
+def refused_or_at_once(ctx, bound):
     assert ctx.p.returncode in (0, 2, 3, 75), ("exit", ctx.p.returncode, ctx.p.stderr[-600:])
     assert "Traceback" not in ctx.p.stderr, ctx.p.stderr[-900:]
+    assert ctx.elapsed < int(bound), ("it took", round(ctx.elapsed, 2), "seconds", int(bound))
 
 
 @step(r"it waited on the held job and gave up at its timeout")
 def waited(ctx):
     assert ctx.p.returncode == 1 and ctx.p.stdout == "", ("exit", ctx.p.returncode, ctx.p.stdout)
+    assert ("wait", ctx.held) in waits_taken(ctx), ("no wait on the held job", waits_taken(ctx))
 
 
 @step(r"no verb or flag of any gate subcommand reverses a merge or skips the check")
