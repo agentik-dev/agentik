@@ -21,7 +21,7 @@ LIB = Path(__file__).resolve().parents[1] / "plugin" / "lib"
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
-from claude_session import hooks, instructionguard, lineguard  # noqa: E402
+from claude_session import bashrules, hooks, instructionguard, lineguard  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[3]
 BASHRULES = LIB / "claude_session" / "bashrules.py"
@@ -407,7 +407,32 @@ RM_SET_FOR_ONE_COMMAND = (
 # its unbroken controls: an assignment that is a whole simple command in the same shell
 RM_SET_IN_THE_SHELL = (
     'T=/tmp/x; rm -rf "$T/out"', 'T=/tmp/x && rm -rf "$T/out"', 'T=/tmp/x\nrm -rf "$T/out"',
-    'true && T=/tmp/x ; rm -rf "$T/out"',
+    'true; T=/tmp/x ; rm -rf "$T/out"', 'T=/tmp/x; ls "$T" "${T}"; rm -rf "$T/out"',
+    'D=$(date); T=/tmp/x; rm -rf "$T/out"', 'if true; then :; fi; T=/tmp/x; rm -rf "$T/out"',
+    'sleep 1 &\nT=/tmp/x\nrm -rf "$T/out"',
+)
+# Review 2's B2: an assignment that may not run (after `&&` or `||`, inside a compound command,
+# a group or a function) or one a later word of the line unsets or empties leaves the variable
+# empty at the `rm` in bash; each is refused at the rule itself
+RM_SET_VOIDED = (
+    'false && T=/tmp/x; rm -rf "$T/out"', 'true || T=/tmp/x; rm -rf "$T/out"',
+    '[ -d /nonexistent ] && T=/tmp/x; rm -rf "$T/out"', 'T=/tmp/x; unset T; rm -rf "$T/out"',
+    'T=/tmp/x; T=; rm -rf "$T/out"', 'T=/tmp/x;T=;rm -rf "$T/out"',
+    'T=/tmp/x; T=""; rm -rf "$T/out"', 'T=/tmp/x\nT=\nrm -rf "$T/out"',
+    'T=/tmp/x; unset -v T; rm -rf "$T/out"', 'false && T=/tmp/x; rm -rf "${T}/out"',
+    'false && T=/tmp/x; rm -r -f $T/out', 'false && T=/tmp/x; rm --recursive "$T/out"',
+    'T=/tmp/x; T=; /bin/rm -rf "$T/out"', 'T=/tmp/x; T=; command rm -rf "$T/out"',
+    "T=/tmp/x; T=''; rm -rf $T/out", 'T=/tmp/x; T=$U; rm -rf "$T/out"',
+    'false &&\nT=/tmp/x\nrm -rf "$T/out"', 'if false; then T=/tmp/x; fi; rm -rf "$T/out"',
+    'if false\nthen\nT=/tmp/x\nfi\nrm -rf "$T/out"',
+    'while false; do T=/tmp/x; done; rm -rf "$T/out"',
+    'f() { T=/tmp/x; }; rm -rf "$T/out"', '( T=/tmp/x; ); rm -rf "$T/out"',
+    'T=/tmp/x; read T < /dev/null; rm -rf "$T/out"',
+)
+# and lines whose assignment the rule cannot tell runs, refused though bash may set it there
+RM_SET_UNSURE = (
+    'true && T=/tmp/x ; rm -rf "$T/out"', 'false ||\nT=/tmp/x\nrm -rf "$T/out"',
+    'echo \\\nT=/tmp/x; rm -rf "$T/out"',
 )
 
 
@@ -433,6 +458,19 @@ class LastRoundTest(unittest.TestCase):
                 with self.subTest(line=line):
                     if "|&" not in line:     # /bin/bash 3.2 has no `|&`; bash 4 reads it as `|`
                         self.assertEqual(_bash_operand(line), "</out>")
+                    for more in ({}, HELPER):
+                        got, reason = decision(box.run(line, **more))
+                        self.assertEqual(got, "deny")
+                        self.assertIn("refused by the rm check", reason)
+
+    def test_rm_variable_set_then_voided_denied(self):
+        """Review 2's B2, at the rule itself and through the hook with lineguard stubbed."""
+        with Box() as box:
+            for line in RM_SET_VOIDED + RM_SET_UNSURE:
+                with self.subTest(line=line):
+                    if "rm -rf" in line and "/bin/rm" not in line and line in RM_SET_VOIDED:
+                        self.assertEqual(_bash_operand(line), "</out>")
+                    self.assertIn("refused by the rm check", bashrules.check(line) or "")
                     for more in ({}, HELPER):
                         got, reason = decision(box.run(line, **more))
                         self.assertEqual(got, "deny")

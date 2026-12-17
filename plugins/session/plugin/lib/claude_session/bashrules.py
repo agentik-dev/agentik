@@ -15,10 +15,14 @@ s2-live-wiring-bash-hook, R6 to R8).
   or in a cluster of short flags) and an operand that starts with an unquoted or double-quoted `$`
   expansion, which, empty, may name a path from the root. `${NAME:?}` stops on an empty variable
   and passes, and so does a variable the line sets before the `rm`, by an assignment that is a
-  whole simple command in the same shell (at the line's start or after `;`, `&&`, `||` or a
-  newline, and followed by one of them or the line's end), to a non-empty literal value with no
-  `$`, backquote or glob in it (`T=/tmp/x; rm -rf $T/x`). `T=v cmd`, `T=v &` and `T=v |` set
-  nothing after them, so they never exempt. A heredoc's body (`agentik_core.git_sweep_guard` takes it out) and
+  whole simple command run in the same shell whatever came before it (at the line's start or
+  after `;` or a newline that ends a command, outside any open compound command, group,
+  subshell or function, and followed by `;`, `&&`, `||`, a newline or the line's end), to a
+  non-empty literal value with no `$`, backquote or glob in it (`T=/tmp/x; rm -rf $T/x`), where
+  the variable's name is not written again, other than as an expansion, before the `rm`.
+  `T=v cmd`, `T=v &` and `T=v |` set nothing after them; `false && T=v;` may not run;
+  `T=v; T=;` and `T=v; unset T;` empty it: none exempts. `true && T=v;` is refused too, since
+  the rule cannot tell whether the command before `&&` succeeds. A heredoc's body (`agentik_core.git_sweep_guard` takes it out) and
   single-quoted text are not read, since they are data.
 
 Like `agentik_core.git_sweep_guard`, it is a cooperative guard against a mistake in a session a
@@ -58,14 +62,17 @@ _OPERANDS = re.compile(r"(%s[^;&|\n]*?(?<!\S)--)((?:[ \t]+[^\s;&|<>()`$'\"\\]+)+
 # R7: `rm` as a command's word (a path before it allowed), and the words up to the next operator
 _RM = re.compile(r"(?<![\w./-])(?:/[\w.-]+)*/?rm(?=\s)([^;&|\n)`]*)")
 _VARIABLE = re.compile(r"\"?\$(?!\{\w+:\?)\{?(\w*)")
-# a variable the line sets, by an assignment that is a whole simple command in the same shell
-# (after the line's start, `;`, `&&`, `||` or a newline, and before one of those four, read in the
-# text before the `rm`; never before a command's word, `&` or `|`, where bash sets it in that
-# command or a subshell alone), to a non-empty literal value: no `$`, backquote or glob in it,
-# quoted or not (review 1 B2; the two-stage read's B1)
-_SET = (r"(?:\A|[;\n]|&&|\|\|)[ \t]*%s=(?:[^\s;&|$`*?[\"'\\()<>]|'[^']+'|\"[^\"$`*?[\\]+\")+"
-        r"(?=[ \t]*(?:[;\n]|&&|\|\|))")
-
+# a variable the line sets, by an assignment that is a whole simple command in the same shell,
+# to a non-empty literal value: no `$`, backquote or glob in it, quoted or not (review 1 B2; the
+# two-stage read's B1); `_set_before` reads where it stands (review 2's B2)
+_ASSIGN = (r"%s=(?:[^\s;&|$`*?[\"'\\()<>]|'[^']+'|\"[^\"$`*?[\\]+\")+"
+           r"(?=[ \t]*(?:[;\n]|&&|\|\|))")
+# the name written as a word, an expansion of it (`$T`, `${T}`, `${#T}`) and a path's part aside
+_NAMED = r"(?<![\w$#!{/.-])%s(?![\w-])"
+# a compound command's opening and closing words, in a command's place
+_OPENS = re.compile(r"(?:\A|[;\n&|(){}!]|(?<![\w-])(?:then|do|else))[ \t]*"
+                    r"(?:if|while|until|for|case|select|function)(?![\w-])")
+_CLOSES = re.compile(r"(?:\A|[;\n&|(){}])[ \t]*(?:fi|done|esac)(?![\w-])")
 
 def check(line: str, helper: bool = False) -> Optional[str]:
     """None to pass `line`, or the line that refuses it; `helper` is a call carrying
@@ -119,9 +126,31 @@ def _rm_variable(line: str) -> Optional[str]:
     for found in _RM.finditer(text):
         words = found.group(1).split()
         flags = words[:words.index("--")] if "--" in words else words
-        named = [w for w in words if (v := _VARIABLE.match(w)) and not (v.group(1) and re.search(
-            _SET % v.group(1), text[:found.start()]))]
+        named = [w for w in words if (v := _VARIABLE.match(w)) and not (
+            v.group(1) and _set_before(v.group(1), text[:found.start()]))]
         if named and any(re.fullmatch(r"-[a-zA-Z]*[rR][a-zA-Z]*", w)
                          or (len(w) > 2 and "--recursive".startswith(w)) for w in flags):
             return "`%s`" % named[0]
     return None
+
+
+def _set_before(name: str, text: str) -> bool:
+    """Whether `text`, the line before an `rm`, leaves `name` set to a non-empty literal there:
+    its last word `name` (an expansion of it aside) is an assignment `_ASSIGN` that runs in this
+    shell whatever came before it. Its separator is the line's start, `;` or a newline that ends
+    a command (none after `&&`, `||`, `|` or a backslash), and no compound command, group,
+    subshell, function body or backquote is open before it. Over-refusal is accepted."""
+    last = None
+    for last in re.finditer(_NAMED % re.escape(name), text):
+        pass
+    if last is None or not re.compile(_ASSIGN % re.escape(name)).match(text, last.start()):
+        return False
+    head = text[:last.start()].rstrip(" \t")
+    if head.endswith("\n"):
+        if head[:-1].rstrip(" \t").endswith(("&&", "|", "\\")):
+            return False
+    elif head and (not head.endswith(";") or head.endswith(";;")):
+        return False
+    return (head.count("(") <= head.count(")") and head.count("{") <= head.count("}")
+            and head.count("`") % 2 == 0
+            and len(_OPENS.findall(head)) <= len(_CLOSES.findall(head)))
