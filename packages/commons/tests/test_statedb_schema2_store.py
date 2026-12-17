@@ -650,6 +650,164 @@ class TestR6Names(Base):
         self.assertEqual((n["proj"][1], n["proj-wt"][1]), ("gone", "gone"))
 
 
+UNNAME = "UPDATE import_runs SET counts = json_remove(counts, '$.records_repo') WHERE id = ?"
+MORE = "| n2 | S3 | tool | another made-up finding | none | review 1 |\n"
+
+
+class TestR6Stores(Base):
+    """R6 on the stores of the earlier reviews (review 5's E1 to E4, S2, S4, S7; review 4's J1
+    and J2), each written by the schema 1 library from that review's inputs. A run the review
+    made "by an earlier library" or with `--records-repo` before names were recorded is a
+    named fixture import whose name is then removed from its `counts` (`UNNAME`)."""
+
+    def migrate(self):
+        v2 = self.open()
+        return v2, self.names()
+
+    def refused(self, v2, root, at, **kw):
+        with self.assertRaises(state_db.RecordsNameTaken):
+            state_db.import_hq(v2, str(root), at, **kw)
+
+    def test_r6_e1_two_named_runs_one_without_rows(self):
+        d = self.tmp / "e1" / "d" / "beta"
+        d.mkdir(parents=True)
+        c = self.records(self.tmp / "e1" / "c" / "beta")
+        self.schema1([["open"], ["import", str(d), NOW, "beta"],
+                      ["import", str(c), NOW + 10, "beta"]])
+        v2, n = self.migrate()
+        self.assertEqual(n, {"beta": (str(c), None, None)})
+        (d / "NICE_TO_HAVE.md").write_text(NICE + MORE)
+        self.refused(v2, d, NOW + 20)
+
+    def test_r6_e2_a_flag_run_from_before_names_and_a_named_run(self):
+        a = self.records(self.tmp / "e2" / "a" / "proj")
+        b = self.records(self.tmp / "e2" / "b" / "proj")
+        self.schema1([["open"], ["import", str(a), NOW, "gamma"], ["sql", UNNAME, [1]],
+                      ["import", str(b), NOW + 10, "proj"]])
+        v2, n = self.migrate()
+        self.assertEqual(n, {"gamma": (str(a), None, None), "proj": (str(b), None, None)})
+        self.refused(v2, a, NOW + 20)
+        state_db.import_hq(v2, str(b), NOW + 30)
+
+    def e3(self, counts_step):
+        d = self.tmp / "e3" / "d" / "beta"
+        d.mkdir(parents=True)
+        b = self.records(self.tmp / "e3" / "b" / "proj")
+        self.schema1([["open"], ["import", str(d), NOW, "beta"],
+                      ["import", str(b), NOW + 10, "beta"], counts_step])
+        return d, b
+
+    def test_r6_e3_before_the_join_the_name_is_the_flag_runs(self):
+        d, b = self.e3(["sql", UNNAME, [2]])
+        v2, n = self.migrate()
+        self.assertEqual(n, {"beta": (str(b), None, None)})
+        (d / "NICE_TO_HAVE.md").write_text(NICE + MORE)
+        self.refused(v2, d, NOW + 20)
+
+    def test_r6_e3_after_the_join_the_name_is_shared(self):
+        d, b = self.e3(["sql", UNNAME, [2]])
+        (d / "NICE_TO_HAVE.md").write_text(NICE + MORE)
+        self.schema1([["open"], ["import", str(d), NOW + 20, "beta"]])   # the join
+        _, n = self.migrate()
+        self.assertEqual(n["beta"][:2], (None, "shared"))
+        self.assertEqual(n["beta"][2].split("\n"), sorted([str(b), str(d)]))
+
+    def test_r6_e4_counts_of_ff_7b(self):
+        d, b = self.e3(["sql", "UPDATE import_runs SET counts = ? WHERE id = 2", ["hex:ff7b"]])
+        v2, n = self.migrate()
+        self.assertEqual(self.raw().execute("SELECT records_repo FROM import_runs ORDER BY id")
+                         .fetchall(), [("beta",), ("beta",)])
+        self.assertEqual(n, {"beta": (str(b), None, None)})
+        (d / "NICE_TO_HAVE.md").write_text(NICE + MORE)
+        self.refused(v2, d, NOW + 20)
+
+    def j(self, first):
+        b = self.records(self.tmp / "j" / "b" / "proj")
+        self.schema1([["open"], ["import", str(first), NOW, first.parent.name == "c" and "gamma"
+                                 or "beta"], ["sql", UNNAME, [1]],
+                      ["import", str(b), NOW + 10, "beta"], ["sql", UNNAME, [2]]])
+        return b
+
+    def test_r6_j1_two_flag_runs_from_before_names(self):
+        c = self.records(self.tmp / "j" / "c" / "beta")
+        b = self.j(c)
+        v2, n = self.migrate()
+        self.assertEqual(n, {"gamma": (str(c), None, None), "beta": (str(b), None, None)})
+        self.refused(v2, c, NOW + 20)
+
+    def test_r6_j2_an_unnamed_run_that_wrote_nothing(self):
+        d = self.tmp / "j" / "d" / "beta"
+        d.mkdir(parents=True)
+        b = self.j(d)
+        v2, n = self.migrate()
+        self.assertEqual(n, {"beta": (str(b), None, None)})
+        self.assertEqual(self.raw().execute("SELECT records_repo FROM import_runs ORDER BY id")
+                         .fetchall(), [(None,), ("beta",)])
+        (d / "NICE_TO_HAVE.md").write_text(NICE + MORE)
+        self.refused(v2, d, NOW + 20)
+
+    def s2(self, wt_at):
+        a = self.records(self.tmp / "s2" / "a" / "proj", repo=True)
+        self.git(a, "commit", "-q", "--allow-empty", "-m", "made-up")
+        w = self.tmp / "s2" / "w" / "feature"
+        self.git(a, "worktree", "add", "-q", str(w))
+        (w / "NICE_TO_HAVE.md").write_text(NICE)
+        self.schema1([["open"], ["import", str(a), NOW, None],
+                      ["import", str(w), wt_at, None]])
+        self.git(a, "worktree", "remove", "--force", str(w))
+        return a, w
+
+    def test_r6_s2_a_removed_worktree_one_second_apart(self):
+        a, w = self.s2(NOW + 1)
+        v2, n = self.migrate()
+        self.assertEqual(n, {"proj": (str(a / ".git"), None, None),
+                             "feature": (None, "gone", str(w))})
+        state_db.import_hq(v2, str(a), NOW + 20)
+        state_db.import_hq(v2, str(a), NOW + 21)
+
+    def test_r6_s2_a_removed_worktree_in_one_second(self):
+        a, w = self.s2(NOW)
+        v2, n = self.migrate()
+        self.assertEqual(n, {"proj": (None, "gone", str(w)), "feature": (None, "gone", str(w))})
+        self.refused(v2, a, NOW + 20)
+        state_db.import_hq(v2, str(a), NOW + 21, records_repo="proj", claim=True)
+        state_db.import_hq(v2, str(a), NOW + 22)
+        self.assertEqual(self.names()["proj"], (str(a / ".git"), None, None))
+
+    def test_r6_s4_a_renamed_folder(self):
+        p = self.records(self.tmp / "s4" / "n" / "proj")
+        self.schema1([["open"], ["import", str(p), NOW, None]])
+        os.rename(str(p), str(self.tmp / "s4" / "n" / "renamed"))
+        _, n = self.migrate()
+        self.assertEqual(n, {"proj": (None, "gone", str(p))})
+
+    def test_r6_s4_a_deleted_other_repository(self):
+        k = self.records(self.tmp / "s4" / "k" / "proj", repo=True)
+        scratch = self.records(self.tmp / "s4" / "k" / "scratch", repo=True)
+        self.schema1([["open"], ["import", str(k), NOW, None],
+                      ["import", str(scratch), NOW + 10, None]])
+        shutil.rmtree(str(scratch))
+        v2, n = self.migrate()
+        self.assertEqual(n, {"proj": (str(k / ".git"), None, None),
+                             "scratch": (None, "gone", str(scratch))})
+        state_db.import_hq(v2, str(k), NOW + 20)
+
+    def test_r6_s7_three_record_roots_in_one_repository(self):
+        mono = self.records(self.tmp / "s7" / "mono", repo=True)
+        x = self.records(mono / "x" / "proj")
+        y = self.records(mono / "y" / "other")
+        self.schema1([["open"], ["import", str(x), NOW, None],
+                      ["import", str(mono), NOW + 10, None],
+                      ["import", str(y), NOW + 20, None]])
+        shutil.rmtree(str(mono / "y"))
+        v2, n = self.migrate()
+        g = str(mono / ".git")
+        self.assertEqual(n, {"proj": (g, None, None), "mono": (g, None, None),
+                             "other": (None, "gone", str(y))})
+        state_db.import_hq(v2, str(x), NOW + 30)
+        state_db.import_hq(v2, str(mono), NOW + 31)
+
+
 # ---- R7, R8: two phases, git once per root and never under the lock --------------------------
 
 COUNTING_GIT = """#!%(py)s
