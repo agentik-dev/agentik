@@ -223,6 +223,8 @@ class Store:
     def __init__(self, top, git_dir, common_dir, checkout=None):
         self.top, self.git_dir, self.common_dir = top, git_dir, common_dir
         self.checkout = top if checkout is None else checkout
+        # the working folder the lookup started from; None with `--repo`
+        self.start = None
         self.spec = os.path.join(top, FOLDER)
         self.view = os.path.join(top, VIEW)
         self.drafts = os.path.join(self.spec, DRAFTS)
@@ -263,7 +265,10 @@ def place(repo):
     (`--repo DIR`), the store at the top of the checkout `repo` stands in, not looked up (hq
     ADR 142's ruling page, rule 6)."""
     if repo is None:
-        return found(os.getcwd())
+        start = os.getcwd()
+        store = found(start)
+        store.start = start
+        return store
     return Store(*_checkout(repo))
 
 
@@ -836,6 +841,15 @@ def component(store):
     if here is None or here == _identity(top) \
             or _identity(os.path.dirname(store.top)) != _identity(folder):
         return None
+    return _component_name(top, store.top)
+
+
+def _component_name(top, path):
+    """The name of the folder `path`, a child of `<top>/plugins`, as that listing gives it,
+    where the marketplace file of `top` registers a `./plugins/<name>/...` source naming it
+    (by identity); else None."""
+    here = _identity(path)
+    folder = os.path.join(top, COMPONENTS)
     registered = False
     for entry in _registered(os.path.join(top, MARKETPLACE)):
         source = entry.get("source") if isinstance(entry, dict) else None
@@ -858,6 +872,34 @@ def component(store):
         if not os.path.islink(path) and _identity(path) == here:
             return name
     return None
+
+
+def from_component(store, verb):
+    """A Refusal (spec ADR 5) where a new store would be made at the git top, the lookup
+    having answered the top for a working folder that is `<top>/plugins/<name>` or below it
+    and `<name>` a component the marketplace file registers; nothing where the verb ran with
+    `--repo`, the store is elsewhere, or the folder is in no registered component."""
+    if store.start is None or _identity(store.top) != _identity(store.checkout):
+        return
+    top = store.checkout
+    want = _identity(os.path.join(top, COMPONENTS))
+    top_ident = _identity(top)
+    if want is None:
+        return
+    folder = os.path.realpath(store.start)
+    while True:
+        parent = os.path.dirname(folder)
+        ident = _identity(folder)
+        if ident is None or ident == top_ident or parent == folder:
+            return
+        if _identity(parent) == want:
+            break
+        folder = parent
+    name = _component_name(top, folder)
+    if name is not None:
+        raise Refusal("%s: %s/%s holds no spec store, so a store made now would be the git "
+                      "top's, at %s; --repo %s makes the top's on purpose; nothing written"
+                      % (verb, COMPONENTS, shown(name), shown(top), shown(top)), "component")
 
 
 CHECK_LINE = "accept: allocation: %s; agentik spec allocation --check\n"
@@ -998,6 +1040,8 @@ def cmd_propose(store, opts, out, err):
     date = today()
     rules, codes = vocabulary(store, "propose") if drafting else ([], [])
     parsed = None
+    if not store.exists():
+        from_component(store, "propose")
     with held(store, "propose", err):
         first = not store.exists()
         number = next_number(store)

@@ -438,6 +438,7 @@ def cmd_adopt(store, opts, out, err):
                       "already written; a new statement is written with agentik spec propose; "
                       "agentik spec adopt --help")
     refuse_a_store(store)
+    st.from_component(store, "adopt")
     move = Move(read(opts["file"]), store.top)
     found = move.differences()
     if found:
