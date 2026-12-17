@@ -37,6 +37,14 @@ def config_reads(ctx):
     make(ctx, ctx.text + "\n")
 
 
+@step(r'a repository whose role line is "([^"]+)" and which holds a content key')
+def config_role_content(ctx, role):
+    # `none` writes no role line: the statement refuses a `content` key wherever the role is
+    # not `content`, an absent role included.
+    role = "" if role == "none" else role + "\n"
+    make(ctx, "schema: agentik.repo/1\n" + role + "content:\n  check_timeout_sec: 60\n")
+
+
 @step(r"a repository whose config is the (flow mapping|list) text")
 def config_shape(ctx, shape):
     make(ctx, SHAPES[shape])
