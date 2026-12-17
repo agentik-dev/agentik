@@ -1951,19 +1951,27 @@ def _guard_failed(tool: str, rule: str, exc: BaseException) -> dict:
 
 
 def _gated(tool, rule: str, fn, *args, failed=None):
-    """R1's one wrapper: `fn(*args)`. Where it raises on a FAIL_CLOSED_TOOLS call, `failed(e)`
-    runs first for its record alone (lineguard's R14 mark and log), then _GuardFailed carries
-    the call's denial; on another tool the exception goes on as before."""
+    """R1's one wrapper: `fn(*args)`. Where it raises on a FAIL_CLOSED_TOOLS call, _GuardFailed
+    carries the call's denial: the rule's own refusal of its error where `failed(e)` gives one
+    (lineguard's R14, its mark and log), the rule and the class added to its reason; else
+    GUARD_FAILED. On another tool the exception goes on as before."""
     try:
         return fn(*args)
     except Exception as e:                              # noqa: BLE001  (Q5: fails closed)
         if not _fails_closed(tool):
             raise
-        if failed is not None:
-            try:
-                failed(e)
-            except Exception:                           # noqa: BLE001 - a record, no gate
-                pass
+        try:
+            own = failed(e) if failed is not None else None
+            hso = own.get("hookSpecificOutput") if isinstance(own, dict) else None
+            if isinstance(hso, dict) and hso.get("permissionDecision") == "deny":
+                hso["permissionDecisionReason"] = (
+                    f"{hso.get('permissionDecisionReason') or ''} (the guard {rule} failed "
+                    f"({type(e).__name__}) and fails closed)")
+                raise _GuardFailed(own) from None
+        except _GuardFailed:
+            raise
+        except Exception:                               # noqa: BLE001 - its own record failed
+            pass
         raise _GuardFailed(_guard_failed(tool, rule, e)) from None
 
 
