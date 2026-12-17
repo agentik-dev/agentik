@@ -12,9 +12,10 @@ R3: without `--preview` the batch is written only on a code typed at the termina
 (`TerminalChallenge`): refused at once where an agent's variable is set or an ancestor process
 is an agent, as the session plugin's `gatesconfirm` defines them (its eg5 R1 check 1, copied
 here, since no plugin imports another's module), and, once the terminal is open, where a live
-agent process is attached to it (check 2, spec 15.11, `decisions.terminal`, qa4 step 1); check
-3 is the helper `agentik decisions challenge`'s alone, so a multiplexer stays (spec 15.12); else a
-code of six characters drawn fresh from `secrets` goes to `/dev/tty` alone, never stdout or
+agent process is attached to it (check 2, spec 15.11, `decisions.terminal`, qa4 step 1), or
+where it is not shown to be a person's terminal session (check 3, spec 19.1, which replaces 15.12:
+the helper's function, so a terminal multiplexer, `screen` or an editor's terminal panel is
+refused with a line saying to run it in a plain terminal window); else a code of six characters drawn fresh from `secrets` goes to `/dev/tty` alone, never stdout or
 stderr, and one typed line confirms. This guards against drift in a session an agent drives,
 not against a hostile process of the same user. R4: the write path calls one authorizer, once,
 with the digest computed again under every lock; `batch_code`, hq ADR 138's one-time code of a
@@ -357,6 +358,11 @@ def challenge(verb, rule, prompt, tail="nothing written"):
                       "terminal of your own; %s" % (rule, why, tail))
     try:
         term = HOST["tty"]()
+    except NotSession as exc:
+        raise Refusal("%s, and eg5 check 3 refuses this terminal (%s): a terminal multiplexer "
+                      "(tmux), screen or an editor's terminal panel is no terminal session of a "
+                      "person's own (spec 19.1): run the line in a plain terminal window; %s"
+                      % (rule, exc, tail))
     except Attached as exc:
         raise Refusal("%s, and this terminal is not one of your own (%s): run the line in a "
                       "terminal of your own; %s" % (rule, exc, tail))
@@ -477,20 +483,31 @@ class Attached(Exception):
     """eg5 R1 check 2 (spec 15.11): the terminal is refused before any code is made."""
 
 
+class NotSession(Attached):
+    """eg5 R1 check 3 (spec 19.1): the terminal is not shown to be a person's terminal
+    session, so it is refused before any code is made."""
+
+
 def open_tty():
     """The controlling terminal, read and written unbuffered; OSError where there is none.
     qa4 step 1: eg5 R1 check 2 (spec 15.11) judges it before it is returned, and `Attached`
-    is raised, the terminal closed, where an agent may be attached to it."""
+    is raised, the terminal closed, where an agent may be attached to it. Then check 3 (spec
+    19.1, the helper's `terminal.session_refusal`), and `NotSession` is raised, the terminal
+    closed, where it is not shown to be a person's terminal session."""
     from . import terminal
     term = open("/dev/tty", "r+b", buffering=0)
     try:
         why = terminal.attached(term)
+        third = None if why is not None else terminal.session_refusal(term)
     except BaseException:
         term.close()
         raise
     if why is not None:
         term.close()
         raise Attached(why)
+    if third is not None:
+        term.close()
+        raise NotSession(third)
     return term
 
 

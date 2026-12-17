@@ -11,8 +11,10 @@ whose parent passes the leader rule, or by a session leader whose parent passes 
 `sshd`, `sshd-session` or a terminal application, by the executable's path; never `python`,
 `node`, `script`, an agent, `tmux`, `screen` or an editor's terminal panel).
 
-The direct run of `accept` and `render --repair` takes checks 1 and 2 (spec 15.11, 15.12 kept);
-the helper `agentik decisions challenge` takes all three (the row's ruling, O3). A window an
+The direct run of `accept` and `render --repair` takes all three (spec 15.11, 19.1, which
+replaces 15.12): checks 2 and 3 are `attached` and `session_refusal`, the functions the helper
+`agentik decisions challenge` takes through `person_refusal`, so a terminal multiplexer, `screen`
+or an editor's terminal panel is refused in the direct run as in the helper. A window an
 agent opens through a terminal application's own interface passes all three and shows it the
 code: a residual risk, named, as `gatesconfirm` names it. The lookups are `HOST`'s, each
 replaced by a test.
@@ -23,7 +25,7 @@ import subprocess
 
 from .batchaccept import AGENTS, PS, WALL, _base, _interpreter, hosted
 
-__all__ = ["HOST", "attached", "person_refusal", "agent_on", "user_session"]
+__all__ = ["HOST", "attached", "session_refusal", "person_refusal", "agent_on", "user_session"]
 
 LOGIN_EXES = ("/usr/bin/login", "/bin/login")
 SSHD_EXES = ("/usr/sbin/sshd", "/usr/libexec/sshd-session", "/usr/lib/openssh/sshd-session",
@@ -291,6 +293,23 @@ def attached(term, host=None):
     return None if who is None else "%s (%s)" % (who, dev)
 
 
+def session_refusal(term, host=None):
+    """Check 3 alone: why the open terminal `term` is not shown to be a person's terminal
+    session, or None. The helper takes it after check 2 (`person_refusal`), and so does the
+    direct run of `accept` and `render --repair` (spec 19.1, `batchaccept.open_tty`)."""
+    host = HOST if host is None else host
+    table = host["procs"]()
+    if table is None:
+        return "the process table cannot be read, so the terminal cannot be judged"
+    dev = _device(term, table, host)
+    if not dev:
+        return "the terminal's device cannot be named"
+    why = user_session(dev, table, host["utmp"](), host["sid"](), host["user"](), host)
+    if why is not None:
+        return "the terminal %s is not shown to be a user's terminal session (%s)" % (dev, why)
+    return None
+
+
 def person_refusal(term, host=None):
     """Checks 2 and 3: why the open terminal `term` is no terminal of a person's own, or
     None; the helper's, asked before any code is made."""
@@ -298,11 +317,4 @@ def person_refusal(term, host=None):
     why = attached(term, host)
     if why is not None:
         return why
-    table = host["procs"]()
-    if table is None:
-        return "the process table cannot be read, so the terminal cannot be judged"
-    dev = _device(term, table, host)
-    why = user_session(dev, table, host["utmp"](), host["sid"](), host["user"](), host)
-    if why is not None:
-        return "the terminal %s is not shown to be a user's terminal session (%s)" % (dev, why)
-    return None
+    return session_refusal(term, host)
