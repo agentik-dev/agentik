@@ -4,7 +4,6 @@ at 0.23.18, byte for byte."""
 
 import os
 import subprocess
-import sys
 
 from tests.test_in5a_reply import ANSWER, CHILD, LIB, Reply
 
