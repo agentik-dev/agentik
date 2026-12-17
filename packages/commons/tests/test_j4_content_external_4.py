@@ -102,7 +102,9 @@ class TestR8ProbeArgv(_RepoBase):
             cf._index_gitlinks(self.repo)
             cf._count_worktrees(self.repo)
         subs = {self.assertLockOptions(argv) for argv in rec.calls}
-        self.assertEqual(subs, {"status", "diff", "rev-parse", "ls-files", "worktree"}, rec.calls)
+        # Brief 4 (F1): the one config read that names the hooks and filters to turn off.
+        self.assertEqual(subs, {"status", "diff", "rev-parse", "ls-files", "worktree", "config"},
+                         rec.calls)
 
     def test_the_foreground_check_runs_no_probe_without_them(self):
         rec = _Recorder()
@@ -250,8 +252,9 @@ class TestR12ProgramsTheSessionPlants(_R12Base):
 
 class TestR12ProbeArgv(_RepoBase):
     def test_hooks_and_attributes_off_in_every_probe(self):
-        empty = subprocess.run(
-            ["git", "-C", self.repo, "hash-object", "-t", "tree", "--stdin"], input=b"",
+        # Brief 4 (F1): the attribute source is HEAD's tree, no longer the empty tree.
+        head = subprocess.run(
+            ["git", "-C", self.repo, "rev-parse", "HEAD^{tree}"],
             capture_output=True, env=self.env, check=True,
         ).stdout.decode().strip()
         rec = _Recorder()
@@ -266,7 +269,7 @@ class TestR12ProbeArgv(_RepoBase):
             sub = argv[sub_at]
             if sub in ("status", "diff"):
                 seen.add(sub)
-                self.assertEqual((env or {}).get("GIT_ATTR_SOURCE"), empty, argv)
+                self.assertEqual((env or {}).get("GIT_ATTR_SOURCE"), head, argv)
         self.assertEqual(seen, {"status", "diff"}, rec.calls)
 
 
