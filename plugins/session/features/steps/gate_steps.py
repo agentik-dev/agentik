@@ -315,3 +315,64 @@ def survive(ctx, kept, gone):
 @step(r"the gate's keep reads 14 days")
 def keep_14(ctx):
     assert ctx.pruned["keep"] == 14 * 86400, ("KEEP", ctx.pruned["keep"])
+
+
+# ---- the check's environment and the repository's posture (check-env.feature) ------------------
+
+READER = r'''
+import runpy, sys
+sys.argv = ["repo_config", sys.argv[1]]
+runpy.run_module("agentik_core.repo_config", run_name="__main__")
+'''
+
+
+@step(r"the caller's environment holds git's config variables:")
+def caller_env(ctx):
+    rows = ctx.table
+    assert rows and rows[0] == ["name", "value"], ("a name and value table", rows)
+    ctx.env = {name: value for name, value in rows[1:]}
+
+
+@step(r"the check's environment holds no git config variable")
+def no_git_config(ctx):
+    got = check_env_names(ctx)
+    assert not got, ("git config variables reached the check", got)
+
+
+@step(r"the check's environment holds exactly these git config variables:")
+def exactly(ctx):
+    rows = ctx.table
+    want = {name: value for name, value in rows[1:]}
+    assert check_env_names(ctx) == want, ("the check's git config variables",
+                                          check_env_names(ctx), want)
+
+
+def check_env_names(ctx):
+    with open(os.path.join(ctx.out, "env")) as f:
+        pairs = [ln.split("=", 1) for ln in f.read().splitlines() if "=" in ln]
+    return {k: v for k, v in pairs if k == "GIT_CONFIG_PARAMETERS" or k == "GIT_CONFIG_COUNT"
+            or k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))}
+
+
+@step(r"the repository names no role and has no \.claude/edit-gates")
+def no_role(ctx):
+    top = ctx.top
+    assert not os.path.exists(os.path.join(top, ".claude", "edit-gates")), "an edit-gates file"
+    assert not os.path.exists(os.path.join(top, ".claude", "agentik", "config.yaml")), "a role"
+
+
+@step(r"the repository's reader reads its role as (\w+)")
+def role_read(ctx, role):
+    p = world(ctx).child(READER, ctx.top)
+    assert p.returncode == 0, ("the reader refused the fixture", p.stderr[-600:])
+    assert json.loads(p.stdout).get("role") == role, ("the role read", p.stdout[-600:])
+
+
+@step(r"its \.claude/edit-gates is (tracked|absent)")
+def gates_state(ctx, how):
+    tracked = world(ctx).git(ctx.top, "ls-files", "--", ".claude/edit-gates")
+    present = os.path.exists(os.path.join(ctx.top, ".claude", "edit-gates"))
+    if how == "tracked":
+        assert tracked == ".claude/edit-gates" and present, ("not tracked", tracked)
+    else:
+        assert not tracked and not present, ("present", tracked)
