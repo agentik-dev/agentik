@@ -78,10 +78,11 @@ def refused_reproducer(ctx):
     assert not os.path.exists(ctx.repro_log), "a reproducer ran"
 
 
-@step(r"an S1 finding whose reproducer exits (\d+) is validated in the worktree")
-def with_reproducer(ctx, code):
+@step(r"an? (S1|S2) finding whose reproducer exits (\d+) is validated in the worktree")
+def with_reproducer(ctx, level, code):
+    """Both levels the statement names: an S2 row kills an exit rule kept for S1 alone (F5 of review 1)."""
     call(ctx, call="validate", worktree=ctx.worktree,
-         finding={"level": "S1", "summary": "the parser drops the last line",
+         finding={"level": level, "summary": "the parser drops the last line",
                   "reproducer": ["/bin/sh", "repro.sh", code]})
 
 
