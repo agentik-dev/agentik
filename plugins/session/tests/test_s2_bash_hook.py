@@ -40,7 +40,9 @@ HELPER_PUSHES = (
 )
 HELPER_READS = (
     "gh pr view 12", "gh pr list", "gh api repos/o/r/pulls", "gh api -X GET repos/o/r",
-    "gh api --method get repos/o/r/merges", "gh repo view", "git status", "git log --oneline",
+    "gh api --method get repos/o/r/merges", "gh api -X GET repos/o/r/merges -f a=1",
+    "gh api graphql -f query='query { viewer { login } }'", "git stash push -m wip",
+    "gh repo view", "git status", "git log --oneline",
     "git config --get remote.origin.pushurl", "gh pr checks 12", "git merge-base main br",
     "agentik session gate status",
 )
@@ -50,7 +52,7 @@ RM_DENIED = (
 )
 RM_PASSED = (
     "rm -rf build/out", 'rm -f "$X"', "rm -rf '$X'", 'rm -rf "${T:?}"', 'rm -rf "${T:?}/sub"',
-    "rm $X", "ls -R $X", "git rm -r --cached src",
+    "rm $X", "ls -R $X", "git rm -r --cached src", "cat > s.sh <<'EOF'\nrm -rf $X\nEOF",
 )
 
 

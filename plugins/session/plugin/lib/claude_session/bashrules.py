@@ -6,13 +6,15 @@ s2-live-wiring-bash-hook, R6 to R8).
 - a helper's push (R6), where the call carries `agent_id`: the line holds, as a whole word,
   `push`, `send-pack` or `http-push`; or `gate publish`; or `gate land` (`train`,
   `batch-merge`) and then `--push` or its abbreviation; or `gh` and then `pr` and `merge`, `repo`
-  and `sync`, or `api` and a method other than `GET` (`-X`, `--method`) or a field, which makes
-  it a POST. The words are read anywhere in the line, quoted or not, so a line that only names a
+  and `sync`, or `api` and a method other than `GET` (`-X`, `--method`), or, with no method
+  named, a field (which makes it a POST) on a path that moves a branch or a file. The stash's
+  own `push` passes. The words are read anywhere in the line, quoted or not, so a line that only names a
   push (`echo push`, `grep push notes.md`) is refused too: that over-refusal is accepted.
 - a recursive `rm` of a variable (R7), whoever calls: `rm` with `-r`, `-R` or `--recursive`
   (alone or in a cluster of short flags) and an operand that starts with an unquoted or
   double-quoted `$` expansion, which, empty, may name a path from the root. `${NAME:?}` stops
-  on an empty variable and passes.
+  on an empty variable and passes. A heredoc's body is not read (`agentik_core.git_sweep_guard`
+  takes it out), since its text is data.
 
 Like `agentik_core.git_sweep_guard`, it is a cooperative guard against a mistake in a session a
 person drives, never a security boundary, and it imports no parser module (`lineguard`,
@@ -36,9 +38,13 @@ _LAND = _word(r"gate\s+(?:-\S*\s+)*(?:land|train|batch-merge)")
 _PUSH_FLAG = re.compile(r"(?<!\S)--p(?:u(?:sh?)?)?(?=[\s'\"=]|\Z)")
 _GH, _PR, _MERGE, _REPO, _SYNC, _API = (_word(w) for w in ("gh", "pr", "merge", "repo", "sync",
                                                             "api"))
-# `gh api`'s method other than GET, named or quoted, or a field, which makes the call a POST
-_API_WRITE = re.compile(r"(?<![\w-])(?:(?:-X|--method)(?:\s+|=)?['\"]?(?!(?i:get)(?!\w))"
-                        r"[^\s'\"=]|-[fF]|--(?:raw-)?field|--input)")
+# `gh api`'s method, named (any word but GET, a variable's included, is a write); with none
+# named, a field makes the call a POST, a write where its path moves a branch or a file
+_API_METHOD = re.compile(r"(?<![\w-])(?:-X|--method)(?:\s+|=)?['\"]?([^\s'\"=]*)")
+_API_FIELD = re.compile(r"(?<![\w-])(?:-[fF]|--(?:raw-)?field|--input)(?![\w-])")
+_API_PATH = re.compile(r"merges|refs|rename|contents")
+# the stash's own `push` keeps work in the stash and sends nothing
+_STASH_PUSH = _word(r"stash\s+push")
 
 # R7: `rm` as a command's word (a path before it allowed), and the words up to the next operator
 _RM = re.compile(r"(?<![\w./-])(?:/[\w.-]+)*/?rm(?=\s)([^;&|\n)`]*)")
@@ -61,32 +67,41 @@ def check(line: str, helper: bool = False) -> Optional[str]:
     return None
 
 
-def _after(line: str, *patterns: "re.Pattern[str]") -> bool:
-    """Whether each pattern is found in `line`, each after the one before it."""
+def _after(line: str, *patterns: "re.Pattern[str]") -> int:
+    """Where the last of the patterns ends in `line`, each found after the one before it, or 0
+    where one is not found."""
     at = 0
     for pattern in patterns:
         found = pattern.search(line, at)
         if found is None:
-            return False
+            return 0
         at = found.end()
-    return True
+    return at
 
 
 def _pushes(line: str) -> bool:
-    return bool(_PUSH.search(line) or _PUBLISH.search(line) or _after(line, _LAND, _PUSH_FLAG)
-                or _after(line, _GH, _PR, _MERGE) or _after(line, _GH, _REPO, _SYNC)
-                or _after(line, _GH, _API, _API_WRITE))
+    if (_PUSH.search(_STASH_PUSH.sub(" ", line)) or _PUBLISH.search(line)
+            or _after(line, _LAND, _PUSH_FLAG) or _after(line, _GH, _PR, _MERGE)
+            or _after(line, _GH, _REPO, _SYNC)):
+        return True
+    api = _after(line, _GH, _API)
+    if not api:
+        return False
+    method = _API_METHOD.search(line, api)
+    if method:
+        return method.group(1).lower() != "get"
+    return bool(_API_FIELD.search(line, api) and _API_PATH.search(line, api))
 
 
 def _rm_variable(line: str) -> Optional[str]:
     """The first `$` operand of a recursive `rm` in `line`, in backquotes, or None."""
-    for found in _RM.finditer(line):
+    from agentik_core import git_sweep_guard     # the hook's bundle; never at the module's import
+    text = git_sweep_guard._without_heredoc_bodies(line) if "<<" in line else line
+    for found in _RM.finditer(text):
         words = found.group(1).split()
         flags = words[:words.index("--")] if "--" in words else words
-        if not any(re.fullmatch(r"-[a-zA-Z]*[rR][a-zA-Z]*", w)
-                   or (len(w) > 2 and "--recursive".startswith(w)) for w in flags):
-            continue
-        for w in words:
-            if _VARIABLE.match(w):
-                return "`%s`" % w
+        named = [w for w in words if _VARIABLE.match(w)]
+        if named and any(re.fullmatch(r"-[a-zA-Z]*[rR][a-zA-Z]*", w)
+                         or (len(w) > 2 and "--recursive".startswith(w)) for w in flags):
+            return "`%s`" % named[0]
     return None
