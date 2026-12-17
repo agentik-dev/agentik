@@ -57,7 +57,7 @@ def package_top():
     return os.path.dirname(os.path.realpath(list(spec.submodule_search_locations)[0]))
 
 
-@step(r"a (bare|session|full|legacy) fixture home")
+@step(r"a (bare|session|full|legacy|readonly) fixture home")
 def fixture_home(ctx, kind):
     """bare: no state root, so doctor's run is not ok. session: the session state root holds one
     session folder. full: as session, and the relay
@@ -65,9 +65,17 @@ def fixture_home(ctx, kind):
     of agentik-spec and agentik-agents are first on PATH, so a read taken only on those paths is
     run too. A stub exits 0 and prints nothing. legacy: each root found another way than by its
     agentik name, and two folders in each: the session root by its environment override, the relay
-    root by its old name, the harness root by its name."""
+    root by its old name, the harness root by its name. readonly: as session, and the state home
+    is not writable, so the observer's state root cannot be made and doctor exits 1."""
     base = os.path.realpath(tempfile.mkdtemp(prefix="observer-contract-"))
-    ctx.cleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+    locked = []
+
+    def remove():
+        for path in locked:
+            os.chmod(path, 0o700)
+        shutil.rmtree(base, ignore_errors=True)
+
+    ctx.cleanup(remove)
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
     for name, sub in (("HOME", "home"), ("XDG_STATE_HOME", "home/.local/state"),
                       ("XDG_CONFIG_HOME", "home/.config"), ("CLAUDE_CONFIG_DIR", "home/.claude"),
@@ -75,7 +83,7 @@ def fixture_home(ctx, kind):
         env[name] = os.path.join(base, sub)
         os.makedirs(env[name], exist_ok=True)
     state = env["XDG_STATE_HOME"]
-    if kind in ("session", "full"):
+    if kind in ("session", "full", "readonly"):
         os.makedirs(os.path.join(state, "agentik-session", "sessions", "s1"))
     if kind == "full":
         os.makedirs(os.path.join(state, "agentik-relay", "nights", "n1"))
@@ -99,6 +107,9 @@ def fixture_home(ctx, kind):
                             (os.path.join(state, "agentik-harness"), "sessions")):
             for leaf in ("a", "b"):
                 os.makedirs(os.path.join(root, child, leaf))
+    if kind == "readonly":
+        os.chmod(state, 0o500)
+        locked.append(state)
     ctx.base, ctx.env, ctx.top = base, env, package_top()
 
 
