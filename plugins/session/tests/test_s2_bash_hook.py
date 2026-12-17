@@ -2,8 +2,11 @@
 check and the recursive `rm` check beside lineguard.
 
 Every case is a payload through `hooks.pre_tool_use` under a temporary home, with
-`lineguard.check` stubbed to pass, so each refusal shown here is the new checks' own. The paths
-(`/w/...`) and names are made up and never run.
+`lineguard.check` stubbed to pass, so each refusal shown here is the new checks' own. The
+working folder is a checkout whose `CLAUDE.md` arms lineguard's `Commits` and `Pushes` titles,
+since the sweep check and the push check run only where lineguard's rules cover the checkout
+(build 1's decide 1); `Box(covered=False)` is a checkout that arms neither. The names are made up
+and never run.
 """
 import ast
 import os
@@ -59,13 +62,21 @@ RM_PASSED = (
 
 
 class Box:
-    """A temporary home, state folder and working folder, with lineguard passing."""
+    """A temporary home, state folder and working folder, with lineguard passing; the working
+    folder is a checkout, which arms `Commits` and `Pushes` where `covered`."""
+
+    def __init__(self, covered=True):
+        self.covered = covered
 
     def __enter__(self):
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(os.path.realpath(self.tmp.name))
         (root / "h" / ".claude").mkdir(parents=True)
-        (root / "w").mkdir()
+        (root / "w" / ".git").mkdir(parents=True)
+        if self.covered:
+            (root / "w" / "CLAUDE.md").write_text(
+                "# A checkout\n\n5. **Pushes.** The session pushes.\n"
+                "36. **Commits.** Commit by explicit path.\n", encoding="utf-8")
         self.cwd = str(root / "w")
         self.env = {"HOME": str(root / "h"), "XDG_STATE_HOME": str(root / "state"),
                     "PATH": "/usr/bin:/bin"}
@@ -127,6 +138,13 @@ class SweepHookTest(unittest.TestCase):
             self.assertEqual(got, "deny")
             self.assertIn("RuntimeError", reason)
 
+    def test_uncovered_checkout_sweep_passes(self):
+        with Box(covered=False) as box:
+            for line, more in (("git add -A", {}), ("git commit -am wip", HELPER),
+                               ("true | git add .", {})):
+                with self.subTest(line=line):
+                    self.assertNotEqual(decision(box.run(line, **more))[0], "deny")
+
     def test_named_add_passes(self):
         with Box() as box:
             for line in ("git add a.txt b.txt", "git commit -m wip a.txt", "git log | cat"):
@@ -135,7 +153,7 @@ class SweepHookTest(unittest.TestCase):
 
 
 class PushHookTest(unittest.TestCase):
-    """R6: a helper's push, on `agent_id` alone."""
+    """R6: a helper's push, on `agent_id`, in a checkout lineguard's push rule covers."""
 
     def test_helper_push_lines_denied(self):
         with Box() as box:
@@ -151,6 +169,12 @@ class PushHookTest(unittest.TestCase):
                          "agentik session gate publish <A>"):
                 with self.subTest(line=line):
                     self.assertNotEqual(decision(box.run(line))[0], "deny")
+
+    def test_uncovered_checkout_helper_push_passes(self):
+        with Box(covered=False) as box:
+            for line in HELPER_PUSHES:
+                with self.subTest(line=line):
+                    self.assertNotEqual(decision(box.run(line, **HELPER))[0], "deny")
 
     def test_helper_read_only_gh_passes(self):
         with Box() as box:

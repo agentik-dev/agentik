@@ -1924,19 +1924,33 @@ def _deny(reason: str, note: str | None) -> dict:
     return out
 
 
-def _bash_checks(payload: dict) -> str | None:
+def _covered(payload: dict, env, rule: str) -> bool:
+    """Whether lineguard's rule `rule` (`sweep`, `push`) covers the checkout the call stands
+    in, by lineguard's own folder test: the cwd's checkout (`lineguard.top_of`) and a title of
+    the rule's cell in the `CLAUDE.md` files it reads (`lineguard.arming`)."""
+    cwd = payload.get("cwd")
+    if not (isinstance(cwd, str) and os.path.isabs(cwd) and "\0" not in cwd):
+        return False
+    cell = next(c for name, c, *_ in lineguard.RULES if name == rule)
+    top = lineguard.top_of(cwd, {})
+    return bool(top and lineguard.arming(cell, top, env))
+
+
+def _bash_checks(payload: dict, env) -> str | None:
     """Row s2-live-wiring-bash-hook R5 to R7: the reason to refuse a Bash line, or None. The
-    sweep check (`agentik_core.git_sweep_guard`) and the recursive `rm` check read every
-    caller's line, the push check a helper's alone (`bashrules`). It may raise: the hook then
-    refuses."""
+    sweep check (`agentik_core.git_sweep_guard`) reads a line where lineguard's sweep rule
+    covers the checkout, the push check (`bashrules`) a helper's where its push rule does
+    (build 1's decide 1), and the recursive `rm` check every caller's. It may raise: the hook
+    then refuses."""
     from agentik_core import git_sweep_guard
     command = (payload.get("tool_input") or {}).get("command")
     if not isinstance(command, str):
         return None
     said = git_sweep_guard.check(command)
-    if said:
+    if said and _covered(payload, env, "sweep"):
         return f"agentik-session: refused by the sweep check: {said}."
-    return bashrules.check(command, helper=bool(payload.get("agent_id")))
+    helper = bool(payload.get("agent_id")) and _covered(payload, env, "push")
+    return bashrules.check(command, helper=helper)
 
 
 def _told(out: dict, told: tuple | None) -> dict:
@@ -2667,7 +2681,7 @@ def pre_tool_use(payload: dict, env=None) -> dict:
             return line
     if tool == "Bash":               # s2 bash-hook R5: beside lineguard, a helper's too
         try:
-            line = _bash_checks(payload)
+            line = _bash_checks(payload, os.environ if env is None else env)
         except Exception as e:                          # noqa: BLE001  (R5: an error refuses)
             line = (f"agentik-session: the Bash line checks failed ({type(e).__name__}) and "
                     "fail closed. Retry once; if it repeats, report this line.")
