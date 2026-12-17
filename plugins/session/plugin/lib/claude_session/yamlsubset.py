@@ -264,6 +264,11 @@ def _dump_scalar(v) -> str:
         return "true"
     if v is False:
         return "false"
+    if isinstance(v, float) and math.isfinite(v):
+        # `repr`, with `.0` before an exponent that has no `.` (`1e+20` is written `1.0e+20`),
+        # so the text is a `_FLOAT` form and a finite float comes back a float, sign and all.
+        text = repr(float(v))
+        return text if _FLOAT.fullmatch(text) else text.replace("e", ".0e", 1)
     if isinstance(v, (int, float)):
         return json.dumps(v)
     s = str(v)
