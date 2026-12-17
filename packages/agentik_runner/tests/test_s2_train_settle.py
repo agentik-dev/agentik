@@ -13,6 +13,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_land import Scratch  # noqa: E402
+from test_s2_land_settle import gate  # noqa: E402
 
 DRIVE = ("import sys\n"
          "from agentik_runner import land, train\n"
@@ -37,6 +38,7 @@ class TrainSettle(unittest.TestCase):
         self.message2 = os.path.join(s.top, "merge-two")
         with open(self.message2, "w") as fh:
             fh.write("Merge two: the second change\n")
+        gate(s, s.tree, self.two)
 
     def run_train(self, one, two, mode="real"):
         s = self.s
@@ -51,15 +53,15 @@ class TrainSettle(unittest.TestCase):
         s = self.s
         self.assertEqual(s.main_head(), m0)
         self.assertTrue(os.path.isdir(s.tree) and os.path.isdir(self.two))
-        self.assertEqual(s.git(s.repo, "branch", "--list", "one", "two").split(),
-                         ["one", "two"])
+        self.assertEqual(s.git(s.repo, "rev-parse", "refs/heads/one", "refs/heads/two").split(),
+                         [s.git(s.tree, "rev-parse", "HEAD"), s.git(self.two, "rev-parse", "HEAD")])
         self.assertEqual(s.git(s.repo, "status", "--porcelain", "--untracked-files=no"), "")
         self.assertEqual(os.listdir(os.path.join(s.repo, ".claude", "worktrees")), [])
 
     def test_second_car_gated_change_red_main_at_m0(self):
         s = self.s
         one = s.work({"f.txt": "two\n"})
-        two = s.commit(self.two, "the second", {"CLAUDE.md": "# a new rule\n"})
+        two = s.commit(self.two, "the second", {"CLAUDE.md": "# a changed rule\n"})
         m0 = s.main_head()
         p = self.run_train(one, two)
         self.assertEqual(p.stdout.splitlines()[-1:],

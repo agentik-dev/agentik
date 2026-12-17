@@ -30,9 +30,22 @@ DRIVE = ("import sys\n"
          "sys.exit(land.main(sys.argv[2:]))\n")
 EMPTY = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 CHECK_RAN = "land-step: check: make check in "
+GATES = {".claude/edit-gates": "CLAUDE.md\n", "CLAUDE.md": "# rules\n"}
+
+
+def gate(s, *trees):
+    """A list on main gating CLAUDE.md, each branch's worktree reset to that main."""
+    os.makedirs(os.path.join(s.repo, ".claude"), exist_ok=True)
+    s.commit(s.repo, "a gate list", GATES)
+    for tree in trees:
+        s.git(tree, "reset", "-q", "--hard", "main")
 
 
 class SettleScratch(Scratch):
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        gate(self, self.tree)
+
     def run_land(self, sha, mode="real"):
         return subprocess.run([sys.executable, "-c", DRIVE, mode, self.repo, self.branch, sha,
                                self.message], cwd=self.top, env=self.env, capture_output=True,
@@ -57,7 +70,8 @@ class LandSettle(unittest.TestCase):
         s = self.s
         self.assertEqual(s.main_head(), before)
         self.assertTrue(os.path.isdir(s.tree))
-        self.assertEqual(s.git(s.repo, "branch", "--list", "feat"), "feat")
+        self.assertEqual(s.git(s.repo, "rev-parse", "refs/heads/feat"),
+                         s.git(s.tree, "rev-parse", "HEAD"))
         self.assertEqual(s.git(s.repo, "status", "--porcelain", "--untracked-files=no"), "")
         self.assertFalse(os.path.exists(os.path.join(self.s.common(), "MERGE_HEAD")))
 
@@ -65,7 +79,7 @@ class LandSettle(unittest.TestCase):
 
     def test_gated_change_red_before_check(self):
         s = self.s
-        sha = s.work({"CLAUDE.md": "# a new rule\n"})
+        sha = s.work({"CLAUDE.md": "# a changed rule\n"})
         before = s.main_head()
         p = s.run_land(sha)
         self.assertEqual((p.returncode, p.stdout), (1, "land repo: red settle exit 1\n"), p.stderr)

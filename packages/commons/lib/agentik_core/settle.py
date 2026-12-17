@@ -74,10 +74,13 @@ NAMED_OVERRIDES = (
     "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_ATTR_SOURCE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
 )
-# Every git call: replacement refs, optional locks, the attributes file, the fsmonitor and the
-# commit-graph file (which a repository can forge) all off.
-GIT_ARGS = ("--no-replace-objects", "--no-optional-locks",
-            "-c", "core.attributesFile=/dev/null", "-c", "core.fsmonitor=false",
+# Every git call: the fsmonitor, hooks, replacement refs, optional locks, the attributes file
+# and the commit-graph file (which a repository can forge) all off. It opens with the landing's
+# own pair (agentik_runner.land GIT_SAFE), since a landing runs settle and every git process a
+# landing starts opens with that pair.
+GIT_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+            "--no-replace-objects", "--no-optional-locks",
+            "-c", "core.attributesFile=/dev/null",
             "-c", "core.commitGraph=false", "-c", "core.quotePath=false")
 # The merge with main (hq ADR 136): renames on, bounded at 8,192 on merge-tree's own command
 # line so git's O(N^2) rename matrix cannot exhaust memory or CPU on the gate; a merge whose
