@@ -142,6 +142,17 @@ def auggie(ctx):
     fx.stub(ctx, "auggie", "print('signed in as proj')")
 
 
+@step(r"an Auggie JavaScript bundle is installed beside it")
+def auggie_bundle(ctx):
+    # The stubs folder stands as an npm prefix's `bin`: the bundle sits in the package folder
+    # under the prefix's `lib/node_modules`, and one more beside the stub itself, so a probe that
+    # reads a bundle where one exists is seen opening it.
+    package = os.path.join(ctx.tmp, "lib", "node_modules", "@augmentcode", "auggie")
+    for folder in (package, ctx.stubs):
+        for name in ("augment.mjs", "augment.js"):
+            fx.write(os.path.join(folder, name), "export const credits = 0.5;\n")
+
+
 @step(r"the Auggie usage is read under an audit hook")
 def audited(ctx):
     code = (
