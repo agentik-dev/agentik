@@ -321,10 +321,13 @@ def test_4_cheap_on_an_ungated_path(box):
     assert (time.perf_counter() - started) / 200 < 0.05
 
 
-# ---- 5: fail open -----------------------------------------------------------------------
+# ---- 5: an exception inside the gate opens; one past it denies --------------------------
 
 @pytest.mark.parametrize("tool", ["Edit", "Bash"])
-def test_5_an_exception_returns_nothing_and_one_open_line(box, monkeypatch, tool):
+def test_5_an_exception_opens_with_one_line_and_past_the_gate_denies(box, monkeypatch, tool):
+    """Inside `check`'s own try an exception still opens, with one log row. One escaping
+    `instructionguard.check` itself denies, the rule and the class named: the owner's update 19
+    Q5 overturns R4's fail-open for Bash, Edit, Write and MultiEdit."""
     def boom(*a, **k):
         raise RuntimeError("inside the gate")
     monkeypatch.setattr(instructionguard, "gated", boom)
@@ -334,7 +337,11 @@ def test_5_an_exception_returns_nothing_and_one_open_line(box, monkeypatch, tool
     rows = _log(box)
     assert len(rows) == 1 and rows[0]["decision"] == "open" and rows[0]["why"] == "RuntimeError"
     monkeypatch.setattr(instructionguard, "check", boom)      # past the gate's own try
-    assert hooks.pre_tool_use(pay, box.env) == {}
+    d, reason = _decision(hooks.pre_tool_use(pay, box.env))
+    assert d == "deny"
+    assert reason.startswith(f"agentik-session: {tool} denied: the guard instructionguard.check "
+                             "failed (RuntimeError) and fails closed.")
+    assert len(_log(box)) == 1                                # the deny writes no second row
 
 
 @pytest.mark.parametrize("target", [None, "", 7, ["a"], "x\0y"])

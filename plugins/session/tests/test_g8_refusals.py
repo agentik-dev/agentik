@@ -368,12 +368,18 @@ def test_11_an_error_refuses(box, monkeypatch):
         _passed(box, "ls -la", box.a)
     monkeypatch.undo()
 
+    # lineguard.check itself raising: R14 still refuses `git status` with its own record, and
+    # `ls -la`, which R14 would pass, is now denied, the rule and the class named (the owner's
+    # update 19 Q5: a PreToolUse guard that raises on Bash fails closed).
     def raise_(*a, **k):
         raise ValueError("y")
     monkeypatch.setattr(lineguard, "check", raise_)
     assert "ValueError" in _refused(box, "git status", box.a)
     assert (_refused_dir(box) / TUID).read_text() == "error\n"
-    _passed(box, "ls -la", box.a)
+    d, reason = _decision(_run(box, "ls -la", box.a))
+    assert d == "deny"
+    assert reason.startswith("agentik-session: Bash denied: the guard lineguard.check failed "
+                             "(ValueError) and fails closed.")
 
 
 # ---- 12: the edit gates are as they were ------------------------------------------------------
