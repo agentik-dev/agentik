@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import dataclasses
 import fnmatch
+import hashlib
 import math
 import os
 import re
@@ -91,16 +92,27 @@ def _clean_git_env(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
 # runs itself names no program a repository's configuration could set. `--no-optional-locks`
 # keeps a read from rewriting the index; the two `-c` pairs reach a nested repository too, since
 # git passes them to its children; a subcommand that takes them gets `--no-ext-diff` and
-# `--ignore-submodules=all`, so git never starts in a gitlink's work tree.
+# `--ignore-submodules=all`, so git never starts in a gitlink's work tree. R12: no hook runs
+# (`core.hooksPath` names no folder; `git diff` refreshing the index fires `post-index-change`),
+# and no filter driver: the global attributes file is off, and the status and diff probes read
+# the tree's attributes from the empty tree (`GIT_ATTR_SOURCE`, as `settle.run_git` does), so a
+# `.gitattributes` the session writes routes nothing to a configured `clean` or `process`.
 _GIT_PROBE_GLOBAL = (
     "--no-optional-locks",
     "-c", "core.fsmonitor=false",
     "-c", "core.pager=cat",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.attributesFile=/dev/null",
     "-c", "core.quotePath=false",
 )
 _GIT_PROBE_SUB_OPTIONS = {
     "status": ("--ignore-submodules=all",),
     "diff": ("--no-ext-diff", "--ignore-submodules=all"),
+}
+# The empty tree's name in each object format git has: the hash of `tree 0\0`.
+_EMPTY_TREE = {
+    "sha1": hashlib.sha1(b"tree 0\0").hexdigest(),
+    "sha256": hashlib.sha256(b"tree 0\0").hexdigest(),
 }
 
 
@@ -108,17 +120,38 @@ def _git_probe_argv(top: str, sub: str, *args: str) -> List[str]:
     return ["git", *_GIT_PROBE_GLOBAL, "-C", top, sub, *_GIT_PROBE_SUB_OPTIONS.get(sub, ()), *args]
 
 
-def _run_git_probe(top: str, sub: str, *args: str, timeout: float, text: bool = False):
+def _run_git_probe(
+    top: str, sub: str, *args: str, timeout: float, text: bool = False,
+    attr_source: Optional[str] = None,
+):
     """The one runner of the fence's own git commands: `git <the lock's options> -C top sub ...`,
-    under _clean_git_env(), with no stdin. Raises what subprocess.run raises."""
+    under _clean_git_env(), with no stdin; `attr_source` sets `GIT_ATTR_SOURCE` for the call.
+    Raises what subprocess.run raises."""
+    env = _clean_git_env()
+    if attr_source is not None:
+        env["GIT_ATTR_SOURCE"] = attr_source
     return subprocess.run(
         _git_probe_argv(top, sub, *args),
         capture_output=True,
         stdin=subprocess.DEVNULL,
-        env=_clean_git_env(),
+        env=env,
         timeout=timeout,
         text=text,
     )
+
+
+def _empty_tree(top: str) -> Tuple[Optional[str], Optional[str]]:
+    """`(the empty tree's name in top's object format, error)`: read with `git rev-parse
+    --show-object-format`; a failed read or an unknown format is the error."""
+    try:
+        proc = _run_git_probe(top, "rev-parse", "--show-object-format", timeout=15.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"git rev-parse failed: {exc}"
+    fmt = proc.stdout.decode("utf-8", errors="replace").strip()
+    if proc.returncode != 0 or fmt not in _EMPTY_TREE:
+        err = proc.stderr.decode("utf-8", errors="replace").strip() or f"object format {fmt!r}"
+        return None, f"git rev-parse failed: {err}"
+    return _EMPTY_TREE[fmt], None
 
 
 def _volume_folds_case(path: str) -> bool:
@@ -1255,7 +1288,9 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
 def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
     """Return `(paths, git_error)` for live uncached modified, staged, or untracked paths. A
     gitlink's own work tree is not entered (`--ignore-submodules=all`, R8); a gitlink staged is
-    named by the snapshot's index read."""
+    named by the snapshot's index read. Both reads take their attributes from the empty tree
+    (R12), so no filter driver runs; a file a filter or a `text`/`eol` attribute normalizes is
+    compared as its bytes stand. Where the object format cannot be read the screen fails closed."""
     paths: List[str] = []
     seen = set()
 
@@ -1264,11 +1299,15 @@ def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
             seen.add(p)
             paths.append(p)
 
+    empty, err = _empty_tree(repo_root)
+    if err is not None:
+        return [], err
+
     # Working tree & untracked via git status --porcelain=v1 -z
     try:
         proc = _run_git_probe(
             repo_root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
-            timeout=15.0,
+            timeout=15.0, attr_source=empty,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return [], f"git status failed: {exc}"
@@ -1282,7 +1321,8 @@ def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
     # Diff against HEAD (if HEAD exists; unborn HEAD returns non-zero while status above succeeded)
     try:
         diff_proc = _run_git_probe(
-            repo_root, "diff", "--name-only", "--no-renames", "-z", "HEAD", timeout=15.0
+            repo_root, "diff", "--name-only", "--no-renames", "-z", "HEAD", timeout=15.0,
+            attr_source=empty,
         )
     except (OSError, subprocess.SubprocessError):
         diff_proc = None
