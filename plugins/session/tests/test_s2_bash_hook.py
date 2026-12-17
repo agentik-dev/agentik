@@ -145,6 +145,17 @@ class SweepHookTest(unittest.TestCase):
                 with self.subTest(line=line):
                     self.assertNotEqual(decision(box.run(line, **more))[0], "deny")
 
+    def test_other_checkout_by_c_is_refused_too(self):
+        """Accepted over-refusal (ruling at build 2): the sweep check reads the text, so a
+        sweep from a covered working folder into another checkout by `git -C` is refused,
+        where lineguard reads the target and passes an uncovered one."""
+        with Box() as box:
+            for line in ("git -C ../open add -A", 'git -C "$T" commit -am wip'):
+                with self.subTest(line=line):
+                    got, reason = decision(box.run(line))
+                    self.assertEqual(got, "deny")
+                    self.assertIn("sweep", reason)
+
     def test_named_add_passes(self):
         with Box() as box:
             for line in ("git add a.txt b.txt", "git commit -m wip a.txt", "git log | cat"):
@@ -175,6 +186,26 @@ class PushHookTest(unittest.TestCase):
             for line in HELPER_PUSHES:
                 with self.subTest(line=line):
                     self.assertNotEqual(decision(box.run(line, **HELPER))[0], "deny")
+
+    def test_helper_push_as_data_is_refused_too(self):
+        """Accepted over-refusal (R6, ruling at build 2): a helper's line that only names a
+        push, as data or as a help request, is refused."""
+        with Box() as box:
+            for line in ("echo push", "git log --grep=push", 'git commit -m "then git push"',
+                         "gh pr merge --help", "echo gh pr merge 1"):
+                with self.subTest(line=line):
+                    got, reason = decision(box.run(line, **HELPER))
+                    self.assertEqual(got, "deny")
+                    self.assertIn("a helper never pushes", reason)
+
+    def test_helper_gh_api_comment_post_is_refused_too(self):
+        """Accepted over-refusal (R6, ruling at build 2): any `gh api` method but GET is a
+        write the push check refuses, a comment's POST too, which moves no branch."""
+        with Box() as box:
+            got, reason = decision(box.run(
+                "gh api -X POST repos/o/r/issues/3/comments -f body=x", **HELPER))
+            self.assertEqual(got, "deny")
+            self.assertIn("a helper never pushes", reason)
 
     def test_helper_read_only_gh_passes(self):
         with Box() as box:

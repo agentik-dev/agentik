@@ -12,12 +12,20 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin" / "lib"))
 
 from claude_session import hooks, resolver  # noqa: E402
+
+
+def _lineguard_alone(test):
+    """Row s2-live-wiring-bash-hook (ruling at build 2): a case of lineguard's own scope, where
+    the hook's parser-free checks (`hooks._bash_checks`) refuse by design, is judged with them
+    passing."""
+    return mock.patch.object(hooks, "_bash_checks", lambda payload, env: None)(test)
 
 SID, TUID = "s1", "toolu_1"
 HELPER = {"agent_id": "agent-1"}
@@ -77,6 +85,7 @@ def test_n611_help_as_a_flags_value_is_a_merge(box, line):
     _refused(box, line)
 
 
+@_lineguard_alone
 @pytest.mark.parametrize("line", N611_PASSES)
 def test_n611_a_help_word_that_is_no_value_passes(box, line):
     assert _run(box, line)[0] is None, line
@@ -157,6 +166,7 @@ def test_n615_eval_of_a_gh_api_merge_write_is_refused(box, line):
     _refused(box, line)
 
 
+@_lineguard_alone
 @pytest.mark.parametrize("line", N615_PASSES)
 def test_n615_eval_of_a_gh_api_read_or_other_write_passes(box, line):
     assert _run(box, line)[0] is None, line
@@ -212,6 +222,7 @@ def test_n615_eval_with_a_filled_method_is_refused(box, line):
     _refused(box, line)
 
 
+@_lineguard_alone
 def test_n615_eval_with_a_filled_method_elsewhere_passes(box):
     assert _run(box, "eval 'gh api -X $m repos/o/r/issues/3'")[0] is None
 
