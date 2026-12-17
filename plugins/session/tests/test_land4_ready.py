@@ -635,56 +635,98 @@ def test_land4_f1_r4_only_md_files_the_branch_added_are_rewritten(c):
         assert "n8 named in %s, left as it is" % path in err, err
 
 
-def hook(c, name, body):
-    path = c.repo / ".git" / "hooks" / name
-    path.parent.mkdir(exist_ok=True)
-    path.write_text("#!/bin/sh\n" + body)
-    path.chmod(0o755)
-    bindir = c.repo.parent / "hook-git"
-    gpath = bindir / "git"
-    if not gpath.exists():
-        real = shutil.which("git", path=c.env["PATH"])
-        bindir.mkdir(exist_ok=True)
-        gpath.write_text(
-            '#!/bin/sh\n'
-            'if [ "$1" = "-c" ] && [ "$2" = "core.fsmonitor=false" ] && '
-            '[ "$3" = "-c" ] && [ "$4" = "core.hooksPath=/dev/null" ]; then\n'
-            '  shift 4; set -- -c core.fsmonitor=false "$@"\n'
-            'fi\n'
-            'exec "%s" "$@"\n' % real)
-        gpath.chmod(0o755)
-        c.env["PATH"] = str(bindir) + os.pathsep + c.env["PATH"]
+# The fix row s2-sessionstart-drift-spools-2, R6: the `git` on PATH passes every argument
+# through unchanged and records each call's arguments (\037 between, \036 after), so the
+# landing runs the argv the product sends. It makes the cut itself where a hook made it at the
+# pin: before the commit whose staged names hold README.md, or just after the commit whose
+# subject is the merge's. Its parent is the job, the process the hook's `ps -o ppid=` named:
+# the cut the gate's wall would send. A hook left in `.git/hooks` must not run.
+CUT_GIT = r"""#!/bin/sh
+printf '%%s\037' "$@" >> "%(calls)s"; printf '\036' >> "%(calls)s"
+skip=0; sub=
+for a in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  case "$a" in -c|-C) skip=1 ;; -*) ;; *) sub=$a; break ;; esac
+done
+cut() { rm -f "$CUT_FLAG"; kill -TERM "$PPID"; sleep 3; }
+if [ "$sub" = commit ] && [ "${CUT_WHEN:-}" = before ] && [ -f "${CUT_FLAG:-/nonexistent}" ] \
+    && "%(real)s" diff --cached --name-only | grep -q README.md; then
+  cut
+fi
+"%(real)s" "$@"; code=$?
+if [ "$sub" = commit ] && [ "${CUT_WHEN:-}" = after ] && [ -f "${CUT_FLAG:-/nonexistent}" ] \
+    && [ "$("%(real)s" log -1 --format=%%s)" = "p1-crate: merge main" ]; then
+  cut
+fi
+exit $code
+"""
 
 
-# The hook's parent is git, whose parent is the job: the cut the gate's wall would send.
-CUT_AT = ('[ -f "$CUT_FLAG" ] || exit 0\n%s\nrm -f "$CUT_FLAG"\n'
-          'kill -TERM $(ps -o ppid= -p $PPID)\nsleep 3\nexit 0\n')
+def cut_git(c, when):
+    """The pass-through `git` and the marker hooks; the cut's env for `c.land`."""
+    marker = c.tmp / "hook-ran"
+    for name in ("pre-commit", "post-commit"):
+        path = c.repo / ".git" / "hooks" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text('#!/bin/sh\necho %s >> "%s"\n' % (name, marker))
+        path.chmod(0o755)
+    bindir = c.tmp / "cut-git"
+    bindir.mkdir()
+    real = shutil.which("git", path=c.env["PATH"])
+    calls = c.tmp / "git-calls"
+    (bindir / "git").write_text(CUT_GIT % {"calls": calls, "real": real})
+    (bindir / "git").chmod(0o755)
+    c.env["PATH"] = str(bindir) + os.pathsep + c.env["PATH"]
+    flag = c.tmp / "flag"
+    flag.write_text("1")
+    return marker, calls, {"CUT_FLAG": str(flag), "CUT_WHEN": when}
 
 
-def test_land4_f4_a_cut_in_the_stamps_commit_leaves_a_clean_worktree(c, tmp_path):
+def commit_calls(calls):
+    """Each recorded `commit` call: (its options before the subcommand, the rest)."""
+    out = []
+    for rec in calls.read_text().split("\036"):
+        argv = rec.split("\037")[:-1]
+        i = 0
+        while i < len(argv) and argv[i].startswith("-"):
+            i += 2 if argv[i] in ("-c", "-C") else 1
+        if i < len(argv) and argv[i] == "commit":
+            out.append((argv[:i], argv[i:]))
+    return out
+
+
+def assert_hooks_never_ran(marker, calls):
+    commits = commit_calls(calls)
+    assert commits, calls.read_text()
+    for opts, rest in commits:
+        pairs = list(zip(opts, opts[1:]))
+        assert ("-c", "core.hooksPath=/dev/null") in pairs, (opts, rest)
+    assert not marker.exists(), marker.read_text()
+
+
+def test_land4_f4_a_cut_in_the_stamps_commit_leaves_a_clean_worktree(c):
     sha = c.work({"f": "x\n"})
     c.on_main({"g": "y\n"})
-    flag = tmp_path / "flag"
-    flag.write_text("1")
-    hook(c, "pre-commit", CUT_AT % "git diff --cached --name-only | grep -q README.md || exit 0")
-    rc, out, err = c.land(sha, env={"CUT_FLAG": str(flag)})
+    marker, calls, cut = cut_git(c, "before")
+    rc, out, err = c.land(sha, env=cut)
     merge = c.head()
     assert (rc, out) == (124, "land crate: red cut exit 124, as %s\n" % merge), err
     assert c.clean() == ""
+    assert_hooks_never_ran(marker, calls)
     rc, out, err = c.land(sha)
     assert (rc, out) == (0, ok(sha, c.git(c.repo, "rev-parse", "main^2"), "1.0.0-alpha.2")), err
+    assert_hooks_never_ran(marker, calls)
 
 
-def test_land4_f5_a_cut_just_after_the_merge_commit_names_the_head(c, tmp_path):
+def test_land4_f5_a_cut_just_after_the_merge_commit_names_the_head(c):
     sha = c.work({"f": "x\n"})
     c.on_main({"g": "y\n"})
-    flag = tmp_path / "flag"
-    flag.write_text("1")
-    hook(c, "post-commit", CUT_AT % 'git log -1 --format=%s | grep -q "merge main" || exit 0')
-    rc, out, err = c.land(sha, env={"CUT_FLAG": str(flag)})
+    marker, calls, cut = cut_git(c, "after")
+    rc, out, err = c.land(sha, env=cut)
     head = c.head()
     assert head != sha and c.git(c.repo, "log", "-1", "--format=%s", head) == "p1-crate: merge main"
     assert (rc, out) == (124, "land crate: red cut exit 124, as %s\n" % head), err
+    assert_hooks_never_ran(marker, calls)
 
 
 def test_land4_f6_a_stamp_that_commits_is_red_stamp_and_reset(c):

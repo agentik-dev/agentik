@@ -979,6 +979,26 @@ def split_env(env) -> tuple[dict, list[str]]:
             sorted(str(k) for k in out))
 
 
+def entry_env(env) -> tuple[dict, list[str]]:
+    """ss1-...-3 R1: an entry's `env` and its withheld names, for `enqueue` and `_requeue`.
+    The push barrier is read once, `land.barrier_pairs(env)`, from the environment given,
+    before `split_env` withholds a name by its value's shape. Where `land.barrier_pairs` of
+    `split_env`'s output reads the same barrier, the `env` is that output; where not (a count
+    `GIT_NUMBER` does not read, beside a pair it withholds or a count of a secret's shape),
+    its counted group is replaced by the barrier's: `GIT_CONFIG_COUNT` and every counted pair
+    go, `GIT_CONFIG_PARAMETERS` stays, and the barrier's renumbered pairs come in. So the job's
+    `land.bare_env` reads the barrier its caller's `check_env` reads. The names are
+    `split_env`'s."""
+    from . import land
+    carried = land.barrier_pairs(env)
+    kept, names = split_env(env)
+    if land.barrier_pairs(kept) != carried:
+        kept = {k: v for k, v in kept.items()
+                if k == "GIT_CONFIG_PARAMETERS" or not land.git_config_env(k)}
+        kept.update(carried)
+    return kept, names
+
+
 def _write_entry(root, now, build, unless=None) -> dict:
     """Write the entry `build(id)` makes under flock(gate/queue.lock), the counter taken there,
     and return it; where `unless()`, read under the same lock, gives an entry, that one,
@@ -1014,7 +1034,8 @@ def enqueue(root, repo, command, env, locks, wall, label, caller, now,
     opt-in to one rerun of a load flake, kept as `may_rerun`: no other caller asks for it.
     hw6 B1: the class, `cpu` and `mem_mb` (and `jvm`), after `tree` and `top`, from
     `job_class`. gs1-gate-env, G2: `env` is the caller's less what `withheld` names, and
-    `withheld`, last and only where not empty, the names taken out. hw10 R1: `reclaim`, kept as `true` after them, marks the reclaim job; F1:
+    `withheld`, last and only where not empty, the names taken out; ss1-...-3 R1: both from
+    `entry_env`, so the entry carries the push barrier its caller's check reads. hw10 R1: `reclaim`, kept as `true` after them, marks the reclaim job; F1:
     `unless`, read under the queue's lock, is `_write_entry`'s."""
     real = os.path.realpath(str(repo))
     if not os.path.isdir(real):
@@ -1032,7 +1053,7 @@ def enqueue(root, repo, command, env, locks, wall, label, caller, now,
     key = repo_key(real)                # outside the queue's lock: git may take its time
     top = top_level(real)               # build 2, S3: kept only where it is not `real`
     cls = job_class(root, real, command, classes, cpu, mem_mb, jvm, light)
-    kept, names = split_env(env)
+    kept, names = entry_env(env)
 
     def build(gid):
         entry = {"id": gid, "repo": real, "command": list(command), "env": kept,
@@ -1062,7 +1083,8 @@ def _withheld_names(e: dict) -> list[str]:
 def _requeue(root, e: dict, now) -> dict:
     """hw5 F3: the rerun of flake `e`, the same command for the same chain or session, marked
     `rerun_of` its id and `flaked` at `now`. gs1-gate-env, G2: its `env` is withheld from as
-    `enqueue`'s is, since an older plugin's entry may hold a value."""
+    `enqueue`'s is, since an older plugin's entry may hold a value; ss1-...-3 R1: by
+    `entry_env`, so the rerun carries the barrier the entry's `env` holds."""
     def build(gid):
         entry = {k: e.get(k) for k in ENTRY_KEYS}
         entry.update({"id": gid, "queued": now})
@@ -1071,7 +1093,7 @@ def _requeue(root, e: dict, now) -> dict:
         entry.update({"rerun_of": e["id"], "flaked": now})
         names = set(_withheld_names(e))
         if isinstance(entry["env"], dict):
-            entry["env"], more = split_env(entry["env"])
+            entry["env"], more = entry_env(entry["env"])
             names.update(more)
         if names:
             entry["withheld"] = sorted(names)

@@ -455,7 +455,8 @@ class TestR2ContentFenceAndDraft155(_TempRepoMixin):
         self.assertFalse(is_readonly_validator("xmllint --output CLAUDE.md a.xml"))
         self.assertFalse(is_readonly_validator("uniq a.txt CLAUDE.md"))
         self.assertFalse(is_readonly_validator("rg --pre /bin/rm hello content"))
-        self.assertTrue(is_readonly_validator("env LC_ALL=C grep -rn hello content"))
+        # Row s3-content-external-postures-2 R4: `env` is refused in every form.
+        self.assertFalse(is_readonly_validator("env LC_ALL=C grep -rn hello content"))
         self.assertTrue(is_readonly_validator("command -v rg"))
         self.assertTrue(is_readonly_validator("/usr/bin/grep hello CLAUDE.md"))
 

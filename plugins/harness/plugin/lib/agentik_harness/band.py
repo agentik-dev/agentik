@@ -371,7 +371,7 @@ def modify_meter(conversation_id, fn, env=None, create=True):
                     loaded = json.load(fh)
                 if isinstance(loaded, dict):
                     prev = loaded
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):  # deep nesting raises on 3.9
                 prev = {}
         elif not create:
             return None
@@ -385,6 +385,14 @@ def modify_meter(conversation_id, fn, env=None, create=True):
                 json.dump(doc, fh, indent=2)
             os.replace(tmp, mpath)
         except OSError:
+            return None
+        except RecursionError:
+            # A doc nested too deep for the indented encoder (a newer parser loads deeper than
+            # 3.9's does) is a failed write; the meter on disk is left as it was.
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
             return None
     return doc
 
@@ -1383,7 +1391,9 @@ def update_meter(conversation_id, transcript_path=None, workspace=None, model_na
         meter_path = os.path.join(session_dir(cid, env), "meter.json")
         doc = modify_meter(cid, merge, env=env)
         if doc is None:
-            doc = merge({})
+            # A failed write (a newer parser loads a field too deep for the indented encoder)
+            # leaves the file as it was; the caller still judges by the meter as loaded.
+            doc = merge(read_meter(cid, env) or {})
     else:
         meter_path = None
         doc = merge({})
@@ -1400,9 +1410,11 @@ def read_meter(conversation_id=None, env=None):
         return None
     try:
         with open(meter_path, encoding="utf-8") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
+            doc = json.load(fh)
+    except (OSError, ValueError, RecursionError):  # a file nested too deep to decode is no meter
         return None
+    # A top value that is not a mapping is no meter, as `modify_meter` already reads it.
+    return doc if isinstance(doc, dict) else None
 
 
 def _count_open_questions(cwd):
