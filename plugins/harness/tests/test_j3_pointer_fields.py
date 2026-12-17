@@ -620,3 +620,43 @@ class RosterTest(PointerBase):
                 with mock.patch.object(hooks, "modify_meter", fake):
                     hooks._record_swarm_call(call, args, os.environ)
                 self.assertEqual(got[0]["swarm_worker_names"], ["w1"])
+
+
+class FailedWriteFallbackTest(PointerBase):
+    """R6: with the session folder read-only, `update_meter`'s fallback judges the pointer as
+    loaded, merged, under the caller's `env`. Green at the base by design; each test kills one of
+    review 3's mutants of that line."""
+
+    def lock(self, sdir):
+        if os.geteuid() == 0:
+            self.skipTest("the effective user is root: a 0500 folder is still writable")
+        os.chmod(sdir, 0o500)
+        self.addCleanup(os.chmod, sdir, 0o700)
+
+    def test_m4_the_loaded_handed_over_at_ends_the_wakeup(self):
+        self.good["created_at"] = iso(self.now - 120)
+        self.write_pointer("handed_over_at", '"abc"')
+        self.lock(session_dir(CID))
+        self.assert_ends(self.wakeup(), "handed_over_at unreadable, the write failed")
+        os.chmod(session_dir(CID), 0o700)
+        self.write_pointer(drop=("handed_over_at",))
+        self.lock(session_dir(CID))
+        self.assert_runs(self.wakeup(), "handed_over_at missing, the write failed")
+
+    def test_m2_the_fallback_merges_the_loaded_pointer(self):
+        start = math.floor(time.time() * 1000) / 1000.0
+        self.write_pointer()
+        self.lock(session_dir(CID))
+        doc, _path = update_meter(CID, transcript_path=self.tpath)
+        self.assertEqual(doc["estimated_tokens"], band._estimate_transcript_tokens(self.tpath))
+        self.assertNotEqual(doc["estimated_tokens"], 320000)
+        self.assertGreaterEqual(doc["updated_at_epoch"], start)
+        self.assertEqual((doc["successor_cid"], doc["handed_over_at"]), (SUCC, self.handed))
+
+    def test_m1_the_fallback_reads_under_the_callers_env(self):
+        other = os.path.join(self.tmp, "other-state")
+        env = dict(os.environ, XDG_STATE_HOME=other)
+        patch_meter(CID, dict(self.good, successor_cid="conv-other-3"), env=env)
+        self.lock(session_dir(CID, env))
+        doc, _path = update_meter(CID, transcript_path=self.tpath, env=env)
+        self.assertEqual(doc["successor_cid"], "conv-other-3")
