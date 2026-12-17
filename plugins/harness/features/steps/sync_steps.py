@@ -39,6 +39,13 @@ def run_sync(ctx, driver):
     ctx.p = sync(ctx, driver)
 
 
+@step(r"sync runs for the claude driver under an audit hook")
+def run_sync_audited(ctx):
+    argv = fx.audited_harness_argv("sync", "--driver", "claude", "--json", ctx.top)
+    ctx.p = fx.run(ctx, argv, env=fx.audit_env(ctx, "open", "os.rename", "os.remove"))
+    assert "Traceback" not in ctx.p.stderr, ctx.p.stderr[-1500:]
+
+
 @step(r"sync exits 0")
 def sync_exits_0(ctx):
     p = ctx.p
@@ -150,3 +157,27 @@ def exits_after_release(ctx):
     out, err = ctx.proc.communicate(timeout=60)
     assert ctx.proc.returncode == 0, (ctx.proc.returncode, out[-400:], err[-400:])
     assert json.loads(out)["actions"], out
+
+
+@step(r"the new file was written under a temporary name and renamed onto that file")
+def renamed_from_temporary(ctx):
+    # The child's audit log, in order: the file the link names is never opened for writing nor
+    # removed; a temporary file in its folder is opened for writing and then renamed onto it, and
+    # that name no longer exists.
+    folder = os.path.dirname(ctx.real)
+    events = [e for e in fx.audit_events(ctx)
+              if isinstance(e[1], str) and folder in (os.path.dirname(e[1]), e[1])
+              or len(e) > 2 and isinstance(e[2], str) and os.path.dirname(e[2]) == folder]
+    writing = os.O_WRONLY | os.O_RDWR
+    wrote = [e[1] for e in events if e[0] == "open" and isinstance(e[1], str)
+             and isinstance(e[3], int) and e[3] & writing]
+    assert ctx.real not in wrote, ("the file was opened for writing in place", events)
+    assert not [e for e in events if e[0] == "os.remove" and e[1] == ctx.real], events
+    renames = [e for e in events if e[0] == "os.rename" and e[2] == ctx.real]
+    assert len(renames) == 1, ("no single rename onto the file", events)
+    tmp = renames[0][1]
+    assert os.path.dirname(tmp) == os.path.dirname(ctx.real) and tmp != ctx.real, renames
+    assert tmp in wrote, ("the renamed file was not opened for writing", events)
+    assert events.index(renames[0]) > max(i for i, e in enumerate(events)
+                                          if e[0] == "open" and e[1] == tmp), events
+    assert not os.path.lexists(tmp), tmp
