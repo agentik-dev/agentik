@@ -85,7 +85,8 @@ def glob_re(pattern):
 def covers(entry, path, repo, home):
     """Whether a read deny, a Read(...) rule or a denyRead entry, covers the absolute `path`, by
     every reading of its form: `//x` absolute, `~/x` the home's, `/x` absolute or the repository's,
-    a bare `x` the repository's at any depth (F6 of review 1: a pattern, never a substring)."""
+    `./x` the repository's (the working folder's, F4 of review 2), a bare `x` the repository's at
+    any depth (F6 of review 1: a pattern, never a substring)."""
     if not isinstance(entry, str):
         return path in json.dumps(entry)
     if entry.strip() == "Read":
@@ -100,6 +101,8 @@ def covers(entry, path, repo, home):
         targets = [home + e[1:]]
     elif e.startswith("/"):
         targets = [e, repo + e]
+    elif e.startswith("./"):
+        targets = [repo + "/" + e[2:].lstrip("/")]
     else:
         targets = [repo + "/" + e, repo + "/**/" + e]
     return any(glob_re(t).match(path) for t in targets)
@@ -111,7 +114,8 @@ def readable(ctx):
     repo, home = os.path.realpath(ctx.repo), os.path.realpath(ctx.env["HOME"])
     for rel in ctx.features:
         path = real(ctx, rel)
-        hits = [h for h in found if path in json.dumps(h[1]) or covers(h[1], path, repo, home)]
+        hits = [h for h in found                     # build 1's substring of the path or of rel kept
+                if path in json.dumps(h[1]) or rel in json.dumps(h[1]) or covers(h[1], path, repo, home)]
         assert not hits, (rel, hits)
 
 
