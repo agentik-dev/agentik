@@ -180,8 +180,8 @@ class CannotAskInsideSession(Base):
                     said = self.refused(*front)
                     self.assertIn(why, said)
                     self.assertNotIn("--yes", said)
-                    self.assertIn("agentik decisions reply %d` in a terminal of your own"
-                                  % self.n, said)
+                    self.assertIn("fix run `agentik decisions reply %d` in a terminal of "
+                                  "your own" % self.n, said)
         self.assertEqual(self.tty_log, [])
 
     def test_yes_line_kept_outside_session(self):
@@ -189,7 +189,7 @@ class CannotAskInsideSession(Base):
             with self.subTest(front=front):
                 said = self.refused(*front)
                 self.assertIn("run it again with --yes", said)
-                self.assertIn("agentik decisions reply %d --yes" % self.n, said)
+                self.assertIn("fix agentik decisions reply %d --yes" % self.n, said)
 
 
 if __name__ == "__main__":
