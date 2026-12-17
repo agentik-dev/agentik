@@ -11,7 +11,9 @@ taken, since `_lock` is the records folder's lock (hq 2026-12-15-5).
 R3: without `--preview` the batch is written only on a code typed at the terminal device
 (`TerminalChallenge`): refused at once where an agent's variable is set or an ancestor process
 is an agent, as the session plugin's `gatesconfirm` defines them (its eg5 R1 check 1, copied
-here, since no plugin imports another's module; its checks 2 and 3 are not ported); else a
+here, since no plugin imports another's module), and, once the terminal is open, where a live
+agent process is attached to it (check 2, spec 15.11, `decisions.terminal`, qa4 step 1); check
+3 is the helper `agentik decisions challenge`'s alone, so a multiplexer stays (spec 15.12); else a
 code of six characters drawn fresh from `secrets` goes to `/dev/tty` alone, never stdout or
 stderr, and one typed line confirms. This guards against drift in a session an agent drives,
 not against a hostile process of the same user. R4: the write path calls one authorizer, once,
@@ -337,6 +339,9 @@ def challenge(verb, rule, prompt, tail="nothing written"):
                       "terminal of your own; %s" % (rule, why, tail))
     try:
         term = HOST["tty"]()
+    except Attached as exc:
+        raise Refusal("%s, and this terminal is not one of your own (%s): run the line in a "
+                      "terminal of your own; %s" % (rule, exc, tail))
     except OSError as exc:
         raise Refusal("%s, and there is no terminal to ask at (/dev/tty: %s): run the line "
                       "in a terminal of your own; %s" % (rule, exc.strerror or exc, tail))
@@ -448,9 +453,25 @@ def ancestor_names():
     return names or None
 
 
+class Attached(Exception):
+    """eg5 R1 check 2 (spec 15.11): the terminal is refused before any code is made."""
+
+
 def open_tty():
-    """The controlling terminal, read and written unbuffered; OSError where there is none."""
-    return open("/dev/tty", "r+b", buffering=0)
+    """The controlling terminal, read and written unbuffered; OSError where there is none.
+    qa4 step 1: eg5 R1 check 2 (spec 15.11) judges it before it is returned, and `Attached`
+    is raised, the terminal closed, where an agent may be attached to it."""
+    from . import terminal
+    term = open("/dev/tty", "r+b", buffering=0)
+    try:
+        why = terminal.attached(term)
+    except BaseException:
+        term.close()
+        raise
+    if why is not None:
+        term.close()
+        raise Attached(why)
+    return term
 
 
 def agent_variable(env):
