@@ -24,6 +24,9 @@ if str(ROOT / "lib") not in sys.path:
 
 from agentik_core import repo_cli, search_cli, state_db  # noqa: E402
 
+# The repository a finding parked with no import names (schema 2's `park_finding`).
+PARKED_BY = state_db.Identity("/made-up/records", "folder")
+
 NOW = 1765620000.0  # 2025-12-13T10:00:00Z
 
 
@@ -156,18 +159,22 @@ class TestR1ScopeByCommonDir(Base):
         # A row whose records_repo is a path: in scope by that path's common git directory alone.
         conn = self.new_store()
         try:
-            state_db.park_finding(conn, records_repo=str(b), ext_id="p1", level="S3",
+            state_db.park_finding(conn, records_repo=str(b),
+                                  identity=PARKED_BY, ext_id="p1", level="S3",
                                   finding="pathword in b", now=NOW)
-            state_db.park_finding(conn, records_repo=str(b / "history"), ext_id="p2", level="S3",
+            state_db.park_finding(conn, records_repo=str(b / "history"),
+                                  identity=PARKED_BY, ext_id="p2", level="S3",
                                   finding="pathword under b", now=NOW)
             # An artifact with no work item: in scope only inside the caller's checkout.
             art = b / "review.md"
             art.write_text("artifactword report\n", encoding="utf-8")
             state_db.add_review_artifact(conn, str(art), None, NOW)
             # --records-repo is an exact match.
-            state_db.park_finding(conn, records_repo="other", ext_id="o1", level="S3",
+            state_db.park_finding(conn, records_repo="other",
+                                  identity=PARKED_BY, ext_id="o1", level="S3",
                                   finding="recordsword other", now=NOW)
-            state_db.park_finding(conn, records_repo="proj", ext_id="o2", level="S3",
+            state_db.park_finding(conn, records_repo="proj",
+                                  identity=PARKED_BY, ext_id="o2", level="S3",
                                   finding="recordsword proj", now=NOW)
             search_cli.index_store(conn)
         finally:
@@ -254,7 +261,8 @@ class TestR3SearchReadsOnly(Base):
         conn = state_db.open(str(store))
         try:
             search_cli.index_store(conn)
-            state_db.park_finding(conn, records_repo=str(repo), ext_id="n1", level="S3",
+            state_db.park_finding(conn, records_repo=str(repo),
+                                  identity=PARKED_BY, ext_id="n1", level="S3",
                                   finding="alpha parked finding", now=NOW)
         finally:
             conn.close()
