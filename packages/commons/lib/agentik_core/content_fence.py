@@ -1382,12 +1382,14 @@ class ProtectedSnapshot:
     the top; a nested `.git` entry is one of them. Keys of `git_files` are such paths where the
     git directory is below the top, else absolute paths; they hold the top's git directory and
     every nested `.git` directory's files alike. `gitlinks` holds the paths below the top that
-    the index holds with mode 160000, or None where reading them failed."""
+    the index holds with mode 160000, or None where reading them failed. `unlisted` holds the
+    folders, keyed as `git_files` is, that a walk could not list (brief 4, points B1)."""
 
     top: str
     tree: Mapping[str, _StatRecord]
     git_files: Mapping[str, _StatRecord]
     gitlinks: Optional[FrozenSet[str]]
+    unlisted: FrozenSet[str] = frozenset()
 
 
 def _stat_record(path: str) -> Optional[_StatRecord]:
@@ -1455,8 +1457,19 @@ def _git_file_key(top: str, path: str) -> str:
     return path
 
 
-def _snapshot_git_dir(top: str, base: str, out: Dict[str, _StatRecord]) -> None:
-    for dirpath, dirnames, filenames in os.walk(base):
+def _unlisted_into(top: str, unlisted: Optional[set]):
+    """An `os.walk` onerror that keeps, by `_git_file_key`, the folder it could not list."""
+    def _onerror(exc: OSError) -> None:
+        if unlisted is not None:
+            name = getattr(exc, "filename", None)
+            unlisted.add(_git_file_key(top, os.fspath(name)) if name else "?")
+    return _onerror
+
+
+def _snapshot_git_dir(
+    top: str, base: str, out: Dict[str, _StatRecord], unlisted: Optional[set] = None,
+) -> None:
+    for dirpath, dirnames, filenames in os.walk(base, onerror=_unlisted_into(top, unlisted)):
         rel_dir = os.path.relpath(dirpath, base)
         parts = [] if rel_dir == os.curdir else rel_dir.split(os.sep)
         at_git_top = not parts or (len(parts) == 2 and parts[0] == "worktrees")
@@ -1502,7 +1515,9 @@ def snapshot_protected(repo_root: str, fence: Optional[ContentFence] = None) -> 
     directory, `.git` file or link: the entry itself is recorded (a directory by type, mode and
     inode alone, since git rewrites its files on a read), a directory's files by the rules of the
     top's git directory, keyed by their path below the top; a link or file is never followed.
-    The index's gitlinks (mode 160000) are recorded by path, read with `git ls-files --stage`."""
+    The index's gitlinks (mode 160000) are recorded by path, read with `git ls-files --stage`.
+    A folder either walk cannot list is recorded in `unlisted`, never skipped (brief 4, points
+    B1): a git directory below it would be unseen, so the screen fails closed on it."""
     active_fence = ContentFence.from_repo(repo_root) if fence is None else fence
     top = active_fence.repo_root
 
@@ -1511,7 +1526,8 @@ def snapshot_protected(repo_root: str, fence: Optional[ContentFence] = None) -> 
 
     tree: Dict[str, _StatRecord] = {}
     git_files: Dict[str, _StatRecord] = {}
-    for dirpath, dirnames, filenames in os.walk(top):
+    unlisted: set = set()
+    for dirpath, dirnames, filenames in os.walk(top, onerror=_unlisted_into(top, unlisted)):
         names = list(dirnames) + list(filenames)
         nested = dirpath != top
         dirnames[:] = [d for d in dirnames if not _is_git_name(d)]
@@ -1530,12 +1546,13 @@ def snapshot_protected(repo_root: str, fence: Optional[ContentFence] = None) -> 
                 continue
             if nested and _is_git_name(name) and rec[0] == "dir":
                 tree[rel] = (rec[0], rec[1], rec[5])
-                _snapshot_git_dir(top, path, git_files)
+                _snapshot_git_dir(top, path, git_files, unlisted)
             else:
                 tree[rel] = rec
     for base in _git_dirs(top):
-        _snapshot_git_dir(top, base, git_files)
-    return ProtectedSnapshot(top=top, tree=tree, git_files=git_files, gitlinks=_index_gitlinks(top))
+        _snapshot_git_dir(top, base, git_files, unlisted)
+    return ProtectedSnapshot(top=top, tree=tree, git_files=git_files, gitlinks=_index_gitlinks(top),
+                             unlisted=frozenset(unlisted))
 
 
 def _snapshot_changes(
@@ -1578,6 +1595,17 @@ def _snapshot_changes(
                 resolved_path=key if os.path.isabs(key) else os.path.join(after.top, *key.split("/")),
                 matched_pattern=None,
                 reason=f"git directory file {key!r} {how} by the command (plane1_edit_gates)",
+            )
+        )
+    for key in sorted(before.unlisted | after.unlisted):
+        out.append(
+            FenceDecision(
+                allowed=False,
+                plane="git_error",
+                rel_path=key,
+                resolved_path=key if os.path.isabs(key) else os.path.join(after.top, *key.split("/")),
+                matched_pattern=None,
+                reason=f"folder {key!r} could not be listed, so a git directory below it is unseen",
             )
         )
     if before.gitlinks is None or after.gitlinks is None:
