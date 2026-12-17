@@ -256,3 +256,367 @@ class PointerMatrixTest(PointerBase):
 
     def test_e_swarm_worker_at_respawn(self):
         self.run_matrix("e")
+
+
+class NumberFieldTest(PointerBase):
+    """R2: a number is read as a number only where it is one; any other value reads as absent."""
+
+    def banner(self, resp):
+        return self.markdown(resp).split("\n\n")[0]
+
+    def test_banner_reads_a_malformed_number_as_absent(self):
+        doc = self.pointer("a")
+        for k in ("estimated_tokens", "ceiling_tokens", "ratio"):
+            doc.pop(k, None)
+        want = self.banner(self.call(self.text(doc), "SessionStart", self.payload()))
+        self.assertIn("ctx `0k/350k` (0%", want)
+        for key in ("estimated_tokens", "ceiling_tokens", "ratio"):
+            for vlabel, literal in (("a string", '"x"'), ("true", "true"), ("NaN", "NaN"),
+                                    ("1e999", "1e999")):
+                with self.subTest(key=key, value=vlabel):
+                    resp = self.call(self.text(doc, key, literal), "SessionStart", self.payload())
+                    self.assertEqual(self.banner(resp), want)
+
+    def test_format_band_markdown_reads_a_malformed_number_as_absent(self):
+        snap = {"band": {"band": "steady"}, "context": {"mark": "OK"}}
+        want = format_band_markdown(snap)
+        self.assertIn("ctx `0k/350k` (0%)", want)
+        for key in ("estimated_tokens", "ceiling_tokens", "ratio"):
+            for vlabel, value in (("a string", "x"), ("true", True), ("null", None)) + IN_MEMORY:
+                with self.subTest(key=key, value=vlabel):
+                    got = format_band_markdown(dict(snap, context={"mark": "OK", key: value}))
+                    self.assertEqual(got, want)
+        # A finite ratio too large to scale reads as no percentage, never a raise.
+        got = format_band_markdown(dict(snap, context={"mark": "OK", "ratio": 1e308}))
+        self.assertIn("ctx `0k/350k` (0%)", got)
+
+    def test_ctx_thresholds_read_a_malformed_number_as_absent(self):
+        want = hooks._ctx_thresholds({}, {})
+        for key in ("estimated_tokens", "ceiling_tokens"):
+            for vlabel, value in (("a string", "x"), ("true", True), ("NaN", float("nan")),
+                                  ("an integer of 400 digits", 10 ** 400)) + IN_MEMORY:
+                with self.subTest(key=key, value=vlabel):
+                    self.assertEqual(hooks._ctx_thresholds({key: value}, {}), want)
+
+    def test_stop_predicates_read_a_malformed_number_as_absent(self):
+        base = {"estimated_tokens": 320000, "ceiling_tokens": 350000, "mark": "RESPAWN",
+                "running_subagents": 0, "handover_state": "none"}
+        payload = self.stop_payload()
+        for key in ("running_subagents", "swarm_waves", "estimated_tokens"):
+            absent = {k: v for k, v in base.items() if k != key}
+            want = evaluate_stop_handover(payload, absent, {})
+            for vlabel, value in (("a string", "x"),) + IN_MEMORY:
+                with self.subTest(key=key, value=vlabel):
+                    got = evaluate_stop_handover(payload, dict(absent, **{key: value}), {})
+                    self.assertEqual(got, want)
+
+    def test_swarm_add_reads_a_malformed_wave_count_as_none(self):
+        doc = self.pointer("c")
+        args = {"action": "add", "name": "w1"}
+        call = {"conversationId": CID, "cwd": self.repo, "toolCall": {"name": "swarm", "args": args}}
+        self.put(self.text(doc, "swarm_waves", '"x"'))
+        self.assertEqual(handle_hook_event("PostToolUse", call, host="agy"), {})
+        meter = read_meter(CID)
+        self.assertEqual((meter["swarm_waves"], meter["swarm_worker_names"]), (1, ["w1"]))
+        for vlabel, value in IN_MEMORY:
+            with self.subTest(value=vlabel):
+                got = []
+
+                def fake(cid, fn, env=None, create=True):
+                    got.append(fn(dict(doc, swarm_waves=value)))
+                    return got[-1]
+
+                with mock.patch.object(hooks, "modify_meter", fake):
+                    hooks._record_swarm_call(call, args, os.environ)
+                self.assertEqual((got[0]["swarm_waves"], got[0]["swarm_worker_names"]), (1, ["w1"]))
+
+    def test_an_owner_turn_reads_a_malformed_turn_count_as_none(self):
+        doc = self.pointer("c")
+        resp = self.call(self.text(doc, "user_turns", '"x"'), "PreInvocation",
+                         self.payload(self.owner_tpath, 0))
+        self.assertIsInstance(resp, dict)
+        self.assertEqual(read_meter(CID)["user_turns"], 1)
+        for vlabel, value in IN_MEMORY:
+            with self.subTest(value=vlabel):
+                self.put(self.text(doc))
+                with self.inject("user_turns", value):
+                    handle_hook_event("PreInvocation", self.payload(self.owner_tpath, 0), host="agy")
+                self.assertEqual(read_meter(CID)["user_turns"], 1)
+
+    def test_the_charter_target_reads_a_malformed_start_as_none(self):
+        want = hooks.resolve_handover_target(self.repo, {})
+        for vlabel, value in (("a string", "x"), ("true", True), ("Infinity", float("inf"))) + IN_MEMORY:
+            with self.subTest(value=vlabel):
+                self.assertEqual(hooks.resolve_handover_target(self.repo, {"started_at_epoch": value}),
+                                 want)
+
+
+class TextFieldTest(PointerBase):
+    """R3: text is read as text only where it is a `str`."""
+
+    KEY_POINTER = (("handover_state", "a"), ("last_notified_swarm", "d"), ("parent_cid", "a"),
+                   ("model", "a"), ("session_mode", "c"), ("fallback_command", "b"), ("mark", "c"))
+
+    def session_events(self):
+        return (("SessionStart", "SessionStart", self.payload(self.tpath)),
+                ("PreInvocation 0", "PreInvocation", self.payload(self.tpath, 0)),
+                ("PreInvocation 3", "PreInvocation", self.payload(self.tpath, 3)))
+
+    def test_a_deep_file_reads_as_the_key_absent(self):
+        for vlabel, literal in (("a deep list", _DEEP), ("a deep mapping", _DEEP_MAP)):
+            seen = judged(literal)
+            for key, which in self.KEY_POINTER:
+                doc = self.pointer(which)
+                for elabel, event, payload in self.session_events():
+                    with self.subTest(key=key, value=vlabel, event=elabel, judged=seen):
+                        want = self.call(self.text(doc, key), event, payload)
+                        got = self.call(self.text(doc, key, literal), event, payload)
+                        if parser_loads(literal):
+                            self.assertEqual(json.dumps(got), json.dumps(want))
+                        else:
+                            self.assertIsInstance(got, dict)
+
+    def test_a_deep_successor_file_holds_the_pointer(self):
+        for vlabel, literal in (("a deep list", _DEEP), ("a deep mapping", _DEEP_MAP)):
+            seen = judged(literal)
+            text = self.text(self.pointer("a"), "successor_cid", literal)
+            for elabel, event, payload in self.session_events():
+                with self.subTest(value=vlabel, event=elabel, judged=seen):
+                    resp = self.call(text, event, payload)
+                    if parser_loads(literal) and elabel == "PreInvocation 0":
+                        self.assertEqual(resp.get("terminationBehavior"), "terminate")
+                        self.assertIn(UNREADABLE, self.message(resp))
+                    else:
+                        self.assertIsInstance(resp, dict)
+
+    def test_an_in_memory_deep_field_reads_as_the_key_absent(self):
+        for key, which in self.KEY_POINTER:
+            if key in ("parent_cid", "model"):
+                continue
+            text = self.text(self.pointer(which))
+            for vlabel, value in IN_MEMORY:
+                for elabel, event, payload in self.session_events():
+                    with self.subTest(key=key, value=vlabel, event=elabel):
+                        self.put(text)
+                        with self.inject(key, _ABSENT):
+                            want = handle_hook_event(event, payload, host="agy")
+                        self.put(text)
+                        with self.inject(key, value):
+                            got = handle_hook_event(event, payload, host="agy")
+                        self.assertEqual(json.dumps(got), json.dumps(want))
+
+    def test_an_in_memory_deep_successor_holds_the_pointer(self):
+        text = self.text(self.pointer("a"))
+        for vlabel, value in IN_MEMORY:
+            with self.subTest(value=vlabel):
+                self.put(text)
+                with self.inject("successor_cid", value):
+                    resp = self.wakeup()
+                self.assertEqual(resp.get("terminationBehavior"), "terminate")
+                self.assertIn(UNREADABLE, self.message(resp))
+
+    def test_the_pure_readers_take_a_deep_text_as_absent(self):
+        for vlabel, value in IN_MEMORY:
+            with self.subTest(value=vlabel):
+                self.assertEqual(hooks._handover_callout({"handover_state": value}, self.repo), "")
+                self.assertEqual(hooks._handover_callout(
+                    {"handover_state": "written_unspawned", "fallback_command": value}, self.repo), "")
+                self.assertEqual(hooks._session_mode({}, {"session_mode": value}), "interactive")
+                swarm = {"estimated_tokens": 320000, "ceiling_tokens": 350000, "swarm_waves": 1}
+                want = hooks._swarm_notices(CID, swarm, {}, "PreInvocation")
+                got = hooks._swarm_notices(CID, dict(swarm, last_notified_swarm=value,
+                                                     handover_state=value), {}, "PreInvocation")
+                self.assertEqual(got, want)
+                old = iso(self.now - 3600)
+                ptr = {"successor_cid": SUCC, "created_at": old}
+                self.assertEqual(handover_unattached_minutes(dict(ptr, handover_state=value)),
+                                 handover_unattached_minutes(ptr))
+                self.assertIsNone(handover_unattached_minutes(dict(ptr, successor_cid=value)))
+                snap = {"band": {"band": "steady"}, "context": {"estimated_tokens": 0}}
+                self.assertEqual(format_band_markdown(dict(snap, context={"mark": value})),
+                                 format_band_markdown(snap))
+
+    def test_a_deep_parent_or_model_in_the_snapshot_reads_as_absent(self):
+        self.put(self.text(self.pointer("a")))
+        for key in ("parent_cid", "model"):
+            for vlabel, value in IN_MEMORY:
+                with self.subTest(key=key, value=vlabel):
+                    loaded = dict(self.pointer("a"), **{key: value})
+
+                    def fake(conversation_id=None, env=None):
+                        return dict(loaded) if conversation_id == CID else None
+
+                    with mock.patch.object(band, "read_meter", fake), \
+                            mock.patch.object(hooks, "read_meter", fake):
+                        snap = band.collect_band_snapshot(cwd=self.repo, conversation_id=CID)
+                        self.assertEqual(snap["band"]["bucket"], "gemini")
+                        hooks._resolve_hook_workspace({"conversationId": CID, "cwd": self.repo})
+
+    def test_a_successor_that_is_not_text_holds_the_pointer_and_names_no_id(self):
+        # `## Settled`, Open 1: it ends a stale wakeup with a message and a callout that name no id.
+        doc = self.pointer("a")
+        for vlabel, literal in (("7", "7"), ("[1]", "[1]"), ('{"a": 1}', '{"a": 1}'),
+                                ("true", "true"), ("a list nested 200 deep", "[" * 200 + "]" * 200)):
+            with self.subTest(value=vlabel):
+                resp = self.call(self.text(doc, "successor_cid", literal), "PreInvocation",
+                                 self.payload(self.tpath, 0))
+                self.assertEqual(resp.get("terminationBehavior"), "terminate")
+                self.assertIn(UNREADABLE, self.message(resp))
+                self.assertIn(UNREADABLE, self.markdown(resp))
+                self.assertNotIn("`%s`" % literal, json.dumps(resp))
+                resp = self.call(self.text(doc, "successor_cid", literal), "PreInvocation",
+                                 self.payload(self.tpath, 3))
+                self.assertIn("already handed over to %s" % UNREADABLE, self.message(resp))
+
+
+class NullSuccessorTest(PointerBase):
+    """R10: a null successor with an inactive state is no handover; the held cases end the wakeup."""
+
+    INACTIVE = (("absent", None), ("null", "null"), ("none", '"none"'), ("empty", '""'),
+                ("requested", '"requested"'), ("written_unspawned", '"written_unspawned"'))
+
+    def test_a_null_successor_with_an_inactive_state_runs(self):
+        doc = self.pointer("a")
+        doc.pop("handover_state")
+        for slabel, literal in self.INACTIVE:
+            with self.subTest(state=slabel):
+                text = self.text(dict(doc, successor_cid=None), "handover_state", literal)
+                resp = self.call(text, "PreInvocation", self.payload(self.tpath, 0))
+                self.assertNotIn("terminationBehavior", resp)
+                self.assertNotIn("handed over", self.message(resp))
+
+    def test_the_held_cases_end_the_wakeup(self):
+        doc = self.pointer("a")
+        cases = [("completed, successor null", dict(doc, successor_cid=None)),
+                 ("completed, successor absent", {k: v for k, v in doc.items() if k != "successor_cid"})]
+        for slabel, state in (("completed", "completed"), ("none", "none")):
+            for vlabel, value in (("7", 7), ("0", 0), ("true", True), ("false", False), ("[]", []),
+                                  ("[1]", [1]), ("{}", {}), ('{"a": 1}', {"a": 1}), ("empty", ""),
+                                  ("blank", "   ")):
+                cases.append(("%s, successor %s" % (slabel, vlabel),
+                              dict(doc, handover_state=state, successor_cid=value)))
+        for label, ptr in cases:
+            with self.subTest(label):
+                resp = self.call(json.dumps(ptr), "PreInvocation", self.payload(self.tpath, 0))
+                self.assertEqual(resp.get("terminationBehavior"), "terminate")
+                self.assertIn(UNREADABLE, self.message(resp))
+
+
+class PathGuardTest(PointerBase):
+    """R11: a `successor_cid` holding `/`, `\\`, `..` or NUL is never joined to the meters folder."""
+
+    def test_a_path_like_successor_is_unreadable_and_never_read(self):
+        sessions = os.path.dirname(session_dir(CID))
+        doc = self.pointer("a")
+        for label, succ in (("a slash", "victim/x"), ("a backslash", "victim\\x"),
+                            ("dot dot", "..victim"), ("a NUL", "victim\x00x"),
+                            ("all four", "../victim\\\x00x")):
+            with self.subTest(label):
+                planted = os.path.join(sessions, succ.replace("\x00", ""), "meter.json")
+                self.write(planted, json.dumps({"agy_pid": 4242}))
+                # Were the planted file read, its process would read as gone and the wakeup run.
+                with mock.patch.object(hooks.os, "kill", side_effect=ProcessLookupError):
+                    resp = self.call(json.dumps(dict(doc, successor_cid=succ)), "PreInvocation",
+                                     self.payload(self.tpath, 0))
+                self.assertEqual(resp.get("terminationBehavior"), "terminate")
+                self.assertIn(UNREADABLE, self.message(resp))
+                self.assertNotIn("victim", json.dumps(resp))
+
+
+class StopGateTest(PointerBase):
+    """R4: Stop's gates fail closed on any truthy value, with no `str()` on it."""
+
+    def meter(self, **over):
+        doc = {"estimated_tokens": 320000, "ceiling_tokens": 350000, "mark": "RESPAWN",
+               "running_subagents": 0}
+        doc.update(over)
+        return doc
+
+    def test_a_truthy_value_of_any_type_latches(self):
+        payload = self.stop_payload()
+        for label, over, why in (
+                ("handover_state [1]", {"handover_state": [1]}, "latched"),
+                ("successor_cid 7", {"successor_cid": 7}, "latched"),
+                ("parent_cid 7", {"parent_cid": 7}, "child-worker"),
+                ("a deep handover_state", {"handover_state": DEEP_LIST}, "latched"),
+                ("a deep mapping handover_state", {"handover_state": DEEP_MAP}, "latched"),
+                ("a deep successor_cid", {"successor_cid": DEEP_LIST}, "latched"),
+                ("a deep parent_cid", {"parent_cid": DEEP_LIST}, "child-worker"),
+                ("a deep mapping parent_cid", {"parent_cid": DEEP_MAP}, "child-worker")):
+            with self.subTest(label):
+                self.assertEqual(evaluate_stop_handover(payload, self.meter(**over), {}), (False, why))
+
+    def test_falsy_or_none_does_not_latch(self):
+        payload = self.stop_payload()
+        for label, value in (("none", "none"), ("empty", ""), ("null", None), ("false", False)):
+            with self.subTest(label):
+                self.assertEqual(evaluate_stop_handover(payload, self.meter(handover_state=value), {}),
+                                 (True, "respawn"))
+                if value != "none":  # a `successor_cid` of `"none"` is a truthy id: it latches
+                    self.assertEqual(
+                        evaluate_stop_handover(payload, self.meter(successor_cid=value), {}),
+                        (True, "respawn"))
+
+    def test_the_latch_compare_and_set_holds_a_deep_state(self):
+        doc = self.pointer("c")
+        self.put(self.text(doc))
+        for vlabel, value in IN_MEMORY:
+            with self.subTest(value=vlabel):
+                seen = []
+
+                def fake(cid, fn, env=None, create=True):
+                    seen.append(fn(dict(doc, handover_state=value)))
+                    return seen[-1]
+
+                with mock.patch.object(hooks, "modify_meter", fake):
+                    resp = handle_hook_event("Stop", self.stop_payload(), host="agy")
+                self.assertEqual(seen, [None])
+                self.assertNotEqual(resp.get("decision"), "continue")
+                self.assertFalse(os.path.exists(self.latch_path))
+
+
+class RosterTest(PointerBase):
+    """R5: a roster is a list of names; anything else is an empty roster."""
+
+    SHAPES = (("7", "7", 7), ("true", "true", True), ('{"a": 1}', '{"a": 1}', {"a": 1}),
+              ('["a", 7]', '["a", 7]', ["a", 7]))
+
+    def test_session_events_return_on_a_malformed_roster(self):
+        doc = self.pointer("d")
+        cases = [(label, literal) for label, literal, _v in self.SHAPES] + [("a deep list", _DEEP)]
+        for label, literal in cases:
+            for elabel, event, payload in (("SessionStart", "SessionStart", self.payload(self.tpath)),
+                                           ("PreInvocation 3", "PreInvocation",
+                                            self.payload(self.tpath, 3))):
+                with self.subTest(value=label, event=elabel, judged=judged(literal)):
+                    self.assertIsInstance(self.call(self.text(doc, "swarm_worker_names", literal),
+                                                    event, payload), dict)
+        text = self.text(doc)
+        for label, value in [(label, v) for label, _l, v in self.SHAPES] + list(IN_MEMORY):
+            with self.subTest(value=label, memory=True):
+                self.put(text)
+                with self.inject("swarm_worker_names", value):
+                    self.assertIsInstance(handle_hook_event(
+                        "PreInvocation", self.payload(self.tpath, 3), host="agy"), dict)
+
+    def test_a_swarm_add_keeps_only_the_names(self):
+        doc = self.pointer("d")
+        args = {"action": "add", "name": "w1"}
+        call = {"conversationId": CID, "cwd": self.repo, "toolCall": {"name": "swarm", "args": args}}
+        for label, literal, value in self.SHAPES:
+            want = ["a", "w1"] if label == '["a", 7]' else ["w1"]
+            with self.subTest(value=label):
+                self.put(self.text(doc, "swarm_worker_names", literal))
+                self.assertEqual(handle_hook_event("PostToolUse", call, host="agy"), {})
+                self.assertEqual(read_meter(CID)["swarm_worker_names"], want)
+        for label, value in IN_MEMORY:
+            with self.subTest(value=label, memory=True):
+                got = []
+
+                def fake(cid, fn, env=None, create=True):
+                    got.append(fn(dict(doc, swarm_worker_names=value)))
+                    return got[-1]
+
+                with mock.patch.object(hooks, "modify_meter", fake):
+                    hooks._record_swarm_call(call, args, os.environ)
+                self.assertEqual(got[0]["swarm_worker_names"], ["w1"])
