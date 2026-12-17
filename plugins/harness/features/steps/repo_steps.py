@@ -69,6 +69,15 @@ def written(ctx, name):
     fx.write(os.path.join(checkouts(ctx)[name], "notes.txt"), "proj\n")
 
 
+@step(r"a tracked file is (modified|modified and staged) in (\w+)")
+def modified(ctx, how, name):
+    top = checkouts(ctx)[name]
+    with open(os.path.join(top, "README.md"), "a", encoding="utf-8") as fh:
+        fh.write("an edit\n")
+    if how == "modified and staged":
+        fx.git(ctx, top, "add", "README.md")
+
+
 @step(r"a lease on (\w+) is held by the session (\S+)")
 def lease(ctx, name, sid):
     code = ("import sys, time, agentik_harness\nfrom agentik_core import state_db\n"
