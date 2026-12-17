@@ -1,10 +1,13 @@
 """Steps of features/contract.feature: statements 8.1 to 8.3 of spec record 8.
 
-scripts/gherkin-run loads this file with the working folder on sys.path; `make acceptance` runs it
-with PYTHONPATH=., as the tests import the package. Each verb runs in a child interpreter, the one
+scripts/gherkin-run loads this file; `make acceptance` runs it from the component's folder with
+PYTHONPATH=., as the tests import the package. Each verb runs in a child interpreter, the one
 running these steps, from the folder that holds the `observer` package as this interpreter finds
-it, so a scratch copy first on PYTHONPATH is the one proven. The fixture home is a temporary folder
-holding HOME, XDG_STATE_HOME, XDG_CONFIG_HOME, CLAUDE_CONFIG_DIR and TMPDIR; the child's
+it. The runner puts the working folder first on sys.path unless it is there already, so the
+package proven is the working folder's: to prove a mutant, copy the whole component folder, edit
+the copy, and run the runner from inside the copy with the copy on PYTHONPATH. A copy named on
+PYTHONPATH alone, run from another folder, is not the one proven. The fixture home is a temporary
+folder holding HOME, XDG_STATE_HOME, XDG_CONFIG_HOME, CLAUDE_CONFIG_DIR and TMPDIR; the child's
 environment is built whole, so no variable of the caller's reaches it.
 """
 
