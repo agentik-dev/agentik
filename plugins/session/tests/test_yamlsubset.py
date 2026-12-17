@@ -308,3 +308,73 @@ class TestDumpRoundTripProperty(_RoundTrip):
                     ("flat mappings", {"a": [{"k": v, "n": 1}, {"k": "plain"}]}))
         self.assertRoundTrips(strings, shapes)
         self.assertRoundTrips((0, -1, 2 ** 63, 10 ** 20, True, False, None) + R3_FLOATS, shapes)
+
+
+class TestOneNumberDetector(_RoundTrip):
+    """The owner's R10 to R12: `dump` and the fallback reader decide a number by one function,
+    `yamlsubset._number`, pinned to `repo_config`'s reader; a number form is converted only
+    where its value is finite, and a token with `_` is never a number."""
+    __test__ = True
+
+    def test_r10_the_writer_and_the_fallback_reader_share_the_detector(self):
+        def stub(tok):
+            return 42 if tok == "zzz" else None
+        with mock.patch.object(ys, "_number", stub):
+            self.assertEqual(dump({"a": "zzz", "b": "zzy"}), 'a: "zzz"\nb: zzy\n')
+            with _reader("fallback"):
+                self.assertEqual(load("a: zzz\nb: [zzz]\nc:\n  - {k: zzz}\n"),
+                                 {"a": 42, "b": [42], "c": [{"k": 42}]})
+
+    def test_r10_the_detector_agrees_with_the_delegated_reader(self):
+        rng = random.Random(10)
+        tokens = list(R1_STRINGS) + ["".join(rng.choice(".0123456789eE+-_x")
+                                             for _ in range(rng.randint(1, 9)))
+                                     for _ in range(3000)]
+        bad = []
+        for tok in tokens:
+            try:
+                got = load("a: %s\n" % tok)["a"]
+            except YAMLSubsetError as e:
+                if "not finite" in e.reason and ys._number(tok) is not ys._NOT_FINITE:
+                    bad.append((tok, "refused", ys._number(tok)))
+                continue
+            n = ys._number(tok)
+            if isinstance(got, str):
+                if n is not None and n is not ys._NOT_FINITE:
+                    bad.append((tok, got, n))
+            elif tok not in SPELLINGS and not _same(got, n):
+                bad.append((tok, got, n))
+        self.assertEqual([], bad[:6], "%d tokens differ" % len(bad))
+
+    def test_r10_a_commit_id_a_dot_float_and_an_exponent_come_back_strings(self):
+        self.assertRoundTrips(("7319420e5", ".5", "1e+20"))
+
+    def test_r11_a_number_form_that_is_not_finite_is_no_number(self):
+        for tok in ("1e999", "-1e999", ".5e999", "-.5e999", "1.0e999", "inf", "-inf", "Infinity",
+                    "nan", "NaN", "INF"):
+            with self.subTest(tok=tok):
+                self.assertIs(ys._number(tok), ys._NOT_FINITE)
+        for tok in (".5e999", "1.0e999", "inf"):
+            with self.subTest(tok=tok), _reader("fallback"):
+                for text in ("a: %s\n", "a: [%s]\n", "a:\n  - {k: %s}\n"):
+                    self.assertFalse(any(isinstance(x, float) for x in _leaves(load(text % tok))))
+
+    def test_r11_dump_quotes_a_non_finite_spelling(self):
+        for s in ("1e999", ".5e999", "inf", "Infinity", "nan", "NaN"):
+            with self.subTest(s=s):
+                self.assertEqual(dump({"a": s}), 'a: "%s"\n' % s)
+        self.assertRoundTrips(("1e999", ".5e999", "inf", "Infinity", "nan", "NaN", "-inf"))
+
+    def test_r12_a_token_with_an_underscore_is_no_number(self):
+        for tok in ("1_000", "1_0e2", ".5_0", "1_0.5", "_1"):
+            with self.subTest(tok=tok):
+                self.assertIsNone(ys._number(tok))
+        self.assertRoundTrips(("1_000", "1_0e2", ".5_0", "1_0.5"))
+
+
+def _leaves(v):
+    if isinstance(v, dict):
+        return [x for y in v.values() for x in _leaves(y)]
+    if isinstance(v, list):
+        return [x for y in v for x in _leaves(y)]
+    return [v]
