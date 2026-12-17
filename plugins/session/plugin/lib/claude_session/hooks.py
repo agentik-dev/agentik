@@ -1495,14 +1495,16 @@ def _main_wait(payload: dict, env) -> dict | None:
     `_helper_wait`'s clauses: denied, or told as context; None otherwise. A fault raises on to
     `_gated` (Q5) on the four tools, and gives None on another."""
     ti = payload.get("tool_input")
+    ti = ti if isinstance(ti, dict) else {}     # no tool_input, or no dict: no command to judge
     try:
         if payload.get("agent_id") or ti.get("run_in_background") is True:
             return None
         value, cwd = _helper_wait_value(payload, env), payload.get("cwd")
-        if value == "allow" or not isinstance(ti["command"], str):
+        command = ti.get("command")
+        if value == "allow" or not isinstance(command, str):
             return None
         here = cwd if isinstance(cwd, str) and os.path.isabs(cwd) and "\0" not in cwd else None
-        cmds = shellreader.commands(ti["command"], here, env)[0]
+        cmds = shellreader.commands(command, here, env)[0]
         ws = [w for w in map(_tool_args, cmds) if w]
         slept = sum(_sleep_seconds(c.args) or 0.0 for c in cmds if c.name == "sleep")
         clause = (any(w[:2] == ["gate", "run"] and _run_waits(w[2:]) for w in ws)
@@ -2056,7 +2058,8 @@ def _bash_checks(payload: dict, env) -> str | None:
     (build 1's decide 1), and the recursive `rm` check every caller's. It may raise: the hook
     then refuses."""
     from agentik_core import git_sweep_guard
-    command = (payload.get("tool_input") or {}).get("command")
+    ti = payload.get("tool_input")
+    command = ti.get("command") if isinstance(ti, dict) else None
     if not isinstance(command, str):
         return None
     said = git_sweep_guard.check(command)
