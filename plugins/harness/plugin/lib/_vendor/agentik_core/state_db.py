@@ -454,7 +454,8 @@ def _root_text(raw: bytes):
 def _resolve_roots(roots, deadline: float, env=None) -> dict:
     """Each stored root (bytes) to its `Identity`, or `not text`, `gone` or `unreadable`: git
     once for each root that is text and a folder, while `deadline` (monotonic) has not come;
-    after it the rest are `unreadable`. Never under a lock (phase A)."""
+    after it the rest are `unreadable`. A call's timeout is `IDENTITY_TIMEOUT` or what is left
+    of the deadline, the smaller. Never under a lock (phase A)."""
     out = {}
     for raw in roots:
         text = _root_text(raw)
@@ -462,11 +463,13 @@ def _resolve_roots(roots, deadline: float, env=None) -> dict:
             out[raw] = "not text"
         elif not os.path.isdir(text):
             out[raw] = "gone"
-        elif time.monotonic() >= deadline:
-            out[raw] = "unreadable"
         else:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                out[raw] = "unreadable"
+                continue
             try:
-                out[raw] = repo_identity(text, env=env)
+                out[raw] = repo_identity(text, env=env, timeout=min(IDENTITY_TIMEOUT, left))
             except (RepoUnreadable, InvalidEncoding):
                 out[raw] = "unreadable"
     return out
@@ -609,14 +612,17 @@ def _second_verdict(runs, name: str, second: str, resolved: dict) -> tuple:
     return "repo", idents.pop()
 
 
-def repo_identity(root, env=None) -> Identity:
+def repo_identity(root, env=None, timeout=None) -> Identity:
     """The repository `root` belongs to (R3): kind `git`, the disk-spelled real path of
     `git rev-parse --git-common-dir` joined to `root`, so a linked worktree gives its main
     repository's and a bare repository its folder; kind `folder`, the root's disk-spelled real
     path, only where git exits 128 with `not a git repository` and no `.git` entry is at the
     root or above it. Any other outcome raises `RepoUnreadable`; a root or a path that is not
     UTF-8 or holds a NUL raises `InvalidEncoding`. git runs with the caller's environment
-    (`env`, else `os.environ`, not changed) less `GIT_LOCATION_VARS`, under `LC_ALL=C`."""
+    (`env`, else `os.environ`, not changed) less `GIT_LOCATION_VARS`, under `LC_ALL=C`, for at
+    most `timeout` seconds (`IDENTITY_TIMEOUT` where None)."""
+    if timeout is None:
+        timeout = IDENTITY_TIMEOUT
     root = os.fspath(root)
     if isinstance(root, bytes):
         try:
@@ -631,11 +637,11 @@ def repo_identity(root, env=None) -> Identity:
         proc = subprocess.run(
             ["git", "--no-optional-locks", "-C", root, "rev-parse", "--git-common-dir"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=run_env, timeout=IDENTITY_TIMEOUT)
+            env=run_env, timeout=timeout)
     except FileNotFoundError:
         raise RepoUnreadable("no git on PATH to read %s" % root) from None
     except subprocess.TimeoutExpired:
-        raise RepoUnreadable("git took over %d s on %s" % (IDENTITY_TIMEOUT, root)) from None
+        raise RepoUnreadable("git took over %g s on %s" % (timeout, root)) from None
     except OSError as err:
         raise RepoUnreadable("git did not run on %s: %s" % (root, err)) from None
     if proc.returncode == 0:

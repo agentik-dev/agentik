@@ -906,6 +906,25 @@ class TestR7R8Migration(Base):
         self.assertFalse(log.exists())
         self.assertEqual(self.names()["p0"][1], "unknown")
 
+    def test_r8_a_slow_git_ends_within_the_budget(self):
+        """One call's timeout is what is left of the budget, and no call starts after it."""
+        self.store(2)
+        b = self.tmp / "slowbin"
+        b.mkdir()
+        log = self.tmp / "slow.log"
+        (b / "git").write_text("#!/bin/sh\necho call >> '%s'\nexec sleep 8\n" % log)
+        (b / "git").chmod(0o755)
+        os.environ["PATH"] = str(b) + os.pathsep + BASE_PATH
+        with mock.patch.object(state_db, "MIGRATE_BUDGET", 1.0), \
+                mock.patch.object(state_db, "IDENTITY_TIMEOUT", 3):
+            t0 = time.monotonic()
+            c = self.open()
+            spent = time.monotonic() - t0
+        self.assertEqual(state_db.schema_version(c), 2)
+        self.assertLess(spent, 1.5)
+        self.assertEqual(log.read_text().splitlines(), ["call"])
+        self.assertEqual({v[1] for v in self.names().values()}, {"unknown"})
+
     def test_r7_b1_an_import_between_phase_a_and_the_lock(self):
         a = self.records(self.tmp / "a" / "proj")
         b = self.records(self.tmp / "b" / "proj")
