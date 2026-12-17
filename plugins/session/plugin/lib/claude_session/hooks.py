@@ -44,8 +44,8 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import (budget, charter, gate, harness, install, instructionguard, instructions, ledger,
-               lineguard, meter, policystore, records, resolver, rules, sessionconfig,
+from . import (bashrules, budget, charter, gate, harness, install, instructionguard, instructions,
+               ledger, lineguard, meter, policystore, records, resolver, rules, sessionconfig,
                shellreader, store, workflowguard)
 from .budget import CLEAR, EXHAUSTED, RESERVE, UNKNOWN, WINDDOWN
 
@@ -1925,9 +1925,10 @@ def _deny(reason: str, note: str | None) -> dict:
 
 
 def _bash_checks(payload: dict) -> str | None:
-    """Row s2-live-wiring-bash-hook R5: the reason to refuse a Bash line, or None. The sweep
-    check (`agentik_core.git_sweep_guard`) reads every caller's line. It may raise: the hook
-    then refuses."""
+    """Row s2-live-wiring-bash-hook R5 to R7: the reason to refuse a Bash line, or None. The
+    sweep check (`agentik_core.git_sweep_guard`) and the recursive `rm` check read every
+    caller's line, the push check a helper's alone (`bashrules`). It may raise: the hook then
+    refuses."""
     from agentik_core import git_sweep_guard
     command = (payload.get("tool_input") or {}).get("command")
     if not isinstance(command, str):
@@ -1935,7 +1936,7 @@ def _bash_checks(payload: dict) -> str | None:
     said = git_sweep_guard.check(command)
     if said:
         return f"agentik-session: refused by the sweep check: {said}."
-    return None
+    return bashrules.check(command, helper=bool(payload.get("agent_id")))
 
 
 def _told(out: dict, told: tuple | None) -> dict:
@@ -2598,7 +2599,9 @@ def pre_tool_use(payload: dict, env=None) -> dict:
     Every tool's call is stamped first (respawn-r1 §3.3); the gate acts on spawns only.
     The Bash refusals come before the call opens, in this order: a helper's charter open or
     close (n33), a RESPAWN close in the background (rc1), the stray writes (g8, lineguard),
-    a sweeping `git add` or `git commit` (s2 bash-hook), a gated file's write (g2b), the main thread's close while a job is out (rc2), and, under
+    a sweeping `git add` or `git commit`, a helper's push and a recursive `rm` of a variable
+    (s2 bash-hook), a gated file's write (g2b), the main thread's close while a job is out
+    (rc2), and, under
     the session's `helpers.wait` (nw3), a helper's second wait on one gate job or its sleep of
     a minute or more, and (hw2) its background shell, `gate run --wait`, an unbounded
     `gate wait`, sleeps adding to a minute and a sleep in a loop, and (mw1) the main thread's
