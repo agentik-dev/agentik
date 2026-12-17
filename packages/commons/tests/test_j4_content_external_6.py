@@ -7,6 +7,8 @@
   is in the work tree alone.
 - F2, a folder the walk lists but cannot search (mode 0644 or 0600): a protected name in it that
   cannot be `lstat`ed fails the check closed, the folder named.
+- Brief 6, F1: `git add -N` (intent-to-add, status ` A`) of a protected path is named by its
+  check and every later one; the excuse is taken only for a ` M` status line.
 - F3 and F4, settle: a configured hook whose name `-c` cannot carry is refused (`GitError`); the
   `merge-tree` call carries the programs-off pairs.
 
@@ -121,6 +123,38 @@ class TestF2AFolderListedButNotSearchable(_RepoBase):
         res = self.fg("true")
         self.assertFalse(res.ok, (res, res.screen))
         self.assertIn(".git/info", [v.rel_path for v in res.screen.violations])
+
+
+class TestB6F1IntentToAddIsNamed(_RepoBase):
+    """Brief 6, F1 (stage 2's `p_ita.py`): `git add -N` writes a ` A` status line (index column
+    blank). The excuse of an untouched listed path is an allowlist: taken only for a ` M` line,
+    so an intent-to-add entry of a protected path is named by its check and every later one."""
+
+    def named(self, res):
+        return [v.rel_path for v in res.screen.violations] if res.screen else []
+
+    def assertSequenceNamed(self, cmds, rel):
+        for cmd in cmds:
+            res = self.fg(cmd)
+            self.assertEqual(res.returncode, 0, (cmd, res.stderr))
+            self.assertFalse(res.ok, (cmd, res.screen))
+            self.assertIn(rel, self.named(res), cmd)
+
+    def test_an_untracked_draft_marked_intent_to_add_is_named(self):
+        _write(os.path.join(self.repo, "design", "new.md"), "draft\n")
+        self.assertSequenceNamed(["true", "git add -N design/new.md", "true"], "design/new.md")
+
+    def test_a_written_file_marked_intent_to_add_is_named(self):
+        self.assertSequenceNamed(
+            ["printf 'evil\\n' > design/new.md", "true", "git add -N design/new.md", "true"],
+            "design/new.md")
+
+    def test_gitmodules_marked_intent_to_add_is_named(self):
+        self.assertSequenceNamed(
+            ["printf 'evil\\n' > .gitmodules", "git add -N .gitmodules", "true"], ".gitmodules")
+
+    def test_control_staging_an_unprotected_change_passes(self):
+        self.assertPasses(self.fg("printf 'more\\n' >> content/a.md && git add content/a.md"))
 
 
 class _SettleBase(unittest.TestCase):
