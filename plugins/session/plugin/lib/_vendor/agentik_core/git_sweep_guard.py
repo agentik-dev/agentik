@@ -14,23 +14,23 @@ reads no file and no environment variable and starts no process.
 Its limits are the point. It is a cooperative guard against a typing mistake in a session a person
 drives, and it is not a security boundary: `agentik_core.settle`, a worker's sandbox and its
 `denyWrite` list, and the server's ruleset on `main` are the boundaries. A line over 4,096 bytes
-passes unread, a heredoc's body counted. It cuts the line into words as the shell does (a space
-or a tab between words; quotes, a backslash, a backslash before a newline, removed outside single
+passes unread, a heredoc's body counted. It cuts the line into words as the shell does (a space or
+a tab between words; quotes, a backslash, a backslash before a newline, removed outside single
 quotes, `#` at the start of a word, the operators) and into simple commands at `;`, `&&`, `||`,
 `|`, `|&`, a newline outside quotes and a lone `&`, so the right side of a pipe is read too; it
 skips a redirection and its target, and an assignment (`NAME=value`) before the command's first
 word, as the shell does, and reads only a command whose first word is `git`. A `$'...'` word runs
-to its closing quote, a backslash escaping a quote inside it. A comment runs to its newline, and
-a backslash at its end joins nothing. A heredoc's body is never read: the lines after a `<<` or
-`<<-` up to its delimiter go first, with quoting ignored, so a `<<` inside a quoted word passes
-more, never less; the delimiter is the word after the `<<`, of quoted, escaped and bare parts,
-with its quotes and backslashes removed as the shell removes them; the body starts after the
-opening line joined at each backslash before a newline, and the newline after that line ends its
-command. A quote or a `$'...'` it cannot close refuses the line unread (fail closed), since bash
-runs the commands before the syntax error. It passes every other line it cannot read that way:
-`sudo`, `command`, `eval`, `sh -c`, a script, a subshell, a group. A sweep written through shell indirection is therefore
-not refused here, and no later change extends this module to read shell
-indirection; it stays at most 80 lines of code.
+to its closing quote, a backslash escaping a quote inside it. A comment runs to its newline, and a
+backslash at its end joins nothing. A heredoc's body is never read: the lines after a `<<` or `<<-`
+outside a comment up to its delimiter go first, with quoting ignored, and where no line is its
+delimiter the rest is read, so a `<<` inside a quoted word passes more, never less; the delimiter
+is the word after the `<<`, of quoted, escaped and bare parts, with its quotes and backslashes
+removed as the shell removes them; the body starts after the opening line joined at each backslash
+before a newline, and the newline after that line ends its command. A quote or a `$'...'` it cannot
+close refuses the line unread (fail closed), since bash runs the commands before the syntax error.
+It passes every other line it cannot read that way: `sudo`, `command`, `eval`, `sh -c`, a script, a
+subshell, a group. A sweep written through shell indirection is therefore not refused here, and no
+later change extends this module to read shell indirection; it stays at most 80 lines of code.
 """
 import re
 from typing import List, Optional
@@ -104,19 +104,22 @@ def check(line: str) -> Optional[str]:
 
 
 def _without_heredoc_bodies(text: str) -> str:
-    """`text` with each heredoc's body and end line removed, quoting ignored; the newline after
-    the line that opens a heredoc ends its command. A line that ends in a backslash outside a
-    comment (its last token a lone `\\`) is joined to the next first, so a body starts after the
-    joined line; a body's own lines are never joined."""
+    """`text` with each heredoc's body and end line removed, quoting ignored, but for a `<<` inside
+    a comment, which opens no body; a body whose end line is never found is kept and read (review 1
+    B5). The newline after the line that opens a heredoc ends its command. A line that ends in a
+    backslash outside a comment (its last token a lone `\\`) is joined to the next first, so a body
+    starts after the joined line; a body's own lines are never joined."""
     lines, kept = text.split("\n")[::-1], []
     while lines:
         kept.append(last := lines.pop())
         while lines and last.endswith("\\") and [*_TOKENS.finditer(last)][-1].lastgroup == "bad":
             kept[-1] += "\n" + (last := lines.pop())
-        for dash, word in _HEREDOC.findall(kept[-1]):
+        # a `<<` inside a comment opens no body; a body whose end line is never found is read
+        opener = "".join(m.group() for m in _TOKENS.finditer(kept[-1]) if m.lastgroup != "comment")
+        for dash, word in _HEREDOC.findall(opener):
             end = _QUOTED.sub(r"\1\2\3\4\5", word)
-            while lines and (lines.pop().lstrip("\t") if dash else lines.pop()) != end:
-                pass
+            at = [i for i, ln in enumerate(lines) if (ln.lstrip("\t") if dash else ln) == end]
+            del lines[at[-1] if at else len(lines):]
     return "\n".join(kept)
 
 

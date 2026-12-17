@@ -44,8 +44,14 @@ S_PASS = ("echo $'a; git add -A'", "cat <<'E'\\\\\nE\ngit add -A\nE\\")
 # Review 1 B4: a quote or a `$'...'` the reader cannot close refuses the line, since bash runs
 # the commands before the syntax error (fail closed)
 B4 = ("git add -A\necho $'a\\' 'b'", "git add -A\necho 'open", "git add -A\necho \"open")
+# Review 1 B5: a `<<` inside a comment opens no body; a delimiter line never found leaves the
+# rest of the line read, as at the base (bash reads the body to the end and stages nothing there,
+# so that line is an accepted over-refusal, outside `ALL_LINES`)
+B5_COMMENT = ("echo hi # <<'E'\\\\\nE\ngit add -A", "echo hi # <<E\ngit add -A\nE")
+B5_UNFOUND = "cat <<'E'\\\\\nE\ngit add -A"
+
 REFUSED = RIGHT_SIDE + PIPE_AMP + JOINED + X_LINES + X_PLAIN + (S1, S2) + S1_MORE + S2_MORE
-ALL_LINES = REFUSED + HARMLESS + S_PASS + B4
+ALL_LINES = REFUSED + HARMLESS + S_PASS + B4 + B5_COMMENT
 
 
 def form(line):
@@ -113,12 +119,22 @@ class ReadingTest(unittest.TestCase):
 
 
 class FailClosedTest(unittest.TestCase):
-    """Review 1 B4, a regression against the base."""
+    """Review 1 B4 and B5, each a regression against the base."""
 
     def test_b4_open_quote_refused(self):
         for line in B4 + ("git add a.txt 'oops",):
             with self.subTest(line=line):
                 self.assertEqual(form(line), "an open quote")
+
+    def test_b5_heredoc_in_a_comment_opens_no_body(self):
+        for line in B5_COMMENT:
+            with self.subTest(line=line):
+                self.assertEqual(form(line), "git add -A")
+
+    def test_b5_delimiter_never_found_leaves_the_rest_read(self):
+        self.assertEqual(form(B5_UNFOUND), "git add -A")
+        self.assertEqual(form("cat <<E\nx\ngit commit -am wip"), "git commit -a")
+        self.assertIsNone(form("cat <<E\ngit add -A\nE\ngit add a.txt"))
 
 
 def _git(repo, *args, env):
