@@ -54,7 +54,8 @@ def denied_write(ctx, rel):
 
 
 def read_denies(doc, where=()):
-    """Every list under a key that names reading (denyRead, a Read(...) rule), with its path."""
+    """Every list under a key that names reading (denyRead, a Read(...) rule, a bare Read that
+    denies every read: F5 of review 2), with its path."""
     out = []
     if isinstance(doc, dict):
         for k, v in doc.items():
@@ -62,7 +63,7 @@ def read_denies(doc, where=()):
     elif isinstance(doc, list):
         if any("read" in k.lower() for k in where):
             out += [(where, x) for x in doc]
-        out += [(where, x) for x in doc if isinstance(x, str) and x.startswith("Read(")]
+        out += [(where, x) for x in doc if isinstance(x, str) and (x.startswith("Read(") or x.strip() == "Read")]
     return out
 
 
