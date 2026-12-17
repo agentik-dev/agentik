@@ -320,3 +320,13 @@ def both_ledgers(ctx):
     assert all(any(os.path.realpath(dst).startswith(os.path.realpath(r) + os.sep)
                    for r in (ctx.north, ctx.south)) for _src, dst, _digest in ctx.renames), \
         ("a rename outside the two repositories", ctx.renames)
+
+
+@step(r"it previews each draft's decision in its ledger's fold")
+def folds_previewed(ctx):
+    """Each ledger's fold is previewed, not the first alone: each draft's decision line, which
+    only the fold's diff prints, is in the preview."""
+    for line in ("`spoold` serves `Diag.Dump` on TCP port `7070`", "`spoold` keeps at most",
+                 "`spool submit` exits 3 when `spoold`"):
+        assert line in ctx.p.stdout, ("a draft's fold is not previewed", line,
+                                      ctx.p.stdout[-600:])
