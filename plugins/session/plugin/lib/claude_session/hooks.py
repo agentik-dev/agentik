@@ -1967,6 +1967,29 @@ def _gated(tool, rule: str, fn, *args, failed=None):
         raise _GuardFailed(_guard_failed(tool, rule, e)) from None
 
 
+def _fail_open(fn, *args) -> None:
+    """R2: a stamp, a heartbeat or a call file is no gate: its fault is swallowed here, so it
+    never reaches the dispatcher's fail-closed answer."""
+    try:
+        fn(*args)
+    except Exception:                                   # noqa: BLE001 - no gate
+        pass
+
+
+def _dispatch_failed(event: str, payload: dict, exc: BaseException) -> dict:
+    """R2: the dispatcher's answer when a handler raised: for PreToolUse on a FAIL_CLOSED_TOOLS
+    call, R1's denial naming `pre_tool_use`; for any other event or tool, {} as before."""
+    try:
+        tool = payload.get("tool_name") if isinstance(payload, dict) else None
+        if event in ("pre-tool-use", "PreToolUse") and _fails_closed(tool):
+            return _guard_failed(tool, "pre_tool_use", exc)
+    except Exception:                                   # noqa: BLE001  (the line itself failed)
+        if event in ("pre-tool-use", "PreToolUse"):
+            return _deny("agentik-session: denied: the guard pre_tool_use failed and fails "
+                         "closed. Retry once; if it repeats, report this line.", None)
+    return {}
+
+
 # A folder a line names by `git -C <dir>`, `cd <dir>`, a `GIT_DIR=<dir>` prefix, git's
 # `--git-dir <dir>`, or a gate verb's first operand (`session gate <verb> <dir>`, past its
 # options, an option's operand skipped as lineguard's `_RUN_TAKES` and `_LAND_TAKES` list
@@ -2710,10 +2733,11 @@ def pre_tool_use(payload: dict, env=None) -> dict:
 
 
 def _pre_tool_use(payload: dict, env) -> dict:
-    """pre_tool_use's body: its rules in its order, each gating rule through `_gated`."""
+    """pre_tool_use's body: its rules in its order, each gating rule through `_gated`, each
+    stamp through `_fail_open` (R2: no stamp's fault reaches the dispatcher's denial)."""
     _env = os.environ if env is None else env
-    _write_heartbeat(payload, _env, "PreToolUse")
-    _tool_stamp(payload, _env, "PreToolUse")
+    _fail_open(_write_heartbeat, payload, _env, "PreToolUse")
+    _fail_open(_tool_stamp, payload, _env, "PreToolUse")
     tool = payload.get("tool_name") or ""
     if _gated(tool, "_helper_charter", _helper_charter, payload):   # n33 R6: any posture
         return {
@@ -2772,7 +2796,7 @@ def _pre_tool_use(payload: dict, env) -> dict:
                 or _gated(tool, "_main_wait", _main_wait, payload, _env))
         if said and "permissionDecision" in said["hookSpecificOutput"]:
             return said              # refuse: a refused call opens none
-    _open_call(payload, os.environ if env is None else env)
+    _fail_open(_open_call, payload, _env)
     if said:
         return said                  # say: the call passes, and the rule is said
     if tool not in SPAWNING_TOOLS:
@@ -5354,6 +5378,9 @@ def dispatch(event: str) -> int:
     tool call it was inspecting, and a budget advisor is never worth breaking a
     session over. Stop (SILENT) exits 0 with nothing on stdout but its block, even when it fails;
     PreCompact (QUIET_PASS) prints only a block, and nothing when it passes or fails.
+    A PreToolUse handler that raises on a FAIL_CLOSED_TOOLS call prints its denial, the guard
+    `pre_tool_use` and the exception's class named (s2-hook-fail-closed R2); any other event's
+    or tool's raise prints {} as before.
     Every call first bounds hooks.jsonl: one lstat (S49), and notes its row's ids (hk1-hook-log).
     """
     try:
@@ -5375,8 +5402,8 @@ def dispatch(event: str) -> int:
         parks_seen(payload, os.environ)     # hw4 P4 (SubagentStop's own handler reads it)
     try:
         out = HANDLERS[event](payload)
-    except Exception:
-        out = {}
+    except Exception as e:       # s2-hook-fail-closed R2: a gated tool's PreToolUse denies
+        out = _dispatch_failed(event, payload, e)
     if (event in SILENT and not (event in ("subagent-stop", "SubagentStop", "stop", "Stop")
             and out.get("decision") == "block")) or (event in QUIET_PASS and not out):  # hw4b K1, bs4a L5
         return 0
