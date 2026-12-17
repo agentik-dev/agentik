@@ -602,8 +602,9 @@ class TestR11ANameReadsItsOwnRuns(LauncherBase):
         self.assertEqual((rc, code), (2, "records_repo_taken"), text)
         self.assertIn(str(self.a), text)
 
-    def test_a_run_that_recorded_no_name_gives_null_ranks(self):
-        # An import run made outside `work import-rows` records no name: its root is not told.
+    def test_a_run_made_outside_import_rows_is_named_by_its_column(self):
+        # At version 2 a run made outside `work import-rows` carries its records name in its
+        # column (R14 of the store's schema 2): its root is told.
         conn = state_db.open(str(self.db))
         try:
             state_db.import_hq(conn, str(self.a), NOW)
@@ -613,8 +614,7 @@ class TestR11ANameReadsItsOwnRuns(LauncherBase):
         self.assertEqual(rc, 0, out + err)
         repo = json.loads(out)["repos"][0]
         self.assertEqual(repo["repo"], "proj")
-        self.assertEqual([i["rank"] for i in repo["items"]], [None, None])
-        self.assertEqual(repo["steps"], [])
+        self.assertEqual([i["rank"] for i in repo["items"]], [1, 2])
 
 
 def _folds_case(folder: Path) -> bool:
@@ -918,7 +918,8 @@ class TestR16AnyCountsIsRead(LauncherBase):
                 self.assertEqual(rc, 0, out + err)
                 self.assertNotIn("Traceback", err)
                 repos = {r["repo"]: r for r in json.loads(out)["repos"]}
-                self.assertEqual([i["rank"] for i in repos["beta"]["items"]], [None])
+                # At version 2 the run's name is its column's, whatever `counts` holds (R14).
+                self.assertEqual([i["rank"] for i in repos["beta"]["items"]], [1])
                 self.assertEqual([i["rank"] for i in repos["proj"]["items"]], [1])
                 self.assertEqual(repos["proj"]["items"][0]["title"], "alpha finding")
                 # Schema 2: the name's binding decides a plain import, never `counts`:
@@ -1041,11 +1042,13 @@ class TestR19CountsOfAnyBytes(LauncherBase):
                                             env=self.tool_env)
                 self.assertEqual(rc, 0, out + err)
                 repos = {r["repo"]: r for r in json.loads(out)["repos"]}
-                self.assertEqual([i["rank"] for i in repos["beta"]["items"]], [None])
+                # At version 2 the run's name is its column's, whatever `counts` holds (R14).
+                self.assertEqual([i["rank"] for i in repos["beta"]["items"]], [1])
                 self.assertEqual([i["rank"] for i in repos["proj"]["items"]], [1])
                 conn = state_db.open(str(self.db), readonly=True)
                 try:
-                    self.assertEqual(work_cli._newest_import_roots(conn), {"proj": str(self.a)})
+                    self.assertEqual(work_cli._newest_import_roots(conn),
+                                     {"proj": str(self.a), "beta": str(self.b)})
                 finally:
                     conn.close()
                 # Schema 2: the name's binding decides a plain import, never `counts`:
