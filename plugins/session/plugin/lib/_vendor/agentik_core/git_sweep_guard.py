@@ -26,8 +26,9 @@ a backslash at its end joins nothing. A heredoc's body is never read: the lines 
 more, never less; the delimiter is the word after the `<<`, of quoted, escaped and bare parts,
 with its quotes and backslashes removed as the shell removes them; the body starts after the
 opening line joined at each backslash before a newline, and the newline after that line ends its
-command. It passes every line it cannot read that way: an open quote, `sudo`, `command`, `eval`,
-`sh -c`, a script, a subshell, a group. A sweep written through shell indirection is therefore
+command. A quote or a `$'...'` it cannot close refuses the line unread (fail closed), since bash
+runs the commands before the syntax error. It passes every other line it cannot read that way:
+`sudo`, `command`, `eval`, `sh -c`, a script, a subshell, a group. A sweep written through shell indirection is therefore
 not refused here, and no later change extends this module to read shell
 indirection; it stays at most 80 lines of code.
 """
@@ -41,7 +42,8 @@ from typing import List, Optional
 # (3.9) and 2.9 ms (3.12), `(a)` after `git add -v`, at a load average near 5 to 7.
 MAX_BYTES = 4096
 
-# The shell's tokens, tried in this order at each place; `bad` is an open quote or a lone `\`.
+# The shell's tokens, tried in this order at each place; `bad` is an open quote or a lone `\`,
+# which refuses the line.
 # The blanks are a space and a tab; a newline, `|`, `|&` and a lone `&` (not `&>` or `>&`) end a
 # command. A backslash and a newline between the two characters of `||` are removed, as the shell
 # removes them; inside `&&` or `|&` the `&` after the join is a lone `&`, which ends a command too.
@@ -88,9 +90,8 @@ def check(line: str) -> Optional[str]:
     tokens = [(m.lastgroup, m.group()) for m in _TOKENS.finditer(text + "\n;")
               if m.lastgroup not in ("space", "comment")]
     if any(kind == "bad" for kind, _ in tokens):
-        return None
-    command: List[str] = []
-    drop = False
+        return "an open quote: bash runs the commands before it, so the line is refused unread"
+    command, drop = [], False
     for kind, text in tokens:
         if kind == "sep":
             if (refused := _read_git(command)) is not None:

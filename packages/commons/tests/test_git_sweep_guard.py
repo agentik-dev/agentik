@@ -85,7 +85,8 @@ CASES = {
     "commit -am then 2>&1": ("git commit -am wip 2>&1", COMMIT_A),
     "a flag after the pipe is not git's": ("git add src/a.py | grep -A 2 x", None),
     # the passing shapes R4 names
-    "an open quote": ("git add -A 'oops", None),
+    # review 1 B4: an open quote refuses the line, fail closed (was: pass)
+    "an open quote": ("git add -A 'oops", "an open quote"),
     # bash-hook R3: an assignment before git is skipped, as bash skips it (was: pass)
     "an environment assignment": ("GIT_DIR=.git git add -A", ADD_A),
     "sudo": ("sudo git add -A", None),

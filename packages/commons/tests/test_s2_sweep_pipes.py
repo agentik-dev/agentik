@@ -41,8 +41,11 @@ S1_MORE = ("cat <<E'N'D\nx\nEND\ngit add -A", "cat <<\"E\"\\D\nx\nED\ngit add -A
 S2_MORE = ("echo $'it\\'s' && git add -A",)
 S_PASS = ("echo $'a; git add -A'", "cat <<'E'\\\\\nE\ngit add -A\nE\\")
 
+# Review 1 B4: a quote or a `$'...'` the reader cannot close refuses the line, since bash runs
+# the commands before the syntax error (fail closed)
+B4 = ("git add -A\necho $'a\\' 'b'", "git add -A\necho 'open", "git add -A\necho \"open")
 REFUSED = RIGHT_SIDE + PIPE_AMP + JOINED + X_LINES + X_PLAIN + (S1, S2) + S1_MORE + S2_MORE
-ALL_LINES = REFUSED + HARMLESS + S_PASS
+ALL_LINES = REFUSED + HARMLESS + S_PASS + B4
 
 
 def form(line):
@@ -107,6 +110,15 @@ class ReadingTest(unittest.TestCase):
         self.assertEqual(form(S2), "git add -A")
         self.assertEqual(form(S2_MORE[0]), "git add -A")
         self.assertIsNone(form(S_PASS[0]))
+
+
+class FailClosedTest(unittest.TestCase):
+    """Review 1 B4, a regression against the base."""
+
+    def test_b4_open_quote_refused(self):
+        for line in B4 + ("git add a.txt 'oops",):
+            with self.subTest(line=line):
+                self.assertEqual(form(line), "an open quote")
 
 
 def _git(repo, *args, env):
