@@ -83,6 +83,40 @@ def _clean_git_env(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     return {k: v for k, v in base.items() if k not in _GIT_ENV_STRIP}
 
 
+# The owner's design lock (row s3-content-external-postures-3, R8): every git command the fence
+# runs itself names no program a repository's configuration could set. `--no-optional-locks`
+# keeps a read from rewriting the index; the two `-c` pairs reach a nested repository too, since
+# git passes them to its children; a subcommand that takes them gets `--no-ext-diff` and
+# `--ignore-submodules=all`, so git never starts in a gitlink's work tree.
+_GIT_PROBE_GLOBAL = (
+    "--no-optional-locks",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.pager=cat",
+    "-c", "core.quotePath=false",
+)
+_GIT_PROBE_SUB_OPTIONS = {
+    "status": ("--ignore-submodules=all",),
+    "diff": ("--no-ext-diff", "--ignore-submodules=all"),
+}
+
+
+def _git_probe_argv(top: str, sub: str, *args: str) -> List[str]:
+    return ["git", *_GIT_PROBE_GLOBAL, "-C", top, sub, *_GIT_PROBE_SUB_OPTIONS.get(sub, ()), *args]
+
+
+def _run_git_probe(top: str, sub: str, *args: str, timeout: float, text: bool = False):
+    """The one runner of the fence's own git commands: `git <the lock's options> -C top sub ...`,
+    under _clean_git_env(), with no stdin. Raises what subprocess.run raises."""
+    return subprocess.run(
+        _git_probe_argv(top, sub, *args),
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        env=_clean_git_env(),
+        timeout=timeout,
+        text=text,
+    )
+
+
 def _volume_folds_case(path: str) -> bool:
     """Return True when the filesystem hosting `path` is case-insensitive."""
     try:
@@ -1103,8 +1137,9 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
 
 
 def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
-    """Return `(paths, git_error)` for live uncached modified, staged, or untracked paths."""
-    env = _clean_git_env()
+    """Return `(paths, git_error)` for live uncached modified, staged, or untracked paths. A
+    gitlink's own work tree is not entered (`--ignore-submodules=all`, R8); a gitlink staged is
+    named by the snapshot's index read."""
     paths: List[str] = []
     seen = set()
 
@@ -1115,22 +1150,8 @@ def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
 
     # Working tree & untracked via git status --porcelain=v1 -z
     try:
-        proc = subprocess.run(
-            [
-                "git",
-                "--no-optional-locks",
-                "-c",
-                "core.quotePath=false",
-                "-C",
-                repo_root,
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-                "--no-renames",
-            ],
-            capture_output=True,
-            env=env,
+        proc = _run_git_probe(
+            repo_root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
             timeout=15.0,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -1144,23 +1165,8 @@ def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
 
     # Diff against HEAD (if HEAD exists; unborn HEAD returns non-zero while status above succeeded)
     try:
-        diff_proc = subprocess.run(
-            [
-                "git",
-                "--no-optional-locks",
-                "-c",
-                "core.quotePath=false",
-                "-C",
-                repo_root,
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                "HEAD",
-            ],
-            capture_output=True,
-            env=env,
-            timeout=15.0,
+        diff_proc = _run_git_probe(
+            repo_root, "diff", "--name-only", "--no-renames", "-z", "HEAD", timeout=15.0
         )
     except (OSError, subprocess.SubprocessError):
         diff_proc = None
@@ -1225,12 +1231,7 @@ def _protected_plane(fence: ContentFence, rel: str) -> Optional[Tuple[str, str]]
 
 def _git_dirs(top: str) -> List[str]:
     try:
-        proc = subprocess.run(
-            ["git", "--no-optional-locks", "-C", top, "rev-parse", "--absolute-git-dir", "--git-common-dir"],
-            capture_output=True,
-            env=_clean_git_env(),
-            timeout=15.0,
-        )
+        proc = _run_git_probe(top, "rev-parse", "--absolute-git-dir", "--git-common-dir", timeout=15.0)
     except (OSError, subprocess.SubprocessError):
         return []
     if proc.returncode != 0:
@@ -1272,16 +1273,7 @@ def _snapshot_git_dir(top: str, base: str, out: Dict[str, _StatRecord]) -> None:
 def _index_gitlinks(top: str) -> Optional[FrozenSet[str]]:
     """The paths below `top` that the index holds with mode 160000; None where the read fails."""
     try:
-        proc = subprocess.run(
-            [
-                "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.pager=cat",
-                "-C", top, "ls-files", "--stage", "-z",
-            ],
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
-            env=_clean_git_env(),
-            timeout=15.0,
-        )
+        proc = _run_git_probe(top, "ls-files", "--stage", "-z", timeout=15.0)
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
@@ -1590,13 +1582,7 @@ def validate_instruction_files(repo_root: str) -> InstructionCheckResult:
 def _count_worktrees(repo_root: str) -> Optional[int]:
     if not os.path.lexists(os.path.join(repo_root, ".git")):
         return None
-    proc = subprocess.run(
-        ["git", "--no-optional-locks", "-C", repo_root, "worktree", "list", "--porcelain"],
-        capture_output=True,
-        text=True,
-        env=_clean_git_env(),
-        timeout=10.0,
-    )
+    proc = _run_git_probe(repo_root, "worktree", "list", "--porcelain", timeout=10.0, text=True)
     if proc.returncode != 0:
         return None
     return sum(1 for line in proc.stdout.splitlines() if line.startswith("worktree "))
