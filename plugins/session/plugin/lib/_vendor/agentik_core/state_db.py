@@ -1334,18 +1334,16 @@ def _import_nice(conn, run_id: int, repo: str, root: str, now: float) -> int:
 
 
 def import_hq(conn, root, now: float, *, records_repo: str | None = None,
-              identity: Identity | None = None, claim: bool = False, check=None) -> dict:
+              identity: Identity | None = None, claim: bool = False) -> dict:
     """Read `<root>/history/rows/*/row.md` into `work_items` and `<root>/NICE_TO_HAVE.md` into
     parked `findings`, each with its path (relative to `root`) and SHA-256; the counts. Open
     or closed comes from the `done` cell alone. A malformed record is an `import_issues` line;
     a second run over unchanged files adds nothing. `records_repo` defaults to the root's
     folder name; one given is kept under that key in the run's stored counts, written in the
-    transaction that writes the run. `check`, where given, is called with `conn` after
-    `BEGIN IMMEDIATE` and before the run is written; what it raises rolls the transaction
-    back and reaches the caller, nothing written.
+    transaction that writes the run.
 
     `identity` is the root's repository, `repo_identity(root)` read before the lock where none
-    is given (`RepoUnreadable`, `InvalidEncoding`). Under the lock, after `check`, the name is
+    is given (`RepoUnreadable`, `InvalidEncoding`). Under the lock the name is
     bound to it (`_bind_name`): a name with no record is bound, a name bound to another
     repository raises `RecordsNameTaken`, and so does a held one unless `claim` (an import
     made with `--records-repo`), which binds it. Each refusal rolls back, nothing written. An
@@ -1359,8 +1357,6 @@ def import_hq(conn, root, now: float, *, records_repo: str | None = None,
         identity = repo_identity(root)
     counts = {"work_items_added": 0, "findings_added": 0, "rows_read": 0}
     with _immediate(conn):
-        if check is not None:
-            check(conn)
         repo_id = _bind_name(conn, repo, identity, claim, now)
         run_id = _run_start(conn, root, now, records_repo=repo, repo_id=repo_id)
         rows = os.path.join(root, "history", "rows")
