@@ -129,7 +129,8 @@ class Closed(io.BytesIO):
 
 
 class DirectRun(unittest.TestCase):
-    """The direct run of `accept` and `render --repair` takes checks 1 and 2 (spec 15.11)."""
+    """The direct run of `accept` and `render --repair` takes checks 1, 2 and 3 (spec 15.11,
+    19.1)."""
 
     def test_direct_the_opened_terminal_is_judged_by_check2_and_closed(self):
         fake = Closed()
@@ -149,15 +150,16 @@ class DirectRun(unittest.TestCase):
             self.assertIs(batchaccept.open_tty(), fake)
         self.assertFalse(fake.closed_by_test)
 
-    def test_direct_check3_is_not_taken_by_the_direct_run(self):
-        # spec 15.12 kept: a tmux pane with no agent attached is asked in place
+    def test_direct_check3_is_taken_by_the_direct_run(self):
+        # spec 19.1 (replaces 15.12): a tmux pane with no agent attached is refused
         table = [(800, 1, "??", "tmux new"), (801, 800, "ttys050", "-zsh"),
                  (802, 801, "ttys050", "python3 -m decisions accept")]
         exes = {800: "/opt/homebrew/bin/tmux", 801: "/bin/zsh", 802: "/usr/bin/python3"}
         fake = Closed()
         with mock.patch.dict(terminal.HOST, host(table, exes, sid=801, device="ttys050")), \
                 mock.patch("builtins.open", return_value=fake):
-            self.assertIs(batchaccept.open_tty(), fake)
+            with self.assertRaises(batchaccept.NotSession):
+                batchaccept.open_tty()
 
     def test_direct_challenge_refuses_an_attached_terminal_before_a_code(self):
         def attached():
