@@ -28,7 +28,7 @@ def manifest_names():
         return [p["name"] for p in json.load(fh)["plugins"]]
 
 
-def install(ctx, names):
+def install(ctx, names, nocmd=()):
     cfg = os.path.join(ctx.env["CLAUDE_CONFIG_DIR"], "plugins", "installed_plugins.json")
     with open(cfg, encoding="utf-8") as fh:
         doc = json.load(fh)
@@ -36,21 +36,23 @@ def install(ctx, names):
     for name in names:
         root = os.path.join(ctx.tmp, "plugins", name)
         fx.write(os.path.join(root, ".claude-plugin", "plugin.json"), json.dumps({"name": name, "version": "1.0.0"}))
-        exe = fx.write(os.path.join(root, "bin", "agentik-" + name),
-                       "#!%s\nimport json, os, sys\n%s\n" % (sys.executable, TOOL), 0o755)
-        os.symlink(exe, os.path.join(bindir, "agentik-" + name))
+        if name not in nocmd:  # a plugin that ships no command, as observer does
+            exe = fx.write(os.path.join(root, "bin", "agentik-" + name),
+                           "#!%s\nimport json, os, sys\n%s\n" % (sys.executable, TOOL), 0o755)
+            os.symlink(exe, os.path.join(bindir, "agentik-" + name))
         doc["plugins"][name + "@agentik"] = [{"scope": "user", "version": "1.0.0", "installPath": root}]
     fx.write(cfg, json.dumps(doc))
 
 
-@step(r"the (default set's|root marketplace's) other plugins installed as fixture plugins")
-def others(ctx, which):
+@step(r"the (default set's|root marketplace's) other plugins installed as fixture plugins(?:, (\w+) with no command)?")
+def others(ctx, which, nocmd=None):
     if which == "default set's":
         names = ["session", "decisions", "agents"]
     else:
         names = [n for n in manifest_names() if n != "harness"]
         assert len(names) == 8, names
-    install(ctx, names)
+    assert nocmd is None or nocmd in names, (nocmd, names)
+    install(ctx, names, (nocmd,) if nocmd else ())
 
 
 @step(r"doctor runs with ~/.local/bin first on PATH")
