@@ -78,12 +78,14 @@ def lock_before(ctx, before):
     assert common.mode_of(lock(ctx)) == 0o644
 
 
-@step(r"another process holds the chain's lock")
-def held(ctx):
+@step(r"another process holds the chain's lock(?: (exclusively|shared))?")
+def held(ctx, how=None):
+    """A shared hold (F1 of review 2) is refused only by an exclusive flock of serve's own: a
+    shared one of serve's would be granted beside it."""
     private_home(ctx)
     fd = os.open(lock(ctx), os.O_RDWR | os.O_CREAT, 0o600)
     ctx.cleanup(lambda: os.close(fd))
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fcntl.flock(fd, (fcntl.LOCK_SH if how == "shared" else fcntl.LOCK_EX) | fcntl.LOCK_NB)
 
 
 @step(r"the chain's lock path is a symbolic link to a file outside the state folder")
