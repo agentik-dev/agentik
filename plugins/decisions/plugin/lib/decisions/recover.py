@@ -260,9 +260,11 @@ def hold(home, lock, wait, err, verb):
 def problem(home, cwd=None, bounds=None):
     """R3: the one problem `problems_of` lists for a journal in `home`, or None.
     qa3-decisions-recovery-2 R3: with `bounds`, the journal is read as the repair reads it,
-    and no file it names is read: one R1 refuses is named so, and one that holds a change
-    (R8: a temp file or a removal still there) says that the repair asks at the person's own
-    terminal."""
+    and no file it names is read before R1's check: one R1 refuses is named so, and one that
+    holds a change (R8: a temp file whose target does not yet hold the journal's bytes, or a
+    removal still there) says that the repair asks at the person's own terminal. R9: a temp
+    file whose target already holds them is one the repair removes unasked, so it asks for no
+    terminal; each such target is read, with no link followed, after R1's check."""
     from .ledger import display
     journal = path_of(home)
     if not os.path.lexists(journal):
@@ -287,7 +289,8 @@ def problem(home, cwd=None, bounds=None):
         if fault is not None:
             return ("%s: a stopped write whose journal render --repair refuses: %s; read it and "
                     "remove it by hand" % (display(journal, cwd), fault))
-        pending = [target for target, temp, _want in files if os.path.lexists(temp)] + \
+        pending = [target for target, temp, want in files
+                   if os.path.lexists(temp) and not _holds(target, want)] + \
             [path for path, _want in removes if os.path.lexists(path)]
         if pending:
             tail = " at a terminal of your own"
@@ -538,6 +541,15 @@ class Bounds:
         return "%s is not a file a write of %s makes" % (path, display(self.ledger, cwd))
 
 
+def _holds(path, want):
+    """R9: whether the regular file at `path` holds the bytes of sha256 `want`, read with no
+    link followed; False where it is absent, a link, not a regular file or unreadable."""
+    try:
+        return _bytes_of(path) == want
+    except (Fault, OSError):
+        return False
+
+
 def complete(home, out, bounds, confirm, verb="render --repair"):
     """R4 step 1: the journal of `home` read under R5's bounds and every entry checked before
     any is acted on; then each target replaced from its temp file, each draft removed, the
@@ -547,7 +559,9 @@ def complete(home, out, bounds, confirm, verb="render --repair"):
     journal names is read; a path it refuses refuses the whole journal, which stays. R2, as
     R8 narrows it: after every check, before the first replacement or removal, `confirm(sha256
     of the journal, [each file it changes, as shown])` is called once where any is; an entry
-    already done asks nothing."""
+    already done asks nothing. R9: an entry whose target already holds the journal's bytes is
+    never renamed; after `confirm`, its temp file's name is removed (one unlink, no link
+    followed, the target untouched), so every rename is of an entry `confirm` named."""
     journal = path_of(home)
     if not os.path.lexists(journal):
         return None
@@ -568,7 +582,7 @@ def complete(home, out, bounds, confirm, verb="render --repair"):
         raise refused(exc)
     except OSError as exc:
         raise refused("a folder it names cannot be read (%s)" % (exc.strerror or exc))
-    replace, remove, changes = [], [], []
+    replace, remove, changes, spent = [], [], [], []
     ci_cache = {}
     seen_targets, seen_temps, seen_removes = set(), set(), set()
     try:
@@ -595,9 +609,11 @@ def complete(home, out, bounds, confirm, verb="render --repair"):
                 if _bytes_of(temp) != want:
                     raise refused("the temp file %s holds other bytes than the journal "
                                   "names" % temp)
-                replace.append((target, temp))
                 if _bytes_of(target) != want:
+                    replace.append((target, temp))
                     changes.append(target)
+                else:
+                    spent.append(temp)
             elif _bytes_of(target) != want:
                 raise refused("%s has changed since the stopped write, and its temp file "
                               "is gone" % target)
@@ -626,6 +642,13 @@ def complete(home, out, bounds, confirm, verb="render --repair"):
         raise refused("a file it names cannot be read (%s)" % (exc.strerror or exc))
     if changed:
         confirm(digest(data), [_shown(path) for path in changed])
+    for temp in spent:
+        try:
+            os.unlink(temp)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise Refusal("%s: %s: cannot be removed: %s" % (verb, _shown(temp), exc))
     for target, temp in replace:
         try:
             os.replace(temp, target)
