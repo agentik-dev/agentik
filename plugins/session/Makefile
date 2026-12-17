@@ -1,4 +1,4 @@
-.PHONY: help test test-floor venv-floor venv doctor install skill lint clean check check-unlocked tree-note doclint hygiene hygiene-range plugin-version-check validate readme stamp descriptions
+.PHONY: help test test-floor venv-floor venv doctor install skill lint clean check check-unlocked tree-note doclint hygiene hygiene-range plugin-version-check validate readme stamp descriptions acceptance trace
 # The virtualenv first: `python3` and the scripts' shebangs resolve to it, never Apple's.
 export PATH := $(CURDIR)/.venv/bin:$(PATH)
 # The newest installed respeak renderer, under either marketplace name.
@@ -59,6 +59,27 @@ test-floor:  ## run the suite under .venv-floor, on $(WORKERS) workers where it 
 	echo "PATH=\"$(CURDIR)/.venv-floor/bin:\$$PATH\" ./.venv-floor/bin/python -m pytest -q -p no:cacheprovider --ignore=tests/test_bounded.py $$w"; \
 	PATH="$(CURDIR)/.venv-floor/bin:$$PATH" ./.venv-floor/bin/python -m pytest -q -p no:cacheprovider --ignore=tests/test_bounded.py $$w; \
 	fl=$$?; [ -n "$$w" ] || echo "workers: absent in .venv-floor"; exit $$fl
+# The feature files under features/, whose tags cite statements of spec/, run by agentik-commons'
+# scripts/gherkin-run under .venv and again under .venv-floor, as test runs the suite; each run
+# writes its Cucumber JSON report to ACCEPTANCE_REPORT.
+ACCEPTANCE_REPORT = dist/acceptance-cucumber.json
+acceptance:  ## the feature files under features/, run by scripts/gherkin-run under .venv, then .venv-floor; the report in dist/acceptance-cucumber.json
+	@echo "acceptance: .venv"
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib ./.venv/bin/python scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features
+	@[ -x .venv-floor/bin/python ] || { echo "acceptance: the floor unrun, no .venv-floor" >&2; exit 2; }
+	@echo "acceptance: the floor, .venv-floor"
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib ./.venv-floor/bin/python scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features
+# Not in check: acceptance, then the spec tool's reading of its report, a line a statement. The
+# report is read even after a red run, so a contradicted line shows; trace is red where the runner
+# was, where `agentik spec` is not on PATH, and where a line reads contradicted, since
+# `trace --results` itself exits 0 on one.
+trace:  ## acceptance, then agentik spec trace over its report, a line a statement; red on a contradicted line (not in check)
+	@agentik spec trace --help >/dev/null 2>&1 || { echo "trace: unrun, no agentik spec on PATH" >&2; exit 2; }
+	@$(MAKE) --no-print-directory acceptance; rc=$$?; \
+	out=$$(agentik spec trace --results $(ACCEPTANCE_REPORT)) || rc=1; printf '%s\n' "$$out"; \
+	if printf '%s\n' "$$out" | grep -Eq '^[^ ]+ +contradicted( |$$)'; then \
+	echo "trace: a statement reads contradicted" >&2; [ $$rc -ne 0 ] || rc=1; fi; \
+	exit $$rc
 doctor:  ## check the tool, the plugin and its dependencies on this machine
 	PYTHONPATH=plugin/lib:plugin/lib/_vendor python3 -m claude_session doctor
 # The install's destination; a test overrides HOME or PREFIX. For a developer: the one guard a
@@ -76,13 +97,13 @@ install:  ## refuse a dirty plugin tree, then the plugin's install-cli: freeze u
 skill:  ## symlink the plugin's skill into ~/.claude/skills (without installing the plugin)
 	mkdir -p ~/.claude/skills && ln -sfn "$(PWD)/plugin/skills/session" ~/.claude/skills/agentik-session
 lint:  ## byte-compile everything, then the README's top (GUIDE §10)
-	python3 -m compileall -q plugin/lib/claude_session plugin/lib/_vendor
+	python3 -m compileall -q plugin/lib/claude_session plugin/lib/_vendor features/steps
 	scripts/readme-top
 check:  ## the gate, one per tree (.check.lock), walled at 1800 s (the owner's ruling of 2026-11-10; a relay row's own wall, relay.verify_seconds in .claude/agentik/config.yaml, must allow it), held off above load 4 x cores
 	scripts/bounded --lock .check.lock --wall 1800 --load 4 -- $(MAKE) check-unlocked
 tree-note:
 	@[ -z "$$(git status --porcelain)" ] || echo "check: note: the tree is dirty; this result is not a function of HEAD (R6 E1)"
-check-unlocked: tree-note test lint doclint hygiene plugin-version-check validate descriptions  ## the gate unbounded: test, lint, doclint, hygiene, plugin-version-check, validate, descriptions, the mod's tests, README freshness
+check-unlocked: tree-note test acceptance lint doclint hygiene plugin-version-check validate descriptions  ## the gate unbounded: test, acceptance, lint, doclint, hygiene, plugin-version-check, validate, descriptions, the mod's tests, README freshness
 	scripts/bounded --wall 60 -- claude plugin test plugin
 	@if [ ! -f design/readme/source.md ]; then echo "readme: skipped, absent design/readme/source.md"; \
 	elif shasum -c --status design/readme/rendered.sha256 2>/dev/null; then echo "readme: fresh"; \
