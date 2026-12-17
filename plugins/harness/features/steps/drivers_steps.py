@@ -4,6 +4,7 @@ with stub `claude` and `auggie` first on PATH."""
 
 import json
 import os
+import shutil
 import sys
 
 from gherkin_run import step
@@ -163,15 +164,39 @@ def audited(ctx):
         "        seen.append(['open', str(args[0])])\n"
         "    if event in ('socket.connect', 'http.client.connect', 'urllib.Request'):\n"
         "        seen.append([event, repr(args)[:200]])\n"
+        "    if event == 'subprocess.Popen':\n"
+        "        argv = args[1] if isinstance(args[1], (list, tuple)) else [args[1]]\n"
+        "        children.append([str(a) for a in argv])\n"
+        "    if event in ('os.exec', 'os.posix_spawn', 'os.spawn'):\n"
+        "        children.append([str(args[0]) if event != 'os.spawn' else str(args[1])])\n"
+        "    if event == 'os.system':\n"
+        "        children.append(['/bin/sh', '-c', str(args[0])])\n"
+        "children = []\n"
         "sys.addaudithook(hook)\n"
         "r = band.read_auggie_usage(refresh=True)\n"
-        "print(json.dumps({'seen': seen, 'ratio': r.get('used_ratio')}))\n")
+        "print(json.dumps({'seen': seen, 'children': children, 'ratio': r.get('used_ratio')}))\n")
     ctx.audit = fx.child_json(ctx, code)
 
 
 @step(r"no JavaScript file was opened and no connection made")
 def no_js(ctx):
     assert ctx.audit["seen"] == [] and ctx.audit["ratio"] is None, ctx.audit
+
+
+def found(ctx, name):
+    if os.sep in name:
+        return name
+    return shutil.which(name, path=ctx.env["PATH"]) or name
+
+
+@step(r"no process was started but the stub auggie")
+def only_auggie(ctx):
+    # A child outside the interpreter (a `cat` of the bundle, a `curl`) escapes the hook's open
+    # and connect events; the probe may start the stub alone.
+    stub = os.path.realpath(os.path.join(ctx.stubs, "auggie"))
+    others = [c for c in ctx.audit["children"]
+              if not c or os.path.realpath(found(ctx, c[0])) != stub]
+    assert not others, ctx.audit["children"]
 
 
 @step(r"band runs for the auggie driver as an? (driver|worker|service) caller(| in JSON)")
