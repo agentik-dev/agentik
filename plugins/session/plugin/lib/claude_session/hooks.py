@@ -1924,6 +1924,20 @@ def _deny(reason: str, note: str | None) -> dict:
     return out
 
 
+def _bash_checks(payload: dict) -> str | None:
+    """Row s2-live-wiring-bash-hook R5: the reason to refuse a Bash line, or None. The sweep
+    check (`agentik_core.git_sweep_guard`) reads every caller's line. It may raise: the hook
+    then refuses."""
+    from agentik_core import git_sweep_guard
+    command = (payload.get("tool_input") or {}).get("command")
+    if not isinstance(command, str):
+        return None
+    said = git_sweep_guard.check(command)
+    if said:
+        return f"agentik-session: refused by the sweep check: {said}."
+    return None
+
+
 def _told(out: dict, told: tuple | None) -> dict:
     """`out` with the launch line (packet nw4-launch-room R9) as context for the model, in
     `hookSpecificOutput.additionalContext`, and said to the person in `systemMessage`."""
@@ -2584,7 +2598,7 @@ def pre_tool_use(payload: dict, env=None) -> dict:
     Every tool's call is stamped first (respawn-r1 §3.3); the gate acts on spawns only.
     The Bash refusals come before the call opens, in this order: a helper's charter open or
     close (n33), a RESPAWN close in the background (rc1), the stray writes (g8, lineguard),
-    a gated file's write (g2b), the main thread's close while a job is out (rc2), and, under
+    a sweeping `git add` or `git commit` (s2 bash-hook), a gated file's write (g2b), the main thread's close while a job is out (rc2), and, under
     the session's `helpers.wait` (nw3), a helper's second wait on one gate job or its sleep of
     a minute or more, and (hw2) its background shell, `gate run --wait`, an unbounded
     `gate wait`, sleeps adding to a minute and a sleep in a loop, and (mw1) the main thread's
@@ -2648,6 +2662,14 @@ def pre_tool_use(payload: dict, env=None) -> dict:
             line = lineguard.failed(payload, os.environ if env is None else env, e)
         if line:
             return line
+    if tool == "Bash":               # s2 bash-hook R5: beside lineguard, a helper's too
+        try:
+            line = _bash_checks(payload)
+        except Exception as e:                          # noqa: BLE001  (R5: an error refuses)
+            line = (f"agentik-session: the Bash line checks failed ({type(e).__name__}) and "
+                    "fail closed. Retry once; if it repeats, report this line.")
+        if line:
+            return _deny(line, "agentik-session: denied a Bash line before it ran.")
     if tool in instructionguard.TOOLS:   # g2b: an edit or a Bash write of a gated file is refused
         try:
             guard = instructionguard.check(payload, os.environ if env is None else env)
