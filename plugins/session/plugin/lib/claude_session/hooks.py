@@ -1940,19 +1940,26 @@ def _covered(payload: dict, env, rule: str) -> bool:
     """Whether lineguard's rule `rule` (`sweep`, `push`) covers a checkout the call stands in
     or names, by lineguard's own folder test: the checkout (`lineguard.top_of`) of the cwd or of
     a folder the line names by `-C` or `cd` (review 1 B3), by `GIT_DIR=` or `--git-dir`, or as
-    a gate verb's folder (the ruling at build 3), relative to the cwd, a leading `~` or
-    `$HOME` read from `env`, and a title of the rule's cell in the `CLAUDE.md` files it reads
+    a gate verb's folder (the ruling at build 3), a leading `~` or `$HOME` read from `env`, and
+    a relative one read from the folder the last `cd` before it moved to, each `cd` in turn,
+    and from the cwd too, since a `cd` in a subshell or one that fails moves nothing (the
+    two-stage read's B2), and a title of the rule's cell in the `CLAUDE.md` files it reads
     (`lineguard.arming`). Any one covered is enough."""
     cwd = payload.get("cwd")
     if not (isinstance(cwd, str) and os.path.isabs(cwd) and "\0" not in cwd):
         return False
     command = (payload.get("tool_input") or {}).get("command")
-    folders, home = [cwd], (env or {}).get("HOME") or ""
-    for word in _TARGET.findall(command if isinstance(command, str) else ""):
+    folders, home, at = [cwd], (env or {}).get("HOME") or "", cwd
+    for found in _TARGET.finditer(command if isinstance(command, str) else ""):
+        word = found.group(1)
         word = word[1:-1] if word[:1] in "'\"" and len(word) > 1 else word
         word = re.sub(r"^(?:~|\$HOME|\$\{HOME\})(?=/|$)", lambda _: home, word) if home else word
-        if word and "\0" not in word and word not in folders:
-            folders.append(os.path.normpath(os.path.join(cwd, word)))
+        if not word or "\0" in word:
+            continue
+        named = [os.path.normpath(os.path.join(base, word)) for base in (at, cwd)]
+        folders += [folder for folder in named if folder not in folders]
+        if found.group().startswith("cd"):
+            at = named[0]
     cell = next(c for name, c, *_ in lineguard.RULES if name == rule)
     seen: dict = {}
     for folder in folders:
