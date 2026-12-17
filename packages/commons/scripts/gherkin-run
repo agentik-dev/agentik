@@ -17,8 +17,9 @@ The working folder is on sys.path, so a step imports the repo's tests.
 The subset: English keywords; Feature (Business Need, Ability), Background, Scenario
 (Example), Scenario Outline (Scenario Template) with one or more Examples (Scenarios)
 tables; tag lines, a comment after a tag; comment lines; description text under a title;
-a data table or a doc string after a step. A cell escapes \|, \\ and \n; a doc string is
-fenced by three double quotes or three backticks and loses up to its fence's indentation;
+a data table or a doc string after a step. A cell escapes \|, \\ and \n, and is trimmed of
+whitespace at its ends but keeps an escaped \n; a doc string is fenced by three double
+quotes or three backticks and loses up to its fence's indentation;
 <name> in an outline's step text, table cells and doc string takes the Examples row's
 value. Every file is read before any step runs, and anything else is refused with
 path:line and exit 2: Rule, Examples outside an outline, a table row with no step, a step
@@ -34,7 +35,8 @@ tags of the feature, the outline and that row's table; a Background is one backg
 element before each scenario. A step no pattern matches is undefined, a step two patterns
 match is ambiguous, and each later step of the scenario is skipped; a cleanup is an after
 hook. A scenario with no step of its own fails; a Background's steps do not count. One
-line a scenario on standard output: <uri>:<line> passed|failed <name>.
+line a scenario on standard output: <uri>:<line> passed|failed <name>, where the name
+escapes each line break (\n, \u2028, ...).
 
 Exit 0 when every scenario passed, 1 when one did not, 2 on a refusal or a usage error.
 A run whose feature files hold no runnable scenario is refused with exit 2 before the steps
