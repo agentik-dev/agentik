@@ -94,9 +94,13 @@ def _clean_git_env(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
 # git passes them to its children; a subcommand that takes them gets `--no-ext-diff` and
 # `--ignore-submodules=all`, so git never starts in a gitlink's work tree. R12: no hook runs
 # (`core.hooksPath` names no folder; `git diff` refreshing the index fires `post-index-change`),
-# and no filter driver: the global attributes file is off, and the status and diff probes read
-# the tree's attributes from the empty tree (`GIT_ATTR_SOURCE`, as `settle.run_git` does), so a
-# `.gitattributes` the session writes routes nothing to a configured `clean` or `process`.
+# and no filter driver: the global attributes file is off. Brief 4 (the sign-off's F1): the
+# status and diff probes read attributes from HEAD's tree (`GIT_ATTR_SOURCE`; the empty tree
+# where HEAD is unborn), so git's builtin conversions (`text`, `eol`) hold and a fresh clone's
+# racily clean files compare equal, while a `.gitattributes` the session writes is not read; and
+# they pass, for every hook and filter driver the configuration names (one read, with includes),
+# `hook.<n>.enabled=false` and the driver's programs blanked (`settle.programs_off`), since a
+# configuration hook (git 2.54) is not stopped by `core.hooksPath`.
 _GIT_PROBE_GLOBAL = (
     "--no-optional-locks",
     "-c", "core.fsmonitor=false",
@@ -116,22 +120,23 @@ _EMPTY_TREE = {
 }
 
 
-def _git_probe_argv(top: str, sub: str, *args: str) -> List[str]:
-    return ["git", *_GIT_PROBE_GLOBAL, "-C", top, sub, *_GIT_PROBE_SUB_OPTIONS.get(sub, ()), *args]
+def _git_probe_argv(top: str, sub: str, *args: str, config: Sequence[str] = ()) -> List[str]:
+    return ["git", *_GIT_PROBE_GLOBAL, *config, "-C", top, sub,
+            *_GIT_PROBE_SUB_OPTIONS.get(sub, ()), *args]
 
 
 def _run_git_probe(
     top: str, sub: str, *args: str, timeout: float, text: bool = False,
-    attr_source: Optional[str] = None,
+    attr_source: Optional[str] = None, config: Sequence[str] = (),
 ):
-    """The one runner of the fence's own git commands: `git <the lock's options> -C top sub ...`,
-    under _clean_git_env(), with no stdin; `attr_source` sets `GIT_ATTR_SOURCE` for the call.
-    Raises what subprocess.run raises."""
+    """The one runner of the fence's own git commands: `git <the lock's options> <config> -C top
+    sub ...`, under _clean_git_env(), with no stdin; `attr_source` sets `GIT_ATTR_SOURCE` for the
+    call. Raises what subprocess.run raises."""
     env = _clean_git_env()
     if attr_source is not None:
         env["GIT_ATTR_SOURCE"] = attr_source
     return subprocess.run(
-        _git_probe_argv(top, sub, *args),
+        _git_probe_argv(top, sub, *args, config=config),
         capture_output=True,
         stdin=subprocess.DEVNULL,
         env=env,
@@ -152,6 +157,35 @@ def _empty_tree(top: str) -> Tuple[Optional[str], Optional[str]]:
         err = proc.stderr.decode("utf-8", errors="replace").strip() or f"object format {fmt!r}"
         return None, f"git rev-parse failed: {err}"
     return _EMPTY_TREE[fmt], None
+
+
+def _probe_settings(top: str) -> Tuple[Optional[str], List[str], Optional[str]]:
+    """`(attribute source, -c pairs, error)` for the status and diff probes (brief 4, F1): HEAD's
+    tree, or the empty tree where HEAD is unborn; and `settle.programs_off` of the hook and filter
+    names one `git config --includes` read lists. Any failed read is the error."""
+    empty, err = _empty_tree(top)
+    if err is not None:
+        return None, [], err
+    try:
+        head = _run_git_probe(top, "rev-parse", "--verify", "--quiet", "HEAD^{tree}", timeout=15.0)
+        names = _run_git_probe(top, *settle.PROGRAM_NAMES_ARGS, timeout=15.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, [], f"git rev-parse or config failed: {exc}"
+    oid = head.stdout.decode("utf-8", errors="replace").strip()
+    if head.returncode == 1 and not oid:
+        source = empty
+    elif head.returncode == 0 and len(oid) == len(empty) and not oid.strip("0123456789abcdef"):
+        source = oid
+    else:
+        return None, [], f"git rev-parse HEAD^{{tree}} failed: exit {head.returncode}"
+    if names.returncode not in (0, 1):
+        err = names.stderr.decode("utf-8", errors="replace").strip() or f"exit {names.returncode}"
+        return None, [], f"git config failed: {err}"
+    try:
+        off = settle.programs_off(settle.config_names(names.stdout))
+    except ValueError as exc:
+        return None, [], str(exc)
+    return source, off, None
 
 
 def _volume_folds_case(path: str) -> bool:
@@ -1288,9 +1322,10 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
 def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
     """Return `(paths, git_error)` for live uncached modified, staged, or untracked paths. A
     gitlink's own work tree is not entered (`--ignore-submodules=all`, R8); a gitlink staged is
-    named by the snapshot's index read. Both reads take their attributes from the empty tree
-    (R12), so no filter driver runs; a file a filter or a `text`/`eol` attribute normalizes is
-    compared as its bytes stand. Where the object format cannot be read the screen fails closed."""
+    named by the snapshot's index read. Both reads take their attributes from HEAD's tree with
+    every configured filter driver blanked and hook off (`_probe_settings`), so no program runs
+    (R12), a `text`/`eol` file compares as git converts it, and a file a filter normalizes is
+    compared as its bytes stand. Where a setting cannot be read the screen fails closed."""
     paths: List[str] = []
     seen = set()
 
@@ -1299,7 +1334,7 @@ def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
             seen.add(p)
             paths.append(p)
 
-    empty, err = _empty_tree(repo_root)
+    source, off, err = _probe_settings(repo_root)
     if err is not None:
         return [], err
 
@@ -1307,7 +1342,7 @@ def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
     try:
         proc = _run_git_probe(
             repo_root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames",
-            timeout=15.0, attr_source=empty,
+            timeout=15.0, attr_source=source, config=off,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return [], f"git status failed: {exc}"
@@ -1322,7 +1357,7 @@ def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
     try:
         diff_proc = _run_git_probe(
             repo_root, "diff", "--name-only", "--no-renames", "-z", "HEAD", timeout=15.0,
-            attr_source=empty,
+            attr_source=source, config=off,
         )
     except (OSError, subprocess.SubprocessError):
         diff_proc = None
@@ -1347,12 +1382,14 @@ class ProtectedSnapshot:
     the top; a nested `.git` entry is one of them. Keys of `git_files` are such paths where the
     git directory is below the top, else absolute paths; they hold the top's git directory and
     every nested `.git` directory's files alike. `gitlinks` holds the paths below the top that
-    the index holds with mode 160000, or None where reading them failed."""
+    the index holds with mode 160000, or None where reading them failed. `unlisted` holds the
+    folders, keyed as `git_files` is, that a walk could not list (brief 4, points B1)."""
 
     top: str
     tree: Mapping[str, _StatRecord]
     git_files: Mapping[str, _StatRecord]
     gitlinks: Optional[FrozenSet[str]]
+    unlisted: FrozenSet[str] = frozenset()
 
 
 def _stat_record(path: str) -> Optional[_StatRecord]:
@@ -1420,8 +1457,19 @@ def _git_file_key(top: str, path: str) -> str:
     return path
 
 
-def _snapshot_git_dir(top: str, base: str, out: Dict[str, _StatRecord]) -> None:
-    for dirpath, dirnames, filenames in os.walk(base):
+def _unlisted_into(top: str, unlisted: Optional[set]):
+    """An `os.walk` onerror that keeps, by `_git_file_key`, the folder it could not list."""
+    def _onerror(exc: OSError) -> None:
+        if unlisted is not None:
+            name = getattr(exc, "filename", None)
+            unlisted.add(_git_file_key(top, os.fspath(name)) if name else "?")
+    return _onerror
+
+
+def _snapshot_git_dir(
+    top: str, base: str, out: Dict[str, _StatRecord], unlisted: Optional[set] = None,
+) -> None:
+    for dirpath, dirnames, filenames in os.walk(base, onerror=_unlisted_into(top, unlisted)):
         rel_dir = os.path.relpath(dirpath, base)
         parts = [] if rel_dir == os.curdir else rel_dir.split(os.sep)
         at_git_top = not parts or (len(parts) == 2 and parts[0] == "worktrees")
@@ -1467,7 +1515,9 @@ def snapshot_protected(repo_root: str, fence: Optional[ContentFence] = None) -> 
     directory, `.git` file or link: the entry itself is recorded (a directory by type, mode and
     inode alone, since git rewrites its files on a read), a directory's files by the rules of the
     top's git directory, keyed by their path below the top; a link or file is never followed.
-    The index's gitlinks (mode 160000) are recorded by path, read with `git ls-files --stage`."""
+    The index's gitlinks (mode 160000) are recorded by path, read with `git ls-files --stage`.
+    A folder either walk cannot list is recorded in `unlisted`, never skipped (brief 4, points
+    B1): a git directory below it would be unseen, so the screen fails closed on it."""
     active_fence = ContentFence.from_repo(repo_root) if fence is None else fence
     top = active_fence.repo_root
 
@@ -1476,7 +1526,8 @@ def snapshot_protected(repo_root: str, fence: Optional[ContentFence] = None) -> 
 
     tree: Dict[str, _StatRecord] = {}
     git_files: Dict[str, _StatRecord] = {}
-    for dirpath, dirnames, filenames in os.walk(top):
+    unlisted: set = set()
+    for dirpath, dirnames, filenames in os.walk(top, onerror=_unlisted_into(top, unlisted)):
         names = list(dirnames) + list(filenames)
         nested = dirpath != top
         dirnames[:] = [d for d in dirnames if not _is_git_name(d)]
@@ -1495,12 +1546,13 @@ def snapshot_protected(repo_root: str, fence: Optional[ContentFence] = None) -> 
                 continue
             if nested and _is_git_name(name) and rec[0] == "dir":
                 tree[rel] = (rec[0], rec[1], rec[5])
-                _snapshot_git_dir(top, path, git_files)
+                _snapshot_git_dir(top, path, git_files, unlisted)
             else:
                 tree[rel] = rec
     for base in _git_dirs(top):
-        _snapshot_git_dir(top, base, git_files)
-    return ProtectedSnapshot(top=top, tree=tree, git_files=git_files, gitlinks=_index_gitlinks(top))
+        _snapshot_git_dir(top, base, git_files, unlisted)
+    return ProtectedSnapshot(top=top, tree=tree, git_files=git_files, gitlinks=_index_gitlinks(top),
+                             unlisted=frozenset(unlisted))
 
 
 def _snapshot_changes(
@@ -1545,6 +1597,17 @@ def _snapshot_changes(
                 reason=f"git directory file {key!r} {how} by the command (plane1_edit_gates)",
             )
         )
+    for key in sorted(before.unlisted | after.unlisted):
+        out.append(
+            FenceDecision(
+                allowed=False,
+                plane="git_error",
+                rel_path=key,
+                resolved_path=key if os.path.isabs(key) else os.path.join(after.top, *key.split("/")),
+                matched_pattern=None,
+                reason=f"folder {key!r} could not be listed, so a git directory below it is unseen",
+            )
+        )
     if before.gitlinks is None or after.gitlinks is None:
         out.append(
             FenceDecision(
@@ -1571,6 +1634,15 @@ def _snapshot_changes(
     return out
 
 
+def _untouched(before: ProtectedSnapshot, after: ProtectedSnapshot, rel: str) -> bool:
+    """True where the snapshot before the command recorded `rel` and the one after holds the same
+    stat record (brief 4, F1): the command did not touch it. A file a filter driver normalizes is
+    listed by the probes whenever its bytes differ from its blob, which the screen cannot judge
+    without running the filter (R12); untouched, it is excused."""
+    old = before.tree.get(rel)
+    return old is not None and after.tree.get(rel) == old
+
+
 def screen_git_changes(
     repo_root: str,
     fence: Optional[ContentFence] = None,
@@ -1589,11 +1661,15 @@ def screen_git_changes(
     plane 1 paths the same way, and each gitlink (mode 160000) the index holds after the command
     and did not hold before is a plane 1 violation naming its path. Where the index's gitlinks
     cannot be read the screen fails closed with a `git_error` violation. A gitlink removed or
-    moved to another commit is not named by that rule. With `before=None` the screen sees only
-    what `git status` and `git diff HEAD` list.
+    moved to another commit is not named by that rule. With `before`, a path the probes list
+    whose stat record before the command equals its record after is excused (a filtered file's
+    bytes differ from its blob without any change; brief 4, F1); a path the snapshot does not
+    record (outside planes 1 and 2) is judged by `check_write` alone. With `before=None` the
+    screen sees only what `git status` and `git diff HEAD` list.
     """
     active_fence = ContentFence.from_repo(repo_root) if fence is None else fence
     snap_violations: List[FenceDecision] = []
+    after: Optional[ProtectedSnapshot] = None
     if before is not None:
         after = snapshot_protected(active_fence.repo_root, active_fence)
         snap_violations = _snapshot_changes(active_fence, before, after)
@@ -1616,6 +1692,8 @@ def screen_git_changes(
         )
     violations: List[FenceDecision] = []
     for rel in changed:
+        if before is not None and after is not None and _untouched(before, after, rel):
+            continue
         decision = active_fence.check_write(rel)
         if not decision.allowed:
             violations.append(decision)
