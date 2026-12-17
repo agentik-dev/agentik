@@ -238,6 +238,12 @@ R9_NEWLY_REFUSED = (
     "git --no-pager -PP status",
 )
 
+# Forms neither accepts: shortlog's `--committer` takes no value, as at the base.
+R9_STILL_REFUSED = (
+    "git shortlog --committer=x HEAD",
+    "git log -n 3 --output=a",
+)
+
 _SUBS = ("blame", "branch", "cat-file", "check-attr", "check-ignore", "describe", "diff",
          "for-each-ref", "grep", "log", "ls-files", "ls-tree", "merge-base", "name-rev",
          "rev-list", "rev-parse", "shortlog", "show", "status", "symbolic-ref", "var", "version",
@@ -253,6 +259,11 @@ class TestR9ClosedTemplates(unittest.TestCase):
                 self.assertTrue(cf.is_readonly_validator(text), text)
         self.assertTrue(cf.is_readonly_validator(["git", "diff", "--name-only"]))
         self.assertTrue(cf.is_readonly_validator(["git", "log", "-n", "2", "--oneline"]))
+
+    def test_still_refused(self):
+        for text in R9_STILL_REFUSED:
+            with self.subTest(text=text):
+                self.assertFalse(cf.is_readonly_validator(text), text)
 
     def test_forms_the_base_accepted_now_refused(self):
         for text in R9_NEWLY_REFUSED:

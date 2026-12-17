@@ -949,9 +949,10 @@ _GIT_TEMPLATES: Mapping[str, _GitTemplate] = {
             "--path-format": r"absolute|relative", "--branches": _PLAIN, "--tags": _PLAIN,
             "--remotes": _PLAIN},
     ),
-    # In shortlog `-n` is `--numbered`, `-c` `--committer`; neither takes a value.
+    # In shortlog `-n` is `--numbered`, `-c` and `--committer` a choice of name; none takes a value.
     "shortlog": _template(
-        _GIT_REVS_T,
+        _GitTemplate(flags=_GIT_REVS_T.flags,
+                     eq={k: v for k, v in _GIT_REVS_T.eq.items() if k != "--committer"}),
         _GitTemplate(
             flags=_words("-s --summary -n --numbered -e --email -c --committer"),
             eq={"--group": _PLAIN, "--format": _PLAIN},
