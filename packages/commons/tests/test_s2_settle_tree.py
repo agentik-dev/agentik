@@ -176,5 +176,20 @@ class BaseById(Base):
                 self.assertIsNone(v.tree)
 
 
+class TipById(Base):
+    """Review 1, B1: a full commit id given as the tip is read as that commit, never as a
+    branch `refs/heads/<id>` of the same name."""
+
+    def test_tip_sha_shadowed_by_branch_reads_the_commit(self):
+        tip = self.side({"GATED.md": "changed\n", "a.txt": "x\n"})
+        self.assertEqual(self.r.screen(tip).code, settle.EXIT_REFUSED)
+        self.r.git("update-ref", "refs/heads/" + tip, "main")
+        v = self.r.screen(tip)
+        self.assertEqual(v.code, settle.EXIT_REFUSED, v)
+        self.assertIsNone(v.tree)
+        self.assertEqual(self.r.screen(tip, base=self.r.git("rev-parse", "main")).code,
+                         settle.EXIT_REFUSED)
+
+
 if __name__ == "__main__":
     unittest.main()

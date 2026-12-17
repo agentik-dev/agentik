@@ -182,6 +182,23 @@ class LandSettle(unittest.TestCase):
                                      p.stderr)
                     self.assertEqual(s.main_head(), before)
 
+    # -- review 1, B1
+
+    def test_decoy_branch_named_by_the_sha_red(self):
+        """A branch `refs/heads/<sha>` naming a decoy of the same tree on main: settle still
+        screens the commit merged, so the gated edit in the range is refused and main stays."""
+        s = self.s
+        s.commit(s.tree, "a gated edit", {"CLAUDE.md": "# changed in passing\n"})
+        sha = s.commit(s.tree, "the edit undone, and the change", {"CLAUDE.md": "# rules\n",
+                                                                     "f.txt": "two\n"})
+        before = s.main_head()
+        decoy = s.git(s.repo, "commit-tree", sha + "^{tree}", "-p", before, "-m", "decoy")
+        s.git(s.repo, "update-ref", "refs/heads/" + sha, decoy)
+        p = s.run_land(sha)
+        self.assertEqual(p.stdout, "land repo: red settle exit 1\n", p.stderr)
+        self.assertIn("CLAUDE.md", p.stderr)
+        self.assertEqual(s.main_head(), before)
+
     # -- R6
 
     def test_refs_heads_link_red(self):
