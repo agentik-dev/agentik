@@ -41,6 +41,13 @@ sys.argv = ["decisions"] + sys.argv[2:]
 runpy.run_module("decisions", run_name="__main__", alter_sys=True)
 """
 
+# A process with a name of no agent between the terminal's driver and the tool, so the driver
+# is the tool's grandparent: it starts the tool, the terminal's descriptor 3 kept open, and
+# exits with its code.
+MIDDLE = """import subprocess, sys
+sys.exit(subprocess.call(sys.argv[1:], pass_fds=(3,)))
+"""
+
 
 @step(r"two repositories, north with drafts 3 and 5 and south with draft 10, committed")
 def two(ctx):
@@ -119,13 +126,19 @@ def refused_answer(ctx):
     assert "confirmed" not in r["stdout"], r["stdout"]
 
 
-@step(r"the batch accept runs at a terminal under a parent named (\w+) with (?:(\w+) set|no "
-      r"agent's variable set)")
-def batch_at_terminal(ctx, parent, variable):
+@step(r"the batch accept runs at a terminal under a (parent|grandparent) named (\w+) with "
+      r"(?:(\w+) set|no agent's variable set)")
+def batch_at_terminal(ctx, kin, parent, variable):
+    """The terminal's driver, saved under the name `parent`, starts the tool; where `kin` is
+    grandparent, it starts `MIDDLE`, saved as bin/shell-step, which starts the tool."""
     home = ctx.home
     env = home.child_env(**({variable: "1"} if variable else {}))
-    ctx.r = home.at_terminal(home.tool("accept", *TARGETS), home.repos, parent=parent,
-                             answer="a wrong code", env=env)
+    argv = home.tool("accept", *TARGETS)
+    if kin == "grandparent":
+        middle = os.path.join(home.bin, "shell-step")
+        fx.write(middle, MIDDLE)
+        argv = [sys.executable, middle] + argv
+    ctx.r = home.at_terminal(argv, home.repos, parent=parent, answer="a wrong code", env=env)
 
 
 def refused_batch(r, why):
