@@ -20,17 +20,43 @@ from world import world  # noqa: E402
 from gherkin_run import step  # noqa: E402
 
 GATE = r'''
-import os, sys
+import os, sys, time
 from claude_session import cli, gate
 log = os.environ.get("FEATURE_GATE_WAITS")
-if log:                     # 29.5 (review 1 F3): each wait the verb takes, and on which job's id
+if log:                     # 29.5 (review 1 F3, review 2 F3): each wait the verb takes, and on
+    inside = []             # which job's id; each sleep, and the wait it sleeps in ("-" for none,
+    sleep = time.sleep      # a poll of its own); and the verb's own time, start-up excluded
+
+    def note(*words):
+        with open(log, "a") as f:
+            f.write(" ".join(str(w) for w in words) + "\n")
+
     def logged(fn):
         def wrapped(root, gid, *a, **k):
-            with open(log, "a") as f:
-                f.write("%s %s\n" % (fn.__name__, gid))
-            return fn(root, gid, *a, **k)
+            note(fn.__name__, gid)
+            inside.append(gid)
+            try:
+                return fn(root, gid, *a, **k)
+            finally:
+                inside.pop()
         return wrapped
     gate.wait, gate.wait_chain = logged(gate.wait), logged(gate.wait_chain)
+
+    def noted_sleep(s):
+        note("sleep", inside[-1] if inside else "-", s)
+        sleep(s)
+    time.sleep = noted_sleep
+    began = time.monotonic()
+    try:
+        rc = 1
+        if sys.argv[1] == "held":
+            gate.spawn_serve = lambda root, popen=None: False
+        rc = cli.main(sys.argv[2:])
+    except SystemExit as e:
+        rc = e.code
+    finally:
+        note("main", "-", "%.3f" % (time.monotonic() - began))
+    sys.exit(rc)
 if sys.argv[1] == "held":
     gate.spawn_serve = lambda root, popen=None: False
 else:
@@ -214,12 +240,26 @@ def asked_of_held(ctx, words):
     gate(ctx, "held", *argv, env={"FEATURE_GATE_WAITS": ctx.waits}, timeout=20)
 
 
-def waits_taken(ctx):
-    """The (function, job id) of each wait the verb took, read from the child's log."""
+def child_log(ctx):
+    """The child's log, each line as its words: `wait <id>`, `wait_chain <id>`,
+    `sleep <id or -> <seconds>` and `main - <seconds>`."""
     if not os.path.exists(ctx.waits):
         return []
     with open(ctx.waits) as f:
-        return [tuple(ln.split(" ", 1)) for ln in f.read().splitlines() if ln]
+        return [ln.split() for ln in f.read().splitlines() if ln]
+
+
+def waits_taken(ctx):
+    """The (function, job id) of each wait the verb took, read from the child's log."""
+    return [(w[0], w[1]) for w in child_log(ctx) if w[0] in ("wait", "wait_chain")]
+
+
+def own_time(ctx):
+    """The verb's own time in the child, its interpreter's start-up excluded (review 2 F3: the
+    bound sits below one mutant's wait however loaded the machine is at start-up)."""
+    mains = [float(w[2]) for w in child_log(ctx) if w[0] == "main"]
+    assert len(mains) == 1, ("the child logged its time once", child_log(ctx))
+    return mains[0]
 
 
 @step(r"the gate's parser is read")
@@ -294,15 +334,33 @@ def no_wait(ctx):
     assert ctx.held in st["queued"] and ctx.held not in st["done"], ("the held job moved", st)
     shown = ctx.p.stdout + ctx.p.stderr
     assert not re.search(r"gate %s .*: exit " % re.escape(ctx.held), shown), shown[-600:]
+    no_wait_logged(ctx)
+
+
+def no_wait_logged(ctx):
     held = [w for w in waits_taken(ctx) if w[1] == ctx.held]
     assert not held, ("a wait was taken on the held job", held)
+    polled = [w for w in child_log(ctx) if w[0] == "sleep" and w[1] in ("-", ctx.held)]
+    assert not polled, ("a sleep outside a wait on the verb's own job", polled)
 
 
-@step(r"it is refused, or returns within (\d+) seconds")
+@step(r"no wait was taken on the held job")
+def no_wait_only(ctx):
+    no_wait_logged(ctx)
+
+
+@step(r"the held job is gone, its result an exit of 130")
+def dropped(ctx):
+    st = state(ctx)
+    assert ctx.held not in st["queued"] and ctx.held in st["done"], ("the held job", st)
+
+
+@step(r"it is refused, or returns within ([\d.]+) seconds")
 def refused_or_at_once(ctx, bound):
-    assert ctx.p.returncode in (0, 2, 3, 75), ("exit", ctx.p.returncode, ctx.p.stderr[-600:])
+    assert ctx.p.returncode in (0, 1, 2, 3, 75), ("exit", ctx.p.returncode, ctx.p.stderr[-600:])
     assert "Traceback" not in ctx.p.stderr, ctx.p.stderr[-900:]
-    assert ctx.elapsed < int(bound), ("it took", round(ctx.elapsed, 2), "seconds", int(bound))
+    took = own_time(ctx)
+    assert took < float(bound), ("it took", took, "seconds", float(bound))
 
 
 @step(r"it waited on the held job and gave up at its timeout")
