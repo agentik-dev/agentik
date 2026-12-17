@@ -55,11 +55,15 @@ def two(ctx):
     ctx.north = home.repo("north", {3: PROSE_ADR3, 5: PROSE_ADR5})
     ctx.south = home.repo("south", {10: PROSE_ADR10})
     ctx.before = fx.snapshot(home.repos)
+    ctx.before_top = fx.snapshot(home.top)
 
 
-@step(r"no file or folder under the two repositories changed")
+@step(r"no file or folder under the fixture's home, state, config, temp or repositories "
+      r"folders changed")
 def unchanged(ctx):
-    found = fx.changed(ctx.before, fx.snapshot(ctx.home.repos))
+    """The whole scenario folder: `HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `TMPDIR` and
+    the repositories, so a file written outside the ledgers is seen too."""
+    found = fx.changed(ctx.before_top, fx.snapshot(ctx.home.top))
     assert not found, ("paths written, made or removed", found)
 
 
