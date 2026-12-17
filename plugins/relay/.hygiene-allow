@@ -70,6 +70,8 @@ internal/night/plan.go: sibling
 # The plugin's commands and agents name an optional sibling plugin they detect.
 plugin/commands/*.md: sibling
 plugin/agents/*.md: sibling
+# The feature steps read a round 2 result's `decisions` list, the plain word, not the plugin.
+features/steps/*.py: sibling
 # The respeak config names the plugin in its path, and this file names that path.
 .claude/respeak/config.yaml: sibling
 .hygiene-allow: sibling
