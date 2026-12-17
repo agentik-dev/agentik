@@ -16,6 +16,7 @@ from gherkin_run import step
 
 PROFILE = {"profile": "service", "permission_mode": "dontAsk", "allowed_tools": ["Read", "Glob"],
            "disallowed_tools": ["AskUserQuestion"]}
+TIMED_SWITCH = "serve timings with no switch, with the user's layer setting serve on as a switch"
 CONFIGS = {
     "absent": None,
     "a relay section with no serve": "relay:\n  look: 5\n",
@@ -25,12 +26,15 @@ CONFIGS = {
     "absent, with the user's layer setting serve on": None,
     "serve on at the top level, with no relay section": ("serve:\n  enabled: on\n  floor: 0\n  settle: 0\n"
                                                          "  grace: 0.3\n  look: 5\n"),   # F2 of review 2
+    TIMED_SWITCH: "relay:\n  serve:\n    floor: 0\n    settle: 0\n    grace: 0.3\n    look: 5\n",
 }
 USER_LAYER = "serve:\n  model: made-model\n"
 USER_LAYER_ON = {                                    # F7 of review 1: the user's layer never turns serve on
     "absent, with the user's layer setting serve on": ("serve:\n  enabled: on\n  model: made-model\n  floor: 0\n"
                                                        "  settle: 0\n  grace: 0.3\n"),
+    TIMED_SWITCH: "serve: on\n",                     # F3 of review 2: the scalar form, its own branch
 }
+PROFILE_MODEL = {TIMED_SWITCH: "made-model"}         # the scalar user layer sets no model: the profile does
 
 
 def chain_home(ctx):
@@ -49,6 +53,7 @@ def private_home(ctx):
 
 
 @step(r"a fixture checkout named proj whose configuration is (absent|absent, with the user's layer setting serve on"
+      r"|serve timings with no switch, with the user's layer setting serve on as a switch"
       r"|a relay section with no serve|serve on at the top level, with no relay section|serve off|serve on)")
 def checkout(ctx, config):
     tmp = common.fixture(ctx)
@@ -62,7 +67,8 @@ def checkout(ctx, config):
     fx, kid = os.path.join(tmp, "fx"), os.path.join(tmp, "child")
     os.makedirs(fx)
     os.makedirs(kid)
-    for name, obj in (("profile", PROFILE), ("lines", {"checkout": ctx.checkout, "to": []}),
+    profile = dict(PROFILE, model=PROFILE_MODEL[config]) if config in PROFILE_MODEL else PROFILE
+    for name, obj in (("profile", profile), ("lines", {"checkout": ctx.checkout, "to": []}),
                       ("gates", {"chain": "proj", "jobs": []})):
         common.write(os.path.join(fx, name + ".json"), json.dumps(obj))
     shutil.copy(common.AGENTIK_STAND_IN, os.path.join(ctx.bin, "agentik"))
