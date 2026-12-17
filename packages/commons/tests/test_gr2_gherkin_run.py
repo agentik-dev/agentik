@@ -230,5 +230,156 @@ class PrintedLineTest(Base):
             "x\nfeatures/fake.feature:1 passed y"])
 
 
+EXIT_STEPS = r'''
+import atexit
+import json
+import os
+import stat
+import subprocess
+import sys
+
+from gherkin_run import step
+
+SCAN = """
+import json, os, stat
+found = []
+for fd in range(3, 256):
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError:
+        continue
+    if stat.S_ISFIFO(mode):
+        found.append(fd)
+print(json.dumps(found))
+"""
+
+
+def note(name, value):
+    with open(name, "w", encoding="utf-8") as fh:
+        json.dump(value, fh)
+
+
+@step(r"ok")
+def ok(ctx):
+    pass
+
+
+@step(r"the process exits (\d+) at its end and the step (passes|fails)")
+def exits_at_end(ctx, code, how):
+    atexit.register(os._exit, int(code))
+    assert how == "passes", "the step fails"
+
+
+@step(r"the step notes its interpreter's flags")
+def flags(ctx):
+    note("flags.json", {"ignore_environment": sys.flags.ignore_environment,
+                        "no_user_site": sys.flags.no_user_site,
+                        "dont_write_bytecode": sys.flags.dont_write_bytecode})
+
+
+@step(r"the step imports a module of the working folder")
+def imports(ctx):
+    import gr2_module_of_the_top
+    assert gr2_module_of_the_top.VALUE == 1
+
+
+@step(r"the step notes the pipes it would pass on")
+def pipes(ctx):
+    found = []
+    for fd in range(3, 256):
+        try:
+            mode = os.fstat(fd).st_mode
+        except OSError:
+            continue
+        if stat.S_ISFIFO(mode) and os.get_inheritable(fd):
+            found.append(fd)
+    out = subprocess.run([sys.executable, "-c", SCAN], close_fds=False,
+                         stdout=subprocess.PIPE, check=True).stdout
+    note("pipes.json", {"inheritable": found, "started": json.loads(out)})
+'''
+
+
+class ExitBase(Base):
+    def setUp(self):
+        Base.setUp(self)
+        self.write("features/steps/steps.py", EXIT_STEPS)
+
+    def feature(self, *steps):
+        self.write("features/a.feature", "Feature: f\n" + "".join(
+            "  Scenario: s%d\n    Given %s\n" % (i, text) for i, text in enumerate(steps, 1)))
+
+    def noted(self, name):
+        with open(os.path.join(self.top, name), encoding="utf-8") as fh:
+            return json.load(fh)
+
+
+class ExitRecordTest(ExitBase):
+    """R5: exit 0 only where the record names the code the child exited with (CM1-m2)."""
+
+    def test_a_failed_run_whose_process_then_exits_0_exits_1(self):
+        self.feature("the process exits 0 at its end and the step fails")
+        p = self.run_tool("features")
+        err = p.stderr.decode("utf-8", "replace")
+        self.assertEqual(p.returncode, 1, err)
+        self.assertIn("gherkin-run: the run ended before its end (exit 0)", err)
+
+    def test_a_passed_run_whose_process_then_exits_3_exits_1(self):
+        self.feature("the process exits 3 at its end and the step passes")
+        p = self.run_tool("features")
+        err = p.stderr.decode("utf-8", "replace")
+        self.assertEqual(p.returncode, 1, err)
+        self.assertIn("gherkin-run: the run ended before its end (exit 3)", err)
+
+    def test_a_passed_run_whose_process_then_exits_0_exits_0(self):
+        self.feature("the process exits 0 at its end and the step passes", "ok")
+        p = self.run_tool("features")
+        self.assertEqual((p.returncode, p.stderr), (0, b""))
+        self.assertEqual(p.stdout.decode("utf-8").splitlines(), [
+            "features/a.feature:2 passed s1", "features/a.feature:4 passed s2"])
+
+
+class InterpreterFlagsTest(ExitBase):
+    """R6: the child holds the parent's -E, -s and -B (CM1-m3)."""
+
+    def bytecode(self):
+        """The .pyc files under the temp folder: in a __pycache__ folder, or under the cache
+        prefix an interpreter derives from HOME (macOS's own Python 3.9 does), which
+        run_tool sets to the temp folder."""
+        return sorted(os.path.relpath(os.path.join(here, name), self.top)
+                      for here, _, names in os.walk(self.top)
+                      for name in names if name.endswith(".pyc"))
+
+    def test_the_step_sees_the_parents_flags(self):
+        # macOS's own Python 3.9 sets dont_write_bytecode under -E with no cache prefix, -B
+        # or not; there the next test alone holds -B.
+        self.feature("the step notes its interpreter's flags")
+        p = self.run_tool("features", py_flags=("-E", "-s", "-B"))
+        self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+        got = self.noted("flags.json")
+        self.assertTrue(got["ignore_environment"] and got["no_user_site"]
+                        and got["dont_write_bytecode"], got)
+
+    def test_a_dash_b_run_writes_no_bytecode(self):
+        self.write("gr2_module_of_the_top.py", "VALUE = 1\n")
+        self.feature("the step imports a module of the working folder")
+        p = self.run_tool("features", py_flags=("-B",))
+        self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+        self.assertEqual(self.bytecode(), [])
+        p = self.run_tool("features")
+        self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+        self.assertTrue(any(os.path.basename(path).startswith("gr2_module_of_the_top.")
+                            for path in self.bytecode()), self.bytecode())
+
+
+class RecordPipeTest(ExitBase):
+    """R7: the record's pipe is not inheritable in the child (CM1-m4)."""
+
+    def test_no_inheritable_pipe_reaches_a_step_or_its_process(self):
+        self.feature("the step notes the pipes it would pass on")
+        p = self.run_tool("features")
+        self.assertEqual(p.returncode, 0, p.stderr.decode("utf-8", "replace"))
+        self.assertEqual(self.noted("pipes.json"), {"inheritable": [], "started": []})
+
+
 if __name__ == "__main__":
     unittest.main()
