@@ -63,7 +63,8 @@ def fixture_home(ctx, kind):
     session folder. full: as session, and the relay
     and harness state roots hold one folder each, the observer's config file is present, and stubs
     of agentik-spec and agentik-agents are first on PATH, so a read taken only on those paths is
-    run too. A stub exits 0 and prints nothing. legacy: each root found another way than by its
+    run too. A stub answers `describe --json` with a describe/1 object, as the real program does,
+    prints nothing else and exits 0. legacy: each root found another way than by its
     agentik name, and two folders in each: the session root by its environment override, the relay
     root by its old name, the harness root by its name. readonly: as session, and the state home
     is not writable, so the observer's state root cannot be made and doctor exits 1."""
@@ -96,8 +97,11 @@ def fixture_home(ctx, kind):
         os.makedirs(bin_dir)
         for name in ("agentik-spec", "agentik-agents"):
             stub = os.path.join(bin_dir, name)
+            answer = json.dumps({"schema": "agentik.describe/1", "ok": True,
+                                 "tool": name[len("agentik-"):], "version": "0.0.0"})
             with open(stub, "w", encoding="utf-8") as f:
-                f.write("#!/bin/sh\nexit 0\n")
+                f.write("#!/bin/sh\nif [ \"$1\" = describe ] && [ \"$2\" = --json ]; then\n"
+                        "  printf '%%s\\n' '%s'\nfi\nexit 0\n" % answer)
             os.chmod(stub, 0o755)
         env["PATH"] = bin_dir + os.pathsep + env["PATH"]
     if kind == "legacy":
