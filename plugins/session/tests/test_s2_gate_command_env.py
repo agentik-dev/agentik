@@ -95,6 +95,24 @@ def test_command_job_keeps_push_barrier_pairs(box, monkeypatch, form, remotes):
         == ["\nrelay-denies-push\n"] * len(remotes)
 
 
+@pytest.mark.parametrize("queued, served", [
+    (unattended.push_deny(CALLER, ["origin"]), {}),
+    (CALLER, unattended.push_deny({}, ["fork"])),
+    (unattended.push_deny({}, ["origin"]), unattended.push_deny(CALLER, ["fork"])),
+], ids=["runner-none", "caller-none", "both-differ"])
+def test_command_job_reads_the_barrier_from_its_entry(box, monkeypatch, queued, served):
+    """Fix 1 (review 1, F1): a job queued by one caller and served by a runner another
+    session started reads the barrier its entry carries, never the runner's own environment."""
+    caller(monkeypatch, queued)
+    monkeypatch.setattr(gate, "spawn_serve", lambda root, popen=None: False)
+    dump = box.out / "job.env"
+    rc, out, err = run("gate", "run", str(box.path), "--", "/bin/sh", "-c", DUMP % dump)
+    assert rc == 0, (out, err)
+    caller(monkeypatch, served)                     # the runner's own environment
+    gate.serve(box.root, gate.Fx(idle=0, poll=0.05))
+    assert git_vars(dump) == land.barrier_pairs(queued)
+
+
 def digest(v):
     import hashlib
     return hashlib.sha256(v.encode()).hexdigest()[:16]
