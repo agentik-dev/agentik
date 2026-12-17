@@ -846,6 +846,9 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                                             check=None if ns.records_repo else name_check)
             except _NameTaken as refused:
                 return _refuse_name_taken(t, json_mode, repo_name, real_root, refused.taken_by)
+            except state_db.StateError as exc:
+                return _emit_error(t, WORK_IMPORT_SCHEMA, "work import-rows", exc.code,
+                                   exc.reason, json_mode=json_mode, exit_code=2)
             # The rows are written from here on: a lock met at the index is no refusal.
             index_skipped = ""
             try:
