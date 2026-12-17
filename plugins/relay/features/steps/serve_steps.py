@@ -22,6 +22,12 @@ CONFIGS = {
     "serve off": "relay:\n  serve: off\n",
     "serve on": ("relay:\n  serve:\n    enabled: on\n    floor: 0\n    settle: 0\n    grace: 0.3\n"
                  "    look: 5\n"),
+    "absent, with the user's layer setting serve on": None,
+}
+USER_LAYER = "serve:\n  model: made-model\n"
+USER_LAYER_ON = {                                    # F7 of review 1: the user's layer never turns serve on
+    "absent, with the user's layer setting serve on": ("serve:\n  enabled: on\n  model: made-model\n  floor: 0\n"
+                                                       "  settle: 0\n  grace: 0.3\n"),
 }
 
 
@@ -40,7 +46,8 @@ def private_home(ctx):
         os.chmod(d, 0o700)
 
 
-@step(r"a fixture checkout named proj whose configuration is (absent|a relay section with no serve|serve off|serve on)")
+@step(r"a fixture checkout named proj whose configuration is (absent|absent, with the user's layer setting serve on"
+      r"|a relay section with no serve|serve off|serve on)")
 def checkout(ctx, config):
     tmp = common.fixture(ctx)
     ctx.checkout = os.path.join(tmp, "proj")
@@ -49,7 +56,7 @@ def checkout(ctx, config):
     if CONFIGS[config] is not None:
         common.write(os.path.join(ctx.checkout, ".claude", "agentik", "config.yaml"), CONFIGS[config])
     common.write(os.path.join(ctx.env["HOME"], ".config", "agentik", "relay", "config.yaml"),
-                 "serve:\n  model: made-model\n")
+                 USER_LAYER_ON.get(config, USER_LAYER))
     fx, kid = os.path.join(tmp, "fx"), os.path.join(tmp, "child")
     os.makedirs(fx)
     os.makedirs(kid)
