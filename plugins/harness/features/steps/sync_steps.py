@@ -70,6 +70,8 @@ def settings_link(ctx):
     ctx.real = fx.write(os.path.join(ctx.tmp, "kept", "settings.json"), "{}\n", 0o600)
     ctx.link = os.path.join(ctx.env["CLAUDE_CONFIG_DIR"], "settings.json")
     os.symlink(ctx.real, ctx.link)
+    ctx.real_ino = os.stat(ctx.real).st_ino
+    ctx.real_dir = sorted(os.listdir(os.path.dirname(ctx.real)))
 
 
 @step(r"the claude settings are still a symbolic link to that file")
@@ -82,3 +84,13 @@ def mode_kept(ctx):
     with open(ctx.real, encoding="utf-8") as fh:
         assert fh.read() != "{}\n", "the settings were not written"
     assert stat.S_IMODE(os.stat(ctx.real).st_mode) == 0o600, oct(os.stat(ctx.real).st_mode)
+
+
+@step(r"that file was replaced by a new file from a temporary file that is gone")
+def replaced_atomically(ctx):
+    # An atomic replace renames a new file over the old one: the name the link holds now names
+    # another inode, and the folder holds the same names as before (the temporary one is gone).
+    # A write in place into the old file keeps its inode.
+    assert os.stat(ctx.real).st_ino != ctx.real_ino, "the file was written in place, not replaced"
+    after = sorted(os.listdir(os.path.dirname(ctx.real)))
+    assert after == ctx.real_dir, (ctx.real_dir, after)
