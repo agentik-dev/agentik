@@ -177,7 +177,9 @@ class TestDumpEscapesWhatLoadRefuses(unittest.TestCase):
     def test_r11_a_value_ending_in_a_line_feed_round_trips(self):
         # The fix row's R11: a plain value with a final line feed is quoted and escaped, so the
         # line feed is kept and `dump`'s text holds it raw nowhere inside a value.
-        for s in ("x\n", "\n", "x\r\n", ".claude/edit-gates\n"):
+        # Row s3-yamlsubset-plain-scalar-forms, R4: a final carriage return, U+2028 and U+0085
+        # pin review 2's three `_PLAIN` mutants (N1).
+        for s in ("x\n", "\n", "x\r\n", ".claude/edit-gates\n", "x\r", "x\u2028", "x\x85"):
             for obj, lines in (({"a": s}, 1), ({"a": [s, "z"]}, 1),
                                ({"a": [{"k": s, "n": 1}, {"k": "plain"}]}, 3)):
                 with self.subTest(value=s, shape=type(obj["a"]).__name__):
@@ -378,3 +380,40 @@ def _leaves(v):
     if isinstance(v, list):
         return [x for y in v for x in _leaves(y)]
     return [v]
+
+
+# R6: the text `dump` wrote at the base, written out; R1 and R3 change only the forms they name.
+R6_TEXTS = (
+    (".claude/edit-gates", "a: .claude/edit-gates\n"), (".hidden", "a: .hidden\n"),
+    ("history/sittings", "a: history/sittings\n"), ("/p", "a: /p\n"), ("x.5", "a: x.5\n"),
+    ("_5", "a: _5\n"), ("e5", "a: e5\n"), ("E5", "a: E5\n"), (".e5", "a: .e5\n"),
+    ("..5", "a: ..5\n"), (".5.", "a: .5.\n"), (".5x", "a: .5x\n"), (".5e", "a: .5e\n"),
+    (".5e+", "a: .5e+\n"), ("._5", "a: ._5\n"), (".5_0", "a: .5_0\n"),
+    ("yes", 'a: "yes"\n'), ("on", 'a: "on"\n'), ("true", 'a: "true"\n'),
+    ("needs: quoting", 'a: "needs: quoting"\n'), ("x\n", 'a: "x\\n"\n'),
+    (1, "a: 1\n"), (-2, "a: -2\n"), (0.8, "a: 0.8\n"), (0.1, "a: 0.1\n"), (-0.0, "a: -0.0\n"),
+    (1.5e300, "a: 1.5e+300\n"), (10 ** 20, "a: 100000000000000000000\n"),
+)
+
+
+class TestDumpPins(unittest.TestCase):
+    def test_r2_the_writer_number_patterns_are_the_readers(self):
+        from agentik_core import repo_config
+        self.assertEqual(ys._INT.pattern, repo_config._INT.pattern)
+        self.assertEqual(ys._FLOAT.pattern, repo_config._FLOAT.pattern)
+        for spelling in SPELLINGS:
+            with self.subTest(spelling=spelling):
+                self.assertNotIsInstance(load("a: %s\n" % spelling)["a"], str)
+                self.assertIn(spelling, ys._RESERVED)
+
+    def test_r6_nothing_else_text_changes(self):
+        obj = {"z": 1, "a": {"y": [1, "two"], "x": None, "e": {}},
+               "s": "needs: quoting", "t": "true", "i": [{"path": "/p", "sha256": None}]}
+        self.assertEqual(dump(obj), 'z: 1\na:\n  y: [1, two]\n  x: null\n  e: {}\n'
+                                    's: "needs: quoting"\nt: "true"\ni:\n'
+                                    '  - {path: /p, sha256: null}\n')
+        for v, text in R6_TEXTS:
+            with self.subTest(value=v):
+                self.assertEqual(dump({"a": v}), text)
+                got = load(text)["a"]
+                self.assertTrue(_same(got, v), (v, got))
