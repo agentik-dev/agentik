@@ -1,0 +1,84 @@
+"""Steps of features/sync.feature: spec record 12 over `agentik-harness sync`, run through its
+entry module under the fixture home."""
+
+import glob
+import json
+import os
+import stat
+
+from gherkin_run import step
+from features.steps import fixture as fx
+
+
+def sync(ctx):
+    p = fx.harness(ctx, "sync", "--driver", "claude", "--json", ctx.top)
+    assert "Traceback" not in p.stderr, p.stderr[-1500:]
+    return p
+
+
+@step(r"a repository to sync")
+def repo_to_sync(ctx):
+    ctx.top = fx.repo(ctx, "proj", {"README.md": "# proj\n"})
+
+
+@step(r"sync has run for the claude driver")
+def synced(ctx):
+    p = sync(ctx)
+    assert p.returncode == 0, (p.returncode, p.stdout[-400:], p.stderr[-400:])
+    actions = json.loads(p.stdout)["actions"]
+    ctx.targets = [a["target"] for a in actions if os.path.isfile(a["target"])]
+    assert ctx.targets, p.stdout
+    ctx.mtimes = {t: os.stat(t).st_mtime_ns for t in ctx.targets}
+
+
+@step(r"sync runs for the claude driver")
+def run_sync(ctx):
+    ctx.p = sync(ctx)
+
+
+@step(r"sync exits 0")
+def sync_exits_0(ctx):
+    p = ctx.p
+    assert p.returncode == 0, (p.returncode, p.stdout[-400:], p.stderr[-400:])
+    ctx.actions = json.loads(p.stdout)["actions"]
+
+
+@step(r"a sync lock file is under the state folder")
+def lock_in_state(ctx):
+    found = glob.glob(os.path.join(ctx.state, "**", "sync-*.lock"), recursive=True)
+    assert found, "no sync lock file under the state folder"
+
+
+@step(r"no lock file is in the repository")
+def no_lock_in_repo(ctx):
+    found = [os.path.join(d, n) for d, _, ns in os.walk(ctx.top) for n in ns
+             if n.endswith(".lock") and os.sep + ".git" + os.sep not in os.path.join(d, "")]
+    assert not found, found
+
+
+@step(r"each target reads fresh with its modification time unchanged")
+def all_fresh(ctx):
+    got = {a["target"]: a["status"] for a in ctx.actions}
+    assert "wrote" not in got.values(), got
+    assert set(got[t] for t in ctx.targets) == {"fresh"}, got
+    after = {t: os.stat(t).st_mtime_ns for t in ctx.targets}
+    assert after == ctx.mtimes, (ctx.mtimes, after)
+
+
+@step(r"the claude settings are a symbolic link to a 0600 file")
+def settings_link(ctx):
+    ctx.real = fx.write(os.path.join(ctx.tmp, "kept", "settings.json"), "{}\n", 0o600)
+    ctx.link = os.path.join(ctx.env["CLAUDE_CONFIG_DIR"], "settings.json")
+    os.symlink(ctx.real, ctx.link)
+
+
+@step(r"the claude settings are still a symbolic link to that file")
+def still_link(ctx):
+    assert os.path.islink(ctx.link) and os.readlink(ctx.link) == ctx.real, ctx.link
+
+
+@step(r"that file was rewritten and its mode is 0600")
+def mode_kept(ctx):
+    with open(ctx.real, encoding="utf-8") as fh:
+        assert fh.read() != "{}\n", "the settings were not written"
+    assert stat.S_IMODE(os.stat(ctx.real).st_mode) == 0o600, oct(os.stat(ctx.real).st_mode)
