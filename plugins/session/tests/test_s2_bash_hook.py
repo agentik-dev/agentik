@@ -49,10 +49,12 @@ HELPER_READS = (
 RM_DENIED = (
     'rm -rf "$BUILD/out"', "rm -rf $X", 'rm -r -f "${X}/y"', "rm -R $X", 'rm -fR "$X"',
     'rm --recursive "$X/a"', "rm -rf build/out && rm -rf $X", '/bin/rm -rf "$T"',
+    "rm -rf $T/x; T=/tmp/x", "T=; rm -rf $T/x",
 )
 RM_PASSED = (
     "rm -rf build/out", 'rm -f "$X"', "rm -rf '$X'", 'rm -rf "${T:?}"', 'rm -rf "${T:?}/sub"',
     "rm $X", "ls -R $X", "git rm -r --cached src", "cat > s.sh <<'EOF'\nrm -rf $X\nEOF",
+    "echo 'rm -rf $T'", "cat > run.sh <<< 'rm -rf $T'", "T=/tmp/x; rm -rf $T/x",
 )
 
 

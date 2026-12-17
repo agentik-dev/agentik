@@ -13,8 +13,9 @@ s2-live-wiring-bash-hook, R6 to R8).
 - a recursive `rm` of a variable (R7), whoever calls: `rm` with `-r`, `-R` or `--recursive`
   (alone or in a cluster of short flags) and an operand that starts with an unquoted or
   double-quoted `$` expansion, which, empty, may name a path from the root. `${NAME:?}` stops
-  on an empty variable and passes. A heredoc's body is not read (`agentik_core.git_sweep_guard`
-  takes it out), since its text is data.
+  on an empty variable and passes, and so does a variable the line sets to a non-empty word
+  before the `rm` (`T=/tmp/x; rm -rf $T/x`). A heredoc's body (`agentik_core.git_sweep_guard` takes it
+  out) and single-quoted text are not read, since they are data.
 
 Like `agentik_core.git_sweep_guard`, it is a cooperative guard against a mistake in a session a
 person drives, never a security boundary, and it imports no parser module (`lineguard`,
@@ -48,7 +49,7 @@ _STASH_PUSH = _word(r"stash\s+push")
 
 # R7: `rm` as a command's word (a path before it allowed), and the words up to the next operator
 _RM = re.compile(r"(?<![\w./-])(?:/[\w.-]+)*/?rm(?=\s)([^;&|\n)`]*)")
-_VARIABLE = re.compile(r"\"?\$(?!\{\w+:\?)")
+_VARIABLE = re.compile(r"\"?\$(?!\{\w+:\?)\{?(\w*)")
 
 
 def check(line: str, helper: bool = False) -> Optional[str]:
@@ -97,10 +98,12 @@ def _rm_variable(line: str) -> Optional[str]:
     """The first `$` operand of a recursive `rm` in `line`, in backquotes, or None."""
     from agentik_core import git_sweep_guard     # the hook's bundle; never at the module's import
     text = git_sweep_guard._without_heredoc_bodies(line) if "<<" in line else line
+    text = re.sub(r"'[^']*'", "''", text)   # single-quoted text is data: no command, no `$`
     for found in _RM.finditer(text):
         words = found.group(1).split()
         flags = words[:words.index("--")] if "--" in words else words
-        named = [w for w in words if _VARIABLE.match(w)]
+        named = [w for w in words if (v := _VARIABLE.match(w)) and not (v.group(1) and re.search(
+            r"(?<![\w$])%s=[^\s;&|]" % v.group(1), text[:found.start()]))]
         if named and any(re.fullmatch(r"-[a-zA-Z]*[rR][a-zA-Z]*", w)
                          or (len(w) > 2 and "--recursive".startswith(w)) for w in flags):
             return "`%s`" % named[0]
