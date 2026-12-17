@@ -1319,18 +1319,12 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
     return all(_is_readonly_simple_argv(seg) for seg in segments)
 
 
-def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
-    """Return `(paths, git_error)` for live uncached modified, staged, or untracked paths, as
-    `_git_changed_entries` reads them."""
-    paths, _not_worktree_alone, err = _git_changed_entries(repo_root)
-    return paths, err
-
-
 def _git_changed_entries(repo_root: str) -> Tuple[List[str], FrozenSet[str], Optional[str]]:
-    """Return `(paths, not_worktree_alone, git_error)` for live uncached modified, staged, or
-    untracked paths; `not_worktree_alone` holds each path whose status line's index column is
-    not blank (staged, unstaged from HEAD, untracked or unmerged), so its change is not in the
-    work tree alone (brief 5, F1). A
+    """Return `(paths, worktree_alone, git_error)` for live uncached modified, staged, or
+    untracked paths; `worktree_alone` holds each path whose status line is ` M`: a tracked path
+    whose index entry equals HEAD's, changed in the work tree alone. It is an allowlist (brief 6,
+    F1): every other form (staged, removed, untracked, intent-to-add ` A`, unmerged, a type
+    change) is left out, so the screen never excuses it. A
     gitlink's own work tree is not entered (`--ignore-submodules=all`, R8); a gitlink staged is
     named by the snapshot's index read. Both reads take their attributes from HEAD's tree with
     every configured filter driver blanked and hook off (`_probe_settings`), so no program runs
@@ -1344,7 +1338,7 @@ def _git_changed_entries(repo_root: str) -> Tuple[List[str], FrozenSet[str], Opt
             seen.add(p)
             paths.append(p)
 
-    not_worktree_alone = set()
+    worktree_alone = set()
     source, off, err = _probe_settings(repo_root)
     if err is not None:
         return [], frozenset(), err
@@ -1363,8 +1357,8 @@ def _git_changed_entries(repo_root: str) -> Tuple[List[str], FrozenSet[str], Opt
     for entry in proc.stdout.decode("utf-8", errors="replace").split("\0"):
         if len(entry) > 3:
             _add(entry[3:])
-            if entry[0] != " ":
-                not_worktree_alone.add(entry[3:])
+            if entry[:2] == " M":
+                worktree_alone.add(entry[3:])
 
     # Diff against HEAD (if HEAD exists; unborn HEAD returns non-zero while status above succeeded)
     try:
@@ -1378,7 +1372,7 @@ def _git_changed_entries(repo_root: str) -> Tuple[List[str], FrozenSet[str], Opt
         for p in diff_proc.stdout.decode("utf-8", errors="replace").split("\0"):
             _add(p)
 
-    return sorted(paths), frozenset(not_worktree_alone), None
+    return sorted(paths), frozenset(worktree_alone), None
 
 
 _StatRecord = Tuple[object, ...]
@@ -1691,9 +1685,9 @@ def screen_git_changes(
     moved to another commit is not named by that rule. With `before`, a path the probes list
     whose stat record before the command equals its record after is excused (a filtered file's
     bytes differ from its blob without any change; brief 4, F1), but only where its status line
-    shows a change in the work tree alone: a path whose index entry differs from HEAD's (a blob
-    staged, the path unstaged, its mode flipped) or that is untracked is never excused, by this
-    check or a later one (brief 5, F1); a path the snapshot does not
+    is ` M`, a tracked path changed in the work tree alone: every other form (a blob staged, the
+    path unstaged, its mode flipped, an untracked path, an intent-to-add entry ` A`) is never
+    excused, by this check or a later one (briefs 5 and 6, F1); a path the snapshot does not
     record (outside planes 1 and 2) is judged by `check_write` alone. With `before=None` the
     screen sees only what `git status` and `git diff HEAD` list.
     """
@@ -1703,7 +1697,7 @@ def screen_git_changes(
     if before is not None:
         after = snapshot_protected(active_fence.repo_root, active_fence)
         snap_violations = _snapshot_changes(active_fence, before, after)
-    changed, not_worktree_alone, git_err = _git_changed_entries(active_fence.repo_root)
+    changed, worktree_alone, git_err = _git_changed_entries(active_fence.repo_root)
     if git_err is not None:
         return ScreenResult(
             ok=False,
@@ -1722,7 +1716,7 @@ def screen_git_changes(
         )
     violations: List[FenceDecision] = []
     for rel in changed:
-        if (before is not None and after is not None and rel not in not_worktree_alone
+        if (before is not None and after is not None and rel in worktree_alone
                 and _untouched(before, after, rel)):
             continue
         decision = active_fence.check_write(rel)
