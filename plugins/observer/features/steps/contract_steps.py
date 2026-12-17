@@ -57,13 +57,15 @@ def package_top():
     return os.path.dirname(os.path.realpath(list(spec.submodule_search_locations)[0]))
 
 
-@step(r"a (bare|session|full) fixture home")
+@step(r"a (bare|session|full|legacy) fixture home")
 def fixture_home(ctx, kind):
     """bare: no state root, so doctor's run is not ok. session: the session state root holds one
     session folder. full: as session, and the relay
     and harness state roots hold one folder each, the observer's config file is present, and stubs
     of agentik-spec and agentik-agents are first on PATH, so a read taken only on those paths is
-    run too. A stub exits 0 and prints nothing."""
+    run too. A stub exits 0 and prints nothing. legacy: each root found another way than by its
+    agentik name, and two folders in each: the session root by its environment override, the relay
+    root by its old name, the harness root by its name."""
     base = os.path.realpath(tempfile.mkdtemp(prefix="observer-contract-"))
     ctx.cleanup(lambda: shutil.rmtree(base, ignore_errors=True))
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
@@ -90,6 +92,13 @@ def fixture_home(ctx, kind):
                 f.write("#!/bin/sh\nexit 0\n")
             os.chmod(stub, 0o755)
         env["PATH"] = bin_dir + os.pathsep + env["PATH"]
+    if kind == "legacy":
+        session = os.path.join(base, "session-override")
+        env["AGENTIK_SESSION_STATE"] = session
+        for root, child in ((session, "sessions"), (os.path.join(state, "agent-relay"), "nights"),
+                            (os.path.join(state, "agentik-harness"), "sessions")):
+            for leaf in ("a", "b"):
+                os.makedirs(os.path.join(root, child, leaf))
     ctx.base, ctx.env, ctx.top = base, env, package_top()
 
 
