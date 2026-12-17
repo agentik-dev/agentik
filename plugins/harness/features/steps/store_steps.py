@@ -365,9 +365,10 @@ def keys_held(ctx):
 
 @step(r"finding n1 is set to level (S\d) in (\w+) with the reason (.+?)(?: and the reproduction (.+))?")
 def level(ctx, lvl, name, reason, repro=None):
-    text = reason[1:-1].encode("ascii").decode("unicode_escape") if reason.startswith('"') \
-        else reason
-    extra = ["--reproducer", repro] if repro else []
+    def unquote(t):  # a quoted text carries its escapes, as `\x07`
+        return t[1:-1].encode("ascii").decode("unicode_escape") if t.startswith('"') else t
+    text = unquote(reason)
+    extra = ["--reproducer", unquote(repro)] if repro else []
     verb(ctx, ["findings", "level", "n1", lvl, "--reason", text, "--json"] + extra, repos(ctx)[name])
 
 
