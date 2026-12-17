@@ -23,6 +23,8 @@ CONFIGS = {
     "serve on": ("relay:\n  serve:\n    enabled: on\n    floor: 0\n    settle: 0\n    grace: 0.3\n"
                  "    look: 5\n"),
     "absent, with the user's layer setting serve on": None,
+    "serve on at the top level, with no relay section": ("serve:\n  enabled: on\n  floor: 0\n  settle: 0\n"
+                                                         "  grace: 0.3\n  look: 5\n"),   # F2 of review 2
 }
 USER_LAYER = "serve:\n  model: made-model\n"
 USER_LAYER_ON = {                                    # F7 of review 1: the user's layer never turns serve on
@@ -47,7 +49,7 @@ def private_home(ctx):
 
 
 @step(r"a fixture checkout named proj whose configuration is (absent|absent, with the user's layer setting serve on"
-      r"|a relay section with no serve|serve off|serve on)")
+      r"|a relay section with no serve|serve on at the top level, with no relay section|serve off|serve on)")
 def checkout(ctx, config):
     tmp = common.fixture(ctx)
     ctx.checkout = os.path.join(tmp, "proj")
