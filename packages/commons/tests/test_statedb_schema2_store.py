@@ -379,6 +379,14 @@ class TestR4Unreadable(Base):
             with self.subTest(root=root), self.assertRaises(state_db.InvalidEncoding):
                 state_db.repo_identity(root, env=self.fake("exit1"))
 
+    def test_r4_a_root_with_a_nul_and_a_lone_surrogate(self):
+        root = str(self.tmp) + "/\udcff\0x"
+        with self.assertRaises(state_db.InvalidEncoding) as cm:
+            state_db.repo_identity(root, env=self.fake("exit1"))
+        self.assertEqual(cm.exception.code, "invalid_encoding")
+        self.assertIn("holds a NUL", str(cm.exception))
+        self.assertIn("\\xff\\x00x", str(cm.exception))
+
     def test_r4_location_variables_change_no_identity(self):
         repo = self.records(self.tmp / "top" / "proj", repo=True)
         (repo / "sub").mkdir()
