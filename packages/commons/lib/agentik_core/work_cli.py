@@ -382,9 +382,9 @@ def _refuse_taken(t: term.Term, json_mode: bool, conn: sqlite3.Connection, real_
     return _emit_error(
         t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
         "refused: the records name %s %s; where the rows are this root's, import it once "
-        "with --records-repo %s, which claims the name, else import it under another name"
+        "with --records-repo=%s, which claims the name, else import it under another name"
         % (name, why, shlex.quote(name)),
-        fix="agentik work import-rows %s --records-repo %s" % (root_q, shlex.quote(name)),
+        fix="agentik work import-rows %s --records-repo=%s" % (root_q, shlex.quote(name)),
         json_mode=json_mode, exit_code=2, extra=extra,
     )
 
@@ -1692,7 +1692,8 @@ def cmd_work(args, out, err) -> int:
         if getattr(args, "root", None):
             argv.append(args.root)
         if getattr(args, "records_repo", None):
-            argv.extend(["--records-repo", args.records_repo])
+            # One word, so a name starting with `-` is never read as an option.
+            argv.append("--records-repo=" + args.records_repo)
     elif sub in ("list", "status"):
         if getattr(args, "all", False):
             argv.append("--all")

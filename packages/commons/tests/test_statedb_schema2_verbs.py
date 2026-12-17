@@ -28,6 +28,7 @@ import test_statedb_schema2_store as s2  # noqa: E402  (packet a's fixture helpe
 
 state_db, work_cli = s2.state_db, s2.work_cli
 NOW, NICE, UNNAME, ident = s2.NOW, s2.NICE, s2.UNNAME, s2.ident
+HARNESS_LIB = str(HERE.parents[2] / "plugins" / "harness" / "plugin" / "lib")
 TABLES = ("work_items", "findings", "import_runs", "records_names", "repositories")
 
 # Two of these start at one instant: argv is lib, db, root, barrier, tag; it prints its JSON.
@@ -282,8 +283,8 @@ class TestR1Binding(VerbBase):
 
 class TestR9Held(VerbBase):
     def claimed(self, root, error, name):
-        self.assertEqual(error["remedy"], "agentik work import-rows %s --records-repo %s"
-                         % (shlex.quote(str(root)), name))
+        self.assertEqual(error["remedy"], "agentik work import-rows %s --records-repo=%s"
+                         % (shlex.quote(str(root)), shlex.quote(name)))
         self.assertIn("where the rows are this root's", error["message"])
         rc, _, text = self.run_remedy(error)
         self.assertEqual(rc, 0, text)
@@ -342,6 +343,69 @@ class TestR9Held(VerbBase):
 
 
 # ---- R10: review 5's S2, S4 and S7 -------------------------------------------------------------
+
+class TestR9RemedyAsPrinted(VerbBase):
+    """R9's held remedy, run as printed, claims the name through `run_work` and through the
+    `agentik` CLI (the harness parser and `cmd_work`), for a name a shell or argparse reads
+    as more than one word: one starting with `-`, one holding a space."""
+
+    def shared(self, name):
+        a = self.records(self.tmp / "sh" / "a" / name)
+        b = self.records(self.tmp / "sh" / "b" / name)
+        (b / "NICE_TO_HAVE.md").write_text(NICE + s2.MORE)   # its own row, n2
+        self.schema1([["open"], ["import", str(a), NOW, name],
+                      ["import", str(b), NOW + 10, name]])
+        error = self.refused("import-rows", str(a))
+        self.assertEqual(error["held"], "shared")
+        self.assertEqual(error["remedy"], "agentik work import-rows %s --records-repo=%s"
+                         % (shlex.quote(str(a)), shlex.quote(name)))
+        self.assertIn("with --records-repo=%s, which claims" % shlex.quote(name),
+                      error["message"])
+        return a, error
+
+    def cli(self, *argv):
+        """`agentik <argv>` through the harness CLI: (exit, all output)."""
+        if HARNESS_LIB not in sys.path:
+            sys.path.append(HARNESS_LIB)
+        from agentik_harness import cli
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            rc = cli.main(list(argv), out=out, err=err, env=self.env)
+        except SystemExit as exc:
+            rc = exc.code
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_r9_the_remedy_as_printed_through_run_work(self):
+        for i, name in enumerate(("-proj", "made up")):
+            with self.subTest(name=name):
+                self.db = self.tmp / ("state-%d.db" % i)
+                a, error = self.shared(name)
+                rc, _, text = self.run_remedy(error)
+                self.assertEqual(rc, 0, text)
+                self.assertEqual(self.names()[name], (ident(a), None, None))
+                self.ok("import-rows", str(a))
+
+    def test_r9_the_remedy_as_printed_through_the_agentik_cli(self):
+        for i, name in enumerate(("-proj", "made up")):
+            with self.subTest(name=name):
+                self.db = self.tmp / ("state-%d.db" % i)
+                a, error = self.shared(name)
+                argv = shlex.split(error["remedy"])
+                self.assertEqual(argv[0], "agentik")
+                rc, text = self.cli(*(argv[1:] + ["--db", str(self.db), "--json"]))
+                self.assertEqual(rc, 0, text)
+                self.assertEqual(self.names()[name], (ident(a), None, None))
+
+
+class TestPrinted(unittest.TestCase):
+    def test_a_nul_prints_as_its_escape(self):
+        self.assertEqual(work_cli._printed("/a/b\0c"), "/a/b\\x00c")
+        self.assertEqual(work_cli._printed(b"/a/b\0c"), "/a/b\\x00c")
+
+    def test_a_lone_surrogate_prints_as_its_byte(self):
+        self.assertEqual(work_cli._printed("/a/\udcff"), "/a/\\xff")
+        self.assertEqual(work_cli._printed(b"/a/\xff"), "/a/\\xff")
+
 
 class TestR10Stores(VerbBase):
     def s2(self, wt_at):
@@ -514,6 +578,14 @@ class TestP1Texts(VerbBase):
         self.assertEqual(error["remedy"], "git -C %s rev-parse --git-common-dir"
                          % shlex.quote(str(a)))
         self.assertIn(str(a), error["message"])
+
+    def test_p1_repo_unreadable_remedy_quotes_a_root_with_a_space(self):
+        a = self.records(self.tmp / "made up" / "proj")
+        (a / ".git").write_text("gitdir: %s\n" % (self.tmp / "missing"))
+        error = self.refused("import-rows", str(a), code="repo_unreadable")
+        self.assertEqual(shlex.split(error["remedy"]),
+                         ["git", "-C", os.path.realpath(str(a)), "rev-parse",
+                          "--git-common-dir"])
 
     def test_p1_a_plain_refusal_is_one_line_on_stderr(self):
         a = self.records(self.tmp / "t" / "a" / "proj")
