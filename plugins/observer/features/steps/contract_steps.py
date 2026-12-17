@@ -57,8 +57,11 @@ def package_top():
     return os.path.dirname(os.path.realpath(list(spec.submodule_search_locations)[0]))
 
 
-@step(r"a fixture home with a readable session state root")
-def fixture_home(ctx):
+@step(r"a (session|full) fixture home")
+def fixture_home(ctx, kind):
+    """session: the session state root holds one session folder. full: as session, and the relay
+    and harness state roots hold one folder each, and the observer's config file is present, so a
+    read taken only on those paths is run too."""
     base = os.path.realpath(tempfile.mkdtemp(prefix="observer-contract-"))
     ctx.cleanup(lambda: shutil.rmtree(base, ignore_errors=True))
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
@@ -67,7 +70,15 @@ def fixture_home(ctx):
                       ("TMPDIR", "tmp")):
         env[name] = os.path.join(base, sub)
         os.makedirs(env[name], exist_ok=True)
-    os.makedirs(os.path.join(env["XDG_STATE_HOME"], "agentik-session", "sessions", "s1"))
+    state = env["XDG_STATE_HOME"]
+    os.makedirs(os.path.join(state, "agentik-session", "sessions", "s1"))
+    if kind == "full":
+        os.makedirs(os.path.join(state, "agentik-relay", "nights", "n1"))
+        os.makedirs(os.path.join(state, "agentik-harness", "sessions", "h1"))
+        config = os.path.join(env["XDG_CONFIG_HOME"], "agentik", "observer")
+        os.makedirs(config)
+        with open(os.path.join(config, "config.yaml"), "w", encoding="utf-8") as f:
+            f.write("# a fixture: the observer reads no key of it yet\n")
     ctx.base, ctx.env, ctx.top = base, env, package_top()
 
 
