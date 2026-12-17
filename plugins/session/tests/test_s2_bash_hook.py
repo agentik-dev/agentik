@@ -156,6 +156,29 @@ class SweepHookTest(unittest.TestCase):
                     self.assertEqual(got, "deny")
                     self.assertIn("sweep", reason)
 
+    def test_covered_target_by_c_or_cd_from_uncovered_cwd_denied(self):
+        """Review 1 B3: coverage is read for the working folder and for each folder a `-C` or
+        `cd` of the line names; the checks run where any of them is covered."""
+        with Box(covered=False) as box:
+            other = Path(box.cwd).parent / "c"
+            (other / ".git").mkdir(parents=True)
+            (other / "CLAUDE.md").write_text(
+                "# Another checkout\n\n5. **Pushes.** The session pushes.\n"
+                "36. **Commits.** Commit by explicit path.\n", encoding="utf-8")
+            for line, more, said in (
+                    ("git -C %s add -A" % other, {}, "sweep"),
+                    ('cd "%s" && git add -A' % other, {}, "sweep"),
+                    ("cd ../c && git commit -am wip", {}, "sweep"),
+                    ("git -C '%s' push" % other, HELPER, "a helper never pushes"),
+                    ("cd %s && git push origin main" % other, HELPER, "a helper never pushes")):
+                with self.subTest(line=line):
+                    got, reason = decision(box.run(line, **more))
+                    self.assertEqual(got, "deny")
+                    self.assertIn(said, reason)
+            for line in ("cd ../nowhere && git add -A", "git -C %s add -A" % box.cwd):
+                with self.subTest(line=line):
+                    self.assertNotEqual(decision(box.run(line))[0], "deny")
+
     def test_named_add_passes(self):
         with Box() as box:
             for line in ("git add a.txt b.txt", "git commit -m wip a.txt", "git log | cat"):

@@ -1924,16 +1924,33 @@ def _deny(reason: str, note: str | None) -> dict:
     return out
 
 
+# A folder a line names by `git -C <dir>` or `cd <dir>`, bare or in one pair of quotes
+_TARGET = re.compile(r"""(?<![\w-])(?:-C|cd)[ \t]+("[^"\n]*"|'[^'\n]*'|[^\s;&|()<>'"]+)""")
+
+
 def _covered(payload: dict, env, rule: str) -> bool:
-    """Whether lineguard's rule `rule` (`sweep`, `push`) covers the checkout the call stands
-    in, by lineguard's own folder test: the cwd's checkout (`lineguard.top_of`) and a title of
-    the rule's cell in the `CLAUDE.md` files it reads (`lineguard.arming`)."""
+    """Whether lineguard's rule `rule` (`sweep`, `push`) covers a checkout the call stands in
+    or names, by lineguard's own folder test: the checkout (`lineguard.top_of`) of the cwd or of
+    a folder the line names by `-C` or `cd` (review 1 B3), relative to the cwd, a leading `~` or
+    `$HOME` read from `env`, and a title of the rule's cell in the `CLAUDE.md` files it reads
+    (`lineguard.arming`). Any one covered is enough."""
     cwd = payload.get("cwd")
     if not (isinstance(cwd, str) and os.path.isabs(cwd) and "\0" not in cwd):
         return False
+    command = (payload.get("tool_input") or {}).get("command")
+    folders, home = [cwd], (env or {}).get("HOME") or ""
+    for word in _TARGET.findall(command if isinstance(command, str) else ""):
+        word = word[1:-1] if word[:1] in "'\"" and len(word) > 1 else word
+        word = re.sub(r"^(?:~|\$HOME|\$\{HOME\})(?=/|$)", lambda _: home, word) if home else word
+        if word and "\0" not in word and word not in folders:
+            folders.append(os.path.normpath(os.path.join(cwd, word)))
     cell = next(c for name, c, *_ in lineguard.RULES if name == rule)
-    top = lineguard.top_of(cwd, {})
-    return bool(top and lineguard.arming(cell, top, env))
+    seen: dict = {}
+    for folder in folders:
+        top = lineguard.top_of(folder, seen)
+        if top and lineguard.arming(cell, top, env):
+            return True
+    return False
 
 
 def _bash_checks(payload: dict, env) -> str | None:
