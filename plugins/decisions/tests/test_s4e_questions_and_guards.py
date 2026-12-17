@@ -13,12 +13,13 @@ import tempfile
 from unittest import mock
 
 import decisions
-from decisions import answer, cli, questions, selector, speak
+from decisions import answer, batchaccept, cli, questions, selector, speak
 from tests.hermetic import SAMPLE
 from tests import test_answer
 from tests import test_d45_format_guard as d45
 from tests import test_d54_format2_batch as d54
 from tests.test_answer_head import Repo
+from tests.test_in5a_reply import PERSON
 from tests.test_ask import REWORDS
 from tests.test_new import PARTS, SAMPLE_QUESTIONS, Base, sha
 from tests.test_ux16_ask_wait import LINE, ONE, SOURCED
@@ -392,7 +393,9 @@ class R6Guards(d45.Base):
 
     def test_r6_reply_still_writes_beside_a_readable_ledger(self):
         repo = self.repo("spoold", self.ONE)
-        code, out, err = self.run_cli("reply", "8", "--pick", "Both", "--yes")
+        # s2-live-wiring-reply-tty R1, R2: --yes writes for a person at a terminal of their own
+        with mock.patch.dict(batchaccept.HOST, PERSON):
+            code, out, err = self.run_cli("reply", "8", "--pick", "Both", "--yes")
         self.assertEqual(code, 0, out + err)
         with open(os.path.join(repo, "OPEN-QUESTIONS.md"), encoding="utf-8") as handle:
             self.assertIn("**Your answer:** Both\n", handle.read())
