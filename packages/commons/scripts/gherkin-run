@@ -129,8 +129,20 @@ def _title(line):
     return None, None
 
 
+def _trim(cell):
+    """`cell` without the whitespace at its ends, each line feed kept: in a cell, only an
+    escape makes one."""
+    i, j = 0, len(cell)
+    while i < j and cell[i] != "\n" and cell[i].isspace():
+        i += 1
+    while j > i and cell[j - 1] != "\n" and cell[j - 1].isspace():
+        j -= 1
+    return cell[i:j]
+
+
 def _cells(path, n, line):
-    """The cells of the table row `line`, which starts with `|`, unescaped and trimmed."""
+    """The cells of the table row `line`, which starts with `|`, unescaped and trimmed; an
+    escaped line feed at a cell's end is kept, and one after the last `|` is refused."""
     cells, cell, i = [], "", 1
     while i < len(line):
         ch = line[i]
@@ -139,12 +151,12 @@ def _cells(path, n, line):
             i += 2
             continue
         if ch == "|":
-            cells.append(cell.strip())
+            cells.append(_trim(cell))
             cell = ""
         else:
             cell += ch
         i += 1
-    if cell.strip():
+    if _trim(cell):
         raise Refused(path, n, "The table row does not end with `|`.")
     return cells
 
