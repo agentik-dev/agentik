@@ -103,6 +103,8 @@ TEXT_KEYS = ("handover_state", "successor_cid", "last_notified_swarm", "parent_c
              "session_mode", "fallback_command", "mark")
 
 UNREADABLE = "a successor whose id is not readable"
+DONE = ("This conversation's handover completed with no successor; Agentik terminated a stale "
+        "scheduled or system wakeup.")
 
 
 class PointerBase(PointerFieldBase):
@@ -486,20 +488,61 @@ class NullSuccessorTest(PointerBase):
                 self.assertNotIn("handed over", self.message(resp))
 
     def test_the_held_cases_end_the_wakeup(self):
+        # R12: a completed handover with no successor names none; "not readable" is for a
+        # successor that is present and unreadable alone.
         doc = self.pointer("a")
-        cases = [("completed, successor null", dict(doc, successor_cid=None)),
-                 ("completed, successor absent", {k: v for k, v in doc.items() if k != "successor_cid"})]
+        cases = [("completed, successor null", dict(doc, successor_cid=None), DONE),
+                 ("completed, successor absent",
+                  {k: v for k, v in doc.items() if k != "successor_cid"}, DONE)]
         for slabel, state in (("completed", "completed"), ("none", "none")):
             for vlabel, value in (("7", 7), ("0", 0), ("true", True), ("false", False), ("[]", []),
                                   ("[1]", [1]), ("{}", {}), ('{"a": 1}', {"a": 1}), ("empty", ""),
                                   ("blank", "   ")):
                 cases.append(("%s, successor %s" % (slabel, vlabel),
-                              dict(doc, handover_state=state, successor_cid=value)))
-        for label, ptr in cases:
+                              dict(doc, handover_state=state, successor_cid=value), UNREADABLE))
+        for label, ptr, words in cases:
             with self.subTest(label):
                 resp = self.call(json.dumps(ptr), "PreInvocation", self.payload(self.tpath, 0))
                 self.assertEqual(resp.get("terminationBehavior"), "terminate")
-                self.assertIn(UNREADABLE, self.message(resp))
+                self.assertIn(words, self.message(resp))
+                if words == DONE:
+                    self.assertNotIn("not readable", json.dumps(resp))
+
+
+class DonePointerTest(PointerBase):
+    """R12: the pointer `respawn --done` writes (`conversations_client.py`'s done path) names no
+    successor: an owner turn answers as at the base, and a wakeup ends with words that name none."""
+
+    def done_pointer(self, drop_successor=False):
+        doc = dict(self.good)
+        doc.update(handover_state="completed", handover_kind="done", handed_over_at=self.handed,
+                   successor_cid=None, successor_attached_at=None, fallback_command=None,
+                   handover_error=None)
+        if drop_successor:
+            doc.pop("successor_cid")
+        return json.dumps(doc)
+
+    def shapes(self):
+        return (("successor null", self.done_pointer()),
+                ("successor absent", self.done_pointer(drop_successor=True)))
+
+    def test_an_owner_turn_gets_no_notice(self):
+        for label, text in self.shapes():
+            with self.subTest(label):
+                resp = self.call(text, "PreInvocation", self.payload(self.owner_tpath, 3))
+                self.assertNotIn("terminationBehavior", resp)
+                said = json.dumps(resp)
+                self.assertNotIn("handed over", said)
+                self.assertNotIn("not readable", said)
+                self.assertNotIn("successor", said)
+
+    def test_a_wakeup_ends_with_words_that_name_no_successor(self):
+        for label, text in self.shapes():
+            with self.subTest(label):
+                resp = self.call(text, "PreInvocation", self.payload(self.tpath, 0))
+                self.assertEqual(resp.get("terminationBehavior"), "terminate")
+                self.assertIn(DONE, self.message(resp))
+                self.assertNotIn("not readable", json.dumps(resp))
 
 
 class PathGuardTest(PointerBase):
