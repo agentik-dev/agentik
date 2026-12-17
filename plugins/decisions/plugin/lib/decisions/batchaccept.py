@@ -321,33 +321,57 @@ class TerminalChallenge:
     source = "accepted by a code typed at the terminal"
 
     def __call__(self, digest_, err):
-        why = in_session(HOST["env"](), HOST["ancestors"])
-        rule = "accept: this batch is written only on a code typed at a terminal of your own"
-        if why is not None:
-            raise Refusal("%s, and this runs inside an agent's session (%s): run the line in a "
-                          "terminal of your own; nothing written" % (rule, why))
-        try:
-            term = HOST["tty"]()
-        except OSError as exc:
-            raise Refusal("%s, and there is no terminal to ask at (/dev/tty: %s): run the line "
-                          "in a terminal of your own; nothing written"
-                          % (rule, exc.strerror or exc))
-        try:
-            with term:
-                code = "".join(secrets.choice(CODE_CHARS) for _ in range(CODE_LEN))
-                term.write(("accept: to write the batch sha256 %s, type the code %s and press "
-                            "return (anything else writes nothing): "
-                            % (digest_[:SHOWN], code)).encode("utf-8", "replace"))
-                answer = term.readline(ANSWER_CAP)
-        except OSError as exc:
-            raise Refusal("accept: the terminal could not be read (%s); nothing written"
-                          % (exc.strerror or exc))
-        if not answer:
-            raise Refusal("accept: end of input at the terminal, and no code typed; nothing "
-                          "written")
-        if not secrets.compare_digest(answer.strip(), code.encode("ascii")):
-            raise Refusal("accept: the answer was not the code shown at the terminal; nothing "
-                          "written")
+        challenge("accept",
+                  "accept: this batch is written only on a code typed at a terminal of your own",
+                  lambda code: "accept: to write the batch sha256 %s, type the code %s and press "
+                               "return (anything else writes nothing): " % (digest_[:SHOWN], code))
+
+
+def challenge(verb, rule, prompt, tail="nothing written"):
+    """R3: one code typed at `/dev/tty` confirms, else a Refusal opening with `rule` or
+    `verb` and ending with `tail`; `prompt(code)` is the line written to the terminal alone.
+    The batch `accept` and `render --repair` (qa3-decisions-recovery-2 R2) share it."""
+    why = in_session(HOST["env"](), HOST["ancestors"])
+    if why is not None:
+        raise Refusal("%s, and this runs inside an agent's session (%s): run the line in a "
+                      "terminal of your own; %s" % (rule, why, tail))
+    try:
+        term = HOST["tty"]()
+    except OSError as exc:
+        raise Refusal("%s, and there is no terminal to ask at (/dev/tty: %s): run the line "
+                      "in a terminal of your own; %s" % (rule, exc.strerror or exc, tail))
+    try:
+        with term:
+            code = "".join(secrets.choice(CODE_CHARS) for _ in range(CODE_LEN))
+            term.write(prompt(code).encode("utf-8", "replace"))
+            answer = term.readline(ANSWER_CAP)
+    except OSError as exc:
+        raise Refusal("%s: the terminal could not be read (%s); %s"
+                      % (verb, exc.strerror or exc, tail))
+    if not answer:
+        raise Refusal("%s: end of input at the terminal, and no code typed; %s" % (verb, tail))
+    if not secrets.compare_digest(answer.strip(), code.encode("ascii")):
+        raise Refusal("%s: the answer was not the code shown at the terminal; %s"
+                      % (verb, tail))
+
+
+GATED_SHOWN = 10                            # qa3-decisions-recovery-2 R2: files a prompt names
+
+
+def repair_challenge(digest_, gated):
+    """qa3-decisions-recovery-2 R2: `render --repair`'s one question at the terminal before
+    it changes the edit-gated files `gated` (their names as shown), for the journal whose
+    sha256 is `digest_`. No flag, variable or stdin stands in for it."""
+    named = ", ".join(gated[:GATED_SHOWN])
+    if len(gated) > GATED_SHOWN:
+        named += " and %d more" % (len(gated) - GATED_SHOWN)
+    challenge("render --repair",
+              "render --repair: a stopped write that changes an edit-gated file is completed "
+              "only on a code typed at a terminal of your own",
+              lambda code: "render --repair: to complete the stopped write of the journal "
+                           "sha256 %s, which changes %s, type the code %s and press return "
+                           "(anything else writes nothing): " % (digest_[:SHOWN], named, code),
+              tail="nothing written, and the journal stays")
 
 
 def _base(command):
