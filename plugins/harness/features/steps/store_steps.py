@@ -310,6 +310,31 @@ def dirty_count(ctx, n):
     assert got and got[0]["dirty"] == int(n), (got, ctx.p.stderr[-400:])
 
 
+@step(r"a check-queue job (\w+) labelled alpha is recorded in the store")
+def gate_job(ctx, job):
+    # each job a minute after the last, so the one recorded last is the newest
+    ctx.jobs = getattr(ctx, "jobs", 0) + 1
+    code = ("c = state_db.open(sys.argv[1])\n"
+            "at = state_db.iso(time.time() + 60 * int(sys.argv[3]))\n"
+            "c.execute(\"INSERT INTO gate_jobs (job_id, repo_path, head_sha, label, state, exit_code, \"\n"
+            "          \"started_at, ended_at) VALUES (?, ?, 'abc', 'alpha', 'exit', 1, ?, ?)\",\n"
+            "          (sys.argv[2], sys.argv[4], at, at))\n"
+            "c.commit(); c.close(); print('{}')\n")
+    store_json(ctx, code, ctx.env["AGENTIK_STATE_DB"], job, str(ctx.jobs), repos(ctx)["proj"])
+
+
+@step(r"the listed row alpha reads check-queue job (\w+)")
+def gate_of(ctx, job):
+    doc = json.loads(ctx.p.stdout.strip().splitlines()[-1])
+    got = [r for r in doc["rows"] if r["row"] == "alpha"]
+    assert got, (doc, ctx.p.stderr[-400:])
+    gate = got[0]["gate"]
+    if job == "none":
+        assert gate is None, gate
+    else:
+        assert gate is not None and gate["id"] == job and gate["label"] == "alpha", gate
+
+
 @step(r"the decisions tool is on PATH from this tree")
 def decisions_tool(ctx):
     tool = os.path.join(os.path.dirname(fx.TOP), "decisions", "plugin", "bin", "agentik-decisions")
