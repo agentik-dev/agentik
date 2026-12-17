@@ -267,10 +267,12 @@ class TestR1Binding(VerbBase):
         self.ok("import-rows", str(b), "--records-repo", "beta")
 
     def test_r1_a_named_run_beside_unnamed_runs_of_another_repository(self):
-        """`a/proj` unnamed and `b/proj` named `proj` wrote in one second: neither binds it."""
+        """`a/proj`'s two unnamed runs and `b/proj`'s run named `proj` started in one second:
+        the named run does not bind the name to its repository."""
         a = self.records(self.tmp / "n" / "a" / "proj")
         b = self.records(self.tmp / "n" / "b" / "proj")
-        self.schema1([["open"], ["import", str(a), NOW, None], ["import", str(b), NOW, "proj"]])
+        self.schema1([["open"], ["import", str(a), NOW, None], ["import", str(a), NOW, None],
+                      ["import", str(b), NOW, "proj"]])
         for root in (b, a):
             error = self.refused("import-rows", str(root))
             self.assertEqual(error["held"], "unknown")
@@ -407,6 +409,7 @@ class TestR11Lock(VerbBase):
                                                      "log": str(log), "git": s2.GIT})
         (bin_dir / "git").chmod(0o755)
         env = dict(self.env, PATH=os.pathsep.join([str(bin_dir), s2.BASE_PATH]))
+        os.environ["PATH"] = env["PATH"]   # a read that dropped the verb's env is counted too
         rc, _, text = self.work("import-rows", str(w), env=env)
         self.assertEqual(rc, 0, text)
         calls = [line.split("\t") for line in log.read_text().splitlines()]
