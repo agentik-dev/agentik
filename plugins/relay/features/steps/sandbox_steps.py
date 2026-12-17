@@ -4,6 +4,7 @@ tracked paths, as `git ls-files` lists them."""
 
 import json
 import os
+import re
 import subprocess
 
 from features.steps import common
@@ -65,12 +66,52 @@ def read_denies(doc, where=()):
     return out
 
 
+def glob_re(pattern):
+    """A path glob as a regex: `**` any depth, `*` and `?` within one part; a match of a folder
+    covers every path under it."""
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("/**/", i):
+            out, i = out + "/(?:.*/)?", i + 4
+        elif pattern.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pattern[i] in "*?":
+            out, i = out + ("[^/]*" if pattern[i] == "*" else "[^/]"), i + 1
+        else:
+            out, i = out + re.escape(pattern[i]), i + 1
+    return re.compile(out.rstrip("/") + r"(?:/.*)?\Z", re.S)
+
+
+def covers(entry, path, repo, home):
+    """Whether a read deny, a Read(...) rule or a denyRead entry, covers the absolute `path`, by
+    every reading of its form: `//x` absolute, `~/x` the home's, `/x` absolute or the repository's,
+    a bare `x` the repository's at any depth (F6 of review 1: a pattern, never a substring)."""
+    if not isinstance(entry, str):
+        return path in json.dumps(entry)
+    if entry.strip() == "Read":
+        return True
+    m = re.match(r"Read\((.*)\)\Z", entry.strip(), re.S)
+    e = m.group(1) if m else entry.strip()
+    if e in ("", "*", "**", "/**", "//**"):
+        return True
+    if e.startswith("//"):
+        targets = [e[1:]]
+    elif e.startswith("~/"):
+        targets = [home + e[1:]]
+    elif e.startswith("/"):
+        targets = [e, repo + e]
+    else:
+        targets = [repo + "/" + e, repo + "/**/" + e]
+    return any(glob_re(t).match(path) for t in targets)
+
+
 @step(r"neither feature file is named by a read deny of the settings")
 def readable(ctx):
     found = read_denies(ctx.settings)
+    repo, home = os.path.realpath(ctx.repo), os.path.realpath(ctx.env["HOME"])
     for rel in ctx.features:
         path = real(ctx, rel)
-        hits = [h for h in found if path in json.dumps(h[1]) or rel in json.dumps(h[1])]
+        hits = [h for h in found if path in json.dumps(h[1]) or covers(h[1], path, repo, home)]
         assert not hits, (rel, hits)
 
 
