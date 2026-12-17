@@ -401,5 +401,45 @@ class Review2B1Test(unittest.TestCase):
                 lineguard._bare("somerepo")
 
 
+
+FALLBACK = ("agentik-session: denied: the guard pre_tool_use failed and fails closed. "
+            "Retry once; if it repeats, report this line.")
+
+
+class Review2FindingsTest(unittest.TestCase):
+    """Review 2's F1 and F2: `_fails_closed` names the four tools and no other (NotebookEdit
+    keeps today's answer), and a fault in `_guard_failed` itself ends in the fallback deny."""
+
+    def test_r2f1_fails_closed_names_exactly_the_four_tools(self):
+        others = ("NotebookEdit", "Read", "Grep", "Glob", "Agent", "Task", "WebFetch",
+                  "bash", "", None, 1)
+        self.assertEqual([t for t in FOUR + others if hooks._fails_closed(t)], list(FOUR))
+        with Box() as box, mock.patch.object(hooks, "_reviewer_write", boom):
+            p = box.payload("Read")
+            p["tool_name"], p["tool_input"] = "NotebookEdit", {
+                "notebook_path": os.path.join(box.cwd, "n.ipynb"), "new_source": "x"}
+            with self.assertRaises(Raised):          # today's answer: the dispatcher's {}
+                hooks.pre_tool_use(p, box.env)
+            self.assertEqual(hooks._dispatch_failed("PreToolUse", p, Raised()), {})
+            self.assertEqual(decision(box.run("Write"))[0], "deny")    # the control
+
+    def test_r2f2_a_fault_in_guard_failed_ends_in_the_fallback_deny(self):
+        def broken(*a, **k):
+            raise KeyError("tool")
+        with Box() as box, mock.patch.object(hooks, "_reviewer_write", boom):
+            p = box.payload("Bash")
+            got, reason = decision(hooks._dispatch_failed("PreToolUse", p, Raised()))
+            self.assertEqual(reason, LINE.format(tool="Bash", rule="pre_tool_use",
+                                                 cls="Raised"))     # the control
+            with mock.patch.object(hooks, "_guard_failed", broken):
+                with self.assertRaises(KeyError):       # it escapes pre_tool_use itself
+                    hooks.pre_tool_use(p, box.env)
+                for event in ("PreToolUse", "pre-tool-use"):
+                    with self.subTest(event=event):
+                        got, reason = decision(hooks._dispatch_failed(event, p, KeyError()))
+                        self.assertEqual((got, reason), ("deny", FALLBACK))
+                self.assertEqual(hooks._dispatch_failed("PostToolUse", p, KeyError()), {})
+
+
 if __name__ == "__main__":
     unittest.main()

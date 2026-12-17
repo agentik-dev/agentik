@@ -509,6 +509,24 @@ class LastRoundTest(unittest.TestCase):
                         self.assertEqual(got, "deny")
                         self.assertIn(said, reason)
 
+    def test_covered_target_read_from_the_cwd_too_denied(self):
+        """Review 2's F3: a `cd` in a subshell or one that fails moves nothing, so a relative
+        folder after it is read from the call's folder too, as well as from the moved one."""
+        with Box(covered=False) as box:
+            sub = Path(box.cwd) / "sub"
+            (sub / ".git").mkdir(parents=True)
+            (sub / "CLAUDE.md").write_text(
+                "# Another checkout\n\n5. **Pushes.** The session pushes.\n"
+                "36. **Commits.** Commit by explicit path.\n", encoding="utf-8")
+            self.assertIn("sweep", decision(box.run("cd sub && git add -A"))[1])  # the control
+            for line in ("(cd /nonexistent-x) && cd sub && git add -A",
+                         "cd /nonexistent-x; cd sub && git add -A",
+                         "(cd /nonexistent-x); git -C sub add -A"):
+                with self.subTest(line=line):
+                    got, reason = decision(box.run(line))
+                    self.assertEqual(got, "deny")
+                    self.assertIn("sweep", reason)
+
     def test_covered_target_named_whole_still_denied(self):
         """B2's unbroken controls: the covered checkout named whole by `cd` or `git -C`."""
         with Box(covered=False) as box:
