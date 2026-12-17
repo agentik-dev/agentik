@@ -153,10 +153,18 @@ def bare_env(drop=()):
     its job's record (R2)."""
     from . import gate
     kept = gate.split_env(os.environ)[0]
-    out = {k: v for k, v in kept.items()
-           if k not in DROPPED and k != FRESH and not git_config_env(k)
-           and (k == gate.JOB_MARK or not dropped(k, drop))}
-    out.update(barrier_pairs(dict(os.environ)))
+    return git_bare({k: v for k, v in kept.items()
+                     if k not in DROPPED and k != FRESH
+                     and (k == gate.JOB_MARK or not dropped(k, drop))}, os.environ)
+
+
+def git_bare(env, barrier_from):
+    """`env` less git's inherited config variables (`git_config_env`), then the push
+    barrier's pairs `barrier_pairs` reads from `barrier_from`, renumbered from 0: the one git
+    rule of `bare_env` and of every gate job's environment (`gate.grant_env`, row
+    s2-gate-command-env R1), so a command-form job reads what a check reads."""
+    out = {k: v for k, v in env.items() if not git_config_env(k)}
+    out.update(barrier_pairs(dict(barrier_from)))
     return out
 
 

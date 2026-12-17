@@ -1986,9 +1986,15 @@ def _not_rerun(root, fx: Fx, cfg: dict, e: dict) -> dict | None:
 
 def grant_env(e: dict) -> dict:
     """hw6 B5: the job's environment, its id, and its class as granted: `AGENTIK_CPUS`,
-    `AGENTIK_MEM_MB`, and `GOMAXPROCS` where the job's environment holds none."""
+    `AGENTIK_MEM_MB`, and `GOMAXPROCS` where the job's environment holds none. Row
+    s2-gate-command-env R1: git's inherited config variables go but the push barrier's pairs,
+    by `land.git_bare`, the rule a check's `land.bare_env` runs `make check` with, so a command
+    job (`-- make check` among them) reads what a `--check` job reads; the entry's `env` holds
+    the barrier its caller read (`entry_env`)."""
+    from . import land
     g = e.get("grant") if _class_ok(e.get("grant")) else entry_class(e)
-    env = {**(e.get("env") or {}), JOB_MARK: e["id"], "AGENTIK_CPUS": str(g["cpu"]),
+    held = e.get("env") or {}
+    env = {**land.git_bare(held, held), JOB_MARK: e["id"], "AGENTIK_CPUS": str(g["cpu"]),
            "AGENTIK_MEM_MB": str(g["mem_mb"])}
     env.setdefault("GOMAXPROCS", str(g["cpu"]))
     return env
