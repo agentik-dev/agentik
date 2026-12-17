@@ -116,7 +116,6 @@ tag-manual: manual
 - 1.3 A session MUST NOT run `git push` without the owner's word.
 
 ### Health checks
-- 20.1 `agentik-harness doctor` MUST show one group for each of the 9 plugins of the root marketplace.
 - 20.2 `agentik-harness doctor` MUST grade `fail`, and exit 1, a suite entry of `~/.local/bin` that `lstat` finds but whose resolved path does not exist.
 - 20.3 `agentik-harness doctor` MUST grade `fail`, and exit 1, a suite launcher whose commit or tree-hash folder does not exist.
 - 20.4 `agentik-harness doctor` MUST probe an absent state folder without creating it, by the write and search permissions of its nearest existing ancestor.
@@ -124,6 +123,7 @@ tag-manual: manual
 - 20.6 `agentik-harness doctor` MUST grade `fail`, and exit 1, an absent state folder whose nearest existing ancestor is read-only.
 - 20.7 `agentik-harness doctor` MUST grade an unconfigured optional host lane or model-router lane `note`, outside the passed count.
 - 20.8 `agentik-harness doctor` MUST exit 0, with no `fail` and no `unknown` row, on a healthy default install.
+- 27.1 `agentik-harness doctor` MUST show one group for each installed plugin of the root marketplace.
 
 ### Holdouts and milestones
 - 21.1 `agentik holdouts run` MUST read a product's holdout feature files only from age or SOPS ciphertext committed in git, so that no git object of a holdout yields a plaintext scenario.
@@ -163,7 +163,6 @@ tag-manual: manual
 - 17.12 `state_db` MUST record on a review report's row the time its file was pruned.
 - 17.13 `agentik work show` MUST print a pruned review's stored summary, with no corruption error, after its report file is deleted.
 - 17.14 `agentik findings` MUST offer the subcommands `list`, `level` and `admit`.
-- 17.15 `agentik findings list --json` MUST print each finding with the keys that `agentik decisions backlog --json` prints.
 - 17.16 `agentik findings level` MUST refuse, with exit 2, a promotion to S1 or S2 that carries no reproduction text.
 - 17.17 `agentik findings` MUST refuse, with exit 2, a text that holds a control character.
 - 17.18 `agentik findings admit` MUST refuse an S3 admission that would take a milestone's admitted S3 findings past `s3_milestone_cap` of its planned tasks.
@@ -176,6 +175,7 @@ tag-manual: manual
 - 17.25 `agentik search` MUST exit 2 on a query of malformed FTS5 syntax.
 - 22.1 `agentik findings level` MUST refuse, with exit 2, an S3 or S4 level for a finding that `is_spec_bound` marks.
 - 23.1 `state_db.open` MUST set `journal_mode` to WAL on a writable connection and raise `Unavailable` where SQLite answers another mode.
+- 28.1 `agentik findings list --json` MUST print each finding with every key that `agentik decisions backlog --json` prints for an item, and may print more.
 
 ### Repositories
 - 18.1 `agentik repo list` MUST list each checkout once, merging checkouts and registered marketplace component prefixes that share the `st_dev` and `st_ino` of their git common directory or its realpath.

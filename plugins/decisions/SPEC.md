@@ -27,7 +27,6 @@ tag-manual: manual
 - 15.9 `agentik decisions accept` MUST refuse, before it prompts, when an agent's environment variable is set.
 - 15.10 `agentik decisions accept` MUST refuse, before it prompts, when an agent process is among its ancestors.
 - 15.11 `agentik decisions accept` MUST refuse, before it prompts, when a live agent process is attached to its terminal session.
-- 15.12 `agentik decisions accept` MUST NOT refuse a terminal multiplexer or a terminal emulator among its ancestors when no agent process is attached to it.
 - 15.13 `agentik decisions accept` MUST take, in place of the terminal code, a batch code at most 30 minutes old and unused, whose SHA-256 equals the stored token and whose batch digest equals the preview's.
 - 15.14 `agentik decisions` MUST NOT print a batch code to an agent's standard output.
 - 15.15 `agentik decisions accept` MUST stage each replacement file in the folder of the ledger it replaces.
@@ -35,6 +34,7 @@ tag-manual: manual
 - 15.17 `decisions.recover` MUST restore the pre-images and leave the batch code unused after a crash before the commit marker.
 - 15.18 `decisions.recover` MUST finish the batch's draft clean-up after a crash after the commit marker.
 - 15.19 `decisions.recover` MUST leave every ledger of a batch either all as before or all as accepted after a kill at any point of `accept`.
+- 19.1 `agentik decisions accept` and `agentik decisions render --repair` MUST refuse, before they prompt, a terminal that is not a person's terminal session, a terminal multiplexer, `screen` or an editor's terminal panel among them, even when no agent process is attached to it.
 
 ### Health checks
 - 16.1 `agentik decisions doctor` MUST read the repository's role from its block-YAML `.claude/agentik/config.yaml` with no import of the harness.
