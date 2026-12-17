@@ -2,6 +2,7 @@
 made-up spool daemon's drafts of tests/test_d48_format2_writes.py, in two repositories, run
 as a child at a pseudo-terminal (features/steps/_fixture.py, `Home.at_terminal`)."""
 
+import hashlib
 import json
 import os
 import re
@@ -29,14 +30,19 @@ print("confirmed")
 """
 
 # The tool run with an audit hook that records each rename (os.rename and os.replace both
-# raise the event `os.rename`) as [source, destination], made absolute.
-RENAMES = """import json, os, runpy, sys
+# raise the event `os.rename`, before the rename) as [source, destination, the sha256 of the
+# source's bytes as staged, or None where it is no file], the paths made absolute.
+RENAMES = """import hashlib, json, os, runpy, sys
 log = sys.argv[1]
 def hook(event, args):
     if event == "os.rename":
         pair = [os.path.abspath(os.fsdecode(args[0])), os.path.abspath(os.fsdecode(args[1]))]
+        digest = None
+        if os.path.isfile(pair[0]):
+            with open(pair[0], "rb") as staged:
+                digest = hashlib.sha256(staged.read()).hexdigest()
         with open(log, "a") as handle:
-            handle.write(json.dumps(pair) + "\\n")
+            handle.write(json.dumps(pair + [digest]) + "\\n")
 sys.addaudithook(hook)
 sys.argv = ["decisions"] + sys.argv[2:]
 runpy.run_module("decisions", run_name="__main__", alter_sys=True)
@@ -266,7 +272,7 @@ def beside(ctx):
         ctx.renames = [json.loads(line) for line in handle if line.strip()]
     assert ctx.renames, "no rename recorded"
     tmp = os.path.realpath(ctx.home.tmp)
-    for src, dst in ctx.renames:
+    for src, dst, _digest in ctx.renames:
         assert os.path.dirname(src) == os.path.dirname(dst), ("staged elsewhere", src, dst)
         assert not os.path.realpath(src).startswith(tmp + os.sep), ("staged in TMPDIR", src)
 
@@ -277,7 +283,7 @@ def every_changed_renamed(ctx):
     which is new, is the destination of a recorded rename from its own folder: a file staged
     elsewhere and copied into place leaves no rename, so it is seen."""
     after = fx.snapshot(ctx.home.repos)
-    into = {os.path.realpath(dst): src for src, dst in ctx.renames}
+    into = {os.path.realpath(dst): src for src, dst, _digest in ctx.renames}
     written = [path for path, held in sorted(after.items()) if held[0] == "file"
                and (os.sep + ".git" + os.sep) not in path
                and ctx.before.get(path, ("", None))[:2] != held[:2]]
@@ -288,15 +294,29 @@ def every_changed_renamed(ctx):
         src = into[os.path.realpath(path)]
         assert os.path.dirname(os.path.realpath(src)) == os.path.dirname(
             os.path.realpath(path)), ("staged elsewhere", src, path)
+    ctx.written = written
+
+
+@step(r"each file renamed into place held, as staged, the bytes the file holds at the end")
+def staged_whole(ctx):
+    """The last file renamed onto each file the batch made or changed held, at the rename, the
+    bytes that file holds at the end: a stand-in renamed into place and the bytes then written
+    into the live file leave a digest that differs, so it is seen."""
+    staged = {os.path.realpath(dst): digest for _src, dst, digest in ctx.renames}
+    for path in ctx.written:
+        final = hashlib.sha256(fx.read(path)).hexdigest()
+        assert staged[os.path.realpath(path)] == final, \
+            ("the file renamed into place did not hold the final bytes", path)
 
 
 @step(r"each ledger's files were written")
 def both_ledgers(ctx):
     for repo in (ctx.north, ctx.south):
         top = os.path.realpath(repo) + os.sep
-        mine = [dst for _src, dst in ctx.renames if os.path.realpath(dst).startswith(top)]
+        mine = [dst for _src, dst, _digest in ctx.renames
+                if os.path.realpath(dst).startswith(top)]
         assert any(os.path.basename(dst) == "DECISIONS.md" for dst in mine), \
             ("the ledger's view was not renamed into place", repo, mine)
     assert all(any(os.path.realpath(dst).startswith(os.path.realpath(r) + os.sep)
-                   for r in (ctx.north, ctx.south)) for _src, dst in ctx.renames), \
+                   for r in (ctx.north, ctx.south)) for _src, dst, _digest in ctx.renames), \
         ("a rename outside the two repositories", ctx.renames)
