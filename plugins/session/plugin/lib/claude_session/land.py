@@ -47,6 +47,9 @@ CHECK_TOOLS = ("make", "git", "python3", "go")
 TOOL_TIMEOUT = 10
 TOOL_UNREADABLE = "unreadable"
 _HEX16 = re.compile(r"^[0-9a-f]{16}\Z")
+# The landing's own git settings, which `_runner.run` gives every script it starts, the check
+# among them: never compared (`env_differs`).
+PINNED = (_runner.NO_REPLACE, _runner.GRAFTS)
 
 
 def check_config(tree=None):
@@ -199,10 +202,14 @@ def env_differs(was, now, held=None, ignore=()):
     what a record from before gs1-gate-env (G3) holds of the withheld: a name withheld by its
     name, or one that `held`, `held_digest()`, holds with the record's own digest; an old
     record's git config names compare as any name: the push barrier's pairs match where both
-    sides hold them, and any other is refused (ss1 R5, ss1-...-2 R2)."""
+    sides hold them, and any other is refused (ss1 R5, ss1-...-2 R2). Nor are `PINNED`'s two
+    names: every script a landing or a check starts runs with the landing's own values of them,
+    whatever its caller held (`_runner.git_env`), so they never set two checks apart, and the
+    landing's own environment holds them where its builder's check record does not
+    (s2-live-wiring-settle-landing, the check of c6f4765aa)."""
     from . import gate
     held = held or {}
-    skipped = set(ignore)
+    skipped = set(ignore) | set(PINNED)
     return next((k for k in sorted(set(was) | set(now))
                  if k not in skipped and k not in gate.GRANT_ENV and not gate.withheld(k)
                  and was.get(k) != now.get(k, held.get(k))), None)
