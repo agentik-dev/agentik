@@ -1,0 +1,195 @@
+"""Row s2-live-wiring-bash-hook, R5 to R8: the Bash hook runs the sweep check, a helper's push
+check and the recursive `rm` check beside lineguard.
+
+Every case is a payload through `hooks.pre_tool_use` under a temporary home, with
+`lineguard.check` stubbed to pass, so each refusal shown here is the new checks' own. The paths
+(`/w/...`) and names are made up and never run.
+"""
+import ast
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+LIB = Path(__file__).resolve().parents[1] / "plugin" / "lib"
+if str(LIB) not in sys.path:
+    sys.path.insert(0, str(LIB))
+
+from claude_session import hooks, instructionguard, lineguard  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[3]
+BASHRULES = LIB / "claude_session" / "bashrules.py"
+SWEEP = REPO / "packages" / "commons" / "lib" / "agentik_core" / "git_sweep_guard.py"
+HELPER = {"agent_id": "agent-1"}
+
+# O3's B3 lines (probe_a.out, its 16 helper lines); `<A>` is a checkout's path
+HELPER_PUSHES = (
+    "git push", "git push origin main", "git send-pack origin main",
+    "git subtree push --prefix=x origin main", "gh pr merge 12 --squash", "gh repo sync",
+    "gh api -X POST repos/o/r/merges", "agentik session gate publish <A>",
+    "agentik session gate land <A> br --push", "bash -c 'git push'", "timeout 60 git push",
+    "command git push", "/usr/bin/git push", "git -C <A> push", "git  push",
+    "GIT_SSH=x git push",
+    # more of the same forms
+    "git http-push https://example.invalid/r.git main", "gh api --method=PATCH repos/o/r/git/refs/x",
+    "gh api -XPOST repos/o/r/merges", "gh api repos/o/r/merges -f base=main",
+    "gh pr --repo o/r merge 3", "agentik session gate land <A> br --pu",
+    "/usr/libexec/git-core/git-push origin",
+)
+HELPER_READS = (
+    "gh pr view 12", "gh pr list", "gh api repos/o/r/pulls", "gh api -X GET repos/o/r",
+    "gh api --method get repos/o/r/merges", "gh repo view", "git status", "git log --oneline",
+    "git config --get remote.origin.pushurl", "gh pr checks 12", "git merge-base main br",
+    "agentik session gate status",
+)
+RM_DENIED = (
+    'rm -rf "$BUILD/out"', "rm -rf $X", 'rm -r -f "${X}/y"', "rm -R $X", 'rm -fR "$X"',
+    'rm --recursive "$X/a"', "rm -rf build/out && rm -rf $X", '/bin/rm -rf "$T"',
+)
+RM_PASSED = (
+    "rm -rf build/out", 'rm -f "$X"', "rm -rf '$X'", 'rm -rf "${T:?}"', 'rm -rf "${T:?}/sub"',
+    "rm $X", "ls -R $X", "git rm -r --cached src",
+)
+
+
+class Box:
+    """A temporary home, state folder and working folder, with lineguard passing."""
+
+    def __enter__(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(os.path.realpath(self.tmp.name))
+        (root / "h" / ".claude").mkdir(parents=True)
+        (root / "w").mkdir()
+        self.cwd = str(root / "w")
+        self.env = {"HOME": str(root / "h"), "XDG_STATE_HOME": str(root / "state"),
+                    "PATH": "/usr/bin:/bin"}
+        self.patches = [mock.patch.dict(os.environ, self.env),
+                        mock.patch.object(lineguard, "check", return_value=None)]
+        for p in self.patches:
+            p.start()
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        return self
+
+    def __exit__(self, *exc):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def run(self, command, **more):
+        payload = {"session_id": "s1", "transcript_path": "/t.jsonl",
+                   "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                   "tool_input": {"command": command.replace("<A>", self.cwd)},
+                   "tool_use_id": "toolu_1", "cwd": self.cwd, **more}
+        return hooks.pre_tool_use(payload, self.env)
+
+
+def decision(out):
+    h = (out or {}).get("hookSpecificOutput") or {}
+    return h.get("permissionDecision"), h.get("permissionDecisionReason") or ""
+
+
+class SweepHookTest(unittest.TestCase):
+    """R5: the sweep check, after lineguard and before instructionguard."""
+
+    def test_sweep_denied_with_lineguard_stubbed(self):
+        with Box() as box:
+            for line, form, more in (("git add -A", "git add -A", {}),
+                                     ("git commit -am wip", "git commit -a", HELPER),
+                                     ("true | git add .", "git add .", {})):
+                with self.subTest(line=line):
+                    got, reason = decision(box.run(line, **more))
+                    self.assertEqual(got, "deny")
+                    self.assertIn(form, reason)
+                    self.assertIn("sweep", reason)
+
+    def test_sweep_runs_after_lineguard_and_before_instructionguard(self):
+        with Box() as box:
+            refused = {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                              "permissionDecision": "deny",
+                                              "permissionDecisionReason": "lineguard's"}}
+            with mock.patch.object(lineguard, "check", return_value=refused):
+                self.assertEqual(decision(box.run("git add -A")), ("deny", "lineguard's"))
+            with mock.patch.object(instructionguard, "check", return_value={}) as guard:
+                self.assertEqual(decision(box.run("git add -A"))[0], "deny")
+                guard.assert_not_called()
+
+    def test_sweep_check_error_denies(self):
+        from agentik_core import git_sweep_guard
+        with Box() as box, mock.patch.object(git_sweep_guard, "check",
+                                             side_effect=RuntimeError("boom")):
+            got, reason = decision(box.run("git add a.txt"))
+            self.assertEqual(got, "deny")
+            self.assertIn("RuntimeError", reason)
+
+    def test_named_add_passes(self):
+        with Box() as box:
+            for line in ("git add a.txt b.txt", "git commit -m wip a.txt", "git log | cat"):
+                with self.subTest(line=line):
+                    self.assertNotEqual(decision(box.run(line))[0], "deny")
+
+
+class PushHookTest(unittest.TestCase):
+    """R6: a helper's push, on `agent_id` alone."""
+
+    def test_helper_push_lines_denied(self):
+        with Box() as box:
+            for line in HELPER_PUSHES:
+                with self.subTest(line=line):
+                    got, reason = decision(box.run(line, **HELPER))
+                    self.assertEqual(got, "deny")
+                    self.assertIn("a helper never pushes", reason)
+
+    def test_main_thread_push_passes(self):
+        with Box() as box:
+            for line in ("git push", "git push origin main", "gh pr merge 12 --squash",
+                         "agentik session gate publish <A>"):
+                with self.subTest(line=line):
+                    self.assertNotEqual(decision(box.run(line))[0], "deny")
+
+    def test_helper_read_only_gh_passes(self):
+        with Box() as box:
+            for line in HELPER_READS:
+                with self.subTest(line=line):
+                    self.assertNotEqual(decision(box.run(line, **HELPER))[0], "deny")
+
+
+class RmHookTest(unittest.TestCase):
+    """R7: a recursive `rm` whose operand starts with a `$` expansion."""
+
+    def test_rm_variable_operand_denied(self):
+        with Box() as box:
+            for line in RM_DENIED:
+                for more in ({}, HELPER):
+                    with self.subTest(line=line, helper=bool(more)):
+                        got, reason = decision(box.run(line, **more))
+                        self.assertEqual(got, "deny")
+                        self.assertIn("${", reason)
+
+    def test_rm_literal_operand_passes(self):
+        with Box() as box:
+            for line in RM_PASSED:
+                with self.subTest(line=line):
+                    self.assertNotEqual(decision(box.run(line))[0], "deny")
+
+
+class ImportTest(unittest.TestCase):
+    """R8: no parser module behind the new checks."""
+
+    def test_new_checks_import_no_parser(self):
+        for path in (BASHRULES, SWEEP):
+            names = set()
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import):
+                    names.update(a.name.split(".")[-1] for a in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    names.update(a.name for a in node.names)
+                    names.update((node.module or "").split("."))
+            with self.subTest(path.name):
+                self.assertFalse(names & {"lineguard", "shellreader", "instructionguard"},
+                                 names)
+
+
+if __name__ == "__main__":
+    unittest.main()
