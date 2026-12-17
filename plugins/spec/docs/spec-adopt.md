@@ -56,11 +56,14 @@ a line break or a control character, is refused with the log line's position.
 - **`SPEC.md`**, with `format: spec/1`, `first-number`, the export's `next`, and the five tag
   names under their keys (`tag-adr`, `tag-reverses`, `tag-milestone`, `tag-pending`,
   `tag-manual`), so a feature file's `@adr-9.1` still cites statement 9.1 (ADR 4), and the line
-  `spec/log.jsonl merge=union` in `.gitattributes`.
+  `spec/log.jsonl merge=union` in `.gitattributes`, only where no tracked rule already merges
+  `spec/log.jsonl` by union; where one does, `--preview` lists no `.gitattributes` and none is
+  written. As for `propose`, a first store is not made at the top from inside a registered
+  component without `--repo`.
 
 An export with no statement makes a store with no record: `SPEC.md` with those keys, an empty
-log and the `.gitattributes` line. A repo whose ledger is all prose needs no export: its first
-`propose` makes the store, as in a checkout with no ledger ([spec-store.md](spec-store.md)).
+log and, as above, the `.gitattributes` line. A repo whose ledger is all prose needs no export:
+its first `propose` makes the store, as in a checkout with no ledger ([spec-store.md](spec-store.md)).
 
 ## The `adopt` line
 
