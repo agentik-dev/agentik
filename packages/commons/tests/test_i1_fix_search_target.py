@@ -133,7 +133,7 @@ class TestR1ScopeByCommonDir(Base):
         conn = schema1.open(str(self.db))
         try:
             schema1.import_hq(conn, str(a), NOW)
-            schema1.import_hq(conn, str(b), NOW + 10)   # one second, one repository
+            schema1.import_hq(conn, str(b), NOW + 10)   # ten seconds apart: each run's own second
             # --records-repo is an exact match (parked before the migration holds `proj` shared).
             schema1.park_finding(conn, records_repo="other", ext_id="o1", level="S3",
                                  finding="recordsword other", now=NOW)

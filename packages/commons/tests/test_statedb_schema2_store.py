@@ -1013,6 +1013,10 @@ class TestR7R8Migration(Base):
 class TestR13OldLibrary(Base):
     def test_r13_open_refused_and_an_earlier_connection_cannot_import(self):
         a = self.records(self.tmp / "a" / "proj")
+        (a / "history" / "rows" / "r1").mkdir(parents=True)     # one work item, id 1
+        (a / "history" / "rows" / "r1" / "row.md").write_text(
+            "# Row r1: a made-up row\n\n| item | value |\n|---|---|\n| repo | demo |\n"
+            "| level | S2 |\n| done | |\n")
         gate = self.tmp / "gate"
         gate.mkdir()
         self.schema1([["open"], ["import", str(a), NOW, None]])
@@ -1021,7 +1025,7 @@ class TestR13OldLibrary(Base):
             [sys.executable, "-c", CHILD, str(FIXTURE), str(self.db), json.dumps([
                 ["open"], ["touch", str(ready)], ["await", str(go)],
                 ["import", str(a), NOW + 10, None], ["results", str(gate), NOW + 10],
-                ["sql", "UPDATE work_items SET title = 'x'", []],
+                ["sql", "UPDATE work_items SET title = 'x' WHERE id = 1", []],
                 ["sql", "UPDATE findings SET finding = 'changed' WHERE id = 1", []]])],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         end = time.time() + 60
@@ -1034,8 +1038,9 @@ class TestR13OldLibrary(Base):
         res = json.loads(out)
         self.assertEqual([r.get("error") if isinstance(r, dict) else None for r in res[3:5]],
                          ["IntegrityError", "IntegrityError"], err)
-        self.assertEqual(res[6], 1)
+        self.assertEqual(res[5:7], [1, 1])
         c = self.raw()
+        self.assertEqual(c.execute("SELECT title FROM work_items WHERE id = 1").fetchone()[0], "x")
         self.assertEqual(c.execute("SELECT count(*) FROM import_runs").fetchone()[0], before)
         self.assertEqual(c.execute("SELECT finding FROM findings").fetchone()[0], "changed")
         res = self.schema1([["open"], ["open_ro"]], check=False)
