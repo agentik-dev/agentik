@@ -251,6 +251,19 @@ class PushHookTest(unittest.TestCase):
                 with self.subTest(line=line):
                     self.assertNotEqual(decision(box.run(line))[0], "deny")
 
+    def test_helper_gate_operands_after_end_of_options_pass(self):
+        """The base's pass (sq2b R3): a gate verb's plain words after `--` are its operands; a
+        command after them, or an expansion among them, is still read."""
+        t = "agentik session gate train r b1 s1 m1 b2 s2 m2"
+        with Box() as box:
+            for line in (t + " -- --push", "agentik session gate land <A> br -- --push"):
+                with self.subTest(line=line):
+                    self.assertNotEqual(decision(box.run(line, **HELPER))[0], "deny")
+            for line in (t + " --push", t + " -- --push; git push", t + ' -- "$(git push)"',
+                         t + " -- `git push`", t + " -- --push | git push"):
+                with self.subTest(line=line):
+                    self.assertEqual(decision(box.run(line, **HELPER))[0], "deny")
+
     def test_uncovered_checkout_helper_push_passes(self):
         with Box(covered=False) as box:
             for line in HELPER_PUSHES:

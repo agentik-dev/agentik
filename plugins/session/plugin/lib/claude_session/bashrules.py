@@ -5,7 +5,8 @@ s2-live-wiring-bash-hook, R6 to R8).
 
 - a helper's push (R6), where the call carries `agent_id`: the line holds, as a whole word,
   `push`, `send-pack` or `http-push`; or `gate publish`; or `gate land` (`train`, `batch-merge`)
-  and then `--push` or its abbreviation; or `gh` and then `pr` and `merge`, `repo` and `sync`, or
+  and then `--push` or its abbreviation, before a `--` (the plain words after it are the verb's
+  operands, as at the base); or `gh` and then `pr` and `merge`, `repo` and `sync`, or
   `api` and any method other than `GET` (`-X`, `--method`, each one named), or, with no method
   named, a field (which makes it a POST) on a path that moves a branch or a file. The stash's own
   `push` passes. The words are read anywhere in the line, quoted or not, so a line that only names
@@ -47,6 +48,10 @@ _API_FIELD = re.compile(r"(?<![\w-])(?:-[fF]|--(?:raw-)?field|--input)(?![\w-])"
 _API_PATH = re.compile(r"merges|refs|rename|contents")
 # the stash's own `push` keeps work in the stash and sends nothing
 _STASH_PUSH = _word(r"stash\s+push")
+# a gate verb's operands after `--`, the end of its options, are names, never a flag: plain
+# words alone, up to the simple command's end (a `$`, quote or backquote among them is read)
+_OPERANDS = re.compile(r"(%s[^;&|\n]*?(?<!\S)--)((?:[ \t]+[^\s;&|<>()`$'\"\\]+)+)"
+                       r"(?=[ \t]*(?:[;&|\n]|\Z))" % _LAND.pattern)
 
 # R7: `rm` as a command's word (a path before it allowed), and the words up to the next operator
 _RM = re.compile(r"(?<![\w./-])(?:/[\w.-]+)*/?rm(?=\s)([^;&|\n)`]*)")
@@ -84,6 +89,7 @@ def _after(line: str, *patterns: "re.Pattern[str]") -> int:
 
 
 def _pushes(line: str) -> bool:
+    line = _OPERANDS.sub(lambda m: m.group(1) + " " * len(m.group(2)), line)
     if (_PUSH.search(_STASH_PUSH.sub(" ", line)) or _PUBLISH.search(line)
             or _after(line, _LAND, _PUSH_FLAG) or _after(line, _GH, _PR, _MERGE)
             or _after(line, _GH, _REPO, _SYNC)):
