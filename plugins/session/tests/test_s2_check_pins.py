@@ -7,6 +7,7 @@ import os
 
 import pytest
 
+from agentik_runner.land import GRAFTS, NO_REPLACE
 from claude_session import land
 
 from test_nw5_check_proof import box, ok, remake, seen  # noqa: F401 - box is a fixture
@@ -25,7 +26,9 @@ def unpinned(monkeypatch):
 def test_kept_check_taken_while_the_landing_pins_both(box, unpinned):
     remake(box)
     gid = box.check()
-    assert not set(PINS) & set(box.record(gid)["env"])
+    # update 19 Part 1.2 (a): the record names the two pins the check ran with
+    assert {k: box.record(gid)["env"].get(k) for k in (NO_REPLACE, GRAFTS)} == \
+        {NO_REPLACE: land._value_digest("1"), GRAFTS: land._value_digest(os.devnull)}
     # the check itself ran with both, as every script a landing starts does
     env = seen(box, gid)
     assert (env.get(PINS[0]), env.get(PINS[1])) == ("1", os.devnull)
