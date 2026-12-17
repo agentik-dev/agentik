@@ -819,10 +819,7 @@ def _brace_bound(payload: dict, env, cwd):
     lists = _lists_here(cwd, env)
     if lists:
         return lists[0], BRACES
-    try:
-        before(payload, env, cwd)
-    except Exception as e:                              # noqa: BLE001 - R5: a guard error
-        log(payload, env, "open", None, why=type(e).__name__)
+    before(payload, env, cwd)         # review 2 B1: a fault reaches `check`'s one `open` row
     return None
 
 
@@ -964,11 +961,8 @@ def _bash_gated(payload: dict, env):
     if loose is not None:
         return loose, LOOSE
     if wrote and (raised or split or unresolved):     # gc1 R1: not all read; held by the outcome
-        try:
-            before(payload, env, cwd)
-        except Exception as e:                          # noqa: BLE001 - R5: a guard error
-            log(payload, env, "open", None, why=type(e).__name__)
-    return None
+        before(payload, env, cwd)     # review 2 B1: a fault reaches `check`'s one `open` row,
+    return None                       # which raises it on FAILS_CLOSED (the owner's Q5)
 
 
 # ---- R4: the log ------------------------------------------------------------------------
