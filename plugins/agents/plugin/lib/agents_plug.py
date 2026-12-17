@@ -158,8 +158,13 @@ SUMMARIES = {
 TOOLS = ("agentik-agents", "agentik")
 # The old names are not wanted (packet ia1-new-machine R3): one whose link stands on PATH is a note.
 OLD_NAMES = ("agentroute", "claude-local", "localrig", "claude-agents")
-CHECKS = [{"name": t, "kind": "on_path", "missing": "note", "remedy": REMEDY} for t in TOOLS] + [
+# A link on PATH whose target is gone is a warn (packet ob11-doctor-agents): the two tools' rows,
+# each old name's, and claude-fanout's, a link install-cli writes while the API lane is on, which
+# gives a row only then.
+CHECKS = [{"name": t, "kind": "on_path", "missing": "note", "remedy": REMEDY, "dangling": True}
+          for t in TOOLS] + [
     {"name": t, "kind": "old_name"} for t in OLD_NAMES] + [
+    {"name": "claude-fanout", "kind": "dangling"},
     {"name": "claude", "kind": "on_path", "missing": "warn", "remedy": None,
      "why": "the local lane runs it"},
     {"name": "python3", "kind": "python", "floor": (3, 9)},
@@ -647,7 +652,41 @@ def lane_set_up():
         return False
 
 
+def _first_on_path(name):
+    """The first path at `name` in PATH's absolute entries that is there, a dangling link
+    included (`shutil.which` passes over one); None where no entry holds it."""
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not os.path.isabs(entry):
+            continue
+        path = os.path.join(entry, name)
+        if os.path.lexists(path):
+            return path
+    return None
+
+
+def _dangling(c, path):
+    """R1's warn where `path` is a link whose target does not exist, else None."""
+    if not path or not os.path.islink(path) or os.path.exists(path):
+        return None
+    try:
+        target = os.readlink(path)
+    except OSError:
+        target = "?"
+    return {"name": c["name"], "status": "warn",
+            "detail": "%s is a link to %s, which does not exist" % (path, target), "remedy": REMEDY}
+
+
+def check_dangling(c):
+    """claude-fanout's row: a warn where its link on PATH is dangling, else none."""
+    row = _dangling(c, _first_on_path(c["name"]))
+    return [row] if row else []
+
+
 def check_on_path(c):
+    if c.get("dangling"):
+        row = _dangling(c, _first_on_path(c["name"]))
+        if row:
+            return [row]
     path = shutil.which(c["name"])
     if path:
         return [{"name": c["name"], "status": "ok", "detail": path, "remedy": None}]
@@ -657,9 +696,12 @@ def check_on_path(c):
 
 
 def check_old_name(c):
-    path = shutil.which(c["name"])
+    path = _first_on_path(c["name"])
     if not path or not os.path.islink(path):
         return []
+    row = _dangling(c, path)
+    if row:
+        return [row]
     return [{"name": c["name"], "status": "note",
              "detail": "%s (an old name's link, until 2026-12-31)" % path, "remedy": None}]
 
@@ -761,8 +803,8 @@ def lane_text():
     return lines
 
 
-KINDS = {"on_path": check_on_path, "old_name": check_old_name, "python": check_python,
-         "lane": check_lane}
+KINDS = {"on_path": check_on_path, "old_name": check_old_name, "dangling": check_dangling,
+         "python": check_python, "lane": check_lane}
 
 
 def api_checks(lane=None, roots=None, parts=None):
