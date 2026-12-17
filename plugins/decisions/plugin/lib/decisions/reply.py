@@ -240,6 +240,7 @@ def run(args, path, out, err):
     if not is_tty(stdin):
         raise Refusal("reply: question %d: stdin is no terminal, so reply cannot ask; run it "
                       "again with --yes; nothing written" % number)
+    outside_session(number, "the question")  # R3: before it asks
     # in5d: the lines asked about go on `err`, the stream `asked` writes its question to
     shown(err, path_q, number, at, before, after, term_obj=t, to_err=True)
     if not asked(number, stdin, err):
