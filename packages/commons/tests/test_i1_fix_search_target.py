@@ -134,6 +134,11 @@ class TestR1ScopeByCommonDir(Base):
         try:
             schema1.import_hq(conn, str(a), NOW)
             schema1.import_hq(conn, str(b), NOW + 10)   # one second, one repository
+            # --records-repo is an exact match (parked before the migration holds `proj` shared).
+            schema1.park_finding(conn, records_repo="other", ext_id="o1", level="S3",
+                                 finding="recordsword other", now=NOW)
+            schema1.park_finding(conn, records_repo="proj", ext_id="o2", level="S3",
+                                 finding="recordsword proj", now=NOW)
             names = sorted(r[0] for r in conn.execute("SELECT records_repo FROM work_items"))
             self.assertEqual(names, ["proj", "proj"])
         finally:
@@ -183,13 +188,6 @@ class TestR1ScopeByCommonDir(Base):
             art = b / "review.md"
             art.write_text("artifactword report\n", encoding="utf-8")
             state_db.add_review_artifact(conn, str(art), None, NOW)
-            # --records-repo is an exact match.
-            state_db.park_finding(conn, records_repo="other",
-                                  identity=PARKED_BY, ext_id="o1", level="S3",
-                                  finding="recordsword other", now=NOW)
-            state_db.park_finding(conn, records_repo="proj",
-                                  identity=PARKED_BY, ext_id="o2", level="S3",
-                                  finding="recordsword proj", now=NOW)
             search_cli.index_store(conn)
         finally:
             conn.close()
