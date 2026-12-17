@@ -1,5 +1,5 @@
 """Row qa3-decisions-recovery-2: `render --repair` acts only on the files a format-2 write of
-its own ledger makes, never on an edit-gates list, and changes an edit-gated file only on a
+its own ledger makes, never on an edit-gates list, and changes any file only on a
 code typed at the person's own terminal.
 
 The fixture is `test_qa3_recovery.Fixture` (hermetic: `HOME` a temp folder), a ledger with ADR
@@ -7,7 +7,8 @@ The fixture is `test_qa3_recovery.Fixture` (hermetic: `HOME` a temp folder), a l
 read's inputs (S1 to S5, T1), under the test's temp folder W and the test's `HOME`. The
 terminal, the environment and the ancestors are `batchaccept.HOST`'s, replaced in each test,
 so no test opens the real `/dev/tty` or runs `ps`. One class, and one ledger copy for several
-cases, keep the file under 3 s. Rows R1 to R3, and R7 of review 1, are the row's."""
+cases, keep the file under 3 s. Rows R1 to R3, and R8 (the owner's choice (a), which
+withdrew R7), are the row's."""
 
 import copy
 import io
@@ -37,6 +38,12 @@ STRUCTURAL = ("CLAUDE.md", "AGENTS.md", "DECISIONS.md", "decisions/log.jsonl",
               "decisions/answered.md", "decisions/[0-9]*.md", "decisions/archive/*",
               "PREFERENCES.md", "preferences/log.jsonl")
 STRUCTURAL_LIST = "".join(line + "\n" for line in STRUCTURAL).encode("utf-8")
+# R8: the ways a repair is refused, (case, `person`'s arguments, a phrase of the refusal)
+WAYS = (("an agent's variable", {"env": {"CLAUDECODE": "1"}}, "CLAUDECODE"),
+        ("an agent ancestor", {"ancestors": ["zsh", "claude", "login"]}, "`claude`"),
+        ("no terminal", {"answer": None}, "no terminal"),
+        ("end of input", {"answer": lambda written: b""}, "end of input"),
+        ("a wrong code", {"answer": lambda written: b"AAAAAA\n"}, "not the code"))
 
 
 def everything(*roots):
@@ -255,13 +262,16 @@ class RepairBounds(Fixture):
             self.refused_whole(target, fault="has a symbolic link in its parent path")
             self.unplant(at, temp)
 
-    # R1's other side, with R2's asking: every write of the ledger, stopped at its second
-    # `os.replace`, completes; a gated one asks the terminal once, a draft or a question never
+    # R1's other side, with R8's asking: every write of the ledger, stopped at its second
+    # `os.replace`, completes on the code shown, and asks the terminal once, a draft and a
+    # question included
 
-    def completes(self, argv, gated=True, run=None, repair=()):
+    def completes(self, argv, run=None, repair=(), agent=False):
         """Stop `argv` at its second `os.replace`, then `render --repair`: each target holds
         the bytes the stopped run journaled, as an uninterrupted run writes them, each
-        removal is gone, no temp file and no journal is left."""
+        removal is gone, no temp file and no journal is left, and the terminal was asked
+        once (R8). With `agent`, a repair inside an agent's session is refused first, every
+        file as it was."""
         run = run or self.run_cli
         repo = os.getcwd()
         patch, _calls = stopping("replace", 2)
@@ -271,12 +281,10 @@ class RepairBounds(Fixture):
         with open(os.path.join(repo, JOURNAL), encoding="utf-8") as handle:
             found = json.load(handle)
         self.assertTrue(found["files"])
+        if agent:
+            self.refused_in_session(*repair)
         opened = self.opened
-
-        def never():
-            raise AssertionError("the terminal was opened for %s" % argv[0])
-        with mock.patch.dict(batchaccept.HOST, {} if gated else {"tty": never}):
-            out = self.ok("render", "--repair", *repair)
+        out = self.ok("render", "--repair", *repair)
         self.assertIn("render --repair: completed", out)
         for entry in found["files"]:
             self.assertEqual(sha(read_bytes(entry["target"])), entry["sha256"], entry)
@@ -284,16 +292,33 @@ class RepairBounds(Fixture):
             self.assertFalse(os.path.exists(entry["path"]), entry)
         self.assertFalse(os.path.exists(os.path.join(repo, JOURNAL)))
         self.assertEqual(temps_in(os.path.dirname(repo)), [])
-        self.assertEqual(self.opened - opened, 1 if gated else 0)
-        if gated:
-            self.assertEqual(self.terminals[-1].reads, 1)
-            self.assertIn(b"render --repair", self.terminals[-1].written)
+        self.assertEqual(self.opened - opened, 1)
+        self.assertEqual(self.terminals[-1].reads, 1)
+        self.assertIn(b"render --repair", self.terminals[-1].written)
         return found
+
+    def refused_in_session(self, *repair):
+        """R8: `render --repair` inside an agent's session exits 2 naming the terminal, with
+        every file of the checkout and the test's home as it was, the journal kept; no
+        terminal is opened."""
+        before = everything(os.getcwd(), self.home)
+        opened = self.opened
+        self.person(env={"CLAUDECODE": "1"})
+        try:
+            code, out, err = self.run_cli("render", "--repair", *repair)
+        finally:
+            self.person()
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("CLAUDECODE", flat(out + err))
+        self.assertIn("terminal", out + err)
+        self.assertIn("nothing written", out + err)
+        self.assertEqual(everything(os.getcwd(), self.home), before)
+        self.assertEqual(self.opened, opened)
 
     def test_r1_every_write_of_the_ledger_completes(self):
         repo = self.ledger(os.path.join("tree", "suite"))
         with self.subTest(verb="new"):
-            self.completes(["new"] + test_new.PARTS, gated=False)
+            self.completes(["new"] + test_new.PARTS)
         with self.subTest(verb="answer, a first-option pick"):
             self.draft(11, PROSE_ADR10.replace("adr: 10", "adr: 11").replace("# ADR 10:",
                                                                                "# ADR 11:"))
@@ -301,11 +326,11 @@ class RepairBounds(Fixture):
             self.assertFalse(os.path.exists(os.path.join(self.decisions, "proposed",
                                                          "0011-draft.md")))
         with self.subTest(verb="propose"):
-            self.completes(PROPOSE, gated=False)
+            self.completes(PROPOSE, agent=True)
         with self.subTest(verb="reject"):
             self.completes(["reject", "12", "--reason", "r"])
         with self.subTest(verb="propose --renumber"):
-            self.completes(["propose", "--renumber", "10"], gated=False)
+            self.completes(["propose", "--renumber", "10"])
         with self.subTest(verb="prefer"):
             self.completes(PREFER)
         with self.subTest(verb="the batch accept"):
@@ -409,8 +434,119 @@ class RepairBounds(Fixture):
                 self.assertEqual(code, 1, out + err)
                 self.assertIn(asks, out.splitlines())
 
-    # R7 (review 1, B1): a draft or OPEN-QUESTIONS.md, which R2 does not gate by its name,
-    # asks wherever a list that can reach it may name it
+    # R8 (the owner's choice (a)): every repair that would change a file asks at the
+    # terminal, a draft and OPEN-QUESTIONS.md included; no list is read and no git runs
+
+    def draft_of(self, at, name="0031-n.md"):
+        return os.path.join(at, "decisions", "proposed", name)
+
+    def refused_every_way(self, journal, names, ways=None):
+        """R8: in an agent's session (its variable, a `claude` ancestor), with no terminal,
+        at end of input and on a wrong code (or the first `ways` of these), `render --repair`
+        exits 2 with every file as it was, the journal kept; then on the code shown it
+        completes, the terminal asked once, its prompt naming each of `names` and the
+        journal's sha256."""
+        digest = sha(read_bytes(journal))
+        for case, host, said in WAYS[:ways]:
+            with self.subTest(case=case):
+                self.person(**host)
+                before = everything(self.tmp, self.home)
+                code, out, err = self.run_cli("render", "--repair")
+                self.assertEqual(code, 2, out + err)
+                self.assertIn(said, flat(out + err))
+                self.assertIn("terminal", out + err)
+                self.assertIn("nothing written", out + err)
+                self.assertEqual(everything(self.tmp, self.home), before)
+                self.assertTrue(os.path.exists(journal))
+        self.person()
+        opened = self.opened
+        code, out, err = self.run_cli("render", "--repair")
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(os.path.exists(journal))
+        self.assertEqual(self.opened - opened, 1)
+        term = self.terminals[-1]
+        self.assertEqual(term.reads, 1)
+        shown = term.written.decode("utf-8")
+        self.assertIn("render --repair", shown)
+        self.assertIn(digest[:batchaccept.SHOWN], shown)
+        for name in names:
+            self.assertIn(name, shown)
+        self.assertNotIn(term.code(), out + err)
+        return shown
+
+    def test_r8_a_draft_alone_and_the_questions_alone(self):
+        at = self.ledger("x")
+        draft = self.draft_of(at)
+        with self.subTest(journal="a draft alone"):
+            journal = self.plant(at, files=[
+                (draft, os.path.join(os.path.dirname(draft), PREFIX + "a"),
+                 b"# ADR 31: N\n\nA draft the journal names.\n")])
+            self.refused_every_way(journal, ["0031-n.md"])
+            self.assertEqual(read_bytes(draft), b"# ADR 31: N\n\nA draft the journal names.\n")
+        questions = os.path.join(at, "OPEN-QUESTIONS.md")
+        with self.subTest(journal="OPEN-QUESTIONS.md alone"):
+            want = b"# Decisions for the owner\n\nA line the journal names.\n"
+            journal = self.plant(at, files=[(questions, os.path.join(at, PREFIX + "q"), want)])
+            self.refused_every_way(journal, ["OPEN-QUESTIONS.md"])
+            self.assertEqual(read_bytes(questions), want)
+        with self.subTest(journal="a draft's removal alone"):
+            gone = self.draft_of(at, "0010-draft.md")
+            journal = self.plant(at, removes=[gone])
+            self.refused_every_way(journal, ["0010-draft.md"], ways=1)
+            self.assertFalse(os.path.exists(gone))
+
+    def test_r8_an_entry_already_done_asks_nothing(self):
+        at = self.ledger("x")
+        claude, draft = os.path.join(at, "CLAUDE.md"), self.draft_of(at)
+        with self.subTest(journal="one entry done, a draft to change"):
+            journal = self.plant(at, files=[
+                (claude, os.path.join(at, PREFIX + "c"), read_bytes(claude)),
+                (draft, os.path.join(os.path.dirname(draft), PREFIX + "a"), b"# A draft\n")])
+            os.remove(os.path.join(at, PREFIX + "c"))
+            shown = self.refused_every_way(journal, ["0031-n.md"], ways=1)
+            self.assertNotIn("CLAUDE.md", shown)
+        with self.subTest(journal="every entry done"):
+            gone = self.draft_of(at, "0009-draft.md")
+            journal = self.plant(at, files=[
+                (claude, os.path.join(at, PREFIX + "c"), read_bytes(claude)),
+                (draft, os.path.join(os.path.dirname(draft), PREFIX + "a"), read_bytes(draft))],
+                removes=[gone])
+            for path in (os.path.join(at, PREFIX + "c"),
+                         os.path.join(os.path.dirname(draft), PREFIX + "a"), gone):
+                os.remove(path)
+
+            def never():
+                raise AssertionError("the terminal was opened for a journal all done")
+            self.person(env={"CLAUDECODE": "1"})
+            with mock.patch.dict(batchaccept.HOST, {"tty": never}):
+                code, out, err = self.run_cli("render", "--repair")
+            self.assertEqual(code, 0, out + err)
+            self.assertIn("render --repair: removed %s" % JOURNAL, out)
+            self.assertFalse(os.path.exists(journal))
+
+    def test_r8_check_and_lint_read_each_with_no_terminal(self):
+        at = self.ledger("x")
+        draft, questions = self.draft_of(at), os.path.join(at, "OPEN-QUESTIONS.md")
+        asks = ("%s: a stopped write of 1 file; %s completes it at a terminal of your own"
+                % (JOURNAL, REPAIR))
+
+        def never():
+            raise AssertionError("render --check opened the terminal")
+        for case, target in (("a draft alone", draft), ("OPEN-QUESTIONS.md alone", questions)):
+            temp = os.path.join(os.path.dirname(target), PREFIX + "a")
+            self.plant(at, files=[(target, temp, b"# Bytes the journal's author chose\n")])
+            for flag in ("--check", "--lint"):
+                with self.subTest(journal=case, flag=flag):
+                    before = everything(self.tmp, self.home)
+                    with mock.patch.dict(batchaccept.HOST, {"tty": never}):
+                        code, out, err = self.run_cli("render", flag)
+                    self.assertEqual(code, 1, out + err)
+                    self.assertIn(asks, out.splitlines())
+                    self.assertEqual(everything(self.tmp, self.home), before)
+            self.unplant(at, temp)
+
+    # The reproductions of review 2 (of builds 2 and 3, R7), kept where they still apply:
+    # each is now refused inside an agent's session, whatever a list or `main` holds
 
     def gate(self, folder, *lines, data=None):
         """`folder`'s `.claude/edit-gates` with each of `lines` added, or holding `data`."""
@@ -420,121 +556,94 @@ class RepairBounds(Fixture):
             old + "".join(line + "\n" for line in lines).encode("utf-8"))
         return path
 
-    def asks_once(self, at, target):
-        """A journal replacing `target` from a planted temp file asks the terminal once, and
-        a wrong code leaves every file of the checkout and the home as it was, the journal
-        and the temp file included."""
-        temp = os.path.join(os.path.dirname(target), PREFIX + "a")
-        self.plant(at, files=[(target, temp, b"# Bytes the journal's author chose\n")])
+    def main_commit(self, at, *entries, branch="work"):
+        """`refs/heads/main` of the checkout `at` one commit whose tree holds each
+        `(mode, path, data)` of `entries`, and the checkout on `branch` (unborn unless it is
+        main); one git process."""
+        stream = b"commit refs/heads/main\ncommitter t <t> 0 +0000\ndata 1\nm\n"
+        for mode, path, data in entries:
+            stream += b"M %s inline %s\ndata %d\n%s\n" % (mode, path, len(data), data)
+        subprocess.run(["git", "-C", at, "fast-import", "--quiet", "--force"], input=stream,
+                       check=True, capture_output=True)
+        put(os.path.join(at, ".git", "HEAD"), b"ref: refs/heads/%s\n" % branch.encode("ascii"))
+
+    def test_r8_b1_a_stopped_write_asks_wherever_the_list_is(self):
+        """Review 2's B1 (C2) and its other side (D2), and a ledger in no repository: a
+        stopped `propose`, `propose --renumber` or `new` is refused inside an agent's
+        session and completes on the code shown. The list `init` wrote with `main` unborn
+        is `test_r1_every_write_of_the_ledger_completes`'s arrangement."""
+        at = self.ledger("b1")
+        listed = os.path.join(at, ".claude", "edit-gates")
+        self.gate(at, data=STRUCTURAL_LIST)
+        self.main_commit(at, (b"100644", b"README", b"r\n"), branch="main")
+        renumber = ["propose", "--renumber", "10"]
+        for case in ("the list on disk, main without it", "no list, main without it",
+                     "a ledger in no repository"):
+            repair, verbs = (), (PROPOSE, ["new"] + test_new.PARTS)
+            if case == "the list on disk, main without it":
+                verbs += (renumber,)
+            elif case == "no list, main without it":
+                os.remove(listed)
+            else:
+                shutil.rmtree(os.path.join(at, ".git"))
+                repair = ("--ledger", "DECISIONS.md")   # outside a work tree it is named
+            for argv in verbs:
+                with self.subTest(case=case, verb=" ".join(argv[:2])):
+                    self.completes(list(repair) + list(argv), repair=repair, agent=True)
+
+    def test_r8_b2_b3_lines_and_mains_list_ask_alike(self):
+        """Review 2's B2 (a trailing `/**`, an NFD name, a `[z-a]` line) and B3 (main's list
+        a symbolic link): the file is no longer changed unasked, nor does a line raise."""
+        at = self.ledger("x")
+        questions = os.path.join(at, "OPEN-QUESTIONS.md")
+        nfd = self.draft_of(at, unicodedata.normalize("NFD", "0031-café.md"))
+        kept = read_bytes(os.path.join(at, ".claude", "edit-gates"))
+        for case, lines, target in (
+                ("c13, a trailing /**", ("OPEN-QUESTIONS.md/**",), questions),
+                ("c20, a name in NFD", ("decisions/proposed/0031-caf??.md",), nfd),
+                ("c33, a reversed range", ("[z-a]",), questions),
+                ("m07, main's list a symbolic link", (), questions)):
+            with self.subTest(case=case):
+                self.gate(at, data=kept)
+                self.gate(at, *lines)
+                if case.startswith("m07"):
+                    self.main_commit(at, (b"120000", b".claude/edit-gates", b"x"))
+                temp = os.path.join(os.path.dirname(target), PREFIX + "a")
+                self.plant(at, files=[(target, temp, b"# Bytes the journal's author chose\n")])
+                self.refused_in_session()
+                self.unplant(at, temp)
+
+    def test_r8_b4_a_partial_clone_runs_no_command(self):
+        """Review 2's B4: in a partial clone whose `main` list blob is gone, with
+        `remote.origin.uploadpack` a script that marks each run, a repair asks and starts
+        no command the repository names."""
+        at = self.ledger("x")
+        blob = subprocess.run(["git", "-C", at, "hash-object", "-w", "--stdin"],
+                              input=STRUCTURAL_LIST + b"OPEN-QUESTIONS.md\n", check=True,
+                              capture_output=True).stdout.strip()
+        stream = (b"commit refs/heads/main\ncommitter t <t> 0 +0000\ndata 1\nm\n"
+                  b"M 100644 %s .claude/edit-gates\n\n" % blob)
+        subprocess.run(["git", "-C", at, "fast-import", "--quiet", "--force"], input=stream,
+                       check=True, capture_output=True)
+        put(os.path.join(at, ".git", "HEAD"), b"ref: refs/heads/work\n")
+        name = blob.decode("ascii")
+        os.remove(os.path.join(at, ".git", "objects", name[:2], name[2:]))
+        marker, script = os.path.join(self.tmp, "marker"), os.path.join(self.tmp, "mark.sh")
+        put(script, b'#!/bin/sh\necho "$@" >> "%s"\nexit 1\n' % marker.encode("utf-8"))
+        os.chmod(script, 0o700)
+        with open(os.path.join(at, ".git", "config"), "a", encoding="utf-8") as handle:
+            handle.write("[core]\n\trepositoryformatversion = 1\n"
+                         "[extensions]\n\tpartialClone = origin\n"
+                         "[remote \"origin\"]\n\turl = %s\n\tpromisor = true\n"
+                         "\tuploadpack = %s\n" % (os.path.join(self.tmp, "remote.git"), script))
+        questions = os.path.join(at, "OPEN-QUESTIONS.md")
+        temp = os.path.join(at, PREFIX + "a")
+        self.plant(at, files=[(questions, temp, b"# Bytes the journal's author chose\n")])
         self.person(answer=lambda written: b"AAAAAA\n")
-        before = everything(at, self.home)
         opened = self.opened
         code, out, err = self.run_cli("render", "--repair")
         self.assertEqual(code, 2, out + err)
         self.assertIn("not the code", flat(out + err))
         self.assertEqual(self.opened - opened, 1)
-        self.assertEqual(self.terminals[-1].reads, 1)
-        self.assertIn(os.path.basename(target).encode("utf-8"), self.terminals[-1].written)
-        self.assertEqual(everything(at, self.home), before)
-
-    def draft_of(self, at, name="0031-n.md"):
-        return os.path.join(at, "decisions", "proposed", name)
-
-    def unlisted(self, at):
-        """After one of R7's cases: the checkout's list as the copy held it, no user's list,
-        no journal and no temp file."""
-        self.unplant(at, *temps_in(at))
-        mine = os.path.join(at, ".claude", "edit-gates")
-        if self._kept is None:
-            self.unplant(at, mine)
-        else:
-            put(mine, self._kept)
-        self.unplant(at, os.path.join(self.home, ".claude", "edit-gates"))
-
-    def test_r7_the_checkouts_and_the_users_lists(self):
-        at = self.ledger("x")
-        mine = os.path.join(at, ".claude", "edit-gates")
-        self._kept = read_bytes(mine) if os.path.exists(mine) else None
-        questions, draft = os.path.join(at, "OPEN-QUESTIONS.md"), self.draft_of(at)
-        nfc = self.draft_of(at, unicodedata.normalize("NFC", "0031-café.md"))
-        for case, folder, lines, data, target in (
-                ("the checkout's list names the questions in the other case", at,
-                 ("open-questions.md",), None, questions),
-                ("the checkout's list names a draft in the other case", at,
-                 ("Decisions/Proposed/*",), None, draft),
-                ("the user's list names the questions by its absolute path", self.home,
-                 (questions,), None, questions),
-                ("a line in NFD names a draft in NFC", at,
-                 (unicodedata.normalize("NFD", "decisions/proposed/0031-café.md"),), None,
-                 nfc),
-                ("a brace line names a draft", at, ("decisions/proposed/{0031-n,x}.md",), None,
-                 draft),
-                ("a list past the cap", at, (),
-                 b"# a line the reader never reads\n" * 2100, draft)):    # 67,200 B
-            with self.subTest(case=case):
-                self.gate(folder, *lines, data=data)
-                try:
-                    self.asks_once(at, target)
-                finally:
-                    self.unlisted(at)
-
-    def test_r7_folder_lists_above_the_checkout(self):
-        at = self.ledger(os.path.join("p", "q", "x"))
-        with self.subTest(case="a folder list two folders above names a draft"):
-            path = self.gate(os.path.join(self.tmp, "p"), "q/x/decisions/proposed/0031-n.md")
-            self.asks_once(at, self.draft_of(at))
-            self.unplant(at, path, *temps_in(at))
-        with self.subTest(case="a folder list of mode 0"):
-            path = self.gate(os.path.join(self.tmp, "p", "q"), "nothing/here.md")
-            os.chmod(path, 0)
-            self.addCleanup(os.chmod, path, 0o600)
-            self.asks_once(at, self.draft_of(at))
-
-    def test_r7_a_worktree_draft_by_its_members_spelling(self):
-        at = self.ledger(os.path.join("m", ".claude", "worktrees", "n"))
-        self.gate(self.tmp, "m/decisions/proposed/0031-n.md")
-        self.asks_once(at, self.draft_of(at))
-
-    # R7's fourth list (hq, at build 2): `refs/heads/main:.claude/edit-gates` of each checkout
-    # whose top is above the path, a list of that top's folder
-
-    def main_list(self, at, data):
-        """`refs/heads/main` of the checkout `at` one commit whose tree holds only
-        `.claude/edit-gates` with `data`, and the checkout on an unborn branch `work`; one
-        git process, so the file stays under 3 s."""
-        stream = (b"commit refs/heads/main\ncommitter t <t> 0 +0000\ndata 1\nm\n"
-                  b"M 100644 inline .claude/edit-gates\ndata %d\n%s\n" % (len(data), data))
-        subprocess.run(["git", "-C", at, "fast-import", "--quiet", "--force"], input=stream,
-                       check=True, capture_output=True)
-        put(os.path.join(at, ".git", "HEAD"), b"ref: refs/heads/work\n")
-
-    def test_r7_mains_committed_list(self):
-        at = self.ledger("x")
-        self.gate(at, data=STRUCTURAL_LIST)
-        questions, draft = os.path.join(at, "OPEN-QUESTIONS.md"), self.draft_of(at)
-        for case, data, target in (
-                ("main's list also names the questions",
-                 STRUCTURAL_LIST + b"OPEN-QUESTIONS.md\n", questions),
-                ("main's list also names a draft by a glob",
-                 STRUCTURAL_LIST + b"decisions/proposed/*.md\n", draft),
-                ("main's list past the cap",
-                 b"# a line the reader never reads\n" * 2100, draft)):     # 67,200 B
-            with self.subTest(case=case):
-                self.main_list(at, data)
-                try:
-                    self.asks_once(at, target)
-                finally:
-                    self.unplant(at, *temps_in(at))
-
-    def test_r7_lists_of_the_structural_set_ask_nothing(self):
-        at = self.ledger("x")
-        self.gate(at, data=STRUCTURAL_LIST)
-        self.gate(self.home, "~/.claude/CLAUDE.md", "~/notes/*.md")
-        self.main_list(at, STRUCTURAL_LIST)
-        self.completes(PROPOSE, gated=False)
-
-    def test_r7_a_ledger_in_no_repository_asks_nothing(self):
-        at = self.ledger("x")
-        shutil.rmtree(os.path.join(at, ".git"))
-        by_name = ("--ledger", "DECISIONS.md")      # outside a work tree the ledger is named
-        self.completes(list(by_name) + PROPOSE, gated=False, repair=by_name)
+        self.assertFalse(os.path.exists(marker), read_bytes(marker)
+                         if os.path.exists(marker) else None)
