@@ -97,7 +97,7 @@ class TestR8ProbeArgv(_RepoBase):
     def test_each_probe_carries_the_lock_options(self):
         rec = _Recorder()
         with mock.patch.object(cf.subprocess, "run", rec):
-            cf._git_changed_paths(self.repo)
+            cf._git_changed_entries(self.repo)
             cf._git_dirs(self.repo)
             cf._index_gitlinks(self.repo)
             cf._count_worktrees(self.repo)

@@ -9,6 +9,7 @@
   cannot be `lstat`ed fails the check closed, the folder named.
 - Brief 6, F1: `git add -N` (intent-to-add, status ` A`) of a protected path is named by its
   check and every later one; the excuse is taken only for a ` M` status line.
+- Brief 6, F2: an untracked protected path stays named by every later check.
 - F3 and F4, settle: a configured hook whose name `-c` cannot carry is refused (`GitError`); the
   `merge-tree` call carries the programs-off pairs.
 
@@ -125,10 +126,8 @@ class TestF2AFolderListedButNotSearchable(_RepoBase):
         self.assertIn(".git/info", [v.rel_path for v in res.screen.violations])
 
 
-class TestB6F1IntentToAddIsNamed(_RepoBase):
-    """Brief 6, F1 (stage 2's `p_ita.py`): `git add -N` writes a ` A` status line (index column
-    blank). The excuse of an untouched listed path is an allowlist: taken only for a ` M` line,
-    so an intent-to-add entry of a protected path is named by its check and every later one."""
+class _B6Base(_RepoBase):
+    """Each command of a sequence is one foreground check, and each names `rel`."""
 
     def named(self, res):
         return [v.rel_path for v in res.screen.violations] if res.screen else []
@@ -139,6 +138,12 @@ class TestB6F1IntentToAddIsNamed(_RepoBase):
             self.assertEqual(res.returncode, 0, (cmd, res.stderr))
             self.assertFalse(res.ok, (cmd, res.screen))
             self.assertIn(rel, self.named(res), cmd)
+
+
+class TestB6F1IntentToAddIsNamed(_B6Base):
+    """Brief 6, F1 (stage 2's `p_ita.py`): `git add -N` writes a ` A` status line (index column
+    blank). The excuse of an untouched listed path is an allowlist: taken only for a ` M` line,
+    so an intent-to-add entry of a protected path is named by its check and every later one."""
 
     def test_an_untracked_draft_marked_intent_to_add_is_named(self):
         _write(os.path.join(self.repo, "design", "new.md"), "draft\n")
@@ -155,6 +160,18 @@ class TestB6F1IntentToAddIsNamed(_RepoBase):
 
     def test_control_staging_an_unprotected_change_passes(self):
         self.assertPasses(self.fg("printf 'more\\n' >> content/a.md && git add content/a.md"))
+
+
+class TestB6F2AnUntrackedPathStaysNamed(_B6Base):
+    """Brief 6, F2: an untracked protected path (`??`) is never excused, so a check after the
+    one that wrote it, or one run over a draft left before the session, still names it."""
+
+    def test_a_new_protected_file_a_check_writes_stays_named(self):
+        self.assertSequenceNamed(["printf 'evil\\n' > design/new.md", "true"], "design/new.md")
+
+    def test_an_untracked_protected_file_from_before_the_session_is_named(self):
+        _write(os.path.join(self.repo, "design", "new.md"), "draft\n")
+        self.assertSequenceNamed(["true", "true"], "design/new.md")
 
 
 class _SettleBase(unittest.TestCase):

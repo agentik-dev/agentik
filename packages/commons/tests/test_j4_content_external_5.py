@@ -215,7 +215,7 @@ class TestF1ProbeSettings(_RepoBase):
         empty = cf._EMPTY_TREE["sha1"]
         rec = _Recorder()
         with mock.patch.object(cf.subprocess, "run", rec):
-            paths, err = cf._git_changed_paths(repo)
+            paths, _alone, err = cf._git_changed_entries(repo)
         self.assertIsNone(err)
         self.assertIn("a.md", paths)
         srcs = {(env or {}).get("GIT_ATTR_SOURCE") for argv, env in zip(rec.calls, rec.envs)

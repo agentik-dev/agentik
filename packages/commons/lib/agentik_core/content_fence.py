@@ -1319,13 +1319,6 @@ def is_readonly_validator(cmd: Union[str, Sequence[str]]) -> bool:
     return all(_is_readonly_simple_argv(seg) for seg in segments)
 
 
-def _git_changed_paths(repo_root: str) -> Tuple[List[str], Optional[str]]:
-    """Return `(paths, git_error)` for live uncached modified, staged, or untracked paths, as
-    `_git_changed_entries` reads them."""
-    paths, _not_worktree_alone, err = _git_changed_entries(repo_root)
-    return paths, err
-
-
 def _git_changed_entries(repo_root: str) -> Tuple[List[str], FrozenSet[str], Optional[str]]:
     """Return `(paths, worktree_alone, git_error)` for live uncached modified, staged, or
     untracked paths; `worktree_alone` holds each path whose status line is ` M`: a tracked path
