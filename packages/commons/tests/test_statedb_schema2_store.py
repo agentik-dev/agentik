@@ -439,6 +439,7 @@ class TestP1ImportBinds(Base):
         with self.assertRaises(state_db.RecordsNameTaken) as cm:  # held, plain: refused
             state_db.import_hq(c, str(b), NOW + 3, records_repo="beta")
         self.assertEqual((cm.exception.held, cm.exception.held_detail), ("unknown", "no run"))
+        self.assertEqual(str(cm.exception), "the records name beta is held (unknown): no run")
         self.assertFalse(c.in_transaction)
         self.assertEqual(self.counts(c), before)
         state_db.import_hq(c, str(b), NOW + 4, records_repo="beta", claim=True)  # claimed
@@ -964,6 +965,30 @@ class TestR7R8Migration(Base):
         self.assertEqual(self.names()["beta"], (str(b), None, None))
         with self.assertRaises(state_db.RecordsNameTaken):
             state_db.import_hq(v2, str(c2), NOW + 20, records_repo="beta")
+
+    def test_r7_a_store_moved_above_2_between_phase_a_and_the_lock(self):
+        a = self.records(self.tmp / "a" / "proj")
+        self.schema1([["open"], ["import", str(a), NOW, None]])
+        real = state_db._resolve_roots
+
+        def resolve(roots, deadline, env=None):
+            out = real(roots, deadline, env)
+            other = sqlite3.connect(str(self.db))
+            with other:
+                other.execute("INSERT INTO schema_version (version, applied_at, note) "
+                              "VALUES (3, 't', 'a later library')")
+            other.close()
+            return out
+
+        with mock.patch.object(state_db, "_resolve_roots", resolve), \
+                self.assertRaises(state_db.TooNew):
+            self.open()
+        versions = [r[0] for r in self.raw().execute(
+            "SELECT version FROM schema_version ORDER BY version")]
+        self.assertEqual(versions, [1, 3])
+        tables = {r[0] for r in self.raw().execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        self.assertNotIn("records_names", tables)
 
     def test_r7_a_new_root_after_each_phase_a_is_unreadable_at_the_last_lock(self):
         self.schema1([["open"], ["import", str(self.records(self.tmp / "a" / "proj")),
