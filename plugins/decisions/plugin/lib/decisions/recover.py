@@ -658,15 +658,89 @@ def complete(home, out, bounds, confirm, verb="render --repair"):
     of the journal, [each file it changes, as shown])` is called once where any is; an entry
     already done asks nothing. R9: an entry whose target already holds the journal's bytes is
     never renamed; after `confirm`, its temp file's name is removed (one unlink, no link
-    followed, the target untouched), so every rename is of an entry `confirm` named."""
+    followed, the target untouched), so every rename is of an entry `confirm` named. qa4
+    step 4 (B4): each temp file to be renamed is opened with no link followed before
+    `confirm` and checked through its descriptor; after it, the bytes read again through that
+    descriptor are copied into a fresh file of a `0700` folder this run made, and that file is
+    renamed: nothing is renamed that the run did not create."""
     found = examine(home, bounds, verb)
     if found is None:
         return None
-    journal, shown, files = found.journal, found.shown, found.files
-    replace = [(target, temp) for target, temp, _want in found.replace]
+    files = found.files
+    held_open = {}
+    try:
+        for target, temp, want in found.replace:
+            held_open[temp] = _hold(temp, want, verb, found.shown)
+        if found.changed:
+            confirm(found.sha256, found.changed)
+        _act(found, held_open, out, verb)
+    finally:
+        for fd in held_open.values():
+            os.close(fd)
+    return {temp for _target, temp, _want in files}
+
+
+def _hold(temp, want, verb, shown):
+    """qa4 step 4 (B4): the temp file opened with no link followed before the question, its
+    type and bytes checked through the descriptor; the descriptor."""
+    try:
+        fd = os.open(temp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise Refusal("%s: %s: the temp file %s cannot be opened (%s); nothing written"
+                      % (verb, shown, temp, exc.strerror or exc))
+    if _fd_bytes(fd) is None or digest(_fd_bytes(fd)) != want:
+        os.close(fd)
+        raise Refusal("%s: %s: the temp file %s holds other bytes than the journal names; "
+                      "nothing written" % (verb, shown, temp))
+    return fd
+
+
+def _fd_bytes(fd):
+    """The bytes of the regular file open at `fd`, from its start; None for another type."""
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        return None
+    os.lseek(fd, 0, os.SEEK_SET)
+    parts = []
+    while True:
+        part = os.read(fd, 1 << 20)
+        if not part:
+            return b"".join(parts)
+        parts.append(part)
+
+
+def _place(target, fd, want, verb):
+    """qa4 step 4 (B4): nothing is renamed that this run did not create. The approved bytes,
+    read again through `fd` and checked, are copied into a fresh `O_CREAT|O_EXCL` file in a
+    `0700` folder this run made beside `target`, which is renamed onto `target`."""
+    data = _fd_bytes(fd)
+    if data is None or digest(data) != want:
+        raise Refusal("%s: %s: its temp file changed after the question; nothing more "
+                      "written" % (verb, _shown(target)))
+    mode = stat.S_IMODE(os.fstat(fd).st_mode)
+    folder = tempfile.mkdtemp(prefix=TEMP_PREFIX, dir=os.path.dirname(target))
+    fresh = os.path.join(folder, "approved")
+    try:
+        nfd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                      | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(nfd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+            os.fsync(handle.fileno())
+        os.replace(fresh, target)
+    finally:
+        if os.path.lexists(fresh):
+            os.unlink(fresh)
+        os.rmdir(folder)
+
+
+def _act(found, held_open, out, verb):
+    """R4 step 1's writes, after `confirm`: spent temps removed, each target placed from its
+    held descriptor (`_place`) and its temp's name removed, each removal made, the journal
+    removed."""
+    journal, shown = found.journal, found.shown
+    replace = [(target, temp, want) for target, temp, want in found.replace]
     remove, spent = found.remove, found.spent
-    if found.changed:
-        confirm(found.sha256, found.changed)
     for temp in spent:
         try:
             os.unlink(temp)
@@ -674,11 +748,17 @@ def complete(home, out, bounds, confirm, verb="render --repair"):
             pass
         except OSError as exc:
             raise Refusal("%s: %s: cannot be removed: %s" % (verb, _shown(temp), exc))
-    for target, temp in replace:
+    for target, temp, want in replace:
         try:
-            os.replace(temp, target)
+            _place(target, held_open[temp], want, verb)
         except OSError as exc:
             raise Refusal("%s: %s: unwritable: %s" % (verb, _shown(target), exc))
+        try:
+            os.unlink(temp)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise Refusal("%s: %s: cannot be removed: %s" % (verb, _shown(temp), exc))
         out.write("%s: completed %s\n" % (verb, _shown(target)))
     for path in remove:
         try:
@@ -689,7 +769,6 @@ def complete(home, out, bounds, confirm, verb="render --repair"):
     if not replace and not remove:
         out.write("%s: removed %s\n" % (verb, shown))
     os.remove(journal)
-    return {temp for _target, temp, _want in files}
 
 
 def strays(folders, named=()):
