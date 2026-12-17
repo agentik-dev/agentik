@@ -294,5 +294,6 @@ def test_f4_a_brace_list_or_bare_variable_in_land_is_push(box, tail):
 
 
 @pytest.mark.parametrize("tail", ['land <A> "$X"', "land <A>", "land <A> -- $X", "land <A> '{--push,}'"])
+@_lineguard_alone
 def test_f4_a_quoted_or_plain_land_passes(box, tail):
     assert _run(box, LAND + tail, box.p, **HELPER)[0] is None, tail

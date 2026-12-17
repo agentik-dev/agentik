@@ -1924,14 +1924,22 @@ def _deny(reason: str, note: str | None) -> dict:
     return out
 
 
-# A folder a line names by `git -C <dir>` or `cd <dir>`, bare or in one pair of quotes
-_TARGET = re.compile(r"""(?<![\w-])(?:-C|cd)[ \t]+("[^"\n]*"|'[^'\n]*'|[^\s;&|()<>'"]+)""")
+# A folder a line names by `git -C <dir>`, `cd <dir>`, a `GIT_DIR=<dir>` prefix, git's
+# `--git-dir <dir>`, or a gate verb's first operand (`session gate <verb> <dir>`, past its
+# options, an option's operand skipped as lineguard's `_RUN_TAKES` and `_LAND_TAKES` list
+# them), bare or in one pair of quotes
+_WORD = r"""("[^"\n]*"|'[^'\n]*'|[^\s;&|()<>'"]+)"""
+_TARGET = re.compile(r"""(?:(?<![\w-])(?:-C|cd|--git-dir)[ \t]+|(?<![\w-])(?:GIT_DIR|--git-dir)="""
+                     r"""|\bsession[ \t]+gate[ \t]+[\w-]+[ \t]+(?:--(?:session|lock|wall|timeout|"""
+                     r"""label|within|cpu|mem)(?:=|[ \t]+)""" + _WORD.replace("(", "(?:", 1)
+                     + r"""[ \t]+|-[^\s;&|()<>]*[ \t]+)*)(?!-)""" + _WORD)
 
 
 def _covered(payload: dict, env, rule: str) -> bool:
     """Whether lineguard's rule `rule` (`sweep`, `push`) covers a checkout the call stands in
     or names, by lineguard's own folder test: the checkout (`lineguard.top_of`) of the cwd or of
-    a folder the line names by `-C` or `cd` (review 1 B3), relative to the cwd, a leading `~` or
+    a folder the line names by `-C` or `cd` (review 1 B3), by `GIT_DIR=` or `--git-dir`, or as
+    a gate verb's folder (the ruling at build 3), relative to the cwd, a leading `~` or
     `$HOME` read from `env`, and a title of the rule's cell in the `CLAUDE.md` files it reads
     (`lineguard.arming`). Any one covered is enough."""
     cwd = payload.get("cwd")

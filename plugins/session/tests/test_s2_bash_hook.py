@@ -179,6 +179,52 @@ class SweepHookTest(unittest.TestCase):
                 with self.subTest(line=line):
                     self.assertNotEqual(decision(box.run(line))[0], "deny")
 
+    def _other(self, box) -> Path:
+        """A covered checkout beside the uncovered working folder."""
+        other = Path(box.cwd).parent / "c"
+        (other / ".git").mkdir(parents=True)
+        (other / "CLAUDE.md").write_text(
+            "# Another checkout\n\n5. **Pushes.** The session pushes.\n"
+            "36. **Commits.** Commit by explicit path.\n", encoding="utf-8")
+        return other
+
+    def _denied(self, box, cases):
+        for line, more, said in cases:
+            with self.subTest(line=line):
+                got, reason = decision(box.run(line, **more))
+                self.assertEqual(got, "deny")
+                self.assertIn(said, reason)
+
+    def test_covered_target_by_git_dir_from_uncovered_cwd_denied(self):
+        """Ruling at build 3: B3's class holds a `GIT_DIR=` prefix (and git's `--git-dir`): its
+        folder's checkout is read for coverage, as a `-C` or `cd` folder is."""
+        with Box(covered=False) as box:
+            other = self._other(box)
+            self._denied(box, (
+                ("GIT_DIR=%s/.git GIT_WORK_TREE=%s git add -A" % (other, other), {}, "sweep"),
+                ("GIT_DIR=../c/.git git commit -am wip", {}, "sweep"),
+                ('GIT_DIR="%s/.git" git push' % other, HELPER, "a helper never pushes"),
+                ("git --git-dir=%s/.git add -A" % other, {}, "sweep")))
+            for line in ("GIT_DIR=../nowhere/.git git add -A", "GIT_DIR=.git git add -A"):
+                with self.subTest(line=line):
+                    self.assertNotEqual(decision(box.run(line))[0], "deny")
+
+    def test_covered_target_by_gate_folder_from_uncovered_cwd_denied(self):
+        """Ruling at build 3: B3's class holds the folder a gate verb names
+        (`agentik session gate <verb> <folder> ...`): its checkout is read for coverage."""
+        with Box(covered=False) as box:
+            other = self._other(box)
+            self._denied(box, (
+                ("agentik session gate publish %s" % other, HELPER, "a helper never pushes"),
+                ("agentik session gate land '%s' br --push" % other, HELPER,
+                 "a helper never pushes"),
+                ("agentik session gate run ../c --label r -- git push", HELPER,
+                 "a helper never pushes")))
+            for line in ("agentik session gate publish ../nowhere",
+                         "agentik session gate run %s --label r -- git push" % box.cwd):
+                with self.subTest(line=line):
+                    self.assertNotEqual(decision(box.run(line, **HELPER))[0], "deny")
+
     def test_named_add_passes(self):
         with Box() as box:
             for line in ("git add a.txt b.txt", "git commit -m wip a.txt", "git log | cat"):
