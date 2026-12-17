@@ -205,6 +205,25 @@ def beside(ctx):
         assert not os.path.realpath(src).startswith(tmp + os.sep), ("staged in TMPDIR", src)
 
 
+@step(r"each file the batch made or changed under the two repositories was renamed into place")
+def every_changed_renamed(ctx):
+    """Every file outside git's own folder whose bytes differ from the scenario's start, or
+    which is new, is the destination of a recorded rename from its own folder: a file staged
+    elsewhere and copied into place leaves no rename, so it is seen."""
+    after = fx.snapshot(ctx.home.repos)
+    into = {os.path.realpath(dst): src for src, dst in ctx.renames}
+    written = [path for path, held in sorted(after.items()) if held[0] == "file"
+               and (os.sep + ".git" + os.sep) not in path
+               and ctx.before.get(path, ("", None))[:2] != held[:2]]
+    assert written, "the batch changed no file"
+    missed = [path for path in written if os.path.realpath(path) not in into]
+    assert not missed, ("written in place, not renamed from a file beside it", missed)
+    for path in written:
+        src = into[os.path.realpath(path)]
+        assert os.path.dirname(os.path.realpath(src)) == os.path.dirname(
+            os.path.realpath(path)), ("staged elsewhere", src, path)
+
+
 @step(r"each ledger's files were written")
 def both_ledgers(ctx):
     for repo in (ctx.north, ctx.south):
