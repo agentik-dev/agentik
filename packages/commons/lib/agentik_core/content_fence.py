@@ -39,9 +39,14 @@ EDIT_GATES_CAP = 64 * 1024
 DEFAULT_TIMEOUT_SEC = repo_config.CONTENT_TIMEOUT_DEFAULT
 MAX_TIMEOUT_SEC = repo_config.CONTENT_TIMEOUT_MAX
 
+# A git directory, a `.git` file and `.gitmodules` are plane 1 at any depth: git runs the
+# programs a nested configuration names (`core.fsmonitor`, a diff driver) for a gitlink.
 DEFAULT_GOVERNANCE_PATTERNS = (
     ".git",
     ".git/**",
+    "**/.git",
+    "**/.git/**",
+    "**/.gitmodules",
     ".claude/edit-gates",
     ".claude/agentik/config.yaml",
     "CLAUDE.md",
