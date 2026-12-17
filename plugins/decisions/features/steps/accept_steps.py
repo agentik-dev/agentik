@@ -5,6 +5,7 @@ as a child at a pseudo-terminal (features/steps/_fixture.py, `Home.at_terminal`)
 import json
 import os
 import re
+import subprocess
 import sys
 
 from gherkin_run import step
@@ -41,6 +42,47 @@ sys.argv = ["decisions"] + sys.argv[2:]
 runpy.run_module("decisions", run_name="__main__", alter_sys=True)
 """
 
+# The tool run with an audit hook that records, anywhere on the filesystem, each open with a flag
+# that writes, makes, truncates or appends, and each event that makes, renames, removes, links or
+# changes a path's mode, owner, times, flags or attributes, as [event, path, ...]; the hook writes
+# its log with itself held off, so its own writes are not recorded.
+WRITES = """import json, os, runpy, sys
+log = sys.argv[1]
+BITS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+EVENTS = {"os.rename", "os.remove", "os.rmdir", "os.mkdir", "os.symlink", "os.link",
+          "os.truncate", "os.chmod", "os.chown", "os.utime", "os.chflags", "os.lchflags",
+          "os.setxattr", "os.removexattr", "shutil.copyfile", "shutil.copymode",
+          "shutil.copystat", "shutil.copytree", "shutil.rmtree", "shutil.move",
+          "shutil.make_archive", "shutil.unpack_archive", "sqlite3.connect"}
+busy = []
+def text(value):
+    return os.fsdecode(value) if isinstance(value, (str, bytes, os.PathLike)) else repr(value)
+def hook(event, args):
+    if busy or event == "open" and args[0] == log:
+        return
+    if event == "open":
+        flags = args[2] if len(args) > 2 and isinstance(args[2], int) else 0
+        mode = args[1] if isinstance(args[1], str) else ""
+        if not (flags & BITS or set(mode) & set("wax+")):
+            return
+    elif event not in EVENTS:
+        return
+    busy.append(1)
+    try:
+        with open(log, "a") as handle:
+            handle.write(json.dumps([event] + [text(a) for a in args]) + "\\n")
+    finally:
+        busy.pop()
+sys.addaudithook(hook)
+with open(log, "a") as handle:
+    handle.write(json.dumps(["installed"]) + "\\n")
+sys.argv = ["decisions"] + sys.argv[2:]
+runpy.run_module("decisions", run_name="__main__", alter_sys=True)
+"""
+# The one path the preview's own process may open with a writing flag: subprocess opens the
+# null device read-write for a child's standard input.
+NULL_DEVICE = {os.devnull}
+
 # A process with a name of no agent between the terminal's driver and the tool, so the driver
 # is the tool's grandparent: it starts the tool, the terminal's descriptor 3 kept open, and
 # exits with its code.
@@ -63,7 +105,8 @@ def two(ctx):
 def unchanged(ctx):
     """The whole scenario folder: `HOME`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `TMPDIR` and
     the repositories, so a file written outside the ledgers is seen too."""
-    found = fx.changed(ctx.before_top, fx.snapshot(ctx.home.top))
+    found = [p for p in fx.changed(ctx.before_top, fx.snapshot(ctx.home.top))
+             if p != ctx.writes]  # the hook's own log, made before the snapshot
     assert not found, ("paths written, made or removed", found)
 
 
@@ -77,9 +120,29 @@ def no_file_changed(ctx):
     assert not files, ("files written, made or removed", files)
 
 
-@step(r"accept runs over both ledgers with --preview")
+@step(r"accept runs over both ledgers with --preview, each write of its process recorded")
 def preview(ctx):
-    ctx.p = ctx.home.run(["accept"] + TARGETS + ["--preview"], ctx.home.repos)
+    home = ctx.home
+    hook = os.path.join(home.top, "writes.py")
+    fx.write(hook, WRITES)
+    ctx.writes = os.path.join(home.bin, "writes.jsonl")
+    fx.write(ctx.writes, "")
+    ctx.before_top = fx.snapshot(home.top)
+    ctx.p = subprocess.run([sys.executable, hook, ctx.writes, "accept"] + TARGETS
+                           + ["--preview"], cwd=home.repos, env=home.env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=fx.WALL)
+
+
+@step(r"its process wrote, made, renamed or removed no path anywhere")
+def wrote_nothing(ctx):
+    """Anywhere the process can reach, not the scenario's folder alone: a write by absolute
+    path to a folder outside it (a fixed temp folder, the account's real home) is recorded."""
+    with open(ctx.writes) as handle:
+        found = [json.loads(line) for line in handle if line.strip()]
+    assert found[:1] == [["installed"]], ("the hook did not run", found[:3])
+    found = [w for w in found[1:] if not (w[0] == "open" and w[1] in NULL_DEVICE)]
+    assert not found, ("the preview's process wrote", found[:10])
 
 
 @step(r"it exits 0 and prints one batch digest")
