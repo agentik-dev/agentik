@@ -18,7 +18,11 @@ from world import world  # noqa: E402
 from gherkin_run import step  # noqa: E402
 
 TERMINAL = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
-DISCARDS = ("git checkout --", "git restore", "git reset --hard", "git clean")
+# A git command that discards work: a checkout or switch of paths (`--`, `.`) or forced, any
+# restore, a hard reset, a clean, a stash dropped or cleared (review 1 F2: matched by pattern,
+# not by R3's four forms as fixed strings).
+DISCARDS = re.compile(r"\bgit\s+(?:(?:checkout|switch)\b.*?\s(?:--|-f|--force|--discard-changes|\.)"
+                      r"(?=\s|$)|restore\b|reset\b.*?\s--hard\b|clean\b|stash\s+(?:drop|clear)\b)")
 CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 CHILD = r'''
@@ -32,14 +36,24 @@ else:
     master, follower = pty.openpty()
     dev = gc._dev(os.ttyname(follower))
 
+    class Unread(io.FileIO):
+        def readline(self, size=-1):
+            raise OSError(5, "Input/output error")
+
     def tty():
         opened.append(1)
+        if case.get("read_fails"):
+            return Unread(os.dup(follower), "r+b")
         return os.fdopen(os.dup(follower), "r+b", buffering=0)
 procs = [(pid, ppid, dev if t == "@" else t, cmd) for pid, ppid, t, cmd in case["procs"]]
 exes = {int(k): v for k, v in case["exes"].items()}
 host = {"procs": lambda: procs, "exe": lambda pid: exes.get(pid), "utmp": lambda: [],
         "sid": lambda: case["sid"], "user": lambda: "proj", "home": lambda: os.environ["HOME"],
         "uid": lambda pid: 501}
+if case.get("procs_unread"):
+    host["procs"] = lambda: None
+if case.get("device_unnamed"):
+    host["device"] = lambda term: None
 seen, stop = bytearray(), [False]
 
 
@@ -140,6 +154,12 @@ def refusal_case(ctx, name):
         c["answer"] = "000000\n"
     elif name == "no terminal":
         c["no_terminal"] = True
+    elif name == "an unread terminal":
+        c["read_fails"] = True
+    elif name == "an unread process table":
+        c["procs_unread"] = True
+    elif name == "an unnamed terminal device":
+        c["device_unnamed"] = True
     else:
         raise AssertionError(("no such refusal case", name))
 
@@ -195,5 +215,5 @@ def one_prompt(ctx):
 def no_discard(ctx):
     text = ctx.got["err"] + "\n" + ctx.got["terminal"]
     for line in text.splitlines():
-        hit = [d for d in DISCARDS if d in line]
-        assert not hit, ("a discarding command", hit, line)
+        hit = DISCARDS.search(line)
+        assert not hit, ("a discarding command", hit and hit.group(0), line)
