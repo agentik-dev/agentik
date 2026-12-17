@@ -674,7 +674,8 @@ def repo_identity(root, env=None, timeout=None) -> Identity:
 
 def _check_text(what: str, text: str) -> None:
     if "\0" in text:
-        raise InvalidEncoding("%s holds a NUL: %s" % (what, _shown(text.encode("utf-8"))))
+        raise InvalidEncoding("%s holds a NUL: %s" % (
+            what, _shown(text.encode("utf-8", "surrogateescape"))))
     try:
         text.encode("utf-8")
     except UnicodeEncodeError:
