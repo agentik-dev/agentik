@@ -400,6 +400,12 @@ def snaps_equal(ctx):
     assert [w["key"] for w in json.loads(a)["work_items"]] == ["alpha"], a[:400]
 
 
+@step(r"the snapshots hold the parked S3 finding n1")
+def snaps_findings(ctx):
+    found = json.loads(ctx.snaps[0])["findings"]
+    assert [(f["ext_id"], f["level"], f["status"]) for f in found] == [("n1", "S3", "parked")], found
+
+
 @step(r"(\w+)'s row alpha was closed (\d+) days ago")
 def closed_ago(ctx, name, days):
     store_json(ctx, "c = state_db.open(sys.argv[1])\n"
