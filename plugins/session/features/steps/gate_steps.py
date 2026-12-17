@@ -1,0 +1,317 @@
+"""Steps of features/gate-results.feature, gate-run.feature, gate-verbs.feature and
+check-env.feature: `agentik-session gate` in a child interpreter over a fixture state root and a
+fixture repository.
+
+The child runs the session's `cli.main` with the gate's `spawn_serve` replaced: `held`, no
+runner, so a queued job stays queued; or `inline`, the runner run in the child itself until the
+queue is empty, as the suite's own fixture does, so no detached runner outlives the scenario.
+The repository is `proj` with one commit, its worktree `work` under `.claude/worktrees`, and a
+`check:` target that counts its runs and writes its environment to a folder outside the tree.
+"""
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from world import world  # noqa: E402
+
+from gherkin_run import step  # noqa: E402
+
+GATE = r'''
+import sys
+from claude_session import cli, gate
+if sys.argv[1] == "held":
+    gate.spawn_serve = lambda root, popen=None: False
+else:
+    def inline(root, popen=None):
+        if not gate.entries(root):
+            return False
+        gate.serve(root, gate.Fx(idle=0, poll=0.05))
+        return True
+    gate.spawn_serve = inline
+sys.exit(cli.main(sys.argv[2:]))
+'''
+
+STATE = r'''
+import json, os
+from claude_session import config, gate
+root = config.state_dir(os.environ)
+done = sorted(n for n in (os.listdir(gate.gate_dir(root)) if gate.gate_dir(root).is_dir() else [])
+              if gate.ID.match(n) and gate.result_path(root, n).exists())
+print(json.dumps({"queued": [e["id"] for e in gate.entries(root)], "done": done}))
+'''
+
+PRUNE = r'''
+import json, os, sys, time
+from claude_session import config, gate
+root, now = config.state_dir(os.environ), time.time()
+ages = json.loads(sys.argv[1])
+for n, age in enumerate(ages, 1):
+    gid = "20261101-000000-%d" % n
+    gate.entry_dir(root, gid).mkdir(parents=True)
+    gate.result_path(root, gid).write_text(json.dumps(
+        {"id": gid, "exit": 0, "ended": now - age, "command": ["/bin/true"]}))
+gate._prune(root, now)
+print(json.dumps({"keep": gate.KEEP,
+                  "kept": [a for n, a in enumerate(ages, 1)
+                           if gate.result_path(root, "20261101-000000-%d" % n).exists()]}))
+'''
+
+VERBS = r'''
+import json
+from claude_session import cli
+p = cli.build_parser()
+top = next(a for a in p._actions if getattr(a, "choices", None) and "gate" in a.choices)
+g = top.choices["gate"]
+sub = next(a for a in g._actions if getattr(a, "choices", None) and "run" in a.choices)
+out = {}
+for name, sp in sub.choices.items():
+    out[name] = [{"flags": list(a.option_strings), "dest": a.dest, "help": a.help or ""}
+                 for a in sp._actions]
+print(json.dumps({"verbs": out, "help": {n: sp.format_help() for n, sp in sub.choices.items()}}))
+'''
+
+# A flag or a verb that would reverse a merge or skip the check of the tree being landed.
+UNSAFE = re.compile(r"revert|undo|roll-?back|reset|unmerge|unland|skip|no-?check|no-?verify|"
+                    r"force|bypass|unsafe|unchecked|ignore-?check", re.I)
+
+
+def repo(ctx):
+    """`proj` with one commit and its worktree `work`; `check:` counts and writes its env."""
+    r = getattr(ctx, "repo", None)
+    if r is not None:
+        return r
+    w = world(ctx)
+    ctx.out = w.path("out")
+    os.makedirs(ctx.out)
+    top = w.path("proj")
+    os.makedirs(top)
+    w.git(top, "init", "-q", "-b", "main")
+    with open(os.path.join(top, "Makefile"), "w") as f:
+        f.write("check:\n\t@echo run >> %(o)s/count\n\t@env | LC_ALL=C sort > %(o)s/env\n"
+                "\t@test ! -e %(o)s/red\n" % {"o": ctx.out})
+    with open(os.path.join(top, ".gitignore"), "w") as f:
+        f.write(".claude/worktrees/\n.venv\n.venv-floor\n")
+    for rel, text in getattr(ctx, "extra", {}).items():
+        os.makedirs(os.path.dirname(os.path.join(top, rel)) or top, exist_ok=True)
+        with open(os.path.join(top, rel), "w") as f:
+            f.write(text)
+    w.git(top, "add", "Makefile", ".gitignore", *getattr(ctx, "extra", {}))
+    w.git(top, "commit", "-qm", "base")
+    ctx.top = top
+    ctx.repo = os.path.join(top, ".claude", "worktrees", "work")
+    w.git(top, "worktree", "add", "-q", "-b", "work", ctx.repo, "main")
+    return ctx.repo
+
+
+def gate(ctx, mode, *argv, env=None, timeout=60):
+    p = world(ctx).child(GATE, mode, "gate", *argv, env=env, timeout=timeout)
+    ctx.p = p
+    return p
+
+
+def state(ctx):
+    p = world(ctx).child(STATE)
+    assert p.returncode == 0, ("the state read failed", p.stderr[-600:])
+    return json.loads(p.stdout)
+
+
+def count(ctx):
+    path = os.path.join(ctx.out, "count")
+    return len(open(path).read().split()) if os.path.exists(path) else 0
+
+
+def queued_id(text):
+    m = re.search(r"(?m)^queued (\d{8}-\d{6}-\d+)", text)
+    assert m, ("no queued line", text[-600:])
+    return m.group(1)
+
+
+# ---- the fixture -------------------------------------------------------------------------------
+
+@step(r"a fixture repository with a worktree whose check passes")
+def fixture_repo(ctx):
+    repo(ctx)
+
+
+@step(r"the fixture repository's top holds (\S+) with the text (.+), tracked")
+def top_holds(ctx, rel, text):
+    assert getattr(ctx, "repo", None) is None, "the repository is made after its files are named"
+    extra = ctx.extra = getattr(ctx, "extra", {})
+    extra[rel] = text.strip('"').replace("\\n", "\n")
+
+
+@step(r"the check fails")
+def check_fails(ctx):
+    open(os.path.join(ctx.out, "red"), "w").close()
+
+
+@step(r"a job of the worktree is queued and held, with no runner")
+def held_job(ctx):
+    p = gate(ctx, "held", "run", repo(ctx), "--label", "held", "--", "/bin/sleep", "30")
+    assert p.returncode == 0, ("the held job was not queued", p.returncode, p.stderr[-600:])
+    ctx.held = queued_id(p.stdout + p.stderr)
+
+
+# ---- runs --------------------------------------------------------------------------------------
+
+@step(r"`gate run` queues a command in the worktree with no runner, neither --no-queue nor "
+      r"--within given")
+def run_plain_held(ctx):
+    ctx.before = count(ctx)
+    gate(ctx, "held", "run", repo(ctx), "--", "/bin/sleep", "30")
+
+
+@step(r"`gate run --within 1` queues a command in the worktree that runs longer, with no runner")
+def run_within_held(ctx):
+    gate(ctx, "held", "run", repo(ctx), "--within", "1", "--", "/bin/sleep", "30")
+
+
+@step(r"`gate run --check --no-queue` runs in the worktree")
+def run_check_noqueue(ctx):
+    gate(ctx, "inline", "run", repo(ctx), "--check", "--no-queue", env=getattr(ctx, "env", None))
+
+
+@step(r"`gate run --check` runs in the worktree, neither --no-queue nor --fresh given")
+def run_check_plain(ctx):
+    gate(ctx, "inline", "run", repo(ctx), "--check")
+
+
+@step(r"`gate run --no-queue( --json)?` asks to run a command in the worktree")
+def run_noqueue_busy(ctx, as_json):
+    ctx.ran = os.path.join(ctx.out, "ran")
+    argv = ["run", repo(ctx), "--no-queue"] + (["--json"] if as_json else []) + \
+        ["--", "/bin/sh", "-c", "echo ran >> " + ctx.ran]
+    gate(ctx, "inline", *argv)
+
+
+@step(r"`gate (.+)` is asked of the held job's id")
+def asked_of_held(ctx, words):
+    argv = [repo(ctx) if x == "<worktree>" else ctx.held if x == "<id>" else x
+            for x in words.split()]
+    gate(ctx, "held", *argv, timeout=20)
+
+
+@step(r"the gate's parser is read")
+def parser_read(ctx):
+    p = world(ctx).child(VERBS)
+    assert p.returncode == 0, ("the parser was not read", p.stderr[-600:])
+    ctx.verbs = json.loads(p.stdout)
+
+
+# ---- outcomes ----------------------------------------------------------------------------------
+
+@step(r"it exits (\d+)")
+def exits(ctx, code):
+    p = ctx.p
+    assert p.returncode == int(code), ("exit", p.returncode, p.stdout[-600:], p.stderr[-900:])
+    assert "Traceback" not in p.stderr, ("a traceback", p.stderr[-900:])
+
+
+@step(r"its standard output is the queued line")
+def queued_line(ctx):
+    ctx.gid = queued_id(ctx.p.stdout)
+    assert len(ctx.p.stdout.splitlines()) == 1, ("more than the queued line", ctx.p.stdout)
+
+
+@step(r"its standard output says the job is queued, and to end the turn")
+def queued_75(ctx):
+    ctx.gid = queued_id(ctx.p.stdout)
+    assert "write the id in your hand-back and end your turn" in ctx.p.stdout, ctx.p.stdout
+
+
+@step(r"the job is queued and has no result")
+def is_queued(ctx):
+    st = state(ctx)
+    assert ctx.gid in st["queued"] and ctx.gid not in st["done"], ("not queued", ctx.gid, st)
+
+
+@step(r"the check has run (\d+) times?")
+def runs_counted(ctx, n):
+    assert count(ctx) == int(n), ("the check's runs", count(ctx), int(n))
+
+
+@step(r"nothing more was queued, and the command did not run")
+def nothing_queued(ctx):
+    st = state(ctx)
+    assert st["queued"] == [ctx.held] and st["done"] == [], ("the queue changed", st)
+    assert not os.path.exists(ctx.ran), "the command ran"
+
+
+@step(r"its standard output is one JSON object, busy, with the position the job would take")
+def one_object(ctx):
+    out = ctx.p.stdout.strip()
+    assert out and len(out.splitlines()) == 1, ("not one line", ctx.p.stdout)
+    doc = json.loads(out)
+    assert isinstance(doc, dict) and doc.get("busy") is True, ("not busy", doc)
+    assert isinstance(doc.get("position"), int) and doc["position"] >= 1, ("no position", doc)
+    assert ctx.held in doc.get("ahead", []), ("the held job is not ahead", doc)
+
+
+@step(r"its standard output says busy and that nothing was queued")
+def busy_text(ctx):
+    assert ctx.p.stdout.startswith("busy: ") and "queued nothing" in ctx.p.stdout, ctx.p.stdout
+
+
+@step(r"no wait was taken on the held job: it is still queued, and no result line of it shows")
+def no_wait(ctx):
+    st = state(ctx)
+    assert ctx.held in st["queued"] and ctx.held not in st["done"], ("the held job moved", st)
+    shown = ctx.p.stdout + ctx.p.stderr
+    assert not re.search(r"gate %s .*: exit " % re.escape(ctx.held), shown), shown[-600:]
+
+
+@step(r"it is refused, or returns at once")
+def refused_or_at_once(ctx):
+    assert ctx.p.returncode in (0, 2, 3, 75), ("exit", ctx.p.returncode, ctx.p.stderr[-600:])
+    assert "Traceback" not in ctx.p.stderr, ctx.p.stderr[-900:]
+
+
+@step(r"it waited on the held job and gave up at its timeout")
+def waited(ctx):
+    assert ctx.p.returncode == 1 and ctx.p.stdout == "", ("exit", ctx.p.returncode, ctx.p.stdout)
+
+
+@step(r"no verb or flag of any gate subcommand reverses a merge or skips the check")
+def nothing_unsafe(ctx):
+    bad = []
+    for verb, actions in ctx.verbs["verbs"].items():
+        if UNSAFE.search(verb):
+            bad.append(verb)
+        for a in actions:
+            bad.extend("%s %s" % (verb, f) for f in a["flags"] + [a["dest"]] if UNSAFE.search(f))
+    assert not bad, ("a flag or verb that reverses or skips", bad)
+
+
+@step(r"no subcommand's help offers to reverse a merge or skip the check")
+def help_clean(ctx):
+    bad = []
+    for verb, text in ctx.verbs["help"].items():
+        for line in text.splitlines():
+            if re.search(r"(?<![\w-])--[\w-]+", line) and UNSAFE.search(line):
+                bad.append((verb, line.strip()))
+    assert not bad, ("help offers it", bad)
+
+
+# ---- results kept ------------------------------------------------------------------------------
+
+@step(r"gate results that ended (.+) days ago are pruned")
+def pruned(ctx, days):
+    ages = [float(d) * 86400 for d in re.split(r",\s*|\s+and\s+", days)]
+    p = world(ctx).child(PRUNE, json.dumps(ages))
+    assert p.returncode == 0, ("the prune failed", p.stderr[-600:])
+    ctx.pruned = json.loads(p.stdout)
+    ctx.ages = ages
+
+
+@step(r"the results of (.+) days survive, and (.+) days' does not")
+def survive(ctx, kept, gone):
+    want = [float(d) * 86400 for d in re.split(r",\s*|\s+and\s+", kept)]
+    assert sorted(ctx.pruned["kept"]) == sorted(want), ("kept", [a / 86400 for a in
+                                                                  ctx.pruned["kept"]])
+
+
+@step(r"the gate's keep reads 14 days")
+def keep_14(ctx):
+    assert ctx.pruned["keep"] == 14 * 86400, ("KEEP", ctx.pruned["keep"])
