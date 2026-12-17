@@ -1396,7 +1396,8 @@ class ProtectedSnapshot:
     git directory is below the top, else absolute paths; they hold the top's git directory and
     every nested `.git` directory's files alike. `gitlinks` holds the paths below the top that
     the index holds with mode 160000, or None where reading them failed. `unlisted` holds the
-    folders, keyed as `git_files` is, that a walk could not list (brief 4, points B1)."""
+    folders, keyed as `git_files` is, that a walk could not list (brief 4, points B1) or in which
+    it could not `lstat` a name it listed (brief 5, F2)."""
 
     top: str
     tree: Mapping[str, _StatRecord]
@@ -1479,6 +1480,17 @@ def _unlisted_into(top: str, unlisted: Optional[set]):
     return _onerror
 
 
+def _listed_record(top: str, dirpath: str, path: str, unlisted: Optional[set]) -> Optional[_StatRecord]:
+    """`_stat_record` of a name a walk listed in `dirpath`. Where it cannot be read (a folder
+    with its read bit and no search bit lists its names and lets none be `lstat`ed), the folder
+    goes into `unlisted`, keyed by `_git_file_key`, and the screen fails closed on it (brief 5,
+    F2)."""
+    rec = _stat_record(path)
+    if rec is None and unlisted is not None:
+        unlisted.add(_git_file_key(top, dirpath))
+    return rec
+
+
 def _snapshot_git_dir(
     top: str, base: str, out: Dict[str, _StatRecord], unlisted: Optional[set] = None,
 ) -> None:
@@ -1493,7 +1505,7 @@ def _snapshot_git_dir(
             if name.endswith(".lock") or (at_git_top and name == "index"):
                 continue
             path = os.path.join(dirpath, name)
-            rec = _stat_record(path)
+            rec = _listed_record(top, dirpath, path, unlisted)
             if rec is not None:
                 out[_git_file_key(top, path)] = rec
 
@@ -1530,7 +1542,9 @@ def snapshot_protected(repo_root: str, fence: Optional[ContentFence] = None) -> 
     top's git directory, keyed by their path below the top; a link or file is never followed.
     The index's gitlinks (mode 160000) are recorded by path, read with `git ls-files --stage`.
     A folder either walk cannot list is recorded in `unlisted`, never skipped (brief 4, points
-    B1): a git directory below it would be unseen, so the screen fails closed on it."""
+    B1): a git directory below it would be unseen, so the screen fails closed on it. So is a
+    folder holding a name the walk lists and cannot `lstat` (a folder readable but not
+    searchable; brief 5, F2)."""
     active_fence = ContentFence.from_repo(repo_root) if fence is None else fence
     top = active_fence.repo_root
 
@@ -1554,7 +1568,7 @@ def snapshot_protected(repo_root: str, fence: Optional[ContentFence] = None) -> 
             if _protected_plane(active_fence, rel) is None:
                 continue
             path = os.path.join(dirpath, name)
-            rec = _stat_record(path)
+            rec = _listed_record(top, dirpath, path, unlisted)
             if rec is None:
                 continue
             if nested and _is_git_name(name) and rec[0] == "dir":
