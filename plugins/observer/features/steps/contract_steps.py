@@ -57,9 +57,10 @@ def package_top():
     return os.path.dirname(os.path.realpath(list(spec.submodule_search_locations)[0]))
 
 
-@step(r"a (session|full) fixture home")
+@step(r"a (bare|session|full) fixture home")
 def fixture_home(ctx, kind):
-    """session: the session state root holds one session folder. full: as session, and the relay
+    """bare: no state root, so doctor's run is not ok. session: the session state root holds one
+    session folder. full: as session, and the relay
     and harness state roots hold one folder each, and the observer's config file is present, so a
     read taken only on those paths is run too."""
     base = os.path.realpath(tempfile.mkdtemp(prefix="observer-contract-"))
@@ -71,7 +72,8 @@ def fixture_home(ctx, kind):
         env[name] = os.path.join(base, sub)
         os.makedirs(env[name], exist_ok=True)
     state = env["XDG_STATE_HOME"]
-    os.makedirs(os.path.join(state, "agentik-session", "sessions", "s1"))
+    if kind in ("session", "full"):
+        os.makedirs(os.path.join(state, "agentik-session", "sessions", "s1"))
     if kind == "full":
         os.makedirs(os.path.join(state, "agentik-relay", "nights", "n1"))
         os.makedirs(os.path.join(state, "agentik-harness", "sessions", "h1"))
@@ -160,9 +162,9 @@ def runs(ctx, verb):
     ctx.p = plain(ctx, verb)
 
 
-@step(r"it exits 0 with one JSON object")
-def exits_0(ctx):
-    assert ctx.p.returncode == 0, ("exit", ctx.p.returncode, ctx.p.stderr[-600:])
+@step(r"it exits (\d+) with one JSON object")
+def exits_with_object(ctx, code):
+    assert ctx.p.returncode == int(code), ("exit", ctx.p.returncode, ctx.p.stderr[-600:])
     ctx.got = json_object(ctx.p)
 
 
