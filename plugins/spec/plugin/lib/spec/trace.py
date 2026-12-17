@@ -8,7 +8,8 @@ stores nothing: it writes no file and starts no process. With
 `--results` it reads each test's result from Cucumber JSON reports with
 `cucumber.read`, and a statement in force reads `proven` or `contradicted`. Each entry below a
 folder read is examined by `os.lstat`: a symbolic link (a folder, or a `.feature` entry) is
-refused by name and never followed, and exits 1, in the view and in `--lint`.
+refused by name and never followed, and folders that exist and hold no scenario fail; either
+exits 1, in the view and in `--lint`.
 
     cmd_trace(args, path, out, err) -> exit code
 """
@@ -402,6 +403,15 @@ def lint(problems, links, names, state, base, out, err):
     return 1 if lines else 0
 
 
+def no_scenario(read, tests, base, err):
+    """Whether folders were `read` and gave no test; if so one line saying so on `err`."""
+    if not read or tests:
+        return False
+    err.write("trace: no scenario was read under %s; a trace that reads none fails\n"
+              % ", ".join(display(folder, base) for folder in read))
+    return True
+
+
 def fold(path):
     """The fold of the store's `spec/` beside `SPEC.md` at `path`, or a Refusal naming the
     file it cannot read."""
@@ -455,15 +465,19 @@ def cmd_trace(args, path, out, err):
     if target:
         folder = os.path.abspath(target)
         tests, problems = gherkin.read_folder(folder, refuse)
+        read = [folder] if os.path.isdir(folder) else []
     else:
         tests, problems = read_tests(found.folders, onlink=refuse)
+        read = [folder for folder, _ in found.folders if os.path.isdir(folder)]
     problems = refused + problems
     links = [link(test, found.tags, state, numbers) for test in tests]
     if target is not None:
-        return lint(problems, links, found.tags, state, base, out, err)
-    if refused:
+        code = lint(problems, links, found.tags, state, base, out, err)
+        return 1 if no_scenario(read, tests, base, err) else code
+    if refused or (read and not tests):
         for problem in problems:
             err.write(relative(problem, base) + "\n")
+        no_scenario(read, tests, base, err)
         return 1
     states, notes = outcomes_of(found, tests, results)
     for problem in problems:

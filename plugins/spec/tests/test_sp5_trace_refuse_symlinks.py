@@ -1,6 +1,6 @@
 """sp5: `trace` and `trace --lint` refuse a symbolic link under a folder they read, by name,
 never following it and never passing over it in silence; a store reached through a linked
-path still traces. The fixture is
+path still traces; a trace whose folders exist and hold no scenario fails. The fixture is
 test_sb2_trace's temp repo of the made-up print daemon `spoold`."""
 
 import os
@@ -8,6 +8,7 @@ import os
 from tests.test_sb2_trace import DUMPS, OUTPUT, Base, opened
 
 LINK = "is a symbolic link"
+EMPTY = "no scenario was read"
 # A feature whose one scenario carries a tag `trace --lint` refuses, so that a read of it shows.
 FAULT = """Feature: Faults
 
@@ -97,3 +98,48 @@ class LinkedRoot(Base):
         os.chdir(through)
         self.assertEqual(self.run_cli("trace"), (0, OUTPUT, ""))
 
+
+class NoScenario(Base):
+    """R3: folders that exist and hold no scenario fail; no folder at all keeps today's 0."""
+
+    def assertEmpty(self, *forms):
+        for form in forms:
+            with self.subTest(form=form):
+                code, out, err = self.run_cli(*form)
+                self.assertNotEqual(code, 0, out + err)
+                self.assertIn(EMPTY, out + err)
+
+    def test_r3_an_empty_features_folder(self):
+        self.fixture(features=False)
+        opened(self.repo, 2)
+        os.makedirs(os.path.join(self.repo, "features"))
+        self.assertEmpty(("trace",), ("trace", "--lint"), ("trace", "--lint", "features"),
+                         ("trace", "--milestone", "2"))
+
+    def test_r3_a_feature_of_no_scenario(self):
+        self.fixture(features=False)
+        opened(self.repo, 2)
+        self.write("features/bare.feature", "Feature: Nothing yet\n")
+        self.assertEmpty(("trace",), ("trace", "--lint"), ("trace", "--lint", "features"))
+
+    def test_r3_two_folders_of_no_scenario(self):
+        self.fixture(features=False)
+        opened(self.repo, 2)
+        self.front("features: features, holdouts")
+        os.makedirs(os.path.join(self.repo, "features"))
+        os.makedirs(os.path.join(self.repo, "holdouts"))
+        self.assertEmpty(("trace",), ("trace", "--lint"))
+
+    def test_r3_no_features_folder_keeps_todays_answer(self):
+        self.fixture(features=False)
+        opened(self.repo, 2)
+        self.assertEqual(self.run_cli("trace", "--lint")[:2], (0, ""))
+        self.assertEqual(self.run_cli("trace")[0], 0)
+
+    def test_r3_one_scenario_is_enough(self):
+        self.fixture(features=False)
+        opened(self.repo, 2)
+        self.write("features/dumps.feature", DUMPS)
+        code, out, err = self.run_cli("trace", "--lint")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn(EMPTY, out + err)
