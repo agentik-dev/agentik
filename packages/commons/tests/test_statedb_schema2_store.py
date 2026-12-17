@@ -501,6 +501,19 @@ class TestP3Verb(Base):
         self.assertIn("repo_unreadable", out)
         self.assertEqual(self.dump(c), before)
 
+    def test_p3_a_root_with_no_folder_name_is_refused(self):
+        """The root `/` gives an empty records name: a `StateError`, exit 2, nothing written."""
+        c = self.open()
+        before = self.dump(c)
+        with self.assertRaises(state_db.RecordsNameEmpty) as cm:
+            state_db.import_hq(c, "/", NOW)
+        self.assertEqual(cm.exception.code, "records_repo_empty")
+        self.assertEqual(self.dump(c), before)
+        rc, out, err = self.run_work(["import-rows", "/", "--json"])
+        self.assertEqual(rc, 2, out + err)
+        self.assertEqual(json.loads(out)["error"]["code"], "records_repo_empty")
+        self.assertEqual(self.dump(c), before)
+
     def test_p3_the_flag_import_claims_a_held_name(self):
         """Two unnamed runs of two repositories in one second hold both names; the import
         with `--records-repo` claims its name, and the plain import then passes."""

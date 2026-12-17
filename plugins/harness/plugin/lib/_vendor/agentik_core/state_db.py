@@ -113,6 +113,12 @@ class InvalidEncoding(StateError):
     code = "invalid_encoding"
 
 
+class RecordsNameEmpty(StateError):
+    """The records name is empty: no `records_repo` given, and the root has no folder name."""
+
+    code = "records_repo_empty"
+
+
 class RecordsNameTaken(StateError):
     """The records name is bound to another repository (`bound_identity`), or held
     (`held`, `held_detail`) and not claimed; `identity` is the writer's."""
@@ -1342,9 +1348,13 @@ def import_hq(conn, root, now: float, *, records_repo: str | None = None,
     is given (`RepoUnreadable`, `InvalidEncoding`). Under the lock, after `check`, the name is
     bound to it (`_bind_name`): a name with no record is bound, a name bound to another
     repository raises `RecordsNameTaken`, and so does a held one unless `claim` (an import
-    made with `--records-repo`), which binds it. Each refusal rolls back, nothing written."""
+    made with `--records-repo`), which binds it. Each refusal rolls back, nothing written. An
+    empty name (a root with no folder name, `/`) raises `RecordsNameEmpty` before anything."""
     root = os.path.realpath(os.fspath(root))
     repo = records_repo or os.path.basename(root)
+    if not repo:
+        raise RecordsNameEmpty("the root %s has no folder name to name its records; give "
+                               "--records-repo" % root)
     if identity is None:
         identity = repo_identity(root)
     counts = {"work_items_added": 0, "findings_added": 0, "rows_read": 0}
