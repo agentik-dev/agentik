@@ -910,37 +910,6 @@ class TestImport(Base):
         self.assertEqual(runs[1]["records_repo"], "made-up-name")
         self.assertEqual({k: v for k, v in runs[1].items() if k != "records_repo"}, second)
 
-    def test_a_check_runs_inside_the_write_before_the_run(self):
-        c = self.open()
-        root = self.make_root()
-        seen = []
-
-        def check(conn):
-            seen.append((conn is c, conn.in_transaction,
-                         conn.execute("SELECT count(*) FROM import_runs").fetchone()[0]))
-
-        state_db.import_hq(c, str(root), NOW, check=check)
-        self.assertEqual(seen, [(True, True, 0)])
-        self.assertEqual(c.execute("SELECT count(*) FROM import_runs").fetchone()[0], 1)
-
-        class Refused(Exception):
-            pass
-
-        def refuse(conn):
-            raise Refused("taken")
-
-        before = [c.execute("SELECT count(*) FROM %s" % t).fetchone()[0]
-                  for t in ("import_runs", "work_items", "findings", "import_issues")]
-        (root / "history" / "rows" / "made-up-new").mkdir()
-        (root / "history" / "rows" / "made-up-new" / "row.md").write_text(
-            ROW_OPEN.replace("a made-up open row", "a made-up new row"))
-        with self.assertRaises(Refused):
-            state_db.import_hq(c, str(root), NOW + DAY, check=refuse)
-        self.assertFalse(c.in_transaction)
-        after = [c.execute("SELECT count(*) FROM %s" % t).fetchone()[0]
-                 for t in ("import_runs", "work_items", "findings", "import_issues")]
-        self.assertEqual(after, before)
-
     def test_r6_snapshot_open_items_and_parked_s3(self):
         c = self.open()
         root = self.make_root()

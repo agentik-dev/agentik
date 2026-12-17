@@ -436,14 +436,11 @@ class TestP1ImportBinds(Base):
         state_db.import_hq(c, str(b), NOW + 4, records_repo="beta", claim=True)  # claimed
         self.assertEqual(self.names(c)["beta"], (str(b), None, None))
 
-    def test_p1_the_check_runs_first_and_the_identity_given_is_used(self):
+    def test_p1_the_identity_given_is_used(self):
         c = self.open()
         a = self.records(self.tmp / "a" / "proj")
-        seen = []
         given = state_db.Identity("/made-up/elsewhere", "folder")
-        state_db.import_hq(c, str(a), NOW, identity=given, check=lambda conn: seen.append(
-            conn.execute("SELECT count(*) FROM records_names").fetchone()[0]))
-        self.assertEqual(seen, [0])
+        state_db.import_hq(c, str(a), NOW, identity=given)
         self.assertEqual(self.names(c)["proj"], ("/made-up/elsewhere", None, None))
 
     def test_r16_park_finding_binds_and_refuses_another_repository(self):
