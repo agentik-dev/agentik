@@ -115,6 +115,40 @@ class TestF1BuiltinConversions(_CloneBase):
         self.assertTrue(res.ok, self.named(res))
 
 
+class TestF1AFilterPaths(_CloneBase):
+    """Stage 2's `p_n1.py`, the lfs-like case: `design/logo.bin` routed to a filter whose smudge
+    rewrote it at the clone, so its bytes differ from its blob; the screen cannot judge them equal
+    without running the filter (R12), so a listed path the command did not touch is excused."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = os.path.join(self.tmp, "ran.log")
+        clean = _marker(os.path.join(self.tmp, "bin", "clean.sh"), self.log, "clean", "tr -d Z")
+        smudge = _marker(os.path.join(self.tmp, "bin", "smudge.sh"), self.log, "smudge",
+                         "sed s/x/xZ/")
+        o = self.origin("*.bin filter=lfsish\n", extra=("design/logo.bin",))
+        self.repo = self.clone(o, "-c", "filter.lfsish.clean=" + clean,
+                               "-c", "filter.lfsish.smudge=" + smudge)
+        if os.path.exists(self.log):
+            os.remove(self.log)
+
+    def test_a_fresh_clone_with_a_filter_passes_and_runs_none(self):
+        for cmd in ("true", "printf 'more\\n' >> content/a.md", "true"):
+            res = self.fg(self.repo, cmd)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue(res.ok, (cmd, self.named(res)))
+        self.assertEqual(_ran(self.log), [])
+
+    def test_counter_the_command_rewrites_the_filtered_file(self):
+        res = self.fg(self.repo, "printf 'x1\\nx2\\n' > design/logo.bin")
+        self.assertFalse(res.ok)
+        listed = [v for v in res.screen.violations if v.rel_path == "design/logo.bin"]
+        self.assertTrue(listed, self.named(res))
+        # Named by the probes' listing (check_write's plane 2 reason), not only by the snapshot.
+        self.assertIn("denied by plane 2", listed[0].reason, listed)
+        self.assertEqual(_ran(self.log), [])
+
+
 class TestF1ConfigHookInAnInclude(_RepoBase):
     """Stage 1's B1: a hook git 2.54 reads from configuration (`hook.<n>.command`), set in a file
     an `include.path` set before the session names. `core.hooksPath=/dev/null` does not stop it;
