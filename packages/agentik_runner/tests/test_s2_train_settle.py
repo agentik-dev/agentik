@@ -33,6 +33,22 @@ DRIVE = ("import sys\n"
          "            return code, '4b825dc642cb6eb9a060e54bf8d69288fbee4904', lines\n"
          "        return code, tree, lines\n"
          "    land.screen_verdict = fake\n"
+         "if mode == 'unchecked-tree':\n"
+         "    def fake(repo, tip, base):\n"
+         "        code, tree, lines = real(repo, tip, base)\n"
+         "        return code, '4b825dc642cb6eb9a060e54bf8d69288fbee4904', lines\n"
+         "    land.screen_verdict = fake\n"
+         "    train.merged_tree = lambda *args: None\n"
+         "if mode == 'move-after-forward':\n"
+         "    import os, subprocess\n"
+         "    forward = train.forward\n"
+         "    def moved(repo, s):\n"
+         "        forward(repo, s)\n"
+         "        with open(os.path.join(repo, 'moved.txt'), 'w') as fh:\n"
+         "            fh.write('moved\\n')\n"
+         "        subprocess.run(('git', 'add', 'moved.txt'), cwd=repo, check=True)\n"
+         "        subprocess.run(('git', 'commit', '-qm', 'main moves on'), cwd=repo, check=True)\n"
+         "    train.forward = moved\n"
          "sys.exit(train.main(sys.argv[2:]))\n")
 CHECK_RAN = "land-step: check: make check in "
 
@@ -143,6 +159,42 @@ class TrainSettle(unittest.TestCase):
         self.assertEqual(rule, "# rules v2\n", p.stdout + p.stderr)
         if p.returncode != 0:
             self.assertEqual(s.main_head(), m1)
+
+    # -- build 3's owed test: R5's compare after the fast-forward, reached
+
+    def test_tree_after_forward_differs_red_main_at_m0(self):
+        """The per-car compare left out by a seam, every verdict tree the seam's: the check runs,
+        main is fast-forwarded, and the compare after it is red `settle-tree` at the last car,
+        main back at M0 (still the scratch head), none landed."""
+        s = self.s
+        one = s.work({"f.txt": "two\n"})
+        two = s.commit(self.two, "the second", {"g.txt": "two\n"})
+        m0 = s.main_head()
+        p = self.run_train(one, two, "unchecked-tree")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn(CHECK_RAN, p.stderr)
+        self.assertIn("merge: main fast-forwarded to ", p.stderr)
+        self.assertIn("main's new tree ", p.stderr)
+        self.assertIn("the tree settle screened for two", p.stderr)
+        self.assertEqual(p.stdout.splitlines()[-1:],
+                         ["train repo: red settle-tree exit 1, at two, none landed"], p.stderr)
+        self.assert_none_landed(m0)
+
+    def test_main_moved_past_the_forward_red_and_main_stands(self):
+        """main moves on past the scratch head after the fast-forward and before the compare:
+        red `settle-tree` at the last car, and main is left where it moved, never reset."""
+        s = self.s
+        one = s.work({"f.txt": "two\n"})
+        two = s.commit(self.two, "the second", {"g.txt": "two\n"})
+        m0 = s.main_head()
+        p = self.run_train(one, two, "move-after-forward")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn(CHECK_RAN, p.stderr)
+        self.assertIn("main's new tree ", p.stderr)
+        moved = s.main_head()
+        self.assertNotEqual(moved, m0)
+        self.assertEqual(s.git(s.repo, "log", "-1", "--format=%s", moved), "main moves on")
+        self.assertIn("red settle-tree exit 1", p.stdout)
 
     def test_refs_heads_link_red(self):
         s = self.s
