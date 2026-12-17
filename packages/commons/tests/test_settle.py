@@ -2098,5 +2098,113 @@ class Grammar(unittest.TestCase):
         self.assertTrue(settle.pattern_below("x/y", ["**/claude.md"]))
 
 
+def commit_entries(r, entries, branch="side", msg="entries by mktree"):
+    """A commit on `branch` over HEAD whose tree also holds `entries` ({path: (mode, oid)}),
+    built with mktree, for paths git's index refuses (a `.git` part at any depth)."""
+    head = r.git("rev-parse", "HEAD")
+    flat = {}
+    for ln in r.git("ls-tree", "-r", "-z", "--full-tree", head).split("\0"):
+        if ln:
+            meta, _tab, path = ln.partition("\t")
+            mode, _typ, oid = meta.split()
+            flat[path] = (mode, oid)
+    flat.update(entries)
+
+    def build(prefix):
+        rows, subs = [], set()
+        for path, (mode, oid) in flat.items():
+            if not path.startswith(prefix):
+                continue
+            rest = path[len(prefix):]
+            if "/" in rest:
+                subs.add(rest.split("/", 1)[0])
+            else:
+                typ = "commit" if mode == "160000" else "blob"
+                rows.append("%s %s %s\t%s\n" % (mode, typ, oid, rest))
+        for name in sorted(subs):
+            rows.append("040000 tree %s\t%s\n" % (build(prefix + name + "/"), name))
+        return r.git("mktree", "--missing", stdin="".join(rows).encode("utf-8"))
+
+    commit = r.git("commit-tree", build(""), "-p", head, "-m", msg)
+    r.git("update-ref", "refs/heads/" + branch, commit)
+
+
+class GitPathsAtAnyDepth(Base):
+    """Row s3-content-external-postures-3, R10: `.git` at any depth (a folder, a `gitdir:` file
+    or a symbolic link), a 160000 gitlink and `.gitmodules` are plane 1 in settle, by the one
+    predicate `git_control_path` that agentik_core.content_fence also reads; the content fence's
+    R1 inputs, through settle's own entry."""
+
+    def refused(self, name, path, mode, data):
+        r = Repo("r10-" + name)
+        commit_entries(r, {path: (mode, r.hash_blob(data) if data is not None else FAKE1)})
+        v = verdict(r)
+        self.assertEqual(v.code, settle.EXIT_REFUSED, (name, v))
+        return [(x.reason, x.path, x.detail) for x in v.refusals]
+
+    def test_nested_git_paths_refused(self):
+        cases = (
+            ("content/x/.git/config", "100644", b"[core]\n"),
+            ("content/x/.git/hooks/fsmonitor", "100755", b"#!/bin/sh\n"),
+            ("a/b/c/d/.git/HEAD", "100644", b"ref: refs/heads/main\n"),
+            ("content/y/.git", "100644", b"gitdir: ../gd\n"),
+            ("content/w/.git", "120000", b"../gd"),
+            ("content/x/.GIT/config", "100644", b"[core]\n"),
+        )
+        for i, (path, mode, data) in enumerate(cases):
+            with self.subTest(path=path):
+                ref = self.refused("g%d" % i, path, mode, data)
+                self.assertIn(path, paths(ref, "nested-git"), ref)
+
+    def test_gitmodules_at_any_depth_refused(self):
+        for i, path in enumerate((".gitmodules", "content/.gitmodules", "a/b/.GITMODULES")):
+            with self.subTest(path=path):
+                r = Repo("r10-gm-%d" % i)
+                r.side()
+                commit_entries(r, {path: ("100644", r.hash_blob(b"# none\n"))})
+                ref = run_settle(r)
+                self.assertIn(path, paths(ref, "gitmodules"), ref)
+
+    def test_gitmodules_changed_or_removed_refused(self):
+        r = Repo("r10-gm-main")
+        r.change({"content/.gitmodules": "# main's\n"}, "main's gitmodules")
+        r.side()
+        r.change({"content/.gitmodules": "# changed\n"})
+        self.assertIn("content/.gitmodules", paths(run_settle(r), "gitmodules"))
+        r2 = Repo("r10-gm-rm")
+        r2.change({"content/.gitmodules": "# main's\n"}, "main's gitmodules")
+        r2.side()
+        r2.change({}, "remove", remove=["content/.gitmodules"])
+        self.assertIn("content/.gitmodules", paths(run_settle(r2), "gitmodules"))
+
+    def test_a_gitlink_refused(self):
+        ref = self.refused("gitlink", "content/z", "160000", None)
+        self.assertIn("content/z", paths(ref, "gitlink"))
+
+    def test_names_that_only_contain_git_accepted(self):
+        r = Repo("r10-controls")
+        r.side()
+        r.change({"content/.gitkeep": "", "content/.github/workflows/a.yml": "on: push\n",
+                  "content/.gitignore": "*.o\n", "content/x/.gitattributes": "# none\n",
+                  "content/x/a": "a\n", "content/git/a.md": "a\n"})
+        v = verdict(r)
+        self.assertEqual(v.code, settle.EXIT_OK, v.refusals)
+
+    def test_the_predicate(self):
+        for path in (".git", ".git/config", "content/x/.git", "content/x/.git/config",
+                     "content/x/.GIT/config", "content/x/.g\u200cit/config", "content/x/.git./a",
+                     "content/x/git~1/config", "a/b/c/d/.git/HEAD"):
+            with self.subTest(path=path):
+                self.assertEqual(settle.git_control_path(path), "nested-git")
+        for path in (".gitmodules", "content/.gitmodules", "a/.GITMODULES"):
+            with self.subTest(path=path):
+                self.assertEqual(settle.git_control_path(path), "gitmodules")
+        for path in ("content/.gitkeep", "content/.github/workflows/a.yml", "content/.gitignore",
+                     "content/x/.gitattributes", "content/x/a", "content/git/a.md",
+                     "content/.gitmodules/a", "x.git", "a/.git-blame"):
+            with self.subTest(path=path):
+                self.assertIsNone(settle.git_control_path(path))
+
+
 if __name__ == "__main__":
     unittest.main()

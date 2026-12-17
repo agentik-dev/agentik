@@ -2,6 +2,8 @@
 
 - R8: every git command the fence runs itself passes `-c core.fsmonitor=false -c core.pager=cat`,
   and `--no-ext-diff --ignore-submodules=all` where the subcommand takes them.
+- R10 (the fence's side): plane 1's git paths are read by settle's predicate, `git_control_path`,
+  so a spelling git takes as `.git` on a case-folding volume is plane 1 here as in settle.
 
 Every nested repository a test needs is made by the test with plain git, a temp home and
 `GIT_CONFIG_GLOBAL=/dev/null`. Every script a test configures writes only inside the test's
@@ -24,6 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from agentik_core import content_fence as cf  # noqa: E402
+from agentik_core import settle  # noqa: E402
 from tests.test_j4_content_external_2 import _write  # noqa: E402
 from tests.test_j4_content_external_3 import _RepoBase  # noqa: E402
 
@@ -131,6 +134,37 @@ class TestR8NestedProgramsNotRunByTheScreen(_RepoBase):
         ran = sorted(k for k, m in self.marks.items() if os.path.exists(m))
         self.assertEqual(ran, [], (res, res.screen))
         self.assertTrue(res.ok, (res, res.screen))
+
+
+class TestR10OnePredicate(_RepoBase):
+    def at(self, rel):
+        return os.path.join(self.repo, *rel.split("/"))
+
+    def test_spellings_git_takes_as_git_are_plane_1(self):
+        fence = cf.ContentFence.from_repo(self.repo)
+        for rel in ("content/x/.g\u200cit/config", "content/x/git~1/config", "content/x/.git./a",
+                    "content/x/.git /a", "content/.gitmodules.", "content/x/.GIT/config"):
+            with self.subTest(rel=rel):
+                d = fence.check_write(self.at(rel))
+                self.assertFalse(d.allowed, (rel, d))
+                self.assertEqual(d.plane, "plane1_edit_gates", (rel, d))
+
+    def test_the_fence_reads_settles_predicate(self):
+        fence = cf.ContentFence.from_repo(self.repo)
+        self.assertTrue(fence.check_write(self.at("content/b.md")).allowed)
+        with mock.patch.object(settle, "git_control_path", lambda p: "nested-git" if p == "content/b.md" else None):
+            d = fence.check_write(self.at("content/b.md"))
+        self.assertFalse(d.allowed, d)
+        self.assertEqual(d.plane, "plane1_edit_gates", d)
+
+    def test_the_screen_names_a_spelling_git_takes_as_git(self):
+        res = self.fg("mkdir -p 'content/x/git~1' && printf 'x\\n' > 'content/x/git~1/config'")
+        self.assertFalse(res.ok, (res, res.screen))
+        planes = {v.rel_path: v.plane for v in res.screen.violations}
+        self.assertEqual(planes.get("content/x/git~1/config"), "plane1_edit_gates", planes)
+
+    def test_the_gitlink_mode_is_settles(self):
+        self.assertEqual(cf._GITLINK_MODE, settle.GITLINK)
 
 
 if __name__ == "__main__":
