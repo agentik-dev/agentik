@@ -7,8 +7,8 @@ The fixture is `test_qa3_recovery.Fixture` (hermetic: `HOME` a temp folder), a l
 read's inputs (S1 to S5, T1), under the test's temp folder W and the test's `HOME`. The
 terminal, the environment and the ancestors are `batchaccept.HOST`'s, replaced in each test,
 so no test opens the real `/dev/tty` or runs `ps`. One class, and one ledger copy for several
-cases, keep the file under 3 s. Rows R1 to R3, and R8 (the owner's choice (a), which
-withdrew R7), are the row's."""
+cases, keep the file under 3 s. Rows R1 to R3, R8 (the owner's choice (a), which withdrew
+R7) and R9 (a done entry is never renamed) are the row's."""
 
 import copy
 import io
@@ -523,6 +523,100 @@ class RepairBounds(Fixture):
             self.assertEqual(code, 0, out + err)
             self.assertIn("render --repair: removed %s" % JOURNAL, out)
             self.assertFalse(os.path.exists(journal))
+        # R9: an entry done whose temp file is still there is not renamed onto its target
+        with self.subTest(journal="every entry done, each temp file still there"):
+            claude_temp = os.path.join(at, PREFIX + "c")
+            draft_temp = os.path.join(os.path.dirname(draft), PREFIX + "a")
+            journal = self.plant(at, files=[(claude, claude_temp, read_bytes(claude)),
+                                            (draft, draft_temp, read_bytes(draft))])
+            kept = {path: (os.stat(path).st_ino, read_bytes(path)) for path in (claude, draft)}
+
+            def never():
+                raise AssertionError("the terminal was opened for a journal all done")
+            self.person(env={"CLAUDECODE": "1"})
+            with mock.patch.dict(batchaccept.HOST, {"tty": never}):
+                code, out, err = self.run_cli("render", "--repair")
+            self.assertEqual(code, 0, out + err)
+            self.assertNotIn("completed", out)
+            self.assertFalse(os.path.exists(journal))
+            self.assertFalse(os.path.lexists(claude_temp))
+            self.assertFalse(os.path.lexists(draft_temp))
+            self.assertEqual({path: (os.stat(path).st_ino, read_bytes(path))
+                              for path in kept}, kept)
+        with self.subTest(journal="one entry done, its temp file still there, a draft to change"):
+            ino = os.stat(claude).st_ino
+            journal = self.plant(at, files=[
+                (claude, claude_temp, read_bytes(claude)),
+                (draft, draft_temp, b"# Another draft\n")])
+            shown = self.refused_every_way(journal, ["0031-n.md"], ways=1)
+            self.assertNotIn("CLAUDE.md", shown)
+            self.assertEqual(os.stat(claude).st_ino, ino)
+            self.assertFalse(os.path.lexists(claude_temp))
+            self.assertEqual(read_bytes(draft), b"# Another draft\n")
+
+    def test_r9_a_hard_linked_temp_of_a_done_entry_is_removed_not_renamed(self):
+        """Review 3's B1 (`p1`): inside an agent's session, with no terminal, a journal whose
+        one entry names `CLAUDE.md`'s own bytes and a temp file hard-linked to a file outside
+        the checkout. `render --check` names no terminal (N3); the repair asks nothing, exits
+        0, removes the temp name alone, and leaves `CLAUDE.md` and the outside file as they
+        were."""
+        at = self.ledger("x")
+        claude = os.path.join(at, "CLAUDE.md")
+        data = read_bytes(claude)
+        free = os.path.join(self.tmp, "outside", "free.txt")
+        put(free, data)
+        os.chmod(free, 0o666)
+        temp = os.path.join(at, PREFIX + "h")
+        journal = self.plant(at, files=[(claude, temp, data)])
+        os.remove(temp)
+        os.link(free, temp)
+        before, outside = os.stat(claude), os.stat(free)
+
+        def never():
+            raise AssertionError("the terminal was opened for an entry already done")
+        self.person(env={"CLAUDECODE": "1"}, answer=None)
+        with mock.patch.dict(batchaccept.HOST, {"tty": never}):
+            code, out, err = self.run_cli("render", "--check")
+            self.assertEqual(code, 1, out + err)
+            self.assertIn("%s: a stopped write of 1 file; %s completes it" % (JOURNAL, REPAIR),
+                          out.splitlines())
+            code, out, err = self.run_cli("render", "--repair")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("completed", out)
+        self.assertFalse(os.path.exists(journal))
+        self.assertFalse(os.path.lexists(temp))
+        after = os.stat(claude)
+        self.assertEqual((after.st_ino, after.st_mode, after.st_nlink),
+                         (before.st_ino, before.st_mode, 1))
+        self.assertEqual(read_bytes(claude), data)
+        now = os.stat(free)
+        self.assertEqual((now.st_ino, now.st_mode, now.st_nlink),
+                         (outside.st_ino, outside.st_mode, 1))
+        self.assertEqual(read_bytes(free), data)
+        put(free, b"PLANTED BY AN UNGATED WRITE\n")
+        self.assertEqual(read_bytes(claude), data)
+
+    def test_r9_done_and_pending_names_and_renames_the_pending_alone(self):
+        """Review 3's B1 (`p3`'s done-and-pending journal): one entry done on `DECISIONS.md`
+        (its temp file there, mode 0666) and one pending on `CLAUDE.md`. Refused inside an
+        agent's session; at a terminal the prompt names `CLAUDE.md` alone, and after the code
+        `DECISIONS.md`'s inode and mode are unchanged and its temp file is gone."""
+        at = self.ledger("x")
+        claude, ledger = os.path.join(at, "CLAUDE.md"), os.path.join(at, "DECISIONS.md")
+        done_temp, pending_temp = os.path.join(at, PREFIX + "1"), os.path.join(at, PREFIX + "2")
+        new = read_bytes(claude) + b"\npending\n"
+        journal = self.plant(at, files=[(ledger, done_temp, read_bytes(ledger)),
+                                        (claude, pending_temp, new)])
+        os.chmod(done_temp, 0o666)
+        before, data = os.stat(ledger), read_bytes(ledger)
+        shown = self.refused_every_way(journal, ["CLAUDE.md"], ways=1)
+        self.assertIn("CLAUDE.md", shown)
+        self.assertNotIn("DECISIONS.md", shown)
+        after = os.stat(ledger)
+        self.assertEqual((after.st_ino, after.st_mode), (before.st_ino, before.st_mode))
+        self.assertEqual(read_bytes(ledger), data)
+        self.assertFalse(os.path.lexists(done_temp))
+        self.assertEqual(read_bytes(claude), new)
 
     def test_r8_check_and_lint_read_each_with_no_terminal(self):
         at = self.ledger("x")
