@@ -137,7 +137,9 @@ def sources_recorded(ctx):
     assert set(doc) <= {"agentik-harness", "agentik-observer"}, doc
     assert doc.get("agentik-observer", os.path.join(TOP, "plugins", "observer")) == \
         os.path.join(TOP, "plugins", "observer"), doc
-    ctx.coords = [v.encode() for v in doc.values()]
+    # the checkout's coordinates: each component path recorded and the repository's top,
+    # so a second file that keeps only the top is refused too
+    ctx.coords = [v.encode() for v in doc.values()] + [TOP.encode()]
 
 
 @step(r"no other file setup wrote names the checkout, but its journal of commands and the command cache")
