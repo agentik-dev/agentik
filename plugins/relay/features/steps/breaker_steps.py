@@ -113,9 +113,10 @@ def s4_finding(ctx, path, day):
                    "summary": "a comment is out of date"}
 
 
-@step(r"a task changing (\S+) asks for the finding at day (\d+)")
+@step(r"a task changing (\S+) asks for the finding at day (\d+(?:\.\d+)?)")
 def s4_task(ctx, path, day):
-    call(ctx, call="s4", finding=ctx.finding, paths=[path], now=1700000000 + int(day) * DAY)
+    """A day may carry a fraction: day 30 and 30.5 tell a 30-day expiry from a 31-day one (F4 of review 1)."""
+    call(ctx, call="s4", finding=ctx.finding, paths=[path], now=1700000000 + int(float(day) * DAY))
 
 
 @step(r"the finding (applies|does not apply) to the task")
