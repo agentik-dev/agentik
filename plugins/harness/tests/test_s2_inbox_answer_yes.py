@@ -168,5 +168,51 @@ class N4AgentFamilies(Base):
         self.assertEqual(self.started, [[self.exe, inbox.WRITER, "3", "--say=north", "--yes"]])
 
 
+class N3DryRunYes(Base):
+    """Review 1 N3: `--dry-run --yes` reads alone (R4), so inbox passes it on inside a session
+    too, with no terminal: the writer's own dry run writes nothing."""
+
+    def test_dry_run_yes_passes_on_inside_session(self):
+        self.host(AGENT, tty=no_terminal)
+        rc, out, err = self.answer("--say", "north", "--dry-run", "--yes", CLAUDECODE="1")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.started,
+                         [[self.exe, inbox.WRITER, "3", "--say=north", "--dry-run", "--yes"]])
+        self.assertEqual((self.sent, self.tty_log), ([], []))
+
+
+class N2RealAncestors(Base):
+    """Review 1 N2: inbox's own `_ancestors`, over a stub `ps` in `inbox.PS`'s place (the module
+    runs `ps` by full path, so a PATH entry never chooses it)."""
+
+    def stub_ps(self, rows):
+        path = os.path.join(self.tmp, "bin-ps", "ps")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\ncat <<'EOF'\n%s\nEOF\n" % "\n".join(rows))
+        os.chmod(path, 0o755)
+        patch = mock.patch.object(inbox, "PS", path)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_real_ancestors_find_claude(self):
+        self.stub_ps(["  1     0 launchd", "%d  4242 python3" % os.getpid(),
+                      " 4242     1 /opt/tools/bin/claude", " 77     1 zsh"])
+        self.assertEqual(inbox._ancestors(), ["python3", "claude", "launchd"])
+        self.host(inbox._ancestors)
+        err = self.refused("--say", "north", "--yes")
+        self.assertIn("ancestor process is `claude`", err)
+        self.assertEqual(self.tty_log, [])
+
+    def test_real_ancestors_none_without_ps(self):
+        with mock.patch.object(inbox, "PS", os.path.join(self.tmp, "no-such", "ps")):
+            self.assertIsNone(inbox._ancestors())
+            self.host(inbox._ancestors)
+            err = self.refused("--say", "north", "--yes")
+        self.assertIn("ancestors cannot be read", err)
+        self.stub_ps(["  1     0 launchd", " 4242     1 /opt/tools/bin/claude"])  # not this one
+        self.assertIsNone(inbox._ancestors())
+
+
 if __name__ == "__main__":
     unittest.main()
