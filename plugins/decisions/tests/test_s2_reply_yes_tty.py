@@ -144,6 +144,54 @@ class R4DryRunReads(Base):
         self.assertFalse(os.path.exists(os.path.join(self.pear, ".new.lock")))
 
 
+class ExitList(Base):
+    """Review 1 N7: `reply --help`'s exit codes name exit 2 for the refusals R1 and R2 add."""
+
+    def test_exit_2_names_the_session_and_the_terminal(self):
+        code, out, err = self.run_tool("reply", "--help")
+        self.assertEqual((code, err), (0, ""))
+        tail = " ".join(out.split("exit codes", 1)[1].split())
+        two = tail.split(" 2 ", 1)[1]
+        self.assertIn("usage", two)
+        self.assertIn("inside an agent's session", two)
+        self.assertIn("/dev/tty", two)
+
+
+class CannotAskInsideSession(Base):
+    """Review 1 N5: inside an agent's session, where reply cannot ask (stdin no terminal, or
+    `--no-input`), its refusal names no `--yes` line, which R1 refuses there: its fix line is a
+    terminal of the person's own. Outside a session the `--yes` line stays."""
+
+    def refused(self, *front):
+        q, l = self.read(self.file), self.read(self.ledger)
+        code, out, err = self.run_tool(*(list(front) + ["reply", str(self.n), "--say", "north",
+                                                         "--ledger", self.ledger]))
+        said = " ".join(err.split())
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertIn("nothing written", said)
+        self.assertEqual((self.read(self.file), self.read(self.ledger)), (q, l))
+        return said
+
+    def test_no_yes_line_inside_session(self):
+        for env, names in (({"CLAUDECODE": "1"}, PERSON), ({}, AGENT)):
+            for front, why in (((), "stdin is no terminal"), (("--no-input",), "--no-input")):
+                with self.subTest(env=env, names=names, front=front):
+                    self.host(env, names)
+                    said = self.refused(*front)
+                    self.assertIn(why, said)
+                    self.assertNotIn("--yes", said)
+                    self.assertIn("agentik decisions reply %d` in a terminal of your own"
+                                  % self.n, said)
+        self.assertEqual(self.tty_log, [])
+
+    def test_yes_line_kept_outside_session(self):
+        for front in ((), ("--no-input",)):
+            with self.subTest(front=front):
+                said = self.refused(*front)
+                self.assertIn("run it again with --yes", said)
+                self.assertIn("agentik decisions reply %d --yes" % self.n, said)
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()
