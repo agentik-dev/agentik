@@ -2,7 +2,7 @@
 search.feature: spec records 11, 17 and 23 over the store `agentik_core.state_db` and the
 `agentik work`, `findings`, `state` and `search` verbs, each run as `agentik-harness <verb>` in
 a child interpreter under the fixture home (`features.steps.fixture`). A child can carry one
-fake of SQLite, named by its first argument: `old` answers version 3.53.0, `nofts` answers
+fake of SQLite, named by its first argument: `ver:X.Y.Z` answers version X.Y.Z, `nofts` answers
 compile options without FTS5, `delete` answers journal mode `delete` to the WAL pragma, `spy`
 logs each path `sqlite3.connect` is given to `$SPY_LOG`, and `none` is no fake."""
 
@@ -41,9 +41,9 @@ def connect(db, *a, **k):
                 fh.write(name + "\n")
     return real(db, *a, factory=Conn, **k)
 sqlite3.connect = connect
-if fake == "old":
-    sqlite3.sqlite_version_info = (3, 53, 0)
-    sqlite3.sqlite_version = "3.53.0"
+if fake.startswith("ver:"):
+    sqlite3.sqlite_version = fake[4:]
+    sqlite3.sqlite_version_info = tuple(int(n) for n in fake[4:].split("."))
 """
 CLI = FAKES + ("sys.argv = ['agentik-harness'] + sys.argv[2:]\n"
                "runpy.run_module('agentik_harness.cli_entry', run_name='__main__', alter_sys=True)\n")
@@ -152,9 +152,9 @@ def raised_unavailable(ctx):
     assert ctx.p.stdout.startswith("Unavailable") and "delete" in ctx.p.stdout.lower(), ctx.p.stdout
 
 
-@step(r"`agentik (.+)` runs in (\w+) where SQLite (is 3\.53\.0|has no FTS5|is as linked)")
+@step(r"`agentik (.+)` runs in (\w+) where SQLite (is \d+\.\d+\.\d+|has no FTS5|is as linked)")
 def verb_with_sqlite(ctx, args, name, how):
-    fake = {"is 3.53.0": "old", "has no FTS5": "nofts", "is as linked": "none"}[how]
+    fake = {"has no FTS5": "nofts", "is as linked": "none"}.get(how) or "ver:" + how[3:]
     verb(ctx, shlex.split(expand(ctx, args)), repos(ctx)[name], fake)
 
 
