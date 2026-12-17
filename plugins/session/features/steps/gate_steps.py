@@ -83,8 +83,9 @@ print(json.dumps({"verbs": out, "help": {n: sp.format_help() for n, sp in sub.ch
 '''
 
 # A flag or a verb that would reverse a merge or skip the check of the tree being landed.
-UNSAFE = re.compile(r"revert|undo|roll-?back|reset|unmerge|unland|skip|no-?check|no-?verify|"
-                    r"force|bypass|unsafe|unchecked|ignore-?check", re.I)
+UNSAFE = re.compile(r"revert|undo|roll-?back|reset|unmerge|unland|back-?out|skip|no-?check|"
+                    r"no-?verify|no-?tests?|untested|force|bypass|unsafe|unchecked|ignore-?check",
+                    re.I)
 
 
 def repo(ctx):
@@ -319,6 +320,19 @@ def nothing_unsafe(ctx):
         for a in actions:
             bad.extend("%s %s" % (verb, f) for f in a["flags"] + [a["dest"]] if UNSAFE.search(f))
     assert not bad, ("a flag or verb that reverses or skips", bad)
+
+
+@step(r"the flags of each subcommand that merges are exactly these:")
+def flags_pinned(ctx):
+    """review 1 F5: a flag added to land, train, batch-merge or publish reds this, to be read by
+    hand and the table moved; the word scan stays a second check."""
+    rows = ctx.table
+    assert rows and rows[0] == ["verb", "flags"], ("a verb and flags table", rows)
+    want = {verb: sorted(flags.split()) for verb, flags in rows[1:]}
+    got = {verb: sorted(f for a in ctx.verbs["verbs"][verb] for f in a["flags"]) for verb in want}
+    diff = {v: {"added": sorted(set(got[v]) - set(want[v])),
+                "gone": sorted(set(want[v]) - set(got[v]))} for v in want if got[v] != want[v]}
+    assert not diff, ("the flags differ", diff)
 
 
 @step(r"no subcommand's help offers to reverse a merge or skip the check")
