@@ -314,5 +314,92 @@ class B1InnerFaultDeniesTest(unittest.TestCase):
                 hooks._main_wait(p, self.box.env)
 
 
+
+UNREAD = 'echo x > "$F"'      # a write the gate cannot read: held by its outcome (gc1 R1)
+
+
+class Review2B1Test(unittest.TestCase):
+    """Review 2's B1: a fault inside `instructionguard.before`, which `_bash_gated` and
+    `_brace_bound` each caught and passed, now reaches `_gated` and denies the Bash call, named,
+    with one `open` row. Each comes with its control: the same line, `before` intact, passes and
+    writes the call's record. Review 2's N6: `lineguard._bare` takes a Red alone."""
+
+    def setUp(self):
+        self.box = Box().__enter__()
+        self.addCleanup(self.box.__exit__)
+        home = Path(self.box.env["HOME"])
+        (Path(self.box.cwd) / "notes.txt").write_text("a\n")
+        (home / ".claude" / "edit-gates").write_text(
+            os.path.join(self.box.cwd, "notes.txt") + "\n")
+        self.sdir = resolver.session_dir(resolver.state_dir(self.box.env), "s2fc-sess")
+
+    def bash(self, command, tid):
+        p = self.box.payload("Bash", tool_use_id=tid)
+        p["tool_input"]["command"] = command
+        return hooks.pre_tool_use(p, self.box.env)
+
+    def records(self):
+        d = self.sdir / instructionguard.OPEN_DIR
+        return sorted(x.name for x in d.iterdir()) if d.is_dir() else []
+
+    def log(self):
+        p = self.sdir / instructionguard.LOG
+        return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+    def assertNamed(self, out, cls):
+        got, reason = decision(out)
+        self.assertEqual(got, "deny", out)
+        self.assertEqual(reason, LINE.format(tool="Bash", rule="instructionguard.check",
+                                             cls=cls))
+
+    def test_r2b1_before_fault_in_bash_gated_denies(self):
+        self.assertEqual(self.bash(UNREAD, "toolu_ctl"), {})      # the control
+        self.assertIn("toolu_ctl.json", self.records())
+        n = len(self.log())
+        with mock.patch.object(instructionguard, "before", shadow):
+            self.assertNamed(self.bash(UNREAD, "toolu_flt"), "NameError")
+        self.assertNotIn("toolu_flt.json", self.records())
+        self.assertEqual([(r["decision"], r["why"]) for r in self.log()[n:]],
+                         [("open", "NameError")])                 # one row, no second
+
+    def test_r2b1_before_real_fault_denies(self):
+        """No mock: the session folder is read-only, so `before`'s record write raises."""
+        self.sdir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.sdir, 0o500)
+        try:
+            out = self.bash(UNREAD, "toolu_ro")
+        finally:
+            os.chmod(self.sdir, 0o700)
+        self.assertNamed(out, "PermissionError")
+
+    def test_r2b1_before_fault_in_brace_bound_denies(self):
+        """A line past the brace bound with no list in force at the call's folder is held as an
+        unread one (`_brace_bound`); `before` raising there denies too."""
+        def braces(*a, **k):
+            raise instructionguard._Braces("x")
+        with mock.patch.object(instructionguard, "_strict", braces), \
+                mock.patch.object(instructionguard, "_lists_here", lambda *a, **k: []):
+            self.assertEqual(self.bash(UNREAD, "toolu_bctl"), {})     # the control
+            self.assertIn("toolu_bctl.json", self.records())
+            n = len(self.log())
+            with mock.patch.object(instructionguard, "before", shadow):
+                self.assertNamed(self.bash(UNREAD, "toolu_bflt"), "NameError")
+            self.assertEqual([(r["decision"], r["why"]) for r in self.log()[n:]],
+                             [("open", "NameError")])
+
+    def test_r2b1_bare_operand_fault_refuses(self):
+        """N6: a Red is the verbs' own miss and judges the operand where it stands, as before;
+        any other fault in `land.resolve_repo` reaches lineguard's R14 refusal."""
+        from claude_session import land
+
+        def red(name):
+            raise land.Red("repo", 1, "no checkout")
+        with mock.patch.object(land, "resolve_repo", red):
+            self.assertIsNone(lineguard._bare("somerepo"))         # the control
+        with mock.patch.object(land, "resolve_repo", shadow):
+            with self.assertRaises(NameError):
+                lineguard._bare("somerepo")
+
+
 if __name__ == "__main__":
     unittest.main()
