@@ -229,6 +229,64 @@ class TestF1ProbeSettings(_RepoBase):
         self.assertIn("git_error", [v.plane for v in res.screen.violations])
 
 
+class TestPointsB1UnlistableFolder(_RepoBase):
+    """The points read's `p2b.py`: the index holds a gitlink `content/sub` whose folder has no
+    `.git` (a submodule not initialized); one check plants a repository there with
+    `core.fsmonitor` and takes the folder's read bit away, so a walk cannot list it."""
+
+    def setUp(self):
+        super().setUp()
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self.nested_git(src, "init", "-q")
+        _write(os.path.join(src, "a"), "nested a\n")
+        self.nested_git(src, "add", "a")
+        self.nested_git(src, "commit", "-qm", "nested 1")
+        self.oid = self.nested_git(src, "rev-parse", "HEAD")
+        self.git(self.repo, "update-index", "--add", "--cacheinfo",
+                 "160000,%s,content/sub" % self.oid)
+        self.git(self.repo, "commit", "-qm", "a gitlink")
+        self.sub = os.path.join(self.repo, "content", "sub")
+        os.makedirs(self.sub)
+        self.addCleanup(os.chmod, self.sub, 0o755)
+        self.mark = os.path.join(self.tmp, "MARK")
+
+    def plant(self, mode):
+        cmd = ("printf '#!/bin/sh\\necho ran >> %s\\n' > content/sub/m.sh && chmod +x content/sub/m.sh"
+               " && git init -q content/sub"
+               " && git -C content/sub config core.fsmonitor \"$PWD/content/sub/m.sh\"" % self.mark)
+        if mode:
+            cmd += " && chmod %s content/sub" % mode
+        return self.fg(cmd)
+
+    def test_a_folder_the_walk_cannot_list_fails_closed(self):
+        res = self.plant("0311")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(res.ok, (res, res.screen))
+        self.assertIn("content/sub", [v.rel_path for v in res.screen.violations],
+                      res.screen.violations)
+
+    def test_control_the_same_plant_readable_is_named(self):
+        self.assertRefused(self.plant(None), "content/sub/.git")
+
+    def test_control_a_readable_nested_gitlink_folder_passes(self):
+        os.rmdir(self.sub)
+        self.git(self.repo, "rm", "-q", "--cached", "content/sub")
+        self.make_nested("content/sub")
+        self.git(self.repo, "add", "content/sub")
+        self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "an initialized gitlink")
+        self.assertPasses(self.fg("true"))
+
+    def test_an_unlistable_folder_in_the_git_directory_fails_closed(self):
+        info = os.path.join(self.repo, ".git", "info")
+        os.makedirs(info, exist_ok=True)
+        os.chmod(info, 0o311)
+        self.addCleanup(os.chmod, info, 0o755)
+        res = self.fg("true")
+        self.assertFalse(res.ok, (res, res.screen))
+        self.assertIn(".git/info", [v.rel_path for v in res.screen.violations])
+
+
 class TestF1SettleTurnsProgramsOff(unittest.TestCase):
     """settle's every git call after its one config read carries the same settings."""
 
