@@ -154,28 +154,39 @@ def auggie_bundle(ctx):
             fx.write(os.path.join(folder, name), "export const credits = 0.5;\n")
 
 
+# The events the 16.8 probe is audited for. The hook (fixture.AUDIT) appends each to a file as it
+# happens, so an event raised in a forked child (its exec, a Python open of a bundle) is kept;
+# a fork is recorded too, and the probe may not fork at all.
+AUGGIE_EVENTS = ("open", "socket.connect", "http.client.connect", "urllib.Request",
+                 "subprocess.Popen", "os.exec", "os.posix_spawn", "os.spawn", "os.system",
+                 "os.fork", "os.forkpty")
+
+
 @step(r"the Auggie usage is read under an audit hook")
 def audited(ctx):
-    code = (
-        "import json, sys, agentik_harness\nfrom agentik_harness import band\n"
-        "seen = []\n"
-        "def hook(event, args):\n"
-        "    if event == 'open' and str(args[0]).endswith(('.js', '.mjs', '.cjs')):\n"
-        "        seen.append(['open', str(args[0])])\n"
-        "    if event in ('socket.connect', 'http.client.connect', 'urllib.Request'):\n"
-        "        seen.append([event, repr(args)[:200]])\n"
-        "    if event == 'subprocess.Popen':\n"
-        "        argv = args[1] if isinstance(args[1], (list, tuple)) else [args[1]]\n"
-        "        children.append([str(a) for a in argv])\n"
-        "    if event in ('os.exec', 'os.posix_spawn', 'os.spawn'):\n"
-        "        children.append([str(args[0]) if event != 'os.spawn' else str(args[1])])\n"
-        "    if event == 'os.system':\n"
-        "        children.append(['/bin/sh', '-c', str(args[0])])\n"
-        "children = []\n"
-        "sys.addaudithook(hook)\n"
+    code = fx.AUDIT + (
+        "import json, agentik_harness\nfrom agentik_harness import band\n"
         "r = band.read_auggie_usage(refresh=True)\n"
-        "print(json.dumps({'seen': seen, 'children': children, 'ratio': r.get('used_ratio')}))\n")
-    ctx.audit = fx.child_json(ctx, code)
+        "print(json.dumps({'ratio': r.get('used_ratio')}))\n")
+    ratio = fx.child_json(ctx, code, env=fx.audit_env(ctx, *AUGGIE_EVENTS))["ratio"]
+    seen, children, forks = [], [], []
+    for event, *args in fx.audit_events(ctx):
+        if event == "open" and str(args[0]).endswith((".js", ".mjs", ".cjs")):
+            seen.append(["open", str(args[0])])
+        elif event in ("socket.connect", "http.client.connect", "urllib.Request"):
+            seen.append([event, repr(args)[:200]])
+        elif event == "subprocess.Popen":
+            argv = args[1] if isinstance(args[1], list) else [args[1]]
+            children.append([str(a) for a in argv])
+        elif event in ("os.exec", "os.posix_spawn"):
+            children.append([str(args[0])])
+        elif event == "os.spawn":
+            children.append([str(args[1])])
+        elif event == "os.system":
+            children.append(["/bin/sh", "-c", str(args[0])])
+        elif event in ("os.fork", "os.forkpty"):
+            forks.append(event)
+    ctx.audit = {"seen": seen, "children": children, "forks": forks, "ratio": ratio}
 
 
 @step(r"no JavaScript file was opened and no connection made")
@@ -192,7 +203,9 @@ def found(ctx, name):
 @step(r"no process was started but the stub auggie")
 def only_auggie(ctx):
     # A child outside the interpreter (a `cat` of the bundle, a `curl`) escapes the hook's open
-    # and connect events; the probe may start the stub alone.
+    # and connect events; the probe may start the stub alone, and never forks: a forked child
+    # can exec or open past any list of names.
+    assert not ctx.audit["forks"], ctx.audit
     stub = os.path.realpath(os.path.join(ctx.stubs, "auggie"))
     others = [c for c in ctx.audit["children"]
               if not c or os.path.realpath(found(ctx, c[0])) != stub]
