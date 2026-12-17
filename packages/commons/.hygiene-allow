@@ -151,3 +151,6 @@ tests/test_i1_work_repo_search.py: sibling
 
 # row s2-cli-work-repo-search-2-b R14: the test names the decisions launcher it puts first on PATH
 tests/test_i1_fix_work_findings.py: sibling
+
+# row s2-statedb-schema-2-c R12: the test puts a fake decisions launcher, by that tool's name, first on PATH
+tests/test_statedb_schema2_reads.py: sibling
