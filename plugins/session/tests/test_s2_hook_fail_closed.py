@@ -441,5 +441,49 @@ class Review2FindingsTest(unittest.TestCase):
                 self.assertEqual(hooks._dispatch_failed("PostToolUse", p, KeyError()), {})
 
 
+class OrdinaryCallNoFaultTest(unittest.TestCase):
+    """The check of 22748a602: `_main_wait` read `tool_input` as a dict with a `command`, and
+    `_bash_checks` as a dict or nothing; a payload without one faulted, and Q5 made the fault a
+    named deny (`test_hooks`'s `{"tool_name": "Bash"}`). No rule faults on such a call, in any
+    `helpers.wait`; a rule that does fault still denies, named (B1's tests)."""
+
+    SHAPES = ("missing", None, {}, "ls", 5, [], {"command": None}, {"command": 5})
+
+    def calls(self, box):
+        for shape in self.SHAPES:
+            for more in ({}, {"agent_id": "agent-1"}):
+                p = box.payload("Bash", **more)
+                if shape == "missing":
+                    del p["tool_input"]
+                else:
+                    p["tool_input"] = shape
+                yield shape, more, p
+
+    def test_no_rule_faults_on_a_bash_call_without_a_command(self):
+        with Box() as box:
+            sdir = resolver.session_dir(resolver.state_dir(box.env), "s2fc-sess")
+            for wait in ("allow", "say", "refuse"):
+                store._write_private(sdir / "resolved.json", json.dumps({"session": {
+                    "profile": "frontier", "posture": "signal", "helpers": {"wait": wait}}}))
+                for shape, more, p in self.calls(box):
+                    with self.subTest(wait=wait, shape=shape, **more):
+                        self.assertIsNone(hooks._main_wait(dict(p), box.env))
+                        self.assertIsNone(hooks._bash_checks(dict(p), box.env))
+                        got, reason = decision(hooks.pre_tool_use(dict(p), box.env))
+                        self.assertNotIn("fails closed", reason)
+                got, reason = decision(hooks.pre_tool_use(
+                    dict(box.payload("Bash"), tool_input={"command": "sleep 600"}), box.env))
+                if wait == "refuse":                     # the control: the rule intact
+                    self.assertEqual(got, "deny")
+                    self.assertIn("a foreground wait holds this session's turn", reason)
+
+    def test_a_bash_call_without_tool_input_passes(self):
+        """test_hooks' `test_only_spawning_tools_are_gated`, here under a temporary home."""
+        with Box() as box:
+            for tool in ("Read", "Edit", "Bash", "Grep"):
+                with self.subTest(tool=tool):
+                    self.assertEqual(hooks.pre_tool_use({"tool_name": tool}, box.env), {})
+
+
 if __name__ == "__main__":
     unittest.main()
