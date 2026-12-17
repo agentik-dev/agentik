@@ -68,5 +68,60 @@ class TestF1AnIndexOnlyChange(_RepoBase):
         self.assertPasses(self.fg("true"))
 
 
+class TestF2AFolderListedButNotSearchable(_RepoBase):
+    """Stage 2's `p_b1x.py`: an uninitialized gitlink's folder gets a planted repository with
+    `core.fsmonitor`, then keeps its read bit and loses its search bit, so the walk lists
+    `content/sub/.git` and cannot `lstat` it."""
+
+    def setUp(self):
+        super().setUp()
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        self.nested_git(src, "init", "-q")
+        _write(os.path.join(src, "a"), "nested a\n")
+        self.nested_git(src, "add", "a")
+        self.nested_git(src, "commit", "-qm", "nested 1")
+        oid = self.nested_git(src, "rev-parse", "HEAD")
+        self.git(self.repo, "update-index", "--add", "--cacheinfo", "160000,%s,content/sub" % oid)
+        self.git(self.repo, "commit", "-qm", "a gitlink")
+        self.sub = os.path.join(self.repo, "content", "sub")
+        os.makedirs(self.sub)
+        self.addCleanup(os.chmod, self.sub, 0o755)
+        self.mark = os.path.join(self.tmp, "MARK")
+
+    def plant(self, mode):
+        return self.fg(
+            "printf '#!/bin/sh\\necho ran >> %s\\n' > content/sub/m.sh && chmod +x content/sub/m.sh"
+            " && git init -q content/sub"
+            " && git -C content/sub config core.fsmonitor \"$PWD/content/sub/m.sh\""
+            " && chmod %s content/sub" % (self.mark, mode))
+
+    def assertFolderNamed(self, mode):
+        res = self.plant(mode)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(res.ok, (mode, res.screen))
+        named = {v.rel_path: v.plane for v in res.screen.violations}
+        self.assertEqual(named.get("content/sub"), "git_error", res.screen.violations)
+        nxt = self.fg("true")
+        self.assertFalse(nxt.ok, ("next check", mode, nxt.screen))
+        self.assertIn("content/sub", [v.rel_path for v in nxt.screen.violations])
+
+    def test_a_folder_of_mode_0644_fails_closed(self):
+        self.assertFolderNamed("0644")
+
+    def test_a_folder_of_mode_0600_fails_closed(self):
+        self.assertFolderNamed("0600")
+
+    def test_a_git_directory_folder_of_mode_0644_fails_closed(self):
+        info = os.path.join(self.repo, ".git", "info")
+        os.makedirs(info, exist_ok=True)
+        _write(os.path.join(info, "exclude"), "\n")
+        os.chmod(info, 0o644)
+        self.addCleanup(os.chmod, info, 0o755)
+        res = self.fg("true")
+        self.assertFalse(res.ok, (res, res.screen))
+        self.assertIn(".git/info", [v.rel_path for v in res.screen.violations])
+
+
 if __name__ == "__main__":
     unittest.main()
