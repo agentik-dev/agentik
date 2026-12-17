@@ -22,6 +22,8 @@ Each car is a branch, its head's sha and its merge file, in the order given; a t
    `stamp` target C is the car's sha and the merge is a true merge: none of a ready step's
    work is done there, so a conflict is red merge and a version that does not step is the
    check's red; the cars then land one at a time.
+   A linked `refs`, `refs/heads` or `refs/heads/main` is red `refs` before main's first read
+   and before the fast-forward (row s2-live-wiring-settle-landing, R6).
 4. The merge, in the scratch at T: `git merge --no-ff --commit -F <merge-file> C`, confirmed as
    `land.merge` confirms one; in a stamped repo its tree must be C's, else red merge.
 5. Once, after the last merge, in the scratch: `scripts/plugin-version-check` where the tree
@@ -109,6 +111,8 @@ def reads(repo, cars):
         if not (os.path.isfile(car.message) and os.access(car.message, os.R_OK)):
             raise land.Red("merge-file", note="cannot read " + car.message)
         land.require_merge_text(car.message, car.branch)
+    at("refs")
+    land.require_refs(repo)
     at("main")
     land.require_main(repo)
     code, m0 = land.read(repo, "rev-parse", "--verify", "-q", land.MAIN + "^{commit}")
@@ -311,6 +315,8 @@ def after_check(repo, cars, m0, s):
     at("sha")
     if ours != m0:
         land.require_main_unmoved(repo, m0, s, cars[0].branch)
+    at("refs")
+    land.require_refs(repo)
 
 
 def forward(repo, s):

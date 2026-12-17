@@ -134,7 +134,9 @@ minutes. An untracked
 goes, after those reads pass, before `worktree remove`, which would refuse it. Publishing is not
 here: that stays with the orchestrator.
 
-Settle (row s2-live-wiring-settle-landing). After the merge file's scan and before `check`, the
+Settle (row s2-live-wiring-settle-landing). Before main's first read, `refs` is red where
+`<git-common-dir>/refs`, `refs/heads` or `refs/heads/main` is a symbolic link (R6; read again
+before each settle and before the merge). After the merge file's scan and before `check`, the
 step `settle` runs agentik_core's settle on `<main as read>..<sha>`, main given by its commit
 id, as its own isolated script (this package imports the standard library alone): exit 1 is
 `red settle exit 1`, each `settle: refused:` line in the note; any other exit, or an accept
@@ -465,6 +467,18 @@ def require_no_overlap(repo, full, branch):
     return ours, tree
 
 
+def require_refs(repo):
+    """R6 (G-B3): no symbolic link at `<git-common-dir>/refs`, `refs/heads` or
+    `refs/heads/main`, where a link would let a ref write land outside the repository; a packed
+    main with no loose file is no link. lstat only."""
+    code, common = read(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if code != 0 or not common:
+        raise Red("refs", note="cannot read the common git directory of " + repo)
+    for rel in ("refs", "refs/heads", MAIN):
+        if os.path.islink(os.path.join(common, rel)):
+            raise Red("refs", note="%s in %s is a symbolic link" % (rel, common))
+
+
 def settle_script():
     """settle.py's path: beside this package in a vendored bundle (`agentik_core` next to
     `agentik_runner`), else in the source tree (`commons/lib/agentik_core`); None where neither
@@ -502,6 +516,7 @@ def require_settle(repo, tip, base):
     """R3: settle's accept of `<base>..<tip>` and the tree it screened. Exit 1 is red `settle`,
     exit 1, its `settle: refused:` lines the note; anything else that is no accept naming a
     tree is red `settle`, exit 2 (fail closed)."""
+    require_refs(repo)
     code, tree, lines = screen_verdict(repo, tip, base)
     if code == 0 and is_oid(tree):
         for line in lines:
@@ -1630,6 +1645,8 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
     if not (os.path.isfile(message) and os.access(message, os.R_OK)):
         raise Red("merge-file", note="cannot read " + message)
     require_merge_text(message, branch)
+    at("refs")
+    require_refs(repo)
     at("main")
     require_main(repo)
     at("worktree")
@@ -1711,6 +1728,8 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
         at("settle")
         note("settle: main moved during the check; %s..%s in %s" % (ours, full, repo))
         screened = require_settle(repo, full, ours)
+    at("refs")
+    require_refs(repo)
     at("sha")
     require_main_unmoved(repo, ours, full, branch)
     at("merge")
