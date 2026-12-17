@@ -406,7 +406,7 @@ def snaps_findings(ctx):
     assert [(f["ext_id"], f["level"], f["status"]) for f in found] == [("n1", "S3", "parked")], found
 
 
-@step(r"(\w+)'s row alpha was closed (\d+) days ago")
+@step(r"(\w+)'s row alpha was closed (\d+(?:\.\d+)?) days ago")  # half a day either side of the bound
 def closed_ago(ctx, name, days):
     store_json(ctx, "c = state_db.open(sys.argv[1])\n"
                     "c.execute(\"UPDATE work_items SET status = 'closed', closed_at = ? WHERE key = 'alpha'\", "
