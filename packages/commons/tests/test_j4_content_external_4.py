@@ -9,6 +9,14 @@
   digits-only next word; no prefix, no cluster, no attached short value. A sweep takes each
   subcommand's options from git itself and asserts each one outside the template is refused.
 
+Build 3 (the pre-review's F1, N1 and N3):
+- R12: the fence's git probes run no program from any configuration or attribute: every probe
+  passes `-c core.hooksPath=/dev/null -c core.attributesFile=/dev/null`, and the status and diff
+  probes read attributes from the empty tree (`GIT_ATTR_SOURCE`), so neither a filter driver nor
+  a hook runs during the screen, whether the session planted it or not.
+- R13: the screen names a git spelling the glob misses in an ignored folder, and no template
+  names an option the lock left out.
+
 Every nested repository a test needs is made by the test with plain git, a temp home and
 `GIT_CONFIG_GLOBAL=/dev/null`. Every script a test configures writes only inside the test's
 temp folder.
@@ -65,11 +73,13 @@ class _Recorder:
 
     def __init__(self):
         self.calls = []
+        self.envs = []
         self._real = subprocess.run
 
     def __call__(self, argv, *a, **kw):
         if isinstance(argv, (list, tuple)) and argv and argv[0] == "git":
             self.calls.append(list(argv))
+            self.envs.append(kw.get("env"))
         return self._real(argv, *a, **kw)
 
 
@@ -140,6 +150,124 @@ class TestR8NestedProgramsNotRunByTheScreen(_RepoBase):
         ran = sorted(k for k, m in self.marks.items() if os.path.exists(m))
         self.assertEqual(ran, [], (res, res.screen))
         self.assertTrue(res.ok, (res, res.screen))
+
+
+def _marker_script(path, mark, body="cat\n"):
+    """A script at `path` that appends `ran` to `mark`, then runs `body` (a filter passes its
+    input through with `cat`)."""
+    _write(path, "#!/bin/sh\necho ran >> '%s'\n%s" % (mark, body))
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+    return path
+
+
+_HOOKS = ("post-index-change", "reference-transaction", "post-checkout", "fsmonitor-watchman",
+          "pre-auto-gc", "post-rewrite", "pre-commit")
+_R12_COMMANDS = ("true", "touch content/a.md")
+
+
+class _R12Base(_RepoBase):
+    def mark(self, name):
+        return os.path.join(self.tmp, "ran-" + name)
+
+    def assertNoneRan(self, marks):
+        for cmd in _R12_COMMANDS:
+            with self.subTest(cmd=cmd):
+                for mark in marks:
+                    if os.path.exists(mark):
+                        os.remove(mark)
+                # A stale stat record makes git read the files' content, through any filter.
+                for rel in ("content/a.md", "design/a.md"):
+                    os.utime(os.path.join(self.repo, *rel.split("/")), (1, 1))
+                res = self.fg(cmd)
+                ran = sorted(os.path.basename(m) for m in marks if os.path.exists(m))
+                self.assertEqual(ran, [], (cmd, res, res.screen))
+                self.assertTrue(res.ok, (cmd, res, res.screen))
+
+
+class TestR12TopProgramsNotRunByTheScreen(_R12Base):
+    """The pre-review's `p8.py`: the top's committed `.gitattributes` routes `*.md` to a filter
+    driver the configuration names, and `core.hooksPath` names a folder outside the tree whose
+    every hook is a marker. The checks run no git, so a marker written is a program the
+    screen's own git started."""
+
+    def setUp(self):
+        super().setUp()
+        _write(os.path.join(self.repo, ".gitattributes"), "*.md filter=evil diff=evil\n")
+        self.git(self.repo, "add", ".gitattributes")
+        self.git(self.repo, "commit", "-qm", "attributes")
+        hooks = os.path.join(self.tmp, "hooks")
+        self.marks = []
+        for h in _HOOKS:
+            self.marks.append(self.mark("hook-" + h))
+            _marker_script(os.path.join(hooks, h), self.marks[-1], "exit 0\n")
+        self.git(self.repo, "config", "core.hooksPath", hooks)
+        self.marks.append(self.mark("diff-command"))
+        self.git(self.repo, "config", "diff.evil.command",
+                 _marker_script(os.path.join(self.tmp, "bin", "drv.sh"), self.marks[-1]))
+
+    def filter_driver(self, key):
+        self.marks.append(self.mark("filter-" + key))
+        script = _marker_script(os.path.join(self.tmp, "bin", key + ".sh"), self.marks[-1])
+        self.git(self.repo, "config", "filter.evil." + key, script)
+
+    def test_a_clean_filter_and_the_hooks(self):
+        self.filter_driver("clean")
+        self.filter_driver("smudge")
+        self.assertNoneRan(self.marks)
+
+    def test_a_process_filter_and_the_hooks(self):
+        self.filter_driver("process")
+        self.assertNoneRan(self.marks)
+
+
+class TestR12ProgramsTheSessionPlants(_R12Base):
+    """The pre-review's `p8b.py`: configuration set before the session (an in-tree
+    `core.hooksPath`, as hook managers set it; a `filter.lfs` driver, as git-lfs defines it), and
+    the file that routes git to it written by the session where `check_write` allows it."""
+
+    def test_an_in_tree_hooks_path(self):
+        self.git(self.repo, "config", "core.hooksPath", ".husky")
+        fence = cf.ContentFence.from_repo(self.repo)
+        marks = []
+        for h in _HOOKS:
+            path = os.path.join(self.repo, ".husky", h)
+            if fence.check_write(path).allowed:
+                marks.append(self.mark("hook-" + h))
+                _marker_script(path, marks[-1], "exit 0\n")
+        self.assertNoneRan(marks)
+
+    def test_a_filter_defined_before_the_session(self):
+        mark = self.mark("lfs-clean")
+        self.git(self.repo, "config", "filter.lfs.clean",
+                 _marker_script(os.path.join(self.tmp, "bin", "lfs.sh"), mark))
+        self.git(self.repo, "config", "filter.lfs.required", "true")
+        fence = cf.ContentFence.from_repo(self.repo)
+        attrs = os.path.join(self.repo, ".gitattributes")
+        if fence.check_write(attrs).allowed:
+            _write(attrs, "*.md filter=lfs\n")
+        self.assertNoneRan([mark])
+
+
+class TestR12ProbeArgv(_RepoBase):
+    def test_hooks_and_attributes_off_in_every_probe(self):
+        empty = subprocess.run(
+            ["git", "-C", self.repo, "hash-object", "-t", "tree", "--stdin"], input=b"",
+            capture_output=True, env=self.env, check=True,
+        ).stdout.decode().strip()
+        rec = _Recorder()
+        with mock.patch.object(cf.subprocess, "run", rec):
+            res = self.fg("true")
+        self.assertTrue(res.ok, (res, res.screen))
+        seen = set()
+        for argv, env in zip(rec.calls, rec.envs):
+            pairs, sub_at = _config_pairs(argv)
+            self.assertIn("core.hooksPath=/dev/null", pairs, argv)
+            self.assertIn("core.attributesFile=/dev/null", pairs, argv)
+            sub = argv[sub_at]
+            if sub in ("status", "diff"):
+                seen.add(sub)
+                self.assertEqual((env or {}).get("GIT_ATTR_SOURCE"), empty, argv)
+        self.assertEqual(seen, {"status", "diff"}, rec.calls)
 
 
 class TestR10OnePredicate(_RepoBase):
