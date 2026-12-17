@@ -189,3 +189,70 @@ def cmd_challenge(args, out, err):
               "in %d minutes; pass it to the run as --code\n"
               % (action, digest_[:batchaccept.SHOWN], LIFE // 60))
     return 0
+
+
+class Burn:
+    """The use of one record: `burn()` removes it, and its `unlink`'s success is the use; a
+    Refusal where another run used it first."""
+
+    def __init__(self, path, verb):
+        self.path, self.verb = path, verb
+
+    def __call__(self):
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            raise Refusal("%s: the code was used by another run first; nothing written"
+                          % self.verb)
+
+
+def _record(path):
+    """The record at `path`, read with no link followed, or None where it is no record."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return None
+        raw = os.read(fd, RECORD_CAP + 1)
+    finally:
+        os.close(fd)
+    try:
+        record = json.loads(raw.decode("utf-8")) if len(raw) <= RECORD_CAP else None
+        salt = bytes.fromhex(record["salt"])
+        float(record["expires"])
+        if record.get("schema") != SCHEMA or not isinstance(record["hash"], str):
+            return None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    record["salt"] = salt
+    return record
+
+
+def take(action, digest_, code):
+    """Step 3, run under the records lock: the `Burn` of the unexpired record of `action` and
+    `digest_` whose hash is `code`'s, compared in constant time; else a Refusal, and nothing
+    burned (a wrong code burns nothing)."""
+    verb = action
+    said = ("%s: the code is not one `agentik decisions challenge` made for this %s sha256 "
+            "%s, or it has expired or been used; nothing written"
+            % (verb, "batch" if action == "accept" else "journal", digest_[:12]))
+    home = folder()
+    if home is None:
+        raise Refusal(said)
+    typed = code.strip().encode("ascii", "replace").decode("ascii")
+    now = HOST["now"]()
+    for name in sorted(os.listdir(home)):
+        if not name.startswith(NAMES[action] + "."):
+            continue
+        path = os.path.join(home, name)
+        record = _record(path)
+        if record is None or record.get("action") != action \
+                or not secrets.compare_digest(str(record.get("digest")), digest_) \
+                or float(record["expires"]) <= now:
+            continue
+        if secrets.compare_digest(_hash(record["salt"], typed), record["hash"]):
+            return Burn(path, verb)
+    raise Refusal(said)

@@ -791,6 +791,9 @@ def build_parser(term_obj=None):
     mode.add_argument("--lint", action="store_true", help="the lint alone")
     mode.add_argument("--fold-tails", action="store_true",
                       help="rewrite each tail in force in form T2, then the block")
+    render.add_argument("--code", default=None, metavar="CODE",
+                        help="with --repair: the one-time code `agentik decisions challenge "
+                        "repair` showed at your own terminal, in place of the code typed there")
     mode.add_argument("--repair", action="store_true",
                       help="complete a stopped format-2 write, sweep stray temp files and "
                       "drop duplicate log lines, then render")
@@ -900,6 +903,10 @@ def build_parser(term_obj=None):
                         "ledger, naming those written and not")
     accept.add_argument("--source", default=None, metavar="S",
                         help="who accepted, and where: the owner's answer to question N")
+    accept.add_argument("--code", default=None, metavar="CODE",
+                        help="the batch form alone: the one-time code `agentik decisions "
+                        "challenge accept` showed at your own terminal, in place of the code "
+                        "typed there; good once, for 5 minutes, for that batch's digest")
     accept.add_argument("--preview", action="store_true",
                         help="print the batch, the diffs and the block's bytes; write nothing")
 
@@ -1245,6 +1252,10 @@ def main(argv=None, out=None, err=None):
             return cmd_edits(args, out, err)
         if args.verb == "challenge":
             return _challenge(args, out, err)
+        if args.verb == "accept" and getattr(args, "code", None) is not None \
+                and not batchaccept.is_batch(args):
+            raise Refusal("accept: --code takes the batch form, LEDGER:N[,N...]; nothing "
+                          "written")
         if args.verb == "accept" and batchaccept.is_batch(args):
             # dc2 R1: each target names its ledger, so no default ledger is looked for
             return batchaccept.cmd_accept_batch(args, out, err)
