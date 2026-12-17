@@ -843,6 +843,7 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
 
             try:
                 counts = state_db.import_hq(conn, real_root, now_ts, records_repo=repo_name,
+                                            claim=bool(ns.records_repo),
                                             check=None if ns.records_repo else name_check)
             except _NameTaken as refused:
                 return _refuse_name_taken(t, json_mode, repo_name, real_root, refused.taken_by)

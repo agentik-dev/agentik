@@ -501,6 +501,23 @@ class TestP3Verb(Base):
         self.assertIn("repo_unreadable", out)
         self.assertEqual(self.dump(c), before)
 
+    def test_p3_the_flag_import_claims_a_held_name(self):
+        """Two unnamed runs of two repositories in one second hold both names; the import
+        with `--records-repo` claims its name, and the plain import then passes."""
+        one = self.records(self.tmp / "c" / "one")
+        two = self.records(self.tmp / "d" / "two")
+        self.schema1([["open"], ["import", str(one), NOW, None], ["import", str(two), NOW, None]])
+        rc, out, err = self.run_work(["import-rows", str(one), "--json"])
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn('"records_repo_taken"', out)
+        self.assertEqual(self.names()["one"][1], "unknown")
+        rc, out, err = self.run_work(["import-rows", str(one), "--records-repo", "one", "--json"])
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.names()["one"], (ident(one), None, None))
+        rc, out, err = self.run_work(["import-rows", str(one), "--json"])
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.names()["two"][1], "unknown")
+
 
 # ---- P2, P4: the read-only open and the one line ---------------------------------------------
 
