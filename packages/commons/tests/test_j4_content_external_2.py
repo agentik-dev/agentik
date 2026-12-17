@@ -993,6 +993,54 @@ class TestR23BackslashQuoteInDoubleQuotes(unittest.TestCase):
         # `;` would stand outside the quotes.
         self.assertFalse(cf.is_readonly_validator('cat "a\\";b"'))
 
+    # Row s3-content-external-postures-3, R11: the class, not the one line. Each string is one
+    # word to `/bin/sh` holding a separator; a reader that takes a backslash inside double quotes
+    # as a plain character, or that skips the character after a backslash without judging it,
+    # answers True for one of them.
+    ESCAPED_QUOTE_THEN_SEPARATOR = (
+        'cat "a\\";b"',
+        'cat "a\\"|b"',
+        'cat "a\\"||b"',
+        'cat "a\\"&&b"',
+        'cat "a\\"&b"',
+        'cat "a\\"; b"',
+        'grep "x\\";y" content/a.md',
+        'cat content/a.md "a\\";b"',
+        'cat "x" "a\\";b"',
+    )
+    ESCAPED_SEPARATOR = (
+        'cat "a\\;b"',
+        'cat "a\\|b"',
+        'cat "a\\&b"',
+        'cat a\\;b',
+        'cat a\\|b',
+        'cat a\\&b',
+    )
+
+    def test_escaped_quote_then_separator_refused_in_each_form(self):
+        for text in self.ESCAPED_QUOTE_THEN_SEPARATOR:
+            with self.subTest(text=text):
+                self.assertTrue(cf._separator_in_a_word(text), text)
+                self.assertFalse(cf.is_readonly_validator(text), text)
+
+    def test_escaped_separator_refused(self):
+        for text in self.ESCAPED_SEPARATOR:
+            with self.subTest(text=text):
+                self.assertTrue(cf._separator_in_a_word(text), text)
+                self.assertFalse(cf.is_readonly_validator(text), text)
+
+    def test_escaped_backslash_then_dollar_refused(self):
+        # Review 4's surviving mutant of the same reader family (N6): `\\\$` in double quotes.
+        for text in (r'cat "a\\\$b"', r'sort -k "\\\$HOME" a'):
+            with self.subTest(text=text):
+                self.assertFalse(cf.is_readonly_validator(text), text)
+
+    def test_pins_still_true(self):
+        # The reader refuses no plain quoted word.
+        for text in ('cat "a b"', "cat 'a b'", 'cat "a\\"b"', "cat content/a.md"):
+            with self.subTest(text=text):
+                self.assertFalse(cf._separator_in_a_word(text), text)
+
 
 if __name__ == "__main__":
     unittest.main()
