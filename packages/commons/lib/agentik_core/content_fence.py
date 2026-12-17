@@ -1606,6 +1606,15 @@ def _snapshot_changes(
     return out
 
 
+def _untouched(before: ProtectedSnapshot, after: ProtectedSnapshot, rel: str) -> bool:
+    """True where the snapshot before the command recorded `rel` and the one after holds the same
+    stat record (brief 4, F1): the command did not touch it. A file a filter driver normalizes is
+    listed by the probes whenever its bytes differ from its blob, which the screen cannot judge
+    without running the filter (R12); untouched, it is excused."""
+    old = before.tree.get(rel)
+    return old is not None and after.tree.get(rel) == old
+
+
 def screen_git_changes(
     repo_root: str,
     fence: Optional[ContentFence] = None,
@@ -1624,11 +1633,15 @@ def screen_git_changes(
     plane 1 paths the same way, and each gitlink (mode 160000) the index holds after the command
     and did not hold before is a plane 1 violation naming its path. Where the index's gitlinks
     cannot be read the screen fails closed with a `git_error` violation. A gitlink removed or
-    moved to another commit is not named by that rule. With `before=None` the screen sees only
-    what `git status` and `git diff HEAD` list.
+    moved to another commit is not named by that rule. With `before`, a path the probes list
+    whose stat record before the command equals its record after is excused (a filtered file's
+    bytes differ from its blob without any change; brief 4, F1); a path the snapshot does not
+    record (outside planes 1 and 2) is judged by `check_write` alone. With `before=None` the
+    screen sees only what `git status` and `git diff HEAD` list.
     """
     active_fence = ContentFence.from_repo(repo_root) if fence is None else fence
     snap_violations: List[FenceDecision] = []
+    after: Optional[ProtectedSnapshot] = None
     if before is not None:
         after = snapshot_protected(active_fence.repo_root, active_fence)
         snap_violations = _snapshot_changes(active_fence, before, after)
@@ -1651,6 +1664,8 @@ def screen_git_changes(
         )
     violations: List[FenceDecision] = []
     for rel in changed:
+        if before is not None and after is not None and _untouched(before, after, rel):
+            continue
         decision = active_fence.check_write(rel)
         if not decision.allowed:
             violations.append(decision)
