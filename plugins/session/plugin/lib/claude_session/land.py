@@ -507,6 +507,9 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     was = rec.get("env")
     if not isinstance(was, dict):
         return None, "%s holds no environment" % gid
+    why = substituted(gid, was, repo)
+    if why:
+        return None, why
     now_env = check_env(tree, drop)
     has_identity = "uid" in rec or "tools" in rec
     if has_identity:
@@ -539,6 +542,47 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     if red:
         return None, "%s is red after %s" % (red, gid)
     return gid, ""
+
+
+def _value_digest(value):
+    """`env_digest`'s digest of one value."""
+    import hashlib
+    return hashlib.sha256(value.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def substituted(gid, was, repo):
+    """The owner's ruling on update 19, Part 1.2 (b): why the record `gid`, whose `env` digests
+    are `was`, may have read substituted objects, or "". A record holding GIT_REPLACE_REF_BASE,
+    a GIT_GRAFT_FILE other than /dev/null, or a GIT_NO_REPLACE_OBJECTS other than 1 is refused.
+    A record holding no GIT_NO_REPLACE_OBJECTS predates the rule: it is taken only where
+    `live_substitutes` finds nothing in `repo`."""
+    if _runner.REPLACE_BASE in was:
+        return "%s ran with %s" % (gid, _runner.REPLACE_BASE)
+    if _runner.GRAFTS in was and was[_runner.GRAFTS] != _value_digest(os.devnull):
+        return "%s ran with a %s" % (gid, _runner.GRAFTS)
+    if _runner.NO_REPLACE in was:
+        if was[_runner.NO_REPLACE] != _value_digest("1"):
+            return "%s ran with %s not 1" % (gid, _runner.NO_REPLACE)
+        return ""
+    live = live_substitutes(repo)
+    return "%s predates %s and %s" % (gid, _runner.NO_REPLACE, live) if live else ""
+
+
+def live_substitutes(repo):
+    """What could stand in for an object in `repo` now, or "": a ref under `refs/replace/`,
+    loose or packed (`git for-each-ref`), or `<git-common-dir>/info/grafts`; a read that fails
+    names itself, so the check runs."""
+    code, out = read(repo, "for-each-ref", "--format=%(refname)", "refs/replace/")
+    if code != 0:
+        return "its replace refs are unreadable"
+    if out:
+        return "a replace ref is live (%s)" % out.split()[0]
+    code, common = read(repo, "rev-parse", "--git-common-dir")
+    if code != 0 or not common:
+        return "its git folder is unreadable"
+    if os.path.lexists(os.path.join(repo, common, "info", "grafts")):
+        return "info/grafts exists"
+    return ""
 
 
 def kept_for_run(root, tree):
