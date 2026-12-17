@@ -92,7 +92,13 @@ def barrier_pairs(env):
     half is never kept; {} where no pair is kept. `env` is the caller's own environment, read
     before `gate.split_env` withholds a name by its value's shape (a remote named like a
     token, a count of a secret's shape); only a pair `_push_barrier` recognises leaves it.
-    Numbers are compared as digit strings, never converted, so no name raises."""
+    Numbers are compared as digit strings, never converted, so no name raises. ss1-...-3 R3:
+    of the pairs so selected, an empty one after the last refused pair of the same remote is
+    dropped, so a stale empty pair never ends git's list for that remote; the remote is
+    compared as git compares a key, `remote` and `pushurl` in any case, the name between them
+    exactly. ss1-...-3 R1: `gate.entry_env` calls this on what a caller queues, before
+    `gate.split_env`, and carries its output in the entry, so the job's `bare_env` reads what
+    the caller's reads; its output, read again, is itself."""
     from . import gate
     if gate.GIT_COUNT not in env:
         return {}
@@ -104,6 +110,7 @@ def barrier_pairs(env):
     kept = [i for i in nums if (n is None or _number_order(i) < n)
             and f"GIT_CONFIG_KEY_{i}" in env and f"GIT_CONFIG_VALUE_{i}" in env
             and gate._push_barrier(env, i)]
+    kept = _trim_stale(env, kept)
     out = {}
     for j, i in enumerate(kept):
         out[f"GIT_CONFIG_KEY_{j}"] = env[f"GIT_CONFIG_KEY_{i}"]
@@ -113,6 +120,26 @@ def barrier_pairs(env):
     return out
 
 
+def _remote(key):
+    """The remote's name in a key `gate.PUSHURL` matches: the text between `remote.` and
+    `.pushurl`, whose ends git reads in any case."""
+    return key[len("remote."):-len(".pushurl")]
+
+
+def _trim_stale(env, kept):
+    """ss1-...-3 R3: `kept`, pair numbers in order, less each empty pair after the last
+    refused pair (`unattended.DENIED_PUSH_URL`) of the same remote; an empty pair of a remote
+    with no refused pair, or one before a refused pair of its remote, stays."""
+    from . import unattended
+    last = {}
+    for at, i in enumerate(kept):
+        if env[f"GIT_CONFIG_VALUE_{i}"] == unattended.DENIED_PUSH_URL:
+            last[_remote(env[f"GIT_CONFIG_KEY_{i}"])] = at
+    return [i for at, i in enumerate(kept)
+            if env[f"GIT_CONFIG_VALUE_{i}"] != ""
+            or at < last.get(_remote(env[f"GIT_CONFIG_KEY_{i}"]), len(kept))]
+
+
 def bare_env(drop=()):
     """This process's environment less the eight names, the fresh mark, git's inherited config
     variables but the push barrier's pairs, which `barrier_pairs` keeps renumbered whatever
@@ -120,7 +147,10 @@ def bare_env(drop=()):
     (`gate.withheld`, gs1-gate-env), so a caller with a token set reads what its job read; the
     gate's job mark is kept, since a check's own `gate run` reads it. The barrier's pairs and
     count are read from this process's own environment, not from what `gate.split_env` left
-    of it, which withholds a name by its value's shape (ss1-...-2 R9)."""
+    of it, which withholds a name by its value's shape (ss1-...-2 R9). A job's environment is
+    its entry's, which `gate.entry_env` wrote with the barrier `barrier_pairs` read from its
+    caller's (ss1-...-3 R1), so a caller and its job read one barrier and the caller takes
+    its job's record (R2)."""
     from . import gate
     kept = gate.split_env(os.environ)[0]
     out = {k: v for k, v in kept.items()
