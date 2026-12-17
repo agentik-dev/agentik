@@ -14,9 +14,11 @@ s2-live-wiring-bash-hook, R6 to R8).
 - a recursive `rm` of a variable (R7), whoever calls: `rm` with `-r`, `-R` or `--recursive` (alone
   or in a cluster of short flags) and an operand that starts with an unquoted or double-quoted `$`
   expansion, which, empty, may name a path from the root. `${NAME:?}` stops on an empty variable
-  and passes, and so does a variable the line sets before the `rm`, by an assignment that starts a
-  simple command in the same shell, to a non-empty literal value with no `$`, backquote or glob in
-  it (`T=/tmp/x; rm -rf $T/x`). A heredoc's body (`agentik_core.git_sweep_guard` takes it out) and
+  and passes, and so does a variable the line sets before the `rm`, by an assignment that is a
+  whole simple command in the same shell (at the line's start or after `;`, `&&`, `||` or a
+  newline, and followed by one of them or the line's end), to a non-empty literal value with no
+  `$`, backquote or glob in it (`T=/tmp/x; rm -rf $T/x`). `T=v cmd`, `T=v &` and `T=v |` set
+  nothing after them, so they never exempt. A heredoc's body (`agentik_core.git_sweep_guard` takes it out) and
   single-quoted text are not read, since they are data.
 
 Like `agentik_core.git_sweep_guard`, it is a cooperative guard against a mistake in a session a
@@ -56,9 +58,13 @@ _OPERANDS = re.compile(r"(%s[^;&|\n]*?(?<!\S)--)((?:[ \t]+[^\s;&|<>()`$'\"\\]+)+
 # R7: `rm` as a command's word (a path before it allowed), and the words up to the next operator
 _RM = re.compile(r"(?<![\w./-])(?:/[\w.-]+)*/?rm(?=\s)([^;&|\n)`]*)")
 _VARIABLE = re.compile(r"\"?\$(?!\{\w+:\?)\{?(\w*)")
-# a variable the line sets, by an assignment that starts a simple command in the same shell, to a
-# non-empty literal value: no `$`, backquote or glob in it, quoted or not (review 1 B2)
-_SET = r"(?:\A|[;&|\n])[ \t]*%s=(?:[^\s;&|$`*?[\"'\\()<>]|'[^']+'|\"[^\"$`*?[\\]+\")+(?=[\s;&|]|\Z)"
+# a variable the line sets, by an assignment that is a whole simple command in the same shell
+# (after the line's start, `;`, `&&`, `||` or a newline, and before one of those four, read in the
+# text before the `rm`; never before a command's word, `&` or `|`, where bash sets it in that
+# command or a subshell alone), to a non-empty literal value: no `$`, backquote or glob in it,
+# quoted or not (review 1 B2; the two-stage read's B1)
+_SET = (r"(?:\A|[;\n]|&&|\|\|)[ \t]*%s=(?:[^\s;&|$`*?[\"'\\()<>]|'[^']+'|\"[^\"$`*?[\\]+\")+"
+        r"(?=[ \t]*(?:[;\n]|&&|\|\|))")
 
 
 def check(line: str, helper: bool = False) -> Optional[str]:
