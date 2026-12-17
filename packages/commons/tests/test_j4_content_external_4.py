@@ -297,6 +297,20 @@ class TestR10OnePredicate(_RepoBase):
         planes = {v.rel_path: v.plane for v in res.screen.violations}
         self.assertEqual(planes.get("content/x/git~1/config"), "plane1_edit_gates", planes)
 
+    def test_the_screen_names_a_spelling_in_an_ignored_folder(self):
+        # R13 (the pre-review's N1): `git status` lists nothing below an ignored folder, so only
+        # the snapshot's predicate names these.
+        _write(os.path.join(self.repo, ".gitignore"), "build/\n")
+        self.git(self.repo, "add", ".gitignore")
+        self.git(self.repo, "commit", "-qm", "ignore build")
+        for name in ("git~1", ".git."):
+            rel = "build/x/%s/config" % name
+            with self.subTest(rel=rel):
+                res = self.fg("mkdir -p 'build/x/%s' && printf 'a\\n' > '%s'" % (name, rel))
+                self.assertFalse(res.ok, (res, res.screen))
+                planes = {v.rel_path: v.plane for v in res.screen.violations}
+                self.assertEqual(planes.get(rel), "plane1_edit_gates", planes)
+
     def test_the_gitlink_mode_is_settles(self):
         self.assertEqual(cf._GITLINK_MODE, settle.GITLINK)
 
@@ -505,6 +519,30 @@ class TestR9SweepAgainstGit(unittest.TestCase):
                             continue
                         with self.subTest(sub=sub, word=word):
                             self.assertFalse(cf.is_readonly_validator(["git"] + sub.split() + [word]))
+
+    def test_no_template_names_an_option_the_lock_left_out(self):
+        # R13 (the pre-review's N3): the tests above check the options outside a template; this
+        # checks each word inside one, of every subcommand and the global flags, against the
+        # options the lock leaves out: the whole word, its `--name=value`, a prefix git would
+        # take for one (a word that is not itself one of git's option names), and `-O` with or
+        # without an attached value.
+        left_out = ("--output", "--ext-diff", "--textconv", "--submodule", "--open-files-in-pager")
+        tables = [("global", set(cf._GIT_GLOBAL_FLAGS), set())] + [
+            (sub, set(t.flags) | set(t.eq) | set(t.next), self.options(sub))
+            for sub, t in cf._GIT_TEMPLATES.items()
+        ]
+        counted = 0
+        for sub, words, git_names in tables:
+            for word in sorted(words):
+                name = word.partition("=")[0]
+                with self.subTest(sub=sub, word=word):
+                    counted += 1
+                    self.assertFalse(name.startswith("-O"), (sub, word))
+                    self.assertNotIn(name, left_out, (sub, word))
+                    if name.startswith("--") and len(name) > 2 and name not in git_names:
+                        hits = [o for o in left_out if o.startswith(name)]
+                        self.assertEqual(hits, [], (sub, word))
+        self.assertGreater(counted, 300)
 
     def test_global_options_closed(self):
         for c in string.ascii_letters + string.digits:
