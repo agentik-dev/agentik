@@ -1,7 +1,9 @@
 """Steps of features/migrate.feature: fixture L of tests/test_d65_migrate_import.py, the made-up
 spool daemon's format-1 ledger, moved with PATH holding stubs alone."""
 
+import json
 import os
+import subprocess
 import sys
 
 from gherkin_run import step
@@ -19,6 +21,37 @@ STUB = "#!/bin/sh\nprintf '%s %s\\n' \"${{0##*/}}\" \"$*\" >> {record}\n{tail}\n
 # read-only queries (common.git_top, common.records_of), which no move can do without
 GIT_READS = ("rev-parse", "config", "symbolic-ref", "ls-files", "check-ignore", "cat-file",
              "show", "log", "ls-tree", "merge-base", "rev-list", "for-each-ref", "worktree list")
+
+# The tool run with an audit hook that records each program its own process starts, by name or
+# by absolute path (subprocess, os.exec*, os.posix_spawn*, os.spawn*, os.system), as
+# [event, program, argv]; a stub sees only a program looked up on PATH.
+STARTS = """import json, os, runpy, sys
+log = sys.argv[1]
+def text(value):
+    return os.fsdecode(value) if isinstance(value, (str, bytes, os.PathLike)) else str(value)
+def hook(event, args):
+    if event == "subprocess.Popen":
+        program, argv = args[0], args[1]
+    elif event in ("os.exec", "os.posix_spawn"):
+        program, argv = args[0], args[1]
+    elif event == "os.spawn":
+        program, argv = args[1], args[2]
+    elif event == "os.system":
+        program, argv = args[0], [args[0]]
+    else:
+        return
+    argv = [text(a) for a in argv] if isinstance(argv, (list, tuple)) else [text(argv)]
+    with open(log, "a") as handle:
+        handle.write(json.dumps([event, text(program) if program is not None else None,
+                                 argv]) + "\\n")
+sys.addaudithook(hook)
+sys.argv = ["decisions"] + sys.argv[2:]
+runpy.run_module("decisions", run_name="__main__", alter_sys=True)
+"""
+# The one start of the tool's own interpreter it may make: the records resolver's child
+# (common._child_argv), which runs the tool's own code isolated (-I -S) and reaches git
+# through PATH, so its starts are the stubs' to record.
+OWN_CHILD = ["-I", "-S", "-c"]
 
 
 @step(r"a repository holding a format-1 ledger and its question file, committed")
@@ -44,11 +77,17 @@ def stubs(ctx):
         fx.write(path, STUB.format(record=ctx.record, tail=tail))
         os.chmod(path, 0o755)
     ctx.env = home.child_env(PATH=folder)
+    ctx.hook = os.path.join(home.top, "starts.py")
+    fx.write(ctx.hook, STARTS)
+    ctx.starts = os.path.join(home.top, "starts.jsonl")
 
 
 @step(r"migrate (--plan|--import) runs over the ledger")
 def migrate(ctx, flag):
-    ctx.p = ctx.home.run(["--ledger", "DECISIONS.md", "migrate", flag], ctx.repo, env=ctx.env)
+    ctx.p = subprocess.run([sys.executable, ctx.hook, ctx.starts, "--ledger", "DECISIONS.md",
+                            "migrate", flag], cwd=ctx.repo, env=ctx.env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=fx.WALL)
 
 
 @step(r"it exits 0")
@@ -95,3 +134,19 @@ def none_started(ctx):
               or (subcommand(w[1:]) == "config" and not {"--get", "--get-all", "--list", "-l",
                                                          "--get-regexp"} & set(w))]
     assert not writes, ("git was started to change something", writes[:10])
+
+
+@step(r"no program was started by path but the tool's own resolver child")
+def none_by_path(ctx):
+    with open(ctx.starts) if os.path.exists(ctx.starts) else open(os.devnull) as handle:
+        starts = [json.loads(line) for line in handle if line.strip()]
+    others = []
+    for event, program, argv in starts:
+        first = program if program is not None else (argv[0] if argv else "")
+        if event == "subprocess.Popen" and first == "git":
+            continue  # looked up on PATH: the git stub records it and its words
+        if (event == "subprocess.Popen" and first == sys.executable
+                and argv[1:4] == OWN_CHILD):
+            continue
+        others.append([event, first] + argv[1:3])
+    assert not others, ("a program was started", others[:10])
