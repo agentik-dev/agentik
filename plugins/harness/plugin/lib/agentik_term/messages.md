@@ -834,6 +834,8 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `err.inbox.answer.twice`: `{word}` names two checkouts here, `{paths}`; give the path of the one you mean
 - `err.inbox.answer.writer`: `{tool}` gives the questions but has no reply verb, so nothing is written
 - `err.inbox.answer.tty`: no terminal to ask you on; give --yes, or --dry-run to see the line
+- `err.inbox.answer.inside`: inbox answer --yes writes only for a person at a terminal of their own, and this runs inside an agent's session ({why}), so nothing is written
+- `err.inbox.answer.notty`: inbox answer --yes writes only for a person at a terminal of their own, and /dev/tty does not open ({why}), so nothing is written
 - `err.inbox.answer.exec`: `{path}` cannot be run, so nothing is written
 - `inbox.answer.unsent`: no line told `{name}`'s sitting, since `{why}`.
 - `inbox.answer.still`: Its inbox and its next ask still show question `{n}` answered, not entered.
