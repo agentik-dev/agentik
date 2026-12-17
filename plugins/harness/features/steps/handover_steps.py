@@ -222,9 +222,10 @@ def created_utc(ctx):
     assert ctx.out["pointer"]["successor_cid"] == SUCC, ctx.out["pointer"]
 
 
-@step(r"the status bar reads a pointer created (\d+) minutes ago with its successor unattached")
+@step(r"the status bar reads a pointer created (\d+(?:\.\d+)?) minutes ago with its successor "
+      r"unattached")
 def segment(ctx, minutes):
-    call(ctx, "segment", minutes=int(minutes))
+    call(ctx, "segment", minutes=float(minutes))
 
 
 @step(r"the status bar (shows|does not show) the unattached notice")

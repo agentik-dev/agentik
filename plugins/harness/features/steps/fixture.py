@@ -108,3 +108,54 @@ def harness(ctx, *argv, cwd=None, stdin=None, env=None):
     """`agentik-harness <argv>` through its entry module, under the fixture's environment."""
     return run(ctx, [sys.executable, "-m", "agentik_harness.cli_entry"] + [str(a) for a in argv],
                cwd, stdin, env)
+
+
+# A prelude for a child interpreter: an audit hook that appends each event named in the
+# environment's FEATURE_AUDIT_EVENTS (comma-separated) to the file FEATURE_AUDIT_LOG, one JSON
+# list per line, as it happens. The log is opened before the hook is set and written with
+# os.write, which raises no event, so the hook sees only the code under proof.
+AUDIT = (
+    "import json as _json, os as _os, sys as _sys\n"
+    "_log = _os.open(_os.environ['FEATURE_AUDIT_LOG'], _os.O_WRONLY | _os.O_CREAT | _os.O_APPEND, 0o600)\n"
+    "_names = frozenset(_os.environ['FEATURE_AUDIT_EVENTS'].split(','))\n"
+    "def _plain(a):\n"
+    "    if a is None or isinstance(a, (bool, int, float, str)):\n"
+    "        return a\n"
+    "    if isinstance(a, bytes):\n"
+    "        return a.decode('utf-8', 'replace')\n"
+    "    if isinstance(a, (list, tuple)):\n"
+    "        return [_plain(x) for x in a]\n"
+    "    if hasattr(a, '__fspath__'):\n"
+    "        return _plain(a.__fspath__())\n"
+    "    return repr(a)[:200]\n"
+    "def _hook(event, args):\n"
+    "    if event in _names:\n"
+    "        _os.write(_log, (_json.dumps([event] + [_plain(a) for a in args]) + '\\n').encode())\n"
+    "_sys.addaudithook(_hook)\n"
+)
+
+HARNESS_MAIN = (
+    "import runpy\n"
+    "_sys.argv = ['agentik-harness'] + _sys.argv[1:]\n"
+    "runpy.run_module('agentik_harness.cli_entry', run_name='__main__')\n"
+)
+
+
+def audit_env(ctx, *events):
+    """The fixture's environment with an audit log for `events`; the log's path is `ctx.audit_log`."""
+    ctx.audit_log = os.path.join(ctx.tmp, "audit-%d.jsonl" % len(os.listdir(ctx.tmp)))
+    return dict(ctx.env, FEATURE_AUDIT_LOG=ctx.audit_log, FEATURE_AUDIT_EVENTS=",".join(events))
+
+
+def audit_events(ctx):
+    """The events the audited child has logged so far."""
+    try:
+        with open(ctx.audit_log, encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh if line.endswith("\n")]
+    except FileNotFoundError:
+        return []
+
+
+def audited_harness_argv(*argv):
+    """The argv of `agentik-harness <argv>` run under AUDIT (pass `audit_env`'s environment)."""
+    return [sys.executable, "-c", AUDIT + HARNESS_MAIN] + [str(a) for a in argv]

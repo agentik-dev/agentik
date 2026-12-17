@@ -7,7 +7,6 @@ import json
 import os
 import stat
 import subprocess
-import sys
 import time
 
 from gherkin_run import step
@@ -38,6 +37,13 @@ def synced(ctx, driver):
 @step(r"sync runs for the (claude|agy) driver")
 def run_sync(ctx, driver):
     ctx.p = sync(ctx, driver)
+
+
+@step(r"sync runs for the claude driver under an audit hook")
+def run_sync_audited(ctx):
+    argv = fx.audited_harness_argv("sync", "--driver", "claude", "--json", ctx.top)
+    ctx.p = fx.run(ctx, argv, env=fx.audit_env(ctx, "open", "os.rename", "os.remove"))
+    assert "Traceback" not in ctx.p.stderr, ctx.p.stderr[-1500:]
 
 
 @step(r"sync exits 0")
@@ -100,14 +106,16 @@ def replaced_atomically(ctx):
     assert after == ctx.real_dir, (ctx.real_dir, after)
 
 
-@step(r"another process holds each sync lock file under the state folder exclusively")
-def hold_locks(ctx):
+@step(r"another process holds each sync lock file under the state folder (exclusively|shared)")
+def hold_locks(ctx, how):
+    # A shared holder blocks an exclusive request as an exclusive holder does, and lets a shared
+    # one through: the shared row tells the statement's exclusive lock from a shared one.
     paths = glob.glob(os.path.join(ctx.state, "**", "sync-*.lock"), recursive=True)
     assert paths, "no sync lock file under the state folder"
     ctx.held = []
     for path in paths:
         fd = os.open(path, os.O_RDWR)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX if how == "exclusively" else fcntl.LOCK_SH)
         ctx.held.append(fd)
 
     def release():
@@ -120,17 +128,27 @@ def hold_locks(ctx):
 
 @step(r"sync starts for the claude driver")
 def start_sync(ctx):
-    argv = [sys.executable, "-m", "agentik_harness.cli_entry", "sync", "--driver", "claude",
-            "--json", ctx.top]
-    ctx.proc = subprocess.Popen(argv, cwd=fx.TOP, env=ctx.env, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True)
+    # The child logs each flock it asks for as it asks, so the next step knows when sync has
+    # reached the lock rather than guessing how long the interpreter takes to start.
+    argv = fx.audited_harness_argv("sync", "--driver", "claude", "--json", ctx.top)
+    ctx.proc = subprocess.Popen(argv, cwd=fx.TOP, env=fx.audit_env(ctx, "fcntl.flock"),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     ctx.cleanup(lambda: ctx.proc.poll() is None and ctx.proc.kill())
 
 
-@step(r"sync has not finished after one second")
+@step(r"sync asks for the lock and is still waiting two seconds later")
 def still_waiting(ctx):
-    time.sleep(1.0)
-    assert ctx.proc.poll() is None, ("sync finished while the lock was held", ctx.proc.returncode)
+    deadline = time.monotonic() + 60
+    while not [e for e in fx.audit_events(ctx) if e[2] != fcntl.LOCK_UN]:
+        assert ctx.proc.poll() is None, ("sync finished and never asked for a lock",
+                                         ctx.proc.returncode, ctx.proc.stderr.read()[-400:])
+        assert time.monotonic() < deadline, "sync asked for no lock within 60 s"
+        time.sleep(0.05)
+    try:
+        ctx.proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        return
+    raise AssertionError(("sync finished while the lock was held", ctx.proc.returncode))
 
 
 @step(r"sync exits 0 once the lock is released")
@@ -139,3 +157,27 @@ def exits_after_release(ctx):
     out, err = ctx.proc.communicate(timeout=60)
     assert ctx.proc.returncode == 0, (ctx.proc.returncode, out[-400:], err[-400:])
     assert json.loads(out)["actions"], out
+
+
+@step(r"the new file was written under a temporary name and renamed onto that file")
+def renamed_from_temporary(ctx):
+    # The child's audit log, in order: the file the link names is never opened for writing nor
+    # removed; a temporary file in its folder is opened for writing and then renamed onto it, and
+    # that name no longer exists.
+    folder = os.path.dirname(ctx.real)
+    events = [e for e in fx.audit_events(ctx)
+              if isinstance(e[1], str) and folder in (os.path.dirname(e[1]), e[1])
+              or len(e) > 2 and isinstance(e[2], str) and os.path.dirname(e[2]) == folder]
+    writing = os.O_WRONLY | os.O_RDWR
+    wrote = [e[1] for e in events if e[0] == "open" and isinstance(e[1], str)
+             and isinstance(e[3], int) and e[3] & writing]
+    assert ctx.real not in wrote, ("the file was opened for writing in place", events)
+    assert not [e for e in events if e[0] == "os.remove" and e[1] == ctx.real], events
+    renames = [e for e in events if e[0] == "os.rename" and e[2] == ctx.real]
+    assert len(renames) == 1, ("no single rename onto the file", events)
+    tmp = renames[0][1]
+    assert os.path.dirname(tmp) == os.path.dirname(ctx.real) and tmp != ctx.real, renames
+    assert tmp in wrote, ("the renamed file was not opened for writing", events)
+    assert events.index(renames[0]) > max(i for i, e in enumerate(events)
+                                          if e[0] == "open" and e[1] == tmp), events
+    assert not os.path.lexists(tmp), tmp

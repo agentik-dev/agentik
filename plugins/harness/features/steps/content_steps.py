@@ -130,8 +130,10 @@ def foreground(ctx, what, bound):
             "prints its working folder": ["/bin/sh", "-c", "pwd -P"]}[what]
     ctx.worktrees = fx.git(ctx, ctx.top, "worktree", "list", "--porcelain")
     code = fx.CORE + (
+        "import time\nt0 = time.monotonic()\n"
         "r = content_fence.run_foreground_check(sys.argv[1], sys.argv[3:], float(sys.argv[2]))\n"
-        "print(json.dumps({'timed_out': r.timed_out, 'bound': r.timeout_sec,\n"
+        "wall = time.monotonic() - t0\n"
+        "print(json.dumps({'timed_out': r.timed_out, 'bound': r.timeout_sec, 'wall': wall,\n"
         "                  'elapsed': r.elapsed_sec, 'stdout': r.stdout, 'rc': r.returncode,\n"
         "                  'made': r.worktrees_created}))\n")
     ctx.check = fx.child_json(ctx, code, ctx.top, bound, *argv)
@@ -141,7 +143,9 @@ def foreground(ctx, what, bound):
 def timed_out_at(ctx, seconds):
     c, s = ctx.check, float(seconds)
     assert c["timed_out"] is True and c["bound"] == s, c
-    assert s <= c["elapsed"] < s + 10, c
+    # Ended at the bound: the call's own wall time, measured around it, and the time it reports
+    # both lie in [s, s + 0.9). A check ended one second late reads at least s + 1 and fails.
+    assert s <= c["wall"] < s + 0.9 and s <= c["elapsed"] < s + 0.9, c
 
 
 @step(r"the check's bound reads (\d+) seconds")
