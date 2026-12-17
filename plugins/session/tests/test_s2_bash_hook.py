@@ -396,5 +396,144 @@ class EarlierRulesTest(unittest.TestCase):
             self.assertIn("this run is listed as heavy for this repo", said)
 
 
+
+# The two-stage read's B1: an assignment for one command, or one sent to a subshell by `&` or
+# `|`, sets nothing for a later `rm`, which bash then runs on `/out`
+RM_SET_FOR_ONE_COMMAND = (
+    'BUILD=/tmp/b make clean; rm -rf "$BUILD/out"', 'BUILD=/tmp/b rm -rf "$BUILD/out"',
+    'T=/tmp/x & rm -rf "$T/out"', 'T=/tmp/x | rm -rf "$T/out"', 'T=/tmp/x |& rm -rf "$T/out"',
+    'T=/tmp/x true && rm -rf "$T/out"', 'true | T=/tmp/x; rm -rf "$T/out"',
+)
+# its unbroken controls: an assignment that is a whole simple command in the same shell
+RM_SET_IN_THE_SHELL = (
+    'T=/tmp/x; rm -rf "$T/out"', 'T=/tmp/x && rm -rf "$T/out"', 'T=/tmp/x\nrm -rf "$T/out"',
+    'true && T=/tmp/x ; rm -rf "$T/out"',
+)
+
+
+def _bash_operand(line: str) -> str:
+    """What `/bin/bash` hands the `rm` of `line` as its operand: `rm -rf` becomes a `printf`
+    and `make` becomes `true`, so nothing is removed or built, and neither variable is set."""
+    import subprocess
+    line = line.replace("make clean", "true clean").replace("rm -rf", "printf '<%s>'")
+    env = {"PATH": "/usr/bin:/bin", "LANG": "C"}
+    with tempfile.TemporaryDirectory() as scratch:
+        done = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c", line], cwd=scratch,
+                              env=env, capture_output=True, text=True, timeout=30)
+    return done.stdout
+
+
+class LastRoundTest(unittest.TestCase):
+    """The two-stage Opus read at `c5b3171b0`: B1 and B2, and its F1 and F4 (surviving mutants
+    in the coverage reader), each with lineguard stubbed, so the refusal is the new rules'."""
+
+    def test_rm_variable_set_for_one_command_or_a_subshell_denied(self):
+        with Box() as box:
+            for line in RM_SET_FOR_ONE_COMMAND:
+                with self.subTest(line=line):
+                    if "|&" not in line:     # /bin/bash 3.2 has no `|&`; bash 4 reads it as `|`
+                        self.assertEqual(_bash_operand(line), "</out>")
+                    for more in ({}, HELPER):
+                        got, reason = decision(box.run(line, **more))
+                        self.assertEqual(got, "deny")
+                        self.assertIn("refused by the rm check", reason)
+
+    def test_rm_variable_set_in_the_shell_passes(self):
+        with Box() as box:
+            for line in RM_SET_IN_THE_SHELL:
+                with self.subTest(line=line):
+                    self.assertEqual(_bash_operand(line), "</tmp/x/out>")
+                    self.assertNotEqual(decision(box.run(line))[0], "deny")
+
+    def _covered_beside(self, box, *parts) -> Path:
+        """A covered checkout at `parts` under the folder beside the uncovered working folder."""
+        other = Path(box.cwd).parent.joinpath(*parts)
+        (other / ".git").mkdir(parents=True)
+        (other / "CLAUDE.md").write_text(
+            "# Another checkout\n\n5. **Pushes.** The session pushes.\n"
+            "36. **Commits.** Commit by explicit path.\n", encoding="utf-8")
+        return other
+
+    def test_covered_target_after_a_chain_of_cd_denied(self):
+        """B2: each `cd` moves the folder a later relative `cd` or `git -C` is read from."""
+        with Box(covered=False) as box:
+            other = self._covered_beside(box, "p", "w")
+            for top in (str(other.parent), "../p", "'%s'" % other.parent):
+                for line, more, said in (
+                        ("cd %s && cd w && git add -A" % top, {}, "sweep"),
+                        ("cd %s && git -C w add -A" % top, {}, "sweep"),
+                        ("cd %s; cd w; git commit -am wip" % top, {}, "sweep"),
+                        ("cd %s && cd w && git push" % top, HELPER, "a helper never pushes"),
+                        ("cd %s && git -C w push origin main" % top, HELPER,
+                         "a helper never pushes")):
+                    with self.subTest(line=line):
+                        got, reason = decision(box.run(line, **more))
+                        self.assertEqual(got, "deny")
+                        self.assertIn(said, reason)
+
+    def test_covered_target_named_whole_still_denied(self):
+        """B2's unbroken controls: the covered checkout named whole by `cd` or `git -C`."""
+        with Box(covered=False) as box:
+            other = self._covered_beside(box, "p", "w")
+            for line, more, said in (
+                    ("cd %s && git add -A" % other, {}, "sweep"),
+                    ("git -C %s add -A" % other, {}, "sweep"),
+                    ("cd ../p/w && git add -A", {}, "sweep"),
+                    ("git -C %s push" % other, HELPER, "a helper never pushes")):
+                with self.subTest(line=line):
+                    got, reason = decision(box.run(line, **more))
+                    self.assertEqual(got, "deny")
+                    self.assertIn(said, reason)
+            for line, more in (("git add -A", {}), ("cd %s && cd x && git add -A" % other.parent, {}),
+                               ("cd ../p && git -C x push", HELPER)):
+                with self.subTest(line=line):
+                    self.assertNotEqual(decision(box.run(line, **more))[0], "deny")
+
+    def test_covered_target_through_home_denied(self):
+        """F1: a folder named from `~`, `$HOME` or `${HOME}` is read from the call's home."""
+        with Box(covered=False) as box:
+            home = Path(box.env["HOME"])
+            other = home / "code" / "w"
+            (other / ".git").mkdir(parents=True)
+            (other / "CLAUDE.md").write_text(
+                "# A checkout\n\n5. **Pushes.** The session pushes.\n"
+                "36. **Commits.** Commit by explicit path.\n", encoding="utf-8")
+            # Each folder is named relative to the call's home, built from the box's own home.
+            rel = other.relative_to(home).as_posix()
+            gone = (other.parent / "nowhere").relative_to(home).as_posix()
+            for line, more, said in (
+                    ("cd ~/%s && git add -A" % rel, {}, "sweep"),
+                    ("git -C $HOME/%s add -A" % rel, {}, "sweep"),
+                    ('cd "${HOME}/%s" && git commit -am wip' % rel, {}, "sweep"),
+                    ("git -C $HOME/%s push" % rel, HELPER, "a helper never pushes"),
+                    ("cd ~/%s && git push origin main" % rel, HELPER, "a helper never pushes")):
+                with self.subTest(line=line):
+                    got, reason = decision(box.run(line, **more))
+                    self.assertEqual(got, "deny")
+                    self.assertIn(said, reason)
+            for line in ("cd ~/%s && git add -A" % gone, "git -C $HOME add -A"):
+                with self.subTest(line=line):
+                    self.assertNotEqual(decision(box.run(line))[0], "deny")
+
+    def test_cwd_not_absolute_reads_no_coverage(self):
+        """F4: a cwd that is not an absolute path free of NUL is no folder to read: coverage is
+        read from neither it nor the process's own folder, even where that is a covered
+        checkout's parent; the control is the same checkout named by its absolute path."""
+        with Box() as box:
+            before = os.getcwd()
+            os.chdir(Path(box.cwd).parent)
+            try:
+                for cwd in ("w", "./w", box.cwd + "\0"):
+                    payload = {"cwd": cwd, "tool_input": {"command": "git add -A"}}
+                    with self.subTest(cwd=cwd):
+                        self.assertFalse(hooks._covered(payload, box.env, "sweep"))
+                        self.assertNotEqual(decision(box.run("git add -A", cwd=cwd))[0], "deny")
+                payload = {"cwd": box.cwd, "tool_input": {"command": "git add -A"}}
+                self.assertTrue(hooks._covered(payload, box.env, "sweep"))
+                self.assertEqual(decision(box.run("git add -A"))[0], "deny")
+            finally:
+                os.chdir(before)
+
+
 if __name__ == "__main__":
     unittest.main()
