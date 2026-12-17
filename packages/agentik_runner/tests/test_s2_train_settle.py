@@ -1,0 +1,127 @@
+"""Row s2-live-wiring-settle-landing, R5 and R6 at the batch-merge: `train` screens each car
+`T..C` with settle (T, the scratch head, its base by commit id) before the car's merge, red
+`settle` naming the car; after the fast-forward main's tree is the last car's verdict tree, else
+red `settle-tree` with main back at M0; a symbolic link at `refs`, `refs/heads` or
+`refs/heads/main` is red `refs` before settle. In a child interpreter, in a made-up repo in a
+temp folder with its own HOME (test_land's Scratch)."""
+
+import os
+import re
+import subprocess
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_land import Scratch  # noqa: E402
+
+DRIVE = ("import sys\n"
+         "from agentik_runner import land, train\n"
+         "mode = sys.argv[1]\n"
+         "real = getattr(land, 'screen_verdict', None)\n"
+         "if mode == 'fake-tree':\n"
+         "    def fake(repo, tip, base):\n"
+         "        code, tree, lines = real(repo, tip, base)\n"
+         "        return code, '4b825dc642cb6eb9a060e54bf8d69288fbee4904', lines\n"
+         "    land.screen_verdict = fake\n"
+         "sys.exit(train.main(sys.argv[2:]))\n")
+CHECK_RAN = "land-step: check: make check in "
+
+
+class TrainSettle(unittest.TestCase):
+    def setUp(self):
+        self.s = Scratch(branch="one")
+        self.addCleanup(self.s.close)
+        s = self.s
+        self.two = os.path.join(s.top, "tree-two")
+        s.git(s.repo, "worktree", "add", "-q", "-b", "two", self.two)
+        self.message2 = os.path.join(s.top, "merge-two")
+        with open(self.message2, "w") as fh:
+            fh.write("Merge two: the second change\n")
+
+    def run_train(self, one, two, mode="real"):
+        s = self.s
+        return subprocess.run([sys.executable, "-c", DRIVE, mode, s.repo, "one", one, s.message,
+                               "two", two, self.message2], cwd=s.top, env=s.env,
+                              capture_output=True, text=True, timeout=90)
+
+    def tree_of(self, rev):
+        return self.s.git(self.s.repo, "rev-parse", rev + "^{tree}")
+
+    def assert_none_landed(self, m0):
+        s = self.s
+        self.assertEqual(s.main_head(), m0)
+        self.assertTrue(os.path.isdir(s.tree) and os.path.isdir(self.two))
+        self.assertEqual(s.git(s.repo, "branch", "--list", "one", "two").split(),
+                         ["one", "two"])
+        self.assertEqual(s.git(s.repo, "status", "--porcelain", "--untracked-files=no"), "")
+        self.assertEqual(os.listdir(os.path.join(s.repo, ".claude", "worktrees")), [])
+
+    def test_second_car_gated_change_red_main_at_m0(self):
+        s = self.s
+        one = s.work({"f.txt": "two\n"})
+        two = s.commit(self.two, "the second", {"CLAUDE.md": "# a new rule\n"})
+        m0 = s.main_head()
+        p = self.run_train(one, two)
+        self.assertEqual(p.stdout.splitlines()[-1:],
+                         ["train repo: red settle exit 1, at two, none landed"], p.stderr)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("settle: refused: ", p.stderr)
+        self.assertIn("CLAUDE.md", p.stderr)
+        self.assertNotIn(CHECK_RAN, p.stderr)
+        self.assertEqual(len(re.findall(r"settle: tree [0-9a-f]{40}", p.stderr)), 1)
+        self.assert_none_landed(m0)
+
+    def test_main_tree_is_last_cars_tree(self):
+        s = self.s
+        one = s.work({"f.txt": "two\n"})
+        two = s.commit(self.two, "the second", {"g.txt": "two\n"})
+        p = self.run_train(one, two)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        trees = re.findall(r"settle: tree ([0-9a-f]{40})", p.stderr)
+        self.assertEqual(len(trees), 2, p.stderr)
+        self.assertEqual(self.tree_of("main"), trees[-1])
+        self.assertNotEqual(trees[0], trees[1])
+
+    def test_main_tree_differs_red_main_at_m0(self):
+        s = self.s
+        one = s.work({"f.txt": "two\n"})
+        two = s.commit(self.two, "the second", {"g.txt": "two\n"})
+        m0 = s.main_head()
+        p = self.run_train(one, two, "fake-tree")
+        self.assertEqual(p.stdout.splitlines()[-1:],
+                         ["train repo: red settle-tree exit 1, at two, none landed"], p.stderr)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("4b825dc642cb6eb9a060e54bf8d69288fbee4904", p.stderr)
+        self.assert_none_landed(m0)
+        with open(os.path.join(s.repo, "f.txt")) as fh:
+            self.assertEqual(fh.read(), "one\n")
+
+    def test_refs_heads_link_red(self):
+        s = self.s
+        one = s.work({"f.txt": "two\n"})
+        two = s.commit(self.two, "the second", {"g.txt": "two\n"})
+        m0 = s.main_head()
+        common = os.path.join(s.repo, ".git")
+        moved = os.path.join(s.top, "moved")
+        os.mkdir(moved)
+        for rel in ("refs", "refs/heads", "refs/heads/main"):
+            with self.subTest(link=rel):
+                place = os.path.join(common, rel)
+                away = os.path.join(moved, rel.replace("/", "-"))
+                os.rename(place, away)
+                os.symlink(away, place)
+                try:
+                    p = self.run_train(one, two)
+                finally:
+                    os.unlink(place)
+                    os.rename(away, place)
+                self.assertEqual(p.stdout.splitlines()[-1:],
+                                 ["train repo: red refs exit 1, none landed"], p.stderr)
+                self.assertIn(rel, p.stderr)
+                self.assertNotIn("settle: tree", p.stderr)
+                self.assertNotIn(CHECK_RAN, p.stderr)
+                self.assertEqual(s.main_head(), m0)
+
+
+if __name__ == "__main__":
+    unittest.main()
