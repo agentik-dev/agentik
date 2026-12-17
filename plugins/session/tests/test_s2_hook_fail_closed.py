@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -21,12 +22,13 @@ LIB = ROOT / "plugin" / "lib"
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
-from claude_session import hooks, instructionguard, lineguard  # noqa: E402
+from claude_session import hooks, instructionguard, lineguard, resolver, store  # noqa: E402
 
 SHIM = ROOT / "plugin" / "hooks" / "run"
 FOUR = ("Bash", "Edit", "Write", "MultiEdit")
 LINE = ("agentik-session: {tool} denied: the guard {rule} failed ({cls}) and fails closed. "
         "Retry once; if it repeats, report this line.")
+NOTE = "agentik-session: denied a {tool} call: the guard {rule} failed."
 
 # (the module holding the rule, its attribute, the rule's name in the line, the tools it runs on)
 RULES = (
@@ -108,10 +110,13 @@ class R1RaisingRuleDeniesTest(unittest.TestCase):
                 for tool in tools:
                     with self.subTest(rule=rule, tool=tool), \
                             mock.patch.object(module, attr, boom):
-                        got, reason = decision(box.run(tool))
+                        out = box.run(tool)
+                        got, reason = decision(out)
                         self.assertEqual(got, "deny")
                         self.assertEqual(reason, LINE.format(tool=tool, rule=rule,
                                                              cls="Raised"))
+                        self.assertEqual(out.get("systemMessage"),       # F1: the note too
+                                         NOTE.format(tool=tool, rule=rule))
 
     def test_a_helpers_call_is_denied_the_same(self):
         with Box() as box:
@@ -197,6 +202,116 @@ class R2DispatcherTest(unittest.TestCase):
                     with self.subTest(stamp=attr, tool=tool), \
                             mock.patch.object(hooks, attr, boom):
                         self.assertEqual(box.run(tool), {})
+
+
+SLEEP_LOOP = "while true; do sleep 5; done"
+CLOSE = "agentik session checkpoint --respawn --charter history/sittings/2026-11-20-2.md"
+
+
+def shadow(*a, **k):
+    raise NameError("a shadowed name")
+
+
+class B1InnerFaultDeniesTest(unittest.TestCase):
+    """B1 (cold reads 1 and 2): a fault inside `_helper_wait`, `_main_wait`, `_jobs_out_line`
+    or `instructionguard.check`, which each caught it and passed the call, now reaches `_gated`
+    and denies, the rule and the class named (the owner's update 19 Q5). Each fault comes with
+    its control: the same call, the rule unbroken, is denied by the rule itself."""
+
+    def setUp(self):
+        self.box = Box().__enter__()
+        self.addCleanup(self.box.__exit__)
+        self.sdir = resolver.session_dir(resolver.state_dir(self.box.env), "s2fc-sess")
+
+    def refuse(self):
+        store._write_private(self.sdir / "resolved.json", json.dumps({"session": {
+            "profile": "frontier", "posture": "signal", "helpers": {"wait": "refuse"}}}))
+
+    def bash(self, command, **more):
+        p = self.box.payload("Bash", **more)
+        p["tool_input"]["command"] = command
+        return hooks.pre_tool_use(p, self.box.env)
+
+    def assertNamed(self, out, tool, rule, cls):
+        got, reason = decision(out)
+        self.assertEqual(got, "deny")
+        self.assertEqual(reason, LINE.format(tool=tool, rule=rule, cls=cls))
+        self.assertEqual(out.get("systemMessage"), NOTE.format(tool=tool, rule=rule))
+
+    def test_b1_helper_wait_inner_fault_denies(self):
+        """p0, p1: the n228 incident, `_WORD` shadowed by a str inside the sleep-loop rule."""
+        self.refuse()
+        got, reason = decision(self.bash(SLEEP_LOOP, agent_id="agent-1"))
+        self.assertEqual(got, "deny")                       # the control: the rule intact
+        self.assertIn("never the wait", reason)
+        with mock.patch.object(hooks, "_WORD", r"[A-Za-z_]+"):
+            self.assertNamed(self.bash(SLEEP_LOOP, agent_id="agent-1"), "Bash",
+                             "_helper_wait", "AttributeError")
+
+    def test_b1_main_wait_inner_fault_denies(self):
+        """p2: the main thread's `sleep 600` with `_sleep_seconds` raising."""
+        self.refuse()
+        got, reason = decision(self.bash("sleep 600"))
+        self.assertEqual(got, "deny")                       # the control
+        self.assertIn("a foreground wait holds this session's turn", reason)
+        with mock.patch.object(hooks, "_sleep_seconds", shadow):
+            self.assertNamed(self.bash("sleep 600"), "Bash", "_main_wait", "NameError")
+
+    def job(self):
+        d = self.sdir / hooks.JOBS
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "toolu_01ExampleCall").write_text(
+            json.dumps({"at": time.time() - 3600, "task": "bkx7q2"}))
+
+    def test_b1_jobs_out_line_inner_fault_denies(self):
+        """Stage 2's p4: a foreground respawn close with an unasked job, `_hhmm` raising."""
+        self.job()
+        with mock.patch.object(hooks, "_hhmm", shadow):
+            self.assertNamed(self.bash(CLOSE), "Bash", "_jobs_out_line", "NameError")
+        got, reason = decision(self.bash(CLOSE))
+        self.assertEqual(got, "deny")                       # the control: still unasked
+        self.assertIn("background job of this sitting", reason)
+
+    def log(self):
+        p = self.sdir / instructionguard.LOG
+        return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+    def test_b1_instructionguard_inner_fault_denies(self):
+        """p3: `_places_git` raising inside `check`'s own try (`gated` forced), and `_target`
+        and `_bash_gated` raising, on each of the four tools; g2b's `open` row is kept."""
+        with mock.patch.object(instructionguard, "gated", lambda *a, **k: True):
+            got, reason = decision(self.box.run("Write"))
+            self.assertEqual(got, "deny")                   # the control: a gated target
+            self.assertIn("is gated", reason)
+            with mock.patch.object(instructionguard, "_places_git", shadow):
+                self.assertNamed(self.box.run("Write"), "Write", "instructionguard.check",
+                                 "NameError")
+        self.assertEqual([(r["decision"], r["why"]) for r in self.log()][-1],
+                         ("open", "NameError"))
+        for tool, attr in (("Edit", "_target"), ("Write", "_target"),
+                           ("MultiEdit", "_target"), ("Bash", "_bash_gated")):
+            with self.subTest(tool=tool), mock.patch.object(instructionguard, attr, shadow):
+                n = len(self.log())
+                self.assertNamed(self.box.run(tool), tool, "instructionguard.check",
+                                 "NameError")
+                self.assertEqual(len(self.log()), n + 1)     # one `open` row, no second
+
+    def test_b1_another_tool_keeps_todays_answer(self):
+        """A fault inside these rules on a tool outside the four is passed, as before."""
+        p = self.box.payload("Read")
+        p["tool_name"], p["tool_input"] = "NotebookEdit", {
+            "notebook_path": os.path.join(self.box.cwd, "n.ipynb"), "new_source": "x"}
+        with mock.patch.object(instructionguard, "_target", shadow):
+            self.assertEqual(hooks.pre_tool_use(p, self.box.env), {})
+            self.assertEqual(self.log()[-1]["decision"], "open")
+        self.refuse()
+        p = self.box.payload("Read")
+        p["tool_input"] = {"command": "sleep 600"}
+        with mock.patch.object(hooks, "_sleep_seconds", shadow):
+            self.assertIsNone(hooks._main_wait(p, self.box.env))
+            p["tool_name"] = "Bash"
+            with self.assertRaises(NameError):
+                hooks._main_wait(p, self.box.env)
 
 
 if __name__ == "__main__":
