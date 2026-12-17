@@ -96,6 +96,38 @@ def run_serve(ctx):
     ctx.took = time.monotonic() - began
 
 
+PAST_PRE_CHECK = """import os, sys
+lib = os.path.dirname(a["entry"])
+sys.path[:0] = [lib, os.path.join(lib, "_vendor")]
+import agentik_install
+agentik_install.restore_parent_env()
+from relay_serve import cli
+cli.held_by_other = lambda path: False       # the pre-check passes: the supervisor's own flock must refuse
+raise SystemExit(cli.main(a["argv"]))
+"""
+
+
+class Timed:
+    """A child that outlived the wall: no exit code, its stderr empty."""
+    returncode, stderr = None, ""
+
+
+@step(r"serve runs over the checkout with its pre-check of the lock passing")
+def run_serve_past_pre_check(ctx):
+    """The supervisor's own flock, not held_by_other's read before it, meets the held lock (F2 of
+    review 1): the entry's preamble in a child, held_by_other replaced, then the CLI's main."""
+    entry = os.path.join(common.lib(), "agentik-relay-serve")
+    code = "import json, sys\na = json.loads(sys.stdin.read())\n" + PAST_PRE_CHECK
+    payload = {"entry": entry, "argv": ["serve", ctx.checkout, "--profile", "service", "--foreground"]}
+    began = time.monotonic()
+    try:
+        ctx.p = subprocess.run([sys.executable, "-I", "-B", "-c", code], input=json.dumps(payload),
+                               capture_output=True, text=True, env=ctx.env, cwd=ctx.checkout, timeout=10)
+    except subprocess.TimeoutExpired:
+        ctx.p = Timed()
+    ctx.took = time.monotonic() - began
+
+
 @step(r"serve exits (\d+)")
 def exits(ctx, code):
     assert ctx.p.returncode == int(code), ("exit", ctx.p.returncode, ctx.p.stderr[-800:])
