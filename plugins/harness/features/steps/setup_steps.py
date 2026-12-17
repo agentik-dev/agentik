@@ -65,6 +65,20 @@ def files(top):
     return seen
 
 
+def stamps(top):
+    """{path: (size, mtime)} of each regular file under `top`, past `.git`, bytecode and
+    worktree folders: what setup could write in the folder it runs in."""
+    seen = {}
+    for folder, dirs, names in os.walk(top):
+        dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "node_modules", "worktrees")]
+        for name in names:
+            path = os.path.join(folder, name)
+            st = os.lstat(path)
+            if not os.path.islink(path):
+                seen[path] = (st.st_size, st.st_mtime_ns)
+    return seen
+
+
 @step(r"a stub claude that registers this repository's top as the agentik marketplace")
 def stub_claude(ctx):
     fx.stub(ctx, "claude", CLAUDE)
@@ -75,6 +89,7 @@ def stub_claude(ctx):
 @step(r"setup runs for the harness from the repository's top")
 def setup(ctx):
     ctx.before = files(ctx.tmp)
+    ctx.top_before = stamps(TOP)
     ctx.p = fx.harness(ctx, "setup", "--yes", "--json", "--host", "claude", "harness", cwd=TOP)
     assert "Traceback" not in ctx.p.stderr, ctx.p.stderr[-1500:]
     assert ctx.p.returncode == 0, (ctx.p.returncode, ctx.p.stdout[-800:], ctx.p.stderr[-800:])
@@ -116,12 +131,18 @@ def sources_recorded(ctx):
     path = os.path.join(ctx.state, "agentik-harness", "sources.json")
     with open(path, encoding="utf-8") as fh:
         doc = json.load(fh)
-    assert doc == {"agentik-harness": os.path.join(TOP, "plugins", "harness")}, doc
+    # the observer is this repository's component too, so a checkout of the whole repository
+    # records it beside the harness; nothing else is recorded
+    assert doc.get("agentik-harness") == os.path.join(TOP, "plugins", "harness"), doc
+    assert set(doc) <= {"agentik-harness", "agentik-observer"}, doc
+    assert doc.get("agentik-observer", os.path.join(TOP, "plugins", "observer")) == \
+        os.path.join(TOP, "plugins", "observer"), doc
+    ctx.coords = [v.encode() for v in doc.values()]
 
 
 @step(r"no other file setup wrote names the checkout, but its journal of commands and the command cache")
 def nowhere_else(ctx):
-    checkout = os.path.join(TOP, "plugins", "harness").encode()
+    coords = ctx.coords
     kept = {os.path.join(ctx.state, "agentik-harness", n) for n in ("sources.json", "setup.jsonl")}
     claude_own = os.path.join(ctx.env["CLAUDE_CONFIG_DIR"], "plugins")  # the stub's, Claude Code's own
     cache = os.path.join(ctx.home, ".cache", "agentik")
@@ -129,12 +150,18 @@ def nowhere_else(ctx):
     for path, data in files(ctx.tmp).items():
         if path in kept or path.startswith(claude_own + os.sep) or path.startswith(cache + os.sep):
             continue
-        if ctx.before.get(path) != data and checkout in data:
+        if ctx.before.get(path) != data and any(c in data for c in coords):
             hits.append(os.path.relpath(path, ctx.tmp))
     assert not hits, hits
     for folder in (ctx.env["XDG_CONFIG_HOME"], ctx.home):
         for path, data in files(folder).items():
-            assert path.startswith(cache + os.sep) or checkout not in data, path
+            assert path.startswith(cache + os.sep) or not any(c in data for c in coords), path
+    # the folder setup ran in, the repository's top: a file setup added or changed there
+    for path, stamp in stamps(TOP).items():
+        if ctx.top_before.get(path) != stamp:
+            with open(path, "rb") as fh:
+                data = fh.read()
+            assert not any(c in data for c in coords), os.path.relpath(path, TOP)
 
 
 @step(r"a launcher ~/.local/bin/agentik-harness placed by install-cli")
