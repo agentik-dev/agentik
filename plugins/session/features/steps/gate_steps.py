@@ -81,7 +81,7 @@ print(json.dumps({"queued": [e["id"] for e in gate.entries(root)], "done": done}
 PRUNE = r'''
 import json, os, sys, time
 from claude_session import config, gate
-root, now = config.state_dir(os.environ), time.time()
+root, now = config.state_dir(os.environ), float(sys.argv[2])     # review 2 F6: a fixed clock
 ages = json.loads(sys.argv[1])
 for n, age in enumerate(ages, 1):
     gid = "20261101-000000-%d" % n
@@ -407,20 +407,29 @@ def help_clean(ctx):
 
 # ---- results kept ------------------------------------------------------------------------------
 
-@step(r"gate results that ended (.+) days ago are pruned")
-def pruned(ctx, days):
-    ages = [float(d) * 86400 for d in re.split(r",\s*|\s+and\s+", days)]
-    p = world(ctx).child(PRUNE, json.dumps(ages))
+AGE = re.compile(r"(\d+(?:\.\d+)?) days?(?: less (\d+(?:\.\d+)?) s)?")
+NOW = 1800000000.0          # a fixed clock, whole seconds, so each age below is exact
+
+
+@step(r"gate results that ended at these ages are pruned, the clock fixed:")
+def pruned(ctx):
+    rows = ctx.table
+    assert rows and rows[0] == ["age", "kept"], ("an age and kept table", rows)
+    ctx.ages = {}
+    for age, kept in rows[1:]:
+        m = AGE.fullmatch(age)
+        assert m and kept in ("yes", "no"), ("an age and yes or no", age, kept)
+        ctx.ages[float(m.group(1)) * 86400 - float(m.group(2) or 0)] = (age, kept == "yes")
+    p = world(ctx).child(PRUNE, json.dumps(sorted(ctx.ages)), repr(NOW))
     assert p.returncode == 0, ("the prune failed", p.stderr[-600:])
     ctx.pruned = json.loads(p.stdout)
-    ctx.ages = ages
 
 
-@step(r"the results of (.+) days survive, and (.+) days' does not")
-def survive(ctx, kept, gone):
-    want = [float(d) * 86400 for d in re.split(r",\s*|\s+and\s+", kept)]
-    assert sorted(ctx.pruned["kept"]) == sorted(want), ("kept", [a / 86400 for a in
-                                                                  ctx.pruned["kept"]])
+@step(r"each result is kept or pruned as the table says")
+def survive(ctx):
+    kept = set(ctx.pruned["kept"])
+    wrong = [age for secs, (age, want) in sorted(ctx.ages.items()) if (secs in kept) != want]
+    assert not wrong, ("kept or pruned against the table", wrong)
 
 
 @step(r"the gate's keep reads 14 days")
