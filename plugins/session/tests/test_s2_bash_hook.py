@@ -238,6 +238,28 @@ class RmHookTest(unittest.TestCase):
                         self.assertEqual(got, "deny")
                         self.assertIn("${", reason)
 
+    def test_rm_variable_set_empty_or_from_an_expansion_denied(self):
+        """Review 1 B2: the exemption for a variable the line sets holds only where an
+        assignment starts a simple command in the same shell with a non-empty literal value,
+        no `$`, backquote or glob in it."""
+        with Box() as box:
+            for line in ('T=""; rm -rf "$T/out"', "T=''; rm -rf $T/out",
+                         'T=$BUILD; rm -rf "$T/out"', 'echo T=1; rm -rf "$T/out"',
+                         '(T=/tmp/x); rm -rf "$T/out"', 'T=$(mktemp -d); rm -rf "$T/out"',
+                         'T=`pwd`; rm -rf $T/x', "T=/tmp/*; rm -rf $T/x",
+                         'T="${X}y"; rm -rf "$T/out"'):
+                with self.subTest(line=line):
+                    got, reason = decision(box.run(line))
+                    self.assertEqual(got, "deny")
+                    self.assertIn("${", reason)
+
+    def test_rm_variable_set_to_a_literal_passes(self):
+        with Box() as box:
+            for line in ("T=/tmp/x; rm -rf $T/x", "T='/tmp/x y' && rm -rf \"$T/out\"",
+                         'T="/tmp/x"\nrm -rf "$T"'):
+                with self.subTest(line=line):
+                    self.assertNotEqual(decision(box.run(line))[0], "deny")
+
     def test_rm_literal_operand_passes(self):
         with Box() as box:
             for line in RM_PASSED:

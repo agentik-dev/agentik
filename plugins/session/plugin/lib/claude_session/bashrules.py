@@ -4,18 +4,19 @@ s2-live-wiring-bash-hook, R6 to R8).
 `check(line, helper)` returns None to pass the line, or the one line that refuses it:
 
 - a helper's push (R6), where the call carries `agent_id`: the line holds, as a whole word,
-  `push`, `send-pack` or `http-push`; or `gate publish`; or `gate land` (`train`,
-  `batch-merge`) and then `--push` or its abbreviation; or `gh` and then `pr` and `merge`, `repo`
-  and `sync`, or `api` and any method other than `GET` (`-X`, `--method`, each one named), or, with no method
-  named, a field (which makes it a POST) on a path that moves a branch or a file. The stash's
-  own `push` passes. The words are read anywhere in the line, quoted or not, so a line that only names a
-  push (`echo push`, `grep push notes.md`) is refused too: that over-refusal is accepted.
-- a recursive `rm` of a variable (R7), whoever calls: `rm` with `-r`, `-R` or `--recursive`
-  (alone or in a cluster of short flags) and an operand that starts with an unquoted or
-  double-quoted `$` expansion, which, empty, may name a path from the root. `${NAME:?}` stops
-  on an empty variable and passes, and so does a variable the line sets to a non-empty word
-  before the `rm` (`T=/tmp/x; rm -rf $T/x`). A heredoc's body (`agentik_core.git_sweep_guard` takes it
-  out) and single-quoted text are not read, since they are data.
+  `push`, `send-pack` or `http-push`; or `gate publish`; or `gate land` (`train`, `batch-merge`)
+  and then `--push` or its abbreviation; or `gh` and then `pr` and `merge`, `repo` and `sync`, or
+  `api` and any method other than `GET` (`-X`, `--method`, each one named), or, with no method
+  named, a field (which makes it a POST) on a path that moves a branch or a file. The stash's own
+  `push` passes. The words are read anywhere in the line, quoted or not, so a line that only names
+  a push (`echo push`, `grep push notes.md`) is refused too: that over-refusal is accepted.
+- a recursive `rm` of a variable (R7), whoever calls: `rm` with `-r`, `-R` or `--recursive` (alone
+  or in a cluster of short flags) and an operand that starts with an unquoted or double-quoted `$`
+  expansion, which, empty, may name a path from the root. `${NAME:?}` stops on an empty variable
+  and passes, and so does a variable the line sets before the `rm`, by an assignment that starts a
+  simple command in the same shell, to a non-empty literal value with no `$`, backquote or glob in
+  it (`T=/tmp/x; rm -rf $T/x`). A heredoc's body (`agentik_core.git_sweep_guard` takes it out) and
+  single-quoted text are not read, since they are data.
 
 Like `agentik_core.git_sweep_guard`, it is a cooperative guard against a mistake in a session a
 person drives, never a security boundary, and it imports no parser module (`lineguard`,
@@ -50,6 +51,9 @@ _STASH_PUSH = _word(r"stash\s+push")
 # R7: `rm` as a command's word (a path before it allowed), and the words up to the next operator
 _RM = re.compile(r"(?<![\w./-])(?:/[\w.-]+)*/?rm(?=\s)([^;&|\n)`]*)")
 _VARIABLE = re.compile(r"\"?\$(?!\{\w+:\?)\{?(\w*)")
+# a variable the line sets, by an assignment that starts a simple command in the same shell, to a
+# non-empty literal value: no `$`, backquote or glob in it, quoted or not (review 1 B2)
+_SET = r"(?:\A|[;&|\n])[ \t]*%s=(?:[^\s;&|$`*?[\"'\\()<>]|'[^']+'|\"[^\"$`*?[\\]+\")+(?=[\s;&|]|\Z)"
 
 
 def check(line: str, helper: bool = False) -> Optional[str]:
@@ -60,8 +64,7 @@ def check(line: str, helper: bool = False) -> Optional[str]:
                 "and this line holds a push, a publish or a merge by its words, which are "
                 "read anywhere in the line. Hand back the branch and its head; the session that "
                 "started you pushes. To search for the word, use the Grep tool.")
-    word = _rm_variable(line)
-    if word:
+    if word := _rm_variable(line):
         return ("agentik-session: refused by the rm check: a recursive rm of %s, a variable "
                 "that may be empty, may name a path from the root: with X empty, `$X/sub` is "
                 "`/sub`. Write `rm -rf \"${X:?}\"`, which stops when X is empty." % word)
@@ -99,12 +102,13 @@ def _rm_variable(line: str) -> Optional[str]:
     """The first `$` operand of a recursive `rm` in `line`, in backquotes, or None."""
     from agentik_core import git_sweep_guard     # the hook's bundle; never at the module's import
     text = git_sweep_guard._without_heredoc_bodies(line) if "<<" in line else line
-    text = re.sub(r"'[^']*'", "''", text)   # single-quoted text is data: no command, no `$`
+    # single-quoted text is data, no command and no `$`: its letters become `x`, its length kept
+    text = re.sub(r"'[^']*'", lambda q: "'" + "x" * (len(q.group()) - 2) + "'", text)
     for found in _RM.finditer(text):
         words = found.group(1).split()
         flags = words[:words.index("--")] if "--" in words else words
         named = [w for w in words if (v := _VARIABLE.match(w)) and not (v.group(1) and re.search(
-            r"(?<![\w$])%s=[^\s;&|]" % v.group(1), text[:found.start()]))]
+            _SET % v.group(1), text[:found.start()]))]
         if named and any(re.fullmatch(r"-[a-zA-Z]*[rR][a-zA-Z]*", w)
                          or (len(w) > 2 and "--recursive".startswith(w)) for w in flags):
             return "`%s`" % named[0]
