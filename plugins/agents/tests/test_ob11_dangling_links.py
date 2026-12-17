@@ -118,6 +118,26 @@ class DanglingLinks(unittest.TestCase):
             {"name": "agentik-agents", "status": "ok", "detail": link, "remedy": None}])
         self.assertEqual(self.rows("agentik")[0]["status"], "note")
 
+    def test_r1_live_first_and_dangling_later_is_no_warn(self):
+        link, _ = self.live(self.first, "agentik-agents")
+        self.dangling(self.second, "agentik-agents")
+        self.assertEqual(self.rows("agentik-agents"), [
+            {"name": "agentik-agents", "status": "ok", "detail": link, "remedy": None}])
+
+    def test_relative_path_entry_skipped(self):
+        # a relative entry ahead of the absolute ones holds a dangling link; R1 walks only the
+        # absolute entries, so the live link in the first absolute one keeps its ok
+        rel = os.path.join(self.t, "rel")
+        os.makedirs(rel)
+        self.dangling(rel, "agentik-agents")
+        link, _ = self.live(self.first, "agentik-agents")
+        here = os.getcwd()
+        os.chdir(self.t)
+        self.addCleanup(os.chdir, here)
+        os.environ["PATH"] = os.pathsep.join(["rel", self.first])
+        self.assertEqual(self.rows("agentik-agents"), [
+            {"name": "agentik-agents", "status": "ok", "detail": link, "remedy": None}])
+
     def test_r2_dangling_old_name_is_a_warn(self):
         for name in OLD:
             with self.subTest(name=name):
