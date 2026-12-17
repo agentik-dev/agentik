@@ -1181,12 +1181,16 @@ _GIT_DIR_SKIP_DIRS = frozenset({"objects", "logs"})
 @dataclasses.dataclass(frozen=True)
 class ProtectedSnapshot:
     """Stat records, taken before a command, of the paths planes 1 and 2 match and of the git
-    directory's files. Keys of `tree` are `/`-separated paths below the top; keys of `git_files`
-    are such paths where the git directory is below the top, else absolute paths."""
+    directory's files, and the index's gitlinks. Keys of `tree` are `/`-separated paths below
+    the top; a nested `.git` entry is one of them. Keys of `git_files` are such paths where the
+    git directory is below the top, else absolute paths; they hold the top's git directory and
+    every nested `.git` directory's files alike. `gitlinks` holds the paths below the top that
+    the index holds with mode 160000, or None where reading them failed."""
 
     top: str
     tree: Mapping[str, _StatRecord]
     git_files: Mapping[str, _StatRecord]
+    gitlinks: Optional[FrozenSet[str]]
 
 
 def _stat_record(path: str) -> Optional[_StatRecord]:
@@ -1265,31 +1269,79 @@ def _snapshot_git_dir(top: str, base: str, out: Dict[str, _StatRecord]) -> None:
                 out[_git_file_key(top, path)] = rec
 
 
+def _index_gitlinks(top: str) -> Optional[FrozenSet[str]]:
+    """The paths below `top` that the index holds with mode 160000; None where the read fails."""
+    try:
+        proc = subprocess.run(
+            [
+                "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.pager=cat",
+                "-C", top, "ls-files", "--stage", "-z",
+            ],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            env=_clean_git_env(),
+            timeout=15.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    links = set()
+    for entry in proc.stdout.decode("utf-8", errors="replace").split("\0"):
+        if not entry:
+            continue
+        meta, tab, path = entry.partition("\t")
+        if not tab:
+            return None
+        if meta.split(" ", 1)[0] == "160000":
+            links.add(path)
+    return frozenset(links)
+
+
 def snapshot_protected(repo_root: str, fence: Optional[ContentFence] = None) -> ProtectedSnapshot:
     """Record every path below the top that plane 1 or plane 2 matches (ignored and untracked
-    ones included, links not followed, `.git` not entered) and every file of the git directory
-    and the common directory except `objects/`, `logs/`, `index` and `*.lock`: by type, mode,
-    size, `st_mtime_ns`, `st_ctime_ns` and inode, a link by its target text."""
+    ones included, links not followed, no `.git` directory entered) and every file of the git
+    directory and the common directory except `objects/`, `logs/`, `index` and `*.lock`: by
+    type, mode, size, `st_mtime_ns`, `st_ctime_ns` and inode, a link by its target text.
+
+    Below the top, each entry named `.git` (compared as plane 1 compares) is a nested git
+    directory, `.git` file or link: the entry itself is recorded (a directory by type, mode and
+    inode alone, since git rewrites its files on a read), a directory's files by the rules of the
+    top's git directory, keyed by their path below the top; a link or file is never followed.
+    The index's gitlinks (mode 160000) are recorded by path, read with `git ls-files --stage`."""
     active_fence = ContentFence.from_repo(repo_root) if fence is None else fence
     top = active_fence.repo_root
+
+    def _is_git_name(name: str) -> bool:
+        return glob_match(name, ".git", case_sensitive=active_fence.case_sensitive, nfc=True)
+
     tree: Dict[str, _StatRecord] = {}
+    git_files: Dict[str, _StatRecord] = {}
     for dirpath, dirnames, filenames in os.walk(top):
-        if dirpath == top:
-            dirnames[:] = [d for d in dirnames if d != ".git"]
+        names = list(dirnames) + list(filenames)
+        nested = dirpath != top
+        dirnames[:] = [d for d in dirnames if not _is_git_name(d)]
+        if not nested:
+            names = list(dirnames) + list(filenames)
             rel_dir = ""
         else:
             rel_dir = "/".join(p for p in os.path.relpath(dirpath, top).split(os.sep) if p)
-        for name in list(dirnames) + list(filenames):
+        for name in names:
             rel = f"{rel_dir}/{name}" if rel_dir else name
             if _protected_plane(active_fence, rel) is None:
                 continue
-            rec = _stat_record(os.path.join(dirpath, name))
-            if rec is not None:
+            path = os.path.join(dirpath, name)
+            rec = _stat_record(path)
+            if rec is None:
+                continue
+            if nested and _is_git_name(name) and rec[0] == "dir":
+                tree[rel] = (rec[0], rec[1], rec[5])
+                _snapshot_git_dir(top, path, git_files)
+            else:
                 tree[rel] = rec
-    git_files: Dict[str, _StatRecord] = {}
     for base in _git_dirs(top):
         _snapshot_git_dir(top, base, git_files)
-    return ProtectedSnapshot(top=top, tree=tree, git_files=git_files)
+    return ProtectedSnapshot(top=top, tree=tree, git_files=git_files, gitlinks=_index_gitlinks(top))
 
 
 def _snapshot_changes(
@@ -1334,6 +1386,29 @@ def _snapshot_changes(
                 reason=f"git directory file {key!r} {how} by the command (plane1_edit_gates)",
             )
         )
+    if before.gitlinks is None or after.gitlinks is None:
+        out.append(
+            FenceDecision(
+                allowed=False,
+                plane="git_error",
+                rel_path=None,
+                resolved_path=after.top,
+                matched_pattern=None,
+                reason="the index's gitlinks could not be read (git ls-files --stage)",
+            )
+        )
+    else:
+        for key in sorted(after.gitlinks - before.gitlinks):
+            out.append(
+                FenceDecision(
+                    allowed=False,
+                    plane="plane1_edit_gates",
+                    rel_path=key,
+                    resolved_path=os.path.join(after.top, *key.split("/")),
+                    matched_pattern=None,
+                    reason=f"gitlink {key!r} added to the index by the command (plane1_edit_gates)",
+                )
+            )
     return out
 
 
@@ -1351,7 +1426,12 @@ def screen_git_changes(
     With `before` (a `snapshot_protected` taken before the command), each plane 1 or plane 2
     path and each git directory file added, removed or changed since then is refused too, so a
     commit inside the command, a skip-worktree bit, an ignored path and a write below `.git/`
-    are seen. With `before=None` the screen sees only what `git status` and `git diff HEAD` list.
+    are seen; a nested `.git` directory, file or link and a nested git directory's files are
+    plane 1 paths the same way, and each gitlink (mode 160000) the index holds after the command
+    and did not hold before is a plane 1 violation naming its path. Where the index's gitlinks
+    cannot be read the screen fails closed with a `git_error` violation. A gitlink removed or
+    moved to another commit is not named by that rule. With `before=None` the screen sees only
+    what `git status` and `git diff HEAD` list.
     """
     active_fence = ContentFence.from_repo(repo_root) if fence is None else fence
     snap_violations: List[FenceDecision] = []
