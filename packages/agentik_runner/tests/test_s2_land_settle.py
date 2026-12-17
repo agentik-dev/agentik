@@ -11,7 +11,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_land import Scratch  # noqa: E402
+from test_land import HYGIENE_MAKEFILE, Scratch  # noqa: E402
 
 # The seam: argv[1] is a mode, the rest land.main's words. `fake-tree` replaces the verdict's
 # tree with the empty tree's id; `error-script` points settle at a script that exits 2.
@@ -198,6 +198,30 @@ class LandSettle(unittest.TestCase):
         self.assertEqual(p.stdout, "land repo: red settle exit 1\n", p.stderr)
         self.assertIn("CLAUDE.md", p.stderr)
         self.assertEqual(s.main_head(), before)
+
+    # -- review 1, B2 and note 1
+
+    def test_started_scripts_read_objects_as_they_are(self):
+        """The scripts a landing starts (here the hygiene scan) run with replacement refs and
+        grafts off, as its own git calls do: the scan reads the real commit's subject, never a
+        `refs/replace` entry's."""
+        s = SettleScratch(makefile=HYGIENE_MAKEFILE)
+        self.addCleanup(s.close)
+        s.write(s.tree, {"hygiene.sh": "echo \"PROBE NRO=${GIT_NO_REPLACE_OBJECTS-unset} "
+                                       "GRAFTS=${GIT_GRAFT_FILE-unset} "
+                                       "subject=$(git log -1 --format=%s HEAD)\" >&2\n"})
+        sha = s.commit(s.tree, "the real subject")
+        fake = s.git(s.tree, "commit-tree", sha + "^{tree}", "-p", sha + "^", "-m",
+                     "the replacement's subject")
+        s.git(s.repo, "replace", sha, fake)
+        p = s.run_land(sha)
+        probes = [ln for ln in p.stderr.splitlines() if ln.startswith("PROBE ")]
+        self.assertTrue(probes, p.stdout + p.stderr)
+        for line in probes:
+            self.assertIn("NRO=1 ", line)
+            self.assertNotIn("GRAFTS=unset", line)
+            self.assertNotIn("replacement", line)
+        self.assertRegex(p.stdout, r"^land repo: ok ", p.stderr)
 
     # -- R6
 

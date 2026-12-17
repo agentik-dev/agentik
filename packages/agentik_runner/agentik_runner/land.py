@@ -145,8 +145,9 @@ Where main moved during the check, settle runs again on the main read after it. 
 merge, main's tree must be the tree settle screened (`settle: tree <id>`), else `red
 settle-tree exit 1`, the note naming both trees, and this run's merge is taken back by `git
 reset --merge` only where HEAD is still that merge and nothing is staged beyond it (R4). Every
-git call of the landing's runs with GIT_NO_REPLACE_OBJECTS=1, as settle's do, so no
-`refs/replace` entry stands in for the commit merged.
+git call of the landing's, and every script it starts, runs with GIT_NO_REPLACE_OBJECTS=1 and
+GIT_GRAFT_FILE naming an empty file, as settle's do, so no `refs/replace` entry and no
+`info/grafts` line stands in for the commit merged or its parents (review 1, B2 and note 1).
 """
 
 import os
@@ -186,6 +187,7 @@ REGULAR = ("100644", "100755")    # the modes the job writes (review 1, F1 to F3
 # s2-live-wiring-settle-landing R4: every git call of the landing reads objects as they are, as
 # settle reads them: no `refs/replace` entry stands in for the commit merged.
 NO_REPLACE = "GIT_NO_REPLACE_OBJECTS"
+GRAFTS = "GIT_GRAFT_FILE"   # review 1, B2: settle's reads take no grafts, so none of ours do
 TREE_LINE = "settle: tree "      # settle's line naming the tree it screened (R1)
 REFUSED_LINE = "settle: refused: "
 _ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
@@ -216,11 +218,19 @@ def at(step):
 
 
 def git_env(env=None):
-    """The environment of a git call of the landing's: `env` (os.environ where None) with
-    GIT_NO_REPLACE_OBJECTS=1 (R4)."""
+    """The environment of a git call of the landing's, or a script it starts: `env`
+    (os.environ where None) with GIT_NO_REPLACE_OBJECTS=1 (R4) and GIT_GRAFT_FILE the empty
+    /dev/null (review 1, B2 and note 1), so git reads every commit's parents as they are."""
     out = dict(os.environ if env is None else env)
     out[NO_REPLACE] = "1"
+    out[GRAFTS] = os.devnull
     return out
+
+
+def pin_objects():
+    """git_env's two variables in this process's environment, for the run (review 1, note 1):
+    a seam's check started outside run() inherits them too."""
+    os.environ.update({NO_REPLACE: "1", GRAFTS: os.devnull})
 
 
 def read(cwd, *args, env=None):
@@ -241,7 +251,7 @@ def run(cwd, *argv, env=None):
     """A step: its output on stderr, its exit a plain number (a signal reads 128 + n)."""
     if argv[:1] == ("git",):
         argv = ("git",) + GIT_SAFE + argv[1:]
-        env = git_env(env)
+    env = git_env(env)    # a script started reads objects as git's own calls do (note 1)
     sys.stderr.flush()
     try:
         child = subprocess.Popen(argv, cwd=cwd, stdin=DEVNULL, stdout=sys.stderr, stderr=sys.stderr,
@@ -502,7 +512,7 @@ def screen_verdict(repo, tip, base):
     sys.stderr.flush()
     p = subprocess.run((sys.executable or "/usr/bin/python3", "-I", script, repo, tip,
                         "--base", base), cwd=repo, stdin=DEVNULL, stdout=subprocess.PIPE,
-                       stderr=sys.stderr)
+                       stderr=sys.stderr, env=git_env())
     lines = p.stdout.decode("utf-8", "backslashreplace").splitlines()
     tree = next((ln[len(TREE_LINE):].strip() for ln in lines if ln.startswith(TREE_LINE)), "")
     return p.returncode, tree, lines
@@ -814,7 +824,8 @@ def takes_commits(tree, script):
     --commits would exit 2, as a git failure does, so that exit cannot tell them apart."""
     try:
         p = subprocess.run((script, "--help"), cwd=tree, stdin=DEVNULL, stdout=subprocess.PIPE,
-                           stderr=DEVNULL, universal_newlines=True, errors="replace")
+                           stderr=DEVNULL, universal_newlines=True, errors="replace",
+                           env=git_env())
     except OSError:
         return False
     return p.returncode == 0 and "--commits" in p.stdout
@@ -1761,6 +1772,7 @@ def main(argv, log=None, dry=False, root=None, gid=None, fresh=None, checks=None
     # MAKEFILES too (land5 review 2, F1): make reads the files it names before the Makefile.
     for name in DROPPED:
         os.environ.pop(name, None)
+    pin_objects()
     name = "?"
     try:
         if len(argv) != 4:

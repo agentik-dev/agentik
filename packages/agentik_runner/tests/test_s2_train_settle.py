@@ -24,6 +24,15 @@ DRIVE = ("import sys\n"
          "        code, tree, lines = real(repo, tip, base)\n"
          "        return code, '4b825dc642cb6eb9a060e54bf8d69288fbee4904', lines\n"
          "    land.screen_verdict = fake\n"
+         "if mode == 'fake-first':\n"
+         "    calls = []\n"
+         "    def fake(repo, tip, base):\n"
+         "        code, tree, lines = real(repo, tip, base)\n"
+         "        calls.append(tip)\n"
+         "        if len(calls) == 1:\n"
+         "            return code, '4b825dc642cb6eb9a060e54bf8d69288fbee4904', lines\n"
+         "        return code, tree, lines\n"
+         "    land.screen_verdict = fake\n"
          "sys.exit(train.main(sys.argv[2:]))\n")
 CHECK_RAN = "land-step: check: make check in "
 
@@ -90,13 +99,50 @@ class TrainSettle(unittest.TestCase):
         two = s.commit(self.two, "the second", {"g.txt": "two\n"})
         m0 = s.main_head()
         p = self.run_train(one, two, "fake-tree")
+        # every car's verdict tree is the seam's: since review 1 (B2) the first car's merge is
+        # compared at once, so the red names car one and no check runs
         self.assertEqual(p.stdout.splitlines()[-1:],
-                         ["train repo: red settle-tree exit 1, at two, none landed"], p.stderr)
+                         ["train repo: red settle-tree exit 1, at one, none landed"], p.stderr)
+        self.assertNotIn(CHECK_RAN, p.stderr)
         self.assertEqual(p.returncode, 1)
         self.assertIn("4b825dc642cb6eb9a060e54bf8d69288fbee4904", p.stderr)
         self.assert_none_landed(m0)
         with open(os.path.join(s.repo, "f.txt")) as fh:
             self.assertEqual(fh.read(), "one\n")
+
+    # -- review 1, B2
+
+    def test_first_car_tree_differs_red_at_that_car(self):
+        """Each car's merged tree is the tree settle screened for it, not the last car's alone:
+        car one's verdict tree replaced by a seam, car two's real; red at car one, no check."""
+        s = self.s
+        one = s.work({"f.txt": "two\n"})
+        two = s.commit(self.two, "the second", {"g.txt": "two\n"})
+        m0 = s.main_head()
+        p = self.run_train(one, two, "fake-first")
+        self.assertEqual(p.stdout.splitlines()[-1:],
+                         ["train repo: red settle-tree exit 1, at one, none landed"], p.stderr)
+        self.assertIn("4b825dc642cb6eb9a060e54bf8d69288fbee4904", p.stderr)
+        self.assertNotIn(CHECK_RAN, p.stderr)
+        self.assert_none_landed(m0)
+
+    def test_grafts_entry_cannot_revert_mains_rule(self):
+        """A grafts entry making car one's tip a child of M1 (main after a person's change to
+        the gated rules file): the train never lands main with that change undone. Green on the
+        real merges, or red with main at M1."""
+        s = self.s
+        rules = "CLAUDE" + ".md"
+        one = s.work({"f.txt": "two\n"})
+        two = s.commit(self.two, "the second", {"g.txt": "two\n"})
+        m1 = s.commit(s.repo, "a person's rule on main", {rules: "# rules v2\n"})
+        with open(os.path.join(s.repo, ".git", "info", "grafts"), "w") as fh:
+            fh.write("%s %s\n" % (one, m1))
+        p = self.run_train(one, two)
+        rule = subprocess.run(("git", "show", "main:" + rules), cwd=s.repo, env=s.env,
+                              capture_output=True, text=True).stdout
+        self.assertEqual(rule, "# rules v2\n", p.stdout + p.stderr)
+        if p.returncode != 0:
+            self.assertEqual(s.main_head(), m1)
 
     def test_refs_heads_link_red(self):
         s = self.s
