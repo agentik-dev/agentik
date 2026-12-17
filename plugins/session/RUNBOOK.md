@@ -1197,8 +1197,12 @@ agentik session gate show <id>                    # one entry as JSON, its envir
   password). The job runs without them, so a command that needs `GH_TOKEN` fails
   in its own tool's words. Where git's `GIT_CONFIG_KEY_<n>` or `GIT_CONFIG_VALUE_<n>` is
   withheld, that pair goes and the rest are renumbered, with `GIT_CONFIG_COUNT` the number
-  left, so an unattended child's push barrier reaches its jobs. A command's own words are
-  kept as typed: put no secret there.
+  left, so an unattended child's push barrier reaches its jobs. Where the withholding would
+  change the barrier the check reads (a count git does not read, beside a pair withheld
+  by its value's shape, or a count of a secret's shape), the entry's counted group is that
+  barrier, read from the caller's environment before anything is withheld, so a queued
+  check refuses the pushes its caller's own check refuses and the caller takes its job's
+  record. A command's own words are kept as typed: put no secret there.
 - `gate show <id>` prints a queued or running entry: every key but `env`, then
   `env_names`, `withheld` (the names taken out, `[]` for an older plugin's entry)
   and `head`, read now in the entry's folder, null where unread. A done job prints
@@ -1253,7 +1257,8 @@ agentik session gate show <id>                    # one entry as JSON, its envir
   `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_PARAMETERS`) but the unattended child's push barrier's
   pairs (`remote.<r>.pushurl` set to empty or to `relay-denies-push`), which it keeps,
   renumbered from 0 with `GIT_CONFIG_COUNT` their number, so a push inside the check is
-  refused, or a name a pattern of `gate.check_drop`
+  refused (an empty `pushurl` pair after its remote's last `relay-denies-push` pair is not
+  kept, so a stale empty pair never opens a push), or a name a pattern of `gate.check_drop`
   matches (by default the names that differ by session or by process), its record
   `<state>/gate/<id>/check.json`, which records `uid`, the 16-hex SHA-256 digests of the
   resolved real paths and first version lines of `make`, `git`, `python3` and `go` (`tools`),

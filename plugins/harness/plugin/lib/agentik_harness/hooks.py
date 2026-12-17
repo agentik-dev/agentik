@@ -399,7 +399,7 @@ def build_handover_instruction(cid, meter, ctx_cfg, mode, charter=None, kind="re
         else:
             steps.append(
                 "Reply with the attach line it prints, which opens the successor with its "
-                "orient-and-park prompt, and stop. It reads:\n    %s" % paste
+                "prompt to execute the handover's `Next act`, and stop. It reads:\n    %s" % paste
             )
     else:
         steps.append("Stop; the successor resumes `Next act` on its own.")

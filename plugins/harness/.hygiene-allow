@@ -23,6 +23,7 @@ decisions/proposed/*: sibling  # draft ADRs
 SPEC.md: sibling  # the spec store's view, the statements naming sibling tools
 spec/*.md: sibling  # the spec records of the store
 spec/log.jsonl: sibling  # the spec store's log
+spec/proposed/*: sibling  # the draft spec records, the same store
 .gitattributes: sibling  # the log's merge line names its folder
 HANDOFF.md: sibling  # build order naming sibling tools
 Makefile: sibling  # check and install targets
