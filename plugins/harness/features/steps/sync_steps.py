@@ -1,10 +1,14 @@
 """Steps of features/sync.feature: spec record 12 over `agentik-harness sync`, run through its
 entry module under the fixture home."""
 
+import fcntl
 import glob
 import json
 import os
 import stat
+import subprocess
+import sys
+import time
 
 from gherkin_run import step
 from features.steps import fixture as fx
@@ -94,3 +98,44 @@ def replaced_atomically(ctx):
     assert os.stat(ctx.real).st_ino != ctx.real_ino, "the file was written in place, not replaced"
     after = sorted(os.listdir(os.path.dirname(ctx.real)))
     assert after == ctx.real_dir, (ctx.real_dir, after)
+
+
+@step(r"another process holds each sync lock file under the state folder exclusively")
+def hold_locks(ctx):
+    paths = glob.glob(os.path.join(ctx.state, "**", "sync-*.lock"), recursive=True)
+    assert paths, "no sync lock file under the state folder"
+    ctx.held = []
+    for path in paths:
+        fd = os.open(path, os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        ctx.held.append(fd)
+
+    def release():
+        for fd in ctx.held:
+            os.close(fd)
+        ctx.held = []
+    ctx.release = release
+    ctx.cleanup(release)
+
+
+@step(r"sync starts for the claude driver")
+def start_sync(ctx):
+    argv = [sys.executable, "-m", "agentik_harness.cli_entry", "sync", "--driver", "claude",
+            "--json", ctx.top]
+    ctx.proc = subprocess.Popen(argv, cwd=fx.TOP, env=ctx.env, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+    ctx.cleanup(lambda: ctx.proc.poll() is None and ctx.proc.kill())
+
+
+@step(r"sync has not finished after one second")
+def still_waiting(ctx):
+    time.sleep(1.0)
+    assert ctx.proc.poll() is None, ("sync finished while the lock was held", ctx.proc.returncode)
+
+
+@step(r"sync exits 0 once the lock is released")
+def exits_after_release(ctx):
+    ctx.release()
+    out, err = ctx.proc.communicate(timeout=60)
+    assert ctx.proc.returncode == 0, (ctx.proc.returncode, out[-400:], err[-400:])
+    assert json.loads(out)["actions"], out
