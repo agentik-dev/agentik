@@ -12,7 +12,8 @@ A prompt at the terminal is driven from a pseudo-terminal by `DRIVER`, a script 
 writes under a name of the scenario's choice. It leaves its parent, so its own parent is
 the system's first process and no process of the run that started it is an ancestor of the
 child; then it starts the child on a new pseudo-terminal (the child's controlling terminal,
-`/dev/tty`), with standard input from `/dev/null` and standard output and error in files,
+`/dev/tty`, held open on descriptor 3, since a terminal no descriptor holds is no longer the
+controlling one), with standard input from `/dev/null` and standard output and error in files,
 answers the one prompt it reads as the scenario asks, and writes what it saw to a file.
 """
 
@@ -50,43 +51,40 @@ if pid == 0:
         null = os.open("/dev/null", os.O_RDONLY)
         out = os.open(spec["stdout"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         err = os.open(spec["stderr"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.dup2(0, 3, inheritable=True)  # the terminal stays open, so it stays the child's
         os.dup2(null, 0)
         os.dup2(out, 1)
         os.dup2(err, 2)
         os.execve(spec["argv"][0], spec["argv"], spec["env"])
     finally:
         os._exit(127)
-seen, typed, end = b"", [], time.time() + spec["wall"]
+seen, typed, end, status = b"", [], time.time() + spec["wall"], None
 while time.time() < end:
-    ready, _, _ = select.select([fd], [], [], 0.1)
+    done, found_status = os.waitpid(pid, os.WNOHANG)
+    ready, _, _ = select.select([fd], [], [], 0.05)
+    data = b""
     if ready:
         try:
             data = os.read(fd, 4096)
         except OSError:
             data = b""
-        if not data:
-            break
+    if data:
         seen += data
+    elif not done:
+        time.sleep(0.02)
     found = re.search(rb"type the code ([A-Z0-9]+) ", seen)
-    if found and not typed:
+    if found and not typed and not done:
         code = found.group(1)
         wrong = b"Z" * len(code) if code != b"Z" * len(code) else b"Y" * len(code)
         lines = {"the code": [code], "a wrong code": [wrong, code]}[spec["answer"]]
         typed = [line.decode("ascii") for line in lines]
         os.write(fd, b"".join(line + b"\n" for line in lines))
-    if not ready:
-        done, status = os.waitpid(pid, os.WNOHANG)
-        if done:
-            pid = None
-            break
-if pid is not None:
-    try:
-        done, status = os.waitpid(pid, os.WNOHANG)
-        if not done:
-            os.kill(pid, signal.SIGKILL)
-            done, status = os.waitpid(pid, 0)
-    except ChildProcessError:
-        status = 0
+    if done and not data:
+        status = found_status
+        break
+if status is None:
+    os.kill(pid, signal.SIGKILL)
+    _done, status = os.waitpid(pid, 0)
 exit_code = os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else (
     os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status))
 with open(spec["result"] + ".part", "w") as handle:
