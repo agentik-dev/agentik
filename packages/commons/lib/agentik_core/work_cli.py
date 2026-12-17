@@ -1061,12 +1061,19 @@ def _build_findings_parser() -> argparse.ArgumentParser:
 
 def _newest_import_roots(conn: sqlite3.Connection) -> Dict[str, str]:
     """Each records name's newest import root: the `source_root` of the newest import run that
-    recorded it wrote under that name. A run that recorded no name tells no root, so its
-    name's findings get null ranks rather than another repository's placement; a newest root
-    that is not text gives its name no root (R12)."""
-    found = [(raw, _run_name(counts)) for raw, counts in conn.execute(
-        "SELECT CAST(source_root AS BLOB), CAST(counts AS BLOB) FROM import_runs "
-        "WHERE source_root IS NOT NULL ORDER BY id DESC").fetchall()]
+    wrote under that name, read from the run's `records_repo` column at version 2 (`rows` runs
+    alone) and from its `counts` on a version 1 store opened read-only (R14). A run that
+    recorded no name tells no root, so its name's findings get null ranks rather than another
+    repository's placement; a newest root that is not text gives its name no root (R12)."""
+    if state_db.schema_version(conn) >= 2:
+        found = [(raw, _stored_root(name)) for raw, name in conn.execute(
+            "SELECT CAST(source_root AS BLOB), CAST(records_repo AS BLOB) FROM import_runs "
+            "WHERE kind = 'rows' AND records_repo IS NOT NULL AND source_root IS NOT NULL "
+            "ORDER BY id DESC").fetchall()]
+    else:
+        found = [(raw, _run_name(counts)) for raw, counts in conn.execute(
+            "SELECT CAST(source_root AS BLOB), CAST(counts AS BLOB) FROM import_runs "
+            "WHERE source_root IS NOT NULL ORDER BY id DESC").fetchall()]
     roots: Dict[str, Optional[str]] = {}
     for raw, name in found:
         if not name or name in roots:
