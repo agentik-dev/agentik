@@ -83,7 +83,7 @@ Development runs under the pyenv virtualenv `agentik-decisions` on Python 3.12, 
 | `render [--scope tree] [--into PATH] [--agents-md] [--check] [--ceiling]` | the lint, then the block in `CLAUDE.md` (and `AGENTS.md`), or PATH |
 | `render --lint [--draft D]` | the lint alone, over the ledger and the `OPEN-QUESTIONS.md` beside it; clean, it prints the block's size, the loaded bytes (and D's) and its warnings |
 | `render --fold-tails` | the lint, then each tail in force in form T2, as `answer --amends` writes it, then the block; HEAD must hold the ledger |
-| `render --repair` | on a format-2 ledger, complete a stopped write from `.new.journal`, sweep stray temp files 60 s old or older and drop duplicate `adr` lines and blank lines from `decisions/log.jsonl`, then render; it acts only on the ledger's own files and asks for a code at your own terminal before it changes an edit-gated one |
+| `render --repair` | on a format-2 ledger, complete a stopped write from `.new.journal`, sweep stray temp files 60 s old or older and drop duplicate `adr` lines and blank lines from `decisions/log.jsonl`, then render; it acts only on the ledger's own files and asks at the terminal before it changes a file |
 | `init [--agents-md]` | an empty ledger and its block in `CLAUDE.md` (plus `AGENTS.md`), or the block alone |
 | `doctor [--json]` | the interpreter (pyenv's, or the one `install-cli` sets up), the tool and its version, the plugin, the provider, the ledger and respeak (optional: absent is a note) |
 | `backlog [REPO...] [--order FILE] [--check [--write]] [--json]` | `NICE_TO_HAVE.md`'s items against `HANDOFF.md`'s build order, or FILE's steps for the repo or `suite`: S1, S2, each open step, its items, S3, S4; `S4?` unlevelled; a closed item only counts; `--check`: state vs git, 1 if stale; only `--write` writes |
@@ -238,7 +238,7 @@ A target that is the ledger itself (path, link, hard link or case) exits 2 and w
 Writes keep CRLF or LF and follow symlinks; a broken target directory exits 2.
 On a format-2 ledger, every write stages its temp files and writes `.new.journal` beside `.new.lock` before replacing targets and removing drafts.
 While `.new.journal` is present, other format-2 writes exit 2 and `render --check` and `render --lint` exit 1 naming it.
-`render --repair` checks every journal entry before acting: a journal naming any file other than one a write of this ledger makes, or an edit-gates list, is refused whole and kept, with nothing written; a change to an edit-gated file waits for a code shown and typed at your own terminal, never inside an agent's session; then it completes the write, sweeps stray temp files at least 60 s old, drops identical duplicate `adr` lines and blank lines from `decisions/log.jsonl`, and renders; on format 1 it exits 2 and writes nothing.
+`render --repair` checks every journal entry before acting: a journal naming any file other than one a write of this ledger makes, or an edit-gates list, is refused whole and kept, with nothing written; it asks at the terminal before it changes a file, a draft and `OPEN-QUESTIONS.md` included, and goes on only on a code shown and typed at your own terminal, never inside an agent's session; then it completes the write, sweeps stray temp files at least 60 s old, drops identical duplicate `adr` lines and blank lines from `decisions/log.jsonl`, and renders; on format 1 it exits 2 and writes nothing.
 
 Exit codes:
 

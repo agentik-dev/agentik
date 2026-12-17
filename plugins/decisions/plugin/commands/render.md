@@ -26,4 +26,4 @@ line; a warning never changes the exit. On a format-2 ledger, `--repair` complet
 stopped write from `.new.journal`, sweeps stray temp files at least 60 s old, drops
 duplicate `adr` lines and blank lines from `decisions/log.jsonl`, and renders; it acts
 only on the ledger's own files, keeps a journal naming any other file or an edit-gates
-list, and asks for a code at your own terminal before it changes an edit-gated file.
+list, and asks at the terminal before it changes a file, for a code typed there.
