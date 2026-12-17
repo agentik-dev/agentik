@@ -123,12 +123,26 @@ class TestR1ScopeByCommonDir(Base):
         b = self.tmp / "b" / "proj"
         _init_repo(a, {"history/rows/zeb/row.md": _row_md("zeb", "zebraword alpha")})
         _init_repo(b, {"history/rows/gir/row.md": _row_md("gir", "giraffeword alpha")})
-        conn = self.new_store()
+        # Schema 2 refuses a second repository under a taken name, so a name held by two
+        # repositories comes from a migrated store alone: the schema 1 fixture writes it.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "state_db_schema1_search_target", str(ROOT / "tests" / "fixtures" / "state_db_schema1.py"))
+        schema1 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(schema1)
+        conn = schema1.open(str(self.db))
         try:
-            state_db.import_hq(conn, str(a), NOW)
-            state_db.import_hq(conn, str(b), NOW)
+            schema1.import_hq(conn, str(a), NOW)
+            schema1.import_hq(conn, str(b), NOW + 10)   # one second, one repository
             names = sorted(r[0] for r in conn.execute("SELECT records_repo FROM work_items"))
             self.assertEqual(names, ["proj", "proj"])
+        finally:
+            conn.close()
+        conn = self.new_store()
+        try:
+            held = conn.execute("SELECT repo_id, held FROM records_names WHERE name = ?",
+                                ("proj",)).fetchall()
+            self.assertEqual(held, [(None, "shared")])
             search_cli.index_store(conn)
         finally:
             conn.close()
