@@ -44,7 +44,9 @@ def runner(digest, finding):
     p = subprocess.run(["claude", "-p", "--output-format", "json", "spec-raise " + digest],
                        capture_output=True, text=True, check=True)
     return p.stdout
-made, seen, got = 0, set(), []
+made, seen, got = a.get("made", 0), set(), []
+if a.get("digest_seen"):                     # a resolution before this run already took the digest
+    seen.add(tr.triage_digest(a["repo"], a["item"], "spec_raise", 2, a["sha"]))
 for _ in range(a["times"]):
     d = tr.resolve_round2_spec_unmet(a["finding"], repo=a["repo"], item_key=a["item"],
                                      branch_sha=a["sha"], proposal_calls_made=made,
@@ -135,6 +137,24 @@ def twice(ctx):
 @step(r"round 2's end is resolved again after a restart")
 def again(ctx):
     ctx.got = common.child(ctx, ROUND2, dict(ctx.args, times=1))
+
+
+# F3 of review 1: each guard of round 2's one proposal alone, the call cap and the digest seen
+ONE_GUARD = {"one proposal call already made": {"made": 1}, "its digest already seen": {"digest_seen": True}}
+
+
+@step(r"round 2's end is resolved once for work item \w+ with (one proposal call already made|"
+      r"its digest already seen)")
+def once_guarded(ctx, guard):
+    ctx.got = common.child(ctx, ROUND2, dict(ctx.args, times=1, **ONE_GUARD[guard]))
+
+
+@step(r"the resolution spawns nothing and reads specification-unmet, keyed by the item's spec_raise triage digest")
+def guarded(ctx):
+    d, = ctx.got["decisions"]
+    assert d["state"] == "specification-unmet" and not d["spawned"], d
+    assert d["digest"] == ctx.got["key"], d
+    assert not os.path.exists(ctx.log), ctx.log
 
 
 @step(r"the stub claude was called once, naming the item's spec_raise triage digest")
