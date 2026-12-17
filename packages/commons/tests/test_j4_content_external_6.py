@@ -123,5 +123,50 @@ class TestF2AFolderListedButNotSearchable(_RepoBase):
         self.assertIn(".git/info", [v.rel_path for v in res.screen.violations])
 
 
+class _SettleBase(unittest.TestCase):
+    def setUp(self):
+        self._work = ts.WORK
+        ts.WORK = Path(tempfile.mkdtemp(prefix="settle-b5-")).resolve()
+        self.addCleanup(shutil.rmtree, str(ts.WORK), True)
+        self.addCleanup(setattr, ts, "WORK", self._work)
+
+
+class TestF3SettleRefusesAHookNameMinusCCannotCarry(_SettleBase):
+    def test_a_hook_name_holding_an_equals_sign_is_refused(self):
+        r = ts.Repo("f3")
+        r.git("config", "hook.a=b.command", "true")
+        r.side()
+        r.change({"README.md": "changed\n"})
+        s = settle.Settle(str(r.path), "side", env=r.env, trace=[])
+        with self.assertRaises(settle.GitError):
+            s.programs_off()
+        v = ts.verdict(r)
+        self.assertEqual(v.code, settle.EXIT_ERROR, v)
+
+    def test_control_a_plain_hook_name_is_carried(self):
+        r = ts.Repo("f3c")
+        r.git("config", "hook.ab.command", "true")
+        s = settle.Settle(str(r.path), "main", env=r.env, trace=[])
+        self.assertIn("hook.ab.enabled=false", s.programs_off())
+
+
+class TestF4SettleMergeTreeCarriesThePairs(_SettleBase):
+    def test_merge_tree_carries_the_programs_off_pairs(self):
+        r = ts.Repo("f4")
+        r.git("config", "hook.evil.command", "true")
+        r.git("config", "filter.f.clean", "cat")
+        r.side()
+        r.change({"README.md": "changed on side\n"})
+        r.git("checkout", "-q", "main")
+        r.change({"other.md": "changed on main\n"})
+        r.git("checkout", "-q", "side")
+        _ref, trace = ts.traced(r)
+        top = str(r.path.resolve())
+        merges = [argv for argv, _s in trace if top in argv and argv[argv.index(top) + 1] == "merge-tree"]
+        self.assertEqual(len(merges), 1, [a for a, _s in trace])
+        for pair in ("hook.evil.enabled=false", "filter.f.clean=", "filter.f.required=false"):
+            self.assertIn(pair, merges[0])
+
+
 if __name__ == "__main__":
     unittest.main()
