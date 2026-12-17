@@ -34,6 +34,10 @@ import unicodedata
 from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import repo_config
+from . import settle
+
+# The index's mode of a gitlink, as settle names it (R10: one predicate, one constant).
+_GITLINK_MODE = settle.GITLINK
 
 EDIT_GATES_CAP = 64 * 1024
 DEFAULT_TIMEOUT_SEC = repo_config.CONTENT_TIMEOUT_DEFAULT
@@ -455,6 +459,19 @@ class ContentFence:
                 resolved_path=resolved,
                 matched_pattern=hit1,
                 reason=f"denied by plane 1 (edit-gates pattern {hit1!r})",
+            )
+
+        # Plane 1 too: git's own paths at any depth, by settle's predicate (R10), in the spellings
+        # git takes as `.git` or `.gitmodules` on a case-folding volume.
+        git_hit = _git_control_hit(candidates)
+        if git_hit is not None:
+            return FenceDecision(
+                allowed=False,
+                plane="plane1_edit_gates",
+                rel_path=rel,
+                resolved_path=resolved,
+                matched_pattern=None,
+                reason=f"denied by plane 1 ({git_hit[1]!r} is git's own path: {git_hit[0]})",
             )
 
         # Plane 2: protect_design (beats Plane 3)
@@ -1219,10 +1236,21 @@ def _stat_record(path: str) -> Optional[_StatRecord]:
     return (kind, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
 
 
-def _protected_plane(fence: ContentFence, rel: str) -> Optional[Tuple[str, str]]:
+def _git_control_hit(candidates: Sequence[str]) -> Optional[Tuple[str, str]]:
+    """(settle's reason, the candidate) for the first candidate settle.git_control_path names."""
+    for cand in candidates:
+        reason = settle.git_control_path(cand)
+        if reason:
+            return reason, cand
+    return None
+
+
+def _protected_plane(fence: ContentFence, rel: str) -> Optional[Tuple[str, Optional[str]]]:
     hit1 = fence._match_any([rel], fence.edit_gates, nfc=True)
     if hit1 is not None:
         return "plane1_edit_gates", hit1
+    if _git_control_hit([rel]) is not None:
+        return "plane1_edit_gates", None
     hit2 = fence._match_any([rel], fence.protect_design, nfc=True)
     if hit2 is not None:
         return "plane2_protect_design", hit2
@@ -1285,7 +1313,7 @@ def _index_gitlinks(top: str) -> Optional[FrozenSet[str]]:
         meta, tab, path = entry.partition("\t")
         if not tab:
             return None
-        if meta.split(" ", 1)[0] == "160000":
+        if meta.split(" ", 1)[0] == _GITLINK_MODE:
             links.add(path)
     return frozenset(links)
 
