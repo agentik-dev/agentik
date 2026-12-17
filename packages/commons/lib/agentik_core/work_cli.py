@@ -280,6 +280,21 @@ def _printed(text: Any) -> Optional[str]:
     return raw.decode("utf-8", "backslashreplace").replace("\0", "\\x00")
 
 
+def _stored_root(raw: Any) -> Optional[str]:
+    """A stored `import_runs.source_root`, fetched as bytes (`CAST(source_root AS BLOB)`), as
+    text; None where it is not strict UTF-8 or holds a NUL, so such a root never reaches
+    `os.path`, `subprocess` or `git` (R12)."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", "surrogateescape")
+    try:
+        text = bytes(raw).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return None if "\0" in text else text
+
+
 def _not_text(path: str) -> Optional[str]:
     """Why `path` cannot be a stored root (holds a NUL, or is not UTF-8), or None."""
     if "\0" in path:
@@ -451,11 +466,17 @@ def _candidate_repo_dirs(conn: sqlite3.Connection, explicit_dirs: Optional[Seque
     for sql in (
         "SELECT DISTINCT repo_path FROM gate_jobs WHERE repo_path IS NOT NULL",
         "SELECT DISTINCT checkout_path FROM checkout_leases WHERE checkout_path IS NOT NULL",
-        "SELECT DISTINCT source_root FROM import_runs WHERE source_root IS NOT NULL",
     ):
         for (p,) in conn.execute(sql).fetchall():
             if isinstance(p, str) and p:
                 raw_list.append(p)
+    # An import root is read as bytes: one that is not text is no candidate (R12).
+    for (raw,) in conn.execute(
+        "SELECT DISTINCT CAST(source_root AS BLOB) FROM import_runs WHERE source_root IS NOT NULL"
+    ).fetchall():
+        root = _stored_root(raw)
+        if root:
+            raw_list.append(root)
     for p in raw_list:
         if not p:
             continue
@@ -1041,16 +1062,20 @@ def _build_findings_parser() -> argparse.ArgumentParser:
 def _newest_import_roots(conn: sqlite3.Connection) -> Dict[str, str]:
     """Each records name's newest import root: the `source_root` of the newest import run that
     recorded it wrote under that name. A run that recorded no name tells no root, so its
-    name's findings get null ranks rather than another repository's placement."""
-    roots: Dict[str, str] = {}
-    for src, counts in conn.execute(
-        "SELECT source_root, CAST(counts AS BLOB) FROM import_runs WHERE source_root IS NOT NULL "
-        "ORDER BY id DESC"
-    ).fetchall():
-        name = _run_name(counts)
-        if name is not None and isinstance(src, str) and src:
-            roots.setdefault(name, src)
-    return roots
+    name's findings get null ranks rather than another repository's placement; a newest root
+    that is not text gives its name no root (R12)."""
+    found = [(raw, _run_name(counts)) for raw, counts in conn.execute(
+        "SELECT CAST(source_root AS BLOB), CAST(counts AS BLOB) FROM import_runs "
+        "WHERE source_root IS NOT NULL ORDER BY id DESC").fetchall()]
+    roots: Dict[str, Optional[str]] = {}
+    for raw, name in found:
+        if not name or name in roots:
+            continue
+        root = _stored_root(raw)
+        if root == "":
+            continue
+        roots[name] = root
+    return {name: root for name, root in roots.items() if root}
 
 
 def _backlog_view(root: str, env: Dict[str, str]) -> Tuple[Optional[Dict[str, Any]], str]:
