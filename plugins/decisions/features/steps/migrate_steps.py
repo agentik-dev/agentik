@@ -24,14 +24,25 @@ GIT_READS = ("rev-parse", "config", "symbolic-ref", "ls-files", "check-ignore", 
 
 # The tool run with an audit hook that records each program its own process starts, by name or
 # by absolute path (subprocess, os.exec*, os.posix_spawn*, os.spawn*, os.system), as
-# [event, program, argv]; a stub sees only a program looked up on PATH.
+# [event, program, argv, path]; a stub sees only a program looked up on PATH. `path` is the PATH
+# a subprocess start looks its program up on: its own env's, else the process's at that moment.
 STARTS = """import json, os, runpy, sys
 log = sys.argv[1]
 def text(value):
     return os.fsdecode(value) if isinstance(value, (str, bytes, os.PathLike)) else str(value)
+def search(env):
+    if env is None:
+        return os.environ.get("PATH")
+    try:
+        value = env.get("PATH", env.get(b"PATH"))
+    except Exception as error:
+        return "unreadable env: %r" % error
+    return text(value) if value is not None else None
 def hook(event, args):
+    path = None
     if event == "subprocess.Popen":
         program, argv = args[0], args[1]
+        path = search(args[3])
     elif event in ("os.exec", "os.posix_spawn"):
         program, argv = args[0], args[1]
     elif event == "os.spawn":
@@ -43,7 +54,7 @@ def hook(event, args):
     argv = [text(a) for a in argv] if isinstance(argv, (list, tuple)) else [text(argv)]
     with open(log, "a") as handle:
         handle.write(json.dumps([event, text(program) if program is not None else None,
-                                 argv]) + "\\n")
+                                 argv, path]) + "\\n")
 sys.addaudithook(hook)
 sys.argv = ["decisions"] + sys.argv[2:]
 runpy.run_module("decisions", run_name="__main__", alter_sys=True)
@@ -141,10 +152,10 @@ def none_by_path(ctx):
     with open(ctx.starts) if os.path.exists(ctx.starts) else open(os.devnull) as handle:
         starts = [json.loads(line) for line in handle if line.strip()]
     others = []
-    for event, program, argv in starts:
+    for event, program, argv, path in starts:
         first = program if program is not None else (argv[0] if argv else "")
-        if event == "subprocess.Popen" and first == "git":
-            continue  # looked up on PATH: the git stub records it and its words
+        if event == "subprocess.Popen" and first == "git" and path == ctx.env["PATH"]:
+            continue  # looked up on the stubs' PATH: the git stub records it and its words
         if (event == "subprocess.Popen" and first == sys.executable
                 and argv[1:4] == OWN_CHILD):
             continue
