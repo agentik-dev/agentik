@@ -22,12 +22,12 @@ STUB = "#!/bin/sh\nprintf '%s %s\\n' \"${{0##*/}}\" \"$*\" >> {record}\n{tail}\n
 GIT_READS = ("rev-parse", "config", "symbolic-ref", "ls-files", "check-ignore", "cat-file",
              "show", "log", "ls-tree", "merge-base", "rev-list", "for-each-ref", "worktree list")
 
-# The tool run with an audit hook that records each program its own process starts, by name or
-# by absolute path (subprocess, os.exec*, os.posix_spawn*, os.spawn*, os.system), as
-# [event, program, argv, path]; a stub sees only a program looked up on PATH. `path` is the PATH
-# a subprocess start looks its program up on: its own env's, else the process's at that moment.
-STARTS = """import json, os, runpy, sys
-log = sys.argv[1]
+# An audit hook that records each program its process starts, by name or by absolute path
+# (subprocess, os.exec*, os.posix_spawn*, os.spawn*, os.system), as [event, program, argv, path,
+# who]; a stub sees only a program looked up on PATH. `path` is the PATH a subprocess start looks
+# its program up on: its own env's, else the process's at that moment. `who` is "tool" for the
+# tool's process, "child" for the records resolver's child.
+HOOK = """import json, os, sys
 def text(value):
     return os.fsdecode(value) if isinstance(value, (str, bytes, os.PathLike)) else str(value)
 def search(env):
@@ -52,16 +52,36 @@ def hook(event, args):
     else:
         return
     argv = [text(a) for a in argv] if isinstance(argv, (list, tuple)) else [text(argv)]
-    with open(log, "a") as handle:
+    with open(LOG, "a") as handle:
         handle.write(json.dumps([event, text(program) if program is not None else None,
-                                 argv, path]) + "\\n")
+                                 argv, path, WHO]) + "\\n")
+"""
+# The tool: sys.executable is the wrapper below, so the resolver child it starts
+# (common._child_argv: sys.executable -I -S -c CODE LIB KEY) runs under the same hook.
+STARTS = HOOK + """import runpy
+LOG, WHO = sys.argv[1], "tool"
 sys.addaudithook(hook)
-sys.argv = ["decisions"] + sys.argv[2:]
+sys.executable = sys.argv[2]
+sys.argv = ["decisions"] + sys.argv[3:]
 runpy.run_module("decisions", run_name="__main__", alter_sys=True)
+"""
+# The wrapper the tool takes for its interpreter: it accepts the resolver child's form alone and
+# runs the real interpreter, still isolated (-I -S), on CHILD, which installs the hook and then
+# runs the child's own code with the child's own arguments.
+WRAPPER = """#!/bin/sh
+[ "$1 $2 $3" = "-I -S -c" ] || {{ echo "not the resolver child's form: $*" >&2; exit 97; }}
+shift 3
+exec {python} -I -S {child} {log} "$@"
+"""
+CHILD = HOOK + """LOG, WHO = sys.argv[1], "child"
+code = sys.argv[2]
+sys.argv = ["-c"] + sys.argv[3:]
+sys.addaudithook(hook)
+exec(compile(code, "<string>", "exec"), {"__name__": "__main__", "__builtins__": __builtins__})
 """
 # The one start of the tool's own interpreter it may make: the records resolver's child
 # (common._child_argv), which runs the tool's own code isolated (-I -S) and reaches git
-# through PATH, so its starts are the stubs' to record.
+# through PATH, so its starts are the stubs' to record and its hook's.
 OWN_CHILD = ["-I", "-S", "-c"]
 
 
@@ -91,12 +111,17 @@ def stubs(ctx):
     ctx.hook = os.path.join(home.top, "starts.py")
     fx.write(ctx.hook, STARTS)
     ctx.starts = os.path.join(home.top, "starts.jsonl")
+    child = os.path.join(home.top, "child_starts.py")
+    fx.write(child, CHILD)
+    ctx.wrapper = os.path.join(home.top, "own-python")
+    fx.write(ctx.wrapper, WRAPPER.format(python=sys.executable, child=child, log=ctx.starts))
+    os.chmod(ctx.wrapper, 0o755)
 
 
 @step(r"migrate (--plan|--import) runs over the ledger")
 def migrate(ctx, flag):
-    ctx.p = subprocess.run([sys.executable, ctx.hook, ctx.starts, "--ledger", "DECISIONS.md",
-                            "migrate", flag], cwd=ctx.repo, env=ctx.env,
+    ctx.p = subprocess.run([sys.executable, ctx.hook, ctx.starts, ctx.wrapper, "--ledger",
+                            "DECISIONS.md", "migrate", flag], cwd=ctx.repo, env=ctx.env,
                            stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            timeout=fx.WALL)
 
@@ -151,13 +176,17 @@ def none_started(ctx):
 def none_by_path(ctx):
     with open(ctx.starts) if os.path.exists(ctx.starts) else open(os.devnull) as handle:
         starts = [json.loads(line) for line in handle if line.strip()]
-    others = []
-    for event, program, argv, path in starts:
+    others, children, seen = [], 0, set()
+    for event, program, argv, path, who in starts:
+        seen.add(who)
         first = program if program is not None else (argv[0] if argv else "")
         if event == "subprocess.Popen" and first == "git" and path == ctx.env["PATH"]:
             continue  # looked up on the stubs' PATH: the git stub records it and its words
-        if (event == "subprocess.Popen" and first == sys.executable
+        if (who == "tool" and event == "subprocess.Popen" and first == ctx.wrapper
                 and argv[1:4] == OWN_CHILD):
+            children += 1
             continue
-        others.append([event, first] + argv[1:3])
+        others.append([who, event, first] + argv[1:3])
     assert not others, ("a program was started", others[:10])
+    # each hook recorded: the tool started its resolver child, and the child its git
+    assert children and seen == {"tool", "child"}, ("a hook recorded nothing", children, seen)
