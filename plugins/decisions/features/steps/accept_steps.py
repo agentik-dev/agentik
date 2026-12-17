@@ -130,18 +130,21 @@ def refused_answer(ctx):
     assert "confirmed" not in r["stdout"], r["stdout"]
 
 
-@step(r"the batch accept runs at a terminal under a (parent|grandparent) named (\w+) with "
-      r"(?:(\w+) set|no agent's variable set)")
-def batch_at_terminal(ctx, kin, parent, variable):
+@step(r"the batch accept runs at a terminal under an? (parent|grandparent|(\d+)-level ancestor) "
+      r"named (\w+) with (?:(\w+) set|no agent's variable set)")
+def batch_at_terminal(ctx, kin, levels, parent, variable):
     """The terminal's driver, saved under the name `parent`, starts the tool; where `kin` is
-    grandparent, it starts `MIDDLE`, saved as bin/shell-step, which starts the tool."""
+    grandparent, it starts `MIDDLE`, saved as bin/shell-step, which starts the tool; where it
+    is an N-level ancestor, a chain of N - 1 such middles stands between the driver and the
+    tool, so a walk of the ancestors bounded below N levels never reaches the driver."""
     home = ctx.home
     env = home.child_env(**({variable: "1"} if variable else {}))
     argv = home.tool("accept", *TARGETS)
-    if kin == "grandparent":
+    depth = {"parent": 1, "grandparent": 2}.get(kin) or int(levels)
+    if depth > 1:
         middle = os.path.join(home.bin, "shell-step")
         fx.write(middle, MIDDLE)
-        argv = [sys.executable, middle] + argv
+        argv = [sys.executable, middle] * (depth - 1) + argv
     ctx.r = home.at_terminal(argv, home.repos, parent=parent, answer="a wrong code", env=env)
 
 
