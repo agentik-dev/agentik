@@ -1,0 +1,839 @@
+"""agentik_core.state_db schema 2: a records name bound to one repository (the design record's
+sections 2 to 6), on temp folders only.
+
+Stores from before names are written by `tests/fixtures/state_db_schema1.py`, the schema 1
+library byte for byte, run in a child process. Every store, `HOME`, repository and `git`
+wrapper lives in a temporary folder; fixtures use made-up names. Python 3.9 floor.
+"""
+import io
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+LIB = ROOT / "lib"
+if str(LIB) not in sys.path:
+    sys.path.insert(0, str(LIB))
+
+from agentik_core import state_db, work_cli  # noqa: E402
+
+FIXTURE = ROOT / "tests" / "fixtures" / "state_db_schema1.py"
+NOW = 1765620000.0                      # 2025-12-13T10:00:00Z
+GIT = shutil.which("git") or "/usr/bin/git"
+BASE_PATH = os.pathsep.join(dict.fromkeys([os.path.dirname(GIT), "/usr/bin", "/bin"]))
+LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                 "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_NAMESPACE")
+
+NICE = """# Made-up wish list
+
+## One area
+
+| id | level | area | finding | evidence | from |
+|---|---|---|---|---|---|
+| n1 | S3 | tool | a made-up S3 finding | none | review 1 |
+"""
+
+# The schema 1 library in a child: argv is the fixture, the store, and a JSON list of steps.
+# A step's error is its result ({"error": <type>}); the rest go on. "hex:<hex>" is bytes.
+CHILD = r"""
+import importlib.util, json, os, sys, time
+spec = importlib.util.spec_from_file_location("state_db_schema1", sys.argv[1])
+S = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(S)
+db = sys.argv[2]
+def arg(x):
+    return bytes.fromhex(x[4:]) if isinstance(x, str) and x.startswith("hex:") else x
+c = None
+out = []
+for st in json.loads(sys.argv[3]):
+    op = st[0]
+    try:
+        if op == "open":
+            c = S.open(db); out.append("open")
+        elif op == "open_ro":
+            S.open(db, readonly=True).close(); out.append("open_ro")
+        elif op == "import":
+            out.append(S.import_hq(c, st[1], st[2], records_repo=st[3]))
+        elif op == "results":
+            out.append(S.import_results(c, st[1], now=st[2]))
+        elif op == "sql":
+            out.append(c.execute(st[1], [arg(x) for x in st[2]]).rowcount)
+        elif op == "touch":
+            open(st[1], "w").close(); out.append("touch")
+        elif op == "await":
+            end = time.time() + 60
+            while not os.path.exists(st[1]) and time.time() < end:
+                time.sleep(0.005)
+            out.append("await")
+    except Exception as e:
+        out.append({"error": type(e).__name__, "msg": str(e)})
+print(json.dumps(out))
+"""
+
+# The schema 2 library in a child: open the store (the migration), print the version.
+CHILD_V2 = r"""
+import os, sys, time
+sys.path.insert(0, sys.argv[1])
+from agentik_core import state_db
+end = time.time() + 60
+while not os.path.exists(sys.argv[3]) and time.time() < end:
+    time.sleep(0.001)
+try:
+    c = state_db.open(sys.argv[2])
+    print(state_db.schema_version(c))
+except Exception as e:
+    print(type(e).__name__)
+"""
+
+
+def _folds_case(folder: Path) -> bool:
+    probe = folder / "CaseProbe"
+    probe.mkdir()
+    try:
+        return (folder / "caseprobe").exists()
+    finally:
+        probe.rmdir()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name).resolve()
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.db = self.tmp / "state.db"
+        self.conns = []
+        env = {"HOME": str(self.home), "GIT_CONFIG_NOSYSTEM": "1",
+               "XDG_CONFIG_HOME": str(self.home / ".config")}
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for k in LOCATION_VARS:
+            os.environ.pop(k, None)
+
+    def tearDown(self):
+        for c in self.conns:
+            try:
+                c.close()
+            except sqlite3.Error:
+                pass
+        self._tmp.cleanup()
+
+    def open(self, **kw):
+        c = state_db.open(str(self.db), **kw)
+        self.conns.append(c)
+        return c
+
+    def git(self, cwd, *args):
+        env = {"PATH": BASE_PATH, "HOME": str(self.home), "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t"}
+        subprocess.run([GIT, "-C", str(cwd)] + list(args), env=env, check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def records(self, path, *, repo=False) -> Path:
+        """A records folder with one parked finding (`NICE_TO_HAVE.md`), a git repository
+        where `repo`."""
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "NICE_TO_HAVE.md").write_text(NICE)
+        if repo:
+            self.git(path, "init", "-q")
+        return path
+
+    def schema1(self, steps, *, check=True):
+        """Run `steps` with the schema 1 library in a child; its results."""
+        proc = subprocess.run([sys.executable, "-c", CHILD, str(FIXTURE), str(self.db),
+                               json.dumps(steps)], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, universal_newlines=True, timeout=90)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        if check:
+            errors = [r for r in out if isinstance(r, dict) and "error" in r]
+            self.assertEqual(errors, [])
+        return out
+
+    def raw(self):
+        c = sqlite3.connect(str(self.db))
+        self.addCleanup(c.close)
+        return c
+
+    def names(self, c=None):
+        c = c or self.raw()
+        return {r[0]: r[1:] for r in c.execute(
+            "SELECT n.name, r.identity, n.held, n.held_detail FROM records_names n "
+            "LEFT JOIN repositories r ON r.id = n.repo_id")}
+
+    def dump(self, c):
+        return list(c.iterdump())
+
+
+def ident(path) -> str:
+    return state_db.repo_identity(str(path)).identity
+
+
+# ---- R2: the DDL and the run trigger ---------------------------------------------------------
+
+class TestR2Ddl(Base):
+    def test_r2_each_statement_runs_on_a_version_1_store_holding_rows(self):
+        a = self.records(self.tmp / "a" / "proj")
+        self.schema1([["open"], ["import", str(a), NOW, None]])
+        c = sqlite3.connect(str(self.db), isolation_level=None)
+        self.addCleanup(c.close)
+        c.execute("BEGIN IMMEDIATE")
+        for stmt in state_db._V2 + state_db._V2_TRIGGERS:
+            c.execute(stmt)
+        c.execute("ROLLBACK")
+        self.assertEqual(state_db.SCHEMA_VERSION, 2)
+        self.assertEqual(len(state_db._V2_TRIGGERS), 5)
+
+    def bound_store(self):
+        c = self.open()
+        c.execute("INSERT INTO repositories (identity, kind, first_seen_at) VALUES "
+                  "('/x/a', 'folder', 't'), ('/x/b', 'folder', 't')")
+        c.execute("INSERT INTO records_names (name, repo_id, bound_at) VALUES ('proj', 1, 't')")
+        c.execute("INSERT INTO records_names (name, held, held_detail, bound_at) "
+                  "VALUES ('old', 'unknown', 'no run', 't')")
+        c.execute("INSERT INTO import_runs (started_at, source_root, dry_run, kind, "
+                  "records_repo, repo_id) VALUES ('t', '/x/a', 0, 'rows', 'proj', 1)")
+        return c
+
+    def test_r2_a_rows_run_needs_its_name_bound_to_its_repository(self):
+        c = self.bound_store()
+        ins = ("INSERT INTO import_runs (started_at, source_root, dry_run, kind, records_repo, "
+               "repo_id) VALUES ('t', 'r', 0, ?, ?, ?)")
+        for bad in (("rows", "proj", 2), ("rows", "nobody", 1), ("rows", None, None),
+                    ("rows", "old", None), ("results", "proj", None), ("results", None, 1)):
+            with self.subTest(bad=bad), self.assertRaises(sqlite3.IntegrityError):
+                c.execute(ins, bad)
+        c.execute(ins, ("rows", "proj", 1))
+        c.execute(ins, ("results", None, None))
+        with self.assertRaises(sqlite3.IntegrityError):  # a schema 1 statement: kind 'rows'
+            c.execute("INSERT INTO import_runs (started_at, source_root, dry_run) "
+                      "VALUES ('t', 'r', 0)")
+
+    def test_r2_the_checks(self):
+        c = self.bound_store()
+        for sql in ("INSERT INTO records_names (name, held, bound_at) VALUES ('', 'gone', 't')",
+                    "INSERT INTO records_names (name, held, bound_at) "
+                    "VALUES (X'70726f', 'gone', 't')",
+                    "INSERT INTO repositories (identity, kind, first_seen_at) "
+                    "VALUES ('/x/c' || char(0) || 'd', 'git', 't')",
+                    "INSERT INTO repositories (identity, kind, first_seen_at) "
+                    "VALUES ('', 'git', 't')",
+                    "INSERT INTO records_names (name, repo_id, held_detail, bound_at) "
+                    "VALUES ('beta', 1, 'x', 't')",
+                    "INSERT INTO records_names (name, repo_id, held, bound_at) "
+                    "VALUES ('beta', 1, 'gone', 't')",
+                    "INSERT INTO records_names (name, bound_at) VALUES ('beta', 't')"):
+            with self.subTest(sql=sql), self.assertRaises(sqlite3.IntegrityError):
+                c.execute(sql)
+
+
+# ---- R15: a binding does not change -----------------------------------------------------------
+
+class TestR15Fixed(TestR2Ddl):
+    def test_r15_each_change_refused_and_the_claim_passes(self):
+        c = self.bound_store()
+        before = self.dump(c)
+        for sql in ("INSERT INTO records_names (name, repo_id, bound_at) VALUES ('proj', 2, 't')",
+                    "INSERT OR REPLACE INTO records_names (name, repo_id, bound_at) "
+                    "VALUES ('proj', 2, 't')",
+                    "INSERT OR REPLACE INTO records_names (name, repo_id, bound_at) "
+                    "VALUES ('old', 2, 't')",
+                    "UPDATE records_names SET repo_id = 2 WHERE name = 'proj'",
+                    "UPDATE records_names SET name = 'proj2' WHERE name = 'proj'",
+                    "UPDATE records_names SET name = 'old2' WHERE name = 'old'",
+                    "DELETE FROM records_names WHERE name = 'proj'",
+                    "UPDATE import_runs SET kind = 'results'",
+                    "UPDATE import_runs SET records_repo = 'old'",
+                    "UPDATE import_runs SET repo_id = 2"):
+            with self.subTest(sql=sql), self.assertRaises(sqlite3.IntegrityError):
+                c.execute(sql)
+            self.assertEqual(self.dump(c), before)
+        c.execute("UPDATE records_names SET repo_id = 2, held = NULL, held_detail = NULL "
+                  "WHERE name = 'old'")
+        self.assertEqual(self.names(c)["old"], ("/x/b", None, None))
+
+
+# ---- R3, R4: repo_identity --------------------------------------------------------------------
+
+FAKE_GIT = """#!/bin/sh
+case "$FAKE_GIT" in
+  exit1) echo "fatal: made-up failure" >&2; exit 1;;
+  sleep) exec sleep 5;;
+  bytes) printf '/made-up/\\377bad\\n'; exit 0;;
+  nul) printf '/made-up/a\\000b\\n'; exit 0;;
+  notrepo) echo "fatal: not a git repository (or any of the parent directories): .git" >&2
+           exit 128;;
+esac
+exit 3
+"""
+
+
+class TestR3Identity(Base):
+    def test_r3_one_identity_in_any_case_and_normal_form(self):
+        name = unicodedata.normalize("NFC", "Caf\u00e9 Proj")
+        repo = self.records(self.tmp / name, repo=True)
+        want = ident(repo)
+        self.assertEqual(want, os.path.join(str(self.tmp), name, ".git"))
+        nfd = self.tmp / unicodedata.normalize("NFD", name)
+        if not nfd.exists():
+            self.skipTest("the volume tells normal forms apart")
+        self.assertEqual(ident(nfd), want)
+        if not _folds_case(self.tmp):
+            self.skipTest("the volume tells case apart")
+        self.assertEqual(ident(self.tmp / name.upper()), want)
+        self.assertEqual(state_db.repo_identity(str(self.tmp / name.lower())).kind, "git")
+
+    def test_r3_a_folder_in_another_case_is_one_identity(self):
+        if not _folds_case(self.tmp):
+            self.skipTest("the volume tells case apart")
+        folder = self.records(self.tmp / "Proj")
+        self.assertEqual(state_db.repo_identity(str(self.tmp / "proj")),
+                         state_db.Identity(str(folder), "folder"))
+
+    def test_r3_a_linked_worktree_gives_its_main_repository(self):
+        main = self.records(self.tmp / "main" / "proj", repo=True)
+        self.git(main, "commit", "-q", "--allow-empty", "-m", "made-up")
+        self.git(main, "worktree", "add", "-q", str(self.tmp / "wt" / "proj-wt"))
+        self.assertEqual(ident(self.tmp / "wt" / "proj-wt"), str(main / ".git"))
+        self.assertEqual(ident(main), str(main / ".git"))
+
+    def test_r3_a_bare_repository_and_a_plain_folder(self):
+        bare = self.tmp / "bare.git"
+        bare.mkdir()
+        self.git(bare, "init", "-q", "--bare")
+        self.assertEqual(state_db.repo_identity(str(bare)),
+                         state_db.Identity(str(bare), "git"))
+        plain = self.records(self.tmp / "plain")
+        self.assertEqual(state_db.repo_identity(str(plain)),
+                         state_db.Identity(str(plain), "folder"))
+
+
+class TestR4Unreadable(Base):
+    def fake(self, mode):
+        b = self.tmp / "fakebin"
+        b.mkdir(exist_ok=True)
+        (b / "git").write_text(FAKE_GIT)
+        (b / "git").chmod(0o755)
+        return {"PATH": str(b) + os.pathsep + "/usr/bin:/bin", "FAKE_GIT": mode,
+                "HOME": str(self.home)}
+
+    def test_r4_a_dot_git_with_no_repository_is_unreadable(self):
+        a = self.records(self.tmp / "a")
+        (a / ".git").write_text("gitdir: %s\n" % (self.tmp / "missing"))
+        with self.assertRaises(state_db.RepoUnreadable) as cm:
+            state_db.repo_identity(str(a))
+        self.assertEqual(cm.exception.code, "repo_unreadable")
+        self.assertTrue(issubclass(state_db.RepoUnreadable, state_db.StateError))
+        sub = a / "sub"
+        sub.mkdir()
+        with self.assertRaises(state_db.RepoUnreadable):
+            state_db.repo_identity(str(sub))
+
+    def test_r4_a_worktree_whose_main_checkout_moved(self):
+        main = self.records(self.tmp / "main" / "proj", repo=True)
+        self.git(main, "commit", "-q", "--allow-empty", "-m", "made-up")
+        self.git(main, "worktree", "add", "-q", str(self.tmp / "wt"))
+        os.rename(str(self.tmp / "main"), str(self.tmp / "moved"))
+        with self.assertRaises(state_db.RepoUnreadable):
+            state_db.repo_identity(str(self.tmp / "wt"))
+
+    def test_r4_exit_sleep_no_git_and_128_beside_a_dot_git(self):
+        a = self.records(self.tmp / "a")
+        with self.assertRaises(state_db.RepoUnreadable):
+            state_db.repo_identity(str(a), env=self.fake("exit1"))
+        with mock.patch.object(state_db, "IDENTITY_TIMEOUT", 0.3):
+            t0 = time.monotonic()
+            with self.assertRaises(state_db.RepoUnreadable):
+                state_db.repo_identity(str(a), env=self.fake("sleep"))
+            self.assertLess(time.monotonic() - t0, 4)
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        with self.assertRaises(state_db.RepoUnreadable):
+            state_db.repo_identity(str(a), env={"PATH": str(empty)})
+        self.assertEqual(state_db.repo_identity(str(a), env=self.fake("notrepo")).kind,
+                         "folder")
+        (a / ".git").mkdir()
+        with self.assertRaises(state_db.RepoUnreadable):
+            state_db.repo_identity(str(a), env=self.fake("notrepo"))
+
+    def test_r4_bytes_that_are_not_text(self):
+        a = self.records(self.tmp / "a")
+        for mode in ("bytes", "nul"):
+            with self.subTest(mode=mode), self.assertRaises(state_db.InvalidEncoding) as cm:
+                state_db.repo_identity(str(a), env=self.fake(mode))
+            self.assertEqual(cm.exception.code, "invalid_encoding")
+        for root in (os.fsencode(str(self.tmp)) + b"/\xff", str(self.tmp) + "/a\0b",
+                     str(self.tmp) + "/\udcff"):
+            with self.subTest(root=root), self.assertRaises(state_db.InvalidEncoding):
+                state_db.repo_identity(root, env=self.fake("exit1"))
+
+    def test_r4_location_variables_change_no_identity(self):
+        repo = self.records(self.tmp / "top" / "proj", repo=True)
+        (repo / "sub").mkdir()
+        other = self.records(self.tmp / "other", repo=True)
+        want = ident(repo)
+        values = {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other),
+                  "GIT_COMMON_DIR": str(other / ".git"),
+                  "GIT_INDEX_FILE": str(other / ".git" / "index"),
+                  "GIT_CEILING_DIRECTORIES": str(repo),
+                  "GIT_DISCOVERY_ACROSS_FILESYSTEM": "0", "GIT_NAMESPACE": "other"}
+        for var, value in values.items():
+            env = dict(os.environ, **{var: value})
+            kept = dict(env)
+            with self.subTest(var=var):
+                self.assertEqual(state_db.repo_identity(str(repo / "sub"), env=env).identity,
+                                 want)
+                self.assertEqual(env, kept)
+
+
+# ---- P1, R16: the write path ------------------------------------------------------------------
+
+class TestP1ImportBinds(Base):
+    TABLES = ("import_runs", "work_items", "findings", "import_issues", "records_names",
+              "repositories")
+
+    def counts(self, c):
+        return [c.execute("SELECT count(*) FROM %s" % t).fetchone()[0] for t in self.TABLES]
+
+    def test_p1_each_case(self):
+        c = self.open()
+        a = self.records(self.tmp / "a" / "proj", repo=True)
+        b = self.records(self.tmp / "b" / "proj")
+        state_db.import_hq(c, str(a), NOW)                       # no record: bound
+        self.assertEqual(self.names(c)["proj"], (str(a / ".git"), None, None))
+        run = c.execute("SELECT kind, records_repo, repo_id FROM import_runs").fetchone()
+        self.assertEqual(run, ("rows", "proj", 1))
+        state_db.import_hq(c, str(a), NOW + 1)                   # bound to it: passes
+        before = self.counts(c)
+        for claim in (False, True):                              # another: refused
+            with self.subTest(claim=claim), self.assertRaises(state_db.RecordsNameTaken) as cm:
+                state_db.import_hq(c, str(b), NOW + 2, claim=claim)
+            err = cm.exception
+            self.assertEqual((err.code, err.name, err.bound_identity, err.held, err.identity),
+                             ("records_repo_taken", "proj", str(a / ".git"), None, str(b)))
+            self.assertFalse(c.in_transaction)
+            self.assertEqual(self.counts(c), before)
+        c.execute("INSERT INTO records_names (name, held, held_detail, bound_at) "
+                  "VALUES ('beta', 'unknown', 'no run', 't')")
+        before = self.counts(c)
+        with self.assertRaises(state_db.RecordsNameTaken) as cm:  # held, plain: refused
+            state_db.import_hq(c, str(b), NOW + 3, records_repo="beta")
+        self.assertEqual((cm.exception.held, cm.exception.held_detail), ("unknown", "no run"))
+        self.assertFalse(c.in_transaction)
+        self.assertEqual(self.counts(c), before)
+        state_db.import_hq(c, str(b), NOW + 4, records_repo="beta", claim=True)  # claimed
+        self.assertEqual(self.names(c)["beta"], (str(b), None, None))
+
+    def test_p1_the_check_runs_first_and_the_identity_given_is_used(self):
+        c = self.open()
+        a = self.records(self.tmp / "a" / "proj")
+        seen = []
+        given = state_db.Identity("/made-up/elsewhere", "folder")
+        state_db.import_hq(c, str(a), NOW, identity=given, check=lambda conn: seen.append(
+            conn.execute("SELECT count(*) FROM records_names").fetchone()[0]))
+        self.assertEqual(seen, [0])
+        self.assertEqual(self.names(c)["proj"], ("/made-up/elsewhere", None, None))
+
+    def test_r16_park_finding_binds_and_refuses_another_repository(self):
+        c = self.open()
+        one = state_db.Identity("/made-up/one", "git")
+        two = state_db.Identity("/made-up/two", "git")
+        state_db.park_finding(c, records_repo="proj", identity=one, ext_id="n1", level="S3",
+                              finding="a made-up finding", now=NOW)
+        before = self.dump(c)
+        with self.assertRaises(state_db.RecordsNameTaken):
+            state_db.park_finding(c, records_repo="proj", identity=two, ext_id="n2",
+                                  level="S3", finding="another", now=NOW)
+        self.assertFalse(c.in_transaction)
+        self.assertEqual(self.dump(c), before)
+        state_db.park_finding(c, records_repo="proj", identity=one, ext_id="n2", level="S3",
+                              finding="another", now=NOW)
+        self.assertEqual(c.execute("SELECT count(*) FROM findings").fetchone()[0], 2)
+
+    def test_r2_import_results_writes_a_results_run(self):
+        c = self.open()
+        gate = self.tmp / "gate"
+        gate.mkdir()
+        state_db.import_results(c, str(gate), now=NOW)
+        self.assertEqual(c.execute("SELECT kind, records_repo, repo_id FROM import_runs")
+                         .fetchall(), [("results", None, None)])
+
+
+class TestP3Verb(Base):
+    def run_work(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        env = {"HOME": str(self.home), "PATH": BASE_PATH, "TERM": "dumb",
+               "XDG_STATE_HOME": str(self.home / ".local" / "state")}
+        rc = work_cli.run_work(list(argv) + ["--db", str(self.db)], out=out, err=err,
+                               env=env, now=NOW, cwd=str(self.tmp))
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_p3_the_store_refusal_is_a_worded_exit_2(self):
+        a = self.records(self.tmp / "a" / "proj")
+        b = self.records(self.tmp / "b" / "beta")
+        rc, out, err = self.run_work(["import-rows", str(a), "--records-repo", "beta",
+                                      "--json"])
+        self.assertEqual(rc, 0, out + err)
+        c = self.raw()
+        before = self.dump(c)
+        rc, out, err = self.run_work(["import-rows", str(b), "--records-repo", "beta",
+                                      "--json"])
+        self.assertEqual(rc, 2, out + err)
+        self.assertFalse(json.loads(out)["ok"])
+        self.assertIn('"records_repo_taken"', out)
+        self.assertEqual(self.dump(c), before)
+        bad = self.records(self.tmp / "c" / "gamma")
+        (bad / ".git").write_text("gitdir: %s\n" % (self.tmp / "missing"))
+        rc, out, err = self.run_work(["import-rows", str(bad), "--json"])
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("repo_unreadable", out)
+        self.assertEqual(self.dump(c), before)
+
+
+# ---- P2, P4: the read-only open and the one line ---------------------------------------------
+
+class TestP2P4Open(Base):
+    def test_p2_a_read_only_open_never_migrates(self):
+        a = self.records(self.tmp / "a" / "proj")
+        self.schema1([["open"], ["import", str(a), NOW, None]])
+        c = self.open(readonly=True)
+        self.assertEqual(state_db.schema_version(c), 1)
+        c.close()
+        self.assertEqual(self.raw().execute("SELECT max(version) FROM schema_version")
+                         .fetchone()[0], 1)
+
+    def test_p4_one_line_while_phase_a_waits(self):
+        a = self.records(self.tmp / "a" / "proj")
+        self.schema1([["open"], ["import", str(a), NOW, None]])
+        for want in (1, 0):
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err):
+                self.open().close()
+            lines = err.getvalue().splitlines()
+            self.assertEqual(lines, ["agentik store: moving to schema 2; reading 1 import "
+                                     "roots with git (at most 30 s, once)"][:want])
+        self.db = self.tmp / "new.db"
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            self.open().close()
+        self.assertEqual(err.getvalue(), "")
+
+
+# ---- R5, R6: what the migration writes ---------------------------------------------------------
+
+class TestR5Runs(Base):
+    def test_r5_each_run_marked_and_named_counts_unchanged(self):
+        a = self.records(self.tmp / "a" / "proj")
+        b = self.records(self.tmp / "b" / "beta")
+        one = self.records(self.tmp / "c" / "one")
+        two = self.records(self.tmp / "d" / "two")
+        g = self.records(self.tmp / "e" / "gamma")
+        gate = self.tmp / "gate"
+        (gate / "j1").mkdir(parents=True)
+        (gate / "j1" / "result.json").write_text("{not json")
+        ins = ("INSERT INTO import_runs (started_at, finished_at, source_root, dry_run, counts) "
+               "VALUES (?, ?, ?, 0, ?)")
+        self.schema1([
+            ["open"],
+            ["import", str(a), NOW, None],                     # 1 unnamed: proj
+            ["import", str(b), NOW + 10, "beta"],              # 2 named: beta
+            ["import", str(one), NOW + 20, None],              # 3, 4: one second
+            ["import", str(two), NOW + 20, None],
+            ["import", str(g), NOW + 30, None],                # 5 unnamed, beside 6
+            ["results", str(gate), NOW + 30],                  # 6 a gate run
+            ["sql", ins, [state_db.iso(NOW + 40), "x", str(a), "hex:ff7b"]],   # 7
+            ["sql", ins, [state_db.iso(NOW + 50), "x", str(a), "not json"]],   # 8
+            ["sql", ins, [state_db.iso(NOW + 60), None, str(gate), None]],      # 9
+            ["sql", "INSERT INTO import_issues (run_id, kind, path) VALUES (9, ?, 'p')",
+             [state_db.GATE_ISSUE]],
+            ["sql", ins, [state_db.iso(NOW + 70), "x", str(a), '{"records_repo": "beta"}']],
+        ])
+        before = self.raw().execute("SELECT id, CAST(counts AS BLOB) FROM import_runs "
+                                    "ORDER BY id").fetchall()
+        self.open()
+        c = self.raw()
+        self.assertEqual(c.execute("SELECT id, CAST(counts AS BLOB) FROM import_runs ORDER BY id")
+                         .fetchall(), before)
+        got = c.execute("SELECT kind, records_repo FROM import_runs ORDER BY id").fetchall()
+        self.assertEqual(got, [("rows", "proj"), ("rows", "beta"), ("rows", None),
+                               ("rows", None), ("rows", "gamma"), ("results", None),
+                               ("rows", None), ("rows", None), ("results", None),
+                               ("rows", "beta")])
+
+
+class TestR6Names(Base):
+    def test_r6_bound_shared_gone_unknown_and_none(self):
+        main = self.records(self.tmp / "m" / "proj", repo=True)
+        self.git(main, "commit", "-q", "--allow-empty", "-m", "made-up")
+        wt = self.tmp / "w" / "proj-wt"
+        self.git(main, "worktree", "add", "-q", str(wt))
+        (wt / "NICE_TO_HAVE.md").write_text(NICE)
+        other = self.records(self.tmp / "o" / "proj")           # another repository, 'proj'
+        one = self.records(self.tmp / "c" / "one")
+        two = self.records(self.tmp / "d" / "two")
+        lone = self.records(self.tmp / "e" / "lone")
+        empty = self.tmp / "f" / "empty"
+        empty.mkdir(parents=True)
+        self.schema1([
+            ["open"],
+            ["import", str(main), NOW, None],                   # proj: the main repository
+            ["import", str(wt), NOW + 10, None],                # proj-wt: the worktree
+            ["import", str(one), NOW + 20, None],               # one second, two runs
+            ["import", str(two), NOW + 20, None],
+            ["import", str(lone), NOW + 30, None],
+            ["import", str(other), NOW + 40, "shared-name"],
+        ])
+        with (lone / "NICE_TO_HAVE.md").open("a") as f:      # a row only lone writes
+            f.write("| n2 | S3 | tool | another made-up finding | none | review 1 |\n")
+        self.schema1([
+            ["open"],
+            ["import", str(lone), NOW + 50, "shared-name"],
+            ["import", str(empty), NOW + 60, "no-rows"],
+            ["sql", "INSERT INTO findings (records_repo, ext_id, finding, parked_at) "
+                    "VALUES ('orphan', 'x', 'f', ?)", [state_db.iso(NOW + 70)]],
+            ["sql", "INSERT INTO import_runs (started_at, source_root, dry_run, counts) "
+                    "VALUES (?, ?, 0, ?)", [state_db.iso(NOW + 80),
+                                            "hex:" + (os.fsencode(str(self.tmp)) + b"/\xff").hex(),
+                                            '{"records_repo": "weird"}']],
+            ["sql", "INSERT INTO findings (records_repo, ext_id, finding, parked_at) "
+                    "VALUES ('weird', 'x', 'f', ?)", [state_db.iso(NOW + 80)]],
+        ])
+        shutil.rmtree(str(wt))                                  # the worktree removed
+        self.open()
+        n = self.names()
+        self.assertEqual(n["proj"], (str(main / ".git"), None, None))
+        self.assertEqual(n["proj-wt"], (None, "gone", str(wt)))
+        self.assertEqual(n["lone"], (str(lone), None, None))
+        self.assertEqual(n["shared-name"][:2], (None, "shared"))
+        self.assertEqual(sorted(n["shared-name"][2].split("\n")), sorted([str(other), str(lone)]))
+        for name in ("one", "two"):
+            self.assertEqual(n[name][1], "unknown")
+            self.assertIn(str(one), n[name][2])
+            self.assertIn(str(two), n[name][2])
+            self.assertIn(state_db.iso(NOW + 20), n[name][2])
+        self.assertEqual(n["orphan"][1], "unknown")
+        self.assertNotIn("no-rows", n)
+        self.assertEqual(n["weird"][:2], (None, "gone"))
+        self.assertEqual(n["weird"][2], str(self.tmp) + "/\\xff")
+        c = self.raw()
+        self.assertEqual(c.execute("SELECT typeof(held_detail) FROM records_names "
+                                   "WHERE name = 'weird'").fetchone()[0], "text")
+        # a name with no record binds on its first import; a bound one refuses another
+        v2 = self.open()
+        state_db.import_hq(v2, str(empty), NOW + 90, records_repo="no-rows")
+        with self.assertRaises(state_db.RecordsNameTaken):
+            state_db.import_hq(v2, str(other), NOW + 91)
+
+    def test_r6_a_worktree_in_its_main_repositorys_second_holds_both(self):
+        main = self.records(self.tmp / "m" / "proj", repo=True)
+        self.git(main, "commit", "-q", "--allow-empty", "-m", "made-up")
+        wt = self.tmp / "w" / "proj-wt"
+        self.git(main, "worktree", "add", "-q", str(wt))
+        (wt / "NICE_TO_HAVE.md").write_text(NICE)
+        self.schema1([["open"], ["import", str(main), NOW, None],
+                      ["import", str(wt), NOW, None]])
+        shutil.rmtree(str(wt))
+        self.open()
+        n = self.names()
+        self.assertEqual((n["proj"][1], n["proj-wt"][1]), ("gone", "gone"))
+
+
+# ---- R7, R8: two phases, git once per root and never under the lock --------------------------
+
+COUNTING_GIT = """#!%(py)s
+import os, sqlite3, subprocess, sys
+state = "free"
+try:
+    c = sqlite3.connect(%(db)r, timeout=0, isolation_level=None)
+    c.execute("BEGIN IMMEDIATE")
+    c.execute("ROLLBACK")
+    c.close()
+except sqlite3.OperationalError:
+    state = "locked"
+with open(%(log)r, "a") as f:
+    f.write("%%s %%s\\n" %% (state, sys.argv[3] if len(sys.argv) > 3 else ""))
+if os.environ.get("COUNTING_GIT_FAIL"):
+    sys.exit(1)
+os.execv(%(git)r, [%(git)r] + sys.argv[1:])
+"""
+
+
+class TestR7R8Migration(Base):
+    def store(self, n=2):
+        roots = [self.records(self.tmp / ("r%d" % i) / ("p%d" % i)) for i in range(n)]
+        steps = [["open"]]
+        for i, r in enumerate(roots):
+            steps += [["import", str(r), NOW + 10 * i, None],
+                      ["import", str(r), NOW + 10 * i + 5, None]]
+        self.schema1(steps)
+        return roots
+
+    def counting(self, fail=False):
+        b = self.tmp / "countbin"
+        b.mkdir()
+        log = self.tmp / "git.log"
+        (b / "git").write_text(COUNTING_GIT % {"py": sys.executable, "db": str(self.db),
+                                               "log": str(log), "git": GIT})
+        (b / "git").chmod(0o755)
+        os.environ["PATH"] = str(b) + os.pathsep + BASE_PATH
+        if fail:
+            os.environ["COUNTING_GIT_FAIL"] = "1"
+        return log
+
+    def test_r7_a_failed_statement_leaves_version_1_whole(self):
+        self.store(1)
+        before = self.dump(self.raw())
+        with mock.patch.object(state_db, "_V2_TRIGGERS",
+                               state_db._V2_TRIGGERS + ("CREATE TRIGGER broken (",)):
+            with self.assertRaises(sqlite3.Error):
+                self.open()
+        self.assertEqual(self.dump(self.raw()), before)
+        self.open()
+        c = self.raw()
+        after = self.dump(c)
+        self.open().close()
+        self.assertEqual(self.dump(c), after)
+        self.assertEqual([r[0] for r in c.execute("SELECT version FROM schema_version")], [1, 2])
+
+    def test_r8_git_once_per_root_never_under_the_lock(self):
+        roots = self.store(3)
+        log = self.counting()
+        self.open()
+        lines = log.read_text().splitlines()
+        self.assertEqual(sorted(lines), sorted("free %s" % r for r in roots))
+        self.assertEqual(set(self.names()), {"p0", "p1", "p2"})
+        self.assertTrue(all(v[0] for v in self.names().values()))
+
+    def test_r8_a_failing_git_and_a_spent_budget_hold_names(self):
+        self.store(1)
+        self.counting(fail=True)
+        c = self.open()
+        self.assertEqual(state_db.schema_version(c), 2)
+        self.assertEqual(self.names()["p0"][1], "unknown")
+        self.db = self.tmp / "second.db"
+        self.store(1)
+        log = self.tmp / "git.log"
+        log.unlink()
+        with mock.patch.object(state_db, "MIGRATE_BUDGET", 0):
+            self.open()
+        self.assertFalse(log.exists())
+        self.assertEqual(self.names()["p0"][1], "unknown")
+
+    def test_r7_b1_an_import_between_phase_a_and_the_lock(self):
+        a = self.records(self.tmp / "a" / "proj")
+        b = self.records(self.tmp / "b" / "proj")
+        c2 = self.records(self.tmp / "c" / "proj")
+        self.schema1([["open"], ["import", str(a), NOW, None]])
+        real = state_db._resolve_roots
+        calls = []
+
+        def resolve(roots, deadline, env=None):
+            out = real(roots, deadline, env)
+            calls.append(sorted(roots))
+            if len(calls) == 1:
+                self.schema1([["open"], ["import", str(b), NOW + 10, "beta"]])
+            return out
+
+        with mock.patch.object(state_db, "_resolve_roots", resolve):
+            v2 = self.open()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.names()["beta"], (str(b), None, None))
+        with self.assertRaises(state_db.RecordsNameTaken):
+            state_db.import_hq(v2, str(c2), NOW + 20, records_repo="beta")
+
+    def test_r7_a_new_root_after_each_phase_a_is_unreadable_at_the_last_lock(self):
+        self.schema1([["open"], ["import", str(self.records(self.tmp / "a" / "proj")),
+                                 NOW, None]])
+        real = state_db._resolve_roots
+        calls = []
+
+        def resolve(roots, deadline, env=None):
+            out = real(roots, deadline, env)
+            calls.append(1)
+            w = self.records(self.tmp / ("w%d" % len(calls)) / "x")
+            self.schema1([["open"], ["import", str(w), NOW + 10 * len(calls),
+                                     "w%d" % len(calls)]])
+            return out
+
+        with mock.patch.object(state_db, "_resolve_roots", resolve):
+            self.open()
+        self.assertEqual(len(calls), state_db.MIGRATE_LOCKS)
+        n = self.names()
+        self.assertEqual([n["w%d" % i][1] for i in range(1, 4)], [None, None, "unknown"])
+        self.assertIn(str(self.tmp / "w3" / "x"), n["w3"][2])
+
+    def test_r7_three_processes_at_one_instant(self):
+        roots = self.store(2)
+        last = self.raw().execute("SELECT max(id) FROM import_runs").fetchone()[0]
+        go = self.tmp / "go"
+        late = self.records(self.tmp / "late" / "p9")
+        procs = [subprocess.Popen([sys.executable, "-c", CHILD_V2, str(LIB), str(self.db),
+                                   str(go)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  universal_newlines=True) for _ in range(2)]
+        procs.append(subprocess.Popen(
+            [sys.executable, "-c", CHILD, str(FIXTURE), str(self.db),
+             json.dumps([["await", str(go)], ["open"], ["import", str(late), NOW + 100, None]])],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True))
+        time.sleep(0.3)
+        go.touch()
+        outs = [p.communicate(timeout=90) for p in procs]
+        for p, (out, err) in zip(procs, outs):
+            self.assertEqual(p.returncode, 0, err)
+        self.assertTrue(all(o.strip() in ("2", "OperationalError") for o, _ in outs[:2]), outs)
+        c = self.raw()
+        self.assertEqual([r[0] for r in c.execute("SELECT version FROM schema_version")], [1, 2])
+        self.assertEqual(c.execute("SELECT count(*) FROM import_runs WHERE kind = 'rows' "
+                                   "AND records_repo IS NULL AND id > ?", (last,)).fetchone()[0], 0)
+        n = self.names()
+        self.assertNotIn("shared", [v[1] for v in n.values()])
+        self.assertEqual(n["p1"], (str(roots[1]), None, None))
+
+
+# ---- R13: a schema 1 library on a version 2 store ----------------------------------------------
+
+class TestR13OldLibrary(Base):
+    def test_r13_open_refused_and_an_earlier_connection_cannot_import(self):
+        a = self.records(self.tmp / "a" / "proj")
+        gate = self.tmp / "gate"
+        gate.mkdir()
+        self.schema1([["open"], ["import", str(a), NOW, None]])
+        ready, go = self.tmp / "ready", self.tmp / "go"
+        child = subprocess.Popen(
+            [sys.executable, "-c", CHILD, str(FIXTURE), str(self.db), json.dumps([
+                ["open"], ["touch", str(ready)], ["await", str(go)],
+                ["import", str(a), NOW + 10, None], ["results", str(gate), NOW + 10],
+                ["sql", "UPDATE work_items SET title = 'x'", []],
+                ["sql", "UPDATE findings SET finding = 'changed' WHERE id = 1", []]])],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        end = time.time() + 60
+        while not ready.exists() and time.time() < end:
+            time.sleep(0.01)
+        self.open().close()
+        before = self.raw().execute("SELECT count(*) FROM import_runs").fetchone()[0]
+        go.touch()
+        out, err = child.communicate(timeout=90)
+        res = json.loads(out)
+        self.assertEqual([r.get("error") if isinstance(r, dict) else None for r in res[3:5]],
+                         ["IntegrityError", "IntegrityError"], err)
+        self.assertEqual(res[6], 1)
+        c = self.raw()
+        self.assertEqual(c.execute("SELECT count(*) FROM import_runs").fetchone()[0], before)
+        self.assertEqual(c.execute("SELECT finding FROM findings").fetchone()[0], "changed")
+        res = self.schema1([["open"], ["open_ro"]], check=False)
+        self.assertEqual([r["error"] for r in res], ["TooNew", "TooNew"])
+
+
+if __name__ == "__main__":
+    unittest.main()
