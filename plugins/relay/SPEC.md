@@ -13,6 +13,10 @@ tag-manual: manual
 
 ## In force
 
+### Install
+- 18.1 The relay's `make install` MUST place `relay_serve` and its checksum-pinned vendored copy of `agentik_runner.service` under the relay's share folder, reached only through `agentik relay` subcommands.
+- 18.2 The relay's `make install` MUST remove an `agentik-relay-serve` entry from `~/.local/bin`.
+
 ### Packets
 - 1.1 When the config key `packets` names a directory, `gate.Run` MUST read a build row red when its `design/packets/<id>.md` (`gate.PacketDir`) at the branch head is missing or differs byte for byte from the file `gate.PacketSource` finds for the row there.
 - 1.2 `gate.Run` MUST record the `packet-source` check as skipped, and compare nothing, for a row whose `Verify.CopyInSkipped` is set or whose file the `packets` directory does not hold.
@@ -30,6 +34,31 @@ tag-manual: manual
 - 14.3 `packet.Parse` MUST refuse a packet whose `acceptance` row holds no item.
 - 14.4 `LoadConfig` MUST refuse a `queue` path that leaves the repo.
 - 14.5 `packetDiffers` MUST read a row's committed packet at `PacketDir` (`design/packets`), `<id>.md`, in the row's own tree.
+
+### Retirement
+- 22.1 `agentik relay pilot status --check` MUST exit 3 while fewer than 10 packet-backed work items are complete.
+- 22.2 `agentik relay pilot status --check` MUST exit 1, authorizing no retirement, while the coordinator and triage share of model tokens is above 20%.
+- 22.3 `agentik relay pilot status --check` MUST exit 1, authorizing no retirement, while the review and retry share of model tokens is above 35%.
+- 22.4 `agentik relay pilot status --check` MUST exit 1, authorizing no retirement, while the first-review and holdout block rate is above 35%.
+- 22.5 `agentik relay pilot status --check` MUST exit 1, authorizing no retirement, while a statement in force of the Go relay's spec records 1 to 16 has no recorded disposition.
+- 22.6 `agentik relay pilot status --check` MUST exit 1, authorizing no retirement, while a process of the Go relay, `session unattended`, the runner's streamed service or the scribe agent is live.
+- 22.7 `agentik relay pilot status --check` MUST exit 1, authorizing no retirement, while a search of the active tree finds a caller of the Go relay, `session unattended`, the runner's streamed service or the scribe agent.
+
+### Status for callers
+- 17.1 `agentik relay status --json` MUST read the legacy night status and the checkout leases of `state.db` with no write transaction.
+- 17.2 `agentik relay status --json` MUST find the checkout of its working directory whether it runs at the checkout's root, in a subdirectory, or in a parent tree whose one-level child symbolic links name the checkout.
+- 17.3 `agentik relay status --json` MUST exit 0 with the state `running` and the probed checkout's root, as a lexical same-place check reads it, when another holder's lease on that checkout is active.
+- 17.4 `agentik relay status --json` MUST exit 0 with empty `night`, `state` and `root` strings when no lease on the checkout is active or the active one carries the caller's lease token.
+- 17.5 `agentik relay status --json` MUST exit 3 with relay-run JSON whose status is `unknown` and whose reason is a busy database, and write 0 bytes to stderr, when its 1500-millisecond busy timeout expires.
+
+### The circuit breaker
+- 21.1 `validate_finding` MUST refuse a finding of level S1 or S2 that names no reproducer command or test selector.
+- 21.2 `validate_finding` MUST run an S1 or S2 finding's reproducer in the detached check worktree and refuse the finding when it exits 0, 126 or 127.
+- 21.3 `s4_applies_to_task` MUST admit an S4 finding only to a task that changes the finding's normalized file path, within 30 days of the finding.
+- 21.4 `is_spec_bound` MUST mark a finding bound to the spec when a check or holdout scenario failed, the finding names a criterion, or its text matches a requirement or spec statement id (`SPEC_ID_RE`).
+- 21.5 `agentik_relay.triage` MUST refuse an S3 or S4 level for a finding that `is_spec_bound` marks, even where the triage output lacks a criterion field.
+- 21.6 `resolve_round2_spec_unmet` MUST give a work item the state `proposal-raised` only when a proposal line has been written to the key's `proposals.jsonl`.
+- 21.7 `resolve_round2_spec_unmet` MUST give a work item the state `specification-unmet`, and stop it, when round 2 ends with an unmet spec-bound criterion and no proposal line was written.
 
 ### The gate
 - 10.1 `effects.Config.VerifyLimit` MUST return the config's `verify_seconds` when it is set, and `effects.Timeout` (900 s) when it is unset.
@@ -87,6 +116,35 @@ tag-manual: manual
 - 6.2 In a row whose project directory is a relay worktree, the `hooks.RootWrite` guard MUST deny a git command that may run inside the root checkout and outside that worktree.
 - 7.1 `agentik relay run --orchestrate` MUST refuse to start when the config lacks `ntfy.url` or `ntfy.topic`, unless `--no-notify` is given (`orchestrateRefusalFor`).
 - 7.2 With `--no-notify`, `agentik relay run` MUST send every notice only to the run's log through `effects.LogNotify`.
+
+### The service
+- 19.1 `serve` MUST refuse, with exit 2, to start in a repository whose `.claude/agentik/config.yaml` does not set `serve: on` under `relay:`.
+- 19.2 `_serve_locked` MUST hold its supervisor lock by an exclusive non-blocking `flock` on a file opened with `O_NOFOLLOW` and mode 0600.
+- 19.3 `serve` MUST decide its polling, worktree staging, check dispatch, process-group reaping and merging by `agentik_relay.transitions.step`, with no model call.
+- 19.4 `serve` MUST record each transition it applies in `state.db` before it acts on it.
+- 19.5 `serve` MUST NOT keep a model process running while no model call is in flight.
+- 19.6 `agentik_relay.transitions` MUST match, state for state, the transitions of a TLA+ specification of the run, `Night.tla`, that models several logins.
+- 19.7 The relay's check MUST fail when the SHA-256 of `Night.tla` differs from the digest that the transition table of `agentik_relay.transitions` records.
+- 19.8 `agentik_relay.transitions` MUST pause admission for one login alone when that login reaches its 5-hour or 7-day limit, and keep admitting work for the other logins.
+- 19.9 `agentik_relay.transitions` MUST set the wake of a rate-limit pause to the limit's reset plus `WAKE_SLACK`, 120 seconds.
+- 19.10 `say` MUST refuse, with exit 2, a directive from a process whose environment or ancestry marks an agent.
+- 19.11 `say` MUST refuse, with exit 2, a directive that carries neither a confirmation typed at a terminal device with no agent attached nor a single-use question-batch code that `redeem_ask` takes.
+- 19.12 `say` MUST refuse, with exit 2, a directive other than `pause`, `skip`, `stop` and `resume`.
+- 19.13 `serve` MUST carry out `pause`, `skip`, `stop` and `resume` as transitions of `agentik_relay.transitions`, with no model call.
+- 19.14 `say resume` MUST reset the review round of the work item it resumes.
+- 19.15 `serve` MUST record a call's `triage_digest` in `state.db` before it spawns the model call that the digest keys.
+- 19.16 `serve` MUST start each model call as a fresh `claude -p` process, with no prior conversation, whose answer a JSON schema bounds.
+- 19.17 `serve` MUST end a model call that runs past `ONE_SHOT_TIMEOUT_SEC`, 60 seconds.
+- 19.18 `serve` MUST call a model only to allocate an owed requirement id that needs no choice of architecture, to classify an ambiguous finding of review round 1 or 2, or to evaluate a spec proposal at the end of round 2.
+- 19.19 `serve` MUST evaluate at most one spec proposal (`ROUND2_MAX_SPEC_PROPOSALS`) for a work item at the end of round 2, keyed by its `triage_digest`.
+- 19.20 `serve` MUST, on restart, reap the process group of a model call that a crash left running.
+- 19.21 `serve` MUST, on restart, match an in-flight `triage_digest` against the proposals log, and start no second call and write no second proposal for it.
+- 20.1 `agentik_runner.sandbox_settings` MUST name each `features/*.feature` file of a managed repository in a builder's `denyWrite` list and leave it readable.
+- 20.2 On Linux, `agentik_runner.sandbox_settings` MUST start a builder in a namespace sandbox that does not mount the product repository.
+- 20.3 On macOS, `agentik_runner.sandbox_settings` MUST deny a builder reads of the product's holdout paths through Claude Code's read-deny settings.
+- 20.4 On macOS, the builder's `PreToolUse` path guard MUST deny a tool call that names a holdout path.
+- 20.5 `agentik_runner` MUST NOT wrap a builder in an outer `sandbox-exec` on macOS.
+- 20.6 `serve` MUST, before it spawns a builder, read a holdout canary by file and by `git show` inside the builder's sandbox, and refuse to spawn when either read yields the canary's plaintext.
 
 ### Usage limits
 - 12.1 `pauseFor` MUST set a pause's `Scope` to the limit's `Scope` when the limit's `Kind` is `stream.KindModel` and it names a reset.
