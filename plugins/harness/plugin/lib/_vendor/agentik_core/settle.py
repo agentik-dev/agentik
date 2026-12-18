@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """agentik_core.settle: the screen a landing runs over `main..<branch>` before it merges.
 
-    /usr/bin/python3 -I -m agentik_core.settle <repo> <branch> [--main NAME]
+    /usr/bin/python3 -I -m agentik_core.settle <repo> <branch> [--main NAME] [--base COMMIT]
 
 hq ADR 136 and design/57 section 7.2 Step 2: the files `main..<branch>` changes are screened
 against patterns(refs/heads/main's lists) and patterns(<branch>'s lists), every
@@ -27,7 +27,10 @@ settle does not count) are refused `merge-base`, and a raw-diff status outside A
 (design/57 section 5.1 item 3) is reported in Verdict.build_triggers and one
 `settle: build-trigger: <path>` line each; it refuses nothing.
 
-Exit 0: accepted. Exit 1: refused, one `settle: refused: <reason>: <path>: <detail>` line a
+`--base`, a full commit id, is read in place of refs/heads/<main> (a landing passes the commit
+it read as main, so the screen is of the exact commits it merges). Exit 0: accepted, with
+`settle: tree <id>`, the tree screened (the tip's where main is an ancestor of the tip, the
+merge's otherwise; a landing commits only where its merge's tree is that one). Exit 1: refused, one `settle: refused: <reason>: <path>: <detail>` line a
 finding on stdout. Exit 2: an error (usage, a ref that is not there, a git call that failed);
 fail-closed, the landing does not go on. Nothing is ever written: every git call is a read, run
 with --no-optional-locks so not even the index is refreshed, and the merge's objects go to a
@@ -71,10 +74,13 @@ NAMED_OVERRIDES = (
     "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_ATTR_SOURCE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
 )
-# Every git call: replacement refs, optional locks, the attributes file, the fsmonitor and the
-# commit-graph file (which a repository can forge) all off.
-GIT_ARGS = ("--no-replace-objects", "--no-optional-locks",
-            "-c", "core.attributesFile=/dev/null", "-c", "core.fsmonitor=false",
+# Every git call: the fsmonitor, hooks, replacement refs, optional locks, the attributes file
+# and the commit-graph file (which a repository can forge) all off. It opens with the landing's
+# own pair (agentik_runner.land GIT_SAFE), since a landing runs settle and every git process a
+# landing starts opens with that pair.
+GIT_ARGS = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+            "--no-replace-objects", "--no-optional-locks",
+            "-c", "core.attributesFile=/dev/null",
             "-c", "core.commitGraph=false", "-c", "core.quotePath=false")
 # The merge with main (hq ADR 136): renames on, bounded at 8,192 on merge-tree's own command
 # line so git's O(N^2) rename matrix cannot exhaust memory or CPU on the gate; a merge whose
@@ -129,6 +135,10 @@ class Verdict:
     error: Optional[str]
     stats: dict
     build_triggers: Tuple[str, ...] = ()
+    # R1 (s2-live-wiring-settle-landing): the id of the tree settle screened, the tip's where
+    # main is an ancestor of the tip and the one `merge_tree` wrote otherwise; None on a refusal
+    # or an error. A landing commits only where its merge's tree equals it.
+    tree: Optional[str] = None
 
 
 class GitError(Exception):
@@ -315,10 +325,13 @@ def list_prefix(path):
 # ---- the screen -------------------------------------------------------------------------------
 
 class Settle:
-    def __init__(self, repo, branch, main="main", authorised=(), env=None, trace=None):
+    def __init__(self, repo, branch, main="main", authorised=(), env=None, trace=None,
+                 base=None):
         self.repo = os.path.realpath(repo)
         self.branch = branch
         self.main_name = main
+        self.base = base      # R2: a full commit id read in place of refs/heads/<main>
+        self.screened = None  # R1: the tree screened, once the run has one
         self.authorised = {fold(a.strip("/")) for a in authorised}
         self.env = scrubbed_env(env)
         self.trace = trace          # a list the tests read: every git argv run, with its source
@@ -347,15 +360,34 @@ class Settle:
         return _decode(oid)
 
     def branch_ref(self):
+        """The tip as git is to read it. A full commit id (40 or 64 lower-case hex digits) is
+        that commit itself, checked before any name: a branch `refs/heads/<id>` never stands in
+        for the commit a landing merges (review 1, B1). Then a `refs/` name, then a branch."""
         b = self.branch
+        if len(b) in (40, 64) and all(c in "0123456789abcdef" for c in b):
+            if self.resolve(b) != b:
+                raise GitError("tip %s is no commit" % b)
+            return b
         if b.startswith("refs/"):
             return b
         heads = "refs/heads/" + b
         if self._ref_exists(heads):
             return heads
-        if len(b) in (40, 64) and all(c in "0123456789abcdef" for c in b):
-            return b
         raise GitError("no branch refs/heads/%s" % b)
+
+    def main_commit(self):
+        """R2: refs/heads/<main>'s commit, or `base` where one is given: a full commit id (40
+        or 64 lower-case hex digits) naming a commit itself, never a name, a prefix, a tag or a
+        tree; anything else is an error (fail closed)."""
+        if self.base is None:
+            return self.resolve("refs/heads/" + self.main_name)
+        b = self.base
+        if not (isinstance(b, str) and len(b) in (40, 64)
+                and all(c in "0123456789abcdef" for c in b)):
+            raise GitError("base %r is no full commit id" % (b,))
+        if self.resolve(b) != b:
+            raise GitError("base %s is no commit" % b)
+        return b
 
     def _ref_exists(self, ref):
         try:
@@ -446,7 +478,7 @@ class Settle:
     def _run(self):
         started = time.monotonic()
         self.empty = _decode(self.git("hash-object", "-t", "tree", "--stdin", stdin=b"").strip())
-        main = self.resolve("refs/heads/" + self.main_name)
+        main = self.main_commit()
         tip = self.resolve(self.branch_ref())
         mb = _decode(self.git("merge-base", main, tip, ok=(0, 1)).strip()) or self.empty
         lines = _decode(self.git("rev-list", "--parents", "--end-of-options", tip,
@@ -475,6 +507,12 @@ class Settle:
         merge = None
         if mb != main and self.within_rename_limit(mb, main, mb_tip):
             merge = self.merge_tree(main, tip)
+        # R1 (s2-live-wiring-settle-landing): the tree every screen below reads as the merge's.
+        if mb == main:
+            self.screened = _decode(self.git("rev-parse", "--verify", "--end-of-options",
+                                             tip + "^{tree}").strip())
+        else:
+            self.screened = merge
 
         self.screen_worktree()
         self.screen_gitlinks(tip_t, changed)
@@ -1008,13 +1046,15 @@ def attribute_lines(data):
     return found
 
 
-def screen(repo, branch, *, main="main", authorised=(), env=None):
-    """design/59 section 3.3: the verdict on `refs/heads/<main>..<branch>` in `repo`. Never
-    raises: a git failure or any other fault is EXIT_ERROR with `error` set (fail closed).
-    `env` is the base environment git's is scrubbed from (os.environ when None)."""
+def screen(repo, branch, *, main="main", base=None, authorised=(), env=None):
+    """design/59 section 3.3: the verdict on `refs/heads/<main>..<branch>` in `repo`, or on
+    `<base>..<branch>` where `base`, a full commit id, is given (R2). Never raises: a git
+    failure or any other fault is EXIT_ERROR with `error` set (fail closed). `env` is the base
+    environment git's is scrubbed from (os.environ when None). Verdict.tree is the tree screened
+    on EXIT_OK alone (R1)."""
     s = None
     try:
-        s = Settle(repo, branch, main=main, authorised=authorised, env=env)
+        s = Settle(repo, branch, main=main, authorised=authorised, env=env, base=base)
         s.run()
     except GitError as exc:
         return Verdict(EXIT_ERROR, (), str(exc), dict(s.stats) if s else {})
@@ -1022,11 +1062,15 @@ def screen(repo, branch, *, main="main", authorised=(), env=None):
         return Verdict(EXIT_ERROR, (), "%s: %s" % (type(exc).__name__, exc),
                        dict(s.stats) if s else {})
     refusals = tuple(Refusal(*r) for r in s.refusals)
+    tree = s.screened
+    if not refusals and not (isinstance(tree, str) and len(tree) in (40, 64)
+                             and not tree.strip("0123456789abcdef")):
+        return Verdict(EXIT_ERROR, (), "no tree was screened", dict(s.stats))
     return Verdict(EXIT_REFUSED if refusals else EXIT_OK, refusals, None, dict(s.stats),
-                   tuple(s.build_triggers))
+                   tuple(s.build_triggers), None if refusals else tree)
 
 
-USAGE = "usage: settle <repo> <branch> [--main NAME]\n"
+USAGE = "usage: settle <repo> <branch> [--main NAME] [--base COMMIT]\n"
 
 
 def _write(stream, text):
@@ -1044,11 +1088,13 @@ def _write(stream, text):
 
 def main(argv):
     out, err = sys.stdout, sys.stderr
-    args, main_name = [], "main"
+    args, main_name, base = [], "main", None
     it = iter(argv[1:])
     for a in it:
         if a == "--main":
             main_name = next(it, "")
+        elif a == "--base":
+            base = next(it, "")
         elif a in ("-h", "--help"):
             _write(out, __doc__)
             return EXIT_OK
@@ -1060,7 +1106,7 @@ def main(argv):
     if len(args) != 2 or not main_name:
         _write(err, USAGE)
         return EXIT_ERROR
-    v = screen(args[0], args[1], main=main_name)
+    v = screen(args[0], args[1], main=main_name, base=base)
     if v.code == EXIT_ERROR:
         _write(out, "settle: error: %s\n" % v.error)
         return EXIT_ERROR
@@ -1070,8 +1116,10 @@ def main(argv):
         _write(out, "settle: build-trigger: %s\n" % p)
     if v.refusals:
         return EXIT_REFUSED
-    _write(out, "settle: accepted refs/heads/%s..%s (%d commits, %d paths changed, %.2f s)\n"
-           % (main_name, args[1], v.stats["commits"], v.stats["changed"], v.stats["seconds"]))
+    _write(out, "settle: tree %s\n" % v.tree)
+    _write(out, "settle: accepted %s..%s (%d commits, %d paths changed, %.2f s)\n"
+           % (base or "refs/heads/" + main_name, args[1], v.stats["commits"],
+              v.stats["changed"], v.stats["seconds"]))
     return EXIT_OK
 
 

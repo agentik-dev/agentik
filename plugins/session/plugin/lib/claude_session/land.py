@@ -38,6 +38,7 @@ from agentik_runner.land import (
     CUT, DROPPED, FRESH, MAIN, MAKE_VARS, NO_FSMONITOR, STOPS, USAGE, has_target, job_steps,
     log_size, note, on_cut, precedence, range_scan, read, read_z, Red, require_main, resolve_repo,
     run, run_scan, tail_lines, tree_scan, unscanned, version_in, worktree_dirt, worktrees,
+    git_config_env, sanitized_git_env,
 )
 
 # ---- one check proves a landing (packet nw5-check-proof, design/31 items 21 to 24) ---------
@@ -47,6 +48,9 @@ CHECK_TOOLS = ("make", "git", "python3", "go")
 TOOL_TIMEOUT = 10
 TOOL_UNREADABLE = "unreadable"
 _HEX16 = re.compile(r"^[0-9a-f]{16}\Z")
+# The landing's own git settings, which `sanitized_git_env` gives every child of a gate job,
+# the check among them: never compared (`env_differs`); `substituted` reads a record's.
+PINNED = (_runner.NO_REPLACE, _runner.GRAFTS)
 
 
 def check_config(tree=None):
@@ -61,13 +65,6 @@ def dropped(name, drop):
     """Whether `name` is one of `drop`, a name or a shell pattern, case kept (brief 2, R2)."""
     import fnmatch
     return any(fnmatch.fnmatchcase(name, p) for p in drop)
-
-
-def git_config_env(name):
-    """Whether `name` is one of git's inherited config variables (hq ADR 154, ss1 R5)."""
-    return name in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS") \
-        or (name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
-            and name.rsplit("_", 1)[-1].isascii() and name.rsplit("_", 1)[-1].isdigit())
 
 
 # A counted pair's name with any number of digits: `gate.GIT_PAIR` stops at ten, and
@@ -153,11 +150,10 @@ def bare_env(drop=()):
     its job's record (R2)."""
     from . import gate
     kept = gate.split_env(os.environ)[0]
-    out = {k: v for k, v in kept.items()
-           if k not in DROPPED and k != FRESH and not git_config_env(k)
-           and (k == gate.JOB_MARK or not dropped(k, drop))}
-    out.update(barrier_pairs(dict(os.environ)))
-    return out
+    return sanitized_git_env({k: v for k, v in kept.items()
+                              if k not in DROPPED and k != FRESH
+                              and (k == gate.JOB_MARK or not dropped(k, drop))},
+                             barrier_pairs(dict(os.environ)))
 
 
 def check_env(tree, drop):
@@ -199,10 +195,14 @@ def env_differs(was, now, held=None, ignore=()):
     what a record from before gs1-gate-env (G3) holds of the withheld: a name withheld by its
     name, or one that `held`, `held_digest()`, holds with the record's own digest; an old
     record's git config names compare as any name: the push barrier's pairs match where both
-    sides hold them, and any other is refused (ss1 R5, ss1-...-2 R2)."""
+    sides hold them, and any other is refused (ss1 R5, ss1-...-2 R2). Nor are `PINNED`'s two
+    names: every script a landing or a check starts runs with the landing's own values of them,
+    whatever its caller held (`_runner.git_env`), so they never set two checks apart, and the
+    landing's own environment holds them where its builder's check record does not
+    (s2-live-wiring-settle-landing, the check of c6f4765aa)."""
     from . import gate
     held = held or {}
-    skipped = set(ignore)
+    skipped = set(ignore) | set(PINNED)
     return next((k for k in sorted(set(was) | set(now))
                  if k not in skipped and k not in gate.GRANT_ENV and not gate.withheld(k)
                  and was.get(k) != now.get(k, held.get(k))), None)
@@ -507,6 +507,9 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     was = rec.get("env")
     if not isinstance(was, dict):
         return None, "%s holds no environment" % gid
+    why = substituted(gid, was, repo)
+    if why:
+        return None, why
     now_env = check_env(tree, drop)
     has_identity = "uid" in rec or "tools" in rec
     if has_identity:
@@ -539,6 +542,53 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     if red:
         return None, "%s is red after %s" % (red, gid)
     return gid, ""
+
+
+def _value_digest(value):
+    """`env_digest`'s digest of one value."""
+    import hashlib
+    return hashlib.sha256(value.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def substituted(gid, was, repo):
+    """The owner's ruling on update 19, Part 1.2 (b): why the record `gid`, whose `env` digests
+    are `was`, may have read substituted objects, or "". A record holding GIT_REPLACE_REF_BASE,
+    a GIT_GRAFT_FILE other than /dev/null, or a GIT_NO_REPLACE_OBJECTS other than 1 is refused.
+    A record holding no GIT_NO_REPLACE_OBJECTS predates the rule: it is taken only where
+    `live_substitutes` finds nothing in `repo`. Wherever a record does not pin the null graft
+    file, it ran with `info/grafts` read: a live one refuses it (the hardening round, F1)."""
+    if _runner.REPLACE_BASE in was:
+        return "%s ran with %s" % (gid, _runner.REPLACE_BASE)
+    if _runner.GRAFTS in was and was[_runner.GRAFTS] != _value_digest(os.devnull):
+        return "%s ran with a %s" % (gid, _runner.GRAFTS)
+    if _runner.NO_REPLACE in was and was[_runner.NO_REPLACE] != _value_digest("1"):
+        return "%s ran with %s not 1" % (gid, _runner.NO_REPLACE)
+    legacy = _runner.NO_REPLACE not in was
+    live = live_substitutes(repo, replace=legacy, grafts=_runner.GRAFTS not in was)
+    if not live:
+        return ""
+    if legacy:
+        return "%s predates %s and %s" % (gid, _runner.NO_REPLACE, live)
+    return "%s pins no %s and %s" % (gid, _runner.GRAFTS, live)
+
+
+def live_substitutes(repo, replace=True, grafts=True):
+    """What could stand in for an object in `repo` now, or "": with `replace`, a ref under
+    `refs/replace/`, loose or packed (`git for-each-ref`); with `grafts`,
+    `<git-common-dir>/info/grafts`; a read that fails names itself, so the check runs."""
+    if replace:
+        code, out = read(repo, "for-each-ref", "--format=%(refname)", "refs/replace/")
+        if code != 0:
+            return "its replace refs are unreadable"
+        if out:
+            return "a replace ref is live (%s)" % out.split()[0]
+    if grafts:
+        code, common = read(repo, "rev-parse", "--git-common-dir")
+        if code != 0 or not common:
+            return "its git folder is unreadable"
+        if os.path.lexists(os.path.join(repo, common, "info", "grafts")):
+            return "info/grafts exists"
+    return ""
 
 
 def kept_for_run(root, tree):

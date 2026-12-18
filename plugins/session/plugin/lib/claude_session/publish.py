@@ -352,6 +352,9 @@ def record_proves(root, repo, s):
         doc = gate._load(gate.result_path(root, gid))
         if doc is None or not _zero(doc.get("exit")) or doc.get("make_env") != []:
             return None
+        # The hardening round, B1: update 19 Part 1.2 (b) holds here as at the kept check.
+        if land.substituted(gid, env, repo):
+            return None
         if land.env_differs(env, land.env_digest(land.check_env(where, drop)),
                             land.held_digest()) is not None:
             return None
