@@ -418,7 +418,8 @@ GROUPS = (
     ("system", ("doctor", "describe", "install-cli"),
      "environment checks, suite metadata, and launcher install"),
     # e7 R1 (n286): format 2's verbs, so the groups hold every verb the parser adds
-    ("adr", ("propose", "accept", "reject", "prefer", "prefs"),
+    # qa4: `challenge` mints the code `accept --code` (and `render --repair --code`) takes
+    ("adr", ("propose", "accept", "reject", "prefer", "prefs", "challenge"),
      "propose, accept and reject a format-2 ledger's ADRs and preferences"),
 )
 
