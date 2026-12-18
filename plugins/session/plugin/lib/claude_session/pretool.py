@@ -98,9 +98,15 @@ def run(guard, t0, limit, event="PreToolUse", began=None) -> int:
                          warm if measured(t0) else None)
 
 
-def main(cli, began=None) -> None:
-    """The runner's entry: `cli()` is the program, as a process; a PreToolUse hook's is held."""
+def _cli():
+    from .cli import main as program
+    return program()
+
+
+def main(began=None, cli=_cli) -> None:
+    """The runner's entry, before the CLI is imported: a PreToolUse hook is run here, its guard
+    held, and the process ends; any other command line returns to the runner."""
     if sys.argv[1:2] != ["hook"] or sys.argv[2:] not in [[e] for e in EVENTS]:
-        raise SystemExit(cli())
+        return
     code = run(cli, take_t0(os.environ), declared_wall() - MARGIN, sys.argv[2], began)
     os._exit(code & 255)        # everything is written: no teardown
