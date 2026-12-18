@@ -305,10 +305,12 @@ def test_s3_r12_a_setting_the_gate_withholds_refuses_before_the_queue(home_ident
 @pytest.mark.parametrize("held, withheld, named", [
     ({}, ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"], "GIT_CONFIG_KEY_0"),
     ({}, ["GIT_AUTHOR_NAME"], "GIT_AUTHOR_NAME"),
+    ({}, ["GIT_CONFIG_GLOBAL"], "GIT_CONFIG_GLOBAL"),
     ({"GIT_CONFIG_COUNT": 1}, [], "GIT_CONFIG_COUNT"),
     ({"GIT_CONFIG_VALUE_0": 70707}, [], "GIT_CONFIG_VALUE_0"),
     ({"GIT_AUTHOR_NAME": 70707}, [], "GIT_AUTHOR_NAME")],
-    ids=["pair-withheld", "author-withheld", "count-number", "value-number", "author-number"])
+    ids=["pair-withheld", "author-withheld", "global-withheld", "count-number", "value-number",
+         "author-number"])
 def test_s3_r12_the_job_refuses_an_entry_that_lost_a_git_setting(home_ident, held, withheld,
                                                                 named):
     """N1, N2: an entry that lists one as withheld, or holds one that is not a string."""
@@ -330,6 +332,70 @@ def test_s3_r12_the_job_refuses_an_entry_that_lost_a_git_setting(home_ident, hel
     assert (p.returncode, p.stdout) == (2, ""), p.stderr
     assert p.stderr.startswith("commit: ") and named in p.stderr, p.stderr
     assert "70707" not in p.stderr and "Probe Caller" not in p.stderr, p.stderr
+
+
+# ---- review 3 (R16): every other variable git reads an identity from -------------------------
+
+READ_FROM = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME", "HOME", "EMAIL"]
+
+
+def _ident_by(box, name, part):
+    """The caller's environment where git reads `Probe Caller` through `name` alone, its value
+    holding `part`: a file or a folder under a folder `part`, or the address for `EMAIL`."""
+    home, d = Path(os.environ["HOME"]), box.path.parent / part
+    text = f"[user]\n\tname = Probe Caller\n\temail = {part}{AT}\n"
+    (d / "git").mkdir(parents=True)
+    quiet = Path(".claude", "agentik", "profiles.yaml")     # the fixture home's gate figures
+    (d / quiet).parent.mkdir(parents=True)
+    (d / quiet).write_text((home / quiet).read_text())
+    for f in (d / "gitconfig", d / ".gitconfig", d / "git" / "config"):
+        f.write_text(text)
+    env = dict(box.env)
+    if name == "EMAIL":
+        (home / ".gitconfig").write_text("[user]\n\tname = Probe Caller\n")
+        return {**env, name: part + AT}
+    if name in ("GIT_CONFIG_SYSTEM", "XDG_CONFIG_HOME"):    # the home's file would win
+        (home / ".gitconfig").unlink()
+    if name == "GIT_CONFIG_SYSTEM":
+        del env["GIT_CONFIG_NOSYSTEM"]
+    return {**env, name: str(d / "gitconfig" if name.startswith("GIT_CONFIG_") else d)}
+
+
+@pytest.mark.parametrize("name", READ_FROM)
+def test_s3_r16_a_withheld_variable_git_reads_an_identity_from_refuses(home_ident, name,
+                                                                       monkeypatch):
+    """F1, N1: as R12's, for the variables that name git's config files and for `EMAIL`. `HOME`
+    runs in this process, its queue write stubbed: a job with no HOME reads the account's own."""
+    box = home_ident
+    env = _ident_by(box, name, SHAPED)
+    assert name in gate.entry_env(env)[1]
+    if name == "HOME":
+        def queued(*a, **kw):
+            raise gate.GateError("the queue was reached")
+        monkeypatch.setattr(gate, "enqueue", queued)
+        monkeypatch.setenv("HOME", env["HOME"])
+        rc, out, err = run("commit", "a.txt", "--check", "make check", "--message-file",
+                           str(box.msg))
+    else:
+        p = _caller(box, "a.txt", env=env)
+        out, err = p.communicate(timeout=60)
+        rc = p.returncode
+    assert box.head() == box.base, (out, err)
+    assert (rc, out) == (2, ""), (out, err)
+    assert name in err and SHAPED not in err and "Probe Caller" not in err, name
+    assert not _ids() and not gate.entries(resolver.state_dir(os.environ)), err
+
+
+@pytest.mark.parametrize("name", READ_FROM)
+def test_s3_r16_a_plain_value_commits_under_the_callers_identity(home_ident, name):
+    """The same variables with a value the gate keeps: the job reads them and commits as the
+    caller would."""
+    box = home_ident
+    p = _caller(box, "a.txt", env=_ident_by(box, name, "plain"))
+    out, err = p.communicate(timeout=60)
+    assert p.returncode == 0, (out, err)
+    who = git(box.path, "log", "-1", "--format=%an <%ae>|%cn <%ce>")
+    assert who == "|".join([f"Probe Caller <plain{AT}>"] * 2), who
 
 
 # ---- review 2 (R13): a job that holds the gate's slot never waits for the commit lock --------
