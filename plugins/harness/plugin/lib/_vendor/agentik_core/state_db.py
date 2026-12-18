@@ -5,12 +5,16 @@ question batches and the review reports' index. No hook opens it (hq ADR 138); a
 heartbeat through `agentik_core.spools`, which never imports this module.
 
 - `open(path)` sets WAL, foreign keys and a 1500 ms busy timeout on every connection and makes
-  schema version 1 in one `BEGIN IMMEDIATE`. It refuses, as `Unavailable(<reason>)`, an SQLite
+  schema version 2 in one `BEGIN IMMEDIATE`; a version 1 store moves to 2 in two phases (the
+  roots' repositories read with git and no lock, then one transaction; `_migrate`). It refuses, as `Unavailable(<reason>)`, an SQLite
   below 3.54.0 or one without FTS5, and makes no folder. A file whose version is above this
   module's raises `TooNew`.
 - Times are UTC ISO-8601 text to the second (`2025-12-13T10:00:00Z`); every accessor that
   reads the clock takes `now`, epoch seconds, from its caller.
 - A connection is in autocommit mode; each accessor holds its own `BEGIN IMMEDIATE`.
+- Schema 2 binds each records name to one repository (`records_names`, `repositories`):
+  `import_hq` and `park_finding` bind a name on its first write and refuse it from another
+  repository (`RecordsNameTaken`); five triggers keep a binding from changing.
 - `export_snapshot` writes the format `agentik.snapshot/1`, this module's own: an object with
   `schema`, `work_items` (the open ones) and `findings` (the parked S3 ones), each a list of
   the table's rows by id, keys sorted, so an unchanged store gives the same bytes.
@@ -28,11 +32,22 @@ import os
 import re
 import secrets
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
+from collections import namedtuple
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+IDENTITY_TIMEOUT = 10                   # seconds one `git rev-parse` may take
+MIGRATE_BUDGET = 30.0                   # seconds of git the move to schema 2 may spend, in all
+MIGRATE_LOCKS = 3                       # phase B's locks at most (`_migrate`)
+GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                     "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+                     "GIT_NAMESPACE")
+RUN_NAME_KEY = "records_repo"           # a schema 1 run's name, in its `counts`
+GATE_ISSUE = "gate: unreadable result.json"
 MIN_SQLITE = (3, 54, 0)
 BUSY_TIMEOUT_MS = 1500
 S4_DAYS = 30
@@ -69,7 +84,9 @@ def _check_json_depth(text: str, limit: int = MAX_JSON_DEPTH) -> None:
 
 
 class StateError(Exception):
-    """The store refused; `reason` says why in one line."""
+    """The store refused; `reason` says why in one line, `code` names it for a verb's JSON."""
+
+    code = "store_unavailable"
 
     def __init__(self, reason: str):
         super().__init__(reason)
@@ -82,6 +99,49 @@ class Unavailable(StateError):
 
 class TooNew(StateError):
     """The file's schema version is above `SCHEMA_VERSION`."""
+
+
+class RepoUnreadable(StateError):
+    """git cannot tell which repository a root is (`repo_identity`)."""
+
+    code = "repo_unreadable"
+
+
+class InvalidEncoding(StateError):
+    """A root, or the path git names for it, is not UTF-8 or holds a NUL."""
+
+    code = "invalid_encoding"
+
+
+class RecordsNameEmpty(StateError):
+    """The records name is empty: no `records_repo` given, and the root has no folder name."""
+
+    code = "records_repo_empty"
+
+
+class RecordsNameTaken(StateError):
+    """The records name is bound to another repository (`bound_identity`), or held
+    (`held`, `held_detail`) and not claimed; `identity` is the writer's."""
+
+    code = "records_repo_taken"
+
+    def __init__(self, name: str, *, bound_identity, held, held_detail, identity: str):
+        if held:
+            why = "the records name %s is held (%s): %s" % (name, held, held_detail or "")
+        else:
+            why = ("the records name %s is bound to the repository at %s; this root's is %s"
+                   % (name, bound_identity, identity))
+        super().__init__(why)
+        self.name = name
+        self.bound_identity = bound_identity
+        self.held = held
+        self.held_detail = held_detail
+        self.identity = identity
+
+
+Identity = namedtuple("Identity", "identity kind")
+Identity.__doc__ = """A repository: `identity` the disk-spelled real path of its common git
+directory (`kind` `git`), or of a folder no git repository holds (`kind` `folder`)."""
 
 
 # Version 1: the prototype's tables the owner named (hq ADR 138), `records_repo` as text.
@@ -195,8 +255,49 @@ _V1 = (
         title, body,
         content = '', contentless_delete = 1, tokenize = 'unicode61 remove_diacritics 2')""",
 )
-_MIGRATIONS = {1: _V1}
-_NOTES = {1: "version 1: hq ADR 138's tables"}
+# Version 2: a records name bound to one repository (the design record's section 2, as
+# written). The tables and columns come before the back-fill, the triggers after it.
+_V2 = (
+    """CREATE TABLE repositories (
+  id INTEGER PRIMARY KEY,
+  identity TEXT NOT NULL UNIQUE CHECK (typeof(identity) = 'text' AND identity <> ''
+                                      AND instr(identity, char(0)) = 0),
+  kind TEXT NOT NULL CHECK (kind IN ('git', 'folder')),
+  first_seen_at TEXT NOT NULL)""",
+    """CREATE TABLE records_names (
+  name TEXT NOT NULL PRIMARY KEY CHECK (typeof(name) = 'text' AND name <> ''),
+  repo_id INTEGER REFERENCES repositories(id),
+  held TEXT CHECK (held IN ('gone', 'shared', 'unknown')),
+  held_detail TEXT CHECK (held_detail IS NULL OR typeof(held_detail) = 'text'),
+  bound_at TEXT NOT NULL,
+  CHECK ((repo_id IS NULL) <> (held IS NULL)),
+  CHECK (held IS NOT NULL OR held_detail IS NULL))""",
+    """ALTER TABLE import_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'rows'
+  CHECK (kind IN ('rows', 'results'))""",
+    "ALTER TABLE import_runs ADD COLUMN records_repo TEXT",
+    "ALTER TABLE import_runs ADD COLUMN repo_id INTEGER REFERENCES repositories(id)",
+)
+_V2_TRIGGERS = (
+    """CREATE TRIGGER import_runs_bound BEFORE INSERT ON import_runs
+  WHEN (NEW.kind = 'rows' AND NOT EXISTS (SELECT 1 FROM records_names
+          WHERE name = NEW.records_repo AND repo_id = NEW.repo_id))
+    OR (NEW.kind = 'results' AND (NEW.records_repo IS NOT NULL OR NEW.repo_id IS NOT NULL))
+  BEGIN SELECT RAISE(ABORT, 'agentik store schema 2: the run''s records name is not bound to its repository; update the agentik plugin'); END""",
+    """CREATE TRIGGER import_runs_fixed BEFORE UPDATE OF kind, records_repo, repo_id ON import_runs
+  BEGIN SELECT RAISE(ABORT, 'agentik store schema 2: a run''s kind, name and repository do not change'); END""",
+    """CREATE TRIGGER records_names_once BEFORE INSERT ON records_names
+  WHEN EXISTS (SELECT 1 FROM records_names WHERE name = NEW.name)
+  BEGIN SELECT RAISE(ABORT, 'agentik store schema 2: the records name has a record'); END""",
+    """CREATE TRIGGER records_names_fixed BEFORE UPDATE OF name, repo_id ON records_names
+  WHEN OLD.repo_id IS NOT NULL OR NEW.name IS NOT OLD.name
+  BEGIN SELECT RAISE(ABORT, 'agentik store schema 2: a bound records name does not change'); END""",
+    """CREATE TRIGGER records_names_kept BEFORE DELETE ON records_names
+  WHEN EXISTS (SELECT 1 FROM import_runs WHERE records_repo = OLD.name)
+  BEGIN SELECT RAISE(ABORT, 'agentik store schema 2: a records name with runs is kept'); END""",
+)
+_MIGRATIONS = {1: _V1, 2: _V2}
+_NOTES = {1: "version 1: hq ADR 138's tables",
+          2: "version 2: each records name bound to one repository"}
 
 
 def iso(t: float) -> str:
@@ -246,7 +347,8 @@ def _immediate(conn):
 
 
 def open(path, *, readonly: bool = False, probe=probe) -> sqlite3.Connection:  # noqa: A001
-    """A connection to the store at `path`, schema version 1 made where it is absent.
+    """A connection to the store at `path`, schema version 2 made where it is absent and a
+    version 1 store moved to it (`_migrate`).
 
     `readonly` opens `mode=ro` and never migrates. `probe` returns (version tuple, has FTS5);
     tests inject it. Nothing creates a folder: an absent one is `Unavailable`."""
@@ -281,16 +383,358 @@ def open(path, *, readonly: bool = False, probe=probe) -> sqlite3.Connection:  #
     return conn
 
 
+def schema_version(conn) -> int:
+    """The store's schema version: 0 for an empty file, 1 for a store no schema 2 library has
+    written, 2 at this module's (a read-only open never migrates)."""
+    return _version(conn)
+
+
 def _migrate(conn) -> None:
+    """Make the schema where it is absent; move a version 1 store to 2 in two phases.
+
+    Phase A, with no lock, resolves each distinct import root to a repository with git
+    (`_resolve_roots`). Phase B, one `BEGIN IMMEDIATE`, reads the version again (2: nothing to
+    do), reads every run and row from the tables, and where a root the lock shows is not in
+    phase A's map rolls back, resolves it, and locks again, `MIGRATE_LOCKS` locks at most, the
+    last lock's missing roots `unreadable`. The DDL, the back-fill and version row 2 are one
+    transaction: a failure leaves version 1 whole."""
     with _immediate(conn):
         v = _version(conn)
         if v > SCHEMA_VERSION:
             raise TooNew("schema version %d is above %d" % (v, SCHEMA_VERSION))
-        for n in range(v + 1, SCHEMA_VERSION + 1):
-            for stmt in (_V1 if n == 1 else _MIGRATIONS[n]):
+        if v == 0:
+            for stmt in _V1 + _V2 + _V2_TRIGGERS:
                 conn.execute(stmt)
-            conn.execute("INSERT INTO schema_version (version, applied_at, note) "
-                         "VALUES (?, ?, ?)", (n, iso(time.time()), _NOTES[n]))
+            for n in (1, 2):
+                conn.execute("INSERT INTO schema_version (version, applied_at, note) "
+                             "VALUES (?, ?, ?)", (n, iso(time.time()), _NOTES[n]))
+            return
+        if v == SCHEMA_VERSION:
+            return
+        roots = _distinct_roots(conn)
+    deadline = time.monotonic() + MIGRATE_BUDGET
+    resolved = {}
+    if roots:
+        sys.stderr.write("agentik store: moving to schema 2; reading %d import roots with git "
+                         "(at most %d s, once)\n" % (len(roots), int(MIGRATE_BUDGET)))
+        sys.stderr.flush()
+        resolved.update(_resolve_roots(roots, deadline))
+    for lock in range(1, MIGRATE_LOCKS + 1):
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            v = _version(conn)
+            if v > SCHEMA_VERSION:
+                raise TooNew("schema version %d is above %d" % (v, SCHEMA_VERSION))
+            missing = [] if v == SCHEMA_VERSION else [
+                r for r in _distinct_roots(conn) if r not in resolved]
+            done = v == SCHEMA_VERSION or not missing or lock == MIGRATE_LOCKS
+            if v != SCHEMA_VERSION and done:
+                for r in missing:
+                    resolved[r] = "unreadable"
+                _to_v2(conn, resolved)
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        if done:
+            conn.execute("COMMIT")
+            return
+        conn.execute("ROLLBACK")
+        resolved.update(_resolve_roots(missing, deadline))
+
+
+def _distinct_roots(conn) -> list:
+    return [bytes(r[0]) for r in conn.execute(
+        "SELECT DISTINCT CAST(source_root AS BLOB) FROM import_runs "
+        "WHERE source_root IS NOT NULL ORDER BY 1")]
+
+
+def _root_text(raw: bytes):
+    """A stored root as text, or None where it is not UTF-8 or holds a NUL."""
+    try:
+        text = bytes(raw).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return None if "\0" in text or not text else text
+
+
+def _resolve_roots(roots, deadline: float, env=None) -> dict:
+    """Each stored root (bytes) to its `Identity`, or `not text`, `gone` or `unreadable`: git
+    once for each root that is text and a folder, while `deadline` (monotonic) has not come;
+    after it the rest are `unreadable`. A call's timeout is `IDENTITY_TIMEOUT` or what is left
+    of the deadline, the smaller. Never under a lock (phase A)."""
+    out = {}
+    for raw in roots:
+        text = _root_text(raw)
+        if text is None:
+            out[raw] = "not text"
+        elif not os.path.isdir(text):
+            out[raw] = "gone"
+        else:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                out[raw] = "unreadable"
+                continue
+            try:
+                out[raw] = repo_identity(text, env=env, timeout=min(IDENTITY_TIMEOUT, left))
+            except (RepoUnreadable, InvalidEncoding):
+                out[raw] = "unreadable"
+    return out
+
+
+def _counts_name(counts):
+    """A schema 1 run's records name from its `counts` (bytes), by `work_cli._run_name`'s
+    rule: not UTF-8, not JSON, nested past `MAX_JSON_DEPTH`, no object or no text name is
+    None."""
+    if counts is None:
+        return None
+    try:
+        text = bytes(counts).decode("utf-8")
+        _check_json_depth(text)
+        doc = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    name = doc.get(RUN_NAME_KEY) if isinstance(doc, dict) else None
+    return name if isinstance(name, str) and name else None
+
+
+def _run_kind(counts, finished_at, issue_kinds) -> str:
+    try:
+        text = bytes(counts).decode("utf-8") if counts is not None else ""
+        _check_json_depth(text)
+        doc = json.loads(text) if text else None
+    except (ValueError, RecursionError):
+        doc = None
+    if isinstance(doc, dict) and set(doc) == {"gate_jobs"}:
+        return "results"
+    if finished_at is None and issue_kinds and all(k == GATE_ISSUE for k in issue_kinds):
+        return "results"
+    return "rows"
+
+
+def _shown(raw: bytes) -> str:
+    return bytes(raw).decode("utf-8", "backslashreplace").replace("\0", "\\x00")
+
+
+def _to_v2(conn, resolved: dict) -> None:
+    """Phase B's work under the lock, SQL alone: the DDL, each run's kind and name, each name
+    holding rows bound or held, the triggers and version row 2."""
+    applied = iso(time.time())
+    for stmt in _V2:
+        conn.execute(stmt)
+    issues = {}
+    for run_id, kind in conn.execute("SELECT run_id, kind FROM import_issues"):
+        issues.setdefault(run_id, []).append(kind)
+    runs = []   # (id, second, root bytes, kind, name)
+    for rid, started, finished, root, counts in conn.execute(
+            "SELECT id, started_at, finished_at, CAST(source_root AS BLOB), "
+            "CAST(counts AS BLOB) FROM import_runs ORDER BY id").fetchall():
+        kind = _run_kind(counts, finished, issues.get(rid))
+        runs.append([rid, started, bytes(root or b""), kind,
+                     _counts_name(counts) if kind == "rows" else None])
+    name_seconds = _name_seconds(conn)
+    seconds = {}   # second -> the names of the rows written then
+    for name, second_set in name_seconds.items():
+        for second in second_set:
+            seconds.setdefault(second, set()).add(name)
+    unnamed = {}
+    for run in runs:
+        if run[3] == "rows" and run[4] is None:
+            unnamed.setdefault(run[1], []).append(run)
+    for second, group in unnamed.items():
+        names = seconds.get(second, set())
+        if len(group) == 1 and len(names) == 1 and isinstance(next(iter(names)), str):
+            group[0][4] = next(iter(names))
+    repo_ids = {}
+
+    def repo_id(ident) -> int:
+        if ident.identity not in repo_ids:
+            conn.execute("INSERT INTO repositories (identity, kind, first_seen_at) "
+                         "VALUES (?, ?, ?)", (ident.identity, ident.kind, applied))
+            repo_ids[ident.identity] = conn.execute(
+                "SELECT id FROM repositories WHERE identity = ?", (ident.identity,)).fetchone()[0]
+        return repo_ids[ident.identity]
+
+    by_second = {}
+    for rid, second, root, kind, name in runs:
+        if kind == "rows":
+            by_second.setdefault(second, []).append((root, name))
+    for name, second_set in sorted(name_seconds.items(), key=lambda kv: str(kv[0])):
+        if not isinstance(name, str) or not name:
+            continue
+        verdicts = [_second_verdict(by_second.get(s, []), name, s, resolved)
+                    for s in sorted(second_set)]
+        gone = [d for k, d in verdicts if k == "gone"]
+        unknown = [d for k, d in verdicts if k == "unknown"]
+        idents = sorted({d for k, d in verdicts if k == "repo"}, key=lambda i: i.identity)
+        if gone:
+            held = ("gone", gone[0])
+        elif unknown:
+            held = ("unknown", unknown[0])
+        elif len(idents) > 1:
+            held = ("shared", "\n".join(i.identity for i in idents))
+        else:
+            conn.execute("INSERT INTO records_names (name, repo_id, bound_at) VALUES (?, ?, ?)",
+                         (name, repo_id(idents[0]), applied))
+            continue
+        conn.execute("INSERT INTO records_names (name, held, held_detail, bound_at) "
+                     "VALUES (?, ?, ?, ?)", (name, held[0], held[1], applied))
+    for rid, second, root, kind, name in runs:
+        ident = resolved.get(root)
+        rep = repo_id(ident) if kind == "rows" and isinstance(ident, Identity) else None
+        conn.execute("UPDATE import_runs SET kind = ?, records_repo = ?, repo_id = ? "
+                     "WHERE id = ?", (kind, name, rep, rid))
+    for stmt in _V2_TRIGGERS:
+        conn.execute(stmt)
+    conn.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (?, ?, ?)",
+                 (2, applied, _NOTES[2]))
+
+
+def _name_seconds(conn) -> dict:
+    out = {}
+    for name, second in conn.execute(
+            "SELECT records_repo, imported_at FROM work_items UNION "
+            "SELECT records_repo, parked_at FROM findings").fetchall():
+        out.setdefault(name, set()).add(second)
+    return out
+
+
+def _second_verdict(runs, name: str, second: str, resolved: dict) -> tuple:
+    """What the runs of one second tell of the repository that wrote `name`'s rows then:
+    ("repo", Identity), ("gone", the root as text) or ("unknown", one line of cause)."""
+    mine = [root for root, n in runs if n == name or n is None]
+    if not mine:
+        return "unknown", "no import run started at %s" % second
+    states = [(root, resolved.get(root, "unreadable")) for root in mine]
+    for root, state in states:
+        if state in ("gone", "not text"):
+            return "gone", _shown(root)
+    for root, state in states:
+        if not isinstance(state, Identity):
+            return "unknown", "git could not read the import root %s" % _shown(root)
+    idents = {state for _, state in states}
+    if len(idents) > 1:
+        return "unknown", "runs of several repositories started at %s: %s" % (
+            second, ", ".join(sorted(_shown(r) for r, _ in states)))
+    return "repo", idents.pop()
+
+
+def repo_identity(root, env=None, timeout=None) -> Identity:
+    """The repository `root` belongs to (R3): kind `git`, the disk-spelled real path of
+    `git rev-parse --git-common-dir` joined to `root`, so a linked worktree gives its main
+    repository's and a bare repository its folder; kind `folder`, the root's disk-spelled real
+    path, only where git exits 128 with `not a git repository` and no `.git` entry is at the
+    root or above it. Any other outcome raises `RepoUnreadable`; a root or a path that is not
+    UTF-8 or holds a NUL raises `InvalidEncoding`. git runs with the caller's environment
+    (`env`, else `os.environ`, not changed) less `GIT_LOCATION_VARS`, under `LC_ALL=C`, for at
+    most `timeout` seconds (`IDENTITY_TIMEOUT` where None)."""
+    if timeout is None:
+        timeout = IDENTITY_TIMEOUT
+    root = os.fspath(root)
+    if isinstance(root, bytes):
+        try:
+            root = root.decode("utf-8")
+        except UnicodeDecodeError:
+            raise InvalidEncoding("the root is not UTF-8: %s" % _shown(root)) from None
+    _check_text("the root", root)
+    base = dict(os.environ if env is None else env)
+    run_env = {k: v for k, v in base.items() if k not in GIT_LOCATION_VARS}
+    run_env["LC_ALL"] = "C"
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", root, "rev-parse", "--git-common-dir"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=run_env, timeout=timeout)
+    except FileNotFoundError:
+        raise RepoUnreadable("no git on PATH to read %s" % root) from None
+    except subprocess.TimeoutExpired:
+        raise RepoUnreadable("git took over %g s on %s" % (timeout, root)) from None
+    except OSError as err:
+        raise RepoUnreadable("git did not run on %s: %s" % (root, err)) from None
+    if proc.returncode == 0:
+        out = proc.stdout[:-1] if proc.stdout.endswith(b"\n") else proc.stdout
+        try:
+            text = out.decode("utf-8")
+        except UnicodeDecodeError:
+            raise InvalidEncoding("git names a path that is not UTF-8 for %s" % root) from None
+        _check_text("the path git names", text)
+        if not text:
+            raise RepoUnreadable("git named no common directory for %s" % root)
+        ident = _disk_path(os.path.join(root, text))
+        _check_text("the repository's path", ident)
+        return Identity(ident, "git")
+    if proc.returncode == 128 and b"not a git repository" in proc.stderr \
+            and not _dot_git_above(root):
+        ident = _disk_path(root)
+        _check_text("the root's path", ident)
+        return Identity(ident, "folder")
+    why = proc.stderr.decode("utf-8", "backslashreplace").strip().splitlines()
+    raise RepoUnreadable("git exited %d on %s: %s" % (proc.returncode, root,
+                                                      why[-1] if why else ""))
+
+
+def _text_bytes(text: str) -> bytes:
+    """The bytes a text stands for: a lone surrogate in U+DC80..U+DCFF as its byte, and any
+    other lone surrogate as its `\\uXXXX` escape, so that showing it never raises."""
+    try:
+        return text.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "backslashreplace")
+
+
+def _check_text(what: str, text: str) -> None:
+    if "\0" in text:
+        raise InvalidEncoding("%s holds a NUL: %s" % (what, _shown(_text_bytes(text))))
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise InvalidEncoding("%s is not UTF-8: %s" % (
+            what, _text_bytes(text).decode("utf-8", "backslashreplace"))) from None
+
+
+def _dot_git_above(root: str) -> bool:
+    """Whether the root or any folder above it holds a `.git` entry, its real path's and its
+    given path's."""
+    for start in (os.path.abspath(root), os.path.realpath(root)):
+        here = start
+        while True:
+            if os.path.lexists(os.path.join(here, ".git")):
+                return True
+            up = os.path.dirname(here)
+            if up == here:
+                break
+            here = up
+    return False
+
+
+def _bind_name(conn, name: str, identity: Identity, claim: bool, now: float) -> int:
+    """Under the caller's lock: the id of `identity`'s repository, `name` bound to it where it
+    has no record (`INSERT ... SELECT ... WHERE NOT EXISTS`); a name bound to another
+    repository raises `RecordsNameTaken`, and so does a held one unless `claim`, which binds
+    it. The caller's transaction rolls back on the raise."""
+    if not isinstance(identity, Identity):
+        raise TypeError("identity is an Identity, from repo_identity")
+    stamp = iso(now)
+    conn.execute("INSERT INTO repositories (identity, kind, first_seen_at) SELECT ?, ?, ? "
+                 "WHERE NOT EXISTS (SELECT 1 FROM repositories WHERE identity = ?)",
+                 (identity.identity, identity.kind, stamp, identity.identity))
+    rid = conn.execute("SELECT id FROM repositories WHERE identity = ?",
+                       (identity.identity,)).fetchone()[0]
+    conn.execute("INSERT INTO records_names (name, repo_id, bound_at) SELECT ?, ?, ? "
+                 "WHERE NOT EXISTS (SELECT 1 FROM records_names WHERE name = ?)",
+                 (name, rid, stamp, name))
+    bound, held, detail = conn.execute(
+        "SELECT repo_id, held, held_detail FROM records_names WHERE name = ?",
+        (name,)).fetchone()
+    if bound == rid:
+        return rid
+    if bound is None and claim:
+        conn.execute("UPDATE records_names SET repo_id = ?, held = NULL, held_detail = NULL "
+                     "WHERE name = ? AND repo_id IS NULL", (rid, name))
+        return rid
+    other = None if bound is None else conn.execute(
+        "SELECT identity FROM repositories WHERE id = ?", (bound,)).fetchone()[0]
+    raise RecordsNameTaken(name, bound_identity=other, held=held, held_detail=detail,
+                           identity=identity.identity)
 
 
 def _sha256(data: bytes) -> str:
@@ -331,14 +775,18 @@ def _write_atomic(path: str, data: bytes, mode: int) -> None:
 
 # ---- R3: findings ---------------------------------------------------------------------------
 
-def park_finding(conn, *, records_repo: str, ext_id: str, level: str | None, finding: str,
-                 now: float, area: str | None = None, section: str | None = None,
+def park_finding(conn, *, records_repo: str, identity: Identity, ext_id: str,
+                 level: str | None, finding: str, now: float, area: str | None = None, section: str | None = None,
                  evidence: str | None = None, origin: str | None = None,
                  source_path: str | None = None, source_line: int | None = None,
                  source_sha256: str | None = None) -> int:
     """A parked finding, keyed by (records_repo, ext_id); its id. An S4 expires 30 days after
-    it was first parked (hq ADR 137); a second park updates the text and keeps `parked_at`."""
+    it was first parked (hq ADR 137); a second park updates the text and keeps `parked_at`.
+    `identity` (from `repo_identity`) is the writer's repository: a name with no record is
+    bound to it, and a name bound to another repository or held raises `RecordsNameTaken`,
+    nothing written."""
     with _immediate(conn):
+        _bind_name(conn, records_repo, identity, False, now)
         return _park(conn, records_repo, ext_id, level, finding, now, area, section, evidence,
                      origin, source_path, source_line, source_sha256)
 
@@ -462,9 +910,13 @@ def record_gate_result(conn, result: dict, path) -> None:
         _upsert_gate(conn, row)
 
 
-def _run_start(conn, source_root: str, now: float) -> int:
-    return conn.execute("INSERT INTO import_runs (started_at, source_root, dry_run) "
-                        "VALUES (?, ?, 0)", (iso(now), source_root)).lastrowid
+def _run_start(conn, source_root: str, now: float, *, kind: str = "rows",
+               records_repo: str | None = None, repo_id: int | None = None) -> int:
+    """A run's row: `kind` `rows` with its bound name and repository (the trigger
+    `import_runs_bound` checks the pair), or `results` with neither."""
+    return conn.execute("INSERT INTO import_runs (started_at, source_root, dry_run, kind, "
+                        "records_repo, repo_id) VALUES (?, ?, 0, ?, ?, ?)",
+                        (iso(now), source_root, kind, records_repo, repo_id)).lastrowid
 
 
 def _issue(conn, run_id: int, kind: str, path: str, detail: str = "") -> None:
@@ -532,7 +984,7 @@ def import_results(conn, gate_root, *, now: float | None = None) -> int:
     now = time.time() if now is None else now
     n = 0
     with _immediate(conn):
-        run_id = _run_start(conn, gate_root, now)
+        run_id = _run_start(conn, gate_root, now, kind="results")
         for name in sorted(os.listdir(gate_root)):
             p = os.path.join(gate_root, name, "result.json")
             if not os.path.isfile(p):
@@ -890,22 +1342,31 @@ def _import_nice(conn, run_id: int, repo: str, root: str, now: float) -> int:
 
 
 def import_hq(conn, root, now: float, *, records_repo: str | None = None,
-              check=None) -> dict:
+              identity: Identity | None = None, claim: bool = False) -> dict:
     """Read `<root>/history/rows/*/row.md` into `work_items` and `<root>/NICE_TO_HAVE.md` into
     parked `findings`, each with its path (relative to `root`) and SHA-256; the counts. Open
     or closed comes from the `done` cell alone. A malformed record is an `import_issues` line;
     a second run over unchanged files adds nothing. `records_repo` defaults to the root's
     folder name; one given is kept under that key in the run's stored counts, written in the
-    transaction that writes the run. `check`, where given, is called with `conn` after
-    `BEGIN IMMEDIATE` and before the run is written; what it raises rolls the transaction
-    back and reaches the caller, nothing written."""
+    transaction that writes the run.
+
+    `identity` is the root's repository, `repo_identity(root)` read before the lock where none
+    is given (`RepoUnreadable`, `InvalidEncoding`). Under the lock the name is
+    bound to it (`_bind_name`): a name with no record is bound, a name bound to another
+    repository raises `RecordsNameTaken`, and so does a held one unless `claim` (an import
+    made with `--records-repo`), which binds it. Each refusal rolls back, nothing written. An
+    empty name (a root with no folder name, `/`) raises `RecordsNameEmpty` before anything."""
     root = os.path.realpath(os.fspath(root))
     repo = records_repo or os.path.basename(root)
+    if not repo:
+        raise RecordsNameEmpty("the root %s has no folder name to name its records; give "
+                               "--records-repo" % root)
+    if identity is None:
+        identity = repo_identity(root)
     counts = {"work_items_added": 0, "findings_added": 0, "rows_read": 0}
     with _immediate(conn):
-        if check is not None:
-            check(conn)
-        run_id = _run_start(conn, root, now)
+        repo_id = _bind_name(conn, repo, identity, claim, now)
+        run_id = _run_start(conn, root, now, records_repo=repo, repo_id=repo_id)
         rows = os.path.join(root, "history", "rows")
         for key in sorted(os.listdir(rows)) if os.path.isdir(rows) else []:
             if not os.path.isdir(os.path.join(rows, key)):

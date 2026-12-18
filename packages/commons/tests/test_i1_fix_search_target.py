@@ -24,6 +24,9 @@ if str(ROOT / "lib") not in sys.path:
 
 from agentik_core import repo_cli, search_cli, state_db  # noqa: E402
 
+# The repository a finding parked with no import names (schema 2's `park_finding`).
+PARKED_BY = state_db.Identity("/made-up/records", "folder")
+
 NOW = 1765620000.0  # 2025-12-13T10:00:00Z
 
 
@@ -120,12 +123,31 @@ class TestR1ScopeByCommonDir(Base):
         b = self.tmp / "b" / "proj"
         _init_repo(a, {"history/rows/zeb/row.md": _row_md("zeb", "zebraword alpha")})
         _init_repo(b, {"history/rows/gir/row.md": _row_md("gir", "giraffeword alpha")})
-        conn = self.new_store()
+        # Schema 2 refuses a second repository under a taken name, so a name held by two
+        # repositories comes from a migrated store alone: the schema 1 fixture writes it.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "state_db_schema1_search_target", str(ROOT / "tests" / "fixtures" / "state_db_schema1.py"))
+        schema1 = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(schema1)
+        conn = schema1.open(str(self.db))
         try:
-            state_db.import_hq(conn, str(a), NOW)
-            state_db.import_hq(conn, str(b), NOW)
+            schema1.import_hq(conn, str(a), NOW)
+            schema1.import_hq(conn, str(b), NOW + 10)   # ten seconds apart: each run's own second
+            # --records-repo is an exact match (parked before the migration holds `proj` shared).
+            schema1.park_finding(conn, records_repo="other", ext_id="o1", level="S3",
+                                 finding="recordsword other", now=NOW)
+            schema1.park_finding(conn, records_repo="proj", ext_id="o2", level="S3",
+                                 finding="recordsword proj", now=NOW)
             names = sorted(r[0] for r in conn.execute("SELECT records_repo FROM work_items"))
             self.assertEqual(names, ["proj", "proj"])
+        finally:
+            conn.close()
+        conn = self.new_store()
+        try:
+            held = conn.execute("SELECT repo_id, held FROM records_names WHERE name = ?",
+                                ("proj",)).fetchall()
+            self.assertEqual(held, [(None, "shared")])
             search_cli.index_store(conn)
         finally:
             conn.close()
@@ -156,19 +178,16 @@ class TestR1ScopeByCommonDir(Base):
         # A row whose records_repo is a path: in scope by that path's common git directory alone.
         conn = self.new_store()
         try:
-            state_db.park_finding(conn, records_repo=str(b), ext_id="p1", level="S3",
+            state_db.park_finding(conn, records_repo=str(b),
+                                  identity=PARKED_BY, ext_id="p1", level="S3",
                                   finding="pathword in b", now=NOW)
-            state_db.park_finding(conn, records_repo=str(b / "history"), ext_id="p2", level="S3",
+            state_db.park_finding(conn, records_repo=str(b / "history"),
+                                  identity=PARKED_BY, ext_id="p2", level="S3",
                                   finding="pathword under b", now=NOW)
             # An artifact with no work item: in scope only inside the caller's checkout.
             art = b / "review.md"
             art.write_text("artifactword report\n", encoding="utf-8")
             state_db.add_review_artifact(conn, str(art), None, NOW)
-            # --records-repo is an exact match.
-            state_db.park_finding(conn, records_repo="other", ext_id="o1", level="S3",
-                                  finding="recordsword other", now=NOW)
-            state_db.park_finding(conn, records_repo="proj", ext_id="o2", level="S3",
-                                  finding="recordsword proj", now=NOW)
             search_cli.index_store(conn)
         finally:
             conn.close()
@@ -254,7 +273,8 @@ class TestR3SearchReadsOnly(Base):
         conn = state_db.open(str(store))
         try:
             search_cli.index_store(conn)
-            state_db.park_finding(conn, records_repo=str(repo), ext_id="n1", level="S3",
+            state_db.park_finding(conn, records_repo=str(repo),
+                                  identity=PARKED_BY, ext_id="n1", level="S3",
                                   finding="alpha parked finding", now=NOW)
         finally:
             conn.close()
