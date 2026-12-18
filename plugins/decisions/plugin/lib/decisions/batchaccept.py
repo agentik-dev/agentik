@@ -421,8 +421,8 @@ def ancestor_names():
     first word), or None where `ps` cannot say."""
     try:
         found = subprocess.run([PS, "-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "ucomm=",
-                                "-o", "args="], capture_output=True, text=True, timeout=WALL,
-                               stdin=subprocess.DEVNULL)
+                                "-o", "args="], capture_output=True, text=True, errors="replace",
+                               timeout=WALL, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
     if found.returncode != 0:
