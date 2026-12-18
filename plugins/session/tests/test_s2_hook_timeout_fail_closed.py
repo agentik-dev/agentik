@@ -515,7 +515,8 @@ def test_r13_term_ends_the_hook_and_the_guard(box, via, code):
                          env=box.env(FIXTURE_SLOW="kids", FIXTURE_PIDS=str(box.home / "pids")))
     try:
         p.stdin.write(box.payload("PreToolUse"))
-        p.stdin.flush()
+        p.stdin.close()
+        p.stdin = None
         until = time.monotonic() + 30
         while not pids(box):
             assert p.poll() is None and time.monotonic() < until
