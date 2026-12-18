@@ -24,13 +24,19 @@ stderr. A gate check's call runs whole as that one job, `commit --in-job <cwd>` 
 words, as `gate land` runs its landing (row s3-commit-job-survives-exit): the caller refuses
 what it can before the queue, waits, and prints the job log's last line below (`red gate exit
 <code>` where the log holds none); SIGTERM, SIGHUP or a kill of the caller leaves the job
-running, its result read by `gate status` and `gate wait <id>`. Stdout is one line, last:
+running, its result read by `gate status` and `gate wait <id>`. A call whose git settings the
+gate would withhold from the job is refused before the queue (R12). The job never waits for
+the lock below, since it holds the repo's slot: held by another call, it ends `red busy`, and
+its caller, where still there, waits for the lock outside the gate and queues again, up to the
+gate's wall from the first such end (R13). Stdout is one line, last:
 
   commit <repo>: ok <sha>                       exit 0
   commit <repo>: red check exit <code>          the check's code (127, 126, 128+n a signal)
   commit <repo>: red moved exit 1               a named path changed during the check
   commit <repo>: red <add|commit> exit <code>   git's own red
   commit <repo>: red lock exit 124              another call held the lock past the wall
+  commit <repo>: red busy exit 123, nothing committed: another call holds <lock>
+                                                a gate job's own line, in its log alone
   commit <repo>: red <step> exit <code>, the commit stands: <sha>
                                                 a red or a signal once HEAD moved to this
                                                 call's commit: nothing is restored
@@ -81,6 +87,8 @@ NAMED = 20
 DEVNULL = subprocess.DEVNULL
 LOCK = "agentik-commit.lock"         # in the git dir: one call at a time (round 1, F1)
 LOCK_RED = 124                       # a lock not had within the wall: `red lock exit 124`
+BUSY = 123                           # a gate job that met the lock held: `red busy exit 123`
+BUSY_TRY = 0.2                       # seconds it tries: a waiting caller's look holds it an instant
 SNAP = "agentik-commit.index"        # in the git dir: the index file as found (F3, F4)
 WITNESS = "agentik-commit.witness"   # in the git dir: this call's add, never the shared index
 RESTORE_WAIT = 2.0                   # seconds a restore waits on another writer's index.lock
@@ -497,19 +505,37 @@ def _queued(cwd: str, paths: list, check: str, msg: str, env, caller, wall, name
     and prints the job log's last `commit <repo>: ` line, or `red gate exit <code>` where the
     log holds none (a signal or a death before the line). The job's own refusal is this
     call's, exit 2, its reason the job's `commit: <why>` lines (review 1 F2). The precheck
-    here takes no lock the job takes (F1): `git add --dry-run` runs in the job alone."""
+    here takes no lock the job takes (F1): `git add --dry-run` runs in the job alone.
+    Review 2 R13: a job that met the commit lock held (`red busy`) committed nothing; this
+    caller waits for the lock here, holding no slot, lets it go and queues again. `wall`
+    seconds after the first such end no job is queued again, `red lock exit 124`, so two calls
+    never trade places for ever. A caller gone by then leaves the job's `red busy` result."""
     from . import gate
+    _require_kept(env)
     top = precheck(cwd, paths, dry_run=False)
     name = os.path.basename(top)
     command = [*gate.self_argv(), "commit", "--in-job", os.path.abspath(cwd), "--check", check,
                "--message-file", msg, "--", *paths]
-    rc, result = _gate_job(top, command, env, caller, wall, named)
-    if rc != 0 or result is None:
-        print(f"commit {name}: red gate exit 1", flush=True)
-        return 1
-    print(gate.wait_line(result), file=sys.stderr, flush=True)
-    code, gid = gate.strict_code(result), str(result.get("id"))
-    line = gate.last_line(result.get("log"), gid, f"commit {name}: ") or ""
+    end = None
+    while True:
+        rc, result = _gate_job(top, command, env, caller, wall, named)
+        if rc != 0 or result is None:
+            print(f"commit {name}: red gate exit 1", flush=True)
+            return 1
+        print(gate.wait_line(result), file=sys.stderr, flush=True)
+        code, gid = gate.strict_code(result), str(result.get("id"))
+        line = gate.last_line(result.get("log"), gid, f"commit {name}: ") or ""
+        if code != BUSY or not line.startswith(f"commit {name}: red busy "):
+            break
+        print(f"commit-step: check {gid} committed nothing, the commit lock held by another "
+              "call; queued again once it is free", file=sys.stderr, flush=True)
+        end = time.monotonic() + float(wall) if end is None else end
+        left = end - time.monotonic()
+        fd = _lock(_git_path(top, LOCK), round(left, 1)) if left > 0 else None
+        if fd is None:
+            print(f"commit {name}: red lock exit {LOCK_RED}", flush=True)
+            return LOCK_RED
+        os.close(fd)                    # the next job takes it; none holds it across the queue
     if code == 2 and not line:
         said = _refusal(result.get("log"), gid)
         if said:
@@ -543,11 +569,31 @@ def _refusal(path, gid: str) -> str | None:
     return "\n".join(lines[at[-1]:])[len("commit: "):].strip("\n") or None
 
 
+def _identity(name) -> bool:
+    """One of the variables a commit's identity is read from: git's config variables
+    (`land.git_config_env`), `GIT_AUTHOR_*` and `GIT_COMMITTER_*` (review 2 R12)."""
+    from . import land
+    return land.git_config_env(name) or name.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))
+
+
+def _require_kept(env) -> None:
+    """Review 2 R12: refused where the gate would withhold one of the caller's `_identity`
+    variables from the job (`gate.entry_env`), which would then commit under another identity.
+    The variable is named, its value never."""
+    from . import gate
+    lost = [k for k in gate.entry_env(env)[1] if _identity(k)]
+    if lost:
+        raise Refused(f"the gate withholds {', '.join(lost)} from a job, the text reading as a "
+                      "secret's, and the commit would be made without it; nothing is queued: put "
+                      "the setting in a git config file, unset the variable and call again")
+
+
 def _caller_git(env) -> dict:
     """Review 1 F3: a commit job's caller's git config pairs (`land.git_config_env`'s names),
     read from the job's own entry, which holds its caller's environment (`gate.entry_env`);
     the job's environment has them taken out (`gate.grant_env`), the rule its check keeps.
-    Refused where the entry is not read, since git would then commit as another identity."""
+    Refused where the entry is not read, lists an `_identity` variable as withheld or holds
+    one that is no string (review 2 R12), since git would then commit as another identity."""
     from . import gate, land, resolver
     gid = env.get(gate.JOB_MARK) or ""
     e = gate._load(gate._queue(resolver.state_dir(env)) / f"{gid}.json") \
@@ -556,7 +602,14 @@ def _caller_git(env) -> dict:
     if not isinstance(held, dict):
         raise Refused(f"the gate job {gid or '?'}'s entry is not read: its caller's git "
                       "configuration is not known")
-    return {k: v for k, v in held.items() if land.git_config_env(k) and isinstance(v, str)}
+    for names, why in ((gate._withheld_names(e), "lists as withheld"),
+                       ([k for k, v in held.items() if not isinstance(v, str)],
+                        "holds with a value that is no string")):
+        lost = sorted(k for k in names if _identity(k))
+        if lost:
+            raise Refused(f"the gate job {gid}'s entry {why}: {', '.join(lost)}; the commit "
+                          "would be made without it")
+    return {k: v for k, v in held.items() if land.git_config_env(k)}
 
 
 def _direct_check(top: str, argv: list) -> int:
@@ -605,7 +658,8 @@ def commit(cwd: str, paths: list, check: str, message: str, env, args=None,
         gated = False
     elif gated:
         return _queued(cwd, paths, check, msg, env, caller, wall, named)
-    return _core(cwd, paths, argv, ("-F", msg), env, gated, caller, wall, named=named)
+    return _core(cwd, paths, argv, ("-F", msg), env, gated, caller, wall, named=named,
+                 in_job=in_job)
 
 
 def commit_paths(cwd: str, paths: list, message: str, env, got=None) -> int:
@@ -634,11 +688,17 @@ def precheck(cwd: str, paths: list, dry_run: bool = True) -> str:
     return top
 
 
-def _core(cwd, paths, argv, msg, env, gated, caller, wall, got=None, named=False) -> int:
+def _core(cwd, paths, argv, msg, env, gated, caller, wall, got=None, named=False,
+          in_job=False) -> int:
     top = _top(cwd)
     name = os.path.basename(top)
     with _signals():
-        fd = _lock(_git_path(top, LOCK), wall)
+        lock = _git_path(top, LOCK)
+        fd = _lock(lock, BUSY_TRY if in_job else wall)
+        if fd is None and in_job:       # review 2 R13: the repo's slot goes back at once
+            print(f"commit {name}: red busy exit {BUSY}, nothing committed: another call holds "
+                  f"{lock}", flush=True)
+            return BUSY
         if fd is None:
             print(f"commit {name}: red lock exit {LOCK_RED}", flush=True)
             return LOCK_RED
