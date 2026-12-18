@@ -95,6 +95,35 @@ with open(spec["result"] + ".part", "w") as handle:
 os.rename(spec["result"] + ".part", spec["result"])
 '''
 
+# The child's wrapper, saved as bin/person-session: eg5's check 3 (spec 19.1) refuses the
+# driver's pseudo-terminal by design, since the session leader's parent is the driver's Python.
+# These features prove the challenge and the batch, not check 3 (19.1's own feature is another
+# row's), so in the child alone the wrapper makes `terminal.HOST["exe"]` read the session
+# leader's parent as a terminal application's own executable, as tests/test_qa4_direct_check3.py
+# fakes it (a login there would lead to process 1, which never vouches); every other lookup,
+# check 2's included, stays real. Then it runs `-c CODE`, `-m MODULE` or a script, with its
+# arguments, as the interpreter would.
+PERSON = r'''import os, runpy, sys
+from decisions import terminal
+real = terminal.HOST["exe"]
+sid = os.getsid(0)
+parent = os.getppid() if sid == os.getpid() else next(
+    (ppid for pid, ppid, _tty, _cmd in terminal.HOST["procs"]() or () if pid == sid), None)
+def exe(pid):
+    return terminal.TERMINAL_EXES[0] if parent is not None and pid == parent else real(pid)
+terminal.HOST["exe"] = exe
+argv = sys.argv[1:]
+if argv[0] == "-c":
+    sys.argv = ["-c"] + argv[2:]
+    exec(compile(argv[1], "<string>", "exec"), {"__name__": "__main__"})
+elif argv[0] == "-m":
+    sys.argv = [argv[1]] + argv[2:]
+    runpy.run_module(argv[1], run_name="__main__", alter_sys=True)
+else:
+    sys.argv = argv
+    runpy.run_path(argv[0], run_name="__main__")
+'''
+
 
 def lib_path():
     """The runner's PYTHONPATH, each entry made absolute against the folder it runs in."""
@@ -164,12 +193,17 @@ class Home:
         reads answered with `answer` ("the code"; or "a wrong code", "an empty line" or "the code
         with one character changed", each then the code). A dict: `exit`,
         `terminal` (the bytes the terminal got, typed lines echoed), `typed`, `stdout`,
-        `stderr` and `orphan_parent`, the driver's parent once it left its own."""
+        `stderr` and `orphan_parent`, the driver's parent once it left its own. `argv` is the
+        runner's interpreter and its arguments, run through `PERSON` (bin/person-session)."""
         self.count += 1
         run = os.path.join(self.runs, str(self.count))
         os.makedirs(run)
         driver = os.path.join(self.bin, parent)
         write(driver, DRIVER)
+        assert argv[0] == sys.executable, ("not the runner's interpreter", argv[0])
+        person = os.path.join(self.bin, "person-session")
+        write(person, PERSON)
+        argv = [sys.executable, person] + list(argv[1:])
         files = {name: os.path.join(run, name) for name in ("spec", "result", "out", "err")}
         write(files["spec"], json.dumps({
             "argv": list(argv), "cwd": cwd, "env": env or self.env, "answer": answer,
