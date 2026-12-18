@@ -4207,6 +4207,58 @@ def _job_open(payload: dict, sdir: Path) -> None:
         pass
 
 
+# s2-stop-hook-names-respawn R16: a main-thread Monitor is a wait until it ends. Its record is a
+# watcher's, so the Stop past the line alone reads it. It ends at its last notice (the one with
+# a `<status>`; an event's has none), at the main thread's TaskStop, or at its timeout.
+MONITOR_S, MONITOR_MAX_S = 300.0, 3600.0    # the host's default, and the longest a record holds
+
+
+def _monitor_open(payload: dict, sdir: Path) -> None:
+    """R16: a main-thread Monitor call writes `jobs/<tool_use_id>` {at, task, watcher, until}:
+    `until` is the timeout the response declares, else the input's, else MONITOR_S, and at most
+    MONITOR_MAX_S (a persistent one's too), so no record outlasts it. Never raises."""
+    try:
+        tid = payload.get("tool_use_id")
+        if (payload.get("agent_id") or payload.get("tool_name") != "Monitor"
+                or not isinstance(tid, str) or not _SID.match(tid)):
+            return
+        resp, ti = (v if isinstance(v, dict) else {}
+                    for v in (payload.get("tool_response"), payload.get("tool_input")))
+        task = next((v for v in (resp.get("taskId"), resp.get("backgroundTaskId"))
+                     if isinstance(v, str) and v), None)
+        ms = next((v for v in (resp.get("timeoutMs"), ti.get("timeout_ms"))
+                   if _num(v) and v > 0), None)
+        secs = (MONITOR_MAX_S if resp.get("persistent") is True or ti.get("persistent") is True
+                else MONITOR_S if ms is None else min(ms / 1000, MONITOR_MAX_S))
+        now = time.time()
+        store._write_private(sdir / JOBS / tid, json.dumps(
+            {"at": now, "task": task, "watcher": True, "until": now + secs}))
+    except Exception:                                   # noqa: BLE001
+        pass
+
+
+def _monitor_stopped(payload: dict, sdir: Path) -> None:
+    """R16: the main thread's TaskStop removes the Monitor record of the task it names, since
+    the host may send no notice for it. A Bash job's record is left as before. Never raises."""
+    try:
+        if payload.get("agent_id") or payload.get("tool_name") != "TaskStop":
+            return
+        ti = payload.get("tool_input")
+        ti = ti if isinstance(ti, dict) else {}
+        named = [v for v in (ti.get("task_id"), ti.get("shell_id")) if isinstance(v, str) and v]
+        for p, rec in _jobs_open(sdir):
+            if "until" in rec and rec.get("task") in named:
+                p.unlink(missing_ok=True)
+    except Exception:                                   # noqa: BLE001
+        pass
+
+
+def _waits_open(sdir: Path) -> bool:
+    """R16: a `jobs/` record stands that is no Monitor's past its `until`."""
+    now = time.time()
+    return any(not _num(rec.get("until")) or rec["until"] > now for _, rec in _jobs_open(sdir))
+
+
 _WAIT_WORDS = (("agentik-session", "gate", "wait"), ("claude-session", "gate", "wait"),
                ("agentik", "session", "gate", "wait"))
 
@@ -4264,9 +4316,10 @@ def _jobs_open(sdir: Path) -> list:
 
 def _jobs_notice(payload: dict, env) -> None:
     """rc2 R3: each `<task-notification>` block of a main-thread prompt removes the record its
-    `<tool-use-id>` names, or whose `task` its `<task-id>` names, whatever its status. A
-    prompt with no block costs one substring test, one with blocks a scan linear in its
-    length (pl2 R7); a fault leaves the records."""
+    `<tool-use-id>` names, or whose `task` its `<task-id>` names, whatever its status; a
+    Monitor's only where the block has a `<status>` before any `<event>` (R16: an event's
+    notice leaves it running). A prompt with no block costs one substring test, one with
+    blocks a scan linear in its length (pl2 R7); a fault leaves the records."""
     try:
         prompt = payload.get("prompt")
         if not (isinstance(prompt, str) and NOTICE_OPEN in prompt) or payload.get("agent_id"):
@@ -4274,16 +4327,19 @@ def _jobs_notice(payload: dict, env) -> None:
         sdir = _session_dir(payload.get("session_id"), env, fallback=False)
         if sdir is None:
             return
-        calls, tasks = set(), set()
+        named, ended = set(), set()                     # ended: by a block with a status
         for block in _blocks(prompt, NOTICE_OPEN, NOTICE_CLOSE):
-            calls.update(_tag_values(block, "tool-use-id"))
-            tasks.update(_tag_values(block, "task-id"))
-        calls.discard("")
-        tasks.discard("")
-        if not (calls or tasks):
+            ids = {(tag, v) for tag in ("tool-use-id", "task-id")
+                   for v in _tag_values(block, tag) if v}
+            named |= ids
+            if _tag_values(block.partition("<event>")[0], "status"):
+                ended |= ids
+        if not named:
             return
         for p, rec in _jobs_open(sdir):
-            if p.name in calls or (isinstance(rec.get("task"), str) and rec["task"] in tasks):
+            by = ended if "until" in rec else named
+            if ("tool-use-id", p.name) in by or (isinstance(rec.get("task"), str)
+                                                 and ("task-id", rec["task"]) in by):
                 p.unlink(missing_ok=True)
     except Exception:                                   # noqa: BLE001
         pass
@@ -4390,6 +4446,8 @@ def _post_tool_use(payload: dict, env) -> dict:
         _confirm(payload, sdir)
         _job_open(payload, sdir)                         # rc2 R2: never raises
         _wake_open(payload, sdir)                        # s2-stop-hook R10: never raises
+        _monitor_open(payload, sdir)                     # s2-stop-hook R16: never raises
+        _monitor_stopped(payload, sdir)                  # s2-stop-hook R16: never raises
         _park_stopped(payload, sdir)                     # hw4 P4: never raises
     line = _ran_unconfirmed(payload, env, sdir)          # rc3 R2: read first, it only reads
     return _with_respawn(_post_meter(payload, env, sdir,
@@ -4697,7 +4755,7 @@ def _supervised(sid, env) -> bool:
 def _respawn_stop(payload: dict, env) -> dict:
     """R1, R8, R13: the main thread's Stop past the checkpoint line (`_respawn_due`) with a
     charter recorded, no `respawn.json` (whose presence clears the latch), none out by
-    `room.burst_out`, no `jobs/` record and no scheduled wake pending (R10). Below
+    `room.burst_out`, no `jobs/` record out (`_waits_open`, R16) and no scheduled wake pending (R10). Below
     `checkpoint_at` (the row's `handover_at`) a `checkpoint --waiting-owner` mark passes it
     quietly and sets no latch. With no supervisor (`_supervised`) it never blocks and warns with
     the respawn line. With one, the latch set passes it with the warning; else it sets the
@@ -4730,7 +4788,7 @@ def _respawn_stop(payload: dict, env) -> dict:
                 pass
             return passes()
         if (_recorded_charter(sdir) is None or room.burst_out(sid, env) != []
-                or _jobs_open(sdir) or _wake_pending(sdir)):
+                or _waits_open(sdir) or _wake_pending(sdir)):
             return passes()
         high = _past_checkpoint(m)                      # R7: the row's handover_at
         if not high and marked:
@@ -4927,8 +4985,8 @@ def _burst_stop(payload: dict, env, start=None) -> dict:
     ledger's (F6). So no state of the session's folder holds two Stops in a row with no
     helper's end between them, and a stamp not written holds nothing. sw11a n630: a job's
     notice delivered inside a turn reaches no prompt hook, so first, while a `jobs/` record
-    that is no watcher's is open, the transcript's last 8 MiB (the payload's, else meter.json's)
-    is read: each notice the harness wrote goes to `_jobs_notice` (fix 1 F1: only a string that
+    that is no watcher's, or a Monitor's (R16), is open, the transcript's last 8 MiB (the
+    payload's, else meter.json's) is read: each notice the harness wrote goes to `_jobs_notice` (fix 1 F1: only a string that
     starts with the notice's tag at `queue-operation.content`, at `attachment.prompt` of a
     `queued_command`, or as a `user` entry's string `message.content`; a tool's result or the
     assistant's words copied in `api-request-blob` that quote a notice clear nothing).
@@ -4941,9 +4999,9 @@ def _burst_stop(payload: dict, env, start=None) -> dict:
             return {}
         sid = payload.get("session_id")
         sdir = _session_dir(sid, env, fallback=False)
-        held = ([p for p, r in _jobs_open(sdir) if r.get("watcher") is not True]
-                if sdir is not None else [])
-        tp = held and (payload.get("transcript_path")
+        recs = _jobs_open(sdir) if sdir is not None else []
+        held = [p for p, r in recs if r.get("watcher") is not True]
+        tp = (held or any("until" in r for _, r in recs)) and (payload.get("transcript_path")
                        or ((meter.load(sdir) or {}).get("transcript") or {}).get("path"))
         if isinstance(tp, str) and tp:
             def notice(o):

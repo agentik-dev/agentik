@@ -2163,9 +2163,11 @@ def cmd_checkpoint(args) -> int:
                                else f"checkpoint ({cfg.name})")
         _commit_named(workdir, paths, msg, args.message)
     # s2-stop-hook-names-respawn R9: a checkpoint never resets the count of Stops held (only
-    # a Stop that passes does). R1, R11: --waiting-owner sets the mark; a plain checkpoint
-    # clears one that is set and otherwise adds no key.
-    waiting = bool(getattr(args, "waiting_owner", False))
+    # a Stop that passes does). R1, R11, R17: --waiting-owner sets the mark past the checkpoint
+    # line alone (below it every Stop passes, and a mark kept would pass a later one past the
+    # line); a plain checkpoint clears one that is set and otherwise adds no key.
+    past = hooks.respawn_line(sessionconfig.session_id(), os.environ)
+    waiting = bool(getattr(args, "waiting_owner", False)) and past is not None
     owner = ({hooks.WAITING_OWNER: True} if waiting
              else {hooks.WAITING_OWNER: False}
              if sessionconfig.load_overlay().get(hooks.WAITING_OWNER) is True else {})
@@ -2183,8 +2185,10 @@ def cmd_checkpoint(args) -> int:
                  else "  (tree is dirty)" if dirty else "  (tree is clean)")
     print(line)
     if getattr(args, "waiting_owner", False):
-        print("waiting on the owner: the next Stop below the checkpoint's handover line passes")
-    respawn = None if mark else hooks.respawn_line(sessionconfig.session_id(), os.environ)
+        print("waiting on the owner: the next Stop below the checkpoint's handover line passes"
+              if waiting else "waiting on the owner: no mark is set, since the sitting is not "
+              "past the checkpoint line, where a Stop is never held")
+    respawn = None if mark else past
     if respawn:                                         # s2-stop-hook-names-respawn R3
         print(f"past the checkpoint line: close with `{respawn}` in a foreground call of its "
               "own, the charter's Next act opening RESPAWN:")
