@@ -4,6 +4,7 @@ acceptance whose folders exist and hold no scenario is refused. The fixture is
 test_sb2_milestone_accept's fixture D, the made-up print daemon `spoold`."""
 
 import os
+import shutil
 
 from tests.sb2_fixture import snapshot
 from tests.test_sb2_milestone_accept import Base
@@ -20,19 +21,8 @@ Feature: Faults
 """
 
 
-class Linked(Base):
-    """A linked `.feature` file, or a linked folder, under the features folder, committed."""
-
-    def fresh(self, target, rel):
-        """Fixture D in a fresh temp folder, with `rel` linked to `target` and committed;
-        `target` names `{away}` for a folder outside the repo holding `away.feature`."""
-        self.build_d()
-        away = os.path.join(self.tmp, "elsewhere")
-        os.makedirs(away)
-        with open(os.path.join(away, "away.feature"), "w", encoding="utf-8") as handle:
-            handle.write(AWAY)
-        os.symlink(target.format(away=away), os.path.join(self.repo, rel))
-        self.committed()
+class Away(Base):
+    """The refusal's assertion over each form, each on a fresh fixture `fresh` builds."""
 
     def assertRefused(self, target, rel):
         """Each form, on a fresh fixture: `milestone accept` refuses with one reason naming
@@ -54,6 +44,21 @@ class Linked(Base):
                 said = self.refused(*argv)
                 self.assertIn(rel + ":1: " + LINK, said)
 
+
+class Linked(Away):
+    """A linked `.feature` file, or a linked folder, under the features folder, committed."""
+
+    def fresh(self, target, rel):
+        """Fixture D in a fresh temp folder, with `rel` linked to `target` and committed;
+        `target` names `{away}` for a folder outside the repo holding `away.feature`."""
+        self.build_d()
+        away = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(away)
+        with open(os.path.join(away, "away.feature"), "w", encoding="utf-8") as handle:
+            handle.write(AWAY)
+        os.symlink(target.format(away=away), os.path.join(self.repo, rel))
+        self.committed()
+
     def test_r5_a_link_to_a_file_outside(self):
         self.assertRefused(os.path.join("{away}", "away.feature"), "features/away.feature")
 
@@ -68,6 +73,35 @@ class Linked(Base):
         before = snapshot(self.tmp)
         self.assertEqual(self.accepted("--no-results")["milestone"], 2)
         self.assertNotEqual(snapshot(self.tmp), before)
+
+
+
+class LinkedAbove(Away):
+    """N1 (update 22 Q3): a features folder that is itself a link, and a `features:` path
+    through a linked folder, are refused by name, never followed."""
+
+    def fresh(self, target, rel):
+        """Fixture D in a fresh temp folder, its features folder moved outside the repo with
+        the faulty feature added; `rel` (`features`, or `sub` with the key `features:
+        sub/features`) linked to the folder that holds it, and committed."""
+        self.build_d()
+        moved = os.path.join(self.tmp, "outside", "features")
+        os.makedirs(os.path.dirname(moved))
+        shutil.move(os.path.join(self.repo, "features"), moved)
+        with open(os.path.join(moved, "away.feature"), "w", encoding="utf-8") as handle:
+            handle.write(AWAY)
+        if rel == "sub":
+            self.edit("SPEC.md", "format: spec/1\n", "format: spec/1\nfeatures: sub/features\n",
+                      commit=False)
+        os.symlink(moved if rel == "features" else os.path.dirname(moved),
+                   os.path.join(self.repo, rel))
+        self.committed()
+
+    def test_n1_a_features_folder_that_is_a_link(self):
+        self.assertRefused(None, "features")
+
+    def test_n1_a_features_key_through_a_linked_folder(self):
+        self.assertRefused(None, "sub")
 
 
 class NoScenario(Base):

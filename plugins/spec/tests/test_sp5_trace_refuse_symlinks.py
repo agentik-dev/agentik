@@ -4,6 +4,7 @@ path still traces; a trace whose folders exist and hold no scenario fails. The f
 test_sb2_trace's temp repo of the made-up print daemon `spoold`."""
 
 import os
+import shutil
 
 from tests.test_sb2_trace import DUMPS, OUTPUT, Base, opened
 
@@ -18,8 +19,8 @@ FAULT = """Feature: Faults
 """
 
 
-class Linked(Base):
-    """R1: a linked `.feature` file, or a linked folder, under a folder that is read."""
+class Away(Base):
+    """The fixture with a faulty feature outside the repo, and the refusal's assertion."""
 
     def setUp(self):
         super().setUp()
@@ -47,6 +48,9 @@ class Linked(Base):
                 self.assertTrue(all(line.startswith(rel + ":") for line in said), said)
                 self.assertNotIn("malformed", out + err)
                 self.assertNotIn("away.feature:4", out + err)
+
+class Linked(Away):
+    """R1: a linked `.feature` file, or a linked folder, under a folder that is read."""
 
     def test_r1_a_link_inside_the_folder_to_a_file_there(self):
         self.link("dumps.feature", "features/alias.feature")
@@ -113,6 +117,71 @@ class LinkedRoot(Base):
         self.assertEqual((code, out), (0, ""), err)
         os.chdir(through)
         self.assertEqual(self.run_cli("trace"), (0, OUTPUT, ""))
+
+    def test_r2_lint_from_inside_a_repo_through_a_linked_path(self):
+        """The folders above the one read are examined from the store's top down, so the
+        link above that top is never refused."""
+        self.fixture()
+        opened(self.repo, 2)
+        mirror = os.path.join(self.tmp, "mirror")
+        os.symlink(self.tmp, mirror)
+        through = os.path.join(mirror, "spoold")
+        os.chdir(through)
+        for form in (("trace", "--lint"), ("trace", "--lint", "features"),
+                     ("trace", "--lint", os.path.join(through, "features")),
+                     ("trace", "--repo", through, "--lint", os.path.join(through, "features"))):
+            with self.subTest(form=form):
+                code, out, err = self.run_cli(*form)
+                self.assertEqual((code, out), (0, ""), err)
+                self.assertNotIn(LINK, err)
+
+
+class LinkedAbove(Away):
+    """N1 and O1 (update 22 Q3): a features folder that is itself a link, a `features:` path
+    through a linked folder, and a linked folder named as `--lint`'s PATH are refused by
+    name, never followed."""
+
+    def moved(self):
+        """The repo's features folder moved outside the repo, with the faulty feature added;
+        its new path."""
+        moved = os.path.join(self.tmp, "outside", "features")
+        os.makedirs(os.path.dirname(moved))
+        shutil.move(os.path.join(self.repo, "features"), moved)
+        shutil.copy(os.path.join(self.away, "away.feature"), moved)
+        return moved
+
+    def assertNamed(self, rel, *forms):
+        for form in forms:
+            with self.subTest(form=form):
+                code, out, err = self.run_cli(*form)
+                self.assertNotEqual(code, 0, out + err)
+                said = [line for line in (out + err).splitlines() if LINK in line]
+                self.assertTrue(said, out + err)
+                self.assertTrue(all(line.startswith(rel + ":1: ") for line in said), said)
+                self.assertNotIn("away.feature:4", out + err)
+                self.assertNotIn("dumps.feature", out + err)
+
+    def test_n1_a_features_folder_that_is_a_link(self):
+        os.symlink(self.moved(), os.path.join(self.repo, "features"))
+        self.assertRefused("features")
+
+    def test_n1_a_features_folder_that_is_a_dangling_link(self):
+        shutil.rmtree(os.path.join(self.repo, "features"))
+        os.symlink(os.path.join(self.tmp, "gone"), os.path.join(self.repo, "features"))
+        self.assertRefused("features")
+
+    def test_n1_a_features_key_through_a_linked_folder(self):
+        os.symlink(os.path.dirname(self.moved()), os.path.join(self.repo, "sub"))
+        self.front("features: sub/features")
+        self.assertNamed("sub", ("trace",), ("trace", "--lint"),
+                         ("trace", "--lint", "sub/features"),
+                         ("trace", "--lint", os.path.join(self.repo, "sub", "features")))
+
+    def test_o1_lint_names_a_linked_folder_below_features(self):
+        self.link(self.away, "features/mirror")
+        self.assertNamed("features/mirror", ("trace", "--lint", "features/mirror"),
+                         ("trace", "--lint", os.path.join(self.repo, "features", "mirror")),
+                         ("trace", "--lint", "features/mirror/"))
 
 
 class NoScenario(Base):
