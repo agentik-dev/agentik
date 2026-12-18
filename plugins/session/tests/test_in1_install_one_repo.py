@@ -910,6 +910,78 @@ def test_in1_40_every_component_already_at_its_version_is_ok(b, by):
     assert b.ran() == [] and made(b) == [] and jobs(b) == []
 
 
+# R43: what is in place counts as installed, whichever branch skips its `make install`.
+
+def _by_hand(b, name, code=0):
+    """One more `make install` result on the component's folder, as a gate job run by hand ends."""
+    first = gate.gate_dir(b.c.root) / "20270101-000000-1"
+    if not first.parent.exists():
+        first.mkdir(parents=True)
+    _newer(b, 1, str(b.c.repo / "plugins" / name), ["make", "install"], code)
+
+
+SKIPPED = "ok, make install not run here"
+
+
+def test_in1_43_commons_after_a_green_by_hand_is_ok_again(b):
+    """a1: tools has a rule and nothing to compare, and its make install ran green by hand; the
+    first call runs commons' after it, and the second finds commons in place."""
+    suite(b, [("tools", None, True, False), ("commons", None, True, False)], market=None)
+    ids(b)
+    _by_hand(b, "tools")
+    for said in ("ok, make install", SKIPPED):
+        rc, out, err = b.publish(str(b.c.repo), "--install")
+        assert (rc, tail(b, out)) == (0, ["install crate/tools: " + SKIPPED,
+                                          "install crate/commons: " + said,
+                                          "install crate: ok, 2 components"]), err
+    assert made(b) == ["commons"] and b.ran() == []
+
+
+def test_in1_43_commons_in_place_after_a_plugin_is_uninstalled(b):
+    """a2: alpha is updated and made, commons is red; alpha's plugin is then uninstalled. The
+    next call runs commons', and the same call again finds commons in place."""
+    suite(b, [("alpha", "1.0.1", True, False), ("commons", None, True, False)])
+    ids(b, alpha="1.0.0")
+    rc, out, err = b.publish(str(b.c.repo), "--install", env={"INSTALL_EXIT_commons": "3"})
+    assert (rc, tail(b, out)[-2:]) == (2, ["install crate/commons: red install exit 2",
+                                           "install crate: red install exit 2"]), err
+    ids(b)
+    for said in ("ok, make install", SKIPPED):
+        rc, out, err = b.publish(str(b.c.repo), "--install")
+        assert (rc, tail(b, out)) == (0, ["install crate/alpha: " + SKIPPED,
+                                          "install crate/commons: " + said,
+                                          "install crate: ok, 2 components"]), err
+    assert made(b) == ["alpha", "commons", "commons"]
+
+
+def test_in1_43_commons_alone_that_never_ran_is_red(b):
+    """a4: no make install of commons' is kept, so nothing says it is in place (R40)."""
+    suite(b, [("commons", None, True, False)], market=None)
+    ids(b)
+    rc, out, err = b.publish(str(b.c.repo), "--install")
+    assert (rc, tail(b, out)) == (1, ["install crate/commons: " + SKIPPED,
+                                      "install crate: red install exit 1"]), err
+    assert "--install installed no component of" in err and made(b) == [], err
+
+
+@pytest.mark.parametrize("case", ["at the version", "another version", "red by hand"])
+def test_in1_43_a_launcher_under_a_rule_not_run_here(b, case):
+    """a5: a rule this verb does not run, no installed id, and a launcher. At plugin.json's
+    version it is in place; at another it is not, nor after a red `make install` (R16)."""
+    suite(b, [("observer", "1.0.1", False, True)],
+          extra={"plugins/observer/Makefile": CHECK + UNSOUND["uv"].format(name="observer")})
+    ids(b)
+    launcher(b, "observer", "1.0.0" if case == "another version" else "1.0.1")
+    if case == "red by hand":
+        _by_hand(b, "observer", 2)
+    rc, out, err = b.publish(str(b.c.repo), "--install")
+    last = "ok, 1 components" if case == "at the version" else "red install exit 1"
+    assert (rc, tail(b, out)) == (int(case != "at the version"), [
+        "install crate/observer: " + SKIPPED, "install crate: " + last]), err
+    assert made(b) == [] and jobs(b) == ([("observer", 2)] if case == "red by hand" else [])
+    assert b.ran() == []
+
+
 # R41: R10 holds over R35 for commons: last whatever pins it, in the call that installs.
 
 @pytest.mark.parametrize("back", [False, True])
