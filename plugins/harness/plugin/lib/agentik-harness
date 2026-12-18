@@ -1,4 +1,11 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-from agentik_harness.cli import main
-raise SystemExit(main())
+from agentik_harness import pretool
+
+
+def cli():
+    from agentik_harness.cli import main
+    return main()
+
+
+pretool.main(cli)

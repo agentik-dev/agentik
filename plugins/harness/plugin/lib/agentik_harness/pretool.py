@@ -1,0 +1,101 @@
+"""The PreToolUse hook's deadline on agy and Auggie: the denial at it, in each host's form, and the
+two processes' start (row s2-hook-timeout-fail-closed). The runner (`lib/agentik-harness`) calls
+`main` before the CLI is imported, so the guard's own start is inside the deadline."""
+
+import json
+import os
+import re
+import sys
+import time
+
+from . import drivers, guardproc
+
+MARGIN = 0.5  # the hook's own deadline is this far inside the host's timeout
+_TOOL_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
+WHY = {
+    guardproc.DEADLINE: (
+        "agentik-harness: %(tool)s denied: the PreToolUse hook reached its deadline (%(limit)g s, "
+        "the host's timeout less %(margin)g s) before its guards finished, and fails closed. Retry "
+        "once; if it repeats, report this line."
+    ),
+    guardproc.DIED: (
+        "agentik-harness: %(tool)s denied: the PreToolUse hook's guards ended with no whole "
+        "answer, and the call fails closed. Retry once; if it repeats, report this line."
+    ),
+}
+
+
+def auggie_deny(why):
+    """Auggie's denial of a `PreToolUse` call, `why` its reason."""
+    return {
+        "continue": False,
+        "stopReason": why,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": why,
+        },
+    }
+
+
+def resolve_host(event, payload, env, host):
+    """`host`, or for `auto` the one the payload's fields or the driver contract name, else agy."""
+    if host != "auto":
+        return host
+    if event == "UserPromptSubmit" or (
+        isinstance(payload, dict)
+        and ("tool_input" in payload or "hook_event_name" in payload)
+        and "conversationId" not in payload
+    ):
+        return "auggie"
+    try:
+        inferred = drivers.read_contract(env).driver
+    except drivers.ContractError:
+        inferred = None
+    return inferred if inferred in ("agy", "auggie") else "agy"
+
+
+def note_call(payload, env, host):
+    """Tell the process that holds the deadline whose call this is and how its host reads a denial."""
+    tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    name = payload.get("tool_name") or tool.get("name")
+    guardproc.tell({
+        "tool": name[:200] if isinstance(name, str) else None,
+        "host": resolve_host("PreToolUse", payload, env, host),
+    })
+
+
+def run(guard, env, host):
+    """The hook's exit: `guard` run in a process of its own, denied half a second inside the
+    host's timeout."""
+    limit = max(drivers.PRE_TOOL_TIMEOUT_SEC - MARGIN, 0.001)
+    end = time.monotonic() + limit
+
+    def denied(note, why):
+        """(stdout, stderr, exit) of the denial in the host's own form."""
+        name = _TOOL_RE.sub("", str(note.get("tool") or ""))[:64] or "unknown tool"
+        text = WHY[why] % {"tool": name, "limit": limit, "margin": MARGIN}
+        if (note.get("host") or resolve_host("PreToolUse", {}, env, host)) == "auggie":
+            return json.dumps(auggie_deny(text)) + "\n", text + "\n", 2
+        # agy reads the JSON only on exit 0: "non-zero hook exits fail open in Antigravity" (README)
+        return json.dumps({"decision": "deny", "reason": text}) + "\n", text + "\n", 0
+
+    return guardproc.run(guard, end, denied)
+
+
+def _named_host(words):
+    """The host the command line names, as `cli`'s parser reads it, else `auto`."""
+    named = {}
+    for at, word in enumerate(words):
+        flag, eq, value = word.partition("=")
+        if flag in ("--host", "--driver"):
+            named[flag] = value if eq else (words[at + 1:at + 2] or ["auto"])[0]
+    return named.get("--driver") or named.get("--host") or "auto"
+
+
+def main(cli):
+    """The runner's entry: `cli()` is the program, as a process; a PreToolUse hook's is held."""
+    if sys.argv[1:2] != ["hook"] or "PreToolUse" not in sys.argv[2:]:
+        raise SystemExit(cli())
+    code = run(cli, os.environ, _named_host(sys.argv[2:]))
+    os._exit(code & 255)  # everything is written: no teardown
