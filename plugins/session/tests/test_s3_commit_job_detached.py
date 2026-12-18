@@ -4,19 +4,21 @@ the commit made and its result written. R2: `gate status` lists the job, its id,
 and `gate wait <id>` returns its line. R3: the job itself killed reads the signal, never exit
 0. Every repo, home and state root is the test's own; the `make` is a stub that sleeps."""
 import contextlib
+import fcntl
 import io
 import json
 import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import pytest
 
-from claude_session import cli, gate, resolver
+from claude_session import cli, commit, gate, resolver
 
 ROOT = Path(__file__).resolve().parents[1]
 LIB = ROOT / "plugin" / "lib"
@@ -206,7 +208,6 @@ def test_s3_r6_a_second_call_never_refuses_on_index_lock(box):
     """F1: one call in its commit step holds `agentik-commit.lock`, its git add's
     `index.lock` present; a second call in the same work tree waits and commits, never
     refused on `index.lock` (the base took its path test under the commit lock)."""
-    import fcntl
     (box.path / "b.txt").write_text("new\n")
     held = os.open(box.path / ".git" / "agentik-commit.lock", os.O_RDWR | os.O_CREAT, 0o666)
     fcntl.flock(held, fcntl.LOCK_EX)
@@ -255,3 +256,220 @@ def test_s3_r8_the_job_commits_with_the_callers_git_configuration(box):
     assert p.returncode == 0, (out, err)
     who = git(box.path, "log", "-1", "--format=%an <%ae>|%cn <%ce>")
     assert who == f"Probe Caller <{email}>|Probe Caller <{email}>", who
+
+
+# ---- review 2 (R12): never under another identity without a word -----------------------------
+
+AT = "@" + "example.invalid"
+SHAPED = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9"                # a token's shape, made at run time
+URLPW = "http:" + "//u:pw" + "@proxy.invalid:3128"
+
+
+@pytest.fixture
+def home_ident(box):
+    """The home's `.gitconfig` names another identity, and the caller's environment none."""
+    Path(os.environ["HOME"], ".gitconfig").write_text(
+        f"[user]\n\tname = Home Ident\n\temail = home{AT}\n")
+    box.env = {k: v for k, v in box.env.items()
+               if not k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_", "GIT_CONFIG_"))}
+    box.env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return box
+
+
+def _ids():
+    try:
+        return sorted((n for n in os.listdir(gate.gate_dir(resolver.state_dir(os.environ)))
+                       if gate.ID.match(n)), key=lambda n: int(n.rsplit("-", 1)[1]))
+    except OSError:
+        return []
+
+
+@pytest.mark.parametrize("name, value, secret", [
+    ("GIT_CONFIG_PARAMETERS", f"'user.name'='Probe Caller' 'user.email'='probe{AT}' "
+                              f"'http.proxy'='{URLPW}'", "u:pw"),
+    ("GIT_AUTHOR_NAME", SHAPED, SHAPED),
+    ("GIT_COMMITTER_NAME", SHAPED, SHAPED)], ids=["params", "author", "committer"])
+def test_s3_r12_a_setting_the_gate_withholds_refuses_before_the_queue(home_ident, name, value,
+                                                                     secret):
+    """F1: the gate takes the variable out of the job, which then committed as the home's
+    identity, exit 0; the call refuses, names the variable, prints no value, queues nothing."""
+    box = home_ident
+    p = _caller(box, "a.txt", env=dict(box.env, **{name: value}))
+    out, err = p.communicate(timeout=60)
+    assert box.head() == box.base, (out, err)
+    assert (p.returncode, out) == (2, ""), (out, err)
+    assert name in err and secret not in err and "Probe Caller" not in err, name
+    assert not _ids() and not gate.entries(resolver.state_dir(os.environ)), err
+
+
+@pytest.mark.parametrize("held, withheld, named", [
+    ({}, ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"], "GIT_CONFIG_KEY_0"),
+    ({}, ["GIT_AUTHOR_NAME"], "GIT_AUTHOR_NAME"),
+    ({"GIT_CONFIG_COUNT": 1}, [], "GIT_CONFIG_COUNT"),
+    ({"GIT_CONFIG_VALUE_0": 70707}, [], "GIT_CONFIG_VALUE_0"),
+    ({"GIT_AUTHOR_NAME": 70707}, [], "GIT_AUTHOR_NAME")],
+    ids=["pair-withheld", "author-withheld", "count-number", "value-number", "author-number"])
+def test_s3_r12_the_job_refuses_an_entry_that_lost_a_git_setting(home_ident, held, withheld,
+                                                                named):
+    """N1, N2: an entry that lists one as withheld, or holds one that is not a string."""
+    box = home_ident
+    gid = "20260101-000000-7"
+    entry = {"id": gid, "env": held if withheld else {
+        "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "user.name",
+        "GIT_CONFIG_VALUE_0": "Probe Caller", **held}}
+    if withheld:
+        entry["withheld"] = withheld
+    q = gate._queue(resolver.state_dir(os.environ))
+    q.mkdir(parents=True)
+    (q / f"{gid}.json").write_text(json.dumps(entry))
+    p = subprocess.run([sys.executable, "-c", MAIN, "commit", "--in-job", str(box.path),
+                        "--check", "make check", "--message-file", str(box.msg), "--", "a.txt"],
+                       cwd=box.path, env={**box.env, gate.JOB_MARK: gid}, text=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    assert box.head() == box.base, p.stderr
+    assert (p.returncode, p.stdout) == (2, ""), p.stderr
+    assert p.stderr.startswith("commit: ") and named in p.stderr, p.stderr
+    assert "70707" not in p.stderr and "Probe Caller" not in p.stderr, p.stderr
+
+
+# ---- review 2 (R13): a job that holds the gate's slot never waits for the commit lock --------
+
+BUSY = "commit scratch: red busy exit 123, nothing committed: "
+
+
+def _take(box):
+    """The commit lock, taken as another call holds it; its descriptor."""
+    fd = os.open(box.path / ".git" / "agentik-commit.lock", os.O_RDWR | os.O_CREAT, 0o666)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def _logs():
+    root, out = resolver.state_dir(os.environ), ""
+    for i in _ids():
+        with contextlib.suppress(OSError):
+            out += (gate.gate_dir(root) / i / "log").read_text()
+    return out
+
+
+INNER = """import os, sys, time
+from claude_session import gate, resolver
+g = os.path.join(sys.argv[1], '.git')
+open(os.path.join(g, 'Aheld'), 'w').close()
+end = time.time() + 40
+while not os.path.exists(os.path.join(g, 'Bqueued')) and time.time() < end:
+    time.sleep(0.05)
+root = resolver.state_dir(os.environ)
+e = gate.enqueue(root, sys.argv[1], ['true'], dict(os.environ), [], 60, '', None, time.time())
+gate.spawn_serve(root)
+rc, r = gate.wait(root, e['id'], poll=0.2, timeout=25)
+sys.exit(0 if r and r.get('exit') == 0 else 9)
+"""
+
+
+def test_s3_r13_a_direct_check_that_waits_on_the_gate_and_a_queued_commit_both_pass(box):
+    """F2: call A's direct check holds the commit lock and waits on a gate job of the repo;
+    call B's job gives the repo's slot back, and B commits once A is through."""
+    script = box.path.parent / "inner.py"
+    script.write_text(INNER)
+    (box.path / "b.txt").write_text("other\n")
+    errf = box.path.parent / "b.err"
+    a = subprocess.Popen([sys.executable, "-c", MAIN, "commit", "a.txt", "--check",
+                          f"{sys.executable} {script} {box.path}", "--message-file",
+                          str(box.msg)], cwd=box.path, env=box.env, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, start_new_session=True)
+    b = None
+    try:
+        until(lambda: (box.path / ".git" / "Aheld").exists())
+        with open(errf, "w") as fh:
+            b = subprocess.Popen([sys.executable, "-c", MAIN, "commit", "b.txt", "--check",
+                                  "make check", "--message-file", str(box.msg)], cwd=box.path,
+                                 env=box.env, stdout=subprocess.PIPE, stderr=fh, text=True,
+                                 start_new_session=True)
+        until(lambda: "commit-step: waiting for" in errf.read_text() + _logs())
+        (box.path / ".git" / "Bqueued").write_text("")
+        oa, ea = a.communicate(timeout=60)
+        ob, _ = b.communicate(timeout=60)
+        assert a.returncode == 0, (oa, ea)
+        assert (b.returncode, ob) == (0, f"commit scratch: ok {box.head()}\n"), errf.read_text()
+        assert git(box.path, "rev-list", "--count", f"{box.base}..HEAD") == "2"
+    finally:
+        for p in (a, b):
+            with contextlib.suppress(OSError, AttributeError):
+                os.killpg(p.pid, signal.SIGKILL)
+
+
+def test_s3_r13_the_lock_taken_after_the_queue_write_ends_the_job_and_queues_again(
+        box, monkeypatch):
+    """The lock is free at the queue write and held at the job's start: that job ends at once,
+    nothing committed; the caller waits outside the gate and its second job commits."""
+    for k in ("PYTHONPATH", "PATH"):
+        monkeypatch.setenv(k, box.env[k])
+    real, seen = gate.spawn_serve, {}
+
+    def spawn(root, *a, **kw):
+        if "fd" not in seen:
+            assert [x["id"] for x in gate.entries(root)], "the entry is written"
+            seen["fd"] = _take(box)
+        return real(root, *a, **kw)
+
+    def free():
+        end = time.monotonic() + 20
+        root = resolver.state_dir(os.environ)
+        while time.monotonic() < end and not any(gate.result_path(root, i).exists()
+                                                 for i in _ids()):
+            time.sleep(0.05)
+        seen["head"], seen["ended"] = box.head(), [i for i in _ids()
+                                                   if gate.result_path(root, i).exists()]
+        os.close(seen["fd"])
+    monkeypatch.setattr(gate, "spawn_serve", spawn)
+    t = threading.Thread(target=free)
+    t.start()
+    rc, out, err = run("commit", "a.txt", "--check", "make check", "--message-file",
+                       str(box.msg))
+    t.join()
+    assert seen["ended"] and seen["head"] == box.base, "the job held its slot for the lock"
+    first, second = [_ended(i) for i in _ids()]
+    assert first["exit"] == 123 and second["exit"] == 0, (first, second)
+    assert gate.last_line(first["log"], first["id"], "commit ").startswith(BUSY), err
+    assert (rc, out) == (0, f"commit scratch: ok {box.head()}\n"), err
+
+
+def test_s3_r13_the_caller_gone_the_result_says_nothing_was_committed(box):
+    """R3's rule: with no caller to queue again, the job's own result stands, never exit 0."""
+    held = _take(box)
+    p = box.caller()
+    try:
+        until(lambda: "check queued" in p.stderr.readline())
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate(timeout=30)
+        (gid,) = [x["id"] for x in gate.entries(resolver.state_dir(os.environ))] or _ids()
+        r = _ended(gid, secs=20)
+        assert r["exit"] == 123 and r.get("cut") is None, r
+        assert gate.last_line(r["log"], gid, "commit ").startswith(BUSY), r
+        rc, out, err = run("gate", "status")
+        (row,) = [ln for ln in out.splitlines() if gid in ln]
+        assert rc == 0 and "123" in row and "green" not in row, (out, err)
+        assert box.head() == box.base
+    finally:
+        os.close(held)
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+
+
+def test_s3_r13_the_callers_own_wait_ends_the_requeues(box, monkeypatch, capsys):
+    """Each job finds the lock held and each look outside the gate finds it free, the trade two
+    calls could go on with: past the caller's wait the call ends, `red lock exit 124`."""
+    log, jobs = box.path.parent / "joblog", []
+    log.write_text(BUSY + "another call\n")
+
+    def busy(*a, **kw):
+        jobs.append(a)
+        assert len(jobs) < 200, "queued again for ever"
+        time.sleep(0.02)
+        return 0, {"id": "20260101-000000-7", "exit": 123, "log": str(log)}
+    monkeypatch.setattr(commit, "_gate_job", busy)
+    rc = commit._queued(str(box.path), ["a.txt"], "make check", str(box.msg), os.environ, None,
+                        1, False)
+    assert (rc, capsys.readouterr().out) == (124, "commit scratch: red lock exit 124\n")
+    assert len(jobs) > 1 and box.head() == box.base, len(jobs)
