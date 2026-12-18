@@ -297,22 +297,34 @@ def test_6_a_background_test_run_is_denied():     # hw2 H1: was passed, now a ba
     assert out == denied("a background shell") and not opened(p)
 
 
-def test_6_a_line_past_the_bound_passes_unsaid():
+def test_6_a_line_past_the_bound_denies_named():
+    """It passed unsaid, its call opened; the owner's update 19 Q5 makes a fault inside
+    the rule deny the Bash call, the rule and the class named (s2-hook-fail-closed-on-error B1).
+    A refused call opens none."""
     _session("refuse")
     line = "echo " + "$(" * (shellreader._NEST + 8) + "sleep 90" + ")" * (shellreader._NEST + 8)
     with pytest.raises(shellreader._Bound):
         shellreader.commands(line, "/tmp", _env())
     p, out = call(line)
-    assert out == {} and opened(p)
+    h = out["hookSpecificOutput"]
+    assert h["permissionDecision"] == "deny" and not opened(p)
+    assert h["permissionDecisionReason"].startswith(
+        "agentik-session: Bash denied: the guard _helper_wait failed (_Bound) and fails closed.")
 
 
-def test_6_a_fault_passes_unsaid(monkeypatch):
+def test_6_a_fault_denies_named(monkeypatch):
+    """It passed unsaid; the owner's update 19 Q5 makes a fault inside
+    the rule deny the Bash call, the rule and the class named (s2-hook-fail-closed-on-error B1)."""
     _session("refuse")
 
     def boom(*a, **k):
         raise RuntimeError("nw3")
     monkeypatch.setattr(shellreader, "commands", boom)
-    assert call("sleep 90")[1] == {}
+    h = call("sleep 90")[1]["hookSpecificOutput"]
+    assert h["permissionDecision"] == "deny"
+    assert h["permissionDecisionReason"].startswith(
+        "agentik-session: Bash denied: the guard _helper_wait failed (RuntimeError) and fails "
+        "closed.")
 
 
 def test_6_through_session_start(tmp_path):

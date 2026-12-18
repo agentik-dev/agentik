@@ -385,7 +385,9 @@ EXITS = {
               ("1", "any refusal: no block N, a filled answer line, no base line or two, a "
                     "lint problem of block N, an unknown or ambiguous label, a --say refused, "
                     "a held lock, no terminal without --yes, a declined question"),
-              ("2", "usage")),
+              ("2", "usage"),
+              ("2", "inside an agent's session, --yes or the question; --yes where /dev/tty "
+                    "does not open; nothing written")),
     "expire": (("0", "whenever its view printed or its move was made"),
                ("2", "usage, a REPO not a directory, `--order` FILE it cannot read, --days "
                      "under 1, or a --write whose NICE_TO_HAVE.md HEAD does not hold, whose "

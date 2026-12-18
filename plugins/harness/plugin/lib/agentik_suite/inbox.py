@@ -51,6 +51,13 @@ ANSWER = "answer"  # the first noun that makes `inbox` the answer's front door (
 WRITER = "reply"  # the verb the writer lists in its describe and runs (R4, R6)
 SENDER = "line"  # the verb the sender lists in its describe (row in5c-answer-line R4)
 SENTENCE = "question %s holds text on its answer line"  # the pointer's text, sent, never shown (R5)
+# row s2-live-wiring-reply-tty R5 (review 1 N4): the decisions plugin's session test, its markers,
+# its agents' variable families and process names, copied, since no plugin imports another's module
+MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AGENTIK_ROLE")
+FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_")
+OWNER_NAMES = ("CLAUDE_CONFIG_DIR",)  # the one CLAUDE_* name the owner's shell sets
+AGENTS = ("claude", "agy", "antigravity", "auggie")
+PS = "/bin/ps"  # by full path: no PATH entry chooses it
 
 
 def _answer_fault(o, nouns):
@@ -599,6 +606,8 @@ def _answer(cmd, nouns):
         raise Refusal("no_writer", "err.inbox.answer.writer", cmd.say("update"), tool="agentik-" + found["tool"])
     if not (o["yes"] or o["dry_run"]) and not (os.isatty(0) and os.isatty(2)):
         raise Refusal("no_terminal", "err.inbox.answer.tty", cmd.say("help", "inbox"))
+    if o["yes"] and not o["dry_run"]:  # s2-live-wiring-reply-tty R5, before the writer starts
+        _at_terminal(cmd)
     exe = os.path.join(os.getcwd(), found["exe"])  # joined, never normalised (review 2 F1)
     # the value rides its flag as one word, so one that opens with `-` is never the writer's option (N1)
     argv = [exe, WRITER, n, "--pick=" + o["pick_label"] if o["say"] is None else "--say=" + o["say"]]
@@ -613,6 +622,65 @@ def _answer(cmd, nouns):
         said = t.text("inbox.answer.unsent", name=os.path.basename(real) or real, why=why)
         t.table([("warn", [said + " " + t.text("inbox.answer.still", n=n)], None)], err=True, indent=0)
     return code
+
+
+def _ancestors():
+    """The base names of this process and its ancestors up to pid 1, by one `ps`; None where the
+    listing cannot be read or does not hold this process (send's `_claude_above`, copied)."""
+    try:
+        found = subprocess.run([PS, "-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="],
+                               capture_output=True, timeout=WALL, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    parent, name = {}, {}
+    for row in found.stdout.decode("utf-8", "replace").splitlines() if found.returncode == 0 else ():
+        parts = row.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            parent[int(parts[0])], name[int(parts[0])] = int(parts[1]), parts[2].strip()
+    pid, seen, names = os.getpid(), set(), []
+    if pid not in parent:
+        return None
+    while pid in parent and pid not in seen:
+        seen.add(pid)
+        names.append(os.path.basename(name[pid]))
+        pid = parent[pid]
+    return names
+
+
+def _open_tty():
+    """The terminal device, opened without becoming the controlling one; OSError where none."""
+    return os.fdopen(os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY), "r+b", buffering=0)
+
+
+# R5: the lookups, each replaced by a test
+HOST = {"ancestors": _ancestors, "tty": _open_tty}
+
+
+def _at_terminal(cmd):
+    """R5: a Refusal, exit 2, where `--yes` would write from inside an agent's session (one of
+    MARKERS or a variable of FAMILIES in the environment, or one of AGENTS this process or above
+    it, or a listing that cannot say) or where `/dev/tty` does not open; the device opened is
+    closed at once."""
+    key = next((k for k in sorted(cmd.env) if k not in OWNER_NAMES
+                and (k in MARKERS or k.startswith(FAMILIES))), None)
+    if key is not None:
+        why = "the environment holds %s" % key
+    else:
+        names = HOST["ancestors"]()
+        if names is None:
+            why = "this process's ancestors cannot be read"
+        else:
+            # a name as the decisions plugin folds it: a login shell's `-` dropped, any case
+            agent = next((b for b in (os.path.basename(n.strip()).lstrip("-").casefold()
+                                      for n in names) if b in AGENTS), None)
+            why = None if agent is None else "an ancestor process is `%s`" % agent
+    if why is not None:
+        raise cmd.Refusal("inside_session", "err.inbox.answer.inside", None, why=why)
+    try:
+        handle = HOST["tty"]()
+    except OSError as exc:
+        raise cmd.Refusal("no_tty", "err.inbox.answer.notty", None, why=exc.strerror or str(exc))
+    handle.close()
 
 
 def _write(cmd, argv, path):

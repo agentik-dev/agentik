@@ -30,6 +30,19 @@ if str(ROOT / "lib") not in sys.path:
 
 from agentik_core import state_db, work_cli  # noqa: E402
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_statedb_schema2_store as schema1_fixture  # noqa: E402  (the schema 1 child)
+
+UNNAME = schema1_fixture.UNNAME  # a run's name dropped from its `counts`, as before names
+
+
+def ident(path) -> str:
+    return state_db.repo_identity(str(path)).identity
+
+# The repository a finding parked with no import names (schema 2's `park_finding`).
+PARKED_BY = state_db.Identity("/made-up/records", "folder")
+
 NOW = 1765620000.0  # 2025-12-13T10:00:00Z
 DAY = 86400.0
 GIT_BIN_DIR = os.path.dirname(shutil.which("git") or "/usr/bin/git")
@@ -103,6 +116,21 @@ class Base(unittest.TestCase):
 
     def json_of(self, text):
         return json.loads(text)
+
+    def schema1(self, steps):
+        """A store from before names: `steps` run by the schema 1 library (the frozen fixture)
+        in a child process, each run's second given; a store made before is removed first."""
+        for suffix in ("", "-wal", "-shm"):
+            if os.path.exists(str(self.db) + suffix):
+                os.unlink(str(self.db) + suffix)
+        proc = subprocess.run([sys.executable, "-c", schema1_fixture.CHILD,
+                               str(schema1_fixture.FIXTURE), str(self.db), json.dumps(steps)],
+                              env={"HOME": str(self.home), "PATH": BASE_PATH},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=90)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([r for r in json.loads(proc.stdout)
+                          if isinstance(r, dict) and "error" in r], [])
 
     def counts(self):
         conn = sqlite3.connect(str(self.db))
@@ -382,7 +410,7 @@ class TestR6CapInsideTheTransaction(Base):
         conn = state_db.open(str(self.db))
         try:
             for fid in ("n1", "n2", "n3"):
-                state_db.park_finding(conn, records_repo="proj", ext_id=fid, level="S4",
+                state_db.park_finding(conn, records_repo="proj", identity=PARKED_BY, ext_id=fid, level="S4",
                                       finding="finding " + fid, now=NOW)
         finally:
             conn.close()
@@ -574,8 +602,9 @@ class TestR11ANameReadsItsOwnRuns(LauncherBase):
         self.assertEqual((rc, code), (2, "records_repo_taken"), text)
         self.assertIn(str(self.a), text)
 
-    def test_a_run_that_recorded_no_name_gives_null_ranks(self):
-        # An import run made outside `work import-rows` records no name: its root is not told.
+    def test_a_run_made_outside_import_rows_is_named_by_its_column(self):
+        # At version 2 a run made outside `work import-rows` carries its records name in its
+        # column (R14 of the store's schema 2): its root is told.
         conn = state_db.open(str(self.db))
         try:
             state_db.import_hq(conn, str(self.a), NOW)
@@ -585,8 +614,7 @@ class TestR11ANameReadsItsOwnRuns(LauncherBase):
         self.assertEqual(rc, 0, out + err)
         repo = json.loads(out)["repos"][0]
         self.assertEqual(repo["repo"], "proj")
-        self.assertEqual([i["rank"] for i in repo["items"]], [None, None])
-        self.assertEqual(repo["steps"], [])
+        self.assertEqual([i["rank"] for i in repo["items"]], [1, 2])
 
 
 def _folds_case(folder: Path) -> bool:
@@ -626,7 +654,9 @@ class TestR12OneSpellingOfTheName(Base):
         rc, out, err = self.run_cli(work_cli.run_work,
                                     ["import-rows", str(self.tmp / "b" / "PROJ"), "--json"])
         self.assertEqual(rc, 2, out + err)
-        self.assertEqual(json.loads(out)["error"]["code"], "records_repo_taken")
+        error = json.loads(out)["error"]
+        self.assertEqual((error["code"], error["bound_to"], error["identity"]),
+                         ("records_repo_taken", ident(self.a), ident(self.b)))
         self.assertEqual(self.counts(), before)
 
     def test_one_repository_through_two_spellings_keeps_one_name(self):
@@ -790,7 +820,8 @@ class TestR15TheNameIsWrittenWithItsRun(RunNames):
         self.assertEqual(sorted(self.run_names(), key=str), ["beta", "proj"])
         rc, code, text = self.import_rows(self.c)
         self.assertEqual((rc, code), (2, "records_repo_taken"), text)
-        self.assertIn(str(self.a), text)
+        error = json.JSONDecoder().raw_decode(text)[0]["error"]
+        self.assertEqual((error["bound_to"], error["identity"]), (ident(self.a), ident(self.c)))
         self.assertEqual(self.rows_under("beta"), ["ax"])
 
     def hold(self):
@@ -887,15 +918,21 @@ class TestR16AnyCountsIsRead(LauncherBase):
                 self.assertEqual(rc, 0, out + err)
                 self.assertNotIn("Traceback", err)
                 repos = {r["repo"]: r for r in json.loads(out)["repos"]}
-                self.assertEqual([i["rank"] for i in repos["beta"]["items"]], [None])
+                # At version 2 the run's name is its column's, whatever `counts` holds (R14).
+                self.assertEqual([i["rank"] for i in repos["beta"]["items"]], [1])
                 self.assertEqual([i["rank"] for i in repos["proj"]["items"]], [1])
                 self.assertEqual(repos["proj"]["items"][0]["title"], "alpha finding")
-                # The unnamed run of `b/proj` is read under its folder's name: both refused.
-                for root in (self.a, self.b):
-                    rc, out, err = self.run_cli(work_cli.run_work,
-                                                ["import-rows", str(root), "--json"])
-                    self.assertEqual(rc, 2, out + err)
-                    self.assertEqual(json.loads(out)["error"]["code"], "records_repo_taken")
+                # Schema 2: the name's binding decides a plain import, never `counts`:
+                # `proj` is `a/proj`'s, and `b/proj` is refused by it.
+                rc, out, err = self.run_cli(work_cli.run_work,
+                                            ["import-rows", str(self.a), "--json"])
+                self.assertEqual(rc, 0, out + err)
+                rc, out, err = self.run_cli(work_cli.run_work,
+                                            ["import-rows", str(self.b), "--json"])
+                self.assertEqual(rc, 2, out + err)
+                error = json.loads(out)["error"]
+                self.assertEqual((error["code"], error["bound_to"]),
+                                 ("records_repo_taken", ident(self.a)))
 
 
 def _nested(depth: int) -> str:
@@ -953,34 +990,21 @@ class TestR17NestingInsideAcceptedFields(LauncherBase):
 class TestR18AStoreFromBeforeNames(RunNames):
     """R18: the refusal for a run that recorded no name names a way out that works."""
 
-    def test_the_refusal_names_a_way_out_for_a_store_from_before_names(self):
-        self.assertEqual(self.import_rows(self.a)[:2], (0, "ok"))
-        self.assertEqual(self.import_rows(self.b, "--records-repo", "beta")[:2], (0, "ok"))
-        # A store from before names were recorded: no run's `counts` holds one.
-        conn = sqlite3.connect(str(self.db))
-        try:
-            for run_id, counts in conn.execute("SELECT id, counts FROM import_runs").fetchall():
-                doc = json.loads(counts)
-                doc.pop("records_repo", None)
-                conn.execute("UPDATE import_runs SET counts = ? WHERE id = ?",
-                             (json.dumps(doc), run_id))
-            conn.commit()
-        finally:
-            conn.close()
+    def test_a_store_from_before_names_binds_each_name_to_its_writer(self):
+        # `a/proj` plain and `b/proj` under `beta`, neither run naming its name: the move to
+        # schema 2 binds each name by the second of its rows, so the plain import passes.
+        self.schema1([["open"], ["import", str(self.a), NOW, None],
+                      ["import", str(self.b), NOW + 10, "beta"], ["sql", UNNAME, [2]]])
         rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.a), "--json"])
-        self.assertEqual(rc, 2, out + err)
-        error = json.loads(out)["error"]
-        self.assertEqual(error["code"], "records_repo_taken")
-        self.assertIn("recorded no name", error["message"])
-        self.assertNotIn("already holds rows", error["message"])
-        self.assertEqual(error["taken_by"], str(self.b))
-        # The message's first case, taken by its own command line (the remedy is R20's
-        # placeholder): this root wrote under `proj`, and `b/proj`'s run under another name.
-        self.assertIn("import this root with --records-repo proj", error["message"])
-        rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.a),
-                                                        "--records-repo", "proj", "--json"])
         self.assertEqual(rc, 0, out + err)
         self.assertEqual(self.rows_under("proj"), ["ax"])
+        self.assertEqual(self.rows_under("beta"), ["bx"])
+        rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.b), "--json"])
+        self.assertEqual(rc, 2, out + err)
+        self.assertEqual(json.loads(out)["error"]["bound_to"], ident(self.a))
+        rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.b),
+                                                        "--records-repo", "beta", "--json"])
+        self.assertEqual(rc, 0, out + err)
         self.assertEqual(self.rows_under("beta"), ["bx"])
 
 
@@ -1018,46 +1042,45 @@ class TestR19CountsOfAnyBytes(LauncherBase):
                                             env=self.tool_env)
                 self.assertEqual(rc, 0, out + err)
                 repos = {r["repo"]: r for r in json.loads(out)["repos"]}
-                self.assertEqual([i["rank"] for i in repos["beta"]["items"]], [None])
+                # At version 2 the run's name is its column's, whatever `counts` holds (R14).
+                self.assertEqual([i["rank"] for i in repos["beta"]["items"]], [1])
                 self.assertEqual([i["rank"] for i in repos["proj"]["items"]], [1])
                 conn = state_db.open(str(self.db), readonly=True)
                 try:
-                    self.assertEqual(work_cli._newest_import_roots(conn), {"proj": str(self.a)})
+                    self.assertEqual(work_cli._newest_import_roots(conn),
+                                     {"proj": str(self.a), "beta": str(self.b)})
                 finally:
                     conn.close()
-                # The plain imports are answered by the name check: `b/proj`'s run, unnamed,
-                # is read under its folder's name.
-                for root in (self.a, self.b):
-                    rc, out, err = self.run_cli(work_cli.run_work,
-                                                ["import-rows", str(root), "--json"])
-                    self.assertEqual(rc, 2, out + err)
-                    error = json.loads(out)["error"]
-                    self.assertEqual(error["code"], "records_repo_taken")
-                    self.assertNotIn("\ufffd", out)
+                # Schema 2: the name's binding decides a plain import, never `counts`:
+                # `proj` is `a/proj`'s, and `b/proj` is refused by it.
+                rc, out, err = self.run_cli(work_cli.run_work,
+                                            ["import-rows", str(self.a), "--json"])
+                self.assertEqual(rc, 0, out + err)
+                rc, out, err = self.run_cli(work_cli.run_work,
+                                            ["import-rows", str(self.b), "--json"])
+                self.assertEqual(rc, 2, out + err)
+                error = json.loads(out)["error"]
+                self.assertEqual((error["code"], error["bound_to"]),
+                                 ("records_repo_taken", ident(self.a)))
+                self.assertNotIn("\ufffd", out)
 
 
 class TestR20APlaceholderForARunWithNoName(RunNames):
     """R20: where the blocking run recorded no name, the remedy is no command that can run."""
 
-    def test_the_remedy_of_an_unnamed_run_imports_nothing(self):
-        self.assertEqual(self.import_rows(self.b)[:2], (0, "ok"))
-        conn = sqlite3.connect(str(self.db))
-        try:
-            doc = json.loads(conn.execute("SELECT counts FROM import_runs").fetchone()[0])
-            doc.pop("records_repo")
-            conn.execute("UPDATE import_runs SET counts = ?", (json.dumps(doc),))
-            conn.commit()
-        finally:
-            conn.close()
+    def test_the_remedy_of_a_name_bound_to_another_repository_imports_nothing(self):
+        # A store from before names whose one run, `b/proj`'s, named nothing: the move to
+        # schema 2 binds `proj` to `b/proj`.
+        self.schema1([["open"], ["import", str(self.b), NOW, None]])
+        state_db.open(str(self.db)).close()
         before = self.counts()
         rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.a), "--json"])
         self.assertEqual(rc, 2, out + err)
         error = json.loads(out)["error"]
-        self.assertEqual((error["code"], error["taken_by"], error["taken_by_named"]),
-                         ("records_repo_taken", str(self.b), False))
-        self.assertIn("--records-repo proj", error["message"])
-        self.assertIn("choose another name", error["message"])
-        self.assertIn("--records-repo <a name>", error["remedy"])
+        self.assertEqual((error["code"], error["bound_to"], error["identity"], error["held"]),
+                         ("records_repo_taken", ident(self.b), ident(self.a), None))
+        self.assertIn("is bound to the repository at %s" % ident(self.b), error["message"])
+        self.assertIn("--records-repo <another name>", error["remedy"])
         argv = shlex.split(error["remedy"])
         self.assertEqual(argv[:3], ["agentik", "work", "import-rows"])
         rc, out, err = self.run_cli(work_cli.run_work, argv[2:] + ["--json"])
@@ -1067,7 +1090,7 @@ class TestR20APlaceholderForARunWithNoName(RunNames):
         # The plain refusal on stderr gives the same placeholder.
         rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.a)])
         self.assertEqual(rc, 2)
-        self.assertIn("--records-repo <a name>", err)
+        self.assertIn("--records-repo <another name>", err)
 
 
 # A child process that waits until every importer of the round is ready, then runs a plain
@@ -1089,20 +1112,20 @@ sys.exit(work_cli.run_work(["import-rows", root, "--json", "--db", db], env=env,
 class TestR21TheCheckInsideTheWrite(RunNames):
     """R21: the name check runs inside the write transaction that writes the run."""
 
-    def test_an_import_between_the_check_and_the_write_is_held_off(self):
-        real = work_cli._records_name_taken
+    def test_an_import_between_the_binding_and_the_write_is_held_off(self):
+        real = state_db._bind_name
         inner, calls = [], []
 
-        def check_then_import_another(*args, **kwargs):
-            got = real(*args, **kwargs)
-            calls.append(args[2])
-            if len(calls) == 1:  # the outer import's check: the inner import runs whole here
+        def bind_then_import_another(conn, name, *args, **kwargs):
+            got = real(conn, name, *args, **kwargs)
+            calls.append(name)
+            if len(calls) == 1:  # the outer import's binding: the inner import runs whole here
                 with mock.patch.object(state_db, "BUSY_TIMEOUT_MS", 50):
                     inner.append(self.run_cli(work_cli.run_work,
                                               ["import-rows", str(self.b), "--json"]))
             return got
 
-        with mock.patch.object(work_cli, "_records_name_taken", check_then_import_another):
+        with mock.patch.object(state_db, "_bind_name", bind_then_import_another):
             rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.a), "--json"])
         self.assertEqual(len(inner), 1)
         inner_rc, inner_out, inner_err = inner[0]
@@ -1146,53 +1169,38 @@ class TestR21TheCheckInsideTheWrite(RunNames):
 class TestR22ANameNoRunTells(RunNames):
     """R22: a plain import under a name that holds rows no run read under it tells is refused."""
 
-    def test_a_name_with_rows_and_no_run_of_its_own_is_refused(self):
-        self.assertEqual(self.import_rows(self.a)[:2], (0, "ok"))
-        self.assertEqual(self.import_rows(self.b, "--records-repo", "beta")[:2], (0, "ok"))
-        self.unname_every_run()
+    def test_a_flag_run_from_before_names_binds_its_name(self):
+        # `b/proj` wrote under `beta` by flag before names: the move binds `beta` to it, so
+        # `c/beta` is refused by the binding and `a/proj` imports plain.
+        self.schema1([["open"], ["import", str(self.a), NOW, None],
+                      ["import", str(self.b), NOW + 10, "beta"], ["sql", UNNAME, [2]]])
+        state_db.open(str(self.db)).close()
         before = self.counts()
         rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.c), "--json"])
         self.assertEqual(rc, 2, out + err)
         error = json.loads(out)["error"]
-        self.assertEqual(error["code"], "records_repo_taken")
-        self.assertIn("--records-repo <a name>", error["remedy"])
+        self.assertEqual((error["code"], error["bound_to"]), ("records_repo_taken", ident(self.b)))
+        self.assertIn("--records-repo <another name>", error["remedy"])
         self.assertEqual(self.counts(), before)
         self.assertEqual(self.rows_under("beta"), ["bx"])
-        # `a/proj` gets no refusal of this kind: `proj` has runs read under it, and the
-        # answer is the name check's for `b/proj`'s unnamed run.
         rc, out, err = self.run_cli(work_cli.run_work, ["import-rows", str(self.a), "--json"])
-        self.assertEqual(rc, 2, out + err)
-        self.assertEqual(json.loads(out)["error"]["taken_by"], str(self.b))
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.rows_under("proj"), ["ax"])
 
-    def test_a_name_whose_unnamed_runs_meet_another_repository_imports_once_by_flag(self):
+    def test_a_name_whose_runs_meet_another_repositorys_unnamed_run_imports_plain(self):
         other = self.tmp / "b" / "other"
         _init_repo(other, {"history/rows/ox/row.md": _row("ox")})
-        self.assertEqual(self.import_rows(self.a)[:2], (0, "ok"))
-        self.assertEqual(self.import_rows(other, "--records-repo", "beta")[:2], (0, "ok"))
-        self.unname_every_run()
+        self.schema1([["open"], ["import", str(self.a), NOW, None],
+                      ["import", str(other), NOW + 10, "beta"], ["sql", UNNAME, [2]]])
         self.assertEqual(self.import_rows(self.c)[:2], (2, "records_repo_taken"))
-        # R24: `proj`'s runs are all unnamed and `b/other`'s unnamed run is of another
-        # repository, so the store cannot tell who wrote `proj` (J1's shape): refused.
-        before = self.counts()
-        self.assertEqual(self.import_rows(self.a)[:2], (2, "records_repo_taken"))
-        self.assertEqual(self.counts(), before)
-        # The way out, once: the run then records `proj`, and that named run accounts for
-        # the name's rows, so a plain import passes again.
+        # J1's shape: `proj`'s run is unnamed and `b/other`'s unnamed run is of another
+        # repository; the move binds `proj` by its rows' second, so the plain import passes
+        # and the flag import of its own name too.
+        self.assertEqual(self.import_rows(self.a)[:2], (0, "ok"))
         self.assertEqual(self.import_rows(self.a, "--records-repo", "proj")[:2], (0, "ok"))
         self.assertEqual(self.import_rows(self.a)[:2], (0, "ok"))
         self.assertEqual(self.rows_under("proj"), ["ax"])
-
-    def unname_every_run(self):
-        conn = sqlite3.connect(str(self.db))
-        try:
-            for run_id, counts in conn.execute("SELECT id, counts FROM import_runs").fetchall():
-                doc = json.loads(counts)
-                doc.pop("records_repo", None)
-                conn.execute("UPDATE import_runs SET counts = ? WHERE id = ?",
-                             (json.dumps(doc), run_id))
-            conn.commit()
-        finally:
-            conn.close()
+        self.assertEqual(self.rows_under("beta"), ["ox"])
 
 
 class TestR23RootsAsTheDiskSpellsThem(Base):
@@ -1206,11 +1214,7 @@ class TestR23RootsAsTheDiskSpellsThem(Base):
         self.root = self.tmp / "ca" / "proj"
         _init_repo(self.root, {"history/rows/ax/row.md": _row("ax")})
         # A store from before names: its one run recorded the root as `ca/PROJ`, no name.
-        conn = state_db.open(str(self.db))
-        try:
-            state_db.import_hq(conn, str(self.tmp / "ca" / "PROJ"), NOW)
-        finally:
-            conn.close()
+        self.schema1([["open"], ["import", str(self.tmp / "ca" / "PROJ"), NOW, None]])
 
     def test_a_run_recorded_in_another_letter_case_is_the_same_repository(self):
         for attempt in ("first", "again"):
@@ -1223,23 +1227,6 @@ class TestR23RootsAsTheDiskSpellsThem(Base):
 class TestR24UnnamedRunsOfTwoRepositories(RunNames):
     """R24: a run with no name accounts for a name's rows only where the store holds no
     unnamed run of another repository."""
-
-    def unname(self, counts=None):
-        """Every run's name dropped from its `counts`, or `counts` set to the bytes given."""
-        conn = sqlite3.connect(str(self.db))
-        try:
-            for run_id, text in conn.execute("SELECT id, counts FROM import_runs").fetchall():
-                if counts is None:
-                    doc = json.loads(text)
-                    doc.pop("records_repo", None)
-                    conn.execute("UPDATE import_runs SET counts = ? WHERE id = ?",
-                                 (json.dumps(doc), run_id))
-                else:
-                    conn.execute("UPDATE import_runs SET counts = CAST(? AS TEXT) WHERE id = ?",
-                                 (counts, run_id))
-            conn.commit()
-        finally:
-            conn.close()
 
     def findings_under(self, name):
         conn = sqlite3.connect(str(self.db))
@@ -1255,41 +1242,51 @@ class TestR24UnnamedRunsOfTwoRepositories(RunNames):
         self.assertEqual(rc, 2, out + err)
         error = json.loads(out)["error"]
         self.assertEqual(error["code"], "records_repo_taken")
-        self.assertIn("--records-repo <a name>", error["remedy"])
+        self.assertIn("--records-repo <another name>", error["remedy"])
+        self.assertEqual(error["bound_to"], ident(self.b))
         self.assertEqual(self.counts(), before)
         self.assertEqual(self.rows_under("beta"), ["bx"])
         self.assertEqual(self.findings_under("beta"), [("n1", "finding of bx")])
         return error
 
     def test_j1_a_flag_named_root_and_another_repository_both_unnamed(self):
-        # `c/beta` wrote under `gamma` and `b/proj` under `beta`, both before names.
-        self.assertEqual(self.import_rows(self.c, "--records-repo", "gamma")[:2], (0, "ok"))
-        self.assertEqual(self.import_rows(self.b, "--records-repo", "beta")[:2], (0, "ok"))
-        self.unname()
+        # `c/beta` wrote under `gamma` and `b/proj` under `beta`, both before names: the
+        # move binds `beta` to `b/proj`, and `c/beta` is refused by it, each time.
+        self.schema1([["open"], ["import", str(self.c), NOW, "gamma"], ["sql", UNNAME, [1]],
+                      ["import", str(self.b), NOW + 10, "beta"], ["sql", UNNAME, [2]]])
+        state_db.open(str(self.db)).close()
         error = self.assert_refused_and_unwritten(self.c)
-        self.assertEqual((error["taken_by"], error["taken_by_named"]), (str(self.b), False))
+        self.assertEqual(error["identity"], ident(self.c))
         self.assert_refused_and_unwritten(self.c)
+        self.assertEqual(self.import_rows(self.c, "--records-repo", "gamma")[:2], (0, "ok"))
 
     def test_j2_a_root_whose_own_unnamed_run_wrote_nothing(self):
         d = self.tmp / "d" / "beta"
         _init_repo(d, {"README.md": "nothing yet\n"})
         self.assertEqual(self.import_rows(d)[:2], (0, "ok"))  # no row and no finding yet
-        self.assertEqual(self.import_rows(self.b, "--records-repo", "beta")[:2], (0, "ok"))
-        self.unname()
+        # Schema 2: that import bound `beta` to `d` although it wrote nothing, so the flag
+        # import of another repository under `beta` is the store's refusal, nothing written,
+        # and `d`'s later rows are imported under its name.
+        before = self.counts()
+        self.assertEqual(self.import_rows(self.b, "--records-repo", "beta")[:2],
+                         (2, "records_repo_taken"))
+        self.assertEqual(self.counts(), before)
         _commit_file(d, "NICE_TO_HAVE.md", _nice(("n1", "S4", "finding of dx")))
         (d / "history" / "rows" / "dx").mkdir(parents=True)
         _commit_file(d, "history/rows/dx/row.md", _row("dx"))
-        self.assert_refused_and_unwritten(d)
+        self.assertEqual(self.import_rows(d)[:2], (0, "ok"))
+        self.assertEqual(self.rows_under("beta"), ["dx"])
+        self.assertEqual(self.findings_under("beta"), [("n1", "finding of dx")])
 
     def test_f2_runs_whose_counts_are_not_utf8(self):
-        self.assertEqual(self.import_rows(self.c, "--records-repo", "gamma")[:2], (0, "ok"))
-        self.assertEqual(self.import_rows(self.b, "--records-repo", "beta")[:2], (0, "ok"))
-        self.unname(counts=b"\xff\x7b")
+        self.schema1([["open"], ["import", str(self.c), NOW, "gamma"],
+                      ["import", str(self.b), NOW + 10, "beta"],
+                      ["sql", "UPDATE import_runs SET counts = ?", ["hex:ff7b"]]])
+        state_db.open(str(self.db)).close()
         self.assert_refused_and_unwritten(self.c)
 
     def test_a_store_of_one_repository_imports_plain_as_before(self):
-        self.assertEqual(self.import_rows(self.a)[:2], (0, "ok"))
-        self.unname()
+        self.schema1([["open"], ["import", str(self.a), NOW, None]])
         for attempt in ("first", "again"):
             rc, code, text = self.import_rows(self.a)
             self.assertEqual((rc, code), (0, "ok"), (attempt, text))

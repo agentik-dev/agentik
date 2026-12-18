@@ -388,11 +388,17 @@ def test_9_a_bash_line_with_no_write_word_opens_no_file(fb, monkeypatch):
             assert instructionguard.check(_bash(command, cwd), fb.env) == {}, command
 
 
-def test_9_an_exception_in_the_folder_walk_fails_open(fb, monkeypatch):
+def test_9_an_exception_in_the_folder_walk_denies_named(fb, monkeypatch):
+    """It was `{}` (fails open); the owner's update 19 Q5 makes it deny an Edit, the rule and
+    the class named, with the one `open` row kept (s2-hook-fail-closed-on-error B1)."""
     def boom(*a, **k):
         raise RuntimeError("inside the walk")
     monkeypatch.setattr(instructionguard, "folder_lists", boom)
-    assert hooks.pre_tool_use(_payload("Edit", fb.member / "CLAUDE.md"), fb.env) == {}
+    h = hooks.pre_tool_use(_payload("Edit", fb.member / "CLAUDE.md"), fb.env)["hookSpecificOutput"]
+    assert h["permissionDecision"] == "deny"
+    assert h["permissionDecisionReason"].startswith(
+        "agentik-session: Edit denied: the guard instructionguard.check failed (RuntimeError) "
+        "and fails closed.")
     rows = _log(fb)
     assert len(rows) == 1 and rows[0]["decision"] == "open" and rows[0]["why"] == "RuntimeError"
 
