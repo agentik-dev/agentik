@@ -10,9 +10,9 @@ import (
 	"testing"
 )
 
-// TestAgentikR1_2_VendoredPinned (agentik-r1 §8.2, §7.3; packet P1): the eighteen
+// TestAgentikR1_2_VendoredPinned (agentik-r1 §8.2, §7.3; packet P1): the nineteen
 // files vendored from agentik-commons are the bytes scripts/vendored.sha256
-// pins, as `make hygiene` checks them: `shasum -a 256 -c` reads eighteen OK lines
+// pins, as `make hygiene` checks them: `shasum -a 256 -c` reads nineteen OK lines
 // (sy2-sync: commons' sync places scripts/readme-top too; it was six;
 // sy5-sync: and CONTRIBUTING.md and SECURITY.md at the root; it was seven;
 // lc3-relay-lines: and scripts/shell-lines.json, which this repo took up; it was nine;
@@ -38,13 +38,13 @@ func TestAgentikR1_2_VendoredPinned(t *testing.T) {
 		"scripts/bounded", "scripts/plugin-version-check", "scripts/plugin-description-bytes", "CONTRIBUTING.md",
 		"SECURITY.md", "scripts/shell-lines.json", "scripts/doclint", "plugin/lib/agentik_install.py", "plugin/lib/agentik_records.py",
 		"plugin/lib/agentik_term/__init__.py", "plugin/lib/agentik_term/term.py", "plugin/lib/agentik_term/catalogue.py",
-		"plugin/bin/agentik-relay-serve", "plugin/bin/agentik"} {
+		"plugin/bin/agentik-relay-serve", "plugin/bin/agentik", "scripts/gherkin-run"} {
 		if strings.Contains(string(out), name+": OK\n") {
 			ok++
 		}
 	}
-	if ok != 18 || strings.Count(string(out), "\n") != 18 {
-		t.Errorf("shasum -c read %d of 18 OK lines:\n%s", ok, out)
+	if ok != 19 || strings.Count(string(out), "\n") != 19 {
+		t.Errorf("shasum -c read %d of 19 OK lines:\n%s", ok, out)
 	}
 }
 
