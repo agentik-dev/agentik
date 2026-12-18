@@ -30,6 +30,29 @@ tag-manual: manual
 - 17.6 `kept_check` MUST refuse a record that `newer_red` finds a red after, of that worktree or naming the branch.
 - 17.7 `train` MUST run `checks.run` once, after the last merge, in a scratch worktree added detached at main's head, and read no kept check.
 - 17.8 `newer_red` MUST NOT count the red of a `train` run against the kept record of one of that run's branches.
+- 29.1 `gate._prune` MUST keep a gate result for 14 days.
+- 29.2 `gate._prune` MUST NOT prune the gate results below the greater of 64 records or twice the count of live worktrees.
+- 29.5 `agentik session gate` MUST offer no subcommand other than `wait` that takes a job's id to wait on.
+- 29.6 `agentik session gate run` MUST exit 0 once it queues a job, when neither `--no-queue` nor `--within` is given.
+- 29.7 `agentik session gate run --within` MUST exit 75 when its wait ends before the job does.
+- 29.8 `agentik session gate run --no-queue` MUST NOT read a stored result.
+- 29.9 `agentik session gate run --no-queue` MUST exit 2, whether or not the slot is busy, on a usage error, `--within` with it among them, a configuration error, a `.claude/edit-gates` missing where the posture requires one or not tracked by git, a target that resolves to no one checkout, or a build or hook recipe change with no approval for its tree.
+- 29.10 `agentik session gate run --no-queue` MUST exit 1 on a red check, a refused merge proof or a settle refusal of work it ran with the slot free.
+- 29.11 `agentik session gate run --no-queue` MUST exit 3 before any work runs when the slot is busy, queue nothing, and under `--json` print one object with the position the job would take.
+- 29.12 `agentik session gate run --no-queue` MUST exit 0 on a green check it ran.
+- 29.13 `agentik session gate` MUST print each copy-safe `gate` command of a refusal on a line of its own indented by four spaces.
+- 29.14 `agentik session gate` MUST NOT offer a flag that reverses a merge or skips the check of the tree being landed.
+- 30.1 `agentik session gate` MUST run every check of a candidate commit in a detached linked worktree that the gate owns.
+- 30.3 `agentik session gate` MUST remove `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT` and each `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` from the environment of every check command before it runs, except a `remote.<r>.pushurl` pair of an unattended run's push barrier, which it keeps and renumbers from 0.
+- 30.4 `agentik session gate` MUST run every check command with `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null`.
+- 30.5 `agentik session gate` MUST run every check command with `core.attributesFile` and `core.excludesFile` set to `/dev/null`.
+- 30.6 `agentik session gate` MUST run every check command with `GOWORK=off`.
+- 30.7 `agentik session gate` MUST set `GIT_ATTR_SOURCE` to the empty tree during the hygiene and settle range scans.
+- 30.8 `agentik session gate` MUST NOT pass `GIT_ATTR_SOURCE` to a check command.
+- 30.9 `agentik session gate` MUST refuse a checkout whose `.claude/edit-gates` exists and is not tracked by git.
+- 30.10 `agentik session gate` MUST refuse a repository of role `managed` or `product` that has no `.claude/edit-gates`.
+- 30.11 `agentik session gate` MUST NOT refuse a checkout with no role and no `.claude/edit-gates`.
+- 30.12 `agentik session gate` MUST NOT refuse a repository of role `content` whose `.claude/edit-gates` is tracked or absent.
 
 ### The helpers
 - 16.1 `room.told_parts` MUST give a launch line only for a main thread's `Agent` or `Task` call under the posture `signal`, `ask` or `deny` in a session whose `charter.discipline` is not false.
@@ -94,6 +117,16 @@ tag-manual: manual
 - 15.10 Under `helpers.wait: refuse`, `pre_tool_use` MUST deny a helper's run of a command a `helpers.heavy` pattern matches once `heavy_judged` judges its tree's log, that is with `helpers.heavy_read` of `HEAVY_TELLINGS` (20) or more, that many tellings of the tree among the lines read, and each pattern hit in one of them.
 - 15.11 `HELPER_START`, the helper's standing text, MUST NOT tell a helper to set its brief aside.
 - 15.12 `subagent_start` MUST give no paragraph to a helper whose type is in `READ_ONLY_TYPES` (`Explore`, `Plan`) or whose every agent file lists `tools:` with no `Bash`.
+- 28.1 `gatesconfirm.confirm` MUST refuse, before it prompts, when an agent's environment variable is set.
+- 28.2 `gatesconfirm.confirm` MUST refuse, before it prompts, when an agent process is among its ancestors.
+- 28.3 `gatesconfirm.confirm` MUST refuse, before it prompts, when an agent process holds the terminal device.
+- 28.4 `gatesconfirm.confirm` MUST refuse, before it prompts, when its parent executable is neither a login process nor a terminal.
+- 28.5 `gatesconfirm.confirm` MUST read one 6-character code from `/dev/tty` and refuse after one wrong attempt.
+- 28.6 `gatesconfirm.confirm` MUST NOT print, in a refusal, a checkout command that discards work.
+- 28.7 `gatesconfirm.confirm` MUST be the confirmation that admits a write to a `protect_design` path, or to a path outside a non-empty `allow_write` list, of a `content` repository.
+- 31.1 The sweep check (`git_sweep_guard`) MUST read past git's `-C`, `-c`, `--git-dir`, `--work-tree`, `--namespace`, `--super-prefix` and `--config-env` options with their values when it finds the subcommand.
+- 31.2 The sweep check (`git_sweep_guard`) MUST refuse `git add -A`, `-u`, `--all` and `--update` and `git commit -a` and `--all`, inside a cluster of short flags as well.
+- 31.3 The sweep check (`git_sweep_guard`) MUST NOT refuse a `git commit` whose message text holds a sweeping form.
 
 ### The session's start
 - 12.1 `watcher_share` MUST run `~/.local/bin/agentik-suite` with `WATCH_ARGS`, `status --check`, under a wall of `WATCH_WALL`, 2.0 seconds, and return its first non-blank stdout line, with `WATCH_MORE` naming how many lines follow, only when it exits 1.

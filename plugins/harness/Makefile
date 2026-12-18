@@ -7,12 +7,12 @@ FLOOR ?= /usr/bin/python3
 PREFIX ?= $(HOME)/.local
 DOCLINT_SHA = 26eaf2c84aadb822f8d63a0257b063afcc0ba6d9bbcf1d2d856abe4c6388341f
 
-.PHONY: check check-unlocked test lint doclint hygiene plugin-version-check descriptions decisions doctor install readme
+.PHONY: check check-unlocked test acceptance trace lint doclint hygiene plugin-version-check descriptions decisions doctor install readme
 
 check:
 	@$(PY) scripts/bounded --lock .check.lock --wall 600 --load 4 -- $(MAKE) check-unlocked
 
-check-unlocked: test lint doclint hygiene plugin-version-check descriptions decisions
+check-unlocked: test acceptance lint doclint hygiene plugin-version-check descriptions decisions
 	@shasum -a 256 -c --status design/readme/rendered.sha256 || { echo "readme: stale sidecar design/readme/rendered.sha256"; exit 2; }
 	@if grep -rn $$(printf '\342\200\224') DECISIONS.md CLAUDE.md AGENTS.md HANDOFF.md NICE_TO_HAVE.md OPEN-QUESTIONS.md README.md setup design/ plugin/lib/agentik_harness/ plugin/lib/agentik_suite/ tests/ >/dev/null 2>&1; then \
 	  echo "em-dash: found forbidden em-dash in tracked prose/code"; exit 2; \
@@ -22,9 +22,32 @@ test:
 	PYTHONPATH=plugin/lib $(PY) -m unittest discover -s tests -t .
 	PYTHONPATH=plugin/lib $(FLOOR) -m unittest discover -s tests -t .
 
+# The feature files under features/, whose tags cite statements of spec/, run by agentik-commons'
+# scripts/gherkin-run under the dev interpreter and again under the floor, as test runs the suite;
+# each run writes its Cucumber JSON report to ACCEPTANCE_REPORT.
+ACCEPTANCE_REPORT = dist/acceptance-cucumber.json
+acceptance:
+	@echo "acceptance: $(PY)"
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(PY) scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features
+	@[ -x "$(FLOOR)" ] || { echo "acceptance: the floor unrun, no $(FLOOR)" >&2; exit 2; }
+	@echo "acceptance: the floor, $(FLOOR)"
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(FLOOR) scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features
+
+# Not in check: acceptance, then the spec tool's reading of its report, a line a statement. The
+# report is read even after a red run, so a contradicted line shows; trace is red where the runner
+# was, where `agentik spec` is not on PATH, and where a line reads contradicted, since
+# `trace --results` itself exits 0 on one.
+trace:
+	@agentik spec trace --help >/dev/null 2>&1 || { echo "trace: unrun, no agentik spec on PATH" >&2; exit 2; }
+	@$(MAKE) --no-print-directory acceptance; rc=$$?; \
+	out=$$(agentik spec trace --results $(ACCEPTANCE_REPORT)) || rc=1; printf '%s\n' "$$out"; \
+	if printf '%s\n' "$$out" | grep -Eq '^[^ ]+ +contradicted( |$$)'; then \
+	echo "trace: a statement reads contradicted" >&2; [ $$rc -ne 0 ] || rc=1; fi; \
+	exit $$rc
+
 lint:
 	sh -n setup
-	$(PY) -m compileall -q scripts plugin/lib tests
+	$(PY) -m compileall -q scripts plugin/lib tests features/steps
 	$(PY) scripts/readme-top
 
 doclint:
