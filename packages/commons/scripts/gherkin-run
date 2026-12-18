@@ -17,8 +17,9 @@ The working folder is on sys.path, so a step imports the repo's tests.
 The subset: English keywords; Feature (Business Need, Ability), Background, Scenario
 (Example), Scenario Outline (Scenario Template) with one or more Examples (Scenarios)
 tables; tag lines, a comment after a tag; comment lines; description text under a title;
-a data table or a doc string after a step. A cell escapes \|, \\ and \n; a doc string is
-fenced by three double quotes or three backticks and loses up to its fence's indentation;
+a data table or a doc string after a step. A cell escapes \|, \\ and \n, and is trimmed of
+whitespace at its ends but keeps an escaped \n; a doc string is fenced by three double
+quotes or three backticks and loses up to its fence's indentation;
 <name> in an outline's step text, table cells and doc string takes the Examples row's
 value. Every file is read before any step runs, and anything else is refused with
 path:line and exit 2: Rule, Examples outside an outline, a table row with no step, a step
@@ -34,7 +35,8 @@ tags of the feature, the outline and that row's table; a Background is one backg
 element before each scenario. A step no pattern matches is undefined, a step two patterns
 match is ambiguous, and each later step of the scenario is skipped; a cleanup is an after
 hook. A scenario with no step of its own fails; a Background's steps do not count. One
-line a scenario on standard output: <uri>:<line> passed|failed <name>.
+line a scenario on standard output: <uri>:<line> passed|failed <name>, where the name
+escapes each line break (\n, \u2028, ...).
 
 Exit 0 when every scenario passed, 1 when one did not, 2 on a refusal or a usage error.
 A run whose feature files hold no runnable scenario is refused with exit 2 before the steps
@@ -72,6 +74,8 @@ COMMENT = re.compile(r"\s#")
 SPACE = re.compile(r"\s")
 CELL_ESCAPES = {"|": "|", "\\": "\\", "n": "\n"}
 PARAMETER = re.compile(r"<([^<>]*)>")
+# The characters str.splitlines breaks at; a printed name shows each as its escape.
+LINE_BREAKS = re.compile(r"[\n\x0b\x0c\r\x1c-\x1e\x85\u2028\u2029]")
 NO_TITLE = "The tags here precede no Feature, Scenario or Examples line."
 HOLDS_STEPS = ("background", "scenario", "outline")
 _DONE_ENV = "_GHERKIN_RUN_DONE"
@@ -129,8 +133,20 @@ def _title(line):
     return None, None
 
 
+def _trim(cell):
+    """`cell` without the whitespace at its ends, each line feed kept: in a cell, only an
+    escape makes one."""
+    i, j = 0, len(cell)
+    while i < j and cell[i] != "\n" and cell[i].isspace():
+        i += 1
+    while j > i and cell[j - 1] != "\n" and cell[j - 1].isspace():
+        j -= 1
+    return cell[i:j]
+
+
 def _cells(path, n, line):
-    """The cells of the table row `line`, which starts with `|`, unescaped and trimmed."""
+    """The cells of the table row `line`, which starts with `|`, unescaped and trimmed; an
+    escaped line feed at a cell's end is kept, and one after the last `|` is refused."""
     cells, cell, i = [], "", 1
     while i < len(line):
         ch = line[i]
@@ -139,12 +155,12 @@ def _cells(path, n, line):
             i += 2
             continue
         if ch == "|":
-            cells.append(cell.strip())
+            cells.append(_trim(cell))
             cell = ""
         else:
             cell += ch
         i += 1
-    if cell.strip():
+    if _trim(cell):
         raise Refused(path, n, "The table row does not end with `|`.")
     return cells
 
@@ -409,11 +425,17 @@ def run_feature(feature, uri):
             element["after"] = hooks
         elements.append(element)
         print("%s:%d %s %s" % (uri, one["line"], "passed" if passed else "failed",
-                               one["name"]), flush=True)
+                               _one_line(one["name"])), flush=True)
         ok = ok and passed
     return {"uri": uri, "id": uri, "keyword": feature["keyword"], "name": feature["name"],
             "line": feature["line"], "description": "", "tags": feature["tags"],
             "elements": elements}, ok
+
+
+def _one_line(name):
+    """`name` with each character a line breaks at written as its escape, so a scenario
+    prints one line."""
+    return LINE_BREAKS.sub(lambda m: m.group(0).encode("unicode_escape").decode("ascii"), name)
 
 
 def _usage(why):

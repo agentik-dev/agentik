@@ -3,6 +3,8 @@ ifndef PY
 PY := $(shell command -v python3)
 endif
 export PY
+# The suite's floor: the tool runs on Apple's /usr/bin/python3 at 3.9.
+FLOOR ?= /usr/bin/python3
 # A run from the checkout leaves no compiled copies beside the source: the guard's
 # test greps the package folder (observer-r1 section 3.8).
 export PYTHONDONTWRITEBYTECODE := 1
@@ -10,12 +12,12 @@ export PYTHONDONTWRITEBYTECODE := 1
 # The guide section 5: `check` runs under scripts/bounded, one per tree by the lock
 # file .check.lock, an 840 s wall, held off above a load of 4 per core.
 
-.PHONY: check check-unlocked test lint doclint hygiene validate modtest decisions doctor install readme
+.PHONY: check check-unlocked test acceptance trace lint doclint hygiene validate modtest decisions doctor install readme
 
 check:
 	@$(PY) scripts/bounded --lock .check.lock --wall 840 --load 4 -- $(MAKE) check-unlocked
 
-check-unlocked: test lint doclint hygiene validate modtest decisions
+check-unlocked: test acceptance lint doclint hygiene validate modtest decisions
 	@if [ ! -f design/readme/source.md ]; then echo "readme: refused, absent design/readme/source.md"; exit 2; \
 	elif shasum -c --status design/readme/rendered.sha256 2>/dev/null; then echo "readme: fresh"; \
 	else echo "readme: stale, run make readme"; exit 2; fi
@@ -23,12 +25,36 @@ check-unlocked: test lint doclint hygiene validate modtest decisions
 test:
 	$(PY) tests/run.py
 
+# The feature files under features/, whose tags cite statements of spec/, run by agentik-commons'
+# scripts/gherkin-run under PY and again under the floor where that is another interpreter, with
+# the import path the tests use; each run writes its Cucumber JSON report to ACCEPTANCE_REPORT.
+ACCEPTANCE_REPORT = dist/acceptance-cucumber.json
+acceptance:
+	@echo "acceptance: $(PY)"
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. $(PY) scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features
+	@[ -x "$(FLOOR)" ] || { echo "acceptance: the floor unrun, no $(FLOOR)" >&2; exit 2; }
+	@if [ "$$(realpath "$(PY)")" = "$$(realpath "$(FLOOR)")" ]; then echo "acceptance: the floor is PY, run once"; \
+	else echo "acceptance: the floor, $(FLOOR)"; \
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. $(FLOOR) scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features; fi
+
+# Not in check: acceptance, then the spec tool's reading of its report, a line a statement. The
+# report is read even after a red run, so a contradicted line shows; trace is red where the runner
+# was, where `agentik spec` is not on PATH, and where a line reads contradicted, since
+# `trace --results` itself exits 0 on one.
+trace:
+	@agentik spec trace --help >/dev/null 2>&1 || { echo "trace: unrun, no agentik spec on PATH" >&2; exit 2; }
+	@$(MAKE) --no-print-directory acceptance; rc=$$?; \
+	out=$$(agentik spec trace --results $(ACCEPTANCE_REPORT)) || rc=1; printf '%s\n' "$$out"; \
+	if printf '%s\n' "$$out" | grep -Eq '^[^ ]+ +contradicted( |$$)'; then \
+	echo "trace: a statement reads contradicted" >&2; [ $$rc -ne 0 ] || rc=1; fi; \
+	exit $$rc
+
 # compileall into a throwaway cache, so the tree stays free of compiled copies;
 # pyflakes when the interpreter has it.
 lint:
 	@tmp=$$(mktemp -d) || exit 2; trap 'rm -rf "$$tmp"' EXIT; \
-	PYTHONPYCACHEPREFIX="$$tmp" $(PY) -m compileall -q observer tests || exit 1; \
-	if $(PY) -c 'import pyflakes' 2>/dev/null; then $(PY) -m pyflakes observer tests; \
+	PYTHONPYCACHEPREFIX="$$tmp" $(PY) -m compileall -q observer tests features || exit 1; \
+	if $(PY) -c 'import pyflakes' 2>/dev/null; then $(PY) -m pyflakes observer tests features/steps; \
 	else echo "lint: pyflakes absent, compileall only"; fi
 
 doclint:

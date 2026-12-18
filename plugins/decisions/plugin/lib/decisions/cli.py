@@ -119,7 +119,8 @@ render [--scope tree] [--into PATH] [--check | --lint | --fold-tails | --repair]
     file's loaded bytes beside its ceiling, and --ceiling fails a file over it;
     --fold-tails first writes each tail in force in form T2, once HEAD holds the ledger;
     --repair completes a stopped format-2 write from its journal, sweeps stray temp files
-    and drops duplicate adr log lines and blank lines, then renders""",
+    and drops duplicate adr log lines and blank lines, then renders; it acts only on the
+    ledger's own files, and asks at the terminal before it changes a file""",
     "log": """\
 log [N | --area A]
     a format-2 ledger's events from decisions/log.jsonl, oldest first, one line each: all,
@@ -182,6 +183,18 @@ prefs [ID...] [--lint] | --drawn ID | --departs ID | --axes
     in the records folder of the repo's, the tree's or the user's ledger (beside the ledger
     unless its records are kept elsewhere), else the plugin's, and names its path or `the
     plugin` on stderr; writes nothing""",
+    "challenge": """\
+challenge accept LEDGER:N[,N...]...
+challenge repair [--ledger PATH] [--into PATH]
+
+Run at a terminal of your own, outside any agent's session: it refuses where an agent's
+variable is set or an agent is an ancestor, where an agent is attached to the terminal, and
+where the terminal is not shown to be a user's terminal session (utmpx, or a session leader
+under login, sshd or a terminal application). It prints the preview and its digest at
+/dev/tty, writes a record (a salt and sha256(salt + code), the action, the digest, an expiry
+5 minutes on) under ~/.local/state/agentik/code-records, and shows the code at /dev/tty
+alone. `accept ... --code CODE` or `render --repair --code CODE` uses it once.
+""",
     "accept": """\
 accept N... (--source S | --preview)
     a format-2 ledger's drafts N... accepted, all or none: each moves to decisions/, one log
@@ -295,6 +308,8 @@ SUMMARY = {
     "propose": "a format-2 ledger's draft ADR in decisions/proposed/, under the next free "
                "number",
     "accept": "a format-2 ledger's drafts accepted, all or none, and DECISIONS.md rendered",
+    "challenge": "a one-time code for `accept --code` or `render --repair --code`, shown at "
+                 "your own terminal alone",
     "reject": "a format-2 ledger's draft frozen as rejected; its number stays taken",
     "prefer": "a format-2 ledger's preference added, reworded, reversed, retired or "
               "confirmed",
@@ -331,6 +346,9 @@ EXITS = {
                     "render"),
               ("2", "usage, a format-1 ledger, an ID not in force, a log line that cannot "
                     "be read, an axes file in effect with a problem")),
+    "challenge": (("0", "the code shown at the terminal, its record written"),
+                  ("2", "usage, an agent's session, no terminal of your own, or nothing a "
+                        "code would confirm; no code made")),
     "accept": (("0", "the answer"),
                ("2", "usage, a format-1 ledger, a refused ADR, a linked worktree or another "
                      "branch; nothing written")),
@@ -367,7 +385,9 @@ EXITS = {
               ("1", "any refusal: no block N, a filled answer line, no base line or two, a "
                     "lint problem of block N, an unknown or ambiguous label, a --say refused, "
                     "a held lock, no terminal without --yes, a declined question"),
-              ("2", "usage")),
+              ("2", "usage"),
+              ("2", "inside an agent's session, --yes or the question; --yes where /dev/tty "
+                    "does not open; nothing written")),
     "expire": (("0", "whenever its view printed or its move was made"),
                ("2", "usage, a REPO not a directory, `--order` FILE it cannot read, --days "
                      "under 1, or a --write whose NICE_TO_HAVE.md HEAD does not hold, whose "
@@ -400,7 +420,8 @@ GROUPS = (
     ("system", ("doctor", "describe", "install-cli"),
      "environment checks, suite metadata, and launcher install"),
     # e7 R1 (n286): format 2's verbs, so the groups hold every verb the parser adds
-    ("adr", ("propose", "accept", "reject", "prefer", "prefs"),
+    # qa4: `challenge` mints the code `accept --code` (and `render --repair --code`) takes
+    ("adr", ("propose", "accept", "reject", "prefer", "prefs", "challenge"),
      "propose, accept and reject a format-2 ledger's ADRs and preferences"),
 )
 
@@ -773,6 +794,9 @@ def build_parser(term_obj=None):
     mode.add_argument("--lint", action="store_true", help="the lint alone")
     mode.add_argument("--fold-tails", action="store_true",
                       help="rewrite each tail in force in form T2, then the block")
+    render.add_argument("--code", default=None, metavar="CODE",
+                        help="with --repair: the one-time code `agentik decisions challenge "
+                        "repair` showed at your own terminal, in place of the code typed there")
     mode.add_argument("--repair", action="store_true",
                       help="complete a stopped format-2 write, sweep stray temp files and "
                       "drop duplicate log lines, then render")
@@ -882,8 +906,19 @@ def build_parser(term_obj=None):
                         "ledger, naming those written and not")
     accept.add_argument("--source", default=None, metavar="S",
                         help="who accepted, and where: the owner's answer to question N")
+    accept.add_argument("--code", default=None, metavar="CODE",
+                        help="the batch form alone: the one-time code `agentik decisions "
+                        "challenge accept` showed at your own terminal, in place of the code "
+                        "typed there; good once, for 5 minutes, for that batch's digest")
     accept.add_argument("--preview", action="store_true",
                         help="print the batch, the diffs and the block's bytes; write nothing")
+
+    challenge = add_verb("challenge", parents=[ledger],
+                         help="a one-time code shown at your own terminal alone")
+    challenge.add_argument("action", choices=("accept", "repair"))
+    challenge.add_argument("targets", nargs="*", type=batchaccept.accept_arg,
+                           metavar="LEDGER:N[,N...]")
+    challenge.add_argument("--into", default=None, metavar="PATH")
 
     reject = add_verb("reject", parents=[ledger],
                       help="a format-2 ledger's draft frozen as rejected")
@@ -1218,6 +1253,12 @@ def main(argv=None, out=None, err=None):
         if args.verb == "audit" and getattr(args, "edits", None) is not None:
             # d37: `audit --edits` reads git's history, never a ledger
             return cmd_edits(args, out, err)
+        if args.verb == "challenge":
+            return _challenge(args, out, err)
+        if args.verb == "accept" and getattr(args, "code", None) is not None \
+                and not batchaccept.is_batch(args):
+            raise Refusal("accept: --code takes the batch form, LEDGER:N[,N...]; nothing "
+                          "written")
         if args.verb == "accept" and batchaccept.is_batch(args):
             # dc2 R1: each target names its ledger, so no default ledger is looked for
             return batchaccept.cmd_accept_batch(args, out, err)
@@ -1347,7 +1388,14 @@ VERBS = {"show": cmd_show, "find": cmd_find, "new": cmd_new, "ask": cmd_ask,
          "expire": cmd_expire,
          "analyze": cmd_analyze, "audit": cmd_audit, "migrate": migrate.cmd_migrate,
          "log": format2.cmd_log, "rows": cmd_rows,
-         "describe": cmd_describe, "install-cli": cmd_install_cli}
+         "describe": cmd_describe, "install-cli": cmd_install_cli,
+         "challenge": lambda args, _path, out, err: _challenge(args, out, err)}
+
+
+def _challenge(args, out, err):
+    """qa4 step 2: the helper, which finds its ledgers for itself."""
+    from .codes import cmd_challenge
+    return cmd_challenge(args, out, err)
 # d47 R1: the verbs of a format-2 ledger. s4f1 R1: `log` reads a format-2 ledger alone, and
 # `format1_only` refuses it on format 1 before VERBS is read; it is in the help lists all
 # the same

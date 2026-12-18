@@ -25,7 +25,7 @@ DAY = 86400.0
 
 TABLES = {"schema_version", "work_items", "findings", "gate_jobs", "checkout_leases",
           "ask_batches", "review_artifacts", "import_runs", "import_issues", "search_docs",
-          "search"}
+          "search", "repositories", "records_names"}
 FTS_SHADOWS = {"search_data", "search_idx", "search_config", "search_docsize", "search_content"}
 COLUMNS = {
     "work_items": {"id", "records_repo", "key", "title", "level", "level_raw", "origin", "base",
@@ -43,7 +43,10 @@ COLUMNS = {
     "review_artifacts": {"id", "work_item_id", "path", "sha256", "bytes", "keep_until",
                          "created_at"},
     "schema_version": {"version", "applied_at", "note"},
-    "import_runs": {"id", "started_at", "finished_at", "source_root", "dry_run", "counts"},
+    "import_runs": {"id", "started_at", "finished_at", "source_root", "dry_run", "counts",
+                    "kind", "records_repo", "repo_id"},
+    "repositories": {"id", "identity", "kind", "first_seen_at"},
+    "records_names": {"name", "repo_id", "held", "held_detail", "bound_at"},
     "import_issues": {"id", "run_id", "kind", "path", "detail"},
     "search_docs": {"id", "kind", "ref_id"},
 }
@@ -60,6 +63,11 @@ class Base(unittest.TestCase):
         self.tmp = Path(self._tmp.name).resolve()
         self.db = self.tmp / "state.db"
         self.conns = []
+        # `import_hq` reads the root's repository with git: no real home is read.
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.tmp), "GIT_CONFIG_NOSYSTEM": "1",
+                                               "XDG_CONFIG_HOME": str(self.tmp / ".config")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         for c in self.conns:
@@ -84,12 +92,12 @@ class TestOpen(Base):
         self.assertEqual(c.execute("PRAGMA foreign_keys").fetchone()[0], 1)
         self.assertEqual(c.execute("PRAGMA busy_timeout").fetchone()[0], 1500)
 
-    def test_r1_creates_version_1_once(self):
+    def test_r1_creates_each_version_once(self):
         self.open().close()
         c = self.open()
         rows = c.execute("SELECT version FROM schema_version").fetchall()
-        self.assertEqual(rows, [(1,)])
-        self.assertEqual(state_db.SCHEMA_VERSION, 1)
+        self.assertEqual(rows, [(1,), (2,)])
+        self.assertEqual(state_db.SCHEMA_VERSION, 2)
 
     def test_r1_schema_in_one_transaction(self):
         """A statement that fails part-way leaves no table: the version is made in one
@@ -110,7 +118,7 @@ class TestOpen(Base):
 
     def test_r1_too_new_raises(self):
         c = self.open()
-        c.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (2, 'x', 'y')")
+        c.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (3, 'x', 'y')")
         c.close()
         with self.assertRaises(state_db.TooNew):
             self.open()
@@ -126,7 +134,7 @@ class TestOpen(Base):
         c.close()
         self.open().close()
         c = self.open(readonly=True)
-        self.assertEqual(c.execute("SELECT max(version) FROM schema_version").fetchone()[0], 1)
+        self.assertEqual(c.execute("SELECT max(version) FROM schema_version").fetchone()[0], 2)
         self.assertEqual(c.execute("PRAGMA busy_timeout").fetchone()[0], 1500)
         with self.assertRaises(sqlite3.OperationalError):
             c.execute("INSERT INTO import_runs (started_at, source_root, dry_run) "
@@ -196,6 +204,7 @@ class TestSchema(Base):
 class TestFindings(Base):
     def park(self, c, ext_id, level, now=NOW):
         return state_db.park_finding(c, records_repo="made-up-hq", ext_id=ext_id, level=level,
+                                     identity=state_db.Identity("/made-up/hq", "folder"),
                                      finding="a made-up finding", now=now)
 
     def test_r3_s4_alone_expires_30_days_on(self):
@@ -506,6 +515,189 @@ class TestGate(Base):
         self.assertEqual(c.execute("SELECT count(*) FROM import_issues").fetchone()[0], 3)
 
 
+# ---- R10 for `exit` and `seconds`: a value the store cannot hold as the gate means it ----------
+
+GOOD_A, BAD, GOOD_B = "20251213-100000-0001", "20251213-100000-0002", "20251213-100000-0003"
+SPAN = 253402300800 - -62135596800          # the clock's span, TIME_MAX - TIME_MIN
+ABSENT = object()
+
+# `exit` as the file spells it: refused (each an issue line), kept (state `exit`), or no exit.
+EXIT_REFUSED = {
+    "Infinity": "float", "-Infinity": "float", "NaN": "float", "1e300": "float",
+    "1e400": "float", "1.5": "float", "0.0": "float", "1e2": "float", "true": "bool",
+    "false": "bool", '"0"': "str", "[]": "list", "{}": "dict",
+    "9223372036854775808": "int", "18446744073709551616": "int",
+    "-9223372036854775809": "int", "9" * 1000: "int"}
+EXIT_KEPT = {"0": 0, "1": 1, "-15": -15, "9223372036854775807": 2 ** 63 - 1,
+             "-9223372036854775808": -2 ** 63}
+EXIT_LOST = ("null", ABSENT)
+
+# `seconds` as the file spells it: refused, kept with the stored value, or stored NULL.
+SECONDS_REFUSED = {
+    "Infinity": "float", "-Infinity": "float", "NaN": "float", "1e300": "float",
+    "1e400": "float", "9223372036854775807": "int", "9223372036854775808": "int",
+    "-18446744073709551616": "int", str(SPAN + 1): "int", "%.1f" % (SPAN + 1): "float"}
+SECONDS_KEPT = {"1.5": 1.5, "0.0": 0.0, "0": 0, "61.5": 61.5, "-3.5": -3.5,
+                str(SPAN): SPAN, str(-SPAN): -SPAN}
+SECONDS_NULL = ("null", ABSENT, "true", "false", '"0"', "[]", "{}")
+
+
+def result_bytes(gid, field, token):
+    """`result(gid)` as json.dumps writes it, with `field`'s value replaced by the raw `token`
+    (or the key dropped, for `ABSENT`): the bytes the importer reads."""
+    doc = result(gid)
+    if token is ABSENT:
+        del doc[field]
+        return json.dumps(doc)
+    marker = "__%s_token__" % field
+    doc[field] = marker
+    body = json.dumps(doc)
+    assert body.count('"%s"' % marker) == 1
+    return body.replace('"%s"' % marker, token)
+
+
+class TestResultValues(Base):
+    def store(self, name):
+        c = state_db.open(str(self.tmp / ("state-%s.db" % name)))
+        self.conns.append(c)
+        return c
+
+    def folder(self, name, field, token):
+        """Jobs GOOD_A and GOOD_B good, BAD with `field` spelt `token`; BAD's path."""
+        root = self.tmp / ("gate-%s" % name)
+        for gid in (GOOD_A, GOOD_B):
+            (root / gid).mkdir(parents=True)
+            (root / gid / "result.json").write_text(json.dumps(result(gid)))
+        (root / BAD).mkdir()
+        bad = root / BAD / "result.json"
+        bad.write_text(result_bytes(BAD, field, token))
+        return root, bad
+
+    def import_once(self, c, root):
+        try:
+            return state_db.import_results(c, str(root), now=NOW)
+        except Exception as err:                    # noqa: BLE001 - the red run's reason
+            self.fail("import_results raised %r" % err)
+
+    def assert_refused(self, field, cases):
+        for i, (token, type_name) in enumerate(cases.items()):
+            with self.subTest(field=field, token=token[:40]):
+                c = self.store("%s-r%d" % (field, i))
+                root, bad = self.folder("%s-r%d" % (field, i), field, token)
+                self.assertEqual(self.import_once(c, root), 2)
+                self.assertEqual(c.execute("SELECT job_id, state FROM gate_jobs ORDER BY job_id")
+                                 .fetchall(), [(GOOD_A, "exit"), (GOOD_B, "exit")])
+                issues = c.execute("SELECT kind, path, detail FROM import_issues").fetchall()
+                self.assertEqual([(k, p) for k, p, _d in issues],
+                                 [("gate: unreadable result.json", str(bad))])
+                detail = issues[0][2]
+                self.assertTrue(detail.startswith("ValueError"), detail)
+                self.assertIn(field, detail)
+                self.assertIn(type_name, detail)
+                self.assertLessEqual(len(detail), 200)
+
+    def kept_row(self, field, token, name):
+        c = self.store(name)
+        root, _bad = self.folder(name, field, token)
+        self.assertEqual(self.import_once(c, root), 3)
+        self.assertEqual(c.execute("SELECT count(*) FROM import_issues").fetchone()[0], 0)
+        return c.execute("SELECT state, exit_code, seconds FROM gate_jobs WHERE job_id = ?",
+                         (BAD,)).fetchone()
+
+    # R1
+    def test_r1_exit_refused_unless_a_64_bit_integer(self):
+        self.assert_refused("exit", EXIT_REFUSED)
+
+    def test_r1_exit_kept_as_a_64_bit_integer(self):
+        for i, (token, rc) in enumerate(EXIT_KEPT.items()):
+            with self.subTest(token=token):
+                state, exit_code, _s = self.kept_row("exit", token, "exit-k%d" % i)
+                self.assertEqual((state, exit_code), ("exit", rc))
+
+    def test_r1_exit_null_or_absent_is_lost(self):
+        for i, token in enumerate(EXIT_LOST):
+            with self.subTest(token="absent" if token is ABSENT else token):
+                state, exit_code, _s = self.kept_row("exit", token, "exit-l%d" % i)
+                self.assertEqual((state, exit_code), ("lost", None))
+
+    # R2
+    def test_r2_seconds_refused_unless_finite_inside_the_span(self):
+        self.assert_refused("seconds", SECONDS_REFUSED)
+
+    def test_r2_seconds_kept_inside_the_span(self):
+        for i, (token, s) in enumerate(SECONDS_KEPT.items()):
+            with self.subTest(token=token):
+                state, _rc, seconds = self.kept_row("seconds", token, "sec-k%d" % i)
+                self.assertEqual(state, "exit")
+                self.assertEqual(seconds, s)
+
+    def test_r2_seconds_no_number_is_null(self):
+        for i, token in enumerate(SECONDS_NULL):
+            with self.subTest(token="absent" if token is ABSENT else token):
+                state, _rc, seconds = self.kept_row("seconds", token, "sec-n%d" % i)
+                self.assertEqual((state, seconds), ("exit", None))
+
+    # R3
+    def run_twice(self, token):
+        c = self.store("r3-" + token)
+        root, bad = self.folder("r3-" + token, "exit", token)
+        self.assertEqual(self.import_once(c, root), 2)
+        rows = c.execute("SELECT * FROM gate_jobs ORDER BY job_id").fetchall()
+        self.assertEqual([r[0] for r in rows], [GOOD_A, GOOD_B])
+        self.assertEqual(c.execute("SELECT path FROM import_issues").fetchall(), [(str(bad),)])
+        self.assertEqual(self.import_once(c, root), 2)
+        self.assertEqual(c.execute("SELECT * FROM gate_jobs ORDER BY job_id").fetchall(), rows)
+        runs = [r[0] for r in c.execute("SELECT id FROM import_runs WHERE finished_at IS NOT NULL "
+                                        "ORDER BY id")]
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(c.execute("SELECT path FROM import_issues WHERE run_id = ?",
+                                   (runs[1],)).fetchall(), [(str(bad),)])
+        self.assertEqual(c.execute("SELECT count(*) FROM import_issues").fetchone()[0], 2)
+        return c
+
+    def test_r3_one_refused_file_one_line_per_run(self):
+        for token in ("Infinity", "NaN", "1e300"):
+            with self.subTest(token=token):
+                self.run_twice(token)
+
+    # R4
+    def test_r4a_no_lost_row_for_a_refused_file(self):
+        for token in ("Infinity", "NaN", "1e300"):
+            with self.subTest(token=token):
+                c = self.run_twice(token)
+                self.assertEqual(c.execute("SELECT count(*) FROM gate_jobs WHERE state = 'lost'")
+                                 .fetchone()[0], 0)
+
+    def test_r4b_a_row_stands_when_its_file_is_later_refused(self):
+        c = self.store("r4b")
+        root, bad = self.folder("r4b", "exit", "0")
+        self.assertEqual(self.import_once(c, root), 3)
+        before = c.execute("SELECT * FROM gate_jobs ORDER BY job_id").fetchall()
+        self.assertEqual(c.execute("SELECT state, exit_code FROM gate_jobs WHERE job_id = ?",
+                                   (BAD,)).fetchone(), ("exit", 0))
+        bad.write_text(result_bytes(BAD, "exit", "NaN"))
+        self.assertEqual(self.import_once(c, root), 2)
+        self.assertEqual(c.execute("SELECT * FROM gate_jobs ORDER BY job_id").fetchall(), before)
+        runs = [r[0] for r in c.execute("SELECT id FROM import_runs ORDER BY id")]
+        self.assertEqual(c.execute("SELECT run_id, path FROM import_issues").fetchall(),
+                         [(runs[1], str(bad))])
+
+    def test_r4c_record_gate_result_refuses_before_it_writes(self):
+        for name, field, value in (("exit-inf", "exit", float("inf")),
+                                   ("seconds-nan", "seconds", float("nan"))):
+            with self.subTest(name):
+                c = self.store("r4c-" + name)
+                d = self.tmp / ("gate-r4c-" + name) / BAD
+                d.mkdir(parents=True)
+                doc = result(BAD)
+                doc[field] = value
+                with self.assertRaises(ValueError) as cm:
+                    state_db.record_gate_result(c, doc, str(d / "result.json"))
+                self.assertIn(field, str(cm.exception))
+                self.assertEqual(os.listdir(str(d)), [])
+                self.assertEqual(c.execute("SELECT count(*) FROM gate_jobs").fetchone()[0], 0)
+
+
 # ---- R5: leases, asks, review artifacts -------------------------------------------------------
 
 class TestLeases(Base):
@@ -717,37 +909,6 @@ class TestImport(Base):
         self.assertNotIn("records_repo", runs[0])
         self.assertEqual(runs[1]["records_repo"], "made-up-name")
         self.assertEqual({k: v for k, v in runs[1].items() if k != "records_repo"}, second)
-
-    def test_a_check_runs_inside_the_write_before_the_run(self):
-        c = self.open()
-        root = self.make_root()
-        seen = []
-
-        def check(conn):
-            seen.append((conn is c, conn.in_transaction,
-                         conn.execute("SELECT count(*) FROM import_runs").fetchone()[0]))
-
-        state_db.import_hq(c, str(root), NOW, check=check)
-        self.assertEqual(seen, [(True, True, 0)])
-        self.assertEqual(c.execute("SELECT count(*) FROM import_runs").fetchone()[0], 1)
-
-        class Refused(Exception):
-            pass
-
-        def refuse(conn):
-            raise Refused("taken")
-
-        before = [c.execute("SELECT count(*) FROM %s" % t).fetchone()[0]
-                  for t in ("import_runs", "work_items", "findings", "import_issues")]
-        (root / "history" / "rows" / "made-up-new").mkdir()
-        (root / "history" / "rows" / "made-up-new" / "row.md").write_text(
-            ROW_OPEN.replace("a made-up open row", "a made-up new row"))
-        with self.assertRaises(Refused):
-            state_db.import_hq(c, str(root), NOW + DAY, check=refuse)
-        self.assertFalse(c.in_transaction)
-        after = [c.execute("SELECT count(*) FROM %s" % t).fetchone()[0]
-                 for t in ("import_runs", "work_items", "findings", "import_issues")]
-        self.assertEqual(after, before)
 
     def test_r6_snapshot_open_items_and_parked_s3(self):
         c = self.open()

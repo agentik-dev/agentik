@@ -531,7 +531,8 @@ def build_parser():
     p_src.add_argument("--handover", default=None, metavar="FILE", help="explicit handover file")
     p_respawn.add_argument(
         "--mode", choices=("interactive", "unattended"), default=None,
-        help=("interactive: orient-and-park successor; unattended: successor runs Next act "
+        help=("interactive: successor prints a readiness summary, then runs Next act, pausing "
+              "only on an owner's decision; unattended: successor runs Next act "
               "(default: $AGENTIK_SESSION_MODE, then the predecessor meter's session_mode, then "
               "the charter's Mode line, else unattended for charters and interactive for handovers)"),
     )

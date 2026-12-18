@@ -119,6 +119,16 @@ class Fixture(Base):
             os.chdir(prev)
         cls._template_repo = repo
 
+    def setUp(self):
+        super().setUp()
+        # qa3-decisions-recovery-2 R2: a repair of an edit-gated stopped write asks at the
+        # terminal; here a person's, outside any agent, who types the code shown
+        patch = mock.patch.dict(batchaccept.HOST, {
+            "env": dict, "ancestors": lambda: list(test_dc2_batch_accept.PERSON),
+            "tty": lambda: test_dc2_batch_accept.FakeTerminal(test_dc2_batch_accept.typed)})
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def ledger(self, name):
         """A copy of the template at `name`, the cwd there."""
         copy = os.path.join(self.tmp, name)
@@ -362,6 +372,9 @@ class R1Batch(test_dc2_batch_accept.Batch):
         ledger = os.path.join(self.north, "DECISIONS.md")
         code, out, err = self.run_cli("render", "--check", "--ledger", ledger)
         self.assertEqual(code, 1, out + err)
+        # qa3-decisions-recovery-2 R2: the repair of these gated files asks a person's terminal
+        self.host(env={}, ancestors=test_dc2_batch_accept.PERSON,
+                  answer=test_dc2_batch_accept.typed)
         self.ok("render", "--repair", "--ledger", ledger)
         for entry in found["files"]:
             self.assertEqual(sha(read_bytes(entry["target"])), entry["sha256"])
@@ -544,122 +557,90 @@ class R5Bounds(Fixture):
 
     def test_r5_apfs_and_firmlink_aliases(self):
         """R5 (B2): duplicate targets, temps, removals or target+removal pairs aliased by
-        case, NFD/NFC, `/System/Volumes/Data` firmlink or hard link are refused."""
+        case, NFD/NFC, `/System/Volumes/Data` firmlink or hard link are refused.
+        qa3-decisions-recovery-2 R1: each journal names drafts in `decisions/proposed`, the
+        one folder whose files a journal both writes and removes, so R1's check passes it and
+        R5's is the one that refuses."""
+        proposed = os.path.join(self.decisions, "proposed")
+        draft = os.path.join(proposed, "0009-draft.md")
+        temp, temp2 = os.path.join(proposed, PREFIX + "made"), os.path.join(proposed,
+                                                                            PREFIX + "made2")
+        draft_sha = sha(read_bytes(draft))
+
+        def journal(files, removes=()):
+            for _target, made in files:
+                with open(made.replace("/System/Volumes/Data", "", 1), "wb") as handle:
+                    handle.write(self.bytes)
+            self.put({"schema": SCHEMA, "pid": 1,
+                      "files": [{"target": target, "temp": made, "sha256": sha(self.bytes)}
+                                for target, made in files],
+                      "removes": [{"path": path, "sha256": digest}
+                                  for path, digest in removes]}, temp=False)
+
         # Hard link: works on every POSIX filesystem (case-sensitive or case-insensitive)
-        hard = os.path.join(self.at, "HARD-ALIAS.md")
-        os.link(self.target, hard)
+        hard = os.path.join(proposed, "HARD-ALIAS.md")
+        os.link(draft, hard)
         try:
             with self.subTest("hard-link target and removal"):
-                found = self.valid()
-                found["removes"] = [{"path": hard, "sha256": sha(read_bytes(self.target))}]
-                self.put(found)
+                journal([(draft, temp)], [(hard, draft_sha)])
                 self.refuses("a target and a removal")
             with self.subTest("hard-link duplicate target"):
-                temp2 = self.temp + "2"
-                with open(temp2, "wb") as handle:
-                    handle.write(self.bytes)
-                found = self.valid()
-                found["files"].append({"target": hard, "temp": temp2,
-                                       "sha256": sha(self.bytes)})
-                self.put(found)
+                journal([(draft, temp), (hard, temp2)])
                 self.refuses("names the target")
         finally:
             if os.path.lexists(hard):
                 os.remove(hard)
 
         # Case-insensitive volume aliases (existing and non-existing targets, temps, removals)
-        lower_target = os.path.join(self.at, "decisions.md")
-        if os.path.exists(lower_target) and os.path.samefile(self.target, lower_target):
+        upper = os.path.join(proposed, "0009-DRAFT.md")
+        if os.path.exists(upper) and os.path.samefile(draft, upper):
             with self.subTest("case-variant target and removal"):
-                found = self.valid()
-                found["removes"] = [{"path": lower_target,
-                                     "sha256": sha(read_bytes(self.target))}]
-                self.put(found)
+                journal([(draft, temp)], [(upper, draft_sha)])
                 self.refuses("a target and a removal")
             with self.subTest("case-variant existing duplicate target"):
-                temp2 = self.temp + "2"
-                with open(temp2, "wb") as handle:
-                    handle.write(self.bytes)
-                found = self.valid()
-                found["files"].append({"target": lower_target, "temp": temp2,
-                                       "sha256": sha(self.bytes)})
-                self.put(found)
+                journal([(draft, temp), (upper, temp2)])
                 self.refuses("names the target")
             with self.subTest("case-variant non-existing duplicate target"):
-                new_a = os.path.join(self.at, "Fresh-ADR.md")
-                new_b = os.path.join(self.at, "fresh-adr.md")
-                temp2 = self.temp + "2"
-                with open(temp2, "wb") as handle:
-                    handle.write(self.bytes)
-                found = self.valid()
-                found["files"] = [
-                    {"target": new_a, "temp": self.temp, "sha256": sha(self.bytes)},
-                    {"target": new_b, "temp": temp2, "sha256": sha(self.bytes)},
-                ]
-                self.put(found)
+                journal([(os.path.join(proposed, "Fresh-ADR.md"), temp),
+                         (os.path.join(proposed, "fresh-adr.md"), temp2)])
                 self.refuses("names the target")
             with self.subTest("case-variant duplicate removal"):
-                draft = os.path.join(self.decisions, "proposed", "0009-draft.md")
-                draft_up = os.path.join(self.decisions, "proposed", "0009-DRAFT.md")
-                draft_sha = sha(read_bytes(draft))
                 found = self.valid()
                 found["removes"] = [{"path": draft, "sha256": draft_sha},
-                                    {"path": draft_up, "sha256": draft_sha}]
+                                    {"path": upper, "sha256": draft_sha}]
                 self.put(found)
                 self.refuses("names the removal")
 
         # NFD vs NFC aliases (APFS / macOS)
-        nfc = os.path.join(self.at, unicodedata.normalize("NFC", "caf\u00e9.md"))
-        nfd = os.path.join(self.at, unicodedata.normalize("NFD", "caf\u00e9.md"))
+        nfc = os.path.join(proposed, unicodedata.normalize("NFC", "café.md"))
+        nfd = os.path.join(proposed, unicodedata.normalize("NFD", "café.md"))
         with open(nfc, "wb") as handle:
             handle.write(b"coffee\n")
         try:
             if os.path.exists(nfd) and os.path.samefile(nfc, nfd):
                 with self.subTest("NFD vs NFC target and removal"):
-                    found = self.valid()
-                    found["files"] = [{"target": nfc, "temp": self.temp,
-                                       "sha256": sha(self.bytes)}]
-                    found["removes"] = [{"path": nfd, "sha256": sha(b"coffee\n")}]
-                    self.put(found)
+                    journal([(nfc, temp)], [(nfd, sha(b"coffee\n"))])
                     self.refuses("a target and a removal")
                 with self.subTest("NFD vs NFC non-existing duplicate target"):
-                    new_nfc = os.path.join(self.at, unicodedata.normalize("NFC", "resum\u00e9.md"))
-                    new_nfd = os.path.join(self.at, unicodedata.normalize("NFD", "resum\u00e9.md"))
-                    temp2 = self.temp + "2"
-                    with open(temp2, "wb") as handle:
-                        handle.write(self.bytes)
-                    found = self.valid()
-                    found["files"] = [
-                        {"target": new_nfc, "temp": self.temp, "sha256": sha(self.bytes)},
-                        {"target": new_nfd, "temp": temp2, "sha256": sha(self.bytes)},
-                    ]
-                    self.put(found)
+                    journal([(os.path.join(proposed, unicodedata.normalize(
+                        "NFC", "resumé.md")), temp),
+                        (os.path.join(proposed, unicodedata.normalize(
+                            "NFD", "resumé.md")), temp2)])
                     self.refuses("names the target")
         finally:
             if os.path.lexists(nfc):
                 os.remove(nfc)
 
         # macOS /System/Volumes/Data firmlink alias
-        firmlink_target = "/System/Volumes/Data" + self.target
-        if os.path.exists(firmlink_target) and os.path.samefile(self.target, firmlink_target):
+        firm = "/System/Volumes/Data" + draft
+        if os.path.exists(firm) and os.path.samefile(draft, firm):
             with self.subTest("firmlink target and removal"):
-                found = self.valid()
-                found["removes"] = [{"path": firmlink_target,
-                                     "sha256": sha(read_bytes(self.target))}]
-                self.put(found)
+                journal([(draft, temp)], [(firm, draft_sha)])
                 self.refuses("a target and a removal")
             with self.subTest("firmlink non-existing duplicate target"):
-                new_a = os.path.join(self.at, "brand-new.md")
-                new_b = "/System/Volumes/Data" + new_a
-                temp2 = "/System/Volumes/Data" + self.temp + "2"
-                with open(self.temp + "2", "wb") as handle:
-                    handle.write(self.bytes)
-                found = self.valid()
-                found["files"] = [
-                    {"target": new_a, "temp": self.temp, "sha256": sha(self.bytes)},
-                    {"target": new_b, "temp": temp2, "sha256": sha(self.bytes)},
-                ]
-                self.put(found)
+                new_a = os.path.join(proposed, "brand-new.md")
+                journal([(new_a, temp), ("/System/Volumes/Data" + new_a,
+                                         "/System/Volumes/Data" + temp2)])
                 self.refuses("names the target")
 
     def test_r5_parent_dir_symlink_escape(self):

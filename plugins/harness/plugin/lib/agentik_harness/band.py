@@ -3,6 +3,7 @@
 import contextlib
 import datetime
 import json
+import math
 import os
 import re
 import shutil
@@ -286,10 +287,10 @@ def handover_unattached_minutes(meter, env=None, now=None):
     """Return whole minutes `> 15m` when a handed-over successor has 0 attached turns, else None."""
     if not isinstance(meter, dict):
         return None
-    succ = str(meter.get("successor_cid") or "").strip()
+    succ = (meter_text(meter.get("successor_cid")) or "").strip()
     if not succ or not valid_conversation_id(succ):
         return None
-    state = str(meter.get("handover_state") or "none")
+    state = meter_text(meter.get("handover_state")) or "none"
     if state not in ("completed", "none"):
         return None
     if meter.get("successor_attached_at"):
@@ -307,6 +308,33 @@ def handover_unattached_minutes(meter, env=None, now=None):
     if age <= 900.0:
         return None
     return max(15, int(age // 60))
+
+
+def meter_number(value, default=0):
+    """A pointer field read as a number: `value` where it is an `int` or `float` (not `bool`) that
+    converts to a finite float, else `default`, the site's reading of an absent field. It never
+    raises, and it never renders a value it refuses."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    try:
+        if not math.isfinite(float(value)):
+            return default
+    except (OverflowError, ValueError):
+        return default
+    return value
+
+
+def meter_text(value):
+    """A pointer field read as text: `value` where it is a `str`, else `None` (read as absent)."""
+    return value if isinstance(value, str) else None
+
+
+def meter_roster(value):
+    """A pointer field read as a roster: the `str` names of a list, in order; anything else is an
+    empty roster."""
+    if not isinstance(value, list):
+        return []
+    return [name for name in value if isinstance(name, str)]
 
 
 _SAFE_CID_RE = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
@@ -1337,8 +1365,8 @@ def update_meter(conversation_id, transcript_path=None, workspace=None, model_na
 
     def merge(prev):
         doc = dict(prev)
-        prev_tokens = int(prev.get("estimated_tokens") or 0)
-        compacted = int(prev.get("compacted_count") or 0)
+        prev_tokens = int(meter_number(prev.get("estimated_tokens")))
+        compacted = int(meter_number(prev.get("compacted_count")))
         doc.update(fields)
         if not has_transcript and prev_tokens > 0 and tokens == 0:
             doc["estimated_tokens"] = prev_tokens
@@ -1492,10 +1520,10 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
     meter = read_meter(conversation_id=conversation_id, env=env)
     eff_parent = (
         parent_cid
-        or (meter or {}).get("parent_cid")
+        or meter_text((meter or {}).get("parent_cid"))
         or transcript_parent_cid(conversation_id, transcript_path, env=env)
     )
-    active_model = model or (meter or {}).get("model") or env.get("ANTIGRAVITY_MODEL")
+    active_model = model or meter_text((meter or {}).get("model")) or env.get("ANTIGRAVITY_MODEL")
     band_info = classify_band(raw_usage, prefs=prefs, model=active_model)
     if active_host == "auggie":
         if auggie_usage.get("used_ratio") is not None:
@@ -1601,10 +1629,13 @@ def format_band_markdown(snap):
         quota_part = aug_part
     else:
         quota_part = "usage unprobed"
-    ctx_k = int(round(c.get("estimated_tokens", 0) / 1000.0))
-    ceil_k = int(round(c.get("ceiling_tokens", 350000) / 1000.0))
-    pct = int(round(c.get("ratio", 0.0) * 100))
+    ctx_k = int(round(meter_number(c.get("estimated_tokens", 0)) / 1000.0))
+    ceil_k = int(round(meter_number(c.get("ceiling_tokens", 350000), 350000) / 1000.0))
+    pct_f = meter_number(c.get("ratio", 0.0), 0.0) * 100
+    pct = int(round(pct_f)) if math.isfinite(pct_f) else 0  # a finite ratio too large to scale
     mark = c.get("mark", "OK")
+    if not isinstance(mark, str):
+        mark = "OK"
     mark_str = "" if mark == "OK" else " [%s]" % mark
     return (
         "**Agentik** · band `%s` (%s) · ctx `%dk/%dk` (%d%%%s) · gate `%d open` · decisions `%d open`"

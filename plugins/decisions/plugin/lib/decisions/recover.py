@@ -12,6 +12,14 @@ R3: the hold of a format-2 write refuses, writing nothing, while the journal is 
 R4: `render --repair` reads it under R5's bounds, checks every entry before it acts on any,
 completes the write, removes stray temp files 60 s old or older from the folders a write of
 the ledger writes in, and removes the log lines a `merge=union` merge wrote twice (R6).
+
+Row qa3-decisions-recovery-2, R1: a journal is acted on only where every target, temp file
+and removal is a file a format-2 write of the ledger on the command line makes (`Bounds`),
+and none is an edit-gates list; else it is refused whole before any file it names is read.
+R2, as R8 (the owner's choice (a)) narrows it: a repair that would change any file, a draft
+and `OPEN-QUESTIONS.md` included, calls `confirm` once, the batch `accept`'s terminal code,
+before its first replacement or removal; no edit-gates list is read for it and no git command
+runs. R3: `problem` reads a journal as the repair would.
 """
 
 import contextlib
@@ -28,7 +36,7 @@ import unicodedata
 from .common import TEMP_PREFIX, Refusal, file_mode, held
 
 __all__ = ["NAME", "SCHEMA", "Fault", "path_of", "digest", "stage", "load", "check",
-           "refuse_stopped", "hold", "problem", "complete", "strays", "sweep", "deduplicated"]
+           "refuse_stopped", "hold", "problem", "examine", "complete", "strays", "sweep", "deduplicated"]
 
 NAME = ".new.journal"
 SCHEMA = "agentik.decisions.journal/1"
@@ -206,6 +214,11 @@ def check(data):
 def load(journal):
     """R5: `check` of the journal at `journal`, read with no link followed: a link, a folder
     or any other file that is not regular is a Fault."""
+    return check(_read(journal))
+
+
+def _read(journal):
+    """R5: the bytes of the journal at `journal`, read with no link followed."""
     try:
         found = os.lstat(journal)
     except OSError as exc:
@@ -220,7 +233,7 @@ def load(journal):
             data = handle.read(MAX_BYTES + 1)
     except OSError as exc:
         raise Fault("cannot be read (%s)" % (exc.strerror or exc))
-    return check(data)
+    return data
 
 
 def _shown(path):
@@ -244,19 +257,45 @@ def hold(home, lock, wait, err, verb):
         yield
 
 
-def problem(home, cwd=None):
-    """R3: the one problem `problems_of` lists for a journal in `home`, or None."""
+def problem(home, cwd=None, bounds=None):
+    """R3: the one problem `problems_of` lists for a journal in `home`, or None.
+    qa3-decisions-recovery-2 R3: with `bounds`, the journal is read as the repair reads it,
+    and no file it names is read before R1's check: one R1 refuses is named so, and one that
+    holds a change (R8: a temp file whose target does not yet hold the journal's bytes, or a
+    removal still there) says that the repair asks at the person's own terminal. R9: a temp
+    file whose target already holds them is one the repair removes unasked, so it asks for no
+    terminal; each such target is read, with no link followed, after R1's check."""
     from .ledger import display
     journal = path_of(home)
     if not os.path.lexists(journal):
         return None
     try:
-        files, _removes = load(journal)
+        files, removes = load(journal)
     except Fault as exc:
         return "%s: a stopped write whose journal %s; %s names it" % (
             display(journal, cwd), exc, REPAIR)
-    return "%s: a stopped write of %d file%s; %s completes it" % (
-        display(journal, cwd), len(files), "" if len(files) == 1 else "s", REPAIR)
+    tail = ""
+    if bounds is not None:
+        try:
+            bounds.screen(files, removes)
+        except Outside as exc:
+            fault = bounds.said(exc.path, cwd)
+        except Fault as exc:
+            fault = str(exc)
+        except OSError as exc:
+            fault = "a folder it names cannot be read (%s)" % (exc.strerror or exc)
+        else:
+            fault = None
+        if fault is not None:
+            return ("%s: a stopped write whose journal render --repair refuses: %s; read it and "
+                    "remove it by hand" % (display(journal, cwd), fault))
+        pending = [target for target, temp, want in files
+                   if os.path.lexists(temp) and not _holds(target, want)] + \
+            [path for path, _want in removes if os.path.lexists(path)]
+        if pending:
+            tail = " at a terminal of your own"
+    return "%s: a stopped write of %d file%s; %s completes it%s" % (
+        display(journal, cwd), len(files), "" if len(files) == 1 else "s", REPAIR, tail)
 
 
 def _bytes_of(path):
@@ -400,12 +439,132 @@ def _path_identity(path, cache):
     return (st.st_dev, st.st_ino, norm_tail)
 
 
-def complete(home, out, verb="render --repair"):
-    """R4 step 1: the journal of `home` read under R5's bounds and every entry checked before
-    any is acted on; then each target replaced from its temp file, each draft removed, the
-    journal removed, one line printed for each file completed. A Refusal, with nothing
-    written, on the first fault. The set of temp paths the journal named; None when there
-    was no journal."""
+GATES = "edit-gates"
+
+
+def is_list(path):
+    """qa3-decisions-recovery-2 R1: `path`'s last name is `edit-gates`, compared in NFC and
+    case folded, wherever it is."""
+    name = os.path.basename(os.path.normpath(path)) if path else ""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold()) == GATES
+
+
+class Outside(Fault):
+    """qa3-decisions-recovery-2 R1: a path a journal names that is no file a write of the
+    ledger makes."""
+
+    def __init__(self, path):
+        super().__init__(path)
+        self.path = path
+
+
+class Bounds:
+    """qa3-decisions-recovery-2 R1: the files a format-2 write of one ledger makes, every one
+    taken from the command line's ledger, never from a journal.
+
+    `places` is [(folder, test(name), gated)]: a target whose real parent folder is, by file
+    system identity (`_path_identity`), `folder`, with a name `test` accepts. `drafts` is the
+    one folder a removal may name, a name ending `.md`. `files()` gives the files outside
+    these that the repair computes itself (the tree's file, the file `--into` names), each
+    gated; it is called only for a target no place takes. A target, temp file or removal is
+    a regular file or absent, reached through no symbolic link, and never an edit-gates list."""
+
+    def __init__(self, ledger, places, drafts, files=lambda: ()):
+        self.ledger = ledger
+        self._cache = {}
+        self._places = [(self._id(os.path.realpath(folder)), test, gated)
+                        for folder, test, gated in places]
+        self._drafts = self._id(os.path.realpath(drafts))
+        self._files_of = files
+        self._files = None
+
+    def _id(self, path):
+        return _path_identity(path, self._cache)
+
+    def _extra(self):
+        if self._files is None:
+            self._files = [self._id(os.path.realpath(path)) for path in self._files_of()
+                           if path]
+        return self._files
+
+    def _sound(self, path):
+        """Outside unless `path` is no list and is absent or regular; a link in it is R5's
+        own Fault, in R5's words, found here before any file is read."""
+        if is_list(path):
+            raise Outside(path)
+        try:
+            _check_no_symlink_parent(path)
+        except OSError:
+            raise Outside(path)
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise Outside(path)
+        if stat.S_ISLNK(info.st_mode):
+            raise Fault("%s is a symbolic link" % path)
+        if not stat.S_ISREG(info.st_mode):
+            raise Outside(path)
+
+    def kind(self, path):
+        """(gated by its name, a draft) of the target `path`; Outside where no write of the
+        ledger makes it."""
+        self._sound(path)
+        parent, name = self._id(os.path.dirname(path)), os.path.basename(path)
+        for folder, test, gated in self._places:
+            if folder == parent and test(name):
+                return gated, folder == self._drafts
+        if self._id(path) in self._extra():
+            return True, False
+        raise Outside(path)
+
+    def screen(self, files, removes):
+        """R1 over every entry, in the journal's order, before any file it names is read:
+        {path: gated by its name} of each target and removal; Outside on the first path no
+        write of the ledger makes."""
+        found = {}
+        for target, temp, _want in files:
+            found[target] = self.kind(target)[0]
+            # R5 holds the temp file in its target's folder and names it TEMP_PREFIX*
+            self._sound(temp)
+        for path, _want in removes:
+            self._sound(path)
+            if self._id(os.path.dirname(path)) != self._drafts or \
+                    not os.path.basename(path).endswith(".md"):
+                raise Outside(path)
+            found[path] = False
+        return found
+
+    def said(self, path, cwd=None):
+        from .ledger import display
+        return "%s is not a file a write of %s makes" % (path, display(self.ledger, cwd))
+
+
+def _holds(path, want):
+    """R9: whether the regular file at `path` holds the bytes of sha256 `want`, read with no
+    link followed; False where it is absent, a link, not a regular file or unreadable."""
+    try:
+        return _bytes_of(path) == want
+    except (Fault, OSError):
+        return False
+
+
+class Examined:
+    """What `examine` found: the journal, its bytes and sha256, its entries, and the work
+    left (`replace` [(target, temp, want)], `remove`, `spent`, `changed` as shown)."""
+
+    def __init__(self, journal, shown, data, files, replace, remove, spent, changed):
+        self.journal, self.shown, self.data, self.files = journal, shown, data, files
+        self.replace, self.remove, self.spent = replace, remove, spent
+        self.changed = changed
+        self.sha256 = digest(data)
+
+
+def examine(home, bounds, verb="render --repair"):
+    """R4 step 1's reading, writing nothing: the journal of `home` read under R5's bounds and
+    every entry checked; an `Examined`, or None where there is no journal. A Refusal on the
+    first fault. qa4 step 2: the helper's preview of a repair reads it too."""
     journal = path_of(home)
     if not os.path.lexists(journal):
         return None
@@ -414,10 +573,19 @@ def complete(home, out, verb="render --repair"):
     def refused(fault):
         return Refusal("%s: %s: %s; nothing written" % (verb, shown, fault))
     try:
-        files, removes = load(journal)
+        data = _read(journal)
+        files, removes = check(data)
     except Fault as exc:
         raise refused(exc)
-    replace, remove = [], []
+    try:
+        bounds.screen(files, removes)
+    except Outside as exc:
+        raise refused(bounds.said(exc.path))
+    except Fault as exc:
+        raise refused(exc)
+    except OSError as exc:
+        raise refused("a folder it names cannot be read (%s)" % (exc.strerror or exc))
+    replace, remove, changes, spent = [], [], [], []
     ci_cache = {}
     seen_targets, seen_temps, seen_removes = set(), set(), set()
     try:
@@ -444,7 +612,11 @@ def complete(home, out, verb="render --repair"):
                 if _bytes_of(temp) != want:
                     raise refused("the temp file %s holds other bytes than the journal "
                                   "names" % temp)
-                replace.append((target, temp))
+                if _bytes_of(target) != want:
+                    replace.append((target, temp, want))
+                    changes.append(target)
+                else:
+                    spent.append(temp)
             elif _bytes_of(target) != want:
                 raise refused("%s has changed since the stopped write, and its temp file "
                               "is gone" % target)
@@ -466,15 +638,127 @@ def complete(home, out, verb="render --repair"):
             if found != want:
                 raise refused("%s has changed since the stopped write" % path)
             remove.append(path)
+        changed = changes + remove
     except Fault as exc:
         raise refused(exc)
     except OSError as exc:
         raise refused("a file it names cannot be read (%s)" % (exc.strerror or exc))
-    for target, temp in replace:
+    return Examined(journal, shown, data, files, replace, remove, spent,
+                    [_shown(path) for path in changed])
+
+
+def complete(home, out, bounds, confirm, verb="render --repair"):
+    """R4 step 1: the journal of `home` read under R5's bounds and every entry checked before
+    any is acted on; then each target replaced from its temp file, each draft removed, the
+    journal removed, one line printed for each file completed. A Refusal, with nothing
+    written, on the first fault. The set of temp paths the journal named; None when there
+    was no journal. qa3-decisions-recovery-2 R1: `bounds.screen` first, before any file the
+    journal names is read; a path it refuses refuses the whole journal, which stays. R2, as
+    R8 narrows it: after every check, before the first replacement or removal, `confirm(sha256
+    of the journal, [each file it changes, as shown])` is called once where any is; an entry
+    already done asks nothing. R9: an entry whose target already holds the journal's bytes is
+    never renamed; after `confirm`, its temp file's name is removed (one unlink, no link
+    followed, the target untouched), so every rename is of an entry `confirm` named. qa4
+    step 4 (B4): each temp file to be renamed is opened with no link followed before
+    `confirm` and checked through its descriptor; after it, the bytes read again through that
+    descriptor are copied into a fresh file of a `0700` folder this run made, and that file is
+    renamed: nothing is renamed that the run did not create."""
+    found = examine(home, bounds, verb)
+    if found is None:
+        return None
+    files = found.files
+    held_open = {}
+    try:
+        for target, temp, want in found.replace:
+            held_open[temp] = _hold(temp, want, verb, found.shown)
+        if found.changed:
+            confirm(found.sha256, found.changed)
+        _act(found, held_open, out, verb)
+    finally:
+        for fd in held_open.values():
+            os.close(fd)
+    return {temp for _target, temp, _want in files}
+
+
+def _hold(temp, want, verb, shown):
+    """qa4 step 4 (B4): the temp file opened with no link followed before the question, its
+    type and bytes checked through the descriptor; the descriptor."""
+    try:
+        fd = os.open(temp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise Refusal("%s: %s: the temp file %s cannot be opened (%s); nothing written"
+                      % (verb, shown, temp, exc.strerror or exc))
+    if _fd_bytes(fd) is None or digest(_fd_bytes(fd)) != want:
+        os.close(fd)
+        raise Refusal("%s: %s: the temp file %s holds other bytes than the journal names; "
+                      "nothing written" % (verb, shown, temp))
+    return fd
+
+
+def _fd_bytes(fd):
+    """The bytes of the regular file open at `fd`, from its start; None for another type."""
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        return None
+    os.lseek(fd, 0, os.SEEK_SET)
+    parts = []
+    while True:
+        part = os.read(fd, 1 << 20)
+        if not part:
+            return b"".join(parts)
+        parts.append(part)
+
+
+def _place(target, fd, want, verb):
+    """qa4 step 4 (B4): nothing is renamed that this run did not create. The approved bytes,
+    read again through `fd` and checked, are copied into a fresh `O_CREAT|O_EXCL` file in a
+    `0700` folder this run made beside `target`, which is renamed onto `target`."""
+    data = _fd_bytes(fd)
+    if data is None or digest(data) != want:
+        raise Refusal("%s: %s: its temp file changed after the question; nothing more "
+                      "written" % (verb, _shown(target)))
+    mode = stat.S_IMODE(os.fstat(fd).st_mode)
+    folder = tempfile.mkdtemp(prefix=TEMP_PREFIX, dir=os.path.dirname(target))
+    fresh = os.path.join(folder, "approved")
+    try:
+        nfd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                      | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(nfd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+            os.fsync(handle.fileno())
+        os.replace(fresh, target)
+    finally:
+        if os.path.lexists(fresh):
+            os.unlink(fresh)
+        os.rmdir(folder)
+
+
+def _act(found, held_open, out, verb):
+    """R4 step 1's writes, after `confirm`: spent temps removed, each target placed from its
+    held descriptor (`_place`) and its temp's name removed, each removal made, the journal
+    removed."""
+    journal, shown = found.journal, found.shown
+    replace = [(target, temp, want) for target, temp, want in found.replace]
+    remove, spent = found.remove, found.spent
+    for temp in spent:
         try:
-            os.replace(temp, target)
+            os.unlink(temp)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise Refusal("%s: %s: cannot be removed: %s" % (verb, _shown(temp), exc))
+    for target, temp, want in replace:
+        try:
+            _place(target, held_open[temp], want, verb)
         except OSError as exc:
             raise Refusal("%s: %s: unwritable: %s" % (verb, _shown(target), exc))
+        try:
+            os.unlink(temp)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise Refusal("%s: %s: cannot be removed: %s" % (verb, _shown(temp), exc))
         out.write("%s: completed %s\n" % (verb, _shown(target)))
     for path in remove:
         try:
@@ -485,7 +769,6 @@ def complete(home, out, verb="render --repair"):
     if not replace and not remove:
         out.write("%s: removed %s\n" % (verb, shown))
     os.remove(journal)
-    return {temp for _target, temp, _want in files}
 
 
 def strays(folders, named=()):

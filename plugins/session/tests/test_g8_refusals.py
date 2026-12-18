@@ -15,6 +15,7 @@ import shutil
 import stat
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -22,6 +23,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin" / "lib"))
 
 from claude_session import lineguard  # noqa: E402  (at the pin: an import error, every test red)
 from claude_session import hooks, instructionguard, resolver, shellreader  # noqa: E402
+
+
+def _lineguard_alone(test):
+    """Row s2-live-wiring-bash-hook (ruling at build 2): a case of lineguard's own scope, where
+    the hook's parser-free checks (`hooks._bash_checks`) refuse by design, is judged with them
+    passing."""
+    return mock.patch.object(hooks, "_bash_checks", lambda payload, env: None)(test)
 
 SID, TUID = "s1", "toolu_1"
 HEAD = "agentik-session: refused by"
@@ -212,6 +220,7 @@ def _last_why(b, line, cwd):
     return rows[-1]["why"]
 
 
+@_lineguard_alone
 def test_2_the_sweep_passed(box):
     for line in SWEEP_PASS_A:
         _passed(box, line, box.a)
@@ -319,6 +328,7 @@ def test_9_the_mark(box):
 
 # ---- 10: the log ------------------------------------------------------------------------------
 
+@_lineguard_alone
 def test_10_the_log(box):
     _refused(box, "git add -A", box.a)
     _refused(box, "rm -rf $T", box.p)
@@ -358,12 +368,18 @@ def test_11_an_error_refuses(box, monkeypatch):
         _passed(box, "ls -la", box.a)
     monkeypatch.undo()
 
+    # lineguard.check itself raising: R14 still refuses `git status` with its own record, and
+    # `ls -la`, which R14 would pass, is now denied, the rule and the class named (the owner's
+    # update 19 Q5: a PreToolUse guard that raises on Bash fails closed).
     def raise_(*a, **k):
         raise ValueError("y")
     monkeypatch.setattr(lineguard, "check", raise_)
     assert "ValueError" in _refused(box, "git status", box.a)
     assert (_refused_dir(box) / TUID).read_text() == "error\n"
-    _passed(box, "ls -la", box.a)
+    d, reason = _decision(_run(box, "ls -la", box.a))
+    assert d == "deny"
+    assert reason.startswith("agentik-session: Bash denied: the guard lineguard.check failed "
+                             "(ValueError) and fails closed.")
 
 
 # ---- 12: the edit gates are as they were ------------------------------------------------------
@@ -448,6 +464,7 @@ F1_BESIDE_A = ['(T=H/open); git -C "$T" add -A', 'T=H/open | cat; git -C "$T" ad
                'f() { T=H/open; }; git -C "$T" add -A']
 
 
+@_lineguard_alone
 def test_f1_the_followed_variable(box):
     for line, where in F1_WRONG_PASS:
         _refused(box, line, getattr(box, where))

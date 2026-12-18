@@ -32,6 +32,9 @@ from .band import (
     format_band_markdown,
     handover_unattached_minutes,
     is_interactive_wrapper,
+    meter_number,
+    meter_roster,
+    meter_text,
     modify_meter,
     parse_iso_epoch,
     patch_meter,
@@ -114,7 +117,7 @@ def _resolve_hook_workspace(payload, env=None):
         cur_meter = read_meter(cid, env=env)
         if cur_meter and cur_meter.get("workspace"):
             fallbacks.append(cur_meter["workspace"])
-        parent_from_meter = (cur_meter or {}).get("parent_cid")
+        parent_from_meter = meter_text((cur_meter or {}).get("parent_cid"))
         if parent_from_meter and valid_conversation_id(parent_from_meter):
             pmeter = read_meter(parent_from_meter, env=env)
             if pmeter and pmeter.get("workspace"):
@@ -145,8 +148,8 @@ def _ctx_thresholds(meter, ctx_cfg):
     """Return `(tokens, ceiling, respawn_tokens, cutoff_tokens, drain_tokens)` for a meter."""
     meter = meter or {}
     ctx_cfg = ctx_cfg or {}
-    ceiling = int(meter.get("ceiling_tokens") or ctx_cfg.get("ceiling_tokens", 350000))
-    tokens = int(meter.get("estimated_tokens") or 0)
+    ceiling = int(meter_number(meter.get("ceiling_tokens")) or ctx_cfg.get("ceiling_tokens", 350000))
+    tokens = int(meter_number(meter.get("estimated_tokens")))
     respawn = int(round(ceiling * float(ctx_cfg.get("respawn_pct", 0.90))))
     cutoff = int(round(ceiling * float(ctx_cfg.get("swarm_wave_cutoff_pct", 0.70))))
     drain = int(ctx_cfg.get("swarm_drain_ceiling_tokens", 450000))
@@ -159,7 +162,7 @@ def _session_mode(env, meter):
     raw = str(env.get("AGENTIK_SESSION_MODE") or "").strip().lower()
     if raw in ("interactive", "unattended"):
         return raw
-    raw = str((meter or {}).get("session_mode") or "").strip().lower()
+    raw = (meter_text((meter or {}).get("session_mode")) or "").strip().lower()
     return raw if raw in ("interactive", "unattended") else "interactive"
 
 
@@ -193,7 +196,7 @@ def resolve_handover_target(repo, meter=None):
         return None
     chains = _live_chains(repo)
     newest = {}
-    started = float((meter or {}).get("started_at_epoch") or 0)
+    started = float(meter_number((meter or {}).get("started_at_epoch")))
     fresh = []
     for name in names:
         m = _CHARTER_RE.match(name)
@@ -221,7 +224,10 @@ def _is_child_conversation(cid, payload, meter, env=None):
     """Return `(True, parent_cid)` for child subagents; `(False, None)` otherwise."""
     payload = payload if isinstance(payload, dict) else {}
     meter = meter if isinstance(meter, dict) else {}
-    existing = str(meter.get("parent_cid") or "").strip()
+    # Any truthy `parent_cid` marks a child, with no `str()` on it (R4: Stop's gates fail closed).
+    existing = meter.get("parent_cid")
+    if isinstance(existing, str):
+        existing = existing.strip()
     if existing:
         return True, existing
     from_payload = extract_parent_cid(payload)
@@ -274,7 +280,7 @@ def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     cid = str(
         payload.get("conversationId")
         or payload.get("conversation_id")
-        or meter.get("conversation_id")
+        or meter_text(meter.get("conversation_id"))
         or ""
     )
     is_child, _parent = _is_child_conversation(cid, payload, meter, env=env)
@@ -283,18 +289,18 @@ def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     tokens, _ceiling, respawn, cutoff, drain = _ctx_thresholds(meter, ctx_cfg)
     swarm_active = bool(meter.get("swarm_active"))
     at_respawn = meter.get("mark") == "RESPAWN" or tokens >= respawn
-    coordinator = int(meter.get("swarm_waves") or 0) > 0 or bool(meter.get("swarm_wave_denied"))
+    coordinator = int(meter_number(meter.get("swarm_waves"))) > 0 or bool(meter.get("swarm_wave_denied"))
     wave_boundary = coordinator and not swarm_active and tokens >= cutoff
     past_drain = swarm_active and tokens >= drain
     if not (at_respawn or wave_boundary):
         return False, "below-respawn"
     if payload.get("terminationReason") != "NO_TOOL_CALL" or payload.get("error"):
         return False, "termination"
-    if payload.get("fullyIdle") is not True or int(meter.get("running_subagents") or 0) != 0:
+    if payload.get("fullyIdle") is not True or int(meter_number(meter.get("running_subagents"))) != 0:
         return False, "not-idle"
     if payload.get("continuationActive"):
         return False, "continuation"
-    if str(meter.get("handover_state") or "none") != "none" or meter.get("successor_cid"):
+    if _handover_latched(meter):
         return False, "latched"
     if swarm_active and not past_drain:
         return False, "swarm-active"
@@ -399,7 +405,7 @@ def build_handover_instruction(cid, meter, ctx_cfg, mode, charter=None, kind="re
         else:
             steps.append(
                 "Reply with the attach line it prints, which opens the successor with its "
-                "orient-and-park prompt, and stop. It reads:\n    %s" % paste
+                "prompt to execute the handover's `Next act`, and stop. It reads:\n    %s" % paste
             )
     else:
         steps.append("Stop; the successor resumes `Next act` on its own.")
@@ -542,8 +548,40 @@ def _is_swarm_worker(cid, transcript_path, meter, env=None):
     return False
 
 
+_UNREADABLE_SUCCESSOR = "a successor whose id is not readable"
+_DONE_WAKEUP = (
+    "This conversation's handover completed with no successor; Agentik terminated a stale "
+    "scheduled or system wakeup."
+)
+
+
+def _handover_latched(doc):
+    """Stop's latch predicate: a truthy `handover_state` that is not the `str` `none`, or a truthy
+    `successor_cid`, of any type. It calls no `str()` on either (R4)."""
+    state = doc.get("handover_state")
+    if state and not (isinstance(state, str) and state == "none"):
+        return True
+    return bool(doc.get("successor_cid"))
+
+
+def _successor_reading(meter):
+    """`(succ, unreadable)` for a pointer's `successor_cid`.
+
+    A non-blank `str` holding no `/`, `\\`, `..` or NUL is the successor's id. `None` or an absent
+    key is no successor. Any other value (another type, a blank `str`, a path-like `str`) is a
+    successor whose id is not readable: the pointer holds, and the id is never shown, compared or
+    joined to the meters folder (R10, R11). It never raises.
+    """
+    raw = meter.get("successor_cid")
+    if raw is None:
+        return None, False
+    if isinstance(raw, str) and raw.strip() and not any(t in raw for t in ("/", "\\", "..", "\x00")):
+        return raw, False
+    return None, True
+
+
 def _handover_callout(meter, workspace, env=None):
-    succ = str(meter.get("successor_cid") or "")
+    succ, unreadable = _successor_reading(meter)
     if succ:
         ws_target = meter.get("workspace") or workspace or "."
         # `-i` stays until the wrapper has started the successor with it (initial_prompt_consumed).
@@ -558,10 +596,13 @@ def _handover_callout(meter, workspace, env=None):
             "\n\n**Handed over** to `%s`; attach this terminal to the successor:\n\n```\n"
             "%s\n```" % (succ, paste)
         )
-    if meter.get("handover_state") == "written_unspawned" and meter.get("fallback_command"):
+    if unreadable:
+        return "\n\n**Handed over** to %s; do nothing further here." % _UNREADABLE_SUCCESSOR
+    fallback = meter_text(meter.get("fallback_command"))
+    if meter_text(meter.get("handover_state")) == "written_unspawned" and fallback:
         return (
             "\n\n**Handover written, no successor started**; start it yourself:\n\n```\n%s\n```"
-            % meter["fallback_command"]
+            % fallback
         )
     return ""
 
@@ -569,9 +610,9 @@ def _handover_callout(meter, workspace, env=None):
 def _swarm_notices(cid, meter, ctx_cfg, event, env=None):
     tokens, _ceiling, _respawn, cutoff, drain = _ctx_thresholds(meter, ctx_cfg)
     active = bool(meter.get("swarm_active"))
-    waves = int(meter.get("swarm_waves") or 0)
-    workers = ", ".join(meter.get("swarm_worker_names") or []) or "none"
-    prev = str(meter.get("last_notified_swarm") or "")
+    waves = int(meter_number(meter.get("swarm_waves")))
+    workers = ", ".join(meter_roster(meter.get("swarm_worker_names"))) or "none"
+    prev = meter_text(meter.get("last_notified_swarm")) or ""
     notices = []
     state = ""
     if active and tokens >= drain:
@@ -597,7 +638,7 @@ def _swarm_notices(cid, meter, ctx_cfg, event, env=None):
         not active
         and (waves > 0 or meter.get("swarm_wave_denied"))
         and tokens >= cutoff
-        and str(meter.get("handover_state") or "none") == "none"
+        and (meter_text(meter.get("handover_state")) or "none") == "none"
     ):
         state = "boundary"
         if prev != "boundary" or event == "SessionStart":
@@ -707,7 +748,7 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
     notices = []
     prev_band = ctx_info.get("last_notified_band", "steady")
     prev_mark = ctx_info.get("last_notified_mark", "OK")
-    handover_state = str(ctx_info.get("handover_state") or "none")
+    handover_state = meter_text(ctx_info.get("handover_state")) or "none"
     callout = _handover_callout(ctx_info, cwd, env=env)
     kind, step, created, content = _latest_input(tpath)
     if event == "PreInvocation" and kind == "user" and cid != "local":
@@ -715,11 +756,16 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
         if ctx_info.get("last_user_turn") != ukey:
             # Owner turns let `agentik harness session` lift its rotation floor.
             patch_meter(cid, {"last_user_turn": ukey,
-                              "user_turns": int(ctx_info.get("user_turns") or 0) + 1},
+                              "user_turns": int(meter_number(ctx_info.get("user_turns"))) + 1},
                         env=env, create=False)
 
-    if handover_state == "completed" and ctx_info.get("successor_cid"):
-        succ = ctx_info["successor_cid"]
+    succ, succ_unreadable = _successor_reading(ctx_info)
+    # The pointer holds where the state names a completed handover, or where a successor is
+    # recorded whose id the hook cannot read (R10, R11); such an id is never shown or followed.
+    # A completed handover with no successor (a done pointer) names none (R12).
+    if handover_state == "completed" or succ_unreadable:
+        no_successor = not succ and not succ_unreadable
+        named = "`%s`" % succ if succ else _UNREADABLE_SUCCESSOR
         handed_at = _handover_epoch(ctx_info)
         key = [step, created]
         seen = _stale_wakeup_steps(ctx_info)
@@ -733,7 +779,7 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
             and created is not None
             and created >= handed_at
             and key not in seen
-            and not _successor_gone(succ, env=env)
+            and (not succ or not _successor_gone(succ, env=env))
         ):
             patch_meter(cid, {"stale_wakeup_steps": (seen + [key])[-20:]}, env=env, create=False)
             return {
@@ -741,8 +787,10 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                     {
                         "systemMessage": {
                             "systemMessage": (
-                                "This conversation handed over to `%s`; Agentik terminated a stale "
-                                "scheduled or system wakeup. Do nothing further here." % succ
+                                (_DONE_WAKEUP if no_successor else
+                                 "This conversation handed over to %s; Agentik terminated a stale "
+                                 "scheduled or system wakeup." % named)
+                                + " Do nothing further here."
                             ),
                             "metadata": {"user_markdown": banner + callout},
                         }
@@ -750,11 +798,14 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                 ],
                 "terminationBehavior": "terminate",
             }
-        notices.append(
-            "This conversation already handed over to `%s`. Answer the owner briefly and point them "
-            "to the successor rather than continuing work here." % succ
+        if not no_successor:
+            notices.append(
+                "This conversation already handed over to %s. Answer the owner briefly and point "
+                "them to the successor rather than continuing work here." % named
+            )
+        unattached_mins = (
+            handover_unattached_minutes(ctx_info, env=env, now=time.time()) if succ else None
         )
-        unattached_mins = handover_unattached_minutes(ctx_info, env=env, now=time.time())
         if unattached_mins is not None:
             callout += (
                 "\n\n**Unattached successor (`%s`, %dm > 15m)**: attach to `%s` or clear the "
@@ -785,8 +836,8 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                 "Workers never hand over on their own: post your state (branch, last commit, what "
                 "is left) to the board and ask @coordinator for a fresh replacement."
                 % (
-                    int(round(ctx_info.get("estimated_tokens", 0) / 1000.0)),
-                    int(round(ctx_info.get("ceiling_tokens", 350000) / 1000.0)),
+                    int(round(meter_number(ctx_info.get("estimated_tokens", 0)) / 1000.0)),
+                    int(round(meter_number(ctx_info.get("ceiling_tokens", 350000), 350000) / 1000.0)),
                 )
             )
     elif mark_name == "RESPAWN" and handover_state == "none" and not swarm_active:
@@ -794,8 +845,8 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
             _session_mode(env, ctx_info) == "interactive"
             and _interactive_opted_out(ctx_cfg)
         )
-        tok_k = int(round(ctx_info.get("estimated_tokens", 0) / 1000.0))
-        ceil_k = int(round(ctx_info.get("ceiling_tokens", 350000) / 1000.0))
+        tok_k = int(round(meter_number(ctx_info.get("estimated_tokens", 0)) / 1000.0))
+        ceil_k = int(round(meter_number(ctx_info.get("ceiling_tokens", 350000), 350000) / 1000.0))
         if opted_out:
             callout += (
                 "\n\nAt %dk ceiling: finish current step, then run 'agentik harness respawn "
@@ -827,8 +878,8 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
             "Agentik context meter reached CHECKPOINT (%dk/%dk tokens). Finish the current "
             "unit of work cleanly and prepare the sitting charter for handover before 315k."
             % (
-                int(round(ctx_info.get("estimated_tokens", 0) / 1000.0)),
-                int(round(ctx_info.get("ceiling_tokens", 350000) / 1000.0)),
+                int(round(meter_number(ctx_info.get("estimated_tokens", 0)) / 1000.0)),
+                int(round(meter_number(ctx_info.get("ceiling_tokens", 350000), 350000) / 1000.0)),
             )
         )
 
@@ -1025,8 +1076,8 @@ def _guard_swarm_call(payload, args, cwd, env):
     prefs, _ = load_merged_preferences(cwd=cwd, env=env)
     ctx_cfg = prefs.get("context") or {}
     tokens, _ceiling, _respawn, cutoff, drain = _ctx_thresholds(meter, ctx_cfg)
-    roster = list(meter.get("swarm_worker_names") or [])
-    waves = int(meter.get("swarm_waves") or 0)
+    roster = meter_roster(meter.get("swarm_worker_names"))
+    waves = int(meter_number(meter.get("swarm_waves")))
     if tokens >= drain:
         return {
             "decision": "deny",
@@ -1060,11 +1111,11 @@ def _record_swarm_call(payload, args, env):
     names = swarm_names(args)
 
     def apply(doc):
-        live = list(doc.get("swarm_worker_names") or [])
+        live = meter_roster(doc.get("swarm_worker_names"))
         now = round(time.time(), 3)
         if action == "add":
             if not live and names:
-                doc["swarm_waves"] = int(doc.get("swarm_waves") or 0) + 1
+                doc["swarm_waves"] = int(meter_number(doc.get("swarm_waves"))) + 1
                 doc["swarm_wave_started_at"] = now
             live.extend(n for n in names if n not in live)
         else:
@@ -1176,11 +1227,7 @@ def _handle_stop(payload, env=None):
     def latch(doc):
         # Compare-and-set inside the meter lock: re-check the latch predicates, then
         # take the lifetime latch file only once the meter is sure to flip.
-        if (
-            str(doc.get("handover_state") or "none") != "none"
-            or doc.get("successor_cid")
-            or (doc.get("swarm_active") and why != "drain-cap")
-        ):
+        if _handover_latched(doc) or (doc.get("swarm_active") and why != "drain-cap"):
             return None
         if not _take_latch(cid, env):
             return None

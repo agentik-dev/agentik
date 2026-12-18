@@ -38,6 +38,7 @@ from agentik_runner.land import (
     CUT, DROPPED, FRESH, MAIN, MAKE_VARS, NO_FSMONITOR, STOPS, USAGE, has_target, job_steps,
     log_size, note, on_cut, precedence, range_scan, read, read_z, Red, require_main, resolve_repo,
     run, run_scan, tail_lines, tree_scan, unscanned, version_in, worktree_dirt, worktrees,
+    git_config_env, sanitized_git_env,
 )
 
 # ---- one check proves a landing (packet nw5-check-proof, design/31 items 21 to 24) ---------
@@ -47,6 +48,9 @@ CHECK_TOOLS = ("make", "git", "python3", "go")
 TOOL_TIMEOUT = 10
 TOOL_UNREADABLE = "unreadable"
 _HEX16 = re.compile(r"^[0-9a-f]{16}\Z")
+# The landing's own git settings, which `sanitized_git_env` gives every child of a gate job,
+# the check among them: never compared (`env_differs`); `substituted` reads a record's.
+PINNED = (_runner.NO_REPLACE, _runner.GRAFTS)
 
 
 def check_config(tree=None):
@@ -61,13 +65,6 @@ def dropped(name, drop):
     """Whether `name` is one of `drop`, a name or a shell pattern, case kept (brief 2, R2)."""
     import fnmatch
     return any(fnmatch.fnmatchcase(name, p) for p in drop)
-
-
-def git_config_env(name):
-    """Whether `name` is one of git's inherited config variables (hq ADR 154, ss1 R5)."""
-    return name in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS") \
-        or (name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
-            and name.rsplit("_", 1)[-1].isascii() and name.rsplit("_", 1)[-1].isdigit())
 
 
 # A counted pair's name with any number of digits: `gate.GIT_PAIR` stops at ten, and
@@ -92,7 +89,13 @@ def barrier_pairs(env):
     half is never kept; {} where no pair is kept. `env` is the caller's own environment, read
     before `gate.split_env` withholds a name by its value's shape (a remote named like a
     token, a count of a secret's shape); only a pair `_push_barrier` recognises leaves it.
-    Numbers are compared as digit strings, never converted, so no name raises."""
+    Numbers are compared as digit strings, never converted, so no name raises. ss1-...-3 R3:
+    of the pairs so selected, an empty one after the last refused pair of the same remote is
+    dropped, so a stale empty pair never ends git's list for that remote; the remote is
+    compared as git compares a key, `remote` and `pushurl` in any case, the name between them
+    exactly. ss1-...-3 R1: `gate.entry_env` calls this on what a caller queues, before
+    `gate.split_env`, and carries its output in the entry, so the job's `bare_env` reads what
+    the caller's reads; its output, read again, is itself."""
     from . import gate
     if gate.GIT_COUNT not in env:
         return {}
@@ -104,6 +107,7 @@ def barrier_pairs(env):
     kept = [i for i in nums if (n is None or _number_order(i) < n)
             and f"GIT_CONFIG_KEY_{i}" in env and f"GIT_CONFIG_VALUE_{i}" in env
             and gate._push_barrier(env, i)]
+    kept = _trim_stale(env, kept)
     out = {}
     for j, i in enumerate(kept):
         out[f"GIT_CONFIG_KEY_{j}"] = env[f"GIT_CONFIG_KEY_{i}"]
@@ -113,6 +117,26 @@ def barrier_pairs(env):
     return out
 
 
+def _remote(key):
+    """The remote's name in a key `gate.PUSHURL` matches: the text between `remote.` and
+    `.pushurl`, whose ends git reads in any case."""
+    return key[len("remote."):-len(".pushurl")]
+
+
+def _trim_stale(env, kept):
+    """ss1-...-3 R3: `kept`, pair numbers in order, less each empty pair after the last
+    refused pair (`unattended.DENIED_PUSH_URL`) of the same remote; an empty pair of a remote
+    with no refused pair, or one before a refused pair of its remote, stays."""
+    from . import unattended
+    last = {}
+    for at, i in enumerate(kept):
+        if env[f"GIT_CONFIG_VALUE_{i}"] == unattended.DENIED_PUSH_URL:
+            last[_remote(env[f"GIT_CONFIG_KEY_{i}"])] = at
+    return [i for at, i in enumerate(kept)
+            if env[f"GIT_CONFIG_VALUE_{i}"] != ""
+            or at < last.get(_remote(env[f"GIT_CONFIG_KEY_{i}"]), len(kept))]
+
+
 def bare_env(drop=()):
     """This process's environment less the eight names, the fresh mark, git's inherited config
     variables but the push barrier's pairs, which `barrier_pairs` keeps renumbered whatever
@@ -120,14 +144,16 @@ def bare_env(drop=()):
     (`gate.withheld`, gs1-gate-env), so a caller with a token set reads what its job read; the
     gate's job mark is kept, since a check's own `gate run` reads it. The barrier's pairs and
     count are read from this process's own environment, not from what `gate.split_env` left
-    of it, which withholds a name by its value's shape (ss1-...-2 R9)."""
+    of it, which withholds a name by its value's shape (ss1-...-2 R9). A job's environment is
+    its entry's, which `gate.entry_env` wrote with the barrier `barrier_pairs` read from its
+    caller's (ss1-...-3 R1), so a caller and its job read one barrier and the caller takes
+    its job's record (R2)."""
     from . import gate
     kept = gate.split_env(os.environ)[0]
-    out = {k: v for k, v in kept.items()
-           if k not in DROPPED and k != FRESH and not git_config_env(k)
-           and (k == gate.JOB_MARK or not dropped(k, drop))}
-    out.update(barrier_pairs(dict(os.environ)))
-    return out
+    return sanitized_git_env({k: v for k, v in kept.items()
+                              if k not in DROPPED and k != FRESH
+                              and (k == gate.JOB_MARK or not dropped(k, drop))},
+                             barrier_pairs(dict(os.environ)))
 
 
 def check_env(tree, drop):
@@ -169,10 +195,14 @@ def env_differs(was, now, held=None, ignore=()):
     what a record from before gs1-gate-env (G3) holds of the withheld: a name withheld by its
     name, or one that `held`, `held_digest()`, holds with the record's own digest; an old
     record's git config names compare as any name: the push barrier's pairs match where both
-    sides hold them, and any other is refused (ss1 R5, ss1-...-2 R2)."""
+    sides hold them, and any other is refused (ss1 R5, ss1-...-2 R2). Nor are `PINNED`'s two
+    names: every script a landing or a check starts runs with the landing's own values of them,
+    whatever its caller held (`_runner.git_env`), so they never set two checks apart, and the
+    landing's own environment holds them where its builder's check record does not
+    (s2-live-wiring-settle-landing, the check of c6f4765aa)."""
     from . import gate
     held = held or {}
-    skipped = set(ignore)
+    skipped = set(ignore) | set(PINNED)
     return next((k for k in sorted(set(was) | set(now))
                  if k not in skipped and k not in gate.GRANT_ENV and not gate.withheld(k)
                  and was.get(k) != now.get(k, held.get(k))), None)
@@ -477,6 +507,9 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     was = rec.get("env")
     if not isinstance(was, dict):
         return None, "%s holds no environment" % gid
+    why = substituted(gid, was, repo)
+    if why:
+        return None, why
     now_env = check_env(tree, drop)
     has_identity = "uid" in rec or "tools" in rec
     if has_identity:
@@ -509,6 +542,53 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     if red:
         return None, "%s is red after %s" % (red, gid)
     return gid, ""
+
+
+def _value_digest(value):
+    """`env_digest`'s digest of one value."""
+    import hashlib
+    return hashlib.sha256(value.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def substituted(gid, was, repo):
+    """The owner's ruling on update 19, Part 1.2 (b): why the record `gid`, whose `env` digests
+    are `was`, may have read substituted objects, or "". A record holding GIT_REPLACE_REF_BASE,
+    a GIT_GRAFT_FILE other than /dev/null, or a GIT_NO_REPLACE_OBJECTS other than 1 is refused.
+    A record holding no GIT_NO_REPLACE_OBJECTS predates the rule: it is taken only where
+    `live_substitutes` finds nothing in `repo`. Wherever a record does not pin the null graft
+    file, it ran with `info/grafts` read: a live one refuses it (the hardening round, F1)."""
+    if _runner.REPLACE_BASE in was:
+        return "%s ran with %s" % (gid, _runner.REPLACE_BASE)
+    if _runner.GRAFTS in was and was[_runner.GRAFTS] != _value_digest(os.devnull):
+        return "%s ran with a %s" % (gid, _runner.GRAFTS)
+    if _runner.NO_REPLACE in was and was[_runner.NO_REPLACE] != _value_digest("1"):
+        return "%s ran with %s not 1" % (gid, _runner.NO_REPLACE)
+    legacy = _runner.NO_REPLACE not in was
+    live = live_substitutes(repo, replace=legacy, grafts=_runner.GRAFTS not in was)
+    if not live:
+        return ""
+    if legacy:
+        return "%s predates %s and %s" % (gid, _runner.NO_REPLACE, live)
+    return "%s pins no %s and %s" % (gid, _runner.GRAFTS, live)
+
+
+def live_substitutes(repo, replace=True, grafts=True):
+    """What could stand in for an object in `repo` now, or "": with `replace`, a ref under
+    `refs/replace/`, loose or packed (`git for-each-ref`); with `grafts`,
+    `<git-common-dir>/info/grafts`; a read that fails names itself, so the check runs."""
+    if replace:
+        code, out = read(repo, "for-each-ref", "--format=%(refname)", "refs/replace/")
+        if code != 0:
+            return "its replace refs are unreadable"
+        if out:
+            return "a replace ref is live (%s)" % out.split()[0]
+    if grafts:
+        code, common = read(repo, "rev-parse", "--git-common-dir")
+        if code != 0 or not common:
+            return "its git folder is unreadable"
+        if os.path.lexists(os.path.join(repo, common, "info", "grafts")):
+            return "info/grafts exists"
+    return ""
 
 
 def kept_for_run(root, tree):

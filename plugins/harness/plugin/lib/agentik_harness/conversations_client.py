@@ -189,7 +189,8 @@ def build_respawn_prompt(charter_path, state_path=None):
 
 def build_handover_prompt(mode, charter_path=None, handover_path=None, state_path=None,
                           predecessor_cid=None):
-    """Successor prompt: orient-and-park (`interactive`) or autonomous `Next act` (`unattended`)."""
+    """Successor prompt: summarize, then execute `Next act` unless an owner's decision blocks it
+    (`interactive`), or the autonomous `Next act` (`unattended`)."""
     source = os.path.abspath(charter_path or handover_path or ".")
     pred = str(predecessor_cid or "")
     if mode == "interactive":
@@ -199,8 +200,10 @@ def build_handover_prompt(mode, charter_path=None, handover_path=None, state_pat
         return (
             "Read the predecessor handover at `%s`%s and workspace `AGENTS.md`, run "
             "`agentik harness band`, reply with a concise 3-line readiness summary "
-            "(`Loaded from %s`, current branch/status, next queued step), and stop immediately "
-            "waiting for the owner's instruction. Make zero file edits and start zero helpers."
+            "(`Loaded from %s`, current branch/status, the handover's `Next act`), then execute "
+            "that `Next act` at once without waiting for confirmation. Pause only where the "
+            "handover's `Next act` or `Waits on the owner` names an owner's decision that blocks "
+            "the act, and then say which decision."
             % (source, extra, pred[:8] or "predecessor")
         )
     if charter_path:
@@ -261,7 +264,8 @@ def resolve_respawn_mode(explicit=None, charter_path=None, env=None, meter=None)
     """Resolve `(mode, source)`: flag > `$AGENTIK_SESSION_MODE` > meter > charter > default.
 
     A charter without a declared `Mode:` keeps the pre-0.2.3 autonomous behavior
-    (`unattended`); out-of-tree handovers default to `interactive` (orient-and-park).
+    (`unattended`); out-of-tree handovers default to `interactive` (summarize, then execute
+    `Next act`, pausing only on an owner's decision).
     """
     env = os.environ if env is None else env
     if explicit in RESPAWN_MODES:
@@ -550,7 +554,8 @@ def _unrecorded_successor(cid, env):
 def _fallback_command(repo, mode, source_path, prompt=None):
     """The line that starts a successor by hand when the conversation service is out.
 
-    Interactive: the orient-and-park prompt, so a fresh tab never starts unasked work.
+    Interactive: the interactive successor prompt, which summarizes, then executes the
+    handover's `Next act`, pausing only where an owner's decision blocks it.
     Unattended: `Read <path> and continue`.
     """
     if mode == "interactive" and prompt:
@@ -797,7 +802,7 @@ def cmd_respawn(args, out, err):
 
     # Order (fix 2): the successor's meter and initial-prompt.txt, then the predecessor's
     # meter, then the tag call. An interrupt before the tag leaves a successor that a retry
-    # finds (`_unrecorded_successor`) and opens with its orient-and-park prompt.
+    # finds (`_unrecorded_successor`) and opens with its prompt, which executes `Next act`.
     now = round(time.time(), 3)
     created_iso = _utc_iso(now)
     seeded_ws = "" if is_ignored_workspace_path(repo, env) else repo

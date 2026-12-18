@@ -12,6 +12,7 @@ import argparse
 import collections
 import datetime
 import difflib
+import fnmatch
 import io
 import json
 import os
@@ -236,14 +237,15 @@ def marker_lines(found):
             if line.strip() in (render.BEGIN, render.END)]
 
 
-def problems_of(path, folder, cwd=None):
+def problems_of(path, folder, cwd=None, into=None):
     """R5: the lint of the ADR folder (`adrlog.lint`, I1 to I4), then the question file's
     own lint where the records keep one, as format 1 reads it; one line each. qa3 R3: a
-    journal left by a stopped write comes first."""
+    journal left by a stopped write comes first. qa3-decisions-recovery-2 R3: it is read as
+    `render --repair` with the same `into` would read it."""
     problems = []
     home = records_of(os.path.dirname(os.path.abspath(path)), "lint")
     if home is not None:
-        stopped = recover.problem(home, cwd)
+        stopped = recover.problem(home, cwd, journal_bounds(path, home, into))
         if stopped is not None:
             problems.append(stopped)
     problems += list(adrlog.lint(folder))
@@ -343,12 +345,72 @@ def _repair_log(folder, journal, out):
     return len(gone)
 
 
+def _tree_file(path):
+    """qa3-decisions-recovery-2 R1: the real path of the tree's file `render.tree_file` names
+    for the ledger at `path`, where the ledger has a tree section; else None."""
+    from . import render
+    try:
+        view = View(read_text(path), adrlog.fold(folder_of(path)))
+        if not any(a.name.casefold() == TREE_SESSION.casefold() for a in view.areas):
+            return None
+        return os.path.realpath(render.tree_file(view, path)[0])
+    except Exception:  # a ledger whose tree's file cannot be named admits none
+        return None
+
+
+def journal_bounds(path, home, into=None):
+    """qa3-decisions-recovery-2 R1: `recover.Bounds` of the ledger at `path`, its records
+    folder `home` (None where unset), and the file `--into` names on this command line: the
+    files a format-2 write of this ledger makes, each with whether it is edit-gated by its
+    name (hq ADR 144's structural set; a draft and the question file are not)."""
+    from . import format2_prefs, render
+    place = os.path.dirname(os.path.abspath(path))
+    folder = folder_of(path)
+    own = (os.path.basename(path), render.TARGET, render.AGENTS_TARGET)
+    places = [(place, lambda name: name in own, True),
+              (folder, lambda name: name in (adrlog.LOG, ANSWERED)
+               or fnmatch.fnmatchcase(name, "[0-9]*.md"), True),
+              (os.path.join(folder, DRAFTS), lambda name: name.endswith(".md"), False),
+              (os.path.join(folder, ARCHIVE), lambda name: True, True)]
+    if home is not None:
+        prefs, prefs_log = format2_prefs.paths(home)
+        places += [(home, lambda name: name == questions.NAME, False),
+                   (home, lambda name: name == os.path.basename(prefs), True),
+                   (os.path.dirname(prefs_log),
+                    lambda name: name == os.path.basename(prefs_log), True)]
+
+    def files():
+        found = [_tree_file(path)]
+        if into:
+            found.append(os.path.realpath(os.path.abspath(os.path.expanduser(into))))
+        return found
+    return recover.Bounds(path, places, os.path.join(folder, DRAFTS), files)
+
+
+from . import codes  # noqa: E402  qa4 step 3: `render --repair --code`
+
+
+def _confirm(digest, gated):
+    """qa3-decisions-recovery-2 R2: the batch `accept`'s terminal code, asked once before a
+    repair changes an edit-gated file."""
+    from . import batchaccept  # it imports this module
+    batchaccept.repair_challenge(digest, gated)
+
+
 def _repair(args, path, home, out, err):
     """qa3 R4, R6: complete a stopped write from its journal, remove stray temp files 60 s
     old or older, deduplicate `decisions/log.jsonl`, then run plain `render` under the same
-    write lock."""
+    write lock. qa3-decisions-recovery-2 R1: the journal is screened against the files a
+    write of this ledger makes, and a `--into` naming an edit-gates list is refused."""
+    into = getattr(args, "into", None)
+    if into and recover.is_list(into):
+        raise Refusal("render --repair: --into %s is an edit-gates list, which a repair never "
+                      "writes; nothing written" % into)
     journal = recover.path_of(home)
-    named = recover.complete(home, out)
+    code = getattr(args, "code", None)
+    confirm = _confirm if code is None else (
+        lambda digest, _gated: codes.take("render --repair", digest, code)())
+    named = recover.complete(home, out, journal_bounds(path, home, into), confirm)
     strays = recover.sweep(_sweep_folders(path, home, getattr(args, "into", None)),
                            named or (), out)
     removed_log = _repair_log(folder_of(path), journal, out)
@@ -362,6 +424,8 @@ def cmd_render(args, path, out, err):
     writes it. A plain run holds the write lock; `--check` and `--lint` write nothing.
     qa3 R4: `--repair` completes a stopped write, sweeps strays, cleans the log and renders."""
     repair = getattr(args, "repair", False)
+    if getattr(args, "code", None) is not None and not repair:
+        raise Refusal("render: --code takes --repair; nothing written")
     if repair:
         if getattr(args, "scope", None) == "tree":
             raise Refusal("render: --repair takes no --scope tree; nothing written")
@@ -403,7 +467,7 @@ def _render(args, path, out, err, journal=None):
     from . import render  # render imports nothing of this module; read late all the same
     from . import format2_prefs  # it imports this module
     folder = folder_of(path)
-    problems = problems_of(path, folder)
+    problems = problems_of(path, folder, into=getattr(args, "into", None))
     if args.check or args.lint:
         # d55 R5: I6 and the preferences log's events, beside the ledger's own problems
         problems += format2_prefs.problems(path, "render")

@@ -24,6 +24,9 @@ if str(ROOT / "lib") not in sys.path:
 
 from agentik_core import distill, holdouts, state_db  # noqa: E402
 
+# The repository a finding parked with no import names (schema 2's `park_finding`).
+PARKED_BY = state_db.Identity("/made-up/records", "folder")
+
 NOW = 1765620000.0
 QUAL_REQ_FIND_RE = re.compile(r"(?<![a-z0-9-])([a-z][a-z0-9-]{0,63}):(R\d+\.\d+)\b")
 BARE_REQ_FIND_RE = re.compile(r"(?<![A-Za-z0-9_:-])(R\d+\.\d+)\b")
@@ -141,7 +144,7 @@ class _Base(unittest.TestCase):
             )
         state_db.park_finding(
             self.conn,
-            records_repo="demo-records",
+            records_repo="demo-records", identity=PARKED_BY,
             ext_id="F1",
             level="S3",
             finding="Keep snapshot deterministic",
@@ -150,7 +153,7 @@ class _Base(unittest.TestCase):
         )
         state_db.park_finding(
             self.conn,
-            records_repo="demo-records",
+            records_repo="demo-records", identity=PARKED_BY,
             ext_id="F2",
             level="S4",
             finding="Short-lived note",
@@ -189,7 +192,7 @@ class TestDistillMilestone(unittest.TestCase):
             )
         state_db.park_finding(
             self.conn,
-            records_repo="demo-records",
+            records_repo="demo-records", identity=PARKED_BY,
             ext_id="F1",
             level="S3",
             finding="Keep snapshot deterministic",
@@ -198,7 +201,7 @@ class TestDistillMilestone(unittest.TestCase):
         )
         state_db.park_finding(
             self.conn,
-            records_repo="demo-records",
+            records_repo="demo-records", identity=PARKED_BY,
             ext_id="F2",
             level="S4",
             finding="Short-lived note",
@@ -383,7 +386,7 @@ class TestDistillMilestone(unittest.TestCase):
     def test_r1_html_comments_em_dash_and_db_metadata_sanitization(self):
         state_db.park_finding(
             self.conn,
-            records_repo="demo-records",
+            records_repo="demo-records", identity=PARKED_BY,
             ext_id="R1.1",
             level="S3",
             finding="Keep parser safe \u2014 check Bad_Key:R2.2 notes",
