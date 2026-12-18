@@ -13,12 +13,20 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugin" / "lib"))
 
 from claude_session import hooks, instructionguard, lineguard, resolver, shellreader  # noqa: E402
+
+
+def _lineguard_alone(test):
+    """Row s2-live-wiring-bash-hook (ruling at build 2): a case of lineguard's own scope, where
+    the hook's parser-free checks (`hooks._bash_checks`) refuse by design, is judged with them
+    passing."""
+    return mock.patch.object(hooks, "_bash_checks", lambda payload, env: None)(test)
 
 SID, TUID = "s1", "toolu_1"
 HEAD = "agentik-session: refused by"
@@ -154,6 +162,7 @@ def test_a4_the_checkout_the_push_acts_on(box):
 
 # ---- A5: git's verbs ---------------------------------------------------------------------------
 
+@_lineguard_alone
 def test_a5_the_push_and_its_plumbing(box):
     for line in ("git send-pack r main", "git http-push r main", "git subtree push --prefix=x r b",
                  "git push --dry-run", "git push --help", "git -C . push -n"):
@@ -180,6 +189,7 @@ PASSED = ["gate land r b s m", "gate status", "gate wait 1 --strict", "gate run 
           "status", "gate publishx", "gate pub"]
 
 
+@_lineguard_alone
 def test_a6_each_spelling_of_the_tool(box):
     for tool in TOOLS:
         for verb in REFUSED:
@@ -207,6 +217,7 @@ def test_a6_the_checkout_of_the_tools_verb(box):
 
 # ---- A7: unread text ---------------------------------------------------------------------------
 
+@_lineguard_alone
 def test_a7_unread_text_and_data(box):
     for line in ('git commit -m "then git push"', 'echo "gate publish"', "echo 'git push'",
                  "cat > x.md <<'EOF'\ngit push\nagentik session gate publish\nEOF",
@@ -267,6 +278,7 @@ def test_the_fifth_rule(box):
 
 # ---- review 1, fix 1 (F1, F2, F3): a push behind any command is read from its word on ---------
 
+@_lineguard_alone
 def test_fix1_a_push_behind_a_command_the_reader_does_not_open(box):
     for line in ("timeout 60 git push", "xargs git push", "echo origin | xargs git push",
                  "find . -maxdepth 0 -exec git push \\;", "caffeinate -i git push",
@@ -340,6 +352,7 @@ def test_fix4_the_git_dir_is_judged(box):
 
 # ---- fix 5 (F9): a module of the tool's package -------------------------------------------------
 
+@_lineguard_alone
 def test_fix5_the_tools_modules(box):
     for line in ("python3 -m claude_session.cli gate publish",
                  "python3 -mclaude_session.cli gate land r b s m --push",
@@ -397,6 +410,7 @@ def test_fix7_the_loose_judge_is_linear(box):
 
 # ---- fix 8 (L10): the door's options before `session` ------------------------------------------
 
+@_lineguard_alone
 def test_fix8_the_doors_options(box):
     for line in ("agentik --verbose session gate publish", "agentik -x --y session gate land r b s m --push"):
         _refused(box, line, box.a, **HELPER)
@@ -437,6 +451,7 @@ def test_r2_f2_a_file_command_and_a_slashed_word(box):
         _refused(box, line, box.a, **HELPER)
 
 
+@_lineguard_alone
 def test_r2_f4_the_one_home_cd(box):
     for line in ('cd "$HOME/open" && git push', "cd ${HOME}/open; git push origin main",
                  'cd "$HOME/open" && git -C . push'):

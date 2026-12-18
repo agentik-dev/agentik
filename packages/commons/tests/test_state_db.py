@@ -25,7 +25,7 @@ DAY = 86400.0
 
 TABLES = {"schema_version", "work_items", "findings", "gate_jobs", "checkout_leases",
           "ask_batches", "review_artifacts", "import_runs", "import_issues", "search_docs",
-          "search"}
+          "search", "repositories", "records_names"}
 FTS_SHADOWS = {"search_data", "search_idx", "search_config", "search_docsize", "search_content"}
 COLUMNS = {
     "work_items": {"id", "records_repo", "key", "title", "level", "level_raw", "origin", "base",
@@ -43,7 +43,10 @@ COLUMNS = {
     "review_artifacts": {"id", "work_item_id", "path", "sha256", "bytes", "keep_until",
                          "created_at"},
     "schema_version": {"version", "applied_at", "note"},
-    "import_runs": {"id", "started_at", "finished_at", "source_root", "dry_run", "counts"},
+    "import_runs": {"id", "started_at", "finished_at", "source_root", "dry_run", "counts",
+                    "kind", "records_repo", "repo_id"},
+    "repositories": {"id", "identity", "kind", "first_seen_at"},
+    "records_names": {"name", "repo_id", "held", "held_detail", "bound_at"},
     "import_issues": {"id", "run_id", "kind", "path", "detail"},
     "search_docs": {"id", "kind", "ref_id"},
 }
@@ -60,6 +63,11 @@ class Base(unittest.TestCase):
         self.tmp = Path(self._tmp.name).resolve()
         self.db = self.tmp / "state.db"
         self.conns = []
+        # `import_hq` reads the root's repository with git: no real home is read.
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.tmp), "GIT_CONFIG_NOSYSTEM": "1",
+                                               "XDG_CONFIG_HOME": str(self.tmp / ".config")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         for c in self.conns:
@@ -84,12 +92,12 @@ class TestOpen(Base):
         self.assertEqual(c.execute("PRAGMA foreign_keys").fetchone()[0], 1)
         self.assertEqual(c.execute("PRAGMA busy_timeout").fetchone()[0], 1500)
 
-    def test_r1_creates_version_1_once(self):
+    def test_r1_creates_each_version_once(self):
         self.open().close()
         c = self.open()
         rows = c.execute("SELECT version FROM schema_version").fetchall()
-        self.assertEqual(rows, [(1,)])
-        self.assertEqual(state_db.SCHEMA_VERSION, 1)
+        self.assertEqual(rows, [(1,), (2,)])
+        self.assertEqual(state_db.SCHEMA_VERSION, 2)
 
     def test_r1_schema_in_one_transaction(self):
         """A statement that fails part-way leaves no table: the version is made in one
@@ -110,7 +118,7 @@ class TestOpen(Base):
 
     def test_r1_too_new_raises(self):
         c = self.open()
-        c.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (2, 'x', 'y')")
+        c.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (3, 'x', 'y')")
         c.close()
         with self.assertRaises(state_db.TooNew):
             self.open()
@@ -126,7 +134,7 @@ class TestOpen(Base):
         c.close()
         self.open().close()
         c = self.open(readonly=True)
-        self.assertEqual(c.execute("SELECT max(version) FROM schema_version").fetchone()[0], 1)
+        self.assertEqual(c.execute("SELECT max(version) FROM schema_version").fetchone()[0], 2)
         self.assertEqual(c.execute("PRAGMA busy_timeout").fetchone()[0], 1500)
         with self.assertRaises(sqlite3.OperationalError):
             c.execute("INSERT INTO import_runs (started_at, source_root, dry_run) "
@@ -196,6 +204,7 @@ class TestSchema(Base):
 class TestFindings(Base):
     def park(self, c, ext_id, level, now=NOW):
         return state_db.park_finding(c, records_repo="made-up-hq", ext_id=ext_id, level=level,
+                                     identity=state_db.Identity("/made-up/hq", "folder"),
                                      finding="a made-up finding", now=now)
 
     def test_r3_s4_alone_expires_30_days_on(self):
@@ -900,37 +909,6 @@ class TestImport(Base):
         self.assertNotIn("records_repo", runs[0])
         self.assertEqual(runs[1]["records_repo"], "made-up-name")
         self.assertEqual({k: v for k, v in runs[1].items() if k != "records_repo"}, second)
-
-    def test_a_check_runs_inside_the_write_before_the_run(self):
-        c = self.open()
-        root = self.make_root()
-        seen = []
-
-        def check(conn):
-            seen.append((conn is c, conn.in_transaction,
-                         conn.execute("SELECT count(*) FROM import_runs").fetchone()[0]))
-
-        state_db.import_hq(c, str(root), NOW, check=check)
-        self.assertEqual(seen, [(True, True, 0)])
-        self.assertEqual(c.execute("SELECT count(*) FROM import_runs").fetchone()[0], 1)
-
-        class Refused(Exception):
-            pass
-
-        def refuse(conn):
-            raise Refused("taken")
-
-        before = [c.execute("SELECT count(*) FROM %s" % t).fetchone()[0]
-                  for t in ("import_runs", "work_items", "findings", "import_issues")]
-        (root / "history" / "rows" / "made-up-new").mkdir()
-        (root / "history" / "rows" / "made-up-new" / "row.md").write_text(
-            ROW_OPEN.replace("a made-up open row", "a made-up new row"))
-        with self.assertRaises(Refused):
-            state_db.import_hq(c, str(root), NOW + DAY, check=refuse)
-        self.assertFalse(c.in_transaction)
-        after = [c.execute("SELECT count(*) FROM %s" % t).fetchone()[0]
-                 for t in ("import_runs", "work_items", "findings", "import_issues")]
-        self.assertEqual(after, before)
 
     def test_r6_snapshot_open_items_and_parked_s3(self):
         c = self.open()

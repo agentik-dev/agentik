@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from agentik_runner.land import GRAFTS, NO_REPLACE
 from claude_session import gate, hooks
 
 T0 = 1_800_000_000.0
@@ -171,7 +172,8 @@ def test_serve_runs_fifo_and_writes_the_result_last(w):
     _, kw, _ = w.spawned[0]
     assert (kw["cwd"], kw["env"]) == (os.path.realpath(w.repo), {    # hw6 B5: the grant
         **ENV, gate.JOB_MARK: a["id"], "AGENTIK_CPUS": "4", "AGENTIK_MEM_MB": "2048",
-        "GOMAXPROCS": "4"})
+        "GOMAXPROCS": "4",
+        NO_REPLACE: "1", GRAFTS: os.devnull})  # update 19 Part 1.2 (a): every job's two pins
     assert kw["start_new_session"] is True and kw["close_fds"] is True
     assert kw["stderr"] == subprocess.STDOUT
     ra, rb = w.result(a["id"]), w.result(b["id"])

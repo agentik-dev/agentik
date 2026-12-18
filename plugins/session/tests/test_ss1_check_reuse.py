@@ -24,6 +24,7 @@ for _p in (SESSION_ROOT / "plugin" / "lib", SESSION_ROOT / "plugin" / "lib" / "_
         sys.path.insert(0, str(_p))
 
 from agentik_runner import train as runner_train  # noqa: E402
+from agentik_runner.land import GRAFTS, NO_REPLACE  # noqa: E402
 from claude_session import cli, gate, land, resolver, train, unattended  # noqa: E402
 
 RUNNER = SESSION_ROOT / "plugin" / "lib" / "agentik-session"
@@ -989,7 +990,8 @@ class PureBareEnvBarrierTest(unittest.TestCase):
                 got = land.bare_env(drop)
             self.assertEqual({k: v for k, v in got.items() if land.git_config_env(k)},
                              _group(EMPTY, DENY), drop)
-        self.assertEqual(got, _group(EMPTY, DENY))
+        self.assertEqual(got, {**_group(EMPTY, DENY),   # update 19 Part 1.2 (a): the two pins
+                               NO_REPLACE: "1", GRAFTS: os.devnull})
 
 
 class BarrierPushUnderAnUnreadableCountTest(unittest.TestCase):

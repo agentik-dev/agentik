@@ -25,6 +25,12 @@ and prints the line before and after; without `--yes` the verb shows them and as
 on a terminal (`y` or `yes` writes), and refuses where stdin is no terminal. It is the
 owner's verb at a terminal and tells no sitting, which its done line says: a sitting
 enters the answer with `answer`.
+
+Row s2-live-wiring-reply-tty: inside an agent's session, as the batch `accept` tells one
+(`batchaccept.in_session`: an agent's variable or an agent among the ancestors), `--yes` is
+refused before any lock or plan (R1) and so is the question (R3); outside one, `--yes` writes
+only where `/dev/tty` opens (R2). Each is exit 2, nothing written. `--dry-run`, with or without
+`--yes`, reads alone and is never refused for it (R4).
 """
 
 import os
@@ -33,7 +39,7 @@ import unicodedata
 
 from agentik_term import term
 
-from . import answer, ask, questions
+from . import answer, ask, batchaccept, questions
 from .common import Refusal, commit_texts, disk_text, held, read_text, records_of
 from .ledger import display
 
@@ -45,6 +51,45 @@ YES = ("y", "yes")
 # `agentik inbox answer` runs this verb with its stdout on the screen and sends the line after
 DONE = ("question %d: your answer is on its line; reply sends no sitting a line (agentik inbox "
         "answer sends one); the sitting enters it with agentik decisions answer %d\n")
+
+
+class Outside(Refusal):
+    """A refusal for where reply runs, not what it was given: exit 2 (s2-live-wiring-reply-tty)."""
+
+
+TERMINAL = "agentik decisions reply writes only for a person at a terminal of their own"
+
+
+def outside_session(number, how):
+    """R1, R3: an Outside refusal where this process runs inside an agent's session; `how` names
+    the path refused (`--yes` or the question)."""
+    why = batchaccept.in_session(batchaccept.HOST["env"](), batchaccept.HOST["ancestors"])
+    if why is not None:
+        raise Outside("reply: question %d: %s, and this runs inside an agent's session (%s), "
+                      "so %s is refused: run the line in a terminal of your own; nothing written"
+                      % (number, TERMINAL, why, how))
+
+
+def cannot_ask(number, why):
+    """Where reply cannot ask: a Refusal whose remedy is `--yes`, or inside an agent's session,
+    where R1 refuses `--yes`, a terminal of the person's own (review 1 N5)."""
+    if batchaccept.in_session(batchaccept.HOST["env"](), batchaccept.HOST["ancestors"]):
+        remedy = "run `agentik decisions reply %d` in a terminal of your own" % number
+    else:
+        remedy = "run it again with --yes"
+    return Refusal("reply: question %d: %s, so reply cannot ask; %s; nothing written"
+                   % (number, why, remedy))
+
+
+def at_terminal(number):
+    """R2: an Outside refusal where `/dev/tty` does not open; the one opened is closed at once."""
+    try:
+        handle = batchaccept.HOST["tty"]()
+    except OSError as exc:
+        raise Outside("reply: question %d: %s, and there is no terminal (/dev/tty: %s), so "
+                      "--yes is refused: run the line in a terminal of your own; nothing written"
+                      % (number, TERMINAL, exc.strerror or exc))
+    handle.close()
 
 
 def breaks(char):
@@ -184,6 +229,9 @@ def run(args, path, out, err):
     number = args.number
     say = said(number, args.say) if args.say is not None else None
     home = records_of(os.path.dirname(path), "reply", write=True)
+    if args.yes and not args.dry_run:  # R1, R2, before any lock or plan; R4: a dry run reads
+        outside_session(number, "--yes")
+        at_terminal(number)
     path_q = os.path.join(home, ask.QUESTIONS)
     lock = os.path.join(home, ask.LOCK)
     with held(lock, ask.NEW_WAIT, err):
@@ -198,11 +246,10 @@ def run(args, path, out, err):
             return 0
     stdin = sys.stdin
     if getattr(args, "_no_input", False):
-        raise Refusal("reply: question %d: --no-input is set, so reply cannot ask; run it "
-                      "again with --yes; nothing written" % number)
+        raise cannot_ask(number, "--no-input is set")
     if not is_tty(stdin):
-        raise Refusal("reply: question %d: stdin is no terminal, so reply cannot ask; run it "
-                      "again with --yes; nothing written" % number)
+        raise cannot_ask(number, "stdin is no terminal")
+    outside_session(number, "the question")  # R3: before it asks
     # in5d: the lines asked about go on `err`, the stream `asked` writes its question to
     shown(err, path_q, number, at, before, after, term_obj=t, to_err=True)
     if not asked(number, stdin, err):
@@ -220,7 +267,8 @@ def run(args, path, out, err):
 
 def cmd_reply(args, path, out, err):
     """R5: each refusal is exit 1, rendered through `refusal_card` on `err`; a ledger it
-    cannot open or decode is exit 2 first, as for the other verbs (s4e R6)."""
+    cannot open or decode is exit 2 first, as for the other verbs (s4e R6); an Outside refusal
+    (an agent's session, no terminal for --yes) is exit 2."""
     read_text(path)
     t = _term_of(args, out, err)
     try:
@@ -230,6 +278,8 @@ def cmd_reply(args, path, out, err):
         fix = ""
         if "run it again with --yes" in msg:
             fix = "agentik decisions reply %d --yes" % args.number
+        elif "in a terminal of your own" in msg and not isinstance(exc, Outside):
+            fix = "run `agentik decisions reply %d` in a terminal of your own" % args.number
         elif "agentik decisions answer %d" % args.number in msg:
             fix = "agentik decisions answer %d" % args.number
         t.refusal_card(
@@ -239,4 +289,4 @@ def cmd_reply(args, path, out, err):
             why=msg,
             fix=fix,
         )
-        return 1
+        return 2 if isinstance(exc, Outside) else 1

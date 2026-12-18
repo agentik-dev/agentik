@@ -4,9 +4,8 @@ at 0.23.18, byte for byte."""
 
 import os
 import subprocess
-import sys
 
-from tests.test_in5a_reply import ANSWER, LIB, Reply
+from tests.test_in5a_reply import ANSWER, CHILD, LIB, Reply
 
 # 0.23.18's output, captured on these stand-ins before the change; %s is the questions
 # file's path, as `display` gives it for a file under the hermetic home.
@@ -28,7 +27,7 @@ class Line1AskedOnErr(Reply):
     def pty(self, typed):
         master, slave = os.openpty()
         env = dict(os.environ, PYTHONPATH=LIB)
-        child = subprocess.Popen([sys.executable, "-m", "decisions", "reply", str(self.n),
+        child = subprocess.Popen(CHILD + ["reply", str(self.n),
                                   "--say", "north", "--ledger", self.ledger], stdin=slave,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
                                  cwd=self.pear)

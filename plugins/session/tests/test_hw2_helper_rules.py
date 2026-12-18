@@ -225,14 +225,20 @@ def test_1_the_main_thread_is_never_told():
         assert call(cmd, agent=None, background=True)[1] == {}
 
 
-def test_1_a_fault_passes_unsaid(monkeypatch):
+def test_1_a_fault_denies_named(monkeypatch):
+    """A fault inside the rule was `{}` (R8: a fault passes); the owner's update 19 Q5 makes
+    it deny on a Bash call, the rule and the class named (s2-hook-fail-closed-on-error B1)."""
     _session("refuse")
 
     def boom(*a, **k):
         raise RuntimeError("hw2")
     monkeypatch.setattr(shellreader, "commands", boom)
-    assert call("make test", background=True)[1] == {}
-    assert call("sleep 30; sleep 30")[1] == {}
+    for out in (call("make test", background=True)[1], call("sleep 30; sleep 30")[1]):
+        h = out["hookSpecificOutput"]
+        assert h["permissionDecision"] == "deny"
+        assert h["permissionDecisionReason"].startswith(
+            "agentik-session: Bash denied: the guard _helper_wait failed (RuntimeError) and "
+            "fails closed.")
 
 
 ALL = [c for c, _, _ in REFUSED] + NO_WAIT

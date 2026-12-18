@@ -122,13 +122,21 @@ def test_2_a_background_call_without_respawn_passes(monkeypatch, command):
     assert hooks.pre_tool_use(_bash(command, background=True)) == {}
 
 
-def test_2_the_guard_failing_passes_the_call(monkeypatch):
+def test_2_the_guard_failing_denies_the_call(monkeypatch):
+    """The owner's update 19 Q5 overturns R1's fail-open: a raising `_background_close` denies
+    the Bash call, the rule and the class named."""
     use(monkeypatch, "signal")
 
     def boom(_):
         raise RuntimeError("x")
     monkeypatch.setattr(hooks, "_respawn_close", boom)
-    assert hooks.pre_tool_use(_bash(CLOSE, background=True)) == {}
+    out = hooks.pre_tool_use(_bash(CLOSE, background=True))
+    h = out.get("hookSpecificOutput") or {}
+    assert h.get("permissionDecision") == "deny"
+    assert (h.get("permissionDecisionReason") or "").startswith(
+        "agentik-session: Bash denied: the guard _background_close failed (RuntimeError) and "
+        "fails closed.")
+    assert not (_sdir() / hooks.CALLS).exists()        # a denied call opens none
 
 
 # ---- Acceptance 3: the line -------------------------------------------------------------
