@@ -1707,10 +1707,20 @@ def cmd_commit(args) -> int:
     for flag, word in (("all", "-A"), ("update", "-u")):
         if getattr(args, flag):
             _die(f"commit: {word} is refused: it takes every changed path; name each path", 2)
+    from . import gate
+    cwd = os.getcwd()
+    if args.in_job is not None:     # row s3-commit-job-survives-exit: the queued call's job
+        if not os.environ.get(gate.JOB_MARK):
+            _die("commit --in-job runs only inside a gate job, which sets "
+                 f"{gate.JOB_MARK}; call commit with a make check and it queues one", 2)
+        cwd = args.in_job
     try:
-        return commit.commit(os.getcwd(), list(args.paths), args.check, args.message_file,
-                             os.environ, args)
+        return commit.commit(cwd, list(args.paths), args.check, args.message_file,
+                             os.environ, args, in_job=args.in_job is not None)
     except commit.Refused as err:
+        if args.in_job is not None:     # review 1 F2: plain, so its caller relays the reason
+            print(f"commit: {err}", file=sys.stderr, flush=True)
+            return 2
         _die(f"commit: {err}", 2)
 
 
@@ -3564,6 +3574,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the session told of a gate check (default: $CLAUDE_CODE_SESSION_ID)")
     cm.add_argument("-A", "--all", action="store_true", help="refused: name each path")
     cm.add_argument("-u", "--update", action="store_true", help="refused: name each path")
+    cm.add_argument("--in-job", metavar="DIR", help=argparse.SUPPRESS)  # the queued call's job
     cm.set_defaults(func=cmd_commit)
 
     cp = sub.add_parser("checkpoint", help="mark a handoff-ready point")

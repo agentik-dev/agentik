@@ -20,7 +20,11 @@ else staged stays staged and out of the commit. The witness goes on every way ou
 The check is one string split by shlex and run with no shell; it goes through the gate
 (one job, its code `gate wait --strict`'s) when its first word is `make` or `gmake`, since the
 gate queue holds every `make` on the machine; any other check runs here, directly, its output on
-stderr. Stdout is one line, last:
+stderr. A gate check's call runs whole as that one job, `commit --in-job <cwd>` with the same
+words, as `gate land` runs its landing (row s3-commit-job-survives-exit): the caller refuses
+what it can before the queue, waits, and prints the job log's last line below (`red gate exit
+<code>` where the log holds none); SIGTERM, SIGHUP or a kill of the caller leaves the job
+running, its result read by `gate status` and `gate wait <id>`. Stdout is one line, last:
 
   commit <repo>: ok <sha>                       exit 0
   commit <repo>: red check exit <code>          the check's code (127, 126, 128+n a signal)
@@ -139,9 +143,16 @@ def _held():
             signal.pthread_sigmask(signal.SIG_SETMASK, was)
 
 
+_CALLER_GIT = None     # in a commit job: its caller's git config pairs, for git alone (R8)
+
+
 def _env(index=None) -> dict:
     env = {k: v for k, v in os.environ.items()
            if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    if _CALLER_GIT is not None:         # the job's own git calls read its caller's config
+        from . import land
+        env = {k: v for k, v in env.items() if not land.git_config_env(k)}
+        env.update(_CALLER_GIT)
     env["GIT_LITERAL_PATHSPECS"] = "1"
     if index is not None:
         env["GIT_INDEX_FILE"] = index   # the witness, for this git call alone (fw5 R1)
@@ -257,7 +268,9 @@ def _where(here: str, p: str) -> str:
     return os.path.join(os.path.realpath(head), tail)
 
 
-def _require_paths(top: str, cwd: str, paths: list) -> None:
+def _require_paths(top: str, cwd: str, paths: list, dry_run: bool = True) -> None:
+    """Each path's test; `dry_run` False leaves out `git add --dry-run`, which takes the
+    index's lock (review 1 F1: a queued call's caller takes no lock its job takes)."""
     if not paths:
         raise Refused("name each path to commit")
     here = os.path.realpath(cwd)
@@ -273,6 +286,8 @@ def _require_paths(top: str, cwd: str, paths: list) -> None:
         more = f" and {len(nested) - NAMED} more" if len(nested) > NAMED else ""
         raise Refused("a nested git repo, which git would add as a gitlink: "
                       + ", ".join(nested[:NAMED]) + more)
+    if not dry_run:
+        return
     code, _, err = _git(cwd, "add", "--dry-run", "--", *paths)
     if code != 0:
         raise Refused("git add refuses: " + err.decode(errors="replace").strip()[:400])
@@ -430,6 +445,20 @@ def _put_back(index: str, snap: str, unmoved=None):
 
 
 def _gate_check(top: str, argv: list, env, caller, wall, named: bool = False) -> int:
+    """`argv` as one gate job in `top`, waited for (`_gate_job`); its code `wait --strict`'s."""
+    from . import gate
+    rc, result = _gate_job(top, argv, env, caller, wall, named)
+    if rc != 0 or result is None:
+        return 1
+    print(gate.wait_line(result), file=sys.stderr, flush=True)
+    return gate.strict_code(result)
+
+
+def _gate_job(top: str, argv: list, env, caller, wall, named: bool = False) -> tuple:
+    """Queue `argv` in `top` and wait; (rc, result) as `gate.wait` gives them. A wait left by
+    SIGTERM or SIGHUP (the caller's exit) leaves the job running and says where its result is
+    read (row s3-commit-job-survives-exit, R1); any other way out with no result cancels it
+    (fw5 R4: SIGINT, or a wait that raises)."""
     from . import gate, resolver
     root = resolver.state_dir(env)
     try:
@@ -437,14 +466,20 @@ def _gate_check(top: str, argv: list, env, caller, wall, named: bool = False) ->
                          time.time(), named=named)       # nw2 R1: `--session`, no chain
     except gate.GateError as err:
         print(f"commit-step: the gate refuses: {err}", file=sys.stderr, flush=True)
-        return 1
+        return 1, None
     gate.spawn_serve(root)
     print(f"commit-step: check queued {e['id']} in {top}", file=sys.stderr, flush=True)
-    rc, result = 1, None
+    rc, result, left = 1, None, False
     try:
-        rc, result = gate.wait(root, e["id"])
+        with _signals():
+            rc, result = gate.wait(root, e["id"])
+    except _Signal:
+        left = True
+        print(f"commit-step: check {e['id']} continues; its result: agentik session gate wait "
+              f"{e['id']}", file=sys.stderr, flush=True)
+        raise
     finally:
-        if result is None:              # fw5 R4: any way out with no result cancels the job
+        if result is None and not left:     # fw5 R4: any other way out cancels the job
             with _held():
                 try:
                     gate.cancel(root, e["id"])
@@ -452,10 +487,76 @@ def _gate_check(top: str, argv: list, env, caller, wall, named: bool = False) ->
                 except OSError as err:
                     said = f"commit-step: check {e['id']} not cut: its mark: {err}"
                 print(said, file=sys.stderr, flush=True)
+    return rc, result
+
+
+def _queued(cwd: str, paths: list, check: str, msg: str, env, caller, wall, named) -> int:
+    """Row s3-commit-job-survives-exit R1: a `make` check's commit runs whole as one gate job,
+    `commit --in-job <cwd>` with the same check, message file and paths, the way `gate land`
+    runs its landing; this caller refuses what it can before the queue (`precheck`), waits,
+    and prints the job log's last `commit <repo>: ` line, or `red gate exit <code>` where the
+    log holds none (a signal or a death before the line). The job's own refusal is this
+    call's, exit 2, its reason the job's `commit: <why>` lines (review 1 F2). The precheck
+    here takes no lock the job takes (F1): `git add --dry-run` runs in the job alone."""
+    from . import gate
+    top = precheck(cwd, paths, dry_run=False)
+    name = os.path.basename(top)
+    command = [*gate.self_argv(), "commit", "--in-job", os.path.abspath(cwd), "--check", check,
+               "--message-file", msg, "--", *paths]
+    rc, result = _gate_job(top, command, env, caller, wall, named)
     if rc != 0 or result is None:
+        print(f"commit {name}: red gate exit 1", flush=True)
         return 1
     print(gate.wait_line(result), file=sys.stderr, flush=True)
-    return gate.strict_code(result)
+    code, gid = gate.strict_code(result), str(result.get("id"))
+    line = gate.last_line(result.get("log"), gid, f"commit {name}: ") or ""
+    if code == 2 and not line:
+        said = _refusal(result.get("log"), gid)
+        if said:
+            raise Refused(said)
+    if line.startswith(f"commit {name}: ok ") and code == 0:
+        pass
+    elif line.startswith(f"commit {name}: red "):
+        code = code or 1
+    else:
+        code = code or 1
+        line = f"commit {name}: red gate exit {code}"
+    print(line, flush=True)
+    return code
+
+
+def _refusal(path, gid: str) -> str | None:
+    """A commit job's refusal: the text from its log's last `commit: ` line to the end, the
+    gate's own lines (`gate <gid>: `) left out and the prefix taken off; None where there is
+    none (review 1 F2: the job prints its refusal plainly, `cli.cmd_commit`)."""
+    skip = f"gate {gid}: "
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, os.path.getsize(path) - 65536))
+            lines = fh.read().decode(errors="replace").splitlines()
+    except (OSError, ValueError, TypeError):
+        return None
+    lines = [ln.rstrip() for ln in lines if not ln.startswith(skip)]
+    at = [i for i, ln in enumerate(lines) if ln.startswith("commit: ")]
+    if not at:
+        return None
+    return "\n".join(lines[at[-1]:])[len("commit: "):].strip("\n") or None
+
+
+def _caller_git(env) -> dict:
+    """Review 1 F3: a commit job's caller's git config pairs (`land.git_config_env`'s names),
+    read from the job's own entry, which holds its caller's environment (`gate.entry_env`);
+    the job's environment has them taken out (`gate.grant_env`), the rule its check keeps.
+    Refused where the entry is not read, since git would then commit as another identity."""
+    from . import gate, land, resolver
+    gid = env.get(gate.JOB_MARK) or ""
+    e = gate._load(gate._queue(resolver.state_dir(env)) / f"{gid}.json") \
+        if gate.ID.match(gid) else None
+    held = e.get("env") if isinstance(e, dict) else None
+    if not isinstance(held, dict):
+        raise Refused(f"the gate job {gid or '?'}'s entry is not read: its caller's git "
+                      "configuration is not known")
+    return {k: v for k, v in held.items() if land.git_config_env(k) and isinstance(v, str)}
 
 
 def _direct_check(top: str, argv: list) -> int:
@@ -477,8 +578,11 @@ def _direct_check(top: str, argv: list) -> int:
     return p.returncode if p.returncode >= 0 else 128 - p.returncode
 
 
-def commit(cwd: str, paths: list, check: str, message: str, env, args=None) -> int:
-    """The verb; Refused for a refusal, else the line printed and its code."""
+def commit(cwd: str, paths: list, check: str, message: str, env, args=None,
+           in_job: bool = False) -> int:
+    """The verb; Refused for a refusal, else the line printed and its code. A `make` check
+    queues the whole call as one gate job (`_queued`); `in_job` is that job, its check run
+    here, directly, since the job holds the repo's key."""
     try:
         argv = shlex.split(check or "")
     except ValueError as err:
@@ -487,14 +591,21 @@ def commit(cwd: str, paths: list, check: str, message: str, env, args=None) -> i
         raise Refused("--check is empty")
     msg = _message(message)
     from . import gate
+    global _CALLER_GIT
+    _CALLER_GIT = _caller_git(env) if in_job else None
     gated, caller = uses_gate(argv), None
-    if gated:
+    if gated and not in_job:
         try:
             caller = gate.resolve_caller(args, env)
         except gate.GateError as err:
             raise Refused(str(err)) from None
-    return _core(cwd, paths, argv, ("-F", msg), env, gated, caller, gate._config(env)["wall"],
-                 named=getattr(args, "session", None) is not None)
+    named = getattr(args, "session", None) is not None
+    wall = gate._config(env)["wall"]
+    if gated and in_job:
+        gated = False
+    elif gated:
+        return _queued(cwd, paths, check, msg, env, caller, wall, named)
+    return _core(cwd, paths, argv, ("-F", msg), env, gated, caller, wall, named=named)
 
 
 def commit_paths(cwd: str, paths: list, message: str, env, got=None) -> int:
@@ -506,10 +617,12 @@ def commit_paths(cwd: str, paths: list, message: str, env, got=None) -> int:
                  got)
 
 
-def precheck(cwd: str, paths: list) -> str:
+def precheck(cwd: str, paths: list, dry_run: bool = True) -> str:
     """Packet rr5b R3: the refusals known before any commit (a snapshot not put back, the
     repository's state, each path's test), for the work tree holding `cwd`, with no lock and
-    nothing written; its top. Refused as the core refuses."""
+    nothing written; its top. Refused as the core refuses. `dry_run` False leaves out the one
+    test that takes the index's lock (`_require_paths`); the job, under the commit lock,
+    runs it."""
     top = _top(cwd)
     snap = _git_path(top, SNAP)
     if os.path.lexists(snap):
@@ -517,7 +630,7 @@ def precheck(cwd: str, paths: list) -> str:
         raise Refused(f"{snap} is the index as an earlier call found it, not put back: "
                       f"`mv {snap} {index}` puts it back, or remove it; then call again")
     _require_state(top)
-    _require_paths(top, cwd, paths)
+    _require_paths(top, cwd, paths, dry_run)
     return top
 
 
