@@ -31,6 +31,15 @@ class Away(Base):
         with open(os.path.join(self.away, "away.feature"), "w", encoding="utf-8") as handle:
             handle.write(FAULT)
 
+    def moved(self):
+        """The repo's features folder moved outside the repo, with the faulty feature added;
+        its new path."""
+        moved = os.path.join(self.tmp, "outside", "features")
+        os.makedirs(os.path.dirname(moved))
+        shutil.move(os.path.join(self.repo, "features"), moved)
+        shutil.copy(os.path.join(self.away, "away.feature"), moved)
+        return moved
+
     def link(self, target, rel):
         os.makedirs(os.path.dirname(os.path.join(self.repo, rel)), exist_ok=True)
         os.symlink(target, os.path.join(self.repo, rel))
@@ -141,15 +150,6 @@ class LinkedAbove(Away):
     through a linked folder, and a linked folder named as `--lint`'s PATH are refused by
     name, never followed."""
 
-    def moved(self):
-        """The repo's features folder moved outside the repo, with the faulty feature added;
-        its new path."""
-        moved = os.path.join(self.tmp, "outside", "features")
-        os.makedirs(os.path.dirname(moved))
-        shutil.move(os.path.join(self.repo, "features"), moved)
-        shutil.copy(os.path.join(self.away, "away.feature"), moved)
-        return moved
-
     def assertNamed(self, rel, *forms):
         for form in forms:
             with self.subTest(form=form):
@@ -182,6 +182,37 @@ class LinkedAbove(Away):
         self.assertNamed("features/mirror", ("trace", "--lint", "features/mirror"),
                          ("trace", "--lint", os.path.join(self.repo, "features", "mirror")),
                          ("trace", "--lint", "features/mirror/"))
+
+
+class LinkedAboveBySpelling(Away):
+    """Review 3's F1: the repo root is found on `--lint`'s PATH by identity, not by spelling,
+    so a linked features folder named through another spelling of the root (a different
+    letter case on a case-insensitive volume; the `/System/Volumes/Data` firmlink) is refused
+    by name and never read."""
+
+    def spelled(self, path):
+        """Skip unless `path` exists and is the repo's own folder by `os.stat` identity."""
+        if not os.path.exists(path) or not os.path.samefile(path, self.repo):
+            self.skipTest("this volume does not reach the repo as %s" % path)
+
+    def assertRefusedAt(self, root):
+        os.symlink(self.moved(), os.path.join(self.repo, "features"))
+        code, out, err = self.run_cli("trace", "--lint", os.path.join(root, "features"))
+        self.assertNotEqual(code, 0, out + err)
+        self.assertTrue([line for line in (out + err).splitlines() if LINK in line], out + err)
+        self.assertNotIn("dumps.feature", out + err)
+        self.assertNotIn("away.feature:4", out + err)
+
+    def test_f1_the_root_in_another_letter_case(self):
+        parent, name = os.path.split(self.repo)
+        root = os.path.join(parent, name.swapcase())
+        self.spelled(root)
+        self.assertRefusedAt(root)
+
+    def test_f1_the_root_through_the_data_firmlink(self):
+        root = "/System/Volumes/Data" + self.repo
+        self.spelled(root)
+        self.assertRefusedAt(root)
 
 
 class NoScenario(Base):
