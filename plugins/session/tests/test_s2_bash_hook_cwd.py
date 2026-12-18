@@ -93,6 +93,33 @@ class EveryCallerTest(unittest.TestCase):
                         self.assertNotEqual(decision(box.run(PASSING, **more))[0], "deny")
 
 
+class MalformedInputTest(unittest.TestCase):
+    """Review 1's F1: the cwd test comes before the command is read, so a relative or NUL cwd
+    is denied where `tool_input` is absent, is not a dict, or holds a `command` that is not a
+    string."""
+
+    ABSENT_INPUT = object()
+    INPUTS = (("absent", ABSENT_INPUT), ("string", "git add -A"),
+              ("list", ["git", "add", "-A"]), ("command list", {"command": ["git", "add"]}),
+              ("command int", {"command": 5}), ("command absent", {}))
+
+    def test_bad_cwd_denied_whatever_the_input(self):
+        with Box() as box:
+            for name, ti in self.INPUTS:
+                for cwd in ("w", nul_cwd(box)):
+                    for more in ({}, HELPER):
+                        with self.subTest(input=name, cwd=cwd, helper=bool(more)):
+                            payload = {"session_id": "s1", "transcript_path": "/t.jsonl",
+                                       "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                       "tool_use_id": "toolu_1", "cwd": cwd, **more}
+                            if ti is not self.ABSENT_INPUT:
+                                payload["tool_input"] = ti
+                            got, reason = decision(hooks.pre_tool_use(payload, box.env))
+                            self.assertEqual(got, "deny")
+                            self.assertIn("cwd", reason)
+                            self.assertIn("refused", reason)
+
+
 class NothingElseMovesTest(unittest.TestCase):
     """R4: an empty-string cwd, an absent cwd and a non-string cwd keep today's result: no
     coverage is read, so a sweep line passes, and the recursive `rm` check still refuses."""
