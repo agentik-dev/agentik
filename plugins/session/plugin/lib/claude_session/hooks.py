@@ -2076,13 +2076,13 @@ def _bash_checks(payload: dict, env) -> str | None:
     (build 1's decide 1), and the recursive `rm` check every caller's. It may raise: the hook
     then refuses."""
     from agentik_core import git_sweep_guard
+    bad = _bad_cwd(payload.get("cwd"))          # row s2-bash-hook-invalid-cwd: fail closed,
+    if bad:                                     # before the command is read (review 1's F1)
+        return bad
     ti = payload.get("tool_input")
     command = ti.get("command") if isinstance(ti, dict) else None
     if not isinstance(command, str):
         return None
-    bad = _bad_cwd(payload.get("cwd"))          # row s2-bash-hook-invalid-cwd: fail closed
-    if bad:
-        return bad
     said = git_sweep_guard.check(command)
     if said and _covered(payload, env, "sweep"):
         return f"agentik-session: refused by the sweep check: {said}."
