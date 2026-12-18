@@ -8,7 +8,8 @@ in ROW; no time, path, prompt or tool input (Amendment 1). `exit` is the tool's 
 interpreter teardown is not in it. Lost, and absent rather than wrong: a CLI older than the
 plugin, an argparse refusal before the handler, an interpreter failure, a SIGKILL. A hook cut
 at its wall says so (packet hk1): on SIGTERM its row reads exit 143, and at its own deadline,
-HOOK_DEADLINE, half a second inside the wall, exit 124 and the call passes with no output.
+HOOK_DEADLINE, half a second inside the wall, exit 124: a PreToolUse call is then denied (row
+s2-hook-timeout-fail-closed), and any other event passes with no output.
 `hooks.dispatch` calls `rotate` on every hook: at HOOKS_CAP or more the file becomes
 `hooks.jsonl.1`, replacing the last, so the two hold at most twice the cap plus any line racing
 the rename. `report --hooks` reads both. Nothing that decides reads any of this, and no failure
@@ -40,15 +41,38 @@ HOOKS_CAP = 1048576
 # `blocked`. `record_hook` reads it; a row with no note reads `"sid": null`.
 ROW: dict = {}
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")     # hooks._SID's shape: the session folders' names
+PRE_TOOL = ("PreToolUse", "pre-tool-use")       # the event, as `hooks.HANDLERS` spells it
+UNREAD_WALL = 5             # PreToolUse's wall where its declaration cannot be read
+WALL_MAX = 86400            # a declared timeout past a day is no figure a timer is set by
+
+
+def _declared_wall(path=Path(__file__).resolve().parents[2] / "hooks" / "hooks.json"):
+    """Row s2-hook-timeout-fail-closed R2: the `timeout`, in seconds, this plugin's own hooks.json
+    declares for PreToolUse, the least where it names several; UNREAD_WALL where the file or any
+    of its figures cannot be read. No variable and no setting is asked (R4). Never raises."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            walls = [h["timeout"] for group in json.load(f)["hooks"]["PreToolUse"]
+                     for h in group["hooks"]]
+        if all(type(w) in (int, float) and 0 < w <= WALL_MAX for w in walls):
+            return min(walls)
+    except Exception:       # noqa: BLE001 - absent, malformed or too deep: the figure below
+        pass
+    return UNREAD_WALL
+
+
 # Packet hk1 R1: each hook's wall, in seconds, as `plugin/hooks/hooks.json` gives its `timeout`
-# (a test holds the two equal), and the hook's own deadline, half a second inside it.
-HOOK_WALL = {"SessionStart": 10, "PreToolUse": 5, "PostToolUse": 5, "PostToolUseFailure": 5,
-             "PostToolBatch": 5, "UserPromptSubmit": 5, "Stop": 5, "StopFailure": 5,
-             "SessionEnd": 15, "PreCompact": 5, "PostModelSwitch": 5, "InstructionsLoaded": 5,
-             "SubagentStop": 5, "SubagentStart": 5}
+# (PreToolUse's is read from it; a test holds the rest equal), and the hook's own deadline, half
+# a second inside it.
+HOOK_WALL = {"SessionStart": 10, "PreToolUse": _declared_wall(), "PostToolUse": 5,
+             "PostToolUseFailure": 5, "PostToolBatch": 5, "UserPromptSubmit": 5, "Stop": 5,
+             "StopFailure": 5, "SessionEnd": 15, "PreCompact": 5, "PostModelSwitch": 5,
+             "InstructionsLoaded": 5, "SubagentStop": 5, "SubagentStart": 5}
 HOOK_MARGIN = 0.5
 HOOK_DEADLINE = {e: w - HOOK_MARGIN for e, w in HOOK_WALL.items()}
-CUT_DEADLINE = 124          # the hook's own deadline fired: the row's exit; the hook exits 0
+CUT_DEADLINE = 124          # the hook's own deadline fired: the row's exit; the hook exits 0,
+CUT_DENIED = 2              # but a PreToolUse hook denies the call and exits 2
+CUT_GRACE = 0.25            # seconds a denial may take to write before the hook leaves without it
 CUT_TERM = 143              # SIGTERM: the row's exit and the hook's
 PROJECT_FILES = ("CLAUDE.md", os.path.join(".claude", "CLAUDE.md"), "CLAUDE.local.md")
 MD_HOPS = 5                 # an import chain's depth, as Claude Code documents it
@@ -95,7 +119,8 @@ def _id(v):
 
 def note_call(event, payload) -> None:
     """Row hk1-hook-log: the call's ids, and a PreCompact's trigger with `blocked` false until
-    its block is printed. ROW starts empty; never raises."""
+    its block is printed; a PreToolUse's `tool`, for a cut's denial alone and never in the row.
+    ROW starts empty; never raises."""
     try:
         ROW.clear()
         ROW["sid"] = _id(payload.get("session_id"))
@@ -104,6 +129,8 @@ def note_call(event, payload) -> None:
         if event == "PreCompact":
             ROW["trigger"] = _id(payload.get("trigger"))
             ROW["blocked"] = False
+        if event in PRE_TOOL:
+            ROW["tool"] = payload.get("tool_name")
     except Exception:       # noqa: BLE001 - a measure never fails a hook
         pass
 
@@ -134,6 +161,21 @@ def deadline(event) -> float:
     return HOOK_DEADLINE.get(event, HOOK_DEADLINE["PreToolUse"])
 
 
+def measured(t0) -> bool:
+    """A start `record_hook` takes: the shim's 19 digits."""
+    return isinstance(t0, str) and _T0.fullmatch(t0) is not None
+
+
+def remaining(event, t0) -> float:
+    """Seconds from now to the hook's own deadline, above zero. A PreToolUse's runs from the
+    shim's start where that is valid (row s2-hook-timeout-fail-closed R8), and a start ahead of
+    the clock adds nothing to it (R4); every other's runs from now."""
+    left = deadline(event)
+    if event in PRE_TOOL and measured(t0):
+        left -= max(time.time_ns() - int(t0), 0) / 1e9
+    return max(left, 0.001)
+
+
 def record_hook(t0, event, code, env, flush=True) -> None:
     """The hook's row, the last thing on its path. Nothing here moves the exit, stdout or stderr,
     or raises; any failure writes nothing and says nothing. No row for a start that is not 19
@@ -144,7 +186,7 @@ def record_hook(t0, event, code, env, flush=True) -> None:
     a link to a file, a FIFO, a directory or an absent state folder write nothing, make nothing.
     A cut hook (hk1) passes `flush=False`: what it had buffered is never printed."""
     try:
-        if not (isinstance(t0, str) and _T0.fullmatch(t0)
+        if not (measured(t0)
                 and isinstance(event, str) and _EVENT.fullmatch(event)
                 and type(code) is int and 0 <= code <= 255):
             return

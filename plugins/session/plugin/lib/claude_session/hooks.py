@@ -1940,6 +1940,22 @@ GUARD_FAILED = ("agentik-session: {tool} denied: the guard {rule} failed ({cls})
                 "closed. Retry once; if it repeats, report this line.")
 
 
+# Row s2-hook-timeout-fail-closed R1, R7: what a PreToolUse hook says at its own deadline, on
+# every tool's call.
+DEADLINE_DENIED = ("agentik-session: {tool} denied: the PreToolUse hook reached its deadline "
+                   "({left:g} s, the host's timeout less {margin:g} s) before its guards "
+                   "finished, and fails closed. Retry once; if it repeats, report this line.")
+
+
+def deadline_denied(tool) -> tuple:
+    """(stdout, stderr) of that denial, as the host reads each (R9); `tool` as the payload named
+    it, or None where none was read."""
+    name = _token(tool) if isinstance(tool, str) and tool else "unknown tool"
+    reason = DEADLINE_DENIED.format(tool=name, left=harness.deadline("PreToolUse"),
+                                    margin=harness.HOOK_MARGIN)
+    return json.dumps(_deny(reason, None)) + "\n", reason + "\n"
+
+
 class _GuardFailed(Exception):
     """R1: a gating rule raised on a FAIL_CLOSED_TOOLS call; `out` is the call's denial."""
 
