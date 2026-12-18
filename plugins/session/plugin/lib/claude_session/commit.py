@@ -570,10 +570,12 @@ def _refusal(path, gid: str) -> str | None:
 
 
 def _identity(name) -> bool:
-    """One of the variables a commit's identity is read from: git's config variables
-    (`land.git_config_env`), `GIT_AUTHOR_*` and `GIT_COMMITTER_*` (review 2 R12)."""
-    from . import land
-    return land.git_config_env(name) or name.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))
+    """One of the variables git reads a commit's identity from: every `GIT_CONFIG_*`,
+    `GIT_AUTHOR_*` and `GIT_COMMITTER_*` (review 2 R12), `XDG_CONFIG_HOME` and `HOME`, which
+    place its config files, and `EMAIL` (review 3 R16). Wider than `land.git_config_env`,
+    whose names alone `_caller_git` copies."""
+    return name.startswith(("GIT_CONFIG_", "GIT_AUTHOR_", "GIT_COMMITTER_")) \
+        or name in ("XDG_CONFIG_HOME", "HOME", "EMAIL")
 
 
 def _require_kept(env) -> None:
@@ -585,7 +587,8 @@ def _require_kept(env) -> None:
     if lost:
         raise Refused(f"the gate withholds {', '.join(lost)} from a job, the text reading as a "
                       "secret's, and the commit would be made without it; nothing is queued: put "
-                      "the setting in a git config file, unset the variable and call again")
+                      "the setting in a git config file and unset the variable, or, where it is "
+                      "a path, use one that does not read so, and call again")
 
 
 def _caller_git(env) -> dict:
