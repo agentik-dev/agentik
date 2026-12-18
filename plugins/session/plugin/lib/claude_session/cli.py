@@ -2147,6 +2147,9 @@ def cmd_checkpoint(args) -> int:
              f"{CHECKPOINT_FORM}", 2)
     if paths and not args.commit:
         _die(f"checkpoint: a path is committed only with --commit: {CHECKPOINT_FORM}", 2)
+    if getattr(args, "waiting_owner", False) and args.respawn:
+        _die("checkpoint --waiting-owner marks a pause for the owner and is never a RESPAWN "
+             "close; drop one of the two flags", 2)
     mark = _respawn_check(args)
     cfg, _ = sessionconfig.effective()
     workdir = os.getcwd()
@@ -2160,7 +2163,10 @@ def cmd_checkpoint(args) -> int:
                                else f"checkpoint ({cfg.name})")
         _commit_named(workdir, paths, msg, args.message)
     if not sessionconfig.save_overlay({hooks.COUNTER: 0,
-                                       hooks.LAST_CHECKPOINT: time.time()}):
+                                       hooks.LAST_CHECKPOINT: time.time(),
+                                       hooks.STOP_BLOCKS: 0,     # s2-stop-hook R2, R1
+                                       hooks.WAITING_OWNER:
+                                           bool(getattr(args, "waiting_owner", False))}):
         _die("could not record the checkpoint (no session overlay path)")
     # One `git status` (ADV6-5); a failed or timed-out one reads unknown, never
     # clean (review r6 E2). Outside a repository there is no tree line at all.
@@ -2172,6 +2178,12 @@ def cmd_checkpoint(args) -> int:
         line += ("  (tree state unknown: git status failed or timed out)" if dirty is None
                  else "  (tree is dirty)" if dirty else "  (tree is clean)")
     print(line)
+    if getattr(args, "waiting_owner", False):
+        print("waiting on the owner: the next Stop below the checkpoint's handover line passes")
+    respawn = None if mark else hooks.respawn_line(sessionconfig.session_id(), os.environ)
+    if respawn:                                         # s2-stop-hook-names-respawn R3
+        print(f"past the checkpoint line: close with `{respawn}` in a foreground call of its "
+              "own, the charter's Next act opening RESPAWN:")
     if mark:
         sid, path, sha, src = mark
         _state_handoff(sid, src)
@@ -3584,6 +3596,9 @@ def build_parser() -> argparse.ArgumentParser:
     one.add_argument("--handoff", dest="charter", metavar="FILE",
                      help="the same as --charter: the handoff note, read for --respawn")
     cp.add_argument("--h", action="help", help=argparse.SUPPRESS)  # fix 1 F3: help, as at main
+    cp.add_argument("--waiting-owner", action="store_true",
+                    help="mark the sitting as paused for the owner's reply or a command in the "
+                         "owner's terminal, so the next Stop below the handover line passes")
     cp.add_argument("--state", metavar="FILE",
                     help="with --respawn, optional: the sitting's state for its successor "
                          "(a title line, then ## Helpers, ## Gates, ## Last acts and ## Read "

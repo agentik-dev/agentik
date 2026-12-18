@@ -331,6 +331,10 @@ def _token(text: object, limit: int = 64) -> str:
 
 COUNTER = "_prompts_since_checkpoint"
 LAST_CHECKPOINT = "_last_checkpoint_at"
+# Row s2-stop-hook-names-respawn R1, R2: the overlay's count of Stops held in a row for the
+# respawn, and the mark `checkpoint --waiting-owner` sets (a pause for the owner's reply).
+STOP_BLOCKS = "_respawn_stop_blocks"
+WAITING_OWNER = "_waiting_owner"
 
 
 _SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")      # \Z: a trailing newline never passes
@@ -508,11 +512,17 @@ def _checkpoint_k(m: dict) -> float:
 
 def _past_checkpoint(m: dict) -> bool:
     """r1 F1: is the used share at or past 100 * checkpoint_at? False when it cannot say."""
+    return _past_share(m, _checkpoint_k(m))
+
+
+def _past_share(m: dict, k) -> bool:
+    """The used share, max(pct_context, pct_turns), at or past 100 * k; False when it cannot
+    say (`_past_checkpoint`'s reading, at any line)."""
     try:
         used = max(float(m.get("pct_context")), float(m.get("pct_turns")))
-    except (TypeError, ValueError, OverflowError):
+        return math.isfinite(used) and used >= 100.0 * float(k)
+    except (TypeError, ValueError, OverflowError, AttributeError):
         return False
-    return used >= 100.0 * _checkpoint_k(m)
 
 
 def _meter_words(m: dict, burst=None) -> str:
@@ -3289,7 +3299,8 @@ def user_prompt_submit(payload: dict) -> dict:
             f"{count} prompts since the last checkpoint (cadence is {cadence} in "
             f"the '{zone}' zone). Commit or durably record what is done, then "
             "run `agentik-session checkpoint`, so this session can be handed off "
-            "at any moment rather than only when it is convenient.")
+            "at any moment rather than only when it is convenient."
+            + _respawn_named(sid, os.environ))      # s2-stop-hook-names-respawn R4
 
     if not bits:
         return _gate_ups(payload, {})
@@ -4567,8 +4578,111 @@ def stop(payload: dict, env=None) -> dict:
         start = _turn_start(payload, env)
         _stamp(payload, env, TURN_ENDED, {"at": time.time()})
         _backs(payload, env)
-        return _burst_stop(payload, env, start)
+        return _burst_stop(payload, env, start) or _respawn_stop(payload, env)
     return {}
+
+
+# ---- past the checkpoint line, the respawn line (row s2-stop-hook-names-respawn) -------------
+
+RESPAWN_LINE = "agentik session checkpoint --respawn --charter {f}"
+STOP_CAP = 2            # R2: a third Stop in a row passes
+RESPAWN_STOP = ("RESPAWN: past the checkpoint line ({pct}% used) with nothing out and no respawn "
+                "mark: bring the charter current with a Next act that opens RESPAWN:, commit, "
+                "then run `{line}` in a foreground call of its own and end the turn{wait}")
+WAIT_CLAUSE = ("; where the sitting waits on the owner's reply or a command in the owner's "
+               "terminal, run `agentik session checkpoint --waiting-owner` and end the turn")
+RESPAWN_FAIL_OPEN = ("agentik-session: {n} Stops in a row were held for the respawn, so this one "
+                     "passes (fail open); the respawn line is `{line}`")
+
+
+def _recorded_charter(sdir: Path) -> str | None:
+    """The charter this sitting's `charter open` recorded (`charter.json` {path}): absolute,
+    a file, a path _SAFE_PATH takes; else None. Never raises."""
+    try:
+        rec = _load_json(sdir / CHARTER_REC).get("path")
+        if isinstance(rec, str) and os.path.isabs(rec) and _SAFE_PATH.match(rec) \
+                and os.path.isfile(rec):
+            return rec
+    except Exception:                                   # noqa: BLE001
+        pass
+    return None
+
+
+def _respawn_due(sid, env) -> tuple | None:
+    """R7: (the session's folder, its meter, the respawn line) where the sitting keeps the
+    discipline, its posture is not `off`, its meter is read (not on a guessed window) and the
+    used share is at or past `burst.line` (the row's `checkpoint_at`); the line names the
+    recorded charter, else NO_CHARTER. None otherwise and on any fault."""
+    try:
+        sdir = _session_dir(sid, env, fallback=False)
+        if sdir is None:
+            return None
+        s = _load_json(sdir / "resolved.json").get("session") or {}
+        if not isinstance(s, dict) or not discipline(s) or state(sid, env)[0].posture == "off":
+            return None
+        m = meter.load(sdir)
+        if not isinstance(m, dict) or m.get("window_guessed") is True:
+            return None
+        line = _burst_frac(s)
+        if not (_num(line) and 0 < float(line) <= 1 and _past_share(m, line)):
+            return None
+        return sdir, m, RESPAWN_LINE.format(f=_recorded_charter(sdir) or NO_CHARTER)
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def respawn_line(sid, env) -> str | None:
+    """R3: the respawn line past the checkpoint line (`_respawn_due`), else None."""
+    due = _respawn_due(sid, env)
+    return due[2] if due else None
+
+
+def _respawn_named(sid, env) -> str:
+    """R4: the cadence reminder's clause past the checkpoint line, else ""."""
+    line = respawn_line(sid, env) if isinstance(sid, str) else None
+    return f" Past the checkpoint line the close is the respawn form: `{line}`." if line else ""
+
+
+def _respawn_stop(payload: dict, env) -> dict:
+    """R1, R2, R8: the main thread's Stop past the checkpoint line (`_respawn_due`) with a
+    charter recorded, no `respawn.json`, none out by `room.burst_out` and no `jobs/` record:
+    at or past `checkpoint_at` (the row's `handover_at`) it blocks, the mark ignored; below
+    it, under a launcher (CHAIN_VAR), it blocks unless `checkpoint --waiting-owner` marked the
+    sitting; with no launcher it passes. A third block in a row passes with the warning
+    (R2). Any Stop that passes resets the count and spends the mark. {} on any fault."""
+    from . import room
+    try:
+        sid = payload.get("session_id")
+        if payload.get("agent_id") or not (isinstance(sid, str) and _SID.match(sid)):
+            return {}
+        ov = sessionconfig.load_overlay(sid)
+        n = ov.get(STOP_BLOCKS)
+        n = n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
+        marked = ov.get(WAITING_OWNER) is True
+
+        def passes(out=None):
+            if n or marked:
+                sessionconfig.save_overlay({STOP_BLOCKS: 0, WAITING_OWNER: False}, sid)
+            return out or {}
+
+        due = _respawn_due(sid, env)
+        if due is None:
+            return passes()
+        sdir, m, line = due
+        if (os.path.lexists(sdir / MARKER) or _recorded_charter(sdir) is None
+                or room.burst_out(sid, env) != [] or _jobs_open(sdir)):
+            return passes()
+        high = _past_checkpoint(m)                      # R7: the row's handover_at
+        if not high and (marked or not CHAIN_RE.match(str(env.get(CHAIN_VAR) or ""))):
+            return passes()
+        if n >= STOP_CAP:
+            return passes({"systemMessage": RESPAWN_FAIL_OPEN.format(n=n, line=line)})
+        sessionconfig.save_overlay({STOP_BLOCKS: n + 1}, sid)
+        pct = int(max(float(m.get("pct_context")), float(m.get("pct_turns"))))
+        return {"decision": "block", "reason": RESPAWN_STOP.format(
+            pct=pct, line=line, wait="" if high else WAIT_CLAUSE)}
+    except Exception:                                   # noqa: BLE001
+        return {}
 
 
 # ---- a burst's last hand-back (packet bs4a-burst-line; hq design/35 item 11) -----------------
@@ -5431,7 +5545,10 @@ def dispatch(event: str) -> int:
     except Exception as e:       # s2-hook-fail-closed R2: a gated tool's PreToolUse denies
         out = _dispatch_failed(event, payload, e)
     if (event in SILENT and not (event in ("subagent-stop", "SubagentStop", "stop", "Stop")
-            and out.get("decision") == "block")) or (event in QUIET_PASS and not out):  # hw4b K1, bs4a L5
+            and out.get("decision") == "block")
+            and not (event in ("stop", "Stop") and isinstance(out, dict)    # s2-stop-hook R2:
+                     and isinstance(out.get("systemMessage"), str))) or (   # the fail-open line
+            event in QUIET_PASS and not out):  # hw4b K1, bs4a L5
         return 0
     print(json.dumps(out or {}))
     if isinstance(out, dict) and out.get("decision") == "block":
