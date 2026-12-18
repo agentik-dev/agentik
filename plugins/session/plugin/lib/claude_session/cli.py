@@ -3806,7 +3806,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "process: refused before it queues where the caller may not push")
     gl.add_argument("--install", action="store_true",
                     help="then, where main is pushed and no relay run, unattended run or gate "
-                         "job of the repo is live, install its plugin and its make install")
+                         "job of the repo is live, install its plugin and its make install, or "
+                         "each component's in a repository of components")
     gl.add_argument("--fresh", action="store_true",
                     help="run the landing's own make check even where a kept check of the "
                          "same tree would prove it")
@@ -3846,7 +3847,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="every step but the push, which it says it would make; no ref written")
     gp.add_argument("--install", action="store_true",
                     help="then, after an ok line, install what was pushed: the plugin its "
-                         "plugin.json names and its make install; held while a run is live")
+                         "plugin.json names and its make install, or in a repository of "
+                         "components each component's, session first, one line each; held "
+                         "while a run is live")
     gp.add_argument("--in-job", action="store_true", help=argparse.SUPPRESS)  # pp1 R2
     gs = gsub.add_parser("status", help="what runs, what waits, the last five done")
     gs.add_argument("--json", action="store_true")

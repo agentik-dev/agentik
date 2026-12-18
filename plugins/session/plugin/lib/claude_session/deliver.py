@@ -1,5 +1,5 @@
 """deliver: `--install` on `gate publish` and `gate land`, what was pushed installed
-(packet land5b-install).
+(packet land5b-install; a repository of components, row in1-install-one-repo).
 
   agentik session gate publish <repo>... [--install] [--dry-run]
   agentik session gate land <repo> <branch> <sha> <merge-file> [--push] [--install] [--dry-run]
@@ -11,7 +11,7 @@ refusal has already held. Stdout is one line a repo, after its publish (or land)
   install <repo>: ok <N>@<M> <old> to <new>[, make install]     exit 0
   install <repo>: ok <N>@<M> <new>, already installed[, make install]   exit 0
   install <repo>: ok, make install                              exit 0
-  install <repo>: ok, nothing to install here                   exit 0
+  install <repo>: ok, nothing to install here                   exit 0, --dry-run (R35)
   install <repo>: would run <command>; <command>...             exit 0, --dry-run
   install <repo>: held install: <what is live>                  exit 1, nothing run
   install <repo>: red unpushed exit 1                           nothing run
@@ -48,11 +48,76 @@ held and not dry, so a red one is run again by the next. No `make` runs outside 
 a target that only an included file gives is not seen. hq measured twice on a
 Mac that `claude plugin update` and `marketplace update` leave Claude Code's user settings file
 alone (R8), so no edit-gates list is read.
+
+A repository of components (row in1-install-one-repo): where S holds no root `plugin/` and a
+root `.claude-plugin/marketplace.json` names plugins whose `source` is a folder inside the
+repository, or `components.tsv` names folders whose Makefile at S has an `install` rule, each
+such component is installed in turn, `relay` first, then `session` (R36), then the table's
+order, then the marketplace's, `commons` last (R1, R4, R10), save that a component another's plugin.json at S
+names in `dependencies` (a version pin) installs just before the first that names it, and a pin
+cycle is red with nothing installed (R35). With `--install` and nothing to install, the line is
+`red install exit 1` with the reason; `--dry-run` prints `ok, nothing to install here` (R35). A plugin is found at its `source` folder as the
+file gives it, whatever its last part; its component folder is the one above a source named
+`plugin`, else the source folder itself (R14). A plugin is keyed by its source folder: two
+entries with two sources below one component folder are two plugins, each with its line, the
+folder's `make install` run once a call, and two entries on one source are red for the run, both
+named (R25). A component's role, `session` first and `commons` last, is read from the table's
+name of its folder, never from the name printed for one of a folder's two plugins (R27) nor from
+a marketplace entry's name: a folder the table does not name has no role and installs as any
+other component (R31). Every
+file is read from S's blob, never through the working tree (R17). The
+unpushed, tree and hold reads above run once, before any component (R6). Each component: (1) as
+above, from its own `plugin.json` at S, its installed id read by the marketplace entry's name,
+then by plugin.json's (R14), and only an id `N@M` with M the marketplace file's `name`: an id of
+another marketplace is named in a note, never updated (R15); the marketplace updated once in the
+run, before its first plugin (R2); (2) `make install` as a gate job in the component's folder
+where its plugin step ran, or where none ran and the gate's newest `make install` result on that
+folder is red (R16: a red one is run again by the next call, whatever it placed), read from
+every result the gate keeps, in one scan a call before the first component, a result there that
+cannot be opened or parsed counted as red (R22); the gate keeps a result 14 days after it ended
+(`gate.KEEP`) on this machine's state root, and where it keeps no `make install` result for the
+folder (a first call, another machine, a result pruned) the launcher's read below holds, as on
+main; or its launcher (the one `agentik-*` file of its plugin folder's `bin` at S, under
+`$PREFIX/bin`, else `$HOME/.local/bin`) is absent or its `--version` line does not hold
+plugin.json's version (R3). `commons`, which places the suite's `agentik` command and has no
+version of its own, runs its `make install` last where any other component's ran in the call, or
+where by the same scan another component's newest green `make install` is newer than its own
+newest green one, so a call that stopped after a launcher step is made whole by the next (R23),
+and is named and not run otherwise (R10). An install recipe that `UNSOUND` matches is never run
+unattended: one that runs `uv tool install` (the observer's: its launcher is placed outside a
+gate job's tree) or a `claude plugin` install or update of its own; nor is a component with no
+version or no launcher to compare; each says `make install not run here`, its reason in a note.
+Lines:
+
+  install <repo>/<c>: ok <N>@<M> <old> to <new>[, make install]
+  install <repo>/<c>: ok <N>@<M> <new>, already installed[, make install]
+  install <repo>/<c>: ok <launcher> <version>, already installed
+  install <repo>/<c>: ok, make install
+  install <repo>/<c>: ok, not installed for this user
+  install <repo>/<c>: ...[,] make install not run here
+  install <repo>/<c>: would run <command>; <command>...           --dry-run (R5)
+  install <repo>/<c>: red install exit <code>                     the run stops here
+  install <repo>/<c>: not run, <repo>/<red c> is red
+  install <repo>: ok, <n> components[, --dry-run]                 exit 0
+  install <repo>: red install exit <code>                         the first red's code
+
+A marketplace file that names no plugin found inside the repository, an entry whose folder S
+does not hold, or a marketplace `name` that is no plain word is `red install exit 1` for the run,
+never a pass on zero targets (R7, R18); so is a root `plugin/.claude-plugin/plugin.json` that S
+holds as a symbolic link, or below a linked folder, which is never followed, in a repository with
+no marketplace file (R24); where a marketplace file names the plugins, such a root `plugin` is not
+read and the components install (R28), unless an entry is read through a link: an entry whose
+source is the root `plugin`, or whose `plugin.json` S holds as a link or below a linked folder, is
+R24's red, with `--dry-run` and beside a root install rule too (R30). `ok, nothing
+to install here` is the line of a repository with no plugin, no marketplace file and no install
+rule.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -69,7 +134,22 @@ VERSION = re.compile(r"[A-Za-z0-9.+-]{1,64}\Z")     # a version printed as it is
 OWN = ("user", "managed", None)
 MAKEFILES = ("GNUmakefile", "makefile", "Makefile")     # make's own order
 PS_WALL = 10
+VERSION_WALL = 10       # seconds a launcher's `--version` may take (R3)
 DROP = land.DROPPED     # the eight names land.main drops (F5)
+MARKET = ".claude-plugin/marketplace.json"      # a repository of components (R1)
+TABLE = "components.tsv"
+ROOT_JSON = "plugin/.claude-plugin/plugin.json"     # a repository that is one plugin
+FIRST = "session"       # installs first (R4): the verb's own component
+ZERO = "relay"          # installs before FIRST where no pin is declared (R36)
+LAST = "commons"        # installs last, where any launcher step ran (R10): it places `agentik`
+# A recipe line of an `install` rule that this verb never runs unattended (R3), and why.
+UNSOUND = (
+    (re.compile(r"\buv\s+tool\s+install\b"),
+     "its install runs `uv tool install`, which places its launcher outside a gate job's tree"),
+    (re.compile(r"\bplugin\s+(?:install|update)\b"),
+     "its install runs a `claude plugin` install or update itself, which would install the plugin "
+     "for a user who never had it"),
+)
 
 
 class Red(Exception):
@@ -229,20 +309,44 @@ def ids(env, n):
     return out
 
 
-def plugin(repo, env):
-    """None (no plugin step), or (N, M, old, wanted)."""
-    doc = _json(os.path.join(repo, "plugin", ".claude-plugin", "plugin.json"))
+def _doc(text):
+    """The JSON object of a file's text at S (`blob`), {} where it is absent, does not parse or is
+    no object: a file of the repository, never one reached through the working tree (R17)."""
+    if text is None:
+        return {}
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def plugin(doc, env, entry=None, market=None):
+    """None (no plugin step), or (N, M, old, wanted), from plugin.json's object at S. `entry`, in
+    a repository of components, is the marketplace entry's name (a plain word): its installed id
+    is read first, then plugin.json's name's (R14); N is the name of the id found. `market`, the
+    repository's marketplace file's name: only an id `N@<market>` is taken, and an id of another
+    marketplace is named in a note and never updated (R15)."""
     if "name" not in doc:
         return None
     n = doc["name"]
     if not isinstance(n, str) or not PART.match(n):    # present and no plain word (F6)
         raise Red(1, "plugin.json's name %s is not lowercase letters, digits and dashes, so "
                      "it is never a command's word" % repr(n)[:60])
-    found = ids(env, n)
+    names = [entry] if entry and entry != n else []
+    found = [got for x in names + [n] for got in ids(env, x)]
+    if market is not None:
+        for pid, _ in found:
+            if pid.partition("@")[2] != market:
+                note("%s is of another marketplace than the repository's %s, so this verb never "
+                     "updates it" % (pid[:80], market))
+        found = [got for got in found if got[0].partition("@")[2] == market]
     if not found:
-        note("no installed id %s@<marketplace> of the user's scope; no plugin step" % n)
+        note("no installed id %s@<marketplace> of the user's scope; no plugin step"
+             % " or ".join(names + [n]))
         return None
     pid, old = found[0]
+    n = pid.partition("@")[0]
     m = pid.partition("@")[2]
     if not PART.match(m):
         raise Red(1, "the installed id %r has a marketplace that is not lowercase letters, "
@@ -269,16 +373,346 @@ def install_rule(text):
     return False
 
 
-def has_install(repo, s):
-    """The Makefile make would read at S has an `install` rule; read with git alone, so no
-    `make` runs outside the gate job (review 1, F2)."""
+def _git_out(repo, *argv):
+    """git's stdout as text, or None where it fails; never a `make`, never a write."""
+    p = subprocess.run(["git", *argv], cwd=repo, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return p.stdout.decode("utf-8", "replace") if p.returncode == 0 else None
+
+
+def blob(repo, s, path):
+    """The text of `path` at S, or None where S holds no such file."""
+    return _git_out(repo, "cat-file", "blob", "%s:%s" % (s, path))
+
+
+def linked(repo, s, path):
+    """The first of `path` and the folders above it that S holds as a symbolic link, else None
+    (R24): a link's blob is its text and a path below a linked folder has none, so neither is
+    read as the file it names."""
+    parts = path.split("/")
+    heads = ["/".join(parts[:k]) for k in range(1, len(parts) + 1)]
+    text = _git_out(repo, "ls-tree", "-z", s, "--", *heads) or ""
+    links = set()
+    for row in text.split("\0"):
+        meta, _, name = row.partition("\t")
+        if meta.split(" ")[0] == "120000":
+            links.add(name)
+    return next((h for h in heads if h in links), None)
+
+
+def _through(link, s, whose, path):
+    """R24's red: `path`, whose's `plugin.json`, is read through the link `link` at S, which is
+    never followed, so nothing is installed (R24, R30)."""
+    return Red(1, "%s at %s is a symbolic link, so %s %s is not read through it and nothing is "
+                  "installed; commit the file itself" % (link, s[:12], whose, path))
+
+
+def makefile(repo, s, folder=""):
+    """The text of the Makefile make would read at S in `folder` (the repo's top by default),
+    or None; read with git alone, so no `make` runs outside the gate job (review 1, F2)."""
     for name in MAKEFILES:
-        p = subprocess.run(["git", "cat-file", "blob", "%s:%s" % (s, name)], cwd=repo,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL)
-        if p.returncode == 0:
-            return install_rule(p.stdout.decode("utf-8", "replace"))
-    return False
+        text = blob(repo, s, posixpath.join(folder, name) if folder else name)
+        if text is not None:
+            return text
+    return None
+
+
+def has_install(repo, s, folder=""):
+    """The Makefile make would read at S, in `folder`, has an `install` rule."""
+    text = makefile(repo, s, folder)
+    return text is not None and install_rule(text)
+
+
+def unsound(text):
+    """Why the `install` rule's recipe in a Makefile's text is not run unattended (R3), or None:
+    a recipe line of a rule whose targets hold `install` matches a pattern of `UNSOUND`."""
+    inside = False
+    for row in text.splitlines():
+        if row.startswith("\t"):
+            if inside:
+                for rx, why in UNSOUND:
+                    if rx.search(row):
+                        return why
+            continue
+        if row.strip() and not row.lstrip().startswith("#"):
+            inside = install_rule(row)
+    return None
+
+
+def _inside(path):
+    """`path` as a folder of the repository relative to its top, or None: a string, not
+    absolute, not the top itself and never above it once normalised."""
+    if not isinstance(path, str) or not path.strip() or path.startswith("/"):
+        return None
+    rel = posixpath.normpath(path.strip())
+    if rel in (".", "") or rel == ".." or rel.startswith("../"):
+        return None
+    return rel
+
+
+def _label(name, folder):
+    """A component's name as printed: one plain word, else its folder's base name, else `?`."""
+    for word in (name, posixpath.basename(folder)):
+        if isinstance(word, str) and PART.match(word):
+            return word
+    return "?"
+
+
+def components(repo, s):
+    """The components of a repository of components at S (R1), [(name, folder, plugin folder,
+    marketplace entry's name or None, the marketplace file's name or None, role)] in the order
+    they install (R4): relay first, then session (R36), then `components.tsv`'s order, then the marketplace's for a
+    folder the table does not name. None where S holds a root `plugin/` or neither file names a
+    component, so the repository is read as one (today's behaviour). A marketplace file that
+    names no plugin found inside the repository is red (R7); in a repository read by its root
+    `plugin/` alone, a root `plugin.json` that S holds as a symbolic link, or below a linked
+    folder, is red (R24), and beside a marketplace file such a link is not read (R28), so long as
+    no entry is read through it or through any link: such an entry is R24's red (R30). A plugin
+    is keyed by its source folder: two entries with two sources below one folder are two
+    components of that folder, a table's row giving way to its entries' names, and two entries on
+    one source are red (R25).
+    The role, which `FIRST` and `LAST` are read against, is the table's name of the folder, never
+    the printed name of one of a folder's two plugins (R27); a folder the table does not name has
+    none (None), whatever its entry's name (R31)."""
+    text, market = blob(repo, s, MARKET), None
+    link = linked(repo, s, ROOT_JSON)
+    if link is not None and text is None:   # never followed, never the zero-target pass (R24)
+        raise _through(link, s, "the root plugin's", ROOT_JSON)
+    if link is None and blob(repo, s, ROOT_JSON) is not None:
+        return None
+    found = []          # [(name, folder, plugin folder)], each plugin folder once (R25)
+    if text is not None:
+        market = _doc(text).get("name")
+        if not isinstance(market, str) or not PART.match(market):     # the id's M (R15)
+            raise Red(1, "%s at %s has the name %s, not lowercase letters, digits and dashes, so "
+                         "no id of it is a command's word" % (MARKET, s[:12], repr(market)[:60]))
+        named = _doc(text).get("plugins")
+        for entry in (named if isinstance(named, list) else ()):
+            entry = entry if isinstance(entry, dict) else {}
+            src = _inside(entry.get("source"))
+            if src is None:
+                note("the marketplace's plugin %s has no folder inside the repository; skipped"
+                     % _label(entry.get("name"), ""))
+                continue
+            own = src + "/.claude-plugin/plugin.json"
+            through = linked(repo, s, own)
+            if through is not None:     # read through a link, the root plugin's too (R24, R30)
+                raise _through(through, s, "the root plugin's" if src == "plugin" else
+                               "the plugin %s's" % _label(entry.get("name"), src), own)
+            if blob(repo, s, own) is None:
+                raise Red(1, "%s at %s names the plugin %s in %s, which holds no "
+                             ".claude-plugin/plugin.json there, so nothing is installed"
+                          % (MARKET, s[:12], _label(entry.get("name"), src), src))
+            # the plugin folder as the file gives it, whatever its last part (R14); the
+            # component folder is the one above a `plugin`, else the plugin folder itself
+            folder = posixpath.dirname(src) if posixpath.basename(src) == "plugin" else src
+            twin = [c[0] for c in found if c[2] == src]
+            if twin:        # one source, two entries: which id is it? (R25)
+                raise Red(1, "%s at %s names the plugins %s and %s on one source %s, so neither is "
+                             "installed" % (MARKET, s[:12], _label(twin[0], src),
+                                            _label(entry.get("name"), src), src))
+            found.append((entry.get("name"), folder, src))
+        if not found:
+            raise Red(1, "%s at %s names no plugin found inside the repository, so nothing "
+                         "would be installed; a marketplace file is never a pass on zero targets"
+                         % (MARKET, s[:12]))
+        if link is not None:        # no entry is read through it: the file names them (R28)
+            note("%s at %s is a symbolic link and is not read; %s names the plugins"
+                 % (link, s[:12], MARKET))
+    table = []
+    for row in (blob(repo, s, TABLE) or "").splitlines():
+        cols = row.split("\t")
+        if row.startswith("#") or len(cols) < 2:
+            continue
+        folder = _inside(cols[1])
+        if folder is not None and folder not in [f for _, f in table]:
+            table.append((cols[0].strip(), folder))
+    listed = dict((f, n) for n, f in table)
+    out = []
+    for n, f in table:
+        mine = [c for c in found if c[1] == f]   # a folder's plugins, keyed by source (R25)
+        if mine:
+            out += [(n if len(mine) == 1 else e, f, p, e, n) for e, _, p in mine]
+        elif has_install(repo, s, f):
+            out.append((n, f, f + "/plugin", None, n))
+    out += [(n, f, p, n, None) for n, f, p in found if f not in listed]   # no role (R31)
+    if text is None and not out:
+        return None
+    out = [(_label(n, f), f, p, e if isinstance(e, str) and PART.match(e) else None, market,
+            None if r is None else _label(r, f)) for n, f, p, e, r in out]
+    # stable: relay, then session first (R36), commons last (R10), else as read; by the
+    # folder's role (R27)
+    rank = {ZERO: -1, FIRST: 0, LAST: 2}
+    out = sorted(out, key=lambda c: rank.get(c[5], 1))
+    return pinned(repo, s, out)
+
+
+def _pins(doc):
+    """The names plugin.json's `dependencies` pins: an object's keys or a list's strings."""
+    deps = doc.get("dependencies")
+    if isinstance(deps, dict):
+        deps = list(deps)
+    return [d for d in deps if isinstance(d, str)] if isinstance(deps, list) else []
+
+
+def pinned(repo, s, found):
+    """`found` in the order of the version pins (R35): a component whose plugin.json at S (read
+    from its blob, R17) names another in `dependencies` installs after it, the pinned one moved
+    up to just before the first that pins it; the rest keep their order. A pin of no component
+    here is named in a note; a pin cycle is red, named, and nothing is installed."""
+    by = {}
+    for i, c in enumerate(found):
+        for word in (c[0], c[3], c[5]):
+            by.setdefault(word, i)
+    deps = []
+    for i, c in enumerate(found):
+        mine = []
+        for word in _pins(_doc(blob(repo, s, c[2] + "/.claude-plugin/plugin.json"))):
+            j = by.get(word)
+            if j is None:
+                note("%s pins %s, which is no component here; the pin orders nothing"
+                     % (c[0], _label(word, "")))
+            elif j != i and j not in mine:
+                mine.append(j)
+        deps.append(sorted(mine))
+    order, state = [], {}
+    for top in range(len(found)):
+        path = [(top, iter(deps[top]))]
+        if state.get(top):
+            continue
+        state[top] = 1      # 1: on the path, 2: placed
+        while path:
+            i, rest = path[-1]
+            j = next(rest, None)
+            if j is None:
+                path.pop()
+                state[i] = 2
+                order.append(i)
+            elif state.get(j) == 1:
+                ring = [k for k, _ in path][[k for k, _ in path].index(j):] + [j]
+                raise Red(1, "the components' version pins make a pin cycle, %s, so none is "
+                             "installed first and nothing is installed"
+                          % " pins ".join(found[k][0] for k in ring))
+            elif not state.get(j):
+                state[j] = 1
+                path.append((j, iter(deps[j])))
+    return [found[i] for i in order]
+
+
+def launcher_name(repo, s, folder, plug):
+    """The launcher a component's install places: the one `agentik-*` file in the `bin` of its
+    plugin folder `plug` at S, `agentik-<name>` where there are several; None where there is
+    none."""
+    text = _git_out(repo, "ls-tree", "--name-only", "%s:%s/bin" % (s, plug)) or ""
+    names = [n for n in text.splitlines() if n.startswith("agentik-") and PART.match(n)]
+    own = "agentik-" + posixpath.basename(folder)
+    if own in names:
+        return own
+    return names[0] if len(names) == 1 else None
+
+
+def prefix(env):
+    """The prefix a Makefile's install writes under: `PREFIX` as make reads it, else
+    `$HOME/.local` (each component's `PREFIX ?= $(HOME)/.local`)."""
+    return env.get("PREFIX") or os.path.join(env.get("HOME") or "/", ".local")
+
+
+def launcher_holds(path, version, env):
+    """True where the launcher at `path` answers `--version` with a line holding `version` as
+    a word; absent, failing, slow or another version: False (R3)."""
+    if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+        return False
+    try:
+        p = subprocess.run([path, "--version"], env=_clean(env), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=VERSION_WALL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    lines = p.stdout.decode("utf-8", "replace").splitlines()
+    return p.returncode == 0 and bool(lines) and version in lines[0].split()
+
+
+def _logged(root, gid):
+    """The folder the first line of entry `gid`'s log names for a `make install` job (`gate
+    <id>: <folder>: make install`, as the runner writes it before the job starts); "" where it
+    names a job of another command; None where the log cannot be read or its first line is not
+    the runner's."""
+    try:
+        with open(str(gate.entry_dir(root, gid) / "log"), "rb") as fh:
+            first = fh.readline(65536).decode("utf-8", "replace").rstrip("\n")
+    except OSError:
+        return None
+    head, end = "gate %s: " % gid, ": make install"
+    if not first.startswith(head) or ": " not in first[len(head):]:
+        return None
+    if first.endswith(end) and len(first) > len(head) + len(end):
+        return first[len(head):-len(end)]
+    return ""
+
+
+def scan(root):
+    """Every `make install` result the gate keeps (R22), read once a call: {"last": {folder:
+    (counter, id, exit)}, the newest result on each folder; "green": {folder: (counter, id)},
+    its newest green one; "blind": (counter, id) or None, the newest result that is there and
+    cannot be opened or parsed and whose log names no folder}. A result that cannot be read
+    counts as red: on the folder its log's first line names, else on every folder. An entry with
+    no result yet (queued or running) is no result. Read only; a gate folder that cannot be
+    listed is red for the run."""
+    out = {"last": {}, "green": {}, "blind": None}
+    try:
+        names = gate._result_names(root, strict=True)
+    except gate.GateError as err:
+        raise Red(1, "the gate's results cannot be read, so no red make install can be told "
+                     "from a green one: %s" % err)
+    for gid in names:                                   # newest first
+        n = gate._counter(gid)
+        try:
+            r = gate._load(gate.result_path(root, gid), strict=True)
+        except gate.GateError:
+            r = False                                   # there, not opened or not parsed
+        if r is None:
+            continue
+        if r is False:
+            folder, code = _logged(root, gid), None
+            if folder is None:
+                out["blind"] = out["blind"] or (n, gid)
+            if not folder:
+                continue
+        elif r.get("command") == ["make", "install"] and isinstance(r.get("repo"), str):
+            folder, code = r["repo"], r.get("exit")
+        else:
+            continue
+        out["last"].setdefault(folder, (n, gid, code))
+        if code == 0:
+            out["green"].setdefault(folder, (n, gid))
+    return out
+
+
+def last_red(state, top):
+    """(id, exit) of the newest `make install` gate result on the folder `top` where it is not
+    0, with exit None for a result that cannot be read, else None (R16, R22). `state` is the
+    call's `scan`, every result the gate keeps, so a red step that placed the launcher is run
+    again by the next call (land5b F3) for as long as the gate keeps its result: `gate.KEEP`, 14
+    days after it ended, on this machine's state root. A newer green `make install` on the folder
+    ends it; where the gate keeps none on the folder (a first call, another machine, a result
+    pruned), the launcher's read holds, as on main."""
+    real = os.path.realpath(top)
+    last, blind = state["last"].get(real), state["blind"]
+    if blind is not None and (last is None or blind[0] > last[0]):
+        return blind[1], None
+    if last is not None and last[2] != 0:
+        return last[1], last[2]
+    return None
+
+
+def newer_green(state, top, others):
+    """The id of a green `make install` result on one of the folders `others` that is newer
+    than the newest green one on `top`, else None (R23): commons, which places the suite's
+    command, follows a launcher step of a call that stopped before it."""
+    own = state["green"].get(os.path.realpath(top), (0, None))[0]
+    got = [state["green"][f] for f in others if f in state["green"]]
+    best = max(got) if got else None
+    return best[1] if best is not None and best[0] > own else None
 
 
 def _claude(env, *argv):
@@ -310,6 +744,117 @@ def _make_install(repo, root, env, name):
         raise Red(code)
 
 
+def one(repo, s, comp, root, env, dry, run):
+    """One component's install (R2, R3): the text after `install <repo>/<name>: `. `run` is the
+    call's state: `markets`, each marketplace already updated, so each is updated once, before
+    its first plugin; `made`, whether a component's `make install` ran (or, dry, would run), so
+    commons's runs last where it did (R10); `scan`, the gate's `make install` results, read once
+    before the first component (R22); `folders`, each folder whose `make install` ran, so two
+    plugins of one folder run it once (R25); `others`, the folders of the components but commons,
+    whose green `make install` newer than commons' own runs commons too (R23). `role` is the
+    folder's name in the table, which says whether it is commons (R27), None for a folder the
+    table does not name (R31); `label` is printed."""
+    updated = run["markets"]
+    label, folder, where, entry, market, role = comp
+    top = os.path.join(repo, *folder.split("/"))
+    doc = _doc(blob(repo, s, where + "/.claude-plugin/plugin.json"))
+    plug = plugin(doc, env, entry, market)
+    agreed = bool(plug) and plug[3] is not None and plug[2] == plug[3]
+    steps, parts = [], ["ok"]
+    if plug and not agreed:
+        if plug[1] not in updated:
+            steps.append(["plugin", "marketplace", "update", plug[1]])
+        steps.append(["plugin", "update", "%s@%s" % (plug[0], plug[1])])
+    elif agreed:
+        parts = ["ok %s@%s %s, already installed" % (plug[0], plug[1], shown(plug[2]))]
+    text = makefile(repo, s, folder)
+    make, skip = text is not None and install_rule(text), None
+    if make and unsound(text):
+        make, skip = False, unsound(text)
+    elif make and role == LAST:     # forward-only, no version of its own to compare (R10)
+        late = None if run["made"] else newer_green(run["scan"], top, run["others"])
+        if late is not None:
+            note("%s: another component's make install, %s, is newer than its own last green "
+                 "one; run" % (label, late))
+        elif not run["made"] and last_red(run["scan"], top) is None:
+            make, skip = False, ("no other component's make install ran in this call or since "
+                                 "its own last green one")
+    elif make and not steps:        # no plugin step ran: the launcher says whether it is behind
+        wanted = doc.get("version")
+        exe = launcher_name(repo, s, folder, where)
+        red = last_red(run["scan"], top)
+        if red is not None:         # a red make install is run again, whatever it placed (R16)
+            note("%s: the last make install here, %s, %s; run again"
+                 % (label, red[0], "has a result that cannot be read" if red[1] is None
+                    else "ended %s" % repr(red[1])[:20]))
+        elif not isinstance(wanted, str) or exe is None:
+            make, skip = False, ("no plugin.json version or no launcher in its plugin "
+                                 "folder's bin at S, so nothing says whether it is behind")
+        elif launcher_holds(os.path.join(prefix(env), "bin", exe), wanted, env):
+            make = False
+            if not plug:
+                parts = ["ok %s %s, already installed" % (exe, shown(wanted))]
+    if make and folder in run["folders"]:     # two plugins of one folder (R25): once a call
+        make = False
+        note("%s: the make install of %s ran in this call already" % (label, folder))
+    if skip:
+        note("%s: make install is not run %s: %s"
+             % (label, "in this call" if role == LAST else "by this verb", skip))
+    tail = (", make install" if make else "") + (", make install not run here" if skip else "")
+    if dry and (steps or make):
+        cmds = ["claude " + " ".join(a) for a in steps] + (["make install"] if make else [])
+        updated.update(a[-1] for a in steps if a[1] == "marketplace")
+        run["made"] = run["made"] or make
+        if make:
+            run["folders"].add(folder)
+        return "would run %s%s" % ("; ".join(cmds), tail if skip else "")
+    if not plug and not make and not skip and parts == ["ok"]:
+        parts = ["ok, not installed for this user"]
+    if steps:
+        n, m, old, wanted = plug
+        for argv in steps:
+            _claude(env, *argv)
+            if argv[1] == "marketplace":
+                updated.add(m)
+        new = dict(ids(env, n)).get("%s@%s" % (n, m))
+        if wanted is not None and new != wanted:
+            note("the installed version is %s, not plugin.json's %s" % (shown(new), shown(wanted)))
+        note("sessions started before this keep %s@%s %s" % (n, m, shown(old)))
+        parts = ["ok %s@%s %s to %s" % (n, m, shown(old), shown(new))]
+    if make:
+        _make_install(top, root, env, label)
+        run["made"] = True
+        run["folders"].add(folder)
+    return "".join(parts) + tail
+
+
+def each(repo, name, s, found, root, env, dry):
+    """A repository of components (R4): one line a component, printed as it ends, then the
+    repository's line, returned; a red step stops the run, and the components after it are
+    named as not run."""
+    run = {"markets": set(), "made": False, "folders": set(), "scan": scan(root),
+           "others": [os.path.realpath(os.path.join(repo, *c[1].split("/")))
+                      for c in found if c[5] != LAST]}
+    red = None
+    for comp in found:
+        who = "%s/%s" % (name, comp[0])
+        if red is not None:
+            print("install %s: not run, %s/%s is red" % (who, name, red[0]), flush=True)
+            continue
+        try:
+            text = one(repo, s, comp, root, env, dry, run)
+        except Exception as err:
+            fail = err if isinstance(err, Red) else Red(1, "%s: %s" % (type(err).__name__, err))
+            if fail.note:
+                note("%s: %s" % (who, fail.note))
+            red = (comp[0], fail.code)
+            text = "red install exit %d" % fail.code
+        print("install %s: %s" % (who, text), flush=True)
+    if red is not None:
+        return "install %s: red install exit %d" % (name, red[1]), red[1]
+    return "install %s: ok, %d components%s" % (name, len(found), ", --dry-run" if dry else ""), 0
+
+
 def turn(arg, root, env, dry=False, would=False):
     """One repo's install: (its line, its code). `would`: the publish line was a dry
     `would push`, read as pushed."""
@@ -332,7 +877,10 @@ def turn(arg, root, env, dry=False, would=False):
         if live:
             note("repeat when it is over: agentik session gate publish %s --install" % repo)
             return "install %s: held install: %s" % (name, live), 1
-        plug = plugin(repo, env)
+        found = components(repo, s)
+        if found is not None:
+            return each(repo, name, s, found, root, env, dry)
+        plug = plugin(_doc(blob(repo, s, ROOT_JSON)), env)
         agreed = bool(plug) and plug[3] is not None and plug[2] == plug[3]
         make = has_install(repo, s)
         steps = []
@@ -344,8 +892,12 @@ def turn(arg, root, env, dry=False, would=False):
         if agreed and not steps:
             return "install %s: ok %s@%s %s, already installed" % (name, plug[0], plug[1],
                                                                     shown(plug[2])), 0
-        if not steps:
+        if not steps and dry:
             return "install %s: ok, nothing to install here" % name, 0
+        if not steps:       # R35: --install with no installable target is no pass
+            raise Red(1, "--install found nothing to install in %s at %s: no plugin with an "
+                         "installed id of the user's scope, no marketplace file and no install "
+                         "rule, so nothing was installed" % (repo, s[:12]))
         if dry:
             return "install %s: would run %s" % (name, "; ".join(steps)), 0
         parts = [""]
