@@ -257,11 +257,16 @@ def test_7_the_report_row_is_warn(machine):  # noqa: F811
     assert len(rows) == 1 and rows[0].ok and rows[0].warn and rows[0].status == "warn"
 
 
-def test_7_a_failed_write_of_the_calls_file_is_a_guard_error_never_a_refusal(gb, monkeypatch):
+def test_7_a_failed_write_of_the_calls_file_is_a_guard_error_and_denies_named(gb, monkeypatch):
+    """The owner's update 19 Q5 (row s2-hook-fail-closed-on-error, review 2's B1) overturns
+    R5's pass on Bash: the one `open` row is kept, and the call is denied, the guard named."""
     def boom(*a, **k):
         raise PermissionError("no")
     monkeypatch.setattr(instructionguard, "_write_record", boom)
-    assert hooks.pre_tool_use(_bash(UNREAD, gb.repo), gb.env) == {}
+    h = hooks.pre_tool_use(_bash(UNREAD, gb.repo), gb.env)["hookSpecificOutput"]
+    assert h["permissionDecision"] == "deny"
+    assert ("the guard instructionguard.check failed (PermissionError) and fails closed"
+            in h["permissionDecisionReason"])
     assert [(r["decision"], r["why"]) for r in _log(gb)] == [("open", "PermissionError")]
 
 
