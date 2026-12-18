@@ -10,3 +10,4 @@ build/
 .readme-*.md
 .new.lock
 .decisions-ask-*
+dist/

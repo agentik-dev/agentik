@@ -12,12 +12,12 @@ export PY
 # as agentik-session has it), held off above load 4 x cores; r6 edge 1: every
 # `claude` start is bounded too, and a machine without claude reads unrun.
 
-.PHONY: check check-unlocked gates test lint doclint hygiene plugin-version-check validate decisions doctor install venv readme
+.PHONY: check check-unlocked gates test acceptance trace lint doclint hygiene plugin-version-check validate decisions doctor install venv readme
 
 check:
 	@$(PY) scripts/bounded --lock .check.lock --wall 1800 --load 4 -- $(MAKE) check-unlocked
 
-check-unlocked: gates test lint doclint hygiene plugin-version-check validate decisions
+check-unlocked: gates test acceptance lint doclint hygiene plugin-version-check validate decisions
 	@if [ ! -f design/readme/source.md ]; then echo "readme: refused, absent design/readme/source.md"; exit 2; \
 	elif shasum -c --status design/readme/rendered.sha256 2>/dev/null; then echo "readme: fresh"; \
 	else echo "readme: stale, run make readme"; exit 2; fi
@@ -74,8 +74,32 @@ test:
 	show; [ -n "$$floor" ] || fcode=2; \
 	[ $$code -eq 0 ] || exit $$code; exit $$fcode
 
+# The feature files under features/, whose tags cite statements of spec/, run by agentik-commons'
+# scripts/gherkin-run under the dev interpreter and again under the floor, as test runs the suite;
+# each run writes its Cucumber JSON report to ACCEPTANCE_REPORT. No harness from the base: the
+# runner and the steps are the working tree's.
+ACCEPTANCE_REPORT = dist/acceptance-cucumber.json
+acceptance:
+	@echo "acceptance: $(PY)"
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(PY) scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features
+	@[ -x "$(FLOOR)" ] || { echo "acceptance: the floor unrun, no $(FLOOR)" >&2; exit 2; }
+	@echo "acceptance: the floor, $(FLOOR)"
+	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=plugin/lib $(FLOOR) scripts/gherkin-run --out $(ACCEPTANCE_REPORT) features
+
+# Not in check: acceptance, then the spec tool's reading of its report, a line a statement. The
+# report is read even after a red run, so a contradicted line shows; trace is red where the runner
+# was, where `agentik spec` is not on PATH, and where a line reads contradicted, since
+# `trace --results` itself exits 0 on one.
+trace:
+	@agentik spec trace --help >/dev/null 2>&1 || { echo "trace: unrun, no agentik spec on PATH" >&2; exit 2; }
+	@$(MAKE) --no-print-directory acceptance; rc=$$?; \
+	out=$$(agentik spec trace --results $(ACCEPTANCE_REPORT)) || rc=1; printf '%s\n' "$$out"; \
+	if printf '%s\n' "$$out" | grep -Eq '^[^ ]+ +contradicted( |$$)'; then \
+	echo "trace: a statement reads contradicted" >&2; [ $$rc -ne 0 ] || rc=1; fi; \
+	exit $$rc
+
 lint:
-	$(PY) -m compileall -q src plugin/lib tests
+	$(PY) -m compileall -q src plugin/lib tests features
 
 doclint:
 	$(PY) scripts/doclint
