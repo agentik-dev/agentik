@@ -1,3 +1,5 @@
+import time
+began = time.monotonic()      # the hook's deadline counts from here, before anything is read
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from agentik_harness import pretool
@@ -8,4 +10,4 @@ def cli():
     return main()
 
 
-pretool.main(cli)
+pretool.main(cli, began)

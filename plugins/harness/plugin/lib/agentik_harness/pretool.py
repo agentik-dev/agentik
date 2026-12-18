@@ -65,11 +65,11 @@ def note_call(payload, env, host):
     })
 
 
-def run(guard, env, host):
+def run(guard, env, host, began=None):
     """The hook's exit: `guard` run in a process of its own, denied half a second inside the
-    host's timeout."""
+    host's timeout, counted from `began`, the runner's first line, or from now."""
     limit = max(drivers.PRE_TOOL_TIMEOUT_SEC - MARGIN, 0.001)
-    end = time.monotonic() + limit
+    end = (time.monotonic() if began is None else began) + limit
 
     def denied(note, why):
         """(stdout, stderr, exit) of the denial in the host's own form."""
@@ -93,9 +93,9 @@ def _named_host(words):
     return named.get("--driver") or named.get("--host") or "auto"
 
 
-def main(cli):
+def main(cli, began=None):
     """The runner's entry: `cli()` is the program, as a process; a PreToolUse hook's is held."""
     if sys.argv[1:2] != ["hook"] or "PreToolUse" not in sys.argv[2:]:
         raise SystemExit(cli())
-    code = run(cli, os.environ, _named_host(sys.argv[2:]))
+    code = run(cli, os.environ, _named_host(sys.argv[2:]), began)
     os._exit(code & 255)  # everything is written: no teardown
