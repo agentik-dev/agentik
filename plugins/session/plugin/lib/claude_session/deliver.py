@@ -778,7 +778,9 @@ def one(repo, s, comp, root, env, dry, run):
     before the first component (R22); `folders`, each folder whose `make install` ran, so two
     plugins of one folder run it once (R25); `others`, the folders of the components but commons,
     whose green `make install` newer than commons' own runs commons too (R23); `held`, whether a
-    component installed anything or was found installed already (R40). `role` is the
+    component installed anything or was found installed already (R40), also where its `make
+    install` is skipped (R43): commons whose own last one is green, and a launcher at
+    plugin.json's version, with no red one after it (R16), under a rule not run here. `role` is the
     folder's name in the table, which says whether it is commons (R27), None for a folder the
     table does not name (R31); `label` is printed."""
     updated = run["markets"]
@@ -799,6 +801,11 @@ def one(repo, s, comp, root, env, dry, run):
     make, skip = text is not None and install_rule(text), None
     if make and unsound(text):
         make, skip = False, unsound(text)
+        wanted, exe = doc.get("version"), launcher_name(repo, s, folder, where)
+        if (not run["held"] and isinstance(wanted, str) and exe is not None
+                and last_red(run["scan"], top) is None
+                and launcher_holds(os.path.join(prefix(env), "bin", exe), wanted, env)):
+            run["held"] = True      # in place, whoever placed it (R43)
     elif make and role == LAST:     # forward-only, no version of its own to compare (R10)
         late = None if run["made"] else newer_green(run["scan"], top, run["others"])
         if late is not None:
@@ -807,6 +814,8 @@ def one(repo, s, comp, root, env, dry, run):
         elif not run["made"] and last_red(run["scan"], top) is None:
             make, skip = False, ("no other component's make install ran in this call or since "
                                  "its own last green one")
+            if os.path.realpath(top) in run["scan"]["green"]:
+                run["held"] = True  # its own last one is green: in place (R43)
     elif make and not steps:        # no plugin step ran: the launcher says whether it is behind
         wanted = doc.get("version")
         exe = launcher_name(repo, s, folder, where)
