@@ -233,17 +233,18 @@ def linked_above(folder, top):
     """The first symbolic link, by `os.lstat`, on the path from below `top` down to `folder`
     itself, or None. `top` is the store's top, which may be reached through a link: its
     place on `folder`'s path is `top` itself where the path holds it, else the shallowest
-    folder of that path that resolves to where `top` resolves, so a link above it is never
-    examined. None where `folder` is
-    not below `top` that way (a folder outside the store keeps the walk's own answer)."""
+    folder of that path that is `top`'s folder by `os.stat` identity (`st_dev`, `st_ino`),
+    so that another spelling of it (a letter case, a firmlink) or a link to it is found and
+    a link above it is never examined. None where `folder` is not below `top` that way (a
+    folder outside the store keeps the walk's own answer)."""
     folder, top = os.path.abspath(folder), os.path.abspath(top)
-    real = os.path.realpath(top)
+    root = _identity(top)
     chain = [folder]
     while os.path.dirname(chain[-1]) != chain[-1]:
         chain.append(os.path.dirname(chain[-1]))
     order = [chain.index(top)] if top in chain else range(len(chain) - 1, -1, -1)
     for index in order:
-        if chain[index] == top or os.path.realpath(chain[index]) == real:
+        if chain[index] == top or (root is not None and _identity(chain[index]) == root):
             for path in reversed(chain[:index]):
                 try:
                     if stat.S_ISLNK(os.lstat(path).st_mode):
@@ -252,6 +253,15 @@ def linked_above(folder, top):
                     return None
             return None
     return None
+
+
+def _identity(path):
+    """(`st_dev`, `st_ino`) of `path` by `os.stat`, or None where it cannot be examined."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
 
 
 def _unlinked_paths(folder, onerror, onlink, top=None):
