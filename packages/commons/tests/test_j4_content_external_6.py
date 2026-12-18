@@ -10,6 +10,8 @@
 - Brief 6, F1: `git add -N` (intent-to-add, status ` A`) of a protected path is named by its
   check and every later one; the excuse is taken only for a ` M` status line.
 - Brief 6, F2: an untracked protected path stays named by every later check.
+- Brief 7, n241: a protected path replaced by a symbolic link (status ` T`, a type change) is
+  refused by its check and every later one; the excuse is never taken for a ` T` line.
 - F3 and F4, settle: a configured hook whose name `-c` cannot carry is refused (`GitError`); the
   `merge-tree` call carries the programs-off pairs.
 
@@ -172,6 +174,27 @@ class TestB6F2AnUntrackedPathStaysNamed(_B6Base):
     def test_an_untracked_protected_file_from_before_the_session_is_named(self):
         _write(os.path.join(self.repo, "design", "new.md"), "draft\n")
         self.assertSequenceNamed(["true", "true"], "design/new.md")
+
+
+class TestB7TypeChangeIsNeverExcused(_B6Base):
+    """Brief 7, n241 (round 6's F1, `p6t.py`): a protected file replaced by a symbolic link gives
+    a ` T` status line. The excuse of an untouched listed path is taken only for a ` M` line, so
+    the check that makes the link is refused and so is the next one. The named path is left out:
+    the check resolves the link and names its target (round 6's O1)."""
+
+    def assertRefusedTwice(self, cmd):
+        res = self.fg(cmd)
+        self.assertEqual(res.returncode, 0, (cmd, res.stderr))
+        self.assertFalse(res.ok, (cmd, res.screen))
+        nxt = self.fg("true")
+        self.assertFalse(nxt.ok, ("next check after", cmd, nxt.screen))
+        self.assertTrue(self.named(nxt), ("next check names nothing", cmd))
+
+    def test_a_plane_2_file_replaced_by_a_link_stays_refused(self):
+        self.assertRefusedTwice("rm design/a.md && ln -s ../content/a.md design/a.md")
+
+    def test_a_plane_1_file_replaced_by_a_link_stays_refused(self):
+        self.assertRefusedTwice("rm CLAUDE.md && ln -s content/a.md CLAUDE.md")
 
 
 class _SettleBase(unittest.TestCase):
