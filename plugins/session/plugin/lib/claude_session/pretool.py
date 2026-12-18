@@ -69,9 +69,11 @@ def left(limit, t0) -> float:
     return max(limit, 0.001)
 
 
-def run(guard, t0, limit, event="PreToolUse") -> int:
-    """The hook's exit: `guard` run in a process of its own, denied at `limit` seconds."""
-    END[:] = [time.monotonic() + left(limit, t0)]
+def run(guard, t0, limit, event="PreToolUse", began=None) -> int:
+    """The hook's exit: `guard` run in a process of its own, denied at `limit` seconds from the
+    shim's start, or with no valid one from `began`, the runner's first line, or from now."""
+    END[:] = [began + limit if began is not None and not measured(t0)
+              else time.monotonic() + left(limit, t0)]
 
     def denied(note, why):
         """(stdout, stderr, exit): the denial as Claude Code reads it on each channel (R9)."""
@@ -96,9 +98,9 @@ def run(guard, t0, limit, event="PreToolUse") -> int:
                          warm if measured(t0) else None)
 
 
-def main(cli) -> None:
+def main(cli, began=None) -> None:
     """The runner's entry: `cli()` is the program, as a process; a PreToolUse hook's is held."""
     if sys.argv[1:2] != ["hook"] or sys.argv[2:] not in [[e] for e in EVENTS]:
         raise SystemExit(cli())
-    code = run(cli, take_t0(os.environ), declared_wall() - MARGIN, sys.argv[2])
+    code = run(cli, take_t0(os.environ), declared_wall() - MARGIN, sys.argv[2], began)
     os._exit(code & 255)        # everything is written: no teardown
