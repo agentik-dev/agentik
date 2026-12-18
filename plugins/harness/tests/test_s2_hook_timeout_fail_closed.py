@@ -23,11 +23,30 @@ from agentik_harness import agy_assets, drivers, hooks
 
 LIB = Path(hooks.__file__).resolve().parents[1]
 LAUNCHER = "/opt/example/bin/agentik-harness"
-CHILD = """import sys, time
+CHILD = """import os, subprocess, sys, time
 from agentik_harness import cli, drivers, hooks
 timeout, slow, sleep = float(sys.argv[1]), sys.argv[2], float(sys.argv[3])
 if timeout:
     drivers.PRE_TOOL_TIMEOUT_SEC = timeout
+def note(*pids):
+    open("pids.new", "w").write(" ".join(map(str, pids)))
+    os.rename("pids.new", "pids")
+def busy(*a, **k):
+    other = subprocess.Popen(["/bin/sleep", "40"], stdin=subprocess.DEVNULL)
+    note(os.getpid(), other.pid)
+    sum(range(10 ** 11))                # one call that no signal handler interrupts
+def said(*a, **k):
+    print("y" * 60000)                  # more than a stream's buffer holds
+    time.sleep(sleep)
+def half(*a, **k):
+    real = os.write
+    def write(fd, data):
+        if len(data) <= 4096:
+            return real(fd, data)
+        real(fd, bytes(data[:4096]))
+        os.kill(os.getpid(), 9)
+    os.write = write
+    return {"late": "z" * 200000}
 def slowly(*a, **k):
     print("partial")
     open("ready", "w").close()
@@ -36,6 +55,12 @@ if slow == "guard":
     hooks._check_command_guards = slowly
 elif slow == "handler":
     hooks.handle_hook_event = lambda *a, **k: slowly() or {"late": True}
+elif slow in ("busy", "said"):
+    hooks._check_command_guards = {"busy": busy, "said": said}[slow]
+elif slow == "half":
+    hooks.handle_hook_event = half
+elif slow == "big":
+    hooks.handle_hook_event = lambda *a, **k: {"late": "z" * 200000}
 raise SystemExit(cli.main(sys.argv[4:]))
 """
 LONG = "12"
@@ -58,17 +83,18 @@ class Deadline(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = os.path.realpath(tmp.name)
 
-    def start(self, argv, timeout=1.5, slow="", sleep=LONG, **extra):
+    def start(self, argv, timeout=1.5, slow="", sleep=LONG, stdout=subprocess.PIPE, **extra):
         env = {"HOME": self.home, "XDG_STATE_HOME": os.path.join(self.home, "state"),
                "PATH": "/usr/bin:/bin", "PYTHONPATH": str(LIB), "PYTHONDONTWRITEBYTECODE": "1"}
         env.update(extra)
         p = subprocess.Popen([sys.executable, "-c", CHILD, str(timeout), slow, sleep] + argv,
                              cwd=self.home, env=env, stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                             stdout=stdout, stderr=subprocess.PIPE, text=True)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         for stream in (p.stdin, p.stdout, p.stderr):
-            self.addCleanup(stream.close)
+            if stream is not None:
+                self.addCleanup(stream.close)
         return p
 
     def call(self, argv, payload, **kw):
@@ -185,6 +211,146 @@ class Deadline(unittest.TestCase):
         self.assertEqual(out.getvalue(), '{"continue": true}\n')
         self.assertIs(signal.getsignal(signal.SIGALRM), before)
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+
+    # ---- R13: the deadline is held by a process that does not run the guard
+
+    def hosted(self, argv, payload, wall):
+        """The plugin's own launcher as the host runs it: killed at `wall`, its exit None then."""
+        env = {"HOME": self.home, "XDG_STATE_HOME": os.path.join(self.home, "state"),
+               "XDG_CACHE_HOME": os.path.join(self.home, "cache"), "PATH": "/usr/bin:/bin"}
+        p = subprocess.Popen([str(LIB.parent / "bin" / "agentik-harness")] + argv, cwd=self.home,
+                             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        try:
+            out, err = p.communicate(json.dumps(payload), timeout=wall)
+            return p.returncode, out, err
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, err = p.communicate()
+            return None, out, err
+
+    def pids(self):
+        f = Path(self.home, "pids")
+        return [int(x) for x in f.read_text().split()] if f.exists() else []
+
+    def left_running(self, within=3.0):
+        """The fixture's processes still there `within` seconds on; each is then ended."""
+        def there(pid):
+            try:
+                os.kill(pid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+        until = time.monotonic() + within
+        while any(map(there, self.pids())) and time.monotonic() < until:
+            time.sleep(0.02)
+        left = [pid for pid in self.pids() if there(pid)]
+        for pid in left:
+            os.kill(pid, signal.SIGKILL)
+        return left
+
+    def held(self, argv, payload, slow, wall):
+        """`call`, with the host's own cut at `wall` seconds."""
+        p = self.start(argv, timeout=1.5, slow=slow)
+        try:
+            out, err = p.communicate(json.dumps(payload), timeout=wall)
+            return p.returncode, out, err
+        except subprocess.TimeoutExpired:
+            self.left_running(0)
+            p.kill()
+            p.communicate()
+            return None, "", ""
+
+    def test_r13_a_configured_pattern_slow_on_a_long_line_never_passes_the_call(self):
+        """Both hosts' command lines, the rendered timeout, a line inside the guard's bound."""
+        word = "cu" + "rl "
+        Path(self.home, ".agentik").mkdir()
+        Path(self.home, ".agentik", "config.yaml").write_text(
+            "command_guards:\n  - deny_pattern: '%s.*made-up'\n    reason: 'no'\n" % word)
+        line = word * (250000 // len(word))
+        agy = agy_call()
+        agy["toolCall"]["args"]["CommandLine"] = line
+        auggie = auggie_call()
+        auggie["tool_input"]["command"] = line
+        code, out, _ = self.hosted(AGY, agy, drivers.PRE_TOOL_TIMEOUT_SEC)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["decision"], "deny")
+        code, out, _ = self.hosted(AUGGIE, auggie, drivers.PRE_TOOL_TIMEOUT_SEC)
+        self.assertEqual(code, 2)
+        self.assertIs(json.loads(out)["continue"], False)
+
+    def test_r13_a_guard_no_signal_interrupts_is_denied_and_leaves_no_process(self):
+        self.agy_denied(self.held(AGY, agy_call(), "busy", 5), "run_command")
+        self.assertEqual((len(self.pids()), self.left_running()), (2, []))
+        self.auggie_denied(self.held(AUGGIE, auggie_call(), "busy", 5), "launch-process")
+        self.assertEqual(self.left_running(), [])
+
+    def test_r13_a_guard_that_dies_half_way_through_its_answer_is_denied(self):
+        for argv, payload, want in ((AGY, agy_call(), 0), (AUGGIE, auggie_call(), 2)):
+            with self.subTest(argv=argv):
+                code, out, err = self.call(argv, payload, slow="half", timeout=30)
+                self.assertEqual((code, len(out.splitlines())), (want, 1), err)
+                doc = json.loads(out)
+                self.assertTrue(doc.get("decision") == "deny" or doc.get("continue") is False)
+                self.assertIn("ended with no whole answer", err)
+
+    def test_r13_term_ends_the_hook_and_the_guard(self):
+        p = self.start(AUGGIE, timeout=60, slow="busy")
+        p.stdin.write(json.dumps(auggie_call()))
+        p.stdin.close()
+        until = time.monotonic() + 30
+        while not self.pids():
+            self.assertTrue(p.poll() is None and time.monotonic() < until)
+            time.sleep(0.01)
+        p.send_signal(signal.SIGTERM)
+        try:
+            self.assertEqual(p.wait(timeout=3), -signal.SIGTERM)
+        finally:
+            left = self.left_running()
+        self.assertEqual(left, [])
+
+    # ---- R14: one answer, one writer
+
+    def test_r14_what_the_guard_had_said_never_goes_with_the_denial(self):
+        self.agy_denied(self.call(AGY, agy_call(), slow="said"), "run_command")
+        self.auggie_denied(self.call(AUGGIE, auggie_call(), slow="said"), "launch-process")
+
+    def test_r14_an_answer_longer_than_a_pipe_holds_is_whole(self):
+        code, out, err = self.call(AGY, agy_call(), slow="big", timeout=30)
+        self.assertEqual((code, json.loads(out), err), (0, {"late": "z" * 200000}, ""))
+
+    def test_r14_a_full_stdout_leaves_the_reason_on_stderr(self):
+        for argv, want in ((AGY_NAMED, 0), (AUGGIE, 2)):
+            with self.subTest(argv=argv):
+                rd, wr = os.pipe()          # never read, and full before the hook starts
+                self.addCleanup(os.close, rd)
+                self.addCleanup(os.close, wr)
+                os.set_blocking(wr, False)
+                try:
+                    while True:
+                        os.write(wr, b"x" * 1024)
+                except BlockingIOError:
+                    pass
+                os.set_blocking(wr, True)
+                p = self.start(argv, stdout=wr)
+                self.assertEqual(p.wait(timeout=20), want)
+                self.assertIn("reached its deadline", p.stderr.read())
+
+    # ---- R15: the length of the line a command guard matches
+
+    def test_r15_a_line_past_the_bound_is_denied_unmatched(self):
+        guards = {"command_guards": [{"deny_pattern": "made-up", "reason": "no"}]}
+
+        def check(line):
+            with unittest.mock.patch.object(hooks, "load_merged_preferences",
+                                            lambda **k: (guards, None)):
+                return hooks._check_command_guards(line, self.home)
+        self.assertIsNone(check("a" * hooks.LINE_MAX))
+        self.assertEqual(check("a" * (hooks.LINE_MAX - 7) + "made-up"), "no")
+        why = check("a" * (hooks.LINE_MAX + 1))
+        self.assertIn("%d characters" % (hooks.LINE_MAX + 1), why)
+        guards["command_guards"] = []
+        self.assertIsNone(check("a" * (hooks.LINE_MAX + 1)))
 
 
 if __name__ == "__main__":
