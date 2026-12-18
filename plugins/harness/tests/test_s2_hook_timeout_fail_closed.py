@@ -310,6 +310,17 @@ class Deadline(unittest.TestCase):
             left = self.left_running()
         self.assertEqual(left, [])
 
+    def test_r13_the_time_the_hook_took_to_start_counts(self):
+        """A runner that began 60 s ago is past its deadline; one that began now is not."""
+        child = ("import sys, time\nfrom agentik_harness import pretool\n"
+                 "pretool.main(lambda: time.sleep(1), time.monotonic() - float(sys.argv.pop(1)))\n")
+        env = {"HOME": self.home, "PATH": "/usr/bin:/bin", "PYTHONPATH": str(LIB)}
+        for ago, want in (("60", 2), ("0", 0)):
+            r = subprocess.run([sys.executable, "-c", child, ago] + AUGGIE, env=env, text=True,
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+            self.assertEqual(r.returncode, want, r.stderr)
+        self.assertIn("began = time.monotonic()", (LIB / "agentik-harness").read_text())
+
     # ---- R14: one answer, one writer
 
     def test_r14_what_the_guard_had_said_never_goes_with_the_denial(self):
