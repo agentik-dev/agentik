@@ -137,7 +137,7 @@ class R2SandboxBlock(Base):
         self.assertEqual(sorted(s), ["permissions", "sandbox"])
         self.assertEqual(sorted(s["sandbox"]),
                          ["allowUnsandboxedCommands", "enabled", "failIfUnavailable", "filesystem"])
-        self.assertEqual(sorted(s["sandbox"]["filesystem"]), ["denyWrite"])
+        self.assertEqual(sorted(s["sandbox"]["filesystem"]), ["denyRead", "denyWrite"])
         self.assertEqual(sorted(s["permissions"]), ["deny"])
 
 
@@ -267,7 +267,10 @@ class R4PermissionsDeny(Base):
         deny = self.compile().settings["permissions"]["deny"]
         self.assertEqual(deny[:len(BASH_DENY)], BASH_DENY)
         self.assertEqual(len(deny), len(set(deny)))
-        self.assertTrue(all(r.startswith("Edit(") for r in deny[len(BASH_DENY):]))
+        rest = deny[len(BASH_DENY):]
+        records = os.path.join(os.path.realpath(self.state), "code-records")
+        self.assertEqual(rest[-2:], ["Read(/%s)" % records, "Read(/%s/**)" % records])
+        self.assertTrue(all(r.startswith("Edit(") for r in rest[:-2]))
 
 
 class R5PushBlock(Base):

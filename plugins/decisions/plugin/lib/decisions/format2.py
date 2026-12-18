@@ -387,6 +387,9 @@ def journal_bounds(path, home, into=None):
     return recover.Bounds(path, places, os.path.join(folder, DRAFTS), files)
 
 
+from . import codes  # noqa: E402  qa4 step 3: `render --repair --code`
+
+
 def _confirm(digest, gated):
     """qa3-decisions-recovery-2 R2: the batch `accept`'s terminal code, asked once before a
     repair changes an edit-gated file."""
@@ -404,7 +407,10 @@ def _repair(args, path, home, out, err):
         raise Refusal("render --repair: --into %s is an edit-gates list, which a repair never "
                       "writes; nothing written" % into)
     journal = recover.path_of(home)
-    named = recover.complete(home, out, journal_bounds(path, home, into), _confirm)
+    code = getattr(args, "code", None)
+    confirm = _confirm if code is None else (
+        lambda digest, _gated: codes.take("render --repair", digest, code)())
+    named = recover.complete(home, out, journal_bounds(path, home, into), confirm)
     strays = recover.sweep(_sweep_folders(path, home, getattr(args, "into", None)),
                            named or (), out)
     removed_log = _repair_log(folder_of(path), journal, out)
@@ -418,6 +424,8 @@ def cmd_render(args, path, out, err):
     writes it. A plain run holds the write lock; `--check` and `--lint` write nothing.
     qa3 R4: `--repair` completes a stopped write, sweeps strays, cleans the log and renders."""
     repair = getattr(args, "repair", False)
+    if getattr(args, "code", None) is not None and not repair:
+        raise Refusal("render: --code takes --repair; nothing written")
     if repair:
         if getattr(args, "scope", None) == "tree":
             raise Refusal("render: --repair takes no --scope tree; nothing written")

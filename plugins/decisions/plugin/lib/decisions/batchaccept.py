@@ -11,13 +11,21 @@ taken, since `_lock` is the records folder's lock (hq 2026-12-15-5).
 R3: without `--preview` the batch is written only on a code typed at the terminal device
 (`TerminalChallenge`): refused at once where an agent's variable is set or an ancestor process
 is an agent, as the session plugin's `gatesconfirm` defines them (its eg5 R1 check 1, copied
-here, since no plugin imports another's module; its checks 2 and 3 are not ported); else a
-code of six characters drawn fresh from `secrets` goes to `/dev/tty` alone, never stdout or
+here, since no plugin imports another's module), and, once the terminal is open, where a live
+agent process is attached to it (check 2, spec 15.11, `decisions.terminal`, qa4 step 1), or
+where it is not shown to be a person's terminal session (check 3, spec 19.1, which replaces 15.12:
+the helper's function, so a terminal multiplexer, `screen` or an editor's terminal panel is
+refused with a line saying to run it in a plain terminal window); else a code of six characters drawn fresh from `secrets` goes to `/dev/tty` alone, never stdout or
 stderr, and one typed line confirms. This guards against drift in a session an agent drives,
 not against a hostile process of the same user. R4: the write path calls one authorizer, once,
 with the digest computed again under every lock; `batch_code`, hq ADR 138's one-time code of a
 question batch, is the second authorizer, and refuses until Step 2's state store holds codes.
-No flag, variable or stdin stands in for either.
+No variable or stdin stands in for either. qa4 step 3 amends R4: `--code CODE` picks
+`batch_code`, spec 15.13's batch code, made by the helper `agentik decisions challenge` and
+checked against its record (`decisions.codes`), the interim form of Step 2's state store; the
+code is checked under every lock, and burned after the first ledger's journal and commit marker
+are fsynced and before its first file is written (spec 15.16, 15.17); a wrong code burns
+nothing.
 """
 
 import argparse
@@ -228,18 +236,19 @@ def cmd_accept_batch(args, out, err):
     out.write("batch: sha256 %s\n" % previewed)
     if args.preview:
         return 0
-    if getattr(args, "_no_input", False):
+    if getattr(args, "_no_input", False) and getattr(args, "code", None) is None:
         # R10: as `reply` and `rows close` refuse, before a code is drawn or a lock taken
         raise Refusal("accept: --no-input is set, so accept cannot ask for the code at the "
                       "terminal; run it again without --no-input; nothing written")
-    asked = authorizer()
+    code = getattr(args, "code", None)
+    asked = authorizer(code) if code is not None else authorizer()
     with contextlib.ExitStack() as stack:
         _lock_all(resolved, err, stack)
         planned = _again(resolved, date, previewed)
-        asked(previewed, err)
+        burn = asked(previewed, err)
         planned = _again(resolved, date, previewed)
         source = "%s, batch sha256 %s" % (asked.source, previewed[:SHOWN])
-        written = _write(planned, source, date, err)
+        written = _write(planned, source, date, err, burn)
     _written(written, out, err)
     return 0
 
@@ -261,7 +270,7 @@ def _again(resolved, date, previewed):
     return planned
 
 
-def _write(planned, source, date, err):
+def _write(planned, source, date, err, burn=None):
     """R5: every ledger's texts made before the first write; then each ledger written as
     `accept` writes one, all its texts or none, and its drafts removed. A failure after a
     first ledger names those written and those not. [(path, batch, staged, warnings)]."""
@@ -275,7 +284,8 @@ def _write(planned, source, date, err):
         drafts = [draft for _number, draft, _text, _parsed in batch.items]
         try:
             commit_texts(texts, journal=recover.path_of(_home(path)), removes=drafts,
-                         on_remove_error=format2._warn_unlink(VERB, err))
+                         on_remove_error=format2._warn_unlink(VERB, err),
+                         on_commit=None if written else burn)
         except (Refusal, OSError) as exc:
             said = str(exc)
             said = said[len(VERB) + 2:] if said.startswith(VERB + ": ") else said
@@ -299,17 +309,28 @@ def _written(written, out, err):
         gate_said(out, VERB, format2.list_gates(path, err, VERB, preferences=True))
 
 
-def authorizer():
-    """R4: the authorizer the CLI's write path calls; the terminal's, and no flag picks
-    another."""
-    return TerminalChallenge()
+def authorizer(code=None):
+    """R4: the authorizer the CLI's write path calls; the terminal's, or, where `--code` is
+    given (qa4 step 3), `batch_code` bound to that code."""
+    if code is None:
+        return TerminalChallenge()
+
+    def given(digest_, err):
+        return batch_code(digest_, err, code)
+    given.source = batch_code.source
+    return given
 
 
-def batch_code(digest_, err):
-    """R4: hq ADR 138's one-time code of a question batch; refused until Step 2's state
-    store keeps the codes an interactive session issues."""
-    raise Refusal("accept: a batch code is checked against Step 2's state store, which is not "
-                  "built yet; confirm at the terminal; nothing written")
+def batch_code(digest_, err, code=None):
+    """R4, qa4 step 3: spec 15.13's batch code, checked against the helper's record, the
+    interim form of Step 2's state store (`codes.take`); the record's `Burn`, which the
+    write calls after the commit marker. Refused where no code is given."""
+    if code is None:
+        raise Refusal("accept: a batch code is checked against the interim record of Step 2's "
+                      "state store, and none was given; run `agentik decisions challenge` "
+                      "at a terminal of your own; nothing written")
+    from . import codes
+    return codes.take("accept", digest_, code)
 
 
 batch_code.source = "a question batch's one-time code"
@@ -337,6 +358,14 @@ def challenge(verb, rule, prompt, tail="nothing written"):
                       "terminal of your own; %s" % (rule, why, tail))
     try:
         term = HOST["tty"]()
+    except NotSession as exc:
+        raise Refusal("%s, and eg5 check 3 refuses this terminal (%s): a terminal multiplexer "
+                      "(tmux), screen or an editor's terminal panel is no terminal session of a "
+                      "person's own (spec 19.1): run the line in a plain terminal window; %s"
+                      % (rule, exc, tail))
+    except Attached as exc:
+        raise Refusal("%s, and this terminal is not one of your own (%s): run the line in a "
+                      "terminal of your own; %s" % (rule, exc, tail))
     except OSError as exc:
         raise Refusal("%s, and there is no terminal to ask at (/dev/tty: %s): run the line "
                       "in a terminal of your own; %s" % (rule, exc.strerror or exc, tail))
@@ -361,7 +390,9 @@ GATED_SHOWN = 10                            # qa3-decisions-recovery-2 R2: files
 def repair_challenge(digest_, gated):
     """qa3-decisions-recovery-2 R2: `render --repair`'s one question at the terminal before
     it changes the edit-gated files `gated` (their names as shown), for the journal whose
-    sha256 is `digest_`. No flag, variable or stdin stands in for it."""
+    sha256 is `digest_`. No variable or stdin stands in for it; qa4 step 3 amends R2:
+    `render --repair --code CODE` stands in for it with the helper's code (`codes.take`),
+    checked under the records lock and burned before the first replacement."""
     named = ", ".join(gated[:GATED_SHOWN])
     if len(gated) > GATED_SHOWN:
         named += " and %d more" % (len(gated) - GATED_SHOWN)
@@ -448,9 +479,36 @@ def ancestor_names():
     return names or None
 
 
+class Attached(Exception):
+    """eg5 R1 check 2 (spec 15.11): the terminal is refused before any code is made."""
+
+
+class NotSession(Attached):
+    """eg5 R1 check 3 (spec 19.1): the terminal is not shown to be a person's terminal
+    session, so it is refused before any code is made."""
+
+
 def open_tty():
-    """The controlling terminal, read and written unbuffered; OSError where there is none."""
-    return open("/dev/tty", "r+b", buffering=0)
+    """The controlling terminal, read and written unbuffered; OSError where there is none.
+    qa4 step 1: eg5 R1 check 2 (spec 15.11) judges it before it is returned, and `Attached`
+    is raised, the terminal closed, where an agent may be attached to it. Then check 3 (spec
+    19.1, the helper's `terminal.session_refusal`), and `NotSession` is raised, the terminal
+    closed, where it is not shown to be a person's terminal session."""
+    from . import terminal
+    term = open("/dev/tty", "r+b", buffering=0)
+    try:
+        why = terminal.attached(term)
+        third = None if why is not None else terminal.session_refusal(term)
+    except BaseException:
+        term.close()
+        raise
+    if why is not None:
+        term.close()
+        raise Attached(why)
+    if third is not None:
+        term.close()
+        raise NotSession(third)
+    return term
 
 
 def agent_variable(env):
