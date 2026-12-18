@@ -143,6 +143,10 @@ tests/test_settle.py: sibling,email
 # made-up authors at the reserved .invalid domain, which the email group reads
 tests/test_ancestry.py: sibling,email
 
+# row s2-live-wiring-bash-hook R3: the bash agreement test commits in a scratch repository as a
+# made-up author at the reserved .invalid domain, which the email group reads
+tests/test_s2_sweep_pipes.py: email
+
 # row s2-cli-work-repo-search (I1): Draft 155 checks DECISIONS.md/decisions/ presence and R2
 # preserves backlog-schema parity (agentik.decisions.backlog/1), which the sibling group reads
 lib/agentik_core/repo_cli.py: sibling
