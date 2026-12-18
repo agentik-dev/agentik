@@ -1,6 +1,6 @@
 {
   "name": "spec",
-  "version": "0.18.9",
+  "version": "0.18.13",
   "description": "Checks the form of a product requirements file (requirements/1), with a lint that also runs as one file copied into the product's repository.",
   "author": {"name": "Kevin Tegtmeier"},
   "homepage": "https://github.com/agentik-dev/agentik-spec",

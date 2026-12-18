@@ -6,7 +6,10 @@ it. The front matter of `SPEC.md` may rename each tag and name the folders read.
 each test's tags with `gherkin.read_folder` and the log with `speclog.fold`, prints, and
 stores nothing: it writes no file and starts no process. With
 `--results` it reads each test's result from Cucumber JSON reports with
-`cucumber.read`, and a statement in force reads `proven` or `contradicted`.
+`cucumber.read`, and a statement in force reads `proven` or `contradicted`. Each entry below a
+folder read is examined by `os.lstat`: a symbolic link (a folder, or a `.feature` entry) is
+refused by name and never followed, and folders that exist and hold no scenario fail; either
+exits 1, in the view and in `--lint`.
 
     cmd_trace(args, path, out, err) -> exit code
 """
@@ -35,6 +38,8 @@ MILESTONE = re.compile(r"(?:0|[1-9][0-9]{0,8})\Z")
 DIGITS = re.compile(r"[0-9]+\Z")
 # How a removal reads in its line.
 REMOVED = {"replaces": "replaced", "retires": "retired"}
+# The sentence of a symbolic link below a folder read: refused by name, never followed.
+LINKED = "The path is a symbolic link; trace refuses a link and does not follow it."
 
 
 class Settings(NamedTuple):
@@ -199,18 +204,21 @@ def link(test, names, state, numbers):
                 tuple(unknown))
 
 
-def read_tests(folders, cwd=None):
+def read_tests(folders, cwd=None, onlink=None, top=None):
     """([gherkin.Test], [problem line]) of `folders`, each a (path, named) pair: a default
     folder that does not exist gives nothing, and a named one a Refusal naming the key, its
-    folder shown from `cwd` (the working folder where None)."""
+    folder shown from `cwd` (the working folder where None). `onlink` and `top` are passed
+    to `gherkin.read_folder`, so with both a folder that is a link, a dangling one too, or
+    lies through one below `top` is passed to `onlink`."""
     found, problems = [], []
     for folder, given in folders:
-        if not os.path.isdir(folder):
+        if not os.path.isdir(folder) and not (onlink is not None and top is not None
+                                              and os.path.islink(folder)):
             if given:
                 raise Refusal("trace: the key features names %s, which is not a folder"
                               % display(folder, cwd))
             continue
-        tests, faults = gherkin.read_folder(folder)
+        tests, faults = gherkin.read_folder(folder, onlink, top)
         found += tests
         problems += faults
     return found, problems
@@ -397,6 +405,15 @@ def lint(problems, links, names, state, base, out, err):
     return 1 if lines else 0
 
 
+def no_scenario(read, tests, base, err):
+    """Whether folders were `read` and gave no test; if so one line saying so on `err`."""
+    if not read or tests:
+        return False
+    err.write("trace: no scenario was read under %s; a trace that reads none fails\n"
+              % ", ".join(display(folder, base) for folder in read))
+    return True
+
+
 def fold(path):
     """The fold of the store's `spec/` beside `SPEC.md` at `path`, or a Refusal naming the
     file it cannot read."""
@@ -442,13 +459,28 @@ def cmd_trace(args, path, out, err):
     found = settings(read_text(path), base)
     state = fold(path)
     numbers = accepted(state)
+    refused = []
+
+    def refuse(path):
+        refused.append("%s:1: %s" % (path, LINKED))
+
     if target:
-        tests, problems = gherkin.read_folder(os.path.abspath(target))
+        folder = os.path.abspath(target)
+        tests, problems = gherkin.read_folder(folder, refuse, base)
+        read = [folder] if os.path.isdir(folder) else []
     else:
-        tests, problems = read_tests(found.folders)
+        tests, problems = read_tests(found.folders, onlink=refuse, top=base)
+        read = [folder for folder, _ in found.folders if os.path.isdir(folder)]
+    problems = refused + problems
     links = [link(test, found.tags, state, numbers) for test in tests]
     if target is not None:
-        return lint(problems, links, found.tags, state, base, out, err)
+        code = lint(problems, links, found.tags, state, base, out, err)
+        return 1 if no_scenario(read, tests, base, err) else code
+    if refused or (read and not tests):
+        for problem in problems:
+            err.write(relative(problem, base) + "\n")
+        no_scenario(read, tests, base, err)
+        return 1
     states, notes = outcomes_of(found, tests, results)
     for problem in problems:
         err.write(relative(problem, base) + "\n")
