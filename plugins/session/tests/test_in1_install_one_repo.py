@@ -809,3 +809,121 @@ def test_in1_36_the_real_layout_with_no_pin_installs_relay_first(b):
         "install crate/relay", "install crate/session", "install crate/runner",
         "install crate/spec", "install crate/harness", "install crate/commons",
         "install crate"], (out, err)
+
+
+# R39: a pin is read in every form the suite writes; any other entry, and a pin to itself, is
+# named in a note, never dropped in silence.
+
+def _order(b, out):
+    return [x.split(":")[0].rpartition("/")[2] for x in tail(b, out)[:-1]]
+
+
+def test_in1_39_a_pin_written_as_an_object_of_a_list_orders(b):
+    suite(b, [(n, "1.0.1", True, True) for n in ("alpha", "session", "core")],
+          pins={"session": [{"name": "core", "version": "^1.0", "marketplace": "acme"}]})
+    ids(b)
+    rc, out, err = b.publish(str(b.c.repo), "--install")
+    assert (rc, _order(b, out)) == (0, ["core", "session", "alpha"]), (out, err)
+    assert made(b) == ["core", "session", "alpha"]
+    assert " pins " not in err, err
+
+
+def test_in1_39_a_pin_cycle_in_the_object_form_is_red_and_installs_nothing(b):
+    suite(b, [(n, "1.0.1", True, True) for n in ("alpha", "session", "beta")],
+          pins={"alpha": [{"name": "beta", "version": "^1.0"}],
+                "beta": [{"name": "alpha", "version": "^1.0"}]})
+    ids(b, alpha="1.0.0", session="1.0.0", beta="1.0.0")
+    rc, out, err = b.publish(str(b.c.repo), "--install")
+    assert (rc, tail(b, out)) == (1, ["install crate: red install exit 1"]), err
+    assert "pin cycle, alpha pins beta pins alpha" in err, err
+    assert b.ran() == [] and made(b) == [] and jobs(b) == []
+
+
+@pytest.mark.parametrize("deps,named", [
+    ("core", ["'core'"]),
+    (7, ["7"]),
+    ([7, {"version": "^1.0"}, ["core"], {"name": 3}],
+     ["7", "{'version': '^1.0'}", "['core']", "{'name': 3}"]),
+    (["core@acme"], ["'core@acme'"]),
+    ([{"name": "core\ninstall crate: ok"}], ["'core\\ninstall crate: ok'"])])
+def test_in1_39_an_entry_that_is_no_pin_is_named_in_a_note(b, deps, named):
+    """A bare string, a number, an entry of no known form or a name of no component here: each
+    is named on one line of stderr, orders nothing, and the rest installs."""
+    suite(b, [(n, "1.0.1", True, True) for n in ("alpha", "session", "core")],
+          pins={"session": deps})
+    ids(b)
+    rc, out, err = b.publish(str(b.c.repo), "--install", "--dry-run")
+    assert (rc, _order(b, out)) == (0, ["session", "alpha", "core"]), (out, err)
+    notes = [x for x in err.splitlines() if x.startswith("install-step: session pins ")]
+    assert len(notes) == len(named), err
+    for want, note in zip(named, notes):
+        assert note.startswith("install-step: session pins %s, " % want), err
+
+
+def test_in1_39_a_pin_to_itself_is_named_in_a_note(b):
+    suite(b, [(n, "1.0.1", True, True) for n in ("alpha", "session")],
+          pins={"alpha": {"alpha": "1.0.1"}})
+    ids(b)
+    rc, out, err = b.publish(str(b.c.repo), "--install", "--dry-run")
+    assert (rc, _order(b, out)) == (0, ["session", "alpha"]), (out, err)
+    assert "install-step: alpha pins itself" in err, err
+
+
+# R40: R35's red holds for a repository of components: no component installed anything and none
+# was found installed already.
+
+@pytest.mark.parametrize("why", ["no id", "another marketplace", "project scope", "unsound rule",
+                                 "nothing to compare"])
+def test_in1_40_no_component_installed_is_red(b, why):
+    rule = why == "nothing to compare"
+    suite(b, [(n, "1.0.1", rule, False) for n in ("alpha", "beta")],
+          extra={"plugins/%s/Makefile" % n: CHECK + UNSOUND["uv"].format(name=n)
+                 for n in ("alpha", "beta")} if why == "unsound rule" else None)
+    scope, at = "project" if why == "project scope" else "user", "acme"
+    if why == "another marketplace":
+        at = "other"
+    b.installed({"%s@%s" % (n, at): [{"scope": scope, "version": "1.0.0", "installPath": "/x/" + n}]
+                 for n in ("alpha", "beta")} if why in ("another marketplace", "project scope")
+                else {})
+    said = ("ok, make install not run here" if why in ("unsound rule", "nothing to compare")
+            else "ok, not installed for this user")
+    lines = ["install crate/alpha: " + said, "install crate/beta: " + said]
+    rc, out, err = b.publish(str(b.c.repo), "--install", "--dry-run")
+    assert (rc, tail(b, out)) == (0, lines + ["install crate: ok, 2 components, --dry-run"]), err
+    rc, out, err = b.publish(str(b.c.repo), "--install")
+    assert (rc, tail(b, out)) == (1, lines + ["install crate: red install exit 1"]), err
+    assert "--install installed no component of" in err, err
+    assert b.ran() == [] and made(b) == [] and jobs(b) == []
+
+
+@pytest.mark.parametrize("by", ["plugin", "launcher"])
+def test_in1_40_every_component_already_at_its_version_is_ok(b, by):
+    suite(b, [(n, "1.0.1", by == "launcher", by == "launcher") for n in ("alpha", "beta")])
+    ids(b, **({"alpha": "1.0.1", "beta": "1.0.1"} if by == "plugin" else {}))
+    if by == "launcher":
+        launcher(b, "alpha", "1.0.1")
+        launcher(b, "beta", "1.0.1")
+    rc, out, err = b.publish(str(b.c.repo), "--install")
+    assert rc == 0 and tail(b, out)[-1] == "install crate: ok, 2 components", (out, err)
+    assert all(x.endswith(" 1.0.1, already installed") for x in tail(b, out)[:-1]), out
+    assert b.ran() == [] and made(b) == [] and jobs(b) == []
+
+
+# R41: R10 holds over R35 for commons: last whatever pins it, in the call that installs.
+
+@pytest.mark.parametrize("back", [False, True])
+def test_in1_41_commons_stays_last_whatever_pins_it(b, back):
+    """`back`: commons pins relay too, which its last place already holds, so it is no cycle."""
+    pins = {"relay": {"commons": "1.0.1"}}
+    if back:
+        pins["commons"] = {"relay": "1.0.1"}
+    suite(b, [("commons", "1.0.1" if back else None, True, False), ("relay", "1.0.1", True, True),
+              ("alpha", "1.0.1", True, True)], pins=pins)
+    ids(b)
+    rc, out, err = b.publish(str(b.c.repo), "--install")
+    assert (rc, tail(b, out)) == (0, ["install crate/relay: ok, make install",
+                                      "install crate/alpha: ok, make install",
+                                      "install crate/commons: ok, make install",
+                                      "install crate: ok, 3 components"]), err
+    assert made(b) == ["relay", "alpha", "commons"]
+    assert "install-step: relay pins commons, whose make install runs last" in err, err
