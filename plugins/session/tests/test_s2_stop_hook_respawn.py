@@ -1,5 +1,6 @@
 """Row s2-stop-hook-names-respawn: past the checkpoint line the Stop hook names the respawn
-line, with a guard against an owner-question deadlock (rulings R1 to R5, R7, R8).
+line, with a guard against an owner-question deadlock (rulings R1 to R5, R7, R8; review 1's
+fix round R9 to R11).
 
 R7: the row's `checkpoint_at` is the profile's `burst.line` (0.5 here); its `handover_at` is the
 profile's `checkpoint_at` (0.8 here). The state is a session folder in the test's own temp
@@ -8,12 +9,13 @@ environment. No test starts a `claude`, a `make` or a launcher."""
 import io
 import json
 import os
+import time
 from contextlib import redirect_stderr, redirect_stdout
 
 import pytest
 
-from claude_session import cli, config, hooks, resolver, sessionconfig
-from test_bs4a_burst_line import LAUNCH, fixed_now  # noqa: F401
+from claude_session import admission, cli, config, hooks, resolver, room, sessionconfig
+from test_bs4a_burst_line import LAUNCH, NOW, M, _iso, fixed_now  # noqa: F401
 
 SID = "s2srh-session-0001"
 CHAIN = "s2srh-chain"
@@ -149,15 +151,6 @@ def test_r2_three_stops_the_third_passes_with_the_warning(home, chained):
     assert _blocks(_stop(cwd), charter)                 # the pass reset the count
 
 
-def test_r2_a_checkpoint_resets_the_count(home, chained):
-    cwd, charter = home
-    _at(ABOVE)
-    assert _blocks(_stop(cwd), charter)
-    assert _blocks(_stop(cwd), charter)
-    assert _checkpoint()[0] == 0
-    assert _blocks(_stop(cwd), charter)
-
-
 def test_r2_the_warning_is_printed_by_dispatch(home, chained, monkeypatch, capsys):
     cwd, charter = home
     _at(ABOVE)
@@ -211,3 +204,119 @@ def test_r5_below_the_line_checkpoint_and_cadence_unchanged(home):
         "hookSpecificOutput"]["additionalContext"]
     assert "then run `agentik-session checkpoint`, so this session can be handed off" in ctx
     assert "--respawn" not in ctx, ctx
+
+
+# ---- R9 (review 1 F1): only a Stop that passes resets the count ------------------------------
+
+@pytest.mark.parametrize("flags", [(), ("--waiting-owner",)])
+def test_r9_checkpoints_between_stops_never_give_three_blocks_in_a_row(home, chained, flags):
+    """F1's reproduction: at or above the handover line, six Stops each answered by a plain
+    checkpoint or a `--waiting-owner` one (ignored there); the third of each run passes."""
+    cwd, _ = home
+    _at(ABOVE)
+    got = []
+    for _ in range(6):
+        got.append(_stop(cwd).get("decision"))
+        assert _checkpoint(*flags)[0] == 0
+    assert got == ["block", "block", None] * 2, got
+
+
+def test_r9_between_the_lines_the_marked_pass_resets_the_count(home, chained):
+    cwd, charter = home
+    _at(BETWEEN)
+    assert _blocks(_stop(cwd), charter)
+    assert _checkpoint("--waiting-owner")[0] == 0
+    assert sessionconfig.load_overlay(SID).get(hooks.STOP_BLOCKS) == 1   # the mark keeps it
+    assert _stop(cwd) == {}                                              # the mark's pass ...
+    assert _blocks(_stop(cwd), charter)                                  # ... reset it
+    assert _blocks(_stop(cwd), charter)
+
+
+def test_r9_the_respawn_mark_resets_the_count(home, chained):
+    cwd, charter = home
+    _at(ABOVE)
+    assert _blocks(_stop(cwd), charter)
+    assert _blocks(_stop(cwd), charter)
+    (_sdir() / hooks.MARKER).write_text("{}")
+    assert _stop(cwd) == {}
+    (_sdir() / hooks.MARKER).unlink()
+    assert _blocks(_stop(cwd), charter)
+    assert _blocks(_stop(cwd), charter)
+
+
+# ---- R10 (review 1 notes 1, 4, 8) ------------------------------------------------------------
+
+def test_r10_a_helper_out_passes(home, chained):
+    """Note 1: kills mutant m1 (`room.burst_out(...) != []` dropped from the Stop's guard)."""
+    cwd, _ = home
+    _at(ABOVE)
+    d = admission.directory(os.environ)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / admission.LEDGER).write_text(json.dumps(
+        {"ts": _iso(NOW - 5 * M), "session": SID, "kind": "spawn",
+         "subagentType": "relay:builder", "model": "opus", "parentModel": "claude-opus-5-5",
+         "description": "build 1 of row-a", "tool_use_id": "toolu_agent-a",
+         "agentId": "agent-a"}) + "\n")
+    assert room.burst_out(SID, os.environ) == ["build 1 of row-a"]
+    assert _stop(cwd) == {}
+
+
+def _wake(cwd, delay):
+    hooks.post_tool_use({"session_id": SID, "hook_event_name": "PostToolUse",
+                         "tool_name": "ScheduleWakeup", "tool_use_id": "toolu_wake1",
+                         "tool_input": {"delaySeconds": delay, "prompt": "go on",
+                                        "reason": "a job runs"},
+                         "tool_response": {}, "cwd": str(cwd)})
+
+
+def test_r10_a_scheduled_wake_pending_passes_until_its_time(home, chained):
+    """Note 4: a ScheduleWakeup seen by post_tool_use is a wait until its time."""
+    cwd, charter = home
+    _at(ABOVE)
+    _wake(cwd, 600)
+    assert _stop(cwd) == {}
+    assert _stop(cwd) == {}
+    rec = _sdir() / hooks.WAKE
+    rec.write_text(json.dumps({"until": time.time() - 1}))
+    assert _blocks(_stop(cwd), charter)
+
+
+@pytest.mark.parametrize("how", ["false", "raises"])
+def test_r10_an_unsaveable_count_passes_with_the_warning(home, chained, monkeypatch, how):
+    """Note 8: `save_overlay` returning False or raising: each Stop passes with the warning."""
+    cwd, charter = home
+    _at(ABOVE)
+
+    def save(patch, sid=None):
+        if how == "raises":
+            raise OSError("no room")
+        return False
+    monkeypatch.setattr(sessionconfig, "save_overlay", save)
+    for _ in range(3):
+        out = _stop(cwd)
+        assert out.get("decision") is None, out
+        assert _line(charter) in (out.get("systemMessage") or ""), out
+
+
+# ---- R11 (review 1 notes 6, 7): below the line nothing moves ---------------------------------
+
+def test_r11_an_infinite_pct_context_reads_past_the_line_as_at_main():
+    m = {"pct_context": float("inf"), "pct_turns": 4.0, "checkpoint_at": 0.8}
+    assert hooks._past_checkpoint(m) is True
+    assert hooks._past_checkpoint({**m, "pct_context": float("nan")}) is False
+
+
+def test_r11_below_the_line_no_overlay_write_and_no_new_keys(home, chained, monkeypatch):
+    cwd, _ = home
+    _at(BELOW_LINE)
+    assert _checkpoint()[0] == 0
+    keys = set(sessionconfig.load_overlay(SID))
+    assert not keys & {hooks.STOP_BLOCKS, hooks.WAITING_OWNER}, keys
+    assert _checkpoint("--waiting-owner")[0] == 0
+    before = sessionconfig.load_overlay(SID)
+    writes = []
+    real = sessionconfig.save_overlay
+    monkeypatch.setattr(sessionconfig, "save_overlay",
+                        lambda patch, sid=None: writes.append(patch) or real(patch, sid))
+    assert _stop(cwd) == {}
+    assert writes == [] and sessionconfig.load_overlay(SID) == before, writes
