@@ -13,6 +13,10 @@ Auggie (`--host auggie`, `settings.json` hook contract):
   appending `hookSpecificOutput.additionalContext` only at `CHECKPOINT` or `RESPAWN`.
 - `PreToolUse` blocks edit-gated paths (`DECISIONS.md`, `CLAUDE.md`, `AGENTS.md`) and
   configured `command_guards`.
+
+On both hosts a `PreToolUse` hook that reaches its own deadline, half a second inside the timeout
+the host was given, denies the call in the host's form and says the reason on `stderr` too. Auggie's
+then exits 2. Antigravity's exits 0, since a non-zero hook exit fails open there.
 """
 
 import json
@@ -20,6 +24,7 @@ import math
 import os
 import re
 import shlex
+import signal
 import sys
 import time
 
@@ -1253,6 +1258,19 @@ def _handle_stop(payload, env=None):
     return {"decision": "continue", "reason": reason}
 
 
+def _auggie_deny(why):
+    """Auggie's denial of a `PreToolUse` call, `why` its reason."""
+    return {
+        "continue": False,
+        "stopReason": why,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": why,
+        },
+    }
+
+
 def handle_auggie_hook_event(event, payload, env=None):
     """Handle Auggie (`settings.json`) lifecycle events and emit the single-line status bar."""
     env = os.environ if env is None else env
@@ -1282,30 +1300,14 @@ def handle_auggie_hook_event(event, payload, env=None):
                         "and regenerate via `agentik harness render` rather than editing directly."
                         % (os.path.basename(str(target)), gfile)
                     )
-                    return {
-                        "continue": False,
-                        "stopReason": why,
-                        "hookSpecificOutput": {
-                            "hookEventName": "PreToolUse",
-                            "permissionDecision": "deny",
-                            "permissionDecisionReason": why,
-                        },
-                    }
+                    return _auggie_deny(why)
         if tname in ("bash", "launch-process", "run_command", "shell"):
             cmd_line = str(
                 tinput.get("command") or tinput.get("CommandLine") or ""
             )
             why = _check_command_guards(cmd_line, cwd, env=env)
             if why:
-                return {
-                    "continue": False,
-                    "stopReason": why,
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": why,
-                    },
-                }
+                return _auggie_deny(why)
         return {"continue": True}
 
     if event in ("SessionStart", "UserPromptSubmit", "PreInvocation", "Stop"):
@@ -1358,21 +1360,25 @@ def handle_auggie_hook_event(event, payload, env=None):
     return {"continue": True}
 
 
+def _resolve_host(event, payload, env, host):
+    """`host`, or for `auto` the one the payload's fields or the driver contract name, else agy."""
+    if host != "auto":
+        return host
+    if event == "UserPromptSubmit" or (
+        isinstance(payload, dict)
+        and ("tool_input" in payload or "hook_event_name" in payload)
+        and "conversationId" not in payload
+    ):
+        return "auggie"
+    try:
+        inferred = drivers.read_contract(env).driver
+    except drivers.ContractError:
+        inferred = None
+    return inferred if inferred in ("agy", "auggie") else "agy"
+
+
 def handle_hook_event(event, payload, env=None, host="auto", driver=None):
-    resolved = driver if driver is not None else host
-    if resolved == "auto":
-        if event == "UserPromptSubmit" or (
-            isinstance(payload, dict)
-            and ("tool_input" in payload or "hook_event_name" in payload)
-            and "conversationId" not in payload
-        ):
-            resolved = "auggie"
-        else:
-            try:
-                inferred = drivers.read_contract(env).driver
-            except drivers.ContractError:
-                inferred = None
-            resolved = inferred if inferred in ("agy", "auggie") else "agy"
+    resolved = _resolve_host(event, payload, env, driver if driver is not None else host)
 
     if resolved == "auggie":
         return handle_auggie_hook_event(event, payload, env=env)
@@ -1391,10 +1397,80 @@ def handle_hook_event(event, payload, env=None, host="auto", driver=None):
     return {}
 
 
+HOOK_MARGIN_SEC = 0.5  # a PreToolUse hook's own deadline is this far inside its timeout
+DENY_GRACE_SEC = 0.25  # what a denial may take to write before the hook leaves without it
+_TOOL_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
+
+
+def _deadline_denial(payload, env, host, limit):
+    """(stdout, stderr, exit) of the denial at the deadline of `limit` seconds, in the host's own
+    form. `payload` is what was read by then, {} for none."""
+    tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    name = payload.get("tool_name") or tool.get("name")
+    name = _TOOL_RE.sub("", name)[:64] if isinstance(name, str) else ""
+    why = (
+        "agentik-harness: %s denied: the PreToolUse hook reached its deadline (%g s, the host's "
+        "timeout less %g s) before its guards finished, and fails closed. Retry once; if it "
+        "repeats, report this line." % (name or "unknown tool", limit, HOOK_MARGIN_SEC)
+    )
+    if _resolve_host("PreToolUse", payload, env, host) == "auggie":
+        return json.dumps(_auggie_deny(why)), why, 2
+    # agy reads the JSON only on exit 0: "non-zero hook exits fail open in Antigravity" (README)
+    return json.dumps({"decision": "deny", "reason": why}), why, 0
+
+
+def _arm_deadline(env, host, seen):
+    """Row s2-hook-timeout-fail-closed R3: deny the PreToolUse call half a second inside the
+    host's timeout, counted from here; `seen` holds the payload once read. The call that disarms
+    it. The denial goes by the descriptors and the hook leaves by `os._exit`, so nothing buffered
+    is printed; a channel that is gone or blocks keeps no hook past DENY_GRACE_SEC."""
+    limit = max(drivers.PRE_TOOL_TIMEOUT_SEC - HOOK_MARGIN_SEC, 0.001)
+
+    def fire(_signum, _frame):
+        code = 2
+        try:
+            said, why, code = _deadline_denial(seen.get("payload") or {}, env, host, limit)
+            signal.signal(signal.SIGALRM, lambda _s, _f: os._exit(code))
+            signal.setitimer(signal.ITIMER_REAL, DENY_GRACE_SEC)
+            for fd, text in ((1, said), (2, why)):
+                data = (text + "\n").encode("utf-8")
+                try:
+                    while data:
+                        data = data[os.write(fd, data):]
+                except OSError:
+                    pass
+        finally:
+            os._exit(code)
+
+    try:
+        old = signal.signal(signal.SIGALRM, fire)
+    except ValueError:  # not the main thread: no hook process, so no host waits on it
+        return lambda: None
+    signal.setitimer(signal.ITIMER_REAL, limit)
+
+    def disarm():
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+    return disarm
+
+
 def cmd_hook(args, out, err):
     _ = err
     env = getattr(args, "_env", None)
     host = getattr(args, "driver", None) or getattr(args, "host", "auto") or "auto"
+    if args.event != "PreToolUse":
+        return _run_hook(args.event, env, host, {}, out)
+    seen = {}
+    disarm = _arm_deadline(env, host, seen)
+    try:
+        return _run_hook(args.event, env, host, seen, out)
+    finally:
+        disarm()
+
+
+def _run_hook(event, env, host, seen, out):
+    """Read the payload, kept in `seen` for a denial at the deadline, and answer it."""
     raw = sys.stdin.read()
     try:
         payload = json.loads(raw) if raw.strip() else {}
@@ -1403,6 +1479,7 @@ def cmd_hook(args, out, err):
         payload = {}
     if not isinstance(payload, dict):
         payload = {}
-    resp = handle_hook_event(args.event, payload, env=env, host=host)
+    seen["payload"] = payload
+    resp = handle_hook_event(event, payload, env=env, host=host)
     out.write(json.dumps(resp) + "\n")
     return 0

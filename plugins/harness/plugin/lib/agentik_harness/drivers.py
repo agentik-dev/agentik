@@ -266,12 +266,18 @@ def _without_owned(groups):
     return kept
 
 
+# Row s2-hook-timeout-fail-closed R3: the PreToolUse hook's timeout in seconds, the one figure:
+# rendered for agy (`agy_assets`, in seconds) and for Auggie (below, in milliseconds), and read by
+# `hooks.cmd_hook`, whose own deadline is half a second inside it.
+PRE_TOOL_TIMEOUT_SEC = 8
+
+
 def _harness_group(launcher, event):
     hooks = [
         {
             "type": "command",
             "command": "%s hook --host auggie %s" % (launcher, event),
-            "timeout": 8000,
+            "timeout": PRE_TOOL_TIMEOUT_SEC * 1000 if event == "PreToolUse" else 8000,
         }
     ]
     if event == "PreToolUse":
