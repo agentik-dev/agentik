@@ -367,8 +367,9 @@ def test_in1_15_an_id_of_another_marketplace_is_never_updated(b, own):
     b.installed(got)
     rc, out, err = b.publish(str(b.c.repo), "--install")
     want = "ok murmur@acme 1.0.0 to 1.0.1" if own else "ok, not installed for this user"
-    assert (rc, tail(b, out)) == (0, ["install crate/murmur: " + want,
-                                      "install crate: ok, 1 components"]), err
+    assert (rc, tail(b, out)) == (0 if own else 1, [      # nothing installed is red (R40)
+        "install crate/murmur: " + want,
+        "install crate: " + ("ok, 1 components" if own else "red install exit 1")]), err
     assert b.ran() == (["claude plugin marketplace update acme", "claude plugin update murmur@acme"]
                        if own else [])
     assert "murmur@aaa-other" in err
@@ -413,8 +414,8 @@ def test_in1_17_a_plugin_json_through_a_link_out_names_nothing(b):
           [("tools", "plugins/tools")])
     ids(b, elsewhere="1.0.0")
     rc, out, err = b.publish(str(b.c.repo), "--install")
-    assert (rc, tail(b, out)) == (0, ["install crate/tools: ok, make install not run here",
-                                      "install crate: ok, 1 components"]), err
+    assert (rc, tail(b, out)) == (1, ["install crate/tools: ok, make install not run here",
+                                      "install crate: red install exit 1"]), err     # R40
     assert b.ran() == [] and jobs(b) == []
 
 
