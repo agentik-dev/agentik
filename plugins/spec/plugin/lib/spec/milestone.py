@@ -209,18 +209,20 @@ def _ours(call, *args):
     return _as(VERB, call, *args)
 
 
-def _tests(verb, folders):
+def _tests(verb, folders, base):
     """(tests, problems, links) of `trace.read_tests` over `folders` by its `os.lstat`
-    examination: `links` the symbolic links below a folder, each refused, not read."""
+    examination: `links` the symbolic links below a folder, and a folder that is one or lies
+    through one below the store's top `base`, each refused, not read."""
     links = []
-    tests, problems = _as(verb, trace.read_tests, folders, None, links.append)
+    tests, problems = _as(verb, trace.read_tests, folders, None, links.append, base)
     return tests, problems, links
 
 
-def _unlinked(folder):
+def _unlinked(folder, base):
     """`gherkin.feature_paths` of `folder` by the `os.lstat` examination, which leaves each
-    symbolic link out; `_tests` has named them."""
-    return gherkin.feature_paths(folder, None, lambda link: None)
+    symbolic link out, and names nothing through a link below `base`; `_tests` has named
+    them."""
+    return gherkin.feature_paths(folder, None, lambda link: None, base)
 
 
 def read(path):
@@ -229,7 +231,7 @@ def read(path):
     below a folder read is a Refusal naming each."""
     base = os.path.dirname(os.path.abspath(path))
     found = _ours(trace.settings, read_text(path), base)
-    tests, problems, links = _tests(VERB, found.folders)
+    tests, problems, links = _tests(VERB, found.folders, base)
     if links:
         raise Refusal("%s: %s" % (VERB, "; ".join(
             "%s:1: %s" % (display(link, base), LINKED) for link in links)))
@@ -575,11 +577,11 @@ class Acceptance:
         self.title = title
         source, manual, no_results = options
         self.manual, self.no_results = manual is not None, no_results
-        tests, problems, links = _tests(ACCEPT, found.folders)
+        tests, problems, links = _tests(ACCEPT, found.folders, base)
         problems = ["%s:1: %s" % (link, LINKED) for link in links] + problems
         folders = [(folder, name) for (folder, _), name in
                    zip(found.folders, _names(read_text(path), found)) if os.path.isdir(folder)]
-        paths = [file for folder, _ in folders for file in _unlinked(folder)]
+        paths = [file for folder, _ in folders for file in _unlinked(folder, base)]
         hashes = {}
         for file in paths:
             try:
@@ -639,7 +641,7 @@ class Acceptance:
             # Each repo at a gitlink below the folder is asked, files read or none.
             for link, recorded in _links(folder, base) if top is not None else ():
                 owners.ask(link, recorded)
-            for file in _unlinked(folder):
+            for file in _unlinked(folder, base):
                 word = owners.word(file, top, changed)
                 if word:
                     self.reasons.append("%s is %s" % (display(file, base), word))
