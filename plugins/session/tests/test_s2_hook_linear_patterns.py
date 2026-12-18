@@ -123,7 +123,7 @@ def test_r15_a_words_variables_are_read_as_they_were():
 @pytest.mark.parametrize("name", sorted(WAS_LOOSE))
 def test_r15_unread_text_is_judged_as_it_was(name):
     hits = 0
-    for seg in lines(name):
+    for seg in lines(name, 20000):
         want = bool(WAS_LOOSE[name].search(seg))
         hits += want
         assert judge(name)(seg) == want, seg
