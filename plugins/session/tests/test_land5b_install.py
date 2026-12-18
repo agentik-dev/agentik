@@ -172,9 +172,9 @@ def test_land5b_3_land_install_without_push_is_red_unpushed(lb):
 def test_land5b_3_land_push_install_lands_pushes_then_installs(lb):
     rc, out, err = run(lb.c, land_argv(lb.c, "--push", "--install", sha=lb.c.head), env=lb.env)
     s = lb.c.sha("main")
-    assert (rc, out) == (0, "land crate: ok %s, main readied\n" % lb.c.head
+    assert (rc, out) == (1, "land crate: ok %s, main readied\n" % lb.c.head
                          + line(lb.c, "ok %s, pushed to origin" % s)
-                         + "install crate: ok, nothing to install here\n"), err
+                         + "install crate: red install exit 1\n"), err     # R35
 
 
 # 4. The process list: a relay run holds, under a path with a space too; an environment
@@ -315,9 +315,11 @@ def test_land5b_6_a_failing_update_is_its_code(b):
 
 
 def test_land5b_6_nothing_to_install(b):
+    # in1 R35: `--install` with no installable target is red, exit 1, with the reason
     rc, out, err = b.publish(str(b.c.repo), "--install")
-    assert (rc, out) == (0, line(b.c, "ok %s, already pushed" % b.c.sha("main"))
-                         + "install crate: ok, nothing to install here\n"), err
+    assert (rc, out) == (1, line(b.c, "ok %s, already pushed" % b.c.sha("main"))
+                         + "install crate: red install exit 1\n"), err
+    assert "nothing to install" in err, err
 
 
 # 7. No word read from a file is a command's option.
@@ -334,7 +336,7 @@ def test_land5b_7_a_name_that_is_no_plain_word_is_red(b, name, pid):
 def test_land5b_7_an_entry_of_a_project_scope_is_no_plugin_step(b):
     b.plugin(scope="project")
     rc, out, err = b.publish(str(b.c.repo), "--install")
-    assert (rc, out.splitlines()[-1]) == (0, "install crate: ok, nothing to install here"), err
+    assert (rc, out.splitlines()[-1]) == (1, "install crate: red install exit 1"), err   # R35
     assert b.ran() == []
 
 
@@ -459,7 +461,7 @@ def test_land5b_f2_no_install_rule_queues_nothing(b, text):
                                    "extra.mk": "install:\n\t@true\n"})
     b.c.git(b.c.repo, "push", "-q", "origin", "main")
     rc, out, err = b.publish(str(b.c.repo), "--install")
-    assert (rc, out.splitlines()[-1]) == (0, "install crate: ok, nothing to install here"), err
+    assert (rc, out.splitlines()[-1]) == (1, "install crate: red install exit 1"), err   # R35
     assert not _jobs(b.c)
 
 

@@ -276,9 +276,9 @@ def test_r1_install_with_push(lt):
     env = Box(lt).env
     rc, out, err = run(lt, train_argv(lt, "--push", "--install"), env=env)
     s = lt.sha("main")
-    assert rc == 0 and out.splitlines()[-2:] == [
+    assert rc == 1 and out.splitlines()[-2:] == [     # in1 R35: nothing to install is red
         "publish crate: ok %s, pushed to origin" % s,
-        "install crate: ok, nothing to install here"], (out, err)
+        "install crate: red install exit 1"], (out, err)
 
 
 @pytest.mark.parametrize("who", [{"CLAUDE_SESSION_HELPER": "1"},
