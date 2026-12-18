@@ -263,21 +263,22 @@ class Deadline(unittest.TestCase):
 
     def test_r13_a_configured_pattern_slow_on_a_long_line_never_passes_the_call(self):
         """Both hosts' command lines, the rendered timeout, a line inside the guard's bound."""
-        word = "cu" + "rl "
-        Path(self.home, ".agentik").mkdir()
-        Path(self.home, ".agentik", "config.yaml").write_text(
-            "command_guards:\n  - deny_pattern: '%s.*made-up'\n    reason: 'no'\n" % word)
+        word, slow = "cu" + "rl ", "[a-z]" + ".*" + "made-up"
+        config = Path(self.home, ".config", "agentik")
+        config.mkdir(parents=True)
+        config.joinpath("config.yaml").write_text(
+            "command_guards:\n  - deny_pattern: '%s'\n    reason: 'no'\n" % slow)
         line = word * (250000 // len(word))
         agy = agy_call()
         agy["toolCall"]["args"]["CommandLine"] = line
         auggie = auggie_call()
         auggie["tool_input"]["command"] = line
         code, out, _ = self.hosted(AGY, agy, drivers.PRE_TOOL_TIMEOUT_SEC)
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)["decision"], "deny")
+        self.assertEqual(code, 0, "the host cut the hook with no answer")
+        self.assertIn("reached its deadline", json.loads(out)["reason"])
         code, out, _ = self.hosted(AUGGIE, auggie, drivers.PRE_TOOL_TIMEOUT_SEC)
         self.assertEqual(code, 2)
-        self.assertIs(json.loads(out)["continue"], False)
+        self.assertIn("reached its deadline", json.loads(out)["stopReason"])
 
     def test_r13_a_guard_no_signal_interrupts_is_denied_and_leaves_no_process(self):
         self.agy_denied(self.held(AGY, agy_call(), "busy", 5), "run_command")
