@@ -53,14 +53,18 @@ A repository of components (row in1-install-one-repo): where S holds no root `pl
 root `.claude-plugin/marketplace.json` names plugins whose `source` is a folder inside the
 repository, or `components.tsv` names folders whose Makefile at S has an `install` rule, each
 such component is installed in turn, `relay` first, then `session` (R36), then the table's
-order, then the marketplace's, `commons` last (R1, R4, R10), save that a component another's plugin.json at S
-names in `dependencies` (a version pin) installs just before the first that names it, and a pin
-cycle is red with nothing installed (R35). With `--install` and nothing to install, the line is
-`red install exit 1` with the reason; `--dry-run` prints `ok, nothing to install here` (R35). A plugin is found at its `source` folder as the
-file gives it, whatever its last part; its component folder is the one above a source named
-`plugin`, else the source folder itself (R14). A plugin is keyed by its source folder: two
-entries with two sources below one component folder are two plugins, each with its line, the
-folder's `make install` run once a call, and two entries on one source are red for the run, both
+order, then the marketplace's, `commons` last (R1, R4, R10), save that a component another's
+plugin.json at S names in `dependencies` (a version pin: an object's key, a list's string or the
+`name` of a list's object, R39) installs just before the first that names it, and a pin cycle is
+red with nothing installed (R35); `commons` stays last whatever pins it (R41). An entry that
+orders nothing is named in a note (R39). With `--install` and nothing to install, the line is
+`red install exit 1` with the reason, and `--dry-run` prints `ok, nothing to install here` (R35).
+A repository of components where no component installed anything and none was found installed
+already is the same red, after its components' lines; its `--dry-run` stays ok (R40). A plugin is
+found at its `source` folder as the file gives it, whatever its last part; its component folder is
+the one above a source named `plugin`, else the source folder itself (R14). A plugin is
+keyed by its source folder: two entries with two sources below one component folder are two
+plugins, each with its line, the folder's `make install` run once a call, and two entries on one source are red for the run, both
 named (R25). A component's role, `session` first and `commons` last, is read from the table's
 name of its folder, never from the name printed for one of a folder's two plugins (R27) nor from
 a marketplace entry's name: a folder the table does not name has no role and installs as any
@@ -99,7 +103,7 @@ Lines:
   install <repo>/<c>: red install exit <code>                     the run stops here
   install <repo>/<c>: not run, <repo>/<red c> is red
   install <repo>: ok, <n> components[, --dry-run]                 exit 0
-  install <repo>: red install exit <code>                         the first red's code
+  install <repo>: red install exit <code>                         the first red's code; 1 by R40
 
 A marketplace file that names no plugin found inside the repository, an entry whose folder S
 does not hold, or a marketplace `name` that is no plain word is `red install exit 1` for the run,
@@ -548,18 +552,31 @@ def components(repo, s):
 
 
 def _pins(doc):
-    """The names plugin.json's `dependencies` pins: an object's keys or a list's strings."""
+    """What plugin.json's `dependencies` pins, (names, other entries): an object's keys, a list's
+    strings, or the `name` of each object of a list. An entry in no such form, or a whole value
+    that is neither an object nor a list, is among the others; null is no pin (R39)."""
     deps = doc.get("dependencies")
-    if isinstance(deps, dict):
-        deps = list(deps)
-    return [d for d in deps if isinstance(d, str)] if isinstance(deps, list) else []
+    if deps is None:
+        return [], []
+    if not isinstance(deps, (dict, list)):
+        return [], [deps]
+    names, other = [], []
+    for d in deps:
+        word = d.get("name") if isinstance(d, dict) else d
+        if isinstance(word, str):
+            names.append(word)
+        else:
+            other.append(d)
+    return names, other
 
 
 def pinned(repo, s, found):
     """`found` in the order of the version pins (R35): a component whose plugin.json at S (read
     from its blob, R17) names another in `dependencies` installs after it, the pinned one moved
-    up to just before the first that pins it; the rest keep their order. A pin of no component
-    here is named in a note; a pin cycle is red, named, and nothing is installed."""
+    up to just before the first that pins it; the rest keep their order. An entry that is no pin,
+    a pin of no component here and a pin to itself are each named in a note (R39), and so is
+    another component's pin of commons, which stays last (R10 over R35, R41); none of them orders
+    anything. A pin cycle is red, named, and nothing is installed."""
     by = {}
     for i, c in enumerate(found):
         for word in (c[0], c[3], c[5]):
@@ -567,12 +584,21 @@ def pinned(repo, s, found):
     deps = []
     for i, c in enumerate(found):
         mine = []
-        for word in _pins(_doc(blob(repo, s, c[2] + "/.claude-plugin/plugin.json"))):
+        names, other = _pins(_doc(blob(repo, s, c[2] + "/.claude-plugin/plugin.json")))
+        for x in other:
+            note("%s pins %s, which is in no form a pin is read in (an object's key, a list's "
+                 "name, a list's object with a name); it orders nothing" % (c[0], repr(x)[:60]))
+        for word in names:
             j = by.get(word)
             if j is None:
                 note("%s pins %s, which is no component here; the pin orders nothing"
-                     % (c[0], _label(word, "")))
-            elif j != i and j not in mine:
+                     % (c[0], word if PART.match(word) else repr(word)[:60]))
+            elif j == i:
+                note("%s pins itself; the pin orders nothing" % c[0])
+            elif found[j][5] == LAST and c[5] != LAST:
+                note("%s pins %s, whose make install runs last, after every other component's; "
+                     "the pin orders nothing" % (c[0], found[j][0]))
+            elif j not in mine:
                 mine.append(j)
         deps.append(sorted(mine))
     order, state = [], {}
@@ -751,7 +777,8 @@ def one(repo, s, comp, root, env, dry, run):
     commons's runs last where it did (R10); `scan`, the gate's `make install` results, read once
     before the first component (R22); `folders`, each folder whose `make install` ran, so two
     plugins of one folder run it once (R25); `others`, the folders of the components but commons,
-    whose green `make install` newer than commons' own runs commons too (R23). `role` is the
+    whose green `make install` newer than commons' own runs commons too (R23); `held`, whether a
+    component installed anything or was found installed already (R40). `role` is the
     folder's name in the table, which says whether it is commons (R27), None for a folder the
     table does not name (R31); `label` is printed."""
     updated = run["markets"]
@@ -760,6 +787,7 @@ def one(repo, s, comp, root, env, dry, run):
     doc = _doc(blob(repo, s, where + "/.claude-plugin/plugin.json"))
     plug = plugin(doc, env, entry, market)
     agreed = bool(plug) and plug[3] is not None and plug[2] == plug[3]
+    run["held"] = run["held"] or agreed
     steps, parts = [], ["ok"]
     if plug and not agreed:
         if plug[1] not in updated:
@@ -791,7 +819,7 @@ def one(repo, s, comp, root, env, dry, run):
             make, skip = False, ("no plugin.json version or no launcher in its plugin "
                                  "folder's bin at S, so nothing says whether it is behind")
         elif launcher_holds(os.path.join(prefix(env), "bin", exe), wanted, env):
-            make = False
+            make, run["held"] = False, True
             if not plug:
                 parts = ["ok %s %s, already installed" % (exe, shown(wanted))]
     if make and folder in run["folders"]:     # two plugins of one folder (R25): once a call
@@ -821,9 +849,10 @@ def one(repo, s, comp, root, env, dry, run):
             note("the installed version is %s, not plugin.json's %s" % (shown(new), shown(wanted)))
         note("sessions started before this keep %s@%s %s" % (n, m, shown(old)))
         parts = ["ok %s@%s %s to %s" % (n, m, shown(old), shown(new))]
+        run["held"] = True
     if make:
         _make_install(top, root, env, label)
-        run["made"] = True
+        run["made"] = run["held"] = True
         run["folders"].add(folder)
     return "".join(parts) + tail
 
@@ -831,8 +860,9 @@ def one(repo, s, comp, root, env, dry, run):
 def each(repo, name, s, found, root, env, dry):
     """A repository of components (R4): one line a component, printed as it ends, then the
     repository's line, returned; a red step stops the run, and the components after it are
-    named as not run."""
-    run = {"markets": set(), "made": False, "folders": set(), "scan": scan(root),
+    named as not run. Where no component installed anything and none was found installed already,
+    the repository's line is red, its reason in a note (R40); a dry run's is not."""
+    run = {"markets": set(), "made": False, "held": False, "folders": set(), "scan": scan(root),
            "others": [os.path.realpath(os.path.join(repo, *c[1].split("/")))
                       for c in found if c[5] != LAST]}
     red = None
@@ -852,12 +882,19 @@ def each(repo, name, s, found, root, env, dry):
         print("install %s: %s" % (who, text), flush=True)
     if red is not None:
         return "install %s: red install exit %d" % (name, red[1]), red[1]
+    if not dry and not run["held"]:     # no installable target is no pass (R35, R40)
+        note("--install installed no component of %s at %s and found none installed already: "
+             "none has an installed id of the user's scope at this marketplace or an install rule "
+             "that runs here, so nothing was installed" % (repo, s[:12]))
+        return "install %s: red install exit 1" % name, 1
     return "install %s: ok, %d components%s" % (name, len(found), ", --dry-run" if dry else ""), 0
 
 
 def turn(arg, root, env, dry=False, would=False):
     """One repo's install: (its line, its code). `would`: the publish line was a dry
-    `would push`, read as pushed."""
+    `would push`, read as pushed. With `--install` and no installable target, in a repository
+    read as one (R35) or in one of components (`each`, R40), the line is red, exit 1, its reason
+    in a note; dry, it stays ok."""
     name = os.path.basename(os.path.normpath(arg)) or "?"
     try:
         repo = land.resolve_repo(arg)
