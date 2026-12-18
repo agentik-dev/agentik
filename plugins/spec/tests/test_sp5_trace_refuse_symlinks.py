@@ -79,6 +79,22 @@ class Linked(Base):
         self.link(os.path.join(self.away, "away.feature"), "features/notes.txt")
         self.assertEqual(self.run_cli("trace"), (0, OUTPUT, ""))
 
+    def test_r1_a_file_link_in_a_real_subfolder(self):
+        """F1: the walk refuses a `.feature` link below a real subfolder, not only at the top."""
+        self.link(os.path.join(self.away, "away.feature"), "features/sub/away.feature")
+        self.assertRefused("features/sub/away.feature")
+
+    def test_r1_a_folder_link_in_a_real_subfolder(self):
+        self.link(self.away, "features/sub/mirror")
+        self.assertRefused("features/sub/mirror")
+
+    def test_r1_a_hard_link_is_read_once_by_trace(self):
+        """F2: the examining walk reads a hard-linked pair of files once, as the old walk did."""
+        os.link(os.path.join(self.repo, "features", "dumps.feature"),
+                os.path.join(self.repo, "features", "twin.feature"))
+        self.assertEqual(self.run_cli("trace"), (0, OUTPUT, ""))
+        self.assertEqual(self.run_cli("trace", "--lint")[:2], (0, ""))
+
 
 class LinkedRoot(Base):
     """R2: a store whose checkout is reached through a linked path still traces."""
