@@ -331,9 +331,8 @@ def _token(text: object, limit: int = 64) -> str:
 
 COUNTER = "_prompts_since_checkpoint"
 LAST_CHECKPOINT = "_last_checkpoint_at"
-# Row s2-stop-hook-names-respawn R1, R2: the overlay's count of Stops held in a row for the
-# respawn, and the mark `checkpoint --waiting-owner` sets (a pause for the owner's reply).
-STOP_BLOCKS = "_respawn_stop_blocks"
+# Row s2-stop-hook-names-respawn R1, R8: the overlay's mark `checkpoint --waiting-owner` sets
+# (a pause for the owner's reply).
 WAITING_OWNER = "_waiting_owner"
 
 
@@ -4610,16 +4609,33 @@ def stop(payload: dict, env=None) -> dict:
 # ---- past the checkpoint line, the respawn line (row s2-stop-hook-names-respawn) -------------
 
 RESPAWN_LINE = "agentik session checkpoint --respawn --charter {f}"
-STOP_CAP = 2            # R2: a third Stop in a row passes
+HANDOVER = "handover.json"  # R13: the single-shot latch {handover_requested: 1}, the session's own
 RESPAWN_STOP = ("RESPAWN: past the checkpoint line ({pct}% used) with nothing out and no respawn "
                 "mark: bring the charter current with a Next act that opens RESPAWN:, commit, "
                 "then run `{line}` in a foreground call of its own and end the turn{wait}")
 WAIT_CLAUSE = ("; where the sitting waits on the owner's reply or a command in the owner's "
                "terminal, run `agentik session checkpoint --waiting-owner` and end the turn")
-RESPAWN_FAIL_OPEN = ("agentik-session: {n} Stops in a row were held for the respawn, so this one "
-                     "passes (fail open); the respawn line is `{line}`")
-RESPAWN_UNSAVED = ("agentik-session: the count of Stops held for the respawn cannot be saved, so "
-                   "this one passes (fail open); the respawn line is `{line}`")
+RESPAWN_LATCHED = ("agentik-session: past the checkpoint line the handover was asked for at an "
+                   "earlier Stop, so this one passes; the respawn line is `{line}`")
+RESPAWN_UNSUPERVISED = ("agentik-session: past the checkpoint line ({pct}% used) with no "
+                        "supervisor, this Stop passes; the respawn line is `{line}`")
+RESPAWN_UNSAVED = ("agentik-session: the handover latch cannot be saved, so this Stop passes "
+                   "(fail open); the respawn line is `{line}`")
+
+
+def _latched(sdir: Path) -> bool:
+    """R13: the latch is set (`handover.json` {handover_requested: 1}), read from state alone."""
+    return _load_json(sdir / HANDOVER).get("handover_requested") == 1
+
+
+def _latch_set(sdir: Path) -> bool:
+    """R13: set the latch and read it back; False where it is not kept (R10). Never raises."""
+    try:
+        store._write_private(sdir / HANDOVER, json.dumps({"handover_requested": 1,
+                                                          "at": time.time()}))
+        return _latched(sdir)
+    except Exception:                                   # noqa: BLE001
+        return False
 
 
 def _recorded_charter(sdir: Path) -> str | None:
@@ -4671,53 +4687,53 @@ def _respawn_named(sid, env) -> str:
 
 
 def _respawn_stop(payload: dict, env) -> dict:
-    """R1, R2, R8: the main thread's Stop past the checkpoint line (`_respawn_due`) with a
-    charter recorded, no `respawn.json`, none out by `room.burst_out`, no `jobs/` record and
-    no scheduled wake pending (R10): at or past `checkpoint_at` (the row's `handover_at`) it
-    blocks, the mark ignored; below it, under a launcher (CHAIN_VAR), it blocks unless
-    `checkpoint --waiting-owner` marked the sitting; with no launcher it passes. A third
-    block in a row passes with the warning (R2), and so does a block whose count cannot be
-    saved (R10). R9: only a Stop that passes resets the count; past the line it also spends
-    the mark, and below the line it writes nothing more (R11). {} on any fault."""
+    """R1, R8, R13: the main thread's Stop past the checkpoint line (`_respawn_due`) with a
+    charter recorded, no `respawn.json` (whose presence clears the latch), none out by
+    `room.burst_out`, no `jobs/` record and no scheduled wake pending (R10). Below
+    `checkpoint_at` (the row's `handover_at`) a `checkpoint --waiting-owner` mark passes it
+    quietly and sets no latch. With no supervisor (CHAIN_VAR) it never blocks and warns with
+    the respawn line. With one, the latch set passes it with the warning; else it sets the
+    latch and blocks once, and a latch that is not kept passes it with the warning (R10). A
+    pass past the line spends the mark; below the line nothing is written (R11). {} on any
+    fault."""
     from . import room
     try:
         sid = payload.get("session_id")
         if payload.get("agent_id") or not (isinstance(sid, str) and _SID.match(sid)):
             return {}
-        ov = sessionconfig.load_overlay(sid)
-        n = ov.get(STOP_BLOCKS)
-        n = n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
-        marked = ov.get(WAITING_OWNER) is True
+        due = _respawn_due(sid, env)
+        if due is None:
+            return {}                                   # R11: the mark waits for the line
+        sdir, m, line = due
+        marked = sessionconfig.load_overlay(sid).get(WAITING_OWNER) is True
 
-        def passes(out=None, spend=True):
-            patch = {**({STOP_BLOCKS: 0} if n else {}),
-                     **({WAITING_OWNER: False} if marked and spend else {})}
+        def passes(out=None):
             try:
-                if patch:
-                    sessionconfig.save_overlay(patch, sid)
+                if marked:
+                    sessionconfig.save_overlay({WAITING_OWNER: False}, sid)
             except Exception:                           # noqa: BLE001  (the pass stands)
                 pass
             return out or {}
 
-        due = _respawn_due(sid, env)
-        if due is None:
-            return passes(spend=False)                  # R11: the mark waits for the line
-        sdir, m, line = due
-        if (os.path.lexists(sdir / MARKER) or _recorded_charter(sdir) is None
-                or room.burst_out(sid, env) != [] or _jobs_open(sdir) or _wake_pending(sdir)):
+        if os.path.lexists(sdir / MARKER):
+            try:
+                (sdir / HANDOVER).unlink(missing_ok=True)   # R13: the respawn mark clears it
+            except OSError:
+                pass
+            return passes()
+        if (_recorded_charter(sdir) is None or room.burst_out(sid, env) != []
+                or _jobs_open(sdir) or _wake_pending(sdir)):
             return passes()
         high = _past_checkpoint(m)                      # R7: the row's handover_at
-        if not high and (marked or not CHAIN_RE.match(str(env.get(CHAIN_VAR) or ""))):
+        if not high and marked:
             return passes()
-        if n >= STOP_CAP:
-            return passes({"systemMessage": RESPAWN_FAIL_OPEN.format(n=n, line=line)})
         pct = int(min(max(float(m.get("pct_context")), float(m.get("pct_turns"))), 999.0))
-        try:
-            saved = sessionconfig.save_overlay({STOP_BLOCKS: n + 1}, sid)
-        except Exception:                               # noqa: BLE001
-            saved = False
-        if saved is not True:                           # R10: a count not kept never blocks
-            return {"systemMessage": RESPAWN_UNSAVED.format(line=line)}
+        if not CHAIN_RE.match(str(env.get(CHAIN_VAR) or "")):
+            return passes({"systemMessage": RESPAWN_UNSUPERVISED.format(pct=pct, line=line)})
+        if _latched(sdir):
+            return passes({"systemMessage": RESPAWN_LATCHED.format(line=line)})
+        if not _latch_set(sdir):
+            return passes({"systemMessage": RESPAWN_UNSAVED.format(line=line)})
         return {"decision": "block", "reason": RESPAWN_STOP.format(
             pct=pct, line=line, wait="" if high else WAIT_CLAUSE)}
     except Exception:                                   # noqa: BLE001
