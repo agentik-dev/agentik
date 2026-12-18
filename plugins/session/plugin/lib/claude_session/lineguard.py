@@ -78,6 +78,19 @@ def top_of(folder, seen: dict):
     return seen[folder]
 
 
+def top_of_cwd(cwd: str, seen: dict):
+    """Row s3-bash-hook-cwd-empty R3: `top_of` for a call's absolute cwd, where a missing one
+    (removed, say) is read as its nearest existing folder up, by the path as written. The answer
+    is kept in `seen` for the cwd, so a later `top_of(cwd, seen)` gives it too; a missing folder
+    a line names keeps `top_of`'s None."""
+    if top_of(cwd, seen) is None and not os.path.exists(cwd):
+        p = cwd
+        while not os.path.isdir(p) and os.path.dirname(p) != p:
+            p = os.path.dirname(p)
+        seen[cwd] = top_of(p, seen)
+    return seen[cwd]
+
+
 def _fence(line: str):
     """A fence's mark at a line's start, or None; a backtick mark whose rest of line holds a
     backtick is a code span and opens no fence (CommonMark 4.5; review 1 F2)."""
@@ -2188,6 +2201,8 @@ def _judge(payload: dict, env, command: str) -> list:
     here = cwd if isinstance(cwd, str) and os.path.isabs(cwd) and "\0" not in cwd else None
     cmds, unread = _runs(*shellreader.commands(command, here, env), here, env)
     ctx = _Ctx(payload, env, command, here, cmds)
+    if here is not None:
+        top_of_cwd(here, ctx.tops)
     if here is None and "git" in command.lower():
         ctx.passes.append("no absolute cwd: the git rules judge nothing")
     hits, helper = [], bool(payload.get("agent_id"))
