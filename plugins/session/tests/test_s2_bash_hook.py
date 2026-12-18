@@ -574,7 +574,8 @@ class LastRoundTest(unittest.TestCase):
     def test_cwd_not_absolute_reads_no_coverage(self):
         """F4: a cwd that is not an absolute path free of NUL is no folder to read: coverage is
         read from neither it nor the process's own folder, even where that is a covered
-        checkout's parent; the control is the same checkout named by its absolute path."""
+        checkout's parent; the control is the same checkout named by its absolute path. Row
+        s2-bash-hook-invalid-cwd R1, R2: the hook now denies such a call on the cwd itself."""
         with Box() as box:
             before = os.getcwd()
             os.chdir(Path(box.cwd).parent)
@@ -583,7 +584,10 @@ class LastRoundTest(unittest.TestCase):
                     payload = {"cwd": cwd, "tool_input": {"command": "git add -A"}}
                     with self.subTest(cwd=cwd):
                         self.assertFalse(hooks._covered(payload, box.env, "sweep"))
-                        self.assertNotEqual(decision(box.run("git add -A", cwd=cwd))[0], "deny")
+                        got, reason = decision(box.run("git add -A", cwd=cwd))
+                        self.assertEqual(got, "deny")
+                        self.assertIn("cwd", reason)
+                        self.assertNotIn("sweep", reason)
                 payload = {"cwd": box.cwd, "tool_input": {"command": "git add -A"}}
                 self.assertTrue(hooks._covered(payload, box.env, "sweep"))
                 self.assertEqual(decision(box.run("git add -A"))[0], "deny")

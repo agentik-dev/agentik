@@ -19,9 +19,13 @@ The document (hq ADRs 136 and 157, design/57 section 5.1 item 2):
   folder; in `git_common_dir`, `hooks`, `config`, `config.worktree`, `info`, `packed-refs`,
   `HEAD`, `refs/heads/main` and `refs/tags`; and in `git_dir`, `config`, `config.worktree`,
   `commondir` and `gitdir`. A denied path that is a link is denied as itself and as its target;
+- `sandbox.filesystem.denyRead` (row qa4-terminal-challenge-hardening): the one-time code
+  records, `<state folder>/code-records` (`CODE_RECORDS`), so a worker can neither read a
+  record (its hash gives a six-character code back in minutes) nor write one; the state
+  folder's `denyWrite` already covers the writes;
 - `permissions.deny`: the seven session guard rules' replacements (design/57 section 5.2),
   then one `Edit(//<path>)` rule for each denied path, since the file tools run outside the
-  sandbox. An `Edit` rule covers every built-in tool that edits files; a `Write(...)` rule is
+  sandbox, then `Read(//<path>)` and `Read(//<path>/**)` for each path denied reads. An `Edit` rule covers every built-in tool that edits files; a `Write(...)` rule is
   never matched, so none is written.
 
 The pattern grammar is the session guard's: lines stripped, blank lines and `#` comments
@@ -65,9 +69,14 @@ KEYS = (
      "hq ADR 136; " + _REF + " (a path list takes /abs)"),
     (("permissions", "deny"), None,
      "design/57 section 5.2; hq ADR 136; " + _PERM + " (a rule takes //abs)"),
+    (("sandbox", "filesystem", "denyRead"), None,
+     "hq ADR 136; row qa4-terminal-challenge-hardening; " + _REF + " (a path list takes /abs)"),
 )
 DENY_WRITE = KEYS[3][0]
 PERMISSIONS_DENY = KEYS[4][0]
+DENY_READ = KEYS[5][0]
+# the one-time code records' folder under the state folder
+CODE_RECORDS = "code-records"
 
 # The seven rules of the session guard (`lineguard.RULES`, in its order) and the Bash deny
 # rules that replace each one, verbatim from design/57 section 5.2. `reply` has none: its
@@ -243,8 +252,11 @@ def compile(worktree, *, patterns, files, state_dir, git_dir, git_common_dir,
         if value is not None:
             _place(settings, path, value)
     _place(settings, DENY_WRITE, deny_write)
+    deny_read = [os.path.join(state, CODE_RECORDS)]
+    _place(settings, DENY_READ, deny_read)
     bash = [r for _rule, rules in LINEGUARD_DENY for r in rules]
-    _place(settings, PERMISSIONS_DENY, bash + ["Edit(/%s)" % p for p in deny_write])
+    reads = [r for p in deny_read for r in ("Read(/%s)" % p, "Read(/%s/**)" % p)]
+    _place(settings, PERMISSIONS_DENY, bash + ["Edit(/%s)" % p for p in deny_write] + reads)
     return Compiled(settings, _push_block(remotes))
 
 
