@@ -1440,17 +1440,35 @@ over the index or removed. After a SIGKILL the copy is the way back.
   path git would not add; a missing or blank message file; an empty check; a
   merge, cherry-pick, revert or rebase under way; a detached HEAD; nothing to
   commit in the named paths; an earlier call's `agentik-commit.index` not put
-  back.
+  back; with a `make` check, a variable git reads an identity from that the
+  gate would withhold from the job, its text reading as a secret's
+  (`GIT_CONFIG_*`, `GIT_AUTHOR_*`, `GIT_COMMITTER_*`, `XDG_CONFIG_HOME`, `HOME`,
+  `EMAIL`). That one is refused before anything is queued, the variable named
+  and its value not, since the commit would be made under another identity or
+  other settings: put the setting in a git config file and unset the variable,
+  or, where it is a path, use one that does not read as a secret.
 - The check is one string, split as a shell would but run with no shell. When
-  its first word is `make` or `gmake` it is one gate job in the repo, labelled
-  `commit check` (its code `gate wait --strict`'s, its wait line on stderr),
-  since the gate holds every `make` on the machine; any other check, a
-  `sh -c '...'` wrapper too, runs directly, its output on stderr. A call that
-  leaves the wait with no result (SIGINT, SIGTERM, an error) writes the job's
-  cancel mark, `gate/queue/<id>.cancel`, and says `commit-step: check <id>
-  cut` on stderr; the runner alone acts on it: an entry not started is closed
-  unrun, a running one is cut as the wall cuts, both exit 130, `cut` "caller
-  cut" (fw5, R4).
+  its first word is `make` or `gmake` the whole call, the add, the check and
+  the commit, runs as one gate job in the repo, labelled `commit check`, since
+  the gate holds every `make` on the machine. The caller waits, prints the
+  gate's wait line on stderr and the job's own `commit <repo>: ` line last
+  (`red gate exit <code>` where the job's log holds none). Any other check, a
+  `sh -c '...'` wrapper too, runs directly, its output on stderr.
+- The job outlives its caller. A caller ended in the wait by SIGTERM or SIGHUP
+  says `commit-step: check <id> continues` on stderr, and one killed by SIGKILL
+  says nothing; the job goes on to its commit either way, its result read by
+  `gate status` and `gate wait <id>`. SIGINT, or an error in the wait, cancels
+  it: the call writes the job's cancel mark, `gate/queue/<id>.cancel`, and says
+  `commit-step: check <id> cut` on stderr; the runner alone acts on it: an
+  entry not started is closed unrun, a running one is cut as the wall cuts,
+  both exit 130, `cut` "caller cut" (fw5, R4).
+- The job never waits for `agentik-commit.lock`, since it holds the repo's
+  slot. Where another call holds the lock the job ends with `commit <repo>:
+  red busy exit 123, nothing committed: another call holds <lock>`, in its log
+  alone. Its caller, if still there, waits for the lock outside the gate and
+  queues again, up to the gate's wall from the first such end, then `red lock
+  exit 124`. With the caller gone nothing is queued again: 123 is the result
+  `gate status` shows, and the commit is to be called again.
 - Inside a gate job (`$CLAUDE_SESSION_GATE_JOB` naming an entry of this state
   root), `gate run --wait` on the job's own repo and `gate wait` on a queued id
   of its key exit 2, nothing queued, since that job waits behind its caller
