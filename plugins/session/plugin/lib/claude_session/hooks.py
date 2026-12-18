@@ -4686,12 +4686,20 @@ def _respawn_named(sid, env) -> str:
     return f" Past the checkpoint line the close is the respawn form: `{line}`." if line else ""
 
 
+def _supervised(sid, env) -> bool:
+    """R13, R14: a supervisor is active: launcher-respawn mode (the chain, CHAIN_VAR) or an
+    unattended sitting a supervisor holds (`CLAUDE_SESSION_SERVICE` names this session's own
+    id, `lines._marked`, rs1 R1), the chain variable set or not."""
+    from . import lines
+    return bool(CHAIN_RE.match(str(env.get(CHAIN_VAR) or ""))) or lines._marked(env, sid)
+
+
 def _respawn_stop(payload: dict, env) -> dict:
     """R1, R8, R13: the main thread's Stop past the checkpoint line (`_respawn_due`) with a
     charter recorded, no `respawn.json` (whose presence clears the latch), none out by
     `room.burst_out`, no `jobs/` record and no scheduled wake pending (R10). Below
     `checkpoint_at` (the row's `handover_at`) a `checkpoint --waiting-owner` mark passes it
-    quietly and sets no latch. With no supervisor (CHAIN_VAR) it never blocks and warns with
+    quietly and sets no latch. With no supervisor (`_supervised`) it never blocks and warns with
     the respawn line. With one, the latch set passes it with the warning; else it sets the
     latch and blocks once, and a latch that is not kept passes it with the warning (R10). A
     pass past the line spends the mark; below the line nothing is written (R11). {} on any
@@ -4728,7 +4736,7 @@ def _respawn_stop(payload: dict, env) -> dict:
         if not high and marked:
             return passes()
         pct = int(min(max(float(m.get("pct_context")), float(m.get("pct_turns"))), 999.0))
-        if not CHAIN_RE.match(str(env.get(CHAIN_VAR) or "")):
+        if not _supervised(sid, env):
             return passes({"systemMessage": RESPAWN_UNSUPERVISED.format(pct=pct, line=line)})
         if _latched(sdir):
             return passes({"systemMessage": RESPAWN_LATCHED.format(line=line)})
