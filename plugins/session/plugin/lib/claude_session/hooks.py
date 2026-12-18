@@ -2051,6 +2051,24 @@ def _covered(payload: dict, env, rule: str) -> bool:
     return False
 
 
+def _bad_cwd(cwd) -> str | None:
+    """Row s2-bash-hook-invalid-cwd R1, R2: the reason to refuse a Bash call whose cwd is a
+    non-empty string that holds a NUL or is not absolute, the cwd shown escaped (`repr`, so a
+    NUL is never raw) and cut to 200 characters; else None. An absent, empty or non-string cwd
+    keeps today's path (R4)."""
+    if not isinstance(cwd, str) or not cwd:
+        return None
+    shown = repr(cwd)
+    shown = shown if len(shown) <= 200 else shown[:199] + "…"
+    if "\0" in cwd:
+        return (f"agentik-session: refused a Bash call: its cwd {shown} holds a NUL character, "
+                "so no folder can be read from it.")
+    if not os.path.isabs(cwd):
+        return (f"agentik-session: refused a Bash call: its cwd {shown} is not an absolute path, "
+                "so no folder can be read from it.")
+    return None
+
+
 def _bash_checks(payload: dict, env) -> str | None:
     """Row s2-live-wiring-bash-hook R5 to R7: the reason to refuse a Bash line, or None. The
     sweep check (`agentik_core.git_sweep_guard`) reads a line where lineguard's sweep rule
@@ -2062,6 +2080,9 @@ def _bash_checks(payload: dict, env) -> str | None:
     command = ti.get("command") if isinstance(ti, dict) else None
     if not isinstance(command, str):
         return None
+    bad = _bad_cwd(payload.get("cwd"))          # row s2-bash-hook-invalid-cwd: fail closed
+    if bad:
+        return bad
     said = git_sweep_guard.check(command)
     if said and _covered(payload, env, "sweep"):
         return f"agentik-session: refused by the sweep check: {said}."
