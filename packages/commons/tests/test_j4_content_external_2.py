@@ -329,6 +329,8 @@ class TestR4ValidatorAllowList(unittest.TestCase):
         "git log --output=design/x",
         # R22 (review 3): `-C` left git's global table; this line was `True` before.
         "git -C content log -1 --format=%H",
+        # R9 (s3-content-external-postures-3): a `-<n>` word is refused; `True` before.
+        "git log --oneline -5",
     )
     ALLOWED = (
         "git status",
@@ -338,7 +340,7 @@ class TestR4ValidatorAllowList(unittest.TestCase):
         "git symbolic-ref HEAD",
         "git symbolic-ref --short HEAD",
         "git grep -n hello",
-        "git log --oneline -5",
+        "git log --oneline -n 5",
         "ls -la content",
         "grep -rn hello content | wc -l",
         "find content -name '*.md'",
@@ -504,14 +506,21 @@ class TestR11ValueWordsAsGitTakesThem(unittest.TestCase):
         "git shortlog --committer --output=design/x HEAD",
         # R19 (review 3): a value is taken attached or as `--name=value` alone; `True` before.
         "git log -n 3 --since 2020-01-01",
-    )
-    ALLOWED = (
+        # R9 (s3-content-external-postures-3): a cluster, an attached short value and `-<n>` are refused;
+        # each `True` before.
         "git shortlog -sn HEAD",
         "git diff -U3",
         "git log -1 -U5 --stat",
         "git log -1 --format=%H",
-        "git log --min-parents=2 --max-parents=3 --oneline",
         "git log -n3 --since=2020-01-01",
+    )
+    ALLOWED = (
+        "git shortlog -s -n HEAD",
+        "git diff --unified=3",
+        "git log -n 1 --unified=5 --stat",
+        "git log -n 1 --format=%H",
+        "git log --min-parents=2 --max-parents=3 --oneline",
+        "git log -n 3 --since=2020-01-01",
     )
 
     def test_refused(self):
@@ -718,12 +727,9 @@ class TestR16OneLetterInTheRevisionTables(unittest.TestCase):
         "git show -sn 3",
         "git rev-list -in 1 HEAD",
         # R19 (review 3): a value is taken attached or as `--name=value` alone; each `True` before.
-        "git log -p -n 3",
-        "git log -n 3 -i --grep=x",
         "git log -S needle --oneline",
-        "git rev-list -n 1 HEAD",
-    )
-    ALLOWED = (
+        # R9 (s3-content-external-postures-3): an attached short value, a cluster and `-<n>` are refused;
+        # each `True` before.
         "git log -p -n3",
         "git log -n3 --oneline",
         "git log -n3 -i --grep=x",
@@ -732,10 +738,17 @@ class TestR16OneLetterInTheRevisionTables(unittest.TestCase):
         "git log -Gp",
         "git log -1 -U5 --stat",
         "git log -M50% -1",
-        "git show -s",
         "git rev-list -n1 HEAD",
         "git shortlog -sn HEAD",
         "git diff -pR",
+    )
+    ALLOWED = (
+        "git show -s",
+        # R9 (s3-content-external-postures-3): `-n` takes a digits-only next word, which is never an option;
+        # each `False` before (R19).
+        "git log -p -n 3",
+        "git log -n 3 -i --grep=x",
+        "git rev-list -n 1 HEAD",
     )
 
     def test_the_four_named_lines_are_refused(self):
@@ -853,7 +866,6 @@ class TestR19NoGitTableConsumesAWord(unittest.TestCase):
     )
     # One next-word line for each subcommand table that held a value word.
     NEXT_WORD = (
-        "git blame -L 1,3 a.md",
         "git blame --contents a.md a.md",
         "git branch --sort committerdate",
         "git check-attr --source HEAD diff a.md",
@@ -863,24 +875,32 @@ class TestR19NoGitTableConsumesAWord(unittest.TestCase):
         "git for-each-ref --sort refname",
         "git grep -e needle",
         "git grep --max-depth 1 needle",
-        "git log -n 3",
         "git log --grep word",
         "git ls-files -x a.md",
         "git ls-files --exclude a.md",
         "git ls-tree --format x HEAD",
         "git name-rev --refs main HEAD",
-        "git rev-list -n 1 HEAD",
         "git rev-list --max-count 1 HEAD",
         "git rev-parse --git-path hooks",
         "git shortlog --group author HEAD",
         "git show -S needle",
         "git show --author a",
     )
+    # R9 (s3-content-external-postures-3): the next word of `-n` and of blame's `-L` is taken where it is
+    # digits (a line range for `-L`), which is never an option; each `False` before.
+    DIGITS_NEXT_WORD = (
+        "git blame -L 1,3 a.md",
+        "git log -n 3",
+        "git rev-list -n 1 HEAD",
+    )
     PINS = (
+        "git log --grep=word --author=a",
+    )
+    # R9 (s3-content-external-postures-3): an attached short value and `-<n>` are refused; each `True` before.
+    ATTACHED = (
         "git log -Sword",
         "git log -n3",
         "git log -3",
-        "git log --grep=word --author=a",
     )
 
     def test_refused(self):
@@ -895,12 +915,18 @@ class TestR19NoGitTableConsumesAWord(unittest.TestCase):
 
     def test_list_form_judged_as_a_string(self):
         self.assertFalse(cf.is_readonly_validator(["git", "log", "-S", "--source", "-S", "--output=design/a.md"]))
-        self.assertFalse(cf.is_readonly_validator(["git", "log", "-n", "3"]))
+        # R9 (s3-content-external-postures-3): `False` before.
+        self.assertTrue(cf.is_readonly_validator(["git", "log", "-n", "3"]))
 
     def test_attached_and_equals_values_allowed(self):
-        for line in self.PINS:
+        for line in self.PINS + self.DIGITS_NEXT_WORD:
             with self.subTest(line=line):
                 self.assertTrue(cf.is_readonly_validator(line))
+
+    def test_attached_values_refused(self):
+        for line in self.ATTACHED:
+            with self.subTest(line=line):
+                self.assertFalse(cf.is_readonly_validator(line))
 
 
 class TestR20OperandsBoundedWhateverTheyBeginWith(unittest.TestCase):
@@ -992,6 +1018,54 @@ class TestR23BackslashQuoteInDoubleQuotes(unittest.TestCase):
         # `"a\";b"` is one word to `/bin/sh`; read with the backslash as a plain character, the
         # `;` would stand outside the quotes.
         self.assertFalse(cf.is_readonly_validator('cat "a\\";b"'))
+
+    # Row s3-content-external-postures-3, R11: the class, not the one line. Each string is one
+    # word to `/bin/sh` holding a separator; a reader that takes a backslash inside double quotes
+    # as a plain character, or that skips the character after a backslash without judging it,
+    # answers True for one of them.
+    ESCAPED_QUOTE_THEN_SEPARATOR = (
+        'cat "a\\";b"',
+        'cat "a\\"|b"',
+        'cat "a\\"||b"',
+        'cat "a\\"&&b"',
+        'cat "a\\"&b"',
+        'cat "a\\"; b"',
+        'grep "x\\";y" content/a.md',
+        'cat content/a.md "a\\";b"',
+        'cat "x" "a\\";b"',
+    )
+    ESCAPED_SEPARATOR = (
+        'cat "a\\;b"',
+        'cat "a\\|b"',
+        'cat "a\\&b"',
+        'cat a\\;b',
+        'cat a\\|b',
+        'cat a\\&b',
+    )
+
+    def test_escaped_quote_then_separator_refused_in_each_form(self):
+        for text in self.ESCAPED_QUOTE_THEN_SEPARATOR:
+            with self.subTest(text=text):
+                self.assertTrue(cf._separator_in_a_word(text), text)
+                self.assertFalse(cf.is_readonly_validator(text), text)
+
+    def test_escaped_separator_refused(self):
+        for text in self.ESCAPED_SEPARATOR:
+            with self.subTest(text=text):
+                self.assertTrue(cf._separator_in_a_word(text), text)
+                self.assertFalse(cf.is_readonly_validator(text), text)
+
+    def test_escaped_backslash_then_dollar_refused(self):
+        # Review 4's surviving mutant of the same reader family (N6): `\\\$` in double quotes.
+        for text in (r'cat "a\\\$b"', r'sort -k "\\\$HOME" a'):
+            with self.subTest(text=text):
+                self.assertFalse(cf.is_readonly_validator(text), text)
+
+    def test_pins_still_true(self):
+        # The reader refuses no plain quoted word.
+        for text in ('cat "a b"', "cat 'a b'", 'cat "a\\"b"', "cat content/a.md"):
+            with self.subTest(text=text):
+                self.assertFalse(cf._separator_in_a_word(text), text)
 
 
 if __name__ == "__main__":
