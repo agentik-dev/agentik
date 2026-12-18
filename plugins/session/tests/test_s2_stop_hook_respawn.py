@@ -1,6 +1,7 @@
 """Row s2-stop-hook-names-respawn: past the checkpoint line the Stop hook names the respawn
 line, with a guard against an owner-question deadlock (rulings R1, R3 to R5, R7, R8; review
-1's fix round R10, R11; R13's single-shot handover latch, which replaces R2's count and R9).
+1's fix round R10, R11; R13's single-shot handover latch, which replaces R2's count and R9;
+R14's supervisor test).
 
 R7: the row's `checkpoint_at` is the profile's `burst.line` (0.5 here); its `handover_at` is the
 profile's `checkpoint_at` (0.8 here). The state is a session folder in the test's own temp
@@ -205,6 +206,28 @@ def test_r13_the_latch_is_read_from_state_alone(home, chained):
     _latch().unlink()
     _latch().write_text(json.dumps({"handover_requested": 1}))
     assert _warns(_stop(cwd, active=False), charter)
+
+
+# ---- R14: the supervisor test reads unattended mode, not the chain variable alone ------------
+
+def test_r14_an_unattended_sitting_with_no_chain_blocks_once(home, monkeypatch):
+    """A supervisor holds the sitting (`CLAUDE_SESSION_SERVICE` names its own id, rs1 R1) and
+    no chain variable is set: the latch's one block, then the warning."""
+    from claude_session import lines
+    cwd, charter = home
+    monkeypatch.setenv(lines.SERVICE_VAR, SID)
+    _at(ABOVE)
+    assert _blocks(_stop(cwd), charter)
+    assert _warns(_stop(cwd), charter)
+
+
+def test_r14_a_service_mark_naming_another_session_is_no_supervisor(home, monkeypatch):
+    from claude_session import lines
+    cwd, charter = home
+    monkeypatch.setenv(lines.SERVICE_VAR, "another-session-0002")
+    _at(ABOVE)
+    assert _warns(_stop(cwd), charter)
+    assert not _latch().exists()
 
 
 def test_r13_the_warning_is_printed_by_dispatch(home, chained, monkeypatch, capsys):
