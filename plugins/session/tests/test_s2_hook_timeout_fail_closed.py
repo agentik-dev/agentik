@@ -37,6 +37,54 @@ elif os.environ.get("FIXTURE_SLOW") == "handler":
         time.sleep(float(os.environ["FIXTURE_SLEEP"]))
         return {}
     HANDLERS.update({e: _fixture_handler for e in HANDLERS})
+
+
+def _fixture_note(*pids):
+    with open(os.environ["FIXTURE_PIDS"] + ".new", "w") as f:
+        f.write(" ".join(str(p) for p in pids))
+    os.rename(os.environ["FIXTURE_PIDS"] + ".new", os.environ["FIXTURE_PIDS"])
+
+
+def _fixture_busy(*a, **k):
+    """One call of the interpreter's own that no signal handler interrupts."""
+    _fixture_note(os.getpid())
+    sum(range(10 ** 11))
+
+
+def _fixture_kids(*a, **k):
+    from . import records
+    own = records._start(["/bin/sleep", "40"])
+    other = subprocess.Popen(["/bin/sleep", "40"], stdin=subprocess.DEVNULL)
+    _fixture_note(os.getpid(), own.pid, other.pid)
+    sum(range(10 ** 11))
+
+
+def _fixture_said(*a, **k):
+    """More than a stream's buffer holds is printed, and the deadline comes after it."""
+    print("y" * 60000)
+    time.sleep(float(os.environ["FIXTURE_SLEEP"]))
+
+
+def _fixture_big(payload, env=None):
+    return {"systemMessage": "z" * 200000}
+
+
+def _fixture_half(payload, env=None):
+    real = os.write
+
+    def write(fd, data):
+        if len(data) <= 4096:
+            return real(fd, data)
+        real(fd, bytes(data[:4096]))
+        os.kill(os.getpid(), 9)
+    os.write = write
+    return _fixture_big(payload)
+
+
+if os.environ.get("FIXTURE_SLOW") in ("busy", "kids", "said"):
+    lineguard.check = globals()["_fixture_" + os.environ["FIXTURE_SLOW"]]
+elif os.environ.get("FIXTURE_SLOW") in ("big", "half"):
+    HANDLERS["PreToolUse"] = globals()["_fixture_" + os.environ["FIXTURE_SLOW"]]
 '''
 LONG = "12"                 # seconds a slow guard sleeps: far past any deadline here
 
@@ -80,9 +128,9 @@ class Box:
         return ([str(self.plugin / "hooks" / "run"), event] if via == "shim"
                 else [str(self.plugin / "bin" / "agentik-session"), "hook", event])
 
-    def payload(self, event, tool="Bash"):
+    def payload(self, event, tool="Bash", command="true"):
         return json.dumps({"session_id": SID, "cwd": str(self.cwd), "hook_event_name": event,
-                           "tool_name": tool, "tool_input": {"command": "true"}})
+                           "tool_name": tool, "tool_input": {"command": command}})
 
     def run(self, via, event, slow=None, sleep=LONG, tool="Bash", t0=None, **extra):
         env = self.env(**extra)
@@ -367,6 +415,172 @@ def test_r10_term_is_the_bases(box, event, t0, code):
     out, err = p.communicate(timeout=30)
     assert (p.returncode, out, err) == (code, "", "")
     assert exits(box) == ([(event, 143)] if t0 else [])
+
+
+# ---- R13: the deadline is held by a process that does not run the guard
+
+HOST = 5                    # the shipped declaration, held equal by test_hk1_a4
+
+
+def hosted(box, slow=None, command="true", wall=HOST, argv=None, **kw):
+    """The hook as the host runs it: killed `wall` seconds after its start, exit None then."""
+    env = box.env(FIXTURE_PIDS=str(box.home / "pids"), FIXTURE_SLEEP=LONG)
+    if slow:
+        env["FIXTURE_SLOW"] = slow
+    p = subprocess.Popen(argv or box.argv("shim", "PreToolUse"), stdin=subprocess.PIPE, text=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=box.cwd, env=env, **kw)
+    try:
+        out, err = p.communicate(box.payload("PreToolUse", command=command), timeout=wall)
+        return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        for pid in pids(box):
+            end(pid)
+        p.kill()
+        out, err = p.communicate()
+        return subprocess.CompletedProcess(p.args, None, out, err)
+
+
+def pids(box):
+    f = box.home / "pids"
+    return [int(x) for x in f.read_text().split()] if f.exists() else []
+
+
+def end(pid):
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def left_running(box, within=3.0):
+    """The fixture's processes still there `within` seconds on; each is then ended."""
+    def there(pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+    until = time.monotonic() + within
+    while any(map(there, pids(box))) and time.monotonic() < until:
+        time.sleep(0.02)
+    left = [pid for pid in pids(box) if there(pid)]
+    for pid in left:
+        end(pid)
+    return left
+
+
+def long_line(unit, head="", size=250000):
+    return head + unit * ((size - len(head)) // len(unit))
+
+
+OPEN = "$" + "{" + "a" + ":" + "?"
+
+
+def test_r13_a_pattern_that_is_slow_on_a_long_line_never_passes_the_call(box):
+    """The shipped declaration, the real guard, a line inside its own size bound."""
+    r = hosted(box, command=long_line(OPEN, "rm -r" + "f "))
+    assert r.returncode is not None, "the host cut the hook with no answer"
+    assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_r13_a_guard_no_signal_interrupts_is_denied_at_the_deadline(box):
+    box.declare(3)
+    r = hosted(box, "busy", wall=3)
+    denied(r, "Bash", "2.5")
+    assert exits(box) == [("PreToolUse", 124)] and box.rows()[0]["sid"] == SID
+    assert pids(box) and left_running(box) == []
+
+
+def test_r13_the_guards_own_children_end_with_it(box):
+    box.declare(3)
+    denied(hosted(box, "kids", wall=3), "Bash", "2.5")
+    assert len(pids(box)) == 3 and left_running(box) == []
+
+
+def test_r13_a_guard_that_dies_half_way_through_its_answer_is_denied(box):
+    r = hosted(box, "half")
+    assert r.returncode == 2, (r.returncode, r.stdout[:300], r.stderr[:300])
+    hso = json.loads(r.stdout)["hookSpecificOutput"]
+    assert hso["permissionDecision"] == "deny" and r.stderr == hso["permissionDecisionReason"] + "\n"
+    assert "ended with no whole answer" in r.stderr
+    assert exits(box) == [("PreToolUse", 2)]
+
+
+@pytest.mark.parametrize("via,code", [("shim", 143), ("cli", -signal.SIGTERM)])
+def test_r13_term_ends_the_hook_and_the_guard(box, via, code):
+    """With the shim's start, and with none."""
+    box.declare(60)
+    p = subprocess.Popen(box.argv(via, "PreToolUse"), stdin=subprocess.PIPE, text=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=box.cwd,
+                         env=box.env(FIXTURE_SLOW="kids", FIXTURE_PIDS=str(box.home / "pids")))
+    try:
+        p.stdin.write(box.payload("PreToolUse"))
+        p.stdin.flush()
+        until = time.monotonic() + 30
+        while not pids(box):
+            assert p.poll() is None and time.monotonic() < until
+            time.sleep(0.01)
+        p.send_signal(signal.SIGTERM)
+        try:
+            out, err = p.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            pytest.fail("the hook outlived its TERM")
+        assert (p.returncode, out, err) == (code, "", "")
+        assert left_running(box) == []
+        assert exits(box) == ([("PreToolUse", 143)] if code == 143 else [])
+    finally:
+        left_running(box, 0)
+        p.kill()
+        p.communicate()
+
+
+def test_r13_a_blocked_timer_signal_does_not_hold_the_deadline(box):
+    box.declare(3)
+    block = ("import os, signal, sys; signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGALRM]); "
+             "os.execv(sys.argv[1], sys.argv[1:])")
+    denied(hosted(box, "guard", wall=3, argv=[sys.executable, "-c", block,
+                                              *box.argv("shim", "PreToolUse")]), "Bash", "2.5")
+
+
+def test_r13_the_two_components_hold_it_by_the_same_bytes():
+    theirs = ROOT.parent / "harness" / "plugin" / "lib" / "agentik_harness" / "guardproc.py"
+    if not theirs.parent.is_dir():
+        pytest.skip("no harness component beside this one")
+    assert theirs.read_bytes() == (ROOT / "plugin/lib/claude_session/guardproc.py").read_bytes()
+
+
+# ---- R14: one answer, one writer
+
+def test_r14_what_the_guard_had_said_never_goes_with_the_denial(box):
+    box.declare(3)
+    denied(hosted(box, "said", wall=3), "Bash", "2.5")
+
+
+def test_r14_an_answer_longer_than_a_pipe_holds_is_whole(box):
+    r = hosted(box, "big")
+    assert (r.returncode, r.stderr) == (0, "")
+    assert json.loads(r.stdout) == {"systemMessage": "z" * 200000}
+    assert exits(box) == [("PreToolUse", 0)]
+
+
+def test_r14_a_full_stdout_leaves_the_reason_on_stderr(box):
+    box.declare(2)
+    rd, wr = os.pipe()
+    os.set_blocking(wr, False)
+    try:
+        while True:
+            os.write(wr, b"x" * 1024)
+    except BlockingIOError:
+        pass
+    os.set_blocking(wr, True)
+    try:
+        r = subprocess.run(box.argv("shim", "PreToolUse"), stdin=subprocess.DEVNULL, stdout=wr,
+                           stderr=subprocess.PIPE, text=True, cwd=box.cwd, timeout=30,
+                           env=box.env(FIXTURE_SLOW="handler", FIXTURE_SLEEP=LONG))
+    finally:
+        os.close(rd)
+        os.close(wr)
+    assert r.returncode == 2 and "denied: the PreToolUse hook reached its deadline" in r.stderr
 
 
 # ---- the doctor's words
