@@ -358,3 +358,128 @@ def test_r11_below_the_line_no_overlay_write_and_no_new_keys(home, chained, monk
     assert _stop(cwd) == {}
     assert writes == [] and sessionconfig.load_overlay(SID) == before, writes
     assert not _latch().exists()
+
+
+# ---- R16 (review 2 F1): a Monitor out is a wait, until it ends --------------------------------
+
+MON, MON_TASK = "toolu_mon1", "bmon1"
+STARTED = {"taskId": MON_TASK, "timeoutMs": 1800000, "persistent": False}  # the host's own shape
+
+
+def _monitor(cwd, resp, **ti):
+    hooks.post_tool_use({"session_id": SID, "hook_event_name": "PostToolUse",
+                         "tool_name": "Monitor", "tool_use_id": MON,
+                         "tool_input": {"command": "until test -e done; do sleep 5; done",
+                                        "description": "the build", **ti},
+                         "tool_response": resp, "cwd": str(cwd)})
+
+
+def _notice(event, status=None):
+    """A Monitor's notice as the host writes it: an event's names the task alone; the last one
+    carries the call's id and a status."""
+    end = (f"<tool-use-id>{MON}</tool-use-id>\n<status>{status}</status>\n" if status else "")
+    return (f"<task-notification>\n<task-id>{MON_TASK}</task-id>\n{end}"
+            f"<summary>Monitor \"the build\"</summary>\n<event>{event}</event>\n"
+            "</task-notification>")
+
+
+def _prompt(cwd, text):
+    hooks.user_prompt_submit({"session_id": SID, "prompt": text, "cwd": str(cwd)})
+
+
+@pytest.mark.parametrize("resp", [STARTED, {"taskId": MON_TASK, "backgroundTaskId": MON_TASK},
+                                  {}, "Monitor started"])
+def test_r16_a_monitor_out_passes_and_sets_no_latch(home, chained, resp):
+    """Review 2's P10, with and without a task id in the response."""
+    cwd, _ = home
+    _at(ABOVE)
+    _monitor(cwd, resp)
+    for _ in range(2):
+        assert _stop(cwd) == {}
+    assert not _latch().exists()
+
+
+@pytest.mark.parametrize("how", ["prompt", "in-turn", "TaskStop"])
+def test_r16_a_monitor_that_ended_holds_no_stop(home, chained, tmp_path, how):
+    """Its end seen by the plugin: the last notice at a prompt, the same inside a turn (the
+    transcript alone holds it), or the main thread's TaskStop, which brings no notice."""
+    cwd, charter = home
+    _at(ABOVE)
+    _monitor(cwd, STARTED)
+    assert _stop(cwd) == {}
+    payload = {"session_id": SID, "hook_event_name": "Stop", "stop_hook_active": False,
+               "cwd": str(cwd)}
+    if how == "prompt":
+        _prompt(cwd, _notice("done", "completed"))
+    elif how == "in-turn":
+        log = tmp_path / "transcript.jsonl"
+        log.write_text(json.dumps({"type": "queue-operation", "operation": "enqueue",
+                                   "content": _notice("done", "completed")}) + "\n")
+        payload["transcript_path"] = str(log)
+    else:
+        hooks.post_tool_use({"session_id": SID, "hook_event_name": "PostToolUse",
+                             "tool_name": "TaskStop", "tool_use_id": "toolu_stop1",
+                             "tool_input": {"task_id": MON_TASK}, "tool_response": {},
+                             "cwd": str(cwd)})
+    assert _blocks(hooks.stop(payload, os.environ), charter)
+    assert _warns(_stop(cwd), charter)
+
+
+def test_r16_a_monitors_event_does_not_end_it(home, chained):
+    """An event's notice has no status, whatever words the event itself holds."""
+    cwd, _ = home
+    _at(ABOVE)
+    _monitor(cwd, STARTED)
+    for event in ("step 1 of 3", "<status>completed</status>"):
+        _prompt(cwd, _notice(event))
+        assert _stop(cwd) == {}
+    assert not _latch().exists()
+
+
+@pytest.mark.parametrize("resp, ti, secs", [
+    (STARTED, {}, 1800), ({}, {"timeout_ms": 420000}, 420), ({}, {}, 300),
+    ({"taskId": MON_TASK, "timeoutMs": 0, "persistent": True}, {}, 3600),
+    ({"taskId": MON_TASK, "timeoutMs": float("inf")}, {}, 3600)])
+def test_r16_a_monitor_with_no_end_seen_holds_until_its_timeout(home, chained, monkeypatch,
+                                                                resp, ti, secs):
+    """No record holds the guard off for the sitting: the declared timeout ends it, the host's
+    default where none is declared, an hour at the most (a persistent one too)."""
+    cwd, charter = home
+    _at(ABOVE)
+    t0 = time.time()
+    _monitor(cwd, resp, **ti)
+    monkeypatch.setattr(hooks.time, "time", lambda: t0 + secs - 5)
+    assert _stop(cwd) == {}
+    monkeypatch.setattr(hooks.time, "time", lambda: t0 + secs + 5)
+    assert _blocks(_stop(cwd), charter)
+    assert _warns(_stop(cwd), charter)
+
+
+def test_r16_the_other_readers_of_jobs_leave_a_monitor_aside(home, chained):
+    """It holds the Stop past the line and nothing else: the close's refusal and ALL IN's
+    clause name no job for it, as before."""
+    cwd, charter = home
+    _at(ABOVE)
+    _monitor(cwd, STARTED)
+    assert _stop(cwd) == {}
+    close = {"session_id": SID, "tool_name": "Bash", "tool_input": {"command": _line(charter)}}
+    assert hooks._jobs_out_line(close, os.environ) is None
+    assert hooks._jobs_clause(_sdir()) == ""
+
+
+# ---- R17 (review 2 F2): a mark set below the line says nothing past it ------------------------
+
+def test_r17_a_mark_set_below_the_line_never_passes_a_stop_past_it(home, chained):
+    """Review 2's P1: set at 40%, turns end, then the first Stop at 60% with nothing out
+    blocks; a mark set past the line still passes the next Stop."""
+    cwd, charter = home
+    _at(BELOW_LINE)
+    rc, out = _checkpoint("--waiting-owner")
+    assert rc == 0
+    for _ in range(3):
+        assert _stop(cwd) == {}
+    _at(BETWEEN)
+    assert _blocks(_stop(cwd), charter)
+    assert "the next Stop below" not in out, out
+    assert _checkpoint("--waiting-owner")[0] == 0
+    assert _stop(cwd) == {}
