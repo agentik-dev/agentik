@@ -93,9 +93,15 @@ def _named_host(words):
     return named.get("--driver") or named.get("--host") or "auto"
 
 
-def main(cli, began=None):
-    """The runner's entry: `cli()` is the program, as a process; a PreToolUse hook's is held."""
+def _cli():
+    from .cli import main as program
+    return program()
+
+
+def main(began=None, cli=_cli):
+    """The runner's entry, before the CLI is imported: a PreToolUse hook is run here, its guard
+    held, and the process ends; any other command line returns to the runner."""
     if sys.argv[1:2] != ["hook"] or "PreToolUse" not in sys.argv[2:]:
-        raise SystemExit(cli())
+        return
     code = run(cli, os.environ, _named_host(sys.argv[2:]), began)
     os._exit(code & 255)  # everything is written: no teardown
