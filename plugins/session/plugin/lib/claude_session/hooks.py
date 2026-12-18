@@ -331,6 +331,9 @@ def _token(text: object, limit: int = 64) -> str:
 
 COUNTER = "_prompts_since_checkpoint"
 LAST_CHECKPOINT = "_last_checkpoint_at"
+# Row s2-stop-hook-names-respawn R1, R8: the overlay's mark `checkpoint --waiting-owner` sets
+# (a pause for the owner's reply).
+WAITING_OWNER = "_waiting_owner"
 
 
 _SID = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")      # \Z: a trailing newline never passes
@@ -508,11 +511,18 @@ def _checkpoint_k(m: dict) -> float:
 
 def _past_checkpoint(m: dict) -> bool:
     """r1 F1: is the used share at or past 100 * checkpoint_at? False when it cannot say."""
+    return _past_share(m, _checkpoint_k(m))
+
+
+def _past_share(m: dict, k) -> bool:
+    """The used share, max(pct_context, pct_turns), at or past 100 * k; False when it cannot
+    say (`_past_checkpoint`'s reading at main, at any line: R11, an infinite share is past it
+    and a NaN is not)."""
     try:
         used = max(float(m.get("pct_context")), float(m.get("pct_turns")))
-    except (TypeError, ValueError, OverflowError):
+        return used >= 100.0 * float(k)
+    except (TypeError, ValueError, OverflowError, AttributeError):
         return False
-    return used >= 100.0 * _checkpoint_k(m)
 
 
 def _meter_words(m: dict, burst=None) -> str:
@@ -3310,7 +3320,8 @@ def user_prompt_submit(payload: dict) -> dict:
             f"{count} prompts since the last checkpoint (cadence is {cadence} in "
             f"the '{zone}' zone). Commit or durably record what is done, then "
             "run `agentik-session checkpoint`, so this session can be handed off "
-            "at any moment rather than only when it is convenient.")
+            "at any moment rather than only when it is convenient."
+            + _respawn_named(sid, os.environ))      # s2-stop-hook-names-respawn R4
 
     if not bits:
         return _gate_ups(payload, {})
@@ -4217,6 +4228,58 @@ def _job_open(payload: dict, sdir: Path) -> None:
         pass
 
 
+# s2-stop-hook-names-respawn R16: a main-thread Monitor is a wait until it ends. Its record is a
+# watcher's, so the Stop past the line alone reads it. It ends at its last notice (the one with
+# a `<status>`; an event's has none), at the main thread's TaskStop, or at its timeout.
+MONITOR_S, MONITOR_MAX_S = 300.0, 3600.0    # the host's default, and the longest a record holds
+
+
+def _monitor_open(payload: dict, sdir: Path) -> None:
+    """R16: a main-thread Monitor call writes `jobs/<tool_use_id>` {at, task, watcher, until}:
+    `until` is the timeout the response declares, else the input's, else MONITOR_S, and at most
+    MONITOR_MAX_S (a persistent one's too), so no record outlasts it. Never raises."""
+    try:
+        tid = payload.get("tool_use_id")
+        if (payload.get("agent_id") or payload.get("tool_name") != "Monitor"
+                or not isinstance(tid, str) or not _SID.match(tid)):
+            return
+        resp, ti = (v if isinstance(v, dict) else {}
+                    for v in (payload.get("tool_response"), payload.get("tool_input")))
+        task = next((v for v in (resp.get("taskId"), resp.get("backgroundTaskId"))
+                     if isinstance(v, str) and v), None)
+        ms = next((v for v in (resp.get("timeoutMs"), ti.get("timeout_ms"))
+                   if _num(v) and v > 0), None)
+        secs = (MONITOR_MAX_S if resp.get("persistent") is True or ti.get("persistent") is True
+                else MONITOR_S if ms is None else min(ms / 1000, MONITOR_MAX_S))
+        now = time.time()
+        store._write_private(sdir / JOBS / tid, json.dumps(
+            {"at": now, "task": task, "watcher": True, "until": now + secs}))
+    except Exception:                                   # noqa: BLE001
+        pass
+
+
+def _monitor_stopped(payload: dict, sdir: Path) -> None:
+    """R16: the main thread's TaskStop removes the Monitor record of the task it names, since
+    the host may send no notice for it. A Bash job's record is left as before. Never raises."""
+    try:
+        if payload.get("agent_id") or payload.get("tool_name") != "TaskStop":
+            return
+        ti = payload.get("tool_input")
+        ti = ti if isinstance(ti, dict) else {}
+        named = [v for v in (ti.get("task_id"), ti.get("shell_id")) if isinstance(v, str) and v]
+        for p, rec in _jobs_open(sdir):
+            if "until" in rec and rec.get("task") in named:
+                p.unlink(missing_ok=True)
+    except Exception:                                   # noqa: BLE001
+        pass
+
+
+def _waits_open(sdir: Path) -> bool:
+    """R16: a `jobs/` record stands that is no Monitor's past its `until`."""
+    now = time.time()
+    return any(not _num(rec.get("until")) or rec["until"] > now for _, rec in _jobs_open(sdir))
+
+
 _WAIT_WORDS = (("agentik-session", "gate", "wait"), ("claude-session", "gate", "wait"),
                ("agentik", "session", "gate", "wait"))
 
@@ -4239,6 +4302,29 @@ def gate_wait_call(cmd) -> bool:
     return any(tuple(words[:len(w)]) == w for w in _WAIT_WORDS)
 
 
+WAKE = "wake.json"      # s2-stop-hook-names-respawn R10: the main thread's scheduled wake {until}
+
+
+def _wake_open(payload: dict, sdir: Path) -> None:
+    """R10: a main-thread ScheduleWakeup call with a finite, positive `delaySeconds` writes
+    `wake.json` {until}: its time, by this clock. Never raises."""
+    try:
+        ti = payload.get("tool_input")
+        delay = ti.get("delaySeconds") if isinstance(ti, dict) else None
+        if (payload.get("agent_id") or payload.get("tool_name") != "ScheduleWakeup"
+                or not _num(delay) or not 0 < float(delay) < 1e9):
+            return
+        store._write_private(sdir / WAKE, json.dumps({"until": time.time() + float(delay)}))
+    except Exception:                                   # noqa: BLE001
+        pass
+
+
+def _wake_pending(sdir: Path) -> bool:
+    """R10: a scheduled wake whose time has not come (`wake.json` {until} in the future)."""
+    until = _load_json(sdir / WAKE).get("until")
+    return bool(_num(until) and float(until) > time.time())
+
+
 def _jobs_open(sdir: Path) -> list:
     """The records under `jobs/`, [(path, the object or {} when it does not parse)], by name;
     a temp file (a leading dot) is none. [] when the folder is absent."""
@@ -4251,9 +4337,10 @@ def _jobs_open(sdir: Path) -> list:
 
 def _jobs_notice(payload: dict, env) -> None:
     """rc2 R3: each `<task-notification>` block of a main-thread prompt removes the record its
-    `<tool-use-id>` names, or whose `task` its `<task-id>` names, whatever its status. A
-    prompt with no block costs one substring test, one with blocks a scan linear in its
-    length (pl2 R7); a fault leaves the records."""
+    `<tool-use-id>` names, or whose `task` its `<task-id>` names, whatever its status; a
+    Monitor's only where the block has a `<status>` before any `<event>` (R16: an event's
+    notice leaves it running). A prompt with no block costs one substring test, one with
+    blocks a scan linear in its length (pl2 R7); a fault leaves the records."""
     try:
         prompt = payload.get("prompt")
         if not (isinstance(prompt, str) and NOTICE_OPEN in prompt) or payload.get("agent_id"):
@@ -4261,16 +4348,19 @@ def _jobs_notice(payload: dict, env) -> None:
         sdir = _session_dir(payload.get("session_id"), env, fallback=False)
         if sdir is None:
             return
-        calls, tasks = set(), set()
+        named, ended = set(), set()                     # ended: by a block with a status
         for block in _blocks(prompt, NOTICE_OPEN, NOTICE_CLOSE):
-            calls.update(_tag_values(block, "tool-use-id"))
-            tasks.update(_tag_values(block, "task-id"))
-        calls.discard("")
-        tasks.discard("")
-        if not (calls or tasks):
+            ids = {(tag, v) for tag in ("tool-use-id", "task-id")
+                   for v in _tag_values(block, tag) if v}
+            named |= ids
+            if _tag_values(block.partition("<event>")[0], "status"):
+                ended |= ids
+        if not named:
             return
         for p, rec in _jobs_open(sdir):
-            if p.name in calls or (isinstance(rec.get("task"), str) and rec["task"] in tasks):
+            by = ended if "until" in rec else named
+            if ("tool-use-id", p.name) in by or (isinstance(rec.get("task"), str)
+                                                 and ("task-id", rec["task"]) in by):
                 p.unlink(missing_ok=True)
     except Exception:                                   # noqa: BLE001
         pass
@@ -4376,6 +4466,9 @@ def _post_tool_use(payload: dict, env) -> dict:
     if sdir is not None:
         _confirm(payload, sdir)
         _job_open(payload, sdir)                         # rc2 R2: never raises
+        _wake_open(payload, sdir)                        # s2-stop-hook R10: never raises
+        _monitor_open(payload, sdir)                     # s2-stop-hook R16: never raises
+        _monitor_stopped(payload, sdir)                  # s2-stop-hook R16: never raises
         _park_stopped(payload, sdir)                     # hw4 P4: never raises
     line = _ran_unconfirmed(payload, env, sdir)          # rc3 R2: read first, it only reads
     return _with_respawn(_post_meter(payload, env, sdir,
@@ -4588,8 +4681,150 @@ def stop(payload: dict, env=None) -> dict:
         start = _turn_start(payload, env)
         _stamp(payload, env, TURN_ENDED, {"at": time.time()})
         _backs(payload, env)
-        return _burst_stop(payload, env, start)
+        return _burst_stop(payload, env, start) or _respawn_stop(payload, env)
     return {}
+
+
+# ---- past the checkpoint line, the respawn line (row s2-stop-hook-names-respawn) -------------
+
+RESPAWN_LINE = "agentik session checkpoint --respawn --charter {f}"
+HANDOVER = "handover.json"  # R13: the single-shot latch {handover_requested: 1}, the session's own
+RESPAWN_STOP = ("RESPAWN: past the checkpoint line ({pct}% used) with nothing out and no respawn "
+                "mark: bring the charter current with a Next act that opens RESPAWN:, commit, "
+                "then run `{line}` in a foreground call of its own and end the turn{wait}")
+WAIT_CLAUSE = ("; where the sitting waits on the owner's reply or a command in the owner's "
+               "terminal, run `agentik session checkpoint --waiting-owner` and end the turn")
+RESPAWN_LATCHED = ("agentik-session: past the checkpoint line the handover was asked for at an "
+                   "earlier Stop, so this one passes; the respawn line is `{line}`")
+RESPAWN_UNSUPERVISED = ("agentik-session: past the checkpoint line ({pct}% used) with no "
+                        "supervisor, this Stop passes; the respawn line is `{line}`")
+RESPAWN_UNSAVED = ("agentik-session: the handover latch cannot be saved, so this Stop passes "
+                   "(fail open); the respawn line is `{line}`")
+
+
+def _latched(sdir: Path) -> bool:
+    """R13: the latch is set (`handover.json` {handover_requested: 1}), read from state alone."""
+    return _load_json(sdir / HANDOVER).get("handover_requested") == 1
+
+
+def _latch_set(sdir: Path) -> bool:
+    """R13: set the latch and read it back; False where it is not kept (R10). Never raises."""
+    try:
+        store._write_private(sdir / HANDOVER, json.dumps({"handover_requested": 1,
+                                                          "at": time.time()}))
+        return _latched(sdir)
+    except Exception:                                   # noqa: BLE001
+        return False
+
+
+def _recorded_charter(sdir: Path) -> str | None:
+    """The charter this sitting's `charter open` recorded (`charter.json` {path}): absolute,
+    a file, a path _SAFE_PATH takes; else None. Never raises."""
+    try:
+        rec = _load_json(sdir / CHARTER_REC).get("path")
+        if isinstance(rec, str) and os.path.isabs(rec) and _SAFE_PATH.match(rec) \
+                and os.path.isfile(rec):
+            return rec
+    except Exception:                                   # noqa: BLE001
+        pass
+    return None
+
+
+def _respawn_due(sid, env) -> tuple | None:
+    """R7: (the session's folder, its meter, the respawn line) where the sitting keeps the
+    discipline, its posture is not `off`, its meter is read (not on a guessed window) and the
+    used share is at or past `burst.line` (the row's `checkpoint_at`); the line names the
+    recorded charter, else NO_CHARTER. None otherwise and on any fault."""
+    try:
+        sdir = _session_dir(sid, env, fallback=False)
+        if sdir is None:
+            return None
+        s = _load_json(sdir / "resolved.json").get("session") or {}
+        if not isinstance(s, dict) or not discipline(s) or state(sid, env)[0].posture == "off":
+            return None
+        m = meter.load(sdir)
+        if not isinstance(m, dict) or m.get("window_guessed") is True:
+            return None
+        line = _burst_frac(s)
+        if not (_num(line) and 0 < float(line) <= 1 and _past_share(m, line)):
+            return None
+        return sdir, m, RESPAWN_LINE.format(f=_recorded_charter(sdir) or NO_CHARTER)
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def respawn_line(sid, env) -> str | None:
+    """R3: the respawn line past the checkpoint line (`_respawn_due`), else None."""
+    due = _respawn_due(sid, env)
+    return due[2] if due else None
+
+
+def _respawn_named(sid, env) -> str:
+    """R4: the cadence reminder's clause past the checkpoint line, else ""."""
+    line = respawn_line(sid, env) if isinstance(sid, str) else None
+    return f" Past the checkpoint line the close is the respawn form: `{line}`." if line else ""
+
+
+def _supervised(sid, env) -> bool:
+    """R13, R14: a supervisor is active: launcher-respawn mode (the chain, CHAIN_VAR) or an
+    unattended sitting a supervisor holds (`CLAUDE_SESSION_SERVICE` names this session's own
+    id, `lines._marked`, rs1 R1), the chain variable set or not."""
+    from . import lines
+    return bool(CHAIN_RE.match(str(env.get(CHAIN_VAR) or ""))) or lines._marked(env, sid)
+
+
+def _respawn_stop(payload: dict, env) -> dict:
+    """R1, R8, R13: the main thread's Stop past the checkpoint line (`_respawn_due`) with a
+    charter recorded, no `respawn.json` (whose presence clears the latch), none out by
+    `room.burst_out`, no `jobs/` record out (`_waits_open`, R16) and no scheduled wake pending (R10). Below
+    `checkpoint_at` (the row's `handover_at`) a `checkpoint --waiting-owner` mark passes it
+    quietly and sets no latch. With no supervisor (`_supervised`) it never blocks and warns with
+    the respawn line. With one, the latch set passes it with the warning; else it sets the
+    latch and blocks once, and a latch that is not kept passes it with the warning (R10). A
+    pass past the line spends the mark; below the line nothing is written (R11). {} on any
+    fault."""
+    from . import room
+    try:
+        sid = payload.get("session_id")
+        if payload.get("agent_id") or not (isinstance(sid, str) and _SID.match(sid)):
+            return {}
+        due = _respawn_due(sid, env)
+        if due is None:
+            return {}                                   # R11: the mark waits for the line
+        sdir, m, line = due
+        marked = sessionconfig.load_overlay(sid).get(WAITING_OWNER) is True
+
+        def passes(out=None):
+            try:
+                if marked:
+                    sessionconfig.save_overlay({WAITING_OWNER: False}, sid)
+            except Exception:                           # noqa: BLE001  (the pass stands)
+                pass
+            return out or {}
+
+        if os.path.lexists(sdir / MARKER):
+            try:
+                (sdir / HANDOVER).unlink(missing_ok=True)   # R13: the respawn mark clears it
+            except OSError:
+                pass
+            return passes()
+        if (_recorded_charter(sdir) is None or room.burst_out(sid, env) != []
+                or _waits_open(sdir) or _wake_pending(sdir)):
+            return passes()
+        high = _past_checkpoint(m)                      # R7: the row's handover_at
+        if not high and marked:
+            return passes()
+        pct = int(min(max(float(m.get("pct_context")), float(m.get("pct_turns"))), 999.0))
+        if not _supervised(sid, env):
+            return passes({"systemMessage": RESPAWN_UNSUPERVISED.format(pct=pct, line=line)})
+        if _latched(sdir):
+            return passes({"systemMessage": RESPAWN_LATCHED.format(line=line)})
+        if not _latch_set(sdir):
+            return passes({"systemMessage": RESPAWN_UNSAVED.format(line=line)})
+        return {"decision": "block", "reason": RESPAWN_STOP.format(
+            pct=pct, line=line, wait="" if high else WAIT_CLAUSE)}
+    except Exception:                                   # noqa: BLE001
+        return {}
 
 
 # ---- a burst's last hand-back (packet bs4a-burst-line; hq design/35 item 11) -----------------
@@ -4771,8 +5006,8 @@ def _burst_stop(payload: dict, env, start=None) -> dict:
     ledger's (F6). So no state of the session's folder holds two Stops in a row with no
     helper's end between them, and a stamp not written holds nothing. sw11a n630: a job's
     notice delivered inside a turn reaches no prompt hook, so first, while a `jobs/` record
-    that is no watcher's is open, the transcript's last 8 MiB (the payload's, else meter.json's)
-    is read: each notice the harness wrote goes to `_jobs_notice` (fix 1 F1: only a string that
+    that is no watcher's, or a Monitor's (R16), is open, the transcript's last 8 MiB (the
+    payload's, else meter.json's) is read: each notice the harness wrote goes to `_jobs_notice` (fix 1 F1: only a string that
     starts with the notice's tag at `queue-operation.content`, at `attachment.prompt` of a
     `queued_command`, or as a `user` entry's string `message.content`; a tool's result or the
     assistant's words copied in `api-request-blob` that quote a notice clear nothing).
@@ -4785,9 +5020,9 @@ def _burst_stop(payload: dict, env, start=None) -> dict:
             return {}
         sid = payload.get("session_id")
         sdir = _session_dir(sid, env, fallback=False)
-        held = ([p for p, r in _jobs_open(sdir) if r.get("watcher") is not True]
-                if sdir is not None else [])
-        tp = held and (payload.get("transcript_path")
+        recs = _jobs_open(sdir) if sdir is not None else []
+        held = [p for p, r in recs if r.get("watcher") is not True]
+        tp = (held or any("until" in r for _, r in recs)) and (payload.get("transcript_path")
                        or ((meter.load(sdir) or {}).get("transcript") or {}).get("path"))
         if isinstance(tp, str) and tp:
             def notice(o):
@@ -5452,7 +5687,10 @@ def dispatch(event: str) -> int:
     except Exception as e:       # s2-hook-fail-closed R2: a gated tool's PreToolUse denies
         out = _dispatch_failed(event, payload, e)
     if (event in SILENT and not (event in ("subagent-stop", "SubagentStop", "stop", "Stop")
-            and out.get("decision") == "block")) or (event in QUIET_PASS and not out):  # hw4b K1, bs4a L5
+            and out.get("decision") == "block")
+            and not (event in ("stop", "Stop") and isinstance(out, dict)    # s2-stop-hook R2:
+                     and isinstance(out.get("systemMessage"), str))) or (   # the fail-open line
+            event in QUIET_PASS and not out):  # hw4b K1, bs4a L5
         return 0
     print(json.dumps(out or {}))
     if isinstance(out, dict) and out.get("decision") == "block":
