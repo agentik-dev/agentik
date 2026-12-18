@@ -279,6 +279,17 @@ def test_r8_the_time_since_the_shims_start_counts(box):
     assert exits(box) == [("PreToolUse", 124), ("PreToolUse", 0)]
 
 
+def test_r8_with_no_valid_start_the_runners_own_counts():
+    """A runner that began 60 s ago is past its deadline; one that began now is not."""
+    child = ("import sys, time\nfrom claude_session import pretool\n"
+             "pretool.main(lambda: time.sleep(1), time.monotonic() - float(sys.argv.pop(1)))\n")
+    for ago, want in (("60", 2), ("0", 0)):
+        r = subprocess.run([sys.executable, "-c", child, ago, "hook", "PreToolUse"], text=True,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        assert r.returncode == want, r.stderr
+    assert "began = time.monotonic()" in (ROOT / "plugin/lib/agentik-session").read_text()
+
+
 # ---- R2: the figure is the declaration's
 
 def test_r2_the_declared_timeout_moves_the_deadline(box):
