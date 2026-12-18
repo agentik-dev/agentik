@@ -17,8 +17,9 @@ import sys
 import time
 from pathlib import Path
 
-from . import (admission, charter, doctor, gitinfo, harness, hooks, install, instructionguard,
-               ledger, measure, meter, mod, plug, records, resolver, rules,
+from . import (admission, charter, doctor, gitinfo, guardproc, harness, hooks, install, instructionguard,
+               ledger, measure, meter, mod, plug, pretool, records, resolver,
+               rules,
                sessionconfig, store, tiers)
 from . import state as statefile
 from . import SEMVER
@@ -141,9 +142,10 @@ def cmd_hook(args) -> int:
     Packet hk1 R1, for a call the shim measures: SIGTERM writes the row with exit 143 and exits
     143; the hook's own deadline (harness.deadline, half a second inside its wall) writes it with
     exit 124 and exits 0 with nothing printed, so the call passes as an engine's cut lets it.
-    Row s2-hook-timeout-fail-closed: at PreToolUse's the call is denied instead, on stdout and
-    stderr, with exit 2, and that deadline is armed with no valid start too, where there is no
-    row and TERM is left as it was.
+    Row s2-hook-timeout-fail-closed: a PreToolUse hook takes none of this. Its guard runs in a
+    process of its own, and the one that holds its deadline answers the host, writes the row and
+    takes the TERM (pretool.run); the runner starts the two before this module is imported, and a
+    hook reached another way starts them here.
     Both leave by `os._exit`, so nothing buffered is printed and no teardown runs; `done`, set
     before the row of a hook that ended, keeps a late signal from writing a second one.
     Review 1's F2: the handlers stay in place until that row is written, so a TERM as the hook
@@ -154,14 +156,16 @@ def cmd_hook(args) -> int:
     if args.event == "capture":     # hw4 P6: a verb, not an event: no hook row
         return cmd_capture(args)
     t0 = harness.take_t0(os.environ)
+    if args.event in harness.PRE_TOOL:
+        if guardproc.held():
+            return _guard(args.event)
+        return pretool.run(lambda: _guard(args.event), t0, harness.deadline(args.event), args.event)
     code = 1                        # an uncaught exception's exit
     done = []
     # Review 1's F3: armed only for the start record_hook takes (19 digits); an empty or
-    # malformed one (the shim exports "" when `date` fails) arms nothing but a PreToolUse's
-    # deadline.
+    # malformed one (the shim exports "" when `date` fails) arms nothing.
     left = harness.remaining(args.event, t0)
-    armed = (_arm_cut(t0, args.event, done, left)
-             if harness.measured(t0) or args.event in harness.PRE_TOOL else None)
+    armed = _arm_cut(t0, args.event, done, left) if harness.measured(t0) else None
     records.within(time.monotonic() + left)
     try:
         code = hooks.dispatch(args.event)
@@ -179,19 +183,13 @@ def cmd_hook(args) -> int:
         _disarm_cut(armed)
 
 
-def _say_denied() -> None:
-    """Row s2-hook-timeout-fail-closed R9: the deadline's denial on both of the host's channels,
-    by the descriptors, so nothing the handler had buffered goes with it. A channel that is gone
-    is passed over; one that blocks ends the hook, still denying, CUT_GRACE from here."""
-    signal.signal(signal.SIGALRM, lambda signum, frame: os._exit(harness.CUT_DENIED))
-    signal.setitimer(signal.ITIMER_REAL, harness.CUT_GRACE)
-    for fd, text in zip((1, 2), hooks.deadline_denied(harness.ROW.get("tool"))):
-        data = text.encode()
-        try:
-            while data:
-                data = data[os.write(fd, data):]
-        except OSError:
-            pass
+def _guard(event) -> int:
+    """A PreToolUse's guards, in the process that runs them."""
+    records.within(pretool.END[0])
+    try:
+        return hooks.dispatch(event)
+    finally:
+        records.within(None)
 
 
 def _arm_cut(t0, event, done, left):
@@ -206,8 +204,6 @@ def _arm_cut(t0, event, done, left):
             try:
                 try:
                     signal.setitimer(signal.ITIMER_REAL, 0)
-                    if leave == harness.CUT_DENIED:     # first: no row's write may hold it
-                        _say_denied()
                 except Exception:   # noqa: BLE001 - a cut never raises
                     pass
                 records.kill_live()     # rr5a F1: no resolver's group outlives the hook
@@ -216,10 +212,8 @@ def _arm_cut(t0, event, done, left):
                 os._exit(leave)
         return handler
     try:
-        old = (signal.signal(signal.SIGTERM, cut(harness.CUT_TERM, harness.CUT_TERM))
-               if harness.measured(t0) else signal.getsignal(signal.SIGTERM),
-               signal.signal(signal.SIGALRM, cut(
-                   harness.CUT_DEADLINE, harness.CUT_DENIED if event in harness.PRE_TOOL else 0)))
+        old = (signal.signal(signal.SIGTERM, cut(harness.CUT_TERM, harness.CUT_TERM)),
+               signal.signal(signal.SIGALRM, cut(harness.CUT_DEADLINE, 0)))
     except Exception:               # noqa: BLE001 - a measure never fails a hook
         return None
     try:
