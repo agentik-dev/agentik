@@ -517,10 +517,11 @@ def _past_checkpoint(m: dict) -> bool:
 
 def _past_share(m: dict, k) -> bool:
     """The used share, max(pct_context, pct_turns), at or past 100 * k; False when it cannot
-    say (`_past_checkpoint`'s reading, at any line)."""
+    say (`_past_checkpoint`'s reading at main, at any line: R11, an infinite share is past it
+    and a NaN is not)."""
     try:
         used = max(float(m.get("pct_context")), float(m.get("pct_turns")))
-        return math.isfinite(used) and used >= 100.0 * float(k)
+        return used >= 100.0 * float(k)
     except (TypeError, ValueError, OverflowError, AttributeError):
         return False
 
@@ -4229,6 +4230,29 @@ def gate_wait_call(cmd) -> bool:
     return any(tuple(words[:len(w)]) == w for w in _WAIT_WORDS)
 
 
+WAKE = "wake.json"      # s2-stop-hook-names-respawn R10: the main thread's scheduled wake {until}
+
+
+def _wake_open(payload: dict, sdir: Path) -> None:
+    """R10: a main-thread ScheduleWakeup call with a finite, positive `delaySeconds` writes
+    `wake.json` {until}: its time, by this clock. Never raises."""
+    try:
+        ti = payload.get("tool_input")
+        delay = ti.get("delaySeconds") if isinstance(ti, dict) else None
+        if (payload.get("agent_id") or payload.get("tool_name") != "ScheduleWakeup"
+                or not _num(delay) or not 0 < float(delay) < 1e9):
+            return
+        store._write_private(sdir / WAKE, json.dumps({"until": time.time() + float(delay)}))
+    except Exception:                                   # noqa: BLE001
+        pass
+
+
+def _wake_pending(sdir: Path) -> bool:
+    """R10: a scheduled wake whose time has not come (`wake.json` {until} in the future)."""
+    until = _load_json(sdir / WAKE).get("until")
+    return bool(_num(until) and float(until) > time.time())
+
+
 def _jobs_open(sdir: Path) -> list:
     """The records under `jobs/`, [(path, the object or {} when it does not parse)], by name;
     a temp file (a leading dot) is none. [] when the folder is absent."""
@@ -4366,6 +4390,7 @@ def _post_tool_use(payload: dict, env) -> dict:
     if sdir is not None:
         _confirm(payload, sdir)
         _job_open(payload, sdir)                         # rc2 R2: never raises
+        _wake_open(payload, sdir)                        # s2-stop-hook R10: never raises
         _park_stopped(payload, sdir)                     # hw4 P4: never raises
     line = _ran_unconfirmed(payload, env, sdir)          # rc3 R2: read first, it only reads
     return _with_respawn(_post_meter(payload, env, sdir,
@@ -4593,6 +4618,8 @@ WAIT_CLAUSE = ("; where the sitting waits on the owner's reply or a command in t
                "terminal, run `agentik session checkpoint --waiting-owner` and end the turn")
 RESPAWN_FAIL_OPEN = ("agentik-session: {n} Stops in a row were held for the respawn, so this one "
                      "passes (fail open); the respawn line is `{line}`")
+RESPAWN_UNSAVED = ("agentik-session: the count of Stops held for the respawn cannot be saved, so "
+                   "this one passes (fail open); the respawn line is `{line}`")
 
 
 def _recorded_charter(sdir: Path) -> str | None:
@@ -4645,11 +4672,13 @@ def _respawn_named(sid, env) -> str:
 
 def _respawn_stop(payload: dict, env) -> dict:
     """R1, R2, R8: the main thread's Stop past the checkpoint line (`_respawn_due`) with a
-    charter recorded, no `respawn.json`, none out by `room.burst_out` and no `jobs/` record:
-    at or past `checkpoint_at` (the row's `handover_at`) it blocks, the mark ignored; below
-    it, under a launcher (CHAIN_VAR), it blocks unless `checkpoint --waiting-owner` marked the
-    sitting; with no launcher it passes. A third block in a row passes with the warning
-    (R2). Any Stop that passes resets the count and spends the mark. {} on any fault."""
+    charter recorded, no `respawn.json`, none out by `room.burst_out`, no `jobs/` record and
+    no scheduled wake pending (R10): at or past `checkpoint_at` (the row's `handover_at`) it
+    blocks, the mark ignored; below it, under a launcher (CHAIN_VAR), it blocks unless
+    `checkpoint --waiting-owner` marked the sitting; with no launcher it passes. A third
+    block in a row passes with the warning (R2), and so does a block whose count cannot be
+    saved (R10). R9: only a Stop that passes resets the count; past the line it also spends
+    the mark, and below the line it writes nothing more (R11). {} on any fault."""
     from . import room
     try:
         sid = payload.get("session_id")
@@ -4660,25 +4689,35 @@ def _respawn_stop(payload: dict, env) -> dict:
         n = n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
         marked = ov.get(WAITING_OWNER) is True
 
-        def passes(out=None):
-            if n or marked:
-                sessionconfig.save_overlay({STOP_BLOCKS: 0, WAITING_OWNER: False}, sid)
+        def passes(out=None, spend=True):
+            patch = {**({STOP_BLOCKS: 0} if n else {}),
+                     **({WAITING_OWNER: False} if marked and spend else {})}
+            try:
+                if patch:
+                    sessionconfig.save_overlay(patch, sid)
+            except Exception:                           # noqa: BLE001  (the pass stands)
+                pass
             return out or {}
 
         due = _respawn_due(sid, env)
         if due is None:
-            return passes()
+            return passes(spend=False)                  # R11: the mark waits for the line
         sdir, m, line = due
         if (os.path.lexists(sdir / MARKER) or _recorded_charter(sdir) is None
-                or room.burst_out(sid, env) != [] or _jobs_open(sdir)):
+                or room.burst_out(sid, env) != [] or _jobs_open(sdir) or _wake_pending(sdir)):
             return passes()
         high = _past_checkpoint(m)                      # R7: the row's handover_at
         if not high and (marked or not CHAIN_RE.match(str(env.get(CHAIN_VAR) or ""))):
             return passes()
         if n >= STOP_CAP:
             return passes({"systemMessage": RESPAWN_FAIL_OPEN.format(n=n, line=line)})
-        sessionconfig.save_overlay({STOP_BLOCKS: n + 1}, sid)
-        pct = int(max(float(m.get("pct_context")), float(m.get("pct_turns"))))
+        pct = int(min(max(float(m.get("pct_context")), float(m.get("pct_turns"))), 999.0))
+        try:
+            saved = sessionconfig.save_overlay({STOP_BLOCKS: n + 1}, sid)
+        except Exception:                               # noqa: BLE001
+            saved = False
+        if saved is not True:                           # R10: a count not kept never blocks
+            return {"systemMessage": RESPAWN_UNSAVED.format(line=line)}
         return {"decision": "block", "reason": RESPAWN_STOP.format(
             pct=pct, line=line, wait="" if high else WAIT_CLAUSE)}
     except Exception:                                   # noqa: BLE001

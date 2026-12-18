@@ -2162,11 +2162,15 @@ def cmd_checkpoint(args) -> int:
         msg = args.message or ("checkpoint" if not sessionconfig.get_active()
                                else f"checkpoint ({cfg.name})")
         _commit_named(workdir, paths, msg, args.message)
+    # s2-stop-hook-names-respawn R9: a checkpoint never resets the count of Stops held (only
+    # a Stop that passes does). R1, R11: --waiting-owner sets the mark; a plain checkpoint
+    # clears one that is set and otherwise adds no key.
+    waiting = bool(getattr(args, "waiting_owner", False))
+    owner = ({hooks.WAITING_OWNER: True} if waiting
+             else {hooks.WAITING_OWNER: False}
+             if sessionconfig.load_overlay().get(hooks.WAITING_OWNER) is True else {})
     if not sessionconfig.save_overlay({hooks.COUNTER: 0,
-                                       hooks.LAST_CHECKPOINT: time.time(),
-                                       hooks.STOP_BLOCKS: 0,     # s2-stop-hook R2, R1
-                                       hooks.WAITING_OWNER:
-                                           bool(getattr(args, "waiting_owner", False))}):
+                                       hooks.LAST_CHECKPOINT: time.time(), **owner}):
         _die("could not record the checkpoint (no session overlay path)")
     # One `git status` (ADV6-5); a failed or timed-out one reads unknown, never
     # clean (review r6 E2). Outside a repository there is no tree line at all.
