@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_session import cli, doctor, harness, resolver
+from claude_session import cli, doctor, guardproc, harness, resolver
 
 ROOT = Path(__file__).resolve().parents[1]
 FLOOR = "/usr/bin/python3"
@@ -541,6 +541,20 @@ def test_r13_a_blocked_timer_signal_does_not_hold_the_deadline(box):
              "os.execv(sys.argv[1], sys.argv[1:])")
     denied(hosted(box, "guard", wall=3, argv=[sys.executable, "-c", block,
                                               *box.argv("shim", "PreToolUse")]), "Bash", "2.5")
+
+
+def test_r13_a_group_the_system_will_not_set_costs_no_call(monkeypatch):
+    """The kernel refused a guard its group now and then where it led it already."""
+    real = os.setpgid
+
+    def refused(pid, group):
+        real(pid, group)
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(guardproc.os, "setpgid", refused)
+    seen = []
+    code = guardproc.run(lambda: 0, time.monotonic() + 20, lambda note, why: ("", "", 2),
+                         lambda *a: seen.append(a))
+    assert (code, seen) == (0, [(0, {}, False)])
 
 
 def test_r13_the_two_components_hold_it_by_the_same_bytes():
