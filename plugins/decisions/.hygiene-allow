@@ -38,6 +38,8 @@ README.md: sibling                      # the plugin's name and its install line
 pyproject.toml: sibling                 # the package is named for the plugin
 .claude/respeak/*: sibling              # this repo's own respeak config
 assets/*: sibling                       # the icon's file name
+features/steps/*: sibling               # the steps run the plugin's package and name its fixtures
+features/*.feature: sibling             # the feature files name the plugin's verbs and its spec records
 design/d17-four-verbs.md: sibling       # the design names the plugin
 design/d18-one-flow.md: sibling         # the design names the plugin
 design/d23-backlog-view.md: sibling     # the design names the plugin
