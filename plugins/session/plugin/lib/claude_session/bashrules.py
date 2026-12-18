@@ -42,8 +42,10 @@ def _word(text: str) -> "re.Pattern[str]":
 # R6: a helper's push. `push` alone is read with only `\w` as its border, so `--push`,
 # `git-push` and `http-push` hold it too.
 _PUSH = re.compile(r"(?<!\w)(?:push|send-pack)(?!\w)")
-_PUBLISH = _word(r"gate\s+(?:-\S*\s+)*publish")
-_LAND = _word(r"gate\s+(?:-\S*\s+)*(?:land|train|batch-merge)")
+# a gate verb, group 1, after the flags; one with no verb there is matched with its flags and no
+# group, and `_found` passes it (s2-hook-timeout-fail-closed R15: each flag is read once)
+_PUBLISH, _LAND = (re.compile(r"(?<![\w-])gate\s+(?:-\S*\s+)*((?:%s)(?![\w-]))?" % verb)
+                   for verb in ("publish", "land|train|batch-merge"))
 _PUSH_FLAG = re.compile(r"(?<!\S)--p(?:u(?:sh?)?)?(?=[\s'\"=]|\Z)")
 _GH, _PR, _MERGE, _REPO, _SYNC, _API = (_word(w) for w in ("gh", "pr", "merge", "repo", "sync",
                                                             "api"))
@@ -56,8 +58,9 @@ _API_PATH = re.compile(r"merges|refs|rename|contents")
 _STASH_PUSH = _word(r"stash\s+push")
 # a gate verb's operands after `--`, the end of its options, are names, never a flag: plain
 # words alone, up to the simple command's end (a `$`, quote or backquote among them is read)
-_OPERANDS = re.compile(r"(%s[^;&|\n]*?(?<!\S)--)((?:[ \t]+[^\s;&|<>()`$'\"\\]+)+)"
-                       r"(?=[ \t]*(?:[;&|\n]|\Z))" % _LAND.pattern)
+_ENDS = re.compile(r"[;&|\n]|\Z")
+_NOT_PLAIN = re.compile(r"[<>()`$'\"\\]|[^\S \t]")
+_DASHES = re.compile(r"(?<!\S)--(?=[ \t]+[^ \t])")
 
 # R7: `rm` as a command's word (a path before it allowed), and the words up to the next operator
 _RM = re.compile(r"(?<![\w./-])(?:/[\w.-]+)*/?rm(?=\s)([^;&|\n)`]*)")
@@ -89,21 +92,47 @@ def check(line: str, helper: bool = False) -> Optional[str]:
     return None
 
 
+def _found(pattern: "re.Pattern[str]", line: str, at: int = 0):
+    """`pattern`'s first match from `at`, a gate verb's the first that holds its verb."""
+    if pattern not in (_PUBLISH, _LAND):
+        return pattern.search(line, at)
+    return next((m for m in pattern.finditer(line, at) if m.group(1)), None)
+
+
 def _after(line: str, *patterns: "re.Pattern[str]") -> int:
     """Where the last of the patterns ends in `line`, each found after the one before it, or 0
     where one is not found."""
     at = 0
     for pattern in patterns:
-        found = pattern.search(line, at)
+        found = _found(pattern, line, at)
         if found is None:
             return 0
         at = found.end()
     return at
 
 
+def _less_operands(line: str) -> str:
+    """`line` with the operands of each landing verb blanked: the plain words after the first `--`
+    that has plain words alone from it to the simple command's end."""
+    out, at, done, read = [], 0, 0, 0
+    while found := _found(_LAND, line, at):
+        at = start = found.end()
+        if at <= read:          # the same command, with no such `--` after an earlier verb
+            continue
+        read = _ENDS.search(line, at).start()
+        for m in _NOT_PLAIN.finditer(line, at, read):
+            start = m.end()
+        dashes = _DASHES.search(line, start, read)
+        if dashes:
+            at = dashes.end() + len(line[dashes.end():read].rstrip(" \t"))
+            out += [line[done:dashes.end()], " " * (at - dashes.end())]
+            done = at
+    return "".join(out) + line[done:]
+
+
 def _pushes(line: str) -> bool:
-    line = _OPERANDS.sub(lambda m: m.group(1) + " " * len(m.group(2)), line)
-    if (_PUSH.search(_STASH_PUSH.sub(" ", line)) or _PUBLISH.search(line)
+    line = _less_operands(line)
+    if (_PUSH.search(_STASH_PUSH.sub(" ", line)) or _found(_PUBLISH, line)
             or _after(line, _LAND, _PUSH_FLAG) or _after(line, _GH, _PR, _MERGE)
             or _after(line, _GH, _REPO, _SYNC)):
         return True
