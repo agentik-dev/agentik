@@ -184,7 +184,10 @@ def run(body, end, denied, row=None, term=None, warm=None):
         pid = -1
     if pid == 0:
         try:
-            os.setpgid(0, 0)
+            try:
+                os.setpgid(0, 0)    # the child's call alone: macOS refuses one of two now and then
+            except OSError:
+                pass
             signal.pthread_sigmask(signal.SIG_SETMASK, held_off)
             os.close(rd)
             _guard(body, wr)
@@ -207,10 +210,6 @@ def run(body, end, denied, row=None, term=None, warm=None):
     old = {}
     try:
         if pid > 0:
-            try:
-                os.setpgid(pid, pid)    # as the child does: whichever is first
-            except OSError:
-                pass
             try:
                 for s in _ENDS:
                     if signal.getsignal(s) != signal.SIG_IGN:
