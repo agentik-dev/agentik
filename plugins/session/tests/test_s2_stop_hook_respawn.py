@@ -1,6 +1,6 @@
 """Row s2-stop-hook-names-respawn: past the checkpoint line the Stop hook names the respawn
-line, with a guard against an owner-question deadlock (rulings R1 to R5, R7, R8; review 1's
-fix round R9 to R11).
+line, with a guard against an owner-question deadlock (rulings R1, R3 to R5, R7, R8; review
+1's fix round R10, R11; R13's single-shot handover latch, which replaces R2's count and R9).
 
 R7: the row's `checkpoint_at` is the profile's `burst.line` (0.5 here); its `handover_at` is the
 profile's `checkpoint_at` (0.8 here). The state is a session folder in the test's own temp
@@ -60,9 +60,20 @@ def _at(pct, cadence=None):
          "turns": 16}))
 
 
-def _stop(cwd):
-    return hooks.stop({"session_id": SID, "hook_event_name": "Stop", "stop_hook_active": False,
+def _stop(cwd, active=False):
+    return hooks.stop({"session_id": SID, "hook_event_name": "Stop", "stop_hook_active": active,
                        "cwd": str(cwd)}, os.environ)
+
+
+def _warns(out, charter):
+    """R13: the Stop passes (no decision) with a warning naming the respawn line."""
+    assert out.get("decision") is None, out
+    assert _line(charter) in (out.get("systemMessage") or ""), out
+    return True
+
+
+def _latch():
+    return _sdir() / hooks.HANDOVER
 
 
 def _checkpoint(*flags):
@@ -105,21 +116,26 @@ def test_r1_chain_at_or_above_handover_blocks_and_ignores_the_mark(home, chained
 
 
 @pytest.mark.parametrize("mark", [False, True])
-def test_r1_no_chain_between_passes(home, mark):
-    cwd, _ = home
+def test_r13_no_supervisor_between_warns_and_the_mark_passes_quietly(home, mark):
+    cwd, charter = home
     _at(BETWEEN)
     if mark:
         assert _checkpoint("--waiting-owner")[0] == 0
-    assert _stop(cwd) == {}
+        assert _stop(cwd) == {}
+    else:
+        assert _warns(_stop(cwd), charter)
+    assert not _latch().exists()
 
 
 @pytest.mark.parametrize("mark", [False, True])
-def test_r1_no_chain_at_or_above_handover_blocks(home, mark):
+def test_r13_no_supervisor_at_90_never_blocks(home, mark):
     cwd, charter = home
-    _at(ABOVE)
+    _at(90.0)
     if mark:
         assert _checkpoint("--waiting-owner")[0] == 0
-    assert _blocks(_stop(cwd), charter)
+    for _ in range(3):
+        assert _warns(_stop(cwd), charter)
+    assert not _latch().exists()
 
 
 def test_r1_a_respawn_mark_passes(home, chained):
@@ -137,31 +153,70 @@ def test_r1_a_job_out_passes(home, chained):
     assert _stop(cwd) == {}
 
 
-# ---- R2: at most two blocks in a row ---------------------------------------------------------
+# ---- R13: the single-shot handover latch (replaces R2's count and R9's reset) ----------------
 
-def test_r2_three_stops_the_third_passes_with_the_warning(home, chained):
+def test_r13_the_latch_blocks_once_then_every_stop_passes_with_the_warning(home, chained):
     cwd, charter = home
     _at(ABOVE)
     assert _blocks(_stop(cwd), charter)
+    assert json.loads(_latch().read_text()).get("handover_requested") == 1
+    for _ in range(4):
+        assert _warns(_stop(cwd), charter)
+
+
+@pytest.mark.parametrize("flags", [(), ("--waiting-owner",)])
+def test_r13_checkpoints_between_stops_give_one_block_only(home, chained, flags):
+    """F1's reproduction: at or above the handover line, six Stops each answered by a plain
+    checkpoint or a `--waiting-owner` one (ignored there): one block, then passes."""
+    cwd, _ = home
+    _at(ABOVE)
+    got = []
+    for _ in range(6):
+        got.append(_stop(cwd).get("decision"))
+        assert _checkpoint(*flags)[0] == 0
+    assert got == ["block"] + [None] * 5, got
+
+
+def test_r13_the_marked_pass_between_the_lines_sets_no_latch(home, chained):
+    cwd, charter = home
+    _at(BETWEEN)
+    assert _checkpoint("--waiting-owner")[0] == 0
+    assert _stop(cwd) == {}
+    assert not _latch().exists()
     assert _blocks(_stop(cwd), charter)
-    third = _stop(cwd)
-    assert third.get("decision") is None, third
-    warn = third.get("systemMessage") or ""
-    assert "2" in warn and _line(charter) in warn, third
-    assert _blocks(_stop(cwd), charter)                 # the pass reset the count
 
 
-def test_r2_the_warning_is_printed_by_dispatch(home, chained, monkeypatch, capsys):
+def test_r13_the_respawn_mark_clears_the_latch(home, chained):
     cwd, charter = home
     _at(ABOVE)
-    _stop(cwd), _stop(cwd)
+    assert _blocks(_stop(cwd), charter)
+    (_sdir() / hooks.MARKER).write_text("{}")
+    assert _stop(cwd) == {}
+    assert not _latch().exists()
+    (_sdir() / hooks.MARKER).unlink()
+    assert _blocks(_stop(cwd), charter)
+
+
+def test_r13_the_latch_is_read_from_state_alone(home, chained):
+    """The session's own state sets the latch; the host's `stop_hook_active` plays no part."""
+    cwd, charter = home
+    _at(ABOVE)
+    assert _blocks(_stop(cwd, active=True), charter)    # no latch: a host's flag never passes
+    _latch().unlink()
+    _latch().write_text(json.dumps({"handover_requested": 1}))
+    assert _warns(_stop(cwd, active=False), charter)
+
+
+def test_r13_the_warning_is_printed_by_dispatch(home, chained, monkeypatch, capsys):
+    cwd, charter = home
+    _at(ABOVE)
+    _stop(cwd)
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
         {"session_id": SID, "hook_event_name": "Stop", "stop_hook_active": True,
          "cwd": str(cwd)})))
     assert hooks.dispatch("Stop") == 0
     printed = json.loads(capsys.readouterr().out)
     assert "decision" not in printed and _line(charter) in printed["systemMessage"]
-
 
 # ---- R3: a plain checkpoint past the line prints the respawn line ---------------------------
 
@@ -206,44 +261,6 @@ def test_r5_below_the_line_checkpoint_and_cadence_unchanged(home):
     assert "--respawn" not in ctx, ctx
 
 
-# ---- R9 (review 1 F1): only a Stop that passes resets the count ------------------------------
-
-@pytest.mark.parametrize("flags", [(), ("--waiting-owner",)])
-def test_r9_checkpoints_between_stops_never_give_three_blocks_in_a_row(home, chained, flags):
-    """F1's reproduction: at or above the handover line, six Stops each answered by a plain
-    checkpoint or a `--waiting-owner` one (ignored there); the third of each run passes."""
-    cwd, _ = home
-    _at(ABOVE)
-    got = []
-    for _ in range(6):
-        got.append(_stop(cwd).get("decision"))
-        assert _checkpoint(*flags)[0] == 0
-    assert got == ["block", "block", None] * 2, got
-
-
-def test_r9_between_the_lines_the_marked_pass_resets_the_count(home, chained):
-    cwd, charter = home
-    _at(BETWEEN)
-    assert _blocks(_stop(cwd), charter)
-    assert _checkpoint("--waiting-owner")[0] == 0
-    assert sessionconfig.load_overlay(SID).get(hooks.STOP_BLOCKS) == 1   # the mark keeps it
-    assert _stop(cwd) == {}                                              # the mark's pass ...
-    assert _blocks(_stop(cwd), charter)                                  # ... reset it
-    assert _blocks(_stop(cwd), charter)
-
-
-def test_r9_the_respawn_mark_resets_the_count(home, chained):
-    cwd, charter = home
-    _at(ABOVE)
-    assert _blocks(_stop(cwd), charter)
-    assert _blocks(_stop(cwd), charter)
-    (_sdir() / hooks.MARKER).write_text("{}")
-    assert _stop(cwd) == {}
-    (_sdir() / hooks.MARKER).unlink()
-    assert _blocks(_stop(cwd), charter)
-    assert _blocks(_stop(cwd), charter)
-
-
 # ---- R10 (review 1 notes 1, 4, 8) ------------------------------------------------------------
 
 def test_r10_a_helper_out_passes(home, chained):
@@ -281,22 +298,19 @@ def test_r10_a_scheduled_wake_pending_passes_until_its_time(home, chained):
     assert _blocks(_stop(cwd), charter)
 
 
-@pytest.mark.parametrize("how", ["false", "raises"])
-def test_r10_an_unsaveable_count_passes_with_the_warning(home, chained, monkeypatch, how):
-    """Note 8: `save_overlay` returning False or raising: each Stop passes with the warning."""
+@pytest.mark.parametrize("how", ["unread", "raises"])
+def test_r10_an_unsaveable_latch_passes_with_the_warning(home, chained, monkeypatch, how):
+    """Note 8, under R13: a latch that cannot be written (the write raises) or does not read
+    back (the write did nothing): each Stop passes with the warning, never a block."""
     cwd, charter = home
     _at(ABOVE)
-
-    def save(patch, sid=None):
-        if how == "raises":
-            raise OSError("no room")
-        return False
-    monkeypatch.setattr(sessionconfig, "save_overlay", save)
+    if how == "raises":
+        _latch().mkdir()
+    else:
+        from claude_session import store
+        monkeypatch.setattr(store, "_write_private", lambda path, text: None)
     for _ in range(3):
-        out = _stop(cwd)
-        assert out.get("decision") is None, out
-        assert _line(charter) in (out.get("systemMessage") or ""), out
-
+        assert _warns(_stop(cwd), charter)
 
 # ---- R11 (review 1 notes 6, 7): below the line nothing moves ---------------------------------
 
@@ -311,7 +325,7 @@ def test_r11_below_the_line_no_overlay_write_and_no_new_keys(home, chained, monk
     _at(BELOW_LINE)
     assert _checkpoint()[0] == 0
     keys = set(sessionconfig.load_overlay(SID))
-    assert not keys & {hooks.STOP_BLOCKS, hooks.WAITING_OWNER}, keys
+    assert hooks.WAITING_OWNER not in keys and not _latch().exists(), keys
     assert _checkpoint("--waiting-owner")[0] == 0
     before = sessionconfig.load_overlay(SID)
     writes = []
@@ -320,3 +334,4 @@ def test_r11_below_the_line_no_overlay_write_and_no_new_keys(home, chained, monk
                         lambda patch, sid=None: writes.append(patch) or real(patch, sid))
     assert _stop(cwd) == {}
     assert writes == [] and sessionconfig.load_overlay(SID) == before, writes
+    assert not _latch().exists()
