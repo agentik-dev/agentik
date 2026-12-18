@@ -46,6 +46,7 @@ observer/verdict.py: sibling
 
 # The roots resolver falls back to the session and relay state folders' names before agentik-r1, aliases until 2026-12-31.
 observer/roots.py: renamed,sibling
+features/steps/contract_steps.py: renamed  # 8.1's legacy fixture home names a root's old folder, as observer/roots.py reads it
 
 # The Makefile names the sibling tools whose steps it runs: the ledger check and the README renderer.
 Makefile: sibling

@@ -23,6 +23,9 @@ if str(ROOT / "lib") not in sys.path:
 
 from agentik_core import repo_cli, search_cli, state_db, work_cli  # noqa: E402
 
+# The repository a finding parked with no import names (schema 2's `park_finding`).
+PARKED_BY = state_db.Identity("/made-up/records", "folder")
+
 NOW = 1765620000.0  # 2025-12-13T10:00:00Z
 DAY = 86400.0
 SGR_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -346,7 +349,7 @@ class TestR2FindingsCLI(BaseI1Test):
                 )
             for idx in range(1, 5):
                 state_db.park_finding(
-                    conn, records_repo="demo-hq", ext_id="n%d" % idx, level="S4",
+                    conn, records_repo="demo-hq", identity=PARKED_BY, ext_id="n%d" % idx, level="S4",
                     finding="finding %d" % idx, evidence="none", area="cli",
                     section="Core", source_path="NICE_TO_HAVE.md", source_line=5 + idx,
                     now=NOW,
@@ -527,7 +530,7 @@ class TestR3StateExportCLI(BaseI1Test):
                 (state_db.iso(NOW - 120 * DAY), state_db.iso(NOW - 95 * DAY), state_db.iso(NOW - 95 * DAY)[:10]),
             )
             state_db.park_finding(
-                conn, records_repo="demo-hq", ext_id="n1", level="S3",
+                conn, records_repo="demo-hq", identity=PARKED_BY, ext_id="n1", level="S3",
                 finding="parked s3", now=NOW,
             )
         finally:
@@ -892,11 +895,11 @@ class TestR6SearchCLI(BaseI1Test):
                 (str(repo_b), state_db.iso(NOW)),
             )
             state_db.park_finding(
-                conn, records_repo=str(repo_a), ext_id="n1", level="S3",
+                conn, records_repo=str(repo_a), identity=PARKED_BY, ext_id="n1", level="S3",
                 finding="Alpha cobalt finding", now=NOW,
             )
             state_db.park_finding(
-                conn, records_repo=str(repo_b), ext_id="n1", level="S3",
+                conn, records_repo=str(repo_b), identity=PARKED_BY, ext_id="n1", level="S3",
                 finding="Beta cobalt finding", now=NOW,
             )
             search_cli.index_store(conn)
@@ -980,7 +983,7 @@ class TestR6SearchCLI(BaseI1Test):
         conn = state_db.open(str(self.db_path))
         try:
             state_db.park_finding(
-                conn, records_repo=str(repo_b), ext_id="n99", level="S3",
+                conn, records_repo=str(repo_b), identity=PARKED_BY, ext_id="n99", level="S3",
                 finding="Beta sapphire unindexed finding", now=NOW,
             )
             docs_before = conn.execute("SELECT count(*) FROM search_docs").fetchone()[0]

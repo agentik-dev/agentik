@@ -9,6 +9,7 @@ import os
 
 import pytest
 
+from agentik_runner.land import GRAFTS, NO_REPLACE
 from claude_session import cli, gate, land, resolver, unattended
 
 from test_gate import World
@@ -120,7 +121,8 @@ def test_g2_an_entry_and_its_requeue_hold_no_value(tmp_path):
     on2 = entry(w.root, r["id"])
     assert on2["env"] == on["env"] and on2["withheld"] == NAMES
     assert held_nowhere(tmp_path) >= 3
-    assert set(gate.grant_env(on)) == {"PATH", *STAY, gate.JOB_MARK, *gate.GRANT_ENV}
+    assert set(gate.grant_env(on)) == {"PATH", *STAY, gate.JOB_MARK, *gate.GRANT_ENV,
+                                       NO_REPLACE, GRAFTS}  # update 19 Part 1.2 (a)
 
 
 def test_g2_an_entry_with_nothing_withheld_keeps_the_pins_keys(tmp_path):

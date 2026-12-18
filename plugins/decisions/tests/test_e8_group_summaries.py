@@ -23,11 +23,12 @@ CUT_TAILS = ("CLAUDE", "OPEN-QUESTIONS", "NICE_TO_HAVE", "history/NICE-overflow"
 # b1 R1: the pages once `statements` joins; each differs from the pin's (help ef4b6303,
 # describe 3a0c15c6) by the new verb's lines alone: its line in the verb list and in the adr
 # group, the count 28, and its entry in describe's verbs. b2 R1: `release` joins the same way,
-# the count 29. c1 R1: `trace` and `milestone` leave, the count 27
+# the count 29. c1 R1: `trace` and `milestone` leave, the count 27. qa4: `challenge` joins
+# the same way (cf87a80b's help and 7c4a68fa's describe less its lines), the count 25
 PIN_UNCHANGED = {
     # c3 text: render's summary drops the imported count, in both
-    ("help",): "cf87a80b2e6df9a4b49b7b81e5ab45ef0369d6124c98b180d9962662d9faa71b",
-    ("describe", "--json"): "7c4a68faeb7ab1df89f4a86f10c3008c80f507c87f3dc44476c5afd8d4ea167e",
+    ("help",): "aaa45c1c8896642aef492670abf67c882d0ab7f925e7ae6a9e36f291ce14e232",
+    ("describe", "--json"): "5e81cfe7c65306a4b60fc9d9a238a82756e848ff1b3f9be48d0b6dd87ad2d995",
 }
 # The verb pages and `help all` are argparse's text, which differs between Python 3.9 and
 # 3.12; so the pin is held on their sources: sha256 of the repr of each table at e73ff34.
@@ -39,13 +40,13 @@ PIN_UNCHANGED = {
 # (R8: before it changes a file)
 PIN_SOURCES = {
     "DETAIL": "c0b23a8607ce448e025fd4f32ef165908f801576bb6df58af6a50af65cda02c9",
-    "EXITS": "03a66c2733e89458577d5928f5f30f3d00c16675680e76e90721b485fb26e8f9",
+    "EXITS": "d2b0ccf6bb3617b83684006583430d4161b540e94d9c37abb10c136ca8a27cf3",
     "GROUPS": "52ff3568b0b90892472d79f931686ff6218f8d7ea11663c68574517e2df3ca57",
 }
 
 
-# b2 R1: the verbs that joined after the pin
-JOINED = ("statements", "release")
+# b2 R1: the verbs that joined after the pin; qa4: `challenge`
+JOINED = ("statements", "release", "challenge")
 
 
 def without_statements(table):
@@ -111,7 +112,7 @@ class GroupSummaries(Hermetic):
     def test_r1_the_group_pages_hold_every_verb(self):
         pages = self.pages()
         self.assertEqual(sorted(pages), sorted(parser_verbs()))
-        self.assertEqual(len(pages), 24)  # c3 R2: convert, statements and release leave
+        self.assertEqual(len(pages), 25)  # c3 R2: convert, statements and release leave; qa4: challenge
 
     def test_r1_no_summary_ends_inside_a_name_an_id_or_a_sentence(self):
         for verb, (_, summary) in self.pages().items():

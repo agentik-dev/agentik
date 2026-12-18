@@ -85,8 +85,10 @@ CASES = {
     "commit -am then 2>&1": ("git commit -am wip 2>&1", COMMIT_A),
     "a flag after the pipe is not git's": ("git add src/a.py | grep -A 2 x", None),
     # the passing shapes R4 names
-    "an open quote": ("git add -A 'oops", None),
-    "an environment assignment": ("GIT_DIR=.git git add -A", None),
+    # review 1 B4: an open quote refuses the line, fail closed (was: pass)
+    "an open quote": ("git add -A 'oops", "an open quote"),
+    # bash-hook R3: an assignment before git is skipped, as bash skips it (was: pass)
+    "an environment assignment": ("GIT_DIR=.git git add -A", ADD_A),
     "sudo": ("sudo git add -A", None),
     "command": ("command git add -A", None),
     "eval": ("eval git add -A", None),
@@ -95,7 +97,8 @@ CASES = {
     "a script": ("./scripts/sweep -A", None),
     "a subshell": ("(git add -A)", None),
     "a group": ("{ git add -A; }", None),
-    "the right side of a pipe": ("echo x | git add -A", None),
+    # bash-hook R1: the right side of a pipe is read (was: pass)
+    "the right side of a pipe": ("echo x | git add -A", ADD_A),
     "git by its path": ("/usr/bin/git add -A", None),
     # ordinary lines pass
     "add by explicit path": ("git add src/a.py tests/b.py", None),
@@ -225,7 +228,8 @@ CASES = {
     "commit -a after a quoted message": ("git commit -m 'x' -a", COMMIT_A),
     "&> keeps its meaning": ("git add &>log -A", ADD_A),
     ">& keeps its meaning": ("git commit -m x >&2 -a", COMMIT_A),
-    "|& still stops the reading": ("git status |& git add -A", None),
+    "|& ends a command, its right side read (bash-hook R1; was: pass)":
+        ("git status |& git add -A", ADD_A),
     # R1: the blanks are a space and a tab; a carriage return or a no-break space is in a word
     "tabs between the words": ("git\tadd\t-A", ADD_A),
     "a no-break space joins add to -A": ("git add -A", None),

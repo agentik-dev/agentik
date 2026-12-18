@@ -28,7 +28,7 @@ def today():
 
 # This package's version, one with the three manifests; `agentik-decisions --version`
 # prints it and `doctor` compares the tool on PATH with it.
-VERSION = "0.55.4"
+VERSION = "0.55.8"
 
 # Every child this tool starts is bounded (ADV6-6): a hang is a Refusal or a
 # warn, never a wait. The tests lower it.
@@ -504,7 +504,8 @@ def on_disk(text, crlf):
 TEMP_PREFIX = ".decisions-"
 
 
-def commit_texts(texts, as_read=False, journal=None, removes=(), on_remove_error=None):
+def commit_texts(texts, as_read=False, journal=None, removes=(), on_remove_error=None,
+                 on_commit=None):
     """Write every `(path, text)` or none (ADV6-9).
 
     A path that is a link is written through it: the file it names is replaced
@@ -527,7 +528,10 @@ def commit_texts(texts, as_read=False, journal=None, removes=(), on_remove_error
     are replaced, `removes` are removed (an OSError passed to `on_remove_error`),
     and the journal is removed. An exception before the journal is in place
     removes every temp file and re-raises; an OSError during the replacements
-    rolls back as before and removes the journal."""
+    rolls back as before and removes the journal. qa4 step 3: `on_commit()`, where given,
+    is called once the journal is in place and its folder fsynced, before the first
+    replacement (spec 15.16: the batch code is marked used after the commit marker); where
+    it raises, the journal and every temp file are removed and nothing is replaced."""
     targets, originals = [], []
     for entry in texts:
         path, text = entry[0], entry[1]
@@ -618,6 +622,16 @@ def commit_texts(texts, as_read=False, journal=None, removes=(), on_remove_error
         journal_committed = True
         temps.pop()
         recover._fsync_folder(os.path.dirname(real_journal))
+        if on_commit is not None:
+            try:
+                on_commit()
+            except BaseException:
+                for temp in temps + [real_journal]:
+                    try:
+                        os.unlink(temp)
+                    except OSError:
+                        pass
+                raise
         for (path, real, _raw, _digest), temp in zip(raw_targets, temps):
             current = path
             os.replace(temp, real)

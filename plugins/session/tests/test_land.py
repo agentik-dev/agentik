@@ -888,8 +888,10 @@ class TestAmendment2(LandCase):
         self.git("commit", "-qm", "link", cwd=tree)
         before = self.main_sha()
         p = self.land("work", self.git("rev-parse", "HEAD", cwd=tree))
-        self.assertRed(p, "hygiene", 127)
+        # settle refuses the link out of the repository before the hygiene scan runs.
+        self.assertRed(p, "settle", 1)
         self.assertEqual(self.main_sha(), before)
+        self.assertFalse(os.path.lexists("/nonexistent-hygiene"))
 
     # F7.
 

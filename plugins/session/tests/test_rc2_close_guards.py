@@ -328,13 +328,17 @@ def test_6_a_command_that_is_no_close_is_not_refused(hk):
     assert "asked" not in _jobs()[TID]
 
 
-def test_6_the_guards_failure_passes_the_call(hk, monkeypatch):
+def test_6_the_guards_failure_denies_the_call(hk, monkeypatch):
+    """It passed the call; the owner's update 19 Q5 makes a fault inside
+    the rule deny the Bash call, the rule and the class named (s2-hook-fail-closed-on-error B1)."""
     _job(TID, time.time(), TASK)
 
     def boom(*a, **k):
         raise OSError("read-only")
     monkeypatch.setattr(hooks.store, "_write_private", boom)
-    assert _reason(_close()) is None
+    assert _reason(_close()).startswith(
+        "agentik-session: Bash denied: the guard _jobs_out_line failed (OSError) and fails "
+        "closed.")
 
 
 # ---- Acceptance 7: the whole road --------------------------------------------------------

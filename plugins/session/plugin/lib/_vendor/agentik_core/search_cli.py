@@ -217,17 +217,26 @@ def _matches_repo_scope(conn: sqlite3.Connection, stored_repo: Optional[str],
 
     # A bare name (import_hq's default is the root's folder name): the store cannot tell which
     # root wrote the row, so every recorded import root of that name must be the caller's
-    # repository; a root that no longer resolves counts as another repository.
-    roots_for_name = [
-        r[0] for r in conn.execute(
-            "SELECT DISTINCT source_root FROM import_runs WHERE source_root IS NOT NULL"
-        ).fetchall()
-        if isinstance(r[0], str) and r[0]
-        and os.path.basename(r[0].rstrip(os.sep)) == stored_repo
-    ]
+    # repository; a root that no longer resolves counts as another repository. The roots are
+    # read as bytes: one that is not strict UTF-8 or holds a NUL is a root of another
+    # repository, never passed to `os.path` (R12), so its name is out of scope.
+    sep = os.sep.encode("ascii")
+    want_name = stored_repo.encode("utf-8", "surrogateescape")
+    roots_for_name: List[Optional[str]] = []
+    for (raw,) in conn.execute(
+        "SELECT DISTINCT CAST(source_root AS BLOB) FROM import_runs WHERE source_root IS NOT NULL"
+    ).fetchall():
+        if not raw or bytes(raw).rstrip(sep).rsplit(sep, 1)[-1] != want_name:
+            continue
+        try:
+            root: Optional[str] = bytes(raw).decode("utf-8")
+        except UnicodeDecodeError:
+            root = None
+        roots_for_name.append(None if root is None or "\0" in root else root)
     if not roots_for_name:
         return False
-    return all(_repo_id_of(sr, env=env, cache=cache) == want for sr in roots_for_name)
+    return all(sr is not None and _repo_id_of(sr, env=env, cache=cache) == want
+               for sr in roots_for_name)
 
 
 def _artifact_in_scope(conn: sqlite3.Connection, art_path: Optional[str], work_item_id: Optional[int],

@@ -1,6 +1,6 @@
 {
   "name": "observer",
-  "version": "0.11.1",
+  "version": "0.11.2",
   "description": "A lightweight watcher over open Claude Code sessions: what each did, what it waits on, and whether it is stuck. It reads; it never acts on a session.",
   "author": {"name": "agentik-dev"},
   "homepage": "https://github.com/agentik-dev/agentik-observer",
