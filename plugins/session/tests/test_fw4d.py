@@ -261,8 +261,10 @@ def test_fw4d_t12_a_make_check_is_one_gate_job_and_others_run_here(repo, served)
     (gid,) = results(served)
     r = gate.wait(served, gid)[1]
     assert rc == 0 and out.startswith("commit scratch: ok ") and f"gate {gid} " in err
-    assert (r["command"], r["repo"], r["exit"]) == (["make", "check"],
-                                                     os.path.realpath(repo.path), 0)
+    # row s3-commit-job-survives-exit R1: the job is the whole call, its check `make check`
+    assert (r["command"][-8:-3], r["repo"], r["exit"]) == (
+        ["--in-job", os.path.realpath(repo.path), "--check", "make check", "--message-file"],
+        os.path.realpath(repo.path), 0)
     repo.write("RED", "red\n")
     repo.write("b.txt", "mine\n")
     before = repo.index()
