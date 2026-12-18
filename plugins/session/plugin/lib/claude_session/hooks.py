@@ -2036,7 +2036,8 @@ def _covered(payload: dict, env, rule: str) -> bool:
     a relative one read from the folder the last `cd` before it moved to, each `cd` in turn,
     and from the cwd too, since a `cd` in a subshell or one that fails moves nothing (the
     two-stage read's B2), and a title of the rule's cell in the `CLAUDE.md` files it reads
-    (`lineguard.arming`). Any one covered is enough."""
+    (`lineguard.arming`). Any one covered is enough. A missing cwd is read as its nearest
+    existing parent (`lineguard.top_of_cwd`)."""
     cwd = payload.get("cwd")
     if not (isinstance(cwd, str) and os.path.isabs(cwd) and "\0" not in cwd):
         return False
@@ -2054,6 +2055,7 @@ def _covered(payload: dict, env, rule: str) -> bool:
             at = named[0]
     cell = next(c for name, c, *_ in lineguard.RULES if name == rule)
     seen: dict = {}
+    lineguard.top_of_cwd(cwd, seen)
     for folder in folders:
         top = lineguard.top_of(folder, seen)
         if top and lineguard.arming(cell, top, env):
@@ -2062,12 +2064,18 @@ def _covered(payload: dict, env, rule: str) -> bool:
 
 
 def _bad_cwd(cwd) -> str | None:
-    """Row s2-bash-hook-invalid-cwd R1, R2: the reason to refuse a Bash call whose cwd is a
-    non-empty string that holds a NUL or is not absolute, the cwd shown escaped (`repr`, so a
-    NUL is never raw) and cut to 200 characters; else None. An absent, empty or non-string cwd
-    keeps today's path (R4)."""
-    if not isinstance(cwd, str) or not cwd:
+    """Row s2-bash-hook-invalid-cwd R1, R2: the reason to refuse a Bash call whose cwd holds a
+    NUL or is not absolute, the cwd shown escaped (`repr`, so a NUL is never raw) and cut to 200
+    characters; row s3-bash-hook-cwd-empty R1, R2: or is empty, or is not a string, its type
+    named; else None. An absent or null cwd is not refused (R4), nor is a missing folder."""
+    if cwd is None:
         return None
+    if not isinstance(cwd, str):
+        return (f"agentik-session: refused a Bash call: its cwd is not a string but a value of "
+                f"type {type(cwd).__name__}, so no folder can be read from it.")
+    if not cwd:
+        return ("agentik-session: refused a Bash call: its cwd is empty, so no folder can be "
+                "read from it.")
     shown = repr(cwd)
     shown = shown if len(shown) <= 200 else shown[:199] + "…"
     if "\0" in cwd:
