@@ -651,7 +651,9 @@ def _read_source(source, sha, main, env):
     if code != 0:
         raise CheckoutError(2, "no repository at %s: %s" % (source, err))
     common = os.path.realpath(common)
-    if ask("rev-parse", "--is-shallow-repository")[1] != "false":
+    shallow, _, fmt = ask("rev-parse", "--is-shallow-repository",
+                          "--show-object-format")[1].partition("\n")
+    if shallow != "false":
         raise CheckoutError(2, "%s is shallow: fetch its whole history (git fetch --unshallow)"
                             % source)
     objects = os.path.realpath(os.path.join(common, "objects"))
@@ -665,7 +667,6 @@ def _read_source(source, sha, main, env):
     if "\n" in objects:
         raise CheckoutError(2, "%r: a path with a line break is none git's alternates can hold"
                             % objects)
-    fmt = ask("rev-parse", "--show-object-format")[1]
     for commit, what in ((sha, "commit"), (main, "main's commit")):
         # The whole id, never a ref's name, an abbreviation or a tag that peels to a commit.
         if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) \
