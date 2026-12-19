@@ -98,6 +98,30 @@ them the `local/default` every `local-*` agent uses (restart the router after ei
 what the router sees; `agentik agents rig down` stops it. Measurements and the reasoning are in
 `design/02-local-rig.md`.
 
+**A backend entry's keys.** A backend is an entry of `AGENTROUTE_BACKENDS` or of the
+backends file, or the `default` entry the router makes from `AGENTROUTE_LOCAL_URL`,
+`_MODEL` and `_AUTH`. The router serves any server that speaks the Messages API form; an
+entry says where that server is and what it allows:
+
+| Key | Holds | When absent |
+| --- | --- | --- |
+| `url` | the server's url; it may carry a path, and the router then asks for `<path>/v1/messages`. No query and no fragment | `AGENTROUTE_LOCAL_URL` |
+| `model` | the model the server is asked for | `AGENTROUTE_LOCAL_MODEL` |
+| `auth` | the `authorization` value sent to the server | none sent |
+| `fold_system` | `true` folds non-leading system messages into the top-level system array | `false` |
+| `max_tokens` | an integer of 1 or more: the clamp on a request's `max_tokens` | `AGENTROUTE_LOCAL_MAX_TOKENS` |
+| `default_effort`, `max_effort` | one of `low`, `medium`, `high`, `xhigh`, `max`; a default above the maximum is lowered to it | `AGENTROUTE_LOCAL_DEFAULT_EFFORT`, `_MAX_EFFORT` |
+| `concurrency` | an integer of 1 or more: how many requests the server takes at once. A server is a url's scheme, host and port; where several of its entries name one, the smallest holds for all of them | the one shared `AGENTROUTE_LOCAL_CONCURRENCY` |
+| `models_url` | an `http` or `https` url where `--check` reads the server's model list (`data[].id` or `models[].name`), the only probe it then makes of that backend; `auth` and `headers` go to it only on the url's own server | the check probes under the url's path, and names `models_url` where that finds no list |
+| `headers` | an object of header names to string values, sent on every request to the server after the forwarded headers and `auth`, and winning over a forwarded header of the same name. `host`, `content-length` and hop-by-hop names are refused | none |
+
+An entry whose key holds a value outside what the table allows is not served: a request
+that names it gets a 400 naming the entry, the key and what is allowed, nothing reaches its
+server, and `agentik agents route --check` shows its row as `fail` for `default` and `warn`
+for any other. No value of `headers` or `auth` is written to the ledger, the check or an
+error. A backend that names a limit gets a row of its own limits in the check, and the
+ledger's row for an answered request names its `stop_reason`.
+
 **Knobs** (env, all optional). Router: `AGENTROUTE_BACKENDS` (JSON, overrides the
 backends file), `AGENTROUTE_BACKENDS_FILE`, `AGENTROUTE_UPSTREAM`, `AGENTROUTE_LOCAL_MODELS`,
 `AGENTROUTE_TIMEOUT_S`, `AGENTROUTE_PING_AFTER_S` / `_EVERY_S`, `AGENTROUTE_STATE_DIR`.
@@ -111,7 +135,7 @@ backends, with `AGENTROUTE_LOCAL_AUTH="Bearer sk-unsloth-…"`), `AGENTROUTE_LOC
 (what `local/default` resolves to), `AGENTROUTE_LOCAL_DEFAULT_EFFORT` / `_MAX_EFFORT`,
 `AGENTROUTE_LOCAL_MAX_TOKENS`, `AGENTROUTE_LOCAL_CONCURRENCY`,
 `AGENTROUTE_LOCAL_STRIP_TOKEN_REMINDER=0` to keep the reminder, `AGENTROUTE_LOG`.
-`tests/test-route.py` drives the real router against stub backends (87 checks, no
+`tests/test-route.py` drives the real router against stub backends (228 checks, no
 network, no model).
 
 ## Credentials

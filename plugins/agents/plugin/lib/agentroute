@@ -21,6 +21,12 @@ endpoint and splits traffic by the request body's `model`:
                           rejects non-leading role:system messages (llama-server with Qwen's
                           template; Ollama normalizes them itself): such messages are folded
                           into the top-level system array before forwarding.
+                          Any server that speaks the Messages API form can be a backend:
+                          an entry's url may carry a path, and an entry may name its own
+                          max_tokens, default_effort, max_effort and concurrency, a
+                          models_url where --check reads its model list, and headers of its
+                          own (design/05, "A backend entry's keys"). A misdeclared entry is
+                          not served: a request naming it gets a 400 that says why.
 
 On LOCAL routes only, four adjustments make a 27B behave inside Claude Code's loop:
   * the `<total_tokens>` reminder system message is dropped. It changes every turn and
