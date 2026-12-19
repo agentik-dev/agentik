@@ -499,15 +499,12 @@ class Deadline(unittest.TestCase):
                         self.assertIn("is protected by", json.loads(got[1])[why])
 
     def test_r21_any_tool_is_denied(self):
-        agy, auggie = self.both(
-            lambda: self.call(AGY, agy_call("read_file"), slow="raise", timeout=30,
-                              home=self.place("agy")),
-            lambda: self.call(AUGGIE, auggie_call("view"), slow="raise", timeout=30,
-                              home=self.place("auggie")))
-        with self.subTest(host="agy"):
-            self.raised(agy.result(), "agy", "read_file", "LookupError")
-        with self.subTest(host="auggie"):
-            self.raised(auggie.result(), "auggie", "view", "LookupError")
+        """One host after the other in one home, as a real machine's two hosts share theirs: what
+        one host's call leaves there must not change the other's denial. Never give each its own."""
+        self.raised(self.call(AGY, agy_call("read_file"), slow="raise", timeout=30),
+                    "agy", "read_file", "LookupError")
+        self.raised(self.call(AUGGIE, auggie_call("view"), slow="raise", timeout=30),
+                    "auggie", "view", "LookupError")
 
     def test_r21_a_payload_that_cannot_be_decoded_is_denied(self):
         def undecodable(argv, home):
