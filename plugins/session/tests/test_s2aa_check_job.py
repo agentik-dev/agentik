@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from agentik_runner import checkout, land as runner_land
-from claude_session import gate, land, publish, unattended
+from claude_session import gate, land, publish, unattended, yamlsubset
 import test_nw5_check_proof as nw5
 from test_nw5_check_proof import Box, git, ok, run
 
@@ -170,7 +170,15 @@ def _mktree(box, raw):
                               stdout=subprocess.PIPE, text=True).stdout.strip()
 
 
-GOOD = {"key on": (ON.encode(), True), "key on, quoted": (b"gate:\n  checkout: 'commit'\n", True),
+# A flow value that session reads, and the gate has no concern with (P2-17).
+FLOW = "session:\n  ceilings_1m: {context: 400000, turns: 400}\n"
+GOOD = {"a flow value and no key": (FLOW.encode(), False),
+        "a flow value and the key off": ((FLOW + OFF).encode(), False),
+        "a flow value and the key on": ((FLOW + ON).encode(), True),
+        "key on, in a flow mapping": (b"gate: {checkout: commit}\n", True),
+        "a flow mapping with no key": (b"gate: {check_drop: [A]}\n", False),
+        "a list of block mappings": (b"made:\n  - a: 1\n    b: 2\n" + ON.encode(), True),
+        "key on": (ON.encode(), True), "key on, quoted": (b"gate:\n  checkout: 'commit'\n", True),
         "key on, with comments": (b"# c\nrelay:\n  a: 1\ngate:\n  checkout: commit  # x\n", True),
         "an empty file": (b"", False), "no section": (b"relay:\n  a: 1\n", False),
         "an empty section": (b"gate:\n", False), "no key": (OFF.encode(), False),
@@ -181,7 +189,9 @@ BAD = {"another value": ("100644", b"gate:\n  checkout: worktree\n"),
        "true": ("100644", b"gate:\n  checkout: true\n"),
        "a list for gate": ("100644", b"gate:\n  - checkout\n"),
        "a word for gate": ("100644", b"gate: commit\n"),
-       "does not parse": ("100644", b"gate: {checkout: commit}\n"),
+       "another value, in a flow mapping": ("100644", b"gate: {checkout: other}\n"),
+       "does not parse": ("100644", b"gate: {checkout: commit\n"),
+       "no reader parses it, the key aside": ("100644", b"made: [1, 2\n" + ON.encode()),
        "the key twice": ("100644", (ON + "  checkout: commit\n").encode()),
        "not UTF-8": ("100644", b"# \xff\n" + ON.encode()),
        "a link": ("120000", b"elsewhere.yaml"),
@@ -212,6 +222,21 @@ def test_b3_a_bad_key_is_refused_and_queues_nothing(box, monkeypatch, case):
     git(box.path, "update-ref", "refs/heads/main", sha)
     entry, err = queued(box, monkeypatch, rc=2)
     assert entry is None and CONFIG in err and box.count() == 0 and not box.folders()
+
+
+@pytest.mark.parametrize("case", ["does not parse", "no reader parses it, the key aside"])
+def test_b3_what_does_not_parse_is_what_session_refuses_too(case):
+    with pytest.raises(yamlsubset.YAMLSubsetError):
+        yamlsubset.load(BAD[case][1].decode())
+
+
+def test_b3_a_flow_value_and_no_key_is_todays_job(box):
+    """P2-17: `gate run --check` of a main whose file session reads, no key in it."""
+    box.key(FLOW)
+    gid = box.check()
+    assert box.result(gid)["command"] == one_word(box)
+    assert set(box.record(gid)) == nw5.KEYS and box.said("pwd") == [os.path.realpath(box.tree)]
+    assert not box.cache.exists() and "gate.checkout" not in box.log(gid)
 
 
 def test_b3_no_local_main_queues_todays_form(on, monkeypatch):
@@ -781,16 +806,6 @@ def test_b10_another_form_is_refused(on, form):
     gid = on.check()
     on.rewrite(gid, checkout=form)
     assert on.kept() == (None, "%s ran in place, not in a checkout of its commit" % gid)
-
-
-def test_b10_a_landings_own_check_in_place_is_no_proof_for_the_next(on):
-    """Packet 3's, until it lands: with the key on a landing checks in place."""
-    on.join_main()
-    on.flag("hyg-red")              # after its check, so the branch and the worktree stand
-    rc, out, err = on.land()
-    assert (rc, out, on.count()) == (2, "land scratch: red hygiene exit 2\n", 1), err
-    (gid, rec), = land.check_records(on.root)
-    assert set(rec) == nw5.KEYS and "ran in place" in on.kept(ours=rec["main"])[1]
 
 
 def test_b10_the_key_off_refuses_a_checkouts_record(on):

@@ -151,7 +151,7 @@ class Landing(Case):
         self.assertEqual((p.returncode, p.stdout), (0, "land repo: ok %s, main readied\n" % sha),
                          p.stderr)
         steps = self.in_one_checkout(LANDING, sha, self.m0)
-        self.assertEqual(steps[3][5], "refs/heads/main..%s" % sha)
+        self.assertEqual(steps[3][5], "%s..%s" % (self.m0, sha))    # by its id, no ref
         for x in (steps[0], steps[4]):
             self.assertTrue(x[5].startswith(sha + ".."), x)
         self.assertEqual(self.s.git(self.s.repo, "rev-parse", "main^2"), sha)
@@ -214,6 +214,7 @@ class Landing(Case):
         steps = self.steps()
         self.assertEqual([x[0] for x in steps], LANDING)
         self.assertEqual({x[1] for x in steps}, {self.s.tree})
+        self.assertEqual(steps[3][5], "refs/heads/main..%s" % sha)
         self.assertFalse(os.path.exists(self.cache))
 
     def test_a_checkout_that_cannot_be_made(self):
@@ -224,6 +225,88 @@ class Landing(Case):
                          p.stderr)
         self.assertIn("set XDG_CACHE_HOME outside it", p.stderr)
         self.assertEqual((self.steps(), self.s.main_head()), ([], self.m0))
+
+
+# What a step can do to the checkout it runs in: the shell line, and what the log then says.
+EDIT = ("echo '# more' >> Makefile", "Makefile")
+MAIN = ("git update-ref refs/heads/main HEAD", "refs/heads/main is ")
+CHANGES = {
+    "a tracked file edited": EDIT,
+    "main moved": MAIN,
+    "main gone": ("git update-ref -d refs/heads/main", "refs/heads/main is "),
+    "HEAD moved": ("git -c user.name=t -c user.email=runner-test commit -q --allow-empty -m z",
+                   "HEAD is "),
+    "an entry of the index alone": ("echo x > left; git add left; rm left", "AD left"),
+    "an untracked file": ("echo x > left", "left"),
+    "an edit the index hides": ("git update-index --assume-unchanged g.txt; echo x > g.txt",
+                                "g.txt"),
+    "nothing left to read": ("rm .git", "HEAD is "),
+}
+
+
+class Changed(Case):
+    """P3-10: what is judged stays what was made, after each step that runs the commit's code."""
+
+    def red(self, p, n, why, sha):
+        self.assertEqual((p.returncode, p.stdout), (1, "land repo: red checkout exit 1\n"),
+                         p.stderr)
+        self.assertIn(why, p.stderr)
+        self.assertEqual([x[0] for x in self.steps()], LANDING[:n])       # no later step ran
+        self.assertEqual((self.s.main_head(), self.folders()), (self.m0, []))
+        self.assertEqual(self.s.git(self.s.tree, "rev-parse", "HEAD"), sha)
+
+    def test_by_each_step(self):
+        sha = self.s.work()
+        for n, step in enumerate(LANDING, 1):
+            for line, why in (EDIT, MAIN):
+                with self.subTest(step=step, line=n, by=line):
+                    self.again()
+                    self.hook(n, line + "\n")
+                    self.red(self.land(sha), n, why, sha)
+            os.unlink("%s.hook-%d" % (self.seen, n))
+
+    def test_each_kind_of_it(self):
+        sha = self.s.work()
+        for kind, (line, why) in CHANGES.items():
+            with self.subTest(kind):
+                self.again()
+                self.hook(2, line + "\n")
+                self.red(self.land(sha), 2, why, sha)
+
+    def test_by_a_script_that_only_says_its_help(self):
+        """It names no --commits, so nothing is scanned; its code has run all the same."""
+        s = self.s
+        os.mkdir(os.path.join(s.tree, "scripts"))
+        path = os.path.join(s.tree, "scripts", "hygiene")
+        self.put(path, "#!/bin/sh\n[ \"$1\" != --help ] || echo x > left\n")
+        os.chmod(path, 0o755)
+        sha = s.work({"Makefile": "check:\n\t@echo check >> \"$$SEEN\"\n"})
+        self.red(self.land(sha), 0, "left", sha)
+
+    def test_a_red_of_the_step_itself_is_said_first(self):
+        sha = self.s.work()
+        self.hook(2, EDIT[0] + "\n")
+        self.red_at(2)
+        p = self.land(sha)
+        self.assertEqual((p.returncode, p.stdout), (2, "land repo: red check exit 2\n"), p.stderr)
+
+    def test_what_a_tracked_gitignore_names_changes_nothing(self):
+        sha = self.s.work({".gitignore": "made/\n"})
+        for n in range(1, 6):
+            self.hook(n, "mkdir -p made; echo %d > made/out\n" % n)
+        p = self.land(sha)
+        self.assertEqual((p.returncode, p.stdout), (0, "land repo: ok %s, main readied\n" % sha),
+                         p.stderr)
+        self.in_one_checkout(LANDING, sha, self.m0)
+
+    def test_what_the_users_own_rules_hide_is_a_change(self):
+        """`.git/info/exclude` and a global excludes file are in no commit."""
+        sha = self.s.work()
+        self.put(os.path.join(self.s.env["XDG_CONFIG_HOME"], "git", "ignore"), "left\n")
+        self.hook(2, "echo left >> \"$(git rev-parse --git-common-dir)/info/exclude\"\n"
+                     "echo x > left\n")
+        os.makedirs(os.path.join(self.s.repo, ".git", "info"), exist_ok=True)
+        self.red(self.land(sha), 2, "left", sha)
 
 
 class ScanEnvironment(Case):
@@ -239,6 +322,17 @@ class ScanEnvironment(Case):
         # Four scans, each make asked with -q and then run, and the check once, which reads
         # tracked attributes.
         self.assertEqual(sorted(made), ["%s|/dev/null" % empty] * 8 + ["|/dev/null"])
+
+    def test_a_batch_merges_scans(self):
+        self.second()
+        one = self.s.work()
+        p = self.train(one, self.s.commit(self.two, "the second", {"g.txt": "two\n"}))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        empty = self.s.git(self.s.repo, "hash-object", "-t", "tree", "/dev/null")
+        with open(self.seen + ".make") as fh:
+            made = fh.read().splitlines()
+        # The tree's scan and the range's, each asked with -q and then run, and the check.
+        self.assertEqual(sorted(made), ["%s|/dev/null" % empty] * 4 + ["|/dev/null"])
 
     def test_the_script_and_its_help(self):
         s = self.s
@@ -300,6 +394,31 @@ class TwoBranches(Case):
                 steps = self.steps()
                 self.in_one_checkout(self.STEPS[:n], steps[0][3], self.m0)
                 self.assertEqual((self.state(), self.folders()), (before, []))
+
+    def test_a_change_by_each_step(self):
+        """P3-11: after its scans and after its check, the checkout's commit is S."""
+        before = self.state()
+        for n, step in enumerate(self.STEPS, 1):
+            for line, why in (EDIT, MAIN):
+                with self.subTest(step=step, by=line):
+                    self.again()
+                    self.hook(n, line + "\n")
+                    p = self.train(self.one, self.other)
+                    self.assertEqual((p.returncode, p.stdout),
+                                     (1, "train repo: red checkout exit 1, none landed\n"),
+                                     p.stderr)
+                    self.assertIn(why, p.stderr)
+                    self.assertEqual([x[0] for x in self.steps()], self.STEPS[:n])
+                    self.assertEqual((self.state(), self.folders()), (before, []))
+            os.unlink("%s.hook-%d" % (self.seen, n))
+
+    def test_in_place_a_change_is_not_looked_for(self):
+        """With no checkout its lines and its exit stay as they were (n267)."""
+        self.hook(1, EDIT[0] + "\n")
+        p = self.train(self.one, self.other, KEY="off")
+        self.assertEqual((p.returncode, p.stdout.splitlines()[-1:]),
+                         (0, ["train repo: ok %s, 2 cars, check None" % self.s.main_head()]),
+                         p.stderr)
 
     def test_a_main_that_moved_meanwhile(self):
         """Every step has the pinned one; the batch-merge is red sha, as in place."""
