@@ -1,0 +1,928 @@
+"""agentik_runner.checkout (row s2aa-gate-checkout, packet 1): the checkout a gate makes from a
+commit's id, its environment, its virtualenv copies, its removal and the sweep.
+
+Every repository, home, cache, state root and virtualenv is made up, in a temp folder of the
+test's own; one test reads this repository's tracked Makefiles, and nothing else of it.
+"""
+
+import hashlib
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+PACKAGE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PACKAGE not in sys.path:
+    sys.path.insert(0, PACKAGE)
+
+from agentik_runner import checkout, land  # noqa: E402
+
+GID = "20261218-101112-7"
+TOP = os.path.dirname(os.path.dirname(PACKAGE))
+PUSH = "relay-denies-push"
+FOUR = [("core.attributesFile", "/dev/null"), ("core.excludesFile", "/dev/null"),
+        ("user.useConfigOnly", "true"), ("advice.graftFileDeprecated", "false")]
+IGNORE = ".venv\n.venv-floor\n"
+
+
+def text(path, body):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    return path
+
+
+def data(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def files(folder):
+    """Every file below `folder`, its bytes or its link's text."""
+    out = {}
+    for top, dirs, names in os.walk(folder):
+        for name in names + [d for d in dirs if os.path.islink(os.path.join(top, d))]:
+            p = os.path.join(top, name)
+            out[os.path.relpath(p, folder)] = os.readlink(p) if os.path.islink(p) else data(p)
+    return out
+
+
+def pairs(env):
+    n = int(env.get("GIT_CONFIG_COUNT", "0"))
+    return [(env["GIT_CONFIG_KEY_%d" % i], env["GIT_CONFIG_VALUE_%d" % i]) for i in range(n)]
+
+
+MADE = {}      # one made-up repository an object format, copied for each test
+
+
+def tearDownModule():
+    for folder, _, _ in MADE.values():
+        shutil.rmtree(folder, True)
+    MADE.clear()
+
+
+class Base(unittest.TestCase):
+    object_format = "sha1"
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="checkout-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = os.path.join(self.tmp, "home")
+        self.cache = os.path.join(self.tmp, "cache")
+        self.state = os.path.join(self.tmp, "state")
+        self.repo = os.path.join(self.tmp, "repo")
+        for d in (self.home, self.cache, self.state):
+            os.mkdir(d)
+        self.env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": self.home,
+                    "XDG_CACHE_HOME": self.cache}
+        self.git_env = dict(self.env, GIT_CONFIG_NOSYSTEM="1",
+                            GIT_AUTHOR_NAME="a", GIT_AUTHOR_EMAIL="runner-test",
+                            GIT_COMMITTER_NAME="a", GIT_COMMITTER_EMAIL="runner-test")
+        hold = mock.patch.dict(os.environ, self.env, clear=True)
+        hold.start()
+        self.addCleanup(hold.stop)
+        self.lines = []
+        if self.object_format not in MADE:
+            folder = tempfile.mkdtemp(prefix="checkout-test-source-")
+            MADE[self.object_format] = (folder,) + self.source(os.path.join(folder, "repo"))
+        folder, self.sha, self.main = MADE[self.object_format]
+        shutil.copytree(os.path.join(folder, "repo"), self.repo, symlinks=True)
+        self.root = checkout.root_for(self.state, self.env)
+
+    def git(self, cwd, *args, env=None, ok=True):
+        p = subprocess.run(("git",) + args, cwd=cwd, env=self.git_env if env is None else env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True)
+        if ok:
+            self.assertEqual(p.returncode, 0, (args, p.stderr))
+        return p.stdout.strip() if ok else p
+
+    def source(self, repo):
+        """A repository whose branch `work` is one commit past main: (work's sha, main's)."""
+        self.git(self.tmp, "init", "-q", "-b", "main", "--object-format", self.object_format,
+                 repo)
+        text(os.path.join(repo, "a.txt"), "one\n")
+        text(os.path.join(repo, ".gitignore"), IGNORE)
+        self.git(repo, "add", "a.txt", ".gitignore")
+        self.git(repo, "commit", "-qm", "first")
+        main = self.git(repo, "rev-parse", "HEAD")
+        self.git(repo, "checkout", "-qb", "work")
+        text(os.path.join(repo, "b.txt"), "two\n")
+        self.git(repo, "add", "b.txt")
+        self.git(repo, "commit", "-qm", "second")
+        sha = self.git(repo, "rev-parse", "HEAD")
+        self.git(repo, "checkout", "-q", "main")
+        self.git(repo, "tag", "v1")
+        return sha, main
+
+    def make(self, gid=GID, source=None, sha=None, main=None, links=None):
+        return checkout.make(source or self.repo, sha or self.sha, main or self.main,
+                             self.state, gid, links=links, note=self.lines.append)
+
+    def refused(self, code, says, **kw):
+        with self.assertRaises(checkout.CheckoutError) as got:
+            self.make(**kw)
+        self.assertEqual(got.exception.code, code, got.exception.note)
+        self.assertIn(says, got.exception.note)
+        self.assertFalse(os.path.lexists(os.path.join(self.root, GID)))
+
+
+class MakingTest(Base):
+    """A1, A3: section 3's steps 1 to 4."""
+
+    def assert_nothing_made(self):
+        self.assertEqual(os.listdir(self.cache), [])
+
+    def test_a_shallow_source_is_refused(self):
+        shallow = os.path.join(self.tmp, "shallow")
+        self.git(self.tmp, "clone", "-q", "--depth", "1", "-b", "work", "file://" + self.repo,
+                 shallow)
+        self.refused(2, "shallow", source=shallow, main=self.sha)
+        self.assert_nothing_made()
+
+    def test_a_partial_clone_is_refused(self):
+        self.git(self.repo, "config", "uploadpack.allowFilter", "true")
+        partial = os.path.join(self.tmp, "partial")
+        self.git(self.tmp, "clone", "-q", "--filter=blob:none", "file://" + self.repo, partial)
+        self.refused(2, "partial clone", source=partial)
+        self.assert_nothing_made()
+
+    def test_a_path_alternates_cannot_hold_is_refused(self):
+        odd = os.path.join(self.tmp, "a\nb")
+        shutil.copytree(self.repo, odd)
+        self.refused(2, "alternates", source=odd)
+        self.assert_nothing_made()
+
+    def test_a_path_with_a_quote_a_space_and_a_hash_is_held(self):
+        odd = os.path.join(self.tmp, '#a "b" c')
+        shutil.copytree(self.repo, odd)
+        self.assertEqual(data(os.path.join(self.make(source=odd).tree, "b.txt")), b"two\n")
+
+    def test_an_absent_sha_a_short_one_and_a_tags_id_are_refused(self):
+        self.refused(2, "commit", sha="f" * len(self.sha))
+        self.refused(2, "commit", sha=self.sha[:12])
+        self.refused(2, "commit", sha="work")
+        self.git(self.repo, "tag", "-am", "t", "noted", self.sha)
+        self.refused(2, "commit", sha=self.git(self.repo, "rev-parse", "noted"))
+        self.assert_nothing_made()
+
+    def test_an_absent_main_commit_is_refused(self):
+        self.refused(2, "main", main="e" * len(self.sha))
+        self.assert_nothing_made()
+
+    def test_no_repository_and_a_source_that_is_gone_are_refused(self):
+        self.refused(2, "repository", source=self.home)
+        self.refused(2, "repository", source=os.path.join(self.tmp, "gone"))
+        self.assert_nothing_made()
+
+    def test_a_name_that_is_no_gate_id_is_refused(self):
+        self.refused(2, "gate id", gid="../x")
+        self.refused(2, "gate id", gid="")
+        self.assert_nothing_made()
+
+    def test_no_path_that_exists_is_made_over(self):
+        kept = text(os.path.join(self.root, GID, "kept"), "k")
+        with self.assertRaises(checkout.CheckoutError) as got:
+            self.make()
+        self.assertEqual(got.exception.code, 2)
+        self.assertEqual(data(kept), b"k")
+
+    def test_a_root_that_is_a_link_is_refused(self):
+        other = os.path.join(self.tmp, "other")
+        os.mkdir(other)
+        os.makedirs(os.path.dirname(self.root))
+        os.symlink(other, self.root)
+        self.refused(2, "link")
+        self.assertEqual(os.listdir(other), [])
+
+    def test_the_folder_the_repository_and_the_tree(self):
+        made = self.make()
+        self.assertEqual(made.path, os.path.join(self.root, GID))
+        for path in (made.path, self.root, os.path.dirname(self.root)):
+            self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o700, path)
+        self.assertEqual(sorted(os.listdir(made.path)), ["repo.git", "tree"])
+        self.assertEqual(self.git(made.repo, "rev-parse", "--is-bare-repository"), "true")
+        self.assertEqual(self.git(made.repo, "for-each-ref", "--format=%(refname) %(objectname)"),
+                         "refs/heads/main " + self.main)
+        info = os.path.join(made.repo, "info")
+        self.assertEqual(os.listdir(info) if os.path.isdir(info) else [], [])
+        self.assertEqual(data(os.path.join(made.repo, "objects", "info", "alternates")),
+                         os.fsencode(os.path.join(self.repo, ".git", "objects")) + b"\n")
+        self.assertEqual(self.git(made.tree, "rev-parse", "HEAD"), self.sha)
+        self.assertEqual(self.git(made.tree, "rev-parse", "HEAD^{tree}"),
+                         self.git(self.repo, "rev-parse", self.sha + "^{tree}"))
+        self.assertNotEqual(self.git(made.tree, "symbolic-ref", "-q", "HEAD", ok=False).returncode,
+                            0)
+        self.assertEqual(self.git(made.tree, "status", "--porcelain"), "")
+        self.assertEqual((made.sha, made.main, made.venvs), (self.sha, self.main, {}))
+
+    def test_a_linked_worktree_and_the_common_directory_are_sources(self):
+        linked = os.path.join(self.tmp, "linked")
+        self.git(self.repo, "worktree", "add", "-q", linked, "work")
+        for n, source in enumerate((linked, os.path.join(self.repo, ".git")), 1):
+            made = self.make(gid="20261218-101112-%d" % n, source=source)
+            self.assertEqual(made.common, os.path.join(self.repo, ".git"))
+            self.assertEqual(made.checkouts, [self.repo, linked])
+
+    def test_the_confirmation_is_read_from_the_checkout(self):
+        real = checkout._git
+
+        def lies(at, says):
+            def fn(cwd, *args, **kw):
+                return (0, says, "") if args == at else real(cwd, *args, **kw)
+            return fn
+
+        for at, says, word in ((("rev-parse", "--verify", "HEAD"), self.main, "HEAD"),
+                               (("rev-parse", "--verify", "HEAD^{tree}"), self.main, "tree"),
+                               (("ls-files", "-z", "--others"), "x\0", "untracked")):
+            with mock.patch.object(checkout, "_git", lies(at, says)):
+                self.refused(1, word)
+
+    def test_a_failure_of_git_is_exit_1_with_its_line_and_no_folder(self):
+        real = checkout._git
+
+        def full(cwd, *args, **kw):
+            if args[:2] == ("worktree", "add"):
+                return 128, "", "fatal: No space left on device"
+            return real(cwd, *args, **kw)
+
+        with mock.patch.object(checkout, "_git", full):
+            self.refused(1, "No space left on device")
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_a_cut_while_it_is_made_removes_the_folder_and_goes_on(self):
+        def cut(step):
+            if step == "worktree":
+                raise land.Red("cut", land.CUT)
+
+        with mock.patch.object(checkout, "at", cut):
+            with self.assertRaises(land.Red) as got:
+                self.make()
+        self.assertEqual(got.exception.step, "cut")
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_no_hook_of_the_source_runs(self):
+        ran = os.path.join(self.tmp, "ran")
+        hook = text(os.path.join(self.repo, ".git", "hooks", "post-checkout"),
+                    "#!/bin/sh\necho x > '%s'\n" % ran)
+        os.chmod(hook, 0o755)
+        self.make()
+        self.assertFalse(os.path.exists(ran))
+
+    def test_the_root_is_the_caches_by_the_state_roots_real_path(self):
+        """A3, F11."""
+        key = hashlib.sha256(os.fsencode(self.state)).hexdigest()[:16]
+        tail = os.path.join("agentik", "gate-checkouts", key)
+        self.assertEqual(self.root, os.path.join(self.cache, tail))
+        link = os.path.join(self.tmp, "state-link")
+        os.symlink(self.state, link)
+        self.assertEqual(checkout.root_for(link, self.env), self.root)
+        self.assertNotEqual(checkout.root_for(self.home, self.env), self.root)
+        for cache in (None, "", "relative"):
+            env = {"HOME": self.home}
+            if cache is not None:
+                env["XDG_CACHE_HOME"] = cache
+            self.assertEqual(checkout.root_for(self.state, env),
+                             os.path.join(self.home, ".cache", tail))
+        with self.assertRaises(checkout.CheckoutError):
+            checkout.root_for(None, self.env)
+
+    def test_a_run_with_no_gate_id_is_named_by_its_process(self):
+        """A3, F12."""
+        made = self.make(gid=None)
+        self.assertEqual(os.path.basename(made.path), "pid-%d" % os.getpid())
+
+
+class Sha256Test(Base):
+    object_format = "sha256"
+
+    def test_the_repository_is_in_the_sources_object_format(self):
+        made = self.make()
+        self.assertEqual(self.git(made.repo, "rev-parse", "--show-object-format"), "sha256")
+        self.assertEqual(data(os.path.join(made.tree, "b.txt")), b"two\n")
+        self.assertEqual(made.empty_tree, hashlib.sha256(b"tree 0\0").hexdigest())
+        env = made.environment(self.env, None, scan=True)
+        self.git(made.tree, "check-attr", "-a", "a.txt", env=env)
+
+
+class LeakTest(Base):
+    """A2: each input of section 1 changes a worktree linked to the source, and neither the
+    checkout nor a clean clone."""
+
+    def seen(self, tree, env):
+        """The file's bytes, its attribute and the status, an untracked `junk` put in."""
+        text(os.path.join(tree, "junk"), "")
+        return (data(os.path.join(tree, "a.txt")),
+                self.git(tree, "check-attr", "eol", "--", "a.txt", env=env),
+                self.git(tree, "status", "--porcelain", env=env))
+
+    def compare(self, part, env=None, dirty=None):
+        """The linked worktree's reading must differ in `part`, the checkout's in nothing."""
+        env = dict(self.env, **(env or {}))
+        linked = os.path.join(self.tmp, "linked")
+        self.git(self.repo, "worktree", "add", "-q", "--detach", linked, self.sha, env=env)
+        if dirty:
+            dirty(linked)
+        made = checkout.make(linked, self.sha, self.main, self.state, GID, env=env,
+                             note=self.lines.append)
+        clean = made.environment(env, None)
+        clone = os.path.join(self.tmp, "clone")
+        self.git(self.tmp, "clone", "-q", "--no-checkout", self.repo, clone, env=clean)
+        self.git(clone, "checkout", "-q", "--detach", self.sha, env=clean)
+        want = self.seen(clone, clean)
+        self.assertEqual(want, (b"one\n", "a.txt: eol: unspecified", "?? junk"))
+        self.assertNotEqual(self.seen(linked, land.git_env(env))[part], want[part],
+                            "the input does not leak")
+        self.assertEqual(self.seen(made.tree, clean), want)
+
+    def rule(self, *where):
+        return text(os.path.join(*where), "a.txt text eol=crlf\n")
+
+    def test_info_attributes(self):
+        self.rule(self.repo, ".git", "info", "attributes")
+        self.compare(0)
+
+    def test_info_attributes_as_check_attr_reads_them(self):
+        self.rule(self.repo, ".git", "info", "attributes")
+        self.compare(1)
+
+    def test_info_exclude(self):
+        text(os.path.join(self.repo, ".git", "info", "exclude"), "junk\n")
+        self.compare(2)
+
+    def test_the_sources_attributes_file(self):
+        self.git(self.repo, "config", "core.attributesFile", self.rule(self.tmp, "attrs"))
+        self.compare(1)
+
+    def test_the_sources_autocrlf(self):
+        self.git(self.repo, "config", "core.autocrlf", "true")
+        self.compare(0)
+
+    def test_an_index_mark(self):
+        def dirty(linked):
+            text(os.path.join(linked, "a.txt"), "edited\n")
+            self.git(linked, "update-index", "--skip-worktree", "a.txt")
+            self.assertEqual(self.git(linked, "status", "--porcelain"), "")
+        self.compare(0, dirty=dirty)
+
+    def test_a_global_file(self):
+        text(os.path.join(self.home, ".gitconfig"), "[core]\n\tautocrlf = true\n")
+        self.compare(0)
+
+    def test_the_users_attributes_file(self):
+        self.rule(self.tmp, "config", "git", "attributes")
+        self.compare(1, env={"XDG_CONFIG_HOME": os.path.join(self.tmp, "config")})
+
+    def test_the_users_excludes_file(self):
+        text(os.path.join(self.tmp, "config", "git", "ignore"), "junk\n")
+        self.compare(2, env={"XDG_CONFIG_HOME": os.path.join(self.tmp, "config")})
+
+    def test_a_system_file(self):
+        system = text(os.path.join(self.tmp, "system"), "[core]\n\tautocrlf = true\n")
+        self.compare(0, env={"GIT_CONFIG_SYSTEM": system})
+
+    def test_main_moved_after_it_was_made(self):
+        linked = os.path.join(self.tmp, "linked")
+        self.git(self.repo, "worktree", "add", "-q", "--detach", linked, self.sha)
+        made = self.make()
+        self.git(self.repo, "update-ref", "refs/heads/main", self.sha)
+        self.assertEqual(self.git(linked, "rev-parse", "refs/heads/main"), self.sha)
+        self.assertEqual(self.git(made.tree, "rev-parse", "refs/heads/main"), self.main)
+
+    def test_what_the_checkout_writes_stays_there(self):
+        made = self.make()
+        before = files(os.path.join(self.repo, ".git"))
+        text(os.path.join(made.tree, "new"), "n\n")
+        self.git(made.tree, "add", "new")
+        self.git(made.tree, "commit", "-qm", "in the checkout")
+        self.git(made.tree, "update-ref", "refs/heads/main", "HEAD")
+        self.assertEqual(files(os.path.join(self.repo, ".git")), before)
+
+
+class EnvironmentTest(Base):
+    """A4: section 4's table with F6 to F9, a test a row."""
+
+    def out(self, env, barrier=None, checkouts=(), **kw):
+        held = dict(self.env, **env)
+        before = dict(held)
+        got = checkout.environment(held, barrier, checkouts, note=self.lines.append, **kw)
+        self.assertEqual(held, before)
+        return got
+
+    def test_every_git_name_goes(self):
+        names = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+                 "GIT_SHALLOW_FILE", "GIT_ATTR_SOURCE", "GIT_CONFIG_SYSTEM",
+                 "GIT_CONFIG_PARAMETERS", "GIT_REPLACE_REF_BASE", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_A_NAME_TO_COME", "GIT_CONFIG_KEY_9")
+        got = self.out({n: "x" for n in names})
+        self.assertEqual([n for n in names if n in got], [])
+
+    def test_the_configuration_files_are_off(self):
+        got = self.out({"GIT_CONFIG_NOSYSTEM": "0", "GIT_CONFIG_GLOBAL": "/x",
+                        "GIT_ATTR_NOSYSTEM": "0"})
+        self.assertEqual([got[n] for n in ("GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL",
+                                           "GIT_ATTR_NOSYSTEM")], ["1", "/dev/null", "1"])
+
+    def test_objects_are_read_as_they_are(self):
+        got = self.out({"GIT_NO_REPLACE_OBJECTS": "0", "GIT_GRAFT_FILE": "/x"})
+        self.assertEqual((got["GIT_NO_REPLACE_OBJECTS"], got["GIT_GRAFT_FILE"]),
+                         ("1", "/dev/null"))
+
+    def test_the_four_pairs_come_after_the_barriers(self):
+        deny = [("remote.r%d.pushurl" % n, v) for n in range(6) for v in ("", PUSH)]
+        barrier = {"GIT_CONFIG_COUNT": "x", "GIT_DIR": "/x"}
+        for n, (k, v) in enumerate(deny):       # from 3, so 10 sorts after 9
+            barrier.update({"GIT_CONFIG_KEY_%d" % (n + 3): k, "GIT_CONFIG_VALUE_%d" % (n + 3): v})
+        got = self.out({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.autocrlf",
+                        "GIT_CONFIG_VALUE_0": "true"}, barrier)
+        self.assertEqual(pairs(got), deny + FOUR)
+        self.assertNotIn("GIT_DIR", got)
+        self.assertEqual(pairs(self.out({})), FOUR)
+
+    def test_a_commit_with_no_identity_fails(self):
+        """F7."""
+        made = self.make()
+        got = self.git(made.tree, "commit", "--allow-empty", "-m", "x",
+                       env=made.environment(self.env, None), ok=False)
+        self.assertNotEqual(got.returncode, 0)
+
+    def test_git_prints_no_hint(self):
+        """F8."""
+        made = self.make()
+        got = self.git(made.tree, "log", "-1", env=made.environment(self.env, None), ok=False)
+        self.assertEqual((got.returncode, got.stderr), (0, ""))
+
+    def test_the_empty_tree_is_the_attribute_source_of_a_scan_alone(self):
+        """F9, its other half in Sha256Test."""
+        made = self.make()
+        held = dict(self.env, GIT_ATTR_SOURCE="main")
+        self.assertNotIn("GIT_ATTR_SOURCE", made.environment(held, None))
+        got = made.environment(held, None, scan=True)
+        self.assertEqual(got["GIT_ATTR_SOURCE"], hashlib.sha1(b"tree 0\0").hexdigest())
+
+    def test_go(self):
+        got = self.out({"GOWORK": "/x/go.work", "GOFLAGS": "-run=none"})
+        self.assertEqual((got["GOWORK"], "GOFLAGS" in got), ("off", False))
+
+    def test_makes_own_names_go(self):
+        names = ("MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES", "MAKELEVEL")
+        self.assertEqual([n for n in names if n in self.out({n: "n" for n in names})], [])
+
+    def test_names_that_add_code_go(self):
+        names = ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "VIRTUAL_ENV",
+                 "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "NODE_PATH", "NODE_OPTIONS")
+        self.assertEqual([n for n in names if n in self.out({n: "x" for n in names})], [])
+
+    def test_names_a_makefile_is_known_to_take_go(self):
+        names = ("PY", "PYTHON", "AGENTIK_CODE")
+        self.assertEqual([n for n in names if n in self.out({n: "x" for n in names})], [])
+
+    def test_names_that_change_a_recipes_shell_go(self):
+        names = ("BASH_ENV", "ENV", "CDPATH")
+        self.assertEqual([n for n in names if n in self.out({n: "x" for n in names})], [])
+
+    def test_path_loses_what_is_empty_relative_or_in_a_checkout(self):
+        bin_ = os.path.join(self.repo, ".venv", "bin")
+        os.makedirs(bin_)
+        link = os.path.join(self.tmp, "link")
+        os.symlink(bin_, link)
+        beside = self.repo + "-beside/bin"
+        got = self.out({"PATH": ":".join(("/usr/bin", "", "bin", bin_, link, beside, "/bin", ""))},
+                       checkouts=[self.repo])
+        self.assertEqual(got["PATH"], "/usr/bin:%s:/bin" % beside)
+        self.assertNotIn("PATH", self.out({"PATH": "::bin"}))
+
+    def test_a_path_inside_a_checkout_goes_by_its_value(self):
+        link = os.path.join(self.tmp, "link")
+        os.symlink(self.repo, link)
+        gone = os.path.join(self.tmp, "gone")
+        lost = {"ONE": self.repo, "TWO": self.repo + "/a/b", "THREE": link + "/a",
+                "FOUR": "/usr/lib:" + self.repo + "/lib", "FIVE": gone + "/x",
+                "SIX": "file://" + self.repo}
+        kept = {"SEVEN": self.repo + "-beside", "EIGHT": self.tmp, "NINE": "a word", "TEN": "/"}
+        got = self.out(dict(lost, **kept), checkouts=[self.repo, gone])
+        self.assertEqual({k: got.get(k) for k in kept}, kept)
+        self.assertEqual([k for k in lost if k in got], [])
+        said = "\n".join(self.lines)
+        self.assertEqual([k for k in lost if k not in said], [])
+        self.assertNotIn(self.repo, said)
+
+    def test_pwd_is_the_tree(self):
+        made = self.make()
+        got = made.environment(dict(self.env, PWD=self.repo), None)
+        self.assertEqual(got["PWD"], os.path.realpath(made.tree))
+        self.assertNotIn("PWD", self.out({"PWD": self.repo}))
+
+    def test_the_machines_names_are_kept(self):
+        inside = os.path.join(self.repo, "x")
+        kept = {n: inside for n in ("HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "TMPDIR",
+                                    "LANG", "LC_ALL", "TZ", "TERM", "PYENV_ROOT", "GOPATH",
+                                    "GOCACHE", "GOMODCACHE", "AGENTIK_HYGIENE_PRIVATE")}
+        got = self.out(dict(kept, USER="u"), checkouts=[self.repo])
+        self.assertEqual({k: got.get(k) for k in kept}, kept)
+        self.assertEqual(got["USER"], "u")
+
+    def test_the_gates_grant_and_mark_are_kept(self):
+        tree = self.tracked("Makefile", "AGENTIK_CPUS ?= 1\nAGENTIK_MEM_MB ?= 1\n"
+                                        "ifndef GOMAXPROCS\nendif\nOTHER ?= 1\n")
+        kept = {"AGENTIK_CPUS": "2", "AGENTIK_MEM_MB": "512", "GOMAXPROCS": "2",
+                "CLAUDE_SESSION_GATE_JOB": GID}
+        got = self.out(dict(kept, OTHER="x"), tree=tree, drop=["CLAUDE_SESSION_*", "AGENTIK_*"])
+        self.assertEqual({k: got.get(k) for k in kept}, kept)
+        self.assertNotIn("OTHER", got)
+
+    def test_check_drop_and_the_fresh_mark_go(self):
+        got = self.out({"A_SESSION_ID": "x", "ONE": "x", "TWO": "x", "one": "x",
+                        land.FRESH: "1"}, drop=["*_SESSION_ID", "ONE"])
+        self.assertEqual(sorted(set(got) & {"A_SESSION_ID", "ONE", "TWO", "one", land.FRESH}),
+                         ["TWO", "one"])
+
+    # F6: the names a tracked Makefile takes.
+
+    def tracked(self, name, body):
+        tree = os.path.join(self.tmp, "made-up")
+        if not os.path.isdir(tree):
+            self.git(self.tmp, "init", "-q", tree)
+        text(os.path.join(tree, name), body)
+        self.git(tree, "add", name)
+        return tree
+
+    def test_each_form_a_makefile_takes_a_name_by(self):
+        tree = self.tracked("Makefile", (
+            "include sub/more.mk\n"
+            "A1?=d\n  export A2 ?= d\nA3 \\\n  ?= d\nshow: A4 ?= d\n"
+            "ifndef B1\nB1 := d\nendif\n"
+            "ifeq ($(origin C1),undefined)\nC1 := d\nendif\n"
+            "ifeq (${origin C2},undefined)\nC2 := d\nendif\n"
+            "NOT := d\n"
+            "show:\n\t@echo $(A1) $(A2) $(A3) $(A4) $(B1) $(C1) $(C2) $(D1) $(NOT)\n"))
+        self.tracked("sub/more.mk", "D1 ?= d\n")
+        text(os.path.join(tree, "untracked.mk"), "FREE ?= d\n")
+        names = ["A1", "A2", "A3", "A4", "B1", "C1", "C2", "D1"]
+        self.assertEqual(sorted(checkout.makefile_names(tree)), names)
+        held = dict({n: "caller" for n in names}, FREE="kept")
+        shown = subprocess.run(("make", "show"), cwd=tree, env=dict(self.env, **held),
+                               stdout=subprocess.PIPE, universal_newlines=True).stdout.split()
+        self.assertEqual(shown, ["caller"] * 8 + ["d"])
+        got = self.out(held, tree=tree)
+        self.assertEqual(got["FREE"], "kept")
+        shown = subprocess.run(("make", "show"), cwd=tree, env=got, stdout=subprocess.PIPE,
+                               universal_newlines=True).stdout.split()
+        self.assertEqual(shown, ["d"] * 9)
+
+    def test_path_and_home_are_never_a_makefiles(self):
+        tree = self.tracked("GNUmakefile", "HOME ?= /x\nPATH ?= /x\nX ?= $(origin $(Y))\n")
+        got = self.out({"X": "x"}, tree=tree)
+        self.assertEqual((got["HOME"], got["PATH"], "X" in got),
+                         (self.env["HOME"], self.env["PATH"], False))
+
+    def test_a_tree_git_cannot_list_is_an_error(self):
+        with self.assertRaises(checkout.CheckoutError):
+            self.out({}, tree=self.home)
+
+    def test_this_repositorys_makefiles(self):
+        """Every name a tracked Makefile here takes by `?=`, `ifndef` or `origin` is dropped, the
+        refuter's list among them; the names are found again by a plainer reading."""
+        listed = subprocess.run(("git", "ls-files"), cwd=TOP, stdout=subprocess.PIPE,
+                                universal_newlines=True).stdout.splitlines()
+        makefiles = [p for p in listed if os.path.basename(p) == "Makefile"]
+        self.assertGreater(len(makefiles), 8)
+        plain = set()
+        for path in makefiles:
+            for line in data(os.path.join(TOP, path)).decode().splitlines():
+                words = line.replace("?=", " ?= ").split()
+                if "?=" in words:
+                    plain.add(words[words.index("?=") - 1])
+                if words[:1] == ["ifndef"]:
+                    plain.add(words[1])
+                if "$(origin " in line:
+                    plain.add(line.split("$(origin ")[1].split(")")[0])
+        known = {"FLOOR", "PY", "PYTHON", "PY312", "CLAUDE", "JAVA",
+                 "RESP" + "EAK_PYTHON", "DECISION" + "S_TEST_JOBS", "AGENTIK_CODE",
+                 "FLOOR_PYTHON", "VENV_PYTHON"}
+        self.assertLessEqual(known, plain)
+        names = checkout.makefile_names(TOP)
+        self.assertLessEqual(plain, names)
+        got = self.out({n: "/usr/bin/true" for n in plain}, tree=TOP)
+        self.assertEqual(sorted(plain & set(got)), [])
+
+
+class VirtualenvTest(Base):
+    """A6: section 5, on a small made-up folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.venv = os.path.join(self.repo, ".venv")
+        text(os.path.join(self.venv, "pyvenv.cfg"), "home = /usr/bin\n")
+        self.module = text(os.path.join(self.venv, "lib", "m.py"), "x = 1\n")
+        for name in ("pip", "pip3", "pip3.12", "pytest"):
+            text(os.path.join(self.venv, "bin", name), "#!/bin/sh\n")
+        os.symlink("/usr/bin/python3", os.path.join(self.venv, "bin", "python3"))
+        os.symlink("python3", os.path.join(self.venv, "bin", "python"))
+        os.symlink("lib", os.path.join(self.venv, "lib64"))
+        os.utime(self.module, (1600000000, 1600000000))
+
+    def test_a_copy_and_never_a_link(self):
+        seen = []
+        made = self.make(links=lambda tree: seen.append(tree) or [".venv"])
+        self.assertEqual(seen, [made.tree])
+        copy = os.path.join(made.tree, ".venv")
+        self.assertFalse(os.path.islink(copy))
+        source = files(self.venv)
+        self.assertEqual(files(copy), {k: v for k, v in source.items()
+                                       if not k.startswith("bin/pip")})
+        self.assertEqual(os.stat(os.path.join(copy, "lib", "m.py")).st_mtime, 1600000000)
+        self.assertEqual(made.venvs, {".venv": checkout.digest(self.venv)})
+        self.assertEqual(self.git(made.tree, "status", "--porcelain"), "")
+
+    def test_a_write_in_the_copy_leaves_the_sources_bytes(self):
+        before = files(self.venv)
+        made = self.make(links=lambda tree: [".venv"])
+        for name in ("lib/m.py", "lib64/m.py", "bin/pytest", "pyvenv.cfg"):
+            with open(os.path.join(made.tree, ".venv", name), "a") as fh:
+                fh.write("changed\n")
+        os.unlink(os.path.join(made.tree, ".venv", "bin", "python"))
+        self.assertEqual(files(self.venv), before)
+
+    def test_a_link_back_into_the_source_is_made_the_copys_own(self):
+        os.symlink(self.module, os.path.join(self.venv, "bin", "absolute"))
+        python = os.path.join(self.venv, "bin", "python3")
+        os.symlink(python, os.path.join(self.venv, "bin", "chained"))
+        copy = os.path.join(self.make(links=lambda tree: [".venv"]).tree, ".venv")
+        self.assertEqual(os.readlink(os.path.join(copy, "bin", "absolute")),
+                         os.path.join(copy, "lib", "m.py"))
+        self.assertEqual(os.readlink(os.path.join(copy, "bin", "chained")),
+                         os.path.join(copy, "bin", "python3"))
+        self.assertEqual(os.readlink(os.path.join(copy, "bin", "python3")), "/usr/bin/python3")
+
+    def test_a_bin_outside_the_folder_is_red_and_its_pip_stays(self):
+        outside = os.path.join(self.tmp, "outside")
+        pip = text(os.path.join(outside, "pip"), "p")
+        shutil.rmtree(os.path.join(self.venv, "bin"))
+        os.symlink(outside, os.path.join(self.venv, "bin"))
+        self.refused(1, "bin", links=lambda tree: [".venv"])
+        self.assertEqual(data(pip), b"p")
+
+    def test_the_source_is_the_main_checkouts_folder(self):
+        linked = os.path.join(self.tmp, "linked")
+        self.git(self.repo, "worktree", "add", "-q", linked, "work")
+        mine = os.path.join(self.tmp, "builders")
+        text(os.path.join(mine, "lib", "m.py"), "x = 'the builder'\n")
+        os.symlink(mine, os.path.join(linked, ".venv"))
+        made = self.make(source=linked, links=lambda tree: [".venv"])
+        self.assertEqual(data(os.path.join(made.tree, ".venv", "lib", "m.py")), b"x = 1\n")
+
+    def test_what_is_not_copied_is_said(self):
+        tracked = os.path.join(self.repo, "plain")
+        os.mkdir(tracked)
+        text(os.path.join(self.repo, "sub", ".venv", "pyvenv.cfg"), "")
+        text(os.path.join(self.tmp, "up", "pyvenv.cfg"), "")
+        names = [".venv-floor", "plain", "sub/.venv", "a.txt", "../up", "/usr", ""]
+        made = self.make(links=lambda tree: names)
+        self.assertEqual(made.venvs, {})
+        self.assertEqual(sorted(os.listdir(made.tree)), [".git", ".gitignore", "a.txt", "b.txt"])
+        for name, why in ((".venv-floor", "absent"), ("plain", "not ignored"),
+                          ("sub/.venv", "parent"), ("a.txt", "already"), ("../up", "parent")):
+            self.assertTrue(any(name in ln and why in ln for ln in self.lines),
+                            (name, why, self.lines))
+
+    def test_the_digest_is_over_path_size_and_time(self):
+        """F14: an edit of the same size, a new file and a name each change it; a read does not."""
+        seen = [checkout.digest(self.venv)]
+        self.assertEqual(checkout.digest(self.venv), seen[0])
+        text(self.module, "x = 2\n")
+        seen.append(checkout.digest(self.venv))
+        os.utime(self.module, (1600000000, 1600000000))
+        self.assertEqual(checkout.digest(self.venv), seen[0])
+        extra = text(os.path.join(self.venv, "lib", "x.pth"), "")
+        seen.append(checkout.digest(self.venv))
+        os.rename(extra, extra + "2")
+        seen.append(checkout.digest(self.venv))
+        self.assertEqual(len(set(seen)), 4)
+
+    def changing(self, times):
+        """`_cp` at its seam: the source changes in each of the first `times` copies."""
+        real, calls = checkout._cp, []
+
+        def cp(source, target):
+            got = real(source, target)
+            calls.append(target)
+            if len(calls) <= times:
+                text(self.module, "x = %s\n" % ("9" * (len(calls) + 1)))
+            return got
+
+        return mock.patch.object(checkout, "_cp", cp), calls
+
+    def test_a_source_that_changes_once_is_copied_again(self):
+        patch, calls = self.changing(1)
+        with patch:
+            made = self.make(links=lambda tree: [".venv"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(data(os.path.join(made.tree, ".venv", "lib", "m.py")), b"x = 99\n")
+        self.assertEqual(made.venvs, {".venv": checkout.digest(self.venv)})
+
+    def test_a_source_that_changes_twice_is_red(self):
+        patch, calls = self.changing(2)
+        with patch:
+            self.refused(1, "changed while", links=lambda tree: [".venv"])
+        self.assertEqual(len(calls), 2)
+
+    def test_a_copy_that_fails_is_red(self):
+        with mock.patch.object(checkout, "_cp", lambda s, t: (1, "cp: no space")):
+            self.refused(1, "cp: no space", links=lambda tree: [".venv"])
+
+
+class RemovalTest(Base):
+    """A7."""
+
+    def setUp(self):
+        super().setUp()
+        self.outside = text(os.path.join(self.tmp, "outside", "keep"), "k")
+        os.makedirs(self.root, 0o700)
+
+    def tearDown(self):
+        self.assertEqual(data(self.outside), b"k")
+
+    def stays(self, name, path, root=None):
+        self.lines.clear()
+        self.assertIs(checkout.remove(root or self.root, name, self.lines.append), False)
+        self.assertTrue(os.path.lexists(path), path)
+        self.assertEqual(len(self.lines), 1, self.lines)
+
+    def test_a_gate_ids_and_a_process_folder_go(self):
+        made = self.make()
+        self.assertTrue(made.remove())
+        text(os.path.join(self.root, "pid-12", "f"), "")
+        self.assertTrue(checkout.remove(self.root, "pid-12"))
+        self.assertEqual(os.listdir(self.root), [])
+        self.assertTrue(checkout.remove(self.root, GID, self.lines.append))
+        self.assertEqual(self.lines, [])
+        self.assertEqual(self.git(self.repo, "worktree", "list").count("\n"), 0)
+
+    def test_any_other_name_is_refused(self):
+        for name in ("x", "pid-0", "pid-1x", "pid-", GID + "-x", GID + "\n", "20261218-101112-0",
+                     "\u0662\u0660261218-101112-7"):
+            kept = text(os.path.join(self.root, name, "f"), "")
+            self.stays(name, kept)
+        for name in ("", ".", "..", "../" + os.path.basename(self.root), None,
+                     "../../../../outside"):
+            self.stays(name, self.outside)
+
+    def test_a_link_is_refused(self):
+        path = os.path.join(self.root, GID)
+        os.symlink(os.path.dirname(self.outside), path)
+        self.stays(GID, path)
+
+    def test_a_file_is_refused(self):
+        self.stays(GID, text(os.path.join(self.root, GID), "f"))
+
+    def test_a_parent_that_is_a_link_is_refused(self):
+        real = os.path.join(self.tmp, "real")
+        for up in (self.root, os.path.dirname(self.root),
+                   os.path.dirname(os.path.dirname(self.root))):
+            shutil.rmtree(os.path.join(self.cache, "agentik"), True)
+            shutil.rmtree(real, True)
+            os.makedirs(self.root)
+            kept = os.path.join(self.root, GID, "keep")
+            text(kept, "k")
+            os.rename(up, real)
+            os.symlink(real, up)
+            self.stays(GID, kept)
+            os.unlink(up)
+
+    def test_another_owners_folder_is_refused(self):
+        kept = text(os.path.join(self.root, GID, "f"), "")
+        with mock.patch.object(os, "getuid", lambda: os.geteuid() + 1):
+            self.stays(GID, kept)
+
+    def test_a_root_of_another_shape_is_refused(self):
+        kept = text(os.path.join(self.tmp, "outside", GID, "f"), "")
+        self.stays(GID, kept, root=os.path.join(self.tmp, "outside"))
+
+    def test_a_link_inside_is_not_followed(self):
+        text(os.path.join(self.root, GID, "f"), "")
+        os.symlink(os.path.dirname(self.outside), os.path.join(self.root, GID, "link"))
+        self.assertTrue(checkout.remove(self.root, GID))
+
+    def test_a_folder_with_no_write_mode_goes(self):
+        folder = os.path.dirname(text(os.path.join(self.root, GID, "ro", "deep", "f"), ""))
+        os.chmod(folder, 0o500)
+        os.chmod(os.path.dirname(folder), 0o500)
+        self.assertTrue(checkout.remove(self.root, GID, self.lines.append), self.lines)
+
+    def test_a_failed_removal_is_one_line_and_no_error(self):
+        """F12."""
+        made = self.make()
+
+        def fails(path, *args, **kw):
+            raise OSError(66, "Directory not empty")
+
+        self.lines.clear()
+        with mock.patch.object(shutil, "rmtree", fails):
+            self.assertIs(made.remove(), False)
+        self.assertEqual(len(self.lines), 1)
+        self.assertIn("Directory not empty", self.lines[0])
+        self.assertTrue(made.remove())
+
+    def test_a_cut_during_the_removal_goes_on(self):
+        made = self.make()
+
+        def cut(path, *args, **kw):
+            raise land.Red("cut", land.CUT)
+
+        with mock.patch.object(shutil, "rmtree", cut), self.assertRaises(land.Red):
+            made.remove()
+
+
+class SweepTest(Base):
+    """A8."""
+
+    def folder(self, name, root=None):
+        text(os.path.join(root or self.root, name, "f"), "")
+
+    def test_what_is_neither_queued_nor_running_goes(self):
+        queued, running, done = ("20261218-101112-%d" % n for n in (1, 2, 3))
+        for name in (queued, running, done, "other"):
+            self.folder(name)
+        self.assertEqual(checkout.sweep(self.root, lambda: {queued, running}), [done])
+        self.assertEqual(sorted(os.listdir(self.root)), [queued, running, "other"])
+
+    def test_a_process_folder_goes_with_its_process(self):
+        child = subprocess.Popen((sys.executable, "-c", ""))
+        child.wait()
+        dead, huge = "pid-%d" % child.pid, "pid-" + "9" * 30
+        for name in (dead, huge, "pid-%d" % os.getpid()):
+            self.folder(name)
+        self.assertEqual(sorted(checkout.sweep(self.root, set)), sorted([dead, huge]))
+        self.assertEqual(os.listdir(self.root), ["pid-%d" % os.getpid()])
+
+    def test_another_state_roots_folder_stays(self):
+        other = checkout.root_for(self.home, self.env)
+        self.folder(GID)
+        self.folder(GID, other)
+        self.assertEqual(checkout.sweep(self.root, set), [GID])
+        self.assertTrue(os.path.isdir(os.path.join(other, GID)))
+
+    def test_the_ids_are_read_after_the_folders(self):
+        """A job queued and started between the two reads keeps its folder."""
+        self.folder("20261218-101112-1")
+
+        def live():
+            self.folder(GID)
+            return {"20261218-101112-1"}
+
+        self.assertEqual(checkout.sweep(self.root, live), [])
+        self.assertTrue(os.path.isdir(os.path.join(self.root, GID)))
+
+    def test_no_root_and_a_linked_one(self):
+        self.assertEqual(checkout.sweep(self.root, set), [])
+        other = os.path.join(self.tmp, "other")
+        self.folder(GID, other)
+        os.makedirs(os.path.dirname(self.root))
+        os.symlink(other, self.root)
+        self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [])
+        self.assertTrue(os.path.isdir(os.path.join(other, GID)))
+
+
+class KillTest(Base):
+    """A9: SIGKILL after each step of the making, in a child interpreter."""
+
+    DRIVE = ("import os, signal, sys\n"
+             "from agentik_runner import checkout\n"
+             "stop, source, sha, main, state, gid = sys.argv[1:]\n"
+             "def at(step):\n"
+             "    if step == stop:\n"
+             "        os.kill(os.getpid(), signal.SIGKILL)\n"
+             "checkout.at = at\n"
+             "checkout.make(source, sha, main, state, gid or None, links=lambda t: ['.venv'])\n")
+
+    def test_a_kill_after_each_step(self):
+        text(os.path.join(self.repo, ".venv", "pyvenv.cfg"), "")
+        before = files(self.repo)
+        self.assertEqual(checkout.STEPS, ("folder", "repository", "objects", "main", "worktree",
+                                          "confirmed", "virtualenvs"))
+        for gid in (GID, ""):
+            for step in checkout.STEPS:
+                p = subprocess.run((sys.executable, "-c", self.DRIVE, step, self.repo, self.sha,
+                                    self.main, self.state, gid), cwd=PACKAGE, env=self.env,
+                                   stderr=subprocess.PIPE)
+                self.assertEqual(p.returncode, -signal.SIGKILL, (step, p.stderr))
+                self.assertEqual(files(self.repo), before, step)
+                self.assertEqual(len(os.listdir(self.root)), 1, step)
+                self.assertEqual(len(checkout.sweep(self.root, set)), 1, step)
+                self.assertEqual(os.listdir(self.root), [], step)
+
+
+class PlaceTest(unittest.TestCase):
+    def test_plain_checks_answer_in_place(self):
+        self.assertIsNone(land.PlainChecks().place("repo", "sha", "main", "root", GID, "log"))
+        self.assertIsNone(land.PlainChecks().place("repo", "sha", "main"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,6 +1,6 @@
 """Packet r1-m4-check-seam, M4-R1 and M4-R3: `land.land` and `train.train` reach the check only
-through a `checks` object, session's `land.SessionChecks` by default. Its four methods pass
-their arguments through to the check proof unchanged; a recording `checks` sees, in a made-up
+through a `checks` object, session's `land.SessionChecks` by default. Its five methods pass
+their arguments through unchanged, `place` (row s2aa-gate-checkout) to the runner's own answer; a recording `checks` sees, in a made-up
 repo in a temp folder (its own HOME, state root and git identity, a temp gate folder), the
 calls and arguments the functions saw at session main, in the same order, and no `kept` call
 where there is no gate folder. Run in process, so each module global a landing rebinds is
@@ -42,6 +42,10 @@ class Recording:
     def dry(self, *args):
         self.calls.append(("dry",) + args)
         return "check: recorded"
+
+    def place(self, *args):
+        self.calls.append(("place",) + args)
+        return None
 
 
 @pytest.fixture
@@ -88,6 +92,21 @@ def test_session_checks_pass_arguments_through(monkeypatch):
                     ("run_check", ("t", "r", "id", "log"), {}),
                     ("run_check", ("t", None, None, None), {}),
                     ("dry_check", ("r", "p", "t", "b", "g", "h", True, False), {})]
+
+
+def test_session_checks_pass_place_through(monkeypatch):
+    seen = []
+    monkeypatch.setattr(runner_land.PlainChecks, "place",
+                        lambda self, *args: seen.append(args) or "placed")
+    assert land.SessionChecks().place("p", "s", "m", "r", "id", "log") == "placed"
+    assert land.SessionChecks().place("p", "s", "m") == "placed"
+    assert seen == [("p", "s", "m", "r", "id", "log"), ("p", "s", "m", None, None, None)]
+
+
+def test_the_seam_has_five_methods():
+    five = ["dry", "kept", "links", "place", "run"]
+    for seam in (runner_land.PlainChecks, land.SessionChecks, Recording):
+        assert sorted(n for n in vars(seam) if not n.startswith("_")) == five
 
 
 def test_the_default_is_session_checks(monkeypatch):
