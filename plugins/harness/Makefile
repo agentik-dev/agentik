@@ -7,7 +7,7 @@ FLOOR ?= /usr/bin/python3
 PREFIX ?= $(HOME)/.local
 DOCLINT_SHA = 26eaf2c84aadb822f8d63a0257b063afcc0ba6d9bbcf1d2d856abe4c6388341f
 
-.PHONY: check check-unlocked test acceptance trace lint doclint hygiene plugin-version-check descriptions decisions doctor install readme
+.PHONY: check check-unlocked test test-dev test-floor acceptance trace lint doclint hygiene plugin-version-check descriptions decisions doctor install readme
 
 check:
 	@$(PY) scripts/bounded --lock .check.lock --wall 600 --load 4 -- $(MAKE) check-unlocked
@@ -18,26 +18,41 @@ check-unlocked: test acceptance lint doclint hygiene plugin-version-check descri
 	  echo "em-dash: found forbidden em-dash in tracked prose/code"; exit 2; \
 	fi
 
-# The suite under the dev interpreter and under the floor, side by side. Each command line is
-# printed above its own run's output, and the floor's, held in FLOOR_LOG, is printed whole after
-# the other's. Both always finish; the target is red where either is, and one stderr line names
-# which. Both are background jobs the shell waits for, so a TERM, an INT or a HUP is acted on at
-# once, and the traps end both: a shell starts such a job with INT ignored, so a Ctrl-C alone
-# would not. FLOOR_LOG is one file a tree, as the acceptance report is: one `make test` at a time.
+# The suite under the dev interpreter and under the floor, side by side: two jobs of a make of
+# their own, which goes on where one is red. No shell holds them, so a signal to the group reaches
+# each suite and what its tests started, and a TERM to make alone is handed down to both. Each
+# command line is printed above its own run's output, and the floor's output, held in FLOOR_LOG, is
+# printed whole after the other's. A suite that ends green says so in its DONE file, which starts
+# out red; `test` is red unless both do, and one stderr line names which did not. These are files
+# of the tree, as the acceptance report is: one `make test` at a time.
 UNITTEST = -m unittest discover -s tests -t .
 FLOOR_LOG = dist/test-floor.log
+DEV_DONE = dist/test-dev.done
+FLOOR_DONE = dist/test-floor.done
+# Its own flags and two jobs, whatever the make above was given: MAKEFLAGS is emptied, since a job
+# server from above would turn the two jobs off with a warning. The recipe calls this by its name,
+# so `make -n` prints the line and runs no suite.
+SUITES = $(MAKE) --no-print-directory -k -j2 PY='$(PY)' FLOOR='$(FLOOR)' UNITTEST='$(UNITTEST)' test-dev test-floor
+# A suite sees none of that make's flags and variables.
+SUITE_ENV = env -u MAKEFLAGS -u MFLAGS -u FLOOR -u UNITTEST PYTHONPATH=plugin/lib
 test:
-	@mkdir -p $(dir $(FLOOR_LOG)) || exit 2; dev=; floor=; \
-	stop() { trap '' INT TERM HUP; kill $$dev $$floor 2>/dev/null; wait; exit $$1; }; \
-	trap 'stop 130' INT; trap 'stop 143' TERM; trap 'stop 129' HUP; \
-	echo "PYTHONPATH=plugin/lib $(FLOOR) $(UNITTEST)" > $(FLOOR_LOG) || exit 2; \
-	echo "PYTHONPATH=plugin/lib $(PY) $(UNITTEST)"; \
-	PYTHONPATH=plugin/lib $(FLOOR) $(UNITTEST) >> $(FLOOR_LOG) 2>&1 & floor=$$!; \
-	PYTHONPATH=plugin/lib $(PY) $(UNITTEST) & dev=$$!; \
-	wait $$dev; d=$$?; wait $$floor; f=$$?; cat $(FLOOR_LOG); red=; \
-	[ $$d = 0 ] || red=" $(PY), exit $$d"; \
-	[ $$f = 0 ] || red="$$red$${red:+;} the floor, $(FLOOR), exit $$f"; \
+	@mkdir -p dist && echo red > $(DEV_DONE) && echo red > $(FLOOR_DONE) && \
+	echo "PYTHONPATH=plugin/lib $(FLOOR) $(UNITTEST)" > $(FLOOR_LOG)
+	@echo "test: the floor's output is in $(FLOOR_LOG) until both runs end"
+	@echo "PYTHONPATH=plugin/lib $(PY) $(UNITTEST)"
+	-@exec env MAKEFLAGS= $(SUITES)
+	@cat $(FLOOR_LOG); red=; \
+	[ "$$(cat $(DEV_DONE))" = green ] || red=" $(PY)"; \
+	[ "$$(cat $(FLOOR_DONE))" = green ] || red="$$red$${red:+;} the floor, $(FLOOR)"; \
 	[ -z "$$red" ] || { echo "test: red:$$red" >&2; exit 1; }
+
+# The two jobs of `test`, which alone calls them.
+test-dev:
+	@exec $(SUITE_ENV) $(PY) $(UNITTEST)
+	@echo green > $(DEV_DONE)
+test-floor:
+	@exec $(SUITE_ENV) $(FLOOR) $(UNITTEST) >> $(FLOOR_LOG) 2>&1
+	@echo green > $(FLOOR_DONE)
 
 # The feature files under features/, whose tags cite statements of spec/, run by agentik-commons'
 # scripts/gherkin-run under the dev interpreter and again under the floor, as test runs the suite;
