@@ -687,7 +687,11 @@ class MakeLocalMarketplace(unittest.TestCase):
         """An import with a component for each plugin the published marketplace names."""
         plugins = json.loads(PUBLISHED.read_text(encoding="utf-8"))["plugins"]
         parts = [(p["name"], p["source"][len("./"):-len("/plugin")]) for p in plugins]
-        t = Top("make-" + name, components=parts, lock=True, **kw)
+        # marketplace-check holds each plugin.json's description to the published entry's
+        manifests = {"%s/plugin/.claude-plugin/plugin.json" % prefix: json.dumps(
+            {"name": p["name"], "description": p.get("description")}) + "\n"
+            for p, (_name, prefix) in zip(plugins, parts)}
+        t = Top("make-" + name, components=parts, lock=True, extra=manifests, **kw)
         t.home = t.installed.parents[2]
         t.market = WORK / ("make-%s-market" % name)
         return t
