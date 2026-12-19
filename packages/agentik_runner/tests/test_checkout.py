@@ -1684,5 +1684,64 @@ class PlaceTest(unittest.TestCase):
         self.assertIsNone(land.PlainChecks().place("repo", "sha", "main"))
 
 
+class ChangedTest(Base):
+    """P3-13 and P3-14: `changed` reads whether the repository is shallow, against how `make`
+    left it, and a read that fails is a line."""
+
+    def shallow(self, made, sha):
+        text(os.path.join(made.repo, "shallow"), sha + "\n")
+
+    def test_as_made_nothing(self):
+        self.assertEqual(self.make().changed(), [])
+
+    def test_made_shallow(self):
+        made = self.make()
+        self.shallow(made, self.sha)
+        said = made.changed()
+        self.assertEqual(len(said), 1, said)
+        self.assertIn("shallow", said[0])
+
+    def test_shallow_as_made_is_no_change(self):
+        """A2: what was so before the step, and still is, is no difference."""
+        def at(step):
+            if step == "confirmed":
+                self.shallow(made_by["it"], self.sha)
+
+        made_by = {}
+        real = checkout.Checkout.__init__
+
+        def init(this, *args, **kw):
+            real(this, *args, **kw)
+            made_by["it"] = this
+
+        with mock.patch.object(checkout, "at", at), \
+                mock.patch.object(checkout.Checkout, "__init__", init):
+            made = self.make()
+        self.assertEqual(made.changed(), [])
+        with self.subTest("and another list is a change"):
+            self.shallow(made, self.main)
+            said = made.changed()
+            self.assertEqual(len(said), 1, said)
+            self.assertIn("shallow", said[0])
+        with self.subTest("and whole again is one too"):
+            os.unlink(os.path.join(made.repo, "shallow"))
+            self.assertEqual(len(made.changed()), 1)
+
+    def test_a_shallow_file_that_cannot_be_read(self):
+        made = self.make()
+        os.mkdir(os.path.join(made.repo, "shallow"))
+        said = made.changed()
+        self.assertTrue(said and said[-1].startswith("cannot be read: "), said)
+
+    def test_a_read_that_fails_is_a_line(self):
+        """Mutant K2c: HEAD and main read as made, and the index cannot be read."""
+        made = self.make()
+        index = self.git(made.tree, "rev-parse", "--path-format=absolute", "--git-path", "index")
+        text(index, "broken\n")
+        said = made.changed()
+        self.assertEqual(len(said), 1, said)
+        self.assertTrue(said[0].startswith("cannot be read: git diff exit 128"), said)
+
+
 if __name__ == "__main__":
     unittest.main()

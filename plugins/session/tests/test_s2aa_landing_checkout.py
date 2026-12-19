@@ -333,6 +333,37 @@ def test_a_batch_merge_runs_in_one_checkout(lands):
     assert publish.record_proves(lands.root, str(lands.path), s, False) is None
 
 
+SHALLOW ="git rev-parse HEAD > \"$(git rev-parse --git-common-dir)/shallow\""
+
+
+def test_a_check_that_makes_the_repository_shallow_lands_nothing(on):
+    """P3-13, review 6's F1: with the key on, a shallow file would narrow the range's scan to
+    one commit of those the landing brings, and the landing merged."""
+    counts = on.out / "range-count"
+    branch_of(on, {"Makefile": ".PHONY: check hygiene hygiene-range\ncheck:\n\t@%s\nhygiene:\n"
+                   "\t@true\nhygiene-range:\n\t@git rev-list --count $(RANGE) >> %s\n"
+                   % (SHALLOW.replace("$", "$$"), counts)})
+    main = on.main()
+    rc, out, err = on.land()
+    gid = newest(on)
+    assert (rc, out) == (1, "land scratch: red checkout exit 1\n"), err
+    assert "shallow" in on.log(gid)
+    assert on.record(gid)["clean"] is False
+    assert len(counts.read_text().split()) == 1           # the message's scan alone ran
+    assert on.main() == main and on.folders() == [] and proved(on) is None
+
+
+@pytest.mark.parametrize("step", BATCH)
+def test_a_batch_merge_whose_repository_is_made_shallow_lands_nothing(lands, step):
+    words, before = second(lands), refs(lands)
+    step_hook(lands, step, SHALLOW)
+    rc, out, err = run("gate", "train", *words)
+    assert (rc, out) == (1, "train scratch: red checkout exit 1, none landed\n"), err
+    assert "shallow" in lands.log(newest(lands))
+    assert [x[0] for x in steps(lands)] == BATCH[:BATCH.index(step) + 1]
+    assert refs(lands) == before and lands.folders() == [] and proved(lands) is None
+
+
 @pytest.mark.parametrize("step", ["range", "check"])
 def test_a_red_batch_merge_moves_nothing(lands, step):
     words, before = second(lands), refs(lands)

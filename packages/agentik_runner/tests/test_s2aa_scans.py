@@ -242,6 +242,8 @@ CHANGES = {
                                 "g.txt"),
     "nothing left to read": ("rm .git", "HEAD is "),
 }
+SHALLOW = "git rev-parse HEAD > \"$(git rev-parse --git-common-dir)/shallow\""      # review 6's
+UNSHALLOW = "rm \"$(git rev-parse --git-common-dir)/shallow\""
 
 
 class Changed(Case):
@@ -307,6 +309,30 @@ class Changed(Case):
                      "echo x > left\n")
         os.makedirs(os.path.join(self.s.repo, ".git", "info"), exist_ok=True)
         self.red(self.land(sha), 2, "left", sha)
+
+    def test_a_repository_made_shallow(self):
+        """P3-13: a shallow file narrows what the range's scan reads, and git's own `status`
+        says nothing of it."""
+        sha = self.s.work()
+        for n, step in enumerate(LANDING, 1):
+            with self.subTest(step=step, line=n):
+                self.again()
+                self.hook(n, SHALLOW + "\n")
+                self.red(self.land(sha), n, "shallow", sha)
+            os.unlink("%s.hook-%d" % (self.seen, n))
+
+    def test_a_repository_made_shallow_and_whole_again_is_no_change(self):
+        sha = self.s.work()
+        self.hook(2, SHALLOW + "\n" + UNSHALLOW + "\n")
+        p = self.land(sha)
+        self.assertEqual((p.returncode, p.stdout), (0, "land repo: ok %s, main readied\n" % sha),
+                         p.stderr)
+
+    def test_a_read_that_fails_is_a_change(self):
+        """P3-14, mutant K2c: HEAD and main read, and the index cannot be."""
+        sha = self.s.work()
+        self.hook(2, "echo broken > \"$(git rev-parse --git-dir)/index\"\n")
+        self.red(self.land(sha), 2, "cannot be read: git diff exit 128", sha)
 
 
 class ScanEnvironment(Case):
@@ -410,6 +436,21 @@ class TwoBranches(Case):
                     self.assertIn(why, p.stderr)
                     self.assertEqual([x[0] for x in self.steps()], self.STEPS[:n])
                     self.assertEqual((self.state(), self.folders()), (before, []))
+            os.unlink("%s.hook-%d" % (self.seen, n))
+
+    def test_a_repository_made_shallow(self):
+        """P3-13, for a batch-merge."""
+        before = self.state()
+        for n, step in enumerate(self.STEPS, 1):
+            with self.subTest(step=step):
+                self.again()
+                self.hook(n, SHALLOW + "\n")
+                p = self.train(self.one, self.other)
+                self.assertEqual((p.returncode, p.stdout),
+                                 (1, "train repo: red checkout exit 1, none landed\n"), p.stderr)
+                self.assertIn("shallow", p.stderr)
+                self.assertEqual([x[0] for x in self.steps()], self.STEPS[:n])
+                self.assertEqual((self.state(), self.folders()), (before, []))
             os.unlink("%s.hook-%d" % (self.seen, n))
 
     def test_in_place_a_change_is_not_looked_for(self):
