@@ -688,9 +688,7 @@ class Update:
     def recorded(self):
         """{tool: (its checkout's path, or None where the record gives none; the record)}, as
         checkouts.load_recorded_sources reads them, with what it passes over kept (R28)."""
-        found, home = {}, self.home
-        if self.env.get("AGENTIK_SKIP_SOURCE_PULL"):
-            return found
+        found, home = {}, self.home  # AGENTIK_SKIP_SOURCE_PULL skips the pull alone, never this (R40)
         path = checkouts.state_sources_path(self.env)
         try:
             for name, raw in _object(path, absent=True).items():
@@ -768,6 +766,11 @@ class Update:
                 self.refuse("no-record", name + ":", "%s names no folder for it" % record)
             else:
                 add(path, record, checkout=True)
+        if self.suite is None or self.suite in self.gone:  # R40: step 4 places the suite's command from here
+            _, folder = self.own()
+            cache = os.path.realpath(os.path.join(self.config, "plugins", "cache"))
+            if folder and not folder.startswith(cache + os.sep) and find_git_top(folder):
+                add(folder, getattr(self.cmd, "lib", None))
         if self._observer_https_fallback() and "agentik-observer" not in table:
             if checkouts.observer_installed(self.env):
                 self.receipt()
