@@ -192,6 +192,7 @@ COUNT_ALLOWED = "an integer of 1 or more"
 EFFORT_ALLOWED = "one of " + ", ".join(EFFORT_RANK)
 HEADER_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 REFUSED_HEADERS = HOP_BY_HOP | {"host", "content-length"}
+KNOWN_KEYS = ("url", "model", "auth", "fold_system") + LIMIT_KEYS + ("models_url", "headers")
 
 
 def count_of(v):
@@ -214,7 +215,17 @@ def http_url(v) -> bool:
         u.port                                            # raises on a port that is not a number
     except ValueError:
         return False
-    return u.scheme in ("http", "https") and bool(u.hostname) and not u.fragment and not v.endswith("#")
+    return (u.scheme in ("http", "https") and bool(u.hostname) and not u.fragment and not v.endswith("#")
+            and "@" not in u.netloc)
+
+
+def latin1(v: str) -> bool:
+    """A header's bytes on the wire: http.client encodes a value as latin-1."""
+    try:
+        v.encode("latin-1")
+        return True
+    except UnicodeEncodeError:
+        return False
 
 
 def entry_faults(b: dict) -> list:
@@ -223,6 +234,14 @@ def entry_faults(b: dict) -> list:
     out = []
     if url_extra(b["url"]):
         out.append("url must carry no query and no fragment (its path is kept)")
+    u = urllib.parse.urlsplit(b["url"])
+    if "@" in u.netloc:
+        out.append("url must carry no user information (a credential belongs in auth or headers)")
+    if not u.path.isascii():
+        out.append("url's path must be ASCII (percent-encode any other character)")
+    a = b.get("auth")
+    if isinstance(a, str) and a and (not latin1(a) or any(c in a for c in "\r\n\0")):
+        out.append("auth must be a string on one line that encodes as latin-1")
     for k in ("max_tokens", "concurrency"):
         if k in b and count_of(b[k]) is None:
             out.append(f"{k} must be {COUNT_ALLOWED}")
@@ -230,7 +249,7 @@ def entry_faults(b: dict) -> list:
         if k in b and not (isinstance(b[k], str) and b[k] in EFFORT_RANK):
             out.append(f"{k} must be {EFFORT_ALLOWED}")
     if "models_url" in b and not http_url(b["models_url"]):
-        out.append("models_url must be an http or https url with a host and no fragment")
+        out.append("models_url must be an http or https url with a host, no user information and no fragment")
     if "headers" in b:
         h = b["headers"]
         if not isinstance(h, dict):
@@ -240,8 +259,12 @@ def entry_faults(b: dict) -> list:
                 if name.lower() in REFUSED_HEADERS or not HEADER_NAME_RE.fullmatch(name):
                     out.append(f"headers: {name[:40]!r} is not allowed (host, content-length, hop-by-hop "
                                "names and names that are not an HTTP token are refused)")
-                elif not isinstance(val, str) or any(c in val for c in "\r\n\0"):
-                    out.append(f"headers: the value of {name!r} must be a string on one line")
+                elif not isinstance(val, str) or any(c in val for c in "\r\n\0") or not latin1(val):
+                    out.append(f"headers: the value of {name!r} must be a string on one line that encodes as latin-1")
+    unknown = [k for k in b if k not in KNOWN_KEYS]
+    if unknown:
+        out.append(", ".join(repr(k[:40]) for k in unknown) + (" is" if len(unknown) == 1 else " are")
+                   + " not a key the router knows; the keys are " + ", ".join(KNOWN_KEYS))
     return out
 
 
@@ -263,11 +286,12 @@ for _name, _b in BACKENDS.items():
         FAULTS[_name] = f"backend {_name!r} is misdeclared: " + "; ".join(_f)
 
 # A server whose entries name `concurrency` gets its own semaphore, sized by the smallest
-# value they name; every other local request shares LOCAL_SEM.
+# value they name; every other local request shares LOCAL_SEM. A misdeclared entry's value
+# counts as well, and a `concurrency` that is itself the wrong value counts as 1.
 SERVER_SIZES: dict = {}
 for _name, _b in BACKENDS.items():
-    if _name not in FAULTS and "concurrency" in _b:
-        _k, _n = server_of(_b["url"]), count_of(_b["concurrency"])
+    if "concurrency" in _b:
+        _k, _n = server_of(_b["url"]), count_of(_b["concurrency"]) or 1
         SERVER_SIZES[_k] = min(SERVER_SIZES.get(_k, _n), _n)
 SERVER_SEMS = {_k: threading.BoundedSemaphore(_n) for _k, _n in SERVER_SIZES.items()}
 
@@ -284,6 +308,53 @@ def sem_of(b: dict):
 
 def concurrency_of(b: dict) -> int:
     return SERVER_SIZES.get(server_of(b["url"]), LOCAL_CONCURRENCY)
+
+
+def put_headers(h: dict, extra: dict) -> dict:
+    """Each of `extra` replaces a header of `h` of the same name in any case: one of each goes out."""
+    for name, value in extra.items():
+        for same in [k for k in h if k.lower() == name.lower()]:
+            del h[same]
+        h[name] = value
+    return h
+
+
+SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*\s+(\S.*)$")
+
+
+def secrets_of(b: dict) -> list:
+    """The values of an entry's `auth` and `headers`, each as written and as JSON writes it,
+    and the credential after a scheme word (`Bearer x`: `x` too); longest first."""
+    vals = [b.get("auth")] + list((b.get("headers") or {}).values() if isinstance(b.get("headers"), dict) else [])
+    out = set()
+    for v in vals:
+        if not isinstance(v, str) or not v:
+            continue
+        m = SCHEME_RE.match(v)
+        for x in (v, m.group(1) if m else ""):
+            if x:
+                out.update({x, json.dumps(x)[1:-1], json.dumps(x, ensure_ascii=False)[1:-1]})
+    return sorted(out, key=len, reverse=True)
+
+
+def hide(text: str, secrets) -> str:
+    """Each credential in `text` replaced by `…`: for what the router itself writes."""
+    for v in secrets:
+        text = text.replace(v, "\u2026")
+    return text
+
+
+def clean(data: bytes, secrets, cut: slice) -> str:
+    """A backend's bytes as the router writes them: decoded, credentials hidden, then cut."""
+    if not secrets:
+        return data[cut].decode("utf-8", "replace")
+    return hide(data.decode("utf-8", "replace"), secrets)[cut]
+
+
+def shown_url(url: str) -> str:
+    """A url as printed: any user information left out."""
+    u = urllib.parse.urlsplit(url)
+    return u._replace(netloc=u.netloc.rpartition("@")[2]).geturl() if "@" in u.netloc else url
 
 
 # --------------------------------------------------------------------------- routing
@@ -446,30 +517,40 @@ def parse_usage(head: bytes, tail: bytes) -> dict:
     return out
 
 
-STOP_RE = re.compile(rb'"stop_reason":\s*"([A-Za-z0-9_.-]{1,40})"')
-
-
-def parse_stop_reason(head: bytes, tail: bytes, nbytes: int, sse: bool):
-    """Why the answer stopped, read as usage is, from the kept head and tail and never from
-    content: a stream's last `message_delta` event; a body's own top-level key. None where
-    the answer names none."""
-    if sse:
-        found = None
-        for line in tail.split(b"\n"):
-            if line.startswith(b"data:") and b'"message_delta"' in line:
-                m = STOP_RE.search(line)
-                if m:
-                    found = m.group(1)
-        return found.decode() if found else None
-    if nbytes and nbytes <= len(head):
+def parse_stop_reason(head: bytes, tail: bytes, nbytes: int):
+    """Why the answer stopped, parsed from the kept head and tail, never matched in content,
+    whatever the content type. Where the kept bytes are the whole answer and parse as one
+    JSON object: its top-level `stop_reason`. Otherwise `delta.stop_reason` of the last
+    `data:` line that parses as an event of type `message_delta`. None where neither names one."""
+    whole = None
+    if nbytes <= len(head):
+        whole = head[:nbytes]
+    elif nbytes <= len(head) + len(tail):                     # head and tail meet: the whole answer
+        whole = head + tail[len(head) + len(tail) - nbytes:]
+    if whole:
         try:
-            body = json.loads(head)
-        except ValueError:
-            return None
-        stop = body.get("stop_reason") if isinstance(body, dict) else None
-        return stop[:40] if isinstance(stop, str) and stop else None
-    hits = STOP_RE.findall(tail)          # a body too long to keep whole: its top-level key comes last
-    return hits[-1].decode() if hits else None
+            obj = json.loads(whole)
+        except (ValueError, RecursionError):
+            obj = None
+        if isinstance(obj, dict):
+            stop = obj.get("stop_reason")
+            return stop[:40] if isinstance(stop, str) and stop else None
+    lines = tail.split(b"\n")
+    if nbytes > len(tail):
+        lines = lines[1:]                                     # the first kept line may be cut
+    found = None
+    for line in lines:
+        line = line.strip()
+        if not line.startswith(b"data:"):
+            continue
+        try:
+            ev = json.loads(line[5:])
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(ev, dict) and ev.get("type") == "message_delta":
+            d = ev.get("delta")
+            found = d.get("stop_reason") if isinstance(d, dict) else None
+    return found[:40] if isinstance(found, str) and found else None
 
 
 def auth_summary(headers) -> dict:
@@ -587,13 +668,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             rec["route"] = "local"
             self._relay(backend["url"], url_path(backend["url"]) + "/v1/messages", json.dumps(body).encode(), body, rec, t0,
                         lambda netloc, raw, _b=backend: self._local_headers(netloc, raw, _b["auth"], _b.get("headers")),
-                        sem_of(backend))
+                        sem_of(backend), secrets_of(backend))
             return
 
         rec["route"] = "upstream"
         if isinstance(body, dict):
             rec["model_in"] = rec["model_out"] = body.get("model")
             rec.update(shape(body))
+        if UPSTREAM_PATH and not self.path.startswith("/"):
+            # joined to the upstream's path, such a target would reach outside it
+            msg = "agentroute: a request target must open with / where the upstream's url carries a path"
+            self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": msg}})
+            rec.update({"route": "upstream-refused-target", "status": 400, "error": msg,
+                        "wall_s": round(time.time() - t0, 3)})
+            write_ledger(rec)
+            return
         self._relay(UPSTREAM, UPSTREAM_PATH + self.path, raw if self.command == "POST" else None, body, rec, t0,
                     self._upstream_headers)
 
@@ -613,15 +702,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             h["authorization"] = auth
         if raw is not None:
             h["content-length"] = str(len(raw))
-        for name, value in (declared or {}).items():         # an entry's own headers win
-            for same in [k for k in h if k.lower() == name.lower()]:
-                del h[same]
-            h[name] = value
-        return h
+        return put_headers(h, declared or {})                # an entry's own headers win
 
     # ---- the relay proper
-    def _relay(self, base: str, path: str, raw, body, rec: dict, t0: float, hdr_fn, sem=None) -> None:
-        """sem: the semaphore a local request waits on; None (upstream) waits on nothing."""
+    def _relay(self, base: str, path: str, raw, body, rec: dict, t0: float, hdr_fn, sem=None, secrets=()) -> None:
+        """sem: the semaphore a local request waits on; None (upstream) waits on nothing.
+        secrets: the entry's credentials, hidden in every error and row the router writes."""
         streaming = isinstance(body, dict) and body.get("stream") is True and self.command == "POST"
         local = rec.get("route") == "local"
 
@@ -658,22 +744,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             sem.acquire()
         conn = None
         try:
-            conn, u = connect(base)
             try:
+                conn, u = connect(base)
                 conn.request(self.command, path, body=raw, headers=hdr_fn(u.netloc, raw))
                 resp = conn.getresponse()
-            except (OSError, http.client.HTTPException) as exc:
+            except Exception as exc:          # any error building or sending: the backend is unreachable
                 responded.set()
                 if pt:
                     pt.join()
+                why = hide(str(exc), secrets)
                 with wlock:
                     if committed["yes"]:
-                        self._chunk(self._sse_error(f"agentroute: backend unreachable: {exc}"))
+                        self._chunk(self._sse_error(f"agentroute: backend unreachable: {why}"))
                         self._chunk(b"")
                     else:
                         self._send_json(502, {"type": "error", "error": {"type": "api_error",
-                                                                          "message": f"agentroute: backend unreachable: {exc}"}})
-                rec.update({"status": 502, "error": str(exc)[:200], "wall_s": round(time.time() - t0, 3)})
+                                                                          "message": f"agentroute: backend unreachable: {why}"}})
+                rec.update({"status": 502, "error": why[:200], "wall_s": round(time.time() - t0, 3)})
                 write_ledger(rec)
                 return
 
@@ -690,9 +777,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     # Already told the client 200/SSE; a non-200 backend answer becomes an SSE error.
                     if resp.status != 200:
                         err = resp.read()
-                        self._chunk(self._sse_error(f"backend {resp.status}: {err[:500].decode('utf-8', 'replace')}"))
+                        self._chunk(self._sse_error(f"backend {resp.status}: {clean(err, secrets, slice(None, 500))}"))
                         self._chunk(b"")
-                        rec.update({"status": resp.status, "error": err[:200].decode("utf-8", "replace"),
+                        rec.update({"status": resp.status, "error": clean(err, secrets, slice(None, 200)),
                                     "pinged": committed["pings"], "ttfb_s": round(t_headers, 3),
                                     "wall_s": round(time.time() - t0, 3)})
                         write_ledger(rec)
@@ -734,9 +821,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     # The BACKEND died mid-stream (OOM, model eviction). Without this the
                     # client got a chunked stream with no terminator and hung forever,
                     # and no ledger row was ever written.
-                    self._chunk(self._sse_error(f"agentroute: backend stopped mid-response: {exc}"))
+                    why = hide(str(exc), secrets)
+                    self._chunk(self._sse_error(f"agentroute: backend stopped mid-response: {why}"))
                     self._chunk(b"")
-                    rec.update({"status": resp.status, "error": f"backend stopped mid-response: {exc}"[:200],
+                    rec.update({"status": resp.status, "error": f"backend stopped mid-response: {why}"[:200],
                                 "ttfb_s": round(ttfb if ttfb is not None else t_headers, 3),
                                 "wall_s": round(time.time() - t0, 3), "resp_bytes": nbytes,
                                 "pinged": committed["pings"], "truncated": True})
@@ -748,12 +836,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if resp.status == 200 and self.command == "POST":
                 rec["usage"] = parse_usage(head, tail)
                 if local:
-                    sse = (resp.getheader("content-type") or "").startswith("text/event-stream")
-                    stop = parse_stop_reason(head, tail, nbytes, sse)
+                    stop = parse_stop_reason(head, tail, nbytes)
                     if stop:
-                        rec["stop_reason"] = stop
+                        rec["stop_reason"] = hide(stop, secrets)
             elif resp.status != 200:
-                rec["error"] = tail[-300:].decode("utf-8", "replace")
+                rec["error"] = clean(tail, secrets, slice(-300, None))
             write_ledger(rec)
         except (BrokenPipeError, ConnectionResetError):
             rec.update({"status": rec.get("status") or 499, "error": "client disconnected",
@@ -791,13 +878,19 @@ def _get(url: str, timeout: float = 5.0, method: str = "GET", headers: dict | No
     if u.query:
         path += "?" + u.query
     try:
-        h = {"host": u.netloc, "user-agent": "agentroute-check/" + VERSION}
-        h.update(headers or {})
+        h = put_headers({"host": u.netloc, "user-agent": "agentroute-check/" + VERSION}, headers or {})
         conn.request(method, path, headers=h)
         r = conn.getresponse()
         return r.status, r.read()
     finally:
         conn.close()
+
+
+def v1_words(url: str, path: str) -> str:
+    """The words for a url whose path ends in /v1: the router keeps a url's path, so a
+    declaration written for a router that dropped it now asks for /v1/v1/messages."""
+    return (f"{url}: its path ends in /v1, so the router asks for {path}/v1/messages; "
+            "where the server's own path is /v1/messages, leave /v1 out of the url")
 
 
 def check(as_json: bool = False, t=None) -> int:
@@ -835,6 +928,8 @@ def check(as_json: bool = False, t=None) -> int:
         else:
             st, _ = _get(UPSTREAM + "/api/hello", 5.0, "HEAD")
             row("ok", "upstream", f"{UPSTREAM} reachable (HEAD /api/hello status {st})")
+            if UPSTREAM_PATH.lower().endswith("/v1"):
+                row("warn", "upstream", v1_words(UPSTREAM, UPSTREAM_PATH))
     except (TimeoutError, socket.timeout) as exc:
         row("unknown", "upstream", f"{UPSTREAM} timed out ({exc})")
     except OSError as exc:
@@ -848,76 +943,92 @@ def check(as_json: bool = False, t=None) -> int:
         if name in FAULTS:
             row(bad, label, FAULTS[name], "fix the entry, then restart the router")
             continue
+        if url_path(url).lower().endswith("/v1"):
+            row("warn", label, v1_words(url, url_path(url)))
         if any(k in b for k in LIMIT_KEYS):
             d, m, mt = limits_of(b)
             if d in EFFORT_RANK and EFFORT_RANK[d] > EFFORT_RANK.get(m, 1):
                 d = m                                       # lowered to the maximum, as served
             row("ok", label, f"limits on {name}: effort default={d} max={m}; max_tokens<={mt}; "
                              f"concurrency={concurrency_of(b)}")
-        hdrs = {"authorization": b["auth"]} if b["auth"] else {}
-        hdrs.update(b.get("headers") or {})
+        # the headers a request carries: auth, then the entry's own, replacing in any case
+        hdrs = put_headers({"authorization": b["auth"]} if b["auth"] else {}, b.get("headers") or {})
         is_ollama = False
         mu = b.get("models_url")             # where the entry says its list is: the backend's only probe
         no_list = ("; name the entry's models_url where this server lists its models"
                    if url_path(url) and not mu else "")
+        first, listed = len(rows), [False]
         try:
-            if not mu:
-                st, data = _get(url + "/api/version", 5.0, headers=hdrs)
-                if st == 200:
-                    is_ollama = True
-                    version = json.loads(data).get("version")
-                    parts = tuple(int(x) for x in re.findall(r"\d+", version or "0")[:3])
-                    good = parts >= (0, 33, 0)
-                    row("ok" if good else bad, label,
-                        f"ollama {version} at {url}" + ("" if good else ", need >= 0.33.0 (system-message + prefill-cache fixes)"))
-        except (TimeoutError, socket.timeout) as exc:
-            hint = "" if name == "default" else " (optional backend; local/" + name + " returns 502 until up)"
-            row(unk, label, f"{url} timed out ({exc}){hint}",
-                "ollama serve" if name == "default" else "")
-            continue
-        except ValueError as exc:
-            hint = "" if name == "default" else " (optional backend; local/" + name + " returns 502 until up)"
-            row(unk, label, f"{url} returned invalid JSON ({exc}){hint}")
-            continue
-        except OSError as exc:
-            hint = "" if name == "default" else " (optional backend; local/" + name + " returns 502 until up)"
-            row(bad, label, f"{url} unreachable ({exc}){hint}",
-                "ollama serve" if name == "default" else "")
-            continue
-        try:
-            if mu:
-                # auth and headers go to the list only on the url's own server
-                st, data = _get(mu, 5.0, headers=hdrs if server_of(mu) == server_of(url) else {})
-                if st != 200:
-                    row(bad, label, f"{mu} status {st}")
-                    continue
-                listing = json.loads(data)
-                names = ({m.get("id") for m in listing.get("data") or []}
-                         | {m.get("name") for m in listing.get("models") or []})
-                row("ok", label, f"Anthropic-format backend at {url}, models listed at {mu}: "
-                                 f"{', '.join(sorted(n for n in names if n))[:80]}")
-            elif is_ollama:
-                st, data = _get(url + "/api/tags", 5.0, headers=hdrs)
-                names = {m.get("name") for m in json.loads(data).get("models", [])} if st == 200 else set()
-            else:
-                st, data = _get(url + "/v1/models", 5.0, headers=hdrs)
-                if st != 200:
-                    row(bad, label, f"{url}/v1/models status {st}{no_list}", "models_url" if no_list else "")
-                    continue
-                names = {m.get("id") for m in json.loads(data).get("data", [])}
-                row("ok", label, f"Anthropic-format backend at {url} serving {', '.join(sorted(n for n in names if n))[:80]}")
-            want = {b["model"]} | (LOCAL_MODELS if name == "default" else set())
-            missing = sorted(w for w in want if w not in names)
-            fix_cmd = (f"ollama pull {missing[0]}" if missing and is_ollama else
-                       "load missing model on backend server" if missing else "")
-            row(bad if missing else "ok", "model",
-                f"missing on {name}: {', '.join(missing)}" if missing
-                else f"{', '.join(sorted(want))} present on {name}",
-                fix=fix_cmd)
-        except (TimeoutError, socket.timeout, ValueError) as exc:
-            row(unk, label, f"could not list models at {mu or url} ({exc}){no_list}")
-        except (OSError, AttributeError, KeyError, TypeError) as exc:
-            row(bad, label, f"could not list models at {mu or url} ({exc}){no_list}")
+            try:
+                if not mu:
+                    st, data = _get(url + "/api/version", 5.0, headers=hdrs)
+                    answer = json.loads(data) if st == 200 else None
+                    if isinstance(answer, dict):     # JSON that is not an object is no Ollama
+                        is_ollama = True
+                        version = answer.get("version")
+                        parts = tuple(int(x) for x in re.findall(r"\d+", version or "0")[:3])
+                        good = parts >= (0, 33, 0)
+                        row("ok" if good else bad, label,
+                            f"ollama {version} at {url}" + ("" if good else ", need >= 0.33.0 (system-message + prefill-cache fixes)"))
+            except (TimeoutError, socket.timeout) as exc:
+                hint = "" if name == "default" else " (optional backend; local/" + name + " returns 502 until up)"
+                row(unk, label, f"{url} timed out ({exc}){hint}",
+                    "ollama serve" if name == "default" else "")
+                continue
+            except ValueError as exc:
+                hint = "" if name == "default" else " (optional backend; local/" + name + " returns 502 until up)"
+                row(unk, label, f"{url} returned invalid JSON ({exc}){hint}")
+                continue
+            except OSError as exc:
+                hint = "" if name == "default" else " (optional backend; local/" + name + " returns 502 until up)"
+                row(bad, label, f"{url} unreachable ({exc}){hint}",
+                    "ollama serve" if name == "default" else "")
+                continue
+            try:
+                if mu:
+                    # auth and headers go to the list only on the url's own server
+                    st, data = _get(mu, 5.0, headers=hdrs if server_of(mu) == server_of(url) else {})
+                    if st != 200:
+                        row(bad, label, f"{mu} status {st}")
+                        continue
+                    listing = json.loads(data)
+                    names = ({m.get("id") for m in listing.get("data") or []}
+                             | {m.get("name") for m in listing.get("models") or []})
+                    row("ok", label, f"Anthropic-format backend at {url}, models listed at {mu}: "
+                                     f"{', '.join(sorted(n for n in names if n))[:80]}")
+                elif is_ollama:
+                    st, data = _get(url + "/api/tags", 5.0, headers=hdrs)
+                    tags = json.loads(data) if st == 200 else None
+                    listed[0] = isinstance(tags, dict) and isinstance(tags.get("models"), list)
+                    names = {m.get("name") for m in tags.get("models", [])} if st == 200 else set()
+                else:
+                    st, data = _get(url + "/v1/models", 5.0, headers=hdrs)
+                    if st != 200:
+                        row(bad, label, f"{url}/v1/models status {st}{no_list}", "models_url" if no_list else "")
+                        continue
+                    listing = json.loads(data)
+                    listed[0] = isinstance(listing, dict) and isinstance(listing.get("data"), list)
+                    names = {m.get("id") for m in listing.get("data", [])}
+                    row("ok", label, f"Anthropic-format backend at {url} serving {', '.join(sorted(n for n in names if n))[:80]}")
+                want = {b["model"]} | (LOCAL_MODELS if name == "default" else set())
+                missing = sorted(w for w in want if w not in names)
+                fix_cmd = (f"ollama pull {missing[0]}" if missing and is_ollama else
+                           "load missing model on backend server" if missing else "")
+                row(bad if missing else "ok", "model",
+                    f"missing on {name}: {', '.join(missing)}" if missing
+                    else f"{', '.join(sorted(want))} present on {name}",
+                    fix=fix_cmd)
+            except (TimeoutError, socket.timeout, ValueError) as exc:
+                row(unk, label, f"could not list models at {mu or url} ({exc}){no_list}")
+            except (OSError, AttributeError, KeyError, TypeError) as exc:
+                row(bad, label, f"could not list models at {mu or url} ({exc}){no_list}")
+        finally:
+            if no_list and not listed[0]:       # every row of a url whose probes found no list
+                for i in range(first, len(rows)):
+                    st_, w_, d_, m_ = rows[i]
+                    if "models_url" not in d_:
+                        rows[i] = (st_, w_, d_ + no_list, m_)
+                        fixes[i] = fixes[i] or "models_url"
     # 4. policy summary
     row("ok", "local policy", f"effort default={LOCAL_DEFAULT_EFFORT} max={LOCAL_MAX_EFFORT}; max_tokens<={LOCAL_MAX_TOKENS}; "
                               f"concurrency={LOCAL_CONCURRENCY}; strip_reminder={'on' if LOCAL_STRIP_TOKEN_REMINDER else 'off'}; "
@@ -983,7 +1094,7 @@ def serve(t=None) -> int:
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    summary = ", ".join(f"{n}: {b['url']} {b['model']}" for n, b in BACKENDS.items())
+    summary = ", ".join(f"{n}: {shown_url(b['url'])} {b['model']}" for n, b in BACKENDS.items())
     print(f"agentroute {VERSION} on http://{LISTEN}  upstream={UPSTREAM}  backends={{{summary}}}  ledger={LOG_PATH}", flush=True)
     try:
         srv.serve_forever()
