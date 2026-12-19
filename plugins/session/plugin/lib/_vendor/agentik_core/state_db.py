@@ -397,8 +397,10 @@ def _open_readonly(path: str, stands: bool) -> sqlite3.Connection:
 
     Apple's SQLite opens a WAL store `mode=ro` only beside its `-wal` and `-shm` files, and
     Homebrew's removes them at its last close; a copied or restored store has none either.
-    `mode=rw` makes those two files and no store. An error past both opens is `Unavailable`; a
-    held lock alone is raised as SQLite's, which the verbs tell apart (exit 3)."""
+    `mode=rw` makes those two files and no store. It is tried only where this user may write the
+    file: SQLite gives the two the store's own mode, and at 0400 they would refuse every later
+    write. An error past both opens is `Unavailable`; a held lock alone is raised as SQLite's,
+    which the verbs tell apart (exit 3)."""
     for mode in ("ro", "rw") if stands else ("ro",):
         conn = None
         try:
@@ -421,6 +423,9 @@ def _open_readonly(path: str, stands: bool) -> sqlite3.Connection:
                 raise
             why = err
         if not refused:
+            break
+        if stands and mode == "ro" and not os.access(path, os.W_OK):
+            why = "%s; this user may not write it, so no -wal and -shm are made beside it" % why
             break
     raise Unavailable("cannot open %s: %s" % (path, why)) from None
 
