@@ -1389,26 +1389,35 @@ def cmd_hook(args, out, err):
     deadline and alone answers the host: the runner starts the two before this module is imported,
     and a hook reached another way starts them here. A library call, its `out` no host's, runs
     them in place."""
-    _ = err
     env = getattr(args, "_env", None)
     host = getattr(args, "driver", None) or getattr(args, "host", "auto") or "auto"
     if args.event == "PreToolUse" and not guardproc.held() and _is_stdout(out):
-        return pretool.run(lambda: _run_hook(args.event, env, host, sys.stdout), env, host)
-    return _run_hook(args.event, env, host, out)
+        return pretool.run(
+            lambda: _run_hook(args.event, env, host, sys.stdout, sys.stderr), env, host)
+    return _run_hook(args.event, env, host, out, err)
 
 
-def _run_hook(event, env, host, out):
-    """Read the payload and answer it."""
-    raw = sys.stdin.read()
+def _run_hook(event, env, host, out, err):
+    """Read the payload and answer it. A PreToolUse's exception is a denial, the whole answer
+    (R21): both hosts let a call run whose hook ended in a traceback."""
+    payload = {}
     try:
-        payload = json.loads(raw) if raw.strip() else {}
-        drivers._check_doc_depth(payload)
-    except (ValueError, RecursionError):
-        payload = {}
-    if not isinstance(payload, dict):
-        payload = {}
-    if event == "PreToolUse":
-        pretool.note_call(payload, env, host)
-    resp = handle_hook_event(event, payload, env=env, host=host)
-    out.write(json.dumps(resp) + "\n")
-    return 0
+        raw = sys.stdin.read()
+        try:
+            doc = json.loads(raw) if raw.strip() else {}
+            drivers._check_doc_depth(doc)
+        except (ValueError, RecursionError):
+            doc = {}
+        if isinstance(doc, dict):
+            payload = doc
+        if event == "PreToolUse":
+            pretool.note_call(payload, env, host)
+        said, code = json.dumps(handle_hook_event(event, payload, env=env, host=host)) + "\n", 0
+    except Exception as e:  # noqa: BLE001 - fails closed
+        if event != "PreToolUse":
+            raise
+        call = pretool.call_of(payload, env, host)
+        said, why, code = pretool.denial(pretool.RAISED, call, error=type(e).__name__)
+        err.write(why)
+    out.write(said)
+    return code

@@ -1,5 +1,5 @@
-"""The PreToolUse hook's deadline on agy and Auggie: the denial at it, in each host's form, and the
-two processes' start (row s2-hook-timeout-fail-closed). The runner (`lib/agentik-harness`) calls
+"""The PreToolUse hook's deadline on agy and Auggie: the denial at it and at an exception the guards
+raise, in each host's form, and the two processes' start (row s2-hook-timeout-fail-closed). The runner (`lib/agentik-harness`) calls
 `main` before the CLI is imported, so the guard's own start is inside the deadline."""
 
 import json
@@ -12,6 +12,7 @@ from . import drivers, guardproc
 
 MARGIN = 0.5  # the hook's own deadline is this far inside the host's timeout
 _TOOL_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
+RAISED = "raised"  # why a call is denied, beside guardproc's two
 WHY = {
     guardproc.DEADLINE: (
         "agentik-harness: %(tool)s denied: the PreToolUse hook reached its deadline (%(limit)g s, "
@@ -21,6 +22,10 @@ WHY = {
     guardproc.DIED: (
         "agentik-harness: %(tool)s denied: the PreToolUse hook's guards ended with no whole "
         "answer, and the call fails closed. Retry once; if it repeats, report this line."
+    ),
+    RAISED: (
+        "agentik-harness: %(tool)s denied: the PreToolUse hook's guards raised an exception "
+        "(%(error)s), and the call fails closed. Retry once; if it repeats, report this line."
     ),
 }
 
@@ -55,14 +60,29 @@ def resolve_host(event, payload, env, host):
     return inferred if inferred in ("agy", "auggie") else "agy"
 
 
-def note_call(payload, env, host):
-    """Tell the process that holds the deadline whose call this is and how its host reads a denial."""
+def call_of(payload, env, host):
+    """Whose call this is and how its host reads a denial: `tool`, None where none is named, `host`."""
     tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     name = payload.get("tool_name") or tool.get("name")
-    guardproc.tell({
+    return {
         "tool": name[:200] if isinstance(name, str) else None,
         "host": resolve_host("PreToolUse", payload, env, host),
-    })
+    }
+
+
+def note_call(payload, env, host):
+    """Tell the process that holds the deadline what `call_of` says of this call."""
+    guardproc.tell(call_of(payload, env, host))
+
+
+def denial(why, call, **words):
+    """(stdout, stderr, exit) of the denial of `call`, as `call_of` gives it, in its host's form."""
+    name = _TOOL_RE.sub("", str(call.get("tool") or ""))[:64] or "unknown tool"
+    text = WHY[why] % dict(words, tool=name)
+    if call["host"] == "auggie":
+        return json.dumps(auggie_deny(text)) + "\n", text + "\n", 2
+    # agy reads the JSON only on exit 0: "non-zero hook exits fail open in Antigravity" (README)
+    return json.dumps({"decision": "deny", "reason": text}) + "\n", text + "\n", 0
 
 
 def run(guard, env, host, began=None):
@@ -72,13 +92,8 @@ def run(guard, env, host, began=None):
     end = (time.monotonic() if began is None else began) + limit
 
     def denied(note, why):
-        """(stdout, stderr, exit) of the denial in the host's own form."""
-        name = _TOOL_RE.sub("", str(note.get("tool") or ""))[:64] or "unknown tool"
-        text = WHY[why] % {"tool": name, "limit": limit, "margin": MARGIN}
-        if (note.get("host") or resolve_host("PreToolUse", {}, env, host)) == "auggie":
-            return json.dumps(auggie_deny(text)) + "\n", text + "\n", 2
-        # agy reads the JSON only on exit 0: "non-zero hook exits fail open in Antigravity" (README)
-        return json.dumps({"decision": "deny", "reason": text}) + "\n", text + "\n", 0
+        call = note if note.get("host") else call_of({}, env, host)
+        return denial(why, call, limit=limit, margin=MARGIN)
 
     return guardproc.run(guard, end, denied)
 
