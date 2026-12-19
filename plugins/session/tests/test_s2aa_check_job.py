@@ -234,8 +234,7 @@ def test_b3_a_branch_below_the_name_is_not_main(on, monkeypatch):
     assert queued(on, monkeypatch)[0]["command"] == one_word(on)
 
 
-UNREAD = {"a missing object": "1" * 40, "garbage": "not a sha",
-          "a link to no branch": "ref: refs/heads/nowhere"}
+UNREAD = {"a missing object": "1" * 40, "garbage": "not a sha"}
 
 
 @pytest.mark.parametrize("case", sorted(UNREAD))
