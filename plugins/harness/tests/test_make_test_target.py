@@ -81,6 +81,11 @@ class MadeUp(unittest.TestCase):
                 self.assertTrue(owned(), "the test that started this run is gone")
                 time.sleep(0.02)
         say("second line")
+        if os.environ.get("MADE_UP_OVERWRITE") == RUN:
+            for name in os.listdir("dist"):
+                if name.endswith(".done"):
+                    with open(os.path.join("dist", name), "w") as fh:
+                        fh.write("green\\n")
         self.assertNotIn(RUN, os.environ.get("MADE_UP_RED", "").split(","), "%s is red" % RUN)
         say("last line")
 '''
@@ -208,6 +213,24 @@ class MakeTestTarget(unittest.TestCase):
                 for python in unnamed:
                     self.assertNotIn(python, lines[0])
                 self.assertEqual(os.listdir(self.spool), [])
+
+    def red_under_green_files(self, red):
+        """A red run in whose tree another run, a green one, wrote its DONE files meanwhile. The red
+        suite writes them itself before it fails, so nothing here depends on a race."""
+        rc, out, err = self.run_target(red=red, overwrite=red)
+        done = [path.read_text() for path in Path(self.copy, "dist").glob("*.done")]
+        self.assertEqual(done, ["green\n"] * 2, "the files were not both green at the end")
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("%s is red" % red, out + err)
+        lines = self.named(err)
+        self.assertEqual(len(lines), 1, err)
+        self.assertIn("another run wrote in this tree", lines[0])
+
+    def test_a_red_dev_run_is_red_where_another_run_wrote_green(self):
+        self.red_under_green_files("dev")
+
+    def test_a_red_floor_run_is_red_where_another_run_wrote_green(self):
+        self.red_under_green_files("floor")
 
     def test_a_missing_floor_is_red_and_named(self):
         missing = os.path.join(self.tmp, "no-such-python")
