@@ -25,6 +25,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -39,8 +40,10 @@ SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 MARKET = "agentik"
 KEY = "session@" + MARKET
 LIST = ".claude/edit-gates"
-# what a command reads from the disk of an import it refuses; the sound one, SUITE, holds every file
-PARTS = (".claude", ".claude-plugin", "decisions", "packages/commons")
+# an import's folders on the disk: commons, whose recipe runs, and each folder of a gate list or of
+# a plugin's manifest; the rest is read as git objects, and a file missed stops the command
+PARTS = ("packages/commons", "decisions")
+HOLDS = re.compile(r"(.*/)?(\.claude/edit-gates|\.claude-plugin/[a-z]+\.json)")
 WALL = 60
 # hook calls in flight, half the cores at most: each is one short process, and none rests on another
 AT_ONCE = max(1, min(8, (os.cpu_count() or 1) // 2))
@@ -148,22 +151,39 @@ def old_commits(top):
     return commits
 
 
-def scratch(name, commit, parts=None):
+def object_folders():
+    """The object folders of the repository under test: its own and each its alternates name,
+    however deep. The edit gate reads a repository's own alternates and not theirs, and gates
+    every file where main's list is then not found, so a scratch repository names them all."""
+    found = [os.path.realpath(os.path.join(str(ROOT), line(ROOT, "rev-parse", "--git-path",
+                                                           "objects")))]
+    for folder in found:
+        path = Path(folder, "info", "alternates")
+        for x in path.read_text("utf-8").splitlines() if path.is_file() else ():
+            at = os.path.realpath(os.path.join(folder, x))
+            if x and not x.startswith("#") and at not in found:
+                found.append(at)
+    return found
+
+
+def scratch(name, commit, parts):
     """A repository in the scratch folder whose branch main is `commit` of the repository under
     test, checked out: its objects are read through an alternates line, and none is written.
-    `parts`: the folders put on the disk beside the top's files; None puts every file there."""
+    `parts`: the folders put on the disk beside the top's files."""
     top = WORK / name
     git(WORK, "init", "-q", "-b", "main", str(top))
-    objects = Path(os.path.join(str(ROOT), line(ROOT, "rev-parse", "--git-path", "objects")))
-    (top / ".git" / "objects" / "info" / "alternates").write_text(str(objects.resolve()) + "\n")
-    if parts is not None:
-        git(top, "sparse-checkout", "set", "--cone", *parts)
+    (top / ".git" / "objects" / "info" / "alternates").write_text(
+        "".join(x + "\n" for x in object_folders()), encoding="utf-8")
+    git(top, "sparse-checkout", "set", "--cone", *parts)
     git(top, "reset", "-q", "--hard", commit)
     return top
 
 
-def sound_import(name, parts=PARTS):
+def sound_import(name, parts=None):
     """The tree under test as an import: main at its commit, a final tag a component."""
+    if parts is None:
+        tracked = git(ROOT, "ls-files", "-z").decode().split("\0")
+        parts = sorted(set(PARTS) | {os.path.dirname(p) for p in tracked if HOLDS.fullmatch(p)})
     top = scratch(name, line(ROOT, "rev-parse", "HEAD"), parts)
     laid = git(ROOT, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "HEAD")
     if laid:
@@ -175,9 +195,7 @@ def sound_import(name, parts=PARTS):
     return top
 
 
-def commit_files(top, files, message, links=None, remove=()):
-    for rel in remove:
-        git(top, "rm", "-q", "-r", "--", rel)
+def commit_files(top, files, message, links=None):
     for rel, text in files.items():
         (top / rel).parent.mkdir(parents=True, exist_ok=True)
         (top / rel).write_text(text, encoding="utf-8")
@@ -227,14 +245,14 @@ def setUpModule():
     WORK = Path(tempfile.mkdtemp(prefix="cutover-replay-")).resolve()
     try:
         OLD = old_commits(ROOT)
+        # the tree's own `agentik`, in a folder that is no git checkout, as an installed copy is
+        HARNESS = WORK / "harness"
+        shutil.copytree(str(ROOT / "plugins" / "harness" / "plugin"), str(HARNESS),
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        SUITE = sound_import("suite")
     except BaseException:       # a skip or a failure here, and tearDownModule never runs
         tearDownModule()
         raise
-    # the tree's own `agentik`, in a folder that is no git checkout, as an installed copy is
-    HARNESS = WORK / "harness"
-    shutil.copytree(str(ROOT / "plugins" / "harness" / "plugin"), str(HARNESS),
-                    ignore=shutil.ignore_patterns("__pycache__"))
-    SUITE = sound_import("suite", parts=None)
 
 
 def tearDownModule():
@@ -475,7 +493,8 @@ class Refused(Base):
 
     def test_a_format_1_root_ledger(self):
         m, top = Machine("ledger"), sound_import("ledger/code/suite")
-        commit_files(top, {"DECISIONS.md": LEDGER_1}, "a format-1 ledger", remove=["decisions"])
+        # its decisions/ folder stays, so the format alone is what the two commands refuse
+        commit_files(top, {"DECISIONS.md": LEDGER_1}, "a format-1 ledger")
         self.refused(m, top, "root-ledger: DECISIONS.md")
 
 
@@ -582,7 +601,7 @@ class History(unittest.TestCase):
     def clone(self, name, *args):
         top = WORK / name
         source = sound_import(name + "-source", [])
-        git(WORK, "clone", "-q", "--sparse", "--no-tags", *(list(args) + [source.as_uri(), str(top)]))
+        git(WORK, "clone", "-q", "--sparse", "--no-tags", *args, source.as_uri(), str(top))
         return top
 
     def run_there(self, top):
