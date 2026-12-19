@@ -32,6 +32,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -350,29 +351,23 @@ def open(path, *, readonly: bool = False, probe=probe) -> sqlite3.Connection:  #
     """A connection to the store at `path`, schema version 2 made where it is absent and a
     version 1 store moved to it (`_migrate`).
 
-    `readonly` opens `mode=ro` and never migrates. `probe` returns (version tuple, has FTS5);
-    tests inject it. Nothing creates a folder: an absent one is `Unavailable`."""
+    `readonly` writes nothing to the store and never migrates (`_open_readonly`). `probe`
+    returns (version tuple, has FTS5); tests inject it. Nothing creates a folder: an absent one
+    is `Unavailable`, and so is a path where something other than a regular file stands."""
     why = _refusal(probe())
     if why:
         raise Unavailable(why)
     path = os.path.abspath(os.fspath(path))
+    stands = _regular(path)
+    if readonly:
+        return _open_readonly(path, stands)
     try:
-        if readonly:
-            uri = "file:%s?mode=ro" % urllib.parse.quote(path)
-            conn = sqlite3.connect(uri, uri=True, isolation_level=None)
-        else:
-            conn = sqlite3.connect(path, isolation_level=None)
+        conn = sqlite3.connect(path, isolation_level=None)
         conn.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
     except sqlite3.Error as err:
         raise Unavailable("cannot open %s: %s" % (path, err)) from None
     try:
         conn.execute("PRAGMA foreign_keys = ON")
-        if readonly:
-            conn.execute("PRAGMA query_only = ON")
-            v = _version(conn)
-            if v > SCHEMA_VERSION:
-                raise TooNew("schema version %d is above %d" % (v, SCHEMA_VERSION))
-            return conn
         mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
         if str(mode).lower() != "wal":
             raise Unavailable("journal mode is %s, not wal" % mode)
@@ -381,6 +376,53 @@ def open(path, *, readonly: bool = False, probe=probe) -> sqlite3.Connection:  #
         conn.close()
         raise
     return conn
+
+
+def _regular(path: str) -> bool:
+    """Whether a regular file stands at `path`, a link followed. What stands there and is none
+    is `Unavailable` before SQLite sees it: the library hangs on a FIFO. A path that cannot be
+    read here is SQLite's to answer."""
+    try:
+        mode = os.stat(path).st_mode
+    except (OSError, ValueError):
+        return False
+    if not stat.S_ISREG(mode):
+        raise Unavailable("cannot open %s: it is not a regular file" % path)
+    return True
+
+
+def _open_readonly(path: str, stands: bool) -> sqlite3.Connection:
+    """A `query_only` connection, `mode=ro`; where that cannot open the regular file that
+    stands, `mode=rw`.
+
+    Apple's SQLite opens a WAL store `mode=ro` only beside its `-wal` and `-shm` files, and
+    Homebrew's removes them at its last close; a copied or restored store has none either.
+    `mode=rw` makes those two files and no store. An error past both opens is `Unavailable`; a
+    held lock alone is raised as SQLite's, which the verbs tell apart (exit 3)."""
+    for mode in ("ro", "rw") if stands else ("ro",):
+        conn = None
+        try:
+            conn = sqlite3.connect("file:%s?mode=%s" % (urllib.parse.quote(path), mode), uri=True,
+                                   isolation_level=None)
+            conn.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA query_only = ON")
+            v = _version(conn)
+            if v > SCHEMA_VERSION:
+                raise TooNew("schema version %d is above %d" % (v, SCHEMA_VERSION))
+            return conn
+        except BaseException as err:
+            if conn is not None:
+                conn.close()
+            if not isinstance(err, sqlite3.Error):
+                raise
+            refused = isinstance(err, sqlite3.OperationalError)     # else no database: no retry
+            if refused and "locked" in str(err):
+                raise
+            why = err
+        if not refused:
+            break
+    raise Unavailable("cannot open %s: %s" % (path, why)) from None
 
 
 def schema_version(conn) -> int:
