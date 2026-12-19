@@ -18,6 +18,7 @@ terminal, where a list by which the suite's own gate refuses an agent's Edit of 
 """
 import fnmatch
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -221,11 +222,41 @@ def _bytes(path):
 def _named(rel, line):
     """True where a list's `line` names `rel`, both from the list's folder: the same path, or a glob
     whose `*` stays in one segment; as written, and in any letter case (a class such as `[!A-Z]`
-    may hold in one of the two alone)."""
-    while line.startswith("./"):
-        line = line[2:]
-    return line.casefold() == rel.casefold() or any(
+    may hold in one of the two alone). `line` comes stripped once, as the gate strips it; its `./`
+    goes here and nothing more, so a name that starts with a blank keeps it (R13)."""
+    bare = line
+    while bare.startswith("./"):
+        bare = bare[2:]
+    return bare.casefold() == rel.casefold() or any(
         _core()[0].glob_match(rel, line, case_sensitive=c) for c in (True, False))
+
+
+def _unmatched(line):
+    """True where `line` holds a class with a reversed range, such as `[w-2]`, that Python 3.9's
+    fnmatch raises on and a later one reads as matching nothing: read by its classes here, so
+    every Python reads the line alike (R13)."""
+    i, n = 0, len(line)
+    while i < n:
+        i = line.find("[", i)
+        if i < 0:
+            return False
+        j = i + 1
+        if line[j:j + 1] == "!":
+            j += 1
+        if line[j:j + 1] == "]":  # a `]` first in the class is one of its letters
+            j += 1
+        j = line.find("]", j)
+        if j < 0:
+            return False
+        stuff, k = line[i + 1:j], 0
+        if stuff.startswith("!"):
+            stuff = stuff[1:]
+        while k + 2 < len(stuff):
+            if stuff[k + 1] == "-" and stuff[k] > stuff[k + 2]:
+                return True
+            k += 3 if stuff[k + 1] == "-" else 1
+        i = j + 1
+    return False
 
 
 def _named_own(rel, line):
@@ -246,8 +277,15 @@ def _listed(data, names):
         return "is past %d bytes" % cap
     for line in data.decode("utf-8", "replace").splitlines():
         line = line.strip()
-        if line and not line.startswith("#") and names(line):
-            return "names it: " + line
+        if not line or line.startswith("#"):
+            continue
+        try:
+            if _unmatched(line):
+                return "cannot be read: no Python matches the line alike: " + line
+            if names(line):
+                return "names it: " + line
+        except re.error:
+            return "cannot be read: the line cannot be matched: " + line
     return None
 
 
