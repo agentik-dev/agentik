@@ -1212,10 +1212,10 @@ class UpdateAncestry(SuitePlaneBase):
                 if os.path.exists(launcher):
                     os.unlink(launcher)
                 self.make_stub("claude", CLAUDE_STUB)
-                self.github()
                 self.write(os.path.join(self.home, "versions.json"), {KEY: "1.0.0"})
-                self.assertEqual(self.update("--yes")[0], 0)
-                self.assertTrue(os.path.exists(launcher))
+                self.github()
+                rc, out, err = self.update("--yes")
+                self.assertEqual((rc, os.path.exists(launcher)), (0, True), out + err)
                 self.write(os.path.join(self.home, "versions.json"), {KEY: "0.9.0"})
                 for n in (1, 2):
                     rc, out, err = self.update("--yes")

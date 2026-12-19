@@ -336,7 +336,7 @@ def receipt_row(row):
 
 
 class Update:
-    bound, tied, catalogues = {}, {}, {}  # see __init__; an update that judged nothing has none
+    bound, tied, catalogues, kept = {}, {}, {}, {}  # see __init__; an update that judged nothing has none
 
     def __init__(self, cmd, nouns):
         self.cmd, self.t, self.env, self.o = cmd, cmd.t, cmd.env, cmd.opts
@@ -357,7 +357,7 @@ class Update:
         self.unfit = None  # the failure of a checkout pulled and not installed (R14)
         # a judged repo's identity -> (its top, its HEAD at the verdict, {a folder installed from:
         # its changes then}), and -> those folders, of each that a plugin is installed from (R30)
-        self.bound, self.tied, self.catalogues = {}, {}, {}
+        self.bound, self.tied, self.catalogues, self.kept = {}, {}, {}, {}
         self.astray = []  # the findings of R28
         self.released, self.free, self.bare = [], {}, []  # R27: what is a release; its plugins; no hashes
 
@@ -647,6 +647,8 @@ class Update:
                  "verb": "update", "version": self.cmd.version, "plugins": self.names,
                  "ran": [{k: r[k] for k in ("n", "command", "exit")} for r in ran],
                  "wrote": wrote + [path], "exit": code}
+        if self.kept:
+            entry["versions"] = dict(self.kept)
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             term.append(path, json.dumps(entry) + "\n")
@@ -912,16 +914,43 @@ class Update:
     def package(self, i, root, version):
         """The finding on the package of plugin `i` at `root`, or None: a lower version than the
         installed one, or vendored files that are not its manifest's (R27)."""
-        have, at = self.free[i]["version"], "ancestry: refused: %s: " + i + ": "
-        if version and agentik_install.order(have):
+        have, at = self.highest(i), "ancestry: refused: %s: " + i + ": "
+        if version and have:
             if agentik_install.order(version) is None:
-                return at % "version-down" + "%s cannot be compared with the installed %s" % (version, have)
+                self.kept[i] = have
+                return at % "version-down" + "%s cannot be compared with %s, the highest this machine " \
+                    "has a record of" % (version, have)
             if agentik_install.newer(have, version):
-                return at % "version-down" + "%s is lower than the installed %s" % (version, have)
+                self.kept[i] = have  # the journal's row is the record where no other survives (R39)
+                return at % "version-down" + "%s is lower than %s, the highest this machine has a " \
+                    "record of" % (version, have)
         if os.path.lexists(os.path.join(root, VENDOR, HASHES)):
             why = unlisted(root)
             return at % "package-hash" + why if why else None
         return None
+
+    def highest(self, i):
+        """The highest version this machine's records name for plugin `i`, or None: the installed
+        copy as this run first read it, its launcher's `VERSION=`, and each version an earlier
+        run's journal row kept on a refusal (R39)."""
+        found = [self.free[i]["version"], self.launcher(i.partition("@")[0])]
+        try:
+            with open(apply.journal_path(self.env, self.home), encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    kept = row.get("versions") if isinstance(row, dict) else None
+                    found.append(kept.get(i) if isinstance(kept, dict) else None)
+        except OSError:
+            pass
+        best = None
+        for version in found:
+            if isinstance(version, str) and agentik_install.order(version) is not None:
+                if best is None or agentik_install.newer(version, best):
+                    best = version
+        return best
 
     def offered(self, i):
         """package's finding on a release as the marketplace's own copy holds it, before the install;
