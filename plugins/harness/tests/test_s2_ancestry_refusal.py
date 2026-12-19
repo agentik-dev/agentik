@@ -1111,6 +1111,10 @@ class UpdateAncestry(SuitePlaneBase):
                                                     (LEDGER_1, True, "1"), (None, False, ""),
                                                     (None, False, "1"))):
             with self.subTest(ledger=bool(ledger), record=record, skip=skip):
+                for path in (os.path.join(self.bindir, "agentik-harness"),
+                             os.path.join(self.state, "agentik-harness", "sources.json")):
+                    if os.path.exists(path):
+                        os.unlink(path)
                 self.top = os.path.join(self.tmp, "own-%d" % k)
                 self.behind({"later.py": "x = 2\n"}, whole=True)
                 if ledger:
@@ -1125,10 +1129,6 @@ class UpdateAncestry(SuitePlaneBase):
                     self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
                 else:
                     self.assertEqual((rc, self.placed()), (0, True), out + err)
-                    os.unlink(os.path.join(self.bindir, "agentik-harness"))
-                sources = os.path.join(self.state, "agentik-harness", "sources.json")
-                if os.path.exists(sources):
-                    os.unlink(sources)
 
     # ---- review 3: the commit judged, by content (R41, R42)
 
@@ -1243,7 +1243,7 @@ class UpdateAncestry(SuitePlaneBase):
         rc, out, err = self.update("--yes")
         self.assertEqual((rc, self.session_placed()), (1, False), out + err)
         self.assertIn("version-down: %s: banana cannot be compared" % KEY, err)
-        self.make_stub("claude", CLAUDE_STUB)
+        os.unlink(os.path.join(self.home, "claude_calls.log"))
         self.write(os.path.join(self.tmp, "new-page.json"), {"name": "agentik", "plugins": [{"name": "session",
                    "source": {"source": "git-subdir", "url": "file:///no/such/made-up", "path": "p"}}]})
         self.write(os.path.join(self.home, "versions.json"), {KEY: "1.1.0"})

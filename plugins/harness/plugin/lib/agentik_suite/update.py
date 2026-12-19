@@ -223,24 +223,46 @@ def plugin_id(pid):
     return bool(at and PART.match(name) and PART.match(market))
 
 
+# R35: the closed table of a record's kinds, each with the keys it may carry beside `source`, every
+# value a string, as the host writes them (read from its files by their keys alone). A kind outside
+# it, a key outside its kind's or a value of another type is no release and no local source: R28's.
+KINDS = {"github": {"repo", "ref", "sha"}, "git": {"url", "ref", "sha"}, "url": {"url", "ref", "sha", "path"},
+         "git-subdir": {"url", "path", "ref", "sha"}, "npm": {"package", "version", "registry"},
+         "directory": {"path"}, "file": {"path"}}
+LOCAL = ("directory", "file")
+
+
+def inside(path):
+    """True where `path` is relative and stays inside the folder it is read from (R36)."""
+    return bool(path) and not os.path.isabs(path) and ".." not in path.replace("\\", "/").split("/")
+
+
 def origin(source):
     """(the local path, the release) a `source` object names, each None where it names none (R27).
-    A url on any host but GitHub is neither: it cannot be told from a checkout served there."""
-    get = source.get if isinstance(source, dict) else {}.get
-    kind, url, path = get("source"), get("url"), get("path")
-    if kind in ("directory", "file"):
-        return (path if isinstance(path, str) and os.path.isabs(path) else None), None
+    A url on any host but GitHub is neither: it cannot be told from a checkout served there. A
+    record outside KINDS, or a release that also names a path that is not its own repository's,
+    is neither (R35, R36)."""
+    if not isinstance(source, dict):
+        return None, None
+    kind = source.get("source")
+    keys = KINDS.get(kind) if isinstance(kind, str) else None
+    if keys is None or set(source) - keys - {"source"} or not all(isinstance(v, str) for v in source.values()):
+        return None, None
+    url, path = source.get("url"), source.get("path")
+    if kind in LOCAL:
+        return (path if path and os.path.isabs(path) else None), None
+    if path is not None and not inside(path):
+        return None, None
     if kind == "npm":
-        name = get("package")
-        return None, "npm " + name if isinstance(name, str) and PACKAGE.match(name) else None
+        name = source.get("package")
+        return None, "npm " + name if name and PACKAGE.match(name) else None
     if kind == "github":
-        url = get("repo")
-    if not isinstance(url, str):
+        repo = source.get("repo")
+        return None, "GitHub " + repo if repo and SHORT.match(repo) else None
+    if not url:
         return None, None
-    if kind in ("github", "git-subdir") and SHORT.match(url):
+    if kind == "git-subdir" and SHORT.match(url):
         return None, "GitHub " + url
-    if kind == "github":
-        return None, None
     if url.lower().startswith("file://"):
         return urllib.parse.unquote(urllib.parse.urlsplit(url).path) or None, None
     if os.path.isabs(url):
@@ -276,6 +298,36 @@ def unlisted(root):
         if rel not in rows or data is None or hashlib.sha256(data).hexdigest() != rows[rel]:
             return "%s is not as %s lists it" % (os.path.join(VENDOR, rel), HASHES)
     return None
+
+
+# R35: the keys of uv's requirement row, by where it is from; each value a double-quoted string
+RECEIPT_KEYS = {None: {"specifier", "index"}, "git": {"subdirectory", "rev", "tag", "branch"},
+                "url": {"subdirectory"}, "directory": set(), "editable": set(), "path": set()}
+RECEIPT_PAIR = re.compile(r'\s*([A-Za-z][A-Za-z0-9_-]*)\s*=\s*("(?:[^"\\\n]|\\.)*"|\[\s*(?:"[^"\n]*"\s*,?\s*)*\])\s*(?:,|\Z)')
+
+
+def receipt_row(row):
+    """{key: value} of one inline table of uv's receipt, or None where it cannot be read whole:
+    a value that is no double-quoted string (or `extras`' list of them), or a key outside its
+    kind's (R35)."""
+    body, found, at = row.strip()[1:-1], {}, 0
+    while body[at:].strip():
+        pair = RECEIPT_PAIR.match(body, at)
+        if not pair or pair.group(1) in found:
+            return None
+        key, value = pair.group(1), pair.group(2)
+        if value.startswith("[") != (key == "extras"):
+            return None
+        try:
+            found[key] = value if key == "extras" else json.loads(value)
+        except ValueError:
+            return None
+        at = pair.end()
+    kinds = [k for k in RECEIPT_KEYS if k and k in found]
+    if len(kinds) > 1 or "name" not in found:
+        return None
+    allowed = {"name", "extras", "marker"} | RECEIPT_KEYS[kinds[0] if kinds else None] | set(kinds)
+    return found if not set(found) - allowed else None
 
 
 class Update:
@@ -671,7 +723,9 @@ class Update:
                             "agentik-observer", "uv-receipt.toml")
         text = (agentik_install.read_regular(path) or b"").decode("utf-8", "replace")
         row = re.search(r'\{[^{}]*\bname\s*=\s*"agentik-observer"[^{}]*\}', text.split("entrypoints")[0])
-        said = dict(re.findall(r'([a-z-]+)\s*=\s*"([^"]*)"', row.group(0))) if row else {}
+        said = receipt_row(row.group(0)) if row else None
+        if said is None:  # R35: a row read only in part is no release
+            row, said = None, {}
         local = said.get("directory") or said.get("editable") or said.get("path")
         release = row and not local
         if said.get("git") or said.get("url"):
@@ -741,9 +795,13 @@ class Update:
                 continue
             entry = entry if isinstance(entry, dict) else {}
             source, at = entry.get("source"), entry.get("installLocation")
+            if not isinstance(at, str) or not os.path.isabs(at):  # R38: never joined to the working folder
+                self.refuse("no-record", "the marketplace %s:" % name,
+                            "%s gives no absolute installLocation for it" % record)
+                continue
             local, release = origin(source)
             kind = source.get("source") if isinstance(source, dict) else None
-            if kind == "directory" and not source.get("path") and isinstance(at, str) and os.path.isabs(at):
+            if kind == "directory" and set(source) == {"source"}:
                 local = at
             if not local and not release:
                 self.refuse("no-record", "the marketplace %s:" % name,
@@ -754,19 +812,19 @@ class Update:
                 folder = os.path.dirname(local)
                 if os.path.basename(folder) == ".claude-plugin":
                     folder = os.path.dirname(folder)
-            page = local if kind == "file" else os.path.join(
-                folder if isinstance(folder, str) else "", ".claude-plugin", "marketplace.json")
+            page = local if kind == "file" else os.path.join(folder, ".claude-plugin", "marketplace.json")
             listed = self.listed(page)
             if release or kind not in ("directory", "file"):
                 if local:
                     add(local, record, exact=True, market=True)
                 else:
                     self.released.append("the marketplace %s" % name)
-                    self.free.update((i, ids[i]) for i in mine)
                 for src in (listed or {}).values():
                     path = origin(src)[0]
                     if path:
                         add(path, page, exact=True, market=True)
+                if not local:
+                    self.entries(at, page, listed, {i: ids[i] for i in mine}, add)
                 continue
             if listed is None:
                 why = None if os.path.lexists(page) else self.here(folder)[1]  # a damaged file is its own
@@ -786,6 +844,27 @@ class Update:
                 elif release:
                     self.released.append(i)
                     self.free[i] = ids[i]
+
+    def entries(self, at, page, listed, mine, add):
+        """R37: each plugin of a release's scope held to its own catalogue entry. A relative path
+        that stays inside the marketplace's copy once links are resolved, or an entry that names a
+        release, is one; a folder outside the copy is a local source, judged or refused; any other
+        entry is no record of where the plugin comes from."""
+        copy = os.path.realpath(at)
+        for i, row in mine.items():
+            src = (listed or {}).get(i.partition("@")[0], False)
+            if isinstance(src, str) and src:
+                path = os.path.realpath(os.path.join(at, src))
+                if path != copy and not path.startswith(copy.rstrip(os.sep) + os.sep):
+                    add(path, page, market=True)
+                    continue
+                release = True
+            else:
+                path, release = origin(src)
+            if release:
+                self.free[i] = row  # the marketplace's own line names it
+            elif not path:
+                self.refuse("no-record", i + ":", "%s names no source for it that is a release or is here" % page)
 
     @staticmethod
     def listed(page):
