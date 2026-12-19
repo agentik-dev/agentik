@@ -13,7 +13,7 @@ import subprocess
 
 import pytest
 
-from claude_session import chain, cli, resolver
+from claude_session import chain, cli, hooks, resolver
 
 from test_chain import (DONE_TEXT, G, T0, _chain, _cli, _frun, _fx, _held, _lines, _state,
                         _stops, end, fake, respawn_seq, touch, write)  # noqa: F401
@@ -323,12 +323,16 @@ def call(fx, p):
     (files(fx, p) / "calls" / "t1").write_text(json.dumps({"at": fx.t, "agent_id": "a1"}))
 
 
+def stamp(fx, p):
+    """The helpers' last activity, now, with no call open."""
+    files(fx, p).mkdir(parents=True, exist_ok=True)
+    (files(fx, p) / hooks.HELPER_ACTIVITY).write_text(json.dumps({"at": fx.t, "agent_id": "a1"}))
+
+
 AS_TODAY = {
     "no-marker": (lambda f: [end(439)], "no-marker", 0),
     "crash": (lambda f: respawn_seq(f.charter) + [end(439, 1)], "crash", 1),
     "unconfirmed": (lambda f: respawn_seq(f.charter, helper=True) + [end(439)], "not-main", 0),
-    "helpers": (lambda f: respawn_seq(f.charter) + [(400, call), end(439)], "floor", 0),
-    "draft": (lambda f: respawn_seq(f.charter) + [(400, draft(5)), end(439)], "floor", 0),
     # past the last poll that saw the floor alone, so only the exit's own look sees it
     "stop-file": (lambda f: respawn_seq(f.charter) + [
         (438.5, touch(_state() / "respawn" / "c1" / "STOP")), end(439)], "stop-file", 0),
@@ -346,9 +350,31 @@ def test_r8_every_other_end_is_as_it_was(fake, monkeypatch, case):             #
     assert fx.t - T0 <= 442                                    # and waits for nothing
 
 
-def test_r8_a_draft_gone_quiet_holds_nothing(fake, monkeypatch):               # noqa: F811
-    fx = _fx(monkeypatch, [respawn_seq(fake.charter) + [(100, draft(5)), end(439)], [end(1)]])
-    assert _frun(fx, FLOOR) == 0 and len(fx.procs) == 2
+WORK = {"stamp": stamp, "call": call, "draft": draft(5)}
+
+
+@pytest.mark.parametrize("work", sorted(WORK))
+def test_r15_no_helper_and_no_draft_holds_an_exited_sitting(fake, monkeypatch, work):   # noqa: F811
+    """Each 5 s old at an exit under the floor: one restart at the floor, and no stop."""
+    seen = []
+    fx = _fx(monkeypatch, [respawn_seq(fake.charter) + [(434, WORK[work]), end(439)],
+                           [(0, lambda fx, p: seen.append(kinds())), end(1)]])
+    assert _frun(fx, FLOOR) == 0
+    assert seen == [["restart"]], _stops()
+    old, new = fx.procs
+    assert old.signals == [] and 600 <= new.start - T0 <= 602
+
+
+@pytest.mark.parametrize("work", sorted(WORK))
+def test_r15_both_hold_the_launcher_s_own_end_while_the_child_lives(fake, monkeypatch,   # noqa: F811
+                                                                    work):
+    """Past the floor the sitting is never signalled while they stand; its own exit restarts."""
+    at_work = [(t, WORK[work]) for t in range(550, 900, 50)]
+    fx = _fx(monkeypatch, [respawn_seq(fake.charter) + at_work + [end(899)], [end(1)]])
+    assert _frun(fx, FLOOR) == 0
+    old, new = fx.procs
+    assert old.signals == [] and 909 <= new.start - T0 <= 912
+    assert [r["ended_by"] for r in _lines("restart")] == ["exit"]
 
 
 def broken():
@@ -380,6 +406,21 @@ def test_r7_a_floor_raised_in_the_wait_is_waited_for(fake, monkeypatch):       #
     assert _chain(fx, lambda: dict(box)).run() == 0
     assert 900 <= fx.procs[1].start - T0 <= 902
     assert ["600 s" in grace_lines(fx)[0][1], "900 s" in grace_lines(fx)[1][1]] == [True, True]
+
+
+def test_r17_a_ctrl_c_between_two_waits_ends_the_chain(fake, monkeypatch):     # noqa: F811
+    """Taken while everything is judged again, after a wait and before the raised floor's."""
+    fx = _fx(monkeypatch, [respawn_seq(fake.charter) + [end(439)], [end(1)]])
+
+    def guards():
+        if fx.t < T0 + 600:
+            return dict(FLOOR)
+        c.got.append(signal.SIGINT)
+        return {**FLOOR, "floor": 900}
+    c = _chain(fx, guards)
+    assert c.run() == 0
+    assert len(fx.procs) == 1 and kinds() == ["stop"] and _stops() == ["interrupted"]
+    assert c.got == [signal.SIGINT] and 600 <= fx.t - T0 <= 602
 
 
 def test_r7_the_cap_counts_a_short_sitting_s_restart(fake, monkeypatch):       # noqa: F811
