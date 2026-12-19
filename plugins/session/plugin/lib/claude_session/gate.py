@@ -65,6 +65,14 @@ Where main's `.claude/agentik/config.yaml` holds `gate.checkout: commit`, the jo
 two more words, the commit and the repository's common directory (row s2aa-gate-checkout;
 `commit_check`): the runner starts it in that directory, and it checks a checkout of that commit,
 so what becomes of the queued folder moves neither the check nor its result.
+
+The job removes its checkout; the runner removes what a job could not, one ended by SIGKILL or
+by its runner's death. `_finish` and `_recover` take the folder of the job they end
+(`_drop_checkout`), once its process group is gone, after the result, the inbox line and the
+entry's end; the folder is computed from the entry's own environment, as the job computed it. At
+its start, after `_recover`, the runner sweeps the folder of its own state root
+(`_sweep_checkouts`), where each name that is no queued or running id goes. A removal or a sweep
+that fails is one line of the runner's log and changes no result, exit code or inbox line.
 """
 
 from __future__ import annotations
@@ -193,6 +201,7 @@ GUARDS = ("load", "pressure", "disk")
 GRANT_ENV = ("AGENTIK_CPUS", "AGENTIK_MEM_MB", "GOMAXPROCS")   # B5; no digest counts them
 HOLDS = "holds.json"                    # the runner's word on what holds each entry, since when
 FLAKE, NOT_RERUN = "load", "load, not rerun"
+GROUP_LOOKS, GROUP_LOOK = 40, 0.05      # the looks for a job's group to be gone, and between them
 RECLAIM_WORDS = ("machine", "reclaim", "--run")     # hw10 R1: the reclaim job's last words
 RECLAIM_EVERY = 3600.0                  # hw10 R6: the gate queues no reclaim within this of one
 RECLAIM_WALL = 900                      # sw13 D1: the reclaim job's wall, above LIGHT_WALL
@@ -1898,10 +1907,53 @@ def _marks(e: dict) -> dict:
     return out
 
 
+def _drop_checkout(root, fx: Fx, e: dict, pgid=None) -> None:
+    """Remove the checkout that job `e` left (P2-7): the folder of its id below the root that its
+    own environment gives, or the runner's where the entry holds none (P2-9). A job that made
+    none, or removed its own, costs one look. While the group `pgid` still answers the folder
+    stays, and the next start's sweep takes it. Whatever fails is one log line."""
+    gid = e["id"]
+    try:
+        from agentik_runner import checkout
+        env = e.get("env")
+        at = checkout.root_for(str(root), env if isinstance(env, dict) else fx.env)
+        if not os.path.lexists(os.path.join(at, gid)):
+            return
+        for _ in range(GROUP_LOOKS):
+            if not _signal_group(pgid, 0, fx):
+                break
+            fx.sleep(GROUP_LOOK)
+        else:
+            fx.log(f"gate {gid}: checkout: not removed: the job's group {pgid} still runs")
+            return
+        checkout.remove(at, gid, lambda text: fx.log(f"gate {gid}: {text}"))
+    except Exception as err:                            # noqa: BLE001 - no result hangs on it
+        fx.log(f"gate {gid}: checkout: not removed: {err}")
+
+
+def _queued_ids(root) -> set:
+    """The id of every entry file in the queue, a running job's among them, whether or not it
+    parses; GateError where the queue cannot be read."""
+    return {n[:-5] for n in _listdir(_queue(root), strict=True)
+            if n.endswith(".json") and ID.match(n[:-5])}
+
+
+def _sweep_checkouts(root, fx: Fx) -> None:
+    """Remove what a kill left of this state root's checkouts, by the runner's own environment.
+    The queue is read once the folders are listed, so an entry queued meanwhile keeps its own."""
+    try:
+        from agentik_runner import checkout
+        checkout.sweep(checkout.root_for(str(root), fx.env), lambda: _queued_ids(root),
+                       lambda text: fx.log(f"gate: {text}"))
+    except Exception as err:                            # noqa: BLE001 - the queue runs
+        fx.log(f"gate: checkout: not swept: {err}")
+
+
 def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
-            note: str | None = None, flake: bool | None = None) -> dict:
+            note: str | None = None, flake: bool | None = None, pgid=None) -> dict:
     """Write result.json last, atomically; drop the entry; tell the inbox and ntfy; then the
-    store's row, last, so that a held store delays no waiter (`_store_row`). hw5 F3:
+    store's row, so that a held store delays no waiter (`_store_row`); then the checkout that
+    the job left, once its group `pgid` is gone (`_drop_checkout`). hw5 F3:
     a red whose stop line was found (`flake` not None) keeps `RED_KEYS`; a flake's rerun is
     queued before its result is written, which names it, and no line is sent for it."""
     gid = e["id"]
@@ -1939,11 +1991,13 @@ def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
         _unlink(_queue(root) / f"{gid}.json")
         _unlink(cancel_path(root, gid))
         _store_row(root, fx, result)
+        _drop_checkout(root, fx, e, pgid)
         _prune(root, ended)
         return result
     _tell(root, fx, cfg, result, lambda: (_unlink(_queue(root) / f"{gid}.json"),
                                           _unlink(cancel_path(root, gid))))
     _store_row(root, fx, result)
+    _drop_checkout(root, fx, e, pgid)
     _prune(root, ended)
     return result
 
@@ -2186,9 +2240,9 @@ def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
 
 
 def _close(root, fx: Fx, cfg: dict, e: dict, rc: int, started, cut, s: _Set,
-           reaped: bool = True) -> None:
+           reaped: bool = True, pgid=None) -> None:
     """Close a started entry: the end sides of its load and dirt read after `ended`, when a
-    child was reaped (a 127 had none, so its end sides stay null)."""
+    child was reaped (a 127 had none, so its end sides stay null); `pgid` is the child's group."""
     ended = fx.now()
     if reaped:
         e["load"]["end"] = _loads_read(fx, e["id"], "end")
@@ -2198,7 +2252,7 @@ def _close(root, fx: Fx, cfg: dict, e: dict, rc: int, started, cut, s: _Set,
         log.write(f"gate {e['id']}: exit {rc} in {round(ended - started)} s\n".encode())
     flake = is_flake(e, rc, entry_dir(root, e["id"]) / "log") if reaped and cut is None \
         else None
-    _finish(root, fx, cfg, e, rc, started, ended, cut, flake=flake)
+    _finish(root, fx, cfg, e, rc, started, ended, cut, flake=flake, pgid=pgid)
     _runner_write(root, fx, s)
 
 
@@ -2292,15 +2346,15 @@ def _reap(root, fx: Fx, cfg: dict, s: _Set) -> bool:
             code = CALLER_EXIT if cut == CUT_CALLER else 124
         if code is not None:
             s.running.remove(c)
-            _close(root, fx, cfg, c.e, code, c.started, cut, s)
+            _close(root, fx, cfg, c.e, code, c.started, cut, s, pgid=c.proc.pid)
             closed = True
     return closed
 
 
 def _recover(root, fx: Fx, cfg: dict) -> None:
     """A runner.json while this runner holds the flock is a dead runner's: for each entry
-    it names, kill the group, when it names one, and write 125 unless a result is there;
-    drop the file."""
+    it names, kill the group, when it names one, write 125 unless a result is there, and
+    remove the checkout the job left; drop the file."""
     path = gate_dir(root) / "runner.json"
     r = runner_info(root)
     if r is None:
@@ -2308,14 +2362,15 @@ def _recover(root, fx: Fx, cfg: dict) -> None:
         return
     for gid, pgid in _pairs(r):
         killed = _kill_group(pgid, fx)
+        e = _load(_queue(root) / f"{gid}.json") or {"id": gid}
+        e["id"] = gid
         if result_path(root, gid).exists():
             _unlink(_queue(root) / f"{gid}.json")
+            _drop_checkout(root, fx, e, pgid)
         else:
-            e = _load(_queue(root) / f"{gid}.json") or {"id": gid}
-            e["id"] = gid
             what = "its group was killed" if killed else "no group to kill"
             _finish(root, fx, cfg, e, 125, _started_at(root, gid), fx.now(), CUT_DIED,
-                    note=f"the runner (pid {r.get('pid')}) died; {what}")
+                    note=f"the runner (pid {r.get('pid')}) died; {what}", pgid=pgid)
     _unlink(path)
     fx.log(f"gate: a stale runner.json (pid {r.get('pid')}) was recovered")
 
@@ -2561,7 +2616,8 @@ def _admit(root, fx: Fx, cfg: dict, e: dict, s: _Set, now, memo):
 
 
 def serve(root, fx: Fx | None = None) -> int:
-    """The runner. Exits 0 when another holds gate/runner.lock; else runs the queue,
+    """The runner. Exits 0 when another holds gate/runner.lock; else closes what a dead runner
+    left, sweeps the checkouts no queued entry has (`_sweep_checkouts`) and runs the queue,
     and after `fx.idle` seconds with nothing running or queued removes runner.json, releases
     the lock, rescans, and retakes it when an entry appeared, else exits 0."""
     fx = fx or Fx()
@@ -2572,6 +2628,7 @@ def serve(root, fx: Fx | None = None) -> int:
             return 0
         cfg = _config(fx.env, fx.log)
         _recover(root, fx, cfg)
+        _sweep_checkouts(root, fx)
         _prune(root, fx.now())
         while True:
             s = _Set(fx.now())
