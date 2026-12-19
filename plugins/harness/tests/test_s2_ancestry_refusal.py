@@ -1,12 +1,16 @@
 """Row s2-cutover-ancestry-refusal R6 and R7: `agentik update` refuses, before its first command,
 where a repository on this machine that it would install from holds an `import.lock` and a final
 tag or an installed plugin's commit is not in the import, or the root ledger does not resolve.
+A source checkout is judged again between its pull and the install that uses it (R14), and each
+`file://` url with no repository behind it is said to be unjudged (R17).
 
 Every repository, home, state root and marketplace folder is a temporary one, `claude` and `ps`
 are stubs, and the suite runs from a copy of plugin/ that is no git checkout."""
 
 import json
 import os
+import re
+import signal
 import subprocess
 import unittest
 from pathlib import Path
@@ -19,6 +23,17 @@ COMPONENTS = (("session", "plugins/session"), ("harness", "plugins/harness"))
 KEY = "session@agentik"
 PS = ("#!/bin/sh\necho \"1 /sbin/launchd\"\n"
       "echo \"2 /bin/sh AGENTIK_PRUNE_PROBE=$AGENTIK_PRUNE_PROBE\"\n")
+# the update's own words of the ancestry, whatever the temporary folder is called (R18, note 8)
+SAID = re.compile(r"\bancestry: (?:error|refused|named): |\bancestry not checked\b|\bancestry check\b")
+UNCHECKED = "ancestry not checked"
+# the harness checkout's own installer: what it was run with, and the commit it ran at
+INSTALLER = ("#!/bin/sh\ncd \"$(dirname \"$0\")\"\n"
+             "echo \"$* at $(git rev-parse HEAD)\" >> \"$HOME/installed-from.log\"\n")
+
+
+def said(text):
+    """The lines of `text` that speak of the ancestry."""
+    return [x for x in text.splitlines() if SAID.search(x)]
 
 
 def snapshot(*folders):
@@ -130,6 +145,89 @@ class UpdateAncestry(SuitePlaneBase):
     def update(self, *args, **env):
         return self.run_exec(self.launcher, "update", "--host", env.pop("host", "claude"), *args, **env)
 
+    def answered(self, *args, wall=20):
+        """`update`, held to `wall` seconds: its process group is stopped then and the test fails,
+        so a hang stops no other test."""
+        p = subprocess.Popen([self.launcher, "update", "--host", "claude", *args], cwd=self.work,
+                             env=self.make_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            out, err = p.communicate(timeout=wall)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.communicate()
+            self.fail("no answer in %d s" % wall)
+        return p.returncode, out, err
+
+    def plain(self, name):
+        """An ordinary repository of one empty commit, with no import.lock; its path."""
+        path = os.path.join(self.tmp, name)
+        for args in (["init", "-q", "-b", "main", path],
+                     ["-C", path, "commit", "-q", "--allow-empty", "-m", "a made-up start"]):
+            subprocess.run(["git", "-C", self.tmp, *args], env=self.git_env, check=True)
+        return path
+
+    def bare(self, name):
+        path = os.path.join(self.tmp, name)
+        subprocess.run(["git", "-C", self.tmp, "clone", "-q", "--bare", self.top, path],
+                       env=self.git_env, check=True)
+        return path
+
+    def entries(self, *urls, name="agentik", market=None):
+        """A marketplace file whose entries are on `urls`, registered as a folder."""
+        market = market or self.market
+        self.write(os.path.join(market, ".claude-plugin", "marketplace.json"), {
+            "name": name, "plugins": [
+                {"name": n, "description": "Made up.",
+                 "source": {"source": "git-subdir", "url": u, "path": "plugin"}}
+                for n, u in zip(("session", "harness"), urls)]})
+        path = os.path.join(self.plugins, "known_marketplaces.json")
+        known = json.loads(Path(path).read_text(encoding="utf-8")) if os.path.exists(path) else {}
+        known[name] = {"source": {"source": "directory", "path": market}, "installLocation": market}
+        self.write(path, known)
+
+    def folded(self, path):
+        """`path` with its last part in the other letter case, which is the same folder."""
+        head, tail = os.path.split(path)
+        other = os.path.join(head, tail.swapcase())
+        if not os.path.exists(other):
+            self.skipTest("this volume does not fold case")
+        self.assertTrue(os.path.samefile(path, other))
+        return other
+
+    def source(self, path):
+        self.make_stub("agy")
+        self.write(os.path.join(self.config, "agentik", "config.yaml"),
+                   "sources:\n  agentik-harness: %s\n" % path)
+
+    def behind(self, files, lock=True):
+        """The import as a source checkout one commit behind its remote, which holds `files`
+        (or what `files` gives for the components' commit); (its HEAD, the remote's)."""
+        at = self.imported()
+        rel = "plugins/harness/plugin/bin/agentik-harness"
+        self.write(os.path.join(self.top, rel), INSTALLER)
+        os.chmod(os.path.join(self.top, rel), 0o755)
+        self.git("add", "--", rel)
+        if not lock:
+            self.git("rm", "-q", "--", "import.lock")
+        self.git("commit", "-q", "-m", "the installer")
+        old = self.git("rev-parse", "HEAD")
+        self.git("remote", "add", "origin", self.bare("origin.git"))
+        self.git("fetch", "-q", "origin")
+        self.git("branch", "-q", "--set-upstream-to=origin/main")
+        new = self.commit(files(at) if callable(files) else files, "what the pull brings")
+        self.git("push", "-q", "origin", "main")
+        self.git("reset", "-q", "--hard", old)
+        self.source(os.path.join(self.top, "plugins", "harness"))
+        return old, new
+
+    def pull(self, *args):
+        return self.update(*args, host="agy", AGENTIK_SKIP_SOURCE_PULL="")
+
+    def installed_from(self):
+        path = Path(self.home, "installed-from.log")
+        return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
     def calls(self):
         path = os.path.join(self.home, "claude_calls.log")
         return Path(path).read_text(encoding="utf-8").splitlines() if os.path.exists(path) else []
@@ -189,7 +287,7 @@ class UpdateAncestry(SuitePlaneBase):
                 self.assertIn("not-ancestor: " + KEY, findings)
                 self.assertIn("root-ledger: DECISIONS.md", findings)
                 self.assertIn("update --dry-run", doc["error"]["remedy"])
-                self.assertNotIn("ancestry", err)
+                self.assertEqual(said(err), [])
 
     def test_unreadable_input_is_2(self):
         self.install(self.imported())
@@ -217,7 +315,7 @@ class UpdateAncestry(SuitePlaneBase):
         self.register()
         self.make_stub("ps", "#!/bin/sh\nexit 1\n")
         _, err = self.assertNothingRan("--yes", code=2)
-        self.assertNotIn("ancestry", err)
+        self.assertEqual(said(err), [])
 
     def test_update_judges_a_source_checkout_with_no_claude_host(self):
         self.imported(ledger=LEDGER_1)
@@ -226,6 +324,157 @@ class UpdateAncestry(SuitePlaneBase):
                    "sources:\n  agentik-harness: %s\n" % os.path.join(self.top, "plugins", "harness"))
         _, err = self.assertNothingRan("--yes", host="agy", AGENTIK_SKIP_SOURCE_PULL="")
         self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
+
+    def test_a_fifo_for_the_installed_file_is_2_and_never_a_hang(self):
+        self.imported()                                   # R12
+        self.register()
+        self.install()
+        path = os.path.join(self.plugins, "installed_plugins.json")
+        os.unlink(path)
+        os.mkfifo(path)
+        for flag in ("--dry-run", "--yes"):
+            with self.subTest(flag=flag):
+                rc, out, err = self.answered(flag)
+                self.assertEqual(rc, 2, out + err)
+                self.assertIn("ancestry: error: ", err)
+                self.assertEqual(self.calls(), [])
+
+    def test_a_repository_by_another_spelling_is_the_same_repository(self):
+        plain = self.plain("Suite-Plain")                 # R13: no import.lock, so no line
+        self.entries(Path(self.folded(plain)).as_uri())
+        self.install()
+        rc, out, err = self.update("--yes")
+        self.assertEqual((rc, said(err)), (0, []), out + err)
+        self.assertIn("plugin update " + KEY, self.calls())
+        os.unlink(os.path.join(self.home, "claude_calls.log"))
+        self.imported(ledger=LEDGER_1)                    # and one that is judged
+        self.entries(Path(self.folded(self.top)).as_uri())
+        _, err = self.assertNothingRan("--yes")
+        self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
+
+    def test_a_source_checkout_by_another_spelling_is_the_same_repository(self):
+        plain = self.plain("Code-Plain")
+        self.write(os.path.join(plain, "plugin", ".claude-plugin", "plugin.json"), {"name": "harness"})
+        self.source(self.folded(plain))
+        rc, out, err = self.pull("--yes")
+        self.assertEqual((rc, said(err)), (0, []), out + err)
+
+    def test_the_second_repository_of_a_marketplace_is_judged(self):
+        self.install(self.imported(ledger=LEDGER_1))      # R18, note 7: mutant 13
+        self.entries(Path(self.plain("other-repository")).as_uri(), Path(self.top).as_uri())
+        _, err = self.assertNothingRan("--yes")
+        self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
+
+    def test_a_url_with_percent_escapes_is_judged(self):
+        self.top = os.path.join(self.tmp, "a b%41")       # mutant 15
+        self.install(self.imported(ledger=LEDGER_1))
+        self.entries(Path(self.top).as_uri())
+        self.assertIn("a%20b%2541", Path(self.top).as_uri())
+        _, err = self.assertNothingRan("--yes")
+        self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
+
+    def test_another_marketplace_the_update_installs_from_is_judged(self):
+        self.imported(ledger=LEDGER_1)                    # mutant 16
+        self.entries(Path(self.plain("other-repository")).as_uri())
+        self.entries(Path(self.top).as_uri(), name="acme", market=os.path.join(self.market, "acme"))
+        self.run_stub("plugin", "install", "session@acme")
+        _, err = self.assertNothingRan("--yes")
+        self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
+
+    def test_the_blocked_check_keeps_its_exit(self):
+        self.install(self.lagging(self.imported()))       # mutant 14
+        self.register()
+        os.unlink(os.path.join(self.stubs, "claude"))
+        _, err = self.assertNothingRan("--yes", code=2)
+        self.assertEqual(said(err), [])
+        self.assertIn("claude", err)
+
+    # ---- judged again between the pull and the install (R14)
+
+    def assertPulledNotInstalled(self, finding, files, code=1, lock=True):
+        old, new = self.behind(files, lock=lock)
+        rc, out, err = self.pull("--yes")
+        self.assertEqual(rc, code, out + err)
+        self.assertEqual(self.git("rev-parse", "HEAD"), new, "the checkout was not pulled")
+        self.assertEqual(self.installed_from(), [])
+        self.assertIn(finding, err)
+        self.assertRegex(" ".join(err.split()), r"pulled .*%s.* installed nothing from it"
+                         % re.escape(os.path.basename(self.top)))
+        journal = [json.loads(x) for p in Path(self.state).rglob("*.jsonl")
+                   for x in p.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([(j["exit"], [r["command"] for r in j["ran"]]) for j in journal],
+                         [(code, ["git -C %s pull --ff-only"
+                                  % os.path.join(self.top, "plugins", "harness")])])
+        rc, out, err = self.pull("--yes")                 # the next update, before any command
+        self.assertEqual((rc, self.installed_from()), (code, []), out + err)
+        self.assertIn(finding, err)
+
+    def test_a_pull_that_brings_a_format_1_ledger_installs_nothing(self):
+        self.assertPulledNotInstalled("ancestry: refused: root-ledger: DECISIONS.md",
+                                      {"DECISIONS.md": LEDGER_1})
+
+    def test_a_pull_that_brings_a_marketplace_with_no_folder_installs_nothing(self):
+        self.assertPulledNotInstalled("ancestry: refused: prefix-lookup: session", {
+            ".claude-plugin/marketplace.json": json.dumps({"name": "agentik", "plugins": [
+                {"name": "session", "source": "./plugins/gone"}]})})
+
+    def test_a_pull_that_brings_a_first_lock_at_no_import_installs_nothing(self):
+        self.assertPulledNotInstalled("ancestry: refused: import-lock: session", {
+            "import.lock": "".join("%s\t%s\t%s\tx\n" % (n, p, "ab" * 20) for n, p in COMPONENTS)},
+            lock=False)
+
+    def test_a_pull_that_brings_an_unreadable_lock_is_2(self):
+        self.assertPulledNotInstalled("ancestry: error: import.lock", {"import.lock": "session\n"},
+                                      code=2)
+
+    def test_a_refused_pull_in_json_holds_the_findings(self):
+        self.behind({"DECISIONS.md": LEDGER_1})
+        rc, out, err = self.pull("--yes", "--json")
+        doc = json.loads(out)
+        self.assertEqual((rc, doc["ok"], doc["error"]["code"], said(err)), (1, False, "ancestry", []), out)
+        self.assertEqual(len(doc["ran"]), 1)
+        self.assertIn("root-ledger: DECISIONS.md", doc["error"]["findings"][0])
+        self.assertIn("installed nothing from it", doc["error"]["message"])
+        self.assertIn("update --dry-run", doc["error"]["remedy"])
+        self.assertEqual(self.installed_from(), [])
+
+    def test_a_good_pull_installs_as_before(self):
+        _, new = self.behind({"plugins/harness/later.py": "x = 2\n"})
+        rc, out, err = self.pull("--yes")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.installed_from(), ["install-cli at " + new])
+        self.assertEqual(["no-installed-file" in x for x in said(err)], [True], err)     # once
+
+    def test_dry_run_says_the_second_verdict_follows(self):
+        old, _ = self.behind({"DECISIONS.md": LEDGER_1})
+        rc, out, err = self.pull("--dry-run")
+        self.assertEqual((rc, self.git("rev-parse", "HEAD")), (0, old), out + err)
+        self.assertIn("checks its ancestry again", " ".join(out.split()))
+        rc, out, _ = self.pull("--dry-run", "--json")
+        self.assertTrue([x for x in json.loads(out)["steps"]
+                         if "checks its ancestry again" in json.dumps(x)], out)
+
+    # ---- a url with no repository behind it (R17)
+
+    def test_each_url_with_no_repository_is_said_beside_one_that_is_judged(self):
+        self.install(self.imported())
+        bare, gone = Path(self.bare("made-up.git")).as_uri(), "file:///no/such/made-up"
+        good = Path(self.top).as_uri()
+        for urls, want in (((bare,), [bare]), ((bare, good), [bare]), ((good, bare), [bare]),
+                           ((gone, bare), [gone, bare]), ((bare, bare), [bare]), ((good, good), [])):
+            with self.subTest(urls=urls):
+                self.entries(*urls)
+                rc, out, err = self.update("--dry-run")
+                self.assertEqual(rc, 0, out + err)
+                lines = [x for x in said(err) if UNCHECKED in x]
+                self.assertEqual(len(lines), len(want), err)
+                for line, url in zip(lines, want):
+                    self.assertIn(url, line)
+                    self.assertNotIn("on this machine", line)
+        self.entries(bare, good)
+        for flags in (("--dry-run", "-q"), ("--dry-run", "--json")):
+            rc, out, err = self.update(*flags)
+            self.assertEqual((rc, said(out + err)), (0, []), out + err)
 
     # ---- not refused
 
@@ -238,9 +487,9 @@ class UpdateAncestry(SuitePlaneBase):
         self.assertIn("plugin update " + KEY, self.calls())
         self.assertIn("ancestry: named: no-commit: " + KEY, err)
         rc, out, err = self.update("--yes", "-q")
-        self.assertNotIn("ancestry", err)
+        self.assertEqual(said(err), [])
         rc, out, err = self.update("--yes", "--json")
-        self.assertEqual((rc, "ancestry" in err, "error" in json.loads(out)), (0, False, False), err)
+        self.assertEqual((rc, said(err), "error" in json.loads(out)), (0, [], False), err)
 
     def test_update_from_a_github_marketplace_is_unchanged_and_says_so(self):
         self.run_stub("plugin", "marketplace", "add", "agentik-dev/agentik")
@@ -248,20 +497,21 @@ class UpdateAncestry(SuitePlaneBase):
         rc, out, err = self.update("--yes")
         self.assertEqual(rc, 0, out + err)
         self.assertIn("plugin update " + KEY, self.calls())
-        said = [x for x in err.splitlines() if "ancestry" in x]
-        self.assertEqual(len(said), 1, err)
-        self.assertIn("not checked", said[0])
+        lines = said(err)
+        self.assertEqual(len(lines), 1, err)
+        self.assertIn(UNCHECKED, lines[0])
+        self.assertIn("`agentik`", lines[0])
         for flags in (("--yes", "-q"), ("--yes", "--json"), ("--dry-run", "--json")):
             with self.subTest(flags=flags):
                 rc, out, err = self.update(*flags)
-                self.assertEqual((rc, "ancestry" in out + err), (0, False), out + err)
+                self.assertEqual((rc, said(out + err)), (0, []), out + err)
 
     def test_a_folder_marketplace_outside_git_says_so(self):
         self.register(urls=False)
         self.install()
         rc, out, err = self.update("--yes")
         self.assertEqual(rc, 0, out + err)
-        self.assertEqual(len([x for x in err.splitlines() if "ancestry" in x]), 1, err)
+        self.assertEqual([UNCHECKED in x for x in said(err)], [True], err)
 
 
 if __name__ == "__main__":

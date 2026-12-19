@@ -14,6 +14,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -459,6 +460,20 @@ def snapshot(*folders):
     return out
 
 
+def answer(case, argv, env, wall=10):
+    """(exit, stdout, stderr) of a command, or the test's failure where it gives none in `wall`
+    seconds; its whole process group is stopped then, so no child holds the file up."""
+    p = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, universal_newlines=True, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=wall)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        case.fail("no answer in %d s: %s" % (wall, " ".join(argv)))
+    return p.returncode, out, err
+
+
 class Guarded(unittest.TestCase):
     def top(self, **kw):
         kw.setdefault("lock", True)
@@ -580,6 +595,108 @@ class Guard(Guarded):
         self.assertLessEqual(verbs, {"rev-parse", "ls-tree", "cat-file", "merge-base",
                                      "hash-object", "symbolic-ref", "for-each-ref"})
 
+    def test_guard_answers_where_the_installed_file_is_no_regular_file(self):
+        # R12: the module runs in a process of its own, so a hang fails here and stops nothing
+        t = self.top()
+        d = WORK / "no-regular-file"
+        d.mkdir()
+        os.mkfifo(str(d / "fifo.json"))
+        (d / "link.json").symlink_to(d / "fifo.json")
+        (d / "device.json").symlink_to("/dev/null")
+        for name in ("fifo.json", "link.json", "device.json"):
+            for flags in (("--guard",), ()):
+                with self.subTest(installed=name, flags=flags):
+                    rc, out, err = answer(self, [
+                        sys.executable, "-I", "-B", str(LIB / "agentik_core" / "ancestry.py"),
+                        *flags, str(t.path), str(d / name)], t.env)
+                    self.assertEqual(rc, 2, out + err)
+                    self.assertIn("ancestry: error: ", out + err)
+                    self.assertIn(str(d / name), out + err)
+
+    def test_guard_knows_a_folder_by_another_spelling(self):
+        # R13, the folder stored in capitals and typed small, and the other way round
+        for stored, typed in (("Fold-Case", "fold-case"), ("fold-small", "FOLD-SMALL")):
+            with self.subTest(stored=stored, typed=typed):
+                plain = Top(stored)
+                other = plain.path.parent / typed
+                if not other.exists():
+                    self.skipTest("this volume does not fold case")
+                plain.git("tag", "-d", "beta-final")
+                self.assertEqual(tuple(ancestry.guard(str(other), str(plain.installed),
+                                                      env=plain.env)), (False, 0, ()))
+                t = Top(stored, lock=True)
+                self.assertEqual(tuple(ancestry.guard(str(other), str(t.installed), env=t.env)),
+                                 (True, 0, ()))
+                t.set_entry("alpha@" + MARKET, gitCommitSha=t.off_ref())
+                g = ancestry.guard(str(other), str(t.installed), env=t.env)
+                self.assertEqual((g.applies, g.code, len(g.lines)), (True, 1, 1), g.lines)
+                self.assertIn("not-ancestor: alpha@" + MARKET, g.lines[0])
+                self.assertEqual(ancestry.check(str(other), str(t.installed), env=t.env).code, 1)
+
+    def partial(self, t, kind):
+        """A partial clone of `t` with no file checked out, whose remote writes each request into
+        the file that is returned with it."""
+        t.git("config", "uploadpack.allowFilter", "true")
+        t.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        dst = WORK / ("%s-%s" % (t.path.name, kind.replace(":", "-")))
+        subprocess.run(["git", "-C", str(WORK), "clone", "-q", "--no-checkout", "--filter=" + kind,
+                        t.path.as_uri(), str(dst)], env=t.env, check=True)
+        asked = WORK / (dst.name + ".asked")
+        serve = WORK / (dst.name + ".serve")
+        serve.write_text("#!/bin/sh\necho asked >> '%s'\nexec git-upload-pack \"$@\"\n" % asked)
+        serve.chmod(0o755)
+        subprocess.run(["git", "-C", str(dst), "config", "remote.origin.uploadpack", str(serve)],
+                       env=t.env, check=True)
+        return dst, asked
+
+    def test_guard_asks_no_remote_in_a_partial_clone(self):
+        # R16: what a partial clone lacks is unreadable, never fetched
+        t = self.top()
+        for kind in ("tree:0", "blob:none"):
+            with self.subTest(filter=kind):
+                dst, asked = self.partial(t, kind)
+                before = snapshot(dst)
+                g = ancestry.guard(str(dst), str(t.installed), env=t.env)
+                self.assertEqual((g.applies, g.code, len(g.lines)), (True, 2, 1), g.lines)
+                self.assertFalse(asked.exists(), "the guard asked the remote")
+                self.assertEqual(snapshot(dst), before)
+        # the control: the same clone's remote does answer, and records it, and with the files
+        # of HEAD fetched the guard reads what it needs
+        subprocess.run(["git", "-C", str(dst), "checkout", "-q", "main"], env=t.env, check=True)
+        self.assertTrue(asked.exists())
+        asked.unlink()
+        self.assertEqual(tuple(ancestry.guard(str(dst), str(t.installed), env=t.env)),
+                         (True, 0, ()))
+        self.assertFalse(asked.exists())
+
+    def test_guard_prints_one_line_a_finding_with_no_control_character(self):
+        # R18, notes 3 and 7: a newline in a name makes no second line
+        t = self.top()
+        key = "a\nnext: rm\x1b[1E\x1b[2K\x07\x7f\x9b1E b@" + MARKET
+        t.set_entry(key, gitCommitSha=FAKE)
+        g = self.guard(t)
+        self.assertEqual((g.code, len(g.lines)), (1, 1), g.lines)
+        self.assertIn("not-ancestor: a next: rm", g.lines[0])
+        self.assertEqual([c for c in g.lines[0] if ord(c) < 32 or 127 <= ord(c) < 160], [])
+        t.set_entry(key, gitCommitSha="no\x1b[2Kid")      # the error line too
+        g = self.guard(t)
+        self.assertEqual((g.code, len(g.lines)), (2, 1), g.lines)
+        self.assertEqual([c for c in g.lines[0] if ord(c) < 32 or 127 <= ord(c) < 160], [])
+
+    def test_another_marketplaces_entry_stops_nothing_whatever_its_form(self):
+        # R18, note 4
+        t = self.top()
+        plugins = t.installed_data()["plugins"]
+        for label, value in (("a version", [{"version": "2", "gitCommitSha": "v1.2"}]),
+                             ("a number", [{"version": "2", "gitCommitSha": 7}]),
+                             ("no object", ["x"])):
+            with self.subTest(entry=label):
+                t.write_installed(dict(plugins, **{"x@another-market": value}))
+                self.assertEqual(tuple(self.guard(t)), (True, 0, ()))
+                self.assertEqual(run(t).code, 0)
+                t.write_installed(dict(plugins, **{"x@" + MARKET: value}))
+                self.assertEqual((self.guard(t).code, run(t).code), (2, 2))
+
 
 class FinalTagsHeldToTheirImport(Guarded):
     """R2: where `import.lock` stands, a final tag is its own component's import or behind it."""
@@ -611,6 +728,41 @@ class FinalTagsHeldToTheirImport(Guarded):
                 t.commit({"import.lock": t.lock_text(COMPONENTS, {"beta": oid or t.off_ref()})})
                 v = run(t)
                 self.assertEqual(found(v, "import-lock"), {"beta"}, v.refusals)
+
+    def test_a_component_twice_in_the_lock_is_2(self):
+        t = self.top()
+        t.commit({"import.lock": t.lock_text(COMPONENTS, {}) + "alpha\tplugins/alpha\t%s\tx\n"
+                  % t.tags["alpha"]}, "alpha twice")
+        self.assertEqual((run(t).code, self.guard(t).code), (2, 2))
+
+    def test_a_name_with_no_row_in_components_is_refused(self):
+        # R15: a table with a row missing never hides a final tag
+        head = "# name\tprefix\tsource\n"
+        beta = "beta\tplugins/beta\tmade-up-beta\n"
+        for label, table, names in (("one row short", head + beta, ["alpha"]),
+                                    ("no row", head, ["alpha", "beta"])):
+            with self.subTest(table=label):
+                t = Top("table-" + label.replace(" ", "-"), lock=True)
+                t.git("tag", "-f", "-a", "-m", "lagging", "alpha-final", t.off_ref())
+                t.commit({"components.tsv": table}, label)
+                for code, lines in ((self.guard(t).code, self.guard(t).lines), self.printed(t)):
+                    self.assertEqual((code, len(lines)), (1, len(names)), lines)
+                    for name, text in zip(names, lines):
+                        self.assertIn(": %s: " % name, text)
+                        self.assertIn("components.tsv", text)
+
+    def test_the_lock_and_the_marketplace_are_each_held_to_components(self):
+        sources = {n: "./%s/plugin" % p for n, p in COMPONENTS}
+        market = Top("held-market", lock=True, sources=dict(sources, gamma="./plugins/beta/plugin"))
+        locked = Top("held-lock", lock=True)
+        locked.commit({"import.lock": locked.lock_text(COMPONENTS, {}) + "gamma\tplugins/gamma"
+                       "\t%s\tx\n" % locked.tags["beta"]}, "gamma in the lock alone")
+        for t in (market, locked):
+            with self.subTest(top=t.path.name):
+                v = run(t)
+                self.assertEqual((v.code, [r.path for r in v.refusals]), (1, ["gamma"]), v.error)
+        self.assertEqual(run(Top("held-none", sources=dict(
+            sources, gamma="./plugins/beta/plugin"))).code, 0)      # no import.lock, as today
 
     def test_a_tag_behind_its_import_is_accepted(self):
         t = self.top()
@@ -696,16 +848,16 @@ class MakeLocalMarketplace(unittest.TestCase):
         t.market = WORK / ("make-%s-market" % name)
         return t
 
-    def make(self, t, **env):
+    def make(self, t, code=None, **env):
         call = dict(t.env, HOME=str(t.home), CLAUDE_CONFIG_DIR=str(t.home / ".claude"))
         call.update(env)
-        return subprocess.run(
-            ["make", "-s", "-C", str(ROOT), "local-marketplace", "AGENTIK_CODE=" + str(t.path),
-             "AGENTIK_MARKETPLACE_DIR=" + str(t.market), "PYTHON=" + sys.executable,
-             "PREFIX=" + str(t.home / ".local"),
-             "AGENTIK_MARKETPLACE_OVERLAY=" + str(WORK / "no-overlay.json")],
-            env={k: v for k, v in call.items() if v is not None},
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        argv = ["make", "-s", "-C", str(ROOT), "local-marketplace",
+                "AGENTIK_CODE=" + str(code or t.path),
+                "AGENTIK_MARKETPLACE_DIR=" + str(t.market), "PYTHON=" + sys.executable,
+                "PREFIX=" + str(t.home / ".local"),
+                "AGENTIK_MARKETPLACE_OVERLAY=" + str(WORK / "no-overlay.json")]
+        return subprocess.CompletedProcess(argv, *answer(
+            self, argv, {k: v for k, v in call.items() if v is not None}, wall=30))
 
     def lagging(self, name):
         t = self.top(name)
@@ -729,6 +881,30 @@ class MakeLocalMarketplace(unittest.TestCase):
                     self.assertEqual(p.stdout, "")
                     self.assertEqual(snapshot(t.home, t.market, t.path), before)
                     self.assertEqual(t.market.exists(), stands)
+
+    def test_make_local_marketplace_answers_on_a_fifo(self):
+        t = self.top("fifo")                              # R12
+        t.installed.unlink()
+        os.mkfifo(str(t.installed))
+        p = self.make(t)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("ancestry: error: ", p.stderr)
+        self.assertFalse(t.market.exists())
+
+    def test_make_local_marketplace_knows_a_folder_by_another_spelling(self):
+        t = self.top("Spelled")                           # R13
+        other = t.path.parent / t.path.name.lower()
+        if not other.exists():
+            self.skipTest("this volume does not fold case")
+        p = self.make(t, code=other)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("ancestry: ", p.stderr)
+        shutil.rmtree(str(t.market))
+        t.set_entry("session@" + MARKET, gitCommitSha=t.off_ref_of("plugins/session"))
+        p = self.make(t, code=other)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("ancestry: refused: not-ancestor: session@" + MARKET, p.stderr)
+        self.assertFalse(t.market.exists())
 
     def test_make_local_marketplace_reads_the_default_home(self):
         p = self.make(self.lagging("default-home"), CLAUDE_CONFIG_DIR=None)

@@ -8,6 +8,8 @@ under the temp HOME. No case starts a real `claude` or reads the real installed-
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
 from pathlib import Path
 
@@ -15,7 +17,7 @@ import pytest
 
 from claude_session import deliver, gate
 from test_in1_install_one_repo import jobs, suite
-from test_land5_publish import Crate, line
+from test_land5_publish import RUNNER, Crate, line
 from test_land5b_install import Box, _stop
 
 LEDGER_2 = "---\nformat: 2\n---\n# Decisions\n"
@@ -28,12 +30,38 @@ INSTALLED = ("install crate/murmur: ok murmur@acme 1.0.0 to 1.0.1\n"
 REFUSED = "install crate: red ancestry exit 1\n"
 
 
+SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+
 @pytest.fixture
 def b(tmp_path):
+    """The crate; every call's PATH is its stubs and the system's folders alone, so a case that
+    lost its stubs finds no `claude` at all (R18, note 9)."""
     c = Crate(tmp_path.resolve())
+    c.env["PATH"] = SYSTEM
     box = Box(c)
+    assert box.env["PATH"].split(os.pathsep) == [str(c.tmp / "stubs"), str(c.tmp / "rec"),
+                                                 *SYSTEM.split(":")]
+    assert shutil.which("claude", path=SYSTEM) is None
+    assert shutil.which("claude", path=box.env["PATH"]) == str(c.tmp / "stubs" / "claude")
     yield box
     _stop(c)
+
+
+def answered(b, *args, wall=20):
+    """`gate publish` as `b.publish` runs it, held to `wall` seconds: its process group is stopped
+    then and the case fails, so a hang stops no other case."""
+    p = subprocess.Popen([sys.executable, str(RUNNER), "gate", "publish", *args],
+                         env={**b.c.env, **b.env}, cwd=str(b.c.tmp), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=wall)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        pytest.fail("no answer in %d s" % wall)
+    return p.returncode, out, err
 
 
 def imported(b, ledger=LEDGER_2, lock=True, lag=False):
@@ -163,6 +191,30 @@ def test_unreadable_record_is_2(b):
     assert b.ran() == []
 
 
+@pytest.mark.parametrize("flags", [(), ("--dry-run",)])
+def test_a_fifo_for_the_installed_file_is_2_and_never_a_hang(b, flags):
+    imported(b)                                           # R12
+    path = Path(b.config) / "plugins" / "installed_plugins.json"
+    path.unlink()
+    os.mkfifo(str(path))
+    rc, out, err = answered(b, *flags, str(b.c.repo), "--install")
+    assert (rc, out.splitlines()[-1]) == (2, "install crate: red ancestry exit 2"), err
+    assert "install-step: ancestry: error: " in err
+    assert b.ran() == []
+
+
+@pytest.mark.parametrize("lock,code", [(False, 0), (True, 1)])
+def test_a_repo_by_another_spelling_is_the_same_repo(b, lock, code, capfd, monkeypatch):
+    imported(b, lock=lock, lag=True)                      # R13
+    other = b.c.tmp / "CRATE"
+    if not other.exists():
+        pytest.skip("this volume does not fold case")
+    assert deliver.ancestry(str(other), b.c.sha("main"), call_env(b, monkeypatch)) == code
+    err = capfd.readouterr().err
+    assert ("ancestry: refused: not-ancestor: murmur@acme" in err) is lock
+    assert lock or "ancestry: " not in err
+
+
 def test_a_check_that_cannot_be_imported_is_red(b, monkeypatch, capfd):
     imported(b)
     monkeypatch.setitem(sys.modules, "agentik_core.ancestry", None)
@@ -177,7 +229,7 @@ def test_a_repository_with_no_import_lock_is_not_judged(b):
     rc, out, err = b.publish(str(b.c.repo), "--install")
     assert (rc, out) == (0, pushed(b) + INSTALLED), err
     assert b.ran() == UPDATES
-    assert "ancestry" not in err
+    assert "ancestry: " not in err
 
 
 def test_the_hold_comes_first(b):
@@ -185,5 +237,5 @@ def test_the_hold_comes_first(b):
     b.ps_text.write_text("4242 /usr/local/bin/relay run --repo x\n")
     rc, out, err = b.publish(str(b.c.repo), "--install")
     assert rc == 1 and out.splitlines()[-1].startswith("install crate: held install: "), err
-    assert "ancestry" not in err
+    assert "ancestry: " not in err
     assert json.loads((Path(b.config) / "plugins" / "installed_plugins.json").read_text())
