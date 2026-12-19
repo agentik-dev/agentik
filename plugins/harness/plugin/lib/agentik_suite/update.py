@@ -794,8 +794,22 @@ class Update:
             return False
         return True
 
+    def _head(self, repo_path):
+        """The commit at HEAD of a checkout, or None where git gives none."""
+        git = shutil.which("git", path=self.env.get("PATH", ""))
+        try:
+            p = subprocess.run([git, "-C", repo_path, "rev-parse", "--verify", "--quiet", "HEAD"],
+                               env=checkouts._git_env(self.env), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=10) if git else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        return p.stdout.strip() or None if p and p.returncode == 0 else None
+
     def _pull_source(self, repo_path, ran):
-        """Pull one checkout, fast-forward only, and log the command in `ran`; `(rc, why)`."""
+        """Pull one checkout, fast-forward only, and log the command in `ran`; `(rc, why, moved)`.
+        `moved`: whether what is at HEAD may be new, which a pull that failed can leave too (R22):
+        it was cut, or ended non-zero, after its merge. A HEAD that cannot be read may be."""
+        old = self._head(repo_path)
         pull_cmd = "git -C %s pull --ff-only" % shlex.quote(repo_path)
         region = None
         if not self.t.quiet and not self.o["json"]:
@@ -809,33 +823,35 @@ class Update:
             if region is not None:
                 region.clear() if apply.drawn(self.cmd) else region.close()
         ran.append({"n": 4, "command": pull_cmd, "exit": rc})
-        return rc, why
+        return rc, why, rc == 0 or old is None or self._head(repo_path) != old
 
     def _refresh_sources(self, ran, wrote):
         """Pull clean source-backed checkouts with upstreams and reinstall observer/harness, each
         repository judged once between its pull and the first install from it (R14), the suite's
-        own later install included where this command runs from it. Where that refuses, `unfit`
-        says why, and nothing more is pulled or installed."""
+        own later install included where this command runs from it. A pull that failed and moved
+        HEAD is judged the same (R22), and nothing here is installed from it. Where a verdict
+        refuses, `unfit` says why, and nothing more is pulled or installed."""
         did_any, fit = False, set()
         own = checkouts.repo_key(getattr(self.cmd, "lib", None))
-        pulled = {}  # a repo's identity -> its pull's (rc, why): two tools of one repo, one pull (N3)
+        pulled = {}  # a repo's identity -> its pull's (rc, why, moved): two tools of one repo, one pull (N3)
         for name, repo_path in self.selected_sources():
             clean, _ = checkouts.git_clean_and_upstream(repo_path, self.env)
             if not clean:
                 continue
             key = checkouts.repo_key(repo_path)
             if key is not None and key in pulled:
-                rc, why = pulled[key]
+                rc, why, moved = pulled[key]
             else:
-                rc, why = self._pull_source(repo_path, ran)
+                rc, why, moved = self._pull_source(repo_path, ran)
                 if key is not None:
-                    pulled[key] = (rc, why)
+                    pulled[key] = (rc, why, moved)
             if rc != 0:
                 if not self.t.quiet:
                     self.t.line("update.source.warn", err=True, style="hint",
                                 name=name, why=why or ("exit %d" % rc))
-                continue
-            did_any, install = True, None
+                if not moved:
+                    continue
+            did_any, install = did_any or rc == 0, None
             if name == "agentik-observer":
                 if shutil.which("uv", path=self.env.get("PATH", "")) and checkouts.observer_installed(self.env):
                     install = "uv tool install --force %s" % shlex.quote(repo_path)
@@ -847,7 +863,7 @@ class Update:
                 if not self.judge_pulled(repo_path):
                     return did_any
                 fit.add(key)
-            if install:
+            if install and rc == 0:
                 self._run_source_cmd(name, install, ran, wrote)
         if self._observer_https_fallback():
             if self._run_source_cmd("agentik-observer", OBSERVER_HTTPS_INSTALL, ran, wrote):
