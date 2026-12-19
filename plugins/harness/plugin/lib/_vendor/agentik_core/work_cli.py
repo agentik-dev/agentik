@@ -56,6 +56,7 @@ SNAPSHOT_SCHEMA = state_db.SNAPSHOT_SCHEMA
 STATE_IMPORT_SCHEMA = "agentik.state.import/1"
 
 TOMBSTONE_DAYS = 90
+DIFFER_SHOWN = 20       # how many rows that differ `state import` names on the screen
 DAY = state_db.DAY
 GIT_TIMEOUT = 10
 BACKLOG_TIMEOUT = 30
@@ -282,6 +283,12 @@ def _printed(text: Any) -> Optional[str]:
         except UnicodeEncodeError:
             raw = str(text).encode("utf-8", "backslashreplace")
     return raw.decode("utf-8", "backslashreplace").replace("\0", "\\x00")
+
+
+def _shown_name(text: str) -> str:
+    """A stored name as one line of visible text, each control character a backslash escape."""
+    return _CONTROL_BAD.sub(lambda m: m.group().encode("unicode_escape").decode("ascii"),
+                            _printed(text))
 
 
 def _stored_root(raw: Any) -> Optional[str]:
@@ -1646,9 +1653,13 @@ def _state_import(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str
     counts, names_held = done["counts"], done["names_held"]
     digest = hashlib.sha256(data).hexdigest()
     tombstones = "closed_tombstones" in snapshot
+    # A row that differs is one the store held, and the store's text is always the one kept.
+    differ = [{"kind": kind, "records_repo": _shown_name(repo), "key": _shown_name(key),
+               "kept": "store"} for kind, repo, key in done["differ"]]
     if json_mode:
         doc = {"schema": schema, "ok": True, "path": _printed(snap_path), "sha256": digest,
-               "counts": counts, "names_held": names_held, "tombstones": tombstones}
+               "counts": counts, "names_held": names_held, "tombstones": tombstones,
+               "differ": differ}
         if index_skipped:
             doc["search_index"] = index_skipped
         t.json(doc)
@@ -1656,30 +1667,36 @@ def _state_import(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str
     rows = [("ok", "path", _printed(snap_path)), ("ok", "sha256", digest)]
     rows += [("warn" if key.endswith("_differ") and n else "ok", key, str(n))
              for key, n in counts.items()]
+    rows += [("warn", "differs", "%s %s of %s: the store's kept"
+              % (d["kind"].replace("_", " "), d["key"], d["records_repo"]))
+             for d in differ[:DIFFER_SHOWN]]
+    if len(differ) > DIFFER_SHOWN:
+        rows.append(("warn", "differs", "%d more, %d in all; `--json` names each"
+                     % (len(differ) - DIFFER_SHOWN, len(differ))))
     rows.append(("warn" if names_held else "ok", "names_held", ", ".join(names_held) or "none"))
     rows.append(("ok", "tombstones", str(len(snapshot["closed_tombstones"]))) if tombstones else
-                ("warn", "tombstones", "none in this file: it tells no closure, as one that "
-                                       "`agentik milestone distill` wrote"))
+                ("warn", "tombstones", "none in this file: it tells no closure"))
     if index_skipped:
         rows.append(("warn", "search_index", index_skipped))
     t.reading(header=label, grade="healthy", rows=rows, passed=1, all_rows=True)
     return 0
 
 
-def _closure_tombstones(conn: sqlite3.Connection, now_ts: float) -> List[Dict[str, Any]]:
+def _in_window(closed_at: Optional[str], done_date: Optional[str], now_ts: float) -> bool:
+    """Whether a closure is stamped, and in the last `TOMBSTONE_DAYS` days."""
     cutoff_iso = state_db.iso(now_ts - TOMBSTONE_DAYS * DAY)
-    cutoff_date = cutoff_iso[:10]
+    stamp = closed_at or done_date
+    return bool(stamp) and stamp >= (cutoff_iso if "T" in stamp else cutoff_iso[:10])
+
+
+def _closure_tombstones(conn: sqlite3.Connection, now_ts: float) -> List[Dict[str, Any]]:
     cur = conn.execute(
         "SELECT id, records_repo, key, status, closed_at, done_date "
         "FROM work_items WHERE status != 'open' ORDER BY id"
     )
     tombstones: List[Dict[str, Any]] = []
     for wid, repo, key, status, closed_at, done_date in cur.fetchall():
-        stamp = closed_at or done_date
-        if not stamp:
-            continue
-        in_window = (stamp >= cutoff_iso) if ("T" in stamp) else (stamp >= cutoff_date)
-        if in_window:
+        if _in_window(closed_at, done_date, now_ts):
             tombstones.append({
                 "id": wid,
                 "records_repo": repo,
@@ -1691,17 +1708,70 @@ def _closure_tombstones(conn: sqlite3.Connection, now_ts: float) -> List[Dict[st
     return tombstones
 
 
-def _snapshot_body(conn: sqlite3.Connection, now_ts: float) -> Dict[str, Any]:
-    """What `state export` writes: `state_db.export_snapshot`'s object, rendered in a temporary
-    folder, with `closed_tombstones`. One read transaction covers both lists, so an item closed
-    meanwhile is in one of them alone. The caller's close ends it on an error."""
-    conn.execute("BEGIN")
-    with tempfile.TemporaryDirectory(prefix="agentik-state-export-") as stage:
-        with open(state_db.export_snapshot(conn, stage), "rb") as fh:
-            body = json.loads(fh.read().decode("utf-8"))
-    body["closed_tombstones"] = _closure_tombstones(conn, now_ts)
-    conn.execute("COMMIT")
-    return body
+def _with_carried(conn: sqlite3.Connection, own: List[Dict[str, Any]],
+                  standing: List[Dict[str, Any]], now_ts: float) -> List[Dict[str, Any]]:
+    """`own`, the store's tombstones, with each of `standing` (the file's that is replaced)
+    whose closure the store does not tell: its item is not in the store, or is closed there
+    with no tombstone in `own`. One the store holds open is open. A carried closure ages as the
+    store's do, and has its item's id where the store has the item; else it keeps its own, or
+    takes the lowest free one where a row of the store has that: a parked finding can name any
+    of the store's items."""
+    held = {(repo, key): (wid, status) for wid, repo, key, status in
+            conn.execute("SELECT id, records_repo, key, status FROM work_items")}
+    told = {(t["records_repo"], t["key"]) for t in own}
+    used = {wid for wid, _status in held.values()}
+    carried, moved = [], []
+    for row in standing:
+        name = (row["records_repo"], row["key"])
+        wid, status = held.get(name, (None, None))
+        if name in told or status == "open" or not _in_window(
+                row["closed_at"], row["done_date"], now_ts):
+            continue
+        if wid is not None:
+            carried.append(dict(row, id=wid))
+        elif row["id"] in used:
+            moved.append(row)
+        else:
+            carried.append(row)
+    used.update(row["id"] for row in carried)
+    free = 1
+    for row in moved:
+        while free in used:
+            free += 1
+        used.add(free)
+        carried.append(dict(row, id=free))
+    return sorted(own + carried, key=lambda row: row["id"])
+
+
+def snapshot_to_write(conn: sqlite3.Connection, root: str,
+                      now_ts: float) -> Tuple[bytes, Dict[str, Any], str]:
+    """The snapshot of the store for `<root>/state/snapshot-open.json`, for `state export` and
+    `milestone distill` both: its bytes, its object, and why the file that stands there could
+    not be read ("" where it was, or there is none). `SnapshotTooLarge` where the bytes are over
+    what `state import` reads. Writes nothing under `root`.
+
+    The object is `state_db.export_snapshot`'s, rendered in a temporary folder, with
+    `closed_tombstones`: the store's, and those the standing file alone tells (`_with_carried`).
+    One read transaction covers every list, so an item closed meanwhile is in one alone."""
+    standing, unread = [], ""
+    try:
+        standing = state_db._read_snapshot(_snapshot_bytes(root)).get("closed_tombstones", [])
+    except _SnapshotAbsent:
+        pass
+    except state_db.SnapshotInvalid as exc:
+        unread = exc.reason
+    with state_db._one_moment(conn):
+        with tempfile.TemporaryDirectory(prefix="agentik-state-export-") as stage:
+            with open(state_db.export_snapshot(conn, stage), "rb") as fh:
+                body = json.loads(fh.read().decode("utf-8"))
+        body["closed_tombstones"] = _with_carried(
+            conn, _closure_tombstones(conn, now_ts), standing, now_ts)
+    data = (json.dumps(body, indent=1, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(data) > state_db.MAX_SNAPSHOT_BYTES:
+        raise state_db.SnapshotTooLarge(
+            "the snapshot is %d bytes, over the %d that `agentik state import` reads; "
+            "nothing written" % (len(data), state_db.MAX_SNAPSHOT_BYTES))
+    return data, body, unread
 
 
 def _write_atomic_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
@@ -1802,34 +1872,34 @@ def _run_state(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, 
             fix="agentik work import-rows", json_mode=json_mode, exit_code=2,
         )
 
-    try:
-        body = _snapshot_body(conn, now_ts)
-    finally:
-        conn.close()
     # The whole file is rendered and measured before the one replace: no reader and no crash
     # sees a file that tells no closure, or one `state import` would refuse for its size.
-    data = (json.dumps(body, indent=1, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
-    if len(data) > state_db.MAX_SNAPSHOT_BYTES:
+    try:
+        data, body, unread = snapshot_to_write(conn, real_prod, now_ts)
+    except state_db.SnapshotTooLarge as exc:
         return _emit_error(
-            t, SNAPSHOT_SCHEMA, "state export", "snapshot_too_large",
-            "refused: the snapshot is %d bytes, over the %d that `agentik state import` reads; "
-            "nothing written" % (len(data), state_db.MAX_SNAPSHOT_BYTES),
+            t, SNAPSHOT_SCHEMA, "state export", exc.code, "refused: " + exc.reason,
             json_mode=json_mode, exit_code=2,
         )
+    finally:
+        conn.close()
     snap_path = os.path.join(real_prod, state_db.SNAPSHOT_FILE)
     os.makedirs(state_dir, exist_ok=True)
     _write_atomic_bytes(snap_path, data, mode=0o644)
     tombstones = body["closed_tombstones"]
 
     if json_mode:
-        t.json({
+        doc = {
             "schema": SNAPSHOT_SCHEMA,
             "ok": True,
             "path": snap_path,
             "work_items": len(body["work_items"]),
             "findings": len(body["findings"]),
             "closed_tombstones": len(tombstones),
-        })
+        }
+        if unread:
+            doc["standing_snapshot"] = unread
+        t.json(doc)
         return 0
 
     t.reading(
@@ -1840,7 +1910,8 @@ def _run_state(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, 
             ("ok", "open_work_items", str(len(body["work_items"]))),
             ("ok", "parked_s3_findings", str(len(body["findings"]))),
             ("ok", "closed_tombstones", str(len(tombstones))),
-        ],
+        ] + ([("warn", "standing_snapshot", "replaced unread, so no closure is carried from it: "
+               + unread)] if unread else []),
         passed=1,
     )
     return 0
