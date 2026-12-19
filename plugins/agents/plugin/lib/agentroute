@@ -851,15 +851,19 @@ def check(as_json: bool = False, t=None) -> int:
         hdrs = {"authorization": b["auth"]} if b["auth"] else {}
         hdrs.update(b.get("headers") or {})
         is_ollama = False
+        mu = b.get("models_url")             # where the entry says its list is: the backend's only probe
+        no_list = ("; name the entry's models_url where this server lists its models"
+                   if url_path(url) and not mu else "")
         try:
-            st, data = _get(url + "/api/version", 5.0, headers=hdrs)
-            if st == 200:
-                is_ollama = True
-                version = json.loads(data).get("version")
-                parts = tuple(int(x) for x in re.findall(r"\d+", version or "0")[:3])
-                good = parts >= (0, 33, 0)
-                row("ok" if good else bad, label,
-                    f"ollama {version} at {url}" + ("" if good else ", need >= 0.33.0 (system-message + prefill-cache fixes)"))
+            if not mu:
+                st, data = _get(url + "/api/version", 5.0, headers=hdrs)
+                if st == 200:
+                    is_ollama = True
+                    version = json.loads(data).get("version")
+                    parts = tuple(int(x) for x in re.findall(r"\d+", version or "0")[:3])
+                    good = parts >= (0, 33, 0)
+                    row("ok" if good else bad, label,
+                        f"ollama {version} at {url}" + ("" if good else ", need >= 0.33.0 (system-message + prefill-cache fixes)"))
         except (TimeoutError, socket.timeout) as exc:
             hint = "" if name == "default" else " (optional backend; local/" + name + " returns 502 until up)"
             row(unk, label, f"{url} timed out ({exc}){hint}",
@@ -875,13 +879,24 @@ def check(as_json: bool = False, t=None) -> int:
                 "ollama serve" if name == "default" else "")
             continue
         try:
-            if is_ollama:
+            if mu:
+                # auth and headers go to the list only on the url's own server
+                st, data = _get(mu, 5.0, headers=hdrs if server_of(mu) == server_of(url) else {})
+                if st != 200:
+                    row(bad, label, f"{mu} status {st}")
+                    continue
+                listing = json.loads(data)
+                names = ({m.get("id") for m in listing.get("data") or []}
+                         | {m.get("name") for m in listing.get("models") or []})
+                row("ok", label, f"Anthropic-format backend at {url}, models listed at {mu}: "
+                                 f"{', '.join(sorted(n for n in names if n))[:80]}")
+            elif is_ollama:
                 st, data = _get(url + "/api/tags", 5.0, headers=hdrs)
                 names = {m.get("name") for m in json.loads(data).get("models", [])} if st == 200 else set()
             else:
                 st, data = _get(url + "/v1/models", 5.0, headers=hdrs)
                 if st != 200:
-                    row(bad, label, f"{url}/v1/models status {st}")
+                    row(bad, label, f"{url}/v1/models status {st}{no_list}", "models_url" if no_list else "")
                     continue
                 names = {m.get("id") for m in json.loads(data).get("data", [])}
                 row("ok", label, f"Anthropic-format backend at {url} serving {', '.join(sorted(n for n in names if n))[:80]}")
@@ -894,9 +909,9 @@ def check(as_json: bool = False, t=None) -> int:
                 else f"{', '.join(sorted(want))} present on {name}",
                 fix=fix_cmd)
         except (TimeoutError, socket.timeout, ValueError) as exc:
-            row(unk, label, f"could not list models at {url} ({exc})")
+            row(unk, label, f"could not list models at {mu or url} ({exc}){no_list}")
         except (OSError, AttributeError, KeyError, TypeError) as exc:
-            row(bad, label, f"could not list models at {url} ({exc})")
+            row(bad, label, f"could not list models at {mu or url} ({exc}){no_list}")
     # 4. policy summary
     row("ok", "local policy", f"effort default={LOCAL_DEFAULT_EFFORT} max={LOCAL_MAX_EFFORT}; max_tokens<={LOCAL_MAX_TOKENS}; "
                               f"concurrency={LOCAL_CONCURRENCY}; strip_reminder={'on' if LOCAL_STRIP_TOKEN_REMINDER else 'off'}; "
