@@ -1021,10 +1021,11 @@ class RemovalTest(OutsideBase):
             self.stays(GID, path)
 
     def test_a_folder_inside_swapped_for_a_link_before_it_is_opened(self):
-        """Review 1's F1, below the top: at `os.path.islink`, and at the open that follows none."""
+        """Review 1's F1, below the top: at `os.path.islink`, at a change of its mode by a
+        name, and at the open that follows no link."""
         ro = os.path.dirname(text(os.path.join(self.root, GID, "ro", "f"), ""))
         os.chmod(ro, 0o500)
-        islink, open_, swapped = os.path.islink, os.open, []
+        islink, chmod, open_, swapped = os.path.islink, os.chmod, os.open, []
 
         def swap():
             if not swapped:
@@ -1038,12 +1039,18 @@ class RemovalTest(OutsideBase):
                 swap()
             return got
 
+        def by_name(path, *args, **kw):
+            if path in ("ro", ro):
+                swap()
+            return chmod(path, *args, **kw)
+
         def opened(path, flags, *args, **kw):
             if path == "ro" and flags & os.O_NOFOLLOW:
                 swap()
             return open_(path, flags, *args, **kw)
 
-        with mock.patch.object(os.path, "islink", linked), mock.patch.object(os, "open", opened):
+        with mock.patch.object(os.path, "islink", linked), \
+                mock.patch.object(os, "chmod", by_name), mock.patch.object(os, "open", opened):
             got = checkout.remove(self.root, GID, self.lines.append)
         self.assertEqual(swapped, [ro])
         self.assertTrue(got, self.lines)
