@@ -521,21 +521,24 @@ def commit_digest(env):
 
 
 def commit_dirt(tree, env):
-    """What `clean` is read by in a checkout: what differs from HEAD, each untracked file that no
-    `.gitignore` there names (never `.git/info/exclude`, nor a file of the user's), and the marked
-    index entries; None where one cannot be read. No folder of it is the user's, so the
-    untracked `.venv` that `worktree_dirt` lets by counts here."""
+    """What `clean` is read by in a checkout: what differs from HEAD, the tracked files' status
+    lines, which also compare the index with HEAD (P2-13), each untracked file that no `.gitignore`
+    there names (never `.git/info/exclude`, nor a file of the user's), and the marked index
+    entries; None where one cannot be read. No folder of it is the user's, so the untracked `.venv`
+    that `worktree_dirt` lets by counts here."""
     try:
         diff = read(tree, "diff", "--quiet", "--no-ext-diff", "--no-textconv",
                     "--ignore-submodules=none", "HEAD", env=env)[0]
+        held, status = read(tree, "--no-optional-locks", "status", "--porcelain",
+                            "--untracked-files=no", "--ignore-submodules=none", env=env)
         code, others = read(tree, "ls-files", "--others", "--exclude-per-directory=.gitignore",
                             env=env)
         marks = index_marks(tree, env)
     except (OSError, ValueError):
         return None
-    if diff not in (0, 1) or code != 0 or marks is None:
+    if diff not in (0, 1) or held != 0 or code != 0 or marks is None:
         return None
-    return ["differs from HEAD"] * diff + others.splitlines() + marks
+    return ["differs from HEAD"] * diff + status.splitlines() + others.splitlines() + marks
 
 
 def check_commit(worktree, sha, common, root, gid, log=None, main=None):
