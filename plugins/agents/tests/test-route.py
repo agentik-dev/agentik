@@ -553,6 +553,7 @@ def main() -> int:
 
     reach_checks()
     fix_checks()
+    fix3_checks()
     print(f"\n{passed} passed, {failed} failed")
     return 1 if failed else 0
 
@@ -1475,6 +1476,208 @@ def fix_checks() -> None:
     x = [y for y in rows if "limits on lo" in y.get("detail", "")]
     check(x and "effort default=medium max=medium" in x[0]["detail"], "the limits row shows the default lowered to the maximum",
           json.dumps(x))
+
+
+# --------------------------------------------------------------------------- reach, build 3
+# The fix of review 2: R21 (table T1: a credential's declared form is closed) and R25 (a test
+# for each line no test held: m1 to m5). Every name, secret and model below is made up.
+T1_AUTH = 'Bearer madeup-t1"au\\th-\u00e9-k5'
+T1_HDR = 'Key madeup-t1"hd\\x-\u00e9-k5'
+
+
+def t1_forms(v: str) -> list:
+    """The three forms the router hides: as written, as JSON writes it, and the part after a
+    scheme word (with that part's own JSON forms)."""
+    after = v.split(" ", 1)[1]
+    return [v, json.dumps(v)[1:-1], json.dumps(v, ensure_ascii=False)[1:-1],
+            after, json.dumps(after)[1:-1], json.dumps(after, ensure_ascii=False)[1:-1]]
+
+
+def trim_echo_stub():
+    """POST: a 401 whose body echoes the values of `authorization` and `x-made-up-key`, each
+    trimmed as a server trims a field value (RFC 9110 5.5): as written, as JSON writes it, and
+    the part after a scheme word. A streamed request is answered after the router's ping commit."""
+    class Trim(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        seen: list = []
+
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("content-length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+            got = {k.lower(): v.strip(" \t") for k, v in self.headers.items()}
+            Trim.seen.append(got)
+            if body.get("stream"):
+                time.sleep(0.6)
+            parts = [f"{k}={got[k]} j={json.dumps(got[k])[1:-1]} u={json.dumps(got[k], ensure_ascii=False)[1:-1]} "
+                     f"t={got[k].split(' ', 1)[-1]}" for k in ("authorization", "x-made-up-key") if got.get(k)]
+            out = ("made-up refusal " + " ".join(parts)).encode("utf-8")
+            self.send_response(401); self.send_header("content-type", "text/plain; charset=utf-8")
+            self.send_header("content-length", str(len(out))); self.end_headers(); self.wfile.write(out)
+    return Trim
+
+
+def raising_send_router(e: dict):
+    """The router, loaded as a module in its own process, with a send that raises an error
+    whose words hold the headers it was given."""
+    code = ("import importlib.machinery, importlib.util, sys, urllib.parse\n"
+            "ld = importlib.machinery.SourceFileLoader('agentroute_raising', sys.argv[1])\n"
+            "m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld)); ld.exec_module(m)\n"
+            "class Boom:\n"
+            "    def request(self, method, path, body=None, headers=None):\n"
+            "        raise RuntimeError('made-up failure with ' + repr(headers))\n"
+            "    def close(self): pass\n"
+            "m.connect = lambda base: (Boom(), urllib.parse.urlsplit(base))\n"
+            "h, p = m.LISTEN.rsplit(':', 1)\n"
+            "m.Server((h, int(p)), m.Handler).serve_forever()\n")
+    proc = subprocess.Popen([PY, "-c", code, str(ROUTER)], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ROUTERS.append(proc)
+    port = int(e["AGENTROUTE_LISTEN"].rsplit(":", 1)[1])
+    check(wait_port(port), "a router with a raising send comes up")
+    return proc, port
+
+
+def fix3_checks() -> None:
+    one = "made-up-one"
+    dead = f"http://127.0.0.1:{free_port()}"
+    T = trim_echo_stub()
+    Ctab: dict = {}
+    C = cfg_stub(Ctab)
+    ports = {s: free_port() for s in ("T", "C", "U")}
+    for s, h in (("T", T), ("C", C), ("U", reach_stub("U3"))):
+        start(h, ports[s])
+    url = {s: f"http://127.0.0.1:{p}" for s, p in ports.items()}
+
+    print("== fix R21, T1 a: no credential declared, served with none ==")
+    C.seen.clear()
+    cell_a = {"a_absent": {"url": url["C"], "model": one}, "a_null": {"url": url["C"], "model": one, "auth": None},
+              "a_empty": {"url": url["C"], "model": one, "auth": ""},
+              "a_noheader": {"url": url["C"], "model": one, "headers": {}}}
+    e = reach_env(cell_a, AGENTROUTE_LOCAL_URL=dead, AGENTROUTE_UPSTREAM=url["U"])
+    proc, port = reach_serve(e)
+    for n in cell_a:
+        n0 = len(C.seen)
+        st, _, data = reach_post(port, f"local/{n}")
+        sent = dict(C.seen[n0]["raw"]) if len(C.seen) > n0 else {}
+        check(st == 200 and len(C.seen) == n0 + 1 and "authorization" not in sent and "x-made-up-key" not in sent,
+              f"{n}: served, with no credential from it", f"{st} {data[:200]!r} {sent}")
+    reach_stop(proc)
+
+    print("== fix R21, T1 b: a credential on one line, no whitespace at either end: hidden in its three forms ==")
+    cell_b = {"b_auth": ({"url": url["T"], "model": one, "auth": T1_AUTH}, T1_AUTH),
+              "b_header": ({"url": url["T"], "model": one, "headers": {"X-Made-Up-Key": T1_HDR}}, T1_HDR)}
+    e = reach_env({n: b for n, (b, _) in cell_b.items()}, AGENTROUTE_LOCAL_URL=dead, AGENTROUTE_UPSTREAM=url["U"],
+                  AGENTROUTE_PING_AFTER_S="0.2", AGENTROUTE_PING_EVERY_S="5")
+    proc, port = reach_serve(e)
+    for n, (_, v) in cell_b.items():
+        forms = t1_forms(v)
+        for stream in (False, True):
+            n0 = len(reach_rows(e))
+            st, _, data = reach_post(port, f"local/{n}", stream=stream)
+            rows = reach_rows(e, n0 + 1)
+            row = rows[-1] if len(rows) > n0 else {}
+            txt = data.decode("utf-8", "replace")
+            how = "streamed" if stream else "not streamed"
+            if not stream:
+                check(st == 401 and all(f in txt for f in forms), f"{n}, {how}: the stub echoed all three forms",
+                      txt[:300])
+            composed = txt.split("event: error", 1)[1] if stream and "event: error" in txt else ""
+            check(not stream or (st == 200 and "\\u2026" in composed and not any(f in composed for f in forms)),
+                  f"{n}, {how}: no form of it in the error the router composes", composed[-300:])
+            err = row.get("error", "")
+            line = json.dumps(row)
+            check(len(rows) == n0 + 1 and ELLIPSIS in err and not any(f in err or f in line for f in forms),
+                  f"{n}, {how}: no form of it in the ledger row", err[-300:])
+    out = reach_stop(proc)
+    led = pathlib.Path(e["AGENTROUTE_LOG"]).read_text()
+    check(not any(f in led + out for _, v in cell_b.values() for f in t1_forms(v)),
+          "  nowhere in the ledger file or the router's output")
+
+    print("== fix R21, T1 c and d: whitespace at either end, or not a string: misdeclared (R3) ==")
+    C.seen.clear()
+    auth_bad = {"c_lead": " Bearer madeup-t1c-1", "c_trail": "Bearer madeup-t1c-2 ", "c_tab": "Bearer madeup-t1c-3\t",
+                "d_number": 4242424241, "d_true": True, "d_false": False, "d_object": {"k": "madeup-t1d-1"},
+                "d_list": ["madeup-t1d-2"]}
+    hdr_bad = {"c_lead": " madeup-t1c-4", "c_trail": "madeup-t1c-5 ", "c_tab": "\tmadeup-t1c-6",
+               "d_number": 4242424242, "d_true": True, "d_false": False, "d_object": {"k": "madeup-t1d-3"},
+               "d_list": ["madeup-t1d-4"], "d_null": None, "d_empty": ""}
+    m5 = {"m5_cr": "Bearer made\rup-t1m-1", "m5_lf": "Bearer made\nup-t1m-2", "m5_nul": "Bearer made\0up-t1m-3"}
+    bad = {f"auth_{k}": {"url": url["C"], "model": one, "auth": v} for k, v in dict(auth_bad, **m5).items()}
+    bad.update({f"hdr_{k}": {"url": url["C"], "model": one, "headers": {"X-Made-Up-Key": v}} for k, v in hdr_bad.items()})
+    e = reach_env(dict(bad, ok={"url": url["C"], "model": one}), AGENTROUTE_LOCAL_URL=dead, AGENTROUTE_UPSTREAM=url["U"])
+    proc, port = reach_serve(e)
+    bodies = ""
+    for n in bad:
+        n0 = len(reach_rows(e))
+        try:
+            st, _, data = reach_post(port, f"local/{n}")
+        except (OSError, http.client.HTTPException) as exc:
+            st, data = repr(exc), b""
+        rows = reach_rows(e, n0 + 1, timeout=3)
+        msg = data.decode("utf-8", "replace")
+        bodies += msg
+        key = "auth" if n.startswith("auth_") else "X-Made-Up-Key"
+        check(st == 400 and n in msg and key in msg and "misdeclared" in msg and len(rows) == n0 + 1
+              and rows[-1].get("status") == 400, f"local/{n}: a 400 naming the entry and the key, and a ledger row",
+              f"{st} {msg[:200]!r}")
+    check(not C.seen, "  nothing reached the server", str([s["path"] for s in C.seen]))
+    st, _, _ = reach_post(port, "local/ok")
+    check(st == 200, "  another entry of the same router answers", str(st))
+    rj = reach_check(e, True)
+    jr = {x.get("what"): x for x in json_rows(rj)}
+    for n in bad:
+        x = jr.get(f"backend {n}", {})
+        check(x.get("state") == "warn" and "misdeclared" in x.get("detail", ""), f"  --check: {n} is a misdeclared warn row",
+              json.dumps(x)[:200])
+    out = reach_stop(proc)
+    led = pathlib.Path(e["AGENTROUTE_LOG"]).read_text()
+    check("madeup-t1" not in led + out + bodies + rj.stdout + rj.stderr, "  no value of them in any output")
+
+    print("== fix R25 m1: a credential across the kept tail's cut is hidden before the cut ==")
+    cut = "madeup-cut-k5q8w2"
+    Ctab["POST cut"] = (401, ("x" * 400 + cut + "y" * 290).encode(), "text/plain")
+    e = reach_env({"k": {"url": url["C"], "model": one, "auth": "Bearer " + cut}},
+                  AGENTROUTE_LOCAL_URL=dead, AGENTROUTE_UPSTREAM=url["U"])
+    proc, port = reach_serve(e)
+    n0 = len(reach_rows(e))
+    st, _, _ = reach_post(port, "local/k/cut")
+    rows = reach_rows(e, n0 + 1)
+    err = rows[-1].get("error", "") if len(rows) > n0 else ""
+    check(st == 401 and ELLIPSIS in err and not any(cut[i:i + 6] in err for i in range(len(cut) - 5)),
+          "a 401 whose credential crosses the row's cut: no piece of it in the row", err[:80])
+    reach_stop(proc)
+
+    print("== fix R25 m3: the 502 of a send that raises holds no credential ==")
+    es = reach_env({"r": {"url": url["C"], "model": one, "auth": "Bearer madeup-m3-auth-k5",
+                          "headers": {"X-Made-Up-Key": "madeup-m3-hdr-k5"}}},
+                   AGENTROUTE_LOCAL_URL=dead, AGENTROUTE_UPSTREAM=url["U"])
+    proc, port = raising_send_router(es)
+    n0 = len(reach_rows(es))
+    st, _, data = reach_post(port, "local/r")
+    rows = reach_rows(es, n0 + 1, timeout=3)
+    seen = data.decode("utf-8", "replace") + json.dumps(rows[n0:])
+    check(st == 502 and len(rows) == n0 + 1 and "made-up failure" in seen and "madeup-m3" not in seen,
+          "a 502 and its row, with neither credential in their words", seen[:300])
+    reach_stop(proc)
+
+    print("== fix R25 m4: the first kept line of a cut tail is never parsed ==")
+    forged = b'data: {"type":"message_delta","delta":{"stop_reason":"forged_by_cut"}}'
+    end = b"\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    pad = 65536 - len(forged) - len(end) - 3
+    Ctab["POST cutline"] = (200, fix_sse(FIX_STREAM[:4]) + b": " + b"a" * 70000 + forged
+                            + b"\n: " + b"b" * pad + b"\n" + end[1:], "text/event-stream")
+    assert len(forged + b"\n: " + b"b" * pad + b"\n" + end[1:]) == 65536
+    e = reach_env({"k": {"url": url["C"], "model": one}}, AGENTROUTE_LOCAL_URL=dead, AGENTROUTE_UPSTREAM=url["U"])
+    proc, port = reach_serve(e)
+    n0 = len(reach_rows(e))
+    st, _, _ = reach_post(port, "local/k/cutline")
+    rows = reach_rows(e, n0 + 1)
+    row = rows[-1] if len(rows) > n0 else {}
+    check(st == 200 and len(rows) == n0 + 1 and "stop_reason" not in row,
+          "a stream whose cut first kept line reads as a message_delta: no stop_reason", json.dumps(row)[:200])
+    reach_stop(proc)
 
 
 def _quiet_post(p, model):

@@ -172,6 +172,71 @@ got="$(printf '%s\n' "$out" | sed -n '/^backends.json (/,/^processes:/p' | sed '
 check "$( [ "$got" = "$want" ] && echo 0 || echo 1 )" "  each shown as …, every other byte of the file as it stands" \
   "$(diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") | head -12)"
 
+echo "== status: what it shows of backends.json, by the file's state (R22, table T2) =="
+# Each case is a file and what status shows of it. In a template a value between \x01 and
+# \x02 is one status shows as "…": an `auth` value at any depth and in any case, each value of
+# a `headers` object, a `headers` that is not an object. Every secret is made up and holds
+# madeup-t2; none may be anywhere in status's whole output.
+T2="$TMP/t2"; mkdir -p "$T2"
+/usr/bin/python3 - "$T2" <<'PY'
+import pathlib, re, sys
+out = pathlib.Path(sys.argv[1])
+NOT = "  (the router does not read it, so it is not shown: it may hold a credential)\n"
+D = {   # cell d: the router's reader loads it, whatever its shape
+    "d_entries": '{\n  "b1": {\n    "url": "http://127.0.0.1:1",\n    "auth": \x01"Bearer madeup-t2-a"\x02,\n'
+                 '    "headers": {\n      "X-Made-Up-Key": \x01"madeup-t2-b"\x02,\n      "Y": \x01"Key madeup-t2-c"\x02\n    }\n  }\n}\n',
+    "d_list": '[{"url": "http://127.0.0.1:1", "auth": \x01"Bearer madeup-t2-d"\x02},\n {"model": "m"}]\n',
+    "d_nested": '{"backends": {"b": {"auth": \x01"Bearer madeup-t2-e"\x02, "headers": {"X-K": \x01"madeup-t2-f"\x02}},\n'
+                '  "more": [{"x": {"auth": \x01"madeup-t2-g"\x02}}, [{"auth": \x01"madeup-t2-h"\x02}]]}}\n',
+    "d_nan": '{"b": {"url": "http://127.0.0.1:1", "max_tokens": NaN, "n": Infinity, "m": -Infinity,\n'
+             '  "auth": \x01"Bearer madeup-t2-i"\x02}}\n',
+    "d_case": '{"b": {"AUTH": \x01"madeup-t2-j"\x02, "Auth": \x01"madeup-t2-k"\x02, "\\u0061UTH": \x01"madeup-t2-l"\x02,\n'
+              '  "HEADERS": {"X": \x01"madeup-t2-m"\x02}, "Headers": \x01"madeup-t2-n"\x02}}\n',
+    "d_auth_types": '{"s": {"auth": \x01"madeup-t2-o"\x02}, "n": {"auth": \x0198765432101\x02}, "f": {"auth": \x01-1.5e3\x02},\n'
+                    ' "t": {"auth": \x01true\x02}, "F": {"auth": \x01false\x02}, "z": {"auth": \x01null\x02},\n'
+                    ' "o": {"auth": \x01{\n   "k": "madeup-t2-p",\n   "n": [1, 2]\n }\x02},\n'
+                    ' "l": {"auth": \x01["madeup-t2-q", {"a": 1}]\x02}}\n',
+    "d_headers_types": '{"a": {"headers": \x01"madeup-t2-r"\x02}, "b": {"headers": \x01["madeup-t2-s"]\x02},\n'
+                       ' "c": {"headers": \x014242\x02}, "d": {"headers": \x01null\x02}, "e": {"headers": \x01true\x02},\n'
+                       ' "f": {"headers": {"X": \x017\x02, "Y": \x01null\x02, "Z": \x01{"k": "madeup-t2-t"}\x02,\n'
+                       '   "W": \x01["madeup-t2-u"]\x02, "V": \x01false\x02, "auth": \x01"madeup-t2-v"\x02}}}\n',
+}
+for name, tpl in D.items():
+    (out / f"{name}.json").write_bytes(re.sub("[\x01\x02]", "", tpl).encode())
+    shown = re.sub("\x01[^\x02]*\x02", '"\u2026"', tpl, flags=re.S)
+    (out / f"{name}.want").write_bytes("".join("  " + ln + "\n" for ln in shown.split("\n")[:-1]).encode())
+C = {   # cell c: the router's own reader does not load it
+    "c_cut": b'{"b": {"url": "http://127.0.0.1:1", "auth": "Bearer madeup-t2-w"\n',
+    "c_not_utf8": b'{"b": {"auth": "Bearer madeup-t2-x", "note": "\xff"}}\n',
+    "c_bom": b'\xef\xbb\xbf{"b": {"auth": "Bearer madeup-t2-y"}}\n',
+    "c_two": b'{"b": {"auth": "Bearer madeup-t2-z"}}\n{"c": 1}\n',
+}
+for name, data in C.items():
+    (out / f"{name}.json").write_bytes(data)
+    (out / f"{name}.want").write_text(NOT)
+for name, data in {"b_empty": b"", "b_newline": b"\n", "b_spaces": b"  \n\t\n"}.items():   # cell b
+    (out / f"{name}.json").write_bytes(data)
+PY
+cp "$BACKENDS" "$T2/saved"
+for f in "$T2"/*.json; do
+  c=$(basename "$f" .json)
+  cp "$f" "$BACKENDS"
+  case $c in b_*) sed 's/^/  /' "$f" > "$T2/$c.want" ;; esac   # the base's own lines
+  AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 \
+    "$LOCALRIG" status > "$T2/$c.out" 2>&1
+  sed -n '/^backends.json (/,/^processes:/p' "$T2/$c.out" | sed '1d;$d' > "$T2/$c.got"
+  check "$( grep -q madeup-t2 "$T2/$c.out" && echo 1 || echo 0 )" "T2 $c: no secret anywhere in status's output" \
+    "$(grep madeup-t2 "$T2/$c.out" | head -3)"
+  check "$( cmp -s "$T2/$c.want" "$T2/$c.got" && echo 0 || echo 1 )" "  its lines as T2 shows them" \
+    "$(diff "$T2/$c.want" "$T2/$c.got" | head -8)"
+done
+rm -f "$BACKENDS"
+out="$(AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 \
+       "$LOCALRIG" status 2>&1)"
+got="$(printf '%s\n' "$out" | sed -n '/^backends.json (/,/^processes:/p' | sed '1d;$d')"
+check "$( [ "$got" = "  (none)" ] && echo 0 || echo 1 )" "T2 a_absent: (none), as at the base" "$got"
+cp "$T2/saved" "$BACKENDS"
+
 echo "== the folders: the new one, else the old one while it alone exists, else the new =="
 # agentik-r1 6.3 c17 (state) and c19 (config); AGENTROUTE_STATE_DIR still wins. The router
 # address is a dead port, so status asks no router.
