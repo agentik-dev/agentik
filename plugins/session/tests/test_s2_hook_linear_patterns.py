@@ -3,6 +3,7 @@ with the line's length, and answers as the patterns it replaces did.
 
 Each timed case runs at the line guard's own size bound in a child the kernel ends at CPU seconds,
 so another process's load is not in the figure. The lines are data: none is run by a shell."""
+import itertools
 import os
 import random
 import re
@@ -41,6 +42,7 @@ CASES = {
     "unread-sweep-flag": lambda: judge("sweep")(fill("git add -", "A", D)),
     "unread-push-gh": lambda: judge("push")(fill("", "- gh ")),
     "unread-push-gate": lambda: judge("push")(fill("agentik-session ", "-/" + G)),
+    "variable-rm-flag": lambda: bashrules._rm_variable(fill('"' + M + "-", "r", "1 " + D + 'X"')),
     "push-gate": lambda: bashrules._pushes(fill("", "-/" + G)),
     "push-operands": lambda: bashrules._pushes(fill(G + "land ", "-- a ", D)),
     "literals": lambda: shellreader._py_literals(fill("open(", "'\\")),
@@ -83,6 +85,7 @@ WAS_LOOSE = {
         W + r"(?i:git)\s.*?(?:(?<![\w-])(?i:add|stage)\s(?:.*?\s)?(?:-A|--all|-u|--update|"
         r"-[A-Za-z]*[Au][A-Za-z]*|\.|\./|:/|\*)(?=[\s'\"]|\Z)|(?<![\w-])(?i:commit)\s(?:.*?\s)?"
         r"(?:--all|-[A-Za-z]*a[A-Za-z]*)(?=[\s'\"]|\Z))", re.S)}
+WAS_RM_OPTION = re.compile(r"-[a-zA-Z]*[rR][a-zA-Z]*")      # as it was at 8127594af
 WAS_GH = re.compile(W + r"gh\s+" + FLAG + r"(?:pr\s+" + FLAG + r"merge|repo\s+" + FLAG
                     + r"sync)(?![\w-])")
 WAS_API = re.compile(W + r"gh\s+" + FLAG + r"api\s")
@@ -127,6 +130,17 @@ def test_r15_unread_text_is_judged_as_it_was(name):
         want = bool(WAS_LOOSE[name].search(seg))
         hits += want
         assert judge(name)(seg) == want, seg
+    assert hits > 50
+
+
+def test_r19_an_option_word_is_read_as_it_was():
+    """The refusal of a variable's removal, for every word of up to five pieces and no other option."""
+    hits = 0
+    for n in range(1, 6):
+        for word in map("".join, itertools.product(["-", "r", "R", "a", "Z", "1", "\u00e9"], repeat=n)):
+            want = bool(WAS_RM_OPTION.fullmatch(word)) or word == "--r"     # `--recursive`'s
+            hits += want
+            assert (bashrules._rm_variable(M + word + " " + D + "X") is not None) == want, word
     assert hits > 50
 
 
