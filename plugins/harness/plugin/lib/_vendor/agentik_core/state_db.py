@@ -61,7 +61,7 @@ ASK_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 ASK_LENGTH = 10
 MAX_RESULT_BYTES = 65536                # a gate result is a few KiB
 MAX_JSON_DEPTH = 256                    # a gate result nests a few deep
-MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024   # the largest snapshot `_read_snapshot` takes
+MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024   # the largest snapshot `agentik state` writes or reads
 READ_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError)
 TIME_MIN = -62135596800                 # 0001-01-01T00:00:00Z
 TIME_MAX = 253402300800                 # 10000-01-01T00:00:00Z
@@ -1175,12 +1175,13 @@ def export_snapshot(conn, product_repo) -> str:
 
 
 # What `_read_snapshot` takes in each column of an exported row: (its kind, whether it may be
-# null). A kind is `int`, `text`, `name` (text, not empty), `bool`, `owed`, or the texts the
-# table takes.
+# null). A kind is `int`, `text`, `key` (text with no NUL), `name` (a `key` that is not empty),
+# `bool`, `owed`, or the texts the table takes. A NUL in other text is restored as it stands,
+# since `import_hq` stores one it reads in a row file or the wish list.
 _LEVELS = ("S1", "S2", "S3", "S4")
 _CLOSED = ("landed", "pushed", "closed", "withdrawn", "dropped", "unknown")
 _SNAP_ITEM = {
-    "id": ("int", False), "records_repo": ("name", False), "key": ("text", False),
+    "id": ("int", False), "records_repo": ("name", False), "key": ("key", False),
     "title": ("text", True), "level": (_LEVELS, True), "level_raw": ("text", True),
     "origin": ("text", True), "base": ("text", True), "branch": ("text", True),
     "shape": ("text", True), "status": (("open",), False), "done_date": ("text", True),
@@ -1188,14 +1189,14 @@ _SNAP_ITEM = {
     "has_row_file": ("int", False), "source_path": ("text", True),
     "source_sha256": ("text", True), "imported_at": ("text", False), "closed_at": ("text", True)}
 _SNAP_FINDING = {
-    "id": ("int", False), "records_repo": ("name", False), "ext_id": ("text", False),
+    "id": ("int", False), "records_repo": ("name", False), "ext_id": ("key", False),
     "level": (("S3",), False), "area": ("text", True), "section": ("text", True),
     "finding": ("text", False), "evidence": ("text", True), "origin": ("text", True),
     "status": (("parked",), False), "work_item_id": ("int", True), "source_path": ("text", True),
     "source_line": ("int", True), "source_sha256": ("text", True), "parked_at": ("text", False),
     "expires_at": ("text", True)}
 _SNAP_TOMBSTONE = {
-    "id": ("int", False), "records_repo": ("name", False), "key": ("text", False),
+    "id": ("int", False), "records_repo": ("name", False), "key": ("key", False),
     "status": (_CLOSED, False), "closed_at": ("text", True), "done_date": ("text", True)}
 _SNAP_OWED = {"done": ("bool", False), "text": ("text", False)}
 _SNAP_TOP = ("schema", "work_items", "findings", "closed_tombstones")
@@ -1272,7 +1273,7 @@ def _snap_value(at: str, value, kind, nullable: bool) -> None:
         if value not in kind:
             raise SnapshotInvalid("%s: not %s" % (at, " or ".join(kind)))
     else:
-        if "\0" in value:
+        if kind != "text" and "\0" in value:
             raise SnapshotInvalid("%s: text with a NUL" % at)
         try:
             value.encode("utf-8")
@@ -1335,6 +1336,9 @@ def _read_snapshot(data: bytes) -> dict:
     return doc
 
 
+# What tells where and when a row was read, not what it says: no difference (`_differs`).
+_SNAP_PLACE = ("id", "work_item_id", "source_path", "source_line", "source_sha256",
+               "imported_at", "parked_at")
 RESTORED = "restored from a snapshot by `agentik state import`"    # a held name's detail
 
 
@@ -1351,8 +1355,8 @@ def _held_row(conn, table: str, key: str, row: dict) -> dict | None:
     return held
 
 
-def _differs(held: dict, row: dict, but: tuple) -> bool:
-    return any(held[c] != v for c, v in row.items() if c not in but)
+def _differs(held: dict, row: dict) -> bool:
+    return any(held[c] != v for c, v in row.items() if c not in _SNAP_PLACE)
 
 
 def _add_rows(conn, table: str, rows: list) -> None:
@@ -1383,8 +1387,9 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
     record gets one held `unknown`. No `import_runs` row is written.
 
     The result: `counts`, `names_held` (the names this call gave a held record) and
-    `names_written` (those with a row added or closed). A row left as it was differs where any
-    column does but its ids and the second it was stamped (`imported_at`, `parked_at`)."""
+    `names_written` (those with a row added or closed). A row left as it was differs where its
+    content does: its ids, its source's place and digest, and the second it was stamped
+    (`imported_at`, `parked_at`) are left out."""
     tombstones = snapshot.get("closed_tombstones", [])
     lists = (snapshot["work_items"], snapshot["findings"], tombstones)
     counts = dict.fromkeys((
@@ -1409,7 +1414,7 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
                 counts["work_items_added"] += 1
             else:
                 counts["work_items_left"] += 1
-                counts["work_items_differ"] += _differs(held, row, ("id", "imported_at"))
+                counts["work_items_differ"] += _differs(held, row)
         for row in tombstones:
             held = _held_row(conn, "work_items", "key", row)
             if held is None:
@@ -1423,7 +1428,7 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
                 counts["work_items_closed"] += 1
             else:
                 counts["work_items_left"] += 1
-                counts["work_items_differ"] += _differs(held, row, ("id",))
+                counts["work_items_differ"] += _differs(held, row)
         _add_rows(conn, "work_items", new)
         written.update(r["records_repo"] for r in new)
         items = {r["id"]: r for r in snapshot["work_items"] + tombstones}
@@ -1436,8 +1441,7 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
                                 _held_row(conn, "work_items", "key", item)["id"]))
             else:
                 counts["findings_left"] += 1
-                counts["findings_differ"] += _differs(held, row,
-                                                      ("id", "work_item_id", "parked_at"))
+                counts["findings_differ"] += _differs(held, row)
         _add_rows(conn, "findings", new)
         counts["findings_added"] = len(new)
         written.update(r["records_repo"] for r in new)
@@ -1511,7 +1515,8 @@ def _status(done: str) -> tuple:
 
 
 def _parse_row(text: str, key: str) -> tuple:
-    """(record, None) or (None, why)."""
+    """(record, None) or (None, why). `done_raw` is the text of a `done` cell that closes the
+    row: one that reads as open, of backticks alone too, gives none (`_put_item`)."""
     lines = text.splitlines()
     first = next((ln for ln in lines if ln.strip()), "")
     m = ROW_TITLE.match(first)
@@ -1539,7 +1544,7 @@ def _parse_row(text: str, key: str) -> tuple:
             "level_raw": level_raw or None, "origin": cells.get("from"),
             "base": cells.get("base"), "branch": cells.get("branch"),
             "shape": cells.get("shape"), "ruling": cells.get("ruling"), "status": status,
-            "done_date": done_date, "done_raw": cells["done"] or None,
+            "done_date": done_date, "done_raw": None if status == "open" else cells["done"],
             "owed": json.dumps(owed)}, None
 
 
