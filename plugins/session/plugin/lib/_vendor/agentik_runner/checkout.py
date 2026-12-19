@@ -163,6 +163,9 @@ def _chain(root):
 
 # A folder is opened as what it is: a link in its place, or anything else, is an error.
 _FOLDER = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+# macOS's O_SEARCH, which Python does not name on 3.9: a folder that may be entered and not read.
+_SEARCH = 0x40000000 | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC \
+    if sys.platform == "darwin" else 0
 
 
 def _open_own(name, path, up=None):
@@ -253,6 +256,27 @@ def _clear(here):
     return [name for name, folder in rows if folder]
 
 
+def _open_to_empty(name, path, up):
+    """A descriptor of the folder `name` of the folder that `up` is open on. One that its owner
+    may enter and not read is given its modes on a descriptor of its own, judged first: never by
+    its name, which another process may give to something outside."""
+    try:
+        return os.open(name, _FOLDER, dir_fd=up)
+    except PermissionError:
+        if not _SEARCH:
+            raise
+        fd = os.open(name, _SEARCH, dir_fd=up)
+    try:
+        st = os.fstat(fd)
+        why = _not_own(st, path)
+        if why:
+            raise CheckoutError(1, why)
+        os.fchmod(fd, stat.S_IMODE(st.st_mode) | 0o700)
+        return os.open(".", _FOLDER, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
 def _identity(fd):
     st = os.fstat(fd)
     return st.st_dev, st.st_ino
@@ -260,7 +284,7 @@ def _identity(fd):
 
 def _empty(top):
     """Remove everything below the folder `top` is open on. It goes down by a name and up by
-    `..`, each opened from the folder it is in, and up only to the folder it came from: three
+    `..`, each opened from the folder it is in, and up only to the folder it came from: four
     descriptors at most and no recursion, however deep the folder is."""
     here, way = top, []
     try:
@@ -270,8 +294,8 @@ def _empty(top):
             if down:
                 name = todo.pop()
                 try:
-                    there = os.open(name, _FOLDER, dir_fd=here)
-                except PermissionError as err:      # no mode to read it: gone if it is empty
+                    there = _open_to_empty(name, name, here)
+                except PermissionError as err:      # no descriptor of it: gone if it is empty
                     try:
                         os.rmdir(name, dir_fd=here)
                     except OSError:
@@ -305,8 +329,11 @@ def _rmtree(root, parts):
     try:
         for last in (False, True):
             try:
-                fd = _open_own(name, path, up)
+                fd = _open_to_empty(name, path, up)
                 try:
+                    why = _not_own(os.fstat(fd), path)
+                    if why:
+                        raise CheckoutError(1, why)
                     _empty(fd)
                 finally:
                     os.close(fd)
