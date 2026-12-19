@@ -21,15 +21,18 @@ there alone the module is skipped (Q6).
     /usr/bin/python3 -m unittest tests/test_s2_cutover_replay.py
 """
 
+import atexit
 import fnmatch
 import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -47,12 +50,19 @@ HOLDS = re.compile(r"(.*/)?(\.claude/edit-gates|\.claude-plugin/[a-z]+\.json)")
 WALL = 60
 # hook calls in flight, half the cores at most: each is one short process, and none rests on another
 AT_ONCE = max(1, min(8, (os.cpu_count() or 1) // 2))
+# what the upgrade's closing report asks of `claude`, which changes nothing
+READS = ("--help", "plugin list --json")
 LEDGER_1 = "# Decisions\n\n## 1. A made-up first decision\n\nIt holds.\n"
 LEDGER_2 = "---\nformat: 2\n---\n# Decisions\n\n## In force\n"
 FLOW = "{schema: agentik.repo/1, role: managed, edit_gates: .claude/edit-gates}\n"
+# as the old repositories' lists, it does not name itself: the gate's own rule holds the list
 GATES = ("# the gated files of a made-up repository\n"
-         ".claude/edit-gates\nCLAUDE.md\nAGENTS.md\nDECISIONS.md\ndecisions/log.jsonl\n"
-         "RUNBOOK.md\npolicy/*.md\n")
+         "CLAUDE.md\nAGENTS.md\nDECISIONS.md\ndecisions/log.jsonl\nRUNBOOK.md\npolicy/*.md\n")
+# the globs of the root's own list that match no tracked file today, so that no path is asked for
+# them: one that starts to match goes from here, and one that stops comes in
+UNMATCHED = {"*/.claude/edit-gates", "decisions/archive/*", "plugins/consult/decisions/archive/*",
+             "plugins/decisions/decisions/archive/*", "plugins/spec/decisions/archive/*",
+             "plugins/session/features/*.feature"}
 # Q4: {(the shape, the path under its repository): why the new copy alone denies it}
 GAINED = {("format-1", ".claude/worktrees/older/RUNBOOK.md"):
           "eg5 R6: a list is the union of the one on disk and the one refs/heads/main holds, so a "
@@ -81,6 +91,8 @@ name, _, market = args[2].partition("@")
 place = read(os.path.join(plugins, "known_marketplaces.json"))[market]["installLocation"]
 listed = read(os.path.join(place, ".claude-plugin", "marketplace.json"))["plugins"]
 source = [p["source"] for p in listed if p["name"] == name][0]
+if set(source) != {"source", "url", "path"}:      # a "ref" or a "sha" would name another commit
+    sys.exit("the stub reads a source's url and path alone: %s" % json.dumps(source))
 url = urllib.parse.urlsplit(source["url"])
 assert url.scheme == "file", source
 top = urllib.parse.unquote(url.path)
@@ -103,7 +115,7 @@ with open(path, "w", encoding="utf-8") as fh:
 PS_STUB = ("#!/bin/sh\necho \"1 /sbin/launchd\"\n"
            "echo \"2 /bin/sh AGENTIK_PRUNE_PROBE=$AGENTIK_PRUNE_PROBE\"\n")
 
-WORK = OLD = HARNESS = SUITE = None
+WORK = OLD = HARNESS = SUITE = TERM = None
 
 
 def git_env():
@@ -222,26 +234,48 @@ def patterns(top):
             if x.strip() and not x.startswith("#")]
 
 
+def matched(top):
+    """{each glob line of `top`'s list: the first tracked file it matches, or None}."""
+    out, tracked = {}, git(top, "ls-files", "-z").decode().split("\0")
+    for pat in patterns(top):
+        if any(c in pat for c in "*?["):
+            depth = None if "**" in pat else pat.count("/")
+            out[pat] = next((p for p in tracked if fnmatch.fnmatchcase(p, pat)
+                             and depth in (None, p.count("/"))), None)
+    return out
+
+
 def listed(top):
     """The paths under `top` that its list names: each line with no glob, and for a line with one
-    the first tracked file it matches."""
-    out, tracked = [], git(top, "ls-files", "-z").decode().split("\0")
-    for pat in patterns(top):
-        if not any(c in pat for c in "*?["):
-            out.append(pat)
-            continue
-        depth = None if "**" in pat else pat.count("/")
-        out += [p for p in tracked if fnmatch.fnmatchcase(p, pat)
-                and depth in (None, p.count("/"))][:1]
-    return list(dict.fromkeys(out))
+    the first tracked file it matches. A glob that matches none names no path: UNMATCHED."""
+    globs = matched(top)
+    return [p for p in dict.fromkeys(globs.get(x, x) for x in patterns(top)) if p]
 
 
 def plugin_version(top, tree):
     return json.loads(git(top, "show", tree + "/.claude-plugin/plugin.json"))["version"]
 
 
+def clear():
+    """Remove the scratch folder. Again where it stands: a program that an interrupt cut off may
+    still have written into it."""
+    for _ in range(40):
+        if WORK is None or not WORK.exists():
+            return
+        shutil.rmtree(str(WORK), ignore_errors=True)
+        time.sleep(0.05 if WORK.exists() else 0)
+
+
+def terminated(_number, _frame):
+    """SIGTERM ends the run as SIGINT does: unittest lets a KeyboardInterrupt alone through a test,
+    the program under way is killed, and `clear` runs at the exit."""
+    raise KeyboardInterrupt("SIGTERM")
+
+
 def setUpModule():
-    global WORK, OLD, HARNESS, SUITE
+    global WORK, OLD, HARNESS, SUITE, TERM
+    atexit.register(clear)      # an interrupt runs no tearDownModule
+    TERM = signal.signal(signal.SIGTERM, terminated)
     WORK = Path(tempfile.mkdtemp(prefix="cutover-replay-")).resolve()
     try:
         OLD = old_commits(ROOT)
@@ -256,7 +290,9 @@ def setUpModule():
 
 
 def tearDownModule():
-    shutil.rmtree(str(WORK), ignore_errors=True)
+    clear()
+    signal.signal(signal.SIGTERM, TERM)
+    atexit.unregister(clear)
 
 
 class Machine:
@@ -368,10 +404,13 @@ class Shape:
         link = machine.base / ("%s-rules.md" % name)
         os.symlink(str(top / "CLAUDE.md"), str(link))
         names = listed(top)
-        self.gated = [top / x for x in names] + [link, machine.config / "CLAUDE.md"]
-        # the worktree's copy of the list has the same lines: its own file, the list and a glob's
-        self.gated += [side / x for x in ("CLAUDE.md", LIST)]
-        self.gated += [side / x for x in names if x not in patterns(top)][:1]
+        # the list files, this one, the worktree's and the owner's, are gated with no line naming
+        # them; the worktree's copy has the same lines, so its own file and a glob's are asked too
+        asked = [top / x for x in names] + [link, machine.config / "CLAUDE.md"]
+        asked += [top / LIST, side / LIST, machine.config / "edit-gates", side / "CLAUDE.md"]
+        asked += [side / x for x in names if x not in patterns(top)][:1]
+        self.gated = list(dict.fromkeys(asked))
+        self.above = []                 # the folder lists above the repository
         self.free = [top / "README.md", side / "README.md"]
         self.table = {}
         for (shape, rel), why in GAINED.items():
@@ -384,7 +423,7 @@ class Shape:
             return dict(zip(paths, pool.map(lambda p: self.m.denies(p, self.top), paths)))
 
     def lists(self):
-        found = [self.m.config / "edit-gates", self.top / LIST]
+        found = [self.m.config / "edit-gates", self.top / LIST] + self.above
         found += sorted((self.top / ".claude" / "worktrees").glob("*/" + LIST))
         return {p: p.read_bytes() for p in found}
 
@@ -394,7 +433,6 @@ class Base(unittest.TestCase):
 
     def assertOldGates(self, shape, before):
         """The old copy's answers: it denies each path its lists name, and no other."""
-        self.assertTrue(shape.gated)
         self.assertEqual([p for p in shape.gated if not before[p]], [], "let by before")
         self.assertEqual([p for p in before if before[p] and p not in shape.gated], [],
                          "denied before, with no list of the old copy naming it")
@@ -410,15 +448,18 @@ class Base(unittest.TestCase):
     @staticmethod
     def upgrade(m, top, cwd):
         """The cutover, then the upgrade where the first went through: the versions before, the
-        first's result, the marketplace file it left, the second's result, the versions after."""
-        before, cut = m.versions(), m.cutover(top)
+        first's result, the marketplace file it left, the second's result, the versions after, and
+        the calls of `claude` the two made."""
+        before, made, cut = m.versions(), len(m.calls()), m.cutover(top)
         written = json.loads(m.file.read_text("utf-8"))["plugins"]
-        return before, cut, written, None if cut.returncode else m.update(cwd), m.versions()
+        up = None if cut.returncode else m.update(cwd)
+        return before, cut, written, up, m.versions(), m.calls()[made:]
 
     def assertUpgraded(self, m, top, ran):
         """Each command went through: the version and the commit of the installed session plugin
-        went from the old repository's to the import's, every one of them read from git."""
-        before, cut, written, up, after = ran
+        went from the old repository's to the import's, every one of them read from git, by a call
+        of `claude` for the marketplace and then one for the plugin."""
+        before, cut, written, up, after, calls = ran
         tree = "plugins/session/plugin"
         head = line(top, "rev-parse", "HEAD")
         old = plugin_version(m.old, OLD["session"] + ":plugin")
@@ -430,6 +471,8 @@ class Base(unittest.TestCase):
         self.assertEqual((source["url"], source["path"]), (top.as_uri(), tree))
         self.assertEqual(up.returncode, 0, up.stdout + up.stderr)
         self.assertEqual(after, {KEY: [(new, head)]}, up.stdout + up.stderr)
+        self.assertEqual([c for c in calls if c not in READS],
+                         ["plugin marketplace update " + MARKET, "plugin update " + KEY])
 
 
 class Accepted(Base):
@@ -442,6 +485,10 @@ class Accepted(Base):
         self.assertUpgraded(m, shape.top, self.upgrade(m, shape.top, shape.top))
         self.assertNoGateLost(shape, before, shape.answers())
         self.assertEqual(shape.lists(), lists)
+
+    def test_the_globs_that_name_no_file(self):
+        self.assertEqual({x for x, path in matched(SUITE).items() if path is None}, UNMATCHED,
+                         "the root's globs that match no tracked file are not UNMATCHED's")
 
 
 class Refused(Base):
@@ -526,6 +573,13 @@ class Governed(Base):
         cls.by_target = linked.top / "part" / "CLAUDE.md"
         assert cls.by_target not in linked.gated       # no line names it: its target is gated
         linked.gated.append(cls.by_target)
+        # the gate's second layer: a list in a folder above the repositories, which names a file
+        # beside them and one of the child's
+        above = cls.m.home / "code"
+        (above / LIST).parent.mkdir()
+        (above / LIST).write_text("notes.md\nchild/policy.txt\n", "utf-8")
+        cls.shapes["child"].above.append(above / LIST)
+        cls.shapes["child"].gated += [above / x for x in (LIST, "notes.md", "child/policy.txt")]
         cls.before = cls.standing()
         cls.ran = cls.upgrade(cls.m, SUITE, flow)
         cls.after = cls.standing()
@@ -627,7 +681,9 @@ class History(unittest.TestCase):
         path, gone = top / "import.lock", "ab" * 20
         path.write_text(path.read_text("utf-8").replace(OLD["session"], gone), "utf-8")
         p = self.run_there(top)
-        self.assertEqual(p.returncode, 1, p.stdout)
+        # 1 or 5 by the interpreter's version, since no test ran
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertRegex(p.stdout, r"(?m)^Ran 0 tests in ")
         self.assertIn("a commit that cannot be read, and this is no shallow clone: session " + gone,
                       p.stdout)
         self.assertNotIn("skipped", p.stdout)
