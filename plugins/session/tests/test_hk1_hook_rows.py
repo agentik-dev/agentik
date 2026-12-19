@@ -88,11 +88,19 @@ def test_hk1_a1_term_writes_a_143_row_and_exits_143(box):
     assert out == ""
 
 
-def test_hk1_a2_the_deadline_writes_a_124_row_passes_and_prints_nothing(box):
+def _denied(p, out, err):
+    """Row s2-hook-timeout-fail-closed R1, R9: exit 2, the one JSON deny, its reason on stderr."""
+    assert p.returncode == 2, (out, err)
+    hso = json.loads(out)["hookSpecificOutput"]
+    assert hso["permissionDecision"] == "deny"
+    assert err == hso["permissionDecisionReason"] + "\n"
+
+
+def test_hk1_a2_the_deadline_writes_a_124_row_and_denies(box):
     began = time.monotonic()
     p = _spawn(box, _tool(box, SLEEP % str(box / "ready"), deadline=0.2))
     out, err = p.communicate(timeout=20)
-    assert (p.returncode, out) == (0, ""), err
+    _denied(p, out, err)
     assert time.monotonic() - began < 7
     rows = _rows(box)
     assert [(r["event"], r["exit"]) for r in rows] == [("PreToolUse", 124)]
@@ -100,19 +108,21 @@ def test_hk1_a2_the_deadline_writes_a_124_row_passes_and_prints_nothing(box):
 
 
 def test_hk1_a3_a_hook_in_time_is_the_pins(box):
-    tool = _tool(box, "print('{\"a\": 1}'); return 2", deadline=0.2,
-                 after="time.sleep(0.4)\n")       # past the deadline: the timer is disarmed
+    tool = _tool(box, "print('{\"a\": 1}'); return 2", deadline=3,      # the start counts (R8)
+                 after="time.sleep(3.2)\n")       # past the deadline: the timer is disarmed
     p = _spawn(box, tool)
     out, err = p.communicate(timeout=20)
     assert (p.returncode, out, err) == (2, '{"a": 1}\n', "")
     assert [(r["event"], r["exit"]) for r in _rows(box)] == [("PreToolUse", 2)]
 
 
-def test_hk1_a3_an_unmeasured_call_arms_nothing(box):
-    """No start in the environment: no row, and no deadline, as at the pin."""
-    p = _spawn(box, _tool(box, "time.sleep(0.4); print('x'); return 0", deadline=0.1), t0=False)
-    out, _ = p.communicate(timeout=20)
-    assert (p.returncode, out, _rows(box)) == (0, "x\n", [])
+def test_hk1_a3_an_unmeasured_call_is_denied_with_no_row(box):
+    """No start in the environment: no row, and the deadline runs from its arming (row
+    s2-hook-timeout-fail-closed R8; another event's still arms nothing, in that row's tests)."""
+    p = _spawn(box, _tool(box, "time.sleep(8); print('x'); return 0", deadline=0.1), t0=False)
+    out, err = p.communicate(timeout=20)
+    _denied(p, out, err)
+    assert _rows(box) == []
 
 
 def test_hk1_a3_the_handlers_are_put_back(box):
@@ -153,13 +163,15 @@ def test_hk1_f2_a_term_as_the_hook_ends_leaves_the_finished_row(box):
     assert [(r["event"], r["exit"]) for r in _rows(box)] == [("PreToolUse", 0)]
 
 
-# Review 1's F3: a start that is not the 19 digits `record_hook` takes arms nothing, so the call
-# runs as at the pin (no deadline, no row): the shim exports an empty one when `date` fails.
+# Review 1's F3: a start that is not the 19 digits `record_hook` takes writes no row; since row
+# s2-hook-timeout-fail-closed R8 a PreToolUse has its deadline all the same. The shim exports an
+# empty one when `date` fails.
 @pytest.mark.parametrize("t0", ["", "17952401694580840N", "123"])
-def test_hk1_f3_a_malformed_start_arms_nothing(box, t0):
-    p = _spawn(box, _tool(box, "time.sleep(0.5); print('x'); return 0", deadline=0.1), t0=t0)
+def test_hk1_f3_a_malformed_start_is_denied_with_no_row(box, t0):
+    p = _spawn(box, _tool(box, "time.sleep(8); print('x'); return 0", deadline=0.1), t0=t0)
     out, err = p.communicate(timeout=20)
-    assert (p.returncode, out, _rows(box)) == (0, "x\n", []), err
+    _denied(p, out, err)
+    assert _rows(box) == []
 
 
 def test_hk1_a4_the_constant_is_each_wall_less_half_a_second():

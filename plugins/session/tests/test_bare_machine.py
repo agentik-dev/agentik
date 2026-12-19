@@ -678,6 +678,8 @@ NOT_STATE = {("__init__", "_pin"), ("admission", "decode"), ("chain", "file_chec
              ("admission", "spend_part"),           # sb1-band-dollars: the lane's spend.json, not this tool's
              ("schedule", "_rows"),                 # sq3 S5: another tool's printed rows, no state
              ("security", "_line_model"),           # sr1b G2: a helper's transcript line, no state
+             ("pretool", "declared_wall"),          # s2-hook-timeout: this plugin's hooks.json, no state
+             ("guardproc", "_read_note"),           # s2-hook-timeout: its own child's note, no state
              ("hooks", "_burst_stop"),              # sw11a n630: the harness's transcript lines, no state
              ("cli", "_line_wait")}                 # lr5 A2: a hook's payload on stdin, no state
 

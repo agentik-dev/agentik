@@ -969,7 +969,8 @@ def _check_measure(env) -> Check:
 
 def _check_hooks_cut(env) -> Check | None:
     """Packet hk1 R2: `warn` while `hooks.jsonl` (both generations) holds a PreToolUse cut at
-    its wall, since a guard that was cut passed its line unread; no row otherwise. It reads the account's log,
+    its wall, since one cut by TERM passed its line unread and one cut at its own deadline was
+    denied (row s2-hook-timeout-fail-closed); no row otherwise. It reads the account's log,
     every session's rows, whatever `sid` they name (hk1-hook-log)."""
     from . import harness
     try:
@@ -980,9 +981,9 @@ def _check_hooks_cut(env) -> Check | None:
         return None
     n = cut[str(harness.CUT_DEADLINE)] + cut[str(harness.CUT_TERM)]
     return Check("hooks", True,
-                 f"{n} PreToolUse cut at the wall in hooks.jsonl ({cut['124']} at the deadline, "
-                 f"exit 124; {cut['143']} by TERM, exit 143): a guard that was cut passed its "
-                 "line unread; `agentik session report --hooks` counts them by event", warn=True)
+                 f"{n} PreToolUse cut at the wall in hooks.jsonl: {cut['124']} at the deadline, "
+                 f"exit 124, each call denied; {cut['143']} by TERM, exit 143, its line passed "
+                 "unread; `agentik session report --hooks` counts them by event", warn=True)
 
 
 def _check_follow(env) -> Check | None:
