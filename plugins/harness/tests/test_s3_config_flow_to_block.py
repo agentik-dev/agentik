@@ -655,6 +655,12 @@ SHAPES = (
     ("an outer repository's list past the bound", True, "outer/" + OWN, outer("Makefile\n" + PAD)),
     ("an outer repository's list is a folder", False, "outer/" + OWN, outer(None)),
     ("an outer repository's main's list", True, "outer/" + COPY, outer("sub/" + REL + "\n", copy=True)),
+    ("an outer list, ./ and a name with a blank before it", True, "outer/" + OWN,
+     outer("./ pear/*/agentik/config.yaml\n", sub=" pear")),
+    ("the outer's main's list, ./ and a name with a blank before it", True, "outer/" + COPY,
+     outer("./ pear/*/agentik/config.yaml\n", sub=" pear", copy=True)),
+    ("an outer list, a line with a blank at its end", True, "outer/" + OWN,
+     outer("sub/*/agentik/config.yaml \t\n")),
     ("an outer .git that is no repository", False, None, outer_empty),
     ("a folder's list above", True, "code/" + OWN, above("*/%s\n" % REL)),
     ("a folder's list names another", False, None, above("pear/%s\n%s\n" % (REL, REL))),
@@ -751,6 +757,52 @@ class R7EveryList(Base):
         got = subprocess.run([sys.executable, "-B", "-c", code], cwd=self.repo, capture_output=True, text=True,
                              env=self.env(PYTHONPATH=str(LAUNCHER.parents[1] / "lib")), timeout=60)
         self.assertEqual((got.stdout, self.get()), ("0 []\n", NEW), got.stderr)
+
+
+# R13 (review 2's F3): a line no Python's fnmatch reads alike, a reversed range; (the list, what makes it)
+UNMATCHED = (
+    ("the repository's own list", OWN, lambda r: own("%s/x\n" % r)),
+    ("a folder's list", "code/" + OWN, lambda r: above("%s*/x\n" % r)),
+    ("an outer repository's list", "outer/" + OWN, lambda r: outer("%s/x\n" % r)),
+    ("the user's list", USERS, lambda r: user("~/code/%s*/x\n" % r)),
+)
+
+
+class R13ALineThatCannotBeMatched(Base):
+    """A list line with a reversed range, about another file: exit 2, the list named, no traceback,
+    the file byte-equal; a range in its order, the control, is read and the file written."""
+
+    ran = R7EveryList.ran
+
+    def each(self, ranged="[w-2]"):
+        for n, (label, shown, make) in enumerate(UNMATCHED):
+            tmp = os.path.join(self.tmp, "u%d" % n)
+            os.makedirs(tmp)
+            w = World(tmp)
+            make(ranged)(w)
+            self.repo = w.top
+            self.put(w.old)
+            yield label, w, shown
+
+    def test_refused_by_every_list(self):
+        seen = 0
+        for label, w, shown in self.each():
+            for verb in VERBS:
+                rc, text, said = self.ran(w, verb, CLAUDECODE="1")
+                with self.subTest(shape=label, verb=verb):
+                    self.assertNotIn("Traceback", said)
+                    self.assertEqual((rc, text), (2, w.old), said)
+                    self.assertIn("".join(shown.split()), "".join(said.split()))
+                    self.assertIn("[w-2]", said)
+                    seen += 1
+        self.assertEqual(seen, 2 * len(UNMATCHED))
+
+    def test_control_a_range_in_its_order_is_read(self):
+        for label, w, _ in self.each("[2-w]"):
+            for verb in VERBS:
+                rc, text, said = self.ran(w, verb, CLAUDECODE="1")
+                with self.subTest(shape=label, verb=verb):
+                    self.assertEqual((rc, text), (0, w.new), said)
 
 
 if __name__ == "__main__":
