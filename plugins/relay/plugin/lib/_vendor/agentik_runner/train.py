@@ -33,8 +33,9 @@ Each car is a branch, its head's sha and its merge file, in the order given; a t
    `M0..<scratch head>`, then `run_check` once, the note `check: runs its own (a train)`; no kept
    check is looked for, and a train is never a flake. Where the seam's `place` gives a checkout
    of the scratch head, main pinned at M0 (row s2aa-gate-checkout), the scans and the check run
-   there, as a landing's do, and it is removed before step 6; the commits are made in the
-   scratch all the same.
+   there, as a landing's do, each followed by the same look at whether it changed the checkout
+   (`land.unchanged`, red `checkout`), and it is removed before step 6; the commits are made in
+   the scratch all the same.
 6. Green: `require_main`, main still M0, each car's branch at its sha and its worktree clean,
    `require_no_overlap` of the scratch head, then `git merge --ff-only <scratch head>` in the
    main checkout, which refuses a moved main and loses no commit. Then main's tree must be the
@@ -283,9 +284,10 @@ def version_step(scratch):
             raise land.Red("version", code)
 
 
-def scans(scratch, span, env=None):
+def scans(scratch, span, env=None, made=None):
     """R6: the tree's scan, then the range's; "range not scanned" where it has no road.
-    `env` is the scans' in a checkout (`land.place`), None in the scratch worktree."""
+    `made` is the checkout they run in (`land.place`) and `env` the scans' there, each None in
+    the scratch worktree."""
     at("hygiene")
     scan = land.tree_scan(scratch, env)
     if scan is not None:
@@ -294,6 +296,7 @@ def scans(scratch, span, env=None):
         code = land.run_scan(scratch, "hygiene", argv, its_env)
         if code != 0:
             raise land.Red("hygiene", code)
+        land.unchanged(made)
     road = land.range_scan(scratch, env)
     if road is not None:
         shown, argv, its_env = road(span)
@@ -301,7 +304,8 @@ def scans(scratch, span, env=None):
         code = land.run_scan(scratch, "hygiene", argv, its_env)
         if code != 0:
             raise land.Red("hygiene", code)
-    elif scan is not None:
+    land.unchanged(made)
+    if road is None and scan is not None:
         note(land.unscanned(scratch, span))
         return "range not scanned"
     return ""
@@ -458,11 +462,12 @@ def train(repo, cars, name, log=None, root=None, gid=None, checks=None):
         try:
             made = land.place(checks, repo, s, m0, root, gid, log)
             where, env = (scratch, None) if made is None else (made.tree, checks.scan_env(made))
-            unscanned = scans(where, "%s..%s" % (m0, s), env)
+            unscanned = scans(where, "%s..%s" % (m0, s), env, made)
             at("check")
             note("check: runs its own (a train)")
             # A placed check's record names the main checkout: the scratch is gone with the job.
             land.check(checks, scratch if made is None else repo, root, gid, log, made)
+            land.unchanged(made)
         finally:
             land.unplace(made)
         after_check(repo, cars, m0, s)

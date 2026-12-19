@@ -1,6 +1,6 @@
 """checkout: the checkout a gate's job makes from a commit's id, for the check and the scans that
 decide a landing (row s2aa-gate-checkout). Session's check job makes one where main's config holds
-`gate.checkout: commit`; the steps of a landing do not yet.
+`gate.checkout: commit`; so do a landing and a batch-merge, for their scans and their check.
 
     <cache>/agentik/gate-checkouts/<state>/<name>/repo.git    bare, refs/heads/main alone
     <cache>/agentik/gate-checkouts/<state>/<name>/tree        a detached worktree of the commit
@@ -18,7 +18,9 @@ main's commit that is absent, a name that is no gate id, a folder that is there 
 inside one of the source's own checkouts. Any failure after that is code 1, its folder removed.
 `environment` is what the check and the scans run in. `copy_venvs` copies the main checkout's
 virtualenvs, so a check that installs a package changes its own copy; `digests` is what it would
-copy now, for a record kept of an earlier check. `remove` takes one folder
+copy now, for a record kept of an earlier check. `Checkout.changed` is the one rule of whether
+what was judged is still what was made: a check's record is clean by it, and a landing and a
+batch-merge read it after each step that runs the commit's own code. `remove` takes one folder
 of the shape above and nothing else, relative to descriptors, so no folder that another process
 swaps for a link leads it out, nor into a volume mounted there (one that Linux binds from the
 same volume has no device of its own and is not told apart); `sweep` takes what a kill left.
@@ -793,6 +795,40 @@ class Checkout:
         """`environment` of a check here, or of a scan with `scan`."""
         return environment(env, barrier, self.checkouts, self.tree, drop,
                            self.empty_tree if scan else None, self._note)
+
+    def changed(self):
+        """What is no longer as `make` left it, a line each, [] where nothing is: HEAD at `sha`,
+        main at `main`, each tracked file and the index as HEAD has them, no untracked file but one
+        that a `.gitignore` here names (never `.git/info/exclude`, nor a file of the user's), and no
+        index entry marked so that git hides its change. No folder here is the user's, so an
+        untracked `.venv` counts too. What cannot be read is a line as well, never nothing."""
+        env, out = environment(os.environ, None, ()), []
+
+        def ask(*args, ok=(0,)):
+            code, said, err = _git(self.tree, *args, env=env)
+            if code not in ok:
+                raise CheckoutError(1, "git %s exit %d: %s" % (args[0], code, err))
+            return code, said.splitlines()
+
+        try:
+            for name, want in (("HEAD", self.sha), ("refs/heads/main", self.main)):
+                code, now, _ = _git(self.tree, "rev-parse", "-q", "--verify", name + "^{commit}",
+                                    env=env)
+                if code != 0 or now != want:
+                    out.append("%s is %s, not %s" % (name, now if code == 0 else "unreadable",
+                                                     want))
+            if ask("diff", "--quiet", "--no-ext-diff", "--no-textconv",
+                   "--ignore-submodules=none", "HEAD", ok=(0, 1))[0]:
+                out.append("differs from HEAD:")
+            out += ask("--no-optional-locks", "status", "--porcelain", "--untracked-files=no",
+                       "--ignore-submodules=none")[1]
+            out += ["?? " + ln for ln in
+                    ask("ls-files", "--others", "--exclude-per-directory=.gitignore")[1]]
+            out += ["marked in the index: " + ln for ln in ask("ls-files", "-v")[1]
+                    if ln[:1] == "S" or ln[:1].islower()]
+        except (CheckoutError, OSError, ValueError) as err:
+            out.append("cannot be read: %s" % err)
+        return out
 
     def remove(self):
         return remove(self.root, self.name, self._note)

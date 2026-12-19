@@ -157,8 +157,11 @@ judged: in the branch's worktree, as above, or in a checkout made from the sha w
 the commit just read. There the merge message's two scans, the check and both scans of the tree
 and the range run in that one checkout, each scan and each process it starts in the seam's
 `scan_env`; a kept check saves the check alone. The merge commit the message's scan reads is still
-made in the repo. A checkout that cannot be made is `red checkout`, main unchanged. It is removed
-after the message's second scan, or at the red or the cut that comes before.
+made in the repo. A checkout that cannot be made is `red checkout`, main unchanged. So is one that
+a step changed, exit 1 with what differs: after each of the five that run the commit's own code it
+is read again (`unchanged`), so what is judged stays what was made, and the range is named by the
+pinned commit's id, never by the ref. It is removed after the message's second scan, or at the red
+or the cut that comes before.
 """
 
 import os
@@ -1704,6 +1707,16 @@ def place(checks, repo, sha, main, root, gid, log):
         raise Red("checkout", err.code, err.note)
 
 
+def unchanged(made):
+    """After a step that ran the commit's own code in the checkout `made`: red where the checkout
+    is no longer what was made (`Checkout.changed`). In place, None, nothing is read: there the
+    branch's worktree and head are, before the merge."""
+    found = made.changed() if made is not None else []
+    if found:
+        raise Red("checkout", 1, "a step of %s changed the checkout it ran in, so what it and the "
+                  "next ones judge is not %s:\n%s" % (REACHED, made.sha, "\n".join(found)))
+
+
 def unplace(made):
     """Remove the checkout `place` gave, if any. A cut that falls meanwhile waits for the end of
     the removal, and is raised then; what the gate's grace does not leave time for, its runner
@@ -1773,6 +1786,7 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
         where, env = (tree, None) if made is None else (made.tree, checks.scan_env(made))
         at("merge-file")
         scan_message(repo, where, full, ours, merged, message, env)
+        unchanged(made)
         at("settle")
         note("settle: %s..%s in %s" % (ours, full, repo))
         screened, settled_on = require_settle(repo, full, ours), ours
@@ -1788,8 +1802,9 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
             if why:
                 note("check: runs its own (%s)" % why)
             check(checks, tree, root, gid, log, made)
+            unchanged(made)
         at("hygiene")
-        span = "%s..%s" % (MAIN, full)
+        span = "%s..%s" % (MAIN if made is None else made.main, full)
         scan = tree_scan(where, env)
         if scan is not None:
             shown, argv, its_env = scan
@@ -1797,6 +1812,7 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
             code = run_scan(where, "hygiene", argv, its_env)
             if code != 0:
                 raise Red("hygiene", code)
+            unchanged(made)
         road = range_scan(where, env)
         if road is not None:
             shown, argv, its_env = road(span)
@@ -1807,6 +1823,7 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
         elif scan is not None:
             UNSCANNED = "range not scanned"
             note(unscanned(where, span))
+        unchanged(made)
 
         at("sha")
         require_sha(repo, branch, sha)
@@ -1819,6 +1836,7 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
         at("merge-file")
         require_merge_text(message, branch)
         scan_message(repo, where, full, ours, merged, message, env)
+        unchanged(made)
     finally:
         unplace(made)       # before main's last read, so no time passes between it and the merge
     if ours != settled_on:
