@@ -1182,6 +1182,7 @@ agentik session gate wait <id> --timeout 6000     # in a background Bash
 agentik session gate wait <id> --strict           # the same line, exiting the job's code
 agentik session gate status                       # running, queued, the last five done, the runner
 agentik session gate show <id>                    # one entry as JSON, its environment's names and no value
+agentik session gate import-results               # every kept result.json into the machine's store
 ```
 
 - An entry holds no secret (gs1-gate-env). `gate run` and every other verb that
@@ -1208,6 +1209,15 @@ agentik session gate show <id>                    # one entry as JSON, its envir
   and `head`, read now in the entry's folder, null where unread. A done job prints
   its result; an id the gate does not know exits 2. It writes nothing and starts
   no runner.
+- Each finished job also has a `gate_jobs` row in the machine's store, `state.db`, where
+  the `agentik work` verbs keep it (hq ADR 138), written after `result.json` and after its
+  waiter is served. `result.json` stays the one every reader takes, and a store that cannot
+  take the row changes no job: its log gains `gate <id>: state.db not written: <why>`. Where
+  there is no store, none is made and nothing is said. `gate import-results` writes the row of
+  each kept result, so it mends a missing one: it prints `imported <n>`, an unreadable file is
+  an `import_issues` line, and a second run changes no row. With no store it exits 2 and makes
+  none (`agentik work import-rows` makes it). It moves an older store to this version's schema,
+  which a job's end never does.
 
 - The caller is `--session SID`, else `$CLAUDE_CODE_SESSION_ID`, else none.
   Its result reaches that session two ways: `gate wait <id>` in a background
