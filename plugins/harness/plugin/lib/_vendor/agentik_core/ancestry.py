@@ -31,6 +31,8 @@ or folders still holds every commit of its history.
 
 `guard` is what a command that is about to write calls (R1, R3): it applies only where
 `import.lock` stands at REF, HEAD unless given, and is silent for any other repository or folder.
+Where its caller installs from TOP and so needs a repository there, as `--guard` and the gate's
+install do, a TOP that is no repository's top is refused (`no-repository`, hq ADR 163).
 It reads an installed-plugins file that does not exist as no plugin installed, named in a line
 with the tags, the ledger and the prefixes still judged, and names a plugin of the marketplace
 that has no entry while DIR/agentik-<name> is a file. `--guard` prints its lines on stderr, each
@@ -273,11 +275,16 @@ class Ancestry:
         _rc, out = self.git("rev-parse", "--git-path", branch)
         return not os.path.lexists(os.path.join(self.top, _decode(out).rstrip("\n")))
 
-    def is_import(self):
-        """True where `import.lock` stands at the ref of a repository whose top is `top`."""
+    def is_top(self):
         try:
             os.lstat(os.path.join(self.top, ".git"))
         except (FileNotFoundError, NotADirectoryError):
+            return False
+        return True
+
+    def is_import(self):
+        """True where `import.lock` stands at the ref of a repository whose top is `top`."""
+        if not self.is_top():
             return False                # a plain folder, or one inside a repository
         commit = self.open()
         if not commit and self.unborn():
@@ -489,12 +496,17 @@ def report(v):
                  for kind, found in (("refused", v.refusals), ("named", v.named)) for r in found)
 
 
-def guard(top, installed, *, ref="HEAD", bindir=None, env=None):
+def guard(top, installed, *, ref="HEAD", bindir=None, env=None, needed=False):
     """What a cutover or an upgrade asks before its first write: `check`'s code and lines on the
     import at `top`, read at `ref`, and (False, EXIT_OK, ()) for a folder that is no repository's
-    top or a repository with no `import.lock` there. `bindir` is where launchers stand. Local git
+    top or a repository with no `import.lock` there; with `needed` the first is EXIT_REFUSED, since
+the caller installs from `top`. `bindir` is where launchers stand. Local git
     reads alone; never raises, and what cannot be read is EXIT_ERROR in one line."""
     try:
+        if needed and not (top and Ancestry(top, installed, ref, env).is_top()):
+            return Guard(True, EXIT_REFUSED, (one_line(
+                "ancestry: refused: no-repository: %s: no git repository has its top there, and what "
+                "is installed from it cannot be checked" % (top or "")),))
         if not top:
             raise InputError("no repository is named")
         a = Ancestry(top, installed, ref, env, guarding=True, bindir=bindir)
@@ -534,7 +546,7 @@ def main(argv):
         sys.stderr.write(USAGE)
         return EXIT_ERROR
     if guarding:
-        g = guard(args[0], args[1], ref=ref or "HEAD", bindir=bindir)
+        g = guard(args[0], args[1], ref=ref or "HEAD", bindir=bindir, needed=True)
         for line in g.lines:
             sys.stderr.write(line + "\n")
         return g.code
