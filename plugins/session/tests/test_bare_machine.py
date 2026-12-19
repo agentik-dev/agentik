@@ -669,6 +669,7 @@ NOT_STATE = {("__init__", "_pin"), ("admission", "decode"), ("chain", "file_chec
              ("ledger", "read_chains"), ("ledger", "restarts_in"), ("meter", "_scan"), ("unattended", "_parse"),
              ("resolver", "resolve"), ("yamlsubset", "_scalar"),
              ("instructionguard", "gates_write"),   # g2b: a `.json` draft checked, no state
+             ("deliver", "_doc"),                   # in1 R17: a file of the repository at S, no state
              ("doctor", "_missed_call"),            # ss5 R1: a transcript's tail, no state
              ("doctor", "_suite_sources"),          # fk3 R1: the suite's answer, no state
              ("hooks", "_with_changed"),            # gc1 R3: a copy of the output, no state
