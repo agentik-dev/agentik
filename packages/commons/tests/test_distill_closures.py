@@ -170,7 +170,7 @@ class TestR1OneWriter(ClosuresBase):
     def test_distill_gives_the_bytes_export_gives(self):
         self.restore(snap([item(1, "a"), item(2, "b")], [finding(1, "n1")], [tomb(3, "c")]))
         self.ok(self.work("close", "b"))
-        standing = data_of(snap([item(1, "a")], tombs=[tomb(1, "x"), tomb(8, "y", "other")]))
+        standing = data_of(snap([item(1, "a")], tombs=[tomb(3, "x"), tomb(8, "y", "other")]))
         out = self.tmp / "out"
         for at, had in ((None, None), (None, standing), (out, None), (out, standing)):
             with self.subTest(out_dir=at is not None, standing=had is not None):
@@ -332,7 +332,8 @@ class TestR3Names(ClosuresBase):
         self.assertEqual([(d["records_repo"], d["key"]) for d in doc["differ"]],
                          [(shown_repo, shown)])
         text = self.state("import", str(self.prod), json_mode=False)[2]
-        self.assertIn("work item %s of %s: the store's kept" % (shown, shown_repo), text)
+        self.assertIn("work item %s of %s: the store's kept" % (shown, shown_repo),
+                      " ".join(text.split()))      # the screen wraps the line
 
 
 if __name__ == "__main__":
