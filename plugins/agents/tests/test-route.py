@@ -734,6 +734,17 @@ def reach_check(e: dict, as_json: bool = False):
     return subprocess.run(argv, env=e, capture_output=True, text=True, timeout=60)
 
 
+def plain_rows(stdout: str, words: str) -> list:
+    """Each plain row whose text holds `words`, its wrapped lines joined into one."""
+    rows: list = []
+    for line in stdout.splitlines():
+        if rows and line.startswith("     ") and line.strip():
+            rows[-1] += " " + line.strip()
+        else:
+            rows.append(line.strip())
+    return [r for r in rows if words in r]
+
+
 def json_rows(r) -> list:
     try:
         return json.loads(r.stdout).get("rows", [])
@@ -850,7 +861,7 @@ def reach_checks() -> None:
 
     print("== reach R8: a backend's own limits in --check ==")
     r, rj = reach_check(e), reach_check(e, True)
-    lim_line = [l for l in r.stdout.splitlines() if "limits on lim" in l]
+    lim_line = plain_rows(r.stdout, "limits on lim")
     jl = [x for x in json_rows(rj) if x.get("what") == "backend lim" and "limits on lim" in x.get("detail", "")]
     want_lim = "limits on lim: effort default=medium max=high; max_tokens<=64; concurrency=1"
     check(lim_line and want_lim in lim_line[0] and jl and jl[0]["detail"] == want_lim and jl[0]["state"] == "ok",
@@ -903,7 +914,7 @@ def reach_checks() -> None:
     r, rj = reach_check(e), reach_check(e, True)
     jr = {x.get("what"): x for x in json_rows(rj) if x.get("what", "").startswith("backend bad")}
     for n, (k, v, allowed) in zip(names, cases):
-        line = [l for l in r.stdout.splitlines() if f"backend {n}" in l]
+        line = plain_rows(r.stdout, f"backend {n}")
         x = jr.get(f"backend {n}", {})
         check(line and line[0].lstrip().startswith("!") and k in line[0] and allowed in line[0]
               and x.get("state") == "warn" and k in x.get("detail", "") and allowed in x.get("detail", ""),
@@ -914,7 +925,7 @@ def reach_checks() -> None:
         ed = reach_env({"default": {"url": url["P"], "model": one, k: v}}, AGENTROUTE_LISTEN=live, AGENTROUTE_UPSTREAM=url["U"])
         r, rj = reach_check(ed), reach_check(ed, True)
         x = [y for y in json_rows(rj) if y.get("what") == "backend default"]
-        line = [l for l in r.stdout.splitlines() if "backend default" in l]
+        line = plain_rows(r.stdout, "backend default")
         check(r.returncode == 1 and rj.returncode == 1 and line and k in line[0] and allowed in line[0]
               and x and x[0]["state"] == "fail" and k in x[0]["detail"],
               f"  --check: default with {k}={v!r} is fail, exit 1, plain and --json", r.stdout[-300:])
