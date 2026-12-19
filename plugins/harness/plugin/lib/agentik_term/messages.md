@@ -468,6 +468,10 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `update.held.unattended`: an unattended run is live
 - `update.held.ps`: the process list cannot be read: `{why}`
 - `update.unasked`: warn: `{names}` gave no `describe` answer, so nothing it runs holds update
+- `update.ancestry.named`: `{line}`
+- `update.ancestry.unchecked`: ancestry not checked: the marketplace has no repository on this machine
+- `err.update.ancestry`: Update ran nothing, since `{top}` fails the ancestry check
+- `err.update.ancestry.unread`: Update ran nothing, since the ancestry check could not read all it needs
 - `err.update.held`: held install: `{what}`
 - `hint.update.held`: next: `{command}`
 - `hint.update.setup`: next: `{command}`

@@ -6,7 +6,10 @@ status reads hold one named `run`, and every tool whose status reads hold one na
 in name order. A runner's `run`, `gate` or `plan` in the
 process list, read by the program's name and never by a path's or a value's text, or an
 `unattended` read that answers other than `null` inside SESSION_WALL, holds the update, as does a
-process list that cannot be read; then nothing runs and nothing is written. Then the plan of five
+process list that cannot be read; then nothing runs and nothing is written. Next the ancestry
+(hq ADR 146; row s2-cutover-ancestry-refusal R6): each repository on this machine that the update
+would install from is judged at its HEAD, and a refusal runs nothing, exit 1, or 2 where something
+it reads cannot be read, under --dry-run too. Then the plan of five
 steps (R4): each marketplace once, `agentik` first; `claude plugin update T@M` for each tool the
 finder gives a standing source of the user's (`own` or `plugin`), the suite last; setup's step 4
 rows; setup's step 5 rows for the suite's own command and the door, where the suite stands, else
@@ -25,8 +28,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import urllib.parse
 
 import agentik_install
+
+from agentik_harness.yaml_lite import find_git_top
 
 from . import apply, checkouts, doctor, plan, prog, term, tools
 
@@ -172,6 +178,20 @@ def _standing(row):
 
 def _market(pid):
     return pid.rpartition("@")[2]
+
+
+class Unread(Exception):
+    """Something the ancestry check needs that is here and cannot be read."""
+
+
+def _object(path, absent=False):
+    """The JSON object at `path`; with `absent`, {} where nothing stands there."""
+    if absent and not os.path.lexists(path):
+        return {}
+    found = plan._read_json(path)
+    if not isinstance(found, dict):
+        raise Unread("%s is no JSON object that can be read" % path)
+    return found
 
 
 def plugin_id(pid):
@@ -498,6 +518,96 @@ class Update:
             return wrote
         return wrote + [path]
 
+    # ---- the ancestry (row s2-cutover-ancestry-refusal R6) ------------------------------------
+
+    def repositories(self):
+        """([the git top of each repository here that the update would install from], True where
+        a registered marketplace has none). The tops: of a marketplace registered as a folder, the
+        folder's and each `file://` url's of its marketplace file, and each selected source
+        checkout's. A repo two of them share is named once."""
+        tops, keys, away = [], set(), False
+
+        def add(path):
+            top = find_git_top(os.path.realpath(path)) if os.path.exists(path) else None
+            if top is None:
+                return False
+            key = checkouts.repo_key(top) or top
+            if key not in keys:
+                keys.add(key)
+                tops.append(top)
+            return True
+
+        if self.has_claude:
+            known = _object(os.path.join(self.config, "plugins", "known_marketplaces.json"), absent=True)
+            for name in dict.fromkeys([plan.MARKETPLACE] + [_market(e["plugin"]) for e in self.order]):
+                entry = known.get(name)
+                source = entry.get("source") if isinstance(entry, dict) else None
+                if entry is None:
+                    continue
+                if not isinstance(source, dict) or source.get("source") != "directory":
+                    away = True
+                    continue
+                folder = source.get("path") or entry.get("installLocation")
+                if not isinstance(folder, str) or not os.path.isabs(folder):
+                    raise Unread("the marketplace %s is registered as a folder with no path" % name)
+                here = add(folder)
+                path = os.path.join(folder, ".claude-plugin", "marketplace.json")
+                plugins = _object(path).get("plugins")
+                if not isinstance(plugins, list):
+                    raise Unread("%s holds no `plugins` list" % path)
+                for p in plugins:
+                    src = p.get("source") if isinstance(p, dict) else None
+                    url = src.get("url") if isinstance(src, dict) else None
+                    if isinstance(url, str) and url.lower().startswith("file://"):
+                        here = add(urllib.parse.unquote(urllib.parse.urlsplit(url).path)) or here
+                away = away or not here
+        for _name, path in self.selected_sources():
+            add(path)
+        return tops, away
+
+    def ancestry(self):
+        """0 where the update may go on, its notes said; else the exit, the refusal said. Each
+        repository is judged at HEAD, what a clone of its `file://` url with no ref checks out."""
+        quiet = self.o["json"] or self.o["quiet"]
+        code, bad, found, named, tagless, away = 0, [], [], [], None, False
+        try:
+            from agentik_core import ancestry as core
+            installed = os.path.join(self.config, "plugins", "installed_plugins.json")
+            tops, away = self.repositories()
+            for top in tops:
+                got = core.guard(top, installed, bindir=self.bindir, env=self.env)
+                if got.code:
+                    code = max(code, got.code)
+                    bad.append(top)
+                    found += got.lines
+                    if tagless is None and any(": final-tag-missing: " in x for x in got.lines):
+                        tagless = top
+                else:
+                    named += got.lines
+        except Exception as e:  # fail closed: a check that did not run is no pass
+            code, bad = 2, []
+            found.append("ancestry: error: %s" % (e if isinstance(e, Unread) else
+                                                  "%s: %s" % (type(e).__name__, e)))
+        if not code:
+            if not quiet:
+                for line in dict.fromkeys(named):
+                    self.t.line("update.ancestry.named", err=True, style="hint", line=line)
+                if away:
+                    self.t.line("update.ancestry.unchecked", err=True, style="hint")
+            return 0
+        why = self.t.text("err.update.ancestry", top=", ".join(bad)) if code == 1 else \
+            self.t.text("err.update.ancestry.unread")
+        again = "git -C %s fetch origin --tags" % shlex.quote(tagless) if tagless else \
+            self.cmd.say("update", "--dry-run")
+        if self.o["json"]:
+            self.json(False, [], error={"code": "ancestry", "message": why, "remedy": again,
+                                        "findings": found})
+        else:
+            self.t.refusal_card(label="update", state="refused", why=why,
+                                rows=[("note", line) for line in found], fix=again,
+                                next_command=True, err=True)
+        return code
+
     # ---- the verb ---------------------------------------------------------------------------
 
     def held(self, what, steps=None, unread=False):
@@ -536,6 +646,10 @@ class Update:
         blocked = [s for s in self.prereqs if s["state"] == "blocked"]
         if blocked:
             steps = self.detail(blocked) + steps
+        else:
+            code = self.ancestry()
+            if code:
+                return code
         t, o = self.t, self.o
         if o["dry_run"]:
             if o["json"]:
