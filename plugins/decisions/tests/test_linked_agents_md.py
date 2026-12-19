@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 import decisions
-from decisions import format2
+from decisions import format2, render
 from tests.hermetic import Hermetic
 
 HAND = "# Repo contract\n\nKeep commits explicit.\n"
@@ -161,6 +161,9 @@ class CheckTest(Base):
             self.assertTrue(os.path.islink(self.agents))
             self.assertNotIn(AGENTS_HEADER, self.read(self.claude))
             self.ok("render", "--check")
+            listed = self.read(os.path.join(self.folder, ".claude", "edit-gates")).splitlines()
+            self.assertNotIn("claude.md", listed)
+            self.assertIsNone(render.companion_agents(self.ledger))
 
 
 class RenderTest(Base):
