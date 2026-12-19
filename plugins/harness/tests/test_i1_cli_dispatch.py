@@ -206,6 +206,46 @@ class TestI1HarnessCliDispatch(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertEqual(err.getvalue(), "")
 
+    def test_state_import_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp_s:
+            tmp = Path(tmp_s).resolve()
+            env = _clean_env(tmp)
+            hq = tmp / "demo-hq"
+            _init_git_repo(hq, {"history/rows/r1/row.md": (
+                "# Row r1: sample work item\n\n"
+                "| item | value |\n|---|---|\n| level | S2 |\n| done | |\n")})
+
+            def run(*argv):
+                out, err = io.StringIO(), io.StringIO()
+                rc = harness_cli.main(list(argv) + ["--json"], out=out, err=err, env=env)
+                return rc, json.loads(out.getvalue()), err.getvalue()
+
+            one, two, three = (str(tmp / n / "state.db") for n in ("one", "two", "three"))
+            self.assertEqual(run("work", "import-rows", str(hq), "--db", one)[0], 0)
+            self.assertEqual(run("state", "export", str(hq), "--db", one)[0], 0)
+
+            rc, doc, err = run("state", "import", str(hq), "--db", two)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(doc["schema"], "agentik.state.import/1")
+            self.assertEqual(doc["counts"]["work_items_added"], 1)
+            self.assertEqual(doc["names_held"], [])
+            rc, doc, err = run("work", "list", "--db", two)
+            self.assertEqual([r["row"] for r in doc["rows"]], ["r1"])
+
+            # The flag reaches the verb: under another name the snapshot's own name is held.
+            rc, doc, err = run("state", "import", str(hq), "--records-repo=-other", "--db", three)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(doc["names_held"], ["demo-hq"])
+
+    def test_state_help_names_both_verbs(self):
+        with tempfile.TemporaryDirectory() as tmp_s:
+            env = _clean_env(Path(tmp_s).resolve())
+            out, err = io.StringIO(), io.StringIO()
+            self.assertEqual(harness_cli.main(["state", "--help"], out=out, err=err, env=env), 0)
+            self.assertIn("import", out.getvalue())
+            self.assertIn("export", out.getvalue())
+            self.assertIn("restore", harness_cli.HARNESS_ONLY_SUMMARIES["state"])
+
 
 if __name__ == "__main__":
     unittest.main()
