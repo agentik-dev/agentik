@@ -367,30 +367,59 @@ CONFIG = ".claude/agentik/config.yaml"
 FORM = 1                    # the record's `checkout.form`
 
 
-def _config_read(repo, *args):
+def _safe_directories():
+    """The user's `safe.directory` values, in git's order, an empty one (it ends what is before it)
+    among them, as the pairs of git's command scope. They are read outside every repository, from
+    the two scopes git itself takes them from; [] where git gives none or cannot say, and then a
+    repository of another owner is refused."""
+    import subprocess
+    p = subprocess.run(("git",) + _runner.GIT_SAFE + ("config", "-z", "--show-scope", "--get-all",
+                                                      "safe.directory"),
+                       cwd=os.sep, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, env=bare_env())
+    words = os.fsdecode(p.stdout).split("\0")[:-1] if p.returncode == 0 else []
+    values = [v for scope, v in zip(words[::2], words[1::2]) if scope in ("system", "global")]
+    out = {}
+    for n, value in enumerate(values):
+        out["GIT_CONFIG_KEY_%d" % n], out["GIT_CONFIG_VALUE_%d" % n] = "safe.directory", value
+    return out
+
+
+def _config_read(repo, *args, safe=True):
     """A git read of the key's file, as bytes, in an environment that holds no other `GIT_*` name
-    and no configuration of the user's: (exit, stdout)."""
+    and nothing of the user's configuration but, with `safe`, the folders it allows
+    (`_safe_directories`, P2-12): (exit, stdout, the first line of stderr)."""
     import subprocess
     from agentik_runner import checkout
     p = subprocess.run(("git",) + _runner.GIT_SAFE + args, cwd=repo, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                       env=checkout.environment(os.environ, None, ()))
-    return p.returncode, p.stdout
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       env=checkout.environment(os.environ, _safe_directories() if safe else None,
+                                                ()))
+    return p.returncode, p.stdout, os.fsdecode(p.stderr).strip().partition("\n")[0]
 
 
 def main_commit(repo):
-    """The commit of `refs/heads/main`, or None where the repository has no such branch. Raises
-    `CheckoutError`, code 2, where it has one that cannot be read."""
+    """The commit of `refs/heads/main`, or None where the repository has no such branch, which git
+    must say: a listing that exits 0, warns of nothing and names no such ref (P2-12). Raises
+    `CheckoutError`, code 2, for every other answer."""
     from agentik_runner.checkout import CheckoutError
     try:
-        code, out = _config_read(repo, "rev-parse", "-q", "--verify", MAIN + "^{commit}")
-        if code == 0 and out.strip():
-            return out.decode("ascii").strip()
-        if _config_read(repo, "show-ref", "--verify", "-q", MAIN)[0] != 0:
+        code, out, err = _config_read(repo, "for-each-ref", "--format=%(objectname) %(refname)",
+                                      MAIN)
+        # The pattern also takes the branches below the name, `main/<x>`.
+        held = [ln.split()[0] for ln in out.decode("utf-8", "surrogateescape").splitlines()
+                if ln.endswith(" " + MAIN)]
+        if code == 0 and held:
+            code, out, err = _config_read(repo, "rev-parse", "-q", "--verify",
+                                          held[0] + "^{commit}")
+            if code == 0 and out.strip():
+                return out.decode("ascii").strip()
+        elif code == 0 and not err:
             return None
-    except (OSError, ValueError) as err:
-        raise CheckoutError(2, "cannot read %s: %s" % (MAIN, err))
-    raise CheckoutError(2, "%s names no commit that can be read" % MAIN)
+    except (OSError, ValueError) as gone:
+        raise CheckoutError(2, "cannot read %s: %s" % (MAIN, gone))
+    raise CheckoutError(2, "%s in %s names no commit that can be read%s"
+                        % (MAIN, repo, err and ": " + err))
 
 
 def commit_form(repo, main):
@@ -408,7 +437,7 @@ def commit_form(repo, main):
         return CheckoutError(2, "gate.checkout in %s at main %s: %s" % (CONFIG, main[:12], why))
 
     try:
-        code, row = _config_read(repo, "ls-tree", "-z", "--full-tree", main, "--", CONFIG)
+        code, row, _ = _config_read(repo, "ls-tree", "-z", "--full-tree", main, "--", CONFIG)
         if code != 0:
             raise bad("its tree cannot be read")
         if not row:
@@ -416,7 +445,7 @@ def commit_form(repo, main):
         mode, kind, sha = row.split(b"\t", 1)[0].decode("ascii").split()
         if kind != "blob" or not mode.startswith("100"):
             raise bad("the entry is no regular file")
-        code, data = _config_read(repo, "cat-file", "blob", sha)
+        code, data, _ = _config_read(repo, "cat-file", "blob", sha)
         if code != 0:
             raise bad("the file cannot be read")
         doc = repo_config.load(data.decode("utf-8"), CONFIG)[0]
@@ -446,8 +475,9 @@ def common_dir(tree):
 def queued_form(tree):
     """P2-2: what `gate run --check` puts after the worktree `tree` in its job: the head and the
     repository's common directory where the key is on at main, else nothing. `Red`, code 2, for a
-    key that is refused, a tree with no head, and a folder below a worktree's top, since the
-    checkout's check is the whole commit's."""
+    key that is refused, a tree with no head, a folder below a worktree's top, since the
+    checkout's check is the whole commit's, and a repository of another owner, of which no checkout
+    is made."""
     from agentik_runner.checkout import CheckoutError
     from . import gate
     try:
@@ -462,6 +492,11 @@ def queued_form(tree):
     common, head = common_dir(tree), _rev(tree, "HEAD^{commit}")
     if common is None or head is None:
         raise Red("checkout", 2, "cannot read the head of " + tree)
+    code, _, err = _config_read(common, "rev-parse", "--git-dir", safe=False)
+    if code != 0:
+        raise Red("checkout", 2, "main holds gate.checkout: commit, and no checkout can be made of "
+                                 "%s, which git does not read without the user's configuration, as "
+                                 "where it is another user's: %s" % (common, err))
     return [head, common]
 
 
