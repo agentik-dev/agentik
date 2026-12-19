@@ -596,8 +596,8 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
             json.dump({
                 "name": "agentik",
                 "plugins": [
-                    {"name": "session", "description": "Session budget."},
-                    {"name": "harness", "description": "Harness driver."},
+                    {"name": "session", "description": "Session budget.", "source": "./plugins/session"},
+                    {"name": "harness", "description": "Harness driver.", "source": "./plugins/harness"},
                 ],
             }, mf)
         with open(os.path.join(pdir, "known_marketplaces.json"), "w", encoding="utf-8") as mkf:
