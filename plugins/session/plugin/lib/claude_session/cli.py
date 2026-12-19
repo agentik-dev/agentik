@@ -2727,7 +2727,8 @@ def cmd_gate(args) -> int:
     `publish` pushes main's proven head in this process (packet land5-publish, publish.py);
     `show` prints one entry, the names and no value of its environment (gs1-gate-env);
     `status --repo PATH` lists that folder's jobs and every result kept for it, each with its
-    head, a read that exits 0 (packet rw3-gate-repo); `serve` is the runner, internal."""
+    head, a read that exits 0 (packet rw3-gate-repo); `import-results` writes the kept results
+    into the machine's store (hq ADR 138); `serve` is the runner, internal."""
     from pathlib import Path
     from . import gate
     env = os.environ
@@ -2764,6 +2765,12 @@ def cmd_gate(args) -> int:
             _die(f"gate show: no gate {args.id[:40]!r} under {gate.gate_dir(root)}; "
                  "agentik session gate status lists them", 2)
         print(json.dumps(doc, indent=2), flush=True)
+        return 0
+    if verb == "import-results":                          # hq ADR 138
+        try:
+            print(f"imported {gate.import_results(root, env)}", flush=True)
+        except gate.GateError as err:
+            _die(f"gate import-results: {err}", 2)
         return 0
     if verb == "publish":
         from . import publish
@@ -3782,7 +3789,7 @@ def build_parser() -> argparse.ArgumentParser:
                                       "--push, push main's head a gate result proves green")
     gsub = gt.add_subparsers(dest="gate_verb", required=True,
                              metavar="run|drop|show|wait|status|land|train|batch-merge|"
-                                     "publish")
+                                     "publish|import-results")
     gr = gsub.add_parser("run", help="queue a gate command in a repo and print its id")
     gr.add_argument("repo", help="the repo the command runs in")
     gr.add_argument("--session", metavar="SID",
@@ -3913,6 +3920,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "(default: $CLAUDE_SESSION_CHAIN)")
     gs.add_argument("--repo", type=_nonempty_path, metavar="PATH",
                     help="list this folder's jobs and every result kept for it, newest first")
+    gsub.add_parser("import-results", help="write each kept result.json into the machine's "
+                                           "store (state.db) and print how many; run again it "
+                                           "changes no row; with no store, exit 2")
     gv = gsub.add_parser("serve")     # internal: the runner that run, wait and status spawn
     gv.add_argument("--root", help=argparse.SUPPRESS)
     gt.set_defaults(func=cmd_gate)

@@ -38,7 +38,7 @@ its environment and none of its values.
 
 A result has a second form (hq ADR 138): `_finish` upserts its `gate_jobs` row in the machine's
 store, `state.db`, where that file stands already (`_store_row`). The file stays the one every
-reader takes, and a store that fails changes no job.
+reader takes, and a store that fails changes no job; `import_results` is `gate import-results`.
 
 A result follows the chain (packet nw2-chain-inbox, design/31 items 8 to 12). `enqueue` writes
 `chain` on every entry (`chain_for`): the chain's name where the caller is a chain's sitting or
@@ -1943,8 +1943,8 @@ def _store_row(root, fx: Fx, result: dict) -> None:
     """The second form of a finished job: its `gate_jobs` row, from the dict its result.json
     was written from, where the store stands already at this module's schema; with no store
     nothing is made or said. The store never changes a job: whatever it raises is one line of
-    the job's log. An older store is not moved here, since the move may hold the runner for 30 s
-    of git (`state_db.MIGRATE_BUDGET`)."""
+    the job's log, and `gate import-results` mends the row. An older store is not moved here,
+    since the move may hold the runner for 30 s of git (`state_db.MIGRATE_BUDGET`)."""
     gid = result["id"]
     try:
         path = store_path(fx.env)
@@ -1968,6 +1968,27 @@ def _store_row(root, fx: Fx, result: dict) -> None:
                           .encode("utf-8", "replace"))
         except OSError:
             pass
+
+
+def import_results(root, env) -> int:
+    """`gate import-results`: every result.json under `root` upserted into the store; the number
+    read. A file that does not read is a line of `import_issues`. GateError, and no store
+    made, where there is none."""
+    from agentik_core import state_db
+    import sqlite3
+    path = store_path(env)
+    try:
+        if not store_version(path):
+            raise GateError(f"no store at {path}; `agentik work import-rows` makes it")
+        if not gate_dir(root).is_dir():
+            return 0
+        conn = state_db.open(path)
+        try:
+            return state_db.import_results(conn, gate_dir(root))
+        finally:
+            conn.close()
+    except (state_db.StateError, sqlite3.Error, OSError) as err:
+        raise GateError(f"{path}: {' '.join(str(err).split())}") from None
 
 
 def _tell(root, fx: Fx, cfg: dict, result: dict, between) -> None:

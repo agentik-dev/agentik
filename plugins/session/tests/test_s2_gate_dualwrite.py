@@ -387,6 +387,7 @@ def test_import_with_no_store_exits_2_and_makes_none(machine_, capsys):
 @pytest.mark.parametrize("name", ["too_new", "locked"])
 def test_import_the_store_refuses_exits_2(machine_, capsys, monkeypatch, name):
     w = machine_
+    serve(w)
     db = make_store(w)
     monkeypatch.setattr(state_db, "BUSY_TIMEOUT_MS", 40)
     with contextlib.closing(sqlite3.connect(str(db), isolation_level=None)) as c:
