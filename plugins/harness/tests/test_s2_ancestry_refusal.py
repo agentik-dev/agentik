@@ -1,8 +1,9 @@
 """Row s2-cutover-ancestry-refusal R6 and R7: `agentik update` refuses, before its first command,
 where a repository on this machine that it would install from holds an `import.lock` and a final
 tag or an installed plugin's commit is not in the import, or the root ledger does not resolve.
-A source checkout is judged again between its pull and the install that uses it (R14), and each
-`file://` url with no repository behind it is said to be unjudged (R17).
+A source checkout is judged again between its pull and the install that uses it (R14), also where
+the pull failed after it moved HEAD (R22), and each `file://` url with no repository behind it is
+said to be unjudged (R17).
 
 Every repository, home, state root and marketplace folder is a temporary one, `claude` and `ps`
 are stubs, and the suite runs from a copy of plugin/ that is no git checkout."""
@@ -220,7 +221,7 @@ class UpdateAncestry(SuitePlaneBase):
             self.git("rm", "-q", "--", "import.lock")
         self.git("commit", "-q", "-m", "the installer")
         old = self.git("rev-parse", "HEAD")
-        self.git("remote", "add", "origin", self.bare("origin.git"))
+        self.git("remote", "add", "origin", self.bare(os.path.basename(self.top) + "-origin.git"))
         self.git("fetch", "-q", "origin")
         self.git("branch", "-q", "--set-upstream-to=origin/main")
         new = self.commit(files(at) if callable(files) else files, "what the pull brings")
@@ -231,6 +232,27 @@ class UpdateAncestry(SuitePlaneBase):
 
     def pull(self, *args):
         return self.update(*args, host="agy", AGENTIK_SKIP_SOURCE_PULL="")
+
+    def failing_pull(self, moves):
+        """A `git` whose pull ends non-zero, after the real pull where `moves`, else with none."""
+        self.make_stub("git", "#!/bin/sh\ncase \" $* \" in *\" pull \"*)\n  %s\n"
+                              "  echo 'a made-up failure' >&2\n  exit 1;;\nesac\n"
+                              "exec /usr/bin/git \"$@\"\n"
+                       % ('/usr/bin/git "$@" >/dev/null 2>&1' if moves else ":"))
+
+    def own(self, *args):
+        """`update` by the command that the source checkout itself holds."""
+        return self.run_exec(os.path.join(self.top, "plugins", "harness", "plugin", "bin", "agentik-harness"),
+                             "update", *args, "--host", "agy", "--yes", AGENTIK_SKIP_SOURCE_PULL="")
+
+    def placed(self):
+        return os.path.exists(os.path.join(self.bindir, "agentik-harness"))
+
+    def ran(self):
+        """[(a run's exit, [(a command, its exit)])] of the journal."""
+        journal = [json.loads(x) for p in Path(self.state).rglob("*.jsonl")
+                   for x in p.read_text(encoding="utf-8").splitlines()]
+        return [(j["exit"], [(r["command"], r["exit"]) for r in j["ran"]]) for j in journal]
 
     def installed_from(self):
         path = Path(self.home, "installed-from.log")
@@ -464,12 +486,73 @@ class UpdateAncestry(SuitePlaneBase):
         _, new = self.behind({"DECISIONS.md": LEDGER_1}, whole=True)
         self.write(os.path.join(self.config, "agentik", "config.yaml"),
                    "sources:\n  agentik-observer: %s\n" % self.top)
-        rc, out, err = self.run_exec(
-            os.path.join(self.top, "plugins", "harness", "plugin", "bin", "agentik-harness"),
-            "update", "observer", "--host", "agy", "--yes", AGENTIK_SKIP_SOURCE_PULL="")
+        rc, out, err = self.own("observer")
         self.assertEqual((rc, self.git("rev-parse", "HEAD")), (1, new), out + err)
         self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
-        self.assertFalse(os.path.exists(os.path.join(self.bindir, "agentik-harness")))
+        self.assertFalse(self.placed())
+
+    def assertWarnedAndRefused(self, got, new):
+        rc, out, err = got
+        self.assertEqual((rc, self.git("rev-parse", "HEAD")), (1, new), out + err)
+        self.assertEqual(err.count("could not refresh"), 1, err)
+        self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
+        self.assertIn("installed nothing from it", " ".join(err.split()))
+        self.assertEqual((self.installed_from(), self.placed()), ([], False))
+        self.assertEqual([(code, [x for _, x in cmds]) for code, cmds in self.ran()], [(1, [1])])
+
+    def test_a_failed_pull_that_moved_the_commands_own_checkout_is_judged(self):
+        _, new = self.behind({"DECISIONS.md": LEDGER_1}, whole=True)      # R22
+        self.failing_pull(moves=True)
+        self.assertWarnedAndRefused(self.own(), new)
+
+    def test_a_failed_pull_that_moved_another_tools_checkout_is_judged(self):
+        _, new = self.behind({"DECISIONS.md": LEDGER_1})
+        self.failing_pull(moves=True)
+        self.assertWarnedAndRefused(self.pull("--yes"), new)
+
+    def test_a_failed_pull_shared_by_two_tools_is_judged_for_the_second(self):
+        # no `uv` is here, so the observer, which comes first, installs nothing
+        self.behind({"DECISIONS.md": LEDGER_1})
+        self.write(os.path.join(self.config, "agentik", "config.yaml"),
+                   "sources:\n  agentik-observer: %s\n  agentik-harness: %s\n"
+                   % (self.top, os.path.join(self.top, "plugins", "harness")))
+        self.failing_pull(moves=True)
+        rc, out, err = self.pull("--yes")
+        self.assertEqual((rc, self.installed_from()), (1, []), out + err)
+        self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
+        self.assertEqual([len(cmds) for _, cmds in self.ran()], [1])
+
+    def test_a_failed_pull_with_nothing_to_refuse_keeps_its_one_warning(self):
+        # moved or not: nothing is installed from it but the suite's own command, at its last step
+        for moves in (False, True):
+            for whole in (False, True):
+                with self.subTest(moves=moves, whole=whole):
+                    self.top = os.path.join(self.tmp, "suite-%d%d" % (moves, whole))
+                    files = {"later.py": "x = 2\n"} if moves else {"DECISIONS.md": LEDGER_1}
+                    old, new = self.behind(files, whole=whole)
+                    self.failing_pull(moves=moves)
+                    rc, out, err = self.own() if whole else self.pull("--yes")
+                    self.assertEqual((rc, self.git("rev-parse", "HEAD")),
+                                     (0, new if moves else old), out + err)
+                    self.assertEqual(err.count("could not refresh"), 1, err)
+                    self.assertEqual(["no-installed-file" in x for x in said(err)], [True], err)
+                    self.assertEqual((self.installed_from(), self.placed()), ([], True))
+                    os.unlink(os.path.join(self.bindir, "agentik-harness"))
+
+    def test_a_refused_pull_ends_the_run_before_the_next_checkout(self):
+        self.make_stub("uv", "#!/bin/sh\necho \"uv $*\" >> \"$HOME/installed-from.log\"\n")
+        self.make_stub("agentik-observer")                # R20: mutant 06 of review 2
+        self.top = one = os.path.join(self.tmp, "first")
+        self.behind({"DECISIONS.md": LEDGER_1})
+        self.top = os.path.join(self.tmp, "second")
+        old, _ = self.behind({"later.py": "x = 2\n"})
+        self.write(os.path.join(self.config, "agentik", "config.yaml"),
+                   "sources:\n  agentik-observer: %s\n  agentik-harness: %s\n"
+                   % (one, os.path.join(self.top, "plugins", "harness")))
+        rc, out, err = self.pull("--yes")
+        self.assertEqual((rc, self.installed_from()), (1, []), out + err)
+        self.assertEqual(self.ran(), [(1, [("git -C %s pull --ff-only" % one, 0)])])
+        self.assertEqual(self.git("rev-parse", "HEAD"), old, "the second checkout was pulled")
 
     def test_a_good_pull_installs_as_before(self):
         _, new = self.behind({"plugins/harness/later.py": "x = 2\n"})
@@ -508,6 +591,30 @@ class UpdateAncestry(SuitePlaneBase):
         for flags in (("--dry-run", "-q"), ("--dry-run", "--json")):
             rc, out, err = self.update(*flags)
             self.assertEqual((rc, said(out + err)), (0, []), out + err)
+
+    def test_a_url_with_no_repository_is_said_beside_a_refusal(self):
+        self.install(self.imported(ledger=LEDGER_1))      # mutant 09 of review 2
+        bare = Path(self.bare("made-up.git")).as_uri()
+        self.entries(bare, Path(self.top).as_uri())
+        _, err = self.assertNothingRan("--yes")
+        self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
+        self.assertEqual([bare in x for x in said(err) if UNCHECKED in x], [True], err)
+
+    def test_a_bare_repository_inside_an_ordinary_one_is_said(self):
+        plain = self.plain("ordinary")                    # mutant 10
+        self.imported()
+        inner = Path(self.bare(os.path.join("ordinary", "inner.git"))).as_uri()
+        self.install()
+        self.entries(inner, Path(plain).as_uri())
+        rc, out, err = self.update("--dry-run")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual([inner in x for x in said(err)], [True], err)
+
+    def test_one_repository_by_two_spellings_is_judged_once(self):
+        self.install(self.imported(ledger=LEDGER_1))      # mutant 05
+        self.entries(Path(self.top).as_uri(), Path(self.folded(self.top)).as_uri())
+        _, err = self.assertNothingRan("--yes")
+        self.assertEqual(len(said(err)), 2, err)          # the finding, and the card's own line
 
     # ---- not refused
 

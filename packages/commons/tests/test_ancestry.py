@@ -613,6 +613,29 @@ class Guard(Guarded):
                     self.assertIn("ancestry: error: ", out + err)
                     self.assertIn(str(d / name), out + err)
 
+    def test_guard_looks_again_at_the_file_it_opened(self):
+        # R24: the path named a regular file at the look and a FIFO or a device at the open; in a
+        # process of its own, since an open that blocks never answers
+        t = self.top()
+        d = WORK / "swapped"
+        d.mkdir()
+        os.mkfifo(str(d / "fifo.json"))
+        (d / "device.json").symlink_to("/dev/null")
+        child = ("import os, sys\nsys.path.insert(0, sys.argv[1])\n"
+                 "from agentik_core import ancestry\nreal, met = os.stat, []\n"
+                 "def stat(p, *a, **k):\n"
+                 "    if p != sys.argv[4]:\n        return real(p, *a, **k)\n"
+                 "    met.append(p)\n    return real(sys.argv[3])\n"
+                 "ancestry.os.stat = stat\n"
+                 "g = ancestry.guard(sys.argv[2], sys.argv[4])\n"
+                 "print(len(met), g.code, *g.lines)\n")
+        for name in ("fifo.json", "device.json"):
+            with self.subTest(opened=name):
+                rc, out, err = answer(self, [sys.executable, "-I", "-B", "-c", child, str(LIB),
+                                             str(t.path), str(t.installed), str(d / name)], t.env)
+                self.assertEqual((rc, out.split()[:2]), (0, ["1", "2"]), out + err)
+                self.assertIn("not a regular file", out)
+
     def test_guard_knows_a_folder_by_another_spelling(self):
         # R13, the folder stored in capitals and typed small, and the other way round
         for stored, typed in (("Fold-Case", "fold-case"), ("fold-small", "FOLD-SMALL")):
@@ -659,6 +682,9 @@ class Guard(Guarded):
                 g = ancestry.guard(str(dst), str(t.installed), env=t.env)
                 self.assertEqual((g.applies, g.code, len(g.lines)), (True, 2, 1), g.lines)
                 self.assertFalse(asked.exists(), "the guard asked the remote")
+                v = ancestry.check(str(dst), str(t.installed), env=dict(t.env, GIT_NO_LAZY_FETCH="0"))
+                self.assertEqual(v.code, 2, v)
+                self.assertFalse(asked.exists(), "the check asked the remote")
                 self.assertEqual(snapshot(dst), before)
         # the control: the same clone's remote does answer, and records it, and with the files
         # of HEAD fetched the guard reads what it needs
@@ -763,6 +789,44 @@ class FinalTagsHeldToTheirImport(Guarded):
                 self.assertEqual((v.code, [r.path for r in v.refusals]), (1, ["gamma"]), v.error)
         self.assertEqual(run(Top("held-none", sources=dict(
             sources, gamma="./plugins/beta/plugin"))).code, 0)      # no import.lock, as today
+
+    def test_a_name_in_another_letter_case_is_no_row(self):
+        t = self.top()                                    # R24
+        t.commit({"components.tsv": "alpha\tplugins/alpha\nBeta\tplugins/beta\n"}, "Beta")
+        self.assertEqual(found(run(t), "components"), {"beta"})
+
+    def stray(self, t, oid, tag="gamma-final"):
+        t.git("tag", "-f", tag, oid)
+        return [(r.reason, r.path) for r in run(t).refusals]
+
+    def test_a_final_tag_of_no_component_is_held_to_the_ref(self):
+        # R23: `gamma` is in none of the three tables, and hq ADR 146 says every final tag
+        t = self.top()
+        self.assertEqual(self.stray(t, t.tags["alpha"]), [])              # behind
+        self.assertEqual(self.stray(t, t.main), [])                       # at the ref
+        tree = t.git("rev-parse", "main^{tree}")
+        refused = [("final-tag-not-ancestor", "gamma-final")]
+        for label, parent in (("beside", t.tags["alpha"]), ("ahead", t.main)):
+            with self.subTest(tag=label):
+                oid = t.git("commit-tree", tree, "-p", parent, "-m", label)
+                self.assertEqual(self.stray(t, oid), refused)
+                g = self.guard(t)
+                self.assertEqual((g.applies, g.code, len(g.lines)), (True, 1, 1), g.lines)
+                self.assertIn(": gamma-final: ", g.lines[0])
+        self.assertEqual(self.stray(t, tree), refused)                    # it names no commit
+
+    def test_which_tags_are_final_tags(self):
+        t = self.top()
+        oid = t.git("commit-tree", t.git("rev-parse", "main^{tree}"), "-m", "beside")
+        for tag in ("gamma-finally", "final", "gamma-final/rc"):
+            self.assertEqual(self.stray(t, oid, tag), [], tag)
+        self.assertEqual(self.stray(t, oid, "made/up-final"),
+                         [("final-tag-not-ancestor", "made/up-final")])
+        t.git("tag", "-d", "made/up-final")
+        t.git("branch", "delta-final", oid)               # a branch is no tag
+        self.assertEqual(run(t).code, 0)
+        plain = Top("stray-with-no-lock")                 # no import.lock: `check` is as it was
+        self.assertEqual(self.stray(plain, plain.off_ref()), [])
 
     def test_a_tag_behind_its_import_is_accepted(self):
         t = self.top()
