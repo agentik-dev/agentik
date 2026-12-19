@@ -292,7 +292,14 @@ def cmd_milestone(args, out, err):
                     result["parked_s3_findings"],
                 ),
             },
-        ],
+        ]
+        + (
+            # R5: the line `state export` prints where the snapshot that stood was replaced unread
+            [{"state": "warn", "label": "standing_snapshot",
+              "finding": distill.work_cli.STANDING_REPLACED + result["standing_snapshot"]}]
+            if result.get("standing_snapshot")
+            else []
+        ),
         passed=4,
         all_rows=True,
     )

@@ -178,7 +178,8 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         said = " ".join(out.split())
         self.assertIn("standing_snapshot", said)
-        self.assertIn("replaced unread, so no closure is carried from it: not JSON", said)
+        self.assertIn("replaced unread, so no closure is carried from it: " + " ".join(why.split()),
+                      said)
         rc, out, err = self._run(argv)
         self.assertEqual(rc, 0, err)
         self.assertNotIn("standing_snapshot", out)

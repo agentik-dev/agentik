@@ -1631,7 +1631,8 @@ def _state_import(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str
         return refuse("store_unavailable", exc.reason)
     try:
         try:
-            done = state_db.import_snapshot(conn, snapshot, now_ts, records_repo=own_name,
+            done = state_db.import_snapshot(conn, _stamps_as_held(conn, snapshot, now_ts),
+                                            now_ts, records_repo=own_name,
                                             identity=identity, claim=bool(ns.records_repo))
         except state_db.RecordsNameTaken as refused:
             return _refuse_taken(t, json_mode, conn, real_prod, refused, verb=label,
@@ -1682,6 +1683,30 @@ def _state_import(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str
     return 0
 
 
+def _stamps_as_held(conn: sqlite3.Connection, snapshot: Dict[str, Any],
+                    now_ts: float) -> Dict[str, Any]:
+    """`snapshot`, where a tombstone names an item the store holds closed with no closure of its
+    own in the window, with the store's stamps in place of its own: there an export writes the
+    standing file's stamps (`_with_carried`), and `state import` leaves the item as it is, so
+    such a tombstone differs from the store by its status alone. Others are as they were."""
+    rows = snapshot.get("closed_tombstones")
+    if not rows:
+        return snapshot
+    held = {(repo, key): (closed_at, done_date) for repo, key, closed_at, done_date in
+            conn.execute("SELECT records_repo, key, closed_at, done_date FROM work_items "
+                         "WHERE status != 'open'")}
+    out = []
+    for row in rows:
+        stamps = held.get((row["records_repo"], row["key"]))
+        if stamps is not None and not _in_window(stamps[0], stamps[1], now_ts):
+            row = dict(row, closed_at=stamps[0], done_date=stamps[1])
+        out.append(row)
+    return dict(snapshot, closed_tombstones=out)
+
+
+STANDING_REPLACED = "replaced unread, so no closure is carried from it: "
+
+
 def _in_window(closed_at: Optional[str], done_date: Optional[str], now_ts: float) -> bool:
     """Whether a closure is stamped, and in the last `TOMBSTONE_DAYS` days."""
     cutoff_iso = state_db.iso(now_ts - TOMBSTONE_DAYS * DAY)
@@ -1713,7 +1738,8 @@ def _with_carried(conn: sqlite3.Connection, own: List[Dict[str, Any]],
     """`own`, the store's tombstones, with each of `standing` (the file's that is replaced)
     whose closure the store does not tell: its item is not in the store, or is closed there
     with no tombstone in `own`. One the store holds open is open. A carried closure ages as the
-    store's do, and has its item's id where the store has the item; else it keeps its own, or
+    store's do, and has its item's id and status where the store has the item, the standing
+    file's stamps alone (R7: the file never says other than the store); else it keeps its own, or
     takes the lowest free one where a row of the store has that: a parked finding can name any
     of the store's items."""
     held = {(repo, key): (wid, status) for wid, repo, key, status in
@@ -1728,7 +1754,7 @@ def _with_carried(conn: sqlite3.Connection, own: List[Dict[str, Any]],
                 row["closed_at"], row["done_date"], now_ts):
             continue
         if wid is not None:
-            carried.append(dict(row, id=wid))
+            carried.append(dict(row, id=wid, status=status))
         elif row["id"] in used:
             moved.append(row)
         else:
@@ -1910,8 +1936,7 @@ def _run_state(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, 
             ("ok", "open_work_items", str(len(body["work_items"]))),
             ("ok", "parked_s3_findings", str(len(body["findings"]))),
             ("ok", "closed_tombstones", str(len(tombstones))),
-        ] + ([("warn", "standing_snapshot", "replaced unread, so no closure is carried from it: "
-               + unread)] if unread else []),
+        ] + ([("warn", "standing_snapshot", STANDING_REPLACED + unread)] if unread else []),
         passed=1,
     )
     return 0
