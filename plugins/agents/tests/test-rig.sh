@@ -140,10 +140,37 @@ p = pathlib.Path(sys.argv[1]); d = json.loads(p.read_text())
 d["fake"] = {"url": "http://127.0.0.1:1", "model": "m", "auth": "Bearer short11chr"}   # 11 chars
 p.write_text(json.dumps(d, indent=2) + "\n")
 PY
-out="$("$LOCALRIG" status 2>&1)"
+out="$(AGENTROUTE_LISTEN=127.0.0.1:1 "$LOCALRIG" status 2>&1)"
 check "$( contains "$out" "short11chr" && echo 1 || echo 0 )" \
   "a short API key is masked too (the old mask needed 12+ characters and printed it in full)" "$out"
-check "$( contains "$out" "Bearer" && echo 0 || echo 1 )" "  the auth line is still shown, just masked"
+check "$( contains "$out" '"auth": "…"' && echo 0 || echo 1 )" "  the auth line is still shown, just masked"
+# R10: every auth and every header value is shown as …, whatever its form; every other byte
+# of the file is printed as it stands. The values are made up.
+/usr/bin/python3 - "$BACKENDS" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+d = {"b1": {"url": "http://127.0.0.1:1", "model": "m1", "auth": "Bearer madeup-rig-bearer-z8"},
+     "b2": {"url": "http://127.0.0.1:1/gw", "model": "m2", "auth": "Token madeup-rig-other-z8", "fold_system": True},
+     "b3": {"url": "http://127.0.0.1:1", "model": "m3", "auth": "madeup-rig-bare-z8", "max_tokens": 64},
+     "b4": {"url": "http://127.0.0.1:1", "model": "m4",
+            "headers": {"X-Made-Up-Key": "madeup-rig-hdr-z8", "Authorization": "Bearer madeup-rig-hdr2-z8"}}}
+p.write_text(json.dumps(d, indent=2) + "\n")
+PY
+want="$(/usr/bin/python3 - "$BACKENDS" <<'PY'
+import pathlib, sys
+t = pathlib.Path(sys.argv[1]).read_text()
+for v in ("Bearer madeup-rig-bearer-z8", "Token madeup-rig-other-z8", "madeup-rig-bare-z8", "madeup-rig-hdr-z8",
+          "Bearer madeup-rig-hdr2-z8"):
+    t = t.replace('"%s"' % v, '"\u2026"')
+sys.stdout.buffer.write("".join("  " + l for l in t.splitlines(True)).encode())
+PY
+)"
+out="$(AGENTROUTE_LISTEN=127.0.0.1:1 "$LOCALRIG" status 2>&1)"
+check "$( contains "$out" "madeup-rig-" && echo 1 || echo 0 )" \
+  "status hides every auth (Bearer, another form, a bare key) and every header value" "$out"
+got="$(printf '%s\n' "$out" | sed -n '/^backends.json (/,/^processes:/p' | sed '1d;$d')"
+check "$( [ "$got" = "$want" ] && echo 0 || echo 1 )" "  each shown as …, every other byte of the file as it stands" \
+  "$(diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") | head -12)"
 
 echo "== the folders: the new one, else the old one while it alone exists, else the new =="
 # agentik-r1 6.3 c17 (state) and c19 (config); AGENTROUTE_STATE_DIR still wins. The router
