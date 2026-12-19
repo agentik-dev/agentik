@@ -325,6 +325,19 @@ def test_b3_an_empty_safe_directory_takes_back_those_before_it(on, monkeypatch):
         land.main_commit(str(on.path))
 
 
+def test_b3_the_systems_safe_directory_is_carried_to_the_keys_read(on, monkeypatch):
+    """P2-15: git honours the system's as it does the user's, who allows nothing here."""
+    sha = on.main()
+    other_owner(on, monkeypatch)
+    with pytest.raises(checkout.CheckoutError):
+        land.main_commit(str(on.tree))
+    system = on.tmp / "system"
+    system.write_text("[safe]\n\tdirectory = *\n")
+    monkeypatch.delenv("GIT_CONFIG_NOSYSTEM")
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(system))
+    assert land.main_commit(str(on.tree)) == sha and land.commit_form(str(on.tree), sha) is True
+
+
 @pytest.mark.parametrize("at_main", [ON, OFF])
 @pytest.mark.parametrize("where", ["branch", "index", "disk"])
 def test_b3_main_alone_decides(box, at_main, where):
