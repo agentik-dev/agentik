@@ -12,8 +12,9 @@ another program put there, which init never removes.
 (row s3-config-flow-to-block): the one repository that holds DIR, the working folder where none is
 given, gets its `.claude/agentik/config.yaml` rewritten as block YAML where it holds a flow value,
 and nothing else is written, staged or committed. `repo_config_block` makes and proves the text.
-Under an agent's session a file on the repository's edit-gate list is left as it is, exit 2, with
-the line for the person's own terminal.
+Under an agent's session a file is left as it is, exit 2, with the line for the person's own
+terminal, where a list by which the suite's own gate refuses an agent's Edit of it names it
+(`_gate`, R7), or is there and cannot be read whole. A person's run reads no list.
 """
 import fnmatch
 import os
@@ -212,28 +213,235 @@ def flow_plan(folder, env):
     return (top, None) if top is None else (top, block.plan(top))
 
 
-def _gate(top, plan):
-    """(the list, why) where an edit-gate list of the repository names the plan's file, or cannot
-    be read; else None. The lists are `.claude/edit-gates` and the one the file's own `edit_gates:`
-    names. A line counts by any reading the suite's gates have: the path, its last name, and a glob
-    whose `*` crosses folders or does not, in any case."""
+def _bytes(path):
+    """The list file at `path`, at most one byte past the bound; None where it cannot be read."""
+    return agentik_install.read_regular(path, _core()[0].EDIT_GATES_CAP + 1)
+
+
+def _named(rel, line):
+    """True where a list's `line` names `rel`, both from the list's folder: the same path, or a glob
+    whose `*` stays in one segment; as written, and in any letter case (a class such as `[!A-Z]`
+    may hold in one of the two alone)."""
+    while line.startswith("./"):
+        line = line[2:]
+    return line.casefold() == rel.casefold() or any(
+        _core()[0].glob_match(rel, line, case_sensitive=c) for c in (True, False))
+
+
+def _named_own(rel, line):
+    """`_named` for the repository's own lists, by any reading the suite's gates have: the file's
+    last name, and a glob whose `*` crosses folders, too."""
+    low, fold = rel.casefold(), line.casefold()
+    return (_named(rel, line) or fold == os.path.basename(low)
+            or fnmatch.fnmatchcase(rel, line) or fnmatch.fnmatchcase(low, fold))
+
+
+def _listed(data, names):
+    """Why a list of these bytes counts as naming the file, by `names(line)`, or None. One that
+    cannot be read whole (None), or is past the gate's bound, counts."""
+    cap = _core()[0].EDIT_GATES_CAP
+    if data is None:
+        return "cannot be read"
+    if len(data) > cap:
+        return "is past %d bytes" % cap
+    for line in data.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and names(line):
+            return "names it: " + line
+    return None
+
+
+def _common(top):
+    """The common git directory the `.git` entry of `top` leads to, read as a plain file, so that
+    one git refuses to read is found too; None where it leads to none."""
+    at = os.path.join(top, ".git")
+    if not os.path.isdir(at):
+        said = agentik_install.read_regular(at, 4096) or b""
+        if not said.startswith(b"gitdir:"):
+            return None
+        at = os.path.normpath(os.path.join(top, os.fsdecode(said[len(b"gitdir:"):]).strip()))
+        if not os.path.isdir(at):
+            return None
+    more = os.fsdecode(agentik_install.read_regular(os.path.join(at, "commondir"), 4096) or b"").strip()
+    return os.path.normpath(os.path.join(at, more)) if more else at
+
+
+def _main_list(top, env):
+    """(there, its bytes) of the edit-gate list `refs/heads/main` holds in the repository at `top`,
+    the bytes None where it cannot be read: a damaged ref or object, a list that is a link, or a
+    reftable, which the suite's gate does not read. Git reads it with no replacement, no fetch and
+    no variable of the caller's."""
+    common = _common(top)
+    if common is None:
+        return False, None
+    if os.path.lexists(os.path.join(common, "reftable")):
+        return True, None
+    env = dict({k: v for k, v in env.items() if not k.startswith("GIT_")}, GIT_NO_LAZY_FETCH="1")
+
+    def git(*args):
+        try:
+            p = subprocess.run(["git", "--no-replace-objects", "-c", "protocol.allow=never", "--git-dir",
+                                os.path.join(top, ".git")] + list(args), cwd=top, env=env, timeout=WALL,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return p.stdout if p.returncode == 0 else None
+
+    oid = git("rev-parse", "--verify", "--quiet", "refs/heads/main")
+    if not oid:  # no `main`, or one git cannot read
+        packed = os.path.join(common, "packed-refs")
+        refs = agentik_install.read_regular(packed) if os.path.lexists(packed) else b""
+        return (os.path.isfile(os.path.join(common, "refs", "heads", "main")) or refs is None
+                or any(r.endswith(b" refs/heads/main") for r in refs.splitlines())), None
+    found = git("ls-tree", "-z", "--full-tree", oid.decode("ascii").strip(), "--", GATES)
+    if not found:
+        return found is None, None
+    mode, kind, blob = found.split(b"\t", 1)[0].split()
+    if mode == b"120000":
+        return True, None
+    return (True, git("cat-file", "blob", blob.decode("ascii"))) if kind == b"blob" else (False, None)
+
+
+class _Lists:
+    """Where the suite's gate looks for the lists that reach a file, besides the repository's own:
+    the session plugin's `instructionguard`, whose code the harness does not load (R7). A test runs
+    the two beside each other. `fold` folds the letter case of a path's parts; the gate tries both."""
+
+    def __init__(self, env, fold):
+        self.fold = fold
+        home = env.get("HOME") or os.path.expanduser("~")
+        self.homes = {os.path.abspath(home), os.path.realpath(home)}
+        self.user = os.path.join(_user_folder(env, home), "edit-gates")
+        folder = os.path.dirname(self.user)
+        self.users = {self._case(os.path.join(f, "edit-gates"))
+                      for f in (os.path.abspath(folder), os.path.realpath(folder))}
+
+    def _case(self, path):
+        return path.casefold() if self.fold else path
+
+    def in_home(self, path):
+        return any(self._case(path).startswith(self._case(h).rstrip("/") + "/") for h in self.homes)
+
+    def member(self, folder):
+        """`<member>` where `folder` is `<member>/.claude/worktrees/<name>`, else None."""
+        up = os.path.dirname(folder)
+        over = os.path.dirname(up)
+        if up == folder or [self._case(os.path.basename(d)) for d in (over, up)] != [".claude", "worktrees"]:
+            return None
+        return os.path.dirname(over)
+
+    def tops(self, folder):
+        """The folders from `folder` up that hold a `.git` entry, nearest first, up to a worktree's
+        top; one whose list is the user's is left out."""
+        found = []
+        while True:
+            end = self.member(folder) is not None
+            if end or os.path.lexists(os.path.join(folder, ".git")):
+                found.append(folder)
+            up = os.path.dirname(folder)
+            if end or up == folder:
+                return [t for t in found if self._case(os.path.join(t, GATES)) not in self.users]
+            folder = up
+
+    def folders(self, path):
+        """(folder, the file's path from it) for each folder list that reaches `path`: those inside
+        the home folder, above each repository there that holds a list of its own."""
+        if not self.in_home(path):
+            return
+        here, seen = os.path.dirname(path), path
+        tops = self.tops(here)
+        member = self.member(tops[-1]) if tops else None
+        if member is not None:
+            here, seen = os.path.dirname(member), member + path[len(tops[-1]):]
+            tops = self.tops(member)
+        governed = [t for t in tops if self.in_home(t) and (
+            self.member(t) is not None or os.path.lexists(os.path.join(t, GATES)))]
+        if governed:
+            here = os.path.dirname(governed[-1])
+        while self.in_home(here):
+            yield here, seen[len(here):].lstrip("/")
+            here = os.path.dirname(here)
+
+
+def _user_folder(env, home):
+    """The folder of the user's own list: CLAUDE_CONFIG_DIR, else `~/.claude`."""
+    moved = env.get("CLAUDE_CONFIG_DIR")
+    if not moved:
+        return os.path.join(home, ".claude")
+    return home + moved[1:] if moved == "~" or moved.startswith("~/") else moved
+
+
+def _named_whole(path, line, home):
+    """True where the user's `line`, `~/` or absolute, names the file at `path`: as written, and
+    with its folders before the first glob read through their links."""
+    if not line.startswith(("/", "~/")):
+        return False
+    line = os.path.normpath(home + line[1:] if line.startswith("~") else line)
+    parts = line.split("/")
+    plain = next((n for n, part in enumerate(parts) if set(part) & set("*?[")), len(parts))
+    real = os.path.join(os.path.realpath("/".join(parts[:plain]) or "/"), *parts[plain:])
+    return any(_named(path.lstrip("/"), one.lstrip("/")) for one in {line, real})
+
+
+def _spellings(path, folders):
+    """The file's real path, and its path by each link above the folders the run was given."""
+    disk_case = _core()[2].disk_case
+    found = [path]
+    for here in map(os.path.abspath, folders):
+        while True:
+            real = disk_case(os.path.realpath(here)).rstrip("/") + "/"
+            if path.startswith(real):
+                found.append(os.path.join(here, path[len(real):]))
+            up = os.path.dirname(here)
+            if up == here:
+                break
+            here = up
+    return list(dict.fromkeys(found))
+
+
+def _gate(top, plan, env, folders):
+    """(the list, why) of the first edit-gate list that names the plan's file, or that is there and
+    cannot be read whole; else None. The lists are those by which the suite's own gate refuses an
+    agent's Edit of the file (R7): the repository's, `.claude/edit-gates` on disk and as
+    `refs/heads/main` holds it and the one the file's own `edit_gates:` names; the content fence's
+    default under `role: content`; those of each repository and each folder above; the user's."""
     fence, _, repo_config, _ = _core()
-    named = repo_config.load(plan.new.decode("utf-8"), plan.path)[0].get("edit_gates")
-    rel = os.path.relpath(plan.path, top)
+    doc = repo_config.load(plan.new.decode("utf-8"), plan.path)[0]
+    named, rel = doc.get("edit_gates"), os.path.relpath(plan.path, top)
+    copy = "%s as refs/heads/main holds it"
     for listing in [GATES] + ([named] if isinstance(named, str) and named.strip() else []):
         path = os.path.join(top, listing)
-        if not os.path.lexists(path):
-            continue
-        data = agentik_install.read_regular(path)
-        if data is None:
-            return listing, "cannot be read"
-        for line in data.decode("utf-8", "replace").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if fnmatch.fnmatchcase(rel.lower(), line.lower()) or line.lower() == os.path.basename(rel) \
-                    or fence.glob_match(rel, line, case_sensitive=False):
-                return listing, "names it: " + line
+        why = os.path.lexists(path) and _listed(_bytes(path), lambda line: _named_own(rel, line))
+        if why:
+            return listing, why
+    there, data = _main_list(top, env)
+    why = there and _listed(data, lambda line: _named_own(rel, line))
+    if why:
+        return copy % GATES, why
+    if doc.get("role") == "content":
+        why = _listed("\n".join(fence.DEFAULT_GOVERNANCE_PATTERNS).encode(), lambda line: _named(rel, line))
+        if why:
+            return "role: content's own list", why
+    home, mains = env.get("HOME") or os.path.expanduser("~"), {top: (False, None)}
+    for path in _spellings(plan.path, folders):
+        for lists in (_Lists(env, False), _Lists(env, True)):
+            above = [(t, path[len(t):].lstrip("/")) for t in lists.tops(os.path.dirname(path))]
+            for folder, seen in above + list(lists.folders(path)):
+                at = os.path.join(folder, GATES)
+                why = os.path.lexists(at) and _listed(_bytes(at), lambda line: _named(seen, line))
+                if why:
+                    return at, why
+            for folder, seen in above:
+                if folder not in mains:
+                    mains[folder] = _main_list(folder, env)
+                there, data = mains[folder]
+                why = there and _listed(data, lambda line: _named(seen, line))
+                if why:
+                    return copy % os.path.join(folder, GATES), why
+            why = os.path.lexists(lists.user) and _listed(
+                _bytes(lists.user), lambda line: _named_whole(path, line, home))
+            if why:
+                return lists.user, why
     return None
 
 
@@ -253,6 +461,17 @@ def _agent(env):
     return None if agent is None else "an ancestor process is `%s`" % agent
 
 
+def _folders(cmd, typed):
+    """The folder the run is for, as the caller spells it: from the working folder, and from the
+    shell's own name of that, PWD, which keeps a link."""
+    pwd = cmd.env.get("PWD") or ""
+    try:
+        linked = os.path.isabs(pwd) and os.path.samefile(pwd, cmd.cwd)
+    except (OSError, ValueError):
+        linked = False
+    return [os.path.join(d, typed) for d in ([cmd.cwd, pwd] if linked else [cmd.cwd])]
+
+
 def upgrade(cmd, nouns):
     """`init --upgrade [DIR]` and `doctor --fix [DIR]`: the flow values of one repository's config
     as block YAML. Exit 0 where it is written, planned, or nothing is to rewrite; 2 for a refusal,
@@ -264,6 +483,8 @@ def upgrade(cmd, nouns):
     if not upgrade_takes(verb, o, nouns):
         raise cmd.Refusal("extra_flag", "err.upgrade.flag", usage, verb=verb, flag=flag)
     typed = nouns[0] if nouns else "."
+    if not typed:  # an unset variable in a script names no repository (R9)
+        raise cmd.Refusal("not_a_folder", "err.upgrade.notdir", usage, dir="''")
     folder = os.path.join(cmd.cwd, typed)
     if not os.path.isdir(folder):
         raise cmd.Refusal("not_a_folder", "err.upgrade.notdir", usage, dir=typed)
@@ -274,9 +495,9 @@ def upgrade(cmd, nouns):
             raise cmd.Refusal("no_repository", "err.upgrade.repo", usage, dir=typed)
         changes = plan.changes if plan else ()
         write = bool(changes) and not o["dry_run"]
-        held = _gate(top, plan) if write else None
-        agent = _agent(cmd.env) if held else None
-        if agent:
+        agent = _agent(cmd.env) if write else None
+        held = _gate(top, plan, cmd.env, _folders(cmd, typed)) if agent else None
+        if held:
             raise cmd.Refusal("gated", "err.upgrade.gated", cmd.say(verb, flag, top), path=plan.path,
                               list=held[0], why=held[1], agent=agent)
         if write:
