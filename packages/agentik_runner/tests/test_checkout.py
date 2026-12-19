@@ -1177,6 +1177,22 @@ class RemovalTest(OutsideBase):
         with self.after_the_test(other.start):
             self.stays(GID, kept)
 
+    def test_the_owner_of_the_folder_itself_is_read_from_its_descriptor(self):
+        kept = text(os.path.join(self.root, GID, "f"), "")
+        other = mock.patch.object(os, "getuid", lambda: os.geteuid() + 1)
+        real, hit = os.open, []
+
+        def opened(path, flags, *args, **kw):
+            if path == GID and not hit:
+                hit.append(path)
+                other.start()
+                self.addCleanup(other.stop)
+            return real(path, flags, *args, **kw)
+
+        with mock.patch.object(os, "open", opened):
+            self.stays(GID, kept)
+        self.assertEqual(hit, [GID])
+
     def test_a_deep_folder_takes_few_descriptors_no_recursion_and_no_path(self):
         """Review 1's F3."""
         self.deep(os.path.join(self.root, GID))
