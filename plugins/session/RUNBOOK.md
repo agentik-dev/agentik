@@ -1294,6 +1294,17 @@ agentik session gate import-results               # every kept result.json into 
   through the same function, which keeps its record too. `gate land --fresh` always
   runs its own; `--dry-run` says `check: would take <id> ...` or `check: would run its
   own (<why>)`. `gate publish` is unchanged: a `--check` job proves no push.
+- A check can run in a checkout the gate makes from the commit (row s2aa-gate-checkout). The key
+  is `gate.checkout: commit` in `.claude/agentik/config.yaml`, read from the commit `main` is at
+  (for `gate publish`, the commit it would push), never from a branch or the disk; it is on in no
+  repository yet, and a landing still checks in its worktree. The checkouts lie in
+  `${XDG_CACHE_HOME:-~/.cache}/agentik/gate-checkouts/<digest of the state root>/<gate id>/`. The
+  job removes its own, green, red or cut. The gate's runner removes the one of a job that was
+  killed, once the job's processes are gone, and at its start it sweeps that one folder of every
+  id that is neither queued nor running. A removal that fails is a line in the runner's log,
+  `checkout: not removed: <why>`, and changes no result. With the key on, `gate publish` takes a
+  landing, a batch-merge or the record of a check in a checkout as its proof, and no other `make
+  check`: where nothing proves main's head, `agentik session gate run <repo> --check` does.
 - `agentik session gate run <repo> --no-queue [--json] ...` is the contention probe (hq ADR
   154), exiting by the first of `2`, `1`, `3`, `0` that holds: `2` on any pre-slot usage
   refusal (`--no-queue` with `--within`, `--wait` or `--in-job`, the check job's own form, or

@@ -17,7 +17,7 @@ from agentik_runner import checkout
 from claude_session import gate, land, publish
 import test_nw5_check_proof as nw5
 from test_nw5_check_proof import git, run
-from test_pp1_publish_proof import here, held, red_proof
+from test_pp1_publish_proof import here, held, publish_, red_proof
 from test_s2aa_check_job import (  # noqa: F401  (box, on: the fixtures)
     CONFIG, FORM_KEYS, OFF, ON, box, on, one_word, queued, words)
 from test_sq4_tree_proof import bare_main, forward, make_check, pub, pushed, side_at  # noqa: F401
@@ -349,7 +349,7 @@ def test_c4_the_check_runs_in_a_checkout_and_the_next_publish_takes_it(pub, caps
     assert sorted(pub.said("beside")) == sorted([".", "..", *beside]) and pub.folders() == []
     assert sorted(os.listdir(pub.path / ".claude" / "worktrees")) == beside
     assert git(pub.path, "worktree", "list", "--porcelain") == listed
-    rc, out, err = here(capsys, str(pub.path))
+    rc, out, err = publish_(pub)
     assert rc == 0 and pushed(pub, s, out, err) and pub.count() == 1, err
     assert "the check record %s of main's tree, main's head its checked head" % gid in err
 

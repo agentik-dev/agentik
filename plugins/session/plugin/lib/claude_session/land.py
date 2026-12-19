@@ -436,6 +436,13 @@ def commit_form(repo, main):
     return True
 
 
+def common_dir(tree):
+    """The real path of the common directory of the repository `tree` is in, or None."""
+    code, common = read(tree, "rev-parse", "--path-format=absolute", "--git-common-dir",
+                        env=bare_env())
+    return os.path.realpath(common) if code == 0 and common else None
+
+
 def queued_form(tree):
     """P2-2: what `gate run --check` puts after the worktree `tree` in its job: the head and the
     repository's common directory where the key is on at main, else nothing. `Red`, code 2, for a
@@ -450,14 +457,12 @@ def queued_form(tree):
         raise Red("checkout", err.code, err.note)
     top = gate.top_level(tree)
     if top != os.path.realpath(tree):
-        raise Red("checkout", USAGE, "%s is below %s: where main holds gate.checkout: commit a "
-                                     "check is of the whole commit, so name the top" % (tree, top))
-    code, common = read(tree, "rev-parse", "--path-format=absolute", "--git-common-dir",
-                        env=bare_env())
-    head = _rev(tree, "HEAD^{commit}")
-    if code != 0 or not common or head is None:
-        raise Red("checkout", USAGE, "cannot read the head of " + tree)
-    return [head, os.path.realpath(common)]
+        raise Red("checkout", 2, "%s is below %s: where main holds gate.checkout: commit a "
+                                 "check is of the whole commit, so name the top" % (tree, top))
+    common, head = common_dir(tree), _rev(tree, "HEAD^{commit}")
+    if common is None or head is None:
+        raise Red("checkout", 2, "cannot read the head of " + tree)
+    return [head, common]
 
 
 def _make_checkout(repo, sha, main, root, gid):
@@ -498,15 +503,16 @@ def commit_dirt(tree, env):
     return ["differs from HEAD"] * diff + others.splitlines() + marks
 
 
-def check_commit(worktree, sha, common, root, gid, log=None):
-    """`make check` of the commit `sha` in a checkout the gate makes, main pinned at its commit
-    now, whatever the key says (P2-2), and removes again, green, red or cut. `worktree` is the
-    folder it was queued for: the record names it and nothing reads it. (code, the log's size at
-    the start), as `run_check`; `CheckoutError` where no checkout was made, and no `make` ran."""
+def check_commit(worktree, sha, common, root, gid, log=None, main=None):
+    """`make check` of the commit `sha` in a checkout the gate makes, main pinned at the commit
+    `main`, or at its own now, whatever the key says (P2-2), and removes again, green, red or
+    cut. `worktree` is the folder it was queued for: the record names it and nothing reads it.
+    (code, the log's size at the start), as `run_check`; `CheckoutError` where no checkout was
+    made, and no `make` ran."""
     import time
     from agentik_runner.checkout import CheckoutError
     from . import gate
-    main = main_commit(common)
+    main = main_commit(common) if main is None else main
     if main is None:
         raise CheckoutError(2, "no %s in %s" % (MAIN, common))
     made = _make_checkout(common, sha, main, root, gid)
