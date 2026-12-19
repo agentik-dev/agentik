@@ -22,7 +22,8 @@ in it whose commit is an ancestor of REF (else `import-lock`), and its final tag
 its ancestor (else `final-tag-not-in-import`). An installed commit is judged against REF, since a
 plugin installed after the cutover is at no import. Each name of `import.lock` and each plugin of
 the marketplace file has a row in `components.tsv` (else `components`), so a table with a row
-missing never hides a final tag (R15).
+missing never hides a final tag (R15). A `<name>-final` tag whose name has no row there is an
+ancestor of REF (else `final-tag-not-ancestor`), so each one in the repository is judged (R23).
 
 The git calls fetch nothing: in a partial clone an object that is not here is unreadable (R16).
 An installed commit that is not here is no ancestor of REF, since a clone that leaves out files
@@ -296,6 +297,7 @@ class Ancestry:
         market = self.check_marketplace(commit)
         if lock is not None:
             self.check_table(names, lock)
+            self.check_stray_tags(names, commit)
         self.check_ledger(commit)
         self.check_installed(plugins, market, commit)
         self.stats.update({"commit": commit, "components": len(names)})
@@ -361,7 +363,20 @@ class Ancestry:
                 where = [f for f, found in ((LOCK, lock), (MARKETPLACE, self.listed))
                          if name in found]
                 self.refuse("components", name, "in %s and with no row in %s, so its final tag "
-                            "is not judged" % (" and ".join(where), COMPONENTS))
+                            "is held to no import" % (" and ".join(where), COMPONENTS))
+
+    def check_stray_tags(self, names, commit):
+        """R23: hold each local `<name>-final` tag that `components.tsv` has no row for to the ref."""
+        _rc, out = self.git("for-each-ref", "--format=%(refname)", "refs/tags/")
+        for ref in _decode(out).splitlines():
+            tag = ref[len("refs/tags/"):]
+            if not tag.endswith("-final") or tag[:-len("-final")] in names:
+                continue
+            oid = self.resolve(ref)
+            if not oid or not self.is_ancestor(oid, commit):
+                self.refuse("final-tag-not-ancestor", tag, "no row in %s names it, and %s"
+                            % (COMPONENTS, "its commit %s is not an ancestor of %s"
+                               % (oid[:12], self.ref) if oid else "it names no commit"))
 
     def check_marketplace(self, commit):
         """The marketplace's name, after each plugin's source is found in the tree; None where

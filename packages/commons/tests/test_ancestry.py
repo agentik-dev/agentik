@@ -762,11 +762,11 @@ class FinalTagsHeldToTheirImport(Guarded):
         self.assertEqual((run(t).code, self.guard(t).code), (2, 2))
 
     def test_a_name_with_no_row_in_components_is_refused(self):
-        # R15: a table with a row missing never hides a final tag
+        # R15: a table with a row missing never hides a final tag, which is held to the ref (R23)
         head = "# name\tprefix\tsource\n"
         beta = "beta\tplugins/beta\tmade-up-beta\n"
-        for label, table, names in (("one row short", head + beta, ["alpha"]),
-                                    ("no row", head, ["alpha", "beta"])):
+        for label, table, names in (("one row short", head + beta, ["alpha", "alpha-final"]),
+                                    ("no row", head, ["alpha", "beta", "alpha-final"])):
             with self.subTest(table=label):
                 t = Top("table-" + label.replace(" ", "-"), lock=True)
                 t.git("tag", "-f", "-a", "-m", "lagging", "alpha-final", t.off_ref())
