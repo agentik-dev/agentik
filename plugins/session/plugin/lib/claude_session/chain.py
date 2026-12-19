@@ -1713,7 +1713,7 @@ class Chain:
             return "no-marker", code, None, 0
         if not ended_by and rc != 0:
             return "crash", code, None, 0
-        if held and held != "floor":         # the floor is judged again, with what else holds
+        if held and held != "floor":         # as the last poll saw it; the floor is judged again
             if held == "config" and self.config_error:
                 self.fx.say(f"{self.name}: {self.config_error}")
             return held, code, None, 0
@@ -1723,8 +1723,9 @@ class Chain:
 
     def _judge(self, sid, start, which="abcde"):
         """(reason, marker, count) as the files, the guards and the clock stand now; the marker
-        is None where the chain stops whatever the clock does: under the floor that is where
-        the helpers or a draft hold too."""
+        is None where the chain stops whatever the clock does. No helper's record and no draft
+        is read: they hold the launcher's own end of a live sitting (`_ready`), and this one
+        has exited."""
         sdir = resolver.session_dir(self.state, sid)
         if "e" in which:                     # the launcher's own end resolved before it
             try:
@@ -1735,21 +1736,12 @@ class Chain:
         marker = _json(sdir / hooks.MARKER)
         now = self.fx.now()
         reason = self._checks(sdir, sid, start, now, which)
-        if reason not in (None, "floor") or (reason == "floor" and self._work_holds(sdir, now)):
+        if reason not in (None, "floor"):
             return reason, None, 0
         count = self._count(now)
         if count is None:
             count = sum(1 for t in self.tally if t > now - 86400)
         return reason, marker, count
-
-    def _work_holds(self, sdir: Path, now: float) -> bool:
-        """The helpers or a draft hold, read as `_ready` reads them, under its ceiling."""
-        if self._past_ceiling(sdir, now):
-            return False
-        held, stamp, _ = helper_hold(sdir, now, self.fx.monotonic(), dict(self._first),
-                                     self.g["settle"], self.stale_call)
-        return bool(held or stamp) or draft_holds(sdir, now,
-                                                  self.g.get(DRAFT_QUIET, DRAFT_QUIET_S))
 
     # ---- the grace, the stop, the signals (§3.4, §3.7) ---------------------------------
 

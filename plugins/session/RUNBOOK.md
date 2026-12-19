@@ -1039,7 +1039,10 @@ RESPAWN stops the chain, and a crash (a nonzero exit) is never restarted.
 A sitting that closed on RESPAWN and then exits 0 by itself under the floor (a
 person closed the idle window, say) is restarted once the floor has passed: the
 launcher says at once when that is, and a Ctrl-C, a signal or a STOP file until
-then ends the chain at once. After the wait it checks everything again.
+then ends the chain at once. After the wait it checks everything again but
+the helpers and an unsent prompt: those hold only while the sitting lives, so
+that the launcher does not end one at work, and once it has exited 0 neither
+holds its restart.
 Every stop but a hang-up prints a start line that runs as printed (after a
 hang-up the launcher writes nothing more to the terminal).
 
@@ -1121,9 +1124,11 @@ hang-up the launcher writes nothing more to the terminal).
   of the sitting that no confirm names is held `not-main` once it has stood
   `settle` seconds, and a foreground close that confirms it clears it. A hold
   that never lifts ends with the sitting: exit it, and the chain stops with
-  that reason. The floor alone is the exception: the launcher waits out the
-  rest of it and restarts, unless a helper or an unsent prompt holds too, when
-  the chain stops with `floor`.
+  that reason: a cap, STOP file, config or `not-respawn` hold that the last
+  poll saw stays the reason, even where it lifted since. The floor is the
+  exception: the launcher waits out the rest of it and restarts. A helper or
+  an unsent prompt that held the end holds nothing once the sitting has
+  exited 0.
 - The band counts down to that end. Once a respawn is marked and confirmed and
   the turn has ended, the session's line says `respawn in 1:12`, or `respawn
   at the floor in 4:10` where the floor is the later, and leaves the age out.

@@ -89,9 +89,9 @@ The launcher never opens a transcript and never stats one.
 |---|---|
 | no confirmed marker under `U` | stops (`no-marker`), with the child's status as its own |
 | a marker, and the launcher ended the child | rechecks (b) and (c), then restarts after the grace |
-| a marker, and the child exited 0 on its own (the owner's `/exit`) | runs checks (a) to (e), then restarts or stops; where (e) alone fails and no helper or draft holds, waits out the rest of the floor, runs them again and restarts |
+| a marker, and the child exited 0 on its own (the owner's `/exit`) | runs checks (a) to (e), then restarts or stops; where (e) alone fails, waits out the rest of the floor, runs them again and restarts; no helper's record and no draft is read, since both hold only the launcher's own end of a live sitting (§3.3) |
 | a marker, and the child ended non-zero or by a signal the launcher did not send | stops (`crash`) with the child's status, never restarting |
-| a check other than (e) held at the marker or before the signal | stops with that check's reason |
+| a check other than (e) held at the marker or before the signal | stops with that check's reason, as the last poll saw it: it is at most one poll old, and a stop file that a person touched is meant |
 | the launcher took SIGHUP or SIGTERM | stops (`hangup`, `terminated`) |
 
 The checks bind the marker to this sitting (F2):
@@ -139,7 +139,7 @@ The launcher is the shell's foreground job. Its child runs in the launcher's own
 - **It never runs print mode.** `-p` is in the forbidden family (§3.1), so Claude Code 2.1.292's change (6 October 2026: a one-shot `claude -p` run now waits for its background commands rather than stopping them about 5 seconds after the final result; the changelog) does not touch the launcher. It touches the relay's `-p` children, whose design lives in the relay's repository.
 - **It never poses as a relay sitting.** It never sets `CLAUDE_SESSION_DEPTH` or `RELAY_ROW`.
 - **It restarts only on a confirmed RESPAWN.** It never restarts a sitting whose marker is missing or unconfirmed by the main thread, or whose Next act no longer opens on RESPAWN at decision time, or whose charter was not touched in this sitting.
-- **It never restarts after a crash.** That covers a non-zero exit or a signal it did not send, and also a hang-up, and the case where the stop file or the cap holds; the floor delays a restart and never drops one, unless a helper or a draft holds too.
+- **It never restarts after a crash.** That covers a non-zero exit or a signal it did not send, and also a hang-up, and the case where the stop file or the cap holds; the floor delays a restart and never drops one.
 - **It ends only a sitting it will restart.** It never ends a sitting while the main thread's turn is open. It never loops faster than the floor, and never restarts more often than the cap in 24 h.
 - **It never leaves the owner's terminal.** It never runs headless (`-p`), never detaches (no `nohup`, tmux or launchd), and never schedules. The rule is this launcher's: a service session, a headless process that a supervisor holds outside any terminal, is not started by this launcher.
 - **It never reads content.** It never reads or stats a transcript, never edits a charter, never commits, and never deletes a stop file.
@@ -256,4 +256,4 @@ These are measured on the installed `claude` by an attended sitting or by the ow
 - 2026-11-20, packet rc2 (rc1's two wish-list leads): §3.3 step 2, an unconfirmed marker of the sitting is held `not-main` after `settle`; §3.9, a main-thread background job is recorded and a RESPAWN close is refused once while one is not known to have ended.
 - 2026-11-20, packet rc3 (pl2 review 1's L1, L2, L11): §3.3, the PostToolUse line for a close run from a script and its three forms, the chained CHECKPOINT line making room for the short one.
 - 2026-12-12, packet rs2-service-profile (hq design/53 §7): §3.8, the terminal rule is said to be this launcher's, and a service session a supervisor holds is not started by it.
-- 2026-12-18, row s2-run-restart-sends-prompt (two chains ended at the floor after a RESPAWN close, and one restarted with no prompt): §3.4, §3.5, §3.8, criterion 10 and C4, a sitting that exits 0 on its own under the floor is restarted once the floor has passed, everything judged again first; and where `run` left `run.prompt` out because the repo had no charter folder, each restart looks again and sends it once the folder is there.
+- 2026-12-18, row s2-run-restart-sends-prompt (two chains ended at the floor after a RESPAWN close, and one restarted with no prompt): §3.4, §3.5, §3.8, criterion 10 and C4, a sitting that exits 0 on its own under the floor is restarted once the floor has passed, checks (a) to (e) judged again first and neither a helper's record nor a draft holding it; and where `run` left `run.prompt` out because the repo had no charter folder, each restart looks again and sends it once the folder is there.
