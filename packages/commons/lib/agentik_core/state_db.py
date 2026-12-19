@@ -1395,7 +1395,8 @@ def _add_rows(conn, table: str, rows: list) -> None:
 
 
 def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | None = None,
-                    identity: Identity | None = None, claim: bool = False) -> dict:
+                    identity: Identity | None = None, claim: bool = False,
+                    in_window=None) -> dict:
     """Restore `snapshot`, an object `_read_snapshot` returned, in one transaction that any
     error rolls back: an open item or a parked finding the store lacks is added with the
     snapshot's values, and one it holds, in any status, is left as it is. A tombstone closes
@@ -1412,7 +1413,12 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
     `names_written` (those with a row added or closed) and `differ`, the (`work_item` or
     `finding`, records name, key) of each row left as it was that differs: one whose
     content does: its ids, its source's place and digest, and the second it was stamped
-    (`imported_at`, `parked_at`) are left out."""
+    (`imported_at`, `parked_at`) are left out.
+
+    `in_window`, where given, is `(closed_at, done_date) -> bool`: a tombstone that names an
+    item the store holds closed with no closure of its own in the window is compared with the
+    store's stamps in place of its own, so it differs by its status alone. That is read here,
+    inside the transaction, like every other read the import writes, counts or compares from."""
     tombstones = snapshot.get("closed_tombstones", [])
     lists = (snapshot["work_items"], snapshot["findings"], tombstones)
     counts = dict.fromkeys((
@@ -1456,6 +1462,9 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
                 written.add(row["records_repo"])
                 counts["work_items_closed"] += 1
             else:
+                if in_window is not None and not in_window(held["closed_at"],
+                                                           held["done_date"]):
+                    row = dict(row, closed_at=held["closed_at"], done_date=held["done_date"])
                 left("work_items", "work_item", "key", held, row)
         _add_rows(conn, "work_items", new)
         written.update(r["records_repo"] for r in new)

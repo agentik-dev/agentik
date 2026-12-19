@@ -1631,9 +1631,10 @@ def _state_import(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str
         return refuse("store_unavailable", exc.reason)
     try:
         try:
-            done = state_db.import_snapshot(conn, _stamps_as_held(conn, snapshot, now_ts),
-                                            now_ts, records_repo=own_name,
-                                            identity=identity, claim=bool(ns.records_repo))
+            done = state_db.import_snapshot(
+                conn, snapshot, now_ts, records_repo=own_name, identity=identity,
+                claim=bool(ns.records_repo),
+                in_window=lambda closed_at, done_date: _in_window(closed_at, done_date, now_ts))
         except state_db.RecordsNameTaken as refused:
             return _refuse_taken(t, json_mode, conn, real_prod, refused, verb=label,
                                  schema=schema)
@@ -1681,27 +1682,6 @@ def _state_import(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str
         rows.append(("warn", "search_index", index_skipped))
     t.reading(header=label, grade="healthy", rows=rows, passed=1, all_rows=True)
     return 0
-
-
-def _stamps_as_held(conn: sqlite3.Connection, snapshot: Dict[str, Any],
-                    now_ts: float) -> Dict[str, Any]:
-    """`snapshot`, where a tombstone names an item the store holds closed with no closure of its
-    own in the window, with the store's stamps in place of its own: there an export writes the
-    standing file's stamps (`_with_carried`), and `state import` leaves the item as it is, so
-    such a tombstone differs from the store by its status alone. Others are as they were."""
-    rows = snapshot.get("closed_tombstones")
-    if not rows:
-        return snapshot
-    held = {(repo, key): (closed_at, done_date) for repo, key, closed_at, done_date in
-            conn.execute("SELECT records_repo, key, closed_at, done_date FROM work_items "
-                         "WHERE status != 'open'")}
-    out = []
-    for row in rows:
-        stamps = held.get((row["records_repo"], row["key"]))
-        if stamps is not None and not _in_window(stamps[0], stamps[1], now_ts):
-            row = dict(row, closed_at=stamps[0], done_date=stamps[1])
-        out.append(row)
-    return dict(snapshot, closed_tombstones=out)
 
 
 STANDING_REPLACED = "replaced unread, so no closure is carried from it: "
