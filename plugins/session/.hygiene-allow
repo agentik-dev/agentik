@@ -209,3 +209,6 @@ plugin/lib/_vendor/agentik_core/repo_cli.py: sibling
 plugin/lib/_vendor/agentik_core/repo_config.py: sibling
 plugin/lib/_vendor/agentik_core/settle.py: sibling
 plugin/lib/_vendor/agentik_core/work_cli.py: sibling
+# row s2-cutover-ancestry-refusal: the refusal's fixtures name a root ledger's file, its folder
+# and its log, as the check reads them
+tests/test_s2_ancestry_refusal.py: sibling
