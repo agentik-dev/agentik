@@ -13,18 +13,27 @@ tree. Everything in the repository is read as git objects at REF, never from the
 
 The installed-plugins file is version 2: `plugins` maps `<name>@<marketplace>` to a list of
 entries holding `version` and `gitCommitSha`. A plugin of this marketplace whose entry records no
-commit is named (`no-commit`) for a person to check by hand, and refuses nothing.
+commit is named (`no-commit`) for a person to check by hand, and refuses nothing. An entry of any
+other marketplace is not read past its key. The file is opened without blocking and must be a
+regular file, so a FIFO is exit 2 and never a hang (R12).
 
 Where `import.lock` stands at REF (row s2-cutover-ancestry-refusal R2), each component has a row
 in it whose commit is an ancestor of REF (else `import-lock`), and its final tag is that commit or
 its ancestor (else `final-tag-not-in-import`). An installed commit is judged against REF, since a
-plugin installed after the cutover is at no import.
+plugin installed after the cutover is at no import. Each name of `import.lock` and each plugin of
+the marketplace file has a row in `components.tsv` (else `components`), so a table with a row
+missing never hides a final tag (R15).
+
+The git calls fetch nothing: in a partial clone an object that is not here is unreadable (R16).
+An installed commit that is not here is no ancestor of REF, since a clone that leaves out files
+or folders still holds every commit of its history.
 
 `guard` is what a command that is about to write calls (R1, R3): it applies only where
 `import.lock` stands at REF, HEAD unless given, and is silent for any other repository or folder.
 It reads an installed-plugins file that does not exist as no plugin installed, named in a line
 with the tags, the ledger and the prefixes still judged, and names a plugin of the marketplace
-that has no entry while DIR/agentik-<name> is a file. `--guard` prints its lines on stderr.
+that has no entry while DIR/agentik-<name> is a file. `--guard` prints its lines on stderr, each
+one line with no control character.
 
 Exit 0: accepted. Exit 1: refused, one `ancestry: refused: <reason>: <subject>: <detail>` line a
 finding. Exit 2: unreadable input (an installed-plugins file that is missing or not version 2, a
@@ -33,7 +42,9 @@ ref or `components.tsv` that is not there, a git call that failed). Nothing is w
 
 import json
 import os
+import stat
 import sys
+import unicodedata
 from dataclasses import dataclass
 from typing import NamedTuple, Optional, Tuple
 
@@ -77,11 +88,26 @@ def is_commit_id(s):
     return isinstance(s, str) and len(s) in (40, 64) and set(s) <= HEX
 
 
-def read_installed(path):
-    """`plugins` of a version-2 installed-plugins file, each value a list of entry objects."""
+def read_regular(path):
+    """The bytes of the regular file at `path`, a link followed. Anything else is an OSError and
+    is never waited on: the open does not block, and the open file is judged again."""
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise OSError("not a regular file")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            return f.read()
+    finally:
+        os.close(fd)
+
+
+def read_installed(path):
+    """`plugins` of a version-2 installed-plugins file, each value a list. Its entries are judged
+    by entries_of, for the one marketplace that is read."""
+    try:
+        data = json.loads(read_regular(path).decode("utf-8"))
     except (OSError, ValueError) as exc:
         raise InputError("the installed-plugins file %s cannot be read: %s" % (path, exc))
     if not isinstance(data, dict) or data.get("version") != INSTALLED_VERSION:
@@ -90,18 +116,24 @@ def read_installed(path):
     plugins = data.get("plugins")
     if not isinstance(plugins, dict):
         raise InputError("the installed-plugins file %s holds no `plugins` object" % path)
-    out = {}
-    for key, value in plugins.items():
-        entries = value if isinstance(value, list) else [value]
-        for e in entries:
-            if not isinstance(e, dict):
-                raise InputError("the installed entry of %s is not an object" % key)
-            sha = e.get("gitCommitSha")
-            if sha not in (None, "") and not is_commit_id(sha):
-                raise InputError("the installed entry of %s records %r, not a commit id"
-                                 % (key, sha))
-        out[key] = entries
-    return out
+    return {key: value if isinstance(value, list) else [value] for key, value in plugins.items()}
+
+
+def entries_of(plugins, key):
+    """The installed entries of `key`, each an object with a commit id or none."""
+    for e in plugins[key]:
+        if not isinstance(e, dict):
+            raise InputError("the installed entry of %s is not an object" % key)
+        sha = e.get("gitCommitSha")
+        if sha not in (None, "") and not is_commit_id(sha):
+            raise InputError("the installed entry of %s records %r, not a commit id" % (key, sha))
+    return plugins[key]
+
+
+def one_line(text):
+    """`text` as one line: each run of white space is one space, then no control character."""
+    return "".join(c for c in " ".join(text.split())
+                   if unicodedata.category(c) not in ("Cc", "Cf"))
 
 
 def is_absent(path):
@@ -139,11 +171,12 @@ class Ancestry:
         self.top = os.path.realpath(top)
         self.installed = installed
         self.ref = ref
-        self.env = scrubbed_env(env)
+        self.env = dict(scrubbed_env(env), GIT_NO_LAZY_FETCH="1")    # R16: no remote is asked
         self.refusals = []
         self.named = []
         self.stats = {}
         self._trees = {}
+        self.listed = []                # the marketplace file's plugin names
         self.empty = None
         self.commit = None
         self.guarding = guarding        # R3's two lines are guard's alone
@@ -217,7 +250,8 @@ class Ancestry:
         if not os.path.isdir(self.top):
             raise InputError("%s is not a folder" % self.top)
         _rc, out = self.git("rev-parse", "--show-toplevel")
-        if os.path.realpath(_decode(out).strip()) != self.top:
+        # by device and inode: git prints the stored spelling, realpath keeps the typed one (R13)
+        if not os.path.samefile(_decode(out).rstrip("\n"), self.top):
             raise InputError("%s is not the top of a git checkout" % self.top)
         _rc, out = self.git("hash-object", "-t", "tree", "--stdin", stdin=b"")
         self.empty = _decode(out).strip()
@@ -255,8 +289,11 @@ class Ancestry:
         if not commit:
             raise InputError("no commit at %s" % self.ref)
         names = self.components(commit)
-        self.check_tags(names, commit, self.lock(commit))
+        lock = self.lock(commit)
+        self.check_tags(names, commit, lock)
         market = self.check_marketplace(commit)
+        if lock is not None:
+            self.check_table(names, lock)
         self.check_ledger(commit)
         self.check_installed(plugins, market, commit)
         self.stats.update({"commit": commit, "components": len(names)})
@@ -315,6 +352,15 @@ class Ancestry:
                 self.refuse(reason, tag, "its commit %s is not an ancestor of %s"
                             % (oid[:12], of))
 
+    def check_table(self, names, lock):
+        """R15: refuse each name of the lock and of the marketplace that `components.tsv` lacks."""
+        for name in dict.fromkeys(list(lock) + self.listed):
+            if name not in names:
+                where = [f for f, found in ((LOCK, lock), (MARKETPLACE, self.listed))
+                         if name in found]
+                self.refuse("components", name, "%s names it and %s has no row for it, so its "
+                            "final tag is not judged" % (" and ".join(where), COMPONENTS))
+
     def check_marketplace(self, commit):
         """The marketplace's name, after each plugin's source is found in the tree; None where
         the file is not there."""
@@ -333,6 +379,7 @@ class Ancestry:
                              % (MARKETPLACE, self.ref))
         for p in data["plugins"]:
             name, src = str(p.get("name", "?")), p.get("source")
+            self.listed.append(name)
             if not isinstance(src, str):
                 self.refuse("prefix-lookup", name, "its source is not a path in this repository")
                 continue
@@ -380,7 +427,7 @@ class Ancestry:
             if not at or market is None or mk != market:
                 continue
             judged += 1
-            for e in plugins[key]:
+            for e in entries_of(plugins, key):
                 sha = e.get("gitCommitSha")
                 if not sha:
                     self.named.append(Refusal("no-commit", key, "version %s records no commit; "
@@ -441,7 +488,7 @@ def guard(top, installed, *, ref="HEAD", bindir=None, env=None):
     except Exception as exc:                      # noqa: BLE001 - fail closed, never raise
         v = Verdict(EXIT_ERROR, (), str(exc) or type(exc).__name__, {})
         lines = report(v)
-    return Guard(True, v.code, tuple(" ".join(x.split()) for x in lines))
+    return Guard(True, v.code, tuple(one_line(x) for x in lines))
 
 
 USAGE = ("usage: ancestry <top> <installed-plugins file> [--ref REF]\n"
