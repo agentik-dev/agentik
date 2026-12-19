@@ -2,12 +2,15 @@
 where a repository on this machine that it would install from holds an `import.lock` and a final
 tag or an installed plugin's commit is not in the import, or the root ledger does not resolve.
 A source checkout is judged again between its pull and the install that uses it (R14), also where
-the pull failed after it moved HEAD (R22), and each `file://` url with no repository behind it is
-said to be unjudged (R17).
+the pull failed after it moved HEAD (R22). The update goes on unchecked only where an install's own
+record names a GitHub or packaged release (R27); a recorded local folder that is no repository here,
+and an install with no record of its origin, are refused (R28); and nothing is installed from a
+checkout that is not as it was judged (R30).
 
 Every repository, home, state root and marketplace folder is a temporary one, `claude` and `ps`
 are stubs, and the suite runs from a copy of plugin/ that is no git checkout."""
 
+import hashlib
 import json
 import os
 import re
@@ -325,7 +328,7 @@ class UpdateAncestry(SuitePlaneBase):
         path = os.path.join(self.market, ".claude-plugin", "marketplace.json")
         good = Path(path).read_text(encoding="utf-8")
         self.write(path, "{")
-        _, err = self.assertNothingRan("--yes", code=2)
+        _, err = self.assertNothingRan("--yes")           # R28: a damaged record, 2 before it
         self.assertIn(path, err)
         self.write(path, good)
         self.commit({"import.lock": "session\tplugins/session\tnone\tx\n"}, "a lock with no commit")
@@ -570,9 +573,9 @@ class UpdateAncestry(SuitePlaneBase):
         self.assertTrue([x for x in json.loads(out)["steps"]
                          if "checks its ancestry again" in json.dumps(x)], out)
 
-    # ---- a url with no repository behind it (R17)
+    # ---- a url with no repository behind it (R17, then R28: refused, where it was a line)
 
-    def test_each_url_with_no_repository_is_said_beside_one_that_is_judged(self):
+    def test_each_url_with_no_repository_is_refused_beside_one_that_is_judged(self):
         self.install(self.imported())
         bare, gone = Path(self.bare("made-up.git")).as_uri(), "file:///no/such/made-up"
         good = Path(self.top).as_uri()
@@ -581,34 +584,28 @@ class UpdateAncestry(SuitePlaneBase):
             with self.subTest(urls=urls):
                 self.entries(*urls)
                 rc, out, err = self.update("--dry-run")
-                self.assertEqual(rc, 0, out + err)
-                lines = [x for x in said(err) if UNCHECKED in x]
+                self.assertEqual(rc, 1 if want else 0, out + err)
+                lines = [x for x in err.splitlines() if "ancestry: refused: local-source: " in x]
                 self.assertEqual(len(lines), len(want), err)
                 for line, url in zip(lines, want):
-                    self.assertIn(url, line)
-                    self.assertNotIn("on this machine", line)
-        self.entries(bare, good)
-        for flags in (("--dry-run", "-q"), ("--dry-run", "--json")):
-            rc, out, err = self.update(*flags)
-            self.assertEqual((rc, said(out + err)), (0, []), out + err)
+                    self.assertIn(url[len("file://"):], line)
 
     def test_a_url_with_no_repository_is_said_beside_a_refusal(self):
         self.install(self.imported(ledger=LEDGER_1))      # mutant 09 of review 2
-        bare = Path(self.bare("made-up.git")).as_uri()
-        self.entries(bare, Path(self.top).as_uri())
+        bare = self.bare("made-up.git")
+        self.entries(Path(bare).as_uri(), Path(self.top).as_uri())
         _, err = self.assertNothingRan("--yes")
         self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
-        self.assertEqual([bare in x for x in said(err) if UNCHECKED in x], [True], err)
+        self.assertIn("ancestry: refused: local-source: " + bare, err)
 
-    def test_a_bare_repository_inside_an_ordinary_one_is_said(self):
+    def test_a_bare_repository_inside_an_ordinary_one_is_refused(self):
         plain = self.plain("ordinary")                    # mutant 10
         self.imported()
-        inner = Path(self.bare(os.path.join("ordinary", "inner.git"))).as_uri()
+        inner = self.bare(os.path.join("ordinary", "inner.git"))
         self.install()
-        self.entries(inner, Path(plain).as_uri())
-        rc, out, err = self.update("--dry-run")
-        self.assertEqual(rc, 0, out + err)
-        self.assertEqual([inner in x for x in said(err)], [True], err)
+        self.entries(Path(inner).as_uri(), Path(plain).as_uri())
+        _, err = self.assertNothingRan("--dry-run")
+        self.assertIn("ancestry: refused: local-source: " + inner, err)
 
     def test_one_repository_by_two_spellings_is_judged_once(self):
         self.install(self.imported(ledger=LEDGER_1))      # mutant 05
@@ -646,12 +643,366 @@ class UpdateAncestry(SuitePlaneBase):
                 rc, out, err = self.update(*flags)
                 self.assertEqual((rc, said(out + err)), (0, []), out + err)
 
-    def test_a_folder_marketplace_outside_git_says_so(self):
-        self.register(urls=False)
+    def test_a_folder_marketplace_outside_git_is_refused(self):
+        self.register(urls=False)                         # R28; R6 said a line and went on
         self.install()
+        _, err = self.assertNothingRan("--yes")
+        self.assertIn("ancestry: refused: local-source: " + self.market, err)
+
+    # ---- a release: gone on with, one line, its package checked (R27)
+
+    def github(self, source=None, version=None, files=None):
+        """The agentik marketplace from GitHub with session 1.0.0 installed. With `source`, its
+        catalogue names that folder of the marketplace's own copy, which holds `files`."""
+        self.run_stub("plugin", "marketplace", "add", "agentik-dev/agentik")
+        self.install()
+        if source:
+            at = os.path.join(self.plugins, "marketplaces", "agentik")
+            self.write(os.path.join(at, ".claude-plugin", "marketplace.json"), {
+                "name": "agentik", "plugins": [{"name": "session", "source": source}]})
+            self.package(os.path.join(at, source), files, version)
+
+    def package(self, root, files=None, version=None, listed=None, lines=None):
+        """A package's vendored files, under a manifest of `listed` (or of what they hold)."""
+        if version:
+            self.write(os.path.join(root, ".claude-plugin", "plugin.json"),
+                       {"name": "session", "version": version})
+        if files is None:
+            return
+        vendor = os.path.join(root, "lib", "_vendor")
+        for rel, text in files.items():
+            self.write(os.path.join(vendor, rel), text)
+        rows = files if listed is None else listed
+        self.write(os.path.join(vendor, "MANIFEST.sha256"), lines if lines is not None else
+                   "# made_up made/up\n" + "".join("%s  %s\n" % (hashlib.sha256(t.encode()).hexdigest(), r)
+                                                  for r, t in sorted(rows.items())))
+
+    def claude(self, when, act):
+        """`claude` as the stub has it; after `plugin <when>` it runs the shell lines `act`."""
+        base = self.make_stub("claude", CLAUDE_STUB, folder=os.path.join(self.tmp, "base"))
+        self.make_stub("claude", "#!/bin/sh\n'%s' \"$@\"\nrc=$?\ncase \"$*\" in \"plugin %s \"*)\n%s\n;;\n"
+                                 "esac\nexit $rc\n" % (base, when, act))
+
+    def brings(self, version="1.1.0", **package):
+        """`claude plugin update` installs session `version`, its package as `package` says."""
+        shutil.rmtree(os.path.join(self.tmp, "brought"), True)
+        self.package(os.path.join(self.tmp, "brought"), **package)
+        self.write(os.path.join(self.home, "versions.json"), {KEY: version})
+        self.claude("update", "cp -R '%s/.' '%s'" % (
+            os.path.join(self.tmp, "brought"),
+            os.path.join(self.plugins, "cache", "agentik", "session", version)))
+
+    def session_placed(self):
+        return os.path.exists(os.path.join(self.bindir, "agentik-session"))
+
+    def test_a_whole_release_is_installed_with_one_line(self):
+        self.github()
+        self.brings(files={"made_up/a.py": "a = 1\n"})
         rc, out, err = self.update("--yes")
-        self.assertEqual(rc, 0, out + err)
-        self.assertEqual([UNCHECKED in x for x in said(err)], [True], err)
+        self.assertEqual((rc, self.session_placed(), len(said(err))), (0, True, 1), out + err)
+        self.assertIn("no file hashes to check for session", said(err)[0])      # 1.0.0 lists none
+        rc, out, err = self.update("--dry-run")
+        self.assertEqual((rc, len(said(err))), (0, 1), out + err)
+        self.assertNotIn("no file hashes", said(err)[0])  # what is installed now lists its files
+
+    def test_a_release_whose_files_are_not_its_manifests_is_refused(self):
+        good = {"made_up/a.py": "a = 1\n"}
+        shapes = {"edited": dict(files={"made_up/a.py": "a = 2\n"}, listed=good),
+                  "gone": dict(files={}, listed=good),
+                  "added": dict(files=dict(good, **{"made_up/b.py": "b = 1\n"}), listed=good),
+                  "no row": dict(files=good, lines="# made_up made/up\n"),
+                  "no hash": dict(files=good, lines="made_up/a.py\n"),
+                  "a path outside": dict(files=good, lines="%s  ../../x\n" % ("ab" * 32))}
+        self.github()
+        for k, (name, package) in enumerate(shapes.items()):
+            with self.subTest(shape=name):
+                self.brings(version="1.%d.0" % (k + 1), **package)
+                rc, out, err = self.update("--yes")
+                self.assertEqual((rc, self.session_placed()), (1, False), out + err)
+                self.assertIn("ancestry: refused: package-hash: " + KEY, err)
+
+    def test_a_release_of_a_lower_version_is_refused(self):
+        self.github()
+        self.write(os.path.join(self.home, "versions.json"), {KEY: "0.9.0"})
+        rc, out, err = self.update("--yes", "--json")
+        doc = json.loads(out)
+        self.assertEqual((rc, doc["error"]["code"], self.session_placed()), (1, "ancestry", False), out)
+        self.assertIn("version-down: %s: 0.9.0" % KEY, doc["error"]["findings"][0])
+
+    def test_a_release_is_refused_from_the_marketplaces_copy_before_its_install(self):
+        good = {"made_up/a.py": "a = 1\n"}
+        for name, version, files, finding in (("lower", "0.9.0", good, "version-down"),
+                                              ("edited", "1.1.0", good, "package-hash")):
+            with self.subTest(shape=name):
+                shutil.rmtree(self.plugins, True)
+                self.github("./session", version, files)
+                at = os.path.join(self.plugins, "marketplaces", "agentik", "session")
+                if name == "edited":
+                    self.write(os.path.join(at, "lib", "_vendor", "made_up", "a.py"), "a = 2\n")
+                before = Path(self.plugins, "installed_plugins.json").read_bytes()
+                rc, out, err = self.update("--yes")
+                self.assertEqual((rc, self.calls()), (1, ["plugin marketplace update agentik"]), out + err)
+                self.assertIn("ancestry: refused: %s: %s" % (finding, KEY), err)
+                self.assertEqual(Path(self.plugins, "installed_plugins.json").read_bytes(), before)
+                os.unlink(os.path.join(self.home, "claude_calls.log"))
+
+    # ---- a record of a local source that is not here, and no record (R28)
+
+    def assertRefusedOrigin(self, record, path, **env):
+        """Exit 1, nothing run or written, the record and the path named, and the same in JSON."""
+        for flags in (("--yes",), ("--dry-run",)):
+            _, err = self.assertNothingRan(*flags, **env)
+            lines = [x for x in err.splitlines() if "ancestry: refused: " in x]
+            self.assertTrue([x for x in lines if record in x and path in x], err)
+        out, err = self.assertNothingRan("--yes", "--json", **env)
+        error = json.loads(out)["error"]
+        self.assertEqual((error["code"], said(err)), ("ancestry", []))
+        self.assertTrue([x for x in error["findings"] if record in x and path in x], out)
+
+    def shapes(self):
+        """[(what stands there, a path)] of a recorded folder that is no repository."""
+        plain, file = os.path.join(self.tmp, "plain-folder"), os.path.join(self.tmp, "a-file")
+        shut, broken = os.path.join(self.tmp, "shut"), os.path.join(self.tmp, "broken")
+        for d in (plain, shut, os.path.join(broken, ".git")):
+            os.makedirs(d, exist_ok=True)
+        self.write(file, "x\n")
+        os.chmod(shut, 0)
+        self.addCleanup(os.chmod, shut, 0o755)
+        found = [("absent", os.path.join(self.tmp, "gone")), ("a file", file),
+                 ("no repository", plain), ("a broken .git", broken)]
+        return found + ([("unreadable", shut)] if os.geteuid() else [])
+
+    def test_a_marketplace_folder_that_is_no_repository_is_refused(self):
+        self.install()
+        known = os.path.join(self.plugins, "known_marketplaces.json")
+        for what, path in self.shapes():
+            with self.subTest(what=what):
+                self.write(known, {"agentik": {"source": {"source": "directory", "path": path},
+                                               "installLocation": path}})
+                if os.path.isdir(path) and os.access(path, os.W_OK):
+                    self.write(os.path.join(path, ".claude-plugin", "marketplace.json"), {
+                        "name": "agentik", "plugins": [{"name": "session", "source": "./session"}]})
+                self.assertRefusedOrigin(known, path)
+
+    def test_a_file_url_with_no_repository_is_refused(self):
+        self.install()
+        for what, path in self.shapes():
+            with self.subTest(what=what):
+                self.entries(Path(path).as_uri())
+                self.assertRefusedOrigin(os.path.join(self.market, ".claude-plugin", "marketplace.json"), path)
+
+    def test_a_source_checkout_that_is_no_repository_is_refused(self):
+        self.make_stub("agy")
+        sources = os.path.join(self.state, "agentik-harness", "sources.json")
+        config = os.path.join(self.config, "agentik", "config.yaml")
+        env = dict(host="agy", AGENTIK_SKIP_SOURCE_PULL="")
+        for what, path in self.shapes():
+            with self.subTest(what=what):
+                self.write(sources, {"agentik-observer": path})
+                self.assertRefusedOrigin(sources, path, **env)
+                os.unlink(sources)
+                self.write(config, "sources:\n  harness: %s\n" % path)
+                self.assertRefusedOrigin(config, path, **env)
+                os.unlink(config)
+
+    def test_a_damaged_source_record_is_refused(self):
+        self.make_stub("agy")
+        sources = os.path.join(self.state, "agentik-harness", "sources.json")
+        config = os.path.join(self.config, "agentik", "config.yaml")
+        env = dict(host="agy", AGENTIK_SKIP_SOURCE_PULL="")
+        for path, text in ((sources, "{"), (sources, "[]"), (sources, '{"agentik-harness": 7}'),
+                           (sources, '{"agentik-harness": "code/here"}'),
+                           (config, "sources: here\n"), (config, "sources:\n  observer: code/here\n")):
+            with self.subTest(path=os.path.basename(path), text=text):
+                self.write(path, text)
+                self.assertRefusedOrigin(path, path, **env)
+                os.unlink(path)
+
+    def test_an_install_with_no_record_of_its_origin_is_refused(self):
+        self.install()
+        known = os.path.join(self.plugins, "known_marketplaces.json")
+        for doc in (None, "{", "[]", {}, {"agentik": {}}, {"agentik": {"source": "agentik-dev/agentik"}},
+                    {"agentik": {"source": {"source": "directory"}}},
+                    {"agentik": {"source": {"source": "directory", "path": "code/here"}}},
+                    {"agentik": {"source": {"source": "github"}}},
+                    {"agentik": {"source": {"source": "github", "repo": "../here"}}},
+                    {"agentik": {"source": {"source": "git", "url": "https://git.example.invalid/a/b"}}}):
+            with self.subTest(doc=doc):
+                if os.path.exists(known):
+                    os.unlink(known)
+                if doc is not None:
+                    self.write(known, doc)
+                self.assertRefusedOrigin(known, "agentik")
+
+    def test_a_marketplace_on_a_local_git_url_is_judged_or_refused(self):
+        self.install(self.imported(ledger=LEDGER_1))
+        known = os.path.join(self.plugins, "known_marketplaces.json")
+        for url in (Path(self.top).as_uri(), self.top):
+            self.write(known, {"agentik": {"source": {"source": "git", "url": url}}})
+            _, err = self.assertNothingRan("--yes")
+            self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
+        self.write(known, {"agentik": {"source": {"source": "git", "url": "file:///no/such/made-up"}}})
+        self.assertRefusedOrigin(known, "/no/such/made-up")
+
+    def test_a_release_whose_catalogue_names_a_local_source_is_refused(self):
+        self.github()
+        at = os.path.join(self.plugins, "marketplaces", "agentik", ".claude-plugin", "marketplace.json")
+        self.write(at, {"name": "agentik", "plugins": [{"name": "session", "source": {
+            "source": "git-subdir", "url": "file:///no/such/made-up", "path": "plugin"}}]})
+        self.assertRefusedOrigin(at, "/no/such/made-up")
+
+    def test_a_damaged_installed_file_is_refused_where_nothing_is_judged(self):
+        self.github()
+        path = os.path.join(self.plugins, "installed_plugins.json")
+        self.write(path, "{")
+        self.assertRefusedOrigin(path, path)
+
+    def test_the_observers_own_record_decides_its_https_install(self):
+        self.make_stub("uv", "#!/bin/sh\necho \"uv $*\" >> \"$HOME/installed-from.log\"\n")
+        self.make_stub("agentik-observer")
+        self.make_stub("agy")
+        receipt = os.path.join(self.home, ".local", "share", "uv", "tools", "agentik-observer",
+                               "uv-receipt.toml")
+        row = '[tool]\nrequirements = [{ name = "agentik-observer"%s }]\n'
+        env = dict(host="agy", AGENTIK_SKIP_SOURCE_PULL="")
+        for text in (None, "", "[tool]\n", row % ', directory = "/made/up"', row % ', editable = "/made/up"',
+                     row % ', git = "file:///made/up"', row % ', path = "/made/up.whl"',
+                     row % ', url = "https://files.example.invalid/o.whl"'):
+            with self.subTest(text=text):
+                if text is not None:
+                    self.write(receipt, text)
+                self.assertRefusedOrigin(receipt, "/made/up" if text and "/made/up" in text else receipt, **env)
+        for text in (row % "", row % ', git = "https://github.com/agentik-dev/agentik-observer.git"'):
+            with self.subTest(text=text):
+                self.write(receipt, text)
+                rc, out, err = self.update("--yes", **env)
+                self.assertEqual((rc, len(said(err)), len(self.installed_from())), (0, 1, 1), out + err)
+                self.assertIn("agentik-observer", said(err)[0])
+                os.unlink(os.path.join(self.home, "installed-from.log"))
+
+    # ---- the folder it runs in decides nothing (A3)
+
+    def test_the_working_folder_decides_nothing(self):
+        outside, inside = os.path.join(self.tmp, "outside"), self.plain("inside")
+        os.makedirs(outside)
+
+        def answers():
+            found = []
+            for at in (self.work, inside, outside, self.top if os.path.isdir(self.top) else "/", None):
+                if at is None:                            # a folder removed under the command
+                    at = os.path.join(self.tmp, "removed")
+                    os.makedirs(at)
+                    p = subprocess.run(["/bin/sh", "-c", "rmdir '%s'; exec '%s' update --host claude --dry-run"
+                                        % (at, self.launcher)], cwd=at, env=self.make_env(),
+                                       capture_output=True, text=True, timeout=60)
+                    found.append((p.returncode, said(p.stderr)))
+                else:
+                    rc, _, err = self.run_exec(self.launcher, "update", "--host", "claude", "--dry-run", cwd=at)
+                    found.append((rc, said(err)))
+            return found
+
+        self.github()
+        got = answers()                                   # a release
+        self.assertEqual((got[0][0], got), (0, [got[0]] * 5))
+        self.imported(ledger=LEDGER_1)
+        self.register()
+        got = answers()                                   # a repository that is refused
+        self.assertEqual((got[0][0], got), (1, [got[0]] * 5))
+        self.entries("file:///no/such/made-up")
+        got = answers()                                   # a local source that is not here
+        self.assertEqual((got[0][0], got), (1, [got[0]] * 5))
+
+    def test_a_projects_own_entry_hides_no_marketplace(self):
+        self.imported(ledger=LEDGER_1)
+        self.entries(Path(self.plain("other-repository")).as_uri())
+        self.entries(Path(self.top).as_uri(), name="acme", market=os.path.join(self.market, "acme"))
+        self.run_stub("plugin", "install", "session@acme")
+        path = os.path.join(self.plugins, "installed_plugins.json")
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+        doc["plugins"][KEY] = [{"scope": "project", "projectPath": self.work, "version": "1.0.0",
+                                "installPath": "/x/made-up"}]
+        self.write(path, doc)
+        for at in (self.work, "/"):
+            with self.subTest(at=at):
+                rc, out, err = self.run_exec(self.launcher, "update", "--host", "claude", "--yes", cwd=at)
+                self.assertEqual((rc, self.calls()), (1, []), out + err)
+                self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
+
+    # ---- the install is bound to the commit that was judged (R30)
+
+    MOVE = "/usr/bin/git -C '%s' -c user.name=T -c user.email=t commit -q --allow-empty -m moved"
+
+    def at_the_install(self, act):
+        """A `git` that runs `act` once, at the second reading of HEAD after the pull: the first is
+        the verdict's, the second the one before the install."""
+        self.make_stub("git", "#!/bin/sh\nn=\"$HOME/../reads\"\ncase \" $* \" in\n*\" pull \"*) echo > \"$n\";;\n"
+                              "*\" rev-parse --verify --quiet HEAD \"*) if [ -f \"$n\" ]; then echo >> \"$n\"\n"
+                              "  if [ $(wc -l < \"$n\") -eq 3 ]; then\n  %s\n  fi; fi;;\nesac\n"
+                              "exec /usr/bin/git \"$@\"\n" % act)
+
+    def edits(self):
+        """{what happens between the verdict and the install: (its shell line, its finding)}."""
+        at = os.path.join(self.top, "plugins", "harness", "plugin")
+        return {"HEAD moved": (self.MOVE % self.top, "moved"),
+                "a file edited": ("echo '# x' >> '%s/bin/agentik-harness'" % at, "not-as-judged"),
+                "a file added": ("echo 'x = 1' > '%s/added.py'" % at, "not-as-judged"),
+                "nothing": (":", None)}
+
+    def test_a_checkout_that_moved_after_its_verdict_is_not_installed(self):
+        for k, what in enumerate(("HEAD moved", "a file edited", "a file added", "nothing")):
+            with self.subTest(what=what):
+                self.top = os.path.join(self.tmp, "bound-%d" % k)
+                _, new = self.behind({"later.py": "x = 2\n"})
+                act, finding = self.edits()[what]
+                self.at_the_install(act)
+                rc, out, err = self.pull("--yes")
+                if finding is None:
+                    self.assertEqual((rc, self.installed_from()), (0, ["install-cli at " + new]), out + err)
+                    continue
+                self.assertEqual((rc, self.installed_from(), self.placed()), (1, [], False), out + err)
+                self.assertIn("ancestry: refused: %s: %s" % (finding, self.top), err)
+
+    def test_the_commands_own_checkout_that_moved_after_its_verdict_is_not_installed(self):
+        for k, what in enumerate(("HEAD moved", "a file edited", "a file added", "nothing")):
+            with self.subTest(what=what):
+                self.top = os.path.join(self.tmp, "own-%d" % k)
+                self.behind({"later.py": "x = 2\n"}, whole=True)
+                self.write(os.path.join(self.config, "agentik", "config.yaml"),
+                           "sources:\n  agentik-observer: %s\n" % self.top)
+                act, finding = self.edits()[what]
+                self.at_the_install(act)
+                rc, out, err = self.own("observer")
+                self.assertEqual((rc, self.placed()), (1, False) if finding else (0, True), out + err)
+                if finding:
+                    self.assertIn("ancestry: refused: %s: %s" % (finding, self.top), err)
+
+    def test_an_install_that_moves_the_shared_checkout_stops_the_next(self):
+        self.behind({"later.py": "x = 2\n"})
+        self.make_stub("agentik-observer")
+        self.make_stub("uv", "#!/bin/sh\necho \"uv $*\" >> \"$HOME/installed-from.log\"\n%s\n" % (self.MOVE % self.top))
+        self.write(os.path.join(self.config, "agentik", "config.yaml"),
+                   "sources:\n  agentik-observer: %s\n  agentik-harness: %s\n"
+                   % (self.top, os.path.join(self.top, "plugins", "harness")))
+        rc, out, err = self.pull("--yes", "--json")
+        error = json.loads(out)["error"]
+        self.assertEqual((rc, error["code"], self.installed_from()),
+                         (1, "ancestry", ["uv tool install --force " + self.top]), out + err)
+        self.assertIn("ancestry: refused: moved: " + self.top, error["findings"][0])
+
+    def test_a_marketplaces_repository_that_moved_is_not_installed_from(self):
+        for k, (when, calls) in enumerate((("marketplace update", 1), ("update", 2))):
+            with self.subTest(when=when):
+                shutil.rmtree(self.plugins, True)
+                shutil.rmtree(self.market, True)
+                self.top = os.path.join(self.tmp, "market-%d" % k)
+                self.imported()
+                self.register()
+                self.install()
+                self.claude(when, self.MOVE % self.top)
+                rc, out, err = self.update("--yes")
+                self.assertEqual((rc, len(self.calls()), self.session_placed()), (1, calls, False), out + err)
+                self.assertIn("ancestry: refused: moved: " + self.top, err)
+                os.unlink(os.path.join(self.home, "claude_calls.log"))
 
 
 if __name__ == "__main__":

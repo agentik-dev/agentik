@@ -519,6 +519,22 @@ class Guard(Guarded):
                 self.assertEqual(tuple(ancestry.guard(str(folder), str(t.installed),
                                                       env=t.env)), (False, 0, ()))
 
+    def test_guard_refuses_no_repository_where_one_is_needed(self):
+        t = self.top()                                    # R29
+        d = WORK / "needed"
+        (d / "plain").mkdir(parents=True)
+        (d / "file").write_text("x")
+        for top in (d / "plain", d / "file", d / "gone", t.path / "plugins", ""):
+            with self.subTest(top=str(top)):
+                g = ancestry.guard(str(top), str(t.installed), env=t.env, needed=True)
+                self.assertEqual((g.code, len(g.lines)), (1, 1))
+                self.assertTrue(g.lines[0].startswith("ancestry: refused: no-repository: %s" % top), g.lines)
+                p = subprocess.run([sys.executable, "-I", "-B", ancestry.__file__, "--guard", str(top),
+                                    str(t.installed)], env=t.env, capture_output=True, text=True)
+                self.assertEqual((p.returncode, p.stderr.splitlines()), (1, list(g.lines)))
+        self.assertEqual(tuple(self.guard(t, needed=True)), (True, 0, ()))
+        self.assertEqual(tuple(self.guard(self.top(lock=None), needed=True)), (False, 0, ()))
+
     def test_guard_gives_checks_code_and_lines(self):
         t = self.top()
         self.assertEqual(tuple(self.guard(t)), (True, 0, ()))
@@ -945,6 +961,18 @@ class MakeLocalMarketplace(unittest.TestCase):
                     self.assertEqual(p.stdout, "")
                     self.assertEqual(snapshot(t.home, t.market, t.path), before)
                     self.assertEqual(t.market.exists(), stands)
+
+    def test_make_local_marketplace_with_no_repository_writes_nothing(self):
+        t = self.top("none")                              # R29
+        plain = WORK / "make-none-plain"
+        plain.mkdir()
+        for code in (plain, WORK / "make-none-gone", t.path / "plugins"):
+            with self.subTest(code=code.name):
+                before = snapshot(t.home, t.market, t.path, plain)
+                p = self.make(t, code=code)
+                self.assertNotEqual(p.returncode, 0, p.stdout)
+                self.assertIn("ancestry: refused: no-repository: %s" % code, p.stderr)
+                self.assertEqual((p.stdout, snapshot(t.home, t.market, t.path, plain)), ("", before))
 
     def test_make_local_marketplace_answers_on_a_fifo(self):
         t = self.top("fifo")                              # R12

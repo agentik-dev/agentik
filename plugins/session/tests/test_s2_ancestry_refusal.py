@@ -232,6 +232,25 @@ def test_a_repository_with_no_import_lock_is_not_judged(b):
     assert "ancestry: " not in err
 
 
+@pytest.mark.parametrize("where", ["plain", "gone", "below"])
+def test_no_repository_is_exit_1_and_nothing_written(b, where, capfd, monkeypatch):
+    """R29: a folder that is no repository's top, by the verb and by the install's own turn."""
+    imported(b)
+    (b.c.tmp / "plain").mkdir()
+    at = b.c.repo / "plugins" if where == "below" else b.c.tmp / where
+    env, log = call_env(b, monkeypatch), str(b.c.tmp / "git-argv")
+    before = snapshot(b.c.tmp)
+    got = deliver.turn(str(at), b.c.root, env)
+    after = snapshot(b.c.tmp)
+    assert got[1] == 1 and got[0].endswith(" exit 1"), got
+    assert {k: v for k, v in after.items() if k != log} == {k: v for k, v in before.items() if k != log}
+    capfd.readouterr()
+    assert deliver.ancestry(str(at), "HEAD", env) == 1
+    assert "ancestry: refused: no-repository: " + str(at) in capfd.readouterr().err
+    rc, out, err = b.publish(str(at), "--install")
+    assert rc == 1 and b.ran() == [] and not jobs(b), out + err
+
+
 def test_the_hold_comes_first(b):
     imported(b, lag=True)
     b.ps_text.write_text("4242 /usr/local/bin/relay run --repo x\n")
