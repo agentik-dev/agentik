@@ -228,8 +228,8 @@ def same_as_without(tmp_path, spoil, why, code=0):
     assert one == two and w.result(two)["exit"] == code
     assert left(w) == left(bare)
     assert f"sessions/s1/inbox/{two}.json" in left(w)
-    assert gate.inbox_take(w.root, "s1", limit=5) == [
-        ln.replace(str(bare.root), str(w.root)) for ln in gate.inbox_take(bare.root, "s1", limit=5)]
+    told = [[plain(x, ln) for ln in gate.inbox_take(x.root, "s1", limit=5)] for x in (bare, w)]
+    assert told[0] == told[1] and len(told[0]) == 1
     mine = plain(w, log_of(w, two))
     said = mine[len(plain(bare, log_of(bare, one))):]
     assert mine.startswith(plain(bare, log_of(bare, one)))

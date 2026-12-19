@@ -910,6 +910,15 @@ def record_gate_result(conn, result: dict, path) -> None:
         _upsert_gate(conn, row)
 
 
+def upsert_gate_result(conn, result: dict, path) -> None:
+    """Upsert the `gate_jobs` row of `result`, whose file stands at `path` already: the file is
+    neither read nor written. A result `_gate_row` refuses raises `ValueError` before any
+    write."""
+    row = _gate_row(result, os.fspath(path))
+    with _immediate(conn):
+        _upsert_gate(conn, row)
+
+
 def _run_start(conn, source_root: str, now: float, *, kind: str = "rows",
                records_repo: str | None = None, repo_id: int | None = None) -> int:
     """A run's row: `kind` `rows` with its bound name and repository (the trigger

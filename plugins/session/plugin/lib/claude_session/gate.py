@@ -36,6 +36,10 @@ of the state root holds one of the environment; a command's own words are kept a
 older plugin's entry runs as it was written. `show` is `gate show`, one entry with the names of
 its environment and none of its values.
 
+A result has a second form (hq ADR 138): `_finish` upserts its `gate_jobs` row in the machine's
+store, `state.db`, where that file stands already (`_store_row`). The file stays the one every
+reader takes, and a store that fails changes no job.
+
 A result follows the chain (packet nw2-chain-inbox, design/31 items 8 to 12). `enqueue` writes
 `chain` on every entry (`chain_for`): the chain's name where the caller is a chain's sitting or
 its helper and, where the chain's home holds `sitting.json`, the session it names; else null,
@@ -1865,7 +1869,8 @@ def _marks(e: dict) -> dict:
 
 def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
             note: str | None = None, flake: bool | None = None) -> dict:
-    """Write result.json last, atomically; drop the entry; tell the inbox and ntfy. hw5 F3:
+    """Write result.json last, atomically; drop the entry; tell the inbox and ntfy; then the
+    store's row, last, so that a held store delays no waiter (`_store_row`). hw5 F3:
     a red whose stop line was found (`flake` not None) keeps `RED_KEYS`; a flake's rerun is
     queued before its result is written, which names it, and no line is sent for it."""
     gid = e["id"]
@@ -1902,12 +1907,67 @@ def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
     if flake:                                         # its line waits for the rerun's (F3)
         _unlink(_queue(root) / f"{gid}.json")
         _unlink(cancel_path(root, gid))
+        _store_row(root, fx, result)
         _prune(root, ended)
         return result
     _tell(root, fx, cfg, result, lambda: (_unlink(_queue(root) / f"{gid}.json"),
                                           _unlink(cancel_path(root, gid))))
+    _store_row(root, fx, result)
     _prune(root, ended)
     return result
+
+
+def store_path(env) -> str:
+    """The machine's store (hq ADR 138), where the `work` verbs resolve it."""
+    from agentik_core import work_cli           # here, never at import: a hook imports this module
+    return work_cli._default_db_path(env)
+
+
+def store_version(path: str) -> int | None:
+    """The schema version of the store at `path`, read and nothing made: 0 for a file that
+    holds none, None where no file is. A store that cannot be read raises."""
+    from agentik_core import state_db
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    conn = state_db.open(path, readonly=True)
+    try:
+        return state_db.schema_version(conn)
+    finally:
+        conn.close()
+
+
+def _store_row(root, fx: Fx, result: dict) -> None:
+    """The second form of a finished job: its `gate_jobs` row, from the dict its result.json
+    was written from, where the store stands already at this module's schema; with no store
+    nothing is made or said. The store never changes a job: whatever it raises is one line of
+    the job's log. An older store is not moved here, since the move may hold the runner for 30 s
+    of git (`state_db.MIGRATE_BUDGET`)."""
+    gid = result["id"]
+    try:
+        path = store_path(fx.env)
+        version = store_version(path)
+        if version is None:
+            return
+        from agentik_core import state_db
+        if version != state_db.SCHEMA_VERSION:
+            raise state_db.Unavailable(f"schema version {version}, not {state_db.SCHEMA_VERSION}"
+                                       if version else "the file holds no schema")
+        conn = state_db.open(path)
+        try:
+            state_db.upsert_gate_result(conn, result, result_path(root, gid))
+        finally:
+            conn.close()
+    except Exception as err:                            # noqa: BLE001 - R2: no job is changed
+        why = " ".join(str(err).split()) or type(err).__name__
+        try:
+            with _open_log(entry_dir(root, gid) / "log") as log:
+                log.write(f"gate {gid}: state.db not written: {why}\n"
+                          .encode("utf-8", "replace"))
+        except OSError:
+            pass
 
 
 def _tell(root, fx: Fx, cfg: dict, result: dict, between) -> None:
