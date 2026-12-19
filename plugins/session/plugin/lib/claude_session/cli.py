@@ -17,8 +17,9 @@ import sys
 import time
 from pathlib import Path
 
-from . import (admission, charter, doctor, gitinfo, harness, hooks, install, instructionguard,
-               ledger, measure, meter, mod, plug, records, resolver, rules,
+from . import (admission, charter, doctor, gitinfo, guardproc, harness, hooks, install, instructionguard,
+               ledger, measure, meter, mod, plug, pretool, records, resolver,
+               rules,
                sessionconfig, store, tiers)
 from . import state as statefile
 from . import SEMVER
@@ -141,6 +142,10 @@ def cmd_hook(args) -> int:
     Packet hk1 R1, for a call the shim measures: SIGTERM writes the row with exit 143 and exits
     143; the hook's own deadline (harness.deadline, half a second inside its wall) writes it with
     exit 124 and exits 0 with nothing printed, so the call passes as an engine's cut lets it.
+    Row s2-hook-timeout-fail-closed: a PreToolUse hook takes none of this. Its guard runs in a
+    process of its own, and the one that holds its deadline answers the host, writes the row and
+    takes the TERM (pretool.run); the runner starts the two before this module is imported, and a
+    hook reached another way starts them here.
     Both leave by `os._exit`, so nothing buffered is printed and no teardown runs; `done`, set
     before the row of a hook that ended, keeps a late signal from writing a second one.
     Review 1's F2: the handlers stay in place until that row is written, so a TERM as the hook
@@ -151,13 +156,17 @@ def cmd_hook(args) -> int:
     if args.event == "capture":     # hw4 P6: a verb, not an event: no hook row
         return cmd_capture(args)
     t0 = harness.take_t0(os.environ)
+    if args.event in harness.PRE_TOOL:
+        if guardproc.held():
+            return _guard(args.event)
+        return pretool.run(lambda: _guard(args.event), t0, harness.deadline(args.event), args.event)
     code = 1                        # an uncaught exception's exit
     done = []
     # Review 1's F3: armed only for the start record_hook takes (19 digits); an empty or
-    # malformed one (the shim exports "" when `date` fails) arms nothing, as at the pin.
-    measured = isinstance(t0, str) and harness._T0.fullmatch(t0) is not None
-    armed = _arm_cut(t0, args.event, done) if measured else None
-    records.within(time.monotonic() + harness.deadline(args.event))
+    # malformed one (the shim exports "" when `date` fails) arms nothing.
+    left = harness.remaining(args.event, t0)
+    armed = _arm_cut(t0, args.event, done, left) if harness.measured(t0) else None
+    records.within(time.monotonic() + left)
     try:
         code = hooks.dispatch(args.event)
         return code
@@ -174,21 +183,33 @@ def cmd_hook(args) -> int:
         _disarm_cut(armed)
 
 
-def _arm_cut(t0, event, done):
-    """hk1 R1: the SIGTERM handler and the deadline's timer; the handlers they replace, or None
-    when they cannot be set (not the main thread, no timer): a failure arms nothing."""
+def _guard(event) -> int:
+    """A PreToolUse's guards, in the process that runs them."""
+    records.within(pretool.END[0])
+    try:
+        return hooks.dispatch(event)
+    finally:
+        records.within(None)
+
+
+def _arm_cut(t0, event, done, left):
+    """hk1 R1: the SIGTERM handler and the deadline's timer, `left` seconds from now; the
+    handlers they replace, or None when they cannot be set (not the main thread, no timer): a
+    failure arms nothing."""
     def cut(row, leave):
         def handler(signum, frame):
             if done:                # the hook ended: its own row is written or being written
                 return
             done.append(True)
             try:
-                signal.setitimer(signal.ITIMER_REAL, 0)
-            except Exception:       # noqa: BLE001 - a cut never raises
-                pass
-            records.kill_live()     # rr5a F1: no resolver's group outlives the hook
-            harness.record_hook(t0, event, row, os.environ, flush=False)
-            os._exit(leave)
+                try:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                except Exception:   # noqa: BLE001 - a cut never raises
+                    pass
+                records.kill_live()     # rr5a F1: no resolver's group outlives the hook
+                harness.record_hook(t0, event, row, os.environ, flush=False)
+            finally:
+                os._exit(leave)
         return handler
     try:
         old = (signal.signal(signal.SIGTERM, cut(harness.CUT_TERM, harness.CUT_TERM)),
@@ -196,7 +217,7 @@ def _arm_cut(t0, event, done):
     except Exception:               # noqa: BLE001 - a measure never fails a hook
         return None
     try:
-        signal.setitimer(signal.ITIMER_REAL, max(harness.deadline(event), 0.001))
+        signal.setitimer(signal.ITIMER_REAL, left)
     except Exception:               # noqa: BLE001 - no timer: TERM alone is armed
         pass
     return old

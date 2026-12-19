@@ -82,7 +82,8 @@ _MOVE_BOUND = 1 << 20                     # n183: stack entries a line's moves c
 _PY = re.compile(r"python[0-9.]*\Z")
 _SED_I = re.compile(r"-[nErsuz]*i|--in-place")
 _PERL_I = re.compile(r"-[pnlaws0]*i")
-_LITERAL = re.compile(r"""(['"])((?:\\.|(?!\1)[^\\\n])*)\1""")
+_QUOTE = re.compile("['\"]")
+_LITERAL = {q: re.compile(q + r"((?:\\.|[^\\\n" + q + r"])*)(" + q + ")?") for q in "'\""}
 _TAKES = {"install": frozenset({"-m", "-o", "-g", "-S", "--mode", "--owner", "--group",
                                 "--suffix"}),
           "cp": frozenset({"-S", "--suffix"}), "mv": frozenset({"-S", "--suffix"}),
@@ -446,7 +447,17 @@ def _resolve(word: str, cwd, env) -> str | None:
 def _py_literals(code: str) -> list:
     if "open(" not in code and "write_" not in code:
         return []
-    return [m.group(2) for m in _LITERAL.finditer(code)]
+    out, at, unclosed = [], 0, {"'": 0, '"': 0}
+    while quote := _QUOTE.search(code, at):
+        q, at = quote.group(), quote.end()
+        if quote.start() >= unclosed[q]:        # a quote before it found no end: nor does this one
+            m = _LITERAL[q].match(code, quote.start())
+            if m.group(2):
+                out.append(m.group(1))
+                at = m.end()
+            else:
+                unclosed[q] = m.end()
+    return out
 
 
 def _copy_args(name: str, args: list):

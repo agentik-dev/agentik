@@ -193,6 +193,9 @@ class _Ctx:
 
 # ---- R8 to R11: the judges ----------------------------------------------------------------------
 
+# s2-hook-timeout-fail-closed R15: what these rules match takes time in step with the line. A form
+# that ends in `}` is looked for up to the word's last `}` alone (`_closed`), and a pattern of parts
+# in an order is read part by part, each from where the one before it first ends.
 _RM_SAFE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:\?[^}]*\}")
 # review 1 N1: and every `$` form zsh or bash expands to a word that may be empty: zsh's flags
 # `$~`, `$=`, `$^`, `$+`, `$#`, the positional `$0`..`$9`, `$@`, `$*`, and `$!`; such a word has no
@@ -222,15 +225,40 @@ def _recursive(a: str) -> bool:
 
 _REF = re.compile(r"(\$\{[A-Za-z_][A-Za-z0-9_]*:\?[^}]*\})"
                   r"|\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+_REF_OPEN = re.compile(r"((?!))|((?!))|\$([A-Za-z_][A-Za-z0-9_]*)")     # _REF past the last `}`
 _GLOB = re.compile(r"[*?\[]")
 _PLAIN = re.compile(r"[A-Za-z0-9_@%+=:,./~-]+\Z")
+
+
+def _closed(w: str) -> int:
+    """Where a word's last `}` ends: past it no `${...}` closes."""
+    return w.rfind("}") + 1
+
+
+def _refs(w: str):
+    """`_REF`'s matches in `w`."""
+    at = _closed(w)
+    yield from _REF.finditer(w, 0, at)
+    yield from _REF_OPEN.finditer(w, at)
+
+
+def _ref_sub(put, w: str) -> str:
+    """`_REF.sub(put, w)`."""
+    at = _closed(w)
+    return _REF.sub(put, w[:at]) + _REF_OPEN.sub(put, w[at:])
+
+
+def _less_safe(w: str) -> str:
+    """`w` with each `${NAME:?...}` out."""
+    at = _closed(w)
+    return _RM_SAFE.sub("", w[:at]) + w[at:]
 
 
 def _bare_names(w: str):
     """ux2: the names of a word's bare `$NAME` and `${NAME}`, and whether these are all the
     variables it holds once each `${NAME:?...}` is out (no `$(`, no `${NAME:-...}`)."""
-    names = [m.group(2) or m.group(3) for m in _REF.finditer(w) if not m.group(1)]
-    return names, len(_RM_VAR.findall(_RM_SAFE.sub("", w))) == len(names)
+    names = [m.group(2) or m.group(3) for m in _refs(w) if not m.group(1)]
+    return names, len(_RM_VAR.findall(_less_safe(w))) == len(names)
 
 
 # ux2's hardening round (review 2, the coordinator's ruling): R4 and R5 are allowlists. A line
@@ -387,7 +415,7 @@ def _fixed(name: str, c, k: int, ctx) -> bool:
 def _unsafe(w: str, c, k: int, ctx) -> bool:
     """R8: a word that holds a variable once each `${NAME:?...}` is out, unless each is a bare
     name the line set to a fixed value (ux2 R4)."""
-    if not _RM_VAR.search(_RM_SAFE.sub("", w)):
+    if not _RM_VAR.search(_less_safe(w)):
         return False
     names, plain = _bare_names(w)
     return not (plain and all(_fixed(n, c, k, ctx) for n in names))
@@ -427,10 +455,10 @@ def _guard(w: str, keep: set) -> str:
     def one(m):
         n = m.group(2) or m.group(3)
         return m.group(0) if m.group(1) or n in keep else "${" + n + ":?}"
-    rest = _REF.sub("", w)
+    rest = _ref_sub("", w)
     if _GLOB.search(rest) or _BRACE_LIST.search(rest):       # fix F8: a brace list expands too
-        return _REF.sub(lambda m: '"' + one(m) + '"', w)
-    return _dq(_REF.sub(one, w))
+        return _ref_sub(lambda m: '"' + one(m) + '"', w)
+    return _dq(_ref_sub(one, w))
 
 
 _RAW_STOP = " \t\r\n;&|()<>"
@@ -588,7 +616,7 @@ def _in_place(raw: str, keep: set):
     """ux2 fix F7: the raw word with each bare `$NAME` or `${NAME}` outside `keep` as `${NAME:?}`
     where it stands, double-quoted where it stood bare; its quotes, escapes and globs kept. None
     for a word holding a substitution, a `${...}` that is no plain name, or a `$'...'`."""
-    out, i, dq = [], 0, False
+    out, i, dq, closed = [], 0, False, _closed(raw)
     while i < len(raw):
         ch = raw[i]
         if ch == "'" and not dq:
@@ -607,7 +635,7 @@ def _in_place(raw: str, keep: set):
         elif ch == "`":
             return None
         elif ch == "$":
-            m = _REF.match(raw, i)
+            m = (_REF if i < closed else _REF_OPEN).match(raw, i)
             if m is None:
                 if raw[i + 1:i + 2] in ("(", "{", "'", '"'):
                     return None
@@ -631,7 +659,7 @@ def _rewrite(raw: str, keep: set):
         return None
     if _ZSH_MOD.search(raw):                # lg-rewrite-edges R3 (n579): bash and zsh differ
         return None
-    rest = _REF.sub("", raw)
+    rest = _ref_sub("", raw)
     if not rest or _PLAIN.match(rest):
         return _guard(raw, keep)
     return _in_place(raw, keep)
@@ -659,7 +687,7 @@ def _rm_fix(c, k: int, ctx):
             return None
         if first is None:
             out = [n for n in dict.fromkeys(names) if n not in keep]
-            empty = _REF.sub(lambda m: "" if (m.group(2) or m.group(3)) in out else m.group(0), a)
+            empty = _ref_sub(lambda m: "" if (m.group(2) or m.group(3)) in out else m.group(0), a)
             first = (a, out, empty)
         words.append(g)
     line = " ".join(words)
@@ -1110,7 +1138,7 @@ _LAND_TAKES = ("--session", "--wall", "--timeout", "--cpu")   # land's options w
 # n607: land's and train's options with none, which a test holds as the parsers have them
 _LAND_FLAGS = ("--dry-run", "--fresh", "--help", "--in-job", "--install", "--push")
 _HOME = re.compile(r"\$(?:HOME(?![A-Za-z0-9_])|\{HOME\})")
-_BRACE_LIST = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
+_BRACE_LIST = re.compile(r"\{(?:[^{},.]|\.(?!\.))*(?:,|\.\.)[^{}]*\}")
 # review 1 fix 1: a command word another command may run, by its base name (a python name too)
 _STARTS = frozenset({"git", "gh", "agentik", *_TOOLS, *_SHELL_NAMES})
 # the commands whose words are data, never a command they run; any other command's are read
@@ -1909,33 +1937,34 @@ def _reply(c, k, ctx, cell):
 # ---- R13: unread text ---------------------------------------------------------------------------
 
 _W = r"(?:^|(?<=[\s/'\"(`{]))"
-_LOOSE_RM = re.compile(_W + r"(?i:rm)(?=\s)(?=.*?(?:^|\s)['\"]?"
-                       r"(?:--recursive|-[A-Za-z]*[rR][A-Za-z]*)(?:\s|['\"]|\Z))"
-                       r"(?=.*?\$(?!\{[A-Za-z_][A-Za-z0-9_]*:\?))", re.S)
-_LOOSE_INIT = re.compile(_W + r"(?i:git)\s.*?(?<![\w-])(?i:init)(?![\w-])", re.S)
-_LOOSE_IDENTITY = re.compile(_W + r"(?i:git)\s.*?(?<![\w-])(?i:config)\s.*?"
-                             r"(?<![\w.-])(?i:user\.(?:name|email))(?![\w-])", re.S)
-_LOOSE_SWEEP = re.compile(
-    _W + r"(?i:git)\s.*?(?:(?<![\w-])(?i:add|stage)\s(?:.*?\s)?(?:-A|--all|-u|--update|"
-    r"-[A-Za-z]*[Au][A-Za-z]*|\.|\./|:/|\*)(?=[\s'\"]|\Z)|(?<![\w-])(?i:commit)\s(?:.*?\s)?"
-    r"(?:--all|-[A-Za-z]*a[A-Za-z]*)(?=[\s'\"]|\Z))", re.S)
+_LOOSE_RM = re.compile(_W + r"(?i:rm)(?=\s)")
+_LOOSE_RM_FLAG = re.compile(r"\s['\"]?(?:--recursive|-(?=[A-Za-z]*[rR])[A-Za-z]+)(?:\s|['\"]|\Z)")
+_LOOSE_RM_VAR = re.compile(r"\$(?!\{[A-Za-z_][A-Za-z0-9_]*:\?)")
+_LOOSE_INIT = re.compile(r"(?<![\w-])(?i:init)(?![\w-])")
+_LOOSE_CONFIG = re.compile(r"(?<![\w-])(?i:config)\s")
+_LOOSE_USER = re.compile(r"(?<![\w.-])(?i:user\.(?:name|email))(?![\w-])")
+_LOOSE_ADD = re.compile(r"(?<![\w-])(?i:add|stage)\s")
+_LOOSE_ADD_ALL = re.compile(r"(?<=\s)(?:-A|--all|-u|--update|-(?=[A-Za-z]*[Au])[A-Za-z]+|\.|\./|:/|\*)"
+                            r"(?=[\s'\"]|\Z)")
+_LOOSE_COMMIT = re.compile(r"(?<![\w-])(?i:commit)\s")
+_LOOSE_COMMIT_ALL = re.compile(r"(?<=\s)(?:--all|-(?=[A-Za-z]*a)[A-Za-z]+)(?=[\s'\"]|\Z)")
 # g10 R4, review 1 fix 7: the push's loose words, each part found once in a segment, so the
 # judge is linear in the text: git, then a push word after it; or the tool, then `gate publish`,
 # or `gate land` and then a `--push` (or its abbreviation) after it
 _LOOSE_GIT = re.compile(_W + r"(?i:git)\s")
 _LOOSE_GIT_PUSH = re.compile(r"(?<![\w-])(?i:push|send-pack|http-push)(?![\w-])")
 _LOOSE_TOOL = re.compile(_W + r"(?i:agentik(?:-|\s+)session|claude[-_]session(?:\.\w+)*)\s")
-_LOOSE_PUBLISH = re.compile(r"(?<![\w-])gate\s+(?:-\S*\s+)*publish(?![\w-])")
+# a gate verb, group 1, after the flags: a match with no group passes them all at once (`_gate`)
+_LOOSE_PUBLISH = re.compile(r"(?<![\w-])gate\s+(?:-\S*\s+)*(publish(?![\w-]))?")
 # sq2b R3; mh1c R1: batch-merge is train
-_LOOSE_LAND = re.compile(r"(?<![\w-])gate\s+(?:-\S*\s+)*(?:land|train|batch-merge)\s")
-_GH_FLAG = r"(?:-\S*\s+(?:[^-\s]\S*\s+)?)*"         # fix 1 F1: gh's flags, a value each
-_LOOSE_GH = re.compile(_W + r"gh\s+" + _GH_FLAG + r"(?:pr\s+" + _GH_FLAG + r"merge|repo\s+"
-                       + _GH_FLAG + r"sync)(?![\w-])")                            # n294
+_LOOSE_LAND = re.compile(r"(?<![\w-])gate\s+(?:-\S*\s+)*((?:land|train|batch-merge)\s)?")
+_WORDS = re.compile(r"\S+")
+_LOOSE_MERGE = re.compile(r"merge(?![\w-])")
+_LOOSE_SYNC = re.compile(r"sync(?![\w-])")                                        # n294
 # n615: `gh api` in unread text: a write (a method other than GET, or a field) on a merge, ref,
 # rename, contents or GraphQL path, each part found once after the tool's word; sw8 fix round
 # B2: a method the shell fills (`$m`, `${m}`, `"$m"`) is a write, as on the read path; hardening
 # F2: so is any method word not spelled `get` (`\$m`, a backtick, `$(...)`)
-_LOOSE_GH_API = re.compile(_W + r"gh\s+" + _GH_FLAG + r"api\s")
 _LOOSE_API_WRITE = re.compile(r"(?<![\w-])(?:(?:-X|--method)(?:\s+|=)?['\"]?"
                               r"(?!(?i:get)(?!\w))[^\s'\"=]"
                               r"|-[fF]|--(?:raw-)?field|--input)")
@@ -1944,27 +1973,114 @@ _LOOSE_FLAG = re.compile(r"(?<=\s)--p(?:u(?:sh?)?)?(?=[\s'\"]|\Z)")
 _SEP = re.compile(r"[;&|\n]")
 
 
-def _loosely(pattern):
+def _loosely(read):
     def judge(text: str) -> bool:
-        return any(pattern.search(seg) for seg in _SEP.split(text))
+        return any(read(seg) for seg in _SEP.split(text))
     return judge
+
+
+def _then(seg: str, *patterns):
+    """Where the last of the patterns ends in `seg`, each found after the one before it, or None:
+    the first of each leaves the most text to the next."""
+    at = 0
+    for pattern in patterns:
+        m = pattern.search(seg, at)
+        if m is None:
+            return None
+        at = m.end()
+    return at
+
+
+def _loose_rm(seg: str) -> bool:
+    at = _then(seg, _LOOSE_RM)
+    return at is not None and bool(_LOOSE_RM_FLAG.search(seg, at) and _LOOSE_RM_VAR.search(seg, at))
+
+
+def _loose_init(seg: str) -> bool:
+    return _then(seg, _LOOSE_GIT, _LOOSE_INIT) is not None
+
+
+def _loose_identity(seg: str) -> bool:
+    return _then(seg, _LOOSE_GIT, _LOOSE_CONFIG, _LOOSE_USER) is not None
+
+
+def _loose_sweep(seg: str) -> bool:
+    return (_then(seg, _LOOSE_GIT, _LOOSE_ADD, _LOOSE_ADD_ALL) is not None
+            or _then(seg, _LOOSE_GIT, _LOOSE_COMMIT, _LOOSE_COMMIT_ALL) is not None)
+
+
+def _gate(pattern, seg: str, at: int = 0):
+    """The first gate verb of `pattern` from `at`, or None. A `gate` with no verb after its flags
+    is passed with them: one that stands among them would meet the same word."""
+    return next((m for m in pattern.finditer(seg, at) if m.group(1)), None)
+
+
+def _past_flags(seg: str, words: list, last):
+    """For each word, what `last(k)` gives at the word that ends the gh flags from there on, a
+    flag's value read as one where that leads somewhere (fix 1 F1), else None: read from the last
+    word back, so each is read once."""
+    out = [None] * (len(words) + 2)
+    for k in range(len(words) - 1, -1, -1):
+        if seg[words[k][0]] != "-":
+            out[k] = last(k)
+        else:
+            if k + 1 < len(words) and seg[words[k + 1][0]] != "-":
+                out[k] = out[k + 2]
+            if out[k] is None:
+                out[k] = out[k + 1]
+    return out
+
+
+def _gh_words(seg: str):
+    """(the words, the place of each word after a `gh`)."""
+    if "gh" not in seg:
+        return [], []
+    words = [m.span() for m in _WORDS.finditer(seg)]
+    return words, [k + 1 for k, (a, b) in enumerate(words) if seg[a:b].endswith("gh")
+                   and (b - a == 2 or seg[b - 3] in "/'\"(`{")]
+
+
+def _loose_gh(seg: str) -> bool:
+    """`gh`, its flags, then `pr` and `merge` or `repo` and `sync`, flags between them too."""
+    words, after = _gh_words(seg)
+    if not after:
+        return False
+    merge = _past_flags(seg, words, lambda k: _LOOSE_MERGE.match(seg, words[k][0]))
+    sync = _past_flags(seg, words, lambda k: _LOOSE_SYNC.match(seg, words[k][0]))
+    verb = {"pr": merge, "repo": sync}
+
+    def last(k):
+        to = verb.get(seg[words[k][0]:words[k][1]])
+        return to[k + 1] if to else None
+    out = _past_flags(seg, words, last)
+    return any(out[k] for k in after)
+
+
+def _loose_gh_api(seg: str):
+    """Where the first `gh`, its flags and `api` with a blank after it end, or None."""
+    words, after = _gh_words(seg)
+    if not after:
+        return None
+    out = _past_flags(seg, words, lambda k: words[k][1] + 1 if (
+        seg[words[k][0]:words[k][1]] == "api" and words[k][1] < len(seg)) else None)
+    return next((out[k] for k in after if out[k] is not None), None)
 
 
 def _loose_push(text: str) -> bool:
     """g10 R4: whether unread text may hold a push, linear in the text (review 1 fix 7)."""
     for seg in _SEP.split(text):
         m = _LOOSE_GIT.search(seg)
-        if (m and _LOOSE_GIT_PUSH.search(seg, m.end())) or _LOOSE_GH.search(seg):
+        if (m and _LOOSE_GIT_PUSH.search(seg, m.end())) or _loose_gh(seg):
             return True
-        m = _LOOSE_GH_API.search(seg)
-        if m and _LOOSE_API_WRITE.search(seg, m.end()) and _LOOSE_API_PATH.search(seg, m.end()):
+        at = _loose_gh_api(seg)
+        if at and _LOOSE_API_WRITE.search(seg, at) and _LOOSE_API_PATH.search(seg, at):
             return True                     # n615
         m = _LOOSE_TOOL.search(seg)
         if m is None:
             continue
-        if _LOOSE_PUBLISH.search(seg, m.end()):
+        if _gate(_LOOSE_PUBLISH, seg, m.end()):
             return True
-        land = _LOOSE_LAND.search(seg, m.end())
+        land = _gate(_LOOSE_LAND, seg, m.end())
         if land and _LOOSE_FLAG.search(seg, land.end() - 1):
             return True
         if land and land.group(0).rstrip().endswith(("train", "batch-merge")) and (
@@ -1976,10 +2092,10 @@ def _loose_push(text: str) -> bool:
 # ---- R3: the table --------------------------------------------------------------------------------
 
 RULES = (
-    ("rm", PRODUCT, _rm, _loosely(_LOOSE_RM)),
-    ("init", PRODUCT, _init, _loosely(_LOOSE_INIT)),
-    ("identity", PRODUCT, _identity, _loosely(_LOOSE_IDENTITY)),
-    ("sweep", "Commits", _sweep, _loosely(_LOOSE_SWEEP)),
+    ("rm", PRODUCT, _rm, _loosely(_loose_rm)),
+    ("init", PRODUCT, _init, _loosely(_loose_init)),
+    ("identity", PRODUCT, _identity, _loosely(_loose_identity)),
+    ("sweep", "Commits", _sweep, _loosely(_loose_sweep)),
     ("push", "Pushes", _push, _loose_push),                   # g10: a helper's call alone (R1)
     ("issue", PRODUCT, _issue, _never),                       # rp7: every call, no cwd needed
     ("reply", PRODUCT, _reply, _never),                       # in5s: every call, no cwd needed
