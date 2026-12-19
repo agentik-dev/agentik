@@ -133,6 +133,8 @@ check "$?" "down removes a default that pointed at the backend being removed (it
 check "$( contains "$out" "default also removed" && echo 0 || echo 1 )" "  and says so" "$out"
 
 echo "== status: masking and readability =="
+# R24: every status run here names a made-up default backend and upstream on a dead port, so
+# the router's check it runs asks no port in use on the machine that runs the suite.
 "$LOCALRIG" up mlx >/dev/null 2>&1
 /usr/bin/python3 - "$BACKENDS" <<'PY'
 import json, pathlib, sys
@@ -140,7 +142,7 @@ p = pathlib.Path(sys.argv[1]); d = json.loads(p.read_text())
 d["fake"] = {"url": "http://127.0.0.1:1", "model": "m", "auth": "Bearer short11chr"}   # 11 chars
 p.write_text(json.dumps(d, indent=2) + "\n")
 PY
-out="$(AGENTROUTE_LISTEN=127.0.0.1:1 "$LOCALRIG" status 2>&1)"
+out="$(AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 "$LOCALRIG" status 2>&1)"
 check "$( contains "$out" "short11chr" && echo 1 || echo 0 )" \
   "a short API key is masked too (the old mask needed 12+ characters and printed it in full)" "$out"
 check "$( contains "$out" '"auth": "…"' && echo 0 || echo 1 )" "  the auth line is still shown, just masked"
@@ -165,7 +167,7 @@ for v in ("Bearer madeup-rig-bearer-z8", "Token madeup-rig-other-z8", "madeup-ri
 sys.stdout.buffer.write("".join("  " + l for l in t.splitlines(True)).encode())
 PY
 )"
-out="$(AGENTROUTE_LISTEN=127.0.0.1:1 "$LOCALRIG" status 2>&1)"
+out="$(AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 "$LOCALRIG" status 2>&1)"
 check "$( contains "$out" "madeup-rig-" && echo 1 || echo 0 )" \
   "status hides every auth (Bearer, another form, a bare key) and every header value" "$out"
 got="$(printf '%s\n' "$out" | sed -n '/^backends.json (/,/^processes:/p' | sed '1d;$d')"
@@ -249,7 +251,7 @@ for m in neither old new; do
            "$X/config/agentik/agents/route" "$X/state/agentik-agents/route" ;;
   esac
   out="$(env -u AGENTROUTE_STATE_DIR XDG_CONFIG_HOME="$X/config" XDG_STATE_HOME="$X/state" \
-         AGENTROUTE_LISTEN=127.0.0.1:1 "$LOCALRIG" status 2>&1)"
+         AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 "$LOCALRIG" status 2>&1)"
   case $m in
     old) want_c="$X/config/agentroute"; want_s="$X/state/agentroute"; other="$X/state/agentik-agents" ;;
     *) want_c="$X/config/agentik/agents/route"; want_s="$X/state/agentik-agents/route"; other="" ;;
@@ -260,7 +262,7 @@ for m in neither old new; do
     "$m: the state folder is ${want_s#"$X"/}, and no other is made"
 done
 out="$(env AGENTROUTE_STATE_DIR="$X/pinned" XDG_CONFIG_HOME="$X/config" XDG_STATE_HOME="$X/state" \
-       AGENTROUTE_LISTEN=127.0.0.1:1 "$LOCALRIG" status 2>&1)"
+       AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 "$LOCALRIG" status 2>&1)"
 check "$( [ -d "$X/pinned" ] && echo 0 || echo 1 )" "AGENTROUTE_STATE_DIR still wins over both folders"
 
 echo "== status: the router asked is the copy's own bin/agentroute, never PATH's =="
@@ -271,13 +273,13 @@ cp "$LOCALRIG" "$OWN/bin/localrig"
 printf '#!/bin/sh\necho "own router saw $*"\n' > "$OWN/bin/agentroute"
 printf '#!/bin/sh\necho "decoy router saw $*"\n' > "$OWN/decoy/agentroute"
 chmod +x "$OWN/bin/agentroute" "$OWN/decoy/agentroute"
-out="$(PATH="$OWN/decoy:$PATH" AGENTROUTE_LISTEN=127.0.0.1:1 LOCALRIG_OLLAMA_URL=http://127.0.0.1:1 \
+out="$(PATH="$OWN/decoy:$PATH" AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 LOCALRIG_OLLAMA_URL=http://127.0.0.1:1 \
        "$OWN/bin/localrig" status 2>&1)"
 check "$( contains "$out" "router:" && contains "$out" "own router saw --check" && echo 0 || echo 1 )" \
   "status runs the copy's own bin/agentroute --check" "$out"
 check "$( contains "$out" "decoy router" && echo 1 || echo 0 )" "  and never PATH's agentroute" "$out"
 nopath=$(printf '%s\n' "$PATH" | tr ':' '\n' | while read -r d; do [ -x "$d/agentroute" ] || printf '%s:' "$d"; done)
-out="$(PATH="${nopath%:}" AGENTROUTE_LISTEN=127.0.0.1:1 LOCALRIG_OLLAMA_URL=http://127.0.0.1:1 \
+out="$(PATH="${nopath%:}" AGENTROUTE_LISTEN=127.0.0.1:1 AGENTROUTE_LOCAL_URL=http://127.0.0.1:1 AGENTROUTE_UPSTREAM=http://127.0.0.1:1 LOCALRIG_OLLAMA_URL=http://127.0.0.1:1 \
        "$OWN/bin/localrig" status 2>&1)"
 check "$( contains "$out" "router:" && contains "$out" "own router saw --check" && echo 0 || echo 1 )" \
   "  and asks it when no agentroute is on PATH at all" "$out"
