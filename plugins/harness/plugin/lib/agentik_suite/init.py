@@ -7,7 +7,15 @@ nothing and commits nothing. Its two answers, the kind and the folder, come from
 alone (R12): nothing is asked in this build. A refusal is exit 2 with one line and nothing
 written (R4); a failed write or `git init` is exit 1, DIR left as it was (R5), but for a file
 another program put there, which init never removes.
+
+`init --upgrade [DIR] [--dry-run]` and `doctor --fix [DIR] [--dry-run]` are one act, `upgrade`
+(row s3-config-flow-to-block): the one repository that holds DIR, the working folder where none is
+given, gets its `.claude/agentik/config.yaml` rewritten as block YAML where it holds a flow value,
+and nothing else is written, staged or committed. `repo_config_block` makes and proves the text.
+Under an agent's session a file on the repository's edit-gate list is left as it is, exit 2, with
+the line for the person's own terminal.
 """
+import fnmatch
 import os
 import shlex
 import shutil
@@ -15,9 +23,14 @@ import signal
 import subprocess
 import tempfile
 
-from . import settings, term
+import agentik_install
+
+from . import inbox, settings, term
 
 SCHEMA = "agentik.init/1"
+UPGRADE_SCHEMA = "agentik.config-upgrade/1"
+UPGRADES = {"init": "--upgrade", "doctor": "--fix"}  # the verb and the flag that rewrites
+GATES = os.path.join(".claude", "edit-gates")  # the repository's edit-gate list
 KEPT = (".git", ".DS_Store")  # what an empty folder may hold already (R4.6)
 SKIP = (".DS_Store",)  # never copied from the scaffold
 WALL = 10.0  # git init's wall, in seconds (R5)
@@ -178,7 +191,122 @@ def _back(there, moved, made, path, stage, renamed):
         pass
 
 
+def _core():
+    """agentik_core's modules of the rewrite, read here alone: `init --kind` needs none."""
+    import agentik_harness  # noqa: F401  (its import puts `_vendor` on sys.path)
+    from agentik_core import content_fence, external_target, repo_config, repo_config_block
+    return content_fence, external_target, repo_config, repo_config_block
+
+
+def upgrade_takes(verb, o, nouns):
+    """True where `init --upgrade` or `doctor --fix` takes these flags and words: one folder at
+    most, and --dry-run beside the shared flags."""
+    return len(nouns) <= 1 and not (o["kind"] if verb == "init" else o["all"] or o["host"])
+
+
+def flow_plan(folder, env):
+    """(the top of the git checkout that holds `folder`, its config's plan): the top None where git
+    reads none, the plan None where it holds no such file; a RepoConfigError on a refusal."""
+    _, external_target, _, block = _core()
+    top = external_target.git_toplevel(folder, env=env)
+    return (top, None) if top is None else (top, block.plan(top))
+
+
+def _gate(top, plan):
+    """(the list, why) where an edit-gate list of the repository names the plan's file, or cannot
+    be read; else None. The lists are `.claude/edit-gates` and the one the file's own `edit_gates:`
+    names. A line counts by any reading the suite's gates have: the path, its last name, and a glob
+    whose `*` crosses folders or does not, in any case."""
+    fence, _, repo_config, _ = _core()
+    named = repo_config.load(plan.new.decode("utf-8"), plan.path)[0].get("edit_gates")
+    rel = os.path.relpath(plan.path, top)
+    for listing in [GATES] + ([named] if isinstance(named, str) and named.strip() else []):
+        path = os.path.join(top, listing)
+        if not os.path.lexists(path):
+            continue
+        data = agentik_install.read_regular(path)
+        if data is None:
+            return listing, "cannot be read"
+        for line in data.decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if fnmatch.fnmatchcase(rel.lower(), line.lower()) or line.lower() == os.path.basename(rel) \
+                    or fence.glob_match(rel, line, case_sensitive=False):
+                return listing, "names it: " + line
+    return None
+
+
+def _agent(env):
+    """Why this run is an agent's session's, by `inbox answer --yes`'s test (inbox._at_terminal): a
+    marker in the environment, an agent among this process's ancestors or a listing that cannot
+    say; None for a person's."""
+    key = next((k for k in sorted(env) if k not in inbox.OWNER_NAMES
+                and (k in inbox.MARKERS or k.startswith(inbox.FAMILIES))), None)
+    if key is not None:
+        return "the environment holds %s" % key
+    names = inbox.HOST["ancestors"]()
+    if names is None:
+        return "this process's ancestors cannot be read"
+    agent = next((n for n in (os.path.basename(n.strip()).lstrip("-").casefold() for n in names)
+                  if n in inbox.AGENTS), None)
+    return None if agent is None else "an ancestor process is `%s`" % agent
+
+
+def upgrade(cmd, nouns):
+    """`init --upgrade [DIR]` and `doctor --fix [DIR]`: the flow values of one repository's config
+    as block YAML. Exit 0 where it is written, planned, or nothing is to rewrite; 2 for a refusal,
+    the file as it was; 1 for a write that failed, the file as it was."""
+    o, t, verb = cmd.opts, cmd.t, cmd.verb
+    flag, usage = UPGRADES[verb], cmd.say("help", verb)
+    if len(nouns) > 1:
+        raise cmd.Refusal("extra_word", "err.upgrade.extra", usage, verb=verb, flag=flag, word=nouns[1])
+    if not upgrade_takes(verb, o, nouns):
+        raise cmd.Refusal("extra_flag", "err.upgrade.flag", usage, verb=verb, flag=flag)
+    typed = nouns[0] if nouns else "."
+    folder = os.path.join(cmd.cwd, typed)
+    if not os.path.isdir(folder):
+        raise cmd.Refusal("not_a_folder", "err.upgrade.notdir", usage, dir=typed)
+    _, _, repo_config, block = _core()
+    try:
+        top, plan = flow_plan(folder, cmd.env)
+        if top is None:
+            raise cmd.Refusal("no_repository", "err.upgrade.repo", usage, dir=typed)
+        changes = plan.changes if plan else ()
+        write = bool(changes) and not o["dry_run"]
+        held = _gate(top, plan) if write else None
+        agent = _agent(cmd.env) if held else None
+        if agent:
+            raise cmd.Refusal("gated", "err.upgrade.gated", cmd.say(verb, flag, top), path=plan.path,
+                              list=held[0], why=held[1], agent=agent)
+        if write:
+            block.write(plan)
+    except repo_config.RepoConfigError as e:
+        raise cmd.Refusal("refused", "err.upgrade.refused", None, why=str(e))
+    except OSError as e:
+        raise cmd.Refusal("write_failed", "err.upgrade.write", None, exit_code=1, path=plan.path,
+                          why=e.strerror or str(e))
+    path = plan.path if plan else os.path.join(top, *repo_config.PARTS)
+    if o["json"]:
+        t.json({"schema": UPGRADE_SCHEMA, "ok": True, "dry_run": bool(o["dry_run"]), "path": path,
+                "written": write,
+                "changes": [{"line": c.line, "old": c.old, "new": list(c.new)} for c in changes]})
+        return 0
+    if not changes:
+        t.line("upgrade.none" if plan else "upgrade.absent", path=path)
+        return 0
+    t.line("upgrade.done" if write else "upgrade.dry", path=path, count=len(changes))
+    wide = len(str(changes[-1].line))
+    for c in changes:  # each line whole, as the file has it
+        t.marked("  %*d - %s" % (wide, c.line, c.old), [])
+        for new in c.new:
+            t.marked("  %*s + %s" % (wide, "", new), [])
+    return 0
+
+
 def do_init(cmd, nouns):
+    if cmd.opts["upgrade"]:
+        return upgrade(cmd, nouns)
     o, t = cmd.opts, cmd.t
     answers = _answers(cmd, nouns)
     kind, typed = answers["kind"], answers["dir"]
