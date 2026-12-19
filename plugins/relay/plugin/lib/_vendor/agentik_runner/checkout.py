@@ -1,6 +1,6 @@
 """checkout: the checkout a gate's job makes from a commit's id, for the check and the scans that
-decide a landing (row s2aa-gate-checkout). Nothing calls it yet: `place()` of `land`'s checks
-answers "in place".
+decide a landing (row s2aa-gate-checkout). Session's check job makes one where main's config holds
+`gate.checkout: commit`; the steps of a landing do not yet.
 
     <cache>/agentik/gate-checkouts/<state>/<name>/repo.git    bare, refs/heads/main alone
     <cache>/agentik/gate-checkouts/<state>/<name>/tree        a detached worktree of the commit
@@ -17,7 +17,8 @@ clone (`alternates` carries no promisor remote), a path `alternates` cannot hold
 main's commit that is absent, a name that is no gate id, a folder that is there already, a cache
 inside one of the source's own checkouts. Any failure after that is code 1, its folder removed.
 `environment` is what the check and the scans run in. `copy_venvs` copies the main checkout's
-virtualenvs, so a check that installs a package changes its own copy. `remove` takes one folder
+virtualenvs, so a check that installs a package changes its own copy; `digests` is what it would
+copy now, for a record kept of an earlier check. `remove` takes one folder
 of the shape above and nothing else, relative to descriptors, so no folder that another process
 swaps for a link leads it out, nor into a volume mounted there (one that Linux binds from the
 same volume has no device of its own and is not told apart); `sweep` takes what a kill left.
@@ -51,7 +52,6 @@ JOB_MARK = "CLAUDE_SESSION_GATE_JOB"                        # and its job's mark
 DROPPED = (
     "GOFLAGS", "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES", "MAKELEVEL",    # what runs
     "MAKE", "MAKE_COMMAND",                                 # what a recipe's `$(MAKE)` is
-    "GOENV",                                                # a file that may hold GOFLAGS
     "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "VIRTUAL_ENV",
     "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "NODE_PATH", "NODE_OPTIONS",    # code no commit holds
     "PY", "PYTHON", "AGENTIK_CODE",                         # a Makefile takes them
@@ -65,7 +65,8 @@ MACHINE = ("HOME", "TMPDIR", "LANG", "TZ", "TERM", "PYENV_ROOT", "GOPATH", "GOCA
 MACHINE_STARTS = ("XDG_", "LC_")
 NEVER_A_MAKEFILES = ("PATH", "HOME")    # with no such name nothing runs, `make` itself included
 SET = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1",
-       "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull, "GOWORK": "off"}
+       "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull, "GOWORK": "off",
+       "GOENV": "off"}      # no settings file, the user's own neither: one may hold GOFLAGS
 PAIRS = (("core.attributesFile", os.devnull), ("core.excludesFile", os.devnull),
          ("user.useConfigOnly", "true"), ("advice.graftFileDeprecated", "false"))
 _KEY = re.compile(r"GIT_CONFIG_KEY_(0|[1-9][0-9]*)")
@@ -628,9 +629,10 @@ def _reaches(source):
 
 def _cut_loose(source, target, opened):
     """Make the copy its own: a link that leads into the source leads into the copy, and no
-    `bin/pip*` is left, whose first line names the source's interpreter. A link through which a
-    write still reaches the source is an error. `opened(*parts)` gives a descriptor of a folder
-    of the copy: what goes or is replaced is named relative to one."""
+    `bin/pip*` is left, whose first line names the source's interpreter. A link to a folder
+    outside the copy is an error, whatever the folder holds (P2-5), and so is one to a file
+    through which a write still reaches the source. `opened(*parts)` gives a descriptor of a
+    folder of the copy: what goes or is replaced is named relative to one."""
     def parts(folder, top):
         rel = os.path.relpath(folder, top)
         return [] if rel == "." else rel.split("/")
@@ -663,8 +665,11 @@ def _cut_loose(source, target, opened):
                     os.unlink(name, dir_fd=here)
         finally:
             os.close(here)
-    reaches = _reaches(source)
+    reaches, own = _reaches(source), _within([target])
     for path in links:
+        if os.path.isdir(path) and not own(os.path.realpath(path)):
+            raise CheckoutError(1, "%s: its link %s leads to a folder outside it"
+                                % (source, os.path.relpath(path, target)))
         if os.path.lexists(path) and reaches(path):
             raise CheckoutError(1, "%s: its link %s still leads into it"
                                 % (source, os.path.relpath(path, target)))
@@ -703,6 +708,12 @@ def _parent_there(base, name):
     return True
 
 
+def _ignored(tree, name, env):
+    """Whether the commit ignores a virtualenv at `name`. A file in it is asked for: a rule that
+    ends in `/` names a folder, and none is there."""
+    return _git(tree, "check-ignore", "-q", "--", name + "/pyvenv.cfg", env=env)[0] == 0
+
+
 def copy_venvs(main_checkout, tree, names, env, clear, opened, note=None):
     """Copy each of `names`, `gate.check_links`, from the main checkout's folder into `tree`, out
     of which `clear(name)` removes one and `opened(name, *parts)` opens a folder of one:
@@ -717,8 +728,7 @@ def copy_venvs(main_checkout, tree, names, env, clear, opened, note=None):
             why = "already in the checkout"
         elif main_checkout is None or not os.path.isdir(os.path.join(main_checkout, name)):
             why = "absent in the main checkout"
-        # A file in it is asked for: a rule that ends in `/` names a folder, and none is there.
-        elif _git(tree, "check-ignore", "-q", "--", name + "/pyvenv.cfg", env=env)[0] != 0:
+        elif not _ignored(tree, name, env):
             why = "not ignored by the commit"
         if why:
             say("checkout: %s not copied: %s" % (name, why))
@@ -728,7 +738,43 @@ def copy_venvs(main_checkout, tree, names, env, clear, opened, note=None):
     return out
 
 
+def digests(tree, names, held=(), env=None):
+    """{name: digest} of what `make` would copy now of `names` into a checkout of the commit that
+    the worktree `tree` has out: what a record's `venvs` are compared with. A name of `held`, the
+    record's own, was copied at this very commit, so only the main checkout is asked for it. A
+    builder's link at another name hides whether the commit ignores it: it counts as copied, so
+    the record is refused, never taken."""
+    genv, out = environment(os.environ if env is None else env, None, ()), {}
+    top = _worktrees(tree, genv)[0]
+    for name in names:
+        if top is None or not _parent_there(tree, name) \
+                or not os.path.isdir(os.path.join(top, name)):
+            continue
+        if name in held or os.path.islink(os.path.join(tree, name)) \
+                or not _git(tree, "ls-files", "--", name, env=genv)[1] \
+                and _ignored(tree, name, genv):
+            out[name] = digest(os.path.realpath(os.path.join(top, name)))
+    return out
+
+
 # ---- the checkout (section 3) ------------------------------------------------------------------
+
+def _worktrees(source, env):
+    """(the main checkout, None for a bare repository; every checkout) of the repository."""
+    blocks = [b.split("\0") for b in
+              _git(source, "worktree", "list", "--porcelain", "-z", env=env)[1].split("\0\0")
+              if b]
+    lists = [(b[0][len("worktree "):], "bare" in b) for b in blocks]
+    return (lists[0][0] if lists and not lists[0][1] else None,
+            [path for path, bare in lists if not bare])
+
+
+def environment_now(tree, env, barrier, drop=()):
+    """`Checkout.environment` as a checkout of the commit that the worktree `tree` has out would
+    give it now, `PWD` aside, with none made and no line said."""
+    checkouts = _worktrees(tree, environment(env, None, ()))[1]
+    return environment(env, barrier, checkouts, tree, drop, note=lambda text: None)
+
 
 class Checkout:
     """A checkout that was made: `root`, `name`, `path` (its folder), `repo`, `tree`, `sha`,
@@ -785,13 +831,10 @@ def _read_source(source, sha, main, env):
         if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) \
                 or ask("rev-parse", "-q", "--verify", commit + "^{commit}")[1] != commit:
             raise CheckoutError(2, "%s %s is not in %s" % (what, commit, source))
-    blocks = [b.split("\0") for b in
-              ask("worktree", "list", "--porcelain", "-z")[1].split("\0\0") if b]
-    lists = [(b[0][len("worktree "):], "bare" in b) for b in blocks]
+    main_checkout, checkouts = _worktrees(source, env)
     return {"common": common, "objects": objects, "format": fmt,
             "tree": ask("rev-parse", "-q", "--verify", sha + "^{tree}")[1],
-            "main_checkout": lists[0][0] if lists and not lists[0][1] else None,
-            "checkouts": [path for path, bare in lists if not bare]}
+            "main_checkout": main_checkout, "checkouts": checkouts}
 
 
 def make(source, sha, main, state, gid=None, links=None, note=None, env=None):
