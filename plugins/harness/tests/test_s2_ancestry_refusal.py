@@ -838,10 +838,11 @@ class UpdateAncestry(SuitePlaneBase):
         self.install(self.imported(ledger=LEDGER_1))
         known = os.path.join(self.plugins, "known_marketplaces.json")
         for url in (Path(self.top).as_uri(), self.top):
-            self.write(known, {"agentik": {"source": {"source": "git", "url": url}}})
+            self.write(known, {"agentik": {"source": {"source": "git", "url": url}, "installLocation": self.copy_of()}})
             _, err = self.assertNothingRan("--yes")
             self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
-        self.write(known, {"agentik": {"source": {"source": "git", "url": "file:///no/such/made-up"}}})
+        self.write(known, {"agentik": {"source": {"source": "git", "url": "file:///no/such/made-up"},
+                                       "installLocation": self.copy_of()}})
         self.assertRefusedOrigin(known, "/no/such/made-up")
 
     def test_a_release_whose_catalogue_names_a_local_source_is_refused(self):
@@ -1003,6 +1004,253 @@ class UpdateAncestry(SuitePlaneBase):
                 self.assertEqual((rc, len(self.calls()), self.session_placed()), (1, calls, False), out + err)
                 self.assertIn("ancestry: refused: moved: " + self.top, err)
                 os.unlink(os.path.join(self.home, "claude_calls.log"))
+
+    # ---- review 3: what a release is (R35 to R38)
+
+    def copy_of(self, name="agentik"):
+        return os.path.join(self.plugins, "marketplaces", name)
+
+    def test_a_release_record_that_also_names_a_path_or_no_kind_is_refused(self):
+        self.install(self.imported(ledger=LEDGER_1))      # R35, R36: an import the guard refuses
+        top, known, at = self.top, os.path.join(self.plugins, "known_marketplaces.json"), self.copy_of()
+        self.write(os.path.join(at, ".claude-plugin", "marketplace.json"),
+                   {"name": "agentik", "plugins": [{"name": "session", "source": "./session"}]})
+        for source in ({"source": "git", "url": "https://github.com/agentik-dev/agentik.git", "path": top},
+                       {"source": "github", "repo": "agentik-dev/agentik", "path": top},
+                       {"source": "npm", "package": "agentik", "path": top},
+                       {"source": "github", "repo": "agentik-dev/agentik", "ref": 7},
+                       {"source": "github", "repo": "agentik-dev/agentik", "mirror": "x"},
+                       {"source": "bogus", "url": "https://github.com/a/b"},
+                       {"source": 7, "url": "https://github.com/a/b"},
+                       {"url": "https://github.com/a/b"},
+                       {"source": "git-subdir", "url": "https://github.com/a/b", "path": "../.."}):
+            with self.subTest(source=source):
+                self.write(known, {"agentik": {"source": source, "installLocation": at}})
+                self.assertRefusedOrigin(known, "agentik")
+        self.write(known, {"agentik": {"source": {"source": "git-subdir", "url": "https://github.com/a/b",
+                                                  "path": "market/sub"}, "installLocation": at}})
+        rc, out, err = self.update("--dry-run")
+        self.assertEqual((rc, len(said(err))), (0, 1), out + err)
+        self.assertIn(UNCHECKED, said(err)[0])
+
+    def test_a_receipt_read_only_in_part_is_refused(self):
+        self.make_stub("uv", "#!/bin/sh\necho \"uv $*\" >> \"$HOME/installed-from.log\"\n")
+        self.make_stub("agentik-observer")
+        self.make_stub("agy")
+        receipt = os.path.join(self.home, ".local", "share", "uv", "tools", "agentik-observer", "uv-receipt.toml")
+        row = '[tool]\nrequirements = [{ name = "agentik-observer"%s }]\n'
+        for text in (row % ", directory = '/made/up'", row % ', mirror = "x"',
+                     row % ', git = "https://github.com/agentik-dev/agentik-observer.git", path = "/made/up"'):
+            with self.subTest(text=text):
+                self.write(receipt, text)
+                self.assertRefusedOrigin(receipt, receipt if "mirror" in text else "", host="agy",
+                                         AGENTIK_SKIP_SOURCE_PULL="")
+
+    def test_each_plugin_of_a_release_is_held_to_its_own_entry(self):
+        self.github()                                     # R37
+        at = self.copy_of()
+        page = os.path.join(at, ".claude-plugin", "marketplace.json")
+        outside = os.path.join(self.tmp, "outside-folder")
+        os.makedirs(os.path.join(outside, ".claude-plugin"))
+        os.symlink(outside, os.path.join(at, "linked"))
+        up = os.path.relpath(outside, at)
+        for src, finding, path in (({"source": "url", "url": "https://git.example.invalid/a/b.git"}, "no-record", KEY),
+                                   ({"source": "url", "url": "http://localhost:9/x.git"}, "no-record", KEY),
+                                   ({"source": "directory", "path": "code/here"}, "no-record", KEY),
+                                   (7, "no-record", KEY), ({"source": "command", "command": "x"}, "no-record", KEY),
+                                   ("./linked", "local-source", os.path.realpath(outside)),
+                                   (up, "local-source", os.path.realpath(outside))):
+            with self.subTest(src=src):
+                self.write(page, {"name": "agentik", "plugins": [{"name": "session", "source": src}]})
+                self.assertRefusedOrigin(page, path)
+                _, err = self.assertNothingRan("--dry-run")
+                self.assertIn("ancestry: refused: %s: " % finding, err)
+        self.imported(ledger=LEDGER_1)                    # a link out to a repository: it is judged
+        os.unlink(os.path.join(at, "linked"))
+        os.symlink(self.top, os.path.join(at, "linked"))
+        self.write(page, {"name": "agentik", "plugins": [{"name": "session", "source": "./linked"}]})
+        _, err = self.assertNothingRan("--yes")
+        self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
+        for src in ("./session", {"source": "url", "url": "https://github.com/a/b.git", "path": "session"}):
+            with self.subTest(src=src):                   # inside the copy, or a release itself
+                self.write(page, {"name": "agentik", "plugins": [{"name": "session", "source": src}]})
+                rc, out, err = self.update("--dry-run")
+                self.assertEqual((rc, len(said(err))), (0, 1), out + err)
+
+    def test_a_record_with_no_absolute_install_location_is_refused_wherever_it_runs(self):
+        self.install()                                    # R38
+        known = os.path.join(self.plugins, "known_marketplaces.json")
+        here, empty = os.path.join(self.tmp, "cwd-with-a-catalogue"), os.path.join(self.tmp, "cwd-empty")
+        os.makedirs(empty)
+        self.write(os.path.join(here, ".claude-plugin", "marketplace.json"), {"name": "x", "plugins": [
+            {"name": "session", "source": {"source": "git-subdir", "url": "file:///no/such/made-up", "path": "p"}}]})
+        for doc in ({"source": {"source": "github", "repo": "agentik-dev/agentik"}},
+                    {"source": {"source": "github", "repo": "agentik-dev/agentik"}, "installLocation": "."}):
+            with self.subTest(doc=doc):
+                self.write(known, {"agentik": doc})
+                got = []
+                for at in (empty, here, None):
+                    if at is None:                        # a folder removed under the command
+                        at = os.path.join(self.tmp, "removed")
+                        os.makedirs(at)
+                        p = subprocess.run(["/bin/sh", "-c", "rmdir '%s'; exec '%s' update --host claude --dry-run"
+                                            % (at, self.launcher)], cwd=at, env=self.make_env(),
+                                           capture_output=True, text=True, timeout=60)
+                        rc, err = p.returncode, p.stderr
+                    else:
+                        rc, _, err = self.run_exec(self.launcher, "update", "--host", "claude", "--dry-run", cwd=at)
+                    got.append((rc, [x for x in said(err) if "refused" in x]))
+                self.assertEqual(got, [got[0]] * 3)
+                self.assertEqual(got[0][0], 1, got)
+                self.assertTrue([x for x in got[0][1] if known in x and "installLocation" in x], got)
+
+    # ---- review 3: the command's own checkout (R40)
+
+    def test_the_commands_own_checkout_with_no_record_is_judged(self):
+        for k, (ledger, record, skip) in enumerate(((LEDGER_1, False, ""), (LEDGER_1, False, "1"),
+                                                    (LEDGER_1, True, "1"), (None, False, ""),
+                                                    (None, False, "1"))):
+            with self.subTest(ledger=bool(ledger), record=record, skip=skip):
+                self.top = os.path.join(self.tmp, "own-%d" % k)
+                self.behind({"later.py": "x = 2\n"}, whole=True)
+                if ledger:
+                    self.commit({"DECISIONS.md": ledger}, "a ledger the guard refuses")
+                if not record:
+                    os.unlink(os.path.join(self.config, "agentik", "config.yaml"))
+                rc, out, err = self.run_exec(os.path.join(self.top, "plugins", "harness", "plugin", "bin",
+                                                          "agentik-harness"),
+                                             "update", "--host", "agy", "--yes", AGENTIK_SKIP_SOURCE_PULL=skip)
+                if ledger:
+                    self.assertEqual((rc, self.placed()), (1, False), out + err)
+                    self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
+                else:
+                    self.assertEqual((rc, self.placed()), (0, True), out + err)
+                    os.unlink(os.path.join(self.bindir, "agentik-harness"))
+                sources = os.path.join(self.state, "agentik-harness", "sources.json")
+                if os.path.exists(sources):
+                    os.unlink(sources)
+
+    # ---- review 3: the commit judged, by content (R41, R42)
+
+    def market_repo(self, k, cache=False):
+        """A folder marketplace that is a repository and serves its plugins from itself: a tracked
+        file, an untracked one and an ignored one there at the verdict (and `__pycache__`)."""
+        shutil.rmtree(self.plugins, True)
+        self.market = m = os.path.join(self.tmp, "m%d" % k)
+        self.register(urls=False)
+        self.install()
+        self.write(os.path.join(m, "session", "lib", "a.py"), "a = 1\n")
+        self.write(os.path.join(m, ".gitignore"), "ignored.py\n__pycache__/\n")
+        for args in (("init", "-q", "-b", "main"), ("add", "."), ("commit", "-q", "-m", "start")):
+            subprocess.run(["git", "-C", m, *args], env=self.git_env, check=True, capture_output=True)
+        self.write(os.path.join(m, "session", "untracked.py"), "u = 1\n")
+        self.write(os.path.join(m, "session", "ignored.py"), "i = 1\n")
+        if cache:
+            self.write(os.path.join(m, "session", "lib", "__pycache__", "a.cpython-39.pyc"), "made up\n")
+        return m
+
+    def test_a_marketplace_folder_changed_out_of_git_status_is_not_installed(self):
+        cases = {"nothing": None,
+                 "an untracked file edited": "echo 'u = 2' >> '@M@/session/untracked.py'",
+                 "an ignored file edited": "echo 'i = 2' >> '@M@/session/ignored.py'",
+                 "an ignored file added": "echo 'i = 2' > '@M@/session/lib/ignored.py'",
+                 "assume-unchanged, then edited": "/usr/bin/git -C '@M@' update-index --assume-unchanged "
+                                                  "session/lib/a.py; echo 'a = 2' >> '@M@/session/lib/a.py'",
+                 "skip-worktree, then edited": "/usr/bin/git -C '@M@' update-index --skip-worktree "
+                                               "session/lib/a.py; echo 'a = 2' >> '@M@/session/lib/a.py'"}
+        for k, (name, act) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                m = self.market_repo(k, cache=act is None)
+                self.claude("marketplace update", (act or ":").replace("@M@", m))
+                rc, out, err = self.update("--yes")
+                if act is None:
+                    self.assertEqual((rc, "plugin update " + KEY in self.calls()), (0, True), out + err)
+                else:
+                    self.assertEqual((rc, self.calls()), (1, ["plugin marketplace update agentik"]), out + err)
+                    self.assertIn("ancestry: refused: not-as-judged: " + m, err)
+                os.unlink(os.path.join(self.home, "claude_calls.log"))
+
+    def test_a_source_checkout_changed_out_of_git_status_is_not_installed(self):
+        installer = "plugins/harness/plugin/bin/agentik-harness"
+        for k, (name, act) in enumerate((
+                ("a file git ignores added", "echo 'x = 1' > '@A@/local.py'"),
+                ("assume-unchanged, then edited", "/usr/bin/git -C '@T@' update-index --assume-unchanged %s; "
+                                                  "echo '# x' >> '@T@/%s'" % (installer, installer)),
+                ("skip-worktree, then edited", "/usr/bin/git -C '@T@' update-index --skip-worktree %s; "
+                                               "echo '# x' >> '@T@/%s'" % (installer, installer)))):
+            with self.subTest(case=name):
+                self.top = os.path.join(self.tmp, "src-%d" % k)
+                self.behind({"later.py": "x = 2\n", "plugins/harness/plugin/.gitignore": "local.py\n"})
+                at = os.path.join(self.top, "plugins", "harness", "plugin")
+                self.at_the_install(act.replace("@A@", at).replace("@T@", self.top))
+                rc, out, err = self.pull("--yes")
+                self.assertEqual((rc, self.installed_from()), (1, []), out + err)
+                self.assertIn("ancestry: refused: not-as-judged: " + self.top, err)
+
+    def test_a_catalogue_rewritten_after_its_verdict_is_not_installed_from(self):
+        self.imported()
+        self.register()
+        self.install()
+        good, page = self.top, os.path.join(self.market, ".claude-plugin", "marketplace.json")
+        self.top = os.path.join(self.tmp, "never-judged")
+        self.imported(ledger=LEDGER_1)
+        self.write(os.path.join(self.tmp, "new-page.json"),
+                   Path(page).read_text().replace(Path(good).as_uri(), Path(self.top).as_uri()))
+        self.claude("marketplace update", "cp '%s' '%s'" % (os.path.join(self.tmp, "new-page.json"), page))
+        rc, out, err = self.update("--yes")
+        self.assertEqual((rc, self.calls()), (1, ["plugin marketplace update agentik"]), out + err)
+        self.assertIn("ancestry: refused: not-as-judged: " + page, err)
+
+    # ---- review 3: no version goes down across runs (R39)
+
+    def test_a_lower_version_stays_refused_on_the_next_run(self):
+        launcher = os.path.join(self.bindir, "agentik-session")
+        for gone in (False, True):
+            with self.subTest(launcher_removed=gone):
+                for path in (self.plugins, self.state, os.path.join(self.home, ".local", "state")):
+                    shutil.rmtree(path, True)
+                if os.path.exists(launcher):
+                    os.unlink(launcher)
+                self.make_stub("claude", CLAUDE_STUB)
+                self.github()
+                self.write(os.path.join(self.home, "versions.json"), {KEY: "1.0.0"})
+                self.assertEqual(self.update("--yes")[0], 0)
+                self.assertTrue(os.path.exists(launcher))
+                self.write(os.path.join(self.home, "versions.json"), {KEY: "0.9.0"})
+                for n in (1, 2):
+                    rc, out, err = self.update("--yes")
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIn("ancestry: refused: version-down: %s: 0.9.0 is lower than " % KEY, err)
+                    if gone and os.path.exists(launcher):
+                        os.unlink(launcher)
+                for version in ("1.0.0", "1.1.0"):
+                    self.write(os.path.join(self.home, "versions.json"), {KEY: version})
+                    rc, out, err = self.update("--yes")
+                    self.assertEqual((rc, self.session_placed()), (0, True), out + err)
+
+    # ---- review 3: the three live mutants (R43)
+
+    def test_three_behaviours_review_3_found_no_test_for(self):
+        self.github()
+        known = os.path.join(self.plugins, "known_marketplaces.json")
+        row = json.loads(Path(known).read_text())
+        page = os.path.join(self.copy_of(), ".claude-plugin", "marketplace.json")
+        self.write(known, {"agentik": dict(row["agentik"], source={
+            "source": "git", "url": "https://github.com.example.invalid/a/b"})})     # M1
+        self.assertRefusedOrigin(known, "agentik")
+        self.write(known, row)
+        self.write(os.path.join(self.home, "versions.json"), {KEY: "banana"})          # M6
+        rc, out, err = self.update("--yes")
+        self.assertEqual((rc, self.session_placed()), (1, False), out + err)
+        self.assertIn("version-down: %s: banana cannot be compared" % KEY, err)
+        self.make_stub("claude", CLAUDE_STUB)
+        self.write(os.path.join(self.tmp, "new-page.json"), {"name": "agentik", "plugins": [{"name": "session",
+                   "source": {"source": "git-subdir", "url": "file:///no/such/made-up", "path": "p"}}]})
+        self.write(os.path.join(self.home, "versions.json"), {KEY: "1.1.0"})
+        self.claude("marketplace update", "cp '%s' '%s'" % (os.path.join(self.tmp, "new-page.json"), page))
+        rc, out, err = self.update("--yes")                                           # M7
+        self.assertEqual((rc, self.calls()), (1, ["plugin marketplace update agentik"]), out + err)
+        self.assertIn("local-source: /no/such/made-up is what the updated %s names" % page, err)
 
 
 if __name__ == "__main__":

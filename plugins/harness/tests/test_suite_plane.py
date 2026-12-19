@@ -38,10 +38,10 @@ if args[:3] == ["plugin", "marketplace", "add"] and len(args) == 4:
         json.dump({
             "name": "agentik",
             "plugins": [
-                {"name": "session", "description": "Session budget and gate."},
-                {"name": "decisions", "description": "Decision ledger."},
-                {"name": "agents", "description": "Subagent router."},
-                {"name": "suite", "description": "Compatibility suite plugin."},
+                {"name": "session", "description": "Session budget and gate.", "source": "./plugins/session"},
+                {"name": "decisions", "description": "Decision ledger.", "source": "./plugins/decisions"},
+                {"name": "agents", "description": "Subagent router.", "source": "./plugins/agents"},
+                {"name": "suite", "description": "Compatibility suite plugin.", "source": "./plugins/suite"},
             ],
         }, mf)
     mk["agentik"] = {"source": {"source": "github", "repo": args[3]}, "installLocation": loc}
