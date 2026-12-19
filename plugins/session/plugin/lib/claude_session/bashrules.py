@@ -157,7 +157,7 @@ def _rm_variable(line: str) -> Optional[str]:
         flags = words[:words.index("--")] if "--" in words else words
         named = [w for w in words if (v := _VARIABLE.match(w)) and not (
             v.group(1) and _set_before(v.group(1), text[:found.start()]))]
-        if named and any(re.fullmatch(r"-[a-zA-Z]*[rR][a-zA-Z]*", w)
+        if named and any(re.fullmatch(r"-(?=[a-zA-Z]*[rR])[a-zA-Z]+", w)
                          or (len(w) > 2 and "--recursive".startswith(w)) for w in flags):
             return "`%s`" % named[0]
     return None
