@@ -107,13 +107,13 @@ entry says where that server is and what it allows:
 | --- | --- | --- |
 | `url` | the server's url; it may carry a path, and the router then asks for `<path>/v1/messages`, so a url ending `/v1` asks for `/v1/v1/messages` and the check warns of it. The path is ASCII; no query, no fragment and no user information | `AGENTROUTE_LOCAL_URL` |
 | `model` | the model the server is asked for | `AGENTROUTE_LOCAL_MODEL` |
-| `auth` | the `authorization` value sent to the server, on one line and encodable as latin-1 | none sent |
+| `auth` | the `authorization` value sent to the server: a string on one line, encodable as latin-1, with no whitespace at either end; `null` or `""` sends none | none sent |
 | `fold_system` | `true` folds non-leading system messages into the top-level system array | `false` |
 | `max_tokens` | an integer of 1 or more: the clamp on a request's `max_tokens` | `AGENTROUTE_LOCAL_MAX_TOKENS` |
 | `default_effort`, `max_effort` | one of `low`, `medium`, `high`, `xhigh`, `max`; a default above the maximum is lowered to it | `AGENTROUTE_LOCAL_DEFAULT_EFFORT`, `_MAX_EFFORT` |
 | `concurrency` | an integer of 1 or more: how many requests the server takes at once. A server is a url's scheme, host and port; where several of its entries name one, the smallest holds for all of them | the one shared `AGENTROUTE_LOCAL_CONCURRENCY` |
 | `models_url` | an `http` or `https` url with no user information where `--check` reads the server's model list (`data[].id` or `models[].name`), the only probe it then makes of that backend; `auth` and `headers` go to it only on the url's own server | the check probes under the url's path, and names `models_url` where that finds no list |
-| `headers` | an object of header names to string values, sent on every request to the server after the forwarded headers and `auth`, and winning over a forwarded header, or `auth`, of the same name in any case; the check sends the same. `host`, `content-length` and hop-by-hop names are refused, and a value must be on one line and encodable as latin-1 | none |
+| `headers` | an object of header names to string values, sent on every request to the server after the forwarded headers and `auth`, and winning over a forwarded header, or `auth`, of the same name in any case; the check sends the same. `host`, `content-length` and hop-by-hop names are refused, and a value must be a string that is not empty, on one line, encodable as latin-1 and with no whitespace at either end | none |
 
 An entry whose key holds a value outside what the table allows, or that names a key the
 table does not hold (a mistyped `max_token` included), is not served: a request that names
@@ -121,7 +121,8 @@ it gets a 400 naming the entry, the key and what is allowed (or the keys there a
 nothing reaches its server, and `agentik agents route --check` shows its row as `fail` for
 `default` and `warn` for any other. Its `concurrency` still counts for its server, as 1
 where that value is the wrong one. Where a backend's answer enters the ledger or an error
-the router writes, each value of the entry's `headers` and `auth` is shown as `…`; the
+the router writes, each value of the entry's `headers` and `auth` is shown as `…`, wherever that text stands,
+so a short or common value (`1`, `end_turn`) hides the same text in the rest of the words; the
 answer itself reaches the client as the server sent it. A backend that names a limit gets
 a row of its own limits in the check, and the ledger's row for an answered request names
 its `stop_reason`, parsed from the answer and never read from its content. Where a url has

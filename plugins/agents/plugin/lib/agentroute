@@ -228,6 +228,12 @@ def latin1(v: str) -> bool:
         return False
 
 
+def credential_form(v: str) -> bool:
+    """A credential the router can name exactly (R21): a string that is not empty, on one line,
+    encodable as latin-1, with no whitespace at either end (which a server would trim away)."""
+    return bool(v) and v == v.strip() and latin1(v) and not any(c in v for c in "\r\n\0")
+
+
 def entry_faults(b: dict) -> list:
     """What is wrong with an entry's own keys: each names the key and what it allows,
     never the value it holds (a header's value may be a credential)."""
@@ -240,8 +246,8 @@ def entry_faults(b: dict) -> list:
     if not u.path.isascii():
         out.append("url's path must be ASCII (percent-encode any other character)")
     a = b.get("auth")
-    if isinstance(a, str) and a and (not latin1(a) or any(c in a for c in "\r\n\0")):
-        out.append("auth must be a string on one line that encodes as latin-1")
+    if a is not None and not (isinstance(a, str) and (not a or credential_form(a))):
+        out.append("auth must be a string on one line that encodes as latin-1, with no whitespace at either end")
     for k in ("max_tokens", "concurrency"):
         if k in b and count_of(b[k]) is None:
             out.append(f"{k} must be {COUNT_ALLOWED}")
@@ -259,8 +265,9 @@ def entry_faults(b: dict) -> list:
                 if name.lower() in REFUSED_HEADERS or not HEADER_NAME_RE.fullmatch(name):
                     out.append(f"headers: {name[:40]!r} is not allowed (host, content-length, hop-by-hop "
                                "names and names that are not an HTTP token are refused)")
-                elif not isinstance(val, str) or any(c in val for c in "\r\n\0") or not latin1(val):
-                    out.append(f"headers: the value of {name!r} must be a string on one line that encodes as latin-1")
+                elif not (isinstance(val, str) and credential_form(val)):
+                    out.append(f"headers: the value of {name!r} must be a string on one line that encodes as latin-1, "
+                               "not empty and with no whitespace at either end")
     unknown = [k for k in b if k not in KNOWN_KEYS]
     if unknown:
         out.append(", ".join(repr(k[:40]) for k in unknown) + (" is" if len(unknown) == 1 else " are")
