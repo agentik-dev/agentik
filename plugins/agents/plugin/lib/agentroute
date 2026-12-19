@@ -161,6 +161,22 @@ LOCAL_SEM = threading.BoundedSemaphore(LOCAL_CONCURRENCY)
 LOG_LOCK = threading.Lock()
 
 
+def url_path(url: str) -> str:
+    """The path a url carries, with no trailing slash; "" where it carries none. A server
+    may sit under a path (a gateway, a proxy), so the router asks for that path followed
+    by the API's own: a url with no path gives the request line it always gave."""
+    return urllib.parse.urlsplit(url).path.rstrip("/")
+
+
+def url_extra(url: str) -> bool:
+    """A query or a fragment on a server's url: refused, never dropped without a word."""
+    u = urllib.parse.urlsplit(url)
+    return bool(u.query or u.fragment or url.endswith(("?", "#")))
+
+
+UPSTREAM_PATH = url_path(UPSTREAM)
+
+
 # --------------------------------------------------------------------------- routing
 def resolve_local(model):
     """(backend dict, backend model name) when `model` is local, else None.
@@ -319,6 +335,32 @@ def parse_usage(head: bytes, tail: bytes) -> dict:
     return out
 
 
+STOP_RE = re.compile(rb'"stop_reason":\s*"([A-Za-z0-9_.-]{1,40})"')
+
+
+def parse_stop_reason(head: bytes, tail: bytes, nbytes: int, sse: bool):
+    """Why the answer stopped, read as usage is, from the kept head and tail and never from
+    content: a stream's last `message_delta` event; a body's own top-level key. None where
+    the answer names none."""
+    if sse:
+        found = None
+        for line in tail.split(b"\n"):
+            if line.startswith(b"data:") and b'"message_delta"' in line:
+                m = STOP_RE.search(line)
+                if m:
+                    found = m.group(1)
+        return found.decode() if found else None
+    if nbytes and nbytes <= len(head):
+        try:
+            body = json.loads(head)
+        except ValueError:
+            return None
+        stop = body.get("stop_reason") if isinstance(body, dict) else None
+        return stop[:40] if isinstance(stop, str) and stop else None
+    hits = STOP_RE.findall(tail)          # a body too long to keep whole: its top-level key comes last
+    return hits[-1].decode() if hits else None
+
+
 def auth_summary(headers) -> dict:
     a = headers.get("Authorization") or headers.get("authorization")
     k = headers.get("x-api-key") or headers.get("X-Api-Key")
@@ -423,7 +465,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 write_ledger(rec)
                 return
             rec["route"] = "local"
-            self._relay(backend["url"], "/v1/messages", json.dumps(body).encode(), body, rec, t0,
+            self._relay(backend["url"], url_path(backend["url"]) + "/v1/messages", json.dumps(body).encode(), body, rec, t0,
                         lambda netloc, raw, _b=backend: self._local_headers(netloc, raw, _b["auth"]))
             return
 
@@ -431,7 +473,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if isinstance(body, dict):
             rec["model_in"] = rec["model_out"] = body.get("model")
             rec.update(shape(body))
-        self._relay(UPSTREAM, self.path, raw if self.command == "POST" else None, body, rec, t0, self._upstream_headers)
+        self._relay(UPSTREAM, UPSTREAM_PATH + self.path, raw if self.command == "POST" else None, body, rec, t0,
+                    self._upstream_headers)
 
     # ---- header policies
     def _upstream_headers(self, netloc: str, raw) -> dict:
@@ -579,6 +622,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "resp_bytes": nbytes, "pinged": committed["pings"]})
             if resp.status == 200 and self.command == "POST":
                 rec["usage"] = parse_usage(head, tail)
+                if local:
+                    sse = (resp.getheader("content-type") or "").startswith("text/event-stream")
+                    stop = parse_stop_reason(head, tail, nbytes, sse)
+                    if stop:
+                        rec["stop_reason"] = stop
             elif resp.status != 200:
                 rec["error"] = tail[-300:].decode("utf-8", "replace")
             write_ledger(rec)
@@ -656,8 +704,12 @@ def check(as_json: bool = False, t=None) -> int:
             **({"not_started": True} if isinstance(exc, ConnectionRefusedError) else {}))
     # 2. upstream reachability (no credential is sent; any HTTP answer proves the path)
     try:
-        st, _ = _get(UPSTREAM + "/api/hello", 5.0, "HEAD")
-        row("ok", "upstream", f"{UPSTREAM} reachable (HEAD /api/hello status {st})")
+        if url_extra(UPSTREAM):
+            row("fail", "upstream", "AGENTROUTE_UPSTREAM carries a query or a fragment; "
+                "give it as scheme://host[:port][/path]")
+        else:
+            st, _ = _get(UPSTREAM + "/api/hello", 5.0, "HEAD")
+            row("ok", "upstream", f"{UPSTREAM} reachable (HEAD /api/hello status {st})")
     except (TimeoutError, socket.timeout) as exc:
         row("unknown", "upstream", f"{UPSTREAM} timed out ({exc})")
     except OSError as exc:
@@ -765,6 +817,11 @@ def serve(t=None) -> int:
         port_num = int(port)
     except ValueError:
         agents_cli.refuse(t, label="listen", thing=LISTEN, state="port is not an integer")
+        return 2
+    if url_extra(UPSTREAM):
+        agents_cli.refuse(t, label="upstream", thing="AGENTROUTE_UPSTREAM", state="carries a query or a fragment",
+                          why="the router asks for the url's path followed by each request's own path and query",
+                          fix="give AGENTROUTE_UPSTREAM as scheme://host[:port][/path]")
         return 2
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(STATE_DIR, 0o700)
