@@ -36,8 +36,9 @@ of the state root holds one of the environment; a command's own words are kept a
 older plugin's entry runs as it was written. `show` is `gate show`, one entry with the names of
 its environment and none of its values.
 
-A result has a second form (hq ADR 138): `_finish` upserts its `gate_jobs` row in the machine's
-store, `state.db`, where that file stands already (`_store_row`). The file stays the one every
+A result has a second form (hq ADR 138): `_finish`, and `_not_rerun` for a rerun that never ran,
+upserts its `gate_jobs` row in the machine's store, `state.db`, where that file stands already
+(`_store_row`). The file stays the one every
 reader takes, and a store that fails changes no job; `import_results` is `gate import-results`.
 
 A result follows the chain (packet nw2-chain-inbox, design/31 items 8 to 12). `enqueue` writes
@@ -2017,13 +2018,14 @@ def _tell(root, fx: Fx, cfg: dict, result: dict, between) -> None:
         fx.log(err)
 
 
-def _left(root, e: dict, now) -> None:
+def _left(root, e: dict, now) -> dict | None:
     """Build 2, S2: the result a rerun taken out of the queue leaves under its own id, exit
     130, `flake: load, not rerun` and `rerun_of` the first, so its id is never unknown; a
-    reader takes the first's result for it (`resolved`). One already there is kept."""
+    reader takes the first's result for it (`resolved`). One already there is kept. The result
+    written, or None; its store's row is `_not_rerun`'s, after the waiter is served."""
     gid = e["id"]
     if result_path(root, gid).exists():
-        return
+        return None
     _mkdir(entry_dir(root, gid))
     result = {"id": gid, "repo": e.get("repo"), "command": e.get("command"),
               "exit": CALLER_EXIT, "started": None, "ended": now, "seconds": None,
@@ -2031,6 +2033,7 @@ def _left(root, e: dict, now) -> None:
               "cut": CUT_CALLER, "head": None, "key": _str_or_none(e.get("key")),
               "flake": NOT_RERUN, "rerun_of": e.get("rerun_of")}
     _write_private(result_path(root, gid), json.dumps(result, indent=1) + "\n")
+    return result
 
 
 def resolved(root, r):
@@ -2045,23 +2048,26 @@ def _not_rerun(root, fx: Fx, cfg: dict, e: dict) -> dict | None:
     """hw5 F3: rerun `e` has not started `RERUN_WAIT` after its flake, or is dropped (build 2,
     S5): the rerun leaves its result (`_left`, S2) first, then the flake's result reads `flake:
     load, not rerun` as its line is sent and the rerun is taken out of the queue; a pass that
-    finds the first still `load` beside that result does it all again (hw5b D1). The first's
-    result, or None."""
+    finds the first still `load` beside that result does it all again (hw5b D1). Last, the
+    store's row of the result this call left (`_store_row`), as `_finish` writes its own. The
+    first's result, or None."""
     gid = e["id"]
     of = e.get("rerun_of")
     first = _load(result_path(root, of)) if isinstance(of, str) and ID.match(of) else None
-    _left(root, e, fx.now())
+    left = _left(root, e, fx.now())
     def take():
         _unlink(_queue(root) / f"{gid}.json")
         _unlink(cancel_path(root, gid))
     if first is None or first.get("flake") != FLAKE:
         take()
-        return first
-    first["flake"] = NOT_RERUN
-    def mark():
-        _write_private(result_path(root, first["id"]), json.dumps(first, indent=1) + "\n")
-        take()
-    _tell(root, fx, cfg, first, mark)
+    else:
+        first["flake"] = NOT_RERUN
+        def mark():
+            _write_private(result_path(root, first["id"]), json.dumps(first, indent=1) + "\n")
+            take()
+        _tell(root, fx, cfg, first, mark)
+    if left is not None:
+        _store_row(root, fx, left)
     return first
 
 
