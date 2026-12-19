@@ -137,14 +137,18 @@ class TestR2Reader(unittest.TestCase):
             ("work_items", 0, "status", "closed", "work_items[0].status"),
             ("work_items", 0, "status", None, "work_items[0].status"),
             ("work_items", 0, "title", {"a": 1}, "work_items[0].title"),
-            ("work_items", 0, "title", "SECRET\0", "work_items[0].title"),
+            ("work_items", 0, "key", "SECRET\0", "work_items[0].key"),
+            ("work_items", 0, "records_repo", "SECRET\0", "work_items[0].records_repo"),
+            ("findings", 1, "records_repo", "SECRET\0", "findings[1].records_repo"),
+            ("findings", 1, "ext_id", "SECRET\0", "findings[1].ext_id"),
+            ("closed_tombstones", 0, "key", "SECRET\0", "closed_tombstones[0].key"),
             ("work_items", 0, "title", "SECRET\ud800", "work_items[0].title"),
             ("work_items", 0, "imported_at", None, "work_items[0].imported_at"),
             ("work_items", 0, "owed", None, "work_items[0].owed"),
             ("work_items", 0, "owed", "SECRET", "work_items[0].owed"),
             ("work_items", 0, "owed", ["SECRET"], "work_items[0].owed[0]"),
             ("work_items", 0, "owed", [{"done": 1, "text": "x"}], "work_items[0].owed[0].done"),
-            ("work_items", 0, "owed", [{"done": True, "text": "\0"}],
+            ("work_items", 0, "owed", [{"done": True, "text": "\ud800"}],
              "work_items[0].owed[0].text"),
             ("work_items", 0, "owed", [{"done": True}], "work_items[0].owed[0].text"),
             ("findings", 1, "status", "open", "findings[1].status"),
@@ -343,16 +347,34 @@ class TestR2File(VerbBase):
         self.no_store("snapshot_invalid")
         (self.prod / SNAP).rmdir()
         os.mkfifo(str(self.prod / SNAP))
-        self.no_store("snapshot_invalid")
+        self.no_store("snapshot_invalid", "not a regular file")
 
-    def test_the_size_bound(self):
-        self.assertEqual(state_db.MAX_SNAPSHOT_BYTES, 16 * 1024 * 1024)
+    def test_one_bound_holds_both_verbs(self):
+        self.assertEqual(state_db.MAX_SNAPSHOT_BYTES, 64 * 1024 * 1024)
         data = data_of(snap([item(1, "a")]))
         with mock.patch.object(state_db, "MAX_SNAPSHOT_BYTES", len(data) - 1):
             self.put(data)
             self.no_store("snapshot_invalid", str(len(data) - 1))
         with mock.patch.object(state_db, "MAX_SNAPSHOT_BYTES", len(data)):
             self.ok(self.state("import", str(self.prod)))
+            self.put(b"an older file")
+            self.ok(self.state("export", str(self.prod)))
+            self.assertEqual((self.prod / SNAP).read_bytes(), data)
+        self.put(b"an older file")
+        empty = self.tmp / "no-file-yet"
+        empty.mkdir()
+        with mock.patch.object(state_db, "MAX_SNAPSHOT_BYTES", len(data) - 1):
+            for json_mode in (True, False):
+                got = self.state("export", str(self.prod), json_mode=json_mode)
+                self.assertEqual(got[0], 2, got[2])
+                self.assertIn(str(len(data)), got[2])
+                self.assertIn(str(len(data) - 1), got[2])
+            why = self.refused(self.state("export", str(self.prod)), "snapshot_too_large")
+            self.assertNotIn("\n", why)
+            self.refused(self.state("export", str(empty)), "snapshot_too_large")
+        self.assertEqual((self.prod / SNAP).read_bytes(), b"an older file")
+        self.assertEqual(os.listdir(str(self.prod / "state")), ["snapshot-open.json"])
+        self.assertEqual(os.listdir(str(empty)), [])
 
     def test_a_fault_writes_nothing(self):
         self.put(snap([item(1, "a"), item(2, "b", level="S9")]))
@@ -437,6 +459,16 @@ class TestR3Restore(VerbBase):
         self.assertEqual((counts["work_items_left"], counts["work_items_differ"]), (2, 1))
         self.assertEqual((counts["findings_left"], counts["findings_differ"]), (2, 1))
 
+    def test_a_row_differs_by_its_content_and_not_by_where_it_was_read(self):
+        self.restore(snap([item(1, "a")], [finding(1, "n1"), finding(2, "n2")]))
+        moved = {"source_path": "elsewhere.md", "source_sha256": "ef" * 32}
+        counts = self.restore(snap(
+            [item(1, "a", **moved)],
+            [finding(1, "n1", source_line=70, **moved),
+             finding(2, "n2", finding="another text", source_line=70, **moved)]))["counts"]
+        self.assertEqual((counts["work_items_left"], counts["work_items_differ"]), (1, 0))
+        self.assertEqual((counts["findings_left"], counts["findings_differ"]), (2, 1))
+
     def test_an_id_is_kept_where_free_and_a_findings_item_follows(self):
         self.restore(snap([item(5, "held", "other")], [finding(5, "n0", "other")]))
         self.restore(snap([item(5, "a"), item(6, "b")],
@@ -507,6 +539,30 @@ class TestR4Order(VerbBase):
         self.ok(self.state("export", str(self.prod), "--db", str(second_db)))
         self.assertEqual((self.prod / SNAP).read_bytes(), first)
 
+    def test_a_nul_in_any_free_text_comes_back_as_it_was(self):
+        cells = {"level": "S\x002", "from": "a\0plan", "base": "\0", "branch": "b\0",
+                 "shape": "\0c", "ruling": "R\x001"}
+        self.folder({"a": "# Row a: the\0item\n\n| item | value |\n|---|---|\n%s| done | |\n\n"
+                          "## Owed\n- [ ] build\0it\n"
+                          % "".join("| %s | %s |\n" % kv for kv in cells.items())})
+        (self.prod / "NICE_TO_HAVE.md").write_text(
+            NICE_HEAD.replace("One area", "One\0area")
+            + "| n1 | S3 | to\0ol | a\0finding | no\0ne | re\0view |\n", encoding="utf-8")
+        self.ok(self.work("import-rows", str(self.prod)))
+        self.ok(self.state("export", str(self.prod)))
+        first = (self.prod / SNAP).read_bytes()
+        doc = json.loads(first.decode("utf-8"))
+        self.assertEqual({c for c, v in doc["work_items"][0].items() if "\0" in str(v)} |
+                         ({"owed"} if "\0" in doc["work_items"][0]["owed"][0]["text"] else set()),
+                         {"title", "level_raw", "origin", "base", "branch", "shape", "ruling",
+                          "owed"})
+        self.assertEqual({c for c, v in doc["findings"][0].items() if "\0" in str(v)},
+                         {"area", "section", "finding", "evidence", "origin"})
+        second_db = self.tmp / "second" / "state.db"
+        self.ok(self.state("import", str(self.prod), "--db", str(second_db)))
+        self.ok(self.state("export", str(self.prod), "--db", str(second_db)))
+        self.assertEqual((self.prod / SNAP).read_bytes(), first)
+
     def both_orders(self):
         """Either order's items by name and key with each closure, and its parked findings."""
         got = []
@@ -552,6 +608,26 @@ class TestR4Order(VerbBase):
         self.assertEqual((got["status"], got["closed_at"], got["title"]),
                          ("landed", tomb(1, "x")["closed_at"], "the item c-store"))
 
+    def test_a_done_cell_of_backticks_alone_keeps_the_stores_closure(self):
+        for cell in ("``", "`"):
+            with self.subTest(cell=cell):
+                for path in self.tmp.glob("state.db*"):
+                    path.unlink()
+                self.folder({"c": row_md("c", cell)})
+                self.ok(self.work("import-rows", str(self.prod), now=NOW - DAY))
+                self.ok(self.work("close", "c", "--status", "landed", now=NOW - DAY / 2))
+                closed = self.items()["proj", "c"]
+                self.ok(self.state("export", str(self.prod)))
+                # the row's file is edited, with no snapshot read
+                self.folder({"c": row_md("c", cell, level="S1")})
+                self.ok(self.work("import-rows", str(self.prod)))
+                got = self.items()["proj", "c"]
+                self.assertEqual((got["level"], got["status"], got["closed_at"]),
+                                 ("S1", "landed", closed["closed_at"]))
+                items, _ = self.both_orders()
+                self.assertEqual(items["proj", "c"],
+                                 ("landed", closed["closed_at"], closed["done_date"]))
+
     def test_a_second_import_changes_no_row(self):
         doc = snap([item(1, "a"), item(2, "b", "other")], [finding(1, "n1")], [tomb(3, "c")])
         self.restore(doc)
@@ -563,6 +639,69 @@ class TestR4Order(VerbBase):
             "work_items_left": 3, "work_items_differ": 0,
             "findings_added": 0, "findings_left": 1, "findings_differ": 0})
         self.assertEqual(got["names_held"], [])
+
+
+class TestR13Export(VerbBase):
+    """`state export`: both lists from one moment, and one replace of the old file."""
+
+    def filled(self):
+        """A store with an open item and a closed one, and the file of an earlier export."""
+        self.restore(snap([item(1, "a"), item(2, "b")], [finding(1, "n1")], [tomb(3, "c")]))
+        self.ok(self.state("export", str(self.prod)))
+        old = (self.prod / SNAP).read_bytes()
+        self.ok(self.work("close", "b"))
+        return old
+
+    def test_an_item_closed_between_the_two_reads_is_in_one_list_alone(self):
+        read = work_cli._closure_tombstones
+        for before in (True, False):
+            with self.subTest(closed="before the second read" if before else "after it"):
+                for path in self.tmp.glob("state.db*"):
+                    path.unlink()
+                self.restore(snap([item(1, "a"), item(2, "b")]))
+
+                def seam(*args):
+                    if before:
+                        self.ok(self.work("close", "a"))
+                    got = read(*args)
+                    if not before:
+                        self.ok(self.work("close", "a"))
+                    return got
+                with mock.patch.object(work_cli, "_closure_tombstones", side_effect=seam) as spy:
+                    self.ok(self.state("export", str(self.prod)))
+                self.assertEqual(spy.call_count, 1)
+                doc = json.loads((self.prod / SNAP).read_text(encoding="utf-8"))
+                self.assertEqual([r["key"] for name in ("work_items", "closed_tombstones")
+                                  for r in doc[name]].count("a"), 1)
+                self.ok(self.state("import", str(self.prod), "--db",
+                                   str(self.tmp / ("z%d" % before) / "state.db")))
+
+    def test_a_failure_while_it_is_rendered_leaves_the_old_file(self):
+        old, dumps = self.filled(), json.dumps
+
+        def render(doc, **kw):
+            if "closed_tombstones" in doc:
+                raise MemoryError
+            return dumps(doc, **kw)
+        with mock.patch.object(work_cli.json, "dumps", side_effect=render):
+            with self.assertRaises(MemoryError):
+                self.state("export", str(self.prod))
+        self.assertEqual((self.prod / SNAP).read_bytes(), old)
+
+    def test_a_failure_while_it_is_written_leaves_the_old_file(self):
+        old, replace, onto = self.filled(), os.replace, []
+
+        def fail(src, dst):     # the disk is full at the replace that tells the closures
+            if os.path.realpath(dst) == os.path.realpath(str(self.prod / SNAP)):
+                onto.append(json.loads(Path(src).read_text(encoding="utf-8")))
+                if "closed_tombstones" in onto[-1]:
+                    raise OSError(28, "No space left on device", dst)
+            return replace(src, dst)
+        with mock.patch.object(os, "replace", side_effect=fail):
+            self.refused(self.state("export", str(self.prod)), "export_target_invalid")
+        self.assertEqual((self.prod / SNAP).read_bytes(), old)
+        self.assertEqual(len(onto), 1)      # the old file is replaced once
+        self.assertEqual(os.listdir(str(self.prod / "state")), ["snapshot-open.json"])
 
 
 class TestR5Names(VerbBase):
@@ -673,6 +812,10 @@ class TestR6Readers(VerbBase):
         self.assertEqual([c[1] for c in index.call_args_list], [{"records_repo": "other"}])
         self.assertIn("not refreshed", doc["search_index"])
         self.assertIn(("other", "b"), self.items())
+        self.put(snap([], [], [tomb(1, "a")]))      # a name with an item only closed
+        with mock.patch.object(search_cli, "index_store") as index:
+            self.ok(self.state("import", str(self.prod)))
+        self.assertEqual([c[1] for c in index.call_args_list], [{"records_repo": "proj"}])
 
 
 class TestR1Verb(VerbBase):
