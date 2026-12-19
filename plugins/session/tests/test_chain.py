@@ -449,7 +449,7 @@ def test_s20a_guards_hold(case, fake, monkeypatch):
         ledger.path(_state()).write_text(
             json.dumps({"kind": "restart", "chain": "c1", "at": _iso(T0 - 60)}) + "\n")
     elif case == "floor":
-        g["floor"] = 7200                   # S37: past the child's life, so it never clears
+        g["floor"] = 7200                   # S37: past the child's life, so it never signals
     elif case == "stop-in-settle":
         made = [one]
         seq.append((40, touch(one)))
@@ -461,9 +461,12 @@ def test_s20a_guards_hold(case, fake, monkeypatch):
     if case == "stale-stop":
         assert [s for _, s in fx.procs[0].signals] == [TERM] and len(fx.procs) == 2
         assert _stops() == ["no-marker"]
+    elif case == "floor":                   # row s2-run-restart-sends-prompt R6: waited out
+        assert [p.signals for p in fx.procs] == [[], []] and fx.procs[1].start - T0 >= 7200
+        assert _stops() == ["no-marker"]
     else:
         assert [p.signals for p in fx.procs] == [[]]
-        assert _stops() == [{"cap": "cap", "floor": "floor"}.get(case, "stop-file")]
+        assert _stops() == ["cap" if case == "cap" else "stop-file"]
     assert all(p.exists() for p in made)
 
 
