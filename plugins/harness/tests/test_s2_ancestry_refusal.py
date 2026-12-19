@@ -438,6 +438,19 @@ class UpdateAncestry(SuitePlaneBase):
         self.assertIn("update --dry-run", doc["error"]["remedy"])
         self.assertEqual(self.installed_from(), [])
 
+    def test_a_refused_pull_leaves_no_moved_plugin_without_its_command(self):
+        self.behind({"DECISIONS.md": LEDGER_1})
+        self.entries(Path(self.plain("other-repository")).as_uri())
+        self.install()
+        self.write(os.path.join(self.home, "versions.json"), {KEY: "2.0.0"})
+        rc, out, err = self.update("--yes", AGENTIK_SKIP_SOURCE_PULL="")
+        self.assertEqual((rc, self.installed_from()), (1, []), out + err)
+        self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
+        self.assertIn("plugin update " + KEY, self.calls())
+        launcher = Path(self.bindir, "agentik-session").read_text(encoding="utf-8")
+        self.assertIn("VERSION=2.0.0", launcher)
+        self.assertFalse(os.path.exists(os.path.join(self.bindir, "agentik-harness")))
+
     def test_a_good_pull_installs_as_before(self):
         _, new = self.behind({"plugins/harness/later.py": "x = 2\n"})
         rc, out, err = self.pull("--yes")
