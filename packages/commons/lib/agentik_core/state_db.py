@@ -1335,6 +1335,115 @@ def _read_snapshot(data: bytes) -> dict:
     return doc
 
 
+RESTORED = "restored from a snapshot by `agentik state import`"    # a held name's detail
+
+
+def _held_row(conn, table: str, key: str, row: dict) -> dict | None:
+    """The row of `table` with `row`'s records name and key, as the export writes it."""
+    cur = conn.execute("SELECT * FROM %s WHERE records_repo = ? AND %s = ?" % (table, key),
+                       (row["records_repo"], row[key]))
+    got = cur.fetchone()
+    if got is None:
+        return None
+    held = dict(zip([d[0] for d in cur.description], got))
+    if table == "work_items":
+        held["owed"] = json.loads(held["owed"]) if held["owed"] else []
+    return held
+
+
+def _differs(held: dict, row: dict, but: tuple) -> bool:
+    return any(held[c] != v for c, v in row.items() if c not in but)
+
+
+def _add_rows(conn, table: str, rows: list) -> None:
+    """Insert `rows`, each under its own id where the table has it free when this begins, else
+    under a new one: the rows that keep theirs go first, so no new id takes one of them."""
+    free = [conn.execute("SELECT 1 FROM %s WHERE id = ?" % table, (r["id"],)).fetchone() is None
+            for r in rows]
+    for keeps in (True, False):
+        for row, is_free in zip(rows, free):
+            if is_free is keeps:
+                row = row if keeps else dict(row, id=None)
+                conn.execute("INSERT INTO %s (%s) VALUES (%s)" % (
+                    table, ", ".join(row), ", ".join("?" * len(row))), tuple(row.values()))
+
+
+def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | None = None,
+                    identity: Identity | None = None, claim: bool = False) -> dict:
+    """Restore `snapshot`, an object `_read_snapshot` returned, in one transaction that any
+    error rolls back: an open item or a parked finding the store lacks is added with the
+    snapshot's values, and one it holds, in any status, is left as it is. A tombstone closes
+    the open item it names; one whose item the store lacks adds it closed, so that a later
+    `import_hq` does not reopen it.
+
+    A row keeps the snapshot's id where the store has it free. A finding's `work_item_id` is
+    the store's id of the item the snapshot's id names there, or null where neither of its
+    lists has it. `records_repo`, the product repository's own name, is bound to `identity`
+    where the snapshot uses it (`_bind_name`: `RecordsNameTaken`); any other name with no
+    record gets one held `unknown`. No `import_runs` row is written.
+
+    The result: `counts`, `names_held` (the names this call gave a held record) and
+    `names_written` (those with a row added or closed). A row left as it was differs where any
+    column does but its ids and the second it was stamped (`imported_at`, `parked_at`)."""
+    tombstones = snapshot.get("closed_tombstones", [])
+    lists = (snapshot["work_items"], snapshot["findings"], tombstones)
+    counts = dict.fromkeys((
+        "work_items_added", "work_items_added_closed", "work_items_closed", "work_items_left",
+        "work_items_differ", "findings_added", "findings_left", "findings_differ"), 0)
+    names_held, written = [], set()
+    with _immediate(conn):
+        for name in sorted({r["records_repo"] for rows in lists for r in rows}):
+            if name == records_repo:
+                _bind_name(conn, name, identity, claim, now)
+            elif conn.execute(
+                    "INSERT INTO records_names (name, held, held_detail, bound_at) "
+                    "SELECT ?, 'unknown', ?, ? WHERE NOT EXISTS "
+                    "(SELECT 1 FROM records_names WHERE name = ?)",
+                    (name, RESTORED, iso(now), name)).rowcount:
+                names_held.append(name)
+        new = []
+        for row in snapshot["work_items"]:
+            held = _held_row(conn, "work_items", "key", row)
+            if held is None:
+                new.append(dict(row, owed=json.dumps(row["owed"])))
+                counts["work_items_added"] += 1
+            else:
+                counts["work_items_left"] += 1
+                counts["work_items_differ"] += _differs(held, row, ("id", "imported_at"))
+        for row in tombstones:
+            held = _held_row(conn, "work_items", "key", row)
+            if held is None:
+                new.append(dict(row, imported_at=iso(now)))
+                counts["work_items_added_closed"] += 1
+            elif held["status"] == "open":
+                conn.execute("UPDATE work_items SET status = ?, closed_at = ?, done_date = ? "
+                             "WHERE id = ?", (row["status"], row["closed_at"], row["done_date"],
+                                              held["id"]))
+                written.add(row["records_repo"])
+                counts["work_items_closed"] += 1
+            else:
+                counts["work_items_left"] += 1
+                counts["work_items_differ"] += _differs(held, row, ("id",))
+        _add_rows(conn, "work_items", new)
+        written.update(r["records_repo"] for r in new)
+        items = {r["id"]: r for r in snapshot["work_items"] + tombstones}
+        new = []
+        for row in snapshot["findings"]:
+            held = _held_row(conn, "findings", "ext_id", row)
+            if held is None:
+                item = items.get(row["work_item_id"])
+                new.append(dict(row, work_item_id=None if item is None else
+                                _held_row(conn, "work_items", "key", item)["id"]))
+            else:
+                counts["findings_left"] += 1
+                counts["findings_differ"] += _differs(held, row,
+                                                      ("id", "work_item_id", "parked_at"))
+        _add_rows(conn, "findings", new)
+        counts["findings_added"] = len(new)
+        written.update(r["records_repo"] for r in new)
+    return {"counts": counts, "names_held": names_held, "names_written": sorted(written)}
+
+
 ROW_TITLE = re.compile(r"^# Row (\S+?):?\s+(.*)$")
 DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 NICE_HEADER = ["id", "level", "area", "finding", "evidence", "from"]
