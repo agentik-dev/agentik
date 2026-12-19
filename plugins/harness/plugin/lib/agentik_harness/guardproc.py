@@ -173,7 +173,8 @@ def run(body, end, denied, row=None, term=None, warm=None):
     `denied(note, why)` gives the denial: its stdout, its stderr, its exit. `row(exit, note, cut)`
     writes the log's line, once, after the host is answered; `exit` is DEADLINE for one denied at
     the deadline. `term` is SIGTERM's exit, with a row; None for the signal's own death, with none,
-    as SIGINT's and SIGHUP's always are. `warm` runs in the parent while the guard runs."""
+    as SIGINT's and SIGHUP's always are. `warm` runs in the parent while the guard runs, and reads
+    what `row` needs: a signal that comes meanwhile is held off and taken as it ends."""
     note, done = {}, []
     wrote = row or (lambda *a: None)
     rd, wr = [_high(fd) for fd in os.pipe()]
@@ -201,8 +202,10 @@ def run(body, end, denied, row=None, term=None, warm=None):
         done.append(True)
         _end(pid)
         if signum == signal.SIGTERM and term is not None:
-            wrote(term, note, True)
-            os._exit(term)
+            try:
+                wrote(term, note, True)
+            finally:
+                os._exit(term)          # whatever the row does
         signal.signal(signum, signal.SIG_DFL)
         os.kill(os.getpid(), signum)
         os._exit(128 + signum)
@@ -216,12 +219,13 @@ def run(body, end, denied, row=None, term=None, warm=None):
                         old[s] = signal.signal(s, cut)
             except ValueError:          # not the main thread: no hook process
                 pass
-        signal.pthread_sigmask(signal.SIG_SETMASK, held_off)
-        if pid > 0 and warm is not None:
-            try:
+        try:
+            if pid > 0 and warm is not None:
                 warm()
-            except Exception:           # noqa: BLE001 - the row alone needs it
-                pass
+        except Exception:               # noqa: BLE001 - the row alone needs it
+            pass
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, held_off)
         why, code, out, err = _listen(rd, end, note) if pid > 0 else (DIED, None, b"", b"")
         if pid > 0:
             _end(pid)
