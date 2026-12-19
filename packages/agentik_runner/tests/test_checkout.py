@@ -637,13 +637,30 @@ class EnvironmentTest(Base):
     def test_a_file_of_gos_own_settings_goes(self):
         """Review 2's F1: GOENV names a file that may hold GOFLAGS."""
         held = {"GOENV": text(os.path.join(self.tmp, "goenv"), "GOFLAGS=-run=^$\n")}
-        self.assertNotIn("GOENV", self.out(held))
+        self.assertEqual(self.out(held)["GOENV"], "off")
         if not shutil.which("go"):
             self.skipTest("no go here: the name alone was asked")
         for env, said in ((dict(self.env, **held), "-run=^$"), (self.out(held), "")):
             p = subprocess.run(("go", "env", "GOFLAGS"), env=dict(env, GOTOOLCHAIN="local"),
                                cwd=self.tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                universal_newlines=True)
+            self.assertEqual((p.returncode, p.stdout.strip()), (0, said), p.stderr)
+
+    def test_the_homes_own_go_settings_file_is_not_read(self):
+        """GOENV=off: with no GOENV, Go reads a file below the home, which may hold GOFLAGS."""
+        for parts in ((self.home, "Library", "Application Support"), (self.home, ".config")):
+            text(os.path.join(*parts, "go", "env"), "GOFLAGS=-run=^$\n")
+        self.assertEqual(self.out({})["GOENV"], "off")
+        if not shutil.which("go"):
+            self.skipTest("no go here: the name alone was asked")
+        text(os.path.join(self.repo, "Makefile"), "check:\n\t@go env GOFLAGS\n")
+        self.git(self.repo, "add", "Makefile")
+        self.git(self.repo, "commit", "-qm", "a check")
+        made = self.make(sha=self.git(self.repo, "rev-parse", "HEAD"))
+        held = dict(self.env, GOTOOLCHAIN="local")
+        for env, said in ((held, "-run=^$"), (made.environment(held, None), "")):
+            p = subprocess.run(("make", "check"), env=env, cwd=made.tree, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, universal_newlines=True)
             self.assertEqual((p.returncode, p.stdout.strip()), (0, said), p.stderr)
 
     def test_a_recipes_make_is_make(self):
@@ -967,17 +984,72 @@ class VirtualenvTest(Base):
         os.symlink(twin, os.path.join(self.venv, "by_twin"))
         self.still_leads_back("by_twin")
 
-    def test_a_link_to_a_file_or_a_folder_elsewhere_is_kept(self):
-        """One with two names of its own, neither in the source, among them; and a folder beside
-        the source."""
+    def test_a_link_to_a_file_elsewhere_is_kept(self):
+        """One with two names of its own, neither in the source, among them."""
         one = text(os.path.join(self.tmp, "apart", "one"), "1")
         os.link(one, one + "-too")
-        for name, target in (("one", one), ("apart", os.path.dirname(one)),
-                             ("beside", os.path.dirname(text(self.repo + "/side/f", "")))):
-            os.symlink(target, os.path.join(self.venv, name))
+        os.symlink(one, os.path.join(self.venv, "one"))
         copy = os.path.join(self.make(links=lambda tree: [".venv"]).tree, ".venv")
-        self.assertEqual([os.readlink(os.path.join(copy, name)) for name in ("one", "apart")],
-                         [one, os.path.dirname(one)])
+        self.assertEqual(os.readlink(os.path.join(copy, "one")), one)
+
+    def test_a_link_to_a_folder_outside_the_copy_is_red(self):
+        """P2-5: whatever the folder holds, and wherever it lies: one that holds a link into the
+        source, one that does not, one beside the source, and one reached by a second link."""
+        plain = os.path.dirname(text(os.path.join(self.tmp, "plain", "f"), "1"))
+        back = os.path.join(self.tmp, "back")
+        os.mkdir(back)
+        os.symlink(os.path.join(self.venv, "lib"), os.path.join(back, "lib"))
+        beside = os.path.dirname(text(os.path.join(self.repo, "side", "f"), ""))
+        hop = os.path.join(self.tmp, "hop")
+        os.symlink(plain, hop)
+        for name, target in (("plain", plain), ("back", back), ("beside", beside), ("hop", hop)):
+            with self.subTest(name=name):
+                link = os.path.join(self.venv, "lib", name)
+                os.symlink(target, link)
+                try:
+                    self.still_leads_back("lib/" + name)
+                finally:
+                    os.unlink(link)
+                    checkout.remove(self.root, GID)
+
+    def test_the_links_of_a_real_virtualenv_are_taken(self):
+        """`python -> python3.12 -> /outside/file`, and a folder of the copy's own (`lib64`)."""
+        outside = text(os.path.join(self.tmp, "versions", "bin", "python3.12"), "#!/bin/sh\n")
+        bin_ = os.path.join(self.venv, "bin")
+        for name in ("python", "python3"):
+            os.unlink(os.path.join(bin_, name))
+            os.symlink("python3.12", os.path.join(bin_, name))
+        os.symlink(outside, os.path.join(bin_, "python3.12"))
+        copy = os.path.join(self.make(links=lambda tree: [".venv"]).tree, ".venv")
+        self.assertEqual([os.readlink(os.path.join(copy, *p.split("/"))) for p in
+                          ("bin/python", "bin/python3", "bin/python3.12", "lib64")],
+                         ["python3.12", "python3.12", outside, "lib"])
+        self.assertEqual(os.path.realpath(os.path.join(copy, "bin", "python")), outside)
+
+    def test_the_digests_now_are_those_a_checkout_would_hold(self):
+        """What a kept record's are compared with, read from a worktree of the commit, where a
+        builder's own link may stand at the name; `held` is the record's."""
+        linked = os.path.join(self.tmp, "linked")
+        self.git(self.repo, "worktree", "add", "-q", linked, "work")
+        os.symlink(self.venv, os.path.join(linked, ".venv"))
+        text(os.path.join(self.repo, "plain", "pyvenv.cfg"), "")
+        text(os.path.join(self.repo, "sub", ".venv", "pyvenv.cfg"), "")
+        names = [".venv", ".venv-floor", "plain", "sub/.venv", "a.txt", "../up", ""]
+        held = self.make(links=lambda tree: names).venvs
+        self.assertEqual(list(held), [".venv"])
+
+        def now(given=names, held=held):
+            return checkout.digests(linked, given, held, self.env)
+
+        self.assertEqual((now(), now(held={})), (held, held))
+        self.assertEqual(now(["plain", ""]), {})
+        floor = text(os.path.join(self.repo, ".venv-floor", "pyvenv.cfg"), "")
+        self.assertEqual(sorted(now()), [".venv", ".venv-floor"])
+        shutil.rmtree(os.path.dirname(floor))
+        text(os.path.join(self.venv, "lib", "n.py"), "")
+        self.assertEqual((list(now()), now() != held), ([".venv"], True))
+        shutil.rmtree(self.venv)
+        self.assertEqual(now(), {})
 
     def test_the_source_is_the_main_checkouts_folder(self):
         linked = os.path.join(self.tmp, "linked")

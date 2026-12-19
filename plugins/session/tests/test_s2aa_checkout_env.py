@@ -117,6 +117,10 @@ def test_the_names_are_the_gates():
             checkout.folder_name(gid)
 
 
-def test_session_checks_answer_in_place():
+def test_session_checks_answer_in_place(box):
+    """With no `gate.checkout` at main (`test_s2aa_check_job.py` has the key on)."""
+    repo, _, _, git = box
+    main = git(repo, "rev-parse", "HEAD").stdout.strip()
     c = land.SessionChecks()
-    assert c.place("repo", "sha", "main", "root", "20261218-101112-7", "log") is None
+    assert c.place(str(repo), main, main, "root", "20261218-101112-7", "log") is None
+    assert c.place(str(repo), main, None) is None
