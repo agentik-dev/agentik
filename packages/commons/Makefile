@@ -11,7 +11,7 @@ REPO := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 # the suite's one marketplace file, at the repository's root (row mr3-build R25)
 PUBLISHED := $(abspath $(REPO)/../..)/.claude-plugin/marketplace.json
 # the repo's top, whose components.tsv gives each tool's `<prefix>/plugin` (row mr2-commons);
-# a folder of one checkout per tool, set by hand, is read as before
+# set by hand, it must be a git repository's top, or local-marketplace refuses it (hq ADR 163)
 AGENTIK_CODE ?= $(shell git -C "$(REPO)" rev-parse --show-toplevel 2>/dev/null)
 AGENTIK_MARKETPLACE_DIR ?= $(HOME)/.local/share/agentik/marketplace
 AGENTIK_MARKETPLACE_OVERLAY ?= $(HOME)/.config/agentik/marketplace-local.json
