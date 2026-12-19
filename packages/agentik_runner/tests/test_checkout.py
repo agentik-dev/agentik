@@ -317,6 +317,54 @@ class MakingTest(Base):
             self.assertIn("inside", got.exception.note)
             self.assertFalse(os.path.lexists(os.path.join(folder, "cache")))
 
+    def test_a_cache_inside_a_work_tree_git_does_not_list_is_refused(self):
+        """With a git folder of its own place, `git worktree list` names that folder alone."""
+        apart = os.path.join(self.tmp, "apart")
+        self.git(self.tmp, "clone", "-q", "--separate-git-dir", os.path.join(self.tmp, "gitdir"),
+                 "-b", "work", self.repo, apart)
+        self.assertNotIn(apart, self.git(apart, "worktree", "list", "--porcelain").split())
+        env = dict(self.env, XDG_CACHE_HOME=os.path.join(apart, "cache"))
+        with self.assertRaises(checkout.CheckoutError) as got:
+            checkout.make(apart, self.sha, self.main, self.state, GID, env=env)
+        self.assertEqual(got.exception.code, 2, got.exception.note)
+        self.assertIn("inside", got.exception.note)
+        self.assertFalse(os.path.lexists(os.path.join(apart, "cache")))
+
+    def swapped(self, path, other):
+        """`path` moved aside, and a link to `other` in its place."""
+        os.rename(path, path + "-was")
+        os.symlink(other, path)
+
+    def test_a_root_swapped_for_a_link_as_the_folder_is_made(self):
+        """Review 2's F2: the checkout's own folder is made in the root that was judged."""
+        outside = os.path.join(self.tmp, "outside")
+        text(os.path.join(outside, "keep"), "k")
+        before, real, hit = files(self.tmp + "/outside"), os.mkdir, []
+
+        def mkdir(path, *args, **kw):
+            if os.path.basename(path) == GID and not hit:
+                hit.append(path)
+                self.swapped(self.root, outside)
+            return real(path, *args, **kw)
+
+        with mock.patch.object(os, "mkdir", mkdir):
+            self.refused(1, "")
+        self.assertEqual((len(hit), files(outside), os.listdir(outside)), (1, before, ["keep"]))
+
+    def test_a_repository_swapped_for_a_link_is_not_written_to(self):
+        """Review 2's F2: the list of borrowed objects goes into the repository made here."""
+        other = os.path.join(self.tmp, "other.git")
+        text(os.path.join(other, "objects", "info", "alternates"), "/another/one\n")
+        before = files(other)
+
+        def at(step):
+            if step == "repository":
+                self.swapped(os.path.join(self.root, GID, "repo.git"), other)
+
+        with mock.patch.object(checkout, "at", at):
+            self.refused(1, "")
+        self.assertEqual(files(other), before)
+
     def test_the_folder_the_repository_and_the_tree(self):
         made = self.make()
         self.assertEqual(made.path, os.path.join(self.root, GID))
@@ -586,6 +634,36 @@ class EnvironmentTest(Base):
         got = self.out({"GOWORK": "/x/go.work", "GOFLAGS": "-run=none"})
         self.assertEqual((got["GOWORK"], "GOFLAGS" in got), ("off", False))
 
+    def test_a_file_of_gos_own_settings_goes(self):
+        """Review 2's F1: GOENV names a file that may hold GOFLAGS."""
+        held = {"GOENV": text(os.path.join(self.tmp, "goenv"), "GOFLAGS=-run=^$\n")}
+        self.assertNotIn("GOENV", self.out(held))
+        if not shutil.which("go"):
+            self.skipTest("no go here: the name alone was asked")
+        for env, said in ((dict(self.env, **held), "-run=^$"), (self.out(held), "")):
+            p = subprocess.run(("go", "env", "GOFLAGS"), env=dict(env, GOTOOLCHAIN="local"),
+                               cwd=self.tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               universal_newlines=True)
+            self.assertEqual((p.returncode, p.stdout.strip()), (0, said), p.stderr)
+
+    def test_a_recipes_make_is_make(self):
+        """Review 2's F1: a check that calls `$(MAKE)`, as the root's, fails whatever the caller
+        calls its make."""
+        text(os.path.join(self.repo, "Makefile"),
+             "check:\n\t$(MAKE) --no-print-directory lints\n\nlints:\n\t@exit 1\n")
+        self.git(self.repo, "add", "Makefile")
+        self.git(self.repo, "commit", "-qm", "a check")
+        made = self.make(sha=self.git(self.repo, "rev-parse", "HEAD"))
+        for name, value in (("MAKE", "true"), ("MAKE", "make -n"), ("MAKE", "make -i"),
+                            ("MAKE_COMMAND", "true")):
+            with self.subTest(name=name, value=value):
+                held = dict(self.env, **{name: value})
+                codes = [subprocess.run(("make", "check"), cwd=made.tree, env=env,
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL).returncode
+                         for env in (held, made.environment(held, None))]
+                self.assertEqual((codes[0], codes[1] != 0), (0, True))
+
     def test_makes_own_names_go(self):
         names = ("MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES", "MAKELEVEL")
         self.assertEqual([n for n in names if n in self.out({n: "n" for n in names})], [])
@@ -819,6 +897,87 @@ class VirtualenvTest(Base):
         os.symlink(outside, os.path.join(self.venv, "bin"))
         self.refused(1, "bin", links=lambda tree: [".venv"])
         self.assertEqual(data(pip), b"p")
+
+    def test_a_bin_that_is_a_link_in_the_copy_loses_its_pip(self):
+        os.rename(os.path.join(self.venv, "bin"), os.path.join(self.venv, "scripts"))
+        os.symlink("scripts", os.path.join(self.venv, "bin"))
+        copy = os.path.join(self.make(links=lambda tree: [".venv"]).tree, ".venv")
+        self.assertEqual(sorted(os.listdir(os.path.join(copy, "bin"))),
+                         ["pytest", "python", "python3"])
+
+    def test_a_folder_of_the_copy_swapped_for_a_link_as_it_is_cut_loose(self):
+        """Review 2's F2: what is removed or replaced lies in the copy, at each such call."""
+        os.mkdir(os.path.join(self.venv, "sub"))
+        os.symlink(self.module, os.path.join(self.venv, "sub", "m"))
+        cases = (("listdir", "bin", "pip3"), ("unlink", "bin", "pip3"), ("unlink", "sub", "m"),
+                 ("symlink", "sub", "other"))
+        for n, (call, folder, name) in enumerate(cases, 1):
+            with self.subTest(call=call, folder=folder):
+                gid = "20261218-101112-%d" % n
+                there = os.path.join(self.root, gid, "tree", ".venv", folder)
+                outside = os.path.join(self.tmp, "outside%d" % n)
+                os.chmod(text(os.path.join(outside, name), "not the gate's"), 0o640)
+                before, real, hit = (files(outside), modes(outside)), getattr(os, call), []
+
+                def named(*args):
+                    if call == "listdir":
+                        return os.path.isdir(there) and os.path.samestat(os.stat(args[0]),
+                                                                         os.stat(there))
+                    wanted = {"symlink": "m"}.get(call, name)
+                    return os.path.basename(args[-1]) == wanted
+
+                def seam(*args, **kw):
+                    if not hit and named(*args):
+                        hit.append(args)
+                        os.rename(there, there + "-was")
+                        link(outside, there)
+                    return real(*args, **kw)
+
+                link = os.symlink
+                with mock.patch.object(os, call, seam):
+                    try:
+                        self.make(gid=gid, links=lambda tree: [".venv"])
+                    except checkout.CheckoutError as err:
+                        self.assertEqual(err.code, 1, err.note)
+                self.assertEqual(len(hit), 1)
+                self.assertEqual((files(outside), modes(outside)), before)
+
+    def test_a_link_to_a_folder_above_the_source_is_red(self):
+        """Review 2's F4: by its path, another spelling, a link, and the volume's own name."""
+        hop = os.path.join(self.tmp, "up")
+        os.symlink(self.repo, hop)
+        above = [self.repo, self.tmp, "/", hop]
+        above += [p for p in (os.path.join(self.tmp, "REPO"), "/System/Volumes/Data" + self.repo,
+                              "/System/Volumes/Data")
+                  if os.path.isdir("/System/Volumes/Data" + self.repo) and os.path.isdir(p)]
+        for target in above:
+            with self.subTest(target=target):
+                link = os.path.join(self.venv, "above")
+                os.symlink(target, link)
+                try:
+                    self.still_leads_back("above")
+                finally:
+                    os.unlink(link)
+                    checkout.remove(self.root, GID)
+
+    def test_a_link_to_another_name_of_a_file_in_the_source_is_red(self):
+        """Review 2's F4: a hard link outside, whose bytes are the source's."""
+        twin = os.path.join(self.tmp, "twin")
+        os.link(self.module, twin)
+        os.symlink(twin, os.path.join(self.venv, "by_twin"))
+        self.still_leads_back("by_twin")
+
+    def test_a_link_to_a_file_or_a_folder_elsewhere_is_kept(self):
+        """One with two names of its own, neither in the source, among them; and a folder beside
+        the source."""
+        one = text(os.path.join(self.tmp, "apart", "one"), "1")
+        os.link(one, one + "-too")
+        for name, target in (("one", one), ("apart", os.path.dirname(one)),
+                             ("beside", os.path.dirname(text(self.repo + "/side/f", "")))):
+            os.symlink(target, os.path.join(self.venv, name))
+        copy = os.path.join(self.make(links=lambda tree: [".venv"]).tree, ".venv")
+        self.assertEqual([os.readlink(os.path.join(copy, name)) for name in ("one", "apart")],
+                         [one, os.path.dirname(one)])
 
     def test_the_source_is_the_main_checkouts_folder(self):
         linked = os.path.join(self.tmp, "linked")
@@ -1151,6 +1310,67 @@ class RemovalTest(OutsideBase):
         self.assertEqual(sorted(os.listdir(away)), ["b", "b-not-ours"])
         self.hold()
 
+    def mounted(self, *folders):
+        """`os.fstat` at its seam: each of `folders` is on a device of its own, as where a
+        volume is mounted on it."""
+        real, held = os.fstat, {os.lstat(f).st_ino for f in folders}
+
+        def fstat(fd):
+            st = real(fd)
+            if st.st_ino not in held:
+                return st
+            row = list(st)[:10]
+            row[stat.ST_DEV] += 1
+            return os.stat_result(row)
+
+        return mock.patch.object(os, "fstat", fstat)
+
+    def test_a_volume_mounted_in_the_checkout_stands(self):
+        """Review 2's F3: below the top, at the top, and one that its owner may not read."""
+        cases = [(("tree", "mnt"), 0o755), ((), 0o755)]
+        if sys.platform == "darwin":
+            cases += [(("tree", "mnt"), 0o300), ((), 0o300)]
+        for n, (below, mode) in enumerate(cases, 1):
+            with self.subTest(below=below, mode=oct(mode)):
+                gid = "20261218-101112-%d" % n
+                folder = os.path.join(self.root, gid, *below)
+                kept = text(os.path.join(folder, "data", "keep"), "k")
+                os.chmod(folder, mode)
+                self.addCleanup(subprocess.run, ("/bin/chmod", "0700", folder),
+                                stderr=subprocess.DEVNULL)
+                with self.mounted(folder, os.path.dirname(kept)):
+                    self.stays(gid, kept)
+                self.assertIn("another volume", self.lines[0])
+                self.assertEqual(stat.S_IMODE(os.lstat(folder).st_mode), mode)
+
+    def test_a_copy_below_a_mounted_tree_stands(self):
+        tree = os.path.join(self.root, GID, "tree")
+        kept = text(os.path.join(tree, ".venv", "keep"), "k")
+        with self.mounted(tree, os.path.dirname(kept)):
+            with self.assertRaises(checkout.CheckoutError):
+                checkout._rmtree(self.root, [GID, "tree", ".venv"])
+        self.assertEqual(data(kept), b"k")
+
+    def test_a_folder_another_remover_took_is_gone(self):
+        """Review 2's N1: nothing is there, whoever removed it, and no line says otherwise."""
+        path = os.path.join(self.root, GID)
+        real, hit = os.rmdir, []
+
+        def rmdir(name, *args, **kw):
+            if name == "d" and not hit:
+                hit.append(name)
+                subprocess.run(("/bin/rm", "-rf", path), check=True)
+            return real(name, *args, **kw)
+
+        text(os.path.join(path, "d", "f"), "")
+        with mock.patch.object(os, "rmdir", rmdir):
+            self.assertIs(checkout.remove(self.root, GID, self.lines.append), True)
+        self.assertEqual((hit, self.lines), (["d"], []))
+        os.mkdir(path)
+        with mock.patch.object(checkout, "_bad_root", lambda root: os.rmdir(path) or ""):
+            self.assertIs(checkout.remove(self.root, GID, self.lines.append), True)
+        self.assertEqual(self.lines, [])
+
     def test_a_parent_swapped_for_a_link_after_the_test(self):
         """Review 1's F2, at each level from the cache folder down."""
         up = self.root
@@ -1325,6 +1545,21 @@ class SweepTest(OutsideBase):
                 self.assertEqual(checkout.sweep(self.root, live, self.lines.append), [])
             self.assertEqual(len(self.lines), 1, self.lines)
         self.assertEqual(os.listdir(self.root), [GID])
+
+    def test_a_sweep_that_fails_in_any_way_is_one_line_and_a_cut_goes_on(self):
+        """The ids' reader is the caller's: it may raise what is no OSError."""
+        self.folder(GID)
+        for err in (ValueError("v"), RecursionError("deep"), MemoryError()):
+            self.lines.clear()
+            live = mock.Mock(side_effect=err)
+            self.assertEqual(checkout.sweep(self.root, live, self.lines.append), [])
+            self.assertEqual(len(self.lines), 1, self.lines)
+            self.assertIn(str(err) or type(err).__name__, self.lines[0])
+        self.lines.clear()
+        for err in (land.Red("cut", land.CUT), KeyboardInterrupt()):
+            with self.assertRaises(type(err)):
+                checkout.sweep(self.root, mock.Mock(side_effect=err), self.lines.append)
+        self.assertEqual((os.listdir(self.root), self.lines), ([GID], []))
 
     def test_another_users_process_keeps_its_folder(self):
         self.folder("pid-12")
