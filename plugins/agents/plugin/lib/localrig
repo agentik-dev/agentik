@@ -345,73 +345,76 @@ keys_cmd() {
   esac
 }
 
-# backends.json as it stands, but for each entry's `auth` and each value of its `headers`,
-# which are shown as "…" whatever their form: a credential is never printed.
+# backends.json as status shows it (R22): absent, "(none)"; empty or whitespace alone, as the
+# file stands; a file the router's own reader does not load, one line saying it is not shown;
+# else the file as it stands but for the value of a key `auth` and of a key `headers` that is
+# not an object, and each value of a `headers` object, at any depth and for the key in any
+# case, each shown as "…": a credential is never printed.
 show_backends() {
-  python3 - "$1" <<'PY'
+  local rc=0
+  python3 - "$1" <<'PY' || rc=$?
 import json, re, sys
 from json.decoder import scanstring
-t = open(sys.argv[1], "rb").read().decode("utf-8", "surrogateescape")
-WS = re.compile(r"[ \t\n\r]*")
-NUM = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?")
-spans = []                                   # (start, end) of each value shown as "…"
-
-
-def val(i, path):
-    i = WS.match(t, i).end()
-    c = t[i]
-    hide = (len(path) == 2 and path[1] == "auth") or (len(path) == 3 and path[1] == "headers")
-    if c == "{" and not hide:
-        i = WS.match(t, i + 1).end()
-        if t[i] == "}":
-            return i + 1
-        while True:
-            i = WS.match(t, i).end()
-            if t[i] != '"':
-                raise ValueError(i)
-            k, i = scanstring(t, i + 1)
-            i = WS.match(t, i).end()
-            if t[i] != ":":
-                raise ValueError(i)
-            i = WS.match(t, val(i + 1, path + (k,))).end()
-            if t[i] == ",":
-                i += 1
-                continue
-            if t[i] != "}":
-                raise ValueError(i)
-            return i + 1
-    start = i
-    if c == '"':
-        i = scanstring(t, i + 1)[1]
-    elif c in "{[":
-        i = json.JSONDecoder().raw_decode(t, i)[1]
-    else:
-        m = NUM.match(t, i)
-        lit = next((w for w in ("true", "false", "null") if t.startswith(w, i)), None)
-        if lit:
-            i += len(lit)
-        elif m and m.end() > i:
-            i = m.end()
-        else:
-            raise ValueError(i)
-    if hide or (len(path) == 2 and path[1] == "headers"):
-        spans.append((start, i))
-    return i
-
-
 try:
-    json.loads(t)
-    val(0, ())
-except (ValueError, IndexError, RecursionError):
-    sys.stdout.write("  (not valid JSON, so not shown: it may hold a credential)\n")
+    t = open(sys.argv[1], "rb").read().decode("utf-8")     # the router reads it as UTF-8 text
+except UnicodeDecodeError:
+    t = None
+if t is not None and not t.strip():
+    sys.exit(3)                                             # empty or whitespace alone
+try:
+    json.loads(t)                                           # what the router's reader loads
+except (TypeError, ValueError, RecursionError):
+    sys.stdout.write("  (the router does not read it, so it is not shown: it may hold a credential)\n")
     sys.exit(0)
+WS = re.compile(r"[ \t\n\r]*")
+DEC = json.JSONDecoder()
+spans = []                                   # (start, end) of each value shown as "…"
+stack = []                                   # each open container: (is an object, its values hidden)
+i, how = WS.match(t, 0).end(), None          # how: None, "hide" the value whole, or "headers"
+
+
+def key_at(i, hidden):
+    """A member's key at i: the index of its value and how that value is shown."""
+    k, i = scanstring(t, i + 1)
+    i = WS.match(t, WS.match(t, i).end() + 1).end()          # past the ':'
+    k = k.lower()
+    return i, "hide" if hidden or k == "auth" else "headers" if k == "headers" else None
+
+
+while True:
+    c = t[i]
+    if how == "hide" or (how == "headers" and c != "{"):
+        j = DEC.raw_decode(t, i)[1]
+        spans.append((i, j))
+        i = j
+    elif c in "{[":
+        stack.append((c == "{", how == "headers"))
+        i = WS.match(t, i + 1).end()
+        if t[i] not in "}]":
+            i, how = key_at(i, stack[-1][1]) if c == "{" else (i, None)
+            continue
+        i += 1
+        stack.pop()
+    else:
+        i = DEC.raw_decode(t, i)[1]
+    while stack:                             # after a value: a comma, or the end of its container
+        i = WS.match(t, i).end()
+        if t[i] == ",":
+            i = WS.match(t, i + 1).end()
+            i, how = key_at(i, stack[-1][1]) if stack[-1][0] else (i, None)
+            break
+        i += 1
+        stack.pop()
+    else:
+        break
 for a, b in reversed(spans):
     t = t[:a] + '"\u2026"' + t[b:]
 lines = t.split("\n")
 if lines and lines[-1] == "":
     lines.pop()
-sys.stdout.buffer.write("".join("  " + ln + "\n" for ln in lines).encode("utf-8", "surrogateescape"))
+sys.stdout.buffer.write("".join("  " + ln + "\n" for ln in lines).encode("utf-8"))
 PY
+  if [[ $rc -eq 3 ]]; then sed 's/^/  /' "$1"; fi           # the base's own lines
 }
 
 status() {
