@@ -3,7 +3,8 @@ at an inner deadline, the timeout rendered for the host less half a second.
 
 Each slow case is the real `agentik-harness hook` command line in a child, under a temporary home,
 with one guard made slow; the rendered timeout is shortened in the child by its one constant. The
-names are made up and nothing named is run.
+names are made up and nothing named is run. The independent calls of one test wait together, two
+hooks at most at a time, each host's in a home of its own (`both`).
 """
 
 import io
@@ -17,6 +18,7 @@ import time
 import types
 import unittest
 import unittest.mock
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from agentik_harness import agy_assets, drivers, hooks, pretool
@@ -82,17 +84,39 @@ def auggie_call(tool="launch-process"):
 
 
 class Deadline(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        """One bytecode cache for the class's hooks, so each does not compile the library again."""
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.bytecode = os.path.realpath(tmp.name)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = os.path.realpath(tmp.name)
 
-    def start(self, argv, timeout=1.5, slow="", sleep=LONG, stdout=subprocess.PIPE, **extra):
-        env = {"HOME": self.home, "XDG_STATE_HOME": os.path.join(self.home, "state"),
-               "PATH": "/usr/bin:/bin", "PYTHONPATH": str(LIB), "PYTHONDONTWRITEBYTECODE": "1"}
+    def both(self, *calls):
+        """Run the calls, two at most at a time, and wait for them all; what each gave is read by
+        `.result()`, which raises what that call raised, so it is read inside its own subTest."""
+        with ThreadPoolExecutor(2) as pool:
+            return [pool.submit(call) for call in calls]
+
+    def place(self, name):
+        """A home of its own for one of a test's calls."""
+        home = os.path.join(self.home, name)
+        os.makedirs(home, exist_ok=True)
+        return home
+
+    def start(self, argv, timeout=1.5, slow="", sleep=LONG, stdout=subprocess.PIPE, home=None,
+              **extra):
+        home = home or self.home
+        env = {"HOME": home, "XDG_STATE_HOME": os.path.join(home, "state"),
+               "PATH": "/usr/bin:/bin", "PYTHONPATH": str(LIB),
+               "PYTHONPYCACHEPREFIX": self.bytecode}
         env.update(extra)
         p = subprocess.Popen([sys.executable, "-c", CHILD, str(timeout), slow, sleep] + argv,
-                             cwd=self.home, env=env, stdin=subprocess.PIPE,
+                             cwd=home, env=env, stdin=subprocess.PIPE,
                              stdout=stdout, stderr=subprocess.PIPE, text=True)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
@@ -135,38 +159,66 @@ class Deadline(unittest.TestCase):
         self.assertIn("agentik-harness: %s denied:" % tool, why)
         self.assertIn("(1 s,", why)
 
+    def hosts_denied(self, agy, agy_tool, auggie, auggie_tool):
+        """One call on each host, the two at once, each denied in its host's form."""
+        on_agy, on_auggie = self.both(agy, auggie)
+        with self.subTest(host="agy"):
+            self.agy_denied(on_agy.result(), agy_tool)
+        with self.subTest(host="auggie"):
+            self.auggie_denied(on_auggie.result(), auggie_tool)
+
     def test_r3_agy_a_slow_guard_is_denied(self):
-        for argv in (AGY, AGY_NAMED):
+        bare, named = self.both(
+            lambda: self.call(AGY, agy_call(), slow="guard", home=self.place("bare")),
+            lambda: self.call(AGY_NAMED, agy_call(), slow="guard", home=self.place("named")))
+        for argv, got in ((AGY, bare), (AGY_NAMED, named)):
             with self.subTest(argv=argv):
-                self.agy_denied(self.call(argv, agy_call(), slow="guard"), "run_command")
+                self.agy_denied(got.result(), "run_command")
 
     def test_r3_auggie_a_slow_guard_is_denied(self):
         self.auggie_denied(self.call(AUGGIE, auggie_call(), slow="guard"), "launch-process")
 
     def test_r7_any_tool_is_denied(self):
-        self.agy_denied(self.call(AGY, agy_call("read_file"), slow="handler"), "read_file")
-        self.auggie_denied(self.call(AUGGIE, auggie_call("view"), slow="handler"), "view")
+        self.hosts_denied(
+            lambda: self.call(AGY, agy_call("read_file"), slow="handler", home=self.place("agy")),
+            "read_file",
+            lambda: self.call(AUGGIE, auggie_call("view"), slow="handler",
+                              home=self.place("auggie")),
+            "view")
 
     def test_r7_a_payload_never_read_is_denied(self):
-        self.agy_denied(self.unread(AGY), "unknown tool")
-        self.auggie_denied(self.unread(AUGGIE), "unknown tool")
+        self.hosts_denied(lambda: self.unread(AGY, home=self.place("agy")), "unknown tool",
+                          lambda: self.unread(AUGGIE, home=self.place("auggie")), "unknown tool")
 
     def test_r3_the_host_is_inferred_as_the_handler_infers_it(self):
-        self.auggie_denied(self.call(AGY, auggie_call(), slow="guard"), "launch-process")
-        self.auggie_denied(self.unread(AGY, AGENTIK_DRIVER="auggie"), "unknown tool")
+        payload, driver = self.both(
+            lambda: self.call(AGY, auggie_call(), slow="guard", home=self.place("payload")),
+            lambda: self.unread(AGY, AGENTIK_DRIVER="auggie", home=self.place("driver")))
+        with self.subTest(host="auggie", by="payload"):
+            self.auggie_denied(payload.result(), "launch-process")
+        with self.subTest(host="auggie", by="driver"):
+            self.auggie_denied(driver.result(), "unknown tool")
 
     def test_r9_a_deny_that_cannot_be_written_keeps_its_exit(self):
-        for argv, code in ((AUGGIE, 2), (AGY, 0)):
+        def unheard(argv, home):
+            p = self.start(argv, home=self.place(home))
+            p.stdout.close()
+            p.stderr.close()
+            return p.wait(timeout=20)
+        auggie, agy = self.both(lambda: unheard(AUGGIE, "auggie"), lambda: unheard(AGY, "agy"))
+        for argv, got, code in ((AUGGIE, auggie, 2), (AGY, agy, 0)):
             with self.subTest(argv=argv):
-                p = self.start(argv)
-                p.stdout.close()
-                p.stderr.close()
-                self.assertEqual(p.wait(timeout=20), code)
+                self.assertEqual(got.result(), code)
 
     def test_r2_the_one_constant_moves_the_deadline(self):
         """A guard of 2 s: denied at a 1.5 s timeout, let through at 30 s."""
-        self.assertEqual(self.call(AUGGIE, auggie_call(), slow="handler", sleep="2")[0], 2)
-        code, out, err = self.call(AUGGIE, auggie_call(), slow="handler", sleep="2", timeout=30)
+        short, long = self.both(
+            lambda: self.call(AUGGIE, auggie_call(), slow="handler", sleep="2",
+                              home=self.place("short")),
+            lambda: self.call(AUGGIE, auggie_call(), slow="handler", sleep="2", timeout=30,
+                              home=self.place("long")))
+        self.assertEqual(short.result()[0], 2)
+        code, out, err = long.result()
         self.assertEqual((code, out, err), (0, 'partial\n{"late": true}\n', ""))
 
     def test_r2_the_rendered_timeouts_are_the_constant(self):
@@ -180,19 +232,33 @@ class Deadline(unittest.TestCase):
             self.assertEqual(rendered(), (11, 11000))
 
     def test_r4_no_variable_moves_it(self):
-        for extra in ({"AGENTIK_HOOK_TIMEOUT": "600", "AGENTIK_HARNESS_HOOK_TIMEOUT": "600"},
-                      {"AGENTIK_ALLOW_GATED_EDIT": "1", "AGENTIK_HOOK_FAIL_OPEN": "1"}):
+        times = {"AGENTIK_HOOK_TIMEOUT": "600", "AGENTIK_HARNESS_HOOK_TIMEOUT": "600"}
+        passes = {"AGENTIK_ALLOW_GATED_EDIT": "1", "AGENTIK_HOOK_FAIL_OPEN": "1"}
+        timed, passed = self.both(
+            lambda: self.call(AUGGIE, auggie_call(), slow="guard", home=self.place("timed"),
+                              **times),
+            lambda: self.call(AUGGIE, auggie_call(), slow="guard", home=self.place("passed"),
+                              **passes))
+        for extra, got in ((times, timed), (passes, passed)):
             with self.subTest(extra=extra):
-                self.auggie_denied(self.call(AUGGIE, auggie_call(), slow="guard", **extra),
-                                   "launch-process")
+                self.auggie_denied(got.result(), "launch-process")
 
     def test_r5_a_call_in_time_and_another_event_are_as_before(self):
-        self.assertEqual(self.call(AGY, agy_call()), (0, '{"decision": "allow"}\n', ""))
-        self.assertEqual(self.call(AUGGIE, auggie_call()), (0, '{"continue": true}\n', ""))
-        for argv in (["hook", "Stop"], ["hook", "--host", "auggie", "Stop"]):
+        stops = (["hook", "Stop"], ["hook", "--host", "auggie", "Stop"])
+        agy, auggie, *stopped = self.both(
+            lambda: self.call(AGY, agy_call(), home=self.place("agy")),
+            lambda: self.call(AUGGIE, auggie_call(), home=self.place("auggie")),
+            lambda: self.call(stops[0], {}, timeout=0.6, slow="handler", sleep="1",
+                              home=self.place("agy-stop")),
+            lambda: self.call(stops[1], {}, timeout=0.6, slow="handler", sleep="1",
+                              home=self.place("auggie-stop")))
+        with self.subTest(host="agy"):
+            self.assertEqual(agy.result(), (0, '{"decision": "allow"}\n', ""))
+        with self.subTest(host="auggie"):
+            self.assertEqual(auggie.result(), (0, '{"continue": true}\n', ""))
+        for argv, got in zip(stops, stopped):
             with self.subTest(argv=argv):
-                self.assertEqual(self.call(argv, {}, timeout=0.6, slow="handler", sleep="1"),
-                                 (0, 'partial\n{"late": true}\n', ""))
+                self.assertEqual(got.result(), (0, 'partial\n{"late": true}\n', ""))
 
     def test_r10_term_ends_the_hook_as_before(self):
         p = self.start(AUGGIE, timeout=60, slow="handler")
@@ -218,11 +284,11 @@ class Deadline(unittest.TestCase):
 
     # ---- R13: the deadline is held by a process that does not run the guard
 
-    def hosted(self, argv, payload, wall):
+    def hosted(self, argv, payload, wall, home):
         """The plugin's own launcher as the host runs it: killed at `wall`, its exit None then."""
-        env = {"HOME": self.home, "XDG_STATE_HOME": os.path.join(self.home, "state"),
-               "XDG_CACHE_HOME": os.path.join(self.home, "cache"), "PATH": "/usr/bin:/bin"}
-        p = subprocess.Popen([str(LIB.parent / "bin" / "agentik-harness")] + argv, cwd=self.home,
+        env = {"HOME": home, "XDG_STATE_HOME": os.path.join(home, "state"),
+               "XDG_CACHE_HOME": os.path.join(home, "cache"), "PATH": "/usr/bin:/bin"}
+        p = subprocess.Popen([str(LIB.parent / "bin" / "agentik-harness")] + argv, cwd=home,
                              env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True)
         try:
@@ -233,11 +299,11 @@ class Deadline(unittest.TestCase):
             out, err = p.communicate()
             return None, out, err
 
-    def pids(self):
-        f = Path(self.home, "pids")
+    def pids(self, home=None):
+        f = Path(home or self.home, "pids")
         return [int(x) for x in f.read_text().split()] if f.exists() else []
 
-    def left_running(self, within=3.0):
+    def left_running(self, within=3.0, home=None):
         """The fixture's processes still there `within` seconds on; each is then ended."""
         def there(pid):
             try:
@@ -246,21 +312,21 @@ class Deadline(unittest.TestCase):
             except ProcessLookupError:
                 return False
         until = time.monotonic() + within
-        while any(map(there, self.pids())) and time.monotonic() < until:
+        while any(map(there, self.pids(home))) and time.monotonic() < until:
             time.sleep(0.02)
-        left = [pid for pid in self.pids() if there(pid)]
+        left = [pid for pid in self.pids(home) if there(pid)]
         for pid in left:
             os.kill(pid, signal.SIGKILL)
         return left
 
-    def held(self, argv, payload, slow, wall):
+    def held(self, argv, payload, slow, wall, home):
         """`call`, with the host's own cut at `wall` seconds."""
-        p = self.start(argv, timeout=1.5, slow=slow)
+        p = self.start(argv, timeout=1.5, slow=slow, home=home)
         try:
             out, err = p.communicate(json.dumps(payload), timeout=wall)
             return p.returncode, out, err
         except subprocess.TimeoutExpired:
-            self.left_running(0)
+            self.left_running(0, home)
             p.kill()
             p.communicate()
             return None, "", ""
@@ -268,32 +334,52 @@ class Deadline(unittest.TestCase):
     def test_r13_a_configured_pattern_slow_on_a_long_line_never_passes_the_call(self):
         """Both hosts' command lines, the rendered timeout, a line inside the guard's bound."""
         word, slow = "cu" + "rl ", "[a-z]" + ".*" + "made-up"
-        config = Path(self.home, ".config", "agentik")
-        config.mkdir(parents=True)
-        config.joinpath("config.yaml").write_text(
-            "command_guards:\n  - deny_pattern: '%s'\n    reason: 'no'\n" % slow)
+        homes = self.place("agy"), self.place("auggie")
+        for home in homes:
+            config = Path(home, ".config", "agentik")
+            config.mkdir(parents=True)
+            config.joinpath("config.yaml").write_text(
+                "command_guards:\n  - deny_pattern: '%s'\n    reason: 'no'\n" % slow)
         line = word * (250000 // len(word))
         agy = agy_call()
         agy["toolCall"]["args"]["CommandLine"] = line
         auggie = auggie_call()
         auggie["tool_input"]["command"] = line
-        code, out, _ = self.hosted(AGY, agy, drivers.PRE_TOOL_TIMEOUT_SEC)
-        self.assertEqual(code, 0, "the host cut the hook with no answer")
-        self.assertIn("reached its deadline", json.loads(out)["reason"])
-        code, out, _ = self.hosted(AUGGIE, auggie, drivers.PRE_TOOL_TIMEOUT_SEC)
-        self.assertEqual(code, 2)
-        self.assertIn("reached its deadline", json.loads(out)["stopReason"])
+        on_agy, on_auggie = self.both(
+            lambda: self.hosted(AGY, agy, drivers.PRE_TOOL_TIMEOUT_SEC, homes[0]),
+            lambda: self.hosted(AUGGIE, auggie, drivers.PRE_TOOL_TIMEOUT_SEC, homes[1]))
+        with self.subTest(host="agy"):
+            code, out, _ = on_agy.result()
+            self.assertEqual(code, 0, "the host cut the hook with no answer")
+            self.assertIn("reached its deadline", json.loads(out)["reason"])
+        with self.subTest(host="auggie"):
+            code, out, _ = on_auggie.result()
+            self.assertEqual(code, 2)
+            self.assertIn("reached its deadline", json.loads(out)["stopReason"])
 
     def test_r13_a_guard_no_signal_interrupts_is_denied_and_leaves_no_process(self):
-        self.agy_denied(self.held(AGY, agy_call(), "busy", 5), "run_command")
-        self.assertEqual((len(self.pids()), self.left_running()), (2, []))
-        self.auggie_denied(self.held(AUGGIE, auggie_call(), "busy", 5), "launch-process")
-        self.assertEqual(self.left_running(), [])
+        def busy(argv, payload, home):
+            got = self.held(argv, payload, "busy", 5, home)
+            return got, len(self.pids(home)), self.left_running(home=home)
+        agy, auggie = self.both(lambda: busy(AGY, agy_call(), self.place("agy")),
+                                lambda: busy(AUGGIE, auggie_call(), self.place("auggie")))
+        with self.subTest(host="agy"):
+            got, noted, left = agy.result()
+            self.agy_denied(got, "run_command")
+            self.assertEqual((noted, left), (2, []))
+        with self.subTest(host="auggie"):
+            got, _, left = auggie.result()
+            self.auggie_denied(got, "launch-process")
+            self.assertEqual(left, [])
 
     def test_r13_a_guard_that_dies_half_way_through_its_answer_is_denied(self):
-        for argv, payload, want in ((AGY, agy_call(), 0), (AUGGIE, auggie_call(), 2)):
+        agy, auggie = self.both(
+            lambda: self.call(AGY, agy_call(), slow="half", timeout=30, home=self.place("agy")),
+            lambda: self.call(AUGGIE, auggie_call(), slow="half", timeout=30,
+                              home=self.place("auggie")))
+        for argv, ended, want in ((AGY, agy, 0), (AUGGIE, auggie, 2)):
             with self.subTest(argv=argv):
-                code, out, err = self.call(argv, payload, slow="half", timeout=30)
+                code, out, err = ended.result()
                 self.assertEqual((code, len(out.splitlines())), (want, 1), err)
                 doc = json.loads(out)
                 self.assertTrue(doc.get("decision") == "deny" or doc.get("continue") is False)
@@ -318,39 +404,54 @@ class Deadline(unittest.TestCase):
         """A runner that began 60 s ago is past its deadline; one that began now is not."""
         child = ("import sys, time\nfrom agentik_harness import pretool\n"
                  "pretool.main(time.monotonic() - float(sys.argv.pop(1)), lambda: time.sleep(1))\n")
-        env = {"HOME": self.home, "PATH": "/usr/bin:/bin", "PYTHONPATH": str(LIB)}
-        for ago, want in (("60", 2), ("0", 0)):
-            r = subprocess.run([sys.executable, "-c", child, ago] + AUGGIE, env=env, text=True,
-                               stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
-            self.assertEqual(r.returncode, want, r.stderr)
+
+        def began(ago):
+            env = {"HOME": self.place(ago), "PATH": "/usr/bin:/bin", "PYTHONPATH": str(LIB)}
+            return subprocess.run([sys.executable, "-c", child, ago] + AUGGIE, env=env, text=True,
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        past, now = self.both(lambda: began("60"), lambda: began("0"))
+        for ago, ended, want in (("60", past, 2), ("0", now, 0)):
+            with self.subTest(ago=ago):
+                r = ended.result()
+                self.assertEqual(r.returncode, want, r.stderr)
         self.assertIn("began = time.monotonic()", (LIB / "agentik-harness").read_text())
 
     # ---- R14: one answer, one writer
 
     def test_r14_what_the_guard_had_said_never_goes_with_the_denial(self):
-        self.agy_denied(self.call(AGY, agy_call(), slow="said"), "run_command")
-        self.auggie_denied(self.call(AUGGIE, auggie_call(), slow="said"), "launch-process")
+        self.hosts_denied(
+            lambda: self.call(AGY, agy_call(), slow="said", home=self.place("agy")),
+            "run_command",
+            lambda: self.call(AUGGIE, auggie_call(), slow="said", home=self.place("auggie")),
+            "launch-process")
 
     def test_r14_an_answer_longer_than_a_pipe_holds_is_whole(self):
         code, out, err = self.call(AGY, agy_call(), slow="big", timeout=30)
         self.assertEqual((code, json.loads(out), err), (0, {"late": "z" * 200000}, ""))
 
     def test_r14_a_full_stdout_leaves_the_reason_on_stderr(self):
-        for argv, want in ((AGY_NAMED, 0), (AUGGIE, 2)):
+        def full():
+            rd, wr = os.pipe()          # never read, and full before the hook starts
+            self.addCleanup(os.close, rd)
+            self.addCleanup(os.close, wr)
+            os.set_blocking(wr, False)
+            try:
+                while True:
+                    os.write(wr, b"x" * 1024)
+            except BlockingIOError:
+                pass
+            os.set_blocking(wr, True)
+            return wr
+
+        def stuck(argv, home):
+            p = self.start(argv, stdout=full(), home=self.place(home))
+            return p.wait(timeout=20), p.stderr.read()
+        agy, auggie = self.both(lambda: stuck(AGY_NAMED, "agy"), lambda: stuck(AUGGIE, "auggie"))
+        for argv, ended, want in ((AGY_NAMED, agy, 0), (AUGGIE, auggie, 2)):
             with self.subTest(argv=argv):
-                rd, wr = os.pipe()          # never read, and full before the hook starts
-                self.addCleanup(os.close, rd)
-                self.addCleanup(os.close, wr)
-                os.set_blocking(wr, False)
-                try:
-                    while True:
-                        os.write(wr, b"x" * 1024)
-                except BlockingIOError:
-                    pass
-                os.set_blocking(wr, True)
-                p = self.start(argv, stdout=wr)
-                self.assertEqual(p.wait(timeout=20), want)
-                self.assertIn("reached its deadline", p.stderr.read())
+                code, err = ended.result()
+                self.assertEqual(code, want)
+                self.assertIn("reached its deadline", err)
 
     # ---- R21: an exception the guards raise is a denial
 
@@ -368,48 +469,68 @@ class Deadline(unittest.TestCase):
 
     def test_r21_an_argument_of_the_wrong_type_beside_a_gated_edit_is_denied(self):
         """Through the launcher: the edit alone is the gate's to deny, and with it no less."""
-        os.makedirs(os.path.join(self.home, ".git"))
-        gates = Path(self.home, ".claude", "edit-gates")
-        gates.parent.mkdir()
-        gates.write_text("CLAUDE.md\n")
-        for extra in ({}, {"Path": 1}, {"Path": ["a.txt"]}):
-            with self.subTest(host="agy", extra=extra):
+        for host in ("agy", "auggie"):
+            os.makedirs(os.path.join(self.place(host), ".git"))
+            gates = Path(self.place(host), ".claude", "edit-gates")
+            gates.parent.mkdir()
+            gates.write_text("CLAUDE.md\n")
+
+        def edit(host, extra):
+            if host == "agy":
                 payload = agy_call("edit_file")
                 payload["toolCall"]["args"] = dict({"TargetFile": "CLAUDE.md"}, **extra)
-                got = self.hosted(AGY, payload, 60)
-                if extra:
-                    self.raised(got, "agy", "edit_file", "TypeError")
-                else:
-                    self.assertIn("is protected by", json.loads(got[1])["reason"])
-        for extra in ({}, {"path": 1}, {"path": {"a": 1}}):
-            with self.subTest(host="auggie", extra=extra):
-                payload = auggie_call("str-replace-editor")
-                payload["tool_input"] = dict({"file_path": "CLAUDE.md"}, **extra)
-                got = self.hosted(AUGGIE, payload, 60)
-                if extra:
-                    self.raised(got, "auggie", "str-replace-editor", "TypeError")
-                else:
-                    self.assertIn("is protected by", json.loads(got[1])["stopReason"])
+                return self.hosted(AGY, payload, 60, self.place(host))
+            payload = auggie_call("str-replace-editor")
+            payload["tool_input"] = dict({"file_path": "CLAUDE.md"}, **extra)
+            return self.hosted(AUGGIE, payload, 60, self.place(host))
+        # A host's calls share its home, so they run one after another, beside the other host's.
+        hosts = (("agy", "edit_file", "reason", ({}, {"Path": 1}, {"Path": ["a.txt"]})),
+                 ("auggie", "str-replace-editor", "stopReason",
+                  ({}, {"path": 1}, {"path": {"a": 1}})))
+        for turn in range(3):
+            ended = self.both(*[lambda h=host, e=extras[turn]: edit(h, e)
+                                for host, _, _, extras in hosts])
+            for (host, tool, why, extras), answer in zip(hosts, ended):
+                with self.subTest(host=host, extra=extras[turn]):
+                    got = answer.result()
+                    if extras[turn]:
+                        self.raised(got, host, tool, "TypeError")
+                    else:
+                        self.assertIn("is protected by", json.loads(got[1])[why])
 
     def test_r21_any_tool_is_denied(self):
-        self.raised(self.call(AGY, agy_call("read_file"), slow="raise", timeout=30),
-                    "agy", "read_file", "LookupError")
-        self.raised(self.call(AUGGIE, auggie_call("view"), slow="raise", timeout=30),
-                    "auggie", "view", "LookupError")
+        agy, auggie = self.both(
+            lambda: self.call(AGY, agy_call("read_file"), slow="raise", timeout=30,
+                              home=self.place("agy")),
+            lambda: self.call(AUGGIE, auggie_call("view"), slow="raise", timeout=30,
+                              home=self.place("auggie")))
+        with self.subTest(host="agy"):
+            self.raised(agy.result(), "agy", "read_file", "LookupError")
+        with self.subTest(host="auggie"):
+            self.raised(auggie.result(), "auggie", "view", "LookupError")
 
     def test_r21_a_payload_that_cannot_be_decoded_is_denied(self):
-        for argv, host in ((AGY, "agy"), (AUGGIE, "auggie")):
+        def undecodable(argv, home):
+            p = self.start(argv, timeout=30, home=self.place(home),
+                           PYTHONIOENCODING="utf-8:strict")
+            p.stdin.buffer.write(b'{"tool_name": "\xff"}')
+            out, err = p.communicate(timeout=60)
+            return p.returncode, out, err
+        ended = self.both(lambda: undecodable(AGY, "agy"), lambda: undecodable(AUGGIE, "auggie"))
+        for host, got in zip(("agy", "auggie"), ended):
             with self.subTest(host=host):
-                p = self.start(argv, timeout=30, PYTHONIOENCODING="utf-8:strict")
-                p.stdin.buffer.write(b'{"tool_name": "\xff"}')
-                out, err = p.communicate(timeout=60)
-                self.raised((p.returncode, out, err), host, "unknown tool", "UnicodeDecodeError")
+                self.raised(got.result(), host, "unknown tool", "UnicodeDecodeError")
 
     def test_r21_another_event_and_a_guard_that_cannot_start_keep_exit_1(self):
-        for argv in (["hook", "Stop"], ["hook", "--host", "auggie", "Stop"]):
-            code, out, err = self.call(argv, {}, slow="raise")
-            self.assertEqual((code, out), (1, ""))
-            self.assertIn("LookupError: made up", err)
+        stops = (["hook", "Stop"], ["hook", "--host", "auggie", "Stop"])
+        ended = self.both(
+            lambda: self.call(stops[0], {}, slow="raise", home=self.place("agy")),
+            lambda: self.call(stops[1], {}, slow="raise", home=self.place("auggie")))
+        for argv, got in zip(stops, ended):
+            with self.subTest(argv=argv):
+                code, out, err = got.result()
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("LookupError: made up", err)
         child = ("from agentik_harness import pretool\ndef cli():\n    import made_up_module\n"
                  "pretool.main(None, cli)\n")
         env = {"HOME": self.home, "PATH": "/usr/bin:/bin", "PYTHONPATH": str(LIB)}
