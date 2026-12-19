@@ -86,6 +86,15 @@ if os.environ.get("FIXTURE_SLOW") in ("busy", "kids", "said"):
 elif os.environ.get("FIXTURE_SLOW") in ("big", "half"):
     HANDLERS["PreToolUse"] = globals()["_fixture_" + os.environ["FIXTURE_SLOW"]]
 '''
+TERM = '''
+# --- the fixture's TERM: the process that holds the deadline, as it reads this module ---
+if os.environ.get("FIXTURE_TERM") == "%s" and not guardproc.held():
+    import signal
+    os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(0.01)
+    if os.environ.get("FIXTURE_BROKEN"):
+        raise ImportError("made up")
+'''
 LONG = "12"                 # seconds a slow guard sleeps: far past any deadline here
 
 pytestmark = pytest.mark.skipif(not os.access(FLOOR, os.X_OK), reason="no %s here" % FLOOR)
@@ -99,6 +108,10 @@ class Box:
                         ignore=shutil.ignore_patterns("__pycache__"))
         code = self.plugin / "lib" / "claude_session" / "hooks.py"
         code.write_text(code.read_text() + SLOW)
+        code = self.plugin / "lib" / "claude_session" / "harness.py"
+        early, mark, late = code.read_text().partition("\nROW: dict = {}\n")
+        assert mark
+        code.write_text(early + TERM % "early" + mark + late + TERM % "late")
         self.declared = self.plugin / "hooks" / "hooks.json"
         self.as_shipped = self.declared.read_text()
         self.cwd = t / "w"
@@ -426,6 +439,42 @@ def test_r10_term_is_the_bases(box, event, t0, code):
     out, err = p.communicate(timeout=30)
     assert (p.returncode, out, err) == (code, "", "")
     assert exits(box) == ([(event, 143)] if t0 else [])
+
+
+@pytest.mark.parametrize("extra,rows", [
+    ({"FIXTURE_TERM": "early"}, [("PreToolUse", 143)]),
+    ({"FIXTURE_TERM": "late"}, [("PreToolUse", 143)]),
+    ({"FIXTURE_TERM": "early", "FIXTURE_BROKEN": "1"}, [])], ids=["early", "late", "no-row"])
+def test_r20_a_term_while_the_rows_module_is_read_is_143(box, extra, rows):
+    """Half way through the module, at its end, and where it cannot be read at all."""
+    r = box.run("shim", "PreToolUse", **extra)
+    assert (r.returncode, r.stdout, r.stderr) == (143, "", "")
+    assert exits(box) == rows
+
+
+def test_r20_the_signals_held_off_are_put_back(monkeypatch):
+    """In the guard, and in the process that holds the deadline, whatever the row's module does."""
+    ends = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
+    before, seen = signal.pthread_sigmask(signal.SIG_BLOCK, []), []
+    assert not before & ends
+
+    def warm():
+        seen.append(signal.pthread_sigmask(signal.SIG_BLOCK, []) & ends)
+        raise kind("made up")
+
+    def guard():
+        return 5 if signal.pthread_sigmask(signal.SIG_BLOCK, []) & ends else 0
+    for kind in (ImportError, SystemExit):
+        try:
+            assert guardproc.run(guard, time.monotonic() + 20, lambda note, why: ("", "", 2),
+                                 warm=warm) == 0
+        except SystemExit:
+            assert kind is SystemExit
+        assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == before
+    monkeypatch.setattr(guardproc.os, "fork", lambda: (_ for _ in ()).throw(OSError("made up")))
+    assert guardproc.run(guard, time.monotonic() + 20, lambda note, why: ("", "", 2), warm=warm) == 2
+    assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == before
+    assert seen == [ends, ends]
 
 
 # ---- R13: the deadline is held by a process that does not run the guard
