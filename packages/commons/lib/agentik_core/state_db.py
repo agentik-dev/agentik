@@ -110,6 +110,12 @@ class SnapshotInvalid(StateError):
     code = "snapshot_invalid"
 
 
+class SnapshotTooLarge(StateError):
+    """The snapshot to write is over `MAX_SNAPSHOT_BYTES`; nothing was written."""
+
+    code = "snapshot_too_large"
+
+
 class RepoUnreadable(StateError):
     """git cannot tell which repository a root is (`repo_identity`)."""
 
@@ -351,6 +357,22 @@ def _immediate(conn):
         yield conn
     except BaseException:
         conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+@contextlib.contextmanager
+def _one_moment(conn):
+    """One read transaction over every read made within it, or the caller's where one is open."""
+    if conn.in_transaction:
+        yield conn
+        return
+    conn.execute("BEGIN")
+    try:
+        yield conn
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
         raise
     conn.execute("COMMIT")
 
@@ -1288,7 +1310,7 @@ def _read_snapshot(data: bytes) -> dict:
     `SnapshotInvalid` with one line naming the first place at fault and never its value: the
     size, the encoding, the nesting, the three lists and their rows, each with exactly the
     columns the export writes. Reads no store. `closed_tombstones` stays absent where the file
-    has none (`agentik milestone distill` writes none)."""
+    has none (`agentik milestone distill` once wrote none)."""
     if len(data) > MAX_SNAPSHOT_BYTES:
         raise SnapshotInvalid("the file: over %d bytes" % MAX_SNAPSHOT_BYTES)
     try:
@@ -1386,8 +1408,9 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
     where the snapshot uses it (`_bind_name`: `RecordsNameTaken`); any other name with no
     record gets one held `unknown`. No `import_runs` row is written.
 
-    The result: `counts`, `names_held` (the names this call gave a held record) and
-    `names_written` (those with a row added or closed). A row left as it was differs where its
+    The result: `counts`, `names_held` (the names this call gave a held record),
+    `names_written` (those with a row added or closed) and `differ`, the (`work_item` or
+    `finding`, records name, key) of each row left as it was that differs: one whose
     content does: its ids, its source's place and digest, and the second it was stamped
     (`imported_at`, `parked_at`) are left out."""
     tombstones = snapshot.get("closed_tombstones", [])
@@ -1395,7 +1418,14 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
     counts = dict.fromkeys((
         "work_items_added", "work_items_added_closed", "work_items_closed", "work_items_left",
         "work_items_differ", "findings_added", "findings_left", "findings_differ"), 0)
-    names_held, written = [], set()
+    names_held, written, differ = [], set(), []
+
+    def left(table: str, kind: str, key: str, held: dict, row: dict) -> None:
+        counts[table + "_left"] += 1
+        if _differs(held, row):
+            counts[table + "_differ"] += 1
+            differ.append((kind, row["records_repo"], row[key]))
+
     with _immediate(conn):
         for name in sorted({r["records_repo"] for rows in lists for r in rows}):
             if name == records_repo:
@@ -1413,8 +1443,7 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
                 new.append(dict(row, owed=json.dumps(row["owed"])))
                 counts["work_items_added"] += 1
             else:
-                counts["work_items_left"] += 1
-                counts["work_items_differ"] += _differs(held, row)
+                left("work_items", "work_item", "key", held, row)
         for row in tombstones:
             held = _held_row(conn, "work_items", "key", row)
             if held is None:
@@ -1427,8 +1456,7 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
                 written.add(row["records_repo"])
                 counts["work_items_closed"] += 1
             else:
-                counts["work_items_left"] += 1
-                counts["work_items_differ"] += _differs(held, row)
+                left("work_items", "work_item", "key", held, row)
         _add_rows(conn, "work_items", new)
         written.update(r["records_repo"] for r in new)
         items = {r["id"]: r for r in snapshot["work_items"] + tombstones}
@@ -1440,12 +1468,12 @@ def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | Non
                 new.append(dict(row, work_item_id=None if item is None else
                                 _held_row(conn, "work_items", "key", item)["id"]))
             else:
-                counts["findings_left"] += 1
-                counts["findings_differ"] += _differs(held, row)
+                left("findings", "finding", "ext_id", held, row)
         _add_rows(conn, "findings", new)
         counts["findings_added"] = len(new)
         written.update(r["records_repo"] for r in new)
-    return {"counts": counts, "names_held": names_held, "names_written": sorted(written)}
+    return {"counts": counts, "names_held": names_held, "names_written": sorted(written),
+            "differ": differ}
 
 
 ROW_TITLE = re.compile(r"^# Row (\S+?):?\s+(.*)$")
