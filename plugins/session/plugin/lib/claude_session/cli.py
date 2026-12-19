@@ -3017,18 +3017,24 @@ def _gate_check(root, args, env, command):
     """`gate run <worktree> --check` (packet nw5-check-proof R3): the job's command, the
     in-job form, or a refusal, exit 2 and nothing queued: a command after it, a folder that is
     not there, a tree whose status is not empty, untracked files counted, read as the landing
-    reads its worktree. `--in-job` is the job: the one function there, only inside a job."""
+    reads its worktree, or a `gate.checkout` at main that no reader takes. Where that key is
+    `commit` the job's command also holds the head and the common directory (`land.queued_form`).
+    `--in-job` is the job: the one function there, only inside a job."""
     from . import gate, land
     if args.in_job and not args.check:
         _die("gate run: --in-job is the --check job's own form", 2)
-    if command:
+    if command and not args.in_job:
         _die("gate run --check runs make check itself: no command after it", 2)
     if args.in_job:
         mark = env.get(gate.JOB_MARK) or ""
         if not gate.ID.match(mark):
             _die("gate run --check --in-job runs only inside a gate job, which sets "
                  f"{gate.JOB_MARK}; queue it: agentik session gate run <worktree> --check", 2)
-        return land.check_main([args.repo], root, mark)
+        words = [args.repo, *command]
+        if gate.check_worktree([*gate.self_argv(), *gate.CHECK_JOB, *words]) is None:
+            _die("gate run --check --in-job takes one word or three: the worktree, and with it "
+                 "the commit's full sha and the repository's common directory", 2)
+        return land.check_main(words, root, mark)
     if not os.path.isdir(args.repo):
         _die(f"gate run --check: no such directory: {args.repo}", 2)
     real = os.path.realpath(args.repo)
@@ -3046,7 +3052,11 @@ def _gate_check(root, args, env, command):
         _die(f"gate run --check: {real} is not clean, so its check proves no tree "
              f"({len(marks)} index entries marked skip-worktree or assume-unchanged; "
              f"the first: {marks[0][:80]})", 2)
-    return [*gate.self_argv(), *gate.CHECK_JOB, real]
+    try:
+        form = land.queued_form(real)
+    except land.Red as red:
+        _die(f"gate run --check: {red.note}", 2)
+    return [*gate.self_argv(), *gate.CHECK_JOB, real, *form]
 
 
 def _own_entry(root, env) -> dict | None:

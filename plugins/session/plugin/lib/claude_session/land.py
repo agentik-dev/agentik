@@ -25,8 +25,18 @@ follows it. The dirt is read with no fsmonitor. A kept record skips the run, say
 <id>` and ends the land line, ok or red, with `, check <id>`, after every other ending. `gate
 land --fresh` (`CLAUDE_SESSION_LAND_FRESH=1` in the job's env) always runs; `--dry-run` prints
 `check: would take <id>[ if the stamp writes nothing]` or `check: would run its own (<why>)`.
+
+Where `refs/heads/main`'s commit holds `gate.checkout: commit` in `.claude/agentik/config.yaml`
+(`commit_form`; row s2aa-gate-checkout), `gate run --check` names the head and the common directory
+in its job (`queued_form`), and the job runs `make check` in a checkout of that commit which the
+gate makes and removes (`check_commit`, `agentik_runner.checkout`), in that checkout's environment,
+with main pinned. Its record holds `checkout`, the form and the digest of each virtualenv copied, in
+the place of `links`, and no `PWD`; `clean` is read in the checkout, by its tracked ignore rules
+alone. `kept_check` takes only such a record where the key is on, and none where it is off. A landing
+still checks in its worktree.
 """
 
+import functools
 import os
 import re
 import signal
@@ -250,11 +260,11 @@ def tools_of(env):
     return {name: tool_digest(name, env) for name in CHECK_TOOLS}
 
 
-def index_marks(tree):
+def index_marks(tree, env=None):
     """The entries `git ls-files -v` marks skip-worktree (`S`) or assume-unchanged (a lower-
     case tag), which status never shows (brief 2, R3); None where git cannot read them. Read
     with no fsmonitor, as `worktree_dirt` reads (brief 3, R2)."""
-    code, out = read(tree, *NO_FSMONITOR, "ls-files", "-v", env=bare_env())
+    code, out = read(tree, *NO_FSMONITOR, "ls-files", "-v", env=bare_env() if env is None else env)
     if code != 0:
         return None
     return [ln for ln in out.splitlines() if ln[:1] == "S" or ln[:1].islower()]
@@ -310,20 +320,30 @@ def run_check(tree, root=None, gid=None, log=None):
     from . import gate
     drop, names, _ = check_config(tree)
     env = check_env(tree, drop)
-    path, rec, start_dirt = check_path(root, gid), None, None
+    path, rec = check_path(root, gid), None
     if path is not None:
         rec = {"id": gid, "key": gate.repo_key(tree), "started": time.time(), "ended": None,
                "tree": _rev(tree, "HEAD^{tree}"), "head": _rev(tree, "HEAD"),
                "main": _rev(tree, MAIN + "^{commit}"), "worktree": os.path.realpath(tree),
                "links": links_of(tree, names), "exit": None, "cut": None, "clean": None,
                "uid": os.getuid(), "tools": tools_of(env), "env": env_digest(env)}
+    return _recorded(tree, env, path, rec, _dirt, root, gid, log)
+
+
+def _recorded(tree, env, path, rec, dirt, root, gid, log):
+    """`make check` in `tree` with `env`, and `rec`, its record at the start, written to `path`
+    there and at the end (R2); `dirt(tree)` is what `clean` is read by."""
+    import time
+    from . import gate
+    start_dirt = None
+    if rec is not None:
         write_check(path, rec)
     note("check: make check in " + tree)
     begin = log_size(log)
     code, cut = None, None
     try:
         if rec is not None:
-            start_dirt = _dirt(tree)
+            start_dirt = dirt(tree)
         code = run(tree, "make", "check", env=env)
     except Red as red:
         if red.step == "cut":
@@ -333,7 +353,7 @@ def run_check(tree, root=None, gid=None, log=None):
         raise
     finally:
         if rec is not None and code is not None:
-            end_dirt = _dirt(tree)
+            end_dirt = dirt(tree)
             rec.update(ended=time.time(), exit=code, cut=cut,
                        clean=start_dirt == [] and end_dirt == [] and rec["head"] is not None
                        and _rev(tree, "HEAD") == rec["head"])
@@ -341,14 +361,189 @@ def run_check(tree, root=None, gid=None, log=None):
     return code, begin
 
 
+# ---- the check in a checkout of the commit (row s2aa-gate-checkout, packet 2) ---------------
+
+CONFIG = ".claude/agentik/config.yaml"
+FORM = 1                    # the record's `checkout.form`
+
+
+def _config_read(repo, *args):
+    """A git read of the key's file, as bytes, in an environment that holds no other `GIT_*` name
+    and no configuration of the user's: (exit, stdout)."""
+    import subprocess
+    from agentik_runner import checkout
+    p = subprocess.run(("git",) + _runner.GIT_SAFE + args, cwd=repo, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                       env=checkout.environment(os.environ, None, ()))
+    return p.returncode, p.stdout
+
+
+def main_commit(repo):
+    """The commit of `refs/heads/main`, or None where the repository has no such branch. Raises
+    `CheckoutError`, code 2, where it has one that cannot be read."""
+    from agentik_runner.checkout import CheckoutError
+    try:
+        code, out = _config_read(repo, "rev-parse", "-q", "--verify", MAIN + "^{commit}")
+        if code == 0 and out.strip():
+            return out.decode("ascii").strip()
+        if _config_read(repo, "show-ref", "--verify", "-q", MAIN)[0] != 0:
+            return None
+    except (OSError, ValueError) as err:
+        raise CheckoutError(2, "cannot read %s: %s" % (MAIN, err))
+    raise CheckoutError(2, "%s names no commit that can be read" % MAIN)
+
+
+def commit_form(repo, main):
+    """P2-1: whether the commit `main` holds `gate.checkout: commit` in its `CONFIG`, read from
+    the blob there and never from a branch, the index or the disk. No such blob, no `gate`
+    section, no key, or no `main` (None): False. Any other value, an entry there that is no
+    regular file, or a text `repo_config.load` or UTF-8 refuses: `CheckoutError`, code 2. The
+    file's other keys are not judged: they are no concern of the gate."""
+    if main is None:
+        return False
+    from agentik_core import repo_config
+    from agentik_runner.checkout import CheckoutError
+
+    def bad(why):
+        return CheckoutError(2, "gate.checkout in %s at main %s: %s" % (CONFIG, main[:12], why))
+
+    try:
+        code, row = _config_read(repo, "ls-tree", "-z", "--full-tree", main, "--", CONFIG)
+        if code != 0:
+            raise bad("its tree cannot be read")
+        if not row:
+            return False
+        mode, kind, sha = row.split(b"\t", 1)[0].decode("ascii").split()
+        if kind != "blob" or not mode.startswith("100"):
+            raise bad("the entry is no regular file")
+        code, data = _config_read(repo, "cat-file", "blob", sha)
+        if code != 0:
+            raise bad("the file cannot be read")
+        doc = repo_config.load(data.decode("utf-8"), CONFIG)[0]
+    except UnicodeDecodeError:
+        raise bad("the file is not UTF-8")
+    except (OSError, repo_config.RepoConfigError) as err:
+        raise bad(str(err))
+    section = doc.get("gate")
+    if section is None:
+        return False
+    if not isinstance(section, dict):
+        raise bad("`gate` is no mapping")
+    if "checkout" not in section:
+        return False
+    if section["checkout"] != "commit":
+        raise bad("%r is not `commit`, the one value it takes" % (section["checkout"],))
+    return True
+
+
+def queued_form(tree):
+    """P2-2: what `gate run --check` puts after the worktree `tree` in its job: the head and the
+    repository's common directory where the key is on at main, else nothing. `Red`, code 2, for a
+    key that is refused, a tree with no head, and a folder below a worktree's top, since the
+    checkout's check is the whole commit's."""
+    from agentik_runner.checkout import CheckoutError
+    from . import gate
+    try:
+        if not commit_form(tree, main_commit(tree)):
+            return []
+    except CheckoutError as err:
+        raise Red("checkout", err.code, err.note)
+    top = gate.top_level(tree)
+    if top != os.path.realpath(tree):
+        raise Red("checkout", USAGE, "%s is below %s: where main holds gate.checkout: commit a "
+                                     "check is of the whole commit, so name the top" % (tree, top))
+    code, common = read(tree, "rev-parse", "--path-format=absolute", "--git-common-dir",
+                        env=bare_env())
+    head = _rev(tree, "HEAD^{commit}")
+    if code != 0 or not common or head is None:
+        raise Red("checkout", USAGE, "cannot read the head of " + tree)
+    return [head, os.path.realpath(common)]
+
+
+def _make_checkout(repo, sha, main, root, gid):
+    """`checkout.make`, the virtualenvs' names read from the checkout's own files."""
+    from agentik_runner import checkout
+    return checkout.make(repo, sha, main, root, gid, links=lambda tree: check_config(tree)[1],
+                         note=note)
+
+
+def commit_env(make, drop=()):
+    """The environment of a check in a checkout: `make(env, barrier, drop)`,
+    `Checkout.environment` or what answers as it would now, of this process's environment less
+    what an entry withholds, with the push barrier's pairs, each read as `bare_env` reads it."""
+    from . import gate
+    return make(gate.split_env(os.environ)[0], barrier_pairs(dict(os.environ)), drop)
+
+
+def commit_digest(env):
+    """`env_digest` less `PWD`, whose value names the job (P2-4)."""
+    return env_digest({k: v for k, v in env.items() if k != "PWD"})
+
+
+def commit_dirt(tree, env):
+    """What `clean` is read by in a checkout: what differs from HEAD, each untracked file that no
+    `.gitignore` there names (never `.git/info/exclude`, nor a file of the user's), and the marked
+    index entries; None where one cannot be read. No folder of it is the user's, so the
+    untracked `.venv` that `worktree_dirt` lets by counts here."""
+    try:
+        diff = read(tree, "diff", "--quiet", "--no-ext-diff", "--no-textconv",
+                    "--ignore-submodules=none", "HEAD", env=env)[0]
+        code, others = read(tree, "ls-files", "--others", "--exclude-per-directory=.gitignore",
+                            env=env)
+        marks = index_marks(tree, env)
+    except (OSError, ValueError):
+        return None
+    if diff not in (0, 1) or code != 0 or marks is None:
+        return None
+    return ["differs from HEAD"] * diff + others.splitlines() + marks
+
+
+def check_commit(worktree, sha, common, root, gid, log=None):
+    """`make check` of the commit `sha` in a checkout the gate makes, main pinned at its commit
+    now, whatever the key says (P2-2), and removes again, green, red or cut. `worktree` is the
+    folder it was queued for: the record names it and nothing reads it. (code, the log's size at
+    the start), as `run_check`; `CheckoutError` where no checkout was made, and no `make` ran."""
+    import time
+    from agentik_runner.checkout import CheckoutError
+    from . import gate
+    main = main_commit(common)
+    if main is None:
+        raise CheckoutError(2, "no %s in %s" % (MAIN, common))
+    made = _make_checkout(common, sha, main, root, gid)
+    try:
+        note("check: %s in a checkout of its own, main at %s" % (sha, main))
+        env = commit_env(made.environment, check_config(made.tree)[0])
+        path, rec = check_path(root, gid), None
+        if path is not None:
+            rec = {"id": gid, "key": gate.repo_key(common), "started": time.time(), "ended": None,
+                   "tree": _rev(made.tree, "HEAD^{tree}"), "head": sha, "main": main,
+                   "worktree": worktree, "checkout": {"form": FORM, "venvs": made.venvs},
+                   "exit": None, "cut": None, "clean": None, "uid": os.getuid(),
+                   "tools": tools_of(env), "env": commit_digest(env)}
+        return _recorded(made.tree, env, path, rec, lambda tree: commit_dirt(tree, env), root,
+                         gid, log)
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)   # a wall that falls now cuts no removal
+        made.remove()                                   # one that fails is a line in the log
+
+
 def check_main(argv, root, gid):
     """`gate run --check --in-job <worktree>`, the job (R3): the one function there, the
-    gate's SIGTERM as a landing's (124, the record's end written); exit make's code."""
+    gate's SIGTERM as a landing's (124, the record's end written); exit make's code. With a sha
+    and the common directory after the worktree, `check_commit` in its place, and `red checkout`
+    where no checkout was made."""
+    from agentik_runner.checkout import CheckoutError
     signal.signal(signal.SIGTERM, on_cut)
     for name in DROPPED:
         os.environ.pop(name, None)
     try:
-        code, _ = run_check(os.path.realpath(argv[0]), root, gid)
+        if len(argv) == 3:
+            code, _ = check_commit(argv[0], argv[1], argv[2], root, gid)
+        else:
+            code, _ = run_check(os.path.realpath(argv[0]), root, gid)
+    except CheckoutError as err:
+        note("check: red checkout exit %d: %s" % (err.code, err.note))
+        return err.code
     except Red as red:
         note("check: red %s exit %d" % (red.step, red.code))
         return red.code
@@ -473,8 +668,12 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     `tools` compare `PATH` too; the push barrier's pairs compare as any name, and a record
     digesting any other git config variable is refused, ss1-...-2 R2); any
     newer red of this worktree voids it, whatever its job (brief 3, R1). `main` False skips the
-    one test that is a landing's alone, main where it was (hw1 W3, for `gate run --check`)."""
+    one test that is a landing's alone, main where it was (hw1 W3, for `gate run --check`).
+    Where the key is on at main (`commit_form`, at `ours` for a landing) only the record of a check
+    in a checkout is taken, its virtualenvs' digests compared in the place of `links` and its
+    environment with what a checkout would give now; where it is off, no such record is."""
     import time
+    from agentik_runner import checkout
     from . import gate
     drop, names, age = check_config(tree)
     want = _rev(tree, head + "^{tree}")
@@ -485,6 +684,15 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     if found is None:
         return None, "no record of this tree"
     gid, rec = found
+    try:
+        form = commit_form(tree, ours if main else main_commit(tree))
+    except checkout.CheckoutError as err:
+        return None, err.note
+    venvs = _form_venvs(rec)
+    if form and venvs is None:
+        return None, "%s ran in place, not in a checkout of its commit" % gid
+    if not form and "checkout" in rec:
+        return None, "%s ran in a checkout, and gate.checkout is not at main" % gid
     x = rec.get("exit")
     if x is None:
         return None, "%s has no exit" % gid
@@ -502,7 +710,15 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
         return None, "%s ran in another worktree" % gid
     if main and rec.get("main") != ours:
         return None, "%s ran with main at %s" % (gid, str(rec.get("main"))[:12])
-    if rec.get("links") != links_of(tree, names):
+    if form:
+        try:
+            same = checkout.digests(tree, names, venvs) == venvs
+            now_env = commit_env(functools.partial(checkout.environment_now, tree), drop)
+        except (checkout.CheckoutError, OSError) as err:
+            return None, "what a checkout would hold now is not read: %s" % err
+        if not same:
+            return None, "%s's virtualenvs differ now" % gid
+    elif rec.get("links") != links_of(tree, names):
         return None, "%s's links differ now" % gid
     was = rec.get("env")
     if not isinstance(was, dict):
@@ -510,7 +726,8 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     why = substituted(gid, was, repo)
     if why:
         return None, why
-    now_env = check_env(tree, drop)
+    if not form:
+        now_env = check_env(tree, drop)
     has_identity = "uid" in rec or "tools" in rec
     if has_identity:
         uid = rec.get("uid")
@@ -530,8 +747,8 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
                 return None, "tool: %s unreadable" % tname
             if was_t != now_t:
                 return None, "tool: %s differs" % tname
-    name = env_differs(was, env_digest(now_env), held_digest(),
-                       ignore=("PATH",) if has_identity else ())
+    name = env_differs(was, commit_digest(now_env) if form else env_digest(now_env),
+                       held_digest(), ignore=("PATH",) if has_identity else ())
     if name is not None:
         return None, "environment: %s differs" % name
     ended = rec.get("ended")
@@ -542,6 +759,16 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     if red:
         return None, "%s is red after %s" % (red, gid)
     return gid, ""
+
+
+def _form_venvs(rec):
+    """The digests of the virtualenvs of a record of `FORM`, `checkout: {"form": 1, "venvs":
+    {...}}`; None for any other record."""
+    held = rec.get("checkout")
+    if not isinstance(held, dict) or type(held.get("form")) is not int or held["form"] != FORM \
+            or not isinstance(held.get("venvs"), dict):
+        return None
+    return held["venvs"]
 
 
 def _value_digest(value):
@@ -628,8 +855,7 @@ def dry_check(root, repo, tree, branch, given, head, fresh, stamp):
 class SessionChecks:
     """The landing's check seam (r1-m4-check-seam): `land` and `train` reach the check only
     through an object with these five methods, each one call of session's check proof above
-    with the caller's arguments, but `place`, the runner's own answer, "in place".
-    `check_main` and `kept_for_run` call the functions directly."""
+    with the caller's arguments. `check_main` and `kept_for_run` call the functions directly."""
 
     def links(self, tree=None):
         if tree is None:
@@ -642,13 +868,16 @@ class SessionChecks:
         return kept_check(root, repo, tree, branch, given, head, ours, main=False)
 
     def run(self, tree, root=None, gid=None, log=None):
+        # In place, also with the key on: that record has no form, so no later landing takes it.
         return run_check(tree, root, gid, log)
 
     def dry(self, root, repo, tree, branch, given, head, fresh, stamp):
         return dry_check(root, repo, tree, branch, given, head, fresh, stamp)
 
     def place(self, repo, sha, main, root=None, gid=None, log=None):
-        return _runner.PlainChecks().place(repo, sha, main, root, gid, log)
+        """None, "in place", where the commit `main` holds no `gate.checkout`; else a checkout of
+        `sha` with main pinned there, which the caller removes. No step calls it yet."""
+        return _make_checkout(repo, sha, main, root, gid) if commit_form(repo, main) else None
 
 
 def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, fresh=False,

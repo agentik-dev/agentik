@@ -60,6 +60,11 @@ the eight names `land.main` drops and `gate.check_drop`'s, writing `<state>/gate
 writes that file; `_prune` removes it with its folder. Its kind is `make check`; `gate publish`
 takes no such job's result as a proof, but takes its record where it is the newest of main's
 head tree and holds `publish.record_proves`'s tests (packet sq4-tree-proof).
+
+Where main's `.claude/agentik/config.yaml` holds `gate.checkout: commit`, the job's command has
+two more words, the commit and the repository's common directory (row s2aa-gate-checkout;
+`commit_check`): the runner starts it in that directory, and it checks a checkout of that commit,
+so what becomes of the queued folder moves neither the check nor its result.
 """
 
 from __future__ import annotations
@@ -122,7 +127,8 @@ MORE = "{n} more: agentik session gate status"
 MORE_REPO = "{n} more: agentik session gate status --repo {path} --json"
 LAND_JOB = ("gate", "land", "--in-job")     # a landing's job, then repo, branch, sha, merge
 TRAIN_JOB = ("gate", "train", "--in-job")   # a train's job, then repo and the triples (sq2a)
-CHECK_JOB = ("gate", "run", "--check", "--in-job")    # a kept check's job, then its worktree
+CHECK_JOB = ("gate", "run", "--check", "--in-job")    # a kept check's job, then its worktree,
+                                                      # or worktree, sha and common directory
 PUBLISH_CHECK = ("gate", "publish", "--in-job")       # pp1 R2: publish's check, then repo, sha
 ENTRY_KEYS = ("id", "repo", "command", "env", "locks", "wall", "label", "caller", "queued",
               "key", "key_name", "chain")
@@ -494,12 +500,12 @@ def _head(repo: str) -> str | None:
     return out if _HEAD.match(out) else None
 
 
-def _tree(repo: str) -> str | None:
-    """`git -C <repo> rev-parse HEAD^{tree}`, run as `_head` runs git: the head's tree, else
-    None (hw1 W2). Never raises."""
+def _tree(repo: str, rev: str = "HEAD") -> str | None:
+    """`git -C <repo> rev-parse HEAD^{tree}`, run as `_head` runs git: the head's tree, or that of
+    the commit `rev`, else None (hw1 W2). Never raises."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
-        p = subprocess.run(["git", "-C", repo, "rev-parse", "-q", "--verify", "HEAD^{tree}"],
+        p = subprocess.run(["git", "-C", repo, "rev-parse", "-q", "--verify", rev + "^{tree}"],
                            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            timeout=GIT_WAIT)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -602,17 +608,41 @@ def _runner_argv(words) -> bool:
         and os.path.basename(words[4]) == os.path.basename(head[4])
 
 
-def check_worktree(command) -> str | None:
-    """The worktree of a kept check's job, the whole command a runner's argv, then `gate run
-    --check --in-job` and one word (packet nw5-check-proof, brief 2, R4 and R5; brief 3, R4);
-    else None."""
+def _check_words(command) -> list[str] | None:
+    """What follows a kept check's job, the whole command a runner's argv, then `gate run --check
+    --in-job` (packet nw5-check-proof, brief 2, R4 and R5; brief 3, R4): one word, its worktree,
+    or three, its worktree, a full sha and the repository's common directory (row
+    s2aa-gate-checkout, P2-2); else None."""
     n = len(self_argv())
-    if not isinstance(command, list) or len(command) != n + len(CHECK_JOB) + 1:
+    if not isinstance(command, list) or not _runner_argv(command[:n]) \
+            or tuple(command[n:n + len(CHECK_JOB)]) != CHECK_JOB:
         return None
-    if not _runner_argv(command[:n]) or tuple(command[n:-1]) != CHECK_JOB:
+    words = command[n + len(CHECK_JOB):]
+    if len(words) not in (1, 3) or not all(isinstance(w, str) and w for w in words):
         return None
-    where = command[-1]
-    return where if isinstance(where, str) and where else None
+    if len(words) == 3 and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", words[1]):
+        return None
+    return words
+
+
+def check_worktree(command) -> str | None:
+    """The worktree of a kept check's job of either form (`_check_words`); else None."""
+    words = _check_words(command)
+    return None if words is None else words[0]
+
+
+def commit_check(command) -> tuple[str, str, str] | None:
+    """(worktree, sha, common directory) of a kept check's job that runs in a checkout of the
+    sha; else None, also for one that runs in its worktree."""
+    words = _check_words(command)
+    return None if words is None or len(words) != 3 else (words[0], words[1], words[2])
+
+
+def _check_of(command) -> tuple[str | None, str | None] | None:
+    """What makes two kept checks one job (P2-3): the worktree, and the sha of the form that has
+    one; None for another command."""
+    words = _check_words(command)
+    return None if words is None else (repo_path(words[0]), words[1] if len(words) == 3 else None)
 
 
 def publish_check(command) -> tuple[str, str] | None:
@@ -1338,16 +1368,16 @@ def _reclaim_due(root, fx, cfg: dict, holds: dict, now) -> dict | None:
 def open_entry(root, repo, command, tree, alive=_alive, to=None,
                locks=()) -> tuple[dict, str] | None:
     """hw1 W4: (the oldest open entry of this folder, its state) whose head's tree at its queue
-    is `tree` and whose command is `command`, a check job's matched by its worktree alone, since
-    the runner's own argv may differ between installs; None for no tree (a dirty folder) or no
-    such entry. The state is `running` or `queued position <n>`. sw12a, n426: with `to`, the
-    caller's chain or else its session, only an entry whose result line goes there (its chain,
-    else its caller), and only one that holds each of `locks` (`lock_path`'s spelling); a label
-    and a wall are the entry's own."""
+    is `tree` and whose command is `command`, a check job's matched by its worktree and its sha
+    (`_check_of`), since the runner's own argv may differ between installs; None for no tree (a
+    dirty folder) or no such entry. The state is `running` or `queued position <n>`. sw12a,
+    n426: with `to`, the caller's chain or else its session, only an entry whose result line goes
+    there (its chain, else its caller), and only one that holds each of `locks` (`lock_path`'s
+    spelling); a label and a wall are the entry's own."""
     if not _clean_head(tree):
         return None
     real = repo_path(repo)
-    where = check_worktree(command)
+    check = _check_of(command)
     running = _running_ids(root, alive)
     for e in entries(root):
         if e.get("tree") != tree or repo_path(e.get("repo")) != real \
@@ -1358,8 +1388,8 @@ def open_entry(root, repo, command, tree, alive=_alive, to=None,
         held = e.get("locks") if isinstance(e.get("locks"), list) else []
         if any(lk not in held for lk in locks):
             continue                        # n426: a lock the caller asked for is not held
-        same = repo_path(check_worktree(e.get("command"))) == repo_path(where) \
-            if where is not None else e.get("command") == list(command)
+        same = _check_of(e.get("command")) == check if check is not None \
+            else e.get("command") == list(command)
         if same:
             state = "running" if e["id"] in running \
                 else f"queued position {position(root, e['id'], alive)}"
@@ -2095,8 +2125,12 @@ def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
     the spawn answers, so a runner that dies in between leaves the entry named and the next
     one closes it, 125, and never runs it twice; with no pgid, `_recover` signals nothing.
     The child holds its log; the runner reopens it at the end. A command that cannot start
-    is closed here, 127, and counts as no start."""
+    is closed here, 127, and counts as no start. A check in a checkout of its commit
+    (`commit_check`) starts in the repository's common directory, and its head and tree are that
+    commit's: the folder it was queued for may have moved or gone (design/62, F5), and its dirt
+    is none of the check's, so it is not read."""
     gid = e["id"]
+    commit = commit_check(e["command"])
     d = entry_dir(root, gid)
     _mkdir(d)
     s.starting = gid
@@ -2109,18 +2143,20 @@ def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
     # Packet FW2 R2: the head before the spawn, since a queued entry's repo may move while it
     # waits; kept on the entry in memory for `_finish`. A head that raises reads None.
     try:
-        e["head"] = _clean_head(fx.head(e["repo"]))
+        e["head"] = _clean_head(commit[1] if commit else fx.head(e["repo"]))
     except Exception:
         e["head"] = None
     # Packet gl1 R1: the machine just before the spawn, the dirt first so that the load is the
     # last read; neither moves `started`. The end sides are read once the child is reaped.
     e["beside"] = [c.e["id"] for c in s.running]
-    e["dirty"] = {"start": _dirty_read(fx, gid, e["repo"], "start"), "end": None}
+    e["dirty"] = {"start": None if commit else _dirty_read(fx, gid, e["repo"], "start"),
+                  "end": None}
     e["load"] = {"start": _loads_read(fx, gid, "start"), "end": None}
     one = e["load"]["start"][0] if isinstance(e["load"]["start"], list) else None
     e["load_judged"] = _judged(one if _number(one) else None, _grants(s))     # sq1 I3
     # hw1 W2: the head's tree where the folder was clean at the start, read after its dirt.
-    e["start_tree"] = _tree_read(fx, gid, e["repo"]) if e["dirty"]["start"] == 0 else None
+    e["start_tree"] = _tree(commit[2], commit[1]) if commit \
+        else _tree_read(fx, gid, e["repo"]) if e["dirty"]["start"] == 0 else None
     started = fx.now()
     q = e.get("queued")
     e["waited"] = round(max(0.0, started - q), 1) if _number(q) and _number(started) else None
@@ -2128,7 +2164,7 @@ def _start(root, fx: Fx, cfg: dict, e: dict, s: _Set) -> None:
         log.write(f"gate {gid}: {e['repo']}: {shlex.join(e['command'])}\n".encode())
         log.flush()
         try:
-            p = fx.popen(e["command"], cwd=e["repo"], env=grant_env(e),
+            p = fx.popen(e["command"], cwd=commit[2] if commit else e["repo"], env=grant_env(e),
                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                          start_new_session=True, close_fds=True)
         except (OSError, ValueError, subprocess.SubprocessError) as err:
@@ -2156,7 +2192,8 @@ def _close(root, fx: Fx, cfg: dict, e: dict, rc: int, started, cut, s: _Set,
     ended = fx.now()
     if reaped:
         e["load"]["end"] = _loads_read(fx, e["id"], "end")
-        e["dirty"]["end"] = _dirty_read(fx, e["id"], e["repo"], "end")
+        if commit_check(e["command"]) is None:
+            e["dirty"]["end"] = _dirty_read(fx, e["id"], e["repo"], "end")
     with _open_log(entry_dir(root, e["id"]) / "log") as log:
         log.write(f"gate {e['id']}: exit {rc} in {round(ended - started)} s\n".encode())
     flake = is_flake(e, rc, entry_dir(root, e["id"]) / "log") if reaped and cut is None \

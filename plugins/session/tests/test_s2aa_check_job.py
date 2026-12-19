@@ -39,7 +39,7 @@ class Commit(Box):
             "check:\n\t@echo run >> %s/count\n\t@pwd -P > %s/pwd\n\t@env > %s/env\n"
             "\t@git rev-parse HEAD refs/heads/main > %s/revs\n"
             "\t@if [ -e %s/hook ]; then sh %s/hook; fi\n"
-            "hygiene:\n\t@true\nhygiene-range:\n\t@true\n" % ((o,) * 6))
+            "hygiene:\n\t@test ! -e %s/hyg-red\nhygiene-range:\n\t@true\n" % ((o,) * 7))
         git(self.tree, "add", "Makefile", ".gitignore")
         self.sha = self.commit("more.txt", "more\n")
         self.cache = tmp / "cache"
@@ -56,6 +56,11 @@ class Commit(Box):
             git(self.path, "add", "-f", CONFIG)
         git(self.path, "commit", "-qm", "main: the key")
         return self.main()
+
+    def join_main(self):
+        """main merged into the branch, as a landing asks."""
+        git(self.tree, "merge", "-q", "-m", "work: main merged", "main")
+        self.sha = git(self.tree, "rev-parse", "HEAD")
 
     def hook(self, *lines):
         (self.out / "hook").write_text("\n".join(lines) + "\n")
@@ -590,6 +595,7 @@ def test_b9_clean_is_read_in_the_checkout(on, monkeypatch, case):
 # B10: the kept check.
 
 def test_b10_a_kept_check_is_taken(on):
+    on.join_main()
     on.venv()
     gid = on.check()
     assert on.kept() == (gid, "") and land.kept_for_run(on.root, str(on.tree)) == (gid, "")
@@ -627,8 +633,10 @@ def test_b10_another_form_is_refused(on, form):
 
 def test_b10_a_landings_own_check_in_place_is_no_proof_for_the_next(on):
     """Packet 3's, until it lands: with the key on a landing checks in place."""
+    on.join_main()
+    on.flag("hyg-red")              # after its check, so the branch and the worktree stand
     rc, out, err = on.land()
-    assert (rc, out, on.count()) == (0, ok(on), 1), err
+    assert (rc, out, on.count()) == (2, "land scratch: red hygiene exit 2\n", 1), err
     (gid, rec), = land.check_records(on.root)
     assert set(rec) == nw5.KEYS and "ran in place" in on.kept(ours=rec["main"])[1]
 
