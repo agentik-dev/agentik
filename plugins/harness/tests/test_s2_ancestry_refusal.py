@@ -10,6 +10,7 @@ are stubs, and the suite runs from a copy of plugin/ that is no git checkout."""
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import unittest
@@ -200,14 +201,21 @@ class UpdateAncestry(SuitePlaneBase):
         self.write(os.path.join(self.config, "agentik", "config.yaml"),
                    "sources:\n  agentik-harness: %s\n" % path)
 
-    def behind(self, files, lock=True):
+    def behind(self, files, lock=True, whole=False):
         """The import as a source checkout one commit behind its remote, which holds `files`
-        (or what `files` gives for the components' commit); (its HEAD, the remote's)."""
+        (or what `files` gives for the components' commit); (its HEAD, the remote's). `whole`:
+        its harness is the suite's own plugin, so a command can run from it."""
         at = self.imported()
         rel = "plugins/harness/plugin/bin/agentik-harness"
-        self.write(os.path.join(self.top, rel), INSTALLER)
-        os.chmod(os.path.join(self.top, rel), 0o755)
-        self.git("add", "--", rel)
+        if whole:
+            plugin = os.path.join(self.top, "plugins", "harness", "plugin")
+            shutil.rmtree(plugin)
+            shutil.copytree(os.path.dirname(os.path.dirname(self.launcher)), plugin)
+            self.git("add", "-f", "--", "plugins/harness/plugin")
+        else:
+            self.write(os.path.join(self.top, rel), INSTALLER)
+            os.chmod(os.path.join(self.top, rel), 0o755)
+            self.git("add", "--", rel)
         if not lock:
             self.git("rm", "-q", "--", "import.lock")
         self.git("commit", "-q", "-m", "the installer")
@@ -449,6 +457,18 @@ class UpdateAncestry(SuitePlaneBase):
         self.assertIn("plugin update " + KEY, self.calls())
         launcher = Path(self.bindir, "agentik-session").read_text(encoding="utf-8")
         self.assertIn("VERSION=2.0.0", launcher)
+        self.assertFalse(os.path.exists(os.path.join(self.bindir, "agentik-harness")))
+
+    def test_a_pulled_checkout_this_command_runs_from_is_judged(self):
+        # the observer alone is named, and the suite's own later step installs from this checkout
+        _, new = self.behind({"DECISIONS.md": LEDGER_1}, whole=True)
+        self.write(os.path.join(self.config, "agentik", "config.yaml"),
+                   "sources:\n  agentik-observer: %s\n" % self.top)
+        rc, out, err = self.run_exec(
+            os.path.join(self.top, "plugins", "harness", "plugin", "bin", "agentik-harness"),
+            "update", "observer", "--host", "agy", "--yes", AGENTIK_SKIP_SOURCE_PULL="")
+        self.assertEqual((rc, self.git("rev-parse", "HEAD")), (1, new), out + err)
+        self.assertIn("ancestry: refused: root-ledger: DECISIONS.md", err)
         self.assertFalse(os.path.exists(os.path.join(self.bindir, "agentik-harness")))
 
     def test_a_good_pull_installs_as_before(self):

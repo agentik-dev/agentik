@@ -813,9 +813,11 @@ class Update:
 
     def _refresh_sources(self, ran, wrote):
         """Pull clean source-backed checkouts with upstreams and reinstall observer/harness, each
-        repository judged once between its pull and the first install from it (R14). Where that
-        refuses, `unfit` says why, and nothing more is pulled or installed."""
-        did_any = False
+        repository judged once between its pull and the first install from it (R14), the suite's
+        own later install included where this command runs from it. Where that refuses, `unfit`
+        says why, and nothing more is pulled or installed."""
+        did_any, fit = False, set()
+        own = checkouts.repo_key(getattr(self.cmd, "lib", None))
         pulled = {}  # a repo's identity -> its pull's (rc, why): two tools of one repo, one pull (N3)
         for name, repo_path in self.selected_sources():
             clean, _ = checkouts.git_clean_and_upstream(repo_path, self.env)
@@ -828,21 +830,25 @@ class Update:
                 rc, why = self._pull_source(repo_path, ran)
                 if key is not None:
                     pulled[key] = (rc, why)
-                if rc == 0 and not self.judge_pulled(repo_path):
-                    return did_any
             if rc != 0:
                 if not self.t.quiet:
                     self.t.line("update.source.warn", err=True, style="hint",
                                 name=name, why=why or ("exit %d" % rc))
                 continue
-            did_any = True
+            did_any, install = True, None
             if name == "agentik-observer":
                 if shutil.which("uv", path=self.env.get("PATH", "")) and checkouts.observer_installed(self.env):
-                    self._run_source_cmd(name, "uv tool install --force %s" % shlex.quote(repo_path), ran, wrote)
+                    install = "uv tool install --force %s" % shlex.quote(repo_path)
             elif name == "agentik-harness":
                 installer = os.path.join(repo_path, "plugin", "bin", "agentik-harness")
                 if os.path.isfile(installer) and os.access(installer, os.X_OK):
-                    self._run_source_cmd(name, "%s install-cli" % shlex.quote(installer), ran, wrote)
+                    install = "%s install-cli" % shlex.quote(installer)
+            if (install or (key is not None and key == own)) and (key is None or key not in fit):
+                if not self.judge_pulled(repo_path):
+                    return did_any
+                fit.add(key)
+            if install:
+                self._run_source_cmd(name, install, ran, wrote)
         if self._observer_https_fallback():
             if self._run_source_cmd("agentik-observer", OBSERVER_HTTPS_INSTALL, ran, wrote):
                 did_any = True
