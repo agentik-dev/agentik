@@ -123,22 +123,27 @@ class Top(Git):
     """A scratch import: each component's history, its `-final` tag, then the root files."""
 
     def __init__(self, name, ledger=LEDGER_2, decisions_dir=True, sources=None, extra=None,
-                 links=None, versions=None):
+                 links=None, versions=None, components=COMPONENTS, lock=None):
+        """`lock`: True writes an `import.lock` row a component, at its tag's commit; a dict puts
+        another commit in a row, None for no row; None (the default) writes no such file."""
         super().__init__(WORK / name)
         self.tags = {}
-        for comp, prefix in COMPONENTS:
+        for comp, prefix in components:
             self.tags[comp] = self.commit(component_files(comp, prefix, bool(links)),
                                           "import %s" % comp)
             self.git("tag", "-a", "-m", "the last commit of %s" % comp, comp + "-final")
         root = {"components.tsv": "# name\tprefix\tsource\n" + "".join(
-                    "%s\t%s\tmade-up-%s\n" % (c, p, c) for c, p in COMPONENTS),
-                ".claude-plugin/marketplace.json": marketplace(sources),
+                    "%s\t%s\tmade-up-%s\n" % (c, p, c) for c, p in components),
+                ".claude-plugin/marketplace.json": marketplace(
+                    sources or {c: "./%s/plugin" % p for c, p in components}),
                 "DECISIONS.md": ledger,
                 ".claude/edit-gates": "CLAUDE.md\nDECISIONS.md\ndecisions/log.jsonl\n"}
         if decisions_dir:
             root["decisions/log.jsonl"] = "{}\n"
         if not links:
             root["CLAUDE.md"] = "# root rules\n"
+        if lock is not None:
+            root["import.lock"] = self.lock_text(components, {} if lock is True else lock)
         root.update(extra or {})
         self.main = self.commit(root, "the root's files", links=links)
         self.installed = WORK / (name + "-home") / ".claude" / "plugins" / "installed_plugins.json"
@@ -147,7 +152,12 @@ class Top(Git):
             "%s@%s" % (c, MARKET): [{"scope": "user", "version": versions.get(c, "1.0.0"),
                                      "installPath": "/made-up/cache/%s" % c,
                                      "gitCommitSha": self.tags[c]}]
-            for c, _p in COMPONENTS})
+            for c, _p in components})
+
+    def lock_text(self, components, commits):
+        rows = [(c, p, commits.get(c, self.tags[c])) for c, p in components]
+        return "# name\tprefix\tcommit\ttree\n" + "".join(
+            "%s\t%s\t%s\t%s\n" % (c, p, oid, "cd" * 20) for c, p, oid in rows if oid)
 
     def write_installed(self, plugins, version=2):
         self.installed.parent.mkdir(parents=True, exist_ok=True)
@@ -169,8 +179,11 @@ class Top(Git):
 
     def off_ref(self):
         """A commit on a branch main never merged."""
+        return self.off_ref_of("plugins/alpha")
+
+    def off_ref_of(self, prefix):
         self.git("checkout", "-q", "-b", "elsewhere")
-        sha = self.commit({"plugins/alpha/later.py": "x = 2\n"}, "a commit main lacks")
+        sha = self.commit({prefix + "/later.py": "x = 2\n"}, "a commit main lacks")
         self.git("checkout", "-q", "main")
         return sha
 
@@ -427,6 +440,310 @@ class Replay(unittest.TestCase):
                    "  - {question: ledger, checkout: ../made-up-parent, answer: parent}\n")
         top = Top("replay-answers", extra={"answers.yaml": answers})
         self.replay(top, 0, also=("answers.yaml",))
+
+
+def snapshot(*folders):
+    """Every path below the folders, each with its kind, size and bytes (a link's target)."""
+    out = {}
+    for folder in folders:
+        folder = Path(str(folder))
+        for p in [folder] + sorted(folder.rglob("*")):
+            if p.is_symlink():
+                out[str(p)] = ("link", os.readlink(str(p)))
+            elif p.is_dir():
+                out[str(p)] = ("folder",)
+            elif p.exists():
+                out[str(p)] = ("file", p.stat().st_size, p.read_bytes())
+            else:
+                out[str(p)] = ("absent",)
+    return out
+
+
+class Guarded(unittest.TestCase):
+    def top(self, **kw):
+        kw.setdefault("lock", True)
+        return Top("g-" + self.id().rsplit(".", 1)[-1][5:60], **kw)
+
+    def guard(self, top, installed=None, **kw):
+        kw.setdefault("env", top.env)
+        return ancestry.guard(str(top.path), str(installed or top.installed), **kw)
+
+    def printed(self, top, ref="HEAD"):
+        """What the module prints for the same repository: (its code, its finding lines)."""
+        buf, old = io.StringIO(), dict(os.environ)
+        try:
+            os.environ.clear()
+            os.environ.update(top.env)
+            with redirect_stdout(buf):
+                rc = ancestry.main(["ancestry", str(top.path), str(top.installed), "--ref", ref])
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        return rc, tuple(x for x in buf.getvalue().splitlines()
+                         if not x.startswith("ancestry: accepted "))
+
+
+class Guard(Guarded):
+    """Row s2-cutover-ancestry-refusal R1: the one guard the three commands call."""
+
+    def test_guard_is_silent_without_import_lock(self):
+        t = self.top(lock=None)
+        t.git("tag", "-d", "beta-final")
+        self.assertEqual(run(t, ref="HEAD").code, 1)      # `check` would refuse it
+        self.assertEqual(tuple(self.guard(t)), (False, 0, ()))
+        self.assertEqual(tuple(self.guard(t, installed=WORK / "no-such.json")), (False, 0, ()))
+        t.commit({"Import.lock": "x\n"}, "a case variant")
+        t.write({"notes/import.lock": "x\n"})
+        self.assertEqual(tuple(self.guard(t)), (False, 0, ()))
+        plain = WORK / "plain-folder"
+        plain.mkdir(exist_ok=True)
+        unborn = Git(WORK / "unborn")
+        below = t.path / "plugins"                        # a folder inside a repository
+        for folder in (plain, unborn.path, below):
+            with self.subTest(folder=folder.name):
+                self.assertEqual(tuple(ancestry.guard(str(folder), str(t.installed),
+                                                      env=t.env)), (False, 0, ()))
+
+    def test_guard_gives_checks_code_and_lines(self):
+        t = self.top()
+        self.assertEqual(tuple(self.guard(t)), (True, 0, ()))
+        t.set_entry("beta@" + MARKET, gitCommitSha=None)
+        g = self.guard(t)
+        self.assertEqual((g.applies, g.code, g.lines), (True,) + self.printed(t))
+        self.assertIn("no-commit: beta@" + MARKET, g.lines[0])
+        t.set_entry("alpha@" + MARKET, gitCommitSha=t.off_ref())
+        t.git("tag", "-d", "beta-final")
+        g = self.guard(t)
+        self.assertEqual((g.applies, g.code, g.lines), (True,) + self.printed(t))
+        self.assertEqual((g.code, len(g.lines)), (1, 3), g.lines)
+
+    def test_guard_judges_the_ref_it_is_given(self):
+        t = self.top()
+        t.git("checkout", "-q", "-b", "old-ledger")
+        t.commit({"DECISIONS.md": LEDGER_1}, "a format-1 ledger on a branch")
+        self.assertEqual(self.guard(t).code, 1)           # HEAD unless given
+        self.assertEqual(self.guard(t, ref=t.main).code, 0)
+        self.assertEqual(self.guard(t, ref="refs/heads/main").code, 0)
+
+    def test_guard_never_raises_and_fails_closed(self):
+        t = self.top()
+        bad = WORK / "guard-bad.json"
+        bad.write_text("{", encoding="utf-8")
+        broken = WORK / "broken-git"
+        (broken / ".git").mkdir(parents=True, exist_ok=True)
+        garbage = Git(WORK / "garbage-ref")
+        (garbage.path / ".git" / "refs" / "heads" / "main").write_text("garbage\n")
+        link = Top("g-lock-link")
+        link.commit({}, "a linked lock", links={"import.lock": "components.tsv"})
+        row = Top("g-lock-row", extra={"import.lock": "alpha\tplugins/alpha\tnone\tx\n"})
+        gone = Top("g-lock-gone", lock=True)
+        oid = gone.git("rev-parse", "HEAD:import.lock")
+        (gone.path / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+        none = str(WORK / "no-such-bin")
+        cases = {
+            "installed not JSON": lambda: self.guard(t, installed=bad),
+            "no commit at the ref": lambda: self.guard(t, ref="refs/heads/no-such"),
+            "no git on PATH": lambda: self.guard(t, env=dict(t.env, PATH=none)),
+            "a broken .git": lambda: ancestry.guard(str(broken), str(t.installed), env=t.env),
+            "a broken ref": lambda: ancestry.guard(str(garbage.path), str(t.installed), env=t.env),
+            "import.lock a link": lambda: self.guard(link),
+            "import.lock with no commit": lambda: self.guard(row),
+            "import.lock's object gone": lambda: self.guard(gone),
+            "no top named": lambda: ancestry.guard("", str(t.installed), env=t.env),
+            "a top that is no path": lambda: ancestry.guard(None, str(t.installed), env=t.env),
+            "an installed file that is no path": lambda: ancestry.guard(str(t.path), None,
+                                                                        env=t.env),
+        }
+        for label, call in cases.items():
+            with self.subTest(case=label):
+                g = call()
+                self.assertEqual((g.applies, g.code), (True, 2), g.lines)
+                self.assertEqual(len(g.lines), 1, g.lines)
+                self.assertTrue(g.lines[0].startswith("ancestry: error: "), g.lines)
+
+    def test_guard_runs_local_git_reads_alone(self):
+        t = self.top()
+        t.git("tag", "-d", "beta-final")
+        rec = WORK / "recorder"
+        rec.mkdir(exist_ok=True)
+        log = rec / "log"
+        (rec / "git").write_text('#!/bin/sh\nprintf "%%s\\n" "$@" "--end" >> "%s"\n'
+                                 'exec /usr/bin/git "$@"\n' % log)
+        (rec / "git").chmod(0o755)
+        g = self.guard(t, env=dict(t.env, PATH="%s:%s" % (rec, t.env["PATH"])))
+        self.assertEqual(g.code, 1, g.lines)
+        verbs = set()
+        for call in log.read_text().split("--end\n")[:-1]:
+            argv = call.splitlines()
+            verbs.add(argv[argv.index("-C") + 2])
+        self.assertTrue(verbs)
+        self.assertLessEqual(verbs, {"rev-parse", "ls-tree", "cat-file", "merge-base",
+                                     "hash-object", "symbolic-ref", "for-each-ref"})
+
+
+class FinalTagsHeldToTheirImport(Guarded):
+    """R2: where `import.lock` stands, a final tag is its own component's import or behind it."""
+
+    def test_a_tag_at_another_components_commit_is_refused(self):
+        t = self.top()
+        # beta's import is an ancestor of the ref, and no ancestor of alpha's import
+        t.git("tag", "-f", "-a", "-m", "moved", "alpha-final", t.tags["beta"])
+        v = run(t)
+        self.assertEqual(v.code, 1)
+        self.assertEqual(found(v, "final-tag-not-in-import"), {"alpha-final"}, v.refusals)
+        self.assertEqual(len(v.refusals), 1)
+        self.assertEqual(self.guard(t).code, 1)
+
+    def test_a_tag_off_the_ref_is_refused(self):
+        t = self.top()
+        t.git("tag", "-f", "-a", "-m", "moved", "beta-final", t.off_ref())
+        self.assertEqual(found(run(t), "final-tag-not-in-import"), {"beta-final"})
+
+    def test_a_component_with_no_lock_row_is_refused(self):
+        v = run(self.top(lock={"beta": None}))
+        self.assertEqual(v.code, 1)
+        self.assertEqual([(r.reason, r.path) for r in v.refusals], [("import-lock", "beta")])
+
+    def test_a_lock_row_off_the_ref_is_refused(self):
+        for label, oid in (("absent", FAKE), ("a branch", None)):
+            with self.subTest(commit=label):
+                t = Top("lock-off-" + label.replace(" ", "-"), lock=True)
+                t.commit({"import.lock": t.lock_text(COMPONENTS, {"beta": oid or t.off_ref()})})
+                v = run(t)
+                self.assertEqual(found(v, "import-lock"), {"beta"}, v.refusals)
+
+    def test_a_tag_behind_its_import_is_accepted(self):
+        t = self.top()
+        later = t.commit({"plugins/alpha/later.py": "x = 2\n"}, "a later pull of alpha")
+        t.commit({"import.lock": t.lock_text(COMPONENTS, {"alpha": later})}, "its lock row")
+        v = run(t)
+        self.assertEqual((v.code, v.refusals), (0, ()))
+
+    def test_an_installed_commit_after_its_import_is_judged_against_the_ref(self):
+        t = self.top()
+        t.set_entry("alpha@" + MARKET, gitCommitSha=t.main)
+        self.assertEqual(run(t).code, 0)
+
+
+class RecordsNoCommit(Guarded):
+    """R3: what records no commit is named, and refuses nothing."""
+
+    def folder(self, *files):
+        d = Path(tempfile.mkdtemp(prefix="r3-", dir=str(WORK)))
+        for n in files:
+            (d / n).write_text("#!/bin/sh\n", encoding="utf-8")
+        return d
+
+    def test_a_launcher_with_no_plugin_entry_is_named(self):
+        t = self.top()
+        data = t.installed_data()
+        del data["plugins"]["beta@" + MARKET]
+        t.write_installed(data["plugins"])
+        d = self.folder("agentik-beta", "agentik-alpha", "agentik-other")
+        g = self.guard(t, bindir=str(d))
+        self.assertEqual((g.code, len(g.lines)), (0, 1), g.lines)
+        self.assertTrue(g.lines[0].startswith("ancestry: named: "), g.lines)
+        self.assertIn("beta@" + MARKET, g.lines[0])
+        self.assertIn(str(d / "agentik-beta"), g.lines[0])
+        self.assertEqual(self.guard(t).lines, ())         # no folder given, none read
+        empty = self.folder()
+        (empty / "agentik-beta").mkdir()                  # a folder is no launcher
+        self.assertEqual(self.guard(t, bindir=str(empty)).lines, ())
+
+    def test_an_absent_installed_file_is_no_plugin_and_tags_are_judged(self):
+        t = self.top()
+        t.installed.unlink()
+        g = self.guard(t)
+        self.assertEqual((g.applies, g.code, len(g.lines)), (True, 0, 1), g.lines)
+        self.assertIn(str(t.installed), g.lines[0])
+        self.assertEqual(run(t).code, 2)                  # `check` still answers 2
+        t.git("tag", "-d", "alpha-final")
+        g = self.guard(t)
+        self.assertEqual((g.code, len(g.lines)), (1, 2), g.lines)
+        self.assertIn("final-tag-missing: alpha-final", g.lines[0])
+        t.commit({"DECISIONS.md": LEDGER_1}, "a format-1 ledger")
+        self.assertIn("root-ledger", "".join(self.guard(t).lines))
+
+    def test_a_dangling_installed_file_is_2(self):
+        t = self.top()
+        d = self.folder()
+        (d / "dangling.json").symlink_to(d / "no-such")
+        (d / "folder.json").mkdir()
+        (d / "bad.json").write_text("{", encoding="utf-8")
+        (d / "parent").symlink_to(d / "no-such-folder")
+        for name in ("dangling.json", "folder.json", "bad.json", "parent/installed.json",
+                     "bad.json/installed.json"):
+            with self.subTest(installed=name):
+                self.assertEqual(self.guard(t, installed=d / name).code, 2)
+
+
+PUBLISHED = ROOT.parents[1] / ".claude-plugin" / "marketplace.json"
+
+
+class MakeLocalMarketplace(unittest.TestCase):
+    """R4 and R7: the cutover command, every path it reads or writes a temporary one."""
+
+    def top(self, name, **kw):
+        """An import with a component for each plugin the published marketplace names."""
+        plugins = json.loads(PUBLISHED.read_text(encoding="utf-8"))["plugins"]
+        parts = [(p["name"], p["source"][len("./"):-len("/plugin")]) for p in plugins]
+        t = Top("make-" + name, components=parts, lock=True, **kw)
+        t.home = t.installed.parents[2]
+        t.market = WORK / ("make-%s-market" % name)
+        return t
+
+    def make(self, t, **env):
+        call = dict(t.env, HOME=str(t.home), CLAUDE_CONFIG_DIR=str(t.home / ".claude"))
+        call.update(env)
+        return subprocess.run(
+            ["make", "-s", "-C", str(ROOT), "local-marketplace", "AGENTIK_CODE=" + str(t.path),
+             "AGENTIK_MARKETPLACE_DIR=" + str(t.market), "PYTHON=" + sys.executable,
+             "PREFIX=" + str(t.home / ".local"),
+             "AGENTIK_MARKETPLACE_OVERLAY=" + str(WORK / "no-overlay.json")],
+            env={k: v for k, v in call.items() if v is not None},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+
+    def lagging(self, name):
+        t = self.top(name)
+        t.set_entry("session@" + MARKET, gitCommitSha=t.off_ref_of("plugins/session"))
+        return t
+
+    def test_make_local_marketplace_refused_leaves_the_file(self):
+        shapes = ((self.lagging("lagging"), "not-ancestor: session@" + MARKET),
+                  (self.top("ledger", ledger=LEDGER_1, decisions_dir=False),
+                   "root-ledger: DECISIONS.md"))
+        for t, said in shapes:
+            for stands in (False, True):
+                with self.subTest(finding=said, stands=stands):
+                    if stands:
+                        (t.market / ".claude-plugin").mkdir(parents=True)
+                        (t.market / ".claude-plugin" / "marketplace.json").write_text("old\n")
+                    before = snapshot(t.home, t.market, t.path)
+                    p = self.make(t)
+                    self.assertNotEqual(p.returncode, 0, p.stdout)
+                    self.assertIn("ancestry: refused: " + said, p.stderr)
+                    self.assertEqual(p.stdout, "")
+                    self.assertEqual(snapshot(t.home, t.market, t.path), before)
+                    self.assertEqual(t.market.exists(), stands)
+
+    def test_make_local_marketplace_reads_the_default_home(self):
+        p = self.make(self.lagging("default-home"), CLAUDE_CONFIG_DIR=None)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("not-ancestor: session@" + MARKET, p.stderr)
+
+    def test_make_local_marketplace_accepted_writes_it(self):
+        t = self.top("accepted")
+        plugins = t.installed_data()["plugins"]
+        del plugins["harness@" + MARKET]
+        t.write_installed(plugins)
+        launcher = t.home / ".local" / "bin" / "agentik-harness"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text("#!/bin/sh\n")
+        p = self.make(t)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("harness@" + MARKET, p.stderr)      # named, and refuses nothing
+        written = json.loads((t.market / ".claude-plugin" / "marketplace.json").read_text())
+        self.assertEqual({e["source"]["url"] for e in written["plugins"]}, {t.path.as_uri()})
 
 
 if __name__ == "__main__":
