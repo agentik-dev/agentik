@@ -9,6 +9,8 @@ import os
 import re
 import sqlite3
 import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -395,3 +397,19 @@ def test_import_the_store_refuses_exits_2(machine_, capsys, monkeypatch, name):
         rc, out, err = verb(capsys)
     assert (rc, out) == (2, "") and err.count("\n") == 1
     assert ("above 2" if name == "too_new" else "locked") in err
+
+
+# ---- R4: a hook never opens the store --------------------------------------------------------
+
+def test_hook_modules_import_no_state_db(tmp_path):
+    """`claude_session.hooks`, and the gate it reads an inbox through, import with the store's
+    module and `sqlite3` blocked."""
+    code = ("import sys\n"
+            "for name in ('agentik_core.state_db', 'agentik_core.work_cli', 'sqlite3'):\n"
+            "    sys.modules[name] = None\n"
+            "from claude_session import hooks, gate\n"
+            "gate.inbox_take(%r, 's1')\n"
+            "print('ok')\n" % str(tmp_path / "state"))
+    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                       env=dict(os.environ))
+    assert (p.returncode, p.stdout) == (0, "ok\n"), p.stderr
