@@ -102,26 +102,30 @@ def same_file(first, second):
 
 
 def identity(name):
-    """The device and inode of the name itself, never of what a link names; None where it is
-    absent."""
+    """The device, inode, size and modification time in nanoseconds of the name itself, never
+    of what a link names; None where it is absent. The last two tell a save in place. The
+    inode's own change time is no part of it: a replace of the file's other name moves it."""
     try:
         found = os.lstat(name)
     except OSError:
         return None
-    return found.st_dev, found.st_ino
+    return found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns
 
 
 def hard_names(path):
     """The AGENTS.md beside `path` where it is one file with `path` by a hard link: its real
-    path, with its `identity`. Only where `path` is the CLAUDE.md of its folder; a write of any
-    other file parts the names, so its header never reaches CLAUDE.md. A write replaces the
-    file at `path`'s real path, so this name would be left on the old one; `link_again` takes
-    it after the write. A symbolic link that spells CLAUDE.md in another case, on a disk that
-    folds it, is no hard link."""
-    if os.path.basename(path) != TARGET or not os.path.exists(path):
+    path, with its `identity`. Only where `path` is the CLAUDE.md of its folder, in any case
+    where the disk folds it; a write of any other file parts the names, so its header never
+    reaches CLAUDE.md. A write replaces the file at `path`'s real path, so this name would be
+    left on the old one; `link_again` takes it after the write. A symbolic link that spells
+    CLAUDE.md in another case, on a disk that folds it, is no hard link."""
+    if not os.path.exists(path):
+        return {}
+    folder, given = os.path.split(os.path.abspath(path))
+    if given != TARGET and not (_case_blind(folder) and _fold(given, True) == _fold(TARGET, True)):
         return {}
     real = os.path.realpath(path)
-    name = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(path)), AGENTS_TARGET))
+    name = os.path.realpath(os.path.join(folder, AGENTS_TARGET))
     kept = identity(name)
     if name.casefold() == real.casefold() or kept is None or kept != identity(real):
         return {}
@@ -131,10 +135,10 @@ def hard_names(path):
 def link_again(path, names, verb, err):
     """Make each of `names` (`hard_names`, read before `path` was written) a hard link of the
     file now at `path`, by one rename each, so no name is ever absent. Return the names that
-    are links of it now. A name that another process has replaced, deleted or turned into a
-    link since is left as it is, with a warning on `err`: its identity is read directly before
-    the rename. What is put there between that look and the rename is not told apart, and is
-    replaced."""
+    are links of it now. A name that another process has replaced, deleted, turned into a link
+    or saved in place since is left as it is, with a warning on `err`: its identity is read
+    directly before the rename. What is put there between that look and the rename is not told
+    apart, and is replaced."""
     real, linked = os.path.realpath(path), []
     for name, kept in names.items():
         if same_file(name, real):
