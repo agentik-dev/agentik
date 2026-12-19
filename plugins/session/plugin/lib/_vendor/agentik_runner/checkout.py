@@ -190,7 +190,8 @@ def _open_way(path, parts):
 
 
 def _bad_root(root):
-    """Why `root` is no folder `root_for` names, each of its three levels this user's own."""
+    """Why `root` is no folder `root_for` names, each level from the cache folder down this user's
+    own."""
     _, agentik, checkouts, _ = _chain(root)
     if not os.path.isabs(root) or os.path.normpath(root) != root \
             or (os.path.basename(agentik), os.path.basename(checkouts)) != SHAPE \
