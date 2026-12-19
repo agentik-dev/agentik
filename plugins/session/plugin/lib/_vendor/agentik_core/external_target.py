@@ -183,7 +183,8 @@ def git_common_dir(path: str, env: Optional[Mapping[str, str]] = None) -> Option
 
 
 def git_toplevel(path: str, env: Optional[Mapping[str, str]] = None) -> Optional[str]:
-    """Return canonical `realpath` of git top-level directory for `path`, else None."""
+    """Return canonical `realpath` of git top-level directory for `path`, else None. One final
+    line feed ends git's answer; every other blank is the folder's name."""
     if not path or not os.path.isdir(path):
         return None
     try:
@@ -192,7 +193,8 @@ def git_toplevel(path: str, env: Optional[Mapping[str, str]] = None) -> Optional
         return None
     if proc.returncode != 0:
         return None
-    raw = proc.stdout.decode("utf-8", errors="replace").strip()
+    raw = proc.stdout.decode("utf-8", errors="replace")
+    raw = raw[:-1] if raw.endswith("\n") else raw
     if not raw:
         return None
     return repo_config.disk_case(os.path.realpath(raw))
