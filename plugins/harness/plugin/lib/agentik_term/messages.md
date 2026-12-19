@@ -469,8 +469,12 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `update.held.ps`: the process list cannot be read: `{why}`
 - `update.unasked`: warn: `{names}` gave no `describe` answer, so nothing it runs holds update
 - `update.ancestry.named`: `{line}`
-- `update.ancestry.unchecked`: ancestry not checked: no repository on this machine for the marketplace `{names}`
-- `update.ancestry.unjudged`: ancestry not checked for `{url}`: no repository with files checked out is there
+- `update.ancestry.unchecked`: ancestry not checked for `{names}`: a release, with no repository here`{rest}`
+- `update.ancestry.nohash`: no file hashes to check for `{names}`
+- `update.ancestry.noversion`: no version to compare for `{names}`
+- `err.update.ancestry.origin`: Update ran nothing, since an install is from no release and no repository here to check
+- `err.update.ancestry.moved`: Update installed nothing more from `{top}`, since its repository is not as it was judged
+- `err.update.ancestry.package`: Update stopped at `{name}`, whose package fails the check of its version and file hashes
 - `err.update.ancestry`: Update ran nothing, since `{top}` fails the ancestry check
 - `err.update.ancestry.unread`: Update ran nothing, since the ancestry check could not read all it needs
 - `err.update.ancestry.pulled`: Update pulled `{top}` and installed nothing from it, since what the pull brought fails the ancestry check
