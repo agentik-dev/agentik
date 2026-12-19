@@ -183,8 +183,10 @@ class Ancestry:
         self.bindir = bindir
 
     def git(self, *args, ok=(0,), stdin=None, listing=False):
+        # without the hint that settle's graft switch draws, a failure's own words come first
         return run_git(self.top, args, self.env, stdin=stdin, ok=ok,
-                       attr_source=self.empty if listing else None)
+                       attr_source=self.empty if listing else None,
+                       config=("-c", "advice.graftFileDeprecated=false"))
 
     def refuse(self, reason, subject, detail):
         self.refusals.append(Refusal(reason, subject, detail))
@@ -358,8 +360,8 @@ class Ancestry:
             if name not in names:
                 where = [f for f, found in ((LOCK, lock), (MARKETPLACE, self.listed))
                          if name in found]
-                self.refuse("components", name, "%s names it and %s has no row for it, so its "
-                            "final tag is not judged" % (" and ".join(where), COMPONENTS))
+                self.refuse("components", name, "in %s and with no row in %s, so its final tag "
+                            "is not judged" % (" and ".join(where), COMPONENTS))
 
     def check_marketplace(self, commit):
         """The marketplace's name, after each plugin's source is found in the tree; None where
