@@ -866,10 +866,10 @@ def read(cmd, at=None, hosts=None, flow=False):
 
 
 def do_doctor(cmd, nouns):
-    if cmd.opts["fix"]:
+    if cmd.opts.get("fix"):
         return init.upgrade(cmd, nouns)
     cmd._no_nouns(nouns)
-    if cmd.opts["dry_run"]:
+    if cmd.opts.get("dry_run"):
         raise cmd.Refusal("dry_run_alone", "err.doctor.dry", cmd.say("doctor", "--fix", "--dry-run"))
     active_hosts = plan.resolve_hosts(cmd.opts.get("host"), cmd.env, for_doctor=True)
     groups, failed, warned, total, entries = read(cmd, at=home_folder(cmd.env), hosts=active_hosts,
