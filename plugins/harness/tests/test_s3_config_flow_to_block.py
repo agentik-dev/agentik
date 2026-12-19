@@ -569,14 +569,15 @@ def member_worktree(on_code, on_member=None):
 
 
 def user(text, folder=None):
+    """The user's own list; TOP and HH in its text are the repository and the home folder."""
     def make(w):
         if folder:
-            w.more["CLAUDE_CONFIG_DIR"] = folder.replace("HOME", w.home)
+            w.more["CLAUDE_CONFIG_DIR"] = folder.replace("HH", w.home)
         at = os.path.join(w.home, folder.split("/", 1)[1]) if folder else os.path.join(w.home, ".claude")
         if text is None:
             os.makedirs(os.path.join(at, "edit-gates"))
         else:
-            w.put(os.path.join(at, "edit-gates"), text.replace("TOP", w.top).replace("HOME", w.home))
+            w.put(os.path.join(at, "edit-gates"), text.replace("TOP", w.top).replace("HH", w.home))
     return make
 
 
@@ -586,7 +587,7 @@ def home_by_a_link(text):
         link = w.home + "-link"
         os.symlink(w.home, link)
         w.more["HOME"] = link
-        w.put(os.path.join(w.home, ".claude", "edit-gates"), text.replace("HOME", link))
+        w.put(os.path.join(w.home, ".claude", "edit-gates"), text.replace("HH", link))
         w.edit = os.path.join(link, "code", "quince", REL)
     return make
 
@@ -668,12 +669,12 @@ SHAPES = (
     ("the user's list names another", False, None, user("~/code/pear/%s\n%s\n" % (REL, REL))),
     ("the user's list past the bound", True, USERS, user("/x\n" + PAD)),
     ("the user's list is a folder", False, USERS, user(None)),
-    ("the user's list moved", True, os.path.join("home", "moved", "edit-gates"), user("TOP/%s\n" % REL, "HOME/moved")),
+    ("the user's list moved", True, os.path.join("home", "moved", "edit-gates"), user("TOP/%s\n" % REL, "HH/moved")),
     ("the user's list moved by ~/", True, "/moved/edit-gates", user("TOP/%s\n" % REL, "~/moved")),
     ("HOME a link, the user's list", True, "-link/.claude/edit-gates", home_by_a_link("~/code/quince/%s\n" % REL)),
     ("HOME a link, the user's list, a glob", True, "-link/.claude/edit-gates", home_by_a_link("~/code/*/%s\n" % REL)),
     ("HOME a link, the user's list, an absolute glob", True, "-link/.claude/edit-gates",
-     home_by_a_link("HOME/code/**/config.yaml\n")),
+     home_by_a_link("HH/code/**/config.yaml\n")),
     ("a run in a link to the repository", True, "links/" + OWN, by_a_link("PWD")),
     ("DIR a link to the repository", True, "links/" + OWN, by_a_link("DIR")),
     ("DIR below a link to the repository", True, "links/" + OWN, by_a_link("below")),
