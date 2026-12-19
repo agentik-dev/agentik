@@ -162,16 +162,30 @@ class OutsideBase(Base):
     def tearDown(self):
         self.assertEqual((files(self.out_dir), modes(self.out_dir)), self.held)
 
-    def nest(self, folder, levels):
-        """`levels` folders, one in the other, below `folder`, a file in the last. The last is
-        made first: what the system asks for a step grows with the depth it is made at."""
-        inner, outer = os.path.join(folder, "d"), os.path.join(folder, "outer")
+    def deep(self, folder):
+        """200 folders, one in the other, below `folder`, a file in the last, the deepest path
+        over the 1,024 bytes a path may have; and the limits of recursion and of open files so
+        low that a removal may take neither for a level. The last folder is made first: what
+        the system asks for a step grows with the depth it is made at."""
+        name, levels = "a-long-name", 200
+        self.assertGreater(levels * len(name), 1024)
+        inner, outer = os.path.join(folder, name), os.path.join(folder, "outer")
         text(os.path.join(inner, "f"), "")
         self.addCleanup(subprocess.run, ("/bin/rm", "-rf", folder), stderr=subprocess.DEVNULL)
         for _ in range(levels - 1):
             os.mkdir(outer)
-            os.rename(inner, os.path.join(outer, "d"))
+            os.rename(inner, os.path.join(outer, name))
             os.rename(outer, inner)
+        frame, depth = sys._getframe(), 0
+        while frame:
+            frame, depth = frame.f_back, depth + 1
+        self.addCleanup(sys.setrecursionlimit, sys.getrecursionlimit())
+        sys.setrecursionlimit(depth + 100)
+        free = os.open(os.devnull, os.O_RDONLY)
+        os.close(free)
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (free + 8, hard))
 
 
 class MakingTest(Base):
@@ -995,6 +1009,71 @@ class RemovalTest(OutsideBase):
         os.chmod(folder, 0)
         self.assertTrue(checkout.remove(self.root, GID, self.lines.append), self.lines)
 
+    def unread(self, mode, *below, gid=GID):
+        """A folder of `mode` in the checkout, or the checkout's own, that holds a file, a folder
+        and a link out."""
+        folder = os.path.join(self.root, gid, *below)
+        text(os.path.join(folder, "deep", "f"), "")
+        text(os.path.join(folder, "f"), "")
+        os.symlink(self.out_dir, os.path.join(folder, "link"))
+        os.chmod(folder, mode)
+        self.addCleanup(lambda: os.path.isdir(folder) and os.chmod(folder, 0o700))
+        return folder
+
+    @unittest.skipUnless(sys.platform == "darwin", "no descriptor of a folder not to be read")
+    def test_a_folder_its_owner_cannot_read_goes(self):
+        cases = [(mode, below) for mode in (0o300, 0o100) for below in (("unread",), ())]
+        for n, (mode, below) in enumerate(cases, 1):
+            with self.subTest(mode=oct(mode), below=below):
+                gid = "20261218-101112-%d" % n
+                self.unread(mode, *below, gid=gid)
+                self.assertTrue(checkout.remove(self.root, gid, self.lines.append), self.lines)
+
+    def searched(self, act):
+        """`os.open` at its seam: `act()` runs between the open that was refused and the next."""
+        real, hit = os.open, []
+
+        def opened(path, flags, *args, **kw):
+            if flags & 0x40000000 and not hit:
+                hit.append(path)
+                act()
+            return real(path, flags, *args, **kw)
+
+        return mock.patch.object(os, "open", opened), hit
+
+    @unittest.skipUnless(sys.platform == "darwin", "no descriptor of a folder not to be read")
+    def test_an_unread_folder_swapped_before_it_is_opened_again(self):
+        """No mode is changed by a name: what takes the name may be a file outside."""
+        cases = (os.symlink, self.out_dir), (os.symlink, self.outside), (os.link, self.outside)
+        for n, (take, target) in enumerate(cases, 1):
+            with self.subTest(take=take.__name__, target=target):
+                gid = "20261218-101112-%d" % n
+                folder = self.unread(0o300, "unread", gid=gid)
+
+                def swap():
+                    os.rename(folder, folder + "-was")
+                    take(target, folder)
+
+                patch, hit = self.searched(swap)
+                with patch:
+                    checkout.remove(self.root, gid, self.lines.append)
+                self.assertEqual(hit, ["unread"])
+                self.assertEqual((files(self.out_dir), modes(self.out_dir)), self.held)
+                self.assertTrue(checkout.remove(self.root, gid, self.lines.append), self.lines)
+
+    @unittest.skipUnless(sys.platform == "darwin", "no descriptor of a folder not to be read")
+    def test_an_unread_folder_of_another_owner_keeps_its_mode(self):
+        folder = self.unread(0o300, "unread")
+        other = mock.patch.object(os, "getuid", lambda: os.geteuid() + 1)
+        patch, hit = self.searched(other.start)
+        try:
+            with patch:
+                self.stays(GID, folder)
+        finally:
+            if hit:
+                other.stop()
+        self.assertEqual((hit, stat.S_IMODE(os.lstat(folder).st_mode)), (["unread"], 0o300))
+
     def after_the_test(self, act):
         """`_refusal` at its seam: `act()` runs once it has judged, before the removal."""
         real = checkout._refusal
@@ -1098,20 +1177,11 @@ class RemovalTest(OutsideBase):
         with self.after_the_test(other.start):
             self.stays(GID, kept)
 
-    def test_a_deep_folder_takes_few_descriptors_and_no_recursion(self):
-        """Review 1's F3 with the two limits lowered; `SweepTest` has 1100 levels."""
-        self.nest(os.path.join(self.root, GID), 200)
-        frame, depth = sys._getframe(), 0
-        while frame:
-            frame, depth = frame.f_back, depth + 1
-        self.addCleanup(sys.setrecursionlimit, sys.getrecursionlimit())
-        sys.setrecursionlimit(depth + 100)
-        free = os.open(os.devnull, os.O_RDONLY)
-        os.close(free)
-        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
-        resource.setrlimit(resource.RLIMIT_NOFILE, (free + 8, hard))
+    def test_a_deep_folder_takes_few_descriptors_no_recursion_and_no_path(self):
+        """Review 1's F3."""
+        self.deep(os.path.join(self.root, GID))
         self.assertTrue(checkout.remove(self.root, GID, self.lines.append), self.lines)
+        self.assertEqual(os.listdir(self.root), [])
 
     def test_a_failure_of_any_kind_is_one_line(self):
         kept = text(os.path.join(self.root, GID, "f"), "")
@@ -1211,20 +1281,23 @@ class SweepTest(OutsideBase):
             self.assertEqual(len(self.lines), 1, self.lines)
 
     def test_a_deep_folder_goes_and_the_next(self):
-        """Review 1's F3, for the sweep and for the `remove` it calls: more levels than
-        Python's recursion limit."""
-        later, real, said = "20261218-101113-8", checkout.remove, []
-        self.nest(os.path.join(self.root, GID), 1100)
+        """Review 1's F3, for the sweep."""
+        later = "20261218-101113-8"
         self.folder(later)
-
-        def remove(root, name, note):
-            said.append((name, real(root, name, note)))
-            return said[-1][1]
-
-        with mock.patch.object(checkout, "remove", remove):
-            self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [GID, later])
-        self.assertEqual(said, [(GID, True), (later, True)])
+        self.deep(os.path.join(self.root, GID))
+        self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [GID, later])
         self.assertEqual((os.listdir(self.root), self.lines), ([], []))
+
+    def test_a_folder_that_gives_no_descriptor_stays_and_the_next_goes(self):
+        later, folder = "20261218-101113-8", os.path.join(self.root, GID, "none")
+        text(os.path.join(folder, "f"), "")
+        self.folder(later)
+        os.chmod(folder, 0)
+        self.addCleanup(os.chmod, folder, 0o700)
+        self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [later])
+        self.assertEqual(os.listdir(self.root), [GID])
+        self.assertEqual(len(self.lines), 1, self.lines)
+        self.assertIn("Permission denied", self.lines[0])
 
     def test_a_sweep_that_cannot_read_is_one_line(self):
         self.folder(GID)
