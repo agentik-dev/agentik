@@ -19,8 +19,26 @@ ROOT = Path(__file__).resolve().parents[1]
 # a process to start or to go: bounds for a loaded machine, spent only where the target is wrong.
 MEET = 30
 BOUND = 90
+# Stops in the recipe's first milliseconds: how many, and the latest, in seconds.
+STOPS = 100
+LATEST = 0.03
+# The inner target runs in a group of its own, which a cut of this suite does not reach. So all
+# that is held in it watches the process of the test that started it, and ends once that is gone.
+WATCH = 'while kill -0 "$MADE_UP_OWNER" 2>/dev/null; do sleep 1; done'
+# A test process that holds the target up until it is killed, or until its stdin ends.
+HOLDER = '''import sys
+from tests.test_make_test_target import MakeTestTarget
+held = MakeTestTarget("hold")
+held.setUp()
+try:
+    print(held.hold().pid, flush=True)
+    sys.stdin.read()
+finally:
+    held.doCleanups()
+'''
 
 SUITE = '''import os
+import subprocess
 import sys
 import time
 import unittest
@@ -28,6 +46,15 @@ import unittest
 RUN = os.environ["MADE_UP_RUN"]
 PLACE = os.environ["MADE_UP_PLACE"]
 OTHER = {"dev": "floor", "floor": "dev"}[RUN]
+
+
+def owned():
+    """True while the test process that started the target is there."""
+    try:
+        os.kill(int(os.environ["MADE_UP_OWNER"]), 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def say(word):
@@ -38,15 +65,20 @@ def say(word):
 class MadeUp(unittest.TestCase):
     def test_the_run(self):
         say("first line")
+        if os.environ.get("MADE_UP_CHILD"):
+            subprocess.Popen(["/bin/sh", "-c", os.environ["MADE_UP_CHILD"]])
         with open(os.path.join(PLACE, RUN + ".tmp"), "w") as fh:
             fh.write(str(os.getpid()))
         os.rename(os.path.join(PLACE, RUN + ".tmp"), os.path.join(PLACE, RUN))
         if os.environ.get("MADE_UP_HOLD"):
-            time.sleep(600)
+            while owned():
+                time.sleep(0.1)
+            self.fail("the test that started this run is gone")
         if os.environ.get("MADE_UP_ALONE") != RUN:
             limit = time.monotonic() + float(os.environ["MADE_UP_MEET"])
             while not os.path.exists(os.path.join(PLACE, OTHER)):
                 self.assertLess(time.monotonic(), limit, "%s never met the other run" % RUN)
+                self.assertTrue(owned(), "the test that started this run is gone")
                 time.sleep(0.02)
         say("second line")
         self.assertNotIn(RUN, os.environ.get("MADE_UP_RED", "").split(","), "%s is red" % RUN)
@@ -79,20 +111,21 @@ class MakeTestTarget(unittest.TestCase):
         os.chmod(path, 0o755)
         return path
 
-    def start(self, floor=None, **made_up):
-        """The target, in a process group of its own, its stdout and stderr in two files. The
-        environment is built here, so a `make` this suite runs under passes it nothing."""
+    def start(self, floor=None, command=("make", "test"), one_log=False, **made_up):
+        """The target, in a process group of its own, its stdout and stderr in two files, or in
+        one. The environment is built here, so a `make` this suite runs under passes it nothing."""
         env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": self.tmp, "TMPDIR": self.spool,
                "PYTHONDONTWRITEBYTECODE": "1", "MADE_UP_PLACE": self.place,
-               "MADE_UP_MEET": str(MEET)}
+               "MADE_UP_MEET": str(MEET), "MADE_UP_OWNER": str(os.getpid())}
         env.update({"MADE_UP_" + key.upper(): value for key, value in made_up.items()})
         with open(os.path.join(self.tmp, "out"), "wb") as out, \
                 open(os.path.join(self.tmp, "err"), "wb") as err:
             # A shell starts a background job with SIGINT ignored, and this suite is one under the
             # target it tests: the default is put back, as a terminal's `make` has it.
             p = subprocess.Popen(
-                ["make", "test", "PY=" + self.dev, "FLOOR=" + (floor or self.floor)],
-                cwd=self.copy, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                list(command) + ["PY=" + self.dev, "FLOOR=" + (floor or self.floor)],
+                cwd=self.copy, env=env, stdin=subprocess.DEVNULL, stdout=out,
+                stderr=subprocess.STDOUT if one_log else err,
                 start_new_session=True,
                 preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         self.addCleanup(self.end, p)
@@ -100,11 +133,14 @@ class MakeTestTarget(unittest.TestCase):
 
     def end(self, p):
         """Whatever a failing test left of the group it started is killed."""
+        self.kill_group(p.pid)
+        p.wait()
+
+    def kill_group(self, pgid):
         try:
-            os.killpg(p.pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
-        p.wait()
 
     def said(self, name):
         with open(os.path.join(self.tmp, name), encoding="utf-8") as fh:
@@ -146,15 +182,8 @@ class MakeTestTarget(unittest.TestCase):
 
     def test_one_log_holds_the_two_runs_one_after_the_other(self):
         # A gate job's log: both streams in one file.
-        env = dict(os.environ, HOME=self.tmp, TMPDIR=self.spool, MADE_UP_PLACE=self.place,
-                   MADE_UP_MEET=str(MEET), PYTHONDONTWRITEBYTECODE="1")
-        for name in ("MAKEFLAGS", "MFLAGS", "MAKELEVEL"):
-            env.pop(name, None)
-        p = subprocess.run(["make", "test", "PY=" + self.dev, "FLOOR=" + self.floor],
-                           cwd=self.copy, env=env, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=BOUND + MEET)
-        text = p.stdout.decode("utf-8")
-        self.assertEqual(p.returncode, 0, text)
+        rc, text, _ = self.run_target(one_log=True)
+        self.assertEqual(rc, 0, text)
         seen = [line for line in text.splitlines()
                 if line.split(" ")[0] in ("dev", "floor", "PYTHONPATH=plugin/lib", "Ran", "OK")]
         self.assertEqual([line.split(" ")[0] for line in seen],
@@ -166,10 +195,9 @@ class MakeTestTarget(unittest.TestCase):
                                     ("floor", [self.floor], [self.dev]),
                                     ("dev,floor", [self.dev, self.floor], [])):
             with self.subTest(red=red):
-                for name in os.listdir(self.place):
-                    os.unlink(os.path.join(self.place, name))
+                self.clear()
                 rc, out, err = self.run_target(red=red)
-                self.assertNotEqual(rc, 0, out + err)
+                self.assertEqual(rc, 2, out + err)
                 self.assertEqual((out + err).count("Ran 1 test in"), 2, out + err)
                 self.assertIn("dev second line", err)
                 self.assertIn("floor second line", out)
@@ -184,44 +212,103 @@ class MakeTestTarget(unittest.TestCase):
     def test_a_missing_floor_is_red_and_named(self):
         missing = os.path.join(self.tmp, "no-such-python")
         rc, out, err = self.run_target(floor=missing, alone="dev")
-        self.assertNotEqual(rc, 0, out + err)
+        self.assertEqual(rc, 2, out + err)
         self.assertIn("dev last line", err)
         lines = self.named(err)
         self.assertEqual(len(lines), 1, err)
         self.assertIn(missing, lines[0])
         self.assertNotIn(self.dev, lines[0])
 
-    def stopped(self, stop):
-        """The target with both suites held in their test, ended by `stop(make)`: no process of
-        its group, and no file in its TMPDIR, is left."""
+    def test_the_options_and_the_jobs_of_a_make_above_change_nothing(self):
+        # The target alone under each option, then as a job of a `make -j4`, whose job server and
+        # MAKEFLAGS its own two jobs do not take: make would warn of that in the log.
+        self.write(os.path.join(self.tmp, "above.mk"),
+                   "above:\n\t+@$(MAKE) test PY='$(PY)' FLOOR='$(FLOOR)'\n")
+        above = ("make", "-j4", "-f", os.path.join(self.tmp, "above.mk"), "above")
+        for command in (("make", "-k", "test"), ("make", "-j4", "test"), ("make", "-s", "test"),
+                        above):
+            for red, want in (("", 0), ("floor", 2)):
+                with self.subTest(command=command[1:], red=red):
+                    self.clear()
+                    rc, out, err = self.run_target(command=command, red=red)
+                    self.assertEqual(rc, want, out + err)
+                    self.assertEqual((out + err).count("Ran 1 test in"), 2, out + err)
+                    self.assertEqual(len(self.named(err)), 1 if red else 0, err)
+                    self.assertNotIn("warning", out + err)
+        self.clear()
+        rc, out, err = self.run_target(command=("make", "-n", "test"))
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(os.listdir(self.place), [], "make -n ran a suite")
+
+    def clear(self):
         for name in os.listdir(self.place):
             os.unlink(os.path.join(self.place, name))
-        p = self.start(hold="1")
+
+    def hold(self, **made_up):
+        """The target, once both suites are held in their test."""
+        self.clear()
+        p = self.start(hold="1", **made_up)
         paths = [os.path.join(self.place, run) for run in ("dev", "floor")]
         self.until(lambda: all(map(os.path.exists, paths)), "the two runs never overlapped")
-        stop(p)
-        self.assertNotEqual(p.wait(timeout=BOUND), 0)
+        return p
 
+    def until_gone(self, pgid, why):
         def gone():
             try:
-                os.killpg(p.pid, 0)
+                os.killpg(pgid, 0)
             except ProcessLookupError:
                 return True
             except PermissionError:  # only a zombie not yet reaped is left
                 return False
             return False
-        self.until(gone, "a process of the target outlived the stop")
-        self.assertEqual(os.listdir(self.spool), [])
+        self.until(gone, why)
 
     def test_a_stop_leaves_no_process(self):
-        # `bounded`'s limit is a TERM to the group and a Ctrl-C an INT to it; a plain `kill` of
-        # make reaches the recipe's shell alone.
-        for name, stop in (
-                ("TERM to the group", lambda p: os.killpg(p.pid, signal.SIGTERM)),
-                ("INT to the group", lambda p: os.killpg(p.pid, signal.SIGINT)),
-                ("TERM to make alone", lambda p: os.kill(p.pid, signal.SIGTERM))):
+        # `bounded`'s limit is a TERM to the group and a Ctrl-C an INT to it, and each reaches the
+        # processes that the tests started too. A plain `kill` of make reaches make alone.
+        for name, child, stop in (
+                ("TERM to the group", WATCH, lambda p: os.killpg(p.pid, signal.SIGTERM)),
+                ("INT to the group", WATCH, lambda p: os.killpg(p.pid, signal.SIGINT)),
+                ("TERM to make alone", "", lambda p: os.kill(p.pid, signal.SIGTERM))):
             with self.subTest(stop=name):
-                self.stopped(stop)
+                p = self.hold(child=child)
+                stop(p)
+                self.assertNotEqual(p.wait(timeout=BOUND), 0)
+                self.until_gone(p.pid, "a process of the target outlived the stop")
+                self.assertEqual(os.listdir(self.spool), [])
+
+    def test_a_stop_while_the_target_starts_leaves_no_process(self):
+        for path in (self.dev, self.floor):
+            self.write(path, "#!/bin/sh\n%s\n" % WATCH)
+        for n in range(STOPS):
+            delay = LATEST * n / STOPS
+            p = self.start()
+            time.sleep(delay)
+            os.killpg(p.pid, signal.SIGTERM)
+            try:
+                rc = p.wait(timeout=BOUND)
+            except subprocess.TimeoutExpired:
+                self.fail("stop %d, %.1f ms after the start: make did not end" % (n, delay * 1000))
+            self.assertNotEqual(rc, 0)
+            self.until_gone(p.pid, "stop %d, %.1f ms after the start, left a process"
+                            % (n, delay * 1000))
+
+    def test_the_target_ends_with_the_test_process_that_started_it(self):
+        # A cut of this suite ends its process with no cleanup run, and does not reach the inner
+        # target: here a test process that holds one up is killed outright.
+        holder = subprocess.Popen([sys.executable, "-c", HOLDER], cwd=str(ROOT),
+                                  env=dict(os.environ, TMPDIR=self.spool),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.stdin.close)
+        pgid = int(holder.stdout.readline() or 0)
+        self.assertGreater(pgid, 1, "the holder never had the target up")
+        os.killpg(pgid, 0)
+        self.addCleanup(self.kill_group, pgid)
+        holder.kill()
+        holder.wait()
+        self.until_gone(pgid, "the target outlived the test process that started it")
 
 
 if __name__ == "__main__":
