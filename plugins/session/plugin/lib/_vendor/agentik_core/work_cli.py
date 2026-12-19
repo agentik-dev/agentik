@@ -54,6 +54,7 @@ BACKLOG_SCHEMA = "agentik.decisions.backlog/1"
 FINDINGS_LEVEL_SCHEMA = "agentik.findings.level/1"
 SNAPSHOT_SCHEMA = state_db.SNAPSHOT_SCHEMA
 STATE_IMPORT_SCHEMA = "agentik.state.import/1"
+WORK_ORDER_SCHEMA = "agentik.work.order/1"
 
 TOMBSTONE_DAYS = 90
 DIFFER_SHOWN = 20       # how many rows that differ `state import` names on the screen
@@ -673,6 +674,120 @@ def _parse_local(parser: argparse.ArgumentParser, argv: Sequence[str]):
         return None, (msg[-1] if msg else "invalid usage")
 
 
+def _in_order(conn: sqlite3.Connection, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """`work list`'s order (section 1): by position, then the parent's position (a child sorts
+    after its parent), then level, then key; an item with neither comes last."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(work_items)")}
+    places = {} if "position" not in cols else {    # a store read below schema 3 has none
+        (repo, num): pos for repo, num, pos in conn.execute(
+            "SELECT records_repo, number, position FROM work_items WHERE status = 'open' "
+            "AND number IS NOT NULL AND position IS NOT NULL")}
+
+    def place(it: Dict[str, Any]) -> Tuple[Any, ...]:
+        own = it.get("position")
+        parent = places.get((it["records_repo"], it.get("parent_number")))
+        at = own if own is not None else parent
+        return (at is None, at or 0, own is None, _LEVEL_ORDER.get(it.get("level") or "", 9),
+                it["key"])
+
+    return sorted(items, key=place)
+
+
+_ORDER_HEAD = ("# %s: open work\n\nThe build order, one row per item, in order; "
+               "`agentik work order --markdown` printed it from the store.\n\n%s\n\n"
+               "## Build order\n\n| # | item | level | repo | where | state |\n"
+               "|---|---|---|---|---|---|\n")
+
+
+def _md_cell(text: Optional[str]) -> str:
+    """A cell as the table takes it: each `|` outside backticks escaped."""
+    out, tick = [], False
+    for ch in text or "":
+        if ch == "`":
+            tick = not tick
+        out.append("\\|" if ch == "|" and not tick else ch)
+    return "".join(out)
+
+
+def _order_state(cell: str, names: Sequence[str]) -> Dict[str, Any]:
+    """A state cell as `decisions backlog --json --order` reads it: its first word less one
+    trailing `:`, the rest, and what a `waiting:` cell waits on (`the owner`, `owner`, `row`,
+    `branch`, else null) with its number."""
+    split = cell.split(None, 1)
+    word = (split[0][:-1] if split[0].endswith(":") else split[0]) if split else None
+    on, n = None, None
+    if word == "waiting":
+        head = cell.split(";", 1)[0].strip()[len("waiting:"):].strip()
+        w = [x.rstrip(",.") for x in head.split()]
+        if head.startswith("the owner:"):
+            on = "the owner"
+        elif len(w) >= 2 and w[0] in ("owner", "row") and w[1].isdigit():
+            on, n = w[0], int(w[1])
+        elif len(w) >= 2 and w[0] in names:
+            on = "branch"
+    after = "the owner:" if on == "the owner" else ";"
+    return {"cell": cell, "word": word, "rest": split[1].strip() if len(split) > 1 else "",
+            "on": on, "n": n, "text": cell.split(after, 1)[1].strip() if after in cell else ""}
+
+
+def _work_order(t: term.Term, json_mode: bool, db_path: str, ns: argparse.Namespace) -> int:
+    """`agentik work order [--json|--markdown]`: the open items that hold a place in the build
+    order, by position, from the store alone (W12: the markdown carries the header paragraph
+    and the marker, and imports again to the same items)."""
+    label = "work order"
+    items: List[Dict[str, Any]] = []
+    if os.path.lexists(db_path):
+        try:
+            conn = _open_store(db_path, readonly=True)
+        except state_db.StateError as exc:
+            return _emit_error(t, WORK_ORDER_SCHEMA, label, "store_unavailable", exc.reason,
+                               fix="agentik work import-rows", json_mode=json_mode, exit_code=2)
+        try:
+            items = [it for it in _query_work_items(conn, records_repo=ns.repo)
+                     if it.get("position") is not None]
+        finally:
+            conn.close()
+    repos = sorted({it["records_repo"] for it in items})
+    if len(repos) > 1:
+        return _emit_error(t, WORK_ORDER_SCHEMA, label, "usage",
+                           "the store holds the build orders of %s; pass --repo" % ", ".join(
+                               _shown_name(r) for r in repos),
+                           fix="agentik work order --repo %s" % shlex.quote(repos[0]),
+                           json_mode=json_mode, exit_code=2)
+    items.sort(key=lambda it: it["position"])
+    name = repos[0] if repos else "records"
+    head = _ORDER_HEAD % (name, state_db.BUILD_MARKER)
+    lines = head.splitlines()
+    first = len(lines) + 1
+    body = "".join("| %s | %s | %s | %s | %s | %s |\n" % (
+        it["number"], _md_cell(it["handoff_item"] or it["title"]),
+        _md_cell(it["handoff_level"] or it["level"]), _md_cell(it["handoff_repo"]),
+        _md_cell(it["where_ref"]), _md_cell(it["state_note"])) for it in items)
+    if ns.markdown and not json_mode:
+        t.verbatim((head + body).rstrip("\n"))
+        return 0
+    names = sorted({it["handoff_repo"] for it in items if it["handoff_repo"]})
+    steps = [{"n": it["number"], "line": first + i,
+              "title": (it["handoff_item"] or it["title"] or "")[:80],
+              "done": (it["state_note"] or "").startswith("done"), "repo": it["handoff_repo"],
+              "level": it["level"], "state": _order_state(it["state_note"] or "", names)}
+             for i, it in enumerate(items)]
+    if json_mode:
+        t.json({"schema": WORK_ORDER_SCHEMA, "ok": True, "records_repo": repos[0] if repos
+                else None, "order": {"line": lines.index("## Build order") + 1,
+                                     "heading": "Build order", "open": len(steps)},
+                "steps": steps})
+        return 0
+    if not steps:
+        t.empty_section(label, start_cmd="agentik work import-rows", count_note="0 items")
+        return 0
+    t.reading(header=label, grade="healthy", rows=[
+        ("ok", str(s["n"]), "  ".join((s["level"] or "-", s["repo"] or "-", s["title"],
+                                       s["state"]["cell"]))) for s in steps],
+        passed=len(steps), all_rows=True)
+    return 0
+
+
 def _build_work_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="agentik work", add_help=False)
     p.add_argument("--json", action="store_true", default=False)
@@ -699,6 +814,12 @@ def _build_work_parser() -> argparse.ArgumentParser:
     p_show.add_argument("--repo-dir", action="append", dest="repo_dirs", default=None)
     p_show.add_argument("--db", default=None)
     p_show.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_order = subs.add_parser("order", add_help=False)
+    p_order.add_argument("--markdown", action="store_true", default=False)
+    p_order.add_argument("--repo", default=None)
+    p_order.add_argument("--db", default=None)
+    p_order.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     p_close = subs.add_parser("close", add_help=False)
     p_close.add_argument("key")
@@ -944,10 +1065,14 @@ def _run_work(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, e
                 all_items=bool(ns.all),
                 records_repo=ns.repo,
             )
-            projected = [_row_to_22_keys(conn, it, worktrees, env=env_map) for it in items]
+            projected = [_row_to_22_keys(conn, it, worktrees, env=env_map)
+                         for it in _in_order(conn, items)]
             return _emit_work_list(t, ns.subcommand, projected, json_mode)
         finally:
             conn.close()
+
+    if ns.subcommand == "order":
+        return _work_order(t, json_mode, db_path, ns)
 
     if ns.subcommand == "close":
         if ns.status not in _VALID_CLOSE_STATUSES:
@@ -1949,6 +2074,11 @@ def cmd_work(args, out, err) -> int:
             argv.extend(["--repo", args.repo])
         for rd in (getattr(args, "repo_dirs", None) or []):
             argv.extend(["--repo-dir", rd])
+    elif sub == "order":
+        if getattr(args, "markdown", False):
+            argv.append("--markdown")
+        if getattr(args, "repo", None):
+            argv.extend(["--repo", args.repo])
     elif sub == "close":
         argv.append(args.key)
         if getattr(args, "status", None):
