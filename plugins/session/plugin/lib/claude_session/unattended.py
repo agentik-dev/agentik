@@ -819,7 +819,7 @@ _RUNS_TEXT = (
 # Fix 1 (review 1 F1): the commit verb's options as `cli.build_parser` gives them (a test holds
 # the two equal), so the reader takes `--check`'s value as the verb's parser takes it: any
 # unambiguous prefix (`--che`, `--chec=T`), the last one given.
-_COMMIT_VALUES = ("--check", "--message-file", "--session")
+_COMMIT_VALUES = ("--check", "--in-job", "--message-file", "--session")
 _COMMIT_FLAGS = (("-A", "--all"), ("-u", "--update"))
 _COMMIT_OPTIONS = _COMMIT_VALUES + tuple(s for f in _COMMIT_FLAGS for s in f)
 _RUNS_OPT = "--check"
