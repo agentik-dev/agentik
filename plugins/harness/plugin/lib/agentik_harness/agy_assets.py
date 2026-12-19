@@ -2,7 +2,7 @@
 
 import json
 
-from . import VERSION
+from . import VERSION, drivers
 
 __all__ = [
     "auggie_rules_markdown",
@@ -145,7 +145,7 @@ def render_agy_plugin_files(prefs, launcher_cmd="~/.local/bin/agentik-harness"):
                         {
                             "type": "command",
                             "command": "%s hook PreToolUse" % launcher_cmd,
-                            "timeout": 8,
+                            "timeout": drivers.PRE_TOOL_TIMEOUT_SEC,
                         }
                     ],
                 }

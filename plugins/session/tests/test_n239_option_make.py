@@ -144,3 +144,31 @@ def test_malformed_check_value():
     from claude_session import unattended
     assert unattended._commit_check(["--check=--", "x"]) == "--"
     assert unattended._commit_check(["--check"]) is None
+
+
+# Row s3-commit-job-survives-exit R18: `--in-job DIR` is read as any value option of the verb.
+IN_JOB = [
+    'agentik session commit --in-job d --check "make check" --message-file m x',
+    'agentik session commit --in-job=d --check "make check" --message-file m x',
+    'agentik session commit --in d --che "make check" x',
+    'agentik session commit --check "make check" x --in-job d',
+    # its operand missing: the verb's parser refuses the line, and the guard still does
+    'agentik session commit --in-job --check "make check" x',
+    'agentik session commit --in --chec="make check" x',
+    'agentik session commit --check "make check" x --in-job',
+]
+
+
+def test_in_job_hides_no_make():
+    for line in IN_JOB:
+        why = unbounded(line)
+        assert why and "make" in why, (line, why)
+    assert unbounded('agentik session commit --in-job d --check "true" x') == ""
+
+
+def test_in_job_takes_an_operand():
+    """The reader refuses what the verb's parser refuses: `--in-job` with no folder."""
+    from claude_session import unattended
+    assert unattended._commit_check(["--in-job", "d", "--check", "true", "x"]) == "true"
+    assert unattended._commit_check(["--in-job", "--check", "true", "x"]) is None
+    assert unattended._commit_check(["--check", "true", "x", "--in"]) is None

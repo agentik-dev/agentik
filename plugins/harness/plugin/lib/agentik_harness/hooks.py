@@ -13,6 +13,10 @@ Auggie (`--host auggie`, `settings.json` hook contract):
   appending `hookSpecificOutput.additionalContext` only at `CHECKPOINT` or `RESPAWN`.
 - `PreToolUse` blocks edit-gated paths (`DECISIONS.md`, `CLAUDE.md`, `AGENTS.md`) and
   configured `command_guards`.
+
+On both hosts a `PreToolUse` hook that reaches its own deadline, half a second inside the timeout
+the host was given, denies the call in the host's form and says the reason on `stderr` too. Auggie's
+then exits 2. Antigravity's exits 0, since a non-zero hook exit fails open there.
 """
 
 import json
@@ -23,7 +27,7 @@ import shlex
 import sys
 import time
 
-from . import agy_banner, drivers
+from . import agy_banner, drivers, guardproc, pretool
 from .band import (
     collect_band_snapshot,
     extract_agy_pid,
@@ -935,6 +939,10 @@ def _check_ask_question_args(args, cwd):
     return None
 
 
+# The longest command line, in characters, a command guard matches; session's own bound.
+LINE_MAX = 262144
+
+
 def _check_command_guards(cmd_line, cwd, env=None):
     if not cmd_line:
         return None
@@ -945,6 +953,12 @@ def _check_command_guards(cmd_line, cwd, env=None):
         pat = guard.get("deny_pattern")
         if not pat:
             continue
+        if len(cmd_line) > LINE_MAX:
+            return (
+                "agentik-harness: this command line is %d characters, past the %d a command guard "
+                "reads, so it is refused unread. Put it in a script file and run that."
+                % (len(cmd_line), LINE_MAX)
+            )
         allow_pat = guard.get("allow_pattern")
         if re.search(str(pat), cmd_line):
             if allow_pat and re.search(str(allow_pat), cmd_line):
@@ -1282,30 +1296,14 @@ def handle_auggie_hook_event(event, payload, env=None):
                         "and regenerate via `agentik harness render` rather than editing directly."
                         % (os.path.basename(str(target)), gfile)
                     )
-                    return {
-                        "continue": False,
-                        "stopReason": why,
-                        "hookSpecificOutput": {
-                            "hookEventName": "PreToolUse",
-                            "permissionDecision": "deny",
-                            "permissionDecisionReason": why,
-                        },
-                    }
+                    return pretool.auggie_deny(why)
         if tname in ("bash", "launch-process", "run_command", "shell"):
             cmd_line = str(
                 tinput.get("command") or tinput.get("CommandLine") or ""
             )
             why = _check_command_guards(cmd_line, cwd, env=env)
             if why:
-                return {
-                    "continue": False,
-                    "stopReason": why,
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "deny",
-                        "permissionDecisionReason": why,
-                    },
-                }
+                return pretool.auggie_deny(why)
         return {"continue": True}
 
     if event in ("SessionStart", "UserPromptSubmit", "PreInvocation", "Stop"):
@@ -1359,20 +1357,7 @@ def handle_auggie_hook_event(event, payload, env=None):
 
 
 def handle_hook_event(event, payload, env=None, host="auto", driver=None):
-    resolved = driver if driver is not None else host
-    if resolved == "auto":
-        if event == "UserPromptSubmit" or (
-            isinstance(payload, dict)
-            and ("tool_input" in payload or "hook_event_name" in payload)
-            and "conversationId" not in payload
-        ):
-            resolved = "auggie"
-        else:
-            try:
-                inferred = drivers.read_contract(env).driver
-            except drivers.ContractError:
-                inferred = None
-            resolved = inferred if inferred in ("agy", "auggie") else "agy"
+    resolved = pretool.resolve_host(event, payload, env, driver if driver is not None else host)
 
     if resolved == "auggie":
         return handle_auggie_hook_event(event, payload, env=env)
@@ -1391,18 +1376,48 @@ def handle_hook_event(event, payload, env=None, host="auto", driver=None):
     return {}
 
 
+def _is_stdout(out):
+    """Whether `out` is this process's own standard output, which a host reads."""
+    try:
+        return out.fileno() == 1
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def cmd_hook(args, out, err):
-    _ = err
+    """The hook. A PreToolUse's guards run in a process of their own, whose parent holds the
+    deadline and alone answers the host: the runner starts the two before this module is imported,
+    and a hook reached another way starts them here. A library call, its `out` no host's, runs
+    them in place."""
     env = getattr(args, "_env", None)
     host = getattr(args, "driver", None) or getattr(args, "host", "auto") or "auto"
-    raw = sys.stdin.read()
+    if args.event == "PreToolUse" and not guardproc.held() and _is_stdout(out):
+        return pretool.run(
+            lambda: _run_hook(args.event, env, host, sys.stdout, sys.stderr), env, host)
+    return _run_hook(args.event, env, host, out, err)
+
+
+def _run_hook(event, env, host, out, err):
+    """Read the payload and answer it. A PreToolUse's exception is a denial, the whole answer
+    (R21): both hosts let a call run whose hook ended in a traceback."""
+    payload = {}
     try:
-        payload = json.loads(raw) if raw.strip() else {}
-        drivers._check_doc_depth(payload)
-    except (ValueError, RecursionError):
-        payload = {}
-    if not isinstance(payload, dict):
-        payload = {}
-    resp = handle_hook_event(args.event, payload, env=env, host=host)
-    out.write(json.dumps(resp) + "\n")
-    return 0
+        raw = sys.stdin.read()
+        try:
+            doc = json.loads(raw) if raw.strip() else {}
+            drivers._check_doc_depth(doc)
+        except (ValueError, RecursionError):
+            doc = {}
+        if isinstance(doc, dict):
+            payload = doc
+        if event == "PreToolUse":
+            pretool.note_call(payload, env, host)
+        said, code = json.dumps(handle_hook_event(event, payload, env=env, host=host)) + "\n", 0
+    except Exception as e:  # noqa: BLE001 - fails closed
+        if event != "PreToolUse":
+            raise
+        call = pretool.call_of(payload, env, host)
+        said, why, code = pretool.denial(pretool.RAISED, call, error=type(e).__name__)
+        err.write(why)
+    out.write(said)
+    return code
