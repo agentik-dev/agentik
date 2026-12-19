@@ -151,6 +151,14 @@ file, so no `refs/replace` entry and no `info/grafts` line stands in for the com
 parents (review 1, B2 and note 1), and no GIT_REPLACE_REF_BASE, GIT_OBJECT_DIRECTORY or
 GIT_ALTERNATE_OBJECT_DIRECTORIES (the owner's ruling on update 19, Part 1.2). Nothing writes
 this process's environment: each child's is built from it.
+
+Placed (row s2aa-gate-checkout). Once main is read, the seam's `place` says where the sha is
+judged: in the branch's worktree, as above, or in a checkout made from the sha with main pinned at
+the commit just read. There the merge message's two scans, the check and both scans of the tree
+and the range run in that one checkout, each scan and each process it starts in the seam's
+`scan_env`; a kept check saves the check alone. The merge commit the message's scan reads is still
+made in the repo. A checkout that cannot be made is `red checkout`, main unchanged. It is removed
+after the message's second scan, or at the red or the cut that comes before.
 """
 
 import os
@@ -708,11 +716,12 @@ def require_merge_text(message, branch):
         raise Red("merge-file", note="line 2 of %s is not blank: %s" % (message, lines[1]))
 
 
-def scan_message(repo, tree, full, ours, merged, message):
+def scan_message(repo, tree, full, ours, merged, message, env=None):
     """The merge's message through the worktree's range scan (lh1 R2), when it has one: the
     merge commit made as a dangling object, scanned as the range <sha>..<that commit>. It writes
-    one object and no ref, and touches neither main's index nor its files."""
-    scan = range_scan(tree)
+    one object and no ref, and touches neither main's index nor its files. `env` is the scans' in a
+    checkout (`place`), None in place, here and in each function below that takes it."""
+    scan = range_scan(tree, env)
     if scan is None:
         return
     # Its stderr goes to the log: an unset identity or a NUL in the file reads its own reason.
@@ -838,13 +847,13 @@ def drop_venv_link(tree):
         note("removed the .venv link in " + tree)
 
 
-def takes_commits(tree, script):
+def takes_commits(tree, script, env=None):
     """The copy scans a commit range: its --help exits 0 and names --commits. An older copy's
     --commits would exit 2, as a git failure does, so that exit cannot tell them apart."""
     try:
         p = subprocess.run((script, "--help"), cwd=tree, stdin=DEVNULL, stdout=subprocess.PIPE,
                            stderr=DEVNULL, universal_newlines=True, errors="replace",
-                           env=git_env())
+                           env=git_env(env))
     except OSError:
         return False
     return p.returncode == 0 and "--commits" in p.stdout
@@ -886,18 +895,18 @@ def make_env():
     return {k: v for k, v in os.environ.items() if k not in MAKE_VARS}
 
 
-def tree_scan(tree):
+def tree_scan(tree, env=None):
     """R1: the tree's scan, (shown, argv, env): `make hygiene` where the Makefile has the
     target, else the bare scripts/hygiene where it is there; None when neither is."""
     if has_target(tree, "hygiene"):
-        return "make hygiene", ("make", "hygiene"), make_env()
+        return "make hygiene", ("make", "hygiene"), make_env() if env is None else env
     script = os.path.join(tree, "scripts", "hygiene")
     if os.path.lexists(script):
-        return "scripts/hygiene", (script,), None
+        return "scripts/hygiene", (script,), env
     return None
 
 
-def range_scan(tree):
+def range_scan(tree, env=None):
     """R2: a range's road, a function of the span giving (shown, argv, env): `make
     hygiene-range RANGE=<span>` where the Makefile has the target, else the bare script with
     --require-private --commits when its --help names the flag (--require-private: an
@@ -905,11 +914,12 @@ def range_scan(tree):
     read here, once, where the pin read it."""
     if has_target(tree, "hygiene-range"):
         return lambda span: ("make hygiene-range RANGE=" + span,
-                             ("make", "hygiene-range", "RANGE=" + span), make_env())
+                             ("make", "hygiene-range", "RANGE=" + span),
+                             make_env() if env is None else env)
     script = os.path.join(tree, "scripts", "hygiene")
-    if os.path.lexists(script) and takes_commits(tree, script):
+    if os.path.lexists(script) and takes_commits(tree, script, env):
         return lambda span: ("scripts/hygiene --require-private --commits " + span,
-                             (script, "--require-private", "--commits", span), None)
+                             (script, "--require-private", "--commits", span), env)
     return None
 
 
@@ -1641,7 +1651,8 @@ class PlainChecks:
     """The check seam's plain object (r1-m4-check-seam): no links, no kept record, and
     `make check` in the tree with this process's environment less the eight names `main` drops
     and the fresh mark, `PWD` the tree's real path. A consumer with its own check proof passes
-    its own object with these five methods."""
+    its own object with these six methods; `run` is given `placed`, and `scan_env` is called, only
+    where its `place` gave a checkout."""
 
     def links(self, tree=None):
         return []
@@ -1649,9 +1660,12 @@ class PlainChecks:
     def kept(self, root, repo, tree, branch, given, head, ours, main=True):
         return None, "no kept record"
 
-    def run(self, tree, root=None, gid=None, log=None):
-        env = {k: v for k, v in os.environ.items() if k not in DROPPED and k != FRESH}
-        env["PWD"] = os.path.realpath(tree)
+    def run(self, tree, root=None, gid=None, log=None, placed=None):
+        if placed is not None:
+            tree, env = placed.tree, placed.environment(os.environ, config_pairs())
+        else:
+            env = {k: v for k, v in os.environ.items() if k not in DROPPED and k != FRESH}
+            env["PWD"] = os.path.realpath(tree)
         note("check: make check in " + tree)
         begin = log_size(log)
         code = run(tree, "make", "check", env=env)
@@ -1667,14 +1681,54 @@ class PlainChecks:
         place", in the worktree the caller has; else a `checkout.Checkout` of `sha`, which the
         caller runs them in and removes. `repo` is a folder of the repository, `main` the
         commit of main the caller read and pinned, `root`, `gid` and `log` those of `run`. It
-        raises `checkout.CheckoutError` where no checkout could be made. No step calls it yet."""
+        raises `checkout.CheckoutError` where no checkout could be made."""
         return None
+
+    def scan_env(self, placed):
+        """The environment of every process a scan in the checkout `placed` starts."""
+        return placed.environment(os.environ, config_pairs(), scan=True)
+
+
+def config_pairs():
+    """This process's git config pairs, which `git_env` keeps: in a gate's job, the push
+    barrier's alone."""
+    return {k: v for k, v in os.environ.items() if git_config_env(k)}
+
+
+def place(checks, repo, sha, main, root, gid, log):
+    """`checks.place`, a checkout that cannot be made as `red checkout` with its code and why."""
+    from .checkout import CheckoutError     # here: that module imports this one
+    try:
+        return checks.place(repo, sha, main, root, gid, log)
+    except CheckoutError as err:
+        raise Red("checkout", err.code, err.note)
+
+
+def unplace(made):
+    """Remove the checkout `place` gave, if any. A cut that falls meanwhile waits for the end of
+    the removal, and is raised then; what the gate's grace does not leave time for, its runner
+    removes. A removal that fails is one line and changes no result."""
+    if made is None:
+        return
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGTERM,))
+    try:
+        made.remove()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def check(checks, tree, root, gid, log, made):
+    """The seam's check, of `tree` in place or in the checkout `made`; red, or nothing."""
+    code, begin = checks.run(tree, root, gid, log) if made is None \
+        else checks.run(tree, root, gid, log, made)
+    if code != 0:
+        raise Red("check", code, unrun=refused(log, begin) if begin is not None else "")
 
 
 def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, fresh=False,
          checks=None):
     """The steps; True when a dry run stopped after its reads (land4 R11)."""
-    global UNSCANNED
+    global UNSCANNED, KEPT
     if checks is None:
         checks = PlainChecks()
     at("repo")
@@ -1712,56 +1766,61 @@ def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, f
     given = given or full
     at("main")
     ours, merged = require_no_overlap(repo, full, branch)
-    at("merge-file")
-    scan_message(repo, tree, full, ours, merged, message)
-    at("settle")
-    note("settle: %s..%s in %s" % (ours, full, repo))
-    screened, settled_on = require_settle(repo, full, ours), ours
+    at("checkout")
+    made = None
+    try:
+        made = place(checks, repo, full, ours, root, gid, log)
+        where, env = (tree, None) if made is None else (made.tree, checks.scan_env(made))
+        at("merge-file")
+        scan_message(repo, where, full, ours, merged, message, env)
+        at("settle")
+        note("settle: %s..%s in %s" % (ours, full, repo))
+        screened, settled_on = require_settle(repo, full, ours), ours
 
-    at("check")
-    global KEPT
-    kept, why = (None, "--fresh") if fresh else (None, "") if root is None \
-        else checks.kept(root, repo, tree, branch, given, full, ours)
-    if kept:
-        KEPT = kept
-        note("check: kept %s, make check exit 0 on this tree in %s with main at %s"
-             % (kept, tree, ours))
-    else:
-        if why:
-            note("check: runs its own (%s)" % why)
-        code, begin = checks.run(tree, root, gid, log)
-        if code != 0:
-            raise Red("check", code, unrun=refused(log, begin) if begin is not None else "")
-    at("hygiene")
-    span = "%s..%s" % (MAIN, full)
-    scan = tree_scan(tree)
-    if scan is not None:
-        shown, argv, env = scan
-        note("hygiene: %s in %s" % (shown, tree))
-        code = run_scan(tree, "hygiene", argv, env)
-        if code != 0:
-            raise Red("hygiene", code)
-    road = range_scan(tree)
-    if road is not None:
-        shown, argv, env = road(span)
-        note("hygiene: %s in %s" % (shown, tree))
-        code = run_scan(tree, "hygiene", argv, env)
-        if code != 0:
-            raise Red("hygiene", code)
-    elif scan is not None:
-        UNSCANNED = "range not scanned"
-        note(unscanned(tree, span))
+        at("check")
+        kept, why = (None, "--fresh") if fresh else (None, "") if root is None \
+            else checks.kept(root, repo, tree, branch, given, full, ours)
+        if kept:
+            KEPT = kept
+            note("check: kept %s, make check exit 0 on this tree in %s with main at %s"
+                 % (kept, tree, ours))
+        else:
+            if why:
+                note("check: runs its own (%s)" % why)
+            check(checks, tree, root, gid, log, made)
+        at("hygiene")
+        span = "%s..%s" % (MAIN, full)
+        scan = tree_scan(where, env)
+        if scan is not None:
+            shown, argv, its_env = scan
+            note("hygiene: %s in %s" % (shown, where))
+            code = run_scan(where, "hygiene", argv, its_env)
+            if code != 0:
+                raise Red("hygiene", code)
+        road = range_scan(where, env)
+        if road is not None:
+            shown, argv, its_env = road(span)
+            note("hygiene: %s in %s" % (shown, where))
+            code = run_scan(where, "hygiene", argv, its_env)
+            if code != 0:
+                raise Red("hygiene", code)
+        elif scan is not None:
+            UNSCANNED = "range not scanned"
+            note(unscanned(where, span))
 
-    at("sha")
-    require_sha(repo, branch, sha)
-    at("main")
-    require_main(repo)
-    ours, merged = require_no_overlap(repo, full, branch)
-    at("worktree")
-    tree = require_worktree(worktrees(repo), branch)
-    at("merge-file")
-    require_merge_text(message, branch)
-    scan_message(repo, tree, full, ours, merged, message)
+        at("sha")
+        require_sha(repo, branch, sha)
+        at("main")
+        require_main(repo)
+        ours, merged = require_no_overlap(repo, full, branch)
+        at("worktree")
+        tree = require_worktree(worktrees(repo), branch)
+        where = tree if made is None else made.tree
+        at("merge-file")
+        require_merge_text(message, branch)
+        scan_message(repo, where, full, ours, merged, message, env)
+    finally:
+        unplace(made)       # before main's last read, so no time passes between it and the merge
     if ours != settled_on:
         at("settle")
         note("settle: main moved during the check; %s..%s in %s" % (ours, full, repo))
