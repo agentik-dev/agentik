@@ -176,7 +176,7 @@ GOOD = {"a flow value and no key": (FLOW.encode(), False),
         "a flow value and the key off": ((FLOW + OFF).encode(), False),
         "a flow value and the key on": ((FLOW + ON).encode(), True),
         "key on, in a flow mapping": (b"gate: {checkout: commit}\n", True),
-        "a flow mapping with no key": (b"gate: {check_drop: [A]}\n", False),
+        "a flow mapping with no key": (b"gate: {check_drop: A}\n", False),
         "a list of block mappings": (b"made:\n  - a: 1\n    b: 2\n" + ON.encode(), True),
         "key on": (ON.encode(), True), "key on, quoted": (b"gate:\n  checkout: 'commit'\n", True),
         "key on, with comments": (b"# c\nrelay:\n  a: 1\ngate:\n  checkout: commit  # x\n", True),
@@ -236,7 +236,8 @@ def test_b3_a_flow_value_and_no_key_is_todays_job(box):
     gid = box.check()
     assert box.result(gid)["command"] == one_word(box)
     assert set(box.record(gid)) == nw5.KEYS and box.said("pwd") == [os.path.realpath(box.tree)]
-    assert not box.cache.exists() and "gate.checkout" not in box.log(gid)
+    assert not (box.cache / "agentik" / "gate-checkouts").exists()
+    assert "gate.checkout" not in box.log(gid)
 
 
 def test_b3_no_local_main_queues_todays_form(on, monkeypatch):

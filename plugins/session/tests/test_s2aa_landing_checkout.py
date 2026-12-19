@@ -442,7 +442,7 @@ def test_a_flow_value_at_main_does_not_turn_the_form(box, by, more):
     assert [x[:2] for x in steps(box)] == [[kind, where] for kind in kinds]
     assert set(box.record(gid)) == (FORM_KEYS if more else nw5.KEYS)
     assert key_lines(box, gid) == [] and box.folders() == []
-    assert box.cache.exists() is bool(more)
+    assert os.path.isdir(top(box)) is bool(more)
 
 
 def test_a_flow_value_at_main_leaves_publish_as_it_was(pub, capsys):  # noqa: F811

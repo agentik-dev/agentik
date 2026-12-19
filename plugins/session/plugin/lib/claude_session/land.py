@@ -31,12 +31,12 @@ Where `refs/heads/main`'s commit holds `gate.checkout: commit` in `.claude/agent
 in its job (`queued_form`), and the job runs `make check` in a checkout of that commit which the
 gate makes and removes (`check_commit`, `agentik_runner.checkout`), in that checkout's environment,
 with main pinned. Its record holds `checkout`, the form and the digest of each virtualenv copied, in
-the place of `links`, and no `PWD`; `clean` is read in the checkout, by its tracked ignore rules
-alone. `kept_check` takes only such a record where the key is on, and none where it is off. A landing
-and a batch-merge read the key at the commit of main they read first (`SessionChecks.place`): on, the
-check (`check_in`) and the scans (`scan_env`) run in one such checkout, the record's `worktree` the
-branch's own, or the main checkout for a batch-merge; a key that is refused there is one line, and
-the checkout, so that a landing can repair main's file.
+the place of `links`, and no `PWD`; `clean` is `Checkout.changed`, the rule a landing reads after
+each of its steps there. `kept_check` takes only such a record where the key is on, and none where
+it is off. A landing and a batch-merge read the key at the commit of main they read first
+(`SessionChecks.place`): on, the check (`check_in`) and the scans (`scan_env`) run in one such
+checkout, the record's `worktree` the branch's own, or the main checkout for a batch-merge; a key
+that is refused there is one line, and the checkout, so that a landing can repair main's file.
 """
 
 import functools
@@ -429,8 +429,10 @@ def commit_form(repo, main):
     """P2-1: whether the commit `main` holds `gate.checkout: commit` in its `CONFIG`, read from
     the blob there and never from a branch, the index or the disk. No such blob, no `gate`
     section, no key, or no `main` (None): False. Any other value, an entry there that is no
-    regular file, or a text `repo_config.load` or UTF-8 refuses: `CheckoutError`, code 2. The
-    file's other keys are not judged: they are no concern of the gate."""
+    regular file, or a text UTF-8 or the reader refuses: `CheckoutError`, code 2. The file is
+    read in the form in which `yamlsubset.load` reads it for session, flow values and lists of
+    block mappings among it, so one that session reads is never refused for its form (P2-17). Its
+    other keys are not judged: they are no concern of the gate."""
     if main is None:
         return False
     from agentik_core import repo_config
@@ -451,7 +453,8 @@ def commit_form(repo, main):
         code, data, _ = _config_read(repo, "cat-file", "blob", sha)
         if code != 0:
             raise bad("the file cannot be read")
-        doc = repo_config.load(data.decode("utf-8"), CONFIG)[0]
+        doc = repo_config.load(data.decode("utf-8"), CONFIG, allow_flow=True,
+                               allow_block_list_mappings=True)[0]
     except UnicodeDecodeError:
         raise bad("the file is not UTF-8")
     except (OSError, repo_config.RepoConfigError) as err:
@@ -523,27 +526,6 @@ def commit_digest(env):
     return env_digest({k: v for k, v in env.items() if k != "PWD"})
 
 
-def commit_dirt(tree, env):
-    """What `clean` is read by in a checkout: what differs from HEAD, the tracked files' status
-    lines, which also compare the index with HEAD (P2-13), each untracked file that no `.gitignore`
-    there names (never `.git/info/exclude`, nor a file of the user's), and the marked index
-    entries; None where one cannot be read. No folder of it is the user's, so the untracked `.venv`
-    that `worktree_dirt` lets by counts here."""
-    try:
-        diff = read(tree, "diff", "--quiet", "--no-ext-diff", "--no-textconv",
-                    "--ignore-submodules=none", "HEAD", env=env)[0]
-        held, status = read(tree, "--no-optional-locks", "status", "--porcelain",
-                            "--untracked-files=no", "--ignore-submodules=none", env=env)
-        code, others = read(tree, "ls-files", "--others", "--exclude-per-directory=.gitignore",
-                            env=env)
-        marks = index_marks(tree, env)
-    except (OSError, ValueError):
-        return None
-    if diff not in (0, 1) or held != 0 or code != 0 or marks is None:
-        return None
-    return ["differs from HEAD"] * diff + status.splitlines() + others.splitlines() + marks
-
-
 def check_in(made, worktree, root, gid, log=None):
     """`make check` in the checkout `made`, which the caller made and removes, and its record of
     `FORM`. `worktree` is the folder it is for: the record names it and nothing reads it. (code,
@@ -559,8 +541,7 @@ def check_in(made, worktree, root, gid, log=None):
                "worktree": worktree, "checkout": {"form": FORM, "venvs": made.venvs},
                "exit": None, "cut": None, "clean": None, "uid": os.getuid(),
                "tools": tools_of(env), "env": commit_digest(env)}
-    return _recorded(made.tree, env, path, rec, lambda tree: commit_dirt(tree, env), root, gid,
-                     log)
+    return _recorded(made.tree, env, path, rec, lambda tree: made.changed(), root, gid, log)
 
 
 def check_commit(worktree, sha, common, root, gid, log=None, main=None):

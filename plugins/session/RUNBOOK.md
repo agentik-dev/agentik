@@ -1299,7 +1299,11 @@ agentik session gate import-results               # every kept result.json into 
   is `gate.checkout: commit` in `.claude/agentik/config.yaml`, read from the commit `main` is at
   (for `gate publish`, the commit it would push), never from a branch or the disk; it is on in no
   repository yet. With it on, a landing and a batch-merge run their scans and their check in one
-  such checkout, and one that cannot be made is `red checkout`. The checkouts lie in
+  such checkout, and one that cannot be made, or that a step changed, is `red checkout`. Where
+  none can be made, every landing is red, the one that takes the key out too, so the way out is by
+  hand: put right what the log's line names, such as a virtualenv with a link out of it, or, where
+  that cannot be done, take the key out of the file in a commit made on `main` itself, after which
+  a landing is judged in place again. The checkouts lie in
   `${XDG_CACHE_HOME:-~/.cache}/agentik/gate-checkouts/<digest of the state root>/<gate id>/`. The
   job removes its own, green, red or cut. The gate's runner removes the one of a job that was
   killed, once the job's processes are gone, and at its start it sweeps that one folder of every
