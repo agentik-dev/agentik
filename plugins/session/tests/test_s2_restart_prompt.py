@@ -408,19 +408,38 @@ def test_r7_a_floor_raised_in_the_wait_is_waited_for(fake, monkeypatch):       #
     assert ["600 s" in grace_lines(fx)[0][1], "900 s" in grace_lines(fx)[1][1]] == [True, True]
 
 
-def test_r17_a_ctrl_c_between_two_waits_ends_the_chain(fake, monkeypatch):     # noqa: F811
-    """Taken while everything is judged again, after a wait and before the raised floor's."""
-    fx = _fx(monkeypatch, [respawn_seq(fake.charter) + [end(439)], [end(1)]])
+@pytest.mark.parametrize("child_took", [False, True])
+@pytest.mark.parametrize("where", ["after-the-wait", "judge", "after-the-judge"])
+def test_r17_a_ctrl_c_between_two_waits_ends_the_chain(fake, monkeypatch, where,  # noqa: F811
+                                                       child_took):
+    """Taken after a wait, while everything is judged again, or before the raised floor's wait;
+    with a Ctrl-C that the child took before its exit, which alone is dropped, and without."""
+    fx = _fx(monkeypatch, [respawn_seq(fake.charter) + [
+        (400, lambda fx, p: child_took and c.got.append(signal.SIGINT)), end(439)], [end(1)]])
+    took = []
+
+    def ctrl_c(at):
+        if at == where and fx.t >= T0 + 600 and not took:
+            took.append(fx.t)
+            c.got.append(signal.SIGINT)
 
     def guards():
-        if fx.t < T0 + 600:
-            return dict(FLOOR)
-        c.got.append(signal.SIGINT)
-        return {**FLOOR, "floor": 900}
+        ctrl_c("judge")
+        return dict(FLOOR) if fx.t < T0 + 600 else {**FLOOR, "floor": 900}
     c = _chain(fx, guards)
+    grace, judge = c._grace, c._judge
+
+    def after(name, call):
+        def run(*a):
+            out = call(*a)
+            ctrl_c(name)
+            return out
+        return run
+    c._grace, c._judge = after("after-the-wait", grace), after("after-the-judge", judge)
     assert c.run() == 0
-    assert len(fx.procs) == 1 and kinds() == ["stop"] and _stops() == ["interrupted"]
-    assert c.got == [signal.SIGINT] and 600 <= fx.t - T0 <= 602
+    assert took and len(fx.procs) == 1
+    assert kinds() == ["stop"] and _stops() == ["interrupted"]
+    assert 600 <= fx.t - T0 <= 602
 
 
 def test_r7_the_cap_counts_a_short_sitting_s_restart(fake, monkeypatch):       # noqa: F811
