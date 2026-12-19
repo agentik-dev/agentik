@@ -96,8 +96,8 @@ class TestOpen(Base):
         self.open().close()
         c = self.open()
         rows = c.execute("SELECT version FROM schema_version").fetchall()
-        self.assertEqual(rows, [(1,), (2,)])
-        self.assertEqual(state_db.SCHEMA_VERSION, 2)
+        self.assertEqual(rows, [(1,), (2,), (3,)])
+        self.assertEqual(state_db.SCHEMA_VERSION, 3)
 
     def test_r1_schema_in_one_transaction(self):
         """A statement that fails part-way leaves no table: the version is made in one
@@ -118,7 +118,7 @@ class TestOpen(Base):
 
     def test_r1_too_new_raises(self):
         c = self.open()
-        c.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (3, 'x', 'y')")
+        c.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (4, 'x', 'y')")
         c.close()
         with self.assertRaises(state_db.TooNew):
             self.open()
@@ -134,7 +134,7 @@ class TestOpen(Base):
         c.close()
         self.open().close()
         c = self.open(readonly=True)
-        self.assertEqual(c.execute("SELECT max(version) FROM schema_version").fetchone()[0], 2)
+        self.assertEqual(c.execute("SELECT max(version) FROM schema_version").fetchone()[0], 3)
         self.assertEqual(c.execute("PRAGMA busy_timeout").fetchone()[0], 1500)
         with self.assertRaises(sqlite3.OperationalError):
             c.execute("INSERT INTO import_runs (started_at, source_root, dry_run) "
@@ -924,7 +924,7 @@ class TestImport(Base):
         self.assertEqual(snap.read_bytes(), first)
         self.assertEqual(sorted(os.listdir(str(product / "state"))), ["snapshot-open.json"])
         data = json.loads(first)
-        self.assertEqual(data["schema"], "agentik.snapshot/1")
+        self.assertEqual(data["schema"], "agentik.snapshot/2")
         self.assertEqual([w["key"] for w in data["work_items"]], ["made-up-one"])
         self.assertEqual([f["ext_id"] for f in data["findings"]], ["n1", "n4"])
         self.assertEqual(first.decode(), json.dumps(data, indent=1, sort_keys=True) + "\n")

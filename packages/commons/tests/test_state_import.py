@@ -66,6 +66,14 @@ def snap(items=(), findings=(), tombs=()):
     return doc
 
 
+def as_v2(doc):
+    """A version 1 file's rows as `agentik.snapshot/2` writes them: schema 3's columns null
+    and no closed finding."""
+    new = dict.fromkeys(set(state_db._SNAP_ITEM_2) - set(state_db._SNAP_ITEM))
+    return dict(doc, schema="agentik.snapshot/2", closed_findings=[],
+                work_items=[dict(new, **r) for r in doc["work_items"]])
+
+
 def data_of(doc) -> bytes:
     """The bytes as `state export` writes them."""
     return (json.dumps(doc, indent=1, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
@@ -186,7 +194,7 @@ class TestR2Reader(unittest.TestCase):
             self.assertTrue(self.fault(doc).startswith(where + "[0]: "))
 
     def test_the_top_of_the_file(self):
-        for value in (None, "agentik.snapshot/2", 1, ["agentik.snapshot/1"]):
+        for value in (None, "agentik.snapshot/3", 1, ["agentik.snapshot/1"]):
             self.assertTrue(self.fault(dict(self.good(), schema=value)).startswith("schema: "))
         for where in ("work_items", "findings", "closed_tombstones"):
             for value in (None, {}, "x"):
@@ -351,7 +359,7 @@ class TestR2File(VerbBase):
 
     def test_one_bound_holds_both_verbs(self):
         self.assertEqual(state_db.MAX_SNAPSHOT_BYTES, 64 * 1024 * 1024)
-        data = data_of(snap([item(1, "a")]))
+        data = data_of(as_v2(snap([item(1, "a")])))
         with mock.patch.object(state_db, "MAX_SNAPSHOT_BYTES", len(data) - 1):
             self.put(data)
             self.no_store("snapshot_invalid", str(len(data) - 1))
@@ -405,7 +413,8 @@ class TestR3Restore(VerbBase):
         a, f = item(4, "a"), finding(6, "n1", work_item_id=4, expires_at=state_db.iso(NOW + DAY))
         doc = self.restore(snap([a], [f], [tomb(9, "c", status="dropped")]))
         got = self.items()
-        self.assertEqual(dict(got["proj", "a"], owed=json.loads(got["proj", "a"]["owed"])), a)
+        held = dict(got["proj", "a"], owed=json.loads(got["proj", "a"]["owed"]))
+        self.assertEqual({k: held[k] for k in a}, a)      # schema 3's columns: null
         self.assertEqual(self.findings()["proj", "n1"], f)
         closed = got["proj", "c"]
         self.assertEqual({k: closed[k] for k in tomb(9, "c")}, tomb(9, "c", status="dropped"))
@@ -532,7 +541,7 @@ class TestR4Order(VerbBase):
                     table, ", ".join(row), ", ".join("?" * len(row))), vals)
         self.ok(self.state("export", str(self.prod)))
         first = (self.prod / SNAP).read_bytes()
-        self.assertEqual(json.loads(first.decode("utf-8")), doc)
+        self.assertEqual(json.loads(first.decode("utf-8")), as_v2(doc))
         second_db = self.tmp / "second" / "state.db"
         self.ok(self.state("import", str(self.prod), "--db", str(second_db)))
         (self.prod / SNAP).unlink()

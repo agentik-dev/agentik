@@ -599,7 +599,7 @@ class TestP1Texts(VerbBase):
     def test_p1_a_store_too_new_is_store_unavailable(self):
         a = self.records(self.tmp / "v" / "proj")
         c = self.open()
-        c.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (3, 'x', 'x')")
+        c.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (4, 'x', 'x')")
         c.close()
         self.refused("import-rows", str(a), code="store_unavailable")
 

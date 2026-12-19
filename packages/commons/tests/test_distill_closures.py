@@ -98,7 +98,9 @@ class TestR1OneWriter(ClosuresBase):
                 write()
                 self.new_store()
                 self.ok(self.state("import", str(self.prod)))
-                self.assertEqual(list(self.findings()), [("proj", "n2")])
+                # snapshot/2 carries the finding's closure (W13): held closed, not parked
+                self.assertEqual(sorted(self.findings()), [("proj", "n1"), ("proj", "n2")])
+                self.assertEqual(self.findings()[("proj", "n1")]["status"], "closed")
                 # its item is a closed one, which the closures alone carry
                 self.assertEqual(self.findings()[("proj", "n2")]["work_item_id"],
                                  self.items()[("proj", "b")]["id"])

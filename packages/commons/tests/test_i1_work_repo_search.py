@@ -551,7 +551,7 @@ class TestR3StateExportCLI(BaseI1Test):
         snap = product / "state" / "snapshot-open.json"
         first_bytes = snap.read_bytes()
         data = json.loads(first_bytes.decode("utf-8"))
-        self.assertEqual(data["schema"], "agentik.snapshot/1")
+        self.assertEqual(data["schema"], "agentik.snapshot/2")
         self.assertEqual([w["key"] for w in data["work_items"]], ["open-1"])
         self.assertEqual([f["ext_id"] for f in data["findings"]], ["n1"])
         self.assertEqual([t["key"] for t in data["closed_tombstones"]], ["recent-closed"])

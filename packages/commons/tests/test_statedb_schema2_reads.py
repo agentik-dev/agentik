@@ -76,7 +76,7 @@ class ReadsBase(s2.Base):
     def migrate(self):
         c = state_db.open(str(self.db))
         try:
-            self.assertEqual(state_db.schema_version(c), 2)
+            self.assertEqual(state_db.schema_version(c), 3)
         finally:
             c.close()
 
@@ -124,7 +124,7 @@ class TestR12StoredRoot(ReadsBase):
         self.set_root(1, self.not_text(kind))
         if version == 2:
             self.migrate()
-        self.assertEqual(self.version(), version)
+        self.assertEqual(self.version(), 3 if version == 2 else version)   # migrated: 3
         return a
 
     def test_r12_each_verb_on_each_root_and_version(self):
@@ -139,7 +139,8 @@ class TestR12StoredRoot(ReadsBase):
         a = self.store(kind, version)
         for fn, argv in self.READS:
             self.answered(fn, argv, a)
-        self.assertEqual(self.version(), version, "a read-only verb left the version")
+        self.assertEqual(self.version(), 3 if version == 2 else version,
+                         "a read-only verb left the version")
         for fn, argv in self.WRITES:
             self.answered(fn, argv, a)
 
@@ -224,7 +225,7 @@ class TestR14RunName(ReadsBase):
         self.git(a, "commit", "-q", "-m", "rows")
         rc, text = self.call(work_cli.run_work, ["import-rows", str(a), "--json"], a)
         self.assertEqual(rc, 0, text)
-        self.assertEqual(self.version(), 2)
+        self.assertEqual(self.version(), 3)
         c = sqlite3.connect(str(self.db))
         try:
             c.execute("UPDATE import_runs SET counts = ? WHERE records_repo = 'proj'",

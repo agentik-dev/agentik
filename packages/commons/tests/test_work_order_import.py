@@ -270,8 +270,9 @@ class TestA5Again(Fixture):
         dump = s2.Base.dump(self, self.raw())
         self.imp(now=NOW + DAY)
         self.assertEqual(self.items(), first)
-        self.assertEqual([ln for ln in s2.Base.dump(self, self.raw()) if "work_items" in ln],
-                         [ln for ln in dump if "work_items" in ln])
+        mine = 'INSERT INTO "work_items"'
+        self.assertEqual([ln for ln in s2.Base.dump(self, self.raw()) if ln.startswith(mine)],
+                         [ln for ln in dump if ln.startswith(mine)])
 
     def test_a5_row_cells(self):
         self.imp()
