@@ -43,7 +43,7 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def reset() -> None:
-    """Forget every answer (tests)."""
+    """Forget every answer (tests, and a launcher that looks again)."""
     _ANSWERS.clear()
 
 

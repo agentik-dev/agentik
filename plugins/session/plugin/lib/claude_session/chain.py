@@ -10,6 +10,12 @@ and stood `settle` seconds, under the cap, the floor and the stop files; it neve
 compacts, detaches or reads a transcript, and resumes only as `run --rejoin`'s one first
 start (the last paragraph). Under `start`, each restart sends
 `run.prompt` in place of the person's first prompt, and each start has the profile's names.
+Where `run` left its own `run.prompt` out, the repo having no charter folder, each restart
+looks again and sends it once the folder is there (row s2-run-restart-sends-prompt).
+
+A sitting that closed on a confirmed RESPAWN and exits 0 by itself before the floor is
+restarted too: the launcher waits out the rest of the floor in the grace, then judges the
+checks again (the same row).
 
 A gate job's result follows the chain (packet nw2-chain-inbox, design/31 items 9, 11 and 13):
 before each start the launcher writes the sitting's id into the chain home's `sitting.json`,
@@ -33,6 +39,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -59,6 +66,7 @@ LAUNCHER_GUARDS = "guards.json"      # nw6b H4: the launcher's resolved settle a
 LAUNCHER = "launcher.json"           # rj1 A1: the launcher's process, `{pid, started}`
 START = "start.json"                 # rj1 A1: how the chain was started (saved_start)
 START_FORMAT = 1
+UNSENT = "unsent_prompt"             # its key where `run` left run.prompt out: that prompt
 REJOIN_STOPS = ("hangup", "terminated", "crash")    # rj2 A2: the stops a bare --rejoin takes
 REJOIN_AGE = 86400                                  # and how old one may be
 AT_ONCE = 10                         # rj2 A4: a resume that ends inside this is said
@@ -326,7 +334,8 @@ def saved_start(state, name: str) -> dict | None:
           and all(words(d.get(k)) for k in ("argv", "argv_again", "args", "args_again"))
           and all(isinstance(d.get(k), dict) for k in ("names", "flags"))
           and all(d.get(k) is None or isinstance(d[k], str) for k in ("profile", "config_dir"))
-          and isinstance(d.get("profile_resolved", False), bool))
+          and isinstance(d.get("profile_resolved", False), bool)
+          and isinstance(d.get(UNSENT, ""), str))
     return d if ok else None
 
 
@@ -1063,12 +1072,14 @@ class Chain:
     failure before the first spawn (Z1): it takes the reason and returns `run`'s code.
     Packet rj1 A1, for start.json alone: `flags`, the respawn flags given on the line, and
     `added`, the names the caller put in the launcher's own environment for the start.
-    Packet rj2-rejoin: `rejoin`, the chain's `Rejoin`, makes the first start its resume."""
+    Packet rj2-rejoin: `rejoin`, the chain's `Rejoin`, makes the first start its resume.
+    Row s2-run-restart-sends-prompt R1: `unsent`, the `run.prompt` that `run` left out of
+    `args` because the repo had no charter folder, and `look`, whether it has one now."""
 
     def __init__(self, name, args, state, effects, guards, *, poll=2, grace=10,
                  kill_grace=30, argv=None, warnings=(), stale_call=STALE_CALL,
                  names=None, again=None, unheld=None, flags=None, added=None,
-                 rejoin=None, resolved=False):
+                 rejoin=None, resolved=False, unsent=None, look=None):
         self.name, self.args, self.state, self.fx = name, list(args), Path(state), effects
         self.warnings = list(warnings)  # said once, after the lock and the guards hold
         self._guards = guards
@@ -1085,6 +1096,7 @@ class Chain:
         self.resolved = bool(resolved)  # B1: the profile was the resolution's, not named
         self._first_start: dict[str, float] = {}    # rj2 A5: the rejoined sitting's first start
         self.again, self.argv_again = map(list, again or (self.args, self.argv))
+        self.unsent, self.look = unsent, look
         self.home = self.state / "respawn" / name
         self.got: list[int] = []        # the signals the launcher took, in order
         self.restarts = 0               # the restarts this launcher made
@@ -1136,7 +1148,8 @@ class Chain:
             "names": {**self.added, **self.names},
             "profile": env.get("CLAUDE_SESSION_PROFILE"),
             "config_dir": env.get("CLAUDE_CONFIG_DIR"), "flags": self.flags,
-            **({"profile_resolved": True} if self.resolved else {})})   # B1: only then
+            **({"profile_resolved": True} if self.resolved else {}),    # B1: only then
+            **({UNSENT: self.unsent} if self.unsent is not None else {})})
 
     # ---- the run -----------------------------------------------------------------------
 
@@ -1294,11 +1307,12 @@ class Chain:
                             f"{_status(rc)}: claude may have refused it or a saved option; it "
                             "is not made again")
             reason, code, marker, count = self._decide(sid, start, rc, ended_by, held)
-            if reason is None:
-                reason = self._grace(n, marker["charter"], count + 1, cut)
+            if marker is not None and reason in (None, "floor"):
+                reason, marker, count = self._before(n, sid, start, reason, marker, count, cut)
             if reason is None:
                 nxt = self.fx.uuid()
-                succ, carried, start_model = self._carry(sid)
+                again, word = self._restart_args()
+                succ, carried, start_model = self._carry(sid, again)
                 entry = {"kind": "restart", "chain": self.name, "seq": self.restarts + 1,
                          "from_session": sid, "to_session": nxt,
                          "profile": env.get("CLAUDE_SESSION_PROFILE") or None,
@@ -1321,6 +1335,8 @@ class Chain:
                         self.fx.say(f"{self.name}: the successor runs on --model {carried}, "
                                     "the model the sitting ended on; the start line says "
                                     f"--model {start_model}")
+                    if word is not None:
+                        self.fx.say(f"{self.name}: {word}")
                     self._reconcile()             # R2: after the restart line, before the successor
                     reason = self._halted()       # R2's review fold, F1: a stop in the pass
                     if reason is None:
@@ -1371,9 +1387,26 @@ class Chain:
         what = "reconcile" if rc is None else f"reconcile exit {rc}"
         self.fx.say(f"{self.name}: {what}: {line}" if line else f"{self.name}: {what}")
 
-    def _carry(self, sid: str) -> tuple[list, str | None, str | None]:
+    def _restart_args(self) -> tuple[list, str | None]:
+        """Row s2-run-restart-sends-prompt R1, R3: (what this restart sends, the line that says
+        it). The saved restart arguments as they are, with no line, but where `run` left its
+        `run.prompt` out: then that prompt last where the repo has a charter folder now. A look
+        that fails finds none and stops nothing."""
+        if self.unsent is None or self.look is None:
+            return self.again, None
+        try:
+            here = bool(self.look())
+        except Exception:                        # noqa: BLE001
+            here = False
+        if here:
+            return [*self.again, self.unsent], ("this repo has a charter folder now, so the "
+                                                "successor starts with run.prompt")
+        return self.again, ("still no charter folder here, so the successor starts with no "
+                            "first prompt")
+
+    def _carry(self, sid: str, again: list) -> tuple[list, str | None, str | None]:
         """`carry` for the ending sitting, always against the start line (S34 ruling 3) or,
-        under `start`, against what a restart sends (rs2 R1): its `meter.json`'s model,
+        under `start`, against what a restart sends (rs2 R1), `again`: its `meter.json`'s model,
         under the table resolved now; a resolve failure or an unreadable meter carries
         nothing."""
         doc = _json(resolver.session_dir(self.state, sid) / meter.METER) or {}
@@ -1381,7 +1414,7 @@ class Chain:
             table = model_table(Path.cwd(), getattr(self, "env", {}))
         except (resolver.ResolveError, OSError):
             table = None
-        return carry(self.again, doc.get("model"), table)
+        return carry(again, doc.get("model"), table)
 
     # ---- the watch (§3.3) -------------------------------------------------------------
 
@@ -1669,7 +1702,8 @@ class Chain:
         return max(n, sum(1 for t in self.tally if t > now - 86400))
 
     def _decide(self, sid, start, rc, ended_by, held):
-        """(reason, exit code, marker, count) at the child's exit; reason None restarts."""
+        """(reason, exit code, marker, count) at the child's exit; reason None restarts, and so
+        does `floor` with a marker, once the floor has passed (`_before`)."""
         sdir = resolver.session_dir(self.state, sid)
         code = 0 if ended_by else _status(rc)
         if self._stopping():
@@ -1679,43 +1713,82 @@ class Chain:
             return "no-marker", code, None, 0
         if not ended_by and rc != 0:
             return "crash", code, None, 0
-        if held:
+        if held and held != "floor":         # the floor is judged again, with what else holds
             if held == "config" and self.config_error:
                 self.fx.say(f"{self.name}: {self.config_error}")
             return held, code, None, 0
-        if not ended_by:                     # the launcher's own end resolved before it
+        # §3.4: after its own signal only (b) and (c); the cap held right before it.
+        reason, marker, count = self._judge(sid, start, "bc" if ended_by else "abcde")
+        return reason, code, marker, count
+
+    def _judge(self, sid, start, which="abcde"):
+        """(reason, marker, count) as the files, the guards and the clock stand now; the marker
+        is None where the chain stops whatever the clock does: under the floor that is where
+        the helpers or a draft hold too."""
+        sdir = resolver.session_dir(self.state, sid)
+        if "e" in which:                     # the launcher's own end resolved before it
             try:
                 self.g = self.guards()                       # §4: again before each restart
             except resolver.ResolveError as e:
                 self.fx.say(f"{self.name}: {e}")
-                return "config", code, None, 0
+                return "config", None, 0
+        marker = _json(sdir / hooks.MARKER)
         now = self.fx.now()
-        # §3.4: after its own signal only (b) and (c); the cap held right before it.
-        reason = self._checks(sdir, sid, start, now, "bc" if ended_by else "abcde")
+        reason = self._checks(sdir, sid, start, now, which)
+        if reason not in (None, "floor") or (reason == "floor" and self._work_holds(sdir, now)):
+            return reason, None, 0
         count = self._count(now)
         if count is None:
             count = sum(1 for t in self.tally if t > now - 86400)
-        return reason, code, marker, count
+        return reason, marker, count
+
+    def _work_holds(self, sdir: Path, now: float) -> bool:
+        """The helpers or a draft hold, read as `_ready` reads them, under its ceiling."""
+        if self._past_ceiling(sdir, now):
+            return False
+        held, stamp, _ = helper_hold(sdir, now, self.fx.monotonic(), dict(self._first),
+                                     self.g["settle"], self.stale_call)
+        return bool(held or stamp) or draft_holds(sdir, now,
+                                                  self.g.get(DRAFT_QUIET, DRAFT_QUIET_S))
 
     # ---- the grace, the stop, the signals (§3.4, §3.7) ---------------------------------
 
-    def _grace(self, n: int, charter_path, k: int, cut: int) -> str | None:
+    def _before(self, n: int, sid, start, reason, marker, count, cut: int):
+        """(reason, marker, count) once the wait before a restart is over; reason None
+        restarts. The grace, or under `floor` the rest of the floor (row
+        s2-run-restart-sends-prompt R6 to R8), after which everything is judged again: a floor
+        raised meanwhile is waited for too."""
+        while True:
+            until = start + self.g["floor"] if reason == "floor" else None
+            reason = self._grace(n, marker["charter"], count + 1, cut, until)
+            if reason is not None or until is None:
+                return reason, marker, count
+            cut = 0
+            reason, marker, count = self._judge(sid, start)
+            if reason != "floor" or marker is None:
+                return reason, marker, count
+
+    def _grace(self, n: int, charter_path, k: int, cut: int, until=None) -> str | None:
         # A Ctrl-C the child took is dropped; one after the child's exit ends the chain.
         self.got = ([s for s in self.got[:cut] if s not in (signal.SIGINT, signal.SIGQUIT)]
                     + self.got[cut:])
+        now = self.fx.now()
+        end, when = now + self.grace, f"in {self.grace:g} s"
+        if until is not None:
+            end = max(end, until)
+            when = (f"at {_hhmm(end)}, in {math.ceil(end - now)} s, since no sitting restarts "
+                    f"before the floor, {self.g['floor']:g} s from its start")
         self.fx.say(f"{self.name}: sitting {n} ended on RESPAWN ({charter_path}); restart {k} "
-                    f"of {self.g['cap']} in 24 h in {self.grace:g} s; touch "
+                    f"of {self.g['cap']} in 24 h {when}; touch "
                     f"{self.home / 'STOP'} or press Ctrl-C to end the chain")
-        end = self.fx.now() + self.grace
         while True:
-            took = self._signalled()
+            took = self._halted()
             if took is not None:
                 return took
             left = end - self.fx.now()
             if left <= 0:
-                break
+                return None
             self.fx.sleep(min(self.poll, left))
-        return "stop-file" if self._stop_file() else None
 
     def _signalled(self) -> str | None:
         """The grace's stop by a signal: `interrupted`, `hangup` or `terminated`, or None."""
@@ -1726,8 +1799,9 @@ class Chain:
         return None
 
     def _halted(self) -> str | None:
-        """The grace's own checks and reasons, read again during and right after the close's
-        pass (R2's review fold, F1): a signal, else the stop file, else None."""
+        """The grace's checks and reasons, read at each of its polls, and again during and
+        right after the close's pass (R2's review fold, F1): a signal, else the stop file,
+        else None."""
         return self._signalled() or ("stop-file" if self._stop_file() else None)
 
     def _stop(self, sid: str, reason: str, code: int, seconds: int) -> None:

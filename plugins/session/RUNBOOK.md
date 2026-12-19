@@ -1010,7 +1010,12 @@ and `--effort` (packet mt1). Flags that resume, fork, detach or print are refuse
 and so is `/compact`. A value that begins with `-` is refused after its
 flag; write it as `--flag=value`. The last argument is the first prompt,
 sent again at every start. Without one, every restart opens an idle session
-that waits for a person, so `run` refuses to start (exit 2). A list flag
+that waits for a person, so `run` sends `run.prompt` (under `starter` it
+refuses, exit 2). Where the repo has no charter folder
+(`history/sittings/`) for that prompt to read, the first start has no first
+prompt and a line says so; each restart looks again, sends `run.prompt` once
+the folder is there, and says which it did. A prompt given on the line is
+never changed. A list flag
 (`--add-dir`, `--tools`, `--allowedTools`, `--disallowedTools`,
 `--mcp-config`) reads every argument after it, the prompt too, so write it
 as `--flag=value`. A sitting restarts only when its charter's
@@ -1030,6 +1035,10 @@ once the terminal is back, and names each such call in `stale_calls`
 with `"ceiling": true`. The launcher then ends the sitting, waits 10 s (Ctrl-C there ends the chain), writes a restart line to
 the ledger and starts the next. A sitting that exits without a confirmed
 RESPAWN stops the chain, and a crash (a nonzero exit) is never restarted.
+A sitting that closed on RESPAWN and then exits 0 by itself under the floor (a
+person closed the idle window, say) is restarted once the floor has passed: the
+launcher says at once when that is, and a Ctrl-C, a signal or a STOP file until
+then ends the chain at once. After the wait it checks everything again.
 Every stop but a hang-up prints a start line that runs as printed (after a
 hang-up the launcher writes nothing more to the terminal).
 
@@ -1111,7 +1120,9 @@ hang-up the launcher writes nothing more to the terminal).
   of the sitting that no confirm names is held `not-main` once it has stood
   `settle` seconds, and a foreground close that confirms it clears it. A hold
   that never lifts ends with the sitting: exit it, and the chain stops with
-  that reason.
+  that reason. The floor alone is the exception: the launcher waits out the
+  rest of it and restarts, unless a helper or an unsent prompt holds too, when
+  the chain stops with `floor`.
 - The band counts down to that end. Once a respawn is marked and confirmed and
   the turn has ended, the session's line says `respawn in 1:12`, or `respawn
   at the floor in 4:10` where the floor is the later, and leaves the age out.
@@ -1125,7 +1136,8 @@ hang-up the launcher writes nothing more to the terminal).
 - The launcher saves how it was started. Once it holds the chain's lock it
   writes two files in `respawn/<chain>/`, mode 0600: `launcher.json`, its
   process's id and start time, and `start.json`, which holds its folder, its
-  words, claude's arguments and the names it adds to the environment. No verb
+  words, claude's arguments, the names it adds to the environment and, where
+  `run` left it out, the `run.prompt` a later restart sends. No verb
   prints a value of `start.json` but the launcher's own words. `sitting.json`
   and the ledger's stop line carry the same launch time, `launched`, so a
   `start.json` of another launch is told apart. A `start.json` that cannot be
@@ -1139,7 +1151,10 @@ hang-up the launcher writes nothing more to the terminal).
   chain: alone, at a terminal, from the folder the chain was started in. The
   launcher makes one first start, `claude --resume <SID>`, with no prompt,
   under the saved profile, names and options; `--model` is the model the
-  sitting last ran on. Every later start is fresh. Without a SID it takes the
+  sitting last ran on. Every later start is fresh, and looks for the charter
+  folder where the chain's `run` left `run.prompt` out; a start saved by an
+  older version that does not show why it sends no prompt gets one line and
+  none. Without a SID it takes the
   chain of this folder that stopped last by `hangup`, `terminated` or `crash`
   within 24 hours; else it lists what can be rejoined and exits 2. It refuses,
   in one line, a start that was not saved or is another launch's, a launcher
