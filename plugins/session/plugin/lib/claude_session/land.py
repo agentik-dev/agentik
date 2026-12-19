@@ -477,7 +477,7 @@ def queued_form(tree):
     repository's common directory where the key is on at main, else nothing. `Red`, code 2, for a
     key that is refused, a tree with no head, a folder below a worktree's top, since the
     checkout's check is the whole commit's, and a repository of another owner, of which no checkout
-    is made."""
+    is made. Another name of the top, as in another letter case, is the top."""
     from agentik_runner.checkout import CheckoutError
     from . import gate
     try:
@@ -486,7 +486,7 @@ def queued_form(tree):
     except CheckoutError as err:
         raise Red("checkout", err.code, err.note)
     top = gate.top_level(tree)
-    if top != os.path.realpath(tree):
+    if gate._stat_key(top) != gate._stat_key(tree):
         raise Red("checkout", 2, "%s is below %s: where main holds gate.checkout: commit a "
                                  "check is of the whole commit, so name the top" % (tree, top))
     common, head = common_dir(tree), _rev(tree, "HEAD^{commit}")

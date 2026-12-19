@@ -1293,7 +1293,8 @@ agentik session gate import-results               # every kept result.json into 
   says `check: kept <id>`, and the land line ends `, check <id>`. Else it runs its own
   through the same function, which keeps its record too. `gate land --fresh` always
   runs its own; `--dry-run` says `check: would take <id> ...` or `check: would run its
-  own (<why>)`. `gate publish` is unchanged: a `--check` job proves no push.
+  own (<why>)`. `gate publish` takes no `--check` job's result as its proof, but
+  takes that job's record where it is the newest of main's head tree and proves main's head.
 - A check can run in a checkout the gate makes from the commit (row s2aa-gate-checkout). The key
   is `gate.checkout: commit` in `.claude/agentik/config.yaml`, read from the commit `main` is at
   (for `gate publish`, the commit it would push), never from a branch or the disk; it is on in no

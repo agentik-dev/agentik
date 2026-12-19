@@ -1911,7 +1911,9 @@ def _drop_checkout(root, fx: Fx, e: dict, pgid=None) -> None:
     """Remove the checkout that job `e` left (P2-7): the folder of its id below the root that its
     own environment gives, or the runner's where the entry holds none (P2-9). A job that made
     none, or removed its own, costs one look. While the group `pgid` still answers the folder
-    stays, and the next start's sweep takes it. Whatever fails is one log line."""
+    stays, and the next start's sweep takes it, where the entry's root is the runner's own: the
+    sweep reads no other, so a folder under another cache stays for good, as it does where the
+    runner dies before this removal is done. Whatever fails is one log line."""
     gid = e["id"]
     try:
         from agentik_runner import checkout
