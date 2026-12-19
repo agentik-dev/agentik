@@ -5,8 +5,10 @@ Every repository, home, cache, state root and virtualenv is made up, in a temp f
 test's own; one test reads this repository's tracked Makefiles, and nothing else of it.
 """
 
+import contextlib
 import hashlib
 import os
+import resource
 import shutil
 import signal
 import stat
@@ -49,6 +51,15 @@ def files(folder):
         for name in names + [d for d in dirs if os.path.islink(os.path.join(top, d))]:
             p = os.path.join(top, name)
             out[os.path.relpath(p, folder)] = os.readlink(p) if os.path.islink(p) else data(p)
+    return out
+
+
+def modes(folder):
+    """The mode of `folder` and of everything below it."""
+    out = {".": stat.S_IMODE(os.lstat(folder).st_mode)}
+    for top, dirs, names in os.walk(folder):
+        for p in (os.path.join(top, n) for n in dirs + names):
+            out[os.path.relpath(p, folder)] = stat.S_IMODE(os.lstat(p).st_mode)
     return out
 
 
@@ -132,6 +143,39 @@ class Base(unittest.TestCase):
         self.assertFalse(os.path.lexists(os.path.join(self.root, GID)))
 
 
+class OutsideBase(Base):
+    """What a removal may never reach: a folder beside the cache, its bytes and each mode."""
+
+    def setUp(self):
+        super().setUp()
+        self.out_dir = os.path.join(self.tmp, "outside")
+        self.outside = text(os.path.join(self.out_dir, "deep", "keep"), "k")
+        for path, mode in ((self.outside, 0o640), (os.path.dirname(self.outside), 0o755),
+                           (self.out_dir, 0o755)):
+            os.chmod(path, mode)
+        self.held = files(self.out_dir), modes(self.out_dir)
+
+    def hold(self):
+        """What the test itself put outside is held too."""
+        self.held = files(self.out_dir), modes(self.out_dir)
+
+    def tearDown(self):
+        self.assertEqual((files(self.out_dir), modes(self.out_dir)), self.held)
+
+    def nest(self, folder, levels):
+        """`levels` folders, one in the other, below `folder`, a file in the last."""
+        os.makedirs(folder, exist_ok=True)
+        self.addCleanup(subprocess.run, ("/bin/rm", "-rf", folder), stderr=subprocess.DEVNULL)
+        fd = os.open(folder, os.O_RDONLY)
+        for _ in range(levels):
+            os.mkdir("d", dir_fd=fd)
+            inner = os.open("d", os.O_RDONLY, dir_fd=fd)
+            os.close(fd)
+            fd = inner
+        os.close(os.open("f", os.O_WRONLY | os.O_CREAT, dir_fd=fd))
+        os.close(fd)
+
+
 class MakingTest(Base):
     """A1, A3: section 3's steps 1 to 4."""
 
@@ -199,6 +243,67 @@ class MakingTest(Base):
         os.symlink(other, self.root)
         self.refused(2, "link")
         self.assertEqual(os.listdir(other), [])
+
+    def levels(self):
+        return [os.path.join(self.cache, *self.root[len(self.cache) + 1:].split("/")[:n])
+                for n in (1, 2, 3)]
+
+    def another_process(self, act):
+        """`os.mkdir` at its seam: another process made each level of the root a moment ago."""
+        real, levels = os.mkdir, self.levels()
+
+        def mkdir(path, *args, **kw):
+            if path in levels:
+                act(real, path)
+            return real(path, *args, **kw)
+
+        return mock.patch.object(os, "mkdir", mkdir)
+
+    def test_a_level_another_process_has_just_made_is_taken(self):
+        with self.another_process(lambda mkdir, path: mkdir(path, 0o755)):
+            checkout._make_root(self.root)
+        self.assertEqual([stat.S_IMODE(os.lstat(p).st_mode) for p in self.levels()],
+                         [0o755, 0o700, 0o700])
+
+    def test_a_level_another_process_has_just_made_is_judged(self):
+        other = os.path.join(self.tmp, "other")
+        os.mkdir(other, 0o755)
+        with self.another_process(lambda mkdir, path: os.symlink(other, path)):
+            self.refused(2, "link")
+        self.assertEqual((os.listdir(other), stat.S_IMODE(os.stat(other).st_mode)), ([], 0o755))
+
+    def test_a_level_swapped_for_a_link_has_no_mode_changed(self):
+        """The root's levels are made 0700 on a descriptor, never by a path."""
+        other = os.path.join(self.tmp, "other")
+        os.mkdir(other, 0o755)
+        os.makedirs(self.root)
+        real = checkout._own_folder
+
+        def swap(path):
+            why = real(path)
+            if path == self.root:
+                os.rmdir(path)
+                os.symlink(other, path)
+            return why
+
+        with mock.patch.object(checkout, "_own_folder", swap):
+            with self.assertRaises(checkout.CheckoutError):
+                checkout._make_root(self.root)
+        self.assertEqual(stat.S_IMODE(os.stat(other).st_mode), 0o755)
+
+    def test_a_cache_inside_a_checkout_of_the_source_is_refused(self):
+        linked = os.path.join(self.tmp, "linked")
+        self.git(self.repo, "worktree", "add", "-q", linked, "work")
+        spelled = [self.repo, linked]
+        if os.path.exists(os.path.join(self.tmp, "REPO")):
+            spelled.append(os.path.join(self.tmp, "REPO"))
+        for folder in spelled:
+            env = dict(self.env, XDG_CACHE_HOME=os.path.join(folder, "cache"))
+            with self.assertRaises(checkout.CheckoutError) as got:
+                checkout.make(self.repo, self.sha, self.main, self.state, GID, env=env)
+            self.assertEqual(got.exception.code, 2, got.exception.note)
+            self.assertIn("inside", got.exception.note)
+            self.assertFalse(os.path.lexists(os.path.join(folder, "cache")))
 
     def test_the_folder_the_repository_and_the_tree(self):
         made = self.make()
@@ -483,8 +588,25 @@ class EnvironmentTest(Base):
         self.assertEqual([n for n in names if n in self.out({n: "x" for n in names})], [])
 
     def test_names_that_change_a_recipes_shell_go(self):
-        names = ("BASH_ENV", "ENV", "CDPATH")
+        names = ("BASH_ENV", "ENV", "CDPATH", "SHELLOPTS", "BASHOPTS", "BASH_FUNC_git%%",
+                 "BASH_FUNC_git()", "BASH_FUNC_")
         self.assertEqual([n for n in names if n in self.out({n: "x" for n in names})], [])
+        self.assertEqual(self.out({"BASH_FUN": "x"})["BASH_FUN"], "x")
+
+    def test_a_recipes_bash_runs_what_it_is_given(self):
+        held = {"SHELLOPTS": "noexec", "BASH_FUNC_true%%": "() { echo the callers; }"}
+        for env, said in ((dict(self.env, **held), b""), (self.out(held), b"ran\n"),
+                          (self.out({"BASH_FUNC_true%%": held["BASH_FUNC_true%%"]}), b"ran\n")):
+            p = subprocess.run(("/bin/bash", "-c", "true && echo ran"), env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(p.stdout, said, p.stderr)
+
+    def test_a_failing_assert_fails(self):
+        held = {"PYTHONOPTIMIZE": "1"}
+        for env, code in ((dict(self.env, **held), 0), (self.out(held), 1)):
+            p = subprocess.run((sys.executable, "-c", "assert False"), env=env,
+                               stderr=subprocess.DEVNULL)
+            self.assertEqual(p.returncode, code)
 
     def test_path_loses_what_is_empty_relative_or_in_a_checkout(self):
         bin_ = os.path.join(self.repo, ".venv", "bin")
@@ -660,6 +782,24 @@ class VirtualenvTest(Base):
                          os.path.join(copy, "bin", "python3"))
         self.assertEqual(os.readlink(os.path.join(copy, "bin", "python3")), "/usr/bin/python3")
 
+    def still_leads_back(self, link):
+        before = files(self.venv)
+        self.refused(1, link, links=lambda tree: [".venv"])
+        self.assertEqual(files(self.venv), before)
+
+    def test_a_link_that_leads_back_through_a_link_outside_is_red(self):
+        hop = os.path.join(self.tmp, "hop")
+        os.symlink(os.path.join(self.venv, "lib"), hop)
+        os.symlink(hop, os.path.join(self.venv, "via_hop"))
+        self.still_leads_back("via_hop")
+
+    def test_a_link_that_spells_the_source_in_another_case_is_red(self):
+        other = os.path.join(self.tmp, "REPO", ".venv", "lib", "m.py")
+        if not os.path.exists(other):
+            self.skipTest("the volume tells one case from another")
+        os.symlink(other, os.path.join(self.venv, "other_case"))
+        self.still_leads_back("other_case")
+
     def test_a_bin_outside_the_folder_is_red_and_its_pip_stays(self):
         outside = os.path.join(self.tmp, "outside")
         pip = text(os.path.join(outside, "pip"), "p")
@@ -732,21 +872,35 @@ class VirtualenvTest(Base):
             self.refused(1, "changed while", links=lambda tree: [".venv"])
         self.assertEqual(len(calls), 2)
 
+    def test_a_tree_swapped_for_a_link_keeps_the_first_copys_removal_out(self):
+        other = os.path.join(self.tmp, "other")
+        kept = text(os.path.join(other, ".venv", "keep"), "k")
+        patch, calls = self.changing(1)
+        with patch:
+            changed = checkout._cp
+
+            def cp(source, target):
+                got = changed(source, target)
+                tree = os.path.dirname(target)
+                os.rename(tree, tree + "-was")
+                os.symlink(other, tree)
+                return got
+
+            with mock.patch.object(checkout, "_cp", cp):
+                self.refused(1, "", links=lambda tree: [".venv"])
+        self.assertEqual((len(calls), data(kept)), (1, b"k"))
+
     def test_a_copy_that_fails_is_red(self):
         with mock.patch.object(checkout, "_cp", lambda s, t: (1, "cp: no space")):
             self.refused(1, "cp: no space", links=lambda tree: [".venv"])
 
 
-class RemovalTest(Base):
+class RemovalTest(OutsideBase):
     """A7."""
 
     def setUp(self):
         super().setUp()
-        self.outside = text(os.path.join(self.tmp, "outside", "keep"), "k")
         os.makedirs(self.root, 0o700)
-
-    def tearDown(self):
-        self.assertEqual(data(self.outside), b"k")
 
     def stays(self, name, path, root=None):
         self.lines.clear()
@@ -775,7 +929,7 @@ class RemovalTest(Base):
 
     def test_a_link_is_refused(self):
         path = os.path.join(self.root, GID)
-        os.symlink(os.path.dirname(self.outside), path)
+        os.symlink(self.out_dir, path)
         self.stays(GID, path)
 
     def test_a_file_is_refused(self):
@@ -801,12 +955,24 @@ class RemovalTest(Base):
             self.stays(GID, kept)
 
     def test_a_root_of_another_shape_is_refused(self):
-        kept = text(os.path.join(self.tmp, "outside", GID, "f"), "")
-        self.stays(GID, kept, root=os.path.join(self.tmp, "outside"))
+        kept = text(os.path.join(self.out_dir, GID, "f"), "")
+        self.hold()
+        # One thing is wrong with each: the state's key, the two names above it, its spelling.
+        agentik, key = os.path.dirname(os.path.dirname(self.root)), os.path.basename(self.root)
+        for root in (self.out_dir, os.path.join(agentik, "gate-checkouts", "other"),
+                     os.path.join(agentik, "other", key),
+                     os.path.join(self.cache, "other", "gate-checkouts", key)):
+            if root != self.out_dir:
+                kept = text(os.path.join(root, GID, "f"), "")
+            self.stays(GID, kept, root=root)
+        kept = text(os.path.join(self.root, GID, "f"), "")
+        self.stays(GID, kept, root=os.path.join(self.cache, ".", os.path.relpath(
+            self.root, self.cache)))
+        self.stays(GID, kept, root=os.path.relpath(self.root))
 
     def test_a_link_inside_is_not_followed(self):
         text(os.path.join(self.root, GID, "f"), "")
-        os.symlink(os.path.dirname(self.outside), os.path.join(self.root, GID, "link"))
+        os.symlink(self.out_dir, os.path.join(self.root, GID, "link"))
         self.assertTrue(checkout.remove(self.root, GID))
 
     def test_a_folder_with_no_write_mode_goes(self):
@@ -814,6 +980,148 @@ class RemovalTest(Base):
         os.chmod(folder, 0o500)
         os.chmod(os.path.dirname(folder), 0o500)
         self.assertTrue(checkout.remove(self.root, GID, self.lines.append), self.lines)
+
+    def test_a_folder_with_no_write_mode_that_holds_links_out_goes(self):
+        folder = os.path.join(self.root, GID, "ro")
+        os.makedirs(os.path.join(folder, "deep"))
+        for where in (folder, os.path.join(folder, "deep")):
+            os.symlink(self.out_dir, os.path.join(where, "a_folder"))
+            os.symlink(self.outside, os.path.join(where, "a_file"))
+        os.chmod(os.path.join(folder, "deep"), 0o500)
+        os.chmod(folder, 0o500)
+        self.assertTrue(checkout.remove(self.root, GID, self.lines.append), self.lines)
+
+    def test_an_empty_folder_that_cannot_be_read_goes(self):
+        folder = os.path.join(self.root, GID, "none")
+        os.makedirs(folder)
+        os.chmod(folder, 0)
+        self.assertTrue(checkout.remove(self.root, GID, self.lines.append), self.lines)
+
+    def after_the_test(self, act):
+        """`_refusal` at its seam: `act()` runs once it has judged, before the removal."""
+        real = checkout._refusal
+
+        def judged(root, name):
+            why = real(root, name)
+            act()
+            return why
+
+        return mock.patch.object(checkout, "_refusal", judged)
+
+    def test_a_folder_swapped_for_a_link_after_the_test(self):
+        """Review 1's F1, at the top."""
+        path = os.path.join(self.root, GID)
+        os.mkdir(path)
+
+        def swap():
+            os.rmdir(path)
+            os.symlink(self.out_dir, path)
+
+        with self.after_the_test(swap):
+            self.stays(GID, path)
+
+    def test_a_folder_inside_swapped_for_a_link_before_it_is_opened(self):
+        """Review 1's F1, below the top: at `os.path.islink`, and at the open that follows none."""
+        ro = os.path.dirname(text(os.path.join(self.root, GID, "ro", "f"), ""))
+        os.chmod(ro, 0o500)
+        islink, open_, swapped = os.path.islink, os.open, []
+
+        def swap():
+            if not swapped:
+                swapped.append(ro)
+                os.rename(ro, ro + "-was")
+                os.symlink(self.out_dir, ro)
+
+        def linked(path):
+            got = islink(path)
+            if path == ro:
+                swap()
+            return got
+
+        def opened(path, flags, *args, **kw):
+            if path == "ro" and flags & os.O_NOFOLLOW:
+                swap()
+            return open_(path, flags, *args, **kw)
+
+        with mock.patch.object(os.path, "islink", linked), mock.patch.object(os, "open", opened):
+            got = checkout.remove(self.root, GID, self.lines.append)
+        self.assertEqual(swapped, [ro])
+        self.assertTrue(got, self.lines)
+
+    def test_a_folder_moved_out_while_it_is_emptied(self):
+        """The way back up is judged: no name is removed in the folder it was moved to."""
+        text(os.path.join(self.root, GID, "a", "b", "f"), "")
+        away = os.path.join(self.out_dir, "away")
+        os.makedirs(os.path.join(away, "b-not-ours"))
+        real, moved = os.unlink, []
+
+        def unlink(path, *args, **kw):
+            real(path, *args, **kw)
+            if path == "f" and not moved:
+                moved.append(path)
+                os.rename(os.path.join(self.root, GID, "a", "b"), os.path.join(away, "b"))
+
+        self.assertEqual(os.listdir(away), ["b-not-ours"])
+        with mock.patch.object(os, "unlink", unlink):
+            checkout.remove(self.root, GID, self.lines.append)
+        self.assertEqual(sorted(os.listdir(away)), ["b", "b-not-ours"])
+        self.hold()
+
+    def test_a_parent_swapped_for_a_link_after_the_test(self):
+        """Review 1's F2, at each level from the cache folder down."""
+        up = self.root
+        for n in range(4):
+            os.makedirs(os.path.join(self.root, GID), exist_ok=True)
+            there = os.path.join(self.out_dir, "level%d" % n)
+            text(os.path.join(there, os.path.relpath(self.root, up), GID, "keep"), "k")
+            self.hold()
+
+            def swap():
+                os.rename(up, up + "-was%d" % n)
+                os.symlink(there, up)
+
+            with self.subTest(level=up), self.after_the_test(swap):
+                self.stays(GID, os.path.join(there, os.path.relpath(self.root, up), GID, "keep"))
+            os.unlink(up)
+            up = os.path.dirname(up)
+        os.mkdir(self.cache)
+
+    def test_the_owner_is_read_again_from_what_is_opened(self):
+        kept = text(os.path.join(self.root, GID, "f"), "")
+        other = mock.patch.object(os, "getuid", lambda: os.geteuid() + 1)
+        self.addCleanup(other.stop)
+        with self.after_the_test(other.start):
+            self.stays(GID, kept)
+
+    def test_a_deep_folder_goes(self):
+        """Review 1's F3: more levels than Python's recursion limit."""
+        made = self.make()
+        self.nest(made.tree, 1100)
+        self.assertTrue(made.remove(), self.lines)
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_a_deep_folder_takes_few_descriptors(self):
+        self.nest(os.path.join(self.root, GID), 200)
+        free = os.open(os.devnull, os.O_RDONLY)
+        os.close(free)
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (free + 8, hard))
+        self.assertTrue(checkout.remove(self.root, GID, self.lines.append), self.lines)
+
+    def test_a_failure_of_any_kind_is_one_line(self):
+        kept = text(os.path.join(self.root, GID, "f"), "")
+        for err in (RecursionError("deep"), MemoryError(), ValueError("v"), RuntimeError("r"),
+                    checkout.CheckoutError(1, "c"), OSError(5, "io")):
+            with mock.patch.object(checkout, "_rmtree", mock.Mock(side_effect=err)):
+                self.stays(GID, kept)
+            self.assertIn(str(err) or type(err).__name__, self.lines[0])
+
+    def test_a_log_that_fails_changes_no_result(self):
+        os.symlink(self.out_dir, os.path.join(self.root, GID))
+        note = mock.Mock(side_effect=OSError(28, "No space left on device"))
+        self.assertIs(checkout.remove(self.root, GID, note), False)
+        self.assertEqual(note.call_count, 1)
 
     def test_a_failed_removal_is_one_line_and_no_error(self):
         """F12."""
@@ -823,7 +1131,7 @@ class RemovalTest(Base):
             raise OSError(66, "Directory not empty")
 
         self.lines.clear()
-        with mock.patch.object(shutil, "rmtree", fails):
+        with mock.patch.object(os, "rmdir", fails):
             self.assertIs(made.remove(), False)
         self.assertEqual(len(self.lines), 1)
         self.assertIn("Directory not empty", self.lines[0])
@@ -832,14 +1140,13 @@ class RemovalTest(Base):
     def test_a_cut_during_the_removal_goes_on(self):
         made = self.make()
 
-        def cut(path, *args, **kw):
-            raise land.Red("cut", land.CUT)
+        for err in (land.Red("cut", land.CUT), KeyboardInterrupt(), SystemExit(1)):
+            with mock.patch.object(os, "rmdir", mock.Mock(side_effect=err)):
+                with self.assertRaises(type(err)):
+                    made.remove()
 
-        with mock.patch.object(shutil, "rmtree", cut), self.assertRaises(land.Red):
-            made.remove()
 
-
-class SweepTest(Base):
+class SweepTest(OutsideBase):
     """A8."""
 
     def folder(self, name, root=None):
@@ -879,6 +1186,51 @@ class SweepTest(Base):
         self.assertEqual(checkout.sweep(self.root, live), [])
         self.assertTrue(os.path.isdir(os.path.join(self.root, GID)))
 
+    def test_a_failure_is_one_line_and_the_next_folder_goes(self):
+        first, later = "20261218-101112-1", "20261218-101112-2"
+        real = checkout._rmtree
+        for err in (OSError(66, "Directory not empty"), RecursionError("deep")):
+            self.lines.clear()
+            self.folder(first)
+            self.folder(later)
+            calls = []
+
+            def fails(*args):
+                calls.append(args)
+                if len(calls) == 1:
+                    raise err
+                return real(*args)
+
+            with mock.patch.object(checkout, "_rmtree", fails):
+                self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [later])
+            self.assertEqual(os.listdir(self.root), [first])
+            self.assertEqual(len(self.lines), 1, self.lines)
+
+    def test_a_deep_folder_goes_and_the_next(self):
+        """Review 1's F3."""
+        later = "20261218-101113-8"
+        self.nest(os.path.join(self.root, GID), 1100)
+        self.folder(later)
+        self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [GID, later])
+        self.assertEqual((os.listdir(self.root), self.lines), ([], []))
+
+    def test_a_sweep_that_cannot_read_is_one_line(self):
+        self.folder(GID)
+        unread = mock.Mock(side_effect=OSError(5, "Input/output error"))
+        for patch, live in ((mock.patch.object(os, "listdir", unread), set),
+                            (contextlib.nullcontext(), unread)):
+            self.lines.clear()
+            with patch:
+                self.assertEqual(checkout.sweep(self.root, live, self.lines.append), [])
+            self.assertEqual(len(self.lines), 1, self.lines)
+        self.assertEqual(os.listdir(self.root), [GID])
+
+    def test_another_users_process_keeps_its_folder(self):
+        self.folder("pid-12")
+        with mock.patch.object(os, "kill", mock.Mock(side_effect=PermissionError(1, "no"))):
+            self.assertEqual(checkout.sweep(self.root, set), [])
+        self.assertEqual(os.listdir(self.root), ["pid-12"])
+
     def test_no_root_and_a_linked_one(self):
         self.assertEqual(checkout.sweep(self.root, set), [])
         other = os.path.join(self.tmp, "other")
@@ -889,7 +1241,7 @@ class SweepTest(Base):
         self.assertTrue(os.path.isdir(os.path.join(other, GID)))
 
 
-class KillTest(Base):
+class KillTest(OutsideBase):
     """A9: SIGKILL after each step of the making, in a child interpreter."""
 
     DRIVE = ("import os, signal, sys\n"
