@@ -163,17 +163,15 @@ class OutsideBase(Base):
         self.assertEqual((files(self.out_dir), modes(self.out_dir)), self.held)
 
     def nest(self, folder, levels):
-        """`levels` folders, one in the other, below `folder`, a file in the last."""
-        os.makedirs(folder, exist_ok=True)
+        """`levels` folders, one in the other, below `folder`, a file in the last. The last is
+        made first: what the system asks for a step grows with the depth it is made at."""
+        inner, outer = os.path.join(folder, "d"), os.path.join(folder, "outer")
+        text(os.path.join(inner, "f"), "")
         self.addCleanup(subprocess.run, ("/bin/rm", "-rf", folder), stderr=subprocess.DEVNULL)
-        fd = os.open(folder, os.O_RDONLY)
-        for _ in range(levels):
-            os.mkdir("d", dir_fd=fd)
-            inner = os.open("d", os.O_RDONLY, dir_fd=fd)
-            os.close(fd)
-            fd = inner
-        os.close(os.open("f", os.O_WRONLY | os.O_CREAT, dir_fd=fd))
-        os.close(fd)
+        for _ in range(levels - 1):
+            os.mkdir(outer)
+            os.rename(inner, os.path.join(outer, "d"))
+            os.rename(outer, inner)
 
 
 class MakingTest(Base):
@@ -1100,15 +1098,14 @@ class RemovalTest(OutsideBase):
         with self.after_the_test(other.start):
             self.stays(GID, kept)
 
-    def test_a_deep_folder_goes(self):
-        """Review 1's F3: more levels than Python's recursion limit."""
-        made = self.make()
-        self.nest(made.tree, 1100)
-        self.assertTrue(made.remove(), self.lines)
-        self.assertEqual(os.listdir(self.root), [])
-
-    def test_a_deep_folder_takes_few_descriptors(self):
+    def test_a_deep_folder_takes_few_descriptors_and_no_recursion(self):
+        """Review 1's F3 with the two limits lowered; `SweepTest` has 1100 levels."""
         self.nest(os.path.join(self.root, GID), 200)
+        frame, depth = sys._getframe(), 0
+        while frame:
+            frame, depth = frame.f_back, depth + 1
+        self.addCleanup(sys.setrecursionlimit, sys.getrecursionlimit())
+        sys.setrecursionlimit(depth + 100)
         free = os.open(os.devnull, os.O_RDONLY)
         os.close(free)
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -1214,11 +1211,19 @@ class SweepTest(OutsideBase):
             self.assertEqual(len(self.lines), 1, self.lines)
 
     def test_a_deep_folder_goes_and_the_next(self):
-        """Review 1's F3."""
-        later = "20261218-101113-8"
+        """Review 1's F3, for the sweep and for the `remove` it calls: more levels than
+        Python's recursion limit."""
+        later, real, said = "20261218-101113-8", checkout.remove, []
         self.nest(os.path.join(self.root, GID), 1100)
         self.folder(later)
-        self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [GID, later])
+
+        def remove(root, name, note):
+            said.append((name, real(root, name, note)))
+            return said[-1][1]
+
+        with mock.patch.object(checkout, "remove", remove):
+            self.assertEqual(checkout.sweep(self.root, set, self.lines.append), [GID, later])
+        self.assertEqual(said, [(GID, True), (later, True)])
         self.assertEqual((os.listdir(self.root), self.lines), ([], []))
 
     def test_a_sweep_that_cannot_read_is_one_line(self):
