@@ -1691,6 +1691,19 @@ def _closure_tombstones(conn: sqlite3.Connection, now_ts: float) -> List[Dict[st
     return tombstones
 
 
+def _snapshot_body(conn: sqlite3.Connection, now_ts: float) -> Dict[str, Any]:
+    """What `state export` writes: `state_db.export_snapshot`'s object, rendered in a temporary
+    folder, with `closed_tombstones`. One read transaction covers both lists, so an item closed
+    meanwhile is in one of them alone. The caller's close ends it on an error."""
+    conn.execute("BEGIN")
+    with tempfile.TemporaryDirectory(prefix="agentik-state-export-") as stage:
+        with open(state_db.export_snapshot(conn, stage), "rb") as fh:
+            body = json.loads(fh.read().decode("utf-8"))
+    body["closed_tombstones"] = _closure_tombstones(conn, now_ts)
+    conn.execute("COMMIT")
+    return body
+
+
 def _write_atomic_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
     folder = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + os.path.basename(path) + ".", suffix=".tmp")
@@ -1790,15 +1803,23 @@ def _run_state(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, 
         )
 
     try:
-        snap_path = state_db.export_snapshot(conn, real_prod)
-        with open(snap_path, "rb") as fh:
-            body = json.loads(fh.read().decode("utf-8"))
-        tombstones = _closure_tombstones(conn, now_ts)
-        body["closed_tombstones"] = tombstones
-        data = (json.dumps(body, indent=1, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
-        _write_atomic_bytes(snap_path, data, mode=0o644)
+        body = _snapshot_body(conn, now_ts)
     finally:
         conn.close()
+    # The whole file is rendered and measured before the one replace: no reader and no crash
+    # sees a file that tells no closure, or one `state import` would refuse for its size.
+    data = (json.dumps(body, indent=1, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(data) > state_db.MAX_SNAPSHOT_BYTES:
+        return _emit_error(
+            t, SNAPSHOT_SCHEMA, "state export", "snapshot_too_large",
+            "refused: the snapshot is %d bytes, over the %d that `agentik state import` reads; "
+            "nothing written" % (len(data), state_db.MAX_SNAPSHOT_BYTES),
+            json_mode=json_mode, exit_code=2,
+        )
+    snap_path = os.path.join(real_prod, state_db.SNAPSHOT_FILE)
+    os.makedirs(state_dir, exist_ok=True)
+    _write_atomic_bytes(snap_path, data, mode=0o644)
+    tombstones = body["closed_tombstones"]
 
     if json_mode:
         t.json({
