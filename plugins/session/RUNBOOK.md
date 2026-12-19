@@ -634,8 +634,9 @@ The start applies the profile. `start <profile>` takes every profile
 `profile` lists. A start, and each start of `run`, whose claude arguments name
 no `--model` passes the profile's `--model` and `--effort`; a `--model` on the
 line wins, and the profile then passes neither. `run` passes them on the seat
-lane only. `run` with no first prompt is refused (exit 2): give one,
-`agentik session run -- "<first prompt>"`.
+lane only. `run` with no first prompt sends `run.prompt`, or none where the
+repo has no charter folder yet (section 4); under `starter` it is refused
+(exit 2). Give one with `agentik session run -- "<first prompt>"`.
 
 An overlay set with `set` is confirmed gone once the `SessionEnd` hook
 fires: this is covered by test, not just by design. It depends on the plugin's
