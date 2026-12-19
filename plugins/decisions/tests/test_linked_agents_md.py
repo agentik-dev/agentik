@@ -318,14 +318,19 @@ class ChangedMeanwhileTest(Base):
             with self.subTest(argv=argv, change=change.__name__):
                 ready()
                 hard(self.claude, self.agents)
+                ran = []
 
                 def raced(*args, **more):
+                    ran.append(change)
                     change()
                     return common.commit_texts(*args, **more)
+                # a format-2 render joins its own writes to the block's, by `format2`'s writer
                 with mock.patch.object(render, "commit_texts", raced), \
+                        mock.patch.object(format2, "commit_texts", raced), \
                         mock.patch.object(init, "commit_texts", raced):
                     result = self.cli(*[self.claude if word == "CLAUDE.md" else word
                                         for word in argv])
+                self.assertEqual(ran, [change])  # the change was made, and once
                 self.stands(change, *result)
 
     def ready(self, form):

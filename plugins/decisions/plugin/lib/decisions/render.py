@@ -101,25 +101,44 @@ def same_file(first, second):
     return os.path.realpath(first) == os.path.realpath(second)
 
 
+def identity(name):
+    """The device and inode of the name itself, never of what a link names; None where it is
+    absent."""
+    try:
+        found = os.lstat(name)
+    except OSError:
+        return None
+    return found.st_dev, found.st_ino
+
+
 def hard_names(path):
-    """The real path of each of CLAUDE.md and AGENTS.md beside `path` that is one file with
-    `path` by a hard link. A write replaces the file at `path`'s real path, so each of these
-    would be left on the old one; `link_again` takes the list after the write. A symbolic
-    link that spells CLAUDE.md in another case, on a disk that folds it, is no hard link."""
-    if not os.path.exists(path):
-        return []
-    real, folder = os.path.realpath(path), os.path.dirname(os.path.abspath(path))
-    names = [os.path.realpath(os.path.join(folder, name)) for name in (TARGET, AGENTS_TARGET)]
-    return [name for name in names
-            if name.casefold() != real.casefold() and same_file(name, real)]
-
-
-def link_again(path, names, verb):
-    """Make each of `names` (`hard_names`, read before `path` was written) a hard link of the
-    file now at `path`, by one rename each, so no name is ever absent."""
+    """The AGENTS.md beside `path` where it is one file with `path` by a hard link: its real
+    path, with its `identity`. Only where `path` is the CLAUDE.md of its folder; a write of any
+    other file parts the names, so its header never reaches CLAUDE.md. A write replaces the
+    file at `path`'s real path, so this name would be left on the old one; `link_again` takes
+    it after the write. A symbolic link that spells CLAUDE.md in another case, on a disk that
+    folds it, is no hard link."""
+    if os.path.basename(path) != TARGET or not os.path.exists(path):
+        return {}
     real = os.path.realpath(path)
-    for name in names:
+    name = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(path)), AGENTS_TARGET))
+    kept = identity(name)
+    if name.casefold() == real.casefold() or kept is None or kept != identity(real):
+        return {}
+    return {name: kept}
+
+
+def link_again(path, names, verb, err):
+    """Make each of `names` (`hard_names`, read before `path` was written) a hard link of the
+    file now at `path`, by one rename each, so no name is ever absent. Return the names that
+    are links of it now. A name that another process has replaced, deleted or turned into a
+    link since is left as it is, with a warning on `err`: its identity is read directly before
+    the rename. What is put there between that look and the rename is not told apart, and is
+    replaced."""
+    real, linked = os.path.realpath(path), []
+    for name, kept in names.items():
         if same_file(name, real):
+            linked.append(name)
             continue
         try:
             fd, temp = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=os.path.dirname(name))
@@ -127,14 +146,27 @@ def link_again(path, names, verb):
             os.unlink(temp)  # `os.link` takes a free name alone
             os.link(real, temp)
             try:
-                os.replace(temp, name)
+                ours = identity(name) == kept
+                if ours:
+                    os.replace(temp, name)
             except OSError:
                 os.unlink(temp)
                 raise
+            if not ours:
+                os.unlink(temp)
         except OSError as why:
-            raise Refusal("%s: %s is written, and %s, a hard link of it before, could not be "
-                          "linked to it again: %s; it holds the old text"
-                          % (verb, display(path), display(name), why.strerror or why))
+            ours = identity(name) == kept
+            if ours:
+                raise Refusal("%s: %s is written, and %s, a hard link of it before, could not "
+                              "be linked to it again: %s; it holds the old text"
+                              % (verb, display(path), display(name), why.strerror or why))
+        if ours:
+            linked.append(name)
+        else:
+            err.write("%s: warning: %s is left as it is: it was a hard link of %s, and "
+                      "another process changed it during the write\n"
+                      % (verb, display(name), display(path)))
+    return linked
 
 
 def companion_agents(path, into=None, relinks=False):
@@ -973,7 +1005,7 @@ def cmd_tree(args, ledger, path, out, err, ceiling):
     # to the write of its ledger, so a failure at any replace leaves no file written
     linked = hard_names(target)
     commit_texts([(target, text)])
-    link_again(target, linked, "render")
+    linked = link_again(target, linked, "render", err)
     gates = [(name, list_gate(name, err)) for name in [target] + linked]
     out.write("render: wrote %s: %s\n" % (display(target), growth(was, text, crlf)))
     gate_said(out, "render", gates)
@@ -1137,7 +1169,7 @@ def render_block(args, ledger, path, out, err):
                 notes.append((comp, was_a, new_a, crlf_a))
     if writes:
         commit_texts(writes)
-        link_again(target, linked, "render")
+        linked = link_again(target, linked, "render", err)
     listed = []
     for dest, before, after, crlf_d in notes:
         if after is None:

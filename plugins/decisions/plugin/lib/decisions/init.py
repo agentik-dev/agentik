@@ -77,7 +77,7 @@ def cmd_init(args, out, err):
         writes.append((agents_path, new_a))
     linked = hard_names(target)
     commit_texts(writes)  # all or none (dc1 r1 F2)
-    link_again(target, linked, "init")
+    linked = link_again(target, linked, "init", err)
     out.write("init: wrote %s: # Decisions and its three sections, empty\n" % display(path))
     out.write("init: wrote %s: %s\n" % (display(target), growth(was, new, crlf)))
     listed = [(path, list_gate(path, err, "init")),
@@ -187,7 +187,7 @@ def init_format2(args, out, err):
         for place in reversed(made):
             os.rmdir(place)
         raise
-    link_again(target, linked, "init")
+    linked = link_again(target, linked, "init", err)
     out.write("init: wrote %s: format 2, the live view of no ADR\n" % display(path))
     out.write("init: wrote %s, empty, and %s/ for drafts\n" % (
         display(os.path.join(adrs, adrlog.LOG)), display(os.path.join(adrs, format2.DRAFTS))))
@@ -261,7 +261,7 @@ def add_block2(path, out, err):
     one_block(new, display(target), "init")
     linked = hard_names(target)
     commit_texts([(target, new)])
-    link_again(target, linked, "init")
+    linked = link_again(target, linked, "init", err)
     out.write("init: %s is already there; it stays as it is\n" % display(path))
     out.write("init: wrote %s: %s\n" % (display(target), growth(was, new, crlf)))
     gate_said(out, "init", [(name, list_gate(name, err, "init")) for name in [target] + linked])
@@ -337,7 +337,7 @@ def add_block(path, out, err, agents_md=False):
             writes.append((agents_path, new_a))
     linked = hard_names(target)
     commit_texts(writes)
-    link_again(target, linked, "init")
+    linked = link_again(target, linked, "init", err)
     out.write("init: %s is already there; it stays as it is\n" % display(path))
     out.write("init: wrote %s: %s\n" % (display(target), growth(was, new, crlf)))
     listed = [(name, list_gate(name, err, "init")) for name in [target] + linked]
