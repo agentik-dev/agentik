@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 import decisions
-from decisions import format2, render
+from decisions import common, format2, init, render
 from tests.hermetic import Hermetic
 
 HAND = "# Repo contract\n\nKeep commits explicit.\n"
@@ -112,6 +112,9 @@ class Base(Hermetic):
         return (os.path.islink(self.claude), os.path.islink(self.agents),
                 os.path.samefile(self.claude, self.agents))
 
+    def temporary(self):
+        return [name for name in os.listdir(self.folder) if name.startswith(".decisions-")]
+
     def one_fresh_file(self, shape):
         """The link is as it was, and the file holds CLAUDE.md's block, which the check takes."""
         self.assertEqual(self.shape(), shape)
@@ -119,7 +122,7 @@ class Base(Hermetic):
         self.assertNotIn(AGENTS_HEADER, self.read(self.claude))
         self.assertEqual(self.read(self.claude).count("BEGIN GENERATED"), 1)
         self.ok("render", "--check")
-        self.assertEqual([n for n in os.listdir(self.folder) if n.startswith(".decisions-")], [])
+        self.assertEqual(self.temporary(), [])
 
     def each(self, links=LINKS):
         """Each (format, kind of link)."""
@@ -224,8 +227,149 @@ class RenderTest(Base):
             self.assertIn("AGENTS.md", err)
             self.assertIn("no links here", err)
             self.assertEqual(self.read(self.claude), fresh)
-            self.assertEqual([n for n in os.listdir(self.folder)
-                              if n.startswith(".decisions-")], [])
+            self.assertEqual(self.temporary(), [])
+
+
+    def test_a_failed_rename_leaves_no_temporary_name(self):
+        """R10: the second name is linked to a temporary name first, then renamed."""
+        real = os.replace
+
+        def refused(source, dest, *rest, **more):
+            if os.path.basename(dest) == "AGENTS.md":
+                raise OSError(13, "no rename here")
+            return real(source, dest, *rest, **more)
+        for form in FORMATS:
+            with self.subTest(format=form):
+                self.ruled(form)
+                hard(self.claude, self.agents)
+                self.stale()
+                with mock.patch("os.replace", refused):
+                    code, out, err = self.cli("render")
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("no rename here", err)
+                self.assertEqual(self.temporary(), [])
+
+
+class OtherTargetTest(Base):
+    """R8: a write of a file that is not the CLAUDE.md of its folder never reaches CLAUDE.md
+    or AGENTS.md by a hard link."""
+
+    def test_into_a_hard_link_of_claude_md_leaves_claude_md_s_block(self):
+        for form in FORMATS:
+            for name in ("AGENTS.md", "GEMINI.md"):
+                with self.subTest(format=form, into=name):
+                    self.ruled(form)
+                    target = os.path.join(self.folder, name)
+                    os.link(self.claude, target)
+                    fresh = self.read(self.claude)
+                    self.ok("render", "--into", target)
+                    self.assertEqual(self.read(self.claude), fresh)
+                    self.assertIn("render --into " + name, self.read(target))
+                    self.ok("render", "--check")
+                    self.ok("render", "--check", "--into", target)
+
+    def test_into_a_symbolic_link_of_claude_md_leaves_its_hard_link(self):
+        for form in FORMATS:
+            with self.subTest(format=form):
+                self.ruled(form)
+                hard(self.claude, self.agents)
+                fresh = self.read(self.agents)
+                target = os.path.join(self.folder, "GEMINI.md")
+                os.symlink("CLAUDE.md", target)
+                self.ok("render", "--into", target)
+                self.assertIn("render --into GEMINI.md", self.read(self.claude))
+                self.assertEqual(self.read(self.agents), fresh)
+
+
+class ChangedMeanwhileTest(Base):
+    """R9: an AGENTS.md that another process changes while the verb writes is left as it is."""
+
+    OTHERS = "# The other session's new text\n"
+
+    def replaced(self):
+        os.unlink(self.agents)
+        self.write(self.agents, self.OTHERS)
+
+    def deleted(self):
+        os.unlink(self.agents)
+
+    def linked(self):
+        os.unlink(self.agents)
+        self.write(os.path.join(self.folder, "MINE.md"), self.OTHERS)
+        os.symlink("MINE.md", self.agents)
+
+    def stands(self, change, code, out, err):
+        """AGENTS.md is what `change` left, and the verb says so once and ends as it would."""
+        self.assertEqual(os.path.lexists(self.agents), change != self.deleted, out + err)
+        self.assertEqual(os.path.islink(self.agents), change == self.linked)
+        if change != self.deleted:
+            self.assertEqual(self.read(self.agents), self.OTHERS)
+        self.assertEqual(code, 0, out + err)
+        said = [line for line in err.splitlines() if "warning" in line]
+        self.assertEqual(len(said), 1, err)
+        self.assertIn("AGENTS.md", said[0])
+        self.assertEqual(self.temporary(), [])
+        self.assertIn("Generated from", self.read(self.claude))
+        listed = self.read(os.path.join(self.folder, ".claude", "edit-gates")).splitlines()
+        self.assertEqual((listed.count("CLAUDE.md"), listed.count("AGENTS.md")), (1, 0))
+
+    def as_the_write_begins(self, ready, *argv):
+        for change in (self.replaced, self.deleted, self.linked):
+            with self.subTest(argv=argv, change=change.__name__):
+                ready()
+                hard(self.claude, self.agents)
+
+                def raced(*args, **more):
+                    change()
+                    return common.commit_texts(*args, **more)
+                with mock.patch.object(render, "commit_texts", raced), \
+                        mock.patch.object(init, "commit_texts", raced):
+                    result = self.cli(*[self.claude if word == "CLAUDE.md" else word
+                                        for word in argv])
+                self.stands(change, *result)
+
+    def ready(self, form):
+        """A ledger of format `form`, and a CLAUDE.md whose block is stale."""
+        self.ruled(form)
+        self.stale()
+
+    def bare(self, form):
+        """A ledger of format `form`, and a CLAUDE.md without a block."""
+        self.ruled(form)
+        self.write(self.claude, HAND)
+
+    def test_render(self):
+        for form in FORMATS:
+            self.as_the_write_begins(lambda form=form: self.ready(form), "render")
+
+    def test_render_into_claude_md(self):
+        for form in FORMATS:
+            self.as_the_write_begins(lambda form=form: self.ready(form),
+                                     "render", "--into", "CLAUDE.md")
+
+    def test_init(self):
+        for form in FORMATS:
+            self.as_the_write_begins(self.repo, "init", "--format", form)
+            self.as_the_write_begins(lambda form=form: self.bare(form), "init")
+
+    def test_a_change_as_the_link_is_made_again(self):
+        """The look is the last step before the rename, and a link that fails is no refusal
+        where the name is another's by then."""
+        real = os.link
+        for fails in (False, True):
+            for change in (self.replaced, self.deleted, self.linked):
+                with self.subTest(fails=fails, change=change.__name__):
+                    self.ready("1")
+                    hard(self.claude, self.agents)
+
+                    def raced(source, dest, **more):
+                        change()
+                        if fails:
+                            raise OSError(1, "no links here")
+                        return real(source, dest, **more)
+                    with mock.patch("os.link", raced):
+                        result = self.cli("render")
+                    self.stands(change, *result)
 
 
 class InitTest(Base):
