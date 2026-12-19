@@ -58,8 +58,8 @@ FLOW = "{schema: agentik.repo/1, role: managed, edit_gates: .claude/edit-gates}\
 # as the old repositories' lists, it does not name itself: the gate's own rule holds the list
 GATES = ("# the gated files of a made-up repository\n"
          "CLAUDE.md\nAGENTS.md\nDECISIONS.md\ndecisions/log.jsonl\nRUNBOOK.md\npolicy/*.md\n")
-# the globs of the root's own list that match no tracked file today, so that no path is asked for
-# them: one that starts to match goes from here, and one that stops comes in
+# the globs of the root's own list that may match no tracked file, so that no path is asked for
+# them. One that starts to match is asked like any other, and may stay here
 UNMATCHED = {"*/.claude/edit-gates", "decisions/archive/*", "plugins/consult/decisions/archive/*",
              "plugins/decisions/decisions/archive/*", "plugins/spec/decisions/archive/*",
              "plugins/session/features/*.feature"}
@@ -487,8 +487,11 @@ class Accepted(Base):
         self.assertEqual(shape.lists(), lists)
 
     def test_the_globs_that_name_no_file(self):
-        self.assertEqual({x for x, path in matched(SUITE).items() if path is None}, UNMATCHED,
-                         "the root's globs that match no tracked file are not UNMATCHED's")
+        """Q14: a glob that matches no tracked file is in UNMATCHED. One of UNMATCHED's that starts
+        to match, as at a component's first archived decision, is no failure."""
+        new = sorted(x for x, path in matched(SUITE).items() if path is None and x not in UNMATCHED)
+        self.assertFalse(new, "%s: no tracked file matches %s; correct the glob there, or add it "
+                         "to UNMATCHED in this file" % (LIST, ", ".join(new)))
 
 
 class Refused(Base):
