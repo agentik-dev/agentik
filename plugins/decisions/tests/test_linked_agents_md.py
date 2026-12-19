@@ -81,6 +81,18 @@ class Base(Hermetic):
         self.repo()
         self.ok("init", "--format", form)
 
+    def treed(self):
+        """A new repository below a tree's folder, whose CLAUDE.md holds the tree's block;
+        `folder` is the tree's."""
+        self.repo()
+        self.write(self.ledger, TREE_LEDGER)
+        top = os.path.join(self.tmp, "t%d" % self.made)
+        os.makedirs(top)
+        place = shutil.move(self.folder, os.path.join(top, "suite-hq"))
+        self.folder, self.ledger = top, os.path.join(place, "DECISIONS.md")
+        self.claude, self.agents = (os.path.join(top, n) for n in ("CLAUDE.md", "AGENTS.md"))
+        self.ok("render", "--scope", "tree")
+
     def cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
         code = decisions.main(list(argv) + ["--ledger", self.ledger], out=out, err=err)
@@ -280,6 +292,36 @@ class OtherTargetTest(Base):
                 self.assertIn("render --into GEMINI.md", self.read(self.claude))
                 self.assertEqual(self.read(self.agents), fresh)
 
+    def test_into_claude_md_in_another_case_keeps_the_link(self):
+        """R12: on a disk that folds case, `claude.md` is the folder's CLAUDE.md."""
+        for form in FORMATS:
+            with self.subTest(format=form):
+                self.ruled(form)
+                other = os.path.join(self.folder, "claude.md")
+                if not os.path.exists(other):
+                    self.skipTest("this volume tells letter case apart")
+                hard(self.claude, self.agents)
+                shape = self.shape()
+                self.stale()
+                self.ok("render", "--into", other)
+                self.assertEqual(self.shape(), shape)
+                self.assertIn("--into claude.md", self.read(self.agents))
+                self.assertIn("CLAUDE.md", os.listdir(self.folder))
+                self.ok("render")
+                self.one_fresh_file(shape)
+
+    def test_another_case_where_the_disk_tells_case_apart(self):
+        """R12's other half: there `claude.md` is a file beside CLAUDE.md, so it is no
+        CLAUDE.md, be it a hard link of it or not. The disk's answer is given by hand."""
+        self.ruled("1")
+        hard(self.claude, self.agents)
+        other = os.path.join(self.folder, "claude.md")
+        if not os.path.exists(other):
+            os.link(self.claude, other)
+        with mock.patch.object(render, "_case_blind", return_value=False):
+            self.assertEqual(list(render.hard_names(other)), [])
+            self.assertEqual(len(render.hard_names(self.claude)), 1)
+
 
 class ChangedMeanwhileTest(Base):
     """R9: an AGENTS.md that another process changes while the verb writes is left as it is."""
@@ -298,23 +340,37 @@ class ChangedMeanwhileTest(Base):
         self.write(os.path.join(self.folder, "MINE.md"), self.OTHERS)
         os.symlink("MINE.md", self.agents)
 
-    def stands(self, change, code, out, err):
+    def saved(self):
+        """R11: a save in place, which keeps the device and the inode."""
+        with open(self.agents, "a", encoding="utf-8") as handle:
+            handle.write(self.OTHERS)
+
+    def changes(self):
+        return self.replaced, self.deleted, self.linked, self.saved
+
+    def stands(self, change, code, out, err, tree=False):
         """AGENTS.md is what `change` left, and the verb says so once and ends as it would."""
         self.assertEqual(os.path.lexists(self.agents), change != self.deleted, out + err)
         self.assertEqual(os.path.islink(self.agents), change == self.linked)
-        if change != self.deleted:
+        if change == self.saved:
+            self.assertTrue(self.read(self.agents).endswith(self.OTHERS), out + err)
+        elif change != self.deleted:
             self.assertEqual(self.read(self.agents), self.OTHERS)
         self.assertEqual(code, 0, out + err)
         said = [line for line in err.splitlines() if "warning" in line]
         self.assertEqual(len(said), 1, err)
         self.assertIn("AGENTS.md", said[0])
         self.assertEqual(self.temporary(), [])
+        self.assertNotIn(self.OTHERS, self.read(self.claude))
+        if tree:  # a tree's file in no checkout below the home folder is on no gates list
+            self.assertIn("before it prints", self.read(self.claude))
+            return
         self.assertIn("Generated from", self.read(self.claude))
         listed = self.read(os.path.join(self.folder, ".claude", "edit-gates")).splitlines()
         self.assertEqual((listed.count("CLAUDE.md"), listed.count("AGENTS.md")), (1, 0))
 
     def as_the_write_begins(self, ready, *argv):
-        for change in (self.replaced, self.deleted, self.linked):
+        for change in self.changes():
             with self.subTest(argv=argv, change=change.__name__):
                 ready()
                 hard(self.claude, self.agents)
@@ -331,7 +387,7 @@ class ChangedMeanwhileTest(Base):
                     result = self.cli(*[self.claude if word == "CLAUDE.md" else word
                                         for word in argv])
                 self.assertEqual(ran, [change])  # the change was made, and once
-                self.stands(change, *result)
+                self.stands(change, *result, tree="tree" in argv)
 
     def ready(self, form):
         """A ledger of format `form`, and a CLAUDE.md whose block is stale."""
@@ -357,12 +413,18 @@ class ChangedMeanwhileTest(Base):
             self.as_the_write_begins(self.repo, "init", "--format", form)
             self.as_the_write_begins(lambda form=form: self.bare(form), "init")
 
+    def test_render_scope_tree(self):
+        def ready():
+            self.treed()
+            self.write(self.ledger, TREE_LEDGER.replace("starts a job", "prints"))
+        self.as_the_write_begins(ready, "render", "--scope", "tree")
+
     def test_a_change_as_the_link_is_made_again(self):
         """The look is the last step before the rename, and a link that fails is no refusal
         where the name is another's by then."""
         real = os.link
         for fails in (False, True):
-            for change in (self.replaced, self.deleted, self.linked):
+            for change in self.changes():
                 with self.subTest(fails=fails, change=change.__name__):
                     self.ready("1")
                     hard(self.claude, self.agents)
@@ -485,15 +547,7 @@ class UserAndTreeTest(Base):
     def test_a_tree_s_file_keeps_its_link(self):
         for link in LINKS:
             with self.subTest(link=link.__name__):
-                self.repo()
-                self.write(self.ledger, TREE_LEDGER)
-                top = os.path.join(self.tmp, "t%d" % self.made)
-                os.makedirs(top)
-                self.folder = shutil.move(self.folder, os.path.join(top, "suite-hq"))
-                self.ledger = os.path.join(self.folder, "DECISIONS.md")
-                self.ok("render", "--scope", "tree")
-                self.claude, self.agents = (os.path.join(top, n) for n in ("CLAUDE.md",
-                                                                           "AGENTS.md"))
+                self.treed()
                 link(self.claude, self.agents)
                 shape = self.shape()
                 self.write(self.ledger, TREE_LEDGER.replace("starts a job", "prints"))
@@ -534,6 +588,19 @@ class UnchangedTest(Base):
                 self.assertEqual(self.shape(), shape)
                 self.assertIn(AGENTS_HEADER, self.read(self.agents))
                 self.ok("render", "--check")
+
+    def test_a_hand_written_agents_md_is_never_replaced(self):
+        """R13: it is no name of the file written."""
+        for form in FORMATS:
+            for argv in (("render",), ("render", "--into", "CLAUDE.md"), ("init",)):
+                with self.subTest(format=form, argv=argv):
+                    self.ruled(form)
+                    self.write(self.agents, "# Agents, by hand\n")
+                    self.write(self.claude, HAND) if argv == ("init",) else self.stale()
+                    self.ok(*[self.claude if word == "CLAUDE.md" else word for word in argv])
+                    self.assertEqual(self.read(self.agents), "# Agents, by hand\n")
+                    self.assertEqual(self.shape(), (False, False, False))
+                    self.assertIn("Generated from", self.read(self.claude))
 
     def test_a_link_to_nothing_is_passed_over_and_seeded_by_the_flag(self):
         for form in FORMATS:
