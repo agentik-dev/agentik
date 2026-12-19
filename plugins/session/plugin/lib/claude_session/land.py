@@ -544,15 +544,71 @@ def check_in(made, worktree, root, gid, log=None):
     return _recorded(made.tree, env, path, rec, lambda tree: made.changed(), root, gid, log)
 
 
+def check_base(common, sha, main):
+    """P4-2: the commit main is pinned at for a check of `sha` in a checkout, where `main` would
+    be pinned otherwise. Where `sha` is `main` or behind it, the check would compare the commit
+    with itself and select nothing: there, and only there, the remote-tracking main of the remote
+    `publish.remote_of` names, where that is a proper ancestor of `sha`, else `sha`'s first parent
+    (hq ADR 147's same base tree). `CheckoutError`, code 2, for a sha with neither."""
+    from agentik_runner.checkout import CheckoutError
+    from . import publish
+    env = bare_env()
+
+    def ancestor(a, b):
+        return read(common, "merge-base", "--is-ancestor", a, b, env=env)[0] == 0
+
+    if sha != main and not ancestor(sha, main):
+        return main
+    try:
+        remote = publish.remote_of(common)
+    except Red:
+        remote = None
+    if remote:
+        code, at = read(common, "rev-parse", "-q", "--verify",
+                        "refs/remotes/%s/main^{commit}" % remote, env=env)
+        if code == 0 and at and at != sha and ancestor(at, sha):
+            return at
+    code, first = read(common, "rev-parse", "-q", "--verify", sha + "^1^{commit}", env=env)
+    if code == 0 and first:
+        return first
+    raise CheckoutError(2, "%s is main's commit or behind it, and has no parent and no "
+                           "remote-tracking main behind it: a check there compares it with itself"
+                        % sha)
+
+
+def empty_base(repo, rec):
+    """P4-3: why a record of `FORM` compares its head with nothing, "" where it does not: its
+    `main` is its `head`, a descendant of it, or no commit that can be read. Such a record proves
+    nothing and clears no red."""
+    head, main = rec.get("head"), rec.get("main")
+    gid = rec.get("id")
+    said = "%s compares %s with nothing: " % (gid, str(head)[:12])
+    if not (isinstance(main, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", main)
+            and isinstance(head, str) and head):
+        return said + "its main is %r" % (main,)
+    if read(repo, "rev-parse", "-q", "--verify", main + "^{commit}", env=bare_env()) \
+            != (0, main):
+        return said + "its main %s cannot be read" % main[:12]
+    code = read(repo, "merge-base", "--is-ancestor", head, main, env=bare_env())[0]
+    if code == 0:
+        return said + ("its main is its head" if head == main else
+                       "its main %s is a descendant of it" % main[:12])
+    if code != 1:
+        return said + "whether its main %s is behind it cannot be read" % main[:12]
+    return ""
+
+
 def check_commit(worktree, sha, common, root, gid, log=None, main=None):
     """`check_in` of the commit `sha` in a checkout the gate makes, main pinned at the commit
     `main`, or at its own now, whatever the key says (P2-2), and removes again, green, red or
-    cut. `worktree` is the folder it was queued for. `CheckoutError` where no checkout was made,
-    and no `make` ran."""
+    cut. `worktree` is the folder it was queued for. Where `sha` is that main or behind it, main
+    is pinned by `check_base` (P4-2). `CheckoutError` where no checkout was made, and no `make`
+    ran."""
     from agentik_runner.checkout import CheckoutError
     main = main_commit(common) if main is None else main
     if main is None:
         raise CheckoutError(2, "no %s in %s" % (MAIN, common))
+    main = check_base(common, sha, main)
     made = _make_checkout(common, sha, main, root, gid)
     try:
         return check_in(made, worktree, root, gid, log)
@@ -745,6 +801,9 @@ def kept_check(root, repo, tree, branch, given, head, ours, main=True):
     if main and rec.get("main") != ours:
         return None, "%s ran with main at %s" % (gid, str(rec.get("main"))[:12])
     if form:
+        why = empty_base(tree, dict(rec, id=gid))
+        if why:
+            return None, why
         try:
             same = checkout.digests(tree, names, venvs) == venvs
             now_env = commit_env(functools.partial(checkout.environment_now, tree), drop)

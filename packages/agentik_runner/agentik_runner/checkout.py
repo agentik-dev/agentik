@@ -45,6 +45,7 @@ PID_NAME = re.compile(r"pid-([1-9][0-9]*)")                     # a run with no 
 SHAPE = ("agentik", "gate-checkouts")                           # below the cache folder
 STATE_KEY = re.compile(r"[0-9a-f]{16}")
 GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+HELD = "refs/agentik/gate/"     # P4-8: the source's ref that holds a job's sha, by its folder's name
 STEPS = ("folder", "repository", "objects", "main", "worktree", "confirmed", "virtualenvs")
 
 # ---- the environment's names (design/62 section 4, with F6 to F8) ---------------------------
@@ -376,10 +377,40 @@ def _rmtree(root, parts):
         os.close(up)
 
 
-def remove(root, name, note=None):
+def _source_of(path):
+    """The common directory of the source whose objects the checkout at `path` borrows, read from
+    its `alternates`; None where that cannot be read."""
+    try:
+        with open(os.path.join(path, "repo.git", "objects", "info", "alternates"), "rb") as fh:
+            objects = os.fsdecode(fh.readline().rstrip(b"\n"))
+    except (OSError, ValueError):
+        return None
+    return os.path.dirname(objects) if os.path.isabs(objects) else None
+
+
+def _unhold(common, name, note=None):
+    """P4-8: remove the ref `HELD + name` from the repository at `common`, where it is there; a
+    failure is one log line."""
+    if common is None:
+        return
+    env, ref = environment(os.environ, None, ()), HELD + name
+    try:
+        if _git(common, "show-ref", "--verify", "-q", ref, env=env)[0] != 0:
+            return
+        code, _, err = _git(common, "update-ref", "-d", ref, env=env)
+    except OSError as gone:
+        code, err = 1, str(gone)
+    if code != 0:
+        _tell(note, "checkout: %s not removed from %s: %s" % (ref, common, err))
+
+
+def remove(root, name, note=None, common=None):
     """Remove `<root>/<name>`: whether nothing is there now, whoever took it. A refusal or a
     failure of any kind is one log line and no error, so it never changes a job's result (F12);
-    a cut goes on to the caller."""
+    a cut goes on to the caller. The ref that held its sha in the source goes first: in
+    `common`, or in the repository its `alternates` names (P4-8)."""
+    if _named(name):
+        _unhold(common or _source_of(os.path.join(root, name)), name, note)
     if _named(name) and not os.path.lexists(os.path.join(root, name)):
         return True
     why = _refusal(root, name)
@@ -629,9 +660,77 @@ def _reaches(source):
     return test
 
 
-def _cut_loose(source, target, opened):
+_QUOTED = re.compile(r"""(['"])(/[^'"\n]*)\1""")
+
+
+def _named_paths(path, name):
+    """The paths a virtualenv's text file `name` at `path` leads to (P4-6): a `.pth` file's path
+    lines, an `.egg-link`'s first line, an editable `direct_url.json`'s `file:` URL, and each
+    absolute path quoted in an `__editable__*` finder. [] for any other file."""
+    import json
+    from urllib.parse import unquote, urlsplit
+    if not (name.endswith((".pth", ".egg-link")) or name == "direct_url.json"
+            or name.startswith("__editable__")):
+        return []
+    with open(path, "rb") as fh:
+        body = fh.read().decode("utf-8", "surrogateescape")
+    here = os.path.dirname(path)
+    if name.endswith(".pth"):
+        return [os.path.join(here, ln.strip()) for ln in body.splitlines()
+                if ln.strip() and not ln.startswith(("#", "import ", "import\t"))]
+    if name.endswith(".egg-link"):
+        first = body.splitlines()[:1]
+        return [os.path.join(here, first[0].strip())] if first and first[0].strip() else []
+    if name == "direct_url.json":
+        try:
+            doc = json.loads(body)
+        except ValueError:
+            return []
+        info = doc.get("dir_info") if isinstance(doc, dict) else None
+        url = doc.get("url") if isinstance(doc, dict) else None
+        if isinstance(info, dict) and info.get("editable") is True and isinstance(url, str) \
+                and urlsplit(url).scheme == "file":
+            return [unquote(urlsplit(url).path)]
+        return []
+    return [m.group(2) for m in _QUOTED.finditer(body)]
+
+
+def _leads_back(target, checkouts):
+    """P4-6: `CheckoutError` naming the first text file of the copy `target` that leads into one
+    of `checkouts`, the source repository's own."""
+    within = _within(checkouts)
+    for top, dirs, names in os.walk(target):
+        dirs.sort()
+        for name in sorted(names):
+            path = os.path.join(top, name)
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            try:
+                led = [p for p in _named_paths(path, name) if within(p)]
+            except OSError as err:
+                raise CheckoutError(1, "%s cannot be read: %s" % (path, err))
+            if led:
+                raise CheckoutError(1, "%s leads into a checkout of the repository, %s: a copy "
+                                       "would run the source's code" % (path, led[0]))
+
+
+def _names_a_checkout(path, within):
+    """Whether the file `path` is one whose first line, `#!...`, names a path in a checkout."""
+    try:
+        with open(path, "rb") as fh:
+            first = fh.readline(4096)
+    except OSError:
+        return False
+    if not first.startswith(b"#!"):
+        return False
+    words = os.fsdecode(first[2:]).split()
+    return any(os.path.isabs(w) and within(w) for w in words)
+
+
+def _cut_loose(source, target, opened, checkouts=()):
     """Make the copy its own: a link that leads into the source leads into the copy, and no
-    `bin/pip*` is left, whose first line names the source's interpreter. A link to a folder
+    `bin/pip*` is left, whose first line names the source's interpreter, nor any other file of
+    `bin` whose first line names a path in one of `checkouts` (P4-6). A link to a folder
     outside the copy is an error, whatever the folder holds (P2-5), and so is one to a file
     through which a write still reaches the source. `opened(*parts)` gives a descriptor of a
     folder of the copy: what goes or is replaced is named relative to one."""
@@ -660,10 +759,12 @@ def _cut_loose(source, target, opened):
     if not _inside(bin_, whole):
         raise CheckoutError(1, "%s: its bin is a link out of it" % source)
     if os.path.isdir(bin_):
-        here = opened(*parts(bin_, whole))
+        here, within = opened(*parts(bin_, whole)), _within(checkouts)
         try:
             for name in os.listdir(here):
-                if name.startswith("pip"):
+                path = os.path.join(bin_, name)
+                if name.startswith("pip") or not os.path.islink(path) \
+                        and os.path.isfile(path) and _names_a_checkout(path, within):
                     os.unlink(name, dir_fd=here)
         finally:
             os.close(here)
@@ -677,10 +778,11 @@ def _cut_loose(source, target, opened):
                                 % (source, os.path.relpath(path, target)))
 
 
-def copy_venv(source, target, clear, opened):
+def copy_venv(source, target, clear, opened, checkouts=()):
     """Copy the folder `source` to `target`, which is not there: the source's digest, read
     before and after; `opened` is `_cut_loose`'s. Where the two differ, `clear()` removes the
-    copy and one more is made; where they differ again, an error."""
+    copy and one more is made; where they differ again, an error. `checkouts` are the source
+    repository's: a text file of the copy that leads into one is an error (P4-6)."""
     source = os.path.realpath(source)
     before = digest(source)
     for _ in range(2):
@@ -689,7 +791,8 @@ def copy_venv(source, target, clear, opened):
         if after == before:
             if code != 0:
                 raise CheckoutError(1, "the copy of %s exit %d: %s" % (source, code, why))
-            _cut_loose(source, target, opened)
+            _cut_loose(source, target, opened, checkouts)
+            _leads_back(target, checkouts)
             return before
         before = after
         if os.path.lexists(target):
@@ -716,7 +819,7 @@ def _ignored(tree, name, env):
     return _git(tree, "check-ignore", "-q", "--", name + "/pyvenv.cfg", env=env)[0] == 0
 
 
-def copy_venvs(main_checkout, tree, names, env, clear, opened, note=None):
+def copy_venvs(main_checkout, tree, names, env, clear, opened, note=None, checkouts=()):
     """Copy each of `names`, `gate.check_links`, from the main checkout's folder into `tree`, out
     of which `clear(name)` removes one and `opened(name, *parts)` opens a folder of one:
     {name: digest}. One that is absent there, is already in the tree, or that the commit does
@@ -736,7 +839,8 @@ def copy_venvs(main_checkout, tree, names, env, clear, opened, note=None):
             say("checkout: %s not copied: %s" % (name, why))
             continue
         out[name] = copy_venv(os.path.join(main_checkout, name), os.path.join(tree, name),
-                              functools.partial(clear, name), functools.partial(opened, name))
+                              functools.partial(clear, name), functools.partial(opened, name),
+                              checkouts)
     return out
 
 
@@ -851,7 +955,7 @@ class Checkout:
             return said, None
 
     def remove(self):
-        return remove(self.root, self.name, self._note)
+        return remove(self.root, self.name, self._note, self.common)
 
 
 def _shallow_said(state):
@@ -949,6 +1053,8 @@ def _fill(made, read, links, env, note):
         os.close(info)
     with open(fd, "wb") as fh:
         fh.write(os.fsencode(read["objects"]) + b"\n")
+    # P4-8: a ref of the job's own holds the sha in the source, so a `gc` there cannot take it.
+    _must(read["common"], "update-ref", HELD + made.name, made.sha, "", env=env)
     at("objects")
     _must(made.repo, "update-ref", "refs/heads/main", made.main, env=env)
     made.empty_tree = _must(made.repo, "hash-object", "-t", "tree", "--stdin", env=env)
@@ -971,5 +1077,5 @@ def _fill(made, read, links, env, note):
             return _open_below(made.root, made.name, "tree", *name.split("/"), *parts)
 
         made.venvs = copy_venvs(read["main_checkout"], made.tree, links(made.tree), env, clear,
-                                opened, note)
+                                opened, note, read["checkouts"])
     at("virtualenvs")

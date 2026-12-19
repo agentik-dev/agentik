@@ -374,6 +374,10 @@ def record_proves(root, repo, s, form=False):
         gid, rec = found
         if (land._form_venvs(rec) is None) if form else ("checkout" in rec):
             return None
+        why = land.empty_base(repo, dict(rec, id=gid)) if form else ""
+        if why:                                         # P4-3
+            note("proof: " + why)
+            return None
         drop, _, age = land.check_config()
         head, ended, where, env = (rec.get(k) for k in ("head", "ended", "worktree", "env"))
         now = time.time()
@@ -443,6 +447,15 @@ def _job_of(command, repo, s, common=None):
 UNRUN = frozenset((124, 125, 126, 127, 130, 137, 143))
 
 
+def _empty(root, repo, gid):
+    """P4-3: whether job `gid` kept a record of `land.FORM` that compares its head with nothing,
+    and so clears no red."""
+    path = land.check_path(root, gid)
+    rec = land._regular_record(path) if path is not None else None
+    return isinstance(rec, dict) and land._form_venvs(rec) is not None \
+        and bool(land.empty_base(repo, dict(rec, id=gid)))
+
+
 def ran_red(root, gid, doc):
     """Review 1, F1: whether publish's job `gid`, its result `doc`, is a check that ran and
     failed: the result's `cut` null and its exit an int, not 0 and none of `UNRUN`; its
@@ -476,7 +489,8 @@ def queue_check(repo, name, s, root):
               and not gate.result_path(root, e["id"]).exists()), None)
     if e is None:
         last = next(((n, d) for n, d in results(root)
-                     if _job_of(d.get("command"), repo, s, common)), None)
+                     if _job_of(d.get("command"), repo, s, common)
+                     and not (form and _empty(root, repo, n))), None)
         if last is not None and ran_red(root, *last):
             raise land.Red("proof", note="the check %s of %s is red (exit %s); its log: %s; "
                            "on a clean main: %s"
@@ -505,8 +519,8 @@ def check_job(argv, root, gid):
     `<repo>/.claude/worktrees/publish-check-*`, each of `check_links` the checkout has linked
     in, as the worktree's own `components.tsv` names them (P2-6), `land.run_check` there (so its
     record is a `--check` record) and the worktree removed; make's code. Where the sha holds
-    `gate.checkout: commit`, `land.check_commit` in their place, main pinned at the sha, and `red
-    checkout` where no checkout was made. Refused (2) outside a job, or with other words."""
+    `gate.checkout: commit`, `land.check_commit` in their place, main pinned by `land.check_base`
+    as for the sha itself (P4-2), and `red checkout` where no checkout was made. Refused (2) outside a job, or with other words."""
     import shutil
     import signal
     import tempfile

@@ -39,6 +39,14 @@ def no_remote(pub):
     git(pub.path, "remote", "remove", "origin")
 
 
+def in_job(pub, monkeypatch, s):
+    """Publish's own check job of `s`, run here: `gate publish --in-job`, which publish's queue
+    starts, with no remote for publish itself to read first."""
+    gid = "20261219-010203-901"
+    monkeypatch.setenv(gate.JOB_MARK, gid)
+    return publish.check_job([str(pub.path), s], pub.root, gid), pub.out
+
+
 def seen_main(pub):
     """The `refs/heads/main` the recipe saw."""
     return pub.said("revs")[1]
@@ -64,19 +72,19 @@ def test_l1_publish_with_a_remote_main_behind_the_sha_pins_it(pub, capsys):
     assert pub.said("revs") == [s, behind] and pub.record(gid)["main"] == behind
 
 
-def test_l1_publish_with_no_remote_pins_the_first_parent(pub, capsys):
+def test_l1_publish_with_no_remote_pins_the_first_parent(pub, monkeypatch):
     s = ready(pub, ON, ("x.txt", "x\n"))
     no_remote(pub)
-    gid = publish_check(pub, capsys)
-    assert pub.result(gid)["exit"] == 0, pub.log(gid)
-    assert seen_main(pub) == parent(pub, s) and pub.record(gid)["main"] == parent(pub, s)
+    code, err = in_job(pub, monkeypatch, s)
+    assert code == 0, err
+    assert seen_main(pub) == parent(pub, s)
 
 
-def test_l1_publish_with_a_remote_main_equal_to_the_sha_pins_the_first_parent(pub, capsys):
+def test_l1_publish_with_a_remote_main_equal_to_the_sha_pins_the_first_parent(pub, monkeypatch):
     s = ready(pub, ON, ("x.txt", "x\n"))
     set_origin(pub, s)
-    gid = publish_check(pub, capsys)
-    assert pub.result(gid)["exit"] == 0, pub.log(gid)
+    code, err = in_job(pub, monkeypatch, s)
+    assert code == 0, err
     assert seen_main(pub) == parent(pub, s)
 
 
@@ -112,12 +120,12 @@ def test_l1_a_main_that_moved_past_the_sha_while_the_job_waited(pub, monkeypatch
     assert pub.said("revs") == [sha, behind]
 
 
-def test_l1_a_merge_commit_pins_its_first_parent(pub, capsys):
+def test_l1_a_merge_commit_pins_its_first_parent(pub, monkeypatch):
     s = ready(pub, ON)                      # main's head is the merge of main into work
     assert len(git(pub.path, "rev-list", "--parents", "-n", "1", s).split()) == 3
     no_remote(pub)
-    gid = publish_check(pub, capsys)
-    assert pub.result(gid)["exit"] == 0, pub.log(gid)
+    code, err = in_job(pub, monkeypatch, s)
+    assert code == 0, err
     assert seen_main(pub) == parent(pub, s, 1) != parent(pub, s, 2)
 
 
@@ -168,8 +176,10 @@ def test_l2_a_commit_that_breaks_one_component_is_red(pub, capsys):
     git(pub.path, "merge", "-q", "--ff-only", "work")
     git(pub.path, "push", "-q", "origin", "main")
     git(pub.path, "fetch", "-q", "origin")
-    s = ready(pub, ON, ("two/broken", "x\n"))
-    assert s == pub.main()
+    pub.sha = pub.commit("two/broken", "x\n")
+    git(pub.path, "merge", "-q", "--ff-only", "work")
+    s = pub.main()
+    assert s == pub.sha
     gid = publish_check(pub, capsys)
     assert pub.result(gid)["exit"] != 0, pub.log(gid)
     assert (pub.out / "ran").read_text().split() == ["two"]
@@ -194,7 +204,7 @@ def test_l3_record_proves_refuses_an_empty_comparison(pub, capsys, main):
                            "no commit": None}[main])
     capsys.readouterr()
     assert publish.proof(pub.root, str(pub.path), "scratch", s) is None
-    assert "compares %s with nothing" % gid in capsys.readouterr().err
+    assert "proof: %s compares %s with nothing: " % (gid, s[:12]) in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("main", ["head", "descendant", "unreadable"])

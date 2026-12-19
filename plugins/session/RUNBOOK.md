@@ -1311,6 +1311,10 @@ agentik session gate import-results               # every kept result.json into 
   `checkout: not removed: <why>`, and changes no result. With the key on, `gate publish` takes a
   landing, a batch-merge or the record of a check in a checkout as its proof, and no other `make
   check`: where nothing proves main's head, `agentik session gate run <repo> --check` does.
+  A check of main's own commit, or of one behind it, pins `main` at the remote-tracking main
+  where that is a proper ancestor of the commit, else at its first parent, so the check compares
+  the commit with the base it is pushed over; a commit with neither is `red checkout exit 2`, and
+  a record whose `main` is its head or after it proves nothing and clears no red.
 - `agentik session gate run <repo> --no-queue [--json] ...` is the contention probe (hq ADR
   154), exiting by the first of `2`, `1`, `3`, `0` that holds: `2` on any pre-slot usage
   refusal (`--no-queue` with `--within`, `--wait` or `--in-job`, the check job's own form, or

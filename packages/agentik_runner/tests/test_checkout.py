@@ -1779,8 +1779,11 @@ class VenvTextTest(Base):
         return self.make(links=lambda tree: [".venv"])
 
     def test_a_bin_script_that_names_the_source_goes_and_others_stay(self):
+        base = os.path.realpath(getattr(sys, "_base_executable", None) or sys.executable)
+        text(os.path.join(self.venv, "pyvenv.cfg"), "home = %s\ninclude-system-site-packages = false\n"
+             % os.path.dirname(base))
         os.makedirs(os.path.join(self.venv, "bin"), exist_ok=True)
-        os.symlink("/usr/bin/python3", os.path.join(self.venv, "bin", "python"))
+        os.symlink(base, os.path.join(self.venv, "bin", "python"))
         self.bin("pytest", "#!" + os.path.join(self.venv, "bin", "python"))
         self.bin("pygmentize", "#!%s/bin/python3 -E" % self.venv)
         self.bin("in-linked", "#!" + os.path.join(self.linked, ".venv", "bin", "python"))
@@ -1789,10 +1792,9 @@ class VenvTextTest(Base):
         made = self.copied()
         names = sorted(os.listdir(os.path.join(made.tree, ".venv", "bin")))
         self.assertEqual(names, ["other", "python", "tool"])
-        ver = subprocess.run(["/usr/bin/python3", "-c",
-                              "import sys; print('%d.%d' % sys.version_info[:2])"],
-                             stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+        ver = "%d.%d" % sys.version_info[:2]
         lib = os.path.join(made.tree, ".venv", "lib", "python" + ver, "site-packages", "pytest")
+        text(os.path.join(lib, "__init__.py"), "")
         text(os.path.join(lib, "__main__.py"), "import sys; print(sys.prefix)\n")
         p = subprocess.run([os.path.join(made.tree, ".venv", "bin", "python"), "-m", "pytest"],
                            cwd=made.tree, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
