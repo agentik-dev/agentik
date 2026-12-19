@@ -1641,7 +1641,7 @@ class PlainChecks:
     """The check seam's plain object (r1-m4-check-seam): no links, no kept record, and
     `make check` in the tree with this process's environment less the eight names `main` drops
     and the fresh mark, `PWD` the tree's real path. A consumer with its own check proof passes
-    its own object with these four methods."""
+    its own object with these five methods."""
 
     def links(self, tree=None):
         return []
@@ -1661,6 +1661,14 @@ class PlainChecks:
         if fresh:
             return "check: would run its own (--fresh)"
         return "check: would run its own (no kept record)"
+
+    def place(self, repo, sha, main, root=None, gid=None, log=None):
+        """Where the check and the scans of `sha` run (row s2aa-gate-checkout): None is "in
+        place", in the worktree the caller has; else a `checkout.Checkout` of `sha`, which the
+        caller runs them in and removes. `repo` is a folder of the repository, `main` the
+        commit of main the caller read and pinned, `root`, `gid` and `log` those of `run`. It
+        raises `checkout.CheckoutError` where no checkout could be made. No step calls it yet."""
+        return None
 
 
 def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, fresh=False,

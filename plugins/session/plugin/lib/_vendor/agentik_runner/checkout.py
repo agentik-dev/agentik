@@ -1,0 +1,592 @@
+"""checkout: the checkout a gate's job makes from a commit's id, for the check and the scans that
+decide a landing (row s2aa-gate-checkout). Nothing calls it yet: `place()` of `land`'s checks
+answers "in place".
+
+    <cache>/agentik/gate-checkouts/<state>/<name>/repo.git    bare, refs/heads/main alone
+    <cache>/agentik/gate-checkouts/<state>/<name>/tree        a detached worktree of the commit
+
+`<cache>` is `$XDG_CACHE_HOME`, else `~/.cache`; `<state>` the first 16 hex digits of the SHA-256
+of the gate's state root's real path, so a runner sweeps its own checkouts alone; `<name>` the
+gate id, or `pid-<n>` for a run with none. `repo.git` borrows the source's objects through
+`objects/info/alternates` and shares nothing else with it: no `.git/info`, no `.git/config`, no
+ref but `main`, pinned to the commit the caller read. What a check writes stays in it, and the
+source holds no trace of it whenever the job ends.
+
+`make` refuses with code 2, before anything is made: no repository, a shallow source, a partial
+clone (`alternates` carries no promisor remote), a path `alternates` cannot hold, a commit or
+main's commit that is absent, a name that is no gate id, a folder that is there already. Any
+failure after that is code 1, its folder removed. `environment` is what the check and the scans
+run in. `copy_venvs` copies the main checkout's virtualenvs, so a check that installs a package
+changes its own copy. `remove` takes one folder of the shape above and nothing else; `sweep`
+takes what a kill left.
+
+The Python standard library alone; Python 3.9.
+"""
+
+import fnmatch
+import hashlib
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+GATE_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[1-9][0-9]{0,11}")     # the gate's own id
+PID_NAME = re.compile(r"pid-([1-9][0-9]*)")                     # a run with no gate id
+SHAPE = ("agentik", "gate-checkouts")                           # below the cache folder
+STATE_KEY = re.compile(r"[0-9a-f]{16}")
+GIT_SAFE = ("-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+STEPS = ("folder", "repository", "objects", "main", "worktree", "confirmed", "virtualenvs")
+
+# ---- the environment's names (design/62 section 4, with F6 to F8) ---------------------------
+
+GRANT = ("AGENTIK_CPUS", "AGENTIK_MEM_MB", "GOMAXPROCS")    # the gate's grant
+JOB_MARK = "CLAUDE_SESSION_GATE_JOB"                        # and its job's mark: always kept
+DROPPED = (
+    "GOFLAGS", "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES", "MAKELEVEL",    # what runs
+    "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "VIRTUAL_ENV",
+    "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "NODE_PATH", "NODE_OPTIONS",    # code no commit holds
+    "PY", "PYTHON", "AGENTIK_CODE",                         # a Makefile takes them
+    "BASH_ENV", "ENV", "CDPATH",                            # a recipe's shell
+    "CLAUDE_SESSION_LAND_FRESH", "PWD")
+# The machine's own names: kept whatever folder their value names.
+MACHINE = ("HOME", "TMPDIR", "LANG", "TZ", "TERM", "PYENV_ROOT", "GOPATH", "GOCACHE",
+           "GOMODCACHE", "AGENTIK_HYGIENE_PRIVATE")
+MACHINE_STARTS = ("XDG_", "LC_")
+NEVER_A_MAKEFILES = ("PATH", "HOME")    # with no such name nothing runs, `make` itself included
+SET = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1",
+       "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull, "GOWORK": "off"}
+PAIRS = (("core.attributesFile", os.devnull), ("core.excludesFile", os.devnull),
+         ("user.useConfigOnly", "true"), ("advice.graftFileDeprecated", "false"))
+_KEY = re.compile(r"GIT_CONFIG_KEY_(0|[1-9][0-9]*)")
+_MAKEFILE = re.compile(r"(?:gnu)?makefile(?:\..*)?|.*\.(?:mk|mak|make)", re.I | re.S)
+_TAKEN = (re.compile(r"([^\s:#=?!+(){}]+)[ \t]*\?="), re.compile(r"\bifn?def[ \t]+([^\s#]+)"),
+          re.compile(r"[({]origin[ \t]+([^\s(){}]+)"))
+
+
+class CheckoutError(Exception):
+    """No checkout: `code` 2 for a refusal before anything was made, else 1; `note` says why."""
+
+    def __init__(self, code, note):
+        super().__init__(note)
+        self.code, self.note = code, note
+
+
+def _say(text):
+    print(text, file=sys.stderr, flush=True)
+
+
+def at(step):
+    """Called after each of `STEPS` is done. It does nothing: the tests' seam for a kill."""
+
+
+def _git(cwd, *args, env=None):
+    """A git call: (exit, stdout, the last line of stderr); no hook and no fsmonitor."""
+    p = subprocess.run(("git",) + GIT_SAFE + args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    err = os.fsdecode(p.stderr).strip().splitlines()
+    out = os.fsdecode(p.stdout)
+    return p.returncode, out[:-1] if out.endswith("\n") else out, err[-1] if err else ""
+
+
+def _must(cwd, *args, env):
+    code, out, err = _git(cwd, *args, env=env)
+    if code != 0:
+        raise CheckoutError(1, "git %s exit %d: %s" % (args[0], code, err))
+    return out
+
+
+# ---- where a checkout lies ------------------------------------------------------------------
+
+def root_for(state, env=None):
+    """The folder of the checkouts of the gate whose state root is `state`."""
+    if not state:
+        raise CheckoutError(2, "no state root: a checkout has no folder")
+    env = os.environ if env is None else env
+    cache = env.get("XDG_CACHE_HOME") or ""
+    if not os.path.isabs(cache):
+        cache = os.path.join(env.get("HOME") or os.path.expanduser("~"), ".cache")
+    key = hashlib.sha256(os.fsencode(os.path.realpath(state))).hexdigest()[:16]
+    return os.path.join(os.path.realpath(cache), *SHAPE, key)
+
+
+def folder_name(gid=None):
+    """The gate id, or `pid-<n>` of this process where there is none."""
+    if gid is None:
+        return "pid-%d" % os.getpid()
+    if not isinstance(gid, str) or not GATE_ID.fullmatch(gid):
+        raise CheckoutError(2, "%r is no gate id: a checkout has no folder" % (gid,))
+    return gid
+
+
+def _own_folder(path):
+    """Why `path` is no real folder of this user's; "" where it is one."""
+    try:
+        st = os.lstat(path)
+    except OSError as err:
+        return "%s: %s" % (path, err.strerror)
+    if stat.S_ISLNK(st.st_mode):
+        return path + " is a link"
+    if not stat.S_ISDIR(st.st_mode):
+        return path + " is no folder"
+    return "" if st.st_uid == os.getuid() else path + " is another user's"
+
+
+def _chain(root):
+    """`root` and its two parents, the outermost first."""
+    up = os.path.dirname(root)
+    return os.path.dirname(up), up, root
+
+
+def _bad_root(root):
+    """Why `root` is no folder `root_for` names, each of its three levels this user's own."""
+    agentik, checkouts, _ = _chain(root)
+    if not os.path.isabs(root) or os.path.normpath(root) != root \
+            or (os.path.basename(agentik), os.path.basename(checkouts)) != SHAPE \
+            or not STATE_KEY.fullmatch(os.path.basename(root)):
+        return "%s is no folder of gate checkouts" % root
+    return next(filter(None, map(_own_folder, _chain(root))), "")
+
+
+def _make_root(root):
+    try:
+        os.makedirs(os.path.dirname(_chain(root)[0]), exist_ok=True)
+        for path in _chain(root):
+            if not os.path.lexists(path):
+                os.mkdir(path, 0o700)
+            why = _own_folder(path)
+            if why:
+                raise CheckoutError(2, why)
+        for path in _chain(root)[1:]:
+            if stat.S_IMODE(os.lstat(path).st_mode) != 0o700:
+                os.chmod(path, 0o700)
+    except OSError as err:
+        raise CheckoutError(1, "%s: %s" % (root, err))
+
+
+# ---- removal (A7, A8): the refusals stand before the removal ---------------------------------
+
+def _named(name):
+    return isinstance(name, str) and bool(GATE_ID.fullmatch(name) or PID_NAME.fullmatch(name))
+
+
+def _refusal(root, name):
+    """Why `<root>/<name>` is not `remove`'s to take; "" where it is."""
+    if not _named(name):
+        return "%r is no gate checkout's name" % (name,)
+    return _bad_root(root) or _own_folder(os.path.join(root, name))
+
+
+def _open_up(path):
+    """Each real folder below `path` made this user's to write in, so that it can be emptied."""
+    os.chmod(path, 0o700)
+    for top, dirs, _ in os.walk(path):
+        for name in dirs:
+            p = os.path.join(top, name)
+            if not os.path.islink(p):
+                os.chmod(p, 0o700)
+
+
+def _rmtree(path):
+    """`path`, a real folder, removed, no link followed; once more where a folder in it has no
+    write mode or a last child still wrote there."""
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        _open_up(path)
+        shutil.rmtree(path)
+
+
+def remove(root, name, note=None):
+    """Remove `<root>/<name>`: whether nothing is there now. A refusal or a failure is one log
+    line and no error, so it never changes a job's result (F12); a cut goes on to the caller."""
+    say = note or _say
+    if _named(name) and not os.path.lexists(os.path.join(root, name)):
+        return True
+    why = _refusal(root, name)
+    if why:
+        say("checkout: not removed: " + why)
+        return False
+    path = os.path.join(root, name)
+    try:
+        _rmtree(path)
+    except OSError as err:
+        say("checkout: not removed: %s: %s" % (path, err))
+        return False
+    return True
+
+
+def _runs(pid):
+    try:
+        os.kill(int(pid), 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except OSError:
+        pass        # another user's process
+    return True
+
+
+def sweep(root, live, note=None):
+    """The names removed from `root`: each gate id `live()` does not hold, and each `pid-<n>`
+    whose process is gone. `live` gives the ids queued or running, and is called once the
+    folders are listed, so a job that starts meanwhile keeps its own."""
+    if not os.path.lexists(root):
+        return []
+    why = _bad_root(root)
+    if why:
+        (note or _say)("checkout: not swept: " + why)
+        return []
+    names = sorted(os.listdir(root))
+    ids, gone = set(live()), []
+    for name in names:
+        pid = PID_NAME.fullmatch(name)
+        if pid and not _runs(pid.group(1)) or GATE_ID.fullmatch(name) and name not in ids:
+            if remove(root, name, note):
+                gone.append(name)
+    return gone
+
+
+# ---- the environment (section 4) -------------------------------------------------------------
+
+def makefile_names(tree):
+    """The names a tracked Makefile of `tree` takes from its caller, by `?=`, `ifdef`, `ifndef`
+    or `origin` (F6); a name a Makefile computes is not read."""
+    env = environment(os.environ, None, ())
+    real, names = os.path.realpath(tree), set()
+    for path in _must(tree, "ls-files", "-z", env=env).split("\0"):
+        if not _MAKEFILE.fullmatch(os.path.basename(path)):
+            continue
+        full = os.path.realpath(os.path.join(real, path))
+        if not _inside(full, real) or not os.path.isfile(full):
+            continue
+        with open(full, encoding="utf-8", errors="surrogateescape") as fh:
+            text = fh.read().replace("\\\n", " ")
+        for form in _TAKEN:
+            names.update(n for n in form.findall(text) if "$" not in n)
+    return names
+
+
+def _inside(path, folder):
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+
+
+def _within(checkouts):
+    """A test of a path: whether it lies in one of `checkouts`, by its text, its real path or
+    the identity of a folder above it (so another spelling of its case is the same folder)."""
+    tops, ids = set(), set()
+    for top in checkouts:
+        tops.update((os.path.normpath(top), os.path.realpath(top)))
+        try:
+            st = os.stat(top)
+        except OSError:
+            continue
+        ids.add((st.st_dev, st.st_ino))
+
+    def test(path):
+        real = os.path.realpath(path)
+        if any(_inside(p, top) for p in (os.path.normpath(path), real) for top in tops):
+            return True
+        while ids:
+            try:
+                st = os.stat(real)
+                if (st.st_dev, st.st_ino) in ids:
+                    return True
+            except OSError:
+                pass
+            if os.path.dirname(real) == real:
+                break
+            real = os.path.dirname(real)
+        return False
+
+    return test
+
+
+def _barrier_pairs(barrier):
+    """The complete pairs of `barrier`, in the numeric order of their numbers."""
+    found = (_KEY.fullmatch(name) for name in barrier or ())
+    nums = sorted((m.group(1) for m in found if m), key=lambda n: (len(n), n))
+    return [(barrier["GIT_CONFIG_KEY_" + n], barrier["GIT_CONFIG_VALUE_" + n])
+            for n in nums if "GIT_CONFIG_VALUE_" + n in barrier]
+
+
+def environment(env, barrier, checkouts, tree=None, drop=(), attr_source=None, note=None):
+    """The environment of a check or a scan, a new mapping; `env` is never written.
+
+    `barrier` holds the push barrier's pairs as their reader gives them (session's
+    `land.barrier_pairs`): kept in order, from 0, `PAIRS` after them. `checkouts` are the folders
+    of the repository's own checkouts: a variable whose value is a path in one, or a list that
+    holds one, goes, its name in the log; `PATH` loses such an entry, an empty one and a relative
+    one. `tree` is where the commands run: `PWD`, and the Makefiles whose names go. `drop` is
+    `gate.check_drop`. `attr_source`, the empty tree's id, is given for a scan alone."""
+    within = _within(checkouts)
+    taken = set(DROPPED)
+    if tree is not None:
+        taken |= makefile_names(tree) - set(NEVER_A_MAKEFILES)
+    out, lost = {}, []
+    for name, value in env.items():
+        if name == JOB_MARK or name in GRANT:
+            out[name] = value
+        elif name.startswith("GIT_") or name in taken \
+                or any(fnmatch.fnmatchcase(name, p) for p in drop):
+            continue
+        elif name == "PATH":
+            kept = [p for p in value.split(os.pathsep) if os.path.isabs(p) and not within(p)]
+            if kept:
+                out[name] = os.pathsep.join(kept)
+        elif name in MACHINE or name.startswith(MACHINE_STARTS):
+            out[name] = value
+        elif any(os.path.isabs(p) and within(p) for p in [value] + value.split(os.pathsep)):
+            lost.append(name if name.isprintable() else ascii(name))
+        else:
+            out[name] = value
+    if lost:
+        (note or _say)("checkout: dropped from the environment, a path in a checkout of this "
+                       "repository: " + ", ".join(sorted(lost)))
+    out.update(SET)
+    pairs = _barrier_pairs(barrier) + list(PAIRS)
+    for n, (key, value) in enumerate(pairs):
+        out["GIT_CONFIG_KEY_%d" % n], out["GIT_CONFIG_VALUE_%d" % n] = key, value
+    out["GIT_CONFIG_COUNT"] = str(len(pairs))
+    if attr_source is not None:
+        out["GIT_ATTR_SOURCE"] = attr_source
+    if tree is not None:
+        out["PWD"] = os.path.realpath(tree)
+    return out
+
+
+# ---- the virtualenvs (section 5) -------------------------------------------------------------
+
+def digest(folder):
+    """16 hex digits over the path, the size and the modification time of each file below
+    `folder`, a link counted as a file and never followed (F14)."""
+    rows = []
+
+    def gone(err):      # a name that went between two reads differs from the next digest
+        if not isinstance(err, FileNotFoundError):
+            raise err
+        rows.append(b"gone\0" + os.fsencode(err.filename or ""))
+
+    for top, dirs, names in os.walk(folder, onerror=gone):
+        for name in names + [d for d in dirs if os.path.islink(os.path.join(top, d))]:
+            path = os.path.join(top, name)
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError as err:
+                gone(err)
+                continue
+            rows.append(b"%s\0%d\0%d" % (os.fsencode(os.path.relpath(path, folder)),
+                                         st.st_size, st.st_mtime_ns))
+    h = hashlib.sha256()
+    for row in sorted(rows):
+        h.update(b"%d\0%s" % (len(row), row))
+    return h.hexdigest()[:16]
+
+
+def _cp(source, target):
+    """The copy, copy-on-write where the volume can, links and times kept: (exit, its last
+    line). macOS's own `cp`, since another one on `PATH` has no `-c`."""
+    argv = ("/bin/cp", "-cRp") if sys.platform == "darwin" else ("cp", "-Rp", "--reflink=auto")
+    p = subprocess.run(argv + (source, target), stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    err = os.fsdecode(p.stderr).strip().splitlines()
+    return p.returncode, err[-1] if err else ""
+
+
+def _cut_loose(source, target):
+    """Make the copy its own: a link that leads into the source leads into the copy, and no
+    `bin/pip*` is left, whose first line names the source's interpreter."""
+    for top, dirs, names in os.walk(target):
+        for name in dirs + names:
+            path = os.path.join(top, name)
+            if not os.path.islink(path):
+                continue
+            head, tail = os.path.split(os.path.join(top, os.readlink(path)).rstrip("/"))
+            leads = os.path.normpath(os.path.join(os.path.realpath(head), tail))
+            if _inside(leads, source):
+                os.unlink(path)
+                os.symlink(os.path.normpath(os.path.join(target, os.path.relpath(leads, source))),
+                           path)
+    bin_ = os.path.join(target, "bin")
+    if not _inside(os.path.realpath(bin_), os.path.realpath(target)):
+        raise CheckoutError(1, "%s: its bin is a link out of it" % source)
+    if os.path.isdir(bin_):
+        for name in os.listdir(bin_):
+            if name.startswith("pip"):
+                os.unlink(os.path.join(bin_, name))
+
+
+def copy_venv(source, target):
+    """Copy the folder `source` to `target`, which is not there: the source's digest, read
+    before and after. Where the two differ, one more copy; where they differ again, an error."""
+    source = os.path.realpath(source)
+    before = digest(source)
+    for _ in range(2):
+        code, why = _cp(source, target)
+        after = digest(source)
+        if after == before:
+            if code != 0:
+                raise CheckoutError(1, "the copy of %s exit %d: %s" % (source, code, why))
+            _cut_loose(source, target)
+            return before
+        before = after
+        if os.path.lexists(target):
+            _rmtree(target)
+    raise CheckoutError(1, "%s changed while it was copied, twice" % source)
+
+
+def _parent_there(base, name):
+    """Whether `name` is a relative path whose parent folders are there in `base`, no link."""
+    if not isinstance(name, str) or not name or "\0" in name or "\\" in name \
+            or any(p in ("", ".", "..") for p in name.split("/")):
+        return False
+    cur = base
+    for part in name.split("/")[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur) or not os.path.isdir(cur):
+            return False
+    return True
+
+
+def copy_venvs(main_checkout, tree, names, env, note=None):
+    """Copy each of `names`, `gate.check_links`, from the main checkout's folder into `tree`:
+    {name: digest}. One that is absent there, is already in the tree, or that the commit does
+    not ignore is not copied, and the log says so; none is made."""
+    say, out = note or _say, {}
+    for name in names:
+        why = ""
+        if not _parent_there(tree, name):
+            why = "parent folder absent in the checkout"
+        elif os.path.lexists(os.path.join(tree, name)):
+            why = "already in the checkout"
+        elif main_checkout is None or not os.path.isdir(os.path.join(main_checkout, name)):
+            why = "absent in the main checkout"
+        # A file in it is asked for: a rule that ends in `/` names a folder, and none is there.
+        elif _git(tree, "check-ignore", "-q", "--", name + "/pyvenv.cfg", env=env)[0] != 0:
+            why = "not ignored by the commit"
+        if why:
+            say("checkout: %s not copied: %s" % (name, why))
+            continue
+        out[name] = copy_venv(os.path.join(main_checkout, name), os.path.join(tree, name))
+    return out
+
+
+# ---- the checkout (section 3) ------------------------------------------------------------------
+
+class Checkout:
+    """A checkout that was made: `root`, `name`, `path` (its folder), `repo`, `tree`, `sha`,
+    `main` (the pinned commit), `common` (the source's common directory), `checkouts` (the
+    source's own), `empty_tree` (its id in the repository's object format) and `venvs`
+    ({name: digest})."""
+
+    def __init__(self, root, name, source, sha, main, note=None):
+        self.root, self.name, self.sha, self.main = root, name, sha, main
+        self.path = os.path.join(root, name)
+        self.repo, self.tree = os.path.join(self.path, "repo.git"), os.path.join(self.path, "tree")
+        self.common, self.checkouts = source["common"], source["checkouts"]
+        self.empty_tree, self.venvs, self._note = None, {}, note
+
+    def environment(self, env, barrier, drop=(), scan=False):
+        """`environment` of a check here, or of a scan with `scan`."""
+        return environment(env, barrier, self.checkouts, self.tree, drop,
+                           self.empty_tree if scan else None, self._note)
+
+    def remove(self):
+        return remove(self.root, self.name, self._note)
+
+
+def _read_source(source, sha, main, env):
+    """Step 1: what the source is, or the refusal. Nothing is written."""
+    def ask(*args):
+        return _git(source, *args, env=env)
+
+    try:
+        code, common, err = ask("rev-parse", "--path-format=absolute", "--git-common-dir")
+    except OSError as gone:
+        code, err = 1, str(gone)
+    if code != 0:
+        raise CheckoutError(2, "no repository at %s: %s" % (source, err))
+    common = os.path.realpath(common)
+    if ask("rev-parse", "--is-shallow-repository")[1] != "false":
+        raise CheckoutError(2, "%s is shallow: fetch its whole history (git fetch --unshallow)"
+                            % source)
+    objects = os.path.realpath(os.path.join(common, "objects"))
+    code, promisors, _ = ask("config", "--type=bool", "--get-regexp", r"^remote\..*\.promisor$")
+    pack = os.path.join(objects, "pack")
+    if code not in (0, 1) or any(ln.endswith(" true") for ln in promisors.splitlines()) \
+            or ask("config", "--get", "extensions.partialClone")[0] != 1 \
+            or os.path.isdir(pack) and any(n.endswith(".promisor") for n in os.listdir(pack)):
+        raise CheckoutError(2, "%s is a partial clone: its missing objects cannot be borrowed"
+                            % source)
+    if "\n" in objects:
+        raise CheckoutError(2, "%r: a path with a line break is none git's alternates can hold"
+                            % objects)
+    fmt = ask("rev-parse", "--show-object-format")[1]
+    for commit, what in ((sha, "commit"), (main, "main's commit")):
+        # The whole id, never a ref's name, an abbreviation or a tag that peels to a commit.
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) \
+                or ask("rev-parse", "-q", "--verify", commit + "^{commit}")[1] != commit:
+            raise CheckoutError(2, "%s %s is not in %s" % (what, commit, source))
+    blocks = [b.split("\0") for b in
+              ask("worktree", "list", "--porcelain", "-z")[1].split("\0\0") if b]
+    lists = [(b[0][len("worktree "):], "bare" in b) for b in blocks]
+    return {"common": common, "objects": objects, "format": fmt,
+            "tree": ask("rev-parse", "-q", "--verify", sha + "^{tree}")[1],
+            "main_checkout": lists[0][0] if lists and not lists[0][1] else None,
+            "checkouts": [path for path, bare in lists if not bare]}
+
+
+def make(source, sha, main, state, gid=None, links=None, note=None, env=None):
+    """The `Checkout` of `sha`, with main pinned at `main`, made from the repository that the
+    folder `source` is in, under the gate whose state root is `state`. `links(tree)` gives the
+    names of the virtualenvs to copy, read from the checkout's own files. The caller removes it.
+    Raises `CheckoutError`; a cut raised while it is made removes the folder and goes on."""
+    held = os.environ if env is None else env
+    genv = environment(held, None, ())
+    read = _read_source(source, sha, main, genv)
+    made = Checkout(root_for(state, held), folder_name(gid), read, sha, main, note)
+    if os.path.lexists(made.path):
+        raise CheckoutError(2, made.path + " is there already")
+    _make_root(made.root)
+    try:
+        os.mkdir(made.path, 0o700)
+    except FileExistsError:
+        raise CheckoutError(2, made.path + " is there already")
+    except OSError as err:
+        raise CheckoutError(1, str(err))
+    try:
+        at("folder")
+        _fill(made, read, links, genv, note)
+    except BaseException as err:
+        made.remove()
+        if isinstance(err, OSError):
+            raise CheckoutError(1, str(err))
+        raise
+    return made
+
+
+def _fill(made, read, links, env, note):
+    """Steps 2 to 5, in the folder `make` made."""
+    _must(made.path, "init", "-q", "--bare", "--template=", "--initial-branch=main",
+          "--object-format=" + read["format"], made.repo, env=env)
+    at("repository")
+    info = os.path.join(made.repo, "objects", "info")
+    os.makedirs(info, exist_ok=True)
+    with open(os.path.join(info, "alternates"), "wb") as fh:
+        fh.write(os.fsencode(read["objects"]) + b"\n")
+    at("objects")
+    _must(made.repo, "update-ref", "refs/heads/main", made.main, env=env)
+    made.empty_tree = _must(made.repo, "hash-object", "-t", "tree", "--stdin", env=env)
+    at("main")
+    _must(made.repo, "worktree", "add", "-q", "--detach", made.tree, made.sha, env=env)
+    at("worktree")
+    if _must(made.tree, "rev-parse", "--verify", "HEAD", env=env) != made.sha:
+        raise CheckoutError(1, "the checkout's HEAD is not " + made.sha)
+    if _must(made.tree, "rev-parse", "--verify", "HEAD^{tree}", env=env) != read["tree"]:
+        raise CheckoutError(1, "the checkout's tree is not that of " + made.sha)
+    if _must(made.tree, "ls-files", "-z", "--others", env=env):
+        raise CheckoutError(1, "an untracked file is in the checkout")
+    at("confirmed")
+    if links is not None:
+        made.venvs = copy_venvs(read["main_checkout"], made.tree, links(made.tree), env, note)
+    at("virtualenvs")

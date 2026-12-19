@@ -627,8 +627,9 @@ def dry_check(root, repo, tree, branch, given, head, fresh, stamp):
 
 class SessionChecks:
     """The landing's check seam (r1-m4-check-seam): `land` and `train` reach the check only
-    through an object with these four methods, each one call of session's check proof above
-    with the caller's arguments. `check_main` and `kept_for_run` call the functions directly."""
+    through an object with these five methods, each one call of session's check proof above
+    with the caller's arguments, but `place`, the runner's own answer, "in place".
+    `check_main` and `kept_for_run` call the functions directly."""
 
     def links(self, tree=None):
         if tree is None:
@@ -645,6 +646,9 @@ class SessionChecks:
 
     def dry(self, root, repo, tree, branch, given, head, fresh, stamp):
         return dry_check(root, repo, tree, branch, given, head, fresh, stamp)
+
+    def place(self, repo, sha, main, root=None, gid=None, log=None):
+        return _runner.PlainChecks().place(repo, sha, main, root, gid, log)
 
 
 def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, fresh=False,
