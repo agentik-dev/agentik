@@ -85,8 +85,6 @@ PACKAGE = re.compile(r"(?:@[a-z0-9._-]+/)?[a-z0-9][a-z0-9._-]*\Z", re.I)
 VENDOR = os.path.join("lib", "_vendor")
 HASHES = "MANIFEST.sha256"
 HASH_ROW = re.compile(r"([0-9a-f]{64})  (\S.*)\Z")
-# bytecode is no part of what an install takes (agentik_install's SKIP_DIRS and SKIP_FILES)
-TAKEN = (".", ":(exclude,glob)**/__pycache__/**", ":(exclude,glob)**/*.pyc", ":(exclude,glob)**/.DS_Store")
 
 
 def readers(answers, read):
@@ -271,6 +269,13 @@ def origin(source):
     return None, "GitHub " + found.group(1) if found else None
 
 
+def sources(listed):
+    """A catalogue's {plugin: source} as one text, to be compared whole (R42); None where unread."""
+    if listed is None:
+        return None
+    return json.dumps(sorted(([str(k), v] for k, v in listed.items()), key=lambda x: x[0]), sort_keys=True)
+
+
 def unlisted(root):
     """None where the package's vendored files are the ones its manifest lists, each by its hash;
     else what is not. The manifest covers no other file of the package."""
@@ -331,7 +336,7 @@ def receipt_row(row):
 
 
 class Update:
-    bound, tied = {}, {}  # see __init__; an update that judged nothing has none
+    bound, tied, catalogues = {}, {}, {}  # see __init__; an update that judged nothing has none
 
     def __init__(self, cmd, nouns):
         self.cmd, self.t, self.env, self.o = cmd, cmd.t, cmd.env, cmd.opts
@@ -352,7 +357,7 @@ class Update:
         self.unfit = None  # the failure of a checkout pulled and not installed (R14)
         # a judged repo's identity -> (its top, its HEAD at the verdict, {a folder installed from:
         # its changes then}), and -> those folders, of each that a plugin is installed from (R30)
-        self.bound, self.tied = {}, {}
+        self.bound, self.tied, self.catalogues = {}, {}, {}
         self.astray = []  # the findings of R28
         self.released, self.free, self.bare = [], {}, []  # R27: what is a release; its plugins; no hashes
 
@@ -820,6 +825,7 @@ class Update:
             if release or kind not in ("directory", "file"):
                 if local:
                     add(local, record, exact=True, market=True)
+                    self.catalogues[page] = sources(listed)
                 else:
                     self.released.append("the marketplace %s" % name)
                 for src in (listed or {}).values():
@@ -834,6 +840,7 @@ class Update:
                 self.refuse("local-source", folder if why else page,
                             "%s; %s names it" % (why or "cannot be read", record))
                 continue
+            self.catalogues[page] = sources(listed)
             paths = [p for p in (origin(src)[0] for src in listed.values()) if p]
             for path in paths:
                 add(path, page, exact=True, market=True)
@@ -964,13 +971,52 @@ class Update:
             return None
         return p.stdout.decode("utf-8", "surrogateescape") if p and p.returncode == 0 else None
 
-    def _changes(self, folder):
-        """What differs in `folder` from HEAD, "" where nothing does, None where git cannot say."""
-        names = self._git(folder, "status", "--porcelain", "--untracked-files=all", "--", *TAKEN)
-        if not names:
-            return names
-        text = self._git(folder, "diff", "HEAD", "--binary", "--", *TAKEN)
-        return None if text is None else names + text
+    def _content(self, folder):
+        """{path below `folder`: (mode, git's blob id)} of each file an install takes from it, read
+        from its bytes and mode on disk (`__pycache__`, `*.pyc` and `.DS_Store` aside, as agentik_install leaves them); None where one cannot be
+        read. Marks in the index, ignored and untracked files count as any other (R41)."""
+        found = {}
+        try:
+            for at, dirs, files in os.walk(folder):
+                links = [d for d in dirs if os.path.islink(os.path.join(at, d))]
+                dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", ".git") and d not in links)
+                for name in files + links:
+                    if name in (".git", ".DS_Store") or name.endswith(".pyc"):
+                        continue
+                    path = os.path.join(at, name)
+                    st = os.lstat(path)
+                    if stat.S_ISLNK(st.st_mode):
+                        mode, data = "120000", os.fsencode(os.readlink(path))
+                    elif stat.S_ISREG(st.st_mode):
+                        mode = "100755" if st.st_mode & 0o111 else "100644"
+                        with open(path, "rb") as fh:
+                            data = fh.read()
+                    else:
+                        return None
+                    blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+                    found[os.path.relpath(path, folder).replace(os.sep, "/")] = (mode, blob)
+        except (OSError, ValueError):
+            return None
+        return found
+
+    def _commit_content(self, top, folder):
+        """_content's shape for what the commit at HEAD of `top` holds below `folder`; None where
+        git cannot say."""
+        rel = os.path.relpath(os.path.realpath(folder), os.path.realpath(top)).replace(os.sep, "/")
+        text = self._git(top, "ls-tree", "-r", "-z", "--full-tree", "HEAD")
+        if text is None or rel.startswith(".."):
+            return None
+        found, head = {}, "" if rel == "." else rel + "/"
+        for row in text.split("\0"):
+            meta, _, path = row.partition("\t")
+            parts = meta.split()
+            if len(parts) != 3 or not path.startswith(head):
+                continue
+            path = path[len(head):]
+            if "__pycache__" in path.split("/") or path.endswith(".pyc") or path.rpartition("/")[2] == ".DS_Store":
+                continue
+            found[path] = (parts[0], parts[2])
+        return found
 
     def own(self):
         """(the identity of the repository this command runs from, its plugin's folder there)."""
@@ -980,7 +1026,7 @@ class Update:
     def bind(self, key, top, folders=()):
         """Keep what the verdict that follows is on: a change after this is seen by `shifted`."""
         self.bound = dict(self.bound)
-        self.bound[key] = (top, self._head(top), {f: self._changes(f) for f in folders})
+        self.bound[key] = (top, self._head(top), {f: self._content(f) for f in folders})
 
     def shifted(self, key, folder=None):
         """None where the judged repository stands at the commit judged and `folder`, which is
@@ -992,14 +1038,20 @@ class Update:
         if now is None or now != head:
             return "ancestry: refused: moved: %s: its HEAD is %s, and %s was judged" % (
                 top, (now or "unreadable")[:12], (head or "nothing")[:12])
-        if folder is not None:
-            now = self._changes(folder)
-            if now is None or now != then.get(folder, ""):
+        if folder is not None:  # as at the verdict, or else the commit judged itself (R41)
+            now, was = self._content(folder), then.get(folder)
+            was = was if folder in then else self._commit_content(top, folder)
+            if now is None or was is None or now != was:
                 return "ancestry: refused: not-as-judged: %s: %s was changed after the verdict" % (top, folder)
         return None
 
     def adrift(self):
-        """The first finding on a repository that a marketplace here is served from, or None."""
+        """The first finding on a repository that a marketplace here is served from, or None; also
+        where a local marketplace's catalogue now names other sources than those judged (R42). A
+        release's catalogue is read again by `offered`."""
+        for page, then in self.catalogues.items():
+            if sources(self.listed(page)) != then:
+                return "ancestry: refused: not-as-judged: %s: it names other sources than those judged" % page
         for key, folders in self.tied.items():
             for folder in folders or [None]:
                 line = self.shifted(key, folder)
@@ -1031,11 +1083,11 @@ class Update:
                 self.t.line("update.ancestry.named", err=True, style="hint", line=line)
             self.told.add(line)
 
-    def judge_pulled(self, path):
+    def judge_pulled(self, path, folders=()):
         """Judge a checkout at the HEAD its pull brought (R14). True where what it holds may be
         installed; else `unfit` is the failure that ends the run, with the findings."""
         top = find_git_top(os.path.realpath(path)) or path
-        self.bind(checkouts.repo_key(path) or path, top)  # no folder: after a pull each is clean
+        self.bind(checkouts.repo_key(path) or path, top, folders)  # what each install takes, as judged
         try:
             got = self.judge(top)
             code, lines = got.code, list(got.lines)
@@ -1308,7 +1360,11 @@ class Update:
                 if os.path.isfile(installer) and os.access(installer, os.X_OK):
                     install = "%s install-cli" % shlex.quote(installer)
             if (install or (key is not None and key == own)) and (key is None or key not in fit):
-                if not self.judge_pulled(repo_path):
+                folders = [p if n == "agentik-observer" else os.path.join(p, "plugin")
+                           for n, p in self.selected_sources() if checkouts.repo_key(p) == key]
+                if key is not None and key == own:
+                    folders.append(self.own()[1])
+                if not self.judge_pulled(repo_path, dict.fromkeys(folders)):
                     return did_any
                 fit.add(key)
             elif not install:  # it moved, and nothing that follows is installed from it
