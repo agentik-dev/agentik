@@ -380,6 +380,7 @@ class A5TheGateList(Base):
 PAD = "# pad\n" * 12000  # past the gate's 64 KiB
 OWN = ".claude/edit-gates"
 COPY = OWN + " as refs/heads/main holds it"
+USERS = os.path.join("home", ".claude", "edit-gates")  # the user's own list
 
 
 class World:
@@ -398,7 +399,7 @@ class World:
 
     def git(self, top, *args):
         env = {"HOME": self.home, "PATH": SYSTEM_PATH, "GIT_CONFIG_NOSYSTEM": "1"}
-        return subprocess.run(["git", "-C", top, "-c", "user.name=a", "-c", "user.email=a@b.invalid"]
+        return subprocess.run(["git", "-C", top, "-c", "user.name=a", "-c", "user.email=a"]
                               + list(args), env=env, check=True, capture_output=True, text=True).stdout
 
     def repository(self, top, *flags):
@@ -662,12 +663,12 @@ SHAPES = (
      above("quince/%s\n" % REL, ("code/quince", "Makefile\n"))),
     ("a folder's list above a member's worktree", True, "code/" + OWN, member_worktree("quince/%s\n" % REL)),
     ("a member's list does not reach its worktree", False, None, member_worktree(None, "**/config.yaml\n")),
-    ("the user's list", True, "home/.claude/edit-gates", user("TOP/%s\n" % REL)),
-    ("the user's list, ~/ and a glob", True, "home/.claude/edit-gates", user("~/code/*/%s\n" % REL)),
+    ("the user's list", True, USERS, user("TOP/%s\n" % REL)),
+    ("the user's list, ~/ and a glob", True, USERS, user("~/code/*/%s\n" % REL)),
     ("the user's list names another", False, None, user("~/code/pear/%s\n%s\n" % (REL, REL))),
-    ("the user's list past the bound", True, "home/.claude/edit-gates", user("/x\n" + PAD)),
-    ("the user's list is a folder", False, "home/.claude/edit-gates", user(None)),
-    ("the user's list moved", True, "home/moved/edit-gates", user("TOP/%s\n" % REL, "HOME/moved")),
+    ("the user's list past the bound", True, USERS, user("/x\n" + PAD)),
+    ("the user's list is a folder", False, USERS, user(None)),
+    ("the user's list moved", True, os.path.join("home", "moved", "edit-gates"), user("TOP/%s\n" % REL, "HOME/moved")),
     ("the user's list moved by ~/", True, "/moved/edit-gates", user("TOP/%s\n" % REL, "~/moved")),
     ("HOME a link, the user's list", True, "-link/.claude/edit-gates", home_by_a_link("~/code/quince/%s\n" % REL)),
     ("HOME a link, the user's list, a glob", True, "-link/.claude/edit-gates", home_by_a_link("~/code/*/%s\n" % REL)),
