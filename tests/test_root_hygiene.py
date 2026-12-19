@@ -470,6 +470,39 @@ class GateReadTest(RootHygieneBase):
         self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
         self.assertIn("graft", out.stderr)
 
+    def test_a_null_graft_file_gives_the_answer_of_a_run_without_it(self):
+        """GIT_GRAFT_FILE=/dev/null holds no graft, and git given it reads no info/grafts: the
+        red answer and the green one are those of a run without it, an info/grafts on disk or
+        not."""
+        self.drop()
+        null = dict(self.env, GIT_GRAFT_FILE=os.devnull)
+        ranges = (("main..side", 1), ("%s..main" % self.base, 0))
+        plain = {rng: self.hygiene_in(self.mono, rng) for rng, _ in ranges}
+        for on_disk in (False, True):
+            if on_disk:
+                grafts = self.mono / ".git" / "info" / "grafts"
+                grafts.parent.mkdir(parents=True, exist_ok=True)
+                grafts.write_text(git(self.mono, "rev-parse", "side") + "\n")
+                self.assertEqual(self.hygiene_in(self.mono, "main..side").returncode, 2)
+            for rng, code in ranges:
+                with self.subTest(range=rng, info_grafts=on_disk):
+                    self.assertEqual(plain[rng].returncode, code, plain[rng].stderr)
+                    out = self.hygiene_in(self.mono, rng, null)
+                    self.assertEqual((out.returncode, out.stdout), (code, plain[rng].stdout),
+                                     out.stderr)
+
+    def test_a_graft_variable_naming_a_real_file_exits_2(self):
+        """Any other file is a graft file still, an empty one too."""
+        self.drop()
+        for name, text in (("empty", ""), ("full", self.main + "\n")):
+            with self.subTest(name):
+                grafts = self.tmp / name
+                grafts.write_text(text)
+                out = self.hygiene_in(self.mono, "main..side",
+                                      dict(self.env, GIT_GRAFT_FILE=str(grafts)))
+                self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+                self.assertIn("graft file, %s" % grafts.resolve(), out.stderr)
+
     def test_replace_refs_on_mains_lists_change_nothing(self):
         sha = self.drop()
         for path in (LIST, "plugins/one/" + LIST):
