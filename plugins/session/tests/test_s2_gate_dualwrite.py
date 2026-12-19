@@ -42,6 +42,17 @@ def rows(path) -> list:
         return c.execute("SELECT %s FROM gate_jobs ORDER BY job_id" % COLUMNS).fetchall()
 
 
+def bare(db):
+    """The store as a copy, a restore or Homebrew's SQLite leaves it: closed whole, with no
+    `-wal` and no `-shm` beside it (S10)."""
+    with contextlib.closing(sqlite3.connect(str(db), isolation_level=None)) as c:
+        c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    for side in ("-wal", "-shm"):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(str(db) + side)
+    assert [p.name for p in db.parent.glob("state.db*")] == ["state.db"]
+
+
 def world(tmp_path, name) -> World:
     (tmp_path / name).mkdir()
     return World(tmp_path / name)
@@ -143,6 +154,14 @@ def test_finished_job_has_row_equal_to_file(tmp_path):
     assert "state.db" not in log_of(w, gid)
 
 
+def test_a_store_with_no_side_files_gets_its_row(tmp_path):
+    w = World(tmp_path)
+    db = make_store(w)
+    bare(db)
+    gid = serve(w)
+    assert [r[0] for r in rows(db)] == [gid] and "state.db" not in log_of(w, gid)
+
+
 def test_red_cut_and_flake_rows(tmp_path):
     w = World(tmp_path)
     db = make_store(w)
@@ -213,6 +232,138 @@ def test_the_row_comes_after_the_line_and_the_queue(tmp_path, monkeypatch, name)
     gid = serve(w, "a", *((STOP, HIGH) if name == "flake" else ()))
     assert seen[0] == (gid, True, False, name == "told", False)
     assert len(seen) == (2 if name == "flake" else 1)
+
+
+# ---- S12: a rerun that never ran ---------------------------------------------------------------
+
+class Enough(Exception):
+    pass
+
+
+def flaked(w):
+    """A load flake of the caller `s1` whose rerun is queued and no runner is left: both ids."""
+    spawned = []
+    def popen(argv, **kw):
+        spawned.append(argv)
+        if len(spawned) > 1:
+            raise Enough
+        kw["stdout"].write(STOP)
+        return w.popen(argv, **kw)
+    w.plan["a"] = (100, 1)
+    e = gate.enqueue(w.root, str(w.repo), ["a", "x"], ENV, [], 5400, "a label", "s1", w.t,
+                     rerun=True)
+    with pytest.raises(Enough):
+        gate.serve(w.root, w.fx(idle=0, popen=popen, loads=lambda: HIGH, load=lambda: 0.0,
+                                cores=lambda: 4, dirty=lambda repo: 0, head=lambda repo: "a" * 40,
+                                tree=lambda repo: "b" * 40))
+    (gate.gate_dir(w.root) / "runner.json").unlink()
+    again = w.result(e["id"])["rerun"]
+    assert (gate._queue(w.root) / f"{again}.json").exists()
+    assert not gate.result_path(w.root, again).exists()
+    (gate.entry_dir(w.root, again) / "log").unlink()         # the spawn that raised opened it
+    return e["id"], again
+
+
+def sent(w, gid) -> bool:
+    return (gate._inbox(w.root, "s1") / f"{gid}.json").exists()
+
+
+def watched(w, monkeypatch, first, again) -> list:
+    """At each open of the store: whether the rerun's entry is gone, whether the first's line is
+    sent, and what the first's result reads."""
+    real, seen = state_db.open, []
+    def opened(path, **kw):
+        seen.append((not (gate._queue(w.root) / f"{again}.json").exists(), sent(w, first),
+                     (gate._load(gate.result_path(w.root, first)) or {}).get("flake")))
+        return real(path, **kw)
+    monkeypatch.setattr(state_db, "open", opened)
+    return seen
+
+
+def take_out(w, road, first, again):
+    """The rerun taken out by the 30-minute bound in the runner, or by a drop of either id."""
+    if road == "bound":
+        w.t += gate.RERUN_WAIT
+        gate.serve(w.root, w.fx(idle=0))
+    else:
+        rc, text = gate.drop(w.root, again if road == "drop" else first, fx=w.fx())
+        assert rc == 0 and text.startswith(f"gate {first} ")
+
+
+ROADS = ["bound", "drop", "drop of the first"]
+
+
+@pytest.mark.parametrize("road", ROADS)
+def test_a_rerun_taken_out_has_its_row_after_the_waiter_is_served(tmp_path, monkeypatch, road):
+    w = World(tmp_path)
+    db = make_store(w)
+    first, again = flaked(w)
+    assert [r[0] for r in rows(db)] == [first]
+    seen = watched(w, monkeypatch, first, again)
+    take_out(w, road, first, again)
+    assert seen and set(seen) == {(True, True, "load, not rerun")}
+    got = {r[0]: r for r in rows(db)}
+    assert sorted(got) == sorted([first, again]) and got[again][5:7] == ("cut", 130)
+    assert got[again] == state_db._gate_row(w.result(again), str(gate.result_path(w.root, again)))
+    assert not (gate.entry_dir(w.root, again) / "log").exists()           # nothing to say
+
+
+def test_a_rerun_whose_first_is_gone_has_its_row(tmp_path, monkeypatch):
+    w = World(tmp_path)
+    db = make_store(w)
+    first, again = flaked(w)
+    gate.result_path(w.root, first).unlink()
+    seen = watched(w, monkeypatch, first, again)
+    assert gate.drop(w.root, again, fx=w.fx())[0] == 0
+    assert seen and set(seen) == {(True, False, None)}
+    assert [r[5:7] for r in rows(db) if r[0] == again] == [("cut", 130)]
+
+
+@pytest.mark.parametrize("road", ROADS)
+def test_a_locked_store_delays_no_waiter_of_a_rerun(tmp_path, monkeypatch, road):
+    monkeypatch.setattr(state_db, "BUSY_TIMEOUT_MS", 40)
+    w = World(tmp_path)
+    db = make_store(w)
+    first, again = flaked(w)
+    with contextlib.closing(sqlite3.connect(str(db), isolation_level=None)) as c:
+        c.execute("BEGIN IMMEDIATE")
+        seen = watched(w, monkeypatch, first, again)
+        take_out(w, road, first, again)
+    assert seen and set(seen) == {(True, True, "load, not rerun")}
+    assert [r[0] for r in rows(db)] == [first] and w.result(again)["exit"] == 130
+    said = log_of(w, again)
+    assert said.startswith(f"gate {again}: state.db not written: ") and "locked" in said \
+        and said.count("\n") == 1
+
+
+def test_no_store_and_a_rerun_taken_out_says_nothing(tmp_path):
+    w = World(tmp_path)
+    first, again = flaked(w)
+    before = tree(w.home)
+    take_out(w, "drop", first, again)
+    assert tree(w.home) == before and not (gate.entry_dir(w.root, again) / "log").exists()
+
+
+def test_a_take_out_finished_by_the_next_pass_writes_no_row(tmp_path, monkeypatch):
+    """The drop died after the rerun's result and before the line: the next pass sends the line
+    and, having written no result, no row; the import mends it."""
+    w = World(tmp_path)
+    db = make_store(w)
+    first, again = flaked(w)
+    def dies(*a, **kw):
+        raise Enough
+    with monkeypatch.context() as m:
+        m.setattr(gate, "_tell", dies)
+        with pytest.raises(Enough):
+            gate.drop(w.root, again, fx=w.fx())
+    assert w.result(again)["exit"] == 130 and not sent(w, first)
+    seen = watched(w, monkeypatch, first, again)
+    gate.serve(w.root, w.fx(idle=0))
+    assert sent(w, first) and not gate.entries(w.root)
+    assert seen == [] and [r[0] for r in rows(db)] == [first]
+    with contextlib.closing(state_db.open(str(db))) as c:
+        assert state_db.import_results(c, str(gate.gate_dir(w.root))) == 2
+    assert sorted(r[0] for r in rows(db)) == sorted([first, again])
 
 
 # ---- R2: the store never changes a job -------------------------------------------------------
@@ -300,6 +451,39 @@ def test_a_version_1_store_is_left_to_the_verbs(tmp_path):
         assert state_db.schema_version(c) == 1
 
 
+# One job and one import over a path that is no regular file, in a child, so that a hang fails
+# its test and does not stop the file. The socket is bound by its short name.
+NO_FILE = """
+import os, socket, sys
+from pathlib import Path
+from claude_session import gate
+from test_s2_gate_dualwrite import log_of, make_store, serve, store_path, World
+w = World(Path(sys.argv[1]))
+p = store_path(w)
+p.parent.mkdir(parents=True)
+os.chdir(str(p.parent))
+if sys.argv[2] == "socket":
+    s = socket.socket(socket.AF_UNIX)
+    s.bind(p.name)
+else:
+    (os.mkdir if sys.argv[2] == "folder" else os.mkfifo)(p.name)
+gid = serve(w)
+print(w.result(gid)["exit"], "state.db" in log_of(w, gid), os.listdir("."))
+try:
+    gate.import_results(w.root, {"HOME": str(w.home)})
+except gate.GateError as err:
+    print(str(err).startswith("no store at "), os.listdir("."))
+"""
+
+
+@pytest.mark.parametrize("kind", ["folder", "fifo", "socket"])
+def test_a_path_that_is_no_file_is_no_store(tmp_path, kind):
+    p = subprocess.run([sys.executable, "-c", NO_FILE, str(tmp_path), kind], capture_output=True,
+                       text=True, timeout=20, stdin=subprocess.DEVNULL,
+                       env={**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))})
+    assert p.stdout == "0 False ['state.db']\nTrue ['state.db']\n", p.stderr
+
+
 # ---- R3: the import, once and again ----------------------------------------------------------
 
 @pytest.fixture
@@ -332,6 +516,14 @@ def test_import_results_verb_counts(machine_, capsys):
     assert verb(capsys) == (0, "imported 2\n", "")
     assert rows(db) == [state_db._gate_row(w.result(g), str(gate.result_path(w.root, g)))
                         for g in gids]
+
+
+def test_import_over_a_store_with_no_side_files(machine_, capsys):
+    gid = serve(machine_)
+    db = make_store(machine_)
+    bare(db)
+    assert verb(capsys) == (0, "imported 1\n", "")
+    assert [r[0] for r in rows(db)] == [gid]
 
 
 def test_import_with_no_result_counts_none(machine_, capsys):
