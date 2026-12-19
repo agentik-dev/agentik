@@ -275,6 +275,7 @@ class MarketplaceTest(unittest.TestCase):
         out = os.path.join(self.tmp.name, "market")
         code_dir = os.path.join(self.tmp.name, "code")
         plant_all(code_dir, self.data["plugins"])
+        subprocess.run(["git", "init", "-q", code_dir], check=True)  # hq ADR 163: a repository's top
         p = subprocess.run(["make", "-s", "-C", str(ROOT), "local-marketplace",
                             "AGENTIK_MARKETPLACE_DIR=" + out, "AGENTIK_CODE=" + code_dir,
                             "AGENTIK_MARKETPLACE_OVERLAY=" + overlay],

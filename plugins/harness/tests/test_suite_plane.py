@@ -163,6 +163,14 @@ class SuitePlaneBase(unittest.TestCase):
         os.chmod(target, 0o755)
         return target
 
+    def observer_receipt(self):
+        """The receipt uv writes beside an observer it placed from GitHub (hq ADR 163)."""
+        path = os.path.join(self.home, ".local", "share", "uv", "tools", "agentik-observer", "uv-receipt.toml")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write('[tool]\nrequirements = [{ name = "agentik-observer", '
+                     'git = "https://github.com/agentik-dev/agentik-observer.git" }]\n')
+
     def plugin_copy(self):
         """The launcher of a copy of plugin/ in the temp folder, which is no git checkout: run from
         the repo's own plugin/, an update records the checkout and its sibling agentik-observer."""
@@ -779,6 +787,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
 
         # Stub uv and installed agentik-observer binary
         self.make_stub("agentik-observer")
+        self.observer_receipt()
         self.make_stub("uv", "#!/bin/sh\necho \"$*\" >> \"$HOME/uv_calls.log\"\nexit 0\n")
 
         # Dry run shows source pull + reinstall plan
@@ -913,6 +922,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
 
         # 4. When agentik-observer is already installed on PATH with no local checkout, zero-noun update refreshes it
         self.make_stub("agentik-observer")
+        self.observer_receipt()
         uv_log = os.path.join(self.home, "uv_calls.log")
         if os.path.exists(uv_log):
             os.unlink(uv_log)
