@@ -1140,6 +1140,116 @@ class TestReadonlyBare(Bare):
         self.assertIn("locked", str(cm.exception))
         self.assertEqual(len(seen), 1)
 
+    def reads_bare_itself(self) -> bool:
+        """Whether this SQLite opens a bare WAL store `mode=ro` by itself (Homebrew's), seen on
+        a copy in a folder of its own."""
+        with tempfile.TemporaryDirectory() as d:
+            copy = Path(d) / "copy.db"
+            copy.write_bytes(self.db.read_bytes())
+            c = sqlite3.connect("file:%s?mode=ro" % copy, uri=True)
+            try:
+                c.execute("SELECT * FROM schema_version").fetchall()
+                return True
+            except sqlite3.OperationalError:
+                return False
+            finally:
+                c.close()
+
+    def writable_again(self):
+        self.db.chmod(0o600)
+        c = self.open()
+        c.execute("INSERT INTO gate_jobs (job_id, repo_path, state, result_json) "
+                  "VALUES ('g1', '/made/up', 'exit', '/made/up/r')")
+        self.assertEqual(c.execute("SELECT job_id FROM gate_jobs").fetchall(), [("g1",)])
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes every file")
+    def test_s15_a_bare_store_that_may_only_be_read(self):
+        """SQLite would make the side files with the store's own mode, 0400, and they would
+        refuse every write after the store is writable again."""
+        self.open().close()
+        before = self.bare()
+        if self.reads_bare_itself():
+            self.skipTest("this SQLite reads a bare store mode=ro, with no second open")
+        self.db.chmod(0o400)
+        self.assertIn("may not write", self.refused(["state.db"]))
+        self.assertEqual(self.db.read_bytes(), before)
+        self.writable_again()
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes every file")
+    def test_s15_no_second_open_of_a_file_that_may_only_be_read(self):
+        """The same on every SQLite: the first open is refused as Apple's refuses it."""
+        self.open().close()
+        self.bare()
+        self.db.chmod(0o400)
+        seen = self.connects(sqlite3.OperationalError("unable to open database file"))
+        self.assertIn("may not write", self.refused(["state.db"]))
+        self.assertEqual(len(seen), 1)
+        self.writable_again()
+
+    def test_s16_a_path_with_the_signs_of_a_uri(self):
+        """`mode=ro` beside the side files, and `mode=rw` after a first open that fails."""
+        real = sqlite3.connect
+        for name in ("a?b", "a#b", "a%41b", "a b", "a ?#%41&=x b"):
+            folder = self.tmp / name
+            folder.mkdir()
+            self.db = folder / "state.db"
+            w = self.open()
+            w.execute("INSERT INTO gate_jobs (job_id, repo_path, state, result_json) "
+                      "VALUES ('g1', '/made/up', 'exit', '/made/up/r')")
+            for mode in ("ro", "rw"):
+                seen = []
+
+                def connect(target, *a, **kw):
+                    if str(target).startswith("file:"):
+                        seen.append(target[-2:])
+                        if mode == "rw" and len(seen) == 1:
+                            raise sqlite3.OperationalError("unable to open database file")
+                    return real(target, *a, **kw)
+                with self.subTest(name=name, mode=mode):
+                    with mock.patch.object(state_db.sqlite3, "connect", connect):
+                        c = self.open(readonly=True)
+                    self.assertEqual(seen, ["ro", "rw"][:1 + (mode == "rw")])
+                    self.assertEqual(c.execute("SELECT job_id FROM gate_jobs").fetchall(),
+                                     [("g1",)])
+                    c.close()
+            w.close()
+        self.assertEqual(len(list(self.tmp.iterdir())), 5)      # nothing made beside the five
+
+    def test_s16_the_connection_of_a_failed_try_is_closed(self):
+        """Each try is closed as it fails, before the next one, and the one returned is open."""
+        real = sqlite3.connect
+        self.open().close()
+        for fails, want in ((1, ["open ro", "close ro", "open rw"]),
+                            (2, ["open ro", "close ro", "open rw", "close rw"])):
+            log = []
+
+            def connect(target, *a, **kw):
+                if not str(target).startswith("file:"):
+                    return real(target, *a, **kw)
+                mode = target[-2:]
+                bad = len(log) < 2 * fails
+
+                class Seen(sqlite3.Connection):
+                    def execute(self, sql, *args):
+                        if bad and "sqlite_master" in sql:
+                            raise sqlite3.OperationalError("unable to open database file")
+                        return super().execute(sql, *args)
+
+                    def close(self):
+                        log.append("close " + mode)
+                        super().close()
+                log.append("open " + mode)
+                return real(target, *a, factory=Seen, **kw)
+            with self.subTest(fails=fails):
+                with mock.patch.object(state_db.sqlite3, "connect", connect):
+                    if fails == 1:
+                        c = self.open(readonly=True)
+                        self.assertEqual(state_db.schema_version(c), 2)
+                    else:
+                        with self.assertRaises(state_db.Unavailable):
+                            self.open(readonly=True)
+                self.assertEqual(log, want)
+
     def test_s11_a_path_that_is_no_regular_file(self):
         for kind in ("folder", "FIFO", "socket", "link to a folder", "link to a FIFO"):
             for how in ("readonly", "write"):
