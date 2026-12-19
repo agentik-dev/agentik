@@ -19,7 +19,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
-from agentik_harness import agy_assets, drivers, hooks
+from agentik_harness import agy_assets, drivers, hooks, pretool
 
 LIB = Path(hooks.__file__).resolve().parents[1]
 LAUNCHER = "/opt/example/bin/agentik-harness"
@@ -61,6 +61,10 @@ elif slow == "half":
     hooks.handle_hook_event = half
 elif slow == "big":
     hooks.handle_hook_event = lambda *a, **k: {"late": "z" * 200000}
+elif slow == "raise":
+    def raising(*a, **k):
+        raise LookupError("made up")
+    hooks.handle_hook_event = raising
 raise SystemExit(cli.main(sys.argv[4:]))
 """
 LONG = "12"
@@ -347,6 +351,72 @@ class Deadline(unittest.TestCase):
                 p = self.start(argv, stdout=wr)
                 self.assertEqual(p.wait(timeout=20), want)
                 self.assertIn("reached its deadline", p.stderr.read())
+
+    # ---- R21: an exception the guards raise is a denial
+
+    def raised(self, got, host, tool, error):
+        """The denial in the host's own form, one whole answer, naming the tool and the class."""
+        code, out, err = got
+        self.assertEqual((code, len(out.splitlines())), (2 if host == "auggie" else 0, 1), got)
+        doc = json.loads(out)
+        why = doc["stopReason"] if host == "auggie" else doc["reason"]
+        self.assertEqual(doc, pretool.auggie_deny(why) if host == "auggie"
+                         else {"decision": "deny", "reason": why})
+        self.assertEqual(err, why + "\n")
+        self.assertIn("agentik-harness: %s denied:" % tool, why)
+        self.assertIn("(%s)" % error, why)
+
+    def test_r21_an_argument_of_the_wrong_type_beside_a_gated_edit_is_denied(self):
+        """Through the launcher: the edit alone is the gate's to deny, and with it no less."""
+        os.makedirs(os.path.join(self.home, ".git"))
+        gates = Path(self.home, ".claude", "edit-gates")
+        gates.parent.mkdir()
+        gates.write_text("CLAUDE.md\n")
+        for extra in ({}, {"Path": 1}, {"Path": ["a.txt"]}):
+            with self.subTest(host="agy", extra=extra):
+                payload = agy_call("edit_file")
+                payload["toolCall"]["args"] = dict({"TargetFile": "CLAUDE.md"}, **extra)
+                got = self.hosted(AGY, payload, 60)
+                if extra:
+                    self.raised(got, "agy", "edit_file", "TypeError")
+                else:
+                    self.assertIn("is protected by", json.loads(got[1])["reason"])
+        for extra in ({}, {"path": 1}, {"path": {"a": 1}}):
+            with self.subTest(host="auggie", extra=extra):
+                payload = auggie_call("str-replace-editor")
+                payload["tool_input"] = dict({"file_path": "CLAUDE.md"}, **extra)
+                got = self.hosted(AUGGIE, payload, 60)
+                if extra:
+                    self.raised(got, "auggie", "str-replace-editor", "TypeError")
+                else:
+                    self.assertIn("is protected by", json.loads(got[1])["stopReason"])
+
+    def test_r21_any_tool_is_denied(self):
+        self.raised(self.call(AGY, agy_call("read_file"), slow="raise", timeout=30),
+                    "agy", "read_file", "LookupError")
+        self.raised(self.call(AUGGIE, auggie_call("view"), slow="raise", timeout=30),
+                    "auggie", "view", "LookupError")
+
+    def test_r21_a_payload_that_cannot_be_decoded_is_denied(self):
+        for argv, host in ((AGY, "agy"), (AUGGIE, "auggie")):
+            with self.subTest(host=host):
+                p = self.start(argv, timeout=30, PYTHONIOENCODING="utf-8:strict")
+                p.stdin.buffer.write(b'{"tool_name": "\xff"}')
+                out, err = p.communicate(timeout=60)
+                self.raised((p.returncode, out, err), host, "unknown tool", "UnicodeDecodeError")
+
+    def test_r21_another_event_and_a_guard_that_cannot_start_keep_exit_1(self):
+        for argv in (["hook", "Stop"], ["hook", "--host", "auggie", "Stop"]):
+            code, out, err = self.call(argv, {}, slow="raise")
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("LookupError: made up", err)
+        child = ("from agentik_harness import pretool\ndef cli():\n    import made_up_module\n"
+                 "pretool.main(None, cli)\n")
+        env = {"HOME": self.home, "PATH": "/usr/bin:/bin", "PYTHONPATH": str(LIB)}
+        r = subprocess.run([sys.executable, "-c", child] + AUGGIE, env=env, text=True,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("made_up_module", r.stderr)
 
     # ---- R15: the length of the line a command guard matches
 
