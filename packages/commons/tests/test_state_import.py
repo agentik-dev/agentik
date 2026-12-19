@@ -368,6 +368,16 @@ class TestR2File(VerbBase):
         self.assertFalse(self.db.exists())
 
 
+    def test_a_real_path_that_is_not_text_is_refused_as_import_rows_refuses_it(self):
+        self.put(snap([item(1, "a")]))
+        with mock.patch.object(work_cli.repo_config, "disk_case",
+                               return_value=str(self.prod) + "\udcff"):
+            got = self.state("import", str(self.prod))
+        got[2].encode("utf-8")      # what is printed is text
+        self.refused(got, "invalid_encoding")
+        self.assertFalse(self.db.exists())
+
+
 class TestR3Restore(VerbBase):
     def test_what_the_store_lacks_is_added_with_the_snapshots_values(self):
         a, f = item(4, "a"), finding(6, "n1", work_item_id=4, expires_at=state_db.iso(NOW + DAY))

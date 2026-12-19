@@ -1591,6 +1591,10 @@ def _state_import(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str
     if not os.path.isdir(product_repo):
         return refuse("not_a_directory", "%s is not a directory" % product_repo)
     real_prod = repo_config.disk_case(os.path.realpath(product_repo))
+    bad = _not_text(real_prod)
+    if bad is not None:
+        return refuse("invalid_encoding", "refused: the product repository's real path %s (%s); "
+                                          "nothing written" % (bad, _printed(real_prod)))
     snap_path = os.path.join(real_prod, state_db.SNAPSHOT_FILE)
     own_name = ns.records_repo or os.path.basename(real_prod)
     try:
