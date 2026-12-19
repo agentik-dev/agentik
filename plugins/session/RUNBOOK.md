@@ -1298,7 +1298,8 @@ agentik session gate import-results               # every kept result.json into 
 - A check can run in a checkout the gate makes from the commit (row s2aa-gate-checkout). The key
   is `gate.checkout: commit` in `.claude/agentik/config.yaml`, read from the commit `main` is at
   (for `gate publish`, the commit it would push), never from a branch or the disk; it is on in no
-  repository yet, and a landing still checks in its worktree. The checkouts lie in
+  repository yet. With it on, a landing and a batch-merge run their scans and their check in one
+  such checkout, and one that cannot be made is `red checkout`. The checkouts lie in
   `${XDG_CACHE_HOME:-~/.cache}/agentik/gate-checkouts/<digest of the state root>/<gate id>/`. The
   job removes its own, green, red or cut. The gate's runner removes the one of a job that was
   killed, once the job's processes are gone, and at its start it sweeps that one folder of every

@@ -82,7 +82,7 @@ def newest(box):
                key=lambda n: (n[:15], int(n[16:])))
 
 
-def said(box, gid, opens="land-step: checkout: "):
+def key_lines(box, gid, opens="land-step: checkout: gate.checkout"):
     return [ln for ln in box.log(gid).splitlines() if ln.startswith(opens)]
 
 
@@ -151,7 +151,7 @@ def test_a_red_landing_voids_a_kept_check(lands):
     rec = lands.record(red)
     assert (rec["exit"], set(rec)) == (2, FORM_KEYS)
     assert lands.kept() == (None, "%s exit 2" % red)
-    (gate.entry_dir(lands.root, red) / "check.json").unlink()
+    lands.rewrite(red, tree="0" * 40)           # by its worktree, the builder's
     assert lands.kept() == (None, "%s is red after %s" % (red, kept))
 
 
@@ -215,7 +215,8 @@ def test_a_batch_merge_runs_in_one_checkout(lands):
     assert (rec["worktree"], rec["main"], rec["head"]) == (os.path.realpath(lands.path), m0, s)
     assert (rec["exit"], rec["clean"]) == (0, True)
     assert lands.folders() == []
-    assert git(lands.path, "log", "-1", "--format=%cn", s) == "t"
+    who = "--format=%cn <%ce>"                  # the user's, in the linked worktree
+    assert git(lands.path, "log", "-1", who, s) == git(lands.path, "log", "-1", who, lands.sha)
     assert proved(lands) == "the train %s, main's head its last merge" % gid
     assert publish.record_proves(lands.root, str(lands.path), s, True) is not None
     assert publish.record_proves(lands.root, str(lands.path), s, False) is None
@@ -269,7 +270,7 @@ def test_a_branch_cannot_turn_its_own_checkout_off(lands, text):
     gid = newest(lands)
     assert rc == 0, err
     in_checkout(lands, gid, LANDING, lands.sha, main)
-    assert set(lands.record(gid)) == FORM_KEYS and said(lands, gid) == []
+    assert set(lands.record(gid)) == FORM_KEYS and key_lines(lands, gid) == []
 
 
 @pytest.mark.parametrize("by", ["landing", "batch-merge"])
@@ -289,7 +290,7 @@ def test_a_main_whose_file_is_broken_lets_its_repair_through(lands, by):
     gid = newest(lands)
     assert rc == 0, err
     in_checkout(lands, gid, kinds, sha, main)
-    line, = said(lands, gid)
+    line, = key_lines(lands, gid)
     assert "gate.checkout in %s at main %s: " % (CONFIG, main[:12]) in line
     assert land.commit_form(str(lands.path), lands.main()) is True
     assert set(lands.record(gid)) == FORM_KEYS and lands.folders() == []
@@ -303,7 +304,7 @@ def test_the_branch_that_adds_the_key_is_judged_in_place(box):
     gid = newest(box)
     assert rc == 0, err
     assert steps(box) == [[k, os.path.realpath(box.tree), main, box.sha] for k in LANDING]
-    assert set(box.record(gid)) == nw5.KEYS and not os.path.lexists(box.cache)
+    assert set(box.record(gid)) == nw5.KEYS and not os.path.lexists(top(box))
     assert land.commit_form(str(box.path), box.main()) is True
     assert proved(box) == "the landing %s, main's head its merge" % gid
 

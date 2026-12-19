@@ -33,7 +33,10 @@ gate makes and removes (`check_commit`, `agentik_runner.checkout`), in that chec
 with main pinned. Its record holds `checkout`, the form and the digest of each virtualenv copied, in
 the place of `links`, and no `PWD`; `clean` is read in the checkout, by its tracked ignore rules
 alone. `kept_check` takes only such a record where the key is on, and none where it is off. A landing
-still checks in its worktree.
+and a batch-merge read the key at the commit of main they read first (`SessionChecks.place`): on, the
+check (`check_in`) and the scans (`scan_env`) run in one such checkout, the record's `worktree` the
+branch's own, or the main checkout for a batch-merge; a key that is refused there is one line, and
+the checkout, so that a landing can repair main's file.
 """
 
 import functools
@@ -541,31 +544,37 @@ def commit_dirt(tree, env):
     return ["differs from HEAD"] * diff + status.splitlines() + others.splitlines() + marks
 
 
-def check_commit(worktree, sha, common, root, gid, log=None, main=None):
-    """`make check` of the commit `sha` in a checkout the gate makes, main pinned at the commit
-    `main`, or at its own now, whatever the key says (P2-2), and removes again, green, red or
-    cut. `worktree` is the folder it was queued for: the record names it and nothing reads it.
-    (code, the log's size at the start), as `run_check`; `CheckoutError` where no checkout was
-    made, and no `make` ran."""
+def check_in(made, worktree, root, gid, log=None):
+    """`make check` in the checkout `made`, which the caller made and removes, and its record of
+    `FORM`. `worktree` is the folder it is for: the record names it and nothing reads it. (code,
+    the log's size at the start), as `run_check`."""
     import time
-    from agentik_runner.checkout import CheckoutError
     from . import gate
+    note("check: %s in a checkout of its own, main at %s" % (made.sha, made.main))
+    env = commit_env(made.environment, check_config(made.tree)[0])
+    path, rec = check_path(root, gid), None
+    if path is not None:
+        rec = {"id": gid, "key": gate.repo_key(made.common), "started": time.time(), "ended": None,
+               "tree": _rev(made.tree, "HEAD^{tree}"), "head": made.sha, "main": made.main,
+               "worktree": worktree, "checkout": {"form": FORM, "venvs": made.venvs},
+               "exit": None, "cut": None, "clean": None, "uid": os.getuid(),
+               "tools": tools_of(env), "env": commit_digest(env)}
+    return _recorded(made.tree, env, path, rec, lambda tree: commit_dirt(tree, env), root, gid,
+                     log)
+
+
+def check_commit(worktree, sha, common, root, gid, log=None, main=None):
+    """`check_in` of the commit `sha` in a checkout the gate makes, main pinned at the commit
+    `main`, or at its own now, whatever the key says (P2-2), and removes again, green, red or
+    cut. `worktree` is the folder it was queued for. `CheckoutError` where no checkout was made,
+    and no `make` ran."""
+    from agentik_runner.checkout import CheckoutError
     main = main_commit(common) if main is None else main
     if main is None:
         raise CheckoutError(2, "no %s in %s" % (MAIN, common))
     made = _make_checkout(common, sha, main, root, gid)
     try:
-        note("check: %s in a checkout of its own, main at %s" % (sha, main))
-        env = commit_env(made.environment, check_config(made.tree)[0])
-        path, rec = check_path(root, gid), None
-        if path is not None:
-            rec = {"id": gid, "key": gate.repo_key(common), "started": time.time(), "ended": None,
-                   "tree": _rev(made.tree, "HEAD^{tree}"), "head": sha, "main": main,
-                   "worktree": worktree, "checkout": {"form": FORM, "venvs": made.venvs},
-                   "exit": None, "cut": None, "clean": None, "uid": os.getuid(),
-                   "tools": tools_of(env), "env": commit_digest(env)}
-        return _recorded(made.tree, env, path, rec, lambda tree: commit_dirt(tree, env), root,
-                         gid, log)
+        return check_in(made, worktree, root, gid, log)
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)   # a wall that falls now cuts no removal
         made.remove()                                   # one that fails is a line in the log
@@ -898,7 +907,7 @@ def dry_check(root, repo, tree, branch, given, head, fresh, stamp):
 
 class SessionChecks:
     """The landing's check seam (r1-m4-check-seam): `land` and `train` reach the check only
-    through an object with these five methods, each one call of session's check proof above
+    through an object with these six methods, each one call of session's check proof above
     with the caller's arguments. `check_main` and `kept_for_run` call the functions directly."""
 
     def links(self, tree=None):
@@ -911,8 +920,9 @@ class SessionChecks:
             return kept_check(root, repo, tree, branch, given, head, ours)
         return kept_check(root, repo, tree, branch, given, head, ours, main=False)
 
-    def run(self, tree, root=None, gid=None, log=None):
-        # In place, also with the key on: that record has no form, so no later landing takes it.
+    def run(self, tree, root=None, gid=None, log=None, placed=None):
+        if placed is not None:
+            return check_in(placed, os.path.realpath(tree), root, gid, log)
         return run_check(tree, root, gid, log)
 
     def dry(self, root, repo, tree, branch, given, head, fresh, stamp):
@@ -920,8 +930,21 @@ class SessionChecks:
 
     def place(self, repo, sha, main, root=None, gid=None, log=None):
         """None, "in place", where the commit `main` holds no `gate.checkout`; else a checkout of
-        `sha` with main pinned there, which the caller removes. No step calls it yet."""
-        return _make_checkout(repo, sha, main, root, gid) if commit_form(repo, main) else None
+        `sha` with main pinned there, which the caller removes. A key that cannot be read is one
+        line and the checkout, the stricter form (P2-8): a landing can repair main's file, and
+        never falls back to the form in place. What raises is the making alone."""
+        from agentik_runner.checkout import CheckoutError
+        try:
+            if not commit_form(repo, main):
+                return None
+        except CheckoutError as err:
+            note("checkout: %s: made all the same, so a landing can repair it" % err.note)
+        return _make_checkout(repo, sha, main, root, gid)
+
+    def scan_env(self, placed):
+        """The environment of the scans in the checkout `placed`: `gate.check_drop` is the
+        check's alone, as in place."""
+        return commit_env(functools.partial(placed.environment, scan=True))
 
 
 def land(repo, branch, sha, message, log=None, dry=False, root=None, gid=None, fresh=False,
