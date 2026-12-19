@@ -1,10 +1,11 @@
-"""agentik_core.work_cli: `agentik work` (R1), `agentik findings` (R2), and `agentik state export` (R3).
+"""agentik_core.work_cli: `agentik work` (R1), `agentik findings` (R2), and `agentik state` (R3).
 
 Opens `state_db` with 1500 ms busy timeout (0 hook opens), refuses dirty historical paths
 (exit 2) before `import_hq`, emits 22-key `agentik.rows/1` JSON joined live with worktree
 dirty counts and latest `gate_jobs` status, enforces finding severity rules (S1/S2 reproducer,
 control-char refusal exit 2, 20% S3 milestone cap with floor 1 when planned > 0), and writes
-deterministic `state/snapshot-open.json` (`agentik.snapshot/1`) with 90-day closure tombstones.
+deterministic `state/snapshot-open.json` (`agentik.snapshot/1`) with 90-day closure tombstones,
+which `agentik state import` restores into the store.
 
 Python 3.9 floor; standard library + agentik_core + agentik_term.
 """
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -19,6 +21,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -50,6 +53,7 @@ WORK_CLOSE_SCHEMA = "agentik.work.close/1"
 BACKLOG_SCHEMA = "agentik.decisions.backlog/1"
 FINDINGS_LEVEL_SCHEMA = "agentik.findings.level/1"
 SNAPSHOT_SCHEMA = state_db.SNAPSHOT_SCHEMA
+STATE_IMPORT_SCHEMA = "agentik.state.import/1"
 
 TOMBSTONE_DAYS = 90
 DAY = state_db.DAY
@@ -340,9 +344,11 @@ def _runs_of_one_second(conn: sqlite3.Connection, name: str) -> Optional[Tuple[s
 
 
 def _refuse_taken(t: term.Term, json_mode: bool, conn: sqlite3.Connection, real_root: str,
-                  refused: "state_db.RecordsNameTaken") -> int:
+                  refused: "state_db.RecordsNameTaken", *, verb: str = "work import-rows",
+                  schema: str = WORK_IMPORT_SCHEMA) -> int:
     """Section 5's `records_repo_taken`: a name bound to another repository (plain or by
-    flag), or held (`gone`, `shared`, `unknown`; a plain import alone), each in its words."""
+    flag), or held (`gone`, `shared`, `unknown`; a plain import alone), each in its words.
+    `verb` is the import that met it: `work import-rows`, or `state import`."""
     name, bound, held = refused.name, refused.bound_identity, refused.held
     detail = refused.held_detail
     root_q = shlex.quote(real_root)
@@ -359,9 +365,9 @@ def _refuse_taken(t: term.Term, json_mode: bool, conn: sqlite3.Connection, real_
             message += ("; the folder became a git repository after its first import, so its "
                         "repository is now read from git")
         return _emit_error(
-            t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
+            t, schema, verb, "records_repo_taken",
             message + "; import this root under another name",
-            fix="agentik work import-rows %s --records-repo <another name>" % root_q,
+            fix="agentik %s %s --records-repo <another name>" % (verb, root_q),
             json_mode=json_mode, exit_code=2, extra=extra,
         )
     pair = _runs_of_one_second(conn, name)
@@ -380,11 +386,11 @@ def _refuse_taken(t: term.Term, json_mode: bool, conn: sqlite3.Connection, real_
         why += ("; two import runs that recorded no name started in one second (%s): %s"
                 % (pair[0], " and ".join(pair[1])))
     return _emit_error(
-        t, WORK_IMPORT_SCHEMA, "work import-rows", "records_repo_taken",
+        t, schema, verb, "records_repo_taken",
         "refused: the records name %s %s; where the rows are this root's, import it once "
         "with --records-repo=%s, which claims the name, else import it under another name"
         % (name, why, shlex.quote(name)),
-        fix="agentik work import-rows %s --records-repo=%s" % (root_q, shlex.quote(name)),
+        fix="agentik %s %s --records-repo=%s" % (verb, root_q, shlex.quote(name)),
         json_mode=json_mode, exit_code=2, extra=extra,
     )
 
@@ -1523,7 +1529,137 @@ def _build_state_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--db", default=None)
     p_exp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
+    p_imp = subs.add_parser("import", add_help=False)
+    p_imp.add_argument("product_repo", nargs="?", default=None)
+    p_imp.add_argument("--records-repo", default=None)
+    p_imp.add_argument("--db", default=None)
+    p_imp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
     return p
+
+
+class _SnapshotAbsent(state_db.StateError):
+    """The product repository holds no snapshot file."""
+
+    code = "snapshot_absent"
+
+
+def _snapshot_bytes(real_prod: str) -> bytes:
+    """The bytes of `<real_prod>/state/snapshot-open.json`, read once through one descriptor:
+    a regular file in a folder, neither of them a link (`state export`'s rule), and at most
+    one byte past `state_db.MAX_SNAPSHOT_BYTES`. The open never waits on a pipe."""
+    folder, name = os.path.split(os.path.join(real_prod, state_db.SNAPSHOT_FILE))
+    at, dir_fd, fd = folder, None, None
+    try:
+        if stat.S_ISLNK(os.lstat(at).st_mode):
+            raise state_db.SnapshotInvalid("%s: a symbolic link" % _printed(at))
+        dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        at = os.path.join(folder, name)
+        if stat.S_ISLNK(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+            raise state_db.SnapshotInvalid("%s: a symbolic link" % _printed(at))
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise state_db.SnapshotInvalid("%s: not a regular file" % _printed(at))
+        with os.fdopen(fd, "rb") as fh:
+            fd = None       # the file object closes it
+            return fh.read(state_db.MAX_SNAPSHOT_BYTES + 1)
+    except FileNotFoundError:
+        raise _SnapshotAbsent("no snapshot to restore: %s is absent" % _printed(at)) from None
+    except OSError as exc:
+        raise state_db.SnapshotInvalid(
+            "%s: cannot be read: %s" % (_printed(at), exc.strerror or exc)) from None
+    finally:
+        for open_fd in (fd, dir_fd):
+            if open_fd is not None:
+                os.close(open_fd)
+
+
+def _state_import(ns: argparse.Namespace, ctx: Dict[str, Any], env_map: Dict[str, str],
+                  now_ts: float, work_cwd: str) -> int:
+    """`agentik state import`: the file checked whole, then the store opened, then one
+    transaction (`state_db.import_snapshot`), then the search index of the names written."""
+    t, json_mode = ctx["t"], ctx["json_mode"]
+    schema, label = STATE_IMPORT_SCHEMA, "state import"
+    db_path = ns.db or _default_db_path(env_map)
+    ctx.update(db=db_path, label=label, schema=schema)
+
+    def refuse(code: str, message: str, fix: str = "") -> int:
+        return _emit_error(t, schema, label, code, message, fix=fix, json_mode=json_mode,
+                           exit_code=2)
+
+    product_repo = ns.product_repo or work_cwd
+    if not os.path.isdir(product_repo):
+        return refuse("not_a_directory", "%s is not a directory" % product_repo)
+    real_prod = repo_config.disk_case(os.path.realpath(product_repo))
+    snap_path = os.path.join(real_prod, state_db.SNAPSHOT_FILE)
+    own_name = ns.records_repo or os.path.basename(real_prod)
+    try:
+        data = _snapshot_bytes(real_prod)
+        snapshot = state_db._read_snapshot(data)
+    except _SnapshotAbsent as exc:
+        return refuse(exc.code, exc.reason, "agentik state export %s" % shlex.quote(real_prod))
+    except state_db.SnapshotInvalid as exc:
+        return refuse(exc.code, "refused: %s is no snapshot to restore: %s; nothing written"
+                      % (_printed(snap_path), exc.reason))
+    identity = None
+    if any(row["records_repo"] == own_name for rows in snapshot.values()
+           if isinstance(rows, list) for row in rows):
+        try:        # before the lock: one git call
+            identity = state_db.repo_identity(real_prod, env=env_map)
+        except state_db.InvalidEncoding as exc:
+            return refuse(exc.code, "refused: %s; nothing written" % _printed(exc.reason))
+        except state_db.RepoUnreadable as exc:
+            return refuse(
+                exc.code,
+                "refused: git cannot tell which repository %s belongs to (%s); nothing written"
+                % (_printed(real_prod), _printed(exc.reason)),
+                "git -C %s rev-parse --git-common-dir" % shlex.quote(real_prod))
+    try:
+        conn = _open_store(db_path, readonly=False, create_parent=True)
+    except state_db.StateError as exc:
+        return refuse("store_unavailable", exc.reason)
+    try:
+        try:
+            done = state_db.import_snapshot(conn, snapshot, now_ts, records_repo=own_name,
+                                            identity=identity, claim=bool(ns.records_repo))
+        except state_db.RecordsNameTaken as refused:
+            return _refuse_taken(t, json_mode, conn, real_prod, refused, verb=label,
+                                 schema=schema)
+        # The rows are written from here on: a lock met at the index is no refusal.
+        index_skipped = ""
+        try:
+            for name in done["names_written"]:
+                search_cli.index_store(conn, records_repo=name)
+        except sqlite3.OperationalError as exc:
+            if not _store_busy(exc):
+                raise
+            index_skipped = ("not refreshed: the store was busy past %d ms (%s); the rows are "
+                             "written, and `agentik search --reindex` refreshes the index"
+                             % (state_db.BUSY_TIMEOUT_MS, exc))
+    finally:
+        conn.close()
+
+    counts, names_held = done["counts"], done["names_held"]
+    digest = hashlib.sha256(data).hexdigest()
+    tombstones = "closed_tombstones" in snapshot
+    if json_mode:
+        doc = {"schema": schema, "ok": True, "path": _printed(snap_path), "sha256": digest,
+               "counts": counts, "names_held": names_held, "tombstones": tombstones}
+        if index_skipped:
+            doc["search_index"] = index_skipped
+        t.json(doc)
+        return 0
+    rows = [("ok", "path", _printed(snap_path)), ("ok", "sha256", digest)]
+    rows += [("warn" if key.endswith("_differ") and n else "ok", key, str(n))
+             for key, n in counts.items()]
+    rows.append(("warn" if names_held else "ok", "names_held", ", ".join(names_held) or "none"))
+    rows.append(("ok", "tombstones", str(len(snapshot["closed_tombstones"]))) if tombstones else
+                ("warn", "tombstones", "none in this file: it tells no closure, as one that "
+                                       "`agentik milestone distill` wrote"))
+    if index_skipped:
+        rows.append(("warn", "search_index", index_skipped))
+    t.reading(header=label, grade="healthy", rows=rows, passed=1, all_rows=True)
+    return 0
 
 
 def _closure_tombstones(conn: sqlite3.Connection, now_ts: float) -> List[Dict[str, Any]]:
@@ -1568,7 +1704,7 @@ def _write_atomic_bytes(path: str, data: bytes, mode: int = 0o644) -> None:
 def run_state(argv: Sequence[str], *, out=None, err=None, env=None,
               now: Optional[float] = None, cwd: Optional[str] = None,
               global_flags: Optional[Dict[str, Any]] = None) -> int:
-    """Execute `agentik state export`; a store or file error is one refusal."""
+    """Execute `agentik state (export|import)`; a store or file error is one refusal."""
     return _guarded(_run_state, argv, out=out, err=err, env=env, now=now, cwd=cwd,
                     global_flags=global_flags)
 
@@ -1576,7 +1712,7 @@ def run_state(argv: Sequence[str], *, out=None, err=None, env=None,
 def _run_state(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, env=None,
                now: Optional[float] = None, cwd: Optional[str] = None,
                global_flags: Optional[Dict[str, Any]] = None) -> int:
-    """Execute `agentik state export`."""
+    """Execute `agentik state (export|import)`."""
     env_map = os.environ if env is None else env
     now_ts = time.time() if now is None else now
     work_cwd = os.getcwd() if cwd is None else cwd
@@ -1593,12 +1729,15 @@ def _run_state(argv: Sequence[str], ctx: Dict[str, Any], *, out=None, err=None, 
     json_mode = bool(getattr(ns, "json", False)) or bool((global_flags or {}).get("json_mode", False))
     t = _make_term(out=out, err=err, env=env_map, flags=global_flags, json_mode=json_mode)
 
-    if err_msg or ns is None or ns.subcommand != "export":
+    if err_msg or ns is None or not ns.subcommand:
         return _emit_error(
             t, SNAPSHOT_SCHEMA, "state", "usage",
-            err_msg or "expected subcommand: export",
+            err_msg or "expected subcommand: export or import",
             fix="agentik state --help", json_mode=json_mode, exit_code=2,
         )
+    if ns.subcommand == "import":
+        ctx.update(t=t, json_mode=json_mode)
+        return _state_import(ns, ctx, env_map, now_ts, work_cwd)
 
     product_repo = ns.product_repo or work_cwd
     if not os.path.isdir(product_repo):
@@ -1772,8 +1911,11 @@ def cmd_state(args, out, err) -> int:
     sub = getattr(args, "state_cmd", None)
     if sub:
         argv.append(sub)
-    if sub == "export" and getattr(args, "product_repo", None):
+    if sub in ("export", "import") and getattr(args, "product_repo", None):
         argv.append(args.product_repo)
+    if sub == "import" and getattr(args, "records_repo", None):
+        # One word, so a name starting with `-` is never read as an option.
+        argv.append("--records-repo=" + args.records_repo)
     if getattr(args, "db", None):
         argv.extend(["--db", args.db])
     if getattr(args, "json", False):

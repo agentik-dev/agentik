@@ -59,7 +59,7 @@ HARNESS_ONLY_SUMMARIES = {
     "batch-merge": "runs agentik session gate train, arguments passed through",
     "work": "import, list, inspect, and close SQLite-backed work items",
     "findings": "list and update severity levels on SQLite-backed findings",
-    "state": "export deterministic SQLite operational state snapshots",
+    "state": "export the SQLite operational state's snapshot, or restore it with import",
     "repo": "list and verify repository postures, instruction files, and leases",
     "target": "register and verify external target stubs with zero target footprint",
     "search": "search repo-scoped SQLite FTS5 records and optional Markdown",
@@ -790,6 +790,12 @@ def build_parser():
     p_sexp.add_argument("product_repo", nargs="?", default=None)
     p_sexp.add_argument("--db", default=None)
     p_sexp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_simp = ssubs.add_parser("import", help="restore state/snapshot-open.json into the store; reopens nothing")
+    p_simp.add_argument("product_repo", nargs="?", default=None)
+    p_simp.add_argument("--records-repo", default=None,
+                        help="the product repository's records name (default: its folder's name)")
+    p_simp.add_argument("--db", default=None)
+    p_simp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     p_repo = subs.add_parser("repo", help=HARNESS_ONLY_SUMMARIES["repo"])
     p_repo.add_argument("--json", action="store_true", default=False)

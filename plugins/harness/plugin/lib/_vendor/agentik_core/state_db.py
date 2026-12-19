@@ -18,6 +18,8 @@ heartbeat through `agentik_core.spools`, which never imports this module.
 - `export_snapshot` writes the format `agentik.snapshot/1`, this module's own: an object with
   `schema`, `work_items` (the open ones) and `findings` (the parked S3 ones), each a list of
   the table's rows by id, keys sorted, so an unchanged store gives the same bytes.
+- `import_snapshot` restores such a file, with the `closed_tombstones` that `agentik state
+  export` adds to it: what the store lacks is added, and nothing is reopened or refreshed.
 
 Python 3.9 floor; standard library alone.
 """
@@ -59,6 +61,7 @@ ASK_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 ASK_LENGTH = 10
 MAX_RESULT_BYTES = 65536                # a gate result is a few KiB
 MAX_JSON_DEPTH = 256                    # a gate result nests a few deep
+MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024   # the largest snapshot `_read_snapshot` takes
 READ_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError)
 TIME_MIN = -62135596800                 # 0001-01-01T00:00:00Z
 TIME_MAX = 253402300800                 # 10000-01-01T00:00:00Z
@@ -99,6 +102,12 @@ class Unavailable(StateError):
 
 class TooNew(StateError):
     """The file's schema version is above `SCHEMA_VERSION`."""
+
+
+class SnapshotInvalid(StateError):
+    """The snapshot cannot be restored; `reason` names the place at fault, never its value."""
+
+    code = "snapshot_invalid"
 
 
 class RepoUnreadable(StateError):
@@ -1163,6 +1172,276 @@ def export_snapshot(conn, product_repo) -> str:
     data = json.dumps(body, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
     _write_atomic(path, data.encode("utf-8"), 0o644)
     return path
+
+
+# What `_read_snapshot` takes in each column of an exported row: (its kind, whether it may be
+# null). A kind is `int`, `text`, `name` (text, not empty), `bool`, `owed`, or the texts the
+# table takes.
+_LEVELS = ("S1", "S2", "S3", "S4")
+_CLOSED = ("landed", "pushed", "closed", "withdrawn", "dropped", "unknown")
+_SNAP_ITEM = {
+    "id": ("int", False), "records_repo": ("name", False), "key": ("text", False),
+    "title": ("text", True), "level": (_LEVELS, True), "level_raw": ("text", True),
+    "origin": ("text", True), "base": ("text", True), "branch": ("text", True),
+    "shape": ("text", True), "status": (("open",), False), "done_date": ("text", True),
+    "done_raw": ("text", True), "ruling": ("text", True), "owed": ("owed", False),
+    "has_row_file": ("int", False), "source_path": ("text", True),
+    "source_sha256": ("text", True), "imported_at": ("text", False), "closed_at": ("text", True)}
+_SNAP_FINDING = {
+    "id": ("int", False), "records_repo": ("name", False), "ext_id": ("text", False),
+    "level": (("S3",), False), "area": ("text", True), "section": ("text", True),
+    "finding": ("text", False), "evidence": ("text", True), "origin": ("text", True),
+    "status": (("parked",), False), "work_item_id": ("int", True), "source_path": ("text", True),
+    "source_line": ("int", True), "source_sha256": ("text", True), "parked_at": ("text", False),
+    "expires_at": ("text", True)}
+_SNAP_TOMBSTONE = {
+    "id": ("int", False), "records_repo": ("name", False), "key": ("text", False),
+    "status": (_CLOSED, False), "closed_at": ("text", True), "done_date": ("text", True)}
+_SNAP_OWED = {"done": ("bool", False), "text": ("text", False)}
+_SNAP_TOP = ("schema", "work_items", "findings", "closed_tombstones")
+
+
+class _Repeated(dict):
+    """A JSON object that names the key `twice` more than once."""
+
+    twice = ""
+
+
+class _OddNumber:
+    """A JSON number no column takes: a fraction, `NaN`, or an integer past 64 bits."""
+
+
+def _json_object(pairs) -> dict:
+    out = dict(pairs)
+    if len(out) == len(pairs):
+        return out
+    out, seen = _Repeated(out), set()
+    for key, _ in pairs:
+        if key in seen:
+            out.twice = key
+            break
+        seen.add(key)
+    return out
+
+
+def _json_integer(digits: str):
+    """The integer where it can be one of 64 bits; `int` is never given thousands of digits,
+    whose reading takes the square of their count (and raises on some Pythons)."""
+    return int(digits) if len(digits) <= 20 else _OddNumber()
+
+
+def _snap_object(place: str, value, columns: dict) -> None:
+    """Refuse `value` unless it is an object of exactly `columns`, each of its kind."""
+    if not isinstance(value, dict):
+        raise SnapshotInvalid("%s: not an object" % place)
+    if isinstance(value, _Repeated):
+        raise SnapshotInvalid("%s.%s: a key given twice" % (place, value.twice)
+                              if value.twice in columns else
+                              "%s: an unknown key given twice" % place)
+    for column, (kind, nullable) in columns.items():
+        at = "%s.%s" % (place, column)
+        if column not in value:
+            raise SnapshotInvalid("%s: absent" % at)
+        _snap_value(at, value[column], kind, nullable)
+    if len(value) != len(columns):
+        raise SnapshotInvalid("%s: holds a key that is not one of its %d columns"
+                              % (place, len(columns)))
+
+
+def _snap_value(at: str, value, kind, nullable: bool) -> None:
+    if value is None:
+        if nullable:
+            return
+        raise SnapshotInvalid("%s: null, where a value is needed" % at)
+    if kind == "int":
+        if type(value) is not int:
+            raise SnapshotInvalid("%s: not an integer of 64 bits" % at)
+        if not EXIT_MIN <= value <= EXIT_MAX:
+            raise SnapshotInvalid("%s: an integer outside signed 64 bits" % at)
+    elif kind == "bool":
+        if type(value) is not bool:
+            raise SnapshotInvalid("%s: not true or false" % at)
+    elif kind == "owed":
+        if not isinstance(value, list):
+            raise SnapshotInvalid("%s: not a list" % at)
+        for i, box in enumerate(value):
+            _snap_object("%s[%d]" % (at, i), box, _SNAP_OWED)
+    elif not isinstance(value, str):
+        raise SnapshotInvalid("%s: not text" % at)
+    elif isinstance(kind, tuple):
+        if value not in kind:
+            raise SnapshotInvalid("%s: not %s" % (at, " or ".join(kind)))
+    else:
+        if "\0" in value:
+            raise SnapshotInvalid("%s: text with a NUL" % at)
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise SnapshotInvalid("%s: text with a lone surrogate" % at) from None
+        if kind == "name" and not value:
+            raise SnapshotInvalid("%s: empty" % at)
+
+
+def _read_snapshot(data: bytes) -> dict:
+    """The snapshot a file's bytes hold, checked whole (row s2-state-import R2), or
+    `SnapshotInvalid` with one line naming the first place at fault and never its value: the
+    size, the encoding, the nesting, the three lists and their rows, each with exactly the
+    columns the export writes. Reads no store. `closed_tombstones` stays absent where the file
+    has none (`agentik milestone distill` writes none)."""
+    if len(data) > MAX_SNAPSHOT_BYTES:
+        raise SnapshotInvalid("the file: over %d bytes" % MAX_SNAPSHOT_BYTES)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise SnapshotInvalid("the file: not UTF-8 at byte %d" % err.start) from None
+    try:
+        _check_json_depth(text)
+        doc = json.loads(text, object_pairs_hook=_json_object, parse_int=_json_integer,
+                         parse_float=lambda _: _OddNumber(),
+                         parse_constant=lambda _: _OddNumber())
+    except RecursionError:
+        raise SnapshotInvalid("the file: JSON nested deeper than %d" % MAX_JSON_DEPTH) from None
+    except json.JSONDecodeError as err:
+        raise SnapshotInvalid("the file: not JSON at line %d column %d"
+                              % (err.lineno, err.colno)) from None
+    if not isinstance(doc, dict):
+        raise SnapshotInvalid("the file: its top is not an object")
+    if isinstance(doc, _Repeated):
+        raise SnapshotInvalid("%s: a key given twice" % doc.twice if doc.twice in _SNAP_TOP
+                              else "the file: an unknown key given twice at its top")
+    if "schema" not in doc or doc["schema"] != SNAPSHOT_SCHEMA:
+        raise SnapshotInvalid("schema: not %s" % SNAPSHOT_SCHEMA)
+    if not set(doc) <= set(_SNAP_TOP):
+        raise SnapshotInvalid("the file: an unknown key at its top, not one of %s"
+                              % ", ".join(_SNAP_TOP))
+    item_ids, item_keys = {}, {}        # one space for the open items and the closed ones
+    for name, columns, key, ids, keys in (
+            ("work_items", _SNAP_ITEM, "key", item_ids, item_keys),
+            ("findings", _SNAP_FINDING, "ext_id", {}, {}),
+            ("closed_tombstones", _SNAP_TOMBSTONE, "key", item_ids, item_keys)):
+        if name == "closed_tombstones" and name not in doc:
+            continue
+        if not isinstance(doc.get(name), list):
+            raise SnapshotInvalid("%s: not a list" % name)
+        for i, row in enumerate(doc[name]):
+            place = "%s[%d]" % (name, i)
+            _snap_object(place, row, columns)
+            first = keys.setdefault((row["records_repo"], row[key]), place)
+            if first != place:
+                raise SnapshotInvalid("%s: the same records name and key as %s" % (place, first))
+            first = ids.setdefault(row["id"], place)
+            if first != place:
+                raise SnapshotInvalid("%s.id: the same id as %s" % (place, first))
+    return doc
+
+
+RESTORED = "restored from a snapshot by `agentik state import`"    # a held name's detail
+
+
+def _held_row(conn, table: str, key: str, row: dict) -> dict | None:
+    """The row of `table` with `row`'s records name and key, as the export writes it."""
+    cur = conn.execute("SELECT * FROM %s WHERE records_repo = ? AND %s = ?" % (table, key),
+                       (row["records_repo"], row[key]))
+    got = cur.fetchone()
+    if got is None:
+        return None
+    held = dict(zip([d[0] for d in cur.description], got))
+    if table == "work_items":
+        held["owed"] = json.loads(held["owed"]) if held["owed"] else []
+    return held
+
+
+def _differs(held: dict, row: dict, but: tuple) -> bool:
+    return any(held[c] != v for c, v in row.items() if c not in but)
+
+
+def _add_rows(conn, table: str, rows: list) -> None:
+    """Insert `rows`, each under its own id where the table has it free when this begins, else
+    under a new one: the rows that keep theirs go first, so no new id takes one of them."""
+    free = [conn.execute("SELECT 1 FROM %s WHERE id = ?" % table, (r["id"],)).fetchone() is None
+            for r in rows]
+    for keeps in (True, False):
+        for row, is_free in zip(rows, free):
+            if is_free is keeps:
+                row = row if keeps else dict(row, id=None)
+                conn.execute("INSERT INTO %s (%s) VALUES (%s)" % (
+                    table, ", ".join(row), ", ".join("?" * len(row))), tuple(row.values()))
+
+
+def import_snapshot(conn, snapshot: dict, now: float, *, records_repo: str | None = None,
+                    identity: Identity | None = None, claim: bool = False) -> dict:
+    """Restore `snapshot`, an object `_read_snapshot` returned, in one transaction that any
+    error rolls back: an open item or a parked finding the store lacks is added with the
+    snapshot's values, and one it holds, in any status, is left as it is. A tombstone closes
+    the open item it names; one whose item the store lacks adds it closed, so that a later
+    `import_hq` does not reopen it.
+
+    A row keeps the snapshot's id where the store has it free. A finding's `work_item_id` is
+    the store's id of the item the snapshot's id names there, or null where neither of its
+    lists has it. `records_repo`, the product repository's own name, is bound to `identity`
+    where the snapshot uses it (`_bind_name`: `RecordsNameTaken`); any other name with no
+    record gets one held `unknown`. No `import_runs` row is written.
+
+    The result: `counts`, `names_held` (the names this call gave a held record) and
+    `names_written` (those with a row added or closed). A row left as it was differs where any
+    column does but its ids and the second it was stamped (`imported_at`, `parked_at`)."""
+    tombstones = snapshot.get("closed_tombstones", [])
+    lists = (snapshot["work_items"], snapshot["findings"], tombstones)
+    counts = dict.fromkeys((
+        "work_items_added", "work_items_added_closed", "work_items_closed", "work_items_left",
+        "work_items_differ", "findings_added", "findings_left", "findings_differ"), 0)
+    names_held, written = [], set()
+    with _immediate(conn):
+        for name in sorted({r["records_repo"] for rows in lists for r in rows}):
+            if name == records_repo:
+                _bind_name(conn, name, identity, claim, now)
+            elif conn.execute(
+                    "INSERT INTO records_names (name, held, held_detail, bound_at) "
+                    "SELECT ?, 'unknown', ?, ? WHERE NOT EXISTS "
+                    "(SELECT 1 FROM records_names WHERE name = ?)",
+                    (name, RESTORED, iso(now), name)).rowcount:
+                names_held.append(name)
+        new = []
+        for row in snapshot["work_items"]:
+            held = _held_row(conn, "work_items", "key", row)
+            if held is None:
+                new.append(dict(row, owed=json.dumps(row["owed"])))
+                counts["work_items_added"] += 1
+            else:
+                counts["work_items_left"] += 1
+                counts["work_items_differ"] += _differs(held, row, ("id", "imported_at"))
+        for row in tombstones:
+            held = _held_row(conn, "work_items", "key", row)
+            if held is None:
+                new.append(dict(row, imported_at=iso(now)))
+                counts["work_items_added_closed"] += 1
+            elif held["status"] == "open":
+                conn.execute("UPDATE work_items SET status = ?, closed_at = ?, done_date = ? "
+                             "WHERE id = ?", (row["status"], row["closed_at"], row["done_date"],
+                                              held["id"]))
+                written.add(row["records_repo"])
+                counts["work_items_closed"] += 1
+            else:
+                counts["work_items_left"] += 1
+                counts["work_items_differ"] += _differs(held, row, ("id",))
+        _add_rows(conn, "work_items", new)
+        written.update(r["records_repo"] for r in new)
+        items = {r["id"]: r for r in snapshot["work_items"] + tombstones}
+        new = []
+        for row in snapshot["findings"]:
+            held = _held_row(conn, "findings", "ext_id", row)
+            if held is None:
+                item = items.get(row["work_item_id"])
+                new.append(dict(row, work_item_id=None if item is None else
+                                _held_row(conn, "work_items", "key", item)["id"]))
+            else:
+                counts["findings_left"] += 1
+                counts["findings_differ"] += _differs(held, row,
+                                                      ("id", "work_item_id", "parked_at"))
+        _add_rows(conn, "findings", new)
+        counts["findings_added"] = len(new)
+        written.update(r["records_repo"] for r in new)
+    return {"counts": counts, "names_held": names_held, "names_written": sorted(written)}
 
 
 ROW_TITLE = re.compile(r"^# Row (\S+?):?\s+(.*)$")
