@@ -164,6 +164,25 @@ class TestK2MilestoneHoldoutsCLI(unittest.TestCase):
         self.assertEqual(rc2, 0, err2)
         self.assertEqual(json.loads(out2)["milestone"], "4")
 
+    def test_r5_milestone_distill_says_a_standing_snapshot_was_replaced_unread(self):
+        argv = ["milestone", "distill", "4", "--repo", str(self.repo), "--db", str(self.db_path)]
+        snap = self.repo / "state" / "snapshot-open.json"
+        snap.parent.mkdir()
+        snap.write_bytes(b"<<<<<<< an unmerged file")
+        rc, out, err = self._run(argv + ["--json"])
+        self.assertEqual(rc, 0, err)
+        why = json.loads(out)["standing_snapshot"]
+        self.assertIn("not JSON", why)
+        snap.write_bytes(b"<<<<<<< an unmerged file")
+        rc, out, err = self._run(argv)
+        self.assertEqual(rc, 0, err)
+        said = " ".join(out.split())
+        self.assertIn("standing_snapshot", said)
+        self.assertIn("replaced unread, so no closure is carried from it: not JSON", said)
+        rc, out, err = self._run(argv)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("standing_snapshot", out)
+
     def test_r3_milestone_distill_refuses_symlink(self):
         from agentik_core import state_db
 

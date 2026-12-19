@@ -129,6 +129,23 @@ class TestR1OneWriter(ClosuresBase):
                 doc = self.doc()
                 self.assertEqual([r["key"] for r in doc["work_items"]], ["a"])
                 self.assertEqual(doc["closed_tombstones"], [tomb(2, "b", **stamped(3))])
+        # R7: the store's status where its own closure has no stamp, or one past the window
+        for name, write in self.writers():
+            with self.subTest(writer=name, stamp="none or aged"):
+                self.new_store()
+                self.restore(snap(tombs=[
+                    tomb(2, "k", status="landed", closed_at=None, done_date=None),
+                    tomb(3, "m", status="landed", **stamped(95))]))
+                self.put(snap(tombs=[tomb(2, "k", status="dropped", **stamped(9)),
+                                     tomb(3, "m", status="dropped", **stamped(8))]))
+                write()
+                self.assertEqual(self.doc()["closed_tombstones"], [
+                    tomb(2, "k", status="landed", **stamped(9)),
+                    tomb(3, "m", status="landed", **stamped(8))])
+                self.new_store()
+                self.ok(self.state("import", str(self.prod)))
+                self.assertEqual({k[1]: r["status"] for k, r in self.items().items()},
+                                 {"k": "landed", "m": "landed"})
 
     def test_a_carried_closure_ages_as_the_stores_do(self):
         for name, write in self.writers():
@@ -147,6 +164,35 @@ class TestR1OneWriter(ClosuresBase):
                 self.put(snap(tombs=[tomb(9, "b")]))
                 write()
                 self.assertEqual(self.doc()["closed_tombstones"], [tomb(4, "b")])
+        for name, write in self.writers():
+            with self.subTest(writer=name, status="the store's"):
+                self.new_store()
+                self.restore(snap(tombs=[tomb(4, "b", status="landed", closed_at=None,
+                                              done_date=None)]))
+                self.put(snap(tombs=[tomb(9, "b", status="dropped")]))
+                write()
+                self.assertEqual(self.doc()["closed_tombstones"], [tomb(4, "b", status="landed")])
+
+    def test_a_carried_closure_of_an_item_the_store_holds_closed_ages_too(self):
+        for name, write in self.writers():
+            with self.subTest(writer=name):
+                self.new_store()
+                self.restore(snap([item(1, "a")], tombs=[
+                    tomb(2, "k", closed_at=None, done_date=None),
+                    tomb(3, "m", **stamped(95))]))
+                self.put(snap(tombs=[tomb(2, "k", **stamped(95)), tomb(3, "m", **stamped(91))]))
+                write()
+                self.assertEqual(self.closed(), {})
+
+    def test_own_and_carried_closures_are_written_in_id_order(self):
+        for name, write in self.writers():
+            with self.subTest(writer=name):
+                self.new_store()
+                self.restore(snap([item(1, "a")], tombs=[tomb(2, "own"), tomb(9, "later")]))
+                self.put(snap(tombs=[tomb(5, "far", "other"), tomb(7, "k")]))
+                write()
+                self.assertEqual([(t["id"], t["key"]) for t in self.doc()["closed_tombstones"]],
+                                 [(2, "own"), (5, "far"), (7, "k"), (9, "later")])
 
     def test_a_carried_closure_takes_no_id_of_the_stores(self):
         # id 2 is an aged closure's, which the file leaves out and a parked finding names
@@ -302,6 +348,28 @@ class TestR3Names(ClosuresBase):
             self.assertIn(words, text)
         self.assertEqual(text.count("the store's kept"), 3)
         self.assertNotIn("more", text)
+
+    def test_export_then_import_in_one_store_names_none(self):
+        # review 1's B1: b closed with no stamp, e closed past the window; the file tells both
+        for name, write in self.writers():
+            with self.subTest(writer=name):
+                self.new_store()
+                self.restore(snap([item(1, "a")], tombs=[
+                    tomb(2, "b", closed_at=None, done_date=None), tomb(6, "e", **stamped(95))]))
+                self.put(snap(tombs=[tomb(9, "b"), tomb(4, "e", **stamped(5))]))
+                write()
+                self.assertEqual(sorted(self.closed()), ["b", "e"])
+                doc = self.ok(self.state("import", str(self.prod)))
+                self.assertEqual(doc["differ"], [])
+                self.assertEqual(doc["counts"]["work_items_differ"], 0)
+        # a true difference counts as at the base: a status, or a stamp of a closure in the window
+        self.new_store()
+        self.restore(snap(tombs=[tomb(2, "b", closed_at=None, done_date=None),
+                                 tomb(3, "c", **stamped(3))]))
+        self.put(snap(tombs=[tomb(2, "b", status="dropped"), tomb(3, "c", **stamped(9))]))
+        doc = self.ok(self.state("import", str(self.prod)))
+        self.assertEqual([d["key"] for d in doc["differ"]], ["b", "c"])
+        self.assertEqual(doc["counts"]["work_items_differ"], 2)
 
     def test_none_that_differs_names_none(self):
         self.restore(snap([item(1, "a")]))
