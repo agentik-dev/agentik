@@ -2,6 +2,7 @@
 """agentik_core.ancestry: the check a cutover or an upgrade runs before it writes any file.
 
     /usr/bin/python3 -I -m agentik_core.ancestry <top> <installed-plugins file> [--ref REF]
+    /usr/bin/python3 -I <this file> --guard <top> <installed-plugins file> [--ref REF] [--bindir DIR]
 
 hq ADR 146: every `<name>-final` tag (each name a row of the import's `components.tsv`) and the
 commit of every installed plugin of this marketplace must be an ancestor of the import, read at
@@ -14,6 +15,17 @@ The installed-plugins file is version 2: `plugins` maps `<name>@<marketplace>` t
 entries holding `version` and `gitCommitSha`. A plugin of this marketplace whose entry records no
 commit is named (`no-commit`) for a person to check by hand, and refuses nothing.
 
+Where `import.lock` stands at REF (row s2-cutover-ancestry-refusal R2), each component has a row
+in it whose commit is an ancestor of REF (else `import-lock`), and its final tag is that commit or
+its ancestor (else `final-tag-not-in-import`). An installed commit is judged against REF, since a
+plugin installed after the cutover is at no import.
+
+`guard` is what a command that is about to write calls (R1, R3): it applies only where
+`import.lock` stands at REF, HEAD unless given, and is silent for any other repository or folder.
+It reads an installed-plugins file that does not exist as no plugin installed, named in a line
+with the tags, the ledger and the prefixes still judged, and names a plugin of the marketplace
+that has no entry while DIR/agentik-<name> is a file. `--guard` prints its lines on stderr.
+
 Exit 0: accepted. Exit 1: refused, one `ancestry: refused: <reason>: <subject>: <detail>` line a
 finding. Exit 2: unreadable input (an installed-plugins file that is missing or not version 2, a
 ref or `components.tsv` that is not there, a git call that failed). Nothing is written.
@@ -23,7 +35,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -31,6 +43,7 @@ from agentik_core.settle import (EXIT_ERROR, EXIT_OK, EXIT_REFUSED, GitError,  #
                                  Refusal, _decode, run_git, scrubbed_env)
 
 COMPONENTS = "components.tsv"
+LOCK = "import.lock"
 MARKETPLACE = ".claude-plugin/marketplace.json"
 LEDGER, LEDGER_FOLDER = "DECISIONS.md", "decisions"
 INSTALLED_VERSION = 2
@@ -46,6 +59,14 @@ class Verdict:
     error: Optional[str]
     stats: dict
     named: Tuple[Refusal, ...] = ()
+
+
+class Guard(NamedTuple):
+    """guard's answer: whether the repository is an import at all, EXIT_OK, EXIT_REFUSED or
+    EXIT_ERROR, and the lines to print, a refusal's findings first."""
+    applies: bool
+    code: int
+    lines: Tuple[str, ...]
 
 
 class InputError(Exception):
@@ -83,6 +104,22 @@ def read_installed(path):
     return out
 
 
+def is_absent(path):
+    """True where nothing stands at `path`. A link that leads nowhere, at the path or at a folder
+    above it, is there and cannot be read, and so is a path below a file."""
+    try:
+        os.lstat(path)
+        return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    above = os.path.dirname(os.path.abspath(path))
+    while not os.path.lexists(above):
+        above = os.path.dirname(above)
+    return os.path.exists(above)
+
+
 def ledger_format(text):
     """The `format:` value of a ledger's front matter, or None where it has none."""
     lines = text.splitlines()
@@ -98,7 +135,7 @@ def ledger_format(text):
 
 
 class Ancestry:
-    def __init__(self, top, installed, ref, env=None):
+    def __init__(self, top, installed, ref, env=None, guarding=False, bindir=None):
         self.top = os.path.realpath(top)
         self.installed = installed
         self.ref = ref
@@ -108,6 +145,9 @@ class Ancestry:
         self.stats = {}
         self._trees = {}
         self.empty = None
+        self.commit = None
+        self.guarding = guarding        # R3's two lines are guard's alone
+        self.bindir = bindir
 
     def git(self, *args, ok=(0,), stdin=None, listing=False):
         return run_git(self.top, args, self.env, stdin=stdin, ok=ok,
@@ -163,8 +203,17 @@ class Ancestry:
 
     # -- the run
 
-    def run(self):
-        plugins = read_installed(self.installed)
+    def installed_plugins(self):
+        if self.guarding and is_absent(self.installed):
+            self.named.append(Refusal("no-installed-file", str(self.installed), "no such file, so "
+                                      "no plugin is installed here and none is judged"))
+            return {}
+        return read_installed(self.installed)
+
+    def open(self):
+        """The commit at `ref`, or None where there is none; the first call judges the checkout."""
+        if self.commit:
+            return self.commit
         if not os.path.isdir(self.top):
             raise InputError("%s is not a folder" % self.top)
         _rc, out = self.git("rev-parse", "--show-toplevel")
@@ -172,11 +221,41 @@ class Ancestry:
             raise InputError("%s is not the top of a git checkout" % self.top)
         _rc, out = self.git("hash-object", "-t", "tree", "--stdin", stdin=b"")
         self.empty = _decode(out).strip()
-        commit = self.resolve(self.ref)
+        self.commit = self.resolve(self.ref)
+        return self.commit
+
+    def unborn(self):
+        """True where HEAD names a branch with no commit yet, and not one that cannot be read."""
+        rc, out = self.git("symbolic-ref", "-q", "HEAD", ok=(0, 1))
+        branch = _decode(out).strip()
+        if self.ref != "HEAD" or rc != 0 or not branch:
+            return False
+        _rc, out = self.git("for-each-ref", "--format=%(refname)", branch)
+        if out.strip():
+            return False
+        _rc, out = self.git("rev-parse", "--git-path", branch)
+        return not os.path.lexists(os.path.join(self.top, _decode(out).rstrip("\n")))
+
+    def is_import(self):
+        """True where `import.lock` stands at the ref of a repository whose top is `top`."""
+        try:
+            os.lstat(os.path.join(self.top, ".git"))
+        except (FileNotFoundError, NotADirectoryError):
+            return False                # a plain folder, or one inside a repository
+        commit = self.open()
+        if not commit and self.unborn():
+            return False
+        if not commit:
+            raise InputError("no commit at %s" % self.ref)
+        return self.entry(commit, LOCK) is not None
+
+    def run(self):
+        self.plugins = plugins = self.installed_plugins()
+        commit = self.open()
         if not commit:
             raise InputError("no commit at %s" % self.ref)
         names = self.components(commit)
-        self.check_tags(names, commit)
+        self.check_tags(names, commit, self.lock(commit))
         market = self.check_marketplace(commit)
         self.check_ledger(commit)
         self.check_installed(plugins, market, commit)
@@ -197,15 +276,44 @@ class Ancestry:
             names.append(cols[0].strip())
         return names
 
-    def check_tags(self, names, commit):
+    def lock(self, commit):
+        """{name: its import's commit} of `import.lock`, or None where the file is not there."""
+        ent = self.entry(commit, LOCK)
+        if ent is None:
+            return None
+        if ent[0] not in ("100644", "100755"):
+            raise InputError("%s at %s is not a regular file" % (LOCK, self.ref))
+        rows = {}
+        for line in self.blob_text(ent).splitlines():
+            if not line.strip() or line.startswith("#"):
+                continue
+            cols = line.split("\t")
+            if len(cols) < 3 or not cols[0] or cols[0] in rows or not is_commit_id(cols[2]):
+                raise InputError("%s: a row that is not one component's "
+                                 "`<name>\\t<prefix>\\t<commit>...`: %r" % (LOCK, line))
+            rows[cols[0]] = cols[2]
+        return rows
+
+    def check_tags(self, names, commit, lock=None):
         for name in names:
-            tag = name + "-final"
+            tag, base = name + "-final", commit
+            reason, of = "final-tag-not-ancestor", self.ref
+            if lock is not None:
+                own = lock.get(name)
+                if own is None:
+                    self.refuse("import-lock", name, "no row in %s" % LOCK)
+                elif not self.has_commit(own) or not self.is_ancestor(own, commit):
+                    self.refuse("import-lock", name, "the commit %s of its row in %s is not an "
+                                "ancestor of %s" % (own[:12], LOCK, self.ref))
+                else:
+                    base, reason = own, "final-tag-not-in-import"
+                    of = "%s, the import of %s in %s" % (own[:12], name, LOCK)
             oid = self.resolve("refs/tags/" + tag)
             if not oid:
                 self.refuse("final-tag-missing", tag, "no tag refs/tags/%s" % tag)
-            elif not self.is_ancestor(oid, commit):
-                self.refuse("final-tag-not-ancestor", tag, "its commit %s is not an ancestor "
-                            "of %s" % (oid[:12], self.ref))
+            elif not self.is_ancestor(oid, base):
+                self.refuse(reason, tag, "its commit %s is not an ancestor of %s"
+                            % (oid[:12], of))
 
     def check_marketplace(self, commit):
         """The marketplace's name, after each plugin's source is found in the tree; None where
@@ -233,7 +341,23 @@ class Ancestry:
                 self.refuse("prefix-lookup", name, "its source %s names no case-exact folder "
                             "at %s" % (src, self.ref))
         self.stats["marketplace"] = data["name"]
+        self.name_launchers(data)
         return data["name"]
+
+    def name_launchers(self, data):
+        """Name each plugin of the marketplace with no installed entry whose launcher is here."""
+        if not (self.guarding and self.bindir):
+            return
+        for p in data["plugins"]:
+            name = p.get("name")
+            key = "%s@%s" % (name, data["name"])
+            if not isinstance(name, str) or "/" in name or self.plugins.get(key):
+                continue
+            path = os.path.join(self.bindir, "agentik-" + name)
+            if os.path.isfile(path):
+                self.named.append(Refusal("no-plugin-entry", key, "no entry in the installed-"
+                                          "plugins file, and %s records no commit; check it by "
+                                          "hand" % path))
 
     def check_ledger(self, commit):
         ent = self.entry(commit, LEDGER)
@@ -275,9 +399,13 @@ def check(top, installed, *, ref="refs/heads/main", env=None):
     """hq ADR 146's verdict on the import at `top`, read at `ref`, against the installed-plugins
     file `installed`. Never raises: unreadable input or a git failure is EXIT_ERROR (fail
     closed). `env` is the base environment git's is scrubbed from (os.environ when None)."""
+    return _verdict(lambda: Ancestry(top, installed, ref, env))
+
+
+def _verdict(make):
     a = None
     try:
-        a = Ancestry(top, installed, ref, env)
+        a = make()
         a.run()
     except (GitError, InputError) as exc:
         return Verdict(EXIT_ERROR, (), str(exc), dict(a.stats) if a else {})
@@ -289,15 +417,47 @@ def check(top, installed, *, ref="refs/heads/main", env=None):
                    tuple(a.named))
 
 
-USAGE = "usage: ancestry <top> <installed-plugins file> [--ref REF]\n"
+def report(v):
+    """A verdict's lines: its error, or each refusal, then each plugin named."""
+    if v.code == EXIT_ERROR:
+        return ("ancestry: error: %s" % v.error,)
+    return tuple("ancestry: %s: %s: %s: %s" % (kind, r.reason, r.path, r.detail)
+                 for kind, found in (("refused", v.refusals), ("named", v.named)) for r in found)
+
+
+def guard(top, installed, *, ref="HEAD", bindir=None, env=None):
+    """What a cutover or an upgrade asks before its first write: `check`'s code and lines on the
+    import at `top`, read at `ref`, and (False, EXIT_OK, ()) for a folder that is no repository's
+    top or a repository with no `import.lock` there. `bindir` is where launchers stand. Local git
+    reads alone; never raises, and what cannot be read is EXIT_ERROR in one line."""
+    try:
+        if not top:
+            raise InputError("no repository is named")
+        a = Ancestry(top, installed, ref, env, guarding=True, bindir=bindir)
+        if not a.is_import():
+            return Guard(False, EXIT_OK, ())
+        v = _verdict(lambda: a)
+        lines = report(v)
+    except Exception as exc:                      # noqa: BLE001 - fail closed, never raise
+        v = Verdict(EXIT_ERROR, (), str(exc) or type(exc).__name__, {})
+        lines = report(v)
+    return Guard(True, v.code, tuple(" ".join(x.split()) for x in lines))
+
+
+USAGE = ("usage: ancestry <top> <installed-plugins file> [--ref REF]\n"
+         "       ancestry --guard <top> <installed-plugins file> [--ref REF] [--bindir DIR]\n")
 
 
 def main(argv):
-    args, ref = [], "refs/heads/main"
+    args, ref, bindir, guarding = [], None, None, False
     it = iter(argv[1:])
     for a in it:
         if a == "--ref":
             ref = next(it, "")
+        elif a == "--bindir":
+            bindir = next(it, "")
+        elif a == "--guard":
+            guarding = True
         elif a in ("-h", "--help"):
             sys.stdout.write(__doc__)
             return EXIT_OK
@@ -306,19 +466,20 @@ def main(argv):
             return EXIT_ERROR
         else:
             args.append(a)
-    if len(args) != 2 or not ref:
+    if len(args) != 2 or ref == "" or (bindir is not None and not (bindir and guarding)):
         sys.stderr.write(USAGE)
         return EXIT_ERROR
+    if guarding:
+        g = guard(args[0], args[1], ref=ref or "HEAD", bindir=bindir)
+        for line in g.lines:
+            sys.stderr.write(line + "\n")
+        return g.code
+    ref = ref or "refs/heads/main"
     v = check(args[0], args[1], ref=ref)
-    if v.code == EXIT_ERROR:
-        print("ancestry: error: %s" % v.error)
-        return EXIT_ERROR
-    for r in v.refusals:
-        print("ancestry: refused: %s: %s: %s" % (r.reason, r.path, r.detail))
-    for r in v.named:
-        print("ancestry: named: %s: %s: %s" % (r.reason, r.path, r.detail))
-    if v.refusals:
-        return EXIT_REFUSED
+    for line in report(v):
+        print(line)
+    if v.code != EXIT_OK:
+        return v.code
     print("ancestry: accepted %s (%d components, %d plugins of %s)"
           % (ref, v.stats["components"], v.stats["plugins"], v.stats.get("marketplace")))
     return EXIT_OK
