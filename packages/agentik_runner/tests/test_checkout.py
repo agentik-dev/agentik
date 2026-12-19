@@ -1743,5 +1743,196 @@ class ChangedTest(Base):
         self.assertTrue(said[0].startswith("cannot be read: git diff exit 128"), said)
 
 
+    def test_gits_own_answer_is_read(self):
+        """P3-15, mutant M4: the shallow file stays as made while the checkout's `commondir` names
+        another repository that is shallow; git's answer alone says it."""
+        made = self.make()
+        other = os.path.join(self.tmp, "other.git")
+        shutil.copytree(made.repo, other, symlinks=True)
+        self.shallow(type("M", (), {"repo": other}), self.main)
+        text(os.path.join(made.repo, "worktrees", "tree", "commondir"), other + "\n")
+        said = made.changed()
+        self.assertTrue(any(ln.startswith("shallow is true (no shallow file)") for ln in said),
+                        said)
+
+
+class VenvTextTest(Base):
+    """P4-6: a virtualenv's text files that lead into a checkout of the source."""
+
+    def setUp(self):
+        super().setUp()
+        self.venv = os.path.join(self.repo, ".venv")
+        text(os.path.join(self.venv, "pyvenv.cfg"), "home = /usr/bin\n")
+        self.site = os.path.join(self.venv, "lib", "python3", "site-packages")
+        os.makedirs(self.site)
+        self.linked = os.path.join(self.tmp, "linked")
+        self.git(self.repo, "worktree", "add", "-q", self.linked, "work")
+        self.elsewhere = os.path.join(self.tmp, "elsewhere", "src")
+        os.makedirs(self.elsewhere)
+
+    def bin(self, name, first):
+        path = text(os.path.join(self.venv, "bin", name), first + "\necho hi\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def copied(self):
+        return self.make(links=lambda tree: [".venv"])
+
+    def test_a_bin_script_that_names_the_source_goes_and_others_stay(self):
+        os.makedirs(os.path.join(self.venv, "bin"), exist_ok=True)
+        os.symlink("/usr/bin/python3", os.path.join(self.venv, "bin", "python"))
+        self.bin("pytest", "#!" + os.path.join(self.venv, "bin", "python"))
+        self.bin("pygmentize", "#!%s/bin/python3 -E" % self.venv)
+        self.bin("in-linked", "#!" + os.path.join(self.linked, ".venv", "bin", "python"))
+        self.bin("tool", "#!/bin/sh")
+        self.bin("other", "#!%s/python" % self.elsewhere)
+        made = self.copied()
+        names = sorted(os.listdir(os.path.join(made.tree, ".venv", "bin")))
+        self.assertEqual(names, ["other", "python", "tool"])
+        ver = subprocess.run(["/usr/bin/python3", "-c",
+                              "import sys; print('%d.%d' % sys.version_info[:2])"],
+                             stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+        lib = os.path.join(made.tree, ".venv", "lib", "python" + ver, "site-packages", "pytest")
+        text(os.path.join(lib, "__main__.py"), "import sys; print(sys.prefix)\n")
+        p = subprocess.run([os.path.join(made.tree, ".venv", "bin", "python"), "-m", "pytest"],
+                           cwd=made.tree, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, env=self.env)
+        self.assertEqual((p.returncode, os.path.realpath(p.stdout.strip())),
+                         (0, os.path.realpath(os.path.join(made.tree, ".venv"))), p.stderr)
+
+    FOUR = {
+        "x.pth": lambda at: "# a comment\nimport os\n%s\n" % at,
+        "x.egg-link": lambda at: "%s\n.\n" % at,
+        "x-1.0.dist-info/direct_url.json":
+            lambda at: '{"url": "file://%s", "dir_info": {"editable": true}}' % at,
+        "__editable___x_1_0_finder.py": lambda at: "MAPPING = {'x': %r}\n" % (at + "/x"),
+    }
+
+    def test_one_that_leads_into_a_checkout_of_the_source_is_red(self):
+        for name, body in self.FOUR.items():
+            for where in (os.path.join(self.repo, "src"), os.path.join(self.linked, "src")):
+                with self.subTest(name=name, where=where):
+                    path = text(os.path.join(self.site, name), body(where))
+                    try:
+                        self.refused(1, name, links=lambda tree: [".venv"])
+                    finally:
+                        os.unlink(path)
+                        checkout.remove(self.root, GID)
+
+    def test_the_same_four_that_lead_elsewhere_are_taken(self):
+        for name, body in self.FOUR.items():
+            text(os.path.join(self.site, name), body(self.elsewhere))
+        text(os.path.join(self.site, "y-1.0.dist-info", "direct_url.json"),
+             '{"url": "file://%s/src", "dir_info": {"editable": false}}' % self.repo)
+        made = self.copied()
+        self.assertIn(".venv", made.venvs)
+        for name in self.FOUR:
+            self.assertTrue(os.path.exists(os.path.join(made.tree, ".venv", "lib", "python3",
+                                                        "site-packages", name)))
+
+
+class SourceGitTest(Base):
+    """P4-7: the source's hooks, its `config` and its `info/grafts` reach no recipe's git."""
+
+    def setUp(self):
+        super().setUp()
+        self.mark = os.path.join(self.tmp, "fired")
+        common = os.path.join(self.repo, ".git")
+        hook = "#!/bin/sh\necho %%s >> %s\n" % self.mark
+        for folder in (os.path.join(common, "hooks"), os.path.join(self.tmp, "hookpath")):
+            for name in ("pre-commit", "post-commit", "post-checkout", "reference-transaction"):
+                os.chmod(text(os.path.join(folder, name), hook % name), 0o755)
+        self.git(self.repo, "config", "alias.mark", "!echo alias >> " + self.mark)
+        self.git(self.repo, "config", "core.hooksPath", os.path.join(self.tmp, "hookpath"))
+        text(os.path.join(common, "info", "grafts"), self.sha + "\n")
+        self.assertEqual(self.git(self.repo, "rev-list", "--count", self.sha,
+                                  env=dict(self.git_env, GIT_GRAFT_FILE=os.path.join(
+                                      common, "info", "grafts"))), "1")
+
+    def recipe(self, *args):
+        made = self.made if hasattr(self, "made") else None
+        if made is None:
+            made = self.made = self.make()
+        env = dict(made.environment(self.git_env, None), GIT_AUTHOR_NAME="a",
+                   GIT_AUTHOR_EMAIL="r", GIT_COMMITTER_NAME="a", GIT_COMMITTER_EMAIL="r")
+        return subprocess.run(("git",) + args, cwd=made.tree, env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True)
+
+    def fired(self):
+        return open(self.mark).read().split() if os.path.exists(self.mark) else []
+
+    def test_no_hook_of_the_source(self):
+        self.assertEqual(self.recipe("commit", "-q", "--allow-empty", "-m", "x").returncode, 0)
+        self.assertEqual(self.recipe("checkout", "-q", "--detach", self.sha).returncode, 0)
+        self.assertEqual(self.fired(), [])
+
+    def test_no_alias_and_no_hook_path_of_the_source(self):
+        self.assertNotEqual(self.recipe("mark").returncode, 0)
+        self.assertEqual(self.recipe("config", "--get", "core.hooksPath").stdout, "")
+        self.assertEqual(self.recipe("commit", "-q", "--allow-empty", "-m", "x").returncode, 0)
+        self.assertEqual(self.fired(), [])
+
+    def test_no_grafts_of_the_source(self):
+        p = self.recipe("rev-list", "--count", self.sha)
+        self.assertEqual(p.stdout.strip(), "2", p.stderr)
+
+
+class HeldTest(OutsideBase):
+    """P4-8: the checked sha is held by a ref of the job's own in the source, written before the
+    checkout and removed with it, and by the sweep once the job is over."""
+
+    REF = "refs/agentik/gate/" + GID
+
+    def refs(self):
+        return self.git(self.repo, "for-each-ref", "--format=%(refname) %(objectname)",
+                        "refs/agentik/")
+
+    def test_written_and_removed(self):
+        made = self.make()
+        self.assertEqual(self.refs(), "%s %s" % (self.REF, self.sha))
+        made.remove()
+        self.assertEqual(self.refs(), "")
+        self.hold()
+
+    def test_gc_in_the_source_after_the_branch_went(self):
+        made = self.make()
+        self.git(self.repo, "branch", "-D", "work")
+        self.git(self.repo, "reflog", "expire", "--expire=now", "--all")
+        self.git(self.repo, "gc", "-q", "--prune=now")
+        env = made.environment(self.git_env, None)
+        p = subprocess.run(["git", "cat-file", "-e", self.sha + "^{tree}"], cwd=made.tree,
+                           env=env, stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(made.changed(), [])
+        made.remove()
+        self.assertEqual(self.refs(), "")
+
+    def test_gone_after_a_failure_while_made(self):
+        def at(step):
+            if step == "worktree":
+                raise checkout.CheckoutError(1, "made up")
+        with mock.patch.object(checkout, "at", at):
+            self.refused(1, "made up")
+        self.assertEqual(self.refs(), "")
+
+    def test_gone_after_a_kill_once_swept(self):
+        self.make()                         # never removed: its process was killed
+        self.assertEqual(checkout.sweep(self.root, set), [GID])
+        self.assertEqual(self.refs(), "")
+        self.hold()
+
+    def test_no_push_and_no_read_of_the_checkout_sees_it(self):
+        made = self.make()
+        bare = os.path.join(self.tmp, "remote.git")
+        self.git(self.tmp, "init", "-q", "--bare", bare)
+        self.git(self.repo, "push", "-q", "--all", bare)
+        self.git(self.repo, "push", "-q", "--tags", bare)
+        self.assertEqual(self.git(bare, "for-each-ref", "refs/agentik/"), "")
+        env = made.environment(self.git_env, None)
+        p = subprocess.run(["git", "for-each-ref", "--format=%(refname)"], cwd=made.tree,
+                           env=env, stdout=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(p.stdout.split(), ["refs/heads/main"])
+
 if __name__ == "__main__":
     unittest.main()
