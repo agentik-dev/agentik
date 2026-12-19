@@ -436,6 +436,21 @@ def test_c5_a_component_whose_folder_is_no_folder_of_the_checkout_is_not_linked(
     assert (pub.tmp / "apart" / ".venv" / "pyvenv.cfg").exists()
 
 
+def test_c5_a_component_reached_through_a_link_of_the_checkout_is_not_linked(pub, capsys):
+    """The link leads to a folder of the checkout itself, which is no component's."""
+    ready(pub, OFF, ("components.tsv", "two\tout\tx\n"), ("sub/f", "f\n"))
+    (pub.tree / "out").symlink_to("sub")
+    git(pub.tree, "add", "out")
+    git(pub.tree, "commit", "-qm", "work: a link")
+    forward(pub)
+    pub.venv(at=pub.path / "sub")
+    pub.hook("ls -a sub > %s/sub" % pub.out)
+    gid, _ = held_job(pub, capsys)
+    assert pub.result(gid)["exit"] == 0, pub.log(gid)
+    assert sorted(pub.said("sub")) == [".", "..", "f"]
+    assert pub.record(gid)["links"]["out/.venv"] is False
+
+
 def bare_check(pub):
     return make_check(pub, pub.path)
 
@@ -500,6 +515,39 @@ def test_c6_with_the_key_off_a_checkouts_record_is_none(pub):
     assert set(pub.record(off)) == nw5.KEYS and proved(pub) is not None
     pub.rewrite(off, checkout={"form": 1, "venvs": {}})
     assert proved(pub) is None
+
+
+ATTRIBUTES = "d=$(git rev-parse --git-common-dir); mkdir -p $d/info; "
+CHANGED = {
+    "nothing": "true",
+    "a link in the index alone": "git update-index --add --cacheinfo 120000,$(printf x | "
+                                 "git hash-object -w --stdin),plugins/x/spec",
+    "a staged edit, the bytes put back": "cp new.txt ../k; echo more >> new.txt; "
+                                         "git add new.txt; cp ../k new.txt; rm ../k",
+    "an edit under a clean filter": ATTRIBUTES + "echo 'new.txt filter=x' > $d/info/attributes; "
+                                    "git config filter.x.clean 'git show HEAD:new.txt'; "
+                                    "echo edited > new.txt",
+    "a line end under text": ATTRIBUTES + "echo '* text' > $d/info/attributes; "
+                             "printf 'new\\r\\n' > new.txt",
+}
+
+
+@pytest.mark.parametrize("key", [ON, OFF], ids=["key-on", "key-off"])
+@pytest.mark.parametrize("case", sorted(CHANGED))
+def test_c6_a_recipe_that_changed_the_index_proves_nothing(pub, case, key):
+    """P2-13: `clean` reads the index against HEAD too, in both forms."""
+    s = ready(pub, key)
+    pub.hook(CHANGED[case])
+    gid = pub.check()
+    rec = pub.record(gid)
+    assert (rec["exit"], set(rec)) == (0, FORM_KEYS if key == ON else nw5.KEYS), pub.log(gid)
+    if case == "nothing":
+        assert rec["clean"] is True and pub.kept(main=False) == (gid, "")
+        assert proved(pub, s).startswith("the check record %s " % gid)
+    else:
+        assert rec["clean"] is False
+        assert pub.kept(main=False) == (None, "%s is not clean" % gid)
+        assert proved(pub, s) is None
 
 
 def test_c6_a_landing_and_a_batch_merge_still_prove_it(pub, monkeypatch):

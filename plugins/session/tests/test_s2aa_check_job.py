@@ -184,7 +184,8 @@ BAD = {"another value": ("100644", b"gate:\n  checkout: worktree\n"),
        "does not parse": ("100644", b"gate: {checkout: commit}\n"),
        "the key twice": ("100644", (ON + "  checkout: commit\n").encode()),
        "not UTF-8": ("100644", b"# \xff\n" + ON.encode()),
-       "a link": ("120000", b"elsewhere.yaml"), "a folder": ("040000", b"x")}
+       "a link": ("120000", b"elsewhere.yaml"),
+       "a link whose target parses": ("120000", ON.encode()), "a folder": ("040000", b"x")}
 
 
 @pytest.mark.parametrize("case", sorted(GOOD))
@@ -217,6 +218,112 @@ def test_b3_no_local_main_queues_todays_form(on, monkeypatch):
     git(on.path, "branch", "-m", "main", "trunk")
     assert land.main_commit(str(on.tree)) is None
     assert queued(on, monkeypatch)[0]["command"] == one_word(on)
+
+
+def test_b3_an_unborn_main_queues_todays_form(on, monkeypatch):
+    git(on.path, "update-ref", "-d", "refs/heads/main")
+    assert git(on.path, "symbolic-ref", "HEAD") == "refs/heads/main"
+    assert land.main_commit(str(on.path)) is None
+    assert queued(on, monkeypatch)[0]["command"] == one_word(on)
+
+
+def test_b3_a_branch_below_the_name_is_not_main(on, monkeypatch):
+    git(on.path, "branch", "-m", "main", "trunk")
+    git(on.path, "branch", "main/next", "trunk")
+    assert land.main_commit(str(on.tree)) is None
+    assert queued(on, monkeypatch)[0]["command"] == one_word(on)
+
+
+UNREAD = {"a missing object": "1" * 40, "garbage": "not a sha",
+          "a link to no branch": "ref: refs/heads/nowhere"}
+
+
+@pytest.mark.parametrize("case", sorted(UNREAD))
+def test_b3_a_main_that_cannot_be_read_is_refused_and_queues_nothing(on, monkeypatch, case):
+    """P2-12: no main is proved, never assumed."""
+    (on.path / ".git" / "refs" / "heads" / "main").write_text(UNREAD[case] + "\n")
+    with pytest.raises(checkout.CheckoutError) as red:
+        land.main_commit(str(on.tree))
+    assert red.value.code == 2 and land.MAIN in red.value.note
+    entry, err = queued(on, monkeypatch, rc=2)
+    assert entry is None and land.MAIN in err and on.count() == 0 and not on.folders()
+
+
+def other_owner(box, monkeypatch, *allowed, more=""):
+    """Every repository is another user's from here: git's own test switch, set by a `git` on
+    PATH. The user's configuration allows the folders `allowed`."""
+    shim = box.tmp / "shim"
+    shim.mkdir()
+    (shim / "git").write_text("#!/bin/sh\nGIT_TEST_ASSUME_DIFFERENT_OWNER=1 exec %s \"$@\"\n"
+                              % shutil.which("git"))
+    (shim / "git").chmod(0o755)
+    with open(os.environ["GIT_CONFIG_GLOBAL"], "a") as fh:
+        fh.write("[safe]\n" + more)
+        fh.writelines("\tdirectory = %s\n" % os.path.realpath(at) for at in allowed)
+    monkeypatch.setenv("PATH", "%s:%s" % (shim, os.environ["PATH"]))
+
+
+def test_b3_another_owners_repository_that_nothing_allows_is_refused(on, monkeypatch):
+    other_owner(on, monkeypatch)
+    with pytest.raises(checkout.CheckoutError) as red:
+        land.main_commit(str(on.tree))
+    assert red.value.code == 2 and "ownership" in red.value.note
+    entry, _ = queued(on, monkeypatch, rc=2)
+    assert entry is None and on.count() == 0
+
+
+def test_b3_another_owners_repository_that_the_user_allows_is_todays_with_the_key_off(
+        box, monkeypatch):
+    box.key(OFF)
+    other_owner(box, monkeypatch, box.tree, box.path)
+    assert land.main_commit(str(box.tree)) == box.main()
+    entry, _ = queued(box, monkeypatch)
+    assert entry["command"] == one_word(box) and entry["repo"] == os.path.realpath(box.tree)
+    gate.serve(box.root, gate.Fx(idle=0, poll=0.05))
+    gid = entry["id"]
+    rec = box.record(gid)
+    assert box.said("pwd") == [os.path.realpath(box.tree)] and box.result(gid)["exit"] == 0
+    assert set(rec) == nw5.KEYS and rec["clean"] is True
+    assert (rec["head"], rec["main"]) == (box.sha, box.main())
+    assert box.kept(main=False) == (gid, "")
+
+
+@pytest.mark.parametrize("allowed", ["its folders", "every folder"])
+def test_b3_another_owners_repository_never_runs_in_place_with_the_key_on(
+        on, monkeypatch, allowed):
+    """No checkout can be made of it, so it is refused: at the queue, and in a job queued before."""
+    sha = on.main()
+    if allowed == "its folders":
+        other_owner(on, monkeypatch, on.tree, on.path)
+    else:
+        other_owner(on, monkeypatch, more="\tdirectory = *\n")
+    assert land.main_commit(str(on.tree)) == sha and land.commit_form(str(on.tree), sha) is True
+    entry, err = queued(on, monkeypatch, rc=2)
+    assert entry is None and "another user" in err and on.count() == 0
+    e = gate.enqueue(on.root, os.path.realpath(on.tree), words(on), dict(os.environ), [], 600, "",
+                     None, time.time())
+    gate.serve(on.root, gate.Fx(idle=0, poll=0.05))
+    assert on.result(e["id"])["exit"] == 2 and on.count() == 0 and not on.folders()
+    assert "check: red checkout exit 2: " in on.log(e["id"])
+
+
+def test_b3_the_key_is_read_with_the_users_safe_directories_alone(on, monkeypatch):
+    """`safe.bareRepository` would refuse the read, and stands in the same section."""
+    bare = on.tmp / "b.git"
+    git(on.tmp, "clone", "-q", "--bare", str(on.path), str(bare))
+    sha = on.main()
+    other_owner(on, monkeypatch, bare, more="\tbareRepository = explicit\n")
+    assert subprocess.run(["git", "rev-parse", "refs/heads/main"], cwd=bare,
+                          capture_output=True).returncode == 128
+    assert land.main_commit(str(bare)) == sha and land.commit_form(str(bare), sha) is True
+
+
+def test_b3_an_empty_safe_directory_takes_back_those_before_it(on, monkeypatch):
+    """The values reach git in their order, the empty one that ends a list among them."""
+    other_owner(on, monkeypatch, on.tree, more="\tdirectory = *\n\tdirectory =\n")
+    assert land.main_commit(str(on.tree)) is not None
+    with pytest.raises(checkout.CheckoutError):
+        land.main_commit(str(on.path))
 
 
 @pytest.mark.parametrize("at_main", [ON, OFF])
@@ -305,6 +412,26 @@ def test_b5_a_folder_below_the_top_is_refused_with_the_key_on(on, monkeypatch):
     top, on.tree = on.tree, on.tree / "sub"
     entry, err = queued(on, monkeypatch, rc=2)
     assert entry is None and str(top.resolve()) in err
+
+
+@pytest.mark.parametrize("by", ["another letter case", "a link"])
+def test_b5_another_name_of_the_worktree_is_the_worktree(box, by):
+    """The record names the folder that today's does."""
+    if by == "a link":
+        other = box.tmp / "byway"
+        other.symlink_to(box.tree)
+    else:
+        other = box.tree.with_name("WORK")
+        if not other.is_dir():
+            pytest.skip("this volume does not fold case")
+    seen = []
+    for key in (OFF, ON):
+        box.key(key)
+        gid = box.check(other)
+        assert box.result(gid)["exit"] == 0, box.log(gid)
+        seen.append(box.record(gid))
+    assert seen[0]["worktree"] == seen[1]["worktree"] == os.path.realpath(other)
+    assert set(seen[0]) == nw5.KEYS and set(seen[1]) == FORM_KEYS
 
 
 def test_b5_the_key_off_is_todays_job(box, monkeypatch):
@@ -464,6 +591,19 @@ def test_b8_a_red_job_removes_it(on):
     assert (on.result(gid)["exit"], rec["exit"], rec["cut"], rec["clean"]) == (2, 2, None, True)
     assert set(rec) == FORM_KEYS
     assert on.folders() == []
+
+
+@pytest.mark.parametrize("line", ["true", "exit 3"])
+def test_b8_the_job_removes_it_before_the_runner_looks(on, monkeypatch, line):
+    on.hook(line, "ls -d ..")
+    seen, drop = [], gate._drop_checkout
+
+    def look(*args):
+        seen.append(on.folders())
+        return drop(*args)
+    monkeypatch.setattr(gate, "_drop_checkout", look)
+    on.check()
+    assert on.count() == 1 and seen == [[]]
 
 
 def test_b8_the_record_at_its_start(on):
