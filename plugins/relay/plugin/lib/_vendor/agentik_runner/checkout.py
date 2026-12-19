@@ -790,6 +790,7 @@ class Checkout:
         self.repo, self.tree = os.path.join(self.path, "repo.git"), os.path.join(self.path, "tree")
         self.common, self.checkouts = source["common"], source["checkouts"]
         self.empty_tree, self.venvs, self._note = None, {}, note
+        self.shallow = ("false", None)      # as `make` leaves it: `_fill` reads it again
 
     def environment(self, env, barrier, drop=(), scan=False):
         """`environment` of a check here, or of a scan with `scan`."""
@@ -800,8 +801,10 @@ class Checkout:
         """What is no longer as `make` left it, a line each, [] where nothing is: HEAD at `sha`,
         main at `main`, each tracked file and the index as HEAD has them, no untracked file but one
         that a `.gitignore` here names (never `.git/info/exclude`, nor a file of the user's), and no
-        index entry marked so that git hides its change. No folder here is the user's, so an
-        untracked `.venv` counts too. What cannot be read is a line as well, never nothing."""
+        index entry marked so that git hides its change, and the repository shallow as `make` left
+        it: a shallow file narrows what a range reads, and no `status` says it. No folder here is
+        the user's, so an untracked `.venv` counts too. What cannot be read is a line as well,
+        never nothing."""
         env, out = environment(os.environ, None, ()), []
 
         def ask(*args, ok=(0,)):
@@ -826,12 +829,35 @@ class Checkout:
                     ask("ls-files", "--others", "--exclude-per-directory=.gitignore")[1]]
             out += ["marked in the index: " + ln for ln in ask("ls-files", "-v")[1]
                     if ln[:1] == "S" or ln[:1].islower()]
+            now = self.shallow_now(env)
+            if now != self.shallow:
+                out.append("shallow is %s, not %s as made" % (_shallow_said(now),
+                                                             _shallow_said(self.shallow)))
         except (CheckoutError, OSError, ValueError) as err:
             out.append("cannot be read: %s" % err)
         return out
 
+    def shallow_now(self, env):
+        """(git's answer, in the checkout, to whether the repository is shallow; the bytes of
+        the repository's `shallow` file, None where there is none). Raises `CheckoutError` or
+        `OSError` where either cannot be read."""
+        code, said, err = _git(self.tree, "rev-parse", "--is-shallow-repository", env=env)
+        if code != 0:
+            raise CheckoutError(1, "git rev-parse exit %d: %s" % (code, err))
+        try:
+            with open(os.path.join(self.repo, "shallow"), "rb") as fh:
+                return said, fh.read()
+        except FileNotFoundError:
+            return said, None
+
     def remove(self):
         return remove(self.root, self.name, self._note)
+
+
+def _shallow_said(state):
+    said, data = state
+    return "%s (%s)" % (said, "no shallow file" if data is None else
+                        "a shallow file of %d lines" % len(data.splitlines()))
 
 
 def _read_source(source, sha, main, env):
@@ -936,6 +962,7 @@ def _fill(made, read, links, env, note):
     if _must(made.tree, "ls-files", "-z", "--others", env=env):
         raise CheckoutError(1, "an untracked file is in the checkout")
     at("confirmed")
+    made.shallow = made.shallow_now(env)
     if links is not None:
         def clear(name):
             _rmtree(made.root, [made.name, "tree"] + name.split("/"))
