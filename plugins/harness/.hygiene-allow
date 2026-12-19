@@ -68,3 +68,4 @@ plugin/lib/_vendor/agentik_core/repo_cli.py: sibling
 plugin/lib/_vendor/agentik_core/repo_config.py: sibling
 plugin/lib/_vendor/agentik_core/settle.py: sibling
 plugin/lib/_vendor/agentik_core/work_cli.py: sibling
+tests/test_s3_config_flow_to_block.py: home,email  # made-up paths and a .invalid address in two earlier commits; the tip holds none
