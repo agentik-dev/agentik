@@ -2078,6 +2078,103 @@ def import_results(root, env) -> int:
         raise GateError(f"{path}: {' '.join(str(err).split())}") from None
 
 
+DRIFT_LIMIT = 1.0           # s2-gate-import-drift R4: the seconds the count may take, in all
+IMPORT_VERB = "agentik session gate import-results"
+STORE_NOT_WRITTEN = "state.db not written: "                  # `_store_row`'s line in a log
+
+
+def _drift_count(path: str, gdir: Path) -> int | None:
+    """The finished jobs under `gdir` (each folder holding a regular `result.json`) whose id
+    has no `gate_jobs` row in the store at `path`, opened for reading only; None where the
+    file holds no store (schema 0)."""
+    from agentik_core import state_db
+    conn = state_db.open(path, readonly=True)
+    try:
+        if not state_db.schema_version(conn):
+            return None
+        have = {r[0] for r in conn.execute("SELECT job_id FROM gate_jobs")}
+    finally:
+        conn.close()
+    try:
+        names = os.listdir(gdir)
+    except FileNotFoundError:
+        return 0
+    n = 0
+    for name in names:
+        try:
+            done = stat.S_ISREG(os.lstat(gdir / name / "result.json").st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        n += done and name not in have
+    return n
+
+
+def store_drift(root, env) -> tuple | None:
+    """s2-gate-import-drift R1 and R4: (n, None), the finished jobs whose result has no row in
+    the machine's store; (None, why) where the store stands and cannot be read (held, damaged,
+    of a newer schema, a link, or no answer inside `DRIFT_LIMIT`); None where no store stands,
+    or the file holds none, as `import_results` reads it. Reads only, never at import (a hook
+    imports this module and never calls this, hq ADR 138); the read runs on a thread that is
+    left, never waited past the limit."""
+    import threading
+    limit = DRIFT_LIMIT
+    try:
+        path = store_path(env)
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+        if os.path.islink(path):
+            return None, f"{path} is a link"
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except Exception as err:                            # noqa: BLE001 - R4: a line, never a fail
+        return None, " ".join(str(err).split()) or type(err).__name__
+    box: dict = {}
+
+    def count():
+        try:
+            box["n"] = _drift_count(path, gate_dir(root))
+        except BaseException as err:                    # noqa: BLE001 - told on the caller's thread
+            box["err"] = err
+    t = threading.Thread(target=count, name="gate-store-drift", daemon=True)
+    t.start()
+    t.join(limit)
+    if t.is_alive():
+        return None, f"no answer inside {limit:g} s"
+    if "err" in box:
+        err = box["err"]
+        return None, " ".join(str(err).split()) or type(err).__name__
+    return None if box["n"] is None else (box["n"], None)
+
+
+def drift_line(n, why) -> str:
+    """The one line of a count (R1) or of a store that cannot be read (R4)."""
+    if why is not None:
+        return ("gate: the store (state.db) could not be read, so the finished jobs not in it "
+                f"are not counted: {why}")
+    return (f"gate: {n} finished job{'s are' if n != 1 else ' is'} not in the store (state.db); "
+            f"{IMPORT_VERB}")
+
+
+def drift_status_line(root, env) -> str | None:
+    """What `gate status` and `doctor` add (R1): None with no store and at 0, as the base."""
+    got = store_drift(root, env)
+    if got is None or got == (0, None):
+        return None
+    return drift_line(*got)
+
+
+def store_failed_line(result) -> str | None:
+    """R2: the line `_store_row` wrote to this job's log where its own write to the store
+    failed, read from the log's tail; None where it wrote none."""
+    if not isinstance(result, dict):
+        return None
+    mark = f"gate {result.get('id')}: {STORE_NOT_WRITTEN}"
+    for ln in reversed(log_lines(result.get("log"))):
+        if ln.startswith(mark):
+            return ln.rstrip("\n")
+    return None
+
+
 def _tell(root, fx: Fx, cfg: dict, result: dict, between) -> None:
     """A result's line to its chain's inbox, then `between()`, then to its caller's session's
     inbox where it has no chain, then to ntfy."""

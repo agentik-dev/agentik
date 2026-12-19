@@ -143,8 +143,8 @@ def test_doctor_counts_and_is_the_base_at_zero(machine, tmp_path, monkeypatch): 
     rc, text = read()
     assert rc == base[0]
     new = [ln for ln in text.splitlines() if ln not in base[1].splitlines()]
-    assert len(new) == 1 and "2 finished jobs" in new[0] \
-        and "agentik session gate import-results" in new[0], text
+    assert len(new) == 2 and "gate-store" in new[0] and "2 finished jobs" in new[0], text
+    assert new[1].split() == ["fix:", "agentik", "session", "gate", "import-results"], text
     with contextlib.closing(state_db.open(str(db))) as c:
         state_db.import_results(c, str(gate.gate_dir(root)))
     assert read() == base
@@ -153,7 +153,8 @@ def test_doctor_counts_and_is_the_base_at_zero(machine, tmp_path, monkeypatch): 
     db.write_bytes(b"not a store, a damaged file " * 40)
     rc, text = read()
     new = [ln for ln in text.splitlines() if ln not in base[1].splitlines()]
-    assert rc == base[0] and len(new) == 1 and "could not be read" in new[0], text
+    assert rc == base[0] and "gate-store" in new[0] and text.count("fix:") == base[1].count("fix:"), text
+    assert "could not be read" in " ".join(" ".join(new).split()), text
 
 
 # ---- A2: a job's own failed write, on its result line's stderr -------------------------------
@@ -199,7 +200,8 @@ def test_check_counts_and_writes_nothing(m_):
     assert run("gate", "import-results", "--check")[0] == 2
     assert store_path(w).read_bytes() == b""
     os.unlink(store_path(w))
-    db = make_store(w)
+    db = store_path(w)
+    state_db.open(str(db)).close()
     serve(w)
     forget(db)
     with contextlib.closing(sqlite3.connect(str(db), isolation_level=None)) as c:

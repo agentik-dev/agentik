@@ -2766,6 +2766,8 @@ def cmd_gate(args) -> int:
                  "agentik session gate status lists them", 2)
         print(json.dumps(doc, indent=2), flush=True)
         return 0
+    if verb == "import-results" and args.check:           # s2-gate-import-drift R3, R5
+        return _gate_import_check(root, env)
     if verb == "import-results":                          # hq ADR 138
         try:
             print(f"imported {gate.import_results(root, env)}", flush=True)
@@ -2800,6 +2802,9 @@ def cmd_gate(args) -> int:
             t.json(plug.envelope("gate", {**st, "est": est}))
         else:
             print("\n".join(gate.render_status(st, est, root=root, term_inst=t)))
+            drift = gate.drift_status_line(root, env)     # s2-gate-import-drift R1, R4
+            if drift is not None:
+                print(drift, flush=True)
         return 0
     command = list(args.command)
     if command[:1] == ["--"]:
@@ -2907,6 +2912,7 @@ def cmd_gate(args) -> int:
             print(json.dumps({"busy": False, **result}), flush=True)
         else:
             print(gate.wait_line(result), flush=True)
+            _store_failed(result)
             if code != 0:
                 for ln in gate.log_lines(result.get("log"))[-gate.TAIL:]:
                     print(ln)
@@ -2973,6 +2979,30 @@ def _gate_within(args) -> int | None:
     return int(raw)
 
 
+def _store_failed(result) -> None:
+    """s2-gate-import-drift R2: the one line of a job whose own write to the store failed, on
+    the stderr of its result line; nothing else."""
+    from . import gate
+    line = gate.store_failed_line(result)
+    if line is not None:
+        print(line, file=sys.stderr, flush=True)
+
+
+def _gate_import_check(root, env) -> int:
+    """`gate import-results --check` (R3, R5): writes nothing; `not imported <n>`, or the count's
+    line where n is not 0, and 1 for it, 0 at 0; 2 with no store, or one that cannot be read."""
+    from . import gate
+    got = gate.store_drift(root, env)
+    if got is None:
+        _die(f"gate import-results --check: no store at {gate.store_path(env)}; "
+             "`agentik work import-rows` makes it", 2)
+    n, why = got
+    if why is not None:
+        _die(f"gate import-results --check: {gate.drift_line(n, why)}", 2)
+    print(gate.drift_line(n, None) if n else "not imported 0", flush=True)
+    return 1 if n else 0
+
+
 def _gate_within_wait(root, e: dict, within: int) -> int:
     """hw1 W1: wait at most `within` seconds, as `gate wait` polls; the result's line, the log's
     last lines on a red, and the job's code; else the queued line, and 75."""
@@ -2992,6 +3022,7 @@ def _gate_within_wait(root, e: dict, within: int) -> int:
               flush=True)
         return gate.QUEUED
     print(gate.wait_line(result), flush=True)
+    _store_failed(result)
     if gate.strict_code(result) != 0:
         for ln in gate.log_lines(result.get("log"))[-gate.TAIL:]:
             print(ln)
@@ -3214,6 +3245,7 @@ def _gate_land(root, args, env) -> int:
     if rc != 0 or result is None:
         _die(f"gate land: {e['id']} has no result under {gate.gate_dir(root)}", 1)
     print(gate.wait_line(result), file=sys.stderr, flush=True)
+    _store_failed(result)
     code = gate.strict_code(result)
     line = gate.last_line(result.get("log"), e["id"], f"land {name}: ") or ""
     if line.startswith(f"land {name}: ok "):
@@ -3305,6 +3337,7 @@ def _gate_train(root, args, env) -> int:
     if rc != 0 or result is None:
         _die(f"gate train: {e['id']} has no result under {gate.gate_dir(root)}", 1)
     print(gate.wait_line(result), file=sys.stderr, flush=True)
+    _store_failed(result)
     code = gate.strict_code(result)
     lines = train.log_lines(result.get("log"), e["id"], name)
     for line in lines:
@@ -3377,6 +3410,7 @@ def _gate_wait(root, gid: str, timeout, as_json: bool, strict: bool = False) -> 
         _die(f"gate wait: {gid} is still queued or running after {timeout:g} s; "
              "agentik session gate status shows it", 1)
     print(json.dumps(result, indent=2) if as_json else gate.wait_line(result))
+    _store_failed(result)
     # Packet FW2 R1: wait's own 2 and 1 print nothing on stdout, so a line there marks the
     # code as the job's.
     return gate.strict_code(result) if strict else 0
@@ -3930,9 +3964,12 @@ def build_parser() -> argparse.ArgumentParser:
                          "(default: $CLAUDE_SESSION_CHAIN)")
     gs.add_argument("--repo", type=_nonempty_path, metavar="PATH",
                     help="list this folder's jobs and every result kept for it, newest first")
-    gsub.add_parser("import-results", help="write each kept result.json into the machine's "
+    gi = gsub.add_parser("import-results", help="write each kept result.json into the machine's "
                                            "store (state.db) and print how many; run again it "
                                            "changes no row; with no store, exit 2")
+    gi.add_argument("--check", action="store_true",
+                    help="write nothing: count the finished jobs not in the store; exit 1 where "
+                         "any is, 0 at none, 2 with no store or one that cannot be read")
     gv = gsub.add_parser("serve")     # internal: the runner that run, wait and status spawn
     gv.add_argument("--root", help=argparse.SUPPRESS)
     gt.set_defaults(func=cmd_gate)
