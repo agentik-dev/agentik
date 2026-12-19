@@ -9,7 +9,10 @@ process list, read by the program's name and never by a path's or a value's text
 process list that cannot be read; then nothing runs and nothing is written. Next the ancestry
 (hq ADR 146; row s2-cutover-ancestry-refusal R6): each repository on this machine that the update
 would install from is judged at its HEAD, and a refusal runs nothing, exit 1, or 2 where something
-it reads cannot be read, under --dry-run too. Then the plan of five
+it reads cannot be read, under --dry-run too. Each `file://` url of a marketplace file with no
+repository behind it is said to be unjudged (R17). A source checkout is judged again at the HEAD
+its pull brought, before any install from it: a refusal there ends the run, the checkout pulled
+and nothing installed from it, with the same exits (R14). Then the plan of five
 steps (R4): each marketplace once, `agentik` first; `claude plugin update T@M` for each tool the
 finder gives a standing source of the user's (`own` or `plugin`), the suite last; setup's step 4
 rows; setup's step 5 rows for the suite's own command and the door, where the suite stands, else
@@ -218,6 +221,8 @@ class Update:
         self.names, self.tools, self.skips, self.shown, self.absent, self.gone = [], [], {}, [], [], []
         self.suite, self.order = None, []  # a held run's JSON reads no scope (review 1 F1)
         self.current = None  # the row whose command runs now (up4 R5)
+        self.told = set()  # the guard's lines said, so a second verdict repeats none
+        self.unfit = None  # the failure of a checkout pulled and not installed (R14)
 
     # ---- the scope (R2) ---------------------------------------------------------------------
 
@@ -521,21 +526,22 @@ class Update:
     # ---- the ancestry (row s2-cutover-ancestry-refusal R6) ------------------------------------
 
     def repositories(self):
-        """([the git top of each repository here that the update would install from], True where
-        a registered marketplace has none). The tops: of a marketplace registered as a folder, the
-        folder's and each `file://` url's of its marketplace file, and each selected source
-        checkout's. A repo two of them share is named once."""
-        tops, keys, away = [], set(), False
+        """([the git top of each repository here that the update would install from], [each
+        registered marketplace that has none], [each `file://` url with no repository behind it]).
+        The tops: of a marketplace registered as a folder, the folder's and each `file://` url's of
+        its marketplace file, and each selected source checkout's. A repo two of them share is
+        named once. A url whose folder only lies inside a repository is named with the last."""
+        tops, keys, away, lost = [], set(), [], []
 
         def add(path):
             top = find_git_top(os.path.realpath(path)) if os.path.exists(path) else None
             if top is None:
-                return False
+                return None
             key = checkouts.repo_key(top) or top
             if key not in keys:
                 keys.add(key)
                 tops.append(top)
-            return True
+            return top
 
         if self.has_claude:
             known = _object(os.path.join(self.config, "plugins", "known_marketplaces.json"), absent=True)
@@ -545,12 +551,12 @@ class Update:
                 if entry is None:
                     continue
                 if not isinstance(source, dict) or source.get("source") != "directory":
-                    away = True
+                    away.append(name)
                     continue
                 folder = source.get("path") or entry.get("installLocation")
                 if not isinstance(folder, str) or not os.path.isabs(folder):
                     raise Unread("the marketplace %s is registered as a folder with no path" % name)
-                here = add(folder)
+                here = bool(add(folder))
                 path = os.path.join(folder, ".claude-plugin", "marketplace.json")
                 plugins = _object(path).get("plugins")
                 if not isinstance(plugins, list):
@@ -559,29 +565,68 @@ class Update:
                     src = p.get("source") if isinstance(p, dict) else None
                     url = src.get("url") if isinstance(src, dict) else None
                     if isinstance(url, str) and url.lower().startswith("file://"):
-                        here = add(urllib.parse.unquote(urllib.parse.urlsplit(url).path)) or here
-                away = away or not here
+                        here = True
+                        at = urllib.parse.unquote(urllib.parse.urlsplit(url).path)
+                        top = add(at)
+                        if url not in lost and not (top and any(
+                                checkouts._same_folder(at, x) for x in (top, os.path.join(top, ".git")))):
+                            lost.append(url)
+                if not here:
+                    away.append(name)
         for _name, path in self.selected_sources():
             add(path)
-        return tops, away
+        return tops, away, lost
+
+    def judge(self, top):
+        """The guard's answer on the repository at `top`, read at HEAD."""
+        from agentik_core import ancestry as core
+        return core.guard(top, os.path.join(self.config, "plugins", "installed_plugins.json"),
+                          bindir=self.bindir, env=self.env)
+
+    def remedy(self, top, lines):
+        """The line to run next: the fetch where a final tag is missing, else the plan again."""
+        if any(": final-tag-missing: " in x for x in lines):
+            return "git -C %s fetch origin --tags" % shlex.quote(top)
+        return self.cmd.say("update", "--dry-run")
+
+    def say_named(self, lines):
+        for line in lines:
+            if line not in self.told and not (self.o["json"] or self.o["quiet"]):
+                self.t.line("update.ancestry.named", err=True, style="hint", line=line)
+            self.told.add(line)
+
+    def judge_pulled(self, path):
+        """Judge a checkout at the HEAD its pull brought (R14). True where what it holds may be
+        installed; else `unfit` is the failure that ends the run, with the findings."""
+        top = find_git_top(os.path.realpath(path)) or path
+        try:
+            got = self.judge(top)
+            code, lines = got.code, list(got.lines)
+        except Exception as e:  # fail closed: a check that did not run is no pass
+            code, lines = 2, ["ancestry: error: %s: %s" % (type(e).__name__, e)]
+        if not code:
+            self.say_named(lines)
+            return True
+        self.unfit = ("err.update.ancestry.pulled" if code == 1 else "err.update.ancestry.pulled.unread",
+                      {"top": top}, code, {"findings": lines, "again": self.remedy(top, lines)})
+        return False
 
     def ancestry(self):
         """0 where the update may go on, its notes said; else the exit, the refusal said. Each
         repository is judged at HEAD, what a clone of its `file://` url with no ref checks out."""
         quiet = self.o["json"] or self.o["quiet"]
-        code, bad, found, named, tagless, away = 0, [], [], [], None, False
+        code, bad, found, named, again, away, lost = 0, [], [], [], None, [], []
+        dry = self.cmd.say("update", "--dry-run")
         try:
-            from agentik_core import ancestry as core
-            installed = os.path.join(self.config, "plugins", "installed_plugins.json")
-            tops, away = self.repositories()
+            tops, away, lost = self.repositories()
             for top in tops:
-                got = core.guard(top, installed, bindir=self.bindir, env=self.env)
+                got = self.judge(top)
                 if got.code:
                     code = max(code, got.code)
                     bad.append(top)
                     found += got.lines
-                    if tagless is None and any(": final-tag-missing: " in x for x in got.lines):
-                        tagless = top
+                    if again in (None, dry):
+                        again = self.remedy(top, got.lines)
                 else:
                     named += got.lines
         except Exception as e:  # fail closed: a check that did not run is no pass
@@ -589,16 +634,17 @@ class Update:
             found.append("ancestry: error: %s" % (e if isinstance(e, Unread) else
                                                   "%s: %s" % (type(e).__name__, e)))
         if not code:
-            if not quiet:
-                for line in dict.fromkeys(named):
-                    self.t.line("update.ancestry.named", err=True, style="hint", line=line)
-                if away:
-                    self.t.line("update.ancestry.unchecked", err=True, style="hint")
+            self.say_named(named)
+            if away and not quiet:
+                self.t.line("update.ancestry.unchecked", err=True, style="hint", names=", ".join(away))
+        if not quiet:  # R17: also where another repository was judged, or refused
+            for url in lost:
+                self.t.line("update.ancestry.unjudged", err=True, style="hint", url=url)
+        if not code:
             return 0
         why = self.t.text("err.update.ancestry", top=", ".join(bad)) if code == 1 else \
             self.t.text("err.update.ancestry.unread")
-        again = "git -C %s fetch origin --tags" % shlex.quote(tagless) if tagless else \
-            self.cmd.say("update", "--dry-run")
+        again = again or dry
         if self.o["json"]:
             self.json(False, [], error={"code": "ancestry", "message": why, "remedy": again,
                                         "findings": found})
@@ -766,7 +812,9 @@ class Update:
         return rc, why
 
     def _refresh_sources(self, ran, wrote):
-        """Pull clean source-backed checkouts with upstreams and reinstall observer/harness."""
+        """Pull clean source-backed checkouts with upstreams and reinstall observer/harness, each
+        repository judged once between its pull and the first install from it (R14). Where that
+        refuses, `unfit` says why, and nothing more is pulled or installed."""
         did_any = False
         pulled = {}  # a repo's identity -> its pull's (rc, why): two tools of one repo, one pull (N3)
         for name, repo_path in self.selected_sources():
@@ -780,6 +828,8 @@ class Update:
                 rc, why = self._pull_source(repo_path, ran)
                 if key is not None:
                     pulled[key] = (rc, why)
+                if rc == 0 and not self.judge_pulled(repo_path):
+                    return did_any
             if rc != 0:
                 if not self.t.quiet:
                     self.t.line("update.source.warn", err=True, style="hint",
@@ -819,6 +869,9 @@ class Update:
                 broke = self.place(moved, ran, wrote, before)
             if failure is None and self._refresh_sources(ran, wrote):
                 placed = True
+            if failure is None and self.unfit:  # the plugins step 2 moved still get their commands
+                failure = self.unfit
+                broke = self.place(moved, ran, wrote, before) if moved else None
             done = set()
             while failure is None:  # steps 3 and 4 from the finder read again, after each command
                 rows = self.runnable(self.detail(self.tail(include_sources=False)))
@@ -854,10 +907,14 @@ class Update:
             mid = FAILS.get(failure[0], failure[0])
             said = failure[1].get("last") if mid in SAID else None  # the child's own line (sc18 R1)
             message = t.text(mid, **dict(self.slots, **failure[1]))
+            judged = failure[3] if len(failure) > 3 else None  # R14: the findings, and what to run next
             if self.o["json"]:
                 if said:  # its line stays in the message, as setup's JSON keeps it
                     message = t.text("err.setup.last", message=message, last=said)
                 error = {"code": "step_failed", "message": message, "remedy": self.cmd.say("update")}
+                if judged:
+                    error = {"code": "ancestry", "message": message, "remedy": judged["again"],
+                             "findings": judged["findings"]}
                 if mid in CODED:  # the code the message held, as setup's `ran` rows name it (R8)
                     error["exit"] = failure[1].get("exit", 0)
                 self.json(False, steps, after, commands, wrote, error=error)
@@ -865,9 +922,10 @@ class Update:
                 self.restart(moved)
                 t.flush()
                 again = self.cmd.say("update", "--dry-run") if mid == "err.update.todo" else \
-                    self.cmd.say("update") if mid in AGAIN else None
+                    self.cmd.say("update") if mid in AGAIN else judged["again"] if judged else None
                 below = self.placing(before, cause if cause is not failure else None, broke)
                 rows = [("said", said)] if said else []
+                rows += [("note", line) for line in judged["findings"]] if judged else []
                 t.refusal_card(
                     label="update",
                     state="failed",

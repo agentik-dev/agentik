@@ -420,7 +420,7 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `update.skip.folder`: `{name}` comes from a folder; pull it there yourself.
 - `update.skip.id`: `{id}` as the file has it is no plugin id, so update runs nothing for it.
 - `update.skip.legacy`: `{id}` is retired in favor of agentik-harness, so update skips it.
-- `update.source.pull`: clean checkout of `{name}` with upstream; update pulls it
+- `update.source.pull`: clean checkout of `{name}` with upstream; update pulls it, then checks its ancestry again before it installs from it
 - `update.source.reinstall`: reinstall `{name}` from its local checkout
 - `update.source.warn`: warn: could not refresh `{name}` checkout (`{why}`)
 - `update.suite.checkout`: agentik-suite `{version}` was placed from `{path}`, which update does not pull
@@ -469,9 +469,12 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `update.held.ps`: the process list cannot be read: `{why}`
 - `update.unasked`: warn: `{names}` gave no `describe` answer, so nothing it runs holds update
 - `update.ancestry.named`: `{line}`
-- `update.ancestry.unchecked`: ancestry not checked: the marketplace has no repository on this machine
+- `update.ancestry.unchecked`: ancestry not checked: no repository on this machine for the marketplace `{names}`
+- `update.ancestry.unjudged`: ancestry not checked for `{url}`: no repository with files checked out is there
 - `err.update.ancestry`: Update ran nothing, since `{top}` fails the ancestry check
 - `err.update.ancestry.unread`: Update ran nothing, since the ancestry check could not read all it needs
+- `err.update.ancestry.pulled`: Update pulled `{top}` and installed nothing from it, since what the pull brought fails the ancestry check
+- `err.update.ancestry.pulled.unread`: Update pulled `{top}` and installed nothing from it, since the ancestry check could not read all it needs
 - `err.update.held`: held install: `{what}`
 - `hint.update.held`: next: `{command}`
 - `hint.update.setup`: next: `{command}`

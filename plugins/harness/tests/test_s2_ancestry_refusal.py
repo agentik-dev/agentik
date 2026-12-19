@@ -500,7 +500,7 @@ class UpdateAncestry(SuitePlaneBase):
         lines = said(err)
         self.assertEqual(len(lines), 1, err)
         self.assertIn(UNCHECKED, lines[0])
-        self.assertIn("`agentik`", lines[0])
+        self.assertIn("for the marketplace agentik", lines[0])
         for flags in (("--yes", "-q"), ("--yes", "--json"), ("--dry-run", "--json")):
             with self.subTest(flags=flags):
                 rc, out, err = self.update(*flags)
