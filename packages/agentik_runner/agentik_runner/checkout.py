@@ -19,7 +19,8 @@ inside one of the source's own checkouts. Any failure after that is code 1, its 
 `environment` is what the check and the scans run in. `copy_venvs` copies the main checkout's
 virtualenvs, so a check that installs a package changes its own copy. `remove` takes one folder
 of the shape above and nothing else, relative to descriptors, so no folder that another process
-swaps for a link leads it out; `sweep` takes what a kill left.
+swaps for a link leads it out, nor into a volume mounted there (one that Linux binds from the
+same volume has no device of its own and is not told apart); `sweep` takes what a kill left.
 
 The Python standard library alone; Python 3.9.
 """
@@ -49,6 +50,8 @@ GRANT = ("AGENTIK_CPUS", "AGENTIK_MEM_MB", "GOMAXPROCS")    # the gate's grant
 JOB_MARK = "CLAUDE_SESSION_GATE_JOB"                        # and its job's mark: always kept
 DROPPED = (
     "GOFLAGS", "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES", "MAKELEVEL",    # what runs
+    "MAKE", "MAKE_COMMAND",                                 # what a recipe's `$(MAKE)` is
+    "GOENV",                                                # a file that may hold GOFLAGS
     "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "VIRTUAL_ENV",
     "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "NODE_PATH", "NODE_OPTIONS",    # code no commit holds
     "PY", "PYTHON", "AGENTIK_CODE",                         # a Makefile takes them
@@ -192,6 +195,12 @@ def _open_way(path, parts):
     return fd
 
 
+def _open_below(root, *parts):
+    """`_open_way` to the folder that `parts` lead to from `root`, from the cache folder down."""
+    cache, *levels = _chain(root)
+    return _open_way(cache, [os.path.basename(path) for path in levels] + list(parts))
+
+
 def _bad_root(root):
     """Why `root` is no folder `root_for` names, each level from the cache folder down this user's
     own."""
@@ -256,16 +265,28 @@ def _clear(here):
     return [name for name, folder in rows if folder]
 
 
-def _open_to_empty(name, path, up):
-    """A descriptor of the folder `name` of the folder that `up` is open on. One that its owner
-    may enter and not read is given its modes on a descriptor of its own, judged first: never by
-    its name, which another process may give to something outside."""
+def _on(device, fd, path):
+    """`fd`, where it is on `device`; else it is closed, and an error."""
     try:
-        return os.open(name, _FOLDER, dir_fd=up)
+        if os.fstat(fd).st_dev != device:
+            raise CheckoutError(1, path + " is on another volume")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_to_empty(name, path, up, device):
+    """A descriptor of the folder `name` of the folder that `up` is open on, where it is on
+    `device`: what is mounted there is not the checkout's. One that its owner may enter and not
+    read is given its modes on a descriptor of its own, judged first: never by its name, which
+    another process may give to something outside."""
+    try:
+        return _on(device, os.open(name, _FOLDER, dir_fd=up), path)
     except PermissionError:
         if not _SEARCH:
             raise
-        fd = os.open(name, _SEARCH, dir_fd=up)
+        fd = _on(device, os.open(name, _SEARCH, dir_fd=up), path)
     try:
         st = os.fstat(fd)
         why = _not_own(st, path)
@@ -282,10 +303,10 @@ def _identity(fd):
     return st.st_dev, st.st_ino
 
 
-def _empty(top):
-    """Remove everything below the folder `top` is open on. It goes down by a name and up by
-    `..`, each opened from the folder it is in, and up only to the folder it came from: four
-    descriptors at most and no recursion, however deep the folder is."""
+def _empty(top, device):
+    """Remove everything below the folder `top` is open on, all of it on `device`. It goes down
+    by a name and up by `..`, each opened from the folder it is in, and up only to the folder it
+    came from: four descriptors at most and no recursion, however deep the folder is."""
     here, way = top, []
     try:
         todo = _clear(here)
@@ -294,7 +315,7 @@ def _empty(top):
             if down:
                 name = todo.pop()
                 try:
-                    there = _open_to_empty(name, name, here)
+                    there = _open_to_empty(name, name, here, device)
                 except PermissionError as err:      # no descriptor of it: gone if it is empty
                     try:
                         os.rmdir(name, dir_fd=here)
@@ -321,20 +342,26 @@ def _empty(top):
 
 def _rmtree(root, parts):
     """Remove the folder that `parts` lead to from `root`, every level opened from its parent's
-    descriptor; once more where something still wrote or moved there."""
+    descriptor; once more where something still wrote or moved there. Nothing on another volume
+    than `root` is entered: a checkout is made on its root's."""
     cache, *levels = _chain(root)
     way = [os.path.basename(path) for path in levels] + list(parts[:-1])
     name, path = parts[-1], os.path.join(root, *parts)
+    fd = _open_below(root)
+    try:
+        device = os.fstat(fd).st_dev
+    finally:
+        os.close(fd)
     up = _open_way(cache, way)
     try:
         for last in (False, True):
             try:
-                fd = _open_to_empty(name, path, up)
+                fd = _open_to_empty(name, path, up, device)
                 try:
                     why = _not_own(os.fstat(fd), path)
                     if why:
                         raise CheckoutError(1, why)
-                    _empty(fd)
+                    _empty(fd, device)
                 finally:
                     os.close(fd)
                 os.rmdir(name, dir_fd=up)
@@ -347,9 +374,9 @@ def _rmtree(root, parts):
 
 
 def remove(root, name, note=None):
-    """Remove `<root>/<name>`: whether nothing is there now. A refusal or a failure of any kind
-    is one log line and no error, so it never changes a job's result (F12); a cut goes on to the
-    caller."""
+    """Remove `<root>/<name>`: whether nothing is there now, whoever took it. A refusal or a
+    failure of any kind is one log line and no error, so it never changes a job's result (F12);
+    a cut goes on to the caller."""
     if _named(name) and not os.path.lexists(os.path.join(root, name)):
         return True
     why = _refusal(root, name)
@@ -361,6 +388,8 @@ def remove(root, name, note=None):
             raise
         except Exception as err:
             why = "%s: %s" % (os.path.join(root, name), str(err) or type(err).__name__)
+    if _named(name) and not os.path.lexists(os.path.join(root, name)):
+        return True
     _tell(note, "checkout: not removed: " + why)
     return False
 
@@ -553,10 +582,59 @@ def _cp(source, target):
     return p.returncode, err[-1] if err else ""
 
 
-def _cut_loose(source, target):
+def _reaches(source):
+    """A test of a link: whether a write through it may change a file of the folder `source`. It
+    does where it leads into `source`, to a folder above it, or to a file that has another name
+    in it; each told by device and inode, however it is spelled."""
+    into, above, files = _within([source]), set(), []
+    for top in (source, "/System/Volumes/Data" + source):   # the second: macOS's other name of it
+        try:
+            if not os.path.samefile(top, source):
+                continue
+        except OSError:
+            continue
+        while True:
+            st = os.stat(top)
+            above.add((st.st_dev, st.st_ino))
+            if os.path.dirname(top) == top:
+                break
+            top = os.path.dirname(top)
+
+    def in_source(st):
+        if not files:       # read once, and only for a target with more than one name
+            files.append(set())
+            for top, _, names in os.walk(source):
+                for name in names:
+                    try:
+                        one = os.lstat(os.path.join(top, name))
+                    except OSError:
+                        continue
+                    files[0].add((one.st_dev, one.st_ino))
+        return (st.st_dev, st.st_ino) in files[0]
+
+    def test(path):
+        if into(path):
+            return True
+        try:
+            st = os.stat(path)
+        except OSError:
+            return False
+        if stat.S_ISDIR(st.st_mode):
+            return (st.st_dev, st.st_ino) in above
+        return st.st_nlink > 1 and in_source(st)
+
+    return test
+
+
+def _cut_loose(source, target, opened):
     """Make the copy its own: a link that leads into the source leads into the copy, and no
-    `bin/pip*` is left, whose first line names the source's interpreter. A link that still leads
-    into the source, through another link or by another spelling, is an error."""
+    `bin/pip*` is left, whose first line names the source's interpreter. A link through which a
+    write still reaches the source is an error. `opened(*parts)` gives a descriptor of a folder
+    of the copy: what goes or is replaced is named relative to one."""
+    def parts(folder, top):
+        rel = os.path.relpath(folder, top)
+        return [] if rel == "." else rel.split("/")
+
     links = []
     for top, dirs, names in os.walk(target):
         for name in dirs + names:
@@ -567,27 +645,35 @@ def _cut_loose(source, target):
             head, tail = os.path.split(os.path.join(top, os.readlink(path)).rstrip("/"))
             leads = os.path.normpath(os.path.join(os.path.realpath(head), tail))
             if _inside(leads, source):
-                os.unlink(path)
-                os.symlink(os.path.normpath(os.path.join(target, os.path.relpath(leads, source))),
-                           path)
-    bin_ = os.path.join(target, "bin")
-    if not _inside(os.path.realpath(bin_), os.path.realpath(target)):
+                here = opened(*parts(top, target))
+                try:
+                    os.unlink(name, dir_fd=here)
+                    own = os.path.join(target, os.path.relpath(leads, source))
+                    os.symlink(os.path.normpath(own), name, dir_fd=here)
+                finally:
+                    os.close(here)
+    bin_, whole = (os.path.realpath(p) for p in (os.path.join(target, "bin"), target))
+    if not _inside(bin_, whole):
         raise CheckoutError(1, "%s: its bin is a link out of it" % source)
     if os.path.isdir(bin_):
-        for name in os.listdir(bin_):
-            if name.startswith("pip"):
-                os.unlink(os.path.join(bin_, name))
-    leads_back = _within([source])
+        here = opened(*parts(bin_, whole))
+        try:
+            for name in os.listdir(here):
+                if name.startswith("pip"):
+                    os.unlink(name, dir_fd=here)
+        finally:
+            os.close(here)
+    reaches = _reaches(source)
     for path in links:
-        if os.path.lexists(path) and leads_back(path):
+        if os.path.lexists(path) and reaches(path):
             raise CheckoutError(1, "%s: its link %s still leads into it"
                                 % (source, os.path.relpath(path, target)))
 
 
-def copy_venv(source, target, clear):
+def copy_venv(source, target, clear, opened):
     """Copy the folder `source` to `target`, which is not there: the source's digest, read
-    before and after. Where the two differ, `clear()` removes the copy and one more is made;
-    where they differ again, an error."""
+    before and after; `opened` is `_cut_loose`'s. Where the two differ, `clear()` removes the
+    copy and one more is made; where they differ again, an error."""
     source = os.path.realpath(source)
     before = digest(source)
     for _ in range(2):
@@ -596,7 +682,7 @@ def copy_venv(source, target, clear):
         if after == before:
             if code != 0:
                 raise CheckoutError(1, "the copy of %s exit %d: %s" % (source, code, why))
-            _cut_loose(source, target)
+            _cut_loose(source, target, opened)
             return before
         before = after
         if os.path.lexists(target):
@@ -617,9 +703,9 @@ def _parent_there(base, name):
     return True
 
 
-def copy_venvs(main_checkout, tree, names, env, clear, note=None):
+def copy_venvs(main_checkout, tree, names, env, clear, opened, note=None):
     """Copy each of `names`, `gate.check_links`, from the main checkout's folder into `tree`, out
-    of which `clear(name)` removes one:
+    of which `clear(name)` removes one and `opened(name, *parts)` opens a folder of one:
     {name: digest}. One that is absent there, is already in the tree, or that the commit does
     not ignore is not copied, and the log says so; none is made."""
     say, out = note or _say, {}
@@ -638,7 +724,7 @@ def copy_venvs(main_checkout, tree, names, env, clear, note=None):
             say("checkout: %s not copied: %s" % (name, why))
             continue
         out[name] = copy_venv(os.path.join(main_checkout, name), os.path.join(tree, name),
-                              functools.partial(clear, name))
+                              functools.partial(clear, name), functools.partial(opened, name))
     return out
 
 
@@ -725,7 +811,11 @@ def make(source, sha, main, state, gid=None, links=None, note=None, env=None):
                             % (made.root, source))
     _make_root(made.root)
     try:
-        os.mkdir(made.path, 0o700)
+        here = _open_below(made.root)
+        try:
+            os.mkdir(made.name, 0o700, dir_fd=here)
+        finally:
+            os.close(here)
     except FileExistsError:
         raise CheckoutError(2, made.path + " is there already")
     except OSError as err:
@@ -746,9 +836,13 @@ def _fill(made, read, links, env, note):
     _must(made.path, "init", "-q", "--bare", "--template=", "--initial-branch=main",
           "--object-format=" + read["format"], made.repo, env=env)
     at("repository")
-    info = os.path.join(made.repo, "objects", "info")
-    os.makedirs(info, exist_ok=True)
-    with open(os.path.join(info, "alternates"), "wb") as fh:
+    info = _open_below(made.root, made.name, "repo.git", "objects", "info")     # `init` made it
+    try:
+        fd = os.open("alternates", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o666,
+                     dir_fd=info)
+    finally:
+        os.close(info)
+    with open(fd, "wb") as fh:
         fh.write(os.fsencode(read["objects"]) + b"\n")
     at("objects")
     _must(made.repo, "update-ref", "refs/heads/main", made.main, env=env)
@@ -767,6 +861,9 @@ def _fill(made, read, links, env, note):
         def clear(name):
             _rmtree(made.root, [made.name, "tree"] + name.split("/"))
 
+        def opened(name, *parts):
+            return _open_below(made.root, made.name, "tree", *name.split("/"), *parts)
+
         made.venvs = copy_venvs(read["main_checkout"], made.tree, links(made.tree), env, clear,
-                                note)
+                                opened, note)
     at("virtualenvs")
