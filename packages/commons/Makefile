@@ -65,8 +65,8 @@ surface-check:
 # $(AGENTIK_CODE), plus the entries of the owner's overlay, kept outside every
 # repo, for a plugin whose repo is not public (absent: none), written into
 # $(AGENTIK_MARKETPLACE_DIR) (agentik-r1 D1). Its first line is the guard of hq ADR 146, before
-# any write: it stops make where $(AGENTIK_CODE) holds an import.lock and a final tag or an
-# installed plugin's commit is not in the import, and says nothing of any other folder.
+# any write: it stops make where $(AGENTIK_CODE) is no repository's top (hq ADR 163), or holds an
+# import.lock and a final tag or an installed plugin's commit is not in the import.
 local-marketplace:
 	@$(PYTHON) -I -B lib/agentik_core/ancestry.py --guard "$(abspath $(AGENTIK_CODE))" \
 		"$${CLAUDE_CONFIG_DIR:-$$HOME/.claude}/plugins/installed_plugins.json" --bindir "$(PREFIX)/bin"

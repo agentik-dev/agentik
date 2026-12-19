@@ -40,7 +40,8 @@ must be in its own import, each installed plugin's commit an ancestor of S, and 
 and the marketplace's folders must resolve (`agentik_core.ancestry.guard`). Else `red ancestry`,
 exit 1, or 2 where something it reads cannot be read, each finding in a note; no `claude` starts
 and no gate job is queued. What records no commit is named in a note and refuses nothing. A
-repository with no `import.lock` is not judged.
+repository with no `import.lock` is not judged; a folder that is no repository's top is refused,
+exit 1 (hq ADR 163).
 
 What is installed (R4), each command a note before it runs: (1) the plugin `<repo>/plugin/
 .claude-plugin/plugin.json` names, N, where Claude Code's installed-plugins file has an id
@@ -317,7 +318,7 @@ def ancestry(repo, s, env):
     that cannot be imported or run is 2, never a pass."""
     try:
         from agentik_core import ancestry as core      # the bundle; never at the module's import
-        got = core.guard(repo, _installed_path(env), ref=s, env=env,
+        got = core.guard(repo, _installed_path(env), ref=s, env=env, needed=True,
                          bindir=os.path.join(prefix(env), "bin"))
     except Exception as err:
         note("ancestry: error: the check did not run (%s: %s)" % (type(err).__name__, err))
