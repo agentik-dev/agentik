@@ -206,6 +206,8 @@ if tool == "Grep":
         deny("This Grep of %s starts on the way into the secret folder %s, so search a narrower "
              "folder that does not hold it, and %s." % (said, way, MAY % root))
     own = ti.get("glob")
+    if own is not None and not isinstance(own, str):
+        unread("its glob", root)
     # One token per name and folder, joined by spaces: Claude Code gives each its own
     # --glob, the later one winning, so the call own glob comes first and still holds.
     # A token holds no brace: in a brace a part with a slash anchors every part to the
