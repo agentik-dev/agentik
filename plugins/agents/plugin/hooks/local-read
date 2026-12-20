@@ -119,6 +119,40 @@ def on_the_way(full):
     return None
 
 
+def places(home):
+    # Each secret folder of the account home where it really lies, resolved through links
+    # (R30, B6): (folder, place, its stat or None, whether a link moved it off its name).
+    real, out = os.path.realpath(home), []
+    for folder in FOLDERS:
+        place = os.path.realpath(os.path.join(home, folder))
+        try:
+            st = os.stat(place)
+        except OSError:
+            st = None
+        out.append((folder, place, st, place != os.path.join(real, *folder.split("/"))))
+    return out
+
+
+def within(path, place, st):
+    # Whether path is place or lies under it: as resolved, or by a folder of the same
+    # identity on the way up, since a file system that folds names opens one under another.
+    if path == place or path.startswith(place.rstrip(os.sep) + os.sep):
+        return True
+    if st is None:
+        return False
+    here = path
+    while True:
+        try:
+            if os.path.samestat(os.stat(here), st):
+                return True
+        except OSError:
+            pass
+        up = os.path.dirname(here)
+        if up == here:
+            return False
+        here = up
+
+
 def excluded(groups):
     low = [{norm(n) for n in g} for g in groups]
     pats = [norm(n) for n in NAMES]
@@ -155,6 +189,9 @@ if tool not in ("Read", "Grep", "Glob"):
     sys.exit(0)
 if not (isinstance(cwd, str) and os.path.isabs(cwd)):
     unread("its cwd", root)
+home = os.environ.get("HOME")
+if not (isinstance(home, str) and os.path.isabs(home)):
+    unread("the account\x27s home, HOME", root)
 
 
 def strange(g):
@@ -207,11 +244,28 @@ parts = [] if rel == "." else rel.split(os.sep)
 if excluded(names(top, parts)) or excluded([[os.path.basename(os.path.normpath(target))]]):
     deny("This %s of %s names a .env, key or credential file or a secret folder, and %s." % (
         tool, said, MAY % root))
+where = places(home)
+for folder, place, st, moved in where:
+    if within(full, place, st):
+        deny("This %s of %s lies in the secret folder ~/%s of the account home, which is %s, "
+             "and %s." % (tool, said, folder, place, MAY % root))
+
+
 def way_in(folder):
     deny("This %s of %s starts on the way into the secret folder %s, so search a narrower "
          "folder that does not hold it, and %s." % (tool, said, folder, MAY % root))
 
 
+if tool != "Read":
+    # A folder that holds a home secret folder a link moved off its name: the exclusions,
+    # which match names, would not hold it there (K2, B6).
+    try:
+        fst = os.stat(full)
+    except OSError:
+        fst = None
+    for folder, place, st, moved in where:
+        if moved and st is not None and within(place, full, fst):
+            way_in("~/" + folder)
 if tool == "Glob":
     # The tool searches the folder the hook checked: the resolved absolute path (R28).
     print(json.dumps({"hookSpecificOutput": {

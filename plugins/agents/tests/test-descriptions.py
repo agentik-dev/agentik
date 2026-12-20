@@ -524,7 +524,8 @@ class ReadHookTest(unittest.TestCase):
             self.skipTest("this file system does not fold .\u017fsh to .ssh: the listing half not run")
         for said in folded:
             for tool, ti in (("Read", {"file_path": said}), ("Grep", {"pattern": "x", "path": said})):
-                code, out, err = read_hook(event(tool, ti, self.ws), root=self.ws, script=copy)
+                code, out, err = read_hook(event(tool, ti, self.ws), root=self.ws,
+                                           home=self.home, script=copy)
                 got = json.loads(out)["hookSpecificOutput"]
                 self.assertEqual(got["permissionDecision"], "deny", (said, tool))
 
@@ -617,6 +618,85 @@ class ReadHookTest(unittest.TestCase):
                          ("Glob", {"pattern": "*", "path": "src/."})):
             kind, got = self.decision(tool, ti)
             self.assertEqual((kind, got["updatedInput"]["path"]), ("allow", os.path.join(top, "src")))
+
+    def test_k2_a_home_secret_folder_is_refused_where_it_really_lies(self):
+        # a made-up home whose .config, .ssh and .aws are links into a dotfiles folder (B6)
+        hh = os.path.join(self.tmp, "linkhome")
+        for rel in ("dotfiles/config/gh/hosts.yml", "dotfiles/config/sops/age.txt",
+                    "dotfiles/ssh/config", "dotfiles/ssh/id_made_up", "dotfiles/aws/config",
+                    "dotfiles/readme.txt", "src/a.py", "notes.txt"):
+            p = os.path.join(hh, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write("made-up\n")
+        for name, to in ((".config", "dotfiles/config"), (".ssh", "dotfiles/ssh"),
+                         (".aws", "dotfiles/aws")):
+            os.symlink(to, os.path.join(hh, name))
+
+        def run(tool, ti, home=hh):
+            code, out, err = read_hook(event(tool, ti, hh), root=hh, home=home)
+            self.assertEqual((code, err), (0, ""), (tool, ti))
+            if not out:
+                return "pass", ""
+            got = json.loads(out)["hookSpecificOutput"]
+            return got["permissionDecision"], got.get("permissionDecisionReason", "")
+
+        def denied(tool, ti, says):
+            kind, why = run(tool, ti)
+            self.assertEqual(kind, "deny", (tool, ti))
+            self.assertIn(says, why, (tool, ti))
+            self.assertIn("a local agent reads only under the workspace of this session", why)
+            self.assertTrue(why.endswith(".") and not re.search(r"\.\s+[A-Z]", why), why)
+
+        at = "secret folder"
+        narrower = "search a narrower folder"
+        # review 5's five rows of B6
+        denied("Read", {"file_path": os.path.join(hh, ".config", "gh", "hosts.yml")}, at)
+        denied("Grep", {"pattern": "x", "path": ".config"}, narrower)
+        denied("Grep", {"pattern": "x", "path": ".config/gh"}, at)
+        denied("Grep", {"pattern": "x"}, narrower)
+        denied("Read", {"file_path": os.path.join(hh, "dotfiles", "config", "gh", "hosts.yml")}, at)
+        # .ssh and .aws as links
+        for rel in (".ssh/config", ".ssh/id_made_up", ".aws/config", "dotfiles/ssh/config",
+                    "dotfiles/aws/config", "dotfiles/config/sops/age.txt"):
+            denied("Read", {"file_path": rel}, at)
+        denied("Grep", {"pattern": "x", "path": ".ssh/config"}, at)
+        denied("Grep", {"pattern": "x", "path": "dotfiles/ssh"}, at)
+        denied("Glob", {"pattern": "*", "path": "dotfiles/aws"}, at)
+        for tool in ("Grep", "Glob"):
+            denied(tool, {"pattern": "*", "path": "dotfiles"}, narrower)
+            denied(tool, {"pattern": "*", "path": "dotfiles/config"}, narrower)
+            denied(tool, {"pattern": "*"}, narrower)
+        # a spelling the file system folds is the same place
+        if same_file(os.path.join(hh, "DOTFILES", "Config"), os.path.join(hh, "dotfiles", "config")):
+            denied("Read", {"file_path": "DOTFILES/Config/GH/hosts.yml"}, at)
+            denied("Grep", {"pattern": "x", "path": "Dotfiles"}, narrower)
+        # what holds no secret place still passes
+        self.assertEqual(run("Read", {"file_path": "dotfiles/readme.txt"}), ("pass", ""))
+        self.assertEqual(run("Read", {"file_path": "src/a.py"}), ("pass", ""))
+        self.assertEqual(run("Grep", {"pattern": "x", "path": "src"})[0], "allow")
+        self.assertEqual(run("Glob", {"pattern": "*", "path": "src"})[0], "allow")
+        # another account's made-up home: this one is no home, so its links are no secret place
+        self.assertEqual(run("Read", {"file_path": "dotfiles/ssh/config"}, home=self.home),
+                         ("pass", ""))
+        # a home with no link: nothing changes against a home elsewhere
+        for tool, ti in (("Grep", {"pattern": "x"}), ("Grep", {"pattern": "x", "path": "src"}),
+                         ("Glob", {"pattern": "**/*"}), ("Read", {"file_path": "src/a.py"}),
+                         ("Read", {"file_path": ".ssh/made-up.txt"}),
+                         ("Grep", {"pattern": "x", "path": ".config"}),
+                         ("Glob", {"pattern": "*", "path": ".config/gh"})):
+            ev = event(tool, ti, self.ws)
+            self.assertEqual(read_hook(ev, root=self.ws, home=self.ws),
+                             read_hook(ev, root=self.ws, home=self.home), (tool, ti))
+        # no home to read: a local agent's call is an event the hook cannot read
+        for home in (None, "", "relative/home"):
+            code, out, err = read_hook(event("Read", {"file_path": "src/a.py"}, self.ws),
+                                       root=self.ws, home=home)
+            got = json.loads(out)["hookSpecificOutput"]
+            self.assertEqual(got["permissionDecision"], "deny", home)
+            self.assertIn("could not read the account's home", got["permissionDecisionReason"])
+        self.assertEqual(read_hook(event("Read", {"file_path": "x"}, self.ws, agent="Explore"),
+                                   root=self.ws), (0, "", ""))
 
     def test_h8_an_event_the_hook_cannot_read(self):
         bad = [(event("Read", None, self.ws), self.ws),
