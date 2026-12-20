@@ -64,6 +64,78 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+# --------------------------------------------------------------------------- the provider table
+# The branch's tests declared entries in the retired form (`auth`, `headers`, `max_tokens`,
+# `concurrency`, and AGENTROUTE_LOCAL_URL/_MODEL/_AUTH for the default). as_providers moves an
+# environment of that form onto the provider table's (design/64 R2), in this one place, at each
+# router's launch: each entry gets `kind: endpoint`; `max_tokens` becomes `max_output_tokens`
+# with a `context_tokens` above it; `concurrency` becomes `max_concurrency`; an `auth` string
+# goes into a variable that `credential_env` names, and each `headers` string into one that
+# `headers_env` names; the three retired variables become the entry named `default`, which is
+# the harness's local default. A value of a form no variable can hold is left as written, so
+# the entry stays misdeclared. The harness's two effort defaults keep the values they had.
+RETIRED = ("AGENTROUTE_LOCAL_URL", "AGENTROUTE_LOCAL_MODEL", "AGENTROUTE_LOCAL_AUTH",
+           "AGENTROUTE_BACKENDS_FILE")
+
+
+def as_providers(e: dict) -> dict:
+    e = dict(e)
+    if e.get("T_PROVIDER_FORM"):          # a test that writes the new form itself
+        return e
+    url, model, auth = (e.pop(k, None) for k in RETIRED[:3])
+    e.pop("AGENTROUTE_BACKENDS_FILE", None)
+    try:
+        found = json.loads(e.get("AGENTROUTE_BACKENDS") or "{}")
+    except ValueError:
+        return e                                    # an unreadable value stays as it is
+    if not isinstance(found, dict):
+        return e
+    if "default" not in found and (url or model or "AGENTROUTE_BACKENDS" not in e):
+        found["default"] = {"url": url or "http://127.0.0.1:9", "model": model or "made-up-one",
+                            "auth": auth or ""}
+    n = 0
+    out = {}
+    for name, b in found.items():
+        if not isinstance(b, dict):
+            out[name] = b
+            continue
+        b = dict(b)
+        if "kind" in b or "credential_env" in b or "headers_env" in b:
+            out[name] = b
+            continue
+        nb = {"kind": "endpoint"}
+        nb["url"] = b.pop("url", None) or url or "http://127.0.0.1:9"
+        nb["model"] = b.pop("model", None) or model or "made-up-one"
+        if "max_tokens" in b:
+            nb["max_output_tokens"] = b.pop("max_tokens")
+            nb["context_tokens"] = 1000000000
+        if "concurrency" in b:
+            nb["max_concurrency"] = b.pop("concurrency")
+        a = b.pop("auth", None)
+        if isinstance(a, str) and a and "\0" not in a:
+            n += 1
+            e["T_PROVIDER_VAR_%d" % n] = a
+            nb["credential_env"] = "T_PROVIDER_VAR_%d" % n
+        elif a not in (None, ""):
+            nb["auth"] = a
+        h = b.pop("headers", None)
+        if isinstance(h, dict) and all(isinstance(v, str) and v and "\0" not in v for v in h.values()):
+            he = {}
+            for hn, hv in h.items():
+                n += 1
+                e["T_PROVIDER_VAR_%d" % n] = hv
+                he[hn] = "T_PROVIDER_VAR_%d" % n
+            nb["headers_env"] = he
+        elif h is not None:
+            nb["headers"] = h
+        nb.update(b)
+        out[name] = nb
+    e["AGENTROUTE_BACKENDS"] = json.dumps(out)
+    e.setdefault("AGENTROUTE_LOCAL_DEFAULT_EFFORT", "low")
+    e.setdefault("AGENTROUTE_LOCAL_MAX_EFFORT", "medium")
+    return e
+
+
 # --------------------------------------------------------------------------- stubs
 SSE = (b'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant",'
        b'"model":"MODEL","content":[],"usage":{"input_tokens":100,"cache_read_input_tokens":50,"cache_creation_input_tokens":0,"output_tokens":0}}}\n\n'
@@ -219,7 +291,7 @@ def main() -> int:
                AGENTROUTE_LOCAL_MAX_TOKENS="100",
                AGENTROUTE_PING_AFTER_S="0.5", AGENTROUTE_PING_EVERY_S="0.3",
                AGENTROUTE_STATE_DIR=str(tmp), AGENTROUTE_LOG=str(tmp / "requests.jsonl"))
-    proc = subprocess.Popen([PY, str(ROUTER), "--serve"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen([PY, str(ROUTER), "--serve"], env=as_providers(env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     ROUTERS.append(proc)
     check(wait_port(rt_port), "router comes up on its loopback port")
 
@@ -289,9 +361,10 @@ def main() -> int:
         st, hd, data = request(rt_port, "POST", "/v1/messages?beta=true", b, {"Authorization": f"Bearer {SECRET}", "x-api-key": "k"})
         seen = LocalStub.seen[-1] if LocalStub.seen else {"body": {}, "headers": {}}
         check(st == 200 and seen["body"].get("model") == want, f"{model} -> local backend as {want}", f"{st} got {seen['body'].get('model')}")
-    check("authorization" in seen["headers"] and seen["headers"]["authorization"] == "Bearer test-local-key",
-          "seat credential NOT forwarded to the local backend; AGENTROUTE_LOCAL_AUTH injected instead", str(seen["headers"].get("authorization")))
-    check("x-api-key" not in seen["headers"], "x-api-key stripped on local routes")
+    check("authorization" not in seen["headers"] and seen["headers"].get("x-api-key") == "Bearer test-local-key",
+          "seat credential NOT forwarded to the local provider; its credential_env key arrives as x-api-key instead",
+          str(seen["headers"].get("authorization")))
+    check(seen["headers"].get("x-api-key") != "k", "the session's x-api-key is stripped on local routes")
 
     print("== local: an UNDECLARED backend name is an error, not the default ==")
     LocalStub.seen.clear(); MlxStub.seen.clear()
@@ -300,7 +373,7 @@ def main() -> int:
     check(st == 404 and not LocalStub.seen and not MlxStub.seen,
           "local/<undeclared> returns 404 and reaches NO backend (silently serving the default "
           "made a whole measurement run report the wrong model)", f"{st} local={len(LocalStub.seen)} mlx={len(MlxStub.seen)}")
-    check("typo" in body_txt and "localrig up" in body_txt and "default" in body_txt,
+    check("typo" in body_txt and "under providers" in body_txt and "default" in body_txt,
           "  the 404 names the bad backend, what IS declared, and how to add it", body_txt[:200])
     check(last_row()["route"] == "local-unknown-backend" and last_row()["status"] == 404,
           "  ledger records the rejection", json.dumps(last_row())[:160])
@@ -320,11 +393,11 @@ def main() -> int:
              "x-gateway-token": "gw-secret", "anthropic-auth-token": "future-oat-token",
              "anthropic-beta": "oauth-2025-04-20", "x-claude-code-agent-id": "agent-9"})
     hdrs = LocalStub.seen[-1]["headers"]
-    leaked = [k for k in ("cookie", "x-gateway-token", "anthropic-auth-token", "x-api-key") if k in hdrs]
+    leaked = [k for k in ("cookie", "x-gateway-token", "anthropic-auth-token", "authorization") if k in hdrs]
     check(not leaked, "no unlisted header reaches the local backend (Cookie / custom / future auth)", f"leaked: {leaked}")
-    check(hdrs.get("authorization") == "Bearer test-local-key" and hdrs.get("anthropic-beta") == "oauth-2025-04-20"
+    check(hdrs.get("x-api-key") == "Bearer test-local-key" and hdrs.get("anthropic-beta") == "oauth-2025-04-20"
           and hdrs.get("x-claude-code-agent-id") == "agent-9",
-          "  the backend's own auth and the allow-listed headers still arrive", str(hdrs.get("authorization")))
+          "  the provider's own key and the allow-listed headers still arrive", str(hdrs.get("x-api-key")))
     check(SECRET not in json.dumps(hdrs), "  the seat token appears nowhere in what the backend saw")
     check(seen["path"] == "/v1/messages", "local path normalised to /v1/messages (no ?beta)", seen["path"])
     check(not UpstreamStub.seen or all("stub:q8" not in json.dumps(s["body"]) for s in UpstreamStub.seen),
@@ -343,7 +416,8 @@ def main() -> int:
         other = LocalStub if want_backend is MlxStub else MlxStub
         check(st == 200 and got["body"].get("model") == want_model and not other.seen,
               f"{model} -> {want_backend.name} as {want_model}", f"{st} {got['body'].get('model')} other_seen={len(other.seen)}")
-        check(got["headers"].get("authorization") == want_auth, f"  auth for {model} = {want_auth}", str(got["headers"].get("authorization")))
+        check(got["headers"].get("x-api-key") == want_auth and "authorization" not in got["headers"],
+              f"  key for {model} = {want_auth}, as x-api-key", str(got["headers"].get("x-api-key")))
         expected_backend = ("mlx" if model.startswith("local/mlx")
                             else "llama" if model == "local/llama" else "default")
         row = last_row()
@@ -472,10 +546,10 @@ def main() -> int:
                          ("backend value is null", {"AGENTROUTE_BACKENDS": '{"mlx": null}'}),
                          ("max_tokens is not a number", {"AGENTROUTE_LOCAL_MAX_TOKENS": "lots"}),
                          ("ping interval is not a number", {"AGENTROUTE_PING_AFTER_S": "soon"})):
-        r = subprocess.run([PY, str(ROUTER), "--check"], env=dict(env, **extra), capture_output=True, text=True)
+        r = subprocess.run([PY, str(ROUTER), "--check"], env=as_providers(dict(env, **extra)), capture_output=True, text=True)
         check("Traceback" not in r.stderr and r.returncode in (0, 1),
               f"{label}: --check reports instead of crashing at import", (r.stderr or r.stdout)[:200])
-    r = subprocess.run([PY, str(ROUTER), "--serve"], env=dict(env, AGENTROUTE_LISTEN="127.0.0.1"),
+    r = subprocess.run([PY, str(ROUTER), "--serve"], env=as_providers(dict(env, AGENTROUTE_LISTEN="127.0.0.1")),
                        capture_output=True, text=True, timeout=10)
     check(r.returncode == 2 and "host:port" in r.stderr, "LISTEN without a port is refused clearly", r.stderr[:160])
 
@@ -493,14 +567,14 @@ def main() -> int:
     check(st == 200 and not UpstreamStub.seen, "HEAD /api/hello -> 200 without touching the upstream", f"{st} {len(UpstreamStub.seen)}")
 
     print("== --check ==")
-    r = subprocess.run([PY, str(ROUTER), "--check"], env=env, capture_output=True, text=True)
-    check(r.returncode == 0 and "backend default" in r.stdout and "ollama 0.33.2" in r.stdout and "backend mlx" in r.stdout
+    r = subprocess.run([PY, str(ROUTER), "--check"], env=as_providers(env), capture_output=True, text=True)
+    check(r.returncode == 0 and "provider default" in r.stdout and "ollama 0.33.2" in r.stdout and "backend mlx" in r.stdout
           and "qwen-mlx-8bit present on mlx" in r.stdout, "--check passes against healthy stubs and probes every backend",
           r.stdout + r.stderr)
-    r2 = subprocess.run([PY, str(ROUTER), "--check"], env=dict(env, AGENTROUTE_LOCAL_MODEL="missing:model"), capture_output=True, text=True)
+    r2 = subprocess.run([PY, str(ROUTER), "--check"], env=as_providers(dict(env, AGENTROUTE_LOCAL_MODEL="missing:model")), capture_output=True, text=True)
     check(r2.returncode == 1 and "missing on default: missing:model" in r2.stdout, "--check fails closed when the model is not served", r2.stdout)
     dead = json.dumps({"mlx": {"url": f"http://127.0.0.1:{free_port()}", "model": "x"}})
-    r4 = subprocess.run([PY, str(ROUTER), "--check"], env=dict(env, AGENTROUTE_BACKENDS=dead), capture_output=True, text=True)
+    r4 = subprocess.run([PY, str(ROUTER), "--check"], env=as_providers(dict(env, AGENTROUTE_BACKENDS=dead)), capture_output=True, text=True)
     check(r4.returncode == 0 and "! backend mlx" in r4.stdout and "optional backend" in r4.stdout,
           "--check only warns when a NON-default backend is down", r4.stdout)
     # backends file: used when the env var is absent; a "default" key overrides LOCAL_URL/LOCAL_MODEL
@@ -508,12 +582,12 @@ def main() -> int:
     bf.write_text(json.dumps({"default": {"url": f"http://127.0.0.1:{mlx_port}", "model": "qwen-mlx-8bit", "auth": "Bearer mlx-key"}}))
     env_file = {k: v for k, v in env.items() if k != "AGENTROUTE_BACKENDS"}
     env_file["AGENTROUTE_BACKENDS_FILE"] = str(bf)
-    r5 = subprocess.run([PY, str(ROUTER), "--check"], env=env_file, capture_output=True, text=True)
+    r5 = subprocess.run([PY, str(ROUTER), "--check"], env=as_providers(env_file), capture_output=True, text=True)
     check(r5.returncode == 0 and "qwen-mlx-8bit present on default" in r5.stdout,
           "backends file's default key becomes local/default when the env var is unset", r5.stdout)
 
     print("== bind policy ==")
-    r3 = subprocess.run([PY, str(ROUTER), "--serve"], env=dict(env, AGENTROUTE_LISTEN=f"0.0.0.0:{free_port()}"),
+    r3 = subprocess.run([PY, str(ROUTER), "--serve"], env=as_providers(dict(env, AGENTROUTE_LISTEN=f"0.0.0.0:{free_port()}")),
                         capture_output=True, text=True, timeout=10)
     check(r3.returncode == 2 and "loopback" in r3.stderr, "refuses to bind a non-loopback address", r3.stderr)
 
@@ -554,6 +628,7 @@ def main() -> int:
     reach_checks()
     fix_checks()
     fix3_checks()
+    provider_checks()
     print(f"\n{passed} passed, {failed} failed")
     return 1 if failed else 0
 
@@ -698,7 +773,7 @@ def reach_env(backends: dict, **extra) -> dict:
 
 
 def reach_serve(e: dict):
-    proc = subprocess.Popen([PY, str(ROUTER), "--serve"], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen([PY, str(ROUTER), "--serve"], env=as_providers(e), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     ROUTERS.append(proc)
     port = int(e["AGENTROUTE_LISTEN"].rsplit(":", 1)[1])
     check(wait_port(port), f"a router comes up on its own port ({len(ROUTERS)})")
@@ -733,7 +808,7 @@ def reach_post(port: int, model: str, path: str = "/v1/messages", headers=None, 
 
 def reach_check(e: dict, as_json: bool = False):
     argv = [PY, str(ROUTER), "--check"] + (["--json"] if as_json else [])
-    return subprocess.run(argv, env=e, capture_output=True, text=True, timeout=60)
+    return subprocess.run(argv, env=as_providers(e), capture_output=True, text=True, timeout=60)
 
 
 def plain_rows(stdout: str, words: str) -> list:
@@ -879,24 +954,44 @@ def reach_checks() -> None:
               f"  no header value and no auth in {where}", txt[:200])
 
     print("== reach R3: a misdeclared entry is not served ==")
-    cases = [("max_tokens", "100", "integer of 1 or more"), ("max_tokens", 0, "integer of 1 or more"),
-             ("max_tokens", -5, "integer of 1 or more"), ("max_tokens", True, "integer of 1 or more"),
-             ("max_tokens", 2.5, "integer of 1 or more"), ("max_tokens", None, "integer of 1 or more"),
-             ("concurrency", "2", "integer of 1 or more"), ("concurrency", 0, "integer of 1 or more"),
-             ("concurrency", -1, "integer of 1 or more"), ("concurrency", False, "integer of 1 or more"),
-             ("concurrency", 1.5, "integer of 1 or more"),
-             ("default_effort", "turbo", "low, medium, high, xhigh, max"), ("default_effort", 3, "low, medium, high, xhigh, max"),
-             ("max_effort", "extreme", "low, medium, high, xhigh, max"), ("max_effort", True, "low, medium, high, xhigh, max"),
+    count = "integer of 1 or more"
+    efforts = "low, medium, high, xhigh, max"
+    cases = [("max_output_tokens", "100", count), ("max_output_tokens", 0, count), ("max_output_tokens", -5, count),
+             ("max_output_tokens", True, count), ("max_output_tokens", 2.5, count), ("max_output_tokens", None, count),
+             ("max_output_tokens", 1000000000, "below context_tokens"), ("context_tokens", 5000, "named together"),
+             ("max_concurrency", "2", count), ("max_concurrency", 0, count), ("max_concurrency", -1, count),
+             ("max_concurrency", False, count), ("max_concurrency", 1.5, count),
+             ("max_turns", 0, count), ("max_total_tokens", "lots", count),
+             ("stream_idle_sec", 60, "300 to 1800"), ("fold_system", "yes", "true or false"),
+             ("compat_proxy", 1, "true or false"), ("models", ["a"], "mapping of job type"),
+             ("default_effort", "turbo", efforts), ("default_effort", 3, efforts),
+             ("max_effort", "extreme", efforts), ("max_effort", True, efforts),
              ("models_url", "ftp://made-up.invalid/x", "http or https"), ("models_url", "not a url", "http or https"),
-             ("models_url", 5, "http or https"),
-             ("headers", ["X-A"], "object"), ("headers", "X-A: b", "object"), ("headers", {"X-A": 5}, "string"),
-             ("headers", {"Host": "made-up"}, "not allowed"), ("headers", {"Content-Length": "1"}, "not allowed"),
-             ("headers", {"Connection": "close"}, "not allowed"), ("headers", {"Transfer-Encoding": "x"}, "not allowed")]
+             ("models_url", 5, "http or https"), ("url", "ftp://made-up.invalid", "http or https"),
+             ("kind", "server", "endpoint or anthropic"), ("max_tokens", 100, "not a key"),
+             ("auth", "Bearer made-up", "credential_env"), ("headers", {"X-A": "b"}, "headers_env"),
+             ("credential_env", 5, "name of an environment variable"),
+             ("credential_env", "T_MADE_UP_UNSET", "T_MADE_UP_UNSET, which is not set"),
+             ("headers_env", ["X-A"], "mapping"), ("headers_env", "X-A: b", "mapping"),
+             ("headers_env", {"X-A": 5}, "name of an environment variable"),
+             ("headers_env", {"X-A": "T_MADE_UP_UNSET"}, "T_MADE_UP_UNSET, which is not set"),
+             ("headers_env", {"Host": "T_MADE_UP_SET"}, "not allowed"),
+             ("headers_env", {"Content-Length": "T_MADE_UP_SET"}, "not allowed"),
+             ("headers_env", {"Connection": "T_MADE_UP_SET"}, "not allowed"),
+             ("headers_env", {"Transfer-Encoding": "T_MADE_UP_SET"}, "not allowed")]
+
+    def entry(k, v):
+        """An endpoint entry with one wrong value; max_output_tokens beside a context_tokens."""
+        b = {"kind": "endpoint", "url": url["P"], "model": one}
+        if k == "max_output_tokens":
+            b["context_tokens"] = 1000000000
+        b[k] = v
+        return b
     names = [f"bad{i:02d}x" for i in range(len(cases))]
     bk = {"ok": {"url": url["P"], "model": one}}
     for n, (k, v, _) in zip(names, cases):
-        bk[n] = {"url": url["P"], "model": one, k: v}
-    e = reach_env(bk, AGENTROUTE_LOCAL_URL=url["P"], AGENTROUTE_UPSTREAM=url["U"])
+        bk[n] = entry(k, v)
+    e = reach_env(bk, AGENTROUTE_LOCAL_URL=url["P"], AGENTROUTE_UPSTREAM=url["U"], T_MADE_UP_SET="made-up")
     proc, port = reach_serve(e)
     P.seen.clear()
     for n, (k, v, allowed) in zip(names, cases):
@@ -914,20 +1009,21 @@ def reach_checks() -> None:
     st, _, _ = reach_post(port, "local/ok")
     check(st == 200 and len(P.seen) == 1, "  another backend in the same router answers 200", f"{st} {len(P.seen)}")
     r, rj = reach_check(e), reach_check(e, True)
-    jr = {x.get("what"): x for x in json_rows(rj) if x.get("what", "").startswith("backend bad")}
+    jr = {x.get("what"): x for x in json_rows(rj) if x.get("what", "").startswith("provider bad")}
     for n, (k, v, allowed) in zip(names, cases):
-        line = plain_rows(r.stdout, f"backend {n}")
-        x = jr.get(f"backend {n}", {})
+        line = plain_rows(r.stdout, f"provider {n}")
+        x = jr.get(f"provider {n}", {})
         check(line and line[0].lstrip().startswith("!") and k in line[0] and allowed in line[0]
               and x.get("state") == "warn" and k in x.get("detail", "") and allowed in x.get("detail", ""),
               f"  --check: {n} ({k}={v!r}) is warn, plain and --json", (line[:1] or [r.stdout[-300:]])[0])
     check(r.returncode == 0 and rj.returncode == 0, "  warn rows alone: --check exits 0", f"{r.returncode} {rj.returncode}")
     live = e["AGENTROUTE_LISTEN"]
     for k, v, allowed in cases:
-        ed = reach_env({"default": {"url": url["P"], "model": one, k: v}}, AGENTROUTE_LISTEN=live, AGENTROUTE_UPSTREAM=url["U"])
+        ed = reach_env({"default": entry(k, v)}, AGENTROUTE_LISTEN=live, AGENTROUTE_UPSTREAM=url["U"],
+                       T_MADE_UP_SET="made-up")
         r, rj = reach_check(ed), reach_check(ed, True)
-        x = [y for y in json_rows(rj) if y.get("what") == "backend default"]
-        line = plain_rows(r.stdout, "backend default")
+        x = [y for y in json_rows(rj) if y.get("what") == "provider default"]
+        line = plain_rows(r.stdout, "provider default")
         check(r.returncode == 1 and rj.returncode == 1 and line and k in line[0] and allowed in line[0]
               and x and x[0]["state"] == "fail" and k in x[0]["detail"],
               f"  --check: default with {k}={v!r} is fail, exit 1, plain and --json", r.stdout[-300:])
@@ -970,7 +1066,7 @@ def reach_checks() -> None:
     jr = {x.get("what"): x for x in json_rows(rj)}
     for name, state, words in (("ml404", "warn", "status 404"), ("mltext", "warn", "could not list models"),
                                ("nolist", "warn", "models_url")):
-        x = jr.get(f"backend {name}", {})
+        x = jr.get(f"provider {name}", {})
         check(x.get("state") == state and words in x.get("detail", ""), f"  {name}: {state}, '{words}'", json.dumps(x))
     check(HDR_SECRET not in r.stdout + rj.stdout and AUTH_SECRET not in r.stdout + rj.stdout,
           "  no header value and no auth in --check")
@@ -981,7 +1077,7 @@ def reach_checks() -> None:
                                     "models_url": "http://127.0.0.1:%d/lists" % silent.getsockname()[1]}},
                        AGENTROUTE_LISTEN=em["AGENTROUTE_LISTEN"], AGENTROUTE_UPSTREAM=url["U"])
         rj = reach_check(et, True)
-        x = [y for y in json_rows(rj) if y.get("what") == "backend default"]
+        x = [y for y in json_rows(rj) if y.get("what") == "provider default"]
         check(rj.returncode == 3 and x and x[0]["state"] == "unknown" and "could not list models" in x[0]["detail"],
               "  a models_url that answers nothing in time: unknown, as the base's own list probe", rj.stdout[-300:])
     finally:
@@ -1208,7 +1304,7 @@ def stubbed_send_router(e: dict):
             "m.connect = lambda base: (Boom(), urllib.parse.urlsplit(base))\n"
             "h, p = m.LISTEN.rsplit(':', 1)\n"
             "m.Server((h, int(p)), m.Handler).serve_forever()\n")
-    proc = subprocess.Popen([PY, "-c", code, str(ROUTER)], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen([PY, "-c", code, str(ROUTER)], env=as_providers(e), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     ROUTERS.append(proc)
     port = int(e["AGENTROUTE_LISTEN"].rsplit(":", 1)[1])
     check(wait_port(port), "a router with a stubbed send comes up")
@@ -1315,7 +1411,7 @@ def fix_checks() -> None:
     rj = reach_check(e, True)
     jr = {x.get("what"): x for x in json_rows(rj)}
     for n in bad:
-        x = jr.get(f"backend {n}", {})
+        x = jr.get(f"provider {n}", {})
         check(x.get("state") == "warn" and "misdeclared" in x.get("detail", ""), f"  --check: {n} is a misdeclared warn row",
               json.dumps(x)[:200])
     reach_stop(proc)
@@ -1398,7 +1494,7 @@ def fix_checks() -> None:
         for name in ("k", "default"):
             Ktab.clear(); Ktab.update(table)
             r, rows = check_rows({name: {"url": url["K"] + "/gw", "model": "made-up-two"}})
-            mine = [x for x in rows if x.get("what") == f"backend {name}"
+            mine = [x for x in rows if x.get("what") == f"provider {name}"
                     or (x.get("what") == "model" and f" on {name}" in x.get("detail", ""))]
             check(mine and all("models_url" in x.get("detail", "") for x in mine) and "Traceback" not in r.stderr,
                   f"{label} [{name}]: every row of the url names models_url", json.dumps(mine)[:300])
@@ -1408,7 +1504,7 @@ def fix_checks() -> None:
             r, rows = check_rows({name: {"url": url["K"], "model": "made-up-two"}})
             states = [x.get("state") for x in rows]
             want_rc = 1 if "fail" in states else (3 if "unknown" in states else 0)
-            check(rows and any(x.get("what") == f"backend {name}" for x in rows) and r.returncode == want_rc
+            check(rows and any(x.get("what") == f"provider {name}" for x in rows) and r.returncode == want_rc
                   and "Traceback" not in r.stderr,
                   f"a version probe answering {label} [{name}]: a row, exit {want_rc}, no traceback",
                   f"rc={r.returncode} {r.stderr[-200:]} {json.dumps(rows)[:200]}")
@@ -1416,7 +1512,7 @@ def fix_checks() -> None:
     Ktab["/v1/v1/models"] = (200, json.dumps({"data": [{"id": one}]}).encode(), "application/json")
     for name in ("k", "default"):
         r, rows = check_rows({name: {"url": url["K"] + "/v1", "model": one}})
-        w = [x for x in rows if x.get("what") == f"backend {name}" and x.get("state") == "warn"
+        w = [x for x in rows if x.get("what") == f"provider {name}" and x.get("state") == "warn"
              and "/v1/v1/messages" in x.get("detail", "")]
         check(len(w) == 1 and "Traceback" not in r.stderr, f"a url ending /v1 [{name}]: a warn row naming /v1/v1/messages",
               json.dumps(rows)[:400])
@@ -1465,7 +1561,7 @@ def fix_checks() -> None:
     r, rj = reach_check(e), reach_check(e, True)
     out = reach_stop(proc)
     jr = {x.get("what"): x for x in json_rows(rj)}
-    check(all(jr.get(f"backend {n}", {}).get("state") == "warn" for n in ui), "  --check: each is a warn row",
+    check(all(jr.get(f"provider {n}", {}).get("state") == "warn" for n in ui), "  --check: each is a warn row",
           json.dumps(jr)[:300])
     led = pathlib.Path(e["AGENTROUTE_LOG"]).read_text()
     check(pw not in r.stdout + r.stderr + rj.stdout + rj.stderr + out + led + bodies,
@@ -1532,12 +1628,181 @@ def raising_send_router(e: dict):
             "m.connect = lambda base: (Boom(), urllib.parse.urlsplit(base))\n"
             "h, p = m.LISTEN.rsplit(':', 1)\n"
             "m.Server((h, int(p)), m.Handler).serve_forever()\n")
-    proc = subprocess.Popen([PY, "-c", code, str(ROUTER)], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen([PY, "-c", code, str(ROUTER)], env=as_providers(e), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     ROUTERS.append(proc)
     port = int(e["AGENTROUTE_LISTEN"].rsplit(":", 1)[1])
     check(wait_port(port), "a router with a raising send comes up")
     return proc, port
 
+
+
+# --------------------------------------------------------------------------- design/64 step 1
+def redirect_stub(to: str):
+    """Answers every request with a 302 to `to`."""
+    class Redirect(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        seen: list = []
+
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("content-length") or 0)
+            self.rfile.read(n)
+            Redirect.seen.append(self.path)
+            self.send_response(302); self.send_header("location", to)
+            self.send_header("content-length", "0"); self.end_headers()
+    return Redirect
+
+
+def provider_checks() -> None:
+    xdg = pathlib.Path(tempfile.mkdtemp(prefix="agentroute-prov-"))
+    conf = xdg / "agentik" / "agents"
+    conf.mkdir(parents=True)
+    cfg = conf / "config.yaml"
+    V = reach_stub("V", {"/v1/models": (200, json.dumps({"data": [{"id": "made-up-one"}]}).encode())})
+    W2 = reach_stub("W2")
+    vp, w2p, up = free_port(), free_port(), free_port()
+    start(V, vp); start(W2, w2p); start(UpstreamStub, up)
+    wp = free_port()
+    start(redirect_stub(f"http://127.0.0.1:{w2p}/v1/messages"), wp)
+    vurl = f"http://127.0.0.1:{vp}"
+    state = pathlib.Path(tempfile.mkdtemp(prefix="agentroute-prov-state-"))
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
+    base.update(T_PROVIDER_FORM="1", XDG_CONFIG_HOME=str(xdg), AGENTROUTE_UPSTREAM=f"http://127.0.0.1:{up}",
+                AGENTROUTE_PING_AFTER_S="0", AGENTROUTE_STATE_DIR=str(state), AGENTROUTE_LOG=str(state / "requests.jsonl"))
+
+    def env(**extra):
+        return dict(base, AGENTROUTE_LISTEN=f"127.0.0.1:{free_port()}", **extra)
+
+    def write(text):
+        cfg.write_text(text)
+
+    good = (f"providers:\n  v:\n    kind: endpoint\n    url: {vurl}\n    model: made-up-one\n"
+            f"  w:\n    kind: endpoint\n    url: http://127.0.0.1:{wp}\n    model: made-up-one\n"
+            "  cloud:\n    kind: anthropic\nlocal_default: v\n")
+
+    print("== providers A1: the table is the user file's; a fault of its form stops the router ==")
+    for label, text, line in (("a tab", good.replace("    model: made-up-one\n  w", "\tmodel: made-up-one\n  w", 1), 5),
+                              ("a key given twice", good.replace("local_default: v\n", "local_default: v\nlocal_default: w\n"), 13),
+                              ("a list where a mapping belongs", "providers:\n  v:\n    - kind\nlocal_default: v\n", 2)):
+        write(text)
+        r = reach_check(env(), True)
+        s = subprocess.run([PY, str(ROUTER), "--serve"], env=env(), capture_output=True, text=True, timeout=20)
+        where = f"{cfg}:{line}"
+        rows = [x for x in json_rows(r) if x.get("what") == "providers"]
+        check(r.returncode == 1 and rows and rows[0]["state"] == "fail" and rows[0]["detail"].startswith(where),
+              f"{label}: route --check fails naming {where}", json.dumps(rows)[:300])
+        check(s.returncode == 2 and str(cfg) in (s.stdout + s.stderr) and f":{line}" in (s.stdout + s.stderr),
+              f"{label}: route --serve stops, naming the file and the line", (s.stdout + s.stderr)[-300:])
+    router_text = ROUTER.read_text()
+    check(not any(w in router_text for w in ("def parse(", "_uncomment", "def entry_faults", "must be an integer",
+                                             "COUNT_ALLOWED", "credential_form")),
+          "agentroute holds no parser and no copy of an entry's checks")
+
+    print("== providers A4: names ==")
+    write(good)
+    e = env()
+    proc, port = reach_serve(e)
+    for model, want in (("local/v", "made-up-one"), ("local/v/made-up-two", "made-up-two"),
+                        ("local/default", "made-up-one"), ("made-up:tag", "made-up:tag"), ("local/made-up:tag", "made-up:tag")):
+        V.seen.clear()
+        st, _, _ = reach_post(port, model)
+        got = V.seen[-1]["body"].get("model") if V.seen else None
+        check(st == 200 and got == want, f"{model} -> the provider v as {want}", f"{st} {got}")
+    st, _, data = reach_post(port, "local/cloud")
+    check(st == 400 and b"cloud" in data and b"anthropic" in data, "local/<an anthropic provider>: a 400 naming it", data[:200])
+
+    print("== providers A6: a limit not declared is not applied ==")
+    V.seen.clear()
+    st, _, _ = reach_post(port, "local/v", output_config={"effort": "xhigh"})
+    b = V.seen[-1]["body"] if V.seen else {}
+    check(st == 200 and b.get("max_tokens") == 32000 and b.get("output_config") == {"effort": "xhigh"},
+          "no limit declared: the request's own max_tokens and effort reach the server unchanged", json.dumps(b)[:200])
+    V.seen.clear()
+    st, _, _ = reach_post(port, "local/v")
+    b = V.seen[-1]["body"] if V.seen else {}
+    check(st == 200 and "output_config" not in b, "no effort declared and none asked: none is set", json.dumps(b)[:200])
+    r, rj = reach_check(e), reach_check(e, True)
+    lim = [x for x in json_rows(rj) if "limits on v" in x.get("detail", "")]
+    check("none declared" in "".join(plain_rows(r.stdout, "limits on v")) and lim and "none declared" in lim[0]["detail"],
+          "route --check shows `none declared`, plain and --json", r.stdout[-300:])
+    reach_stop(proc)
+
+    for label, text in (("no local_default", good.replace("local_default: v\n", "")),
+                        ("a local_default naming an anthropic entry", good.replace("local_default: v", "local_default: cloud")),
+                        ("a local_default naming no entry", good.replace("local_default: v", "local_default: nosuch"))):
+        write(text)
+        e = env()
+        proc, port = reach_serve(e)
+        st, _, data = reach_post(port, "local/default")
+        msg = data.decode("utf-8", "replace")
+        check(st == 404 and "local_default: example" in msg and "kind: endpoint" in msg and "providers" in msg,
+              f"{label}: local/default is refused with the two lines to write", msg[:300])
+        st, _, _ = reach_post(port, "made-up:tag")
+        check(st == 404, f"{label}: a :tag model is refused as well", str(st))
+        r = reach_check(e, True)
+        rows = [x for x in json_rows(r) if x.get("what") == "local default"]
+        check(r.returncode == 1 and rows and rows[0]["state"] == "fail",
+              f"{label}: route --check fails (so `agentik agents local` refuses to start)", json.dumps(rows)[:300])
+        reach_stop(proc)
+
+    print("== providers A7: the retired inputs are not read, and said once ==")
+    write(good)
+    for p in (xdg / "agentik" / "agents" / "route" / "backends.json", xdg / "agentroute" / "backends.json"):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"default": {"url": "http://127.0.0.1:9", "model": "made-up-other"}}))
+    retired_env = {"AGENTROUTE_LOCAL_URL": "http://127.0.0.1:9", "AGENTROUTE_LOCAL_MODEL": "made-up-other",
+                   "AGENTROUTE_LOCAL_AUTH": "Bearer made-up-retired", "AGENTROUTE_BACKENDS_FILE": str(xdg / "x.json")}
+    e = env(**retired_env)
+    r = reach_check(e, True)
+    rows = [x for x in json_rows(r) if x.get("what") == "retired"]
+    check(len(rows) == 1 and all(k in rows[0]["detail"] for k in list(retired_env)[:4]) and "backends.json" in rows[0]["detail"]
+          and "provider table" in rows[0]["detail"], "one row says each retired input is not read and names the provider table",
+          json.dumps(rows)[:400])
+    prow = [x for x in json_rows(r) if x.get("what") == "providers"]
+    check(prow and "3 declared" in prow[0]["detail"] and "made-up-retired" not in r.stdout,
+          "the table is the file's, unchanged by them", json.dumps(prow)[:200])
+    proc, port = reach_serve(e)
+    V.seen.clear()
+    st, _, _ = reach_post(port, "local/default")
+    check(st == 200 and V.seen and V.seen[-1]["body"].get("model") == "made-up-one", "local/default still goes to the file's v")
+    reach_stop(proc)
+    write(good.replace("    model", "\tmodel"))
+    r = reach_check(env(AGENTROUTE_BACKENDS=json.dumps({"default": {"kind": "endpoint", "url": vurl, "model": "made-up-one"}})), True)
+    rows = [x for x in json_rows(r) if x.get("what") == "providers"]
+    check(rows and "no file is read" in rows[0]["detail"] and str(cfg) not in r.stdout,
+          "with AGENTROUTE_BACKENDS set no file is read", r.stdout[-300:])
+    for p in (xdg / "agentik" / "agents" / "route" / "backends.json", xdg / "agentroute" / "backends.json"):
+        p.unlink()
+
+    print("== providers A8: the key goes as x-api-key; none of the session's values reach a provider ==")
+    key, hval = "made-up-provider-key-7f3", "made-up-header-value-9q2"
+    write(good.replace("    model: made-up-one\n  w", "    model: made-up-one\n    credential_env: T_PROV_KEY\n"
+                       "    headers_env:\n      X-Made-Up: T_PROV_HDR\n  w", 1))
+    e = env(T_PROV_KEY=key, T_PROV_HDR=hval)
+    proc, port = reach_serve(e)
+    V.seen.clear()
+    st, _, _ = reach_post(port, "local/v")
+    raw = V.seen[-1]["raw"] if V.seen else []
+    check(st == 200 and [v for k, v in raw if k == "x-api-key"] == [key] and [k for k, v in raw if key in v] == ["x-api-key"]
+          and ("x-made-up", hval) in raw, "the key arrives as x-api-key and under no other header; the declared header arrives", str(raw))
+    for name in ("Authorization", "x-api-key", "Cookie", "Proxy-Authorization"):
+        seat = f"made-up-session-{name.lower()}-value"
+        V.seen.clear()
+        st, _, _ = reach_post(port, "local/v", headers={name: seat})
+        raw = V.seen[-1]["raw"] if V.seen else [("none", seat)]
+        check(st == 200 and not any(seat in v for _, v in raw), f"the session's {name} reaches no provider", str(raw))
+    W2.seen.clear()
+    st, hd, _ = reach_post(port, "local/w")
+    check(st == 302 and not W2.seen, "a 302 from a provider is relayed, never followed", f"{st} {len(W2.seen)}")
+    st, _, _ = reach_post(port, "local/nosuch")
+    out = reach_stop(proc)
+    r, rj = reach_check(e), reach_check(e, True)
+    led = pathlib.Path(e["AGENTROUTE_LOG"]).read_text()
+    for where, txt in (("the ledger", led), ("--check plain", r.stdout + r.stderr), ("--check --json", rj.stdout + rj.stderr),
+                       ("the router's output", out)):
+        check(key not in txt and hval not in txt, f"no credential or header value in {where}", txt[-200:])
 
 def fix3_checks() -> None:
     one = "made-up-one"
@@ -1628,7 +1893,7 @@ def fix3_checks() -> None:
     rj = reach_check(e, True)
     jr = {x.get("what"): x for x in json_rows(rj)}
     for n in bad:
-        x = jr.get(f"backend {n}", {})
+        x = jr.get(f"provider {n}", {})
         check(x.get("state") == "warn" and "misdeclared" in x.get("detail", ""), f"  --check: {n} is a misdeclared warn row",
               json.dumps(x)[:200])
     out = reach_stop(proc)

@@ -1,4 +1,3 @@
-#!/usr/bin/python3
 """agentroute -- a model-name router in front of Claude Code.
 
 Claude Code allows ONE API endpoint per session. agentroute sits on loopback as that
@@ -8,41 +7,35 @@ endpoint and splits traffic by the request body's `model`:
                           forwarded byte-for-byte, so a claude.ai seat login keeps
                           working: the OAuth bearer and the oauth beta pass straight
                           through and the session stays on the seat.
-  local models         -> an Anthropic-format local backend (Ollama, llama-server,
-                          Unsloth, MLX servers). A model is local when it starts with
-                          "local/", is listed in AGENTROUTE_LOCAL_MODELS, or carries an
-                          Ollama-style ":tag" (no Claude model name contains a colon).
-                          "local/default" -> AGENTROUTE_LOCAL_MODEL on AGENTROUTE_LOCAL_URL.
-                          Several backends can sit behind one router (a "rig"):
-                          AGENTROUTE_BACKENDS is a JSON map of name -> {url, model, auth},
-                          and "local/<name>" or "local/<name>/<model>" selects one, so a
-                          session can A/B backends by agent model name alone. A backend
-                          entry may set "fold_system": true for servers whose chat template
-                          rejects non-leading role:system messages (llama-server with Qwen's
-                          template; Ollama normalizes them itself): such messages are folded
-                          into the top-level system array before forwarding.
-                          Any server that speaks the Messages API form can be a backend:
-                          an entry's url may carry a path, and an entry may name its own
-                          max_tokens, default_effort, max_effort and concurrency, a
-                          models_url where --check reads its model list, and headers of its
-                          own (design/05, "A backend entry's keys"). A misdeclared entry is
-                          not served: a request naming it gets a 400 that says why.
+  local models         -> a provider of the provider table: `providers` and
+                          `local_default` in the user file, read by agents_providers.py
+                          (design/64). "local/<name>" selects the provider <name> and
+                          "local/<name>/<model>" that model on it; "local/default", a model
+                          listed in AGENTROUTE_LOCAL_MODELS and a model with a ":tag" (no
+                          Claude model name contains a colon) go to the provider that
+                          local_default names. A provider of kind endpoint is any server that
+                          speaks the Messages API form: its url may carry a path, its key
+                          (credential_env) goes as x-api-key, and it may name headers_env,
+                          its limits, fold_system and a models_url where --check reads its
+                          model list. A misdeclared entry is not served: a request naming it
+                          gets a 400 that says why.
 
-On LOCAL routes only, four adjustments make a 27B behave inside Claude Code's loop:
+On LOCAL routes only:
   * the `<total_tokens>` reminder system message is dropped. It changes every turn and
-    defeats the backend's prompt cache (measured: 36 s vs 0.4 s turn-two prefill);
-  * output_config.effort is injected when absent and clamped. Qwen 3.8 defaults to
-    xhigh reasoning and spun for five minutes on a three-line file when unpinned;
-  * max_tokens is clamped. Claude Code asks for 32000; at 15 tok/s that is a 35-minute
-    runaway budget;
-  * requests are serialized through a semaphore. The qwen35 runner is single-slot.
+    defeats a server's prompt cache;
+  * output_config.effort is set to the provider's default_effort when the request names
+    none, and lowered to its max_effort, where the provider declares them;
+  * max_tokens is lowered to the provider's max_output_tokens where it declares one;
+  * requests to one server wait on a semaphore sized by its providers' max_concurrency
+    (absent is 1).
+A limit a provider does not declare is not applied: it would be a fact about one model.
 Plus: SSE `ping` events while a long prefill is silent (Claude Code aborts a stream that
-is silent for 300 s), a chars/4 answer for count_tokens (Ollama has none), and one JSON
-ledger line per request recording the prompt SHAPE (sizes, tool names, agent ids, usage)
-and never content or credentials. Upstream requests are relayed untouched.
+is silent for 300 s), a chars/4 answer for count_tokens, and one JSON ledger line per
+request recording the prompt SHAPE (sizes, tool names, agent ids, usage) and never
+content or credentials. Upstream requests are relayed untouched.
 
 Stdlib only. `agentroute --check` is the preflight; `agentroute --serve` runs it.
-See design/01-local-agent-lane.md.
+See design/01-local-agent-lane.md and design/64.
 """
 from __future__ import annotations
 
@@ -68,6 +61,7 @@ if _HERE not in sys.path:
 
 from agentik_term import term  # noqa: E402
 import agents_cli  # noqa: E402
+import agents_providers  # noqa: E402
 
 VERSION = "0.4.0"
 
@@ -98,52 +92,17 @@ def env_num(name: str, default: str, cast=int):
 
 LISTEN = env("LISTEN", "127.0.0.1:8787")
 UPSTREAM = env("UPSTREAM", "https://api.anthropic.com").rstrip("/")
-LOCAL_URL = env("LOCAL_URL", "http://127.0.0.1:11434").rstrip("/")
-LOCAL_MODEL = env("LOCAL_MODEL", "qwen3.8:27b-mtp-q8_0")
 LOCAL_MODELS = {m.strip() for m in env("LOCAL_MODELS", "").split(",") if m.strip()}
-LOCAL_AUTH = env("LOCAL_AUTH", "")                  # e.g. "Bearer sk-unsloth-..." for Unsloth
-LOCAL_DEFAULT_EFFORT = env("LOCAL_DEFAULT_EFFORT", "low")
-LOCAL_MAX_EFFORT = env("LOCAL_MAX_EFFORT", "medium")
-LOCAL_MAX_TOKENS = env_num("LOCAL_MAX_TOKENS", "8192")
+# The test harness's defaults under AGENTROUTE_BACKENDS (R7): each applies where an entry
+# names no such limit, only while the harness's variable is set, and never to the provider
+# table. Unset (empty, 0), none is applied.
+LOCAL_DEFAULT_EFFORT = env("LOCAL_DEFAULT_EFFORT", "")
+LOCAL_MAX_EFFORT = env("LOCAL_MAX_EFFORT", "")
+LOCAL_MAX_TOKENS = env_num("LOCAL_MAX_TOKENS", "0")
 LOCAL_CONCURRENCY = max(1, env_num("LOCAL_CONCURRENCY", "1"))
 LOCAL_STRIP_TOKEN_REMINDER = env("LOCAL_STRIP_TOKEN_REMINDER", "1") not in ("0", "off", "false")
-CONFIG_HOME = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or (pathlib.Path.home() / ".config"))
-BACKENDS_FILE = pathlib.Path(env("BACKENDS_FILE", str(
-    migrated(CONFIG_HOME / "agentik" / "agents" / "route", CONFIG_HOME / "agentroute") / "backends.json")))
-
-
-def load_backends() -> dict:
-    """AGENTROUTE_BACKENDS (JSON) wins; otherwise the backends file if present; else {}.
-    The file is the rig's declaration: `localrig` writes it, claude-local reads it."""
-    raw = env("BACKENDS", "")
-    src = "AGENTROUTE_BACKENDS"
-    if not raw and BACKENDS_FILE.exists():
-        raw = BACKENDS_FILE.read_text()
-        src = str(BACKENDS_FILE)
-    if not raw:
-        return {}
-    try:
-        d = json.loads(raw)
-        assert isinstance(d, dict)
-        return d
-    except (ValueError, AssertionError, RecursionError):
-        print(f"agentroute: {src} is not a JSON object; ignoring it", file=sys.stderr)
-        return {}
-
-
-BACKENDS = load_backends()
-BACKENDS.setdefault("default", {"url": LOCAL_URL, "model": LOCAL_MODEL, "auth": LOCAL_AUTH})
-for _name in list(BACKENDS):
-    _b = BACKENDS[_name]
-    if not isinstance(_b, dict):          # a string/null value used to crash the process
-        print(f"agentroute: backend {_name!r} is not an object; ignoring it", file=sys.stderr)
-        del BACKENDS[_name]
-        continue
-    _b["url"] = str(_b.get("url") or LOCAL_URL).rstrip("/")
-    _b.setdefault("model", LOCAL_MODEL)
-    _b.setdefault("auth", "")
-    _b.setdefault("fold_system", False)
-BACKENDS.setdefault("default", {"url": LOCAL_URL, "model": LOCAL_MODEL, "auth": "", "fold_system": False})
+TABLE = agents_providers.load()
+PROVIDERS = TABLE.providers
 PING_AFTER_S = env_num("PING_AFTER_S", "20", float)
 PING_EVERY_S = env_num("PING_EVERY_S", "15", float)
 TIMEOUT_S = env_num("TIMEOUT_S", "1800", float)
@@ -153,18 +112,19 @@ STATE_DIR = pathlib.Path(env("STATE_DIR", str(
 LOG_PATH = pathlib.Path(env("LOG", str(STATE_DIR / "requests.jsonl")))
 
 UNKNOWN_BACKEND = object()   # sentinel: model named local/<name> for an undeclared <name>
-EFFORT_RANK = {"low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 4}
+NO_DEFAULT = object()        # sentinel: a local model that goes to local_default, with none
+EFFORT_RANK = agents_providers.EFFORT_RANK
 REMINDER_RE = re.compile(r"^\s*<total_tokens>.*?</total_tokens>\s*$", re.S)
-HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
-              "trailer", "transfer-encoding", "upgrade", "host", "content-length",
-              "accept-encoding"}
-# What may reach a LOCAL backend. An allow list, not a deny list: a deny list of
+HOP_BY_HOP = agents_providers.HOP_BY_HOP
+# What may reach a LOCAL provider. An allow list, not a deny list: a deny list of
 # {authorization, x-api-key} relayed Cookie, ANTHROPIC_CUSTOM_HEADERS values and any
 # credential header a future Claude Code release adds straight to a local inference server.
 LOCAL_FORWARD_HEADERS = {"content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent"}
 LOCAL_FORWARD_PREFIXES = ("x-claude-code-",)
-LOCAL_SEM = threading.BoundedSemaphore(LOCAL_CONCURRENCY)
 LOG_LOCK = threading.Lock()
+count_of = agents_providers.count_of
+url_extra = agents_providers.url_extra
+shown_url = agents_providers.shown_url
 
 
 def url_path(url: str) -> str:
@@ -174,105 +134,7 @@ def url_path(url: str) -> str:
     return urllib.parse.urlsplit(url).path.rstrip("/")
 
 
-def url_extra(url: str) -> bool:
-    """A query or a fragment on a server's url: refused, never dropped without a word."""
-    u = urllib.parse.urlsplit(url)
-    return bool(u.query or u.fragment or url.endswith(("?", "#")))
-
-
 UPSTREAM_PATH = url_path(UPSTREAM)
-
-# --------------------------------------------------------------------------- an entry's own keys
-# A backend entry may declare its own limits, its model list's url and headers of its own.
-# A key it leaves out takes the environment's value. A key with a value outside what is
-# allowed marks the entry: it is not served (400) and --check names it, since a limit that
-# fell back to the default without a word would report limits the backend never had.
-LIMIT_KEYS = ("max_tokens", "default_effort", "max_effort", "concurrency")
-COUNT_ALLOWED = "an integer of 1 or more"
-EFFORT_ALLOWED = "one of " + ", ".join(EFFORT_RANK)
-HEADER_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
-REFUSED_HEADERS = HOP_BY_HOP | {"host", "content-length"}
-KNOWN_KEYS = ("url", "model", "auth", "fold_system") + LIMIT_KEYS + ("models_url", "headers")
-
-
-def count_of(v):
-    """An integer of 1 or more (a whole float counts), else None."""
-    if isinstance(v, bool):
-        return None
-    if isinstance(v, int):
-        return v if v >= 1 else None
-    if isinstance(v, float) and v.is_integer() and v >= 1:
-        return int(v)
-    return None
-
-
-def http_url(v) -> bool:
-    """An http or https url with a host, a valid port and no fragment."""
-    if not isinstance(v, str):
-        return False
-    try:
-        u = urllib.parse.urlsplit(v)
-        u.port                                            # raises on a port that is not a number
-    except ValueError:
-        return False
-    return (u.scheme in ("http", "https") and bool(u.hostname) and not u.fragment and not v.endswith("#")
-            and "@" not in u.netloc)
-
-
-def latin1(v: str) -> bool:
-    """A header's bytes on the wire: http.client encodes a value as latin-1."""
-    try:
-        v.encode("latin-1")
-        return True
-    except UnicodeEncodeError:
-        return False
-
-
-def credential_form(v: str) -> bool:
-    """A credential the router can name exactly (R21): a string that is not empty, on one line,
-    encodable as latin-1, with no whitespace at either end (which a server would trim away)."""
-    return bool(v) and v == v.strip() and latin1(v) and not any(c in v for c in "\r\n\0")
-
-
-def entry_faults(b: dict) -> list:
-    """What is wrong with an entry's own keys: each names the key and what it allows,
-    never the value it holds (a header's value may be a credential)."""
-    out = []
-    if url_extra(b["url"]):
-        out.append("url must carry no query and no fragment (its path is kept)")
-    u = urllib.parse.urlsplit(b["url"])
-    if "@" in u.netloc:
-        out.append("url must carry no user information (a credential belongs in auth or headers)")
-    if not u.path.isascii():
-        out.append("url's path must be ASCII (percent-encode any other character)")
-    a = b.get("auth")
-    if a is not None and not (isinstance(a, str) and (not a or credential_form(a))):
-        out.append("auth must be a string on one line that encodes as latin-1, with no whitespace at either end")
-    for k in ("max_tokens", "concurrency"):
-        if k in b and count_of(b[k]) is None:
-            out.append(f"{k} must be {COUNT_ALLOWED}")
-    for k in ("default_effort", "max_effort"):
-        if k in b and not (isinstance(b[k], str) and b[k] in EFFORT_RANK):
-            out.append(f"{k} must be {EFFORT_ALLOWED}")
-    if "models_url" in b and not http_url(b["models_url"]):
-        out.append("models_url must be an http or https url with a host, no user information and no fragment")
-    if "headers" in b:
-        h = b["headers"]
-        if not isinstance(h, dict):
-            out.append("headers must be an object of header names to string values")
-        else:
-            for name, val in h.items():
-                if name.lower() in REFUSED_HEADERS or not HEADER_NAME_RE.fullmatch(name):
-                    out.append(f"headers: {name[:40]!r} is not allowed (host, content-length, hop-by-hop "
-                               "names and names that are not an HTTP token are refused)")
-                elif not (isinstance(val, str) and credential_form(val)):
-                    out.append(f"headers: the value of {name!r} must be a string on one line that encodes as latin-1, "
-                               "not empty and with no whitespace at either end")
-    unknown = [k for k in b if k not in KNOWN_KEYS]
-    if unknown:
-        out.append(", ".join(repr(k[:40]) for k in unknown) + (" is" if len(unknown) == 1 else " are")
-                   + " not a key the router knows; the keys are " + ", ".join(KNOWN_KEYS))
-    return out
 
 
 def server_of(url: str) -> tuple:
@@ -286,35 +148,42 @@ def server_of(url: str) -> tuple:
     return scheme, (u.hostname or "").lower(), port or (443 if scheme == "https" else 80)
 
 
-FAULTS = {}                          # entry name -> the words of its fault, for the 400 and --check
-for _name, _b in BACKENDS.items():
-    _f = entry_faults(_b)
-    if _f:
-        FAULTS[_name] = f"backend {_name!r} is misdeclared: " + "; ".join(_f)
-
-# A server whose entries name `concurrency` gets its own semaphore, sized by the smallest
-# value they name; every other local request shares LOCAL_SEM. A misdeclared entry's value
-# counts as well, and a `concurrency` that is itself the wrong value counts as 1.
+# Each server gets one semaphore, sized by the smallest max_concurrency its endpoint providers
+# declare (a misdeclared entry's value counts as well, and a value that is itself wrong counts
+# as 1); a server none of whose providers declares one is 1 (the harness's default under its
+# variable).
 SERVER_SIZES: dict = {}
-for _name, _b in BACKENDS.items():
-    if "concurrency" in _b:
-        _k, _n = server_of(_b["url"]), count_of(_b["concurrency"]) or 1
-        SERVER_SIZES[_k] = min(SERVER_SIZES.get(_k, _n), _n)
+for _p in PROVIDERS.values():
+    if _p.kind == "endpoint" and isinstance(_p.entry.get("url"), str):
+        _k = server_of(_p.url)
+        if "max_concurrency" in _p.entry:
+            _n = count_of(_p.entry["max_concurrency"]) or 1
+            SERVER_SIZES[_k] = min(SERVER_SIZES.get(_k, _n), _n)
+for _p in PROVIDERS.values():
+    if _p.kind == "endpoint" and isinstance(_p.entry.get("url"), str):
+        SERVER_SIZES.setdefault(server_of(_p.url), LOCAL_CONCURRENCY if TABLE.harness else 1)
 SERVER_SEMS = {_k: threading.BoundedSemaphore(_n) for _k, _n in SERVER_SIZES.items()}
 
 
-def limits_of(b: dict) -> tuple:
-    """(default effort, max effort, max_tokens): the entry's own where it names one."""
-    return (b.get("default_effort", LOCAL_DEFAULT_EFFORT), b.get("max_effort", LOCAL_MAX_EFFORT),
-            count_of(b["max_tokens"]) if "max_tokens" in b else LOCAL_MAX_TOKENS)
+def limits_of(p) -> tuple:
+    """(default effort, max effort, max_tokens): the provider's own where it declares one,
+    else the harness's under its variable, else None: a limit not declared is not applied."""
+    e, h = p.entry, TABLE.harness
+    d = e.get("default_effort") or (LOCAL_DEFAULT_EFFORT if h else "") or None
+    m = e.get("max_effort") or (LOCAL_MAX_EFFORT if h else "") or None
+    if "max_output_tokens" in e:
+        mt = count_of(e["max_output_tokens"])
+    else:
+        mt = LOCAL_MAX_TOKENS if h and LOCAL_MAX_TOKENS > 0 else None
+    return d, m, mt
 
 
-def sem_of(b: dict):
-    return SERVER_SEMS.get(server_of(b["url"]), LOCAL_SEM)
+def sem_of(p):
+    return SERVER_SEMS.get(server_of(p.url)) or threading.BoundedSemaphore(1)
 
 
-def concurrency_of(b: dict) -> int:
-    return SERVER_SIZES.get(server_of(b["url"]), LOCAL_CONCURRENCY)
+def concurrency_of(p) -> int:
+    return SERVER_SIZES.get(server_of(p.url), 1)
 
 
 def put_headers(h: dict, extra: dict) -> dict:
@@ -326,73 +195,64 @@ def put_headers(h: dict, extra: dict) -> dict:
     return h
 
 
-SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*\s+(\S.*)$")
-
-
-def secrets_of(b: dict) -> list:
-    """The values of an entry's `auth` and `headers`, each as written and as JSON writes it,
-    and the credential after a scheme word (`Bearer x`: `x` too); longest first."""
-    vals = [b.get("auth")] + list((b.get("headers") or {}).values() if isinstance(b.get("headers"), dict) else [])
-    out = set()
-    for v in vals:
-        if not isinstance(v, str) or not v:
-            continue
-        m = SCHEME_RE.match(v)
-        for x in (v, m.group(1) if m else ""):
-            if x:
-                out.update({x, json.dumps(x)[1:-1], json.dumps(x, ensure_ascii=False)[1:-1]})
-    return sorted(out, key=len, reverse=True)
-
-
 def hide(text: str, secrets) -> str:
-    """Each credential in `text` replaced by `…`: for what the router itself writes."""
+    """Each credential in `text` replaced by `\u2026`: for what the router itself writes."""
     for v in secrets:
         text = text.replace(v, "\u2026")
     return text
 
 
 def clean(data: bytes, secrets, cut: slice) -> str:
-    """A backend's bytes as the router writes them: decoded, credentials hidden, then cut."""
+    """A provider's bytes as the router writes them: decoded, credentials hidden, then cut."""
     if not secrets:
         return data[cut].decode("utf-8", "replace")
     return hide(data.decode("utf-8", "replace"), secrets)[cut]
 
 
-def shown_url(url: str) -> str:
-    """A url as printed: any user information left out."""
-    u = urllib.parse.urlsplit(url)
-    return u._replace(netloc=u.netloc.rpartition("@")[2]).geturl() if "@" in u.netloc else url
-
-
 # --------------------------------------------------------------------------- routing
 def resolve_local(model):
-    """(backend dict, backend model name) when `model` is local, else None.
+    """(provider, model id) when `model` is local, else None.
 
-    local/default            -> BACKENDS["default"], its model
-    local/<name>             -> BACKENDS[name], its model
-    local/<name>/<model>     -> BACKENDS[name], that model
-    local/<ollama:tag>       -> default backend, that tag
-    <anything with ':'>      -> default backend, as-is (an Ollama tag)
+    local/default            -> the provider local_default names, its model
+    local/<name>             -> the provider <name>, its model
+    local/<name>/<model>     -> the provider <name>, that model
+    local/<tag:x>            -> local_default's provider, that tag
+    <anything with ':'>      -> local_default's provider, as-is
+    An undeclared <name> gives (UNKNOWN_BACKEND, name); a model that goes to local_default
+    where it names no endpoint provider gives (NO_DEFAULT, model).
     """
     if not isinstance(model, str) or not model:
         return None
+
+    def default(m):
+        d = TABLE.default()
+        return (d, m or d.model) if d else (NO_DEFAULT, model)
     if model.startswith("local/"):
         rest = model[len("local/"):]
         head, _, tail = rest.partition("/")
-        if head in BACKENDS:
-            return BACKENDS[head], (tail or BACKENDS[head]["model"])
+        if head == "default":
+            return default(tail)
+        if head in PROVIDERS:
+            return PROVIDERS[head], (tail or PROVIDERS[head].model)
         if ":" in rest or rest in LOCAL_MODELS:
-            return BACKENDS["default"], rest
-        # An undeclared backend name is a MISTAKE, not a request for the default. Silently
+            return default(rest)
+        # An undeclared provider name is a MISTAKE, not a request for the default. Silently
         # serving the default here made a whole measurement run report the wrong model.
         return UNKNOWN_BACKEND, head
     if model in LOCAL_MODELS:
-        return BACKENDS["default"], model
-    # A colon means an Ollama tag -- but real Claude ids carry colons too
+        return default(model)
+    # A colon means a tag -- but real Claude ids carry colons too
     # (bedrock "anthropic.claude-3-5-sonnet-20241022-v2:0", "...:beta"), so they win.
     if ":" in model and "claude" not in model.lower() and "anthropic" not in model.lower():
-        return BACKENDS["default"], model
+        return default(model)
     return None
+
+
+def no_default_why() -> str:
+    """Why no endpoint provider is the local default, in words."""
+    if not TABLE.local_default:
+        return "local_default is not set"
+    return f"local_default names {TABLE.local_default!r}, which is not a declared provider of kind endpoint"
 
 
 def text_of(content) -> str:
@@ -403,10 +263,10 @@ def text_of(content) -> str:
     return ""
 
 
-def adjust_local_body(body: dict, backend_model: str, fold_system: bool = False, limits=None) -> dict:
+def adjust_local_body(body: dict, backend_model: str, fold_system: bool = False, limits=(None, None, None)) -> dict:
     """Apply the local-only adjustments in place; return what changed (for the ledger).
-    limits: (default effort, max effort, max_tokens), the environment's when None."""
-    default_effort, max_effort, max_tokens = limits or (LOCAL_DEFAULT_EFFORT, LOCAL_MAX_EFFORT, LOCAL_MAX_TOKENS)
+    limits: (default effort, max effort, max_tokens), each None where none is declared."""
+    default_effort, max_effort, max_tokens = limits
     info = {"model_in": body.get("model"), "model_out": backend_model}
     body["model"] = backend_model
     stripped = 0
@@ -450,20 +310,21 @@ def adjust_local_body(body: dict, backend_model: str, fold_system: bool = False,
         if dropped:
             info["folded_dropped_blocks"] = dropped
     oc = body.get("output_config")
-    if not isinstance(oc, dict):
-        oc = {}
-        body["output_config"] = oc
-    info["effort_in"] = oc.get("effort")
-    eff = oc.get("effort")
-    if eff not in EFFORT_RANK:
+    eff = oc.get("effort") if isinstance(oc, dict) else None
+    info["effort_in"] = eff
+    if eff not in EFFORT_RANK and default_effort:
         eff = default_effort
-    if EFFORT_RANK.get(eff, 0) > EFFORT_RANK.get(max_effort, 1):
+    if max_effort and eff in EFFORT_RANK and EFFORT_RANK[eff] > EFFORT_RANK.get(max_effort, 4):
         eff = max_effort
-    oc["effort"] = eff
+    if eff != info["effort_in"]:
+        if not isinstance(oc, dict):
+            oc = {}
+            body["output_config"] = oc
+        oc["effort"] = eff
     info["effort_out"] = eff
     info["max_tokens_in"] = body.get("max_tokens")
     if isinstance(body.get("max_tokens"), (int, float)) and not isinstance(body.get("max_tokens"), bool) \
-            and body["max_tokens"] > max_tokens:
+            and max_tokens is not None and body["max_tokens"] > max_tokens:
         body["max_tokens"] = max_tokens
     info["max_tokens_out"] = body.get("max_tokens")
     return info
@@ -642,40 +503,48 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         hit = resolve_local(body.get("model")) if isinstance(body, dict) else None
-        if hit and hit[0] is UNKNOWN_BACKEND:
-            declared = ", ".join(sorted(BACKENDS)) or "none"
-            msg = (f"agentroute: no local backend named {hit[1]!r}. Declared: {declared}. "
-                   f"Add it with `localrig up {hit[1]}`, then `localrig restart-router`.")
+        if hit and hit[0] in (UNKNOWN_BACKEND, NO_DEFAULT):
+            if hit[0] is UNKNOWN_BACKEND:
+                declared = ", ".join(sorted(PROVIDERS)) or "none"
+                msg = (f"agentroute: no provider named {hit[1]!r}. Declared: {declared}. "
+                       f"Declare it under providers in {TABLE.source}, then restart the router.")
+                route_name, backend = "local-unknown-backend", hit[1]
+            else:
+                msg = (f"agentroute: {hit[1]!r} goes to the provider local_default names, and "
+                       f"{no_default_why()}. Write {agents_providers.two_lines(TABLE)}, "
+                       "then restart the router.")
+                route_name, backend = "local-no-default", TABLE.local_default
             self._send_json(404, {"type": "error", "error": {"type": "not_found_error", "message": msg}})
-            rec.update({"route": "local-unknown-backend", "status": 404, "model_in": body.get("model"),
-                        "backend": hit[1], "error": msg, "wall_s": round(time.time() - t0, 3)})
+            rec.update({"route": route_name, "status": 404, "model_in": body.get("model"),
+                        "backend": backend, "error": msg, "wall_s": round(time.time() - t0, 3)})
             write_ledger(rec)
             return
-        if hit:
-            name = next((n for n, b in BACKENDS.items() if b is hit[0]), "default")
-            if name in FAULTS:
-                msg = f"agentroute: {FAULTS[name]}. Fix the entry, then restart the router."
-                self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": msg}})
-                rec.update({"route": "local-misdeclared-backend", "status": 400, "model_in": body.get("model"),
-                            "backend": name, "error": msg, "wall_s": round(time.time() - t0, 3)})
-                write_ledger(rec)
-                return
+        if hit and (hit[0].faults or hit[0].kind != "endpoint"):
+            p = hit[0]
+            msg = (f"agentroute: {p.words()}. Fix the entry, then restart the router." if p.faults else
+                   f"agentroute: provider {p.name!r} is kind {p.kind}: a local model selects a provider "
+                   "of kind endpoint.")
+            self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": msg}})
+            rec.update({"route": "local-misdeclared-backend", "status": 400, "model_in": body.get("model"),
+                        "backend": p.name, "error": msg, "wall_s": round(time.time() - t0, 3)})
+            write_ledger(rec)
+            return
         if path.startswith("/v1/messages") and hit:
             backend, backend_model = hit
-            rec["backend"] = next((n for n, b in BACKENDS.items() if b is backend), "default")
-            rec.update(adjust_local_body(body, backend_model, bool(backend.get("fold_system")), limits_of(backend)))
+            rec["backend"] = backend.name
+            rec.update(adjust_local_body(body, backend_model, backend.fold_system, limits_of(backend)))
             rec.update(shape(body))
             if path.endswith("/count_tokens"):
-                est = max(1, len(json.dumps(body)) // 4)     # Ollama has no count_tokens
+                est = max(1, len(json.dumps(body)) // 4)     # a server may have no count_tokens
                 self._send_json(200, {"input_tokens": est})
                 rec.update({"route": "local-count-estimate", "status": 200, "wall_s": round(time.time() - t0, 3),
                             "usage": {"input_tokens": est}})
                 write_ledger(rec)
                 return
             rec["route"] = "local"
-            self._relay(backend["url"], url_path(backend["url"]) + "/v1/messages", json.dumps(body).encode(), body, rec, t0,
-                        lambda netloc, raw, _b=backend: self._local_headers(netloc, raw, _b["auth"], _b.get("headers")),
-                        sem_of(backend), secrets_of(backend))
+            self._relay(backend.url, url_path(backend.url) + "/v1/messages", json.dumps(body).encode(), body, rec, t0,
+                        lambda netloc, raw, _p=backend: self._local_headers(netloc, raw, _p),
+                        sem_of(backend), backend.secrets())
             return
 
         rec["route"] = "upstream"
@@ -701,15 +570,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             h["content-length"] = str(len(raw))
         return h
 
-    def _local_headers(self, netloc: str, raw, auth: str = "", declared=None) -> dict:
+    def _local_headers(self, netloc: str, raw, p) -> dict:
         h = {k: v for k, v in self.headers.items()
              if k.lower() in LOCAL_FORWARD_HEADERS or k.lower().startswith(LOCAL_FORWARD_PREFIXES)}
         h["host"] = netloc
-        if auth:
-            h["authorization"] = auth
+        if p.credential:
+            h["x-api-key"] = p.credential                   # the form a direct worker sends (R8)
         if raw is not None:
             h["content-length"] = str(len(raw))
-        return put_headers(h, declared or {})                # an entry's own headers win
+        return put_headers(h, p.headers)                    # the entry's own headers win
 
     # ---- the relay proper
     def _relay(self, base: str, path: str, raw, body, rec: dict, t0: float, hdr_fn, sem=None, secrets=()) -> None:
@@ -775,8 +644,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if pt:
                 pt.join()
             t_headers = time.time() - t0
-            ttfb = None            # stamped at the first BODY byte: llama-server sends headers before
-            head = b""             # prefill, Ollama after it, so header time is not comparable
+            ttfb = None            # stamped at the first BODY byte: one server sends headers before
+            head = b""             # prefill, others after it, so header time is not comparable
             tail = b""
             nbytes = 0
             with wlock:
@@ -941,105 +810,85 @@ def check(as_json: bool = False, t=None) -> int:
         row("unknown", "upstream", f"{UPSTREAM} timed out ({exc})")
     except OSError as exc:
         row("fail", "upstream", f"{UPSTREAM} unreachable ({exc})")
-    # 3. every local backend: reachable, version (Ollama) and model presence
-    for name, b in BACKENDS.items():
-        url = b["url"]
-        label = f"backend {name}"
-        bad = "fail" if name == "default" else "warn"      # only the default backend gates a session
-        unk = "unknown" if name == "default" else "warn"
-        if name in FAULTS:
-            row(bad, label, FAULTS[name], "fix the entry, then restart the router")
+    # 3. the provider table, the retired inputs, the local default
+    if TABLE.fault:
+        f = TABLE.fault
+        row("fail", "providers", f"{f.path}:{f.line}: {f.why}", "fix the file, then restart the router")
+    elif TABLE.harness:
+        row("ok", "providers", "read from AGENTROUTE_BACKENDS, the test harness's override; no file is read")
+    else:
+        row("ok", "providers", f"{len(PROVIDERS)} declared in {TABLE.path}")
+    old = agents_providers.retired()
+    if old:
+        row("warn", "retired", f"{', '.join(old)} {'is' if len(old) == 1 else 'are'} not read; the router "
+            f"reads the provider table: providers and local_default in {agents_providers.user_file()}",
+            "remove them, and declare providers in the user file")
+    if not TABLE.fault:
+        d = TABLE.default()
+        if d is None:
+            row("fail", "local default", f"{no_default_why()}, so local/default is refused; write "
+                f"{agents_providers.two_lines(TABLE)}", "declare a provider and name it in local_default")
+        else:
+            row("ok", "local default", f"local_default names {d.name}: local/default goes there")
+    # 4. every provider: its limits, its model list, its model
+    for name, p in PROVIDERS.items():
+        label = f"provider {name}"
+        bad = "fail" if name == TABLE.local_default else "warn"   # only the default gates a session
+        unk = "unknown" if name == TABLE.local_default else "warn"
+        if p.faults:
+            row(bad, label, p.words(), "fix the entry, then restart the router")
             continue
+        if p.kind != "endpoint":
+            row("ok", label, f"kind {p.kind}: the job runner's, not this router's")
+            continue
+        url = p.url
         if url_path(url).lower().endswith("/v1"):
             row("warn", label, v1_words(url, url_path(url)))
-        if any(k in b for k in LIMIT_KEYS):
-            d, m, mt = limits_of(b)
-            if d in EFFORT_RANK and EFFORT_RANK[d] > EFFORT_RANK.get(m, 1):
-                d = m                                       # lowered to the maximum, as served
-            row("ok", label, f"limits on {name}: effort default={d} max={m}; max_tokens<={mt}; "
-                             f"concurrency={concurrency_of(b)}")
-        # the headers a request carries: auth, then the entry's own, replacing in any case
-        hdrs = put_headers({"authorization": b["auth"]} if b["auth"] else {}, b.get("headers") or {})
-        is_ollama = False
-        mu = b.get("models_url")             # where the entry says its list is: the backend's only probe
-        no_list = ("; name the entry's models_url where this server lists its models"
-                   if url_path(url) and not mu else "")
-        first, listed = len(rows), [False]
+        dl, ml, mt = limits_of(p)
+        if dl in EFFORT_RANK and ml in EFFORT_RANK and EFFORT_RANK[dl] > EFFORT_RANK[ml]:
+            dl = ml                                         # lowered to the maximum, as served
+        none = "none declared"
+        row("ok", label, f"limits on {name}: context_tokens={p.entry.get('context_tokens', none)}; "
+                         f"max_output_tokens={mt or none}; default_effort={dl or none}; "
+                         f"max_effort={ml or none}; max_concurrency={concurrency_of(p)}"
+                         + ("" if "max_concurrency" in p.entry else f" ({none})"))
+        hdrs = put_headers({"x-api-key": p.credential} if p.credential else {}, p.headers)
+        mu = p.entry.get("models_url")             # where the entry says its list is: the only probe
+        lu = mu or url + "/v1/models"
         try:
-            try:
-                if not mu:
-                    st, data = _get(url + "/api/version", 5.0, headers=hdrs)
-                    answer = json.loads(data) if st == 200 else None
-                    if isinstance(answer, dict):     # JSON that is not an object is no Ollama
-                        is_ollama = True
-                        version = answer.get("version")
-                        parts = tuple(int(x) for x in re.findall(r"\d+", version or "0")[:3])
-                        good = parts >= (0, 33, 0)
-                        row("ok" if good else bad, label,
-                            f"ollama {version} at {url}" + ("" if good else ", need >= 0.33.0 (system-message + prefill-cache fixes)"))
-            except (TimeoutError, socket.timeout) as exc:
-                hint = "" if name == "default" else " (optional backend; local/" + name + " returns 502 until up)"
-                row(unk, label, f"{url} timed out ({exc}){hint}",
-                    "ollama serve" if name == "default" else "")
-                continue
-            except ValueError as exc:
-                hint = "" if name == "default" else " (optional backend; local/" + name + " returns 502 until up)"
-                row(unk, label, f"{url} returned invalid JSON ({exc}){hint}")
-                continue
-            except OSError as exc:
-                hint = "" if name == "default" else " (optional backend; local/" + name + " returns 502 until up)"
-                row(bad, label, f"{url} unreachable ({exc}){hint}",
-                    "ollama serve" if name == "default" else "")
-                continue
-            try:
-                if mu:
-                    # auth and headers go to the list only on the url's own server
-                    st, data = _get(mu, 5.0, headers=hdrs if server_of(mu) == server_of(url) else {})
-                    if st != 200:
-                        row(bad, label, f"{mu} status {st}")
-                        continue
-                    listing = json.loads(data)
-                    names = ({m.get("id") for m in listing.get("data") or []}
-                             | {m.get("name") for m in listing.get("models") or []})
-                    row("ok", label, f"Anthropic-format backend at {url}, models listed at {mu}: "
-                                     f"{', '.join(sorted(n for n in names if n))[:80]}")
-                elif is_ollama:
-                    st, data = _get(url + "/api/tags", 5.0, headers=hdrs)
-                    tags = json.loads(data) if st == 200 else None
-                    listed[0] = isinstance(tags, dict) and isinstance(tags.get("models"), list)
-                    names = {m.get("name") for m in tags.get("models", [])} if st == 200 else set()
-                else:
-                    st, data = _get(url + "/v1/models", 5.0, headers=hdrs)
-                    if st != 200:
-                        row(bad, label, f"{url}/v1/models status {st}{no_list}", "models_url" if no_list else "")
-                        continue
-                    listing = json.loads(data)
-                    listed[0] = isinstance(listing, dict) and isinstance(listing.get("data"), list)
-                    names = {m.get("id") for m in listing.get("data", [])}
-                    row("ok", label, f"Anthropic-format backend at {url} serving {', '.join(sorted(n for n in names if n))[:80]}")
-                want = {b["model"]} | (LOCAL_MODELS if name == "default" else set())
-                missing = sorted(w for w in want if w not in names)
-                fix_cmd = (f"ollama pull {missing[0]}" if missing and is_ollama else
-                           "load missing model on backend server" if missing else "")
-                row(bad if missing else "ok", "model",
-                    f"missing on {name}: {', '.join(missing)}" if missing
-                    else f"{', '.join(sorted(want))} present on {name}",
-                    fix=fix_cmd)
-            except (TimeoutError, socket.timeout, ValueError) as exc:
-                row(unk, label, f"could not list models at {mu or url} ({exc}){no_list}")
-            except (OSError, AttributeError, KeyError, TypeError) as exc:
-                row(bad, label, f"could not list models at {mu or url} ({exc}){no_list}")
-        finally:
-            if no_list and not listed[0]:       # every row of a url whose probes found no list
-                for i in range(first, len(rows)):
-                    st_, w_, d_, m_ = rows[i]
-                    if "models_url" not in d_:
-                        rows[i] = (st_, w_, d_ + no_list, m_)
-                        fixes[i] = fixes[i] or "models_url"
-    # 4. policy summary
-    row("ok", "local policy", f"effort default={LOCAL_DEFAULT_EFFORT} max={LOCAL_MAX_EFFORT}; max_tokens<={LOCAL_MAX_TOKENS}; "
-                              f"concurrency={LOCAL_CONCURRENCY}; strip_reminder={'on' if LOCAL_STRIP_TOKEN_REMINDER else 'off'}; "
-                              f"backends={', '.join(BACKENDS)}")
+            # the key and headers go to the list only on the url's own server
+            st, data = _get(lu, 5.0, headers=hdrs if server_of(lu) == server_of(url) else {})
+        except (TimeoutError, socket.timeout) as exc:
+            row(unk, label, f"{lu} timed out ({exc})")
+            continue
+        except OSError as exc:
+            row(bad, label, f"{shown_url(lu)} unreachable ({hide(str(exc), p.secrets())})")
+            continue
+        hint = "" if mu else "; name the entry's models_url where this server lists its models"
+        if st != 200:
+            row("warn", label, f"{lu} status {st}: no model list there, and the provider is served{hint}",
+                "" if mu else "models_url")
+            continue
+        try:
+            listing = json.loads(data)
+            names = ({m.get("id") for m in listing.get("data") or [] if isinstance(m, dict)}
+                     | {m.get("name") for m in listing.get("models") or [] if isinstance(m, dict)})
+        except (ValueError, RecursionError, AttributeError, TypeError) as exc:
+            row("warn", label, f"could not list models at {lu} ({type(exc).__name__}); the provider is served{hint}",
+                "" if mu else "models_url")
+            continue
+        row("ok", label, f"Messages API server at {url}, models listed at {lu}: "
+                         f"{', '.join(sorted(str(n) for n in names if n))[:80]}")
+        want = {p.model} | (LOCAL_MODELS if name == TABLE.local_default else set())
+        missing = sorted(w for w in want if w not in names)
+        row(bad if missing else "ok", "model",
+            f"missing on {name}: {', '.join(missing)}" if missing
+            else f"{', '.join(sorted(want))} present on {name}",
+            fix="load the missing model on the provider's server" if missing else "")
+    # 5. policy summary
+    row("ok", "local policy", f"strip_reminder={'on' if LOCAL_STRIP_TOKEN_REMINDER else 'off'}; "
+                              f"providers={', '.join(PROVIDERS) or 'none'}; "
+                              f"local_default={TABLE.local_default or 'none'}")
     row("ok", "ledger", str(LOG_PATH))
     rc = term.grade_exit([s for s, _, _, _ in rows])
     if as_json:
@@ -1091,6 +940,12 @@ def serve(t=None) -> int:
                           why="the router asks for the url's path followed by each request's own path and query",
                           fix="give AGENTROUTE_UPSTREAM as scheme://host[:port][/path]")
         return 2
+    if TABLE.fault:
+        f = TABLE.fault
+        agents_cli.refuse(t, label="providers", thing=f"{f.path}:{f.line}", state=f.why,
+                          why="a fault of the user file's form stops the router",
+                          fix="fix the file, then start the router")
+        return 2
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(STATE_DIR, 0o700)
     srv = Server((host, port_num), Handler)
@@ -1101,8 +956,8 @@ def serve(t=None) -> int:
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    summary = ", ".join(f"{n}: {shown_url(b['url'])} {b['model']}" for n, b in BACKENDS.items())
-    print(f"agentroute {VERSION} on http://{LISTEN}  upstream={UPSTREAM}  backends={{{summary}}}  ledger={LOG_PATH}", flush=True)
+    summary = ", ".join(f"{n}: {shown_url(p.url)} {p.model}" for n, p in PROVIDERS.items())
+    print(f"agentroute {VERSION} on http://{LISTEN}  upstream={UPSTREAM}  providers={{{summary}}}  ledger={LOG_PATH}", flush=True)
     try:
         srv.serve_forever()
     finally:
