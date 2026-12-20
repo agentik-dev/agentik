@@ -153,21 +153,68 @@ def started_here(root: Path, cwd, since: float) -> list:
     return out
 
 
+def recent(root: Path, since: float) -> list:
+    """The record files under every day folder of `root` whose mtime is at or after `since`
+    less SLACK, oldest first: a thread Codex resumes is appended to in the day folder it
+    began in, however old (build 4, C1)."""
+    out = []
+    for y in _subdirs(root, 4):
+        for m in _subdirs(y, 2):
+            for d in _subdirs(m, 2):
+                try:
+                    names = os.listdir(d)
+                except OSError:
+                    continue
+                for n in names:
+                    p = d / n
+                    try:
+                        if NAME.match(n) and p.stat().st_mtime >= since - SLACK:
+                            out.append(p)
+                    except OSError:
+                        pass
+    return sorted(out, key=lambda p: p.stat().st_mtime if p.exists() else 0)
+
+
+def _subdirs(d: Path, width: int) -> list:
+    try:
+        return [d / n for n in os.listdir(d) if len(n) == width and n.isdigit()]
+    except OSError:
+        return []
+
+
+def _written_since(p: Path, r: "Reader", since: float) -> bool:
+    """The record was written to at or after `since`: its mtime, or its newest line's time
+    compared at that time's own precision (R6)."""
+    try:
+        if p.stat().st_mtime >= since:
+            return True
+    except OSError:
+        pass
+    return r.last_at is not None and at_or_after(r.last_at, r.last_digits, since)
+
+
 def other_open(root: Path, cwd, since: float, own) -> str | None:
     """Why a restart must wait for another record (review 2, F3): a record of the folder
-    `cwd` begun at or after `since`, other than `own`, whose turn is open, or a record of
-    that span that cannot be read; None where there is none."""
+    `cwd`, other than `own`, whose turn is open and which either began at or after `since`
+    or began before it and was written to since (a resumed older thread, build 4 C1); or a
+    record of that span that cannot be read; None where there is none."""
     want = _real(cwd)
-    for p in files(root, since):
+    for p in recent(root, since):
         if own is not None and _real(p) == _real(own):
             continue
         try:
             m = meta(p)
-            if _real(m["cwd"]) != want or not at_or_after(m["started"], m["digits"], since):
+            if _real(m["cwd"]) != want:
                 continue
-            if Reader(p).read().turn_open:
+            after = at_or_after(m["started"], m["digits"], since)
+            r = Reader(p).read()
+            if not (r.turn_open and (after or _written_since(p, r, since))):
+                continue
+            if after:
                 return ("another Codex record of this folder begun at or after this start "
-                        f"has its turn open ({p.name})")
+                        f"has its turn open ({p})")
+            return ("a Codex record of this folder begun before this start was written to "
+                    f"since, a resumed thread, and has its turn open ({p})")
         except Unread as e:
             return f"a Codex record begun at or after this start cannot be read ({p.name}: {e})"
     return None
@@ -251,6 +298,8 @@ class Reader:
         self.window: int | None = None
         self.model: str | None = None
         self.limits: dict | None = None      # the last rate_limits seen
+        self.last_at: float | None = None    # the newest line's record time (C1)
+        self.last_digits = 0
 
     def read(self) -> "Reader":
         """Read the lines added since the last call. Raises Unread."""
@@ -273,6 +322,9 @@ class Reader:
             except ValueError:
                 raise Unread("a line of the record is not JSON") from None
             if isinstance(d, dict):
+                at = _epoch(d.get("timestamp"))
+                if at is not None:
+                    self.last_at, self.last_digits = at, _digits(d["timestamp"])
                 self._line(d)
         self.offset += end + 1
         return self

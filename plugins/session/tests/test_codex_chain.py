@@ -885,3 +885,97 @@ def test_b6_another_config_key_keeps_auto_review(box):
     st = json.loads(_starts(log)[0].split(" ", 2)[2])
     assert st[:len(AUTO)] == AUTO and st[len(AUTO):len(AUTO) + 2] == [
         "-c", "model_reasoning_effort=high"], st
+
+
+# ---- build 4, C1 (review 3, F1): a resumed older thread of this folder, mid-turn ----------
+
+RESUMED = NEWTHREAD.split("time.sleep(0.5)\n")[0] + r"""time.sleep(0.5)
+old = pathlib.Path(os.environ["OLD_RECORD"])      # /resume: the old thread's file, appended
+with open(old, "a") as f:
+    t = time.time()
+    for l in (user_message(t, "resumed"), turn_context(t), task_started(t)):
+        f.write(json.dumps(l) + "\n")
+mark("old open")
+c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
+(c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+time.sleep(2.0)
+with open(old, "a") as f:
+    f.write(json.dumps(task_complete(time.time())) + "\n")
+mark("old end")
+time.sleep(3.0)
+mark("exit")
+"""
+
+
+def _old_record(folder, cwd, t0, sid="made-up-0010", open_turn=False):
+    folder.mkdir(parents=True, exist_ok=True)
+    p = folder / f"rollout-old-{sid}.jsonl"
+    lines = [meta_line(sid, cwd, t0), user_message(t0, "an hour ago"), task_started(t0)]
+    if not open_turn:
+        lines.append(task_complete(t0 + 1))
+    p.write_text("".join(json.dumps(l) + "\n" for l in lines))
+    return p
+
+
+def test_c1_a_resumed_older_thread_mid_turn_holds_the_restart(box):
+    """Review 3's probe r3c: the old thread's turn, resumed after the start, ends before the
+    interrupt, and the restart follows."""
+    d = Path(box["env"]["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+    old = _old_record(d, box["crate"], time.time() - 3600)
+    (box["stubs"] / "codex").write_text(
+        RESUMED.replace("{python}", sys.executable)
+        .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    fx = Fx({**box["env"], "OLD_RECORD": str(old)})
+    c = codex_chain.Chain("crate-none-codex", [], "p", box["state"], fx,
+                          {"cap": 1, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
+                          grace=5, kill_grace=5, record_wait=10)
+    c.run()
+    log = box["log"].read_text().splitlines()
+    assert "old end" in log and "INT" in log and log.index("old end") < log.index("INT"), log
+    assert len(_starts(log)) == 2, log
+    held = [l for l in fx.said if "begun before this start" in l and str(old) in l]
+    assert len(held) == 1, fx.said
+
+
+def _here(tmp_path):
+    root = tmp_path / "sessions"
+    day = root / time.strftime("%Y/%m/%d")
+    day.mkdir(parents=True)
+    here = tmp_path / "here"
+    here.mkdir()
+    since = time.time()
+    own = day / "rollout-own.jsonl"
+    own.write_text(json.dumps(meta_line("own", here, since)) + "\n")
+    return root, day, here, since, own
+
+
+def test_c1_an_older_thread_of_an_earlier_day_written_since_the_start_holds(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    back = root / time.strftime("%Y/%m/%d", time.localtime(since - 5 * 86400))
+    old = _old_record(back, here, since - 5 * 86400, open_turn=True)
+    why = codex_record.other_open(root, here, since, own)
+    assert why is not None and str(old) in why and "turn open" in why, why
+
+
+def test_c1_an_older_thread_open_but_not_written_since_the_start_does_not_hold(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    old = _old_record(day, here, since - 3600, open_turn=True)
+    os.utime(old, (since - 1, since - 1))          # inside the files' slack, before the start
+    assert codex_record.other_open(root, here, since, own) is None
+
+
+def test_c1_an_older_thread_whose_newest_line_is_after_the_start_holds(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    old = _old_record(day, here, since - 3600, open_turn=True)
+    with open(old, "a") as f:
+        f.write(json.dumps(token_count(since + 0.5)) + "\n")
+    os.utime(old, (since - 1, since - 1))          # the file's time says before; its line, after
+    assert codex_record.other_open(root, here, since, own) is not None
+
+
+def test_c1_an_older_thread_of_another_folder_does_not_hold(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _old_record(day, elsewhere, since - 3600, open_turn=True)
+    assert codex_record.other_open(root, here, since, own) is None
