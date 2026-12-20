@@ -89,6 +89,36 @@ def names(top, parts):
     return out
 
 
+def beneath(here, rest):
+    # Whether the parts rest lie beneath the folder here, each matched as excluded does.
+    for r in rest:
+        try:
+            with os.scandir(here) as it:
+                hit = [e.name for e in it if norm(e.name) == norm(r)]
+        except OSError:
+            return False
+        if not hit:
+            return False
+        here = os.path.join(here, hit[0])
+    return True
+
+
+def on_the_way(full):
+    # The secret folder of more than one part whose leading parts the folder full ends with,
+    # where the rest exists beneath it (R29, B2): a Grep from there would reach into it.
+    ups = full.rstrip(os.sep).split(os.sep)
+    n = min(max(len(f.split("/")) for f in FOLDERS) - 1, len(ups) - 1)
+    low = [{norm(x) for x in g}
+           for g in names(os.sep.join(ups[:len(ups) - n]) or os.sep, ups[len(ups) - n:])]
+    for folder in FOLDERS:
+        f = folder.split("/")
+        for k in range(1, min(len(f), len(low) + 1)):
+            if (all(norm(f[j]) in low[len(low) - k + j] for j in range(k))
+                    and beneath(full, f[k:])):
+                return folder
+    return None
+
+
 def excluded(groups):
     low = [{norm(n) for n in g} for g in groups]
     pats = [norm(n) for n in NAMES]
@@ -171,13 +201,17 @@ if tool == "Glob":
         "permissionDecisionReason": "A local agent Glob searches the folder the hook checked.",
         "updatedInput": dict(ti, path=full)}}))
 if tool == "Grep":
+    way = on_the_way(full)
+    if way:
+        deny("This Grep of %s starts on the way into the secret folder %s, so search a narrower "
+             "folder that does not hold it, and %s." % (said, way, MAY % root))
+    own = ti.get("glob")
     # One token per name and folder, joined by spaces: Claude Code gives each its own
     # --glob, the later one winning, so the call own glob comes first and still holds.
     # A token holds no brace: in a brace a part with a slash anchors every part to the
     # search root (measured, build 6). The tool matches a glob case-sensitive and the hook
     # cannot pass it a case-blind flag, so each letter is a class of its two cases (R29, B3).
     excl = " ".join("!**/" + both(n) for n in NAMES + FOLDERS)
-    own = ti.get("glob")
     glob = (own + " " + excl) if isinstance(own, str) and own.strip() else excl
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse", "permissionDecision": "allow",
