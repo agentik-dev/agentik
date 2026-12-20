@@ -746,6 +746,54 @@ class ReadHookTest(unittest.TestCase):
         self.assertEqual(read_hook(event("Read", {"file_path": "x"}, self.ws, agent="Explore"),
                                    root=self.ws), (0, "", ""))
 
+    def test_u6_the_git_config_and_credentials_are_refused(self):
+        # Brief 13 U6: by each tool, through a link too, and where .git is a worktree's file
+        # that names another folder.
+        def write(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write("made-up\n")
+
+        def refused(root, rel, says=""):
+            full = os.path.join(root, rel)
+            link = os.path.join(root, "src", "link-" + rel.replace("/", "-"))
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            if not os.path.lexists(link):
+                os.symlink(full, link)
+            for target in (rel, full, link):
+                for tool, ti in (("Read", {"file_path": target}), ("Grep", {"pattern": "x", "path": target}),
+                                 ("Glob", {"pattern": "*", "path": target})):
+                    code, out, err = read_hook(event(tool, ti, root), root=root, home=self.home)
+                    got = json.loads(out or "{}").get("hookSpecificOutput", {})
+                    with self.subTest(root=os.path.basename(root), tool=tool, target=os.path.relpath(target, root)):
+                        self.assertEqual(got.get("permissionDecision"), "deny")
+                        self.assertIn(says, got["permissionDecisionReason"])
+
+        for rel in (".git/config", ".git/credentials", ".git-credentials"):
+            write(os.path.join(self.ws, rel))
+            refused(self.ws, rel)
+        with self.subTest(row='a Grep in the git folder, and over the workspace'):
+            self.assert_denied("Grep", {"pattern": "x", "path": ".git"}, "")
+            kind, got = self.decision("Grep", {"pattern": "x"})
+            self.assertIn("!**/" + both_cases(".git/config"), got["updatedInput"]["glob"].split(" "))
+        # a worktree: its .git is a file naming a folder, inside the workspace or outside it
+        for n, gitdir in enumerate(("store/wt", os.path.join(self.beside, "main", ".git", "worktrees", "wt"))):
+            ws = os.path.join(self.tmp, "wt%d" % n)
+            store = os.path.join(ws, gitdir)
+            common = os.path.dirname(os.path.dirname(store)) if os.path.isabs(gitdir) else os.path.join(ws, "common")
+            write(os.path.join(ws, "plain.txt"))
+            with open(os.path.join(ws, ".git"), "w") as f:
+                f.write("gitdir: %s\n" % gitdir)
+            write(os.path.join(store, "commondir"))
+            with open(os.path.join(store, "commondir"), "w") as f:
+                f.write("%s\n" % (os.path.relpath(common, store)))
+            for d in (store, common):
+                for name in ("config", "credentials"):
+                    write(os.path.join(d, name))
+                    refused(ws, os.path.relpath(os.path.join(d, name), ws))
+            with self.subTest(row='a plain file of the worktree passes'):
+                self.assertEqual(read_hook(event("Read", {"file_path": "plain.txt"}, ws), root=ws, home=self.home)[1], "")
+
     def test_h8_an_event_the_hook_cannot_read(self):
         bad = [(event("Read", None, self.ws), self.ws),
                (event("Read", "file_path", self.ws), self.ws),

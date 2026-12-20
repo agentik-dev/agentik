@@ -32,7 +32,7 @@ NAMES = (".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.
          "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "credentials", "credentials.*",
          ".git-credentials", ".netrc", ".pgpass", ".npmrc", ".pypirc", ".claude.json*")
 FOLDERS = (".config/sops", ".config/agentik/agents/secrets", ".ssh", ".gnupg", ".aws",
-           ".config/gh", "Library/Keychains", ".claude")
+           ".config/gh", "Library/Keychains", ".claude", ".git/config")
 MAY = ("a local agent reads only under the workspace of this session, %s, and never a "
        ".env, key or credential file or a secret folder there")
 
@@ -269,6 +269,33 @@ for folder, place, st, moved in where:
 def way_in(folder):
     deny("This %s of %s starts on the way into the secret folder %s, so search a narrower "
          "folder that does not hold it, and %s." % (tool, said, folder, MAY % root))
+
+
+def git_files(top):
+    # Where the workspace .git is a worktree file: the config and credentials of the folder
+    # it names and of that folder commondir, which the name rules do not reach (U6).
+    try:
+        with open(os.path.join(top, ".git")) as f:
+            line = f.read(4096).strip()
+    except (OSError, UnicodeError):
+        return []
+    if not line.startswith("gitdir:"):
+        return []
+    dirs = [os.path.realpath(os.path.join(top, line[7:].strip()))]
+    try:
+        with open(os.path.join(dirs[0], "commondir")) as f:
+            dirs.append(os.path.realpath(os.path.join(dirs[0], f.read(4096).strip())))
+    except (OSError, UnicodeError):
+        pass
+    return [os.path.join(d, n) for d in dirs for n in ("config", "credentials")]
+
+
+for g in git_files(top):
+    if full == g:
+        deny("This %s of %s names the git config or credentials of this worktree, and %s." % (
+            tool, said, MAY % root))
+    if tool != "Read" and g.startswith(full.rstrip(os.sep) + os.sep):
+        way_in(os.path.relpath(os.path.dirname(g), top))
 
 
 if tool != "Read":
