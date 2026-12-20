@@ -1414,7 +1414,20 @@ class K2Detached(Lanes):
         self.assertIn("1 ok, 0 failed, on a provider with no price", err)
 
     def test_a_child_that_dies_after_its_start_record_and_before_it(self):
-        rc, out, err = self.detach(self.box(id="d-after"), "--json", die="after")
+        runs, real = mod("runs"), mod("runs").read
+
+        def read(*a, **k):
+            """The start record once its writer is gone: a parent that reads it in the moment
+            before the child's end says rightly that the job started."""
+            got = real(*a, **k)
+            pid = ((got or {}).get("start") or {}).get("pid")
+            try:
+                os.kill(pid, 0)
+                return {}
+            except (ProcessLookupError, TypeError):
+                return got
+        with mock.patch.object(runs, "read", read):
+            rc, out, err = self.detach(self.box(id="d-after"), "--json", die="after")
         self.assertEqual((rc, json.loads(out)["code"]), (1, "detach.lost"), err)
         self.assertNotIn("$", err)
         rc, out, err = self.detach(self.box(id="d-before"), "--json", die="before")
@@ -1476,6 +1489,31 @@ class K3Places(Places):
                     [[["write", ["one.txt", "1\n"]], said(), result()],
                      [["write", ["two.txt", "2\n"]], said(), result()]]]))
         self.assertEqual((got.rc, log, held), (0, [1, 1], []))
+
+    def test_the_turns_of_a_lane_take_a_place_in_the_order_they_came(self):
+        """The first that waits looks seldom, the second often; the place is the first's."""
+        held, places, got = self.hold(), mod("places").Places(self.roots.state), []
+
+        def wait(name, sec):
+            place = places.take(self.key(), 1, stop=NS(
+                is_set=lambda: False, wait=lambda _s: time.sleep(sec)))
+            got.append(name)
+            place.free()
+        threads = []
+        for n, (name, sec) in enumerate((("first", 0.5), ("second", 0.02)), start=1):
+            threads.append(threading.Thread(target=wait, args=(name, sec), daemon=True))
+            threads[-1].start()
+            self.until(lambda: len(places.lines[self.key()]) == n)
+        held.free()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(got, ["first", "second"])
+
+    def test_a_servers_port_is_its_schemes_own_where_none_is_written(self):
+        for url, want in (("https://server.example", "https://server.example:443"),
+                          ("http://server.example", "http://server.example:80"),
+                          ("https://server.example:80", "https://server.example:80")):
+            self.assertEqual(self.key(url), want)
 
     def test_two_providers_do_not_wait_for_each_other(self):
         self.user(OFF, endpoint(), endpoint("two", url="http://server.example:9001"))
@@ -1635,6 +1673,15 @@ class K4Lanes(Waits):
         with self.assertRaises(mod("places").PlaceError):
             self.run_job(self.box(), run_shard=never)
         os.unlink(folder)
+        for mode in (0o770, 0o702):     # a folder that another account may write
+            with self.subTest(oct(mode)):
+                os.mkdir(folder)
+                os.chmod(folder, mode)
+                with self.assertRaises(mod("places").PlaceError) as got:
+                    self.run_job(self.box(), run_shard=never)
+                self.assertEqual((got.exception.code, got.exception.fields["path"]),
+                                 ("place.file", folder))
+                os.rmdir(folder)
         # one that is planted once the job runs: its shard fails and no worker starts
         with mock.patch.object(mod("places").Places, "check", lambda *a: None):
             os.makedirs(folder, 0o700)
@@ -1941,6 +1988,15 @@ class K6Secrets(Box):
             with self.subTest(secret):
                 self.assertEqual(case(secret), want)
 
+    def test_one_split_over_two_reads_of_a_checks_output(self):
+        sink, key = mod("check")._Sink, "made-up-" + "k" * 60
+        for at in range(1, len(key)):
+            got = sink((HEAD, key))
+            got.add(("out: " + key[:at]).encode())
+            self.assertFalse(got.leaked)
+            got.add((key[at:] + "\n").encode())
+            self.assertTrue(got.leaked, "split after %d characters" % at)
+
     def test_the_check_tools_answer(self):
         text = mod("verify").tool_text
         keys = tuple(self.forms())
@@ -2132,6 +2188,20 @@ class K10Shown(Lanes):
         with mock.patch.object(self, "parts", lambda **k: dict(
                 Run.parts(self, **k), plan=plan)):
             return super().detach(obj, *flags, **how)
+
+    def test_the_second_shard_alone_moves(self):
+        self.chose("box")
+
+        def plan(job, **kw):
+            got = mod("fanout").plan(job, **kw)
+            self.ask("agents:\n  provider: box\n  types:\n    explore: two\n")
+            return got
+        rc, _out, err = self.go(self.box("review", "explore", provider=None, budget_usd=20),
+                                plan=plan)
+        self.assertEqual(rc, 2)
+        self.assertIn("the shard part-2 was shown on the provider box and would now run on two", err)
+        self.assertEqual(self.probes, [])
+        self.assertFalse(os.path.exists(self.log + "/order"))
 
     def test_the_default_and_a_file_that_then_names_one(self):
         rc, _out, err = self.go(self.box(provider=None, budget_usd=20), plan=self.moving("box"))
