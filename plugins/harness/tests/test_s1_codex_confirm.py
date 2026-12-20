@@ -7,6 +7,11 @@ test, since no plugin imports another's module; this test holds the three copies
 in each plugin's suite."""
 import ast
 import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from agentik_suite import inbox
@@ -30,6 +35,100 @@ def _top():
             return d
         d = os.path.dirname(d)
     raise AssertionError("no repository top above this test")
+
+
+# R4: the rule for an interpreter's script, one rule in the three copies
+RULE = ("_base", "_interpreter", "_scripts", "hosted")
+
+
+def _rule(path):
+    """Each of RULE's functions in path, its docstring and annotations dropped and its own names
+    renamed in the order they first appear, dumped: equal dumps are one rule."""
+    with open(path, encoding="utf-8") as fh:
+        body = ast.parse(fh.read()).body
+    found = {}
+    for node in body:
+        if isinstance(node, ast.FunctionDef) and node.name in RULE:
+            if ast.get_docstring(node) is not None:
+                node.body = node.body[1:]
+            node.returns, own = None, {}
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.arg):
+                    sub.annotation = None
+                    own.setdefault(sub.arg, "v%d" % len(own))
+                elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    own.setdefault(sub.id, "v%d" % len(own))
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.arg):
+                    sub.arg = own[sub.arg]
+                elif isinstance(sub, ast.Name) and sub.id in own:
+                    sub.id = own[sub.id]
+            found[node.name] = ast.dump(node)
+    if set(found) != set(RULE):
+        raise AssertionError("%s holds %s" % (path, sorted(found)))
+    return tuple(found[n] for n in RULE)
+
+
+# R4: a child that runs one check against the real `ps`, under a parent whose argv[0] the test
+# sets; `claude` is left out of its table, since a test may run under a Claude Code session
+CHILD = r"""
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from agentik_suite import inbox, send
+inbox.AGENTS = tuple(a for a in inbox.AGENTS if a != "claude")
+env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"}
+env.update(kv.split("=", 1) for kv in sys.argv[3:])
+if sys.argv[2] == "inbox":
+    class Refusal(Exception):
+        def __init__(self, *args, **kw):
+            super().__init__(*args)
+            self.kw = kw
+    class Cmd:
+        pass
+    cmd = Cmd()
+    cmd.env, cmd.Refusal = env, Refusal
+    inbox.HOST["tty"] = lambda: open(os.devnull, "r+b", buffering=0)
+    try:
+        inbox._at_terminal(cmd)
+        print("passed")
+    except Refusal as exc:
+        print(exc.kw["why"])
+else:
+    real = os.open
+    send.os.open = lambda p, f, *r: real(os.devnull if p == "/dev/tty" else p, f, *r)
+    send._screen = lambda *args: "screened"
+    try:
+        print(send.approve(b"A title\n\nThe body.\n", "example/repo", "someone", [], env, None))
+    except send.Refusal as exc:
+        print(exc.mid)
+"""
+
+
+def under_parent(test, which, shown=None, *pairs):
+    """The line the check `which` (inbox or send) prints in a child whose parent `ps` shows as
+    `shown`: a name for argv[0] (`codex exec`), `node <dir>/codex` for an interpreter's script,
+    or None for no stub parent. `pairs` are the child's extra variables, NAME=value."""
+    tmp = tempfile.mkdtemp(prefix="s1-ps-")
+    test.addCleanup(shutil.rmtree, tmp, True)
+    child = os.path.join(tmp, "child.py")
+    with open(child, "w", encoding="utf-8") as fh:
+        fh.write(CHILD)
+    lib = os.path.dirname(os.path.dirname(os.path.realpath(inbox.__file__)))
+    run = shlex.join([sys.executable, "-I", child, lib, which] + list(pairs)) + "; true"
+    if shown is None:
+        argv = ["/bin/bash", "-c", run]
+    elif shown == "node <dir>/codex":
+        script = os.path.join(tmp, "codex")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(run + "\ntrue\n")
+        argv = ["/bin/bash", "-c", "exec -a node /bin/bash %s" % shlex.quote(script)]
+    else:
+        argv = ["/bin/bash", "-c", "exec -a %s /bin/bash -c %s" % (shlex.quote(shown),
+                                                                   shlex.quote(run))]
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=60,
+                          stdin=subprocess.DEVNULL)
+    test.assertEqual(done.returncode, 0, done.stderr)
+    return done.stdout.strip().splitlines()[-1]
 
 
 def _lists(path, names):
@@ -69,7 +168,28 @@ class CodexAnswerYes(Base):
         self.assertEqual(self.started, [[self.exe, inbox.WRITER, "3", "--say=north", "--yes"]])
 
 
+class RealPs(unittest.TestCase):
+    """R4 (review 1 F1): the real `ps` shows a Codex parent with its arguments, or as an
+    interpreter's script; `inbox answer --yes` refuses both, as the session's check does."""
+
+    def test_a_codex_parent_with_arguments_or_under_an_interpreter_refuses(self):
+        for shown in ("codex exec", "node <dir>/codex", "codex", "Codex"):
+            with self.subTest(shown=shown):
+                self.assertEqual(under_parent(self, "inbox", shown),
+                                 "an ancestor process is `codex`")
+
+    def test_a_person_passes(self):
+        self.assertEqual(under_parent(self, "inbox"), "passed")
+        self.assertEqual(under_parent(self, "inbox", "codexbar"), "passed")
+
+
 class CopiesAreEqual(unittest.TestCase):
+
+    def test_r4_the_three_copies_of_the_interpreter_rule_are_one(self):
+        top = _top()
+        seen = {rel: _rule(os.path.join(top, rel)) for rel in COPIES}
+        self.assertEqual(len(set(seen.values())), 1, seen)
+
 
     def test_r2_the_three_copies_of_the_lists_are_equal(self):
         top = _top()

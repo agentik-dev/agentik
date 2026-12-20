@@ -13,6 +13,7 @@ from unittest import mock
 
 from agentik_suite import inbox, send
 from agentik_term import catalogue
+from tests.test_s1_codex_confirm import under_parent
 
 DATA = b"A title\n\nThe body.\n"
 REAL_OPEN = os.open
@@ -112,6 +113,29 @@ class Approve(unittest.TestCase):
             with self.subTest(mid=mid):
                 self.assertNotIn("Claude", found[mid])
                 self.assertIn("agent", found[mid])
+
+
+class RealPs(unittest.TestCase):
+    """R4 (review 1 F1): with the real `ps`, a Codex parent shown with its arguments or as an
+    interpreter's script refuses before any screen, by the inbox's one reading of a listing."""
+
+    def test_a_codex_parent_with_arguments_or_under_an_interpreter_refuses(self):
+        for shown in ("codex exec", "node <dir>/codex", "codex", "Codex"):
+            with self.subTest(shown=shown):
+                self.assertEqual(under_parent(self, "send", shown), "err.issue.send.parent")
+
+    def test_a_person_reaches_the_screen(self):
+        self.assertEqual(under_parent(self, "send"), "screened")
+        self.assertEqual(under_parent(self, "send", "codexbar"), "screened")
+
+    def test_send_reads_the_listing_by_the_inboxs_one_copy(self):
+        with open(send.__file__, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        used = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)
+                and isinstance(n.value, ast.Name) and n.value.id == "inbox"}
+        self.assertTrue({"PS_ROWS", "ancestry", "_base"} <= used, used)
+        defined = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+        self.assertFalse(defined & {"_base", "_interpreter", "_scripts", "hosted"}, defined)
 
 
 if __name__ == "__main__":

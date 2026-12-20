@@ -31,6 +31,38 @@ def _top():
     raise AssertionError("no repository top above this test")
 
 
+# R4: the rule for an interpreter's script, one rule in the three copies
+RULE = ("_base", "_interpreter", "_scripts", "hosted")
+
+
+def _rule(path):
+    """Each of RULE's functions in path, its docstring and annotations dropped and its own names
+    renamed in the order they first appear, dumped: equal dumps are one rule."""
+    with open(path, encoding="utf-8") as fh:
+        body = ast.parse(fh.read()).body
+    found = {}
+    for node in body:
+        if isinstance(node, ast.FunctionDef) and node.name in RULE:
+            if ast.get_docstring(node) is not None:
+                node.body = node.body[1:]
+            node.returns, own = None, {}
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.arg):
+                    sub.annotation = None
+                    own.setdefault(sub.arg, "v%d" % len(own))
+                elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                    own.setdefault(sub.id, "v%d" % len(own))
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.arg):
+                    sub.arg = own[sub.arg]
+                elif isinstance(sub, ast.Name) and sub.id in own:
+                    sub.id = own[sub.id]
+            found[node.name] = ast.dump(node)
+    if set(found) != set(RULE):
+        raise AssertionError("%s holds %s" % (path, sorted(found)))
+    return tuple(found[n] for n in RULE)
+
+
 def _lists(path, names):
     with open(path, encoding="utf-8") as fh:
         body = ast.parse(fh.read()).body
@@ -67,6 +99,11 @@ class CodexIsAnAgent(unittest.TestCase):
 
 
 class CopiesAreEqual(unittest.TestCase):
+
+    def test_r4_the_three_copies_of_the_interpreter_rule_are_one(self):
+        top = _top()
+        seen = {rel: _rule(os.path.join(top, rel)) for rel in COPIES}
+        self.assertEqual(len(set(seen.values())), 1, seen)
 
     def test_r2_the_three_copies_of_the_lists_are_equal(self):
         top = _top()

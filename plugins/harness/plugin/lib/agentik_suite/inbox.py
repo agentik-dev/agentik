@@ -624,27 +624,90 @@ def _answer(cmd, nouns):
     return code
 
 
+# s1-codex-owner-confirm R4: the session's and the decisions plugin's rule for an interpreter's
+# script (gatesconfirm's eg5 R22, R25, R27), copied, since no plugin imports another's module;
+# R2's test holds the three copies one rule. send.py imports this one.
+def _base(command):
+    """A process's command as one name: its base name, a login shell's `-` dropped, folded."""
+    return os.path.basename(command.strip()).lstrip("-").casefold()
+
+
+def _interpreter(command):
+    found = _base(command)
+    return found in ("node", "bun", "deno") or found.startswith("python")
+
+
+def _scripts(words):
+    """The words of an interpreter's command line that are no option, each by its base name,
+    folded, read up to and with the first word no option comes right before; the module of
+    `-m` ends the reading, and after `--` every word is read."""
+    rest, out, after_option = words[1:], [], False
+    for i, word in enumerate(rest):
+        if word == "--":
+            return out + [_base(x) for x in rest[i + 1:]]
+        if word == "-m":
+            return out + ([_base(rest[i + 1])] if i + 1 < len(rest) else [])
+        if word.startswith("-"):
+            after_option = True
+            continue
+        out.append(_base(word))
+        if not after_option:
+            break
+        after_option = False
+    return out
+
+
+def hosted(words, interpreter=None):
+    """The agent an interpreter hosts (`node .../codex`), by its script's name or any word of
+    its own options, or None. `interpreter` says whether the process is an interpreter;
+    else its first word does."""
+    if not words:
+        return None
+    if not (_interpreter(words[0]) if interpreter is None else interpreter):
+        return None
+    return next((name for name in _scripts(words) if name in AGENTS), None)
+
+
+PS_ROWS = ("-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "ucomm=", "-o", "args=")  # R4
+
+
+def ancestry(listing, pid):
+    """R4: the names of process `pid` and its ancestors up to pid 1 in a `ps` listing of PS_ROWS,
+    as the session's check reads them: each one's command, its first word and the agent an
+    interpreter hosts (`codex exec` and `node <dir>/codex` both name `codex`); None where the
+    listing does not hold `pid`."""
+    rows = {}
+    for line in listing.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+            words = parts[3].split() if len(parts) > 3 else []
+            own = {os.path.basename(parts[2])} | {os.path.basename(w) for w in words[:1]}
+            agent = hosted(words, _interpreter(parts[2]) or None)
+            if agent:
+                own.add(agent)
+            rows[int(parts[0])] = (int(parts[1]), own - {""})
+    if pid not in rows:
+        return None
+    names, seen = [], set()
+    while pid in rows and pid not in seen:
+        seen.add(pid)
+        parent, own = rows[pid]
+        names.extend(sorted(own))
+        pid = parent
+    return names
+
+
 def _ancestors():
-    """The base names of this process and its ancestors up to pid 1, by one `ps`; None where the
-    listing cannot be read or does not hold this process (send's `_claude_above`, copied)."""
+    """The names of this process and its ancestors up to pid 1, by one `ps` (`ancestry`); None
+    where the listing cannot be read or does not hold this process."""
     try:
-        found = subprocess.run([PS, "-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="],
-                               capture_output=True, timeout=WALL, stdin=subprocess.DEVNULL)
+        found = subprocess.run([PS, *PS_ROWS], capture_output=True, timeout=WALL,
+                               stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
-    parent, name = {}, {}
-    for row in found.stdout.decode("utf-8", "replace").splitlines() if found.returncode == 0 else ():
-        parts = row.split(None, 2)
-        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
-            parent[int(parts[0])], name[int(parts[0])] = int(parts[1]), parts[2].strip()
-    pid, seen, names = os.getpid(), set(), []
-    if pid not in parent:
+    if found.returncode != 0:
         return None
-    while pid in parent and pid not in seen:
-        seen.add(pid)
-        names.append(os.path.basename(name[pid]))
-        pid = parent[pid]
-    return names
+    return ancestry(found.stdout.decode("utf-8", "replace"), os.getpid())
 
 
 def _open_tty():
@@ -671,8 +734,7 @@ def _at_terminal(cmd):
             why = "this process's ancestors cannot be read"
         else:
             # a name as the decisions plugin folds it: a login shell's `-` dropped, any case
-            agent = next((b for b in (os.path.basename(n.strip()).lstrip("-").casefold()
-                                      for n in names) if b in AGENTS), None)
+            agent = next((b for b in map(_base, names) if b in AGENTS), None)
             why = None if agent is None else "an ancestor process is `%s`" % agent
     if why is not None:
         raise cmd.Refusal("inside_session", "err.inbox.answer.inside", None, why=why)

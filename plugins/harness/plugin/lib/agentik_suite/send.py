@@ -273,23 +273,14 @@ def _agent_variable(env):
 
 def _agent_above(env):
     """Whether a process named as one of the inbox's AGENTS is this one or among its ancestors, by
-    one `ps` from PATH; a name is taken by its basename, a login shell's `-` dropped, any case.
-    A listing that cannot be read, or that does not hold this process, refuses."""
-    code, out, _err, _state = _run(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="], env)
-    parent, name = {}, {}
-    for row in out.decode("utf-8", "replace").splitlines() if code == 0 else ():
-        parts = row.split(None, 2)
-        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
-            parent[int(parts[0])], name[int(parts[0])] = int(parts[1]), parts[2].strip()
-    pid, seen = os.getpid(), set()
-    if pid not in parent:
+    one `ps` from PATH read by the inbox's `ancestry` (R4 of s1-codex-owner-confirm: a command, its
+    first word and an interpreter's script, each by its base name, a login shell's `-` dropped,
+    any case). A listing that cannot be read, or that does not hold this process, refuses."""
+    code, out, _err, _state = _run(["ps", *inbox.PS_ROWS], env)
+    names = inbox.ancestry(out.decode("utf-8", "replace"), os.getpid()) if code == 0 else None
+    if names is None:
         raise Refusal(2, "err.issue.send.ps")
-    while pid in parent and pid not in seen:
-        seen.add(pid)
-        if os.path.basename(name[pid]).lstrip("-").casefold() in inbox.AGENTS:
-            return True
-        pid = parent[pid]
-    return False
+    return any(inbox._base(n) in inbox.AGENTS for n in names)
 
 
 def _rows(text, cols):
