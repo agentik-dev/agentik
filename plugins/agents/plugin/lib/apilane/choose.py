@@ -23,8 +23,9 @@ SECRET_MIN = 8      # a shorter string would end nearly every turn as a leak (R1
 SHOWN_MAX = 80
 
 # `kind` is `anthropic`, `endpoint`, or None where the choice was refused; `endpoint` is the value
-# `provider.make` gives for the shard's type, None for every other kind.
-Choice = collections.namedtuple("Choice", "name by kind endpoint")
+# `provider.make` gives for the shard's type, None for every other kind; `places`, how many turns
+# the endpoint's server takes at a time; `idle`, the keys of an `anthropic` entry that move nothing.
+Choice = collections.namedtuple("Choice", "name by kind endpoint places idle", defaults=(1, ()))
 
 
 class ChoiceError(Exception):
@@ -151,13 +152,28 @@ def _endpoint(provider, shard, refuse):
     return None if refused else made
 
 
+def _moved(job, asked):
+    """The refusal of a job whose shard would run on another provider than the one it was shown
+    on (`job.providers`, or the record a resume read), for the first such shard, else None."""
+    for shard, was, (name, by) in zip(job.shards, getattr(job, "providers", None) or (), asked):
+        if plain(name[:SHOWN_MAX]) != was:
+            return ChoiceError("provider.moved", label=shard.label, was=was,
+                               now=plain(name[:SHOWN_MAX]), by=by)
+    return None
+
+
 def choices(job, *, roots, refuse):
     """A `Choice` a shard, in the job's order. `refuse` is called with each `ChoiceError`: it
-    raises it, or keeps it, and then the shard's choice has the kind None."""
+    raises it, or keeps it, and then the shard's choice has the kind None. A job that was shown
+    on other providers is refused whole, with that one refusal (`provider.moved`)."""
     try:
         asked = _asked(job, refuse)
     except ChoiceError as e:
         refuse(e)
+        return [Choice(None, None, None, None)] * len(job.shards)
+    moved = _moved(job, asked)
+    if moved is not None:
+        refuse(moved)
         return [Choice(None, None, None, None)] * len(job.shards)
     table, out = None, []
     for shard, (name, by) in zip(job.shards, asked):
@@ -165,7 +181,7 @@ def choices(job, *, roots, refuse):
             out.append(Choice(ANTHROPIC, DEFAULT, "anthropic", None))
             continue
         table = table or _table(roots)
-        provider, kind, made = table.providers.get(name), None, None
+        provider, kind, made, more = table.providers.get(name), None, None, {}
         if table.fault is not None:
             refuse(ChoiceError("config.fault", path=table.fault.path, line=table.fault.line,
                                why=table.fault.why))
@@ -176,19 +192,23 @@ def choices(job, *, roots, refuse):
                                config=roots.config))
         elif provider.kind == "anthropic" and not provider.faults:
             kind = "anthropic"
+            more = {"idle": tuple(sorted(k for k in provider.entry if k != "kind"))}
         else:
             made = _endpoint(provider, shard, refuse)
             kind = None if made is None else "endpoint"
-        out.append(Choice(plain(name[:SHOWN_MAX]), by, kind, made))
+            more = {"places": provider.entry.get("max_concurrency") or 1} if made else {}
+        out.append(Choice(plain(name[:SHOWN_MAX]), by, kind, made, **more))
     return out
 
 
 def on_endpoint(job, roots):
     """True where every shard of the job runs on an endpoint; False too where a choice fails, which
-    the job's own plan then says."""
+    the job's own plan then says, but for `provider.moved`, which is raised."""
     def refuse(e):
         raise e
     try:
         return all(c.kind == "endpoint" for c in choices(job, roots=roots, refuse=refuse))
-    except ChoiceError:
+    except ChoiceError as e:
+        if e.code == "provider.moved":
+            raise
         return False
