@@ -27,8 +27,9 @@ straight after, to the read or the write it was handed, with the metadata of the
 repoint its worktree's link at another repository. `net="loopback"` denies the network and
 re-allows loopback alone, so no request can leave the machine. `net="loopback:<port>"`, for a
 worker whose endpoint is on this machine, re-allows a TCP connect to that one port of 127.0.0.1
-and ::1 and nothing else: no other listener, no listener of its own and no Unix socket; the
-kernel's rule names no other loopback address. `net="none"` denies the network
+and ::1 and nothing else: no other port, no listener of its own and no Unix socket; the
+kernel's rule names no other loopback address, and it takes this machine's own outside address
+at that same port for the same (measured: it has no narrower word). `net="none"` denies the network
 whole, loopback included, with no allow: no listener of the host is reachable, and the command
 cannot bind or connect anywhere (a lane-run check, row al21). `contain`, a tag file's path the
 check runner alone gives (row mc2), adds after the secret roots `(deny signal process-info*)`

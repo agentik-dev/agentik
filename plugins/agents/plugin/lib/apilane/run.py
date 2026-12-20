@@ -575,7 +575,7 @@ def _read_turn(child, prompt, secrets, timeout_sec, fd, *, tree=None, tick=None,
     reader.start()
     feeder = threading.Thread(target=_feed, args=(child.stdin, prompt), daemon=True)
     feeder.start()
-    needles = [s.encode() for s in secrets if s]
+    needles = [s.encode() for s in secrets or () if s]
     longest = max((len(n) for n in needles), default=0)
     box = {"lines": 0, "bad": 0, "dropped": 0, "turns": 0, "last": None, "ids": set(),
            "envelope": None, "result": "", "leak": False, "timed_out": False, "seen": False,
