@@ -650,6 +650,7 @@ def run_shard(shard, **kw):
         time.sleep(60)
     run = "%s-%02d" % (kw["fanout"], kw["number"])
     p = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    kw["began"](p)      # R41: the lane knows the turn's process by its handle, never run.json
     d = os.path.join(state, "runs", run)
     os.makedirs(d)
     tmp = os.path.join(d, ".run.json")
