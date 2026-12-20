@@ -209,3 +209,4 @@ plugin/lib/_vendor/agentik_core/repo_cli.py: sibling
 plugin/lib/_vendor/agentik_core/repo_config.py: sibling
 plugin/lib/_vendor/agentik_core/settle.py: sibling
 plugin/lib/_vendor/agentik_core/work_cli.py: sibling
+tests/*: sibling                        # the tests import the package and name respeak

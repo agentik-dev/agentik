@@ -54,9 +54,9 @@ SENTENCE = "question %s holds text on its answer line"  # the pointer's text, se
 # row s2-live-wiring-reply-tty R5 (review 1 N4): the decisions plugin's session test, its markers,
 # its agents' variable families and process names, copied, since no plugin imports another's module
 MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AGENTIK_ROLE")
-FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_")
+FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_", "CODEX_")
 OWNER_NAMES = ("CLAUDE_CONFIG_DIR",)  # the one CLAUDE_* name the owner's shell sets
-AGENTS = ("claude", "agy", "antigravity", "auggie")
+AGENTS = ("claude", "agy", "antigravity", "auggie", "codex")
 PS = "/bin/ps"  # by full path: no PATH entry chooses it
 
 
