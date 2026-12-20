@@ -115,6 +115,12 @@ router_up() { curl -fsS -m 2 -o /dev/null -I "${ROUTER_URL}/api/hello" 2>/dev/nu
 STARTED=""   # the pid of a router this launcher started, until the exec hands it over
 stop_started() { if [[ -n "$STARTED" ]]; then kill "$STARTED" 2>/dev/null || true; fi; }
 
+# 0. the local default (R4): read from the provider table before a router starts or claude runs;
+# with none, the router's refusal names the two lines to write, and nothing starts
+if ! "$ROUTER_BIN" --local-default >/dev/null; then
+    die "no provider is the local default: write the two lines above, then rerun agentik agents local"
+fi
+
 # 1. router
 if ! router_up; then
     # Another agentroute may be mid-start (or wedged): starting a second one gives two
