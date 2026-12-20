@@ -1494,16 +1494,17 @@ class K3Places(Places):
         """The first that waits looks seldom, the second often; the place is the first's."""
         held, places, got = self.hold(), mod("places").Places(self.roots.state), []
 
-        def wait(name, sec):
+        def wait(name, sec, missed):
             place = places.take(self.key(), 1, stop=NS(
-                is_set=lambda: False, wait=lambda _s: time.sleep(sec)))
+                is_set=lambda: False, wait=lambda _s: (missed.set(), time.sleep(sec))))
             got.append(name)
             place.free()
         threads = []
-        for n, (name, sec) in enumerate((("first", 0.5), ("second", 0.02)), start=1):
-            threads.append(threading.Thread(target=wait, args=(name, sec), daemon=True))
+        for name, sec in (("first", 0.5), ("second", 0.02)):
+            missed = threading.Event()
+            threads.append(threading.Thread(target=wait, args=(name, sec, missed), daemon=True))
             threads[-1].start()
-            self.until(lambda: len(places.lines[self.key()]) == n)
+            self.assertTrue(missed.wait(10))        # it has looked, and found none free
         held.free()
         for t in threads:
             t.join(10)
@@ -2267,7 +2268,8 @@ class K10Shown(Lanes):
                         self.refused_whole(was, now, rc, err)
 
     def test_a_resume_after_the_kind_changed(self):
-        """The same at a resume; a job file from before `kinds` is judged by its start record."""
+        """The same at a resume; a job file from before `kinds` is judged by its start record. The
+        endpoint job's budget is under a key-billed one's floor, and the move is what is said."""
         bad = [[["write", ["one.txt", "1\n"]], said(), result(is_error=True)]]
         key = {"key_load": lambda roots: LANE_KEY}
         for n, (first, then, was, now) in enumerate(self.kinds()):
@@ -2276,8 +2278,8 @@ class K10Shown(Lanes):
                     fid = "c%d-%d" % (n, old)
                     self.user(ON, first)
                     self.assertEqual(self.go(self.box(
-                        "implement", writing=True, id=fid, budget_usd=20, scripts=[bad]), **key)[0],
-                        1)
+                        "implement", writing=True, id=fid, scripts=[bad],
+                        budget_usd=1 if first == endpoint() else 20), **key)[0], 1)
                     self.settled()
                     path = self.state("fanouts", fid, "job.json")
                     job = self.read("fanouts", fid, "job.json")
