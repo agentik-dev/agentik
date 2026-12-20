@@ -2699,6 +2699,54 @@ def fix11_checks() -> None:
               f"upstream {u!r}: --check and --check --json ask for {want[1]} port {want[2]} (held) and end with no traceback",
               str(g)[:500])
 
+    print("== fix11 T2: --check ends in no traceback for any upstream; one it cannot ask is a fail row and dials nothing ==")
+    p = free_port()
+    wrongs = ("http://[::1", "http://", "http://:", "https://:", "127.0.0.1:9", "localhost:9", f"//127.0.0.1:{p}", "/",
+              f"http://127.0.0.1:{p}/a b", f"http://127.0.0.1:{p}/a\x7fb", f"http://127.0.0.1:{p}/caf\u00e9", f"http://127.0.0.1:{p}/a\udcff",
+              f"http://a b:{p}", f"http://\u4e16\u754c\udcff:{p}", f"http://[::1]x:{p}", "http://[::1?x",
+              "http://127.0.0.1:99999", "http://127.0.0.1:0", "http://127.0.0.1:x", "http://127.0.0.1:80:9")
+    for u, g in zip(wrongs, fix11_probe([up(u) for u in wrongs])):
+        check(ran(g) and fail_row(g, "cannot reach") and not g["--check"]["dials"] and not g["--check --json"]["dials"],
+              f"upstream {u!r}: every verb runs; --check, plain and --json, is a fail row and dials nothing", str(g)[:500])
+        check(g.get("status") == 502 and g.get("dials") == [] and "unreachable" in g.get("body", ""),
+              f"upstream {u!r}: a Claude model's request is a 502 that dials nothing", str(g)[-400:])
+    g = fix11_probe([up("")])[0]
+    want = [S, "api.anthropic.com", 443]
+    check(ran(g) and fail_row(g, "unreachable") and [g[v]["dials"] for v in verbs[:2]] == [[want]] * 2 and g.get("dials") == [want],
+          "upstream '': the default, asked for by --check and a request (held), no traceback", str(g)[:500])
+    # a server that answers, and not in HTTP: no word of the url is wrong
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(8)
+
+    def rubbish():
+        while True:
+            try:
+                c, _ = s.accept()
+            except OSError:
+                return
+            with c:
+                c.recv(65536)
+                c.sendall(b"made-up: not http\r\n")
+
+    threading.Thread(target=rubbish, daemon=True).start()
+    sp = s.getsockname()[1]
+    g = fix11_probe([up(f"http://127.0.0.1:{sp}", allow=[sp])])[0]
+    check(ran(g) and fail_row(g, "gave no HTTP answer") and g.get("status") == 502,
+          "an upstream that answers and speaks no HTTP: --check is a fail row with no traceback", str(g)[:500])
+    s.close()
+    # the real process: the router serves, as with a wrong port, and a Claude model's request is a 502
+    state = tempfile.mkdtemp(prefix="agentroute-fix11-")
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
+    e.update(AGENTROUTE_STATE_DIR=state, AGENTROUTE_LOG=state + "/requests.jsonl", AGENTROUTE_PING_AFTER_S="0",
+             AGENTROUTE_BACKENDS=table, AGENTROUTE_UPSTREAM="http://[::1", AGENTROUTE_LISTEN=f"127.0.0.1:{free_port()}")
+    proc, port = reach_serve(e)
+    try:
+        st, _, data = reach_post(port, "claude-opus-4")
+    except (OSError, http.client.HTTPException) as exc:
+        st, data = repr(exc), b""
+    reach_stop(proc)
+    check(st == 502 and b"unreachable" in data, "upstream 'http://[::1': --serve serves, a Claude model's request is a 502",
+          f"{st} {data[:200]!r}")
+
 
 def fix11_probe(cases: list) -> list:
     """FIX11_PROBE's answer for each case; each case's env has its own state folder and port."""

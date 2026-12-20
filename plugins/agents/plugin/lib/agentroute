@@ -131,8 +131,10 @@ shown_url = agents_providers.shown_url
 def url_path(url: str) -> str:
     """The path a url carries, with no trailing slash; "" where it carries none. A server
     may sit under a path (a gateway, a proxy), so the router asks for that path followed
-    by the API's own: a url with no path gives the request line it always gave."""
-    return urllib.parse.urlsplit(url).path.rstrip("/")
+    by the API's own: a url with no path gives the request line it always gave. A url that
+    cannot be parsed carries none: the router loads, and connect refuses it."""
+    u = agents_providers.split(url)
+    return "" if u is None else u.path.rstrip("/")
 
 
 UPSTREAM_PATH = url_path(UPSTREAM)
@@ -150,6 +152,8 @@ def upstream_base(url: str) -> str:
 
 
 UPSTREAM_BASE = upstream_base(UPSTREAM)
+# url_extra is true of a url that cannot be parsed as well; that one is connect's to refuse.
+UPSTREAM_EXTRA = agents_providers.split(UPSTREAM) is not None and url_extra(UPSTREAM)
 
 
 def server_of(url: str) -> tuple:
@@ -476,8 +480,12 @@ def refused_byte(v: str) -> str:
 
 def connect(base: str):
     """A connection to a url's server; the port is read by agents_providers.port_of alone. A url
-    whose port that reader refuses is a misdeclared entry's, never served: it is never dialled."""
+    that cannot be parsed, has no scheme or no host, or writes a port that reader refuses raises
+    ValueError, and one whose host holds a character http.client refuses raises its InvalidURL:
+    neither is ever dialled."""
     u = urllib.parse.urlsplit(base)
+    if not u.scheme or not u.hostname:
+        raise ValueError(f"the url {shown_url(base)!r} names no {'host' if u.scheme else 'scheme'}")
     port = agents_providers.port_of(u)
     if port is False:
         raise ValueError(f"the url {shown_url(base)!r} names no port from 1 to 65535")
@@ -864,7 +872,7 @@ def check(as_json: bool = False, t=None) -> int:
             **({"not_started": True} if isinstance(exc, ConnectionRefusedError) else {}))
     # 2. upstream reachability (no credential is sent; any HTTP answer proves the path)
     try:
-        if url_extra(UPSTREAM):
+        if UPSTREAM_EXTRA:
             row("fail", "upstream", "AGENTROUTE_UPSTREAM carries a query or a fragment; "
                 "give it as scheme://host[:port][/path]")
         else:
@@ -876,9 +884,11 @@ def check(as_json: bool = False, t=None) -> int:
         row("unknown", "upstream", f"{UPSTREAM} timed out ({exc})")
     except OSError as exc:
         row("fail", "upstream", f"{UPSTREAM} unreachable ({exc})")
-    except ValueError as exc:                 # connect refuses its port: nothing is dialled
+    except (ValueError, http.client.InvalidURL) as exc:     # connect or the request refuses the url: nothing is dialled
         row("fail", "upstream", f"the router cannot reach {UPSTREAM}: {exc}",
             "give AGENTROUTE_UPSTREAM as scheme://host[:port][/path], a port from 1 to 65535")
+    except http.client.HTTPException as exc:
+        row("fail", "upstream", f"{UPSTREAM} gave no HTTP answer ({type(exc).__name__})")
     # 3. the provider table, the retired inputs, the local default
     if TABLE.fault:
         f = TABLE.fault
@@ -1011,7 +1021,7 @@ def serve(t=None) -> int:
     except ValueError:
         agents_cli.refuse(t, label="listen", thing=LISTEN, state="port is not an integer")
         return 2
-    if url_extra(UPSTREAM):
+    if UPSTREAM_EXTRA:
         agents_cli.refuse(t, label="upstream", thing="AGENTROUTE_UPSTREAM", state="carries a query or a fragment",
                           why="the router asks for the url's path followed by each request's own path and query",
                           fix="give AGENTROUTE_UPSTREAM as scheme://host[:port][/path]")
