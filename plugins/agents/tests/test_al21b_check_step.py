@@ -234,7 +234,9 @@ class PlanTest(Checks):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.branches(), ["main"])
         self.assertFalse(os.path.exists(os.path.join(self.roots.state, "ledger")))
-        self.assertIn("environ, signal failed", M.say(code, **fields))
+        said = M.say(code, **fields)       # L6: each failed test said, with what it exposes
+        self.assertIn("not proved here: environ failed: ", said)
+        self.assertIn("; signal failed: ", said)
 
     def test_a_job_past_the_bound_is_refused_at_the_plan(self):
         job = self.cjob({"commands": [sh("exit 0")] * 4, "rounds": 5}, shards=12, jobs=1)
