@@ -498,5 +498,107 @@ class L4Read(jp3.Box):
         self.assertEqual(listed(self.cache), before, "unchanged after")
 
 
+# ------------------------------------------------------------------ P1: the check's extra write list
+_TRIES = r"""
+import json, os, sys
+out = {}
+for name, path in json.loads(sys.argv[1]).items():
+    try:
+        with open(path, "w") as fh:
+            fh.write("x")
+        out[name] = "written"
+    except OSError as e:
+        out[name] = e.errno
+for name in ("GOCACHE", "GOTMPDIR", "TMPDIR"):
+    out[name] = os.environ.get(name)
+print(json.dumps(out))
+"""
+GIT = ".git"
+
+
+class P1Write(Behind):
+    """`check.run(write=)`: folders the check also writes, none unless a caller names them; its
+    Go folders stay under `<run>/check`; the shared folders of design/67 4.2 stay refused."""
+
+    def setUp(self):
+        super().setUp()
+        self.vol = self.folder("volume")
+        self.extra = self.folder("volume/agentik/made-up-job/made-up-run/go-build")
+        self.folder("volume/agentik/made-up-job/made-up-run/go-build/" + GIT)
+        self.shared = self.folder("volume/agentik/go-build")
+        self.other = self.folder("volume/agentik/made-up-job/other-run/tree")
+        self.folder("volume/agentik/made-up-job/other-run/tree/" + GIT)
+        self.host = self.folder("host")
+        self.lane_state = self.folder("home/.local/state/agentik-agents")
+
+    def seen(self, **more):
+        got = []
+
+        def wrap(argv, **kw):
+            got.append(kw)
+            return list(argv)
+        self.check([PY, "-c", "pass"], wrap=wrap, **more)
+        return got[0]
+
+    def test_the_list_is_empty_unless_a_caller_names_one(self):
+        rd = os.path.join(self.runs, "r1", "check")
+        self.assertEqual(self.seen()["write"], [self.tree, rd])
+        rd = os.path.join(self.runs, "r2", "check")
+        self.assertEqual(self.seen(write=[self.extra])["write"], [self.tree, rd, self.extra])
+
+    def test_both_backends_build_it_after_the_volumes_denial_and_before_the_git_rule(self):
+        kw = dict(read=[], write=[self.tree, self.extra], net="none", home=self.home)
+        out = mod("wall")._bwrap_wrap([PY, "-c", "pass"], **kw)
+        git = os.path.join(self.extra, GIT)
+        at = [i for i in range(len(out) - 2) if out[i:i + 3] == ["--bind", self.extra, self.extra]]
+        ro = [i for i in range(len(out) - 2) if out[i:i + 3] == ["--ro-bind", git, git]]
+        self.assertTrue(at and ro and at[0] < ro[0], out)
+        with mock.patch.object(mod("wall"), "backend", lambda: "sandbox-exec"):
+            rules = mod("wall").wrap([PY, "-c", "pass"], **kw)[2].splitlines()
+        volumes = [i for i, r in enumerate(rules) if '"/Volumes"' in r and r.startswith("(deny")]
+        opened = [i for i, r in enumerate(rules) if r.startswith("(allow file-read* file-write*")
+                  and self.extra in r]
+        gits = [i for i, r in enumerate(rules) if r.startswith("(deny file-write*") and git in r]
+        self.assertTrue(volumes and opened and gits, rules)
+        self.assertLess(volumes[0], opened[0])
+        self.assertLess(opened[0], gits[0])
+
+    def test_a_folder_of_the_list_is_refused_where_a_job_s_folder_is(self):
+        os.makedirs(os.path.join(self.home, ".ssh"), exist_ok=True)
+        for bad in (os.path.join(self.tmp, "none"), "/", self.home, os.path.dirname(self.home),
+                    os.path.join(self.home, ".ssh"), self.lane_state):
+            with self.subTest(bad):
+                with self.assertRaises(mod("wall").WallError) as cm:
+                    self.seen(write=[bad])
+                self.assertEqual(cm.exception.code, "wall.dir")
+        for bad in ("/x", [1]):
+            with self.subTest(bad):
+                with self.assertRaises(mod("check").CheckError) as cm:
+                    self.seen(write=bad)
+                self.assertEqual(cm.exception.code, "check.folder")
+
+    @on_a_mac
+    def test_behind_the_wall_the_listed_folder_is_written_and_the_shared_ones_are_not(self):
+        tries = {"listed": os.path.join(self.extra, "made-up.o"),
+                 "its own git folder": os.path.join(self.extra, GIT, "config"),
+                 "shared cache": os.path.join(self.shared, "made-up.o"),
+                 "volume root": os.path.join(self.vol, "made-up"),
+                 "another checkout": os.path.join(self.other, "made-up.go"),
+                 "its git folder": os.path.join(self.other, GIT, "config"),
+                 "state": os.path.join(self.lane_state, "made-up.json"),
+                 "host file's folder": os.path.join(self.host, "hosts.json")}
+        run = os.path.join(self.runs, "r1")
+        got = self.answer(_TRIES, json.dumps(tries), write=[self.extra])
+        self.assertEqual(got.pop("listed"), "written")
+        self.assertEqual(got.pop("GOCACHE"), os.path.join(run, "check", "go-build"))
+        self.assertEqual(got.pop("TMPDIR"), os.path.join(run, "check", "tmp"), "Go's temp folder")
+        self.assertIsNone(got.pop("GOTMPDIR"), "unset, so Go takes TMPDIR")
+        self.assertEqual(got, {k: 1 for k in got}, "each refused (EPERM)")
+        self.assertEqual(os.listdir(self.shared) + os.listdir(self.host), [])
+        # without the list the same folder is refused too
+        got = self.answer(_TRIES, json.dumps({"listed": tries["listed"]}))
+        self.assertEqual(got["listed"], 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
