@@ -8,6 +8,12 @@ test holds them equal; this one runs in each of the three plugins' suites."""
 from __future__ import annotations
 
 import ast
+import json
+import os
+import shutil
+import subprocess
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -92,7 +98,7 @@ def _top() -> Path:
 
 
 # R4: the rule for an interpreter's script, one rule in the three copies
-RULE = ("_base", "_interpreter", "_scripts", "hosted")
+RULE = ("_base", "_interpreter", "_scripts", "hosted", "argv_of", "_own")  # R6: the reader and a row's names
 
 
 def _rule(path):
@@ -145,3 +151,94 @@ def test_r4_the_three_copies_of_the_interpreter_rule_are_one():
     top = _top()
     seen = {rel: _rule(top / rel) for rel in COPIES}
     assert len(set(seen.values())) == 1, seen
+
+
+# R6 (review 2 F2): a script named `codex` in a folder with a space, run by a real interpreter
+# whose child is the check; `ps` joins argv with spaces, the kernel keeps each word whole
+def interpreters():
+    """The interpreters on this host by name: python3 always, node where one is found."""
+    found = {"python3": "/usr/bin/python3" if os.path.exists("/usr/bin/python3")
+             else shutil.which("python3")}
+    node = shutil.which("node", path=os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin")
+    if node:
+        found["node"] = node
+    return found
+
+
+def spaced_script(tmp, interpreter, name, argv):
+    """The argv that runs `interpreter` on a script `name` in `<tmp>/my tools/s/`, the script
+    running `argv` as its child and passing on its output and exit code."""
+    folder = os.path.join(tmp, "my tools", "s")
+    os.makedirs(folder, exist_ok=True)
+    script = os.path.join(folder, name)
+    if os.path.basename(interpreter).startswith("node"):
+        text = ("const a = %s;\nconst r = require('child_process').spawnSync(a[0], a.slice(1), "
+                "{stdio: 'inherit'});\nprocess.exit(r.status === null ? 1 : r.status);\n"
+                % json.dumps(argv))
+    else:
+        text = "import subprocess, sys\nsys.exit(subprocess.run(%r).returncode)\n" % (argv,)
+    with open(script, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return [interpreter, script]
+
+
+WHOLE = ["-c", "import sys; sys.stdin.read()", "/x/my tools/s/codex", "two  spaces", ""]
+
+
+def argv_read(reader):
+    """What `reader` gives for a child whose argv holds words with spaces, and that argv."""
+    argv = [sys.executable] + WHOLE
+    with subprocess.Popen(argv, stdin=subprocess.PIPE) as p:
+        try:
+            return reader(p.pid), argv
+        finally:
+            p.stdin.close()
+
+
+SESSION_CHILD = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+from claude_session import gatesconfirm
+gatesconfirm.AGENTS = tuple(a for a in gatesconfirm.AGENTS if a != "claude")
+print(gatesconfirm.in_session({"HOME": "/nonexistent"}, gatesconfirm.ancestor_names))
+"""
+
+
+def _under(tmp, which, name):
+    interpreter = interpreters().get(which)
+    if interpreter is None:
+        pytest.skip(f"no {which} on this host")
+    lib = str(Path(gatesconfirm.__file__).resolve().parents[1])
+    argv = spaced_script(str(tmp), interpreter, name,
+                         [sys.executable, "-I", "-c", SESSION_CHILD, lib])
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=60,
+                          stdin=subprocess.DEVNULL)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip().splitlines()[-1]
+
+
+@pytest.mark.parametrize("which", ["python3", "node"])
+def test_r6_an_interpreters_codex_in_a_folder_with_a_space_refuses(tmp_path, which):
+    assert _under(tmp_path, which, "codex") == "an ancestor process is `codex`"
+
+
+@pytest.mark.parametrize("which", ["python3", "node"])
+def test_r6_a_persons_script_in_a_folder_with_a_space_passes(tmp_path, which):
+    assert _under(tmp_path, which, "tool") == "None"
+
+
+def test_r6_the_reader_keeps_each_word_whole():
+    got, argv = argv_read(gatesconfirm.argv_of)
+    assert got is not None and got[1:] == argv[1:], got
+
+
+def test_r6_an_interpreter_whose_argv_cannot_be_read_refuses(monkeypatch):
+    listing = f"{os.getppid()} 1 node node /x/my tools/s/tool.js\n    1 0 launchd /sbin/launchd\n"
+    monkeypatch.setattr(gatesconfirm.subprocess, "run",
+                        lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=listing))
+    monkeypatch.setattr(gatesconfirm, "argv_of", lambda pid: None)
+    assert gatesconfirm.ancestor_names() is None
+    why = gatesconfirm.in_session({"HOME": "/h"}, gatesconfirm.ancestor_names)
+    assert why == "this process's ancestors cannot be read"
+    monkeypatch.setattr(gatesconfirm, "argv_of", lambda pid: ["node", "/x/my tools/s/codex"])
+    assert gatesconfirm.ancestor_names() == ["codex", "node", "launchd"]

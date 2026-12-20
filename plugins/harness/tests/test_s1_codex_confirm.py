@@ -6,6 +6,7 @@ with no agent's mark still passes. R2: the lists are copied from the decisions p
 test, since no plugin imports another's module; this test holds the three copies equal, and runs
 in each plugin's suite."""
 import ast
+import json
 import os
 import shlex
 import shutil
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from agentik_suite import inbox
 from tests.test_s2_inbox_answer_yes import Base
@@ -38,7 +40,7 @@ def _top():
 
 
 # R4: the rule for an interpreter's script, one rule in the three copies
-RULE = ("_base", "_interpreter", "_scripts", "hosted")
+RULE = ("_base", "_interpreter", "_scripts", "hosted", "argv_of", "_own")  # R6: the reader and a row's names
 
 
 def _rule(path):
@@ -117,6 +119,12 @@ def under_parent(test, which, shown=None, *pairs):
     run = shlex.join([sys.executable, "-I", child, lib, which] + list(pairs)) + "; true"
     if shown is None:
         argv = ["/bin/bash", "-c", run]
+    elif "<dir with space>/" in shown:     # R6: a real interpreter, its script's folder spaced
+        interpreter = interpreters().get(shown.split()[0])
+        if interpreter is None:
+            test.skipTest("no %s on this host" % shown.split()[0])
+        argv = spaced_script(tmp, interpreter, os.path.basename(shown),
+                             [sys.executable, "-I", child, lib, which] + list(pairs))
     elif shown == "node <dir>/codex":
         script = os.path.join(tmp, "codex")
         with open(script, "w", encoding="utf-8") as fh:
@@ -204,6 +212,78 @@ class CopiesAreEqual(unittest.TestCase):
         lists = next(iter(seen.values()))
         self.assertIn("CODEX_", lists[1])
         self.assertIn("codex", lists[3])
+
+
+# R6 (review 2 F2): a script named `codex` in a folder with a space, run by a real interpreter
+# whose child is the check; `ps` joins argv with spaces, the kernel keeps each word whole
+def interpreters():
+    """The interpreters on this host by name: python3 always, node where one is found."""
+    found = {"python3": "/usr/bin/python3" if os.path.exists("/usr/bin/python3")
+             else shutil.which("python3")}
+    node = shutil.which("node", path=os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin")
+    if node:
+        found["node"] = node
+    return found
+
+
+def spaced_script(tmp, interpreter, name, argv):
+    """The argv that runs `interpreter` on a script `name` in `<tmp>/my tools/s/`, the script
+    running `argv` as its child and passing on its output and exit code."""
+    folder = os.path.join(tmp, "my tools", "s")
+    os.makedirs(folder, exist_ok=True)
+    script = os.path.join(folder, name)
+    if os.path.basename(interpreter).startswith("node"):
+        text = ("const a = %s;\nconst r = require('child_process').spawnSync(a[0], a.slice(1), "
+                "{stdio: 'inherit'});\nprocess.exit(r.status === null ? 1 : r.status);\n"
+                % json.dumps(argv))
+    else:
+        text = "import subprocess, sys\nsys.exit(subprocess.run(%r).returncode)\n" % (argv,)
+    with open(script, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return [interpreter, script]
+
+
+WHOLE = ["-c", "import sys; sys.stdin.read()", "/x/my tools/s/codex", "two  spaces", ""]
+
+
+def argv_read(reader):
+    """What `reader` gives for a child whose argv holds words with spaces, and that argv."""
+    argv = [sys.executable] + WHOLE
+    with subprocess.Popen(argv, stdin=subprocess.PIPE) as p:
+        try:
+            return reader(p.pid), argv
+        finally:
+            p.stdin.close()
+
+
+
+class SpacedInterpreter(unittest.TestCase):
+    """R6 (review 2 F2): `inbox answer --yes` reads an interpreter's argv as the kernel holds it."""
+
+    def test_r6_an_interpreters_codex_in_a_folder_with_a_space_refuses(self):
+        for which in ("python3", "node"):
+            with self.subTest(which=which):
+                self.assertEqual(under_parent(self, "inbox", which + " <dir with space>/codex"),
+                                 "an ancestor process is `codex`")
+
+    def test_r6_a_persons_script_in_a_folder_with_a_space_passes(self):
+        for which in ("python3", "node"):
+            with self.subTest(which=which):
+                self.assertEqual(under_parent(self, "inbox", which + " <dir with space>/tool"),
+                                 "passed")
+
+    def test_r6_the_reader_keeps_each_word_whole(self):
+        got, argv = argv_read(inbox.argv_of)
+        self.assertIsNotNone(got)
+        self.assertEqual(got[1:], argv[1:])
+
+    def test_r6_an_interpreter_whose_argv_cannot_be_read_refuses(self):
+        listing = "%d 1 node node /x/my tools/s/tool.js\n    1 0 launchd /sbin/launchd\n" \
+            % os.getpid()
+        with mock.patch.object(inbox, "argv_of", lambda pid: None):
+            self.assertIsNone(inbox.ancestry(listing, os.getpid()))
+        with mock.patch.object(inbox, "argv_of", lambda pid: ["node", "/x/my tools/s/codex"]):
+            self.assertEqual(inbox.ancestry(listing, os.getpid()), ["codex", "node", "launchd"])
 
 
 if __name__ == "__main__":

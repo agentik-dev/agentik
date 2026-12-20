@@ -337,9 +337,72 @@ def hosted(words: list, interpreter: bool | None = None) -> str | None:
     return next((s for s in _scripts(words) if s in AGENTS), None)    # R22
 
 
+def argv_of(pid):
+    """R6 of s1-codex-owner-confirm: process `pid`'s argv as the kernel holds it, by `sysctl`
+    `KERN_PROCARGS2` on macOS and `/proc/<pid>/cmdline` on Linux, each word whole, never `ps`'s
+    text joined on spaces; None where it cannot be read (another user's process, one ended)."""
+    import sys
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    if sys.platform == "darwin":
+        import ctypes
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            most, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+            if libc.sysctl((ctypes.c_int * 2)(1, 8), ctypes.c_uint(2), ctypes.byref(most),
+                           ctypes.byref(size), None, ctypes.c_size_t(0)) != 0 or most.value < 8:
+                return None                                         # CTL_KERN, KERN_ARGMAX
+            buf, size = ctypes.create_string_buffer(most.value), ctypes.c_size_t(most.value)
+            if libc.sysctl((ctypes.c_int * 3)(1, 49, pid), ctypes.c_uint(3), buf,
+                           ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+                return None                                         # KERN_PROCARGS2
+        except (OSError, AttributeError, ValueError, TypeError, OverflowError):
+            return None
+        raw = buf.raw[:size.value]
+        count = int.from_bytes(raw[:4], sys.byteorder) if len(raw) >= 4 else 0
+        end = raw.find(b"\0", 4)                                    # after the executable's path
+        if count < 1 or end < 0:
+            return None
+        words = raw[end:].lstrip(b"\0").split(b"\0")[:count]
+        if len(words) < count:
+            return None
+    else:
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            return None
+        if not raw:
+            return None                                             # a kernel thread, a zombie
+        words = (raw[:-1] if raw.endswith(b"\0") else raw).split(b"\0")
+    return [word.decode("utf-8", "surrogateescape") for word in words]
+
+
+def _own(pid, command, args):
+    """R6: the names process `pid` goes by, from its `ps` row (`ucomm`, `args`): its command and
+    its first word by base name, as before, and the agent an interpreter hosts, read from the
+    argv the kernel holds (`argv_of`), never from `args` split on spaces; None where an
+    interpreter's argv cannot be read."""
+    words = args.split()
+    own = {os.path.basename(command)} | {os.path.basename(word) for word in words[:1]}
+    if _interpreter(command) or any(_interpreter(word) for word in words[:1]):
+        whole = argv_of(pid)
+        if not whole:
+            return None
+        agent = hosted(whole, True)
+        if agent:
+            own.add(agent)
+    return own - {""}
+
+
 def ancestor_names() -> list | None:
     """The base names of this process's ancestors up to pid 1 (each one's command and its first
-    word), or None where `ps` cannot say."""
+    word, and an interpreter's script read whole, `_own`), or None where `ps` cannot say or an
+    interpreter's argv cannot be read."""
     try:
         p = subprocess.run([PS, "-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "ucomm=",
                             "-o", "args="], capture_output=True, text=True, timeout=WALL,
@@ -352,16 +415,14 @@ def ancestor_names() -> list | None:
     for line in p.stdout.splitlines():
         parts = line.split(None, 3)
         if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
-            words = parts[3].split() if len(parts) > 3 else []
-            own = {os.path.basename(parts[2])} | {os.path.basename(w) for w in words[:1]}
-            agent = hosted(words, _interpreter(parts[2]) or None)
-            if agent:
-                own.add(agent)                            # eg5 R1, R12 F3: `node .../agy`
-            rows[int(parts[0])] = (int(parts[1]), own - {""})
+            rows[int(parts[0])] = (int(parts[1]), parts[2], parts[3] if len(parts) > 3 else "")
     names, pid, seen = [], os.getppid(), set()
     while pid in rows and pid not in seen:
         seen.add(pid)
-        ppid, own = rows[pid]
+        ppid, command, args = rows[pid]
+        own = _own(pid, command, args)                    # R6: an interpreter's argv, whole
+        if own is None:
+            return None
         names.extend(sorted(own))
         if pid <= 1:
             break

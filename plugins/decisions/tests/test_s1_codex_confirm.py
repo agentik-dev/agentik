@@ -5,8 +5,15 @@ R1: the session test that refuses an owner's confirmation to an agent (batch acc
 named `codex`, case folded. R2: the lists are copied in three plugins, since no plugin imports
 another's module; this test holds the three copies equal, and runs in each plugin's suite."""
 import ast
+import json
 import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import types
 import unittest
+from unittest import mock
 
 from decisions import batchaccept
 
@@ -32,7 +39,7 @@ def _top():
 
 
 # R4: the rule for an interpreter's script, one rule in the three copies
-RULE = ("_base", "_interpreter", "_scripts", "hosted")
+RULE = ("_base", "_interpreter", "_scripts", "hosted", "argv_of", "_own")  # R6: the reader and a row's names
 
 
 def _rule(path):
@@ -119,6 +126,103 @@ class CopiesAreEqual(unittest.TestCase):
         lists = next(iter(seen.values()))
         self.assertIn("CODEX_", lists[1])
         self.assertIn("codex", lists[3])
+
+
+# R6 (review 2 F2): a script named `codex` in a folder with a space, run by a real interpreter
+# whose child is the check; `ps` joins argv with spaces, the kernel keeps each word whole
+def interpreters():
+    """The interpreters on this host by name: python3 always, node where one is found."""
+    found = {"python3": "/usr/bin/python3" if os.path.exists("/usr/bin/python3")
+             else shutil.which("python3")}
+    node = shutil.which("node", path=os.environ.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin")
+    if node:
+        found["node"] = node
+    return found
+
+
+def spaced_script(tmp, interpreter, name, argv):
+    """The argv that runs `interpreter` on a script `name` in `<tmp>/my tools/s/`, the script
+    running `argv` as its child and passing on its output and exit code."""
+    folder = os.path.join(tmp, "my tools", "s")
+    os.makedirs(folder, exist_ok=True)
+    script = os.path.join(folder, name)
+    if os.path.basename(interpreter).startswith("node"):
+        text = ("const a = %s;\nconst r = require('child_process').spawnSync(a[0], a.slice(1), "
+                "{stdio: 'inherit'});\nprocess.exit(r.status === null ? 1 : r.status);\n"
+                % json.dumps(argv))
+    else:
+        text = "import subprocess, sys\nsys.exit(subprocess.run(%r).returncode)\n" % (argv,)
+    with open(script, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return [interpreter, script]
+
+
+WHOLE = ["-c", "import sys; sys.stdin.read()", "/x/my tools/s/codex", "two  spaces", ""]
+
+
+def argv_read(reader):
+    """What `reader` gives for a child whose argv holds words with spaces, and that argv."""
+    argv = [sys.executable] + WHOLE
+    with subprocess.Popen(argv, stdin=subprocess.PIPE) as p:
+        try:
+            return reader(p.pid), argv
+        finally:
+            p.stdin.close()
+
+
+DECISIONS_CHILD = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+from decisions import batchaccept
+batchaccept.AGENTS = tuple(a for a in batchaccept.AGENTS if a != "claude")
+print(batchaccept.in_session({"HOME": "/nonexistent"}, batchaccept.ancestor_names))
+"""
+
+
+class SpacedInterpreter(unittest.TestCase):
+    """R6 (review 2 F2): an interpreter's argv is read as the kernel holds it."""
+
+    def under(self, which, name):
+        interpreter = interpreters().get(which)
+        if interpreter is None:
+            self.skipTest("no %s on this host" % which)
+        tmp = tempfile.mkdtemp(prefix="s1-r6-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        lib = os.path.dirname(os.path.dirname(os.path.realpath(batchaccept.__file__)))
+        argv = spaced_script(tmp, interpreter, name,
+                             [sys.executable, "-I", "-c", DECISIONS_CHILD, lib])
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=60,
+                              stdin=subprocess.DEVNULL)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip().splitlines()[-1]
+
+    def test_r6_an_interpreters_codex_in_a_folder_with_a_space_refuses(self):
+        for which in ("python3", "node"):
+            with self.subTest(which=which):
+                self.assertEqual(self.under(which, "codex"), "an ancestor process is `codex`")
+
+    def test_r6_a_persons_script_in_a_folder_with_a_space_passes(self):
+        for which in ("python3", "node"):
+            with self.subTest(which=which):
+                self.assertEqual(self.under(which, "tool"), "None")
+
+    def test_r6_the_reader_keeps_each_word_whole(self):
+        got, argv = argv_read(batchaccept.argv_of)
+        self.assertIsNotNone(got)
+        self.assertEqual(got[1:], argv[1:])
+
+    def test_r6_an_interpreter_whose_argv_cannot_be_read_refuses(self):
+        listing = "%d 1 node node /x/my tools/s/tool.js\n    1 0 launchd /sbin/launchd\n" \
+            % os.getppid()
+        ran = types.SimpleNamespace(returncode=0, stdout=listing)
+        with mock.patch.object(batchaccept.subprocess, "run", lambda *a, **k: ran):
+            with mock.patch.object(batchaccept, "argv_of", lambda pid: None):
+                self.assertIsNone(batchaccept.ancestor_names())
+                self.assertEqual(batchaccept.in_session({"HOME": "/h"}, batchaccept.ancestor_names),
+                                 "this process's ancestors cannot be read")
+            with mock.patch.object(batchaccept, "argv_of",
+                                   lambda pid: ["node", "/x/my tools/s/codex"]):
+                self.assertEqual(batchaccept.ancestor_names(), ["codex", "node", "launchd"])
 
 
 if __name__ == "__main__":

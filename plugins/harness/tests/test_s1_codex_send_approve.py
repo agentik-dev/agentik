@@ -95,6 +95,12 @@ class Approve(unittest.TestCase):
         self.assertEqual(len(self.screened), 1)
         self.assertTrue(os.path.exists(self.ps_log))
 
+    def test_r6_an_interpreter_whose_argv_cannot_be_read_refuses(self):
+        """R6: this process is an interpreter; where its argv cannot be read, send refuses."""
+        self.ancestors("zsh", "launchd")
+        with mock.patch.object(inbox, "argv_of", lambda pid: None):
+            self.refused("err.issue.send.ps")
+
     def test_the_table_is_the_inboxs_imported(self):
         with mock.patch.object(inbox, "AGENTS", inbox.AGENTS + ("madeupagent",)):
             self.ancestors("zsh", "madeupagent")
@@ -133,6 +139,15 @@ class RealPs(unittest.TestCase):
         self.assertEqual(under_parent(self, "send", None, "CODEX_HOME=/x"), "screened")
         self.assertEqual(under_parent(self, "send", None, "CODEX_HOME=/x", "CODEX_THREAD_ID=t"),
                          "err.issue.send.inside")
+
+
+    def test_r6_an_interpreters_codex_in_a_folder_with_a_space_refuses(self):
+        for which in ("python3", "node"):
+            with self.subTest(which=which):
+                self.assertEqual(under_parent(self, "send", which + " <dir with space>/codex"),
+                                 "err.issue.send.parent")
+                self.assertEqual(under_parent(self, "send", which + " <dir with space>/tool"),
+                                 "screened")
 
     def test_send_reads_the_listing_by_the_inboxs_one_copy(self):
         with open(send.__file__, encoding="utf-8") as fh:
