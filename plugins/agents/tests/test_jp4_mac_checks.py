@@ -485,7 +485,8 @@ class L4Read(jp3.Box):
                     whole, h1({"go.mod": mod_text})),
                 "a_test.go": 'package a\n\nimport (\n\t"testing"\n\n\t"example.test/dep"\n)\n\n'
                 "func TestTwo(t *testing.T) {\n\tif dep.Two() != 2 {\n\t\tt.Fatal()\n\t}\n}\n"}
-        obj = self.made({"GOMODCACHE": self.cache}, commands=[[os.path.realpath(go), "test", "./..."]],
+        obj = self.made({"GOMODCACHE": self.cache},
+                        commands=[[os.path.realpath(go), "test", "./..."]],
                         env={"GOTOOLCHAIN": "local", "GOPROXY": "off",
                              "GOFLAGS": "-mod=mod -buildvcs=false"})
         obj = self.scripted(obj, [[["write", [n, text]] for n, text in work.items()]
@@ -498,7 +499,7 @@ class L4Read(jp3.Box):
         self.assertEqual(listed(self.cache), before, "unchanged after")
 
 
-# ------------------------------------------------------------------ P1: the check's extra write list
+# ------------------------------------------------------------- P1: the check's extra write list
 _TRIES = r"""
 import json, os, sys
 out = {}
