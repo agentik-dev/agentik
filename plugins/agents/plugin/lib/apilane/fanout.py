@@ -398,6 +398,8 @@ def _starts(job, roots, ck, refusals, start, keep):
     c = getattr(job, "check", None) or {}
     dirs, env = list(getattr(job, "dirs", ()) or ()), c.get("env") or {}
     seen, trees = [], {}
+    if getattr(job, "providers", None) is not None:     # what the plan showed, no part of the job
+        job = job._replace(providers=None)
     for shard, got in zip(job.shards, ck.get("shards") or ()):
         base = _start_base(job, shard) if got else None
         if base is None:
@@ -1484,8 +1486,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
             _runs.write(roots, job.id, "job.json", _job.to_obj(job))
         except _runs.RunError:
             pass
-    # the plan's job, raised to its floors (al17 B1); with no price it has no budget to raise
-    job = job._replace(budget_usd=None, max_shard_usd=None) if free else floored(job)[0]
+    if not free:                # the plan's job, raised to its floors (al17 B1)
+        job = floored(job)[0]
     emit("plan", plan=p)
     if wrap is None:
         from apilane import wall
@@ -1499,6 +1501,8 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         # al28, n293: on the pass this call returned, each command is started once under the
         # platform's own wall, before the key and the reservation
         check_starts(job, roots, p["check"], start=check_start)
+    if free:                    # it has no price, so no budget of it is read from here on
+        job = job._replace(budget_usd=None, max_shard_usd=None)
     ws = writes_of(p)
     if ensure_probe is None:
         from apilane import probe

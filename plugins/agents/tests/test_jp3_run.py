@@ -1256,6 +1256,22 @@ class K2Runs(Box):
         verify = self.read("runs/j-write-01/run.json")["verify"]
         self.assertEqual((verify["why"], verify["rounds"]), ("rounds", 3), out)
 
+    def test_the_plans_start_of_a_check_command_is_the_runs_too(self):
+        """Each command is started once a job, by the plan, for both kinds of provider."""
+        self.user(ON, endpoint())
+        self.assertEqual(len(mod("fanout")._STARTED), 0)
+        for name, go in ((None, Run.go), ("anthropic", Run.go), ("box", Box.go)):
+            with self.subTest(name):
+                begun = []
+
+                def start(argv, **_k):
+                    begun.append(argv)
+                    return {"exit": 0}
+                with mock.patch.object(mod("check"), "start", start):
+                    go(self, self.box("implement", writing=True, id="s-%s" % str(name).lower(),
+                                      provider=name, budget_usd=12, check=self.CHECK))
+                self.assertEqual(len(begun), 1)
+
     def test_the_same_id_twice(self):
         self.assertEqual(self.go(self.box())[0], 0)
         rc, _out, err = self.go(self.box())

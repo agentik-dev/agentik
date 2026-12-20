@@ -119,7 +119,8 @@ def _types(names, phases=None):
     return ", ".join("%d %s%s" % (c, n, ph(n)) for n, c in order)
 
 
-PHASES = ("queued", "worktree", "place", "turn", "screen", "check", "commit", "done")
+PHASES = ("queued", "worktree", "turn", "screen", "check", "commit", "done")
+PLACE = "place"     # an endpoint's helper alone: its turn waits for a place of the server's
 
 
 def view(rec, run_id):
@@ -127,7 +128,7 @@ def view(rec, run_id):
     is main's (al24 R10)."""
     for v in rec.get("shards") or [] if isinstance(rec, dict) else []:
         if isinstance(v, dict) and v.get("run") == run_id and v.get("branch") \
-                and v.get("phase") in PHASES:
+                and v.get("phase") in PHASES + (PLACE,):
             return v
     return None
 
