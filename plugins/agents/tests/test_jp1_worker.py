@@ -14,6 +14,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace as NS
 from unittest import mock
@@ -420,6 +421,126 @@ class CommandTest(unittest.TestCase):
                                        run_dir=RUN, provider=endpoint(kind="review"))
         with self.assertRaises(ValueError):
             self.build(endpoint(kind="review"), "explore")
+
+
+def gone(pid, sec=10):
+    """True once no process has this id."""
+    end = time.monotonic() + sec
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class CostTest(World):
+    """W5 (R6): a worker on an endpoint costs nothing, and its record carries the tokens."""
+
+    def test_w5_the_cli_s_figure_reaches_nothing(self):
+        steps = [["out", message("m1", 100, 5, read=30, made=7)], ["out", result()]]
+        got = self.go(steps, provider=endpoint())
+        self.assertEqual((got.state, got.reason, got.cost_usd, got.estimated),
+                         ("ok", None, 0.0, False))
+        rec = self.run_json()
+        self.assertEqual((rec["cost_usd"], rec["model"], rec["tokens"]),
+                         (0.0, "made-up-model",
+                          {"input": 100, "cache_read": 30, "cache_creation": 7, "output": 5}))
+        self.assertEqual([n for n in self.notes if "billed" in n], [])
+        self.assertTrue(self.notes)
+
+    def test_w5_a_child_with_no_result_costs_nothing_either(self):
+        got = self.go([["out", message("m1", 100, 5)]], provider=endpoint(), exit=1)
+        self.assertEqual((got.state, got.cost_usd, got.estimated), ("failed", 0.0, False))
+        self.assertEqual((self.run_json()["cost_usd"], self.run_json()["tokens"]["input"]),
+                         (0.0, 100))
+        got = self.go([["out", {"type": "result", "subtype": "success", "result": ANSWER}]],
+                      provider=endpoint())
+        self.assertEqual((got.state, got.reason, got.cost_usd), ("ok", None, 0.0))
+
+    def test_w5_with_no_provider_both_are_as_today(self):
+        got = self.go([["out", message("m1", 100, 5)], ["out", result()]])
+        self.assertEqual((got.state, got.cost_usd, got.estimated), ("ok", 12.0, False))
+        self.assertIn({"billed": 12.0}, self.notes)
+        self.assertEqual(self.run_json()["cost_usd"], 12.0)
+        self.assertNotIn("tokens", self.run_json())
+        got = self.go([["out", message("m1", 100, 5)]], exit=1)
+        self.assertEqual((got.state, got.cost_usd, got.estimated), ("failed", 0.5, True))
+
+
+class CeilingTest(World):
+    """W6, W7 (R7): the run ends past the tokens or the turns its provider allows."""
+
+    def test_w6_each_message_counts_once_at_its_last_usage(self):
+        pids = os.path.join(self.root, "pids.json")
+        # m1's lines count 60 in all, not 150; m2 brings the sum to 100, the ceiling; m3 passes it
+        steps = [["child", pids], ["out", message("m1", 40, 5)], ["out", message("m1", 40, 5)],
+                 ["out", message("m1", 40, 10, read=8, made=2)], ["out", message("m2", 30, 10)]]
+        got = self.go(steps + [["out", result()]], provider=endpoint(max_total_tokens=100))
+        self.assertEqual((got.state, got.reason), ("ok", None))
+        got = self.go(steps + [["out", message("m3", 1, 0)], ["sleep", 40], ["out", result()]],
+                      provider=endpoint(max_total_tokens=100))
+        self.assertEqual((got.state, got.reason, got.result_path, got.cost_usd, got.estimated),
+                         ("ceiling", "ceiling:tokens", None, 0.0, False))
+        rec = self.run_json()
+        self.assertEqual((rec["state"], rec["reason"], rec["tokens"]),
+                         ("ceiling", "ceiling:tokens",
+                          {"input": 71, "cache_read": 8, "cache_creation": 2, "output": 20}))
+        for pid in self.read(pids):
+            self.assertTrue(gone(pid), pid)
+
+    def test_w6_a_result_behind_the_response_that_passed_is_no_ok(self):
+        got = self.go([["out", message("m1", 101, 0)], ["out", result()]],
+                      provider=endpoint(max_total_tokens=100))
+        self.assertEqual((got.state, got.reason, got.result_path),
+                         ("ceiling", "ceiling:tokens", None))
+
+    def test_w6_no_ceiling_where_none_is_declared_and_a_bad_usage_counts_nothing(self):
+        odd = message("m2", 1, 1)
+        odd["message"]["usage"] = {"input_tokens": True, "output_tokens": "9",
+                                   "cache_read_input_tokens": -4}
+        steps = [["out", message("m1", 10 ** 9, 5)], ["out", odd], ["out", result()]]
+        self.assertEqual(self.go(steps, provider=endpoint()).state, "ok")
+        self.assertEqual(self.run_json()["tokens"],
+                         {"input": 10 ** 9, "cache_read": 0, "cache_creation": 0, "output": 5})
+
+    def test_w7_the_turns_ceiling_by_its_subtype(self):
+        turns = result(subtype="error_max_turns", is_error=True, result=None)
+        got = self.go([["out", turns]], provider=endpoint(max_turns=3), exit=1)
+        self.assertEqual((got.state, got.reason, got.result_path),
+                         ("ceiling", "ceiling:turns", None))
+        money = dict(turns, subtype="error_max_budget_usd")
+        verdict = mod("classify").verdict
+        for env, want in ((dict(money, terminal_reason="budget_exhausted"), ("ceiling", None)),
+                          (money, ("failed", "exit:1"))):
+            self.assertEqual(verdict(env, 1, [self.job], False, raw="", key=None), want)
+
+
+class LeakTest(World):
+    """W10 (R10): a credential or a header's value a worker prints ends its turn as a leak."""
+
+    def test_w10_the_credential_or_a_header_s_value(self):
+        for secret in (CRED, HEADER):
+            for steps in ([["out", "made-up text with " + secret], ["sleep", 40]],
+                          [["err", "made-up text with " + secret], ["out", result()]],
+                          [["out", result(result=ANSWER + secret)]]):
+                got = self.go(steps, provider=endpoint(FULL))
+                self.assertEqual((got.state, got.result_path), ("leak", None), steps)
+                left = []
+                for folder, _, names in os.walk(self.run_dir):
+                    left += names
+                    for name in names:
+                        with open(os.path.join(folder, name)) as f:
+                            self.assertNotIn(secret, f.read(), name)
+                self.assertEqual(left, ["run.json"], steps)
+                shutil.rmtree(self.run_dir)
+
+    def test_w10_the_placeholder_is_no_secret(self):
+        got = self.go([["err", PLACEHOLDER], ["out", result(result=ANSWER + PLACEHOLDER)]],
+                      provider=endpoint())
+        self.assertEqual((got.state, got.reason), ("ok", None))
+        self.assertTrue(os.path.exists(os.path.join(self.run_dir, "events-1.jsonl")))
 
 
 if __name__ == "__main__":
