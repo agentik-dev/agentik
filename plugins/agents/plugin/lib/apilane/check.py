@@ -378,8 +378,8 @@ class _Sink:
     The stream is decoded as UTF-8 with replacement by an incremental decoder, so a character
     split between two reads is decoded whole, and each read's text is scanned by
     `classify.holds_secret` behind a carry of the last `keep` characters of the text before it.
-    `keep` is one less than the longest text a pattern can match: the caller's key (`key in
-    text`, its own length) and the age key's prefix (`AGE_PREFIX in text.upper()`, at most its
+    `keep` is one less than the longest text a pattern can match: the caller's key, or the
+    longest of several (`key in text`, its own length) and the age key's prefix (`AGE_PREFIX in text.upper()`, at most its
     own length of characters, since `upper` never turns one character into none). A match that
     ends in a read then starts in the carry or the read, so no match falls between two reads,
     and the stream is never held whole. On a hit the sink keeps nothing more and drops what it
@@ -392,7 +392,7 @@ class _Sink:
         self.tail = bytearray()
         self.size = 0
         self.key = key or None
-        self.keep = max(len(key or ""), len(classify.AGE_PREFIX)) - 1
+        self.keep = max(map(len, classify.values(key) + (classify.AGE_PREFIX,))) - 1
         self.carry = ""
         self.leaked = False
         self._holds = classify.holds_secret

@@ -793,8 +793,9 @@ def kinds(tree, changed, key, strict=False, blobs=None, big=None, plain=None):
     `blobs`, a dict, gains each read file's blob id, which `commit_paths` checks (B4). `big`, a
     list, takes each file over SIZE_CAP in place of `kind` (tw14 review 1 N3). `plain`, a set,
     gains each read file with no owner's execute bit, which `commit_paths` checks (n270)."""
+    from apilane import classify
     kind, leak = [], []
-    needles = [KEY_PREFIX] + ([key.encode()] if key else [])
+    needles = [KEY_PREFIX] + [k.encode() for k in classify.values(key)]
     for rel in changed:
         p = os.path.join(tree, rel)
         if strict and not _real_parts(tree, rel):  # B4: a folder on the way became a link or another kind

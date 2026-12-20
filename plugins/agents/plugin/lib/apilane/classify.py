@@ -162,11 +162,17 @@ def classify(envelope, raw_rc, roots, structured):
     return (STATUS_OK if ok else STATUS_DEGENERATE), reasons
 
 
+def values(key):
+    """The strings a scan for `key` looks for: the lane's key, or each string a job's providers
+    send (`Provider.secrets`); none where there is neither."""
+    return tuple(k for k in ((key,) if isinstance(key, str) else key or ()) if k)
+
+
 def holds_secret(text, key):
-    """True when `text` holds the key's value or an age secret key's prefix."""
+    """True when `text` holds the key's value, or one of several, or an age secret key's prefix."""
     if not text:
         return False
-    if key and key in text:
+    if any(k in text for k in values(key)):
         return True
     return AGE_PREFIX in text.upper()
 
