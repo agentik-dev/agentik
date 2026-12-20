@@ -47,7 +47,8 @@ LOG_KIND, DRAFT_KIND = "log", "draft"
 # R3, from gatesconfirm (eg5 R1 check 1, R8, R13): an agent's variables and process names
 SESSION_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AGENTIK_ROLE")
 AGENT_FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_", "CODEX_")
-OWNER_NAMES = ("CLAUDE_CONFIG_DIR",)       # the one CLAUDE_* name the owner's shell sets
+# s1-codex-owner-confirm R5: an agent's own config folder, which the owner's shell sets
+OWNER_NAMES = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
 AGENTS = ("claude", "agy", "antigravity", "auggie", "codex")
 PS = "/bin/ps"                              # by full path: no PATH entry chooses it
 WALL = 10.0                                 # seconds for the one ps call

@@ -79,7 +79,7 @@ def _lists(path, names):
 class CodexIsAnAgent(unittest.TestCase):
 
     def test_a_codex_variable_is_an_agents_session(self):
-        for var in ("CODEX_THREAD_ID", "CODEX_HOME", "CODEX_SANDBOX"):
+        for var in ("CODEX_THREAD_ID", "CODEX_SANDBOX"):
             with self.subTest(var=var):
                 why = batchaccept.in_session({"HOME": "/h", var: "x"}, lambda: PERSON)
                 self.assertEqual(why, "the environment holds %s" % var)
@@ -93,6 +93,13 @@ class CodexIsAnAgent(unittest.TestCase):
     def test_a_person_with_no_agents_mark_passes(self):
         env = {"HOME": "/h", "MYCODEX_X": "1", "CODEXX": "1"}
         self.assertIsNone(batchaccept.in_session(env, lambda: PERSON + ["codexbar"]))
+
+    def test_r5_a_persons_codex_home_passes(self):
+        """R5: `CODEX_HOME` is set in a person's shell as `CLAUDE_CONFIG_DIR` is."""
+        self.assertIsNone(batchaccept.in_session({"HOME": "/h", "CODEX_HOME": "/x"},
+                                                 lambda: PERSON))
+        why = batchaccept.in_session({"CODEX_HOME": "/x", "CODEX_THREAD_ID": "t"}, lambda: PERSON)
+        self.assertEqual(why, "the environment holds CODEX_THREAD_ID")
 
     def test_a_codex_script_under_an_interpreter_is_hosted(self):
         self.assertEqual(batchaccept.hosted(["node", "/opt/x/bin/codex"]), "codex")

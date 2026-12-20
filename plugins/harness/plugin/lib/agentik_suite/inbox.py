@@ -55,7 +55,8 @@ SENTENCE = "question %s holds text on its answer line"  # the pointer's text, se
 # its agents' variable families and process names, copied, since no plugin imports another's module
 MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AGENTIK_ROLE")
 FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_", "CODEX_")
-OWNER_NAMES = ("CLAUDE_CONFIG_DIR",)  # the one CLAUDE_* name the owner's shell sets
+# s1-codex-owner-confirm R5: an agent's own config folder, which the owner's shell sets
+OWNER_NAMES = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
 AGENTS = ("claude", "agy", "antigravity", "auggie", "codex")
 PS = "/bin/ps"  # by full path: no PATH entry chooses it
 

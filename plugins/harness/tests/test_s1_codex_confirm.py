@@ -147,7 +147,7 @@ def _lists(path, names):
 class CodexAnswerYes(Base):
 
     def test_answer_yes_refused_with_a_codex_variable(self):
-        for name in ("CODEX_THREAD_ID", "CODEX_HOME", "CODEX_SANDBOX"):
+        for name in ("CODEX_THREAD_ID", "CODEX_SANDBOX"):
             with self.subTest(name=name):
                 err = self.refused("--say", "north", "--yes", **{name: "1"})
                 self.assertIn(name, err)
@@ -181,6 +181,12 @@ class RealPs(unittest.TestCase):
     def test_a_person_passes(self):
         self.assertEqual(under_parent(self, "inbox"), "passed")
         self.assertEqual(under_parent(self, "inbox", "codexbar"), "passed")
+
+    def test_r5_a_persons_codex_home_passes(self):
+        """R5: `CODEX_HOME` is set in a person's shell as `CLAUDE_CONFIG_DIR` is."""
+        self.assertEqual(under_parent(self, "inbox", None, "CODEX_HOME=/x"), "passed")
+        self.assertEqual(under_parent(self, "inbox", None, "CODEX_HOME=/x", "CODEX_THREAD_ID=t"),
+                         "the environment holds CODEX_THREAD_ID")
 
 
 class CopiesAreEqual(unittest.TestCase):

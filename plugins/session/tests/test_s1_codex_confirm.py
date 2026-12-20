@@ -22,7 +22,7 @@ PERSON = ["zsh", "login", "launchd"]
 
 # ---- R1, check 1: the variable and the ancestor ------------------------------------------------
 
-@pytest.mark.parametrize("var", ["CODEX_THREAD_ID", "CODEX_HOME", "CODEX_SANDBOX"])
+@pytest.mark.parametrize("var", ["CODEX_THREAD_ID", "CODEX_SANDBOX"])
 def test_a_codex_variable_is_an_agents_session(var):
     why = gatesconfirm.in_session({"HOME": "/h", var: "x"}, lambda: PERSON)
     assert why == f"the environment holds {var}"
@@ -37,6 +37,14 @@ def test_a_codex_ancestor_is_an_agents_session(name):
 def test_a_person_with_no_agents_mark_passes():
     env = {"HOME": "/h", "MYCODEX_X": "1", "CODEXX": "1"}
     assert gatesconfirm.in_session(env, lambda: PERSON + ["codexbar"]) is None
+
+
+def test_r5_a_persons_codex_home_passes():
+    """R5: `CODEX_HOME` is Codex's own config folder, set in a person's shell as
+    `CLAUDE_CONFIG_DIR` is; a Codex session is known by its other marks and its ancestor."""
+    assert gatesconfirm.in_session({"HOME": "/h", "CODEX_HOME": "/x"}, lambda: PERSON) is None
+    why = gatesconfirm.in_session({"CODEX_HOME": "/x", "CODEX_THREAD_ID": "t"}, lambda: PERSON)
+    assert why == "the environment holds CODEX_THREAD_ID"
 
 
 def test_gates_write_refuses_a_codex_variable_before_the_terminal_opens(lw):

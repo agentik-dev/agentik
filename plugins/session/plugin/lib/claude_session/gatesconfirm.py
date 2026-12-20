@@ -60,7 +60,8 @@ import unicodedata
 
 SESSION_MARKERS = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENTIK_DRIVER", "AGENTIK_ROLE")
 AGENT_FAMILIES = ("CLAUDE_", "ANTIGRAVITY_", "GEMINI_", "AUGMENT_", "CODEX_")  # eg5 R1 (1): prefixes
-OWNER_NAMES = ("CLAUDE_CONFIG_DIR",)        # eg5 R8: the one CLAUDE_* name the owner's shell sets
+# eg5 R8, s1-codex-owner-confirm R5: an agent's own config folder, which the owner's shell sets
+OWNER_NAMES = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
 AGENTS = ("claude", "agy", "antigravity", "auggie", "codex")             # eg5 R1: by base name
 # eg5 R1 (3), R11 D1, R12 F1: an accepted parent is named by its executable's path, which the
 # kernel gives (never argv[0], which its starter sets); never tmux, screen or an editor's panel

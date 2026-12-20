@@ -74,7 +74,7 @@ class Approve(unittest.TestCase):
         self.assertEqual(self.screened, [])
 
     def test_a_codex_variable_refuses_before_any_screen(self):
-        for name in ("CODEX_THREAD_ID", "CODEX_HOME", "CODEX_SANDBOX"):
+        for name in ("CODEX_THREAD_ID", "CODEX_SANDBOX"):
             with self.subTest(name=name):
                 self.refused("err.issue.send.inside", **{name: "1"})
 
@@ -127,6 +127,12 @@ class RealPs(unittest.TestCase):
     def test_a_person_reaches_the_screen(self):
         self.assertEqual(under_parent(self, "send"), "screened")
         self.assertEqual(under_parent(self, "send", "codexbar"), "screened")
+
+    def test_r5_a_persons_codex_home_passes(self):
+        """R5: `CODEX_HOME` is set in a person's shell as `CLAUDE_CONFIG_DIR` is."""
+        self.assertEqual(under_parent(self, "send", None, "CODEX_HOME=/x"), "screened")
+        self.assertEqual(under_parent(self, "send", None, "CODEX_HOME=/x", "CODEX_THREAD_ID=t"),
+                         "err.issue.send.inside")
 
     def test_send_reads_the_listing_by_the_inboxs_one_copy(self):
         with open(send.__file__, encoding="utf-8") as fh:
