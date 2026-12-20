@@ -892,6 +892,30 @@ class PortTest(World):
             with self.assertRaisesRegex(ValueError, "127.0.0.1"):
                 endpoint(url=url)
 
+    def test_x1_another_way_to_write_this_machine_is_refused(self):
+        for host in ("127.1", "127.000.000.001", "2130706433", "0x7f000001", "0177.0.0.1",
+                     "127.0.0.1.", "0.0.0.0", "0", "[::]", "[::ffff:127.0.0.1]",
+                     "[::ffff:7f00:1]", "localhost.", "x.localhost",
+                     # the same machine again, in forms a client's own url parser reads
+                     "127.1.", "X.LocalHost.", "[::127.0.0.1]", "[::ffff:0.0.0.0]",
+                     "[0:0:0:0:0:0:0:1]", "127%2e0.0.1", "%6cocalhost",
+                     "\uff11\uff12\uff17\u30020.0.1", "local\u00adhost"):
+            for url in ("http://%s:45871/base" % host, "https://%s" % host):
+                with self.assertRaises(ValueError, msg=ascii(url)) as said:
+                    endpoint(url=url)
+                self.assertTrue(str(said.exception).startswith(
+                    "url: a worker reaches an endpoint on this machine at localhost, 127.0.0.1 "
+                    "or [::1], not at "), (ascii(url), str(said.exception)))
+
+    def test_x1_the_three_forms_and_another_host_as_before(self):
+        for host, port in (("localhost", 45871), ("LocalHost", 45871), ("127.0.0.1", 45871),
+                           ("[::1]", 45871), ("example.com", None), ("192.0.2.7", None),
+                           ("[2001:db8::1]", None), ("127.example.com", None),
+                           ("example.com.", None), ("notlocalhost", None),
+                           ("[::ffff:192.0.2.7]", None), ("b\u00fccher.example", None)):
+            with mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("resolved")):
+                self.assertEqual(endpoint(url="http://%s:45871" % host).port, port, ascii(host))
+
 
 if __name__ == "__main__":
     unittest.main()

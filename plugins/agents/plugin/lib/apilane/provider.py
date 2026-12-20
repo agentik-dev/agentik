@@ -7,6 +7,8 @@ the provider's own words, for a misdeclared one. A limit the entry does not decl
 and is not applied. The value's text never holds the credential or a header's value.
 """
 import ipaddress
+import socket
+import urllib.parse
 
 import agents_providers as _table
 
@@ -46,22 +48,44 @@ class Endpoint:
             ",".join(sorted(self.headers)) or "none")
 
 
+def _this_machine(host):
+    """True when a url's host means this machine by its own text: read as a url's client reads
+    it (its percent escapes and its other Unicode forms undone), then by the system's own number
+    parser, which takes the short, octal, hex and one-number forms. No name is resolved."""
+    host = urllib.parse.unquote(host)
+    try:
+        host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        pass                            # no name a server has: read as it stands
+    host = host.lower().rstrip(".")
+    if host.rpartition(".")[2] == "localhost":
+        return True
+    try:
+        address = ipaddress.IPv4Address(socket.inet_aton(host))
+    except (OSError, ValueError):
+        try:
+            address = ipaddress.IPv6Address(host.partition("%")[0])
+        except ValueError:
+            return False
+        if int(address) >> 32 in (0, 0xffff) and int(address) > 1:     # an IPv4 address inside
+            address = ipaddress.IPv4Address(int(address) & 0xffffffff)
+    return address.is_loopback or address.is_unspecified
+
+
 def loopback_port(url):
-    """The port of a url whose host is written as loopback, else None. A name that resolves to
-    loopback by a hosts file, and this machine's own address, are another host. The sandbox's
-    one-port rule names 127.0.0.1 and ::1 alone, so any other loopback address is refused."""
+    """The port of a url whose host is written `localhost`, `127.0.0.1` or `[::1]`, else None. The
+    sandbox's one-port rule holds those three alone, so any other way to write this machine is
+    refused and never read as another host. A name that resolves here by a hosts file or a name
+    server, and this machine's own outside address, are another host."""
     u = _table.split(url)
     host = u.hostname or ""
-    if host != "localhost":
-        try:
-            address = ipaddress.ip_address(host)
-        except ValueError:
-            return None
-        if not address.is_loopback:
-            return None
-        if str(address) not in ("127.0.0.1", "::1"):
+    if u.netloc.startswith("["):
+        host = "[%s]" % host
+    if host not in ("localhost", "127.0.0.1", "[::1]"):
+        if _this_machine(host.strip("[]")):
             raise ProviderError("url: a worker reaches an endpoint on this machine at localhost, "
                                 "127.0.0.1 or [::1], not at %s" % host)
+        return None
     return _table.port_of(u) or (443 if u.scheme == "https" else 80)
 
 
