@@ -232,8 +232,8 @@ class ValueTest(unittest.TestCase):
 
 
 # The stub the worker runs in these tests: its prompt is a JSON script on stdin. It writes what it
-# was started with, then plays its steps: a line for stdout, a line for stderr, a pause, a process
-# of its own in its group.
+# was started with, then plays its steps: a line for stdout, text for stdout as it stands, a line
+# for stderr, a pause, a process of its own in its group.
 STUB = r'''#!@PYTHON@
 import json, os, subprocess, sys, time
 script = json.loads(sys.stdin.read())
@@ -244,6 +244,9 @@ for step in script["steps"]:
     what, value = step
     if what == "out":
         sys.stdout.write((value if isinstance(value, str) else json.dumps(value)) + "\n")
+        sys.stdout.flush()
+    elif what == "raw":
+        sys.stdout.write(value)
         sys.stdout.flush()
     elif what == "err":
         sys.stderr.write(value + "\n")
@@ -562,6 +565,41 @@ class LeakTest(World):
                 self.assertEqual(left, ["run.json"], steps)
                 shutil.rmtree(self.run_dir)
 
+    def test_x3_a_leak_reads_before_the_ceiling_the_same_response_passes(self):
+        over, told = message("m1", 101, 0), message("m1", 101, 0, text="made-up " + CRED)
+        both = json.dumps(over) + "\n" + json.dumps(told)      # one write, so one read
+        for steps in ([["out", told]], [["out", both]], [["err", CRED], ["out", over]]):
+            got = self.go(steps, provider=endpoint(FULL, max_total_tokens=100))
+            self.assertEqual((got.state, got.reason, got.result_path), ("leak", None, None),
+                             steps)
+        got = self.go([["out", over]], provider=endpoint(FULL, max_total_tokens=100))
+        self.assertEqual(got.state, "ceiling")
+
+    def test_x3_the_longest_secret_cut_between_two_pieces_of_a_line(self):
+        provider = endpoint(FULL)
+        self.assertLess(min(map(len, provider.secrets)), len(CRED) - 1)
+        with mock.patch.object(mod("run"), "PIECE", 1):     # each read of a line is a piece
+            got = self.go([["raw", "made-up text with " + CRED[:-1]], ["sleep", 0.5],
+                           ["raw", CRED[-1:] + "\n"], ["out", result()]], provider=provider)
+        self.assertEqual((got.state, got.result_path), ("leak", None))
+
+    def test_x3_an_age_key_is_looked_for_where_no_secret_is_named(self):
+        provider = endpoint()
+        self.assertEqual(provider.secrets, ())
+        got = self.go([["err", "AGE-SECRET" + "-KEY-1MADEUPMADEUP"], ["out", result()]],
+                      provider=provider)
+        self.assertEqual((got.state, got.result_path), ("leak", None))
+
+    def test_x3_a_header_s_value_in_the_form_json_writes_it(self):
+        value = 'made-up "quoted" value \u00e9'
+        with mock.patch.dict(CALLER, {"MADE_UP_HEADER": value}):
+            provider = endpoint(headers_env={"x-made-up": "MADE_UP_HEADER"})
+        for form in (json.dumps(value), json.dumps(value, ensure_ascii=False)):
+            self.assertNotIn(value, form)
+            got = self.go([["out", '{"type": "system", "made-up": %s}' % form],
+                           ["out", result()]], provider=provider)
+            self.assertEqual((got.state, got.result_path), ("leak", None), form)
+
     def test_w10_the_placeholder_is_no_secret(self):
         got = self.go([["err", PLACEHOLDER], ["out", result(result=ANSWER + PLACEHOLDER)]],
                       provider=endpoint())
@@ -685,6 +723,25 @@ class RootsTest(unittest.TestCase):
                               capture_output=True, text=True, timeout=60, cwd=self.run_dir)
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         self.assertTrue(os.path.isdir(deep))
+
+    def test_x3_a_state_folder_handed_whole_stays_held(self):
+        folders = [os.path.join(self.home, ".local/state", n) for n in (
+            "agentik", "agentik-agents", "agentik-other")]
+        held = [f for f in self.files if "/.local/state/" in f]
+        self.assertEqual(len(held), 3)
+        plain = put(os.path.join(self.root, "plain.txt"))
+        got = self.tried(held + [plain], read=folders + [plain], write=folders)
+        self.assertEqual(got, dict({p: "" for p in held}, **{plain: "r"}))
+
+    def test_x3_a_later_state_folder_where_the_folder_of_every_state_is_a_link(self):
+        home, held = os.path.join(self.root, "other"), os.path.join(self.root, "held")
+        os.makedirs(os.path.join(home, ".local"))
+        os.makedirs(held)
+        os.symlink(held, os.path.join(home, ".local/state"))
+        late, plain = (os.path.join(held, p) for p in ("agentik-later/a.json", "later/a.json"))
+        got = self.tried([late, plain], read=[held], write=[held], home=home,
+                         late=lambda: [put(p) for p in (late, plain)])
+        self.assertEqual(got, {late: "", plain: "rw"})
 
     def test_w8_a_git_folder_and_the_tag_stay_held_in_the_run_folder(self):
         git = put(os.path.join(self.run_dir, "tree/.git/config"))
@@ -838,6 +895,28 @@ print(json.dumps(out))
 """
 
 
+# the same port by another protocol, then at two addresses that are not this machine's; each
+# socket is bound to the loopback interface first, so no packet leaves the machine
+ELSEWHERE = """
+import json, socket, sys
+port, out = int(sys.argv[1]), []
+for kind, host in ((socket.SOCK_DGRAM, "127.0.0.1"), (socket.SOCK_STREAM, "127.0.0.2"),
+                   (socket.SOCK_STREAM, "192.0.2.1")):
+    s = socket.socket(socket.AF_INET, kind)
+    s.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex("lo0"))     # IP_BOUND_IF
+    s.settimeout(0.5)
+    try:
+        s.sendto(b"x", (host, port)) if kind == socket.SOCK_DGRAM else s.connect((host, port))
+        out.append("sent")
+    except PermissionError:
+        out.append("refused")
+    except OSError:
+        out.append("tried")
+    s.close()
+print(json.dumps(out))
+"""
+
+
 class PortTest(World):
     """W9 (R9): a worker for a loopback endpoint reaches the one port of its url."""
 
@@ -880,6 +959,16 @@ class PortTest(World):
                         done = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
                     self.assertEqual((json.loads(done.stdout or "0"), done.stderr), (want, ""),
                                      (host, net))
+
+    def test_x3_the_port_by_udp_and_at_another_host_is_refused(self):
+        on_macos(self)
+        port = self.listen(socket.AF_INET, ("127.0.0.1", 0))
+        cmd = mod("wall").wrap([PYTHON, "-I", "-S", "-c", ELSEWHERE, str(port)], read=[],
+                               write=[], net="loopback:%d" % port, home=self.home)
+        # the control is the same command without the wall: the kernel lets each one try
+        for argv, want in ((cmd, ["refused"] * 3), (cmd[3:], ["sent", "tried", "tried"])):
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=60, cwd="/")
+            self.assertEqual((json.loads(done.stdout or "0"), done.stderr), (want, ""))
 
     def test_w9_run_shard_picks_the_mode_by_the_url(self):
         for url, net in ((URL, "loopback:45871"), ("http://localhost:45872", "loopback:45872"),
