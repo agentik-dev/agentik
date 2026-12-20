@@ -681,6 +681,55 @@ class Plug(unittest.TestCase):
         self.assertEqual(plug.plain((float("nan"), {"k": [float("inf")]})), ["nan", {"k": ["inf"]}])
         self.unchanged(before)
 
+    def free_port(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        return port
+
+    def set_up_lane(self, listen=None):
+        """The lane set up by a backends file in the made-up home; the router's address and the
+        upstream are free loopback ports (the router reads its address from a variable only)."""
+        self.write_backends(json.dumps({"default": {
+            "url": "http://127.0.0.1:%d" % self.free_port(), "model": "made-up-model"}}))
+        self.listen = listen or "127.0.0.1:%d" % self.free_port()
+        return {"AGENTROUTE_LISTEN": self.listen,
+                "AGENTROUTE_UPSTREAM": "http://127.0.0.1:%d" % self.free_port()}
+
+    def run_loop(self, argv, **extra):
+        return subprocess.run(LOOPBACK + argv, cwd=self.t, env=self.env(**extra),
+                              capture_output=True, timeout=60)
+
+    def answering(self, status):
+        """A listener on a loopback port that answers every request with `status`."""
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                self.send_response(status)
+                self.send_header("content-length", "0")
+                self.end_headers()
+            do_GET = do_HEAD
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return "127.0.0.1:%d" % srv.server_address[1]
+
+    @staticmethod
+    def lane_block(out):
+        return out.split("  Local lane:\n", 1)[1].split("\n\n", 1)[0].splitlines()
+
+    @staticmethod
+    def fails_counted(block):
+        counted = [ln for ln in block if re.match(r"^      \d+ ok  \d+ warn  \d+ FAIL", ln)]
+        return int(re.search(r"(\d+) FAIL", counted[-1]).group(1))
+
     # acceptance 1
     def test_19_router_not_started_json(self):
         doc = self.answer(self.run_loop([A, "doctor", "--json"], **self.set_up_lane()), 1)
