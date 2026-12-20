@@ -671,6 +671,7 @@ def main() -> int:
     provider_checks()
     fix4_checks()
     fix5_checks()
+    fix9_checks()
     print(f"\n{passed} passed, {failed} failed")
     return 1 if failed else 0
 
@@ -2377,6 +2378,132 @@ def fix5_checks() -> None:
           "a folded Authorization under User-Agent for a Claude model: a 200, the upstream gets the fold",
           f"{st} {len(UpstreamStub.seen)} {ua!r} {data[:200]!r}")
     reach_stop(proc)
+
+
+# One process loads the router once per case, in process, with the case's environment, and
+# reads what it built: each provider's faults, the connection object connect() builds for a url
+# (nothing is dialled), the servers and their sizes, and, for a Claude model's request, the
+# connection object the relay asked for: the probe's own connect() hands back an object that
+# sends nothing, so no request leaves the probe whatever the url says.
+FIX9_PROBE = r'''
+import http.client, importlib.machinery, importlib.util, json, os, sys, threading
+router, cases = sys.argv[1], json.loads(sys.argv[2])
+saved = dict(os.environ)
+out = []
+for n, case in enumerate(cases):
+    os.environ.clear(); os.environ.update(saved); os.environ.update(case["env"])
+    ld = importlib.machinery.SourceFileLoader("agentroute_fix9_%d" % n, router)
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld)); ld.exec_module(m)
+    got = {"faults": {k: list(p.faults) for k, p in m.PROVIDERS.items()}, "conn": {}}
+    for url in case.get("connect", []):
+        try:
+            c, _ = m.connect(url)
+            got["conn"][url] = [c.host, c.port, type(c).__name__]
+        except Exception as exc:
+            got["conn"][url] = ["raised", type(exc).__name__]
+    if case.get("sizes"):
+        got["servers"] = [list(m.server_of(m.PROVIDERS[k].url)) for k in case["sizes"]]
+        got["sizes"] = [m.SERVER_SIZES.get(m.server_of(m.PROVIDERS[k].url)) for k in case["sizes"]]
+    if case.get("claude"):
+        seen, real = [], m.connect
+        class Held:
+            def request(self, *a, **k): raise RuntimeError("made-up: the probe sends nothing")
+            def close(self): pass
+        def held(base, real=real, seen=seen, Held=Held):
+            try:
+                c, u = real(base)
+            except Exception as exc:
+                seen.append(["raised", type(exc).__name__])
+                raise
+            seen.append([c.host, c.port, type(c).__name__])
+            return Held(), u
+        m.connect = held
+        h, p = m.LISTEN.rsplit(":", 1)
+        srv = m.Server((h, int(p)), m.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        k = http.client.HTTPConnection(h, int(p), timeout=10)
+        k.request("POST", "/v1/messages", body=json.dumps({"model": "claude-opus-4", "max_tokens": 8,
+                  "messages": [{"role": "user", "content": "hi"}]}),
+                  headers={"Content-Type": "application/json", "Authorization": "Bearer made-up-session-0019"})
+        r = k.getresponse()
+        got["status"], got["body"] = r.status, r.read().decode("utf-8", "replace")[:300]
+        got["built"] = seen
+        srv.shutdown(); srv.server_close()
+    out.append(got)
+print(json.dumps(out))
+'''
+
+
+def fix9_probe(cases: list) -> list:
+    """FIX9_PROBE's answer for each case; each case's env has its own state folder and port."""
+    for c in cases:
+        state = tempfile.mkdtemp(prefix="agentroute-fix9-")
+        c["env"] = dict({"AGENTROUTE_STATE_DIR": state, "AGENTROUTE_LOG": state + "/requests.jsonl",
+                         "AGENTROUTE_PING_AFTER_S": "0", "AGENTROUTE_LISTEN": f"127.0.0.1:{free_port()}",
+                         "AGENTROUTE_UPSTREAM": f"http://127.0.0.1:{free_port()}"}, **c["env"])
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
+    r = subprocess.run([PY, "-c", FIX9_PROBE, str(ROUTER), json.dumps(cases)], env=e,
+                       capture_output=True, text=True, timeout=60)
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        print("  probe: " + (r.stdout + r.stderr)[-600:])
+        return [{} for _ in cases]
+
+
+def fix9_checks() -> None:
+    xdg = pathlib.Path(tempfile.mkdtemp(prefix="agentroute-fix9-"))
+    conf = xdg / "agentik" / "agents"
+    conf.mkdir(parents=True)
+    cfg = conf / "config.yaml"
+    V = reach_stub("V9", {"/v1/models": (200, json.dumps({"data": [{"id": "made-up-one"}]}).encode())})
+    B = reach_stub("B9", {"/v1/models": (200, json.dumps({"data": [{"id": "made-up-one"}]}).encode())})
+    vp, bp, up = free_port(), free_port(), free_port()
+    start(V, vp); start(B, bp); start(UpstreamStub, up)
+    vurl, burl = f"http://127.0.0.1:{vp}", f"http://127.0.0.1:{bp}"
+    state = pathlib.Path(tempfile.mkdtemp(prefix="agentroute-fix9-state-"))
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
+    base.update(T_PROVIDER_FORM="1", T_ROOTS_CONFIG=str(cfg), XDG_CONFIG_HOME=str(xdg),
+                AGENTROUTE_UPSTREAM=f"http://127.0.0.1:{up}", AGENTROUTE_PING_AFTER_S="0",
+                AGENTROUTE_STATE_DIR=str(state), AGENTROUTE_LOG=str(state / "requests.jsonl"))
+
+    def env(**extra):
+        return dict(base, AGENTROUTE_LISTEN=f"127.0.0.1:{free_port()}", **extra)
+
+    def run(e, *args, timeout=20):
+        argv, es = router_cmd(e, *args)
+        try:
+            return subprocess.run(argv, env=es, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(argv, "timeout", "", f"still running after {timeout} s")
+
+    v_entry = f"  v:\n    kind: endpoint\n    url: {vurl}\n    model: made-up-one\n"
+    plug = ROUTER.parent / "agents_plug.py"
+    table = json.dumps({"default": {"kind": "endpoint", "url": vurl, "model": "made-up-one"}})
+
+    print("== fix9 L1: the upstream's url is no table entry; an empty port is the scheme's, any other wrong port dials nothing ==")
+    # The empty port would dial port 80 or 443 of the loopback address: the object is read, nothing is sent.
+    empties = ("http://127.0.0.1:", "https://127.0.0.1:")
+    wrongs = ("http://127.0.0.1:99999", "http://127.0.0.1:0", "http://127.0.0.1:x", "http://127.0.0.1:80:9")
+    got = fix9_probe([{"env": {"AGENTROUTE_UPSTREAM": u, "AGENTROUTE_BACKENDS": table}, "claude": True}
+                      for u in empties + wrongs])
+    for u, g, want in zip(empties, got, (["127.0.0.1", 80, "HTTPConnection"], ["127.0.0.1", 443, "HTTPSConnection"])):
+        check(g.get("built") == [want] and g.get("status") == 502,
+              f"upstream {u}: a Claude model's request builds its connection to {want[0]} port {want[1]} "
+              "(read from the object, nothing sent)", str(g)[:300])
+    for u, g in zip(wrongs, got[len(empties):]):
+        check(g.get("built") == [["raised", "ValueError"]] and g.get("status") == 502 and "unreachable" in g.get("body", ""),
+              f"upstream {u}: a Claude model's request is a 502 with no connection object built", str(g)[:300])
+        e = env(AGENTROUTE_UPSTREAM=u, AGENTROUTE_BACKENDS=table)
+        rc, rj = run(e, "--check"), run(e, "--check", "--json")
+        out = rc.stdout + rc.stderr + rj.stdout + rj.stderr
+        x = [r for r in json_rows(rj) if r.get("what") == "upstream"]
+        line = plain_rows(rc.stdout, u)
+        check("Traceback" not in out and x and x[0].get("state") == "fail" and "cannot reach" in x[0].get("detail", "")
+              and line and "cannot reach" in line[0] and rc.returncode == 1 and rj.returncode == 1,
+              f"upstream {u}: --check and --check --json end with no traceback; an upstream it cannot reach",
+              out[-300:])
+
 
 
 def _quiet_post(p, model):

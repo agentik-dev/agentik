@@ -138,6 +138,23 @@ def url_path(url: str) -> str:
 UPSTREAM_PATH = url_path(UPSTREAM)
 
 
+def upstream_base(url: str) -> str:
+    """The upstream's url as the router dials it. It is no table entry: where it writes an empty
+    port (`http://host:`) that port is the scheme's, as at the base, so the colon goes; any other
+    port is left as written, for connect to read or refuse."""
+    try:
+        u = urllib.parse.urlsplit(url)
+    except ValueError:
+        return url
+    if not u.netloc.endswith(":") or agents_providers.port_text(u) != "":
+        return url
+    i = url.index(u.netloc) + len(u.netloc)
+    return url[:i - 1] + url[i:]
+
+
+UPSTREAM_BASE = upstream_base(UPSTREAM)
+
+
 def server_of(url: str) -> tuple:
     """A server: the url's scheme, host and port (agents_providers.port_of's), the port filled in
     from the scheme. A url urlsplit or port_of refuses is a misdeclared entry's (never served):
@@ -596,7 +613,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "wall_s": round(time.time() - t0, 3)})
             write_ledger(rec)
             return
-        self._relay(UPSTREAM, UPSTREAM_PATH + self.path, raw if self.command == "POST" else None, body, rec, t0,
+        self._relay(UPSTREAM_BASE, UPSTREAM_PATH + self.path, raw if self.command == "POST" else None, body, rec, t0,
                     self._upstream_headers)
 
     # ---- header policies
@@ -839,7 +856,7 @@ def check(as_json: bool = False, t=None) -> int:
             row("fail", "upstream", "AGENTROUTE_UPSTREAM carries a query or a fragment; "
                 "give it as scheme://host[:port][/path]")
         else:
-            st, _ = _get(UPSTREAM + "/api/hello", 5.0, "HEAD")
+            st, _ = _get(UPSTREAM_BASE + "/api/hello", 5.0, "HEAD")
             row("ok", "upstream", f"{UPSTREAM} reachable (HEAD /api/hello status {st})")
             if UPSTREAM_PATH.lower().endswith("/v1"):
                 row("warn", "upstream", v1_words(UPSTREAM, UPSTREAM_PATH))
@@ -847,6 +864,9 @@ def check(as_json: bool = False, t=None) -> int:
         row("unknown", "upstream", f"{UPSTREAM} timed out ({exc})")
     except OSError as exc:
         row("fail", "upstream", f"{UPSTREAM} unreachable ({exc})")
+    except ValueError as exc:                 # connect refuses its port: nothing is dialled
+        row("fail", "upstream", f"the router cannot reach {UPSTREAM}: {exc}",
+            "give AGENTROUTE_UPSTREAM as scheme://host[:port][/path], a port from 1 to 65535")
     # 3. the provider table, the retired inputs, the local default
     if TABLE.fault:
         f = TABLE.fault
