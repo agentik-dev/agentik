@@ -2368,8 +2368,15 @@ def fix5_checks() -> None:
     check(st == 200 and len(V.seen) == 1 and V.seen[-1]["headers"].get("user-agent") == "ua/1\tmade-up",
           "  a tab in a value: served and relayed", f"{st} {len(V.seen)}")
 
+    print("== fix5 G4: a folded header for a Claude model goes upstream as the base relays it ==")
+    UpstreamStub.seen.clear(); V.seen.clear()
+    st, data = raw_post(port, "User-Agent: ua/1\r\n Authorization: Bearer made-up-folded-0013\r\n",
+                        dict(body, model="claude-opus-4"))
+    ua = UpstreamStub.seen[-1]["headers"].get("user-agent", "") if UpstreamStub.seen else ""
+    check(st == 200 and len(UpstreamStub.seen) == 1 and not V.seen and "made-up-folded-0013" in ua,
+          "a folded Authorization under User-Agent for a Claude model: a 200, the upstream gets the fold",
+          f"{st} {len(UpstreamStub.seen)} {ua!r} {data[:200]!r}")
     reach_stop(proc)
-
 
 
 def _quiet_post(p, model):
