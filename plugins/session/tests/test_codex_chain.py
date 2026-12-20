@@ -774,3 +774,58 @@ def test_b2_the_tag_is_read_from_the_first_user_message(tmp_path):
         meta_line("made-up-0006", tmp_path, NOW), user_message(NOW, "a person's prompt"),
         user_message(NOW, "later, quoting " + tag))))
     assert codex_record.tagged(q, tag) is False                      # only the first counts
+
+
+NEWTHREAD = r"""#!{python}
+import json, os, signal, sys, time, pathlib
+sys.path.insert(0, {tests!r})
+from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
+from test_codex_chain import user_message
+home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
+def mark(s):
+    with open(log, "a") as f:
+        f.write(s + "\n")
+n = 1 + sum(1 for l in (log.read_text().splitlines() if log.exists() else []) if l.startswith("start"))
+mark("start %d" % n)
+signal.signal(signal.SIGINT, lambda s, f: (mark("INT"), sys.exit(0)))
+d = home / "sessions" / time.strftime("%Y/%m/%d"); d.mkdir(parents=True, exist_ok=True)
+now = time.time()
+with open(d / ("rollout-a-%d-%d.jsonl" % (os.getpid(), n)), "a") as f:
+    for l in (meta_line("a-%d" % n, os.getcwd(), now), user_message(now, sys.argv[-1]),
+              turn_context(now), task_started(now), token_count(now), task_complete(now + 0.1)):
+        f.write(json.dumps(l) + "\n")
+if n > 1:
+    sys.exit(0)
+time.sleep(0.5)
+b = d / ("rollout-b-%d.jsonl" % os.getpid())        # a second thread of this folder, turn open
+t = time.time()
+with open(b, "a") as f:
+    for l in (meta_line("b", os.getcwd(), t), user_message(t, "a new thread"), turn_context(t),
+              task_started(t), token_count(t)):
+        f.write(json.dumps(l) + "\n")
+mark("B open")
+c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
+(c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+time.sleep(2.0)
+with open(b, "a") as f:
+    f.write(json.dumps(task_complete(time.time())) + "\n")
+mark("B end")
+time.sleep(3.0)
+mark("exit")
+"""
+
+
+def test_b3_a_second_record_with_its_turn_open_holds_the_restart(box):
+    stub = box["stubs"] / "codex"
+    stub.write_text(NEWTHREAD.replace("{python}", sys.executable)
+                    .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    fx = Fx({**box["env"]})
+    c = codex_chain.Chain("crate-none-codex", [], "p", box["state"], fx,
+                          {"cap": 1, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
+                          grace=5, kill_grace=5, record_wait=10)
+    c.run()
+    log = box["log"].read_text().splitlines()
+    assert "B open" in log and "INT" in log and log.index("B end") < log.index("INT"), log
+    assert len(_starts(log)) == 2, log                  # the restart follows once B's turn ends
+    held = [l for l in fx.said if "has its turn open" in l]
+    assert len(held) == 1, fx.said                      # said once

@@ -451,6 +451,11 @@ class Chain:
                 why = str(e)
                 self._once("why", f"{why}; this sitting is not restarted")
                 continue
+            busy = codex_record.other_open(codex_record.sessions(self.env), self.cwd, start,
+                                           record.path)       # F3: again, just before
+            if busy is not None:
+                self._once("busy", f"{busy}; no restart until it ends")
+                continue
             self._charter = p
             self.fx.send(proc, signal.SIGINT)
             ended_by, term_at = "launcher", now

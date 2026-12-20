@@ -153,6 +153,26 @@ def started_here(root: Path, cwd, since: float) -> list:
     return out
 
 
+def other_open(root: Path, cwd, since: float, own) -> str | None:
+    """Why a restart must wait for another record (review 2, F3): a record of the folder
+    `cwd` begun at or after `since`, other than `own`, whose turn is open, or a record of
+    that span that cannot be read; None where there is none."""
+    want = _real(cwd)
+    for p in files(root, since):
+        if own is not None and _real(p) == _real(own):
+            continue
+        try:
+            m = meta(p)
+            if _real(m["cwd"]) != want or not at_or_after(m["started"], m["digits"], since):
+                continue
+            if Reader(p).read().turn_open:
+                return ("another Codex record of this folder begun at or after this start "
+                        f"has its turn open ({p.name})")
+        except Unread as e:
+            return f"a Codex record begun at or after this start cannot be read ({p.name}: {e})"
+    return None
+
+
 def _holds(item, tag: str) -> bool:
     """A `response_item` user message one of whose `input_text` parts holds `tag`."""
     if item.get("type") != "message" or item.get("role") != "user":
