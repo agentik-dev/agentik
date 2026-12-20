@@ -593,6 +593,21 @@ check "$( ! grep -q -- '--serve' "$ND/router.argv" && grep -q -- '--local-defaul
 code=$(curl -s -m 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$ND_PORT/api/hello" 2>/dev/null) || code=000
 check "$( [ "$code" = "000" ] && echo 0 || echo 1 )" "  and nothing listens on :$ND_PORT" "got '$code'"
 
+echo "== claude-local: a misdeclared local_default refuses at step 0, even with no preflight (R19) =="
+# The same copy and shim, the user file now naming as local_default an entry with no model:
+# --local-default fails, so the launcher refuses before a router or claude starts, and the
+# refusal does not rest on the preflight that CLAUDE_LOCAL_NO_PREFLIGHT skips.
+printf 'providers:\n  half:\n    kind: endpoint\n    url: http://127.0.0.1:9\nlocal_default: half\n' > "$ND/home/config.yaml"
+: > "$ND/router.argv"; : > "$FAKE_CLAUDE_LOG"
+out="$(env -u AGENTROUTE_BACKENDS CLAUDE_LOCAL_NO_PREFLIGHT=1 AGENTROUTE_LISTEN="127.0.0.1:$ND_PORT" "$ND/bin/claude-local" --not-a-real-flag 2>&1)"; rc=$?
+check "$( [ "$rc" != "0" ] && contains "$out" "misdeclared" && contains "$out" "model is required" && echo 0 || echo 1 )" \
+  "a misdeclared local_default: claude-local exits non-zero and says the entry's fault" "rc=$rc $out"
+check "$( [ ! -s "$FAKE_CLAUDE_LOG" ] && echo 0 || echo 1 )" "  and the fake claude does not start" "$(cat "$FAKE_CLAUDE_LOG")"
+check "$( ! grep -q -- '--serve' "$ND/router.argv" && grep -q -- '--local-default' "$ND/router.argv" && echo 0 || echo 1 )" \
+  "  and no router starts" "$(cat "$ND/router.argv")"
+code=$(curl -s -m 1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$ND_PORT/api/hello" 2>/dev/null) || code=000
+check "$( [ "$code" = "000" ] && echo 0 || echo 1 )" "  and nothing listens on :$ND_PORT" "got '$code'"
+
 echo
 printf '%d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]
