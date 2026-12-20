@@ -9,10 +9,14 @@ takes a loopback port from the system, and every key is made up.
 """
 import hashlib
 import importlib
+import json
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace as NS
+from unittest import mock
 
 sys.dont_write_bytecode = True
 REPO = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -145,6 +149,277 @@ class TodayTest(unittest.TestCase):
                                                  net=net, home=H)
             self.assertEqual(got[:2] + got[3:], ["/usr/bin/sandbox-exec", "-p", CLAUDE, "--bare"])
             self.assertEqual(got[2].split("\n"), PROFILE + rules, net)
+
+
+# ------------------------------------------------------------------ a worker with an endpoint
+CRED, HEADER = "made-up-credential-71c4e0", "made-up-header-value-93aa"
+CALLER = {"MADE_UP_KEY": CRED, "MADE_UP_HEADER": HEADER, "MADE_UP_TEAM": "made-up-team"}
+PLACEHOLDER = "agentik-no-credential"
+URL = "http://127.0.0.1:45871/base"
+SMALL = {"kind": "endpoint", "url": URL, "model": "made-up-model"}
+FULL = dict(SMALL, credential_env="MADE_UP_KEY", max_concurrency=2, context_tokens=64000,
+            headers_env={"x-made-up": "MADE_UP_HEADER", "x-team": "MADE_UP_TEAM"},
+            max_output_tokens=8000, default_effort="low", max_effort="medium", fold_system=True,
+            models_url="http://127.0.0.1:45871/v1/models", max_turns=12, max_total_tokens=90000,
+            stream_idle_sec=600, compat_proxy=False, models={"review": "made-up-reviewer"})
+
+
+def endpoint(entry=None, kind="explore", **more):
+    """The value `run_shard(provider=)` takes, from a made-up entry of the table."""
+    import agents_providers
+    entry = dict(SMALL if entry is None else entry, **more)
+    return mod("provider").make(agents_providers.Provider("made-up", entry, CALLER), kind)
+
+
+class ValueTest(unittest.TestCase):
+    """W2 (R1): from a provider of the table and a job type, the small value the worker takes."""
+
+    def test_w2_the_value_and_the_type_s_own_model(self):
+        got = endpoint(FULL, "review")
+        self.assertEqual(
+            (got.url, got.model, got.effort, got.max_turns, got.max_total_tokens,
+             got.context_tokens, got.max_output_tokens, got.stream_idle_sec, got.credential,
+             got.headers, got.port),
+            (URL, "made-up-reviewer", "medium", 12, 90000, 64000, 8000, 600, CRED,
+             {"x-made-up": HEADER, "x-team": "made-up-team"}, 45871))
+        self.assertEqual(endpoint(FULL, "explore").model, "made-up-model")
+        got = endpoint()
+        self.assertEqual((got.max_turns, got.max_total_tokens, got.context_tokens,
+                          got.max_output_tokens, got.stream_idle_sec, got.credential, got.headers),
+                         (None, None, None, None, None, None, {}))
+
+    def test_w2_anthropic_is_none_and_a_misdeclared_provider_raises_its_words(self):
+        import agents_providers
+        make, table = mod("provider").make, agents_providers.Provider
+        self.assertIsNone(make(None, "explore"))
+        self.assertIsNone(make(table("a", {"kind": "anthropic"}, {}), "explore"))
+        for entry in (dict(SMALL, max_turns=0), {"kind": "anthropic", "url": URL}, {}):
+            bad = table("made-up", entry, {})
+            with self.assertRaises(ValueError) as said:
+                make(bad, "explore")
+            self.assertEqual(str(said.exception), bad.words())
+        with self.assertRaises(ValueError):
+            endpoint(kind="no-such-type")
+
+    def test_w2_the_loopback_port_or_none(self):
+        for url, port in (("http://localhost:45871", 45871), ("http://LOCALHOST", 80),
+                          ("https://localhost", 443), ("http://[::1]:45871", 45871),
+                          ("http://127.0.0.1", 80), ("http://models.example:45871", None),
+                          ("http://192.0.2.7:45871", None),
+                          ("http://127.0.0.1.example:45871", None),
+                          ("http://localhost.example:45871", None)):
+            self.assertEqual(endpoint(url=url).port, port, url)
+
+    def test_w2_no_credential_and_no_header_value_in_its_text(self):
+        got = endpoint(FULL, "review")
+        for text in (repr(got), str(got), "%s" % (got,), "{}".format(got), repr([got])):
+            self.assertNotIn(CRED, text)
+            self.assertNotIn(HEADER, text)
+            self.assertIn("made-up-reviewer", text)
+
+
+# The stub the worker runs in these tests: its prompt is a JSON script on stdin. It writes what it
+# was started with, then plays its steps: a line for stdout, a line for stderr, a pause, a process
+# of its own in its group.
+STUB = r'''#!@PYTHON@
+import json, os, subprocess, sys, time
+script = json.loads(sys.stdin.read())
+with open(script["record"] + ".part", "w") as f:
+    json.dump({"argv": sys.argv, "env": dict(os.environ)}, f)
+os.rename(script["record"] + ".part", script["record"])
+for step in script["steps"]:
+    what, value = step
+    if what == "out":
+        sys.stdout.write((value if isinstance(value, str) else json.dumps(value)) + "\n")
+        sys.stdout.flush()
+    elif what == "err":
+        sys.stderr.write(value + "\n")
+        sys.stderr.flush()
+    elif what == "sleep":
+        time.sleep(value)
+    elif what == "child":
+        p = subprocess.Popen(["/bin/sleep", "60"], stdout=subprocess.DEVNULL)
+        with open(value, "w") as f:
+            json.dump([os.getpid(), p.pid], f)
+sys.exit(script.get("exit", 0))
+'''
+# the interpreter itself: macOS's /usr/bin/python3 is a shim that adds variables of its own
+PYTHON = os.path.realpath(sys.executable)
+ANSWER = "The function at a.py:1 prints one letter and returns nothing to its caller."
+
+
+def result(**more):
+    """A result line as the CLI prints it, its cost the CLI's own sum for an unknown model."""
+    return dict({"type": "result", "subtype": "success", "is_error": False, "result": ANSWER,
+                 "total_cost_usd": 12, "session_id": "0a1b2c3d-0000-4000-8000-0123456789ab"},
+                **more)
+
+
+def message(mid, inp, out, read=0, made=0, text="made-up"):
+    return {"type": "assistant", "message": {
+        "id": mid, "content": [{"type": "text", "text": text}],
+        "usage": {"input_tokens": inp, "cache_read_input_tokens": read,
+                  "cache_creation_input_tokens": made, "output_tokens": out}}}
+
+
+class World(unittest.TestCase):
+    """A temp home, a job folder, the stub as `claude` and a `sops` that leaves a mark."""
+    maxDiff = None
+
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="jp1-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.home, self.job, self.bin = (os.path.join(self.root, d) for d in
+                                         ("home", "job", "bin"))
+        for d in (self.home, self.job, self.bin):
+            os.makedirs(d)
+        with open(os.path.join(self.job, "a.py"), "w") as f:
+            f.write("print('a')\n")
+        self.claude, self.mark = os.path.join(self.bin, "claude"), os.path.join(self.root, "mark")
+        for name, text in (("claude", STUB.replace("@PYTHON@", PYTHON)),
+                           ("sops", "#!/bin/sh\n: > '%s'\n" % self.mark)):
+            with open(os.path.join(self.bin, name), "w") as f:
+                f.write(text)
+            os.chmod(os.path.join(self.bin, name), 0o755)
+        self.roots = NS(home=self.home,
+                        config=os.path.join(self.home, ".config/agentik/agents/config.yaml"),
+                        state=os.path.join(self.home, ".local/state/agentik-agents/api"),
+                        store=os.path.join(self.home, ".config/agentik/agents/secrets/k.yaml"))
+        self.run_dir = os.path.join(self.roots.state, "runs", "f1-01")
+        self.rec, self.wraps, self.notes = os.path.join(self.root, "rec.json"), [], []
+
+    def stand_in(self, argv, **kw):
+        self.wraps.append(kw)
+        return list(argv)
+
+    def shard(self, steps, kind="explore", exit=0, fable=False):
+        return NS(label="made-up", type=kind, fable=fable, prompt=json.dumps(
+            {"record": self.rec, "steps": steps, "exit": exit}))
+
+    def go(self, steps, *, kind="explore", exit=0, provider=None, proxy=None, key=None,
+           fable=False, timeout=30, **kw):
+        def no_key():
+            raise AssertionError("the key was asked for")
+        return mod("run").run_shard(
+            self.shard(steps, kind, exit, fable), grant_usd=0.5, fanout="f1", number=1,
+            session="made-up-session", roots=self.roots, lane=NS(proxy=proxy, ca_file=None),
+            claude=self.claude, dirs=[self.job], timeout_sec=timeout, wrap=self.stand_in,
+            key=key or (no_key if provider is not None else lambda: "made-up-lane-key"),
+            note=lambda **n: self.notes.append(n), provider=provider, **kw)
+
+    def read(self, path):
+        with open(path) as f:
+            return json.load(f)
+
+    def run_json(self):
+        return self.read(os.path.join(self.run_dir, "run.json"))
+
+
+SYSTEM_ADDS = ("__CF_USER_TEXT_ENCODING",)      # macOS sets it at every exec
+
+
+class EnvironmentTest(World):
+    """W3 (R3): the whole environment a worker with an endpoint starts with."""
+
+    def want(self, **more):
+        return dict({
+            "PATH": self.bin + ":/usr/bin:/bin:/usr/sbin:/sbin", "HOME": self.home,
+            "LANG": "en_US.UTF-8", "TERM": "dumb", "TMPDIR": self.run_dir + "/tmp",
+            "CLAUDE_CODE_TMPDIR": self.run_dir, "CLAUDE_CONFIG_DIR": self.run_dir + "/config",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}, **more)
+
+    def started(self, provider, proxy=None):
+        got = self.go([["out", result()]], provider=provider, proxy=proxy)
+        self.assertEqual((got.state, got.reason), ("ok", None))
+        return {k: v for k, v in self.read(self.rec)["env"].items() if k not in SYSTEM_ADDS}
+
+    def test_w3_every_key_declared(self):
+        got = self.started(endpoint(FULL, url="https://models.example/base"))
+        headers = got.pop("ANTHROPIC_CUSTOM_HEADERS")
+        self.assertEqual(sorted(headers.split("\n")),
+                         ["x-made-up: " + HEADER, "x-team: made-up-team"])
+        self.assertEqual(got, self.want(
+            ANTHROPIC_API_KEY=CRED, ANTHROPIC_BASE_URL="https://models.example/base",
+            CLAUDE_CODE_MAX_CONTEXT_TOKENS="64000", CLAUDE_CODE_MAX_OUTPUT_TOKENS="8000",
+            ANTHROPIC_DEFAULT_HAIKU_MODEL="made-up-model", CLAUDE_STREAM_IDLE_TIMEOUT_MS="600000"))
+
+    def test_w3_url_and_model_alone(self):
+        self.assertEqual(self.started(endpoint()), self.want(
+            ANTHROPIC_API_KEY=PLACEHOLDER, ANTHROPIC_BASE_URL=URL,
+            ANTHROPIC_DEFAULT_HAIKU_MODEL="made-up-model"))
+
+    def test_w3_a_proxy_for_another_host_alone(self):
+        proxy = "http://proxy.example:3128"
+        for url in (URL, "http://localhost:45871", "http://[::1]:45871"):
+            got = self.started(endpoint(url=url), proxy)
+            self.assertEqual([k for k in got if "proxy" in k.lower()], [], url)
+        got = self.started(endpoint(url="http://models.example"), proxy)
+        self.assertEqual((got["HTTPS_PROXY"], got["https_proxy"]), (proxy, proxy))
+
+    def test_w3_nothing_of_the_caller_s_arrives_for_either_kind(self):
+        planted = {k: "made-up-planted" for k in (
+            "SOPS_AGE_KEY_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "GITHUB_TOKEN",
+            "SSH_AUTH_SOCK", "CLAUDE_CODE_OAUTH_TOKEN")}
+        with mock.patch.dict(os.environ, planted):
+            plain = self.started(None)
+            mine = self.started(endpoint())
+        self.assertEqual(plain, self.want(ANTHROPIC_API_KEY="made-up-lane-key"))
+        self.assertEqual(sorted(set(mine) - set(plain)),
+                         ["ANTHROPIC_BASE_URL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"])
+        self.assertNotIn("made-up-planted", mine.values())
+
+    def test_w3_the_key_file_is_never_opened(self):
+        def asked():
+            raise AssertionError("the key was asked for")
+        with mock.patch.dict(os.environ, {"PATH": self.bin + os.pathsep + os.environ["PATH"]}):
+            for key in (asked, None):
+                got = self.go([["out", result()]], provider=endpoint(), key=key)
+                self.assertEqual((got.state, got.model), ("ok", "made-up-model"))
+        self.assertFalse(os.path.exists(self.mark))
+
+
+class CommandTest(unittest.TestCase):
+    """W4 (R4, R5): the whole command line of a worker with an endpoint."""
+    maxDiff = None
+
+    def build(self, provider, kind, **kw):
+        args = dict(claude=CLAUDE, dirs=[JOB], run_dir=RUN, provider=provider)
+        return mod("argv").build_endpoint(NS(type=kind), **dict(args, **kw))
+
+    def test_w4_a_reading_and_a_writing_type(self):
+        for kind, entry, model, effort, turns in (
+                ("review", FULL, "made-up-reviewer", "medium", ["--max-turns", "12"]),
+                ("implement", FULL, "made-up-model", "medium", ["--max-turns", "12"]),
+                ("explore", SMALL, "made-up-model", "low", []),
+                ("implement", SMALL, "made-up-model", "high", [])):
+            got = self.build(endpoint(entry, kind), kind)
+            self.assertEqual(hashed(got), command(kind, False, money=(), model=model,
+                                                  effort=effort, turns=turns), (kind, turns))
+            self.assertNotIn("--max-budget-usd", got)
+
+    def test_w4_the_effort_is_the_type_s_lowered_to_the_highest_declared(self):
+        for kind, top, want in (("implement", "low", "low"), ("implement", "medium", "medium"),
+                                ("implement", "max", "high"), ("review", "high", "medium"),
+                                ("explore", "max", "low"), ("analyze", "high", "high")):
+            got = self.build(endpoint(kind=kind, max_effort=top), kind)
+            self.assertEqual(got[got.index("--effort") + 1], want, (kind, top))
+
+    def test_w4_money_is_required_without_a_provider_and_refused_with_one(self):
+        args = dict(claude=CLAUDE, dirs=[JOB], run_dir=RUN)
+        with self.assertRaises(ValueError):
+            mod("argv").build(NS(type="explore"), ceiling_usd=None, **args)
+        for money in (0, 0.5):
+            with self.assertRaises(ValueError):
+                self.build(endpoint(), "explore", ceiling_usd=money)
+        with self.assertRaises(ValueError):
+            self.build(None, "explore")
+
+    def test_w4_fable_or_another_type_s_value_raises(self):
+        with self.assertRaisesRegex(ValueError, "fable"):
+            mod("argv").build_endpoint(NS(type="review", fable=True), claude=CLAUDE, dirs=[JOB],
+                                       run_dir=RUN, provider=endpoint(kind="review"))
+        with self.assertRaises(ValueError):
+            self.build(endpoint(kind="review"), "explore")
 
 
 if __name__ == "__main__":

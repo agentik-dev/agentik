@@ -181,7 +181,7 @@ KEEP = ("started", "grant_usd", "checkpoint")
 def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude, dirs,
               timeout_sec, restricted=True, wrap=None, key=None, write=None, turn=None,
               stop=None, keep=None, tick=None, mcp=None, note=None, keep_session=False,
-              resume=None):
+              resume=None, provider=None):
     """Run one shard to its end and return its ShardResult (seams §4). `turn`, 2 on, is a mend
     turn of a writing shard (al21b R6): its result and stderr files take the turn's number;
     `keep`, the record's keys of round 1 it keeps (`started`, `grant_usd`, review 1 N6); and
@@ -191,7 +191,9 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     `mcp` (al22), the check tool's config file, is spliced by `argv.with_tool`; `note(turns=,
     last=)` (al24) is told each tool call as its line arrives. `keep_session` (al25 R8) keeps
     the turn's session in `<run>/config`, and `resume`, a plain session id, runs the turn as
-    `--resume` of it (`argv.with_session`); with neither the argv is main's."""
+    `--resume` of it (`argv.with_session`); with neither the argv is main's. `provider`, a
+    `provider.Endpoint`, runs the worker on that declared endpoint: its model, its limits and
+    its own credential, with `key` never called and no money flag; None is the lane's own path."""
     suffix = "-%d" % turn if isinstance(turn, int) and turn > 1 else ""
     if wrap is None:
         from apilane import wall
@@ -206,15 +208,19 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     if t is None:
         raise ValueError("type: not one of %s" % ", ".join(sorted(_types.TYPES)))
     dirs = list(dirs)
-    model = _types.model(t.name, getattr(shard, "fable", False) is True)    # al16 T3
+    model = provider.model if provider is not None else _types.model(
+        t.name, getattr(shard, "fable", False) is True)    # al16 T3
     run_id = "%s-%02d" % (fanout, number)
     runs = os.path.join(roots.state, "runs")
     run_dir = os.path.join(runs, run_id)
     for d in (roots.state, runs, run_dir, os.path.join(run_dir, "tmp"),
               os.path.join(run_dir, "config")):
         _mkdir(d)
-    cmd = _argv.build(shard, claude=claude, dirs=dirs, ceiling_usd=grant_usd / OVERSHOOT_FACTOR,
-                      run_dir=run_dir, restricted=restricted)
+    common = dict(claude=claude, dirs=dirs, run_dir=run_dir, restricted=restricted)
+    if provider is None:
+        cmd = _argv.build(shard, ceiling_usd=grant_usd / OVERSHOOT_FACTOR, **common)
+    else:
+        cmd = _argv.build_endpoint(shard, provider=provider, **common)
     if mcp is not None:     # al22: the check tool's server and name, spliced as given
         cmd = _argv.with_tool(cmd, mcp)
     if keep_session or resume is not None:
@@ -258,8 +264,8 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         return ShardResult(shard.label, t.name, state, cost_usd, estimated, result_path,
                            reason, model, sid, resumed)
 
-    secret = key()
-    child_env = _env.build(key=secret, run_dir=run_dir, home=roots.home,
+    secret = key() if provider is None else None      # an endpoint's worker opens no key file
+    child_env = _env.build(key=secret, provider=provider, run_dir=run_dir, home=roots.home,
                            path=os.pathsep.join((os.path.dirname(claude),) + SYSTEM_PATH),
                            proxy=getattr(lane, "proxy", None),
                            ca_file=getattr(lane, "ca_file", None))
