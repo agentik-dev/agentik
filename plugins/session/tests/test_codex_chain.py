@@ -26,7 +26,8 @@ NOW = time.time()
 
 
 def _iso(t):
-    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".000Z"
+    """Milliseconds, as Codex writes its times."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".%03dZ" % int((t % 1) * 1000)
 
 
 # One made-up line of each kind the reader takes (Step 0's sample, never a real line).
@@ -287,11 +288,18 @@ def test_k2_an_older_codex_of_the_same_folder_is_not_taken(box):
     assert "INT" not in log and len(_starts(log)) == 1
 
 
-def test_k2_two_records_after_the_start_end_the_chain_with_words(box):
-    rc, said, log, c = _chain(box, "two", wait=1.0)
-    assert "INT" not in log
-    assert any("cannot tell which is its own" in l for l in said), said
+def test_k2_r6_two_records_after_the_start_take_none_and_say_so_after_the_bound(box):
+    rc, said, log, c = _chain(box, "two", wait=1.5, record_wait=0.5)
+    assert "INT" not in log and len(_starts(log)) == 1
+    assert any("cannot tell which is its own" in l and "until one alone does" in l
+               for l in said), said
     assert _stops(box)[-1]["reason"] == "record"
+
+
+def test_k2_r6_two_records_inside_the_bound_say_nothing_yet(box):
+    rc, said, log, c = _chain(box, "two", wait=0.5, record_wait=5)
+    assert "INT" not in log
+    assert not any("cannot tell which is its own" in l for l in said), said
 
 
 def test_k2_no_record_within_the_bound(box):
@@ -497,3 +505,147 @@ def test_k7c_the_provider_answers_codex_with_the_band(box):
     assert bare["children"][0]["children"][0].endswith(
         "model unknown · ctx unknown · 5h unknown · week unknown")
     assert out[4]["error"]["code"] == -32601
+
+
+# ---- Review 1's findings, each the reviewer's probe made a test (brief 2, G1 to G5) ---------
+
+LATE = r"""#!{python}
+import json, os, signal, sys, time, pathlib
+sys.path.insert(0, {tests!r})
+from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
+home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
+def mark(s):
+    with open(log, "a") as f:
+        f.write(s + "\n")
+def on_int(s, f):
+    mark("INT before its own turn ended")
+    sys.exit(0)
+signal.signal(signal.SIGINT, on_int)
+mark("start")
+c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
+(c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+now = time.time()
+time.sleep(2.0)
+d = home / "sessions" / time.strftime("%Y/%m/%d"); d.mkdir(parents=True, exist_ok=True)
+p = d / ("rollout-late-own-%d.jsonl" % os.getpid())
+with open(p, "a") as f:
+    for l in (meta_line("own-%d" % os.getpid(), os.getcwd(), now), turn_context(now),
+              task_started(now), token_count(now)):
+        f.write(json.dumps(l) + "\n")
+mark("own-open")
+time.sleep(1.5)
+with open(p, "a") as f:
+    f.write(json.dumps(task_complete(time.time())) + "\n")
+mark("own-end")
+signal.signal(signal.SIGINT, lambda s, f: (mark("INT after the turn"), sys.exit(0)))
+time.sleep(2.0)
+mark("exit")
+"""
+
+
+class OtherFirst(Fx):
+    """Another Codex of the same folder, begun `before` seconds ahead of the chain's first
+    child (milliseconds, as Codex writes them), whose turn has ended."""
+
+    def __init__(self, env, crate, before=1.0):
+        super().__init__(env)
+        self.crate, self.n, self.before = crate, 0, before
+
+    def spawn(self, argv, env):
+        self.n += 1
+        if self.n == 1:
+            t = time.time() - self.before
+            d = Path(env["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "rollout-other-made-up-0002.jsonl").write_text("".join(
+                json.dumps(l) + "\n" for l in (meta_line("made-up-0002", self.crate, t),
+                                               task_started(t), task_complete(t + 0.2))))
+        return super().spawn(argv, env)
+
+
+def test_g1_r6_a_codex_begun_a_second_before_the_child_is_not_taken(box):
+    stub = box["stubs"] / "codex"
+    stub.write_text(LATE.replace("{python}", sys.executable)
+                    .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    stub.chmod(0o755)
+    fx = OtherFirst({**box["env"]}, box["crate"])
+    c = codex_chain.Chain("crate-none-codex", [], "made-up start prompt", box["state"], fx,
+                          {"cap": 1, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
+                          grace=5, kill_grace=5, record_wait=10)
+    c.run()
+    log = box["log"].read_text().splitlines()
+    assert "INT before its own turn ended" not in log, log
+    assert "INT after the turn" in log, log            # its own record is then taken
+
+
+def _meta_at(tmp_path, stamp):
+    d = tmp_path / "sessions" / "2026" / "12" / "20"
+    d.mkdir(parents=True, exist_ok=True)
+    m = meta_line("made-up-0004", tmp_path, 0)
+    m["payload"]["timestamp"] = m["timestamp"] = stamp
+    p = d / "rollout-made-up-0004.jsonl"
+    p.write_text(json.dumps(m) + "\n")
+    return p
+
+
+@pytest.mark.parametrize("stamp,since,taken", [
+    ("2026-12-20T10:00:00Z", "2026-12-20T10:00:00.700Z", True),       # seconds: the same second
+    ("2026-12-20T09:59:59Z", "2026-12-20T10:00:00.700Z", False),
+    ("2026-12-20T10:00:00.699Z", "2026-12-20T10:00:00.700Z", False),  # milliseconds
+    ("2026-12-20T10:00:00.700Z", "2026-12-20T10:00:00.700Z", True),
+    ("2026-12-20T10:00:00.700400Z", "2026-12-20T10:00:00.700500Z", False),  # microseconds
+])
+def test_g1_r6_a_records_start_is_compared_at_its_own_precision(tmp_path, stamp, since, taken):
+    _meta_at(tmp_path, stamp)
+    at = codex_record._epoch(since)
+    got = codex_record.started_here(tmp_path / "sessions", tmp_path, at)
+    assert bool(got) is taken, (stamp, since, got)
+
+
+def test_g3_r7_an_unreadable_ledger_holds_the_restart_as_cap(box):
+    ledger.append_chain(box["state"], {"kind": "restart", "chain": "codex:crate-none-codex",
+                                       "seq": 1, "from_session": None, "to_session": None,
+                                       "profile": None, "repo": "crate", "charter": "",
+                                       "sitting_seconds": 1, "ended_by": "launcher",
+                                       "restarts_24h": 1, "cap": 5, "model": None})
+    with open(ledger.path(box["state"]), "ab") as f:
+        f.write(b"\xff\xfe not utf-8\n")
+    with pytest.raises(ledger.LedgerError):
+        ledger.restarts_in(box["state"], "codex:crate-none-codex", time.time())
+    rc, said, log, c = _chain(box, "respawn,quit", wait=1.0, guards={"cap": 5})
+    assert len(_starts(log)) == 1 and "INT" not in log, ("restarted past the cap", log)
+    assert any("cap" in l for l in said), said
+
+
+def _claude_restart(box, name):
+    ledger.append_chain(box["state"], {"kind": "restart", "chain": name, "seq": 1,
+                                       "from_session": None, "to_session": None,
+                                       "profile": None, "repo": "crate", "charter": "",
+                                       "sitting_seconds": 1, "ended_by": "launcher",
+                                       "restarts_24h": 1, "cap": 1, "model": None})
+
+
+def test_g4_r8_a_claude_chains_lines_never_count_for_a_codex_chain_of_its_name(box):
+    _claude_restart(box, "X")
+    rc, said, log, c = _chain(box, "respawn,quit", wait=1.0, name="X", guards={"cap": 1})
+    assert len(_starts(log)) == 2, ("the Claude chain's restart held the Codex chain's", said)
+
+
+def test_g4_r8_a_codex_chains_lines_never_count_for_a_claude_chain_of_its_name(box):
+    rc, said, log, c = _chain(box, "respawn,quit", wait=1.0, name="X", guards={"cap": 1})
+    assert len(_starts(log)) == 2
+    now = time.time()
+    assert ledger.restarts_in(box["state"], "X", now) == 0          # what the Claude chain counts
+    rows = [r for r in ledger.read_chains(box["state"]) if r.get("chain") == "X"]
+    assert rows == [], rows                                         # nor its stop line to rejoin
+
+
+@pytest.mark.parametrize("tokens,want", [
+    (160000, ["CHECKPOINT"]), (159999, []),
+    (180000, ["CHECKPOINT", "EXIT"]), (179999, ["CHECKPOINT"]),
+])
+def test_g5_checkpoint_and_exit_compare_the_unrounded_share(box, tokens, want):
+    env = {**box["env"], **_record(box, tokens)}
+    lines, code = codex_chain.status_lines(env, str(box["crate"]), 0.8)
+    kinds = [k for k in ("CHECKPOINT", "EXIT") if any(l.startswith(k) for l in lines)]
+    assert code == 0 and kinds == want, lines

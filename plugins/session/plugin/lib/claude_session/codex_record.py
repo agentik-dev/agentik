@@ -24,6 +24,7 @@ last, is `Unread`, which ends the chain with words, never a restart.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -35,7 +36,8 @@ PINNED = "0.179.0"                   # the version whose record the sample was t
 TURN_START = ("task_started", "turn_started")
 TURN_END = ("task_complete", "turn_complete", "turn_aborted")
 FIVE_HOURS, WEEK = 300, 10080        # `window_minutes` of the two windows the band names
-SLACK = 2.0                          # seconds a record's start may precede the launcher's clock
+SLACK = 2.0                          # seconds a file's mtime may precede the launch (a pre-filter)
+_FRACTION = re.compile(r"T\d\d:\d\d:\d\d(?:[.,](\d+))?")
 NAME = re.compile(r"^rollout-.*\.jsonl$")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
@@ -60,6 +62,19 @@ def _epoch(iso) -> float | None:
         return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
+
+
+def _digits(iso) -> int:
+    """The fraction digits of an ISO time (0 to 6): the precision the record writes."""
+    m = _FRACTION.search(iso) if isinstance(iso, str) else None
+    return min(len(m.group(1) or ""), 6) if m else 0
+
+
+def at_or_after(started: float, digits: int, since: float) -> bool:
+    """R6: a start is at or after `since` compared at the start's own precision, so a
+    start written in whole seconds counts from the second the launch fell in."""
+    unit = 10 ** digits       # 1e-3 of a unit: a float's error, never a millisecond's worth
+    return round(started * unit) >= math.floor(since * unit + 1e-3)
 
 
 def _real(p) -> str:
@@ -87,6 +102,7 @@ def meta(path) -> dict:
         raise Unread("the record's first line is not a session_meta of the form "
                      f"{PINNED} writes")
     return {"id": p["id"], "cwd": p["cwd"], "started": _epoch(p["timestamp"]),
+            "digits": _digits(p["timestamp"]),
             "version": p.get("cli_version") if isinstance(p.get("cli_version"), str) else None}
 
 
@@ -119,16 +135,16 @@ def files(root: Path, since: float, now: float | None = None) -> list:
 
 
 def started_here(root: Path, cwd, since: float) -> list:
-    """The records of the folder `cwd` that began at or after `since` (less SLACK): the
-    one a start made is among them. A record whose first line is unread is passed over
-    here; the caller names it when none other is found."""
+    """The records of the folder `cwd` that began at or after `since`, compared at each
+    record's own precision (R6): the one a start made is among them, and one begun before
+    it never is. A record whose first line is unread is passed over here."""
     want, out = _real(cwd), []
     for p in files(root, since):
         try:
             m = meta(p)
         except Unread:
             continue
-        if _real(m["cwd"]) == want and m["started"] >= since - SLACK:
+        if _real(m["cwd"]) == want and at_or_after(m["started"], m["digits"], since):
             out.append(p)
     return out
 
