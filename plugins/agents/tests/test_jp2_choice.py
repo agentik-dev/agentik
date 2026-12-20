@@ -916,5 +916,107 @@ class J6Refusals(Made):
         self.assertEqual(self.listed(self.reading(provider="bad"))[1], ["provider.misdeclared"])
 
 
+# ------------------------------------------------------------------ J7, J8: the switch, the money
+class J7Switch(Made):
+    def setUp(self):
+        super().setUp()
+        self.mark = os.path.join(self.tmp, "sops-ran")
+        os.chmod(self.put("stubs/sops", "#!/bin/sh\n: > '%s'\nexit 1\n" % self.mark), 0o755)
+        patch = mock.patch.dict(os.environ, {
+            "PATH": os.path.join(self.tmp, "stubs") + os.pathsep + os.environ.get("PATH", "")})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.user(OFF, endpoint())
+
+    def asked(self, obj, *argv):
+        return self.cli("fanout", "plan", self.put("job.json", json.dumps(obj)), *argv)
+
+    def test_an_endpoint_jobs_plan_passes_and_never_asks_for_the_key(self):
+        never = mock.Mock(side_effect=AssertionError("the key was asked for"))
+        key = mod("key")
+        with mock.patch.multiple(key, missing=never, present=never, load=never):
+            for obj in (self.reading(provider="box", budget_usd=None),
+                        self.writing(provider="box", budget_usd=None)):
+                rc, out, err = self.asked(obj)
+                self.assertEqual((rc, err), (0, ""))
+                self.assertIn("provider box, chosen by the job", out)
+                rc, out, err = self.asked(obj, "--json")
+                got = json.loads(out)
+                self.assertEqual((rc, got["refusals"], err), (0, [], ""))
+                self.assertEqual((got["plan"]["kind"], got["plan"]["key"]),
+                                 ("endpoint", "unneeded"))
+        self.assertFalse(os.path.exists(self.mark))
+
+    def test_a_key_billed_job_is_refused_as_off(self):
+        want = mod("messages").say("lane.off", config=self.roots.config)
+        for obj in (self.reading(), self.reading(provider="anthropic")):
+            rc, out, err = self.asked(obj)
+            self.assertEqual((rc, out, err), (2, "", want + "\n"))
+            got = json.loads(self.asked(obj, "--json")[1])
+            self.assertEqual(got["refusals"][0]["code"], "lane.off")
+
+    def test_the_api_verbs_keep_todays_answer(self):
+        for argv in (["api"], ["api", "status"], ["api", "probe"], ["api", "key", "set"]):
+            with self.subTest(argv):
+                self.assertEqual(self.mask(list(self.cli(*argv))), TODAY["off"][" ".join(
+                    argv[:2])])
+
+    def test_with_no_endpoint_the_fan_out_is_off_as_today(self):
+        job = self.put("job.json", json.dumps(self.reading(provider="box", budget_usd=None)))
+        for providers in ((), (endpoint("paid").replace("endpoint", "anthropic").split(
+                "    url")[0],)):
+            self.user(OFF, *providers)
+            self.assertEqual(self.mask(list(self.cli("fanout", "plan", job))),
+                             TODAY["off"]["plan"])
+
+    def test_a_repository_the_users_file_does_not_list(self):
+        code, fields = self.refused(self.writing(provider="box", repo=self.docs))
+        self.assertEqual((code, fields["why"]), ("write.repo", "unlisted"))
+        self.user(OFF, endpoint(), repos=False)
+        self.assertEqual(self.refused(self.writing(provider="box"))[0], "write.off")
+
+    def test_no_sum_and_no_floor_is_read(self):
+        os.makedirs(self.roots.state)
+        with open(os.path.join(self.roots.state, "usage.jsonl"), "w") as fh:
+            fh.write(json.dumps({"kind": "reserve", "fanout": "j-read", "budget_usd": 9e9,
+                                 "day": "2026-01-01"}) + "\nnot json\n")
+        never = mock.Mock(side_effect=AssertionError("a sum or a floor was read"))
+        with mock.patch.multiple(mod("ledger"), day=never, month=never), \
+                mock.patch.object(mod("month"), "notices", never), \
+                mock.patch.object(mod("types"), "floor", never), \
+                mock.patch.object(mod("runs"), "logged", never):
+            plan = self.plan(self.reading(provider="box", budget_usd=0.01))
+            rc, out, _err = self.asked(self.reading(provider="box", budget_usd=1e6), "--json")
+        self.assertEqual(plan["unused"], {"budget_usd": 0.01})
+        self.assertEqual((rc, json.loads(out)["refusals"]), (0, []))
+        for key in ("budget_usd", "day_sum_usd", "worst_usd", "month", "warn", "raised"):
+            self.assertNotIn(key, plan)
+
+
+# ------------------------------------------------------------------ J9: a run is refused whole
+class J9Unbuilt(Made):
+    def test_a_run_on_an_endpoint_ends_before_anything_is_done(self):
+        self.user(ON, endpoint())
+        job = self.put("job.json", json.dumps(self.reading(provider="box", budget_usd=None)))
+        never = mock.Mock(side_effect=AssertionError("something ran"))
+        parts = dict.fromkeys(("find_claude", "probe_ensure", "key_load", "key_present", "run",
+                               "started", "alive"), never)
+        want = mod("messages").say("provider.unbuilt", id="j-read")
+        with mock.patch.multiple(mod("key"), missing=never, load=never):
+            for argv in ([], ["--yes"], ["--detach", "--yes"]):
+                with self.subTest(argv):
+                    self.assertEqual(self.cli("fanout", job, *argv, **parts), (2, "", want + "\n"))
+            rc, out, err = self.cli("fanout", job, "--yes", "--json", **parts)
+            self.assertEqual((rc, err), (2, want + "\n"))
+            self.assertEqual(json.loads(out)["code"], "provider.unbuilt")
+            with self.assertRaises(mod("fanout").FanoutError) as got:
+                mod("fanout").run(self.parse(self.reading(provider="box")), roots=self.roots,
+                                  lane=mod("config").lane(self.roots), session="s",
+                                  claude="/made-up/claude", run_shard=never, wrap=never, key=never,
+                                  ensure_probe=never, started=never, check_probe=never)
+        self.assertEqual(got.exception.code, "provider.unbuilt")
+        self.assertFalse(os.path.lexists(self.roots.state))
+
+
 if __name__ == "__main__":
     unittest.main()

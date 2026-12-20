@@ -246,7 +246,7 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
             return 0
         err(messages.say("wall.platform", platform=platform.system()))
         return 2
-    if not lane.enabled:
+    if not lane.enabled and not (verb == "fanout" and _endpoints(roots)):
         if fan_json:
             fanout_error(stdout, "off", {"verb": verb_words(argv),
                                          "config": paths.tilde(roots.config, roots.home)},
@@ -283,6 +283,13 @@ def main(argv, *, roots=None, parts=None, stdin=None, stdout=None, stderr=None, 
             fanout_error(stdout, code, getattr(e, "fields", None) or {})
         err(messages.say(code, **(getattr(e, "fields", None) or {})))
         return 1 if code == "probe.fail" and argv[:2] == ["api", "probe"] else 2
+
+
+def _endpoints(roots):
+    """True where the user's file declares an endpoint: a job may then be planned with the lane
+    off, and the plan refuses it as off where its shards are key-billed all the same."""
+    from apilane import choose
+    return choose.endpoints(roots)
 
 
 EXAMPLE_PATH = "/path/to/your/repo"
@@ -451,7 +458,8 @@ def plan_json(job, roots, lane, parts, stdout, err, detach, resumed=None):
     """al26 R1: `fanout plan JOB --json` and `fanout JOB --dry-run --json`, one object: the plan,
     with `probes` and `bound`, and `refusals`, every refusal the run would make in the order it
     meets them, each al24's error object (a missing key is `key.none`, and the plan's `key`; a
-    used id is `id.taken` or `id.used`, review 1 B1). Nothing is reserved, run or written. Exit 0
+    used id is `id.taken` or `id.used`, review 1 B1). A job on an endpoint uses no key and writes
+    no line of the day's log, so neither is asked: its `key` is `unneeded`. Nothing is reserved, run or written. Exit 0
     with no refusal, else the first's (2)."""
     from apilane import fanout as _fanout, job as _jobs, key as _key, messages, runs
     refs = []
@@ -489,15 +497,16 @@ def plan_json(job, roots, lane, parts, stdout, err, detach, resumed=None):
     if taken is not None:
         refs.append(taken)
     # al26 build 2: the run refuses with no key, so the plan lists it; `key` stays
-    missing = _key.missing(roots)
+    billed = not (plan or {}).get("kind")
+    missing = billed and _key.missing(roots)
     if missing:
         refs.append(_key.KeyStoreError("key.none", store=roots.store))
-    logged = None if taken is not None else runs.logged(roots, job.id)
+    logged = None if taken is not None or not billed else runs.logged(roots, job.id)
     if logged is not None:
         refs.append(logged)
     if plan is not None:
         plan = dict(plan, probes=_fanout.probes_on_file(roots, job, check), bound=bound,
-                    key="missing" if missing else "present")
+                    key="unneeded" if not billed else "missing" if missing else "present")
     objs = [error_obj(r.code, getattr(r, "fields", None) or {}) for r in refs]
     stdout.write(json.dumps({"schema": PLAN_SCHEMA, "plan": plan, "refusals": objs}) + "\n")
     stdout.flush()
@@ -603,9 +612,11 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
     if dry and as_json:
         return plan_json(job, roots, lane, parts, stdout, err, detach, resumed)
     plan = parts.plan(job, lane=lane, roots=roots)
+    from apilane import fanout as _fanout
+    if not dry:
+        _fanout.unbuilt(plan)
     if resumed is not None:
         plan = dict(plan, resume=resumed)
-    from apilane import fanout as _fanout
     # al21b review 1 N4, N5: the probe record's verdict on the check pass, read and never run, is
     # judged here, so the dry run and a detached job's parent refuse as the run would; where the
     # record holds no pass, the run makes it first
@@ -644,7 +655,7 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
         err(messages.say("check.owed"))
     if dry:
         from apilane import key as _key
-        if _key.missing(roots):
+        if not plan.get("kind") and _key.missing(roots):
             err(messages.say("dry.key", none=messages.say("key.none", store=roots.store)))
         return 0
     if not yes:
