@@ -7,8 +7,7 @@ the provider's own words, for a misdeclared one. A limit the entry does not decl
 and is not applied. The value's text never holds the credential or a header's value.
 """
 import ipaddress
-import socket
-import urllib.parse
+import re
 
 import agents_providers as _table
 
@@ -48,41 +47,52 @@ class Endpoint:
             ",".join(sorted(self.headers)) or "none")
 
 
-def _this_machine(host):
-    """True when a url's host means this machine by its own text: read as a url's client reads
-    it (its percent escapes and its other Unicode forms undone), then by the system's own number
-    parser, which takes the short, octal, hex and one-number forms. No name is resolved."""
-    host = urllib.parse.unquote(host)
-    try:
-        host = host.encode("idna").decode("ascii")
-    except UnicodeError:
-        pass                            # no name a server has: read as it stands
-    host = host.lower().rstrip(".")
-    if host.rpartition(".")[2] == "localhost":
-        return True
-    try:
-        address = ipaddress.IPv4Address(socket.inet_aton(host))
-    except (OSError, ValueError):
-        try:
-            address = ipaddress.IPv6Address(host.partition("%")[0])
-        except ValueError:
-            return False
-        if int(address) >> 32 in (0, 0xffff) and int(address) > 1:     # an IPv4 address inside
-            address = ipaddress.IPv4Address(int(address) & 0xffffffff)
+# labels joined by single dots, one last dot allowed, the last label no number (`0x` is one too)
+_NAME = re.compile(r"([A-Za-z0-9_-]+\.)*(?!([0-9]+|0[xX][0-9A-Fa-f]*)\.?\Z)[A-Za-z0-9_-]+\.?")
+
+
+def _address(host):
+    """The address a plainly written host is, or None for a name. ValueError for every other way
+    to write one: a url's client may read it as another host than the one shown here."""
+    if _NAME.fullmatch(host):
+        return None
+    six, text = host.startswith("["), host[:-1] if host.endswith((".", "]")) else host
+    address = ipaddress.IPv6Address(text[1:]) if six else ipaddress.IPv4Address(text)
+    if "%" in text or not six and str(address) != text:     # a zone; a leading zero
+        raise ValueError("not written plainly")
+    return address
+
+
+def _this_machine(host, address):
+    """True when a plainly written host is this machine: a name under `localhost`, or a loopback
+    or unspecified address, an IPv4 one inside an IPv6 one too. No name is resolved."""
+    if address is None:
+        return host.lower().rstrip(".").rpartition(".")[2] == "localhost"
+    if address.version == 6 and int(address) >> 32 in (0, 0xffff) and int(address) > 1:
+        address = ipaddress.IPv4Address(int(address) & 0xffffffff)
     return address.is_loopback or address.is_unspecified
 
 
 def loopback_port(url):
-    """The port of a url whose host is written `localhost`, `127.0.0.1` or `[::1]`, else None. The
-    sandbox's one-port rule holds those three alone, so any other way to write this machine is
-    refused and never read as another host. A name that resolves here by a hosts file or a name
-    server, and this machine's own outside address, are another host."""
+    """The port of a url whose host is `localhost`, `127.0.0.1` or `[::1]`, else None. The
+    sandbox's one-port rule holds those three alone, so any other host that is this machine is
+    refused, and so is a host that is not written plainly: neither is read as another host. A
+    name that resolves here by a hosts file or a name server, and this machine's own outside
+    address, are another host."""
     u = _table.split(url)
-    host = u.hostname or ""
-    if u.netloc.startswith("["):
-        host = "[%s]" % host
-    if host not in ("localhost", "127.0.0.1", "[::1]"):
-        if _this_machine(host.strip("[]")):
+    # as written: urlsplit's own .hostname changes letters
+    host = u.netloc.partition("]")[0] + "]" if u.netloc.startswith("[") \
+        else u.netloc.partition(":")[0]
+    try:
+        address = _address(host)
+    except ValueError:
+        raise ProviderError(
+            "url: the host must be written plainly: a name of ASCII letters, digits, - and _ "
+            "(one in another script in its xn-- form), an IPv4 address of four decimal parts "
+            "with no leading zero, or an IPv6 address in brackets with no zone, not %s"
+            % ascii(host)) from None
+    if host.lower() not in ("localhost", "127.0.0.1", "[::1]"):
+        if _this_machine(host, address):
             raise ProviderError("url: a worker reaches an endpoint on this machine at localhost, "
                                 "127.0.0.1 or [::1], not at %s" % host)
         return None

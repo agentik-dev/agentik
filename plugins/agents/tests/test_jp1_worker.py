@@ -995,29 +995,50 @@ class PortTest(World):
             with self.assertRaisesRegex(ValueError, "127.0.0.1"):
                 endpoint(url=url)
 
-    def test_x1_another_way_to_write_this_machine_is_refused(self):
-        for host in ("127.1", "127.000.000.001", "2130706433", "0x7f000001", "0177.0.0.1",
-                     "127.0.0.1.", "0.0.0.0", "0", "[::]", "[::ffff:127.0.0.1]",
-                     "[::ffff:7f00:1]", "localhost.", "x.localhost",
-                     # the same machine again, in forms a client's own url parser reads
-                     "127.1.", "X.LocalHost.", "[::127.0.0.1]", "[::ffff:0.0.0.0]",
-                     "[0:0:0:0:0:0:0:1]", "127%2e0.0.1", "%6cocalhost",
-                     "\uff11\uff12\uff17\u30020.0.1", "local\u00adhost"):
-            for url in ("http://%s:45871/base" % host, "https://%s" % host):
-                with self.assertRaises(ValueError, msg=ascii(url)) as said:
-                    endpoint(url=url)
-                self.assertTrue(str(said.exception).startswith(
-                    "url: a worker reaches an endpoint on this machine at localhost, 127.0.0.1 "
-                    "or [::1], not at "), (ascii(url), str(said.exception)))
+    def test_y1_a_host_not_written_plainly_or_that_is_this_machine_is_refused(self):
+        here = ("url: a worker reaches an endpoint on this machine at localhost, 127.0.0.1 or "
+                "[::1], not at ")
+        form = "url: the host must be written plainly: "
+        for words, hosts in (
+                (here, ("127.0.0.1.", "0.0.0.0", "0.0.0.0.", "127.0.0.2", "127.255.255.255",
+                        "localhost.", "x.localhost", "X.LocalHost.", "a_b.localhost", "[::]",
+                        "[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "[::127.0.0.1]",
+                        "[::ffff:0.0.0.0]", "[0:0:0:0:0:0:0:1]", "[::0.0.0.1]")),
+                # numbers a client's own parser reads, and ones no client does
+                (form, ("127.1", "127.1.", "127.000.000.001", "2130706433", "0x7f000001",
+                        "0177.0.0.1", "0127.0.0.1", "0", "0x", "0X", "0x.", "0x.0x.0x.0x",
+                        "0x7f.1", "1.0x", "x.0x7F", "1.2.3", "127.0.0.256", "1.2.3.4.5",
+                        "x.1")),
+                # a backslash, which a client's url parser may read as a slash
+                (form, ("\\127.0.0.1", "\\localhost", "localhost\\v1", "127.0.0.1\\v1",
+                        "localhost\\", "a\\b.example", "[::1\\]")),
+                # escapes, and characters outside ASCII
+                (form, ("127%2e0.0.1", "%6cocalhost", "%4Cocalhost", "%00", "%20",
+                        "\uff11\uff12\uff17\u30020.0.1", "local\u00adhost", "local\u2064host",
+                        "localhos\u209c", "\U0001fbf1\U0001fbf2\U0001fbf7.0.0.1",
+                        "b\u00fccher.example", "ma\u212ae.example")),
+                # dots, other characters, and a zone
+                (form, ("x..y", "x..localhost", "localhost..", ".localhost", ".", "a!b.example",
+                        "[::1%25lo0]", "[2001:db8::1%25en0]"))):
+            for host in hosts:
+                for url in ("http://%s:45871/base" % host, "https://%s" % host):
+                    with self.assertRaises(ValueError, msg=ascii(url)) as said:
+                        endpoint(url=url)
+                    self.assertTrue(str(said.exception).startswith(words),
+                                    (ascii(url), str(said.exception)))
+                    self.assertTrue(str(said.exception).isascii(), ascii(url))
 
-    def test_x1_the_three_forms_and_another_host_as_before(self):
-        for host, port in (("localhost", 45871), ("LocalHost", 45871), ("127.0.0.1", 45871),
-                           ("[::1]", 45871), ("example.com", None), ("192.0.2.7", None),
-                           ("[2001:db8::1]", None), ("127.example.com", None),
-                           ("example.com.", None), ("notlocalhost", None),
-                           ("[::ffff:192.0.2.7]", None), ("b\u00fccher.example", None)):
-            with mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("resolved")):
-                self.assertEqual(endpoint(url="http://%s:45871" % host).port, port, ascii(host))
+    def test_y1_the_three_plain_forms_and_another_host(self):
+        for port, hosts in (
+                (45871, ("localhost", "LOCALHOST", "LocalHost", "127.0.0.1", "[::1]")),
+                (None, ("example.com", "example.com.", "192.0.2.7", "192.0.2.7.",
+                        "[2001:db8::1]", "127.example.com", "1.example", "a_b.example", "0xg",
+                        "xn--bcher-kva.example", "notlocalhost", "localhost.example", "[::2]",
+                        "[2001:db8::7f00:1]", "[2001:DB8::1]", "[::ffff:192.0.2.7]"))):
+            for host in hosts:
+                with mock.patch.object(socket, "getaddrinfo",
+                                       side_effect=AssertionError("resolved")):
+                    self.assertEqual(endpoint(url="http://%s:45871" % host).port, port, host)
 
 
 if __name__ == "__main__":
