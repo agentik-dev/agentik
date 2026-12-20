@@ -145,12 +145,7 @@ class Places:
             if not _flock(gate):
                 return None
             held, names = 0, self._names(at, key)
-            for n in range(1, len(names) + 2):      # a missing number is made again
-                name = "%s.%d" % (_name(key), n)
-                if name not in names:
-                    names.append(name)
-                    break
-            for name in sorted(names, key=lambda n: int(n.rpartition(".")[2])):
+            for name in names:
                 fd = self._open(at, name)
                 if not _flock(fd):
                     held += 1
@@ -158,10 +153,16 @@ class Places:
                     mine = fd
                     continue
                 os.close(fd)
-            if held < most:
-                got, mine = mine, None
-                return got
-            return None
+            if held >= most:
+                return None
+            if mine is None:        # every file there is held: one more, at the lowest free number
+                free = next(n for n in range(1, len(names) + 2)
+                            if "%s.%d" % (_name(key), n) not in names)
+                mine = self._open(at, "%s.%d" % (_name(key), free))
+                if not _flock(mine):
+                    return None
+            got, mine = mine, None
+            return got
         finally:
             for fd in (mine, gate, at):
                 if fd is not None:

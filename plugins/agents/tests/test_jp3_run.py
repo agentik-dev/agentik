@@ -1497,6 +1497,10 @@ class K4Lanes(Waits):
         self.assertEqual(three.wait(20), 0)
         self.until(lambda: self.waits("h2"))
         self.assertIsNone(self.noted("start", "h2.part-1"))
+        time.sleep(0.5)
+        name = mod("places")._name(self.key())
+        self.assertEqual(sorted(n for n in os.listdir(self.state("places")) if name in n),
+                         [name + ".1", name + ".gate"])     # a wait makes no file
         self.open("h1")
         self.assertEqual(two.wait(20), 0)
         self.assertGreaterEqual(self.noted("start", "h2.part-1")[3],
