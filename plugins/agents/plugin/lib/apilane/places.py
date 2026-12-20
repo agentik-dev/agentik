@@ -31,31 +31,28 @@ import time
 
 FOLDER = "places"
 POLL_SEC = 0.1      # how often a turn that waits looks again, and reads the stop
-# What the keeper adds to the watcher's grace for a turn whose process no record names yet.
+# What the keeper adds to the watcher's grace where the lane ended before it told a group.
 MARGIN_SEC = 2
 
-# argv: the turn's run.json, the process its record named before this turn, the seconds to wait
-# where it names no new one. A byte on stdin: the lane gave the place back. Its end: the lane is
-# gone, so the place is held until the group of the worker it left has ended.
+# argv: the seconds to wait where no group was told. stdin, the lane's alone: the process group of
+# the turn's worker and a newline, once it is started; then a byte, where the lane gave the place
+# back. Its end: the lane is gone, so the place is held until that group has ended. It reads no
+# file, since the worker may write its run folder.
 KEEPER = r"""
-import json, os, sys, time
-path, was, most = sys.argv[1], sys.argv[2], time.time() + float(sys.argv[3])
-while not os.read(0, 1):
-    try:        # the worker writes that folder: no link is followed and no FIFO waited on
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        with os.fdopen(fd) as f:
-            rec = json.load(f)
-        pid = rec["pid"] if "%s %s" % (rec["pid"], rec["pid_started"]) != was else None
-    except (OSError, ValueError, KeyError, TypeError):
-        pid = None
-    try:
-        if pid is None and time.time() > most:
-            break
-        if pid is not None:
-            os.killpg(int(pid), 0)
-    except (OSError, ValueError):
-        break
-    time.sleep(0.1)
+import os, sys, time
+said = got = os.read(0, 64)
+while got and not said.endswith(b"x"):
+    got = os.read(0, 64)
+    said += got
+if not got:
+    end = time.time() + float(sys.argv[1])
+    while said or time.time() < end:
+        if said:
+            try:
+                os.killpg(int(said), 0)
+            except OSError:
+                break
+        time.sleep(0.1)
 """
 
 
@@ -169,10 +166,10 @@ class Places:
                     os.close(fd)
 
     # -- a place ----------------------------------------------------------
-    def take(self, key, most, *, record, stop, waiting=None):
+    def take(self, key, most, *, stop, waiting=None):
         """A `Place` for one turn, or None on a stop, which ends the wait at once. The turns of
         this lane that wait for one server take its places in the order they came. `waiting()` is
-        called once, where a second look finds none either. `record` is the turn's run.json."""
+        called once, where a second look finds none either."""
         me, tries = object(), 0
         with self.lock:
             line = self.lines[key]
@@ -183,7 +180,7 @@ class Places:
                     first = line[0] is me
                 fd = self._try(key, most) if first else None
                 if fd is not None:
-                    return Place(fd, record)
+                    return Place(fd)
                 tries += 1      # the first miss may be a neighbour's count, over in a moment
                 if tries == 2 and waiting is not None:
                     waiting()
@@ -195,21 +192,29 @@ class Places:
 
 
 class Place:
-    """One held place, its keeper started: `free` gives it back."""
+    """One held place, its keeper started: `began` is told the turn's process, the group's leader,
+    and `free` gives the place back."""
 
-    def __init__(self, fd, record):
+    def __init__(self, fd):
         from apilane import run
-        self.fd, self.record = fd, record
-        self.was = _process(record)
+        self.fd, self.child = fd, None
         try:
             self.keeper = subprocess.Popen(
-                [sys.executable, "-I", "-S", "-c", KEEPER, record, "%s %s" % self.was,
-                 "%g" % (run.GRACE_SEC + MARGIN_SEC)], stdin=subprocess.PIPE, env={}, cwd="/",
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                pass_fds=(fd,))
+                [sys.executable, "-I", "-S", "-c", KEEPER, "%g" % (run.GRACE_SEC + MARGIN_SEC)],
+                stdin=subprocess.PIPE, env={}, cwd="/", bufsize=0, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(fd,))
         except OSError as e:
             os.close(fd)        # with none, a killed lane would free the place under its worker
             raise PlaceError("place.keeper", why=e.strerror or type(e).__name__)
+
+    def began(self, child):
+        """The turn's worker is started, the leader of its process group: kept here, and told to
+        the keeper in one write, so it has the whole of it or none."""
+        self.child = child
+        try:
+            self.keeper.stdin.write(b"%d\n" % child.pid)
+        except OSError:     # the keeper is gone; the turn runs on
+            pass
 
     def free(self):
         """Give the place back once the turn's process group has ended: what the worker left
@@ -218,9 +223,8 @@ class Place:
         if self.fd is None:
             return
         try:
-            pid, started = _process(self.record)
-            if pid is not None and (pid, started) != self.was:
-                _end(pid, run.GRACE_SEC)
+            if self.child is not None:
+                _end(self.child, run.GRACE_SEC)
         finally:
             try:
                 fcntl.flock(self.fd, fcntl.LOCK_UN)     # the keeper's share of it too
@@ -245,23 +249,24 @@ def _flock(fd):
         return False
 
 
-def _process(record):
-    """(pid, its start time) as a run.json names them, (None, None) where none does."""
-    from apilane import runs
-    rec = runs._read_own(record) or {}
-    pid = rec.get("pid")
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
-        return None, None
-    return pid, rec.get("pid_started")
-
-
-def _end(group, grace):
-    """End what is left of a process group: TERM, the grace, KILL, and the group's own end."""
+def _end(child, grace):
+    """End what is left of a child's process group: TERM, the grace, KILL, and the group's own
+    end. Once the child is reaped, a process with its number is another's and nothing of it."""
+    group = child.pid
+    if child.returncode is not None:
+        try:
+            os.kill(group, 0)
+            return
+        except ProcessLookupError:
+            pass
+        except OSError:
+            return
     for sig, sec in ((signal.SIGTERM, grace), (signal.SIGKILL, grace)):
         try:
             os.killpg(group, sig)
             end = time.monotonic() + sec
             while time.monotonic() < end:
+                child.poll()        # a leader not yet reaped would count as one of its group
                 os.killpg(group, 0)
                 time.sleep(0.02)
         except OSError:

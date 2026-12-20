@@ -208,7 +208,7 @@ KEEP = ("started", "grant_usd", "checkpoint")
 def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude, dirs,
               timeout_sec, restricted=True, wrap=None, key=None, write=None, turn=None,
               stop=None, keep=None, tick=None, mcp=None, note=None, keep_session=False,
-              resume=None, provider=None):
+              resume=None, provider=None, began=None):
     """Run one shard to its end and return its ShardResult (seams §4). `turn`, 2 on, is a mend
     turn of a writing shard (al21b R6): its result and stderr files take the turn's number;
     `keep`, the record's keys of round 1 it keeps (`started`, `grant_usd`, review 1 N6); and
@@ -222,7 +222,8 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     `provider.Endpoint`, runs the worker on that declared endpoint: its model, its limits and
     its own credential, with `key` never called and no money flag; it costs 0.0, whatever the
     CLI says, its record carries the turn's tokens, and past its `max_total_tokens` the group is
-    ended and the state is `ceiling`. None is the lane's own path."""
+    ended and the state is `ceiling`. None is the lane's own path. `began(child)` is told the
+    worker's process, the leader of its group, as soon as it is started."""
     suffix = "-%d" % turn if isinstance(turn, int) and turn > 1 else ""
     if wrap is None:
         from apilane import wall
@@ -335,6 +336,8 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         return finish("wall", "wall:127", 127, 0.0, False, None)
     finally:
         child_env = None
+    if began is not None:
+        began(child)
     record["pid"] = child.pid
     record["pid_started"] = _proc.started(child.pid)
     try:   # outside the wall; it gets the group id and the grace alone (O3)

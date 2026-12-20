@@ -38,6 +38,14 @@ STUB = r'''#!@PYTHON@
 import json, os, signal, subprocess, sys, time
 script = json.loads(sys.stdin.read().split("\n", 1)[0])
 log, name = script["log"], script["name"]
+FORGE = """
+import os, sys, time
+end = time.time() + 4
+while time.time() < end:
+    with open(sys.argv[1] + ".g", "w") as f:
+        f.write(sys.argv[2])
+    os.replace(sys.argv[1] + ".g", sys.argv[1])
+"""
 turn = sum(1 for n in os.listdir(log) if n.startswith(name + ".") and n.endswith(".json")) + 1
 def note(what):
     with open(os.path.join(log, "order"), "a") as f:
@@ -68,6 +76,25 @@ for what, value in script["turns"][min(turn, len(script["turns"])) - 1]:
     elif what == "write":
         with open(value[0], "w") as f:
             f.write(value[1])
+    elif what == "forge":       # the worker may write its run folder: its record names another group
+        how, path, pid = value
+        while json.load(open(path)).get("pid") != os.getpid():
+            time.sleep(0.02)
+        time.sleep(0.5)         # the lane's own first writes are over
+        text = json.dumps({"pid": pid, "pid_started": None, "state": "running"})
+        if how == "folder":     # and the lane's last write of it fails
+            os.mkdir("%s.tmp.%d" % (path, os.getppid()))
+        if how == "loop":
+            subprocess.Popen([sys.executable, "-c", FORGE, path, text], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+            while json.load(open(path)).get("pid") != pid:
+                time.sleep(0.02)
+        else:
+            with open(path + ".f", "w") as f:
+                f.write(text)
+            os.replace(path + ".f", path)
+            note("forged")
 note("end")
 '''
 
@@ -1401,7 +1428,7 @@ class Places(Lanes):
     def hold(self, url="http://server.example:9000"):
         """One place of a server, held by this test as another lane holds it."""
         place = mod("places").Places(self.roots.state).take(
-            self.key(url), 1, record=os.path.join(self.tmp, "no-record"), stop=threading.Event())
+            self.key(url), 1, stop=threading.Event())
         self.addCleanup(place.free)
         return place
 
@@ -1616,6 +1643,135 @@ class K4Lanes(Waits):
                          ("failed", "error:place.file", 0.0, False))
         with open(target) as fh:
             self.assertEqual(fh.read(), "x")
+
+
+# ------------------------------------------------------------------ what a worker writes is not believed
+class Z1Group(Waits):
+    """The worker may write its run folder. The group the lane ends, and the one a keeper waits
+    on, is that of the child the lane started, whatever run.json says."""
+
+    def stranger(self):
+        """A process group the lane never started."""
+        p = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p
+
+    def forged(self, how, fid, pid, *then):
+        return self.box(id=fid, scripts=[[[
+            ["forge", [how, self.state("runs", fid + "-01", "run.json"), pid]], *then,
+            said(), result()]]])
+
+    def lives(self, p):
+        with self.assertRaises(subprocess.TimeoutExpired, msg="the lane ended another's group"):
+            p.wait(0.5)
+
+    def test_a_record_the_worker_wrote_names_no_group_at_a_turns_end(self):
+        for how in ("folder", "loop"):
+            with self.subTest(how):
+                other, fid = self.stranger(), "z-" + how
+                self.run_job(self.forged(how, fid, other.pid))
+                self.lives(other)
+                with self.assertRaises(OSError):
+                    os.killpg(self.noted("start", fid + ".part-1")[4], 0)
+
+    def test_nor_at_a_stop(self):
+        other = self.stranger()
+        got = self.stopped_job(self.forged("once", "z-stop", other.pid, ["sleep", 60]),
+                               lambda: self.noted("forged", "z-stop.part-1"))
+        self.assertEqual([s.reason for s in got.shards], ["signal:SIGTERM"])
+        self.lives(other)
+        with self.assertRaises(OSError):
+            os.killpg(self.noted("start", "z-stop.part-1")[4], 0)
+
+
+class Z2Keeper(Waits):
+    def free(self, url):
+        """True where a place of the server is free now."""
+        fd = mod("places").Places(self.roots.state)._try(self.key(url), 1)
+        if fd is not None:
+            os.close(fd)
+        return fd is not None
+
+    def alive(self, group):
+        try:
+            os.killpg(group, 0)
+            return True
+        except OSError:
+            return False
+
+    def test_a_killed_lanes_place_is_held_until_its_worker_is_gone_and_no_longer(self):
+        """Four lanes, each killed in a turn of a worker that ignores TERM, so it lives for the
+        watcher's whole grace; the record names the keeper's own group (0), or one that is gone."""
+        gone = subprocess.Popen(["/usr/bin/true"])
+        gone.wait()
+        cases, lanes = {}, {}
+        for n, (turn, pid) in enumerate(((1, 0), (1, gone.pid), (2, 0), (2, gone.pid))):
+            cases["g%d" % n] = (turn, pid, "http://server.example:%d" % (9010 + n))
+        self.user(OFF, *[endpoint(fid, url=url) for fid, (_t, _p, url) in cases.items()])
+        for fid, (turn, pid, _url) in cases.items():
+            last = [["deaf", 1], ["forge", ["once", self.state("runs", fid + "-01", "run.json"),
+                                            pid]], ["sleep", 60]]
+            keys = {"provider": fid, "id": fid}
+            lanes[fid] = self.start(self.box(scripts=[[last]], **keys) if turn == 1 else self.box(
+                "implement", writing=True, check={"commands": [["/bin/sh", "-c", "exit 1"]]},
+                scripts=[[[["write", ["one.txt", "1\n"]], said(), result()], last]], **keys))
+        for fid, (turn, _pid, _url) in cases.items():
+            self.until(lambda: self.noted("forged", fid + ".part-1", turn), 40)
+        for lane in lanes.values():
+            lane.kill()
+        for lane in lanes.values():
+            lane.wait(10)
+        left = {fid: self.noted("start", fid + ".part-1", case[0])[4]
+                for fid, case in cases.items()}
+        ended, end = {}, time.monotonic() + 30
+        for group in left.values():
+            self.assertTrue(self.alive(group))
+        while left and time.monotonic() < end:
+            for fid, group in list(left.items()):
+                if self.free(cases[fid][2]):
+                    self.assertFalse(self.alive(group), "%s: free beside its worker" % fid)
+                    del left[fid]
+                elif not self.alive(group):
+                    ended.setdefault(fid, time.monotonic())
+                    self.assertLess(time.monotonic() - ended[fid], 2.0,
+                                    "%s: held with its worker gone" % fid)
+            time.sleep(0.05)
+        self.assertEqual(left, {})
+
+    def test_a_lane_killed_before_it_told_a_group(self):
+        """The 7 s of R32, from the lane's end: a worker may have been started and not told of."""
+        url = "http://server.example:9020"
+        lane = subprocess.Popen([sys.executable, "-I", "-B", "-c", (
+            "import sys, threading, time\nsys.path.insert(0, sys.argv[1])\n"
+            "from apilane import places\n"
+            "p = places.Places(sys.argv[2]).take(sys.argv[3], 1, stop=threading.Event())\n"
+            "print('held', flush=True)\ntime.sleep(60)\n"), jp2.LIB, self.roots.state,
+            self.key(url)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (lane.kill(), lane.wait(), lane.stdout.close()))
+        self.assertEqual(lane.stdout.readline(), "held\n")
+        time.sleep(1.5)
+        lane.kill()
+        lane.wait(10)
+        at = time.monotonic()
+        self.until(lambda: self.free(url), 15)
+        took = time.monotonic() - at
+        self.assertGreater(took, 6.5)
+        self.assertLess(took, 9.0)
+
+    def test_with_no_keeper_no_turn_starts(self):
+        """R32: a killed lane would give the place back beside its worker."""
+        real = subprocess.Popen
+
+        def popen(argv, *a, **k):
+            if argv[0] == sys.executable:
+                raise OSError(35, "made up")
+            return real(argv, *a, **k)
+        with mock.patch.object(mod("places"), "subprocess", NS(
+                Popen=popen, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL)):
+            got = self.run_job(self.box()).shards[0]
+        self.assertEqual((got.state, got.reason), ("failed", "error:place.keeper"))
+        self.assertIsNone(self.noted("start", "j-read.part-1"))
+        self.assertTrue(self.free("http://server.example:9000"))
 
 
 # ------------------------------------------------------------------ K5: the wait, counted and said

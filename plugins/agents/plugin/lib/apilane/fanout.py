@@ -625,6 +625,7 @@ class _Slot(object):
         self.billed = None      # tw4 n233: its turn's billed figure, read before any end
         self.begun = False      # n290: its thread passed its stop check and runs its turn
         self.choice = None      # its provider (`choose.Choice`), where the job names one
+        self.child = None       # on an endpoint, the process of its turn (`places.Place.began`)
         self.waiting = False    # its turn waits for a place of its provider's, or a stop ended that
         self.place = None       # the place its first turn holds
         self.view = {"label": shard.label, "type": shard.type, "run": run, "phase": "queued",
@@ -974,6 +975,11 @@ class _Run(object):
 
     # -- a stop -----------------------------------------------------------
     def _group(self, slot):
+        """The process group of the slot's running turn, or None. On an endpoint it is that of the
+        child the lane started, never what run.json names, which the worker may write."""
+        if self.free:
+            child = slot.child
+            return child.pid if child is not None and child.returncode is None else None
         try:
             with open(os.path.join(self.roots.state, "runs", slot.run, "run.json")) as f:
                 rec = json.load(f)
@@ -1111,7 +1117,6 @@ class _Run(object):
         try:
             got = self.places.take(
                 _places.server(slot.choice.endpoint), slot.choice.places, stop=self.stop,
-                record=os.path.join(self.roots.state, "runs", slot.run, "run.json"),
                 waiting=waiting)
         finally:
             with self.cond:
@@ -1148,7 +1153,11 @@ class _Run(object):
             return inner() if inner is not None else 0.0
         kwargs = dict(kwargs, tick=tick)
         if self.free:
+            def began(child):
+                slot.child = child
+                place.began(child)
             kwargs.update(provider=slot.choice.endpoint, grant_usd=0.0)
+            kwargs.update(began=began)
         try:
             return run_shard(shard, **kwargs)
         finally:
