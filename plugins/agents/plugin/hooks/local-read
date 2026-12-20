@@ -22,7 +22,7 @@ import fnmatch, json, os, re, sys, unicodedata
 # (tests/test-descriptions.py reads that constant, so the two cannot drift).
 NAMES = (".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx",
          "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "credentials", "credentials.*",
-         ".git-credentials", ".netrc", ".pgpass", ".npmrc", ".pypirc")
+         ".git-credentials", ".netrc", ".pgpass", ".npmrc", ".pypirc", ".claude.json*")
 FOLDERS = (".config/sops", ".config/agentik/agents/secrets", ".ssh", ".gnupg", ".aws",
            ".config/gh", "Library/Keychains", ".claude")
 MAY = ("a local agent reads only under the workspace of this session, %s, and never a "
