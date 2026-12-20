@@ -649,3 +649,69 @@ def test_g5_checkpoint_and_exit_compare_the_unrounded_share(box, tokens, want):
     lines, code = codex_chain.status_lines(env, str(box["crate"]), 0.8)
     kinds = [k for k in ("CHECKPOINT", "EXIT") if any(l.startswith(k) for l in lines)]
     assert code == 0 and kinds == want, lines
+
+
+# ---- Review 2's findings, each the reviewer's probe made a test (brief 3, B1 to B4) ---------
+
+@pytest.mark.parametrize("reset", [10 ** 20, 1766300000000, -5, "soon", float("inf"),
+                                   float("nan"), [1]])
+def test_b1_a_reset_out_of_range_reads_unknown(reset):
+    w = {"primary": {"used_percent": 12.0, "window_minutes": 300, "resets_at": reset},
+         "secondary": {"used_percent": 34.0, "window_minutes": 10080, "resets_at": reset}}
+    assert codex_record.band("/made/up/crate", "m", w, NOW).endswith(
+        "5h 12% (resets unknown) · week 34% (resets unknown)")
+
+
+def test_b1_the_launchers_band_and_status_survive_a_reset_out_of_range(box):
+    fx = Fx({**box["env"]})
+    c = codex_chain.Chain("crate-none-codex", [], "p", box["state"], fx, {}, cwd=box["crate"])
+    c.env = fx.environ()
+    c.limits = {"primary": {"used_percent": 1.0, "window_minutes": 300, "resets_at": 1e20}}
+    assert "5h 1% (resets unknown)" in c._band()
+    d = Path(box["env"]["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+    d.mkdir(parents=True)
+    tc = token_count(NOW)
+    tc["payload"]["rate_limits"]["secondary"]["resets_at"] = 10 ** 20
+    (d / "rollout-x-made-up-0009.jsonl").write_text("".join(
+        json.dumps(l) + "\n" for l in (meta_line("made-up-0009", box["crate"], NOW),
+                                       task_started(NOW), tc)))
+    lines, code = codex_chain.status_lines(box["env"], box["crate"], 0.8)
+    assert code == 0 and "week 34% (resets unknown)" in lines[0], lines
+
+
+def _serve(text):
+    import io
+    from claude_session import codex_statusline
+    out = io.StringIO()
+    assert codex_statusline.serve(io.BytesIO(text.encode()), out) == 0
+    return [json.loads(l) for l in out.getvalue().splitlines()]
+
+
+PING = '{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+
+
+def test_b1_the_provider_answers_after_a_reset_out_of_range():
+    snap = {"account": {"rate_limits": [{"secondary_limit": {
+        "used_percent": 20, "window_minutes": 10080, "resets_at": 10 ** 20}}]}}
+    out = _serve(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "resources/read",
+                             "params": {"uri": "ui://agentik-session/band",
+                                        "_meta": {"com.openai/codex-statusline-state": snap}}})
+                 + "\n" + PING)
+    assert [o["id"] for o in out] == [1, 2] and out[1]["result"] == {}, out
+    assert "week 20% (resets unknown)" in out[0]["result"]["contents"][0]["text"]
+
+
+def test_b1_the_provider_answers_after_json_nested_past_the_recursion_limit():
+    deep = '{"jsonrpc":"2.0","id":1,"method":"ping","params":' + "[" * 50000 + "]" * 50000 + "}"
+    out = _serve(deep + "\n" + PING)
+    assert out[-1] == {"jsonrpc": "2.0", "id": 2, "result": {}}, out
+    assert "error" in out[0], out
+
+
+def test_b1_an_error_inside_a_method_is_answered_with_its_id(monkeypatch):
+    from claude_session import codex_statusline
+    monkeypatch.setattr(codex_statusline, "respond",
+                        lambda m, p: (_ for _ in ()).throw(RuntimeError("made-up")))
+    out = _serve('{"jsonrpc":"2.0","id":7,"method":"ping"}\n')
+    assert out == [{"jsonrpc": "2.0", "id": 7,
+                    "error": {"code": -32603, "message": "Internal error"}}], out

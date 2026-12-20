@@ -279,6 +279,20 @@ def windows(limits) -> dict:
     return out
 
 
+def reset_time(r) -> datetime | None:
+    """A `resets_at` (epoch seconds) as local time, or None where it is no such time: not a
+    number, negative, not finite, or past what the platform's time takes (a millisecond
+    count among them); never raises (review 2, F1)."""
+    if not isinstance(r, (int, float)) or isinstance(r, bool):
+        return None
+    try:
+        if not math.isfinite(r) or r < 0:
+            return None
+        return datetime.fromtimestamp(r)
+    except (OverflowError, ValueError, OSError):
+        return None
+
+
 def _use(w, now: float, day: bool) -> str:
     if not isinstance(w, dict):
         return "unknown"
@@ -287,8 +301,13 @@ def _use(w, now: float, day: bool) -> str:
         return "unknown"
     s = f"{u:.0f}%"
     r = w.get("resets_at")
-    if isinstance(r, (int, float)) and not isinstance(r, bool) and r > now:
-        s += " (resets " + datetime.fromtimestamp(r).strftime("%a %H:%M" if day else "%H:%M") + ")"
+    if r is None:
+        return s
+    at = reset_time(r)
+    if at is None:
+        s += " (resets unknown)"
+    elif r > now:
+        s += " (resets " + at.strftime("%a %H:%M" if day else "%H:%M") + ")"
     return s
 
 

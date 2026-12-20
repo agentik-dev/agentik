@@ -113,5 +113,15 @@ def serve(inp=None, out=None) -> int:
             reply["error"] = {"code": -32601, "message": "Method not found"}
         except (TypeError, AttributeError):
             reply["error"] = {"code": -32602, "message": "Invalid parameters"}
-        print(json.dumps(reply), file=out, flush=True)
+        except RecursionError:              # review 2, F1: nesting past the decoder's depth
+            reply["error"] = ({"code": -32700, "message": "Parse error"} if reply["id"] is None
+                              else {"code": -32603, "message": "Internal error"})
+        except Exception:                   # any other bad line: answer it, serve the next
+            reply["error"] = {"code": -32603, "message": "Internal error"}
+        try:
+            text = json.dumps(reply)
+        except Exception:
+            text = json.dumps({"jsonrpc": "2.0", "id": None,
+                               "error": {"code": -32603, "message": "Internal error"}})
+        print(text, file=out, flush=True)
     return 0
