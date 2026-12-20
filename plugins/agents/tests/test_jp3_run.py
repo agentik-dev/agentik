@@ -8,12 +8,17 @@ Every worker is a stub child. No test starts the real CLI or a model, opens a ke
 byte anywhere or reads the live home: each home, checkout and user file is in a temp folder, and
 every name, url and key is made up. No listener is opened.
 """
+import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
+import time
 import unittest
+from types import SimpleNamespace as NS
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -54,6 +59,12 @@ for what, value in script["turns"][min(turn, len(script["turns"])) - 1]:
     elif what == "child":
         subprocess.Popen(["/bin/sleep", str(value)], stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    elif what == "beside":
+        try:
+            os.killpg(value, 0)
+            note("beside")
+        except OSError:
+            pass
     elif what == "write":
         with open(value[0], "w") as f:
             f.write(value[1])
@@ -1105,6 +1116,839 @@ TODAY = \
                'runs/k1-write-01/stderr.txt': '',
                'runs/k1-write-01/log/round-1-1.log': '',
                'runs/k1-write-01/log/round-2-1.log': ''}}
+
+
+# ------------------------------------------------------------------ what the next tests share
+class Box(Run):
+    """`Run`, the lane off and one endpoint declared, `box`; the key's seam raises."""
+
+    def setUp(self):
+        super().setUp()
+        self.user(OFF, endpoint())
+
+    def no_key(self, _roots=None):
+        raise AssertionError("the key was asked for")
+
+    def go(self, obj, *flags, **parts):
+        return super().go(obj, *flags, **dict({"key_load": self.no_key}, **parts))
+
+    def box(self, *kinds, writing=False, scripts=(), **keys):
+        """A job on `box`, with no budget."""
+        make = self.writing if writing else self.reading
+        return self.scripted(make(*kinds, **dict({"provider": "box", "budget_usd": None}, **keys)),
+                             *scripts)
+
+    def run_job(self, obj, **kw):
+        """`fanout.run` itself, as a harness calls it."""
+        args = dict(wrap=lambda a, **k: list(a), key=self.no_key,
+                    ensure_probe=lambda c: {"restricted": None})
+        args.update(kw)
+        return mod("fanout").run(self.parse(obj), lane=mod("config").lane(self.roots),
+                                 roots=self.roots, session=SESSION, claude=self.claude, **args)
+
+    def stopped_job(self, obj, cond, **kw):
+        """`run_job`, stopped as a signal's handler stops it once `cond()` holds."""
+        runs = mod("fanout")._Run
+        real = runs.go
+
+        def stop(state):
+            self.until(cond)
+            self.at = time.monotonic()
+            state.on_signal(15, None)
+
+        def go(state, *a):
+            threading.Thread(target=stop, args=(state,), daemon=True).start()
+            return real(state, *a)
+        with mock.patch.object(runs, "go", go):
+            return self.run_job(obj, **kw)
+
+    def money(self):
+        """The bytes of the money records, None where there is none."""
+        got = {}
+        for name in ("usage.jsonl", "spend.json"):
+            try:
+                with open(self.state(name), "rb") as fh:
+                    got[name] = fh.read()
+            except FileNotFoundError:
+                got[name] = None
+        return got
+
+    def order(self):
+        """[(what, who, turn, time, pid)] as the stubs noted them."""
+        with open(os.path.join(self.log, "order")) as fh:
+            rows = [line.split() for line in fh]
+        return [(a, b, int(c), float(d), int(e)) for a, b, c, d, e in rows]
+
+    def noted(self, what, who, turn=1):
+        """The row of the order log, or None."""
+        try:
+            return next((r for r in self.order() if r[:3] == (what, who, turn)), None)
+        except (FileNotFoundError, ValueError):
+            return None
+
+    def until(self, cond, sec=20):
+        end = time.monotonic() + sec
+        while time.monotonic() < end:
+            got = cond()
+            if got:
+                return got
+            time.sleep(0.02)
+        raise AssertionError("it did not happen in %s s" % sec)
+
+    def status(self, fid):
+        rc, out, err = self.cli("fanout", "status", fid, "--json")
+        self.assertEqual((rc, err), (0, ""))
+        return json.loads(out)["runs"][0]
+
+
+# ------------------------------------------------------------------ K2: no money path
+NO_MONEY = {"usage.jsonl": None, "spend.json": None}
+
+
+class K2Runs(Box):
+    CHECK = {"commands": [["/bin/sh", "-c", "test -f two.txt"]]}
+
+    def test_a_reading_job(self):
+        rc, out, err = self.go(self.box("review", "explore"))
+        self.settled()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.money(), NO_MONEY)
+        self.assertFalse(os.path.exists(self.mark))
+        end = self.read("fanouts/j-read/fanout.json")
+        self.assertEqual((end["spent_usd"], end["budget_usd"]), (0.0, None))
+        self.assertEqual([(s["state"], s["cost_usd"], s["estimated"]) for s in end["shards"]],
+                         [("ok", 0.0, False)] * 2)
+        with open(os.path.join(self.log, "j-read.part-1.1.json")) as fh:
+            started = json.load(fh)
+        self.assertEqual(started["env"]["ANTHROPIC_BASE_URL"], "http://server.example:9000")
+        self.assertNotIn("--max-budget-usd", started["argv"])
+        self.assertNotIn("$", err)
+        self.assertEqual(self.read("fanouts/j-read/start.json")["budget_usd"], None)
+
+    def test_a_writing_job_with_a_check_and_a_mend_turn(self):
+        os.makedirs(self.roots.state)
+        for name, text in (("usage.jsonl", "{}\n"), ("spend.json", '{"day_usd": 3}')):
+            with open(self.state(name), "w") as fh:
+                fh.write(text)
+        was = self.money()
+        rc, out, err = self.go(self.box(
+            "implement", writing=True, check=self.CHECK, budget_usd=7, max_shard_usd=1, scripts=[
+                [[["write", ["one.txt", "1\n"]], said(), result(12)],
+                 [["write", ["two.txt", "2\n"]], said("m2", 30), result(12)]]]))
+        self.settled()
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("verified, 1 command, round 2", out)
+        self.assertEqual(self.money(), was)
+        rec = self.read("runs/j-write-01/run.json")
+        self.assertEqual((rec["cost_usd"], rec["grant_usd"], rec["verify"]["proof"]),
+                         (0.0, 0.0, "verified"))
+        self.assertNotIn("estimated", rec)
+        self.assertEqual(self.read("fanouts/j-write/fanout.json")["budget_usd"], None)
+        self.assertFalse(os.path.exists(self.mark))
+
+    def test_what_ends_a_helpers_rounds(self):
+        """No grant does: each round runs, to the last the check allows."""
+        rc, out, _err = self.go(self.box(
+            "implement", writing=True, check={"commands": [["/bin/sh", "-c", "exit 1"]],
+                                              "rounds": 3},
+            scripts=[[[["write", ["%d.txt" % n, "x\n"]], said(), result()] for n in (1, 2, 3)]]))
+        self.assertEqual(rc, 1)
+        verify = self.read("runs/j-write-01/run.json")["verify"]
+        self.assertEqual((verify["why"], verify["rounds"]), ("rounds", 3), out)
+
+    def test_the_same_id_twice(self):
+        self.assertEqual(self.go(self.box())[0], 0)
+        rc, _out, err = self.go(self.box())
+        self.assertEqual(rc, 2)
+        self.assertIn("the fan-out id j-read is taken", err)
+        path = self.job_file(self.box())
+        rc, out, _err = self.cli("fanout", "plan", path, "--json")
+        self.assertEqual([r["code"] for r in json.loads(out)["refusals"]], ["id.taken"])
+        # with no folder of the verb's, the lane's own records say it
+        shutil.rmtree(self.state("fanouts"))
+        never = mock.Mock(side_effect=AssertionError("something ran"))
+        with self.assertRaises(Exception) as got:
+            self.run_job(self.box(), run_shard=never)
+        self.assertEqual(getattr(got.exception, "code", got.exception), "id.used")
+        rc, out, _err = self.cli("fanout", "plan", path, "--json")
+        self.assertEqual([r["code"] for r in json.loads(out)["refusals"]], ["id.used"])
+
+    def test_no_path_that_books_reaches_the_day(self):
+        """The paths that book a grant: a shard's end, a worker that could not run, a raise after
+        the start (`halt`) and a stop. An endpoint job reaches each, and none is the ledger's."""
+        never = mock.Mock(side_effect=AssertionError("a money record was touched"))
+        went = []
+
+        def raising(event, **_f):
+            went.append(event)
+            if event == "shard.start":
+                raise RuntimeError("the caller's line")
+
+        def no_worker(_shard, **_kw):
+            raise OSError("no worker")
+        with mock.patch.multiple(mod("ledger"), reserve=never, book=never, settle=never,
+                                 day=never, month=never, _append=never), \
+                mock.patch.object(mod("month"), "mark", never):
+            self.assertEqual(self.run_job(self.box(id="b-end")).spent_usd, 0.0)
+            with self.assertRaisesRegex(RuntimeError, "the caller's line"):
+                self.run_job(self.box(id="b-raise"), emit=raising)
+            got = self.run_job(self.box(id="b-fail"), run_shard=no_worker).shards[0]
+            self.assertEqual((got.state, got.cost_usd, got.estimated), ("failed", 0.0, False))
+            stopped = self.stopped_job(
+                self.box("review", "review", id="b-stop", jobs=1, scripts=[
+                    [[said(), ["sleep", 60]]]]), lambda: self.noted("start", "b-stop.part-1"))
+        self.assertEqual(went, ["plan", "started", "shard.start", "shard.end"])
+        self.assertEqual([(s.state, s.cost_usd, s.estimated) for s in stopped.shards],
+                         [("failed", 0.0, False), ("skipped", 0.0, False)])
+        never.assert_not_called()
+        self.assertEqual(self.money(), NO_MONEY)
+
+
+# a lane in a process of its own, its stubs this file's
+DRIVER = """
+import json, os, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+from types import SimpleNamespace as NS
+from apilane import check, cli, fanout, runs
+roots, how, argv = NS(**json.loads(sys.argv[2])), json.loads(sys.argv[3]), sys.argv[4:]
+fanout.check_probe = lambda roots, wrap: []
+fanout.check_on_file = lambda roots: []
+check.start = lambda argv, **k: None
+def no_key(_roots):
+    raise AssertionError("the key was asked for")
+def probe(**kw):
+    if how.get("die") == "before":
+        os._exit(7)
+    return {"ok": True, "restricted": None}
+parts = cli.Parts()
+parts.wall_backend = lambda: "a-wall"
+parts.find_claude = lambda: how["claude"]
+parts.key_load, parts.probe_ensure = no_key, probe
+parts.wrap = lambda argv, **k: list(argv)
+write = runs.write
+def written(r, fid, name, obj):
+    write(r, fid, name, obj)
+    if name == "start.json" and how.get("die") == "after":
+        os._exit(7)
+runs.write = written
+sys.exit(cli.main(argv, roots=roots, parts=parts))
+"""
+
+
+class Lanes(Box):
+    def lane(self, **how):
+        """The command of a lane in a process of its own, its words to follow."""
+        return [sys.executable, "-I", "-B", self.put("driver.py", DRIVER), jp2.LIB,
+                json.dumps(vars(self.roots)), json.dumps(dict(how, claude=self.claude))]
+
+    def detach(self, obj, *flags, **how):
+        """(exit, stdout, stderr) of `fanout JOB --detach --yes`, the child a `DRIVER`."""
+        out, err, cli = io.StringIO(), io.StringIO(), mod("cli")
+        parts = cli.Parts()
+        for name, fn in dict(self.parts(key_load=self.no_key),
+                             wall_backend=lambda: "a-wall").items():
+            setattr(parts, name, fn)
+        rc = cli.main(["fanout", self.job_file(obj), "--detach", "--yes", *flags],
+                      roots=self.roots, parts=parts, stdin=io.StringIO(), stdout=out, stderr=err,
+                      child=self.lane(**how))
+        return rc, out.getvalue(), err.getvalue()
+
+
+class K2Detached(Lanes):
+    def test_a_detached_job_runs_to_its_end(self):
+        rc, out, err = self.detach(self.box())
+        self.assertEqual((rc, out), (0, "j-read\n"), err)
+        self.assertNotIn("$", err)
+        self.until(lambda: os.path.exists(self.state("fanouts/j-read/fanout.json")), 40)
+        end = self.read("fanouts/j-read/fanout.json")
+        self.assertEqual((end["rc"], end["spent_usd"]), (0, 0.0))
+        self.assertEqual(self.money(), NO_MONEY)
+        self.assertFalse(os.path.exists(self.mark))
+        rc, out, err = self.cli("fanout", "wait", "j-read")
+        self.assertEqual(rc, 0)
+        self.assertIn("1 ok, 0 failed, on a provider with no price", err)
+
+    def test_a_child_that_dies_after_its_start_record_and_before_it(self):
+        rc, out, err = self.detach(self.box(id="d-after"), "--json", die="after")
+        self.assertEqual((rc, json.loads(out)["code"]), (1, "detach.lost"), err)
+        self.assertNotIn("$", err)
+        rc, out, err = self.detach(self.box(id="d-before"), "--json", die="before")
+        self.assertEqual((rc, json.loads(out)["code"]), (7, "detach.ended"), err)
+        self.assertFalse(os.path.exists(self.state("fanouts/d-before")))
+
+# ------------------------------------------------------------------ K3: places in one process
+class Places(Lanes):
+    def key(self, url="http://server.example:9000"):
+        return mod("places").server(NS(url=url))
+
+    def hold(self, url="http://server.example:9000"):
+        """One place of a server, held by this test as another lane holds it."""
+        place = mod("places").Places(self.roots.state).take(
+            self.key(url), 1, record=os.path.join(self.tmp, "no-record"), stop=threading.Event())
+        self.addCleanup(place.free)
+        return place
+
+    def spans(self):
+        """{who: (start, end)} of each worker's first turn."""
+        return {who: (at, self.noted("end", who)[3])
+                for what, who, turn, at, _pid in self.order() if (what, turn) == ("start", 1)}
+
+
+SLOW = [[said(), ["sleep", 1.0], result()]]
+
+
+class K3Places(Places):
+    def test_two_shards_on_one_place_run_in_turn_each_with_its_own_clock(self):
+        got = self.run_job(self.box("review", "review", scripts=[SLOW, SLOW], timeout_sec=1.8))
+        self.assertEqual([s.state for s in got.shards], ["ok", "ok"])
+        one, two = sorted(self.spans().values())
+        self.assertGreaterEqual(two[0], one[1])
+
+    def test_two_shards_on_two_places_overlap(self):
+        self.user(OFF, endpoint(max_concurrency=2))
+        self.run_job(self.box("review", "review", scripts=[SLOW, SLOW]))
+        one, two = sorted(self.spans().values())
+        self.assertLess(two[0], one[1])
+
+    def test_a_mend_turn_takes_a_place_again_and_no_turn_holds_two(self):
+        places, log, held = mod("places"), [], []
+        take, free = places.Places.take, places.Place.free
+
+        def taken(me, *a, **k):
+            place = take(me, *a, **k)
+            held.append(place)
+            log.append(len(held))
+            return place
+
+        def freed(place):
+            if place in held:
+                held.remove(place)
+            free(place)
+        with mock.patch.object(places.Places, "take", taken), \
+                mock.patch.object(places.Place, "free", freed):
+            got = self.run_job(self.box(
+                "implement", writing=True, check=K2Runs.CHECK, scripts=[
+                    [[["write", ["one.txt", "1\n"]], said(), result()],
+                     [["write", ["two.txt", "2\n"]], said(), result()]]]))
+        self.assertEqual((got.rc, log, held), (0, [1, 1], []))
+
+    def test_two_providers_do_not_wait_for_each_other(self):
+        self.user(OFF, endpoint(), endpoint("two", url="http://server.example:9001"))
+        self.ask("agents:\n  types:\n    review: box\n    explore: two\n")
+        self.run_job(self.box("review", "review", "explore", provider=None, budget_usd=9,
+                              scripts=[SLOW, SLOW]))
+        spans = self.spans()
+        self.assertLess(spans["j-read.part-3"][0],
+                        min(spans["j-read.part-%d" % n][1] for n in (1, 2)))
+
+    def test_what_a_worker_leaves_in_its_group_is_ended_with_its_place(self):
+        self.run_job(self.box(scripts=[[[["child", 60], said(), result()]]]))
+        with self.assertRaises(OSError):
+            os.killpg(self.noted("start", "j-read.part-1")[4], 0)
+
+
+# ------------------------------------------------------------------ K4: places across processes
+class Waits(Places):
+    def start(self, obj):
+        """The job in a lane of its own process."""
+        out = open(os.path.join(self.tmp, obj["id"] + ".out"), "w")
+        self.addCleanup(out.close)
+        lane = subprocess.Popen(self.lane() + ["fanout", self.job_file(obj), "--yes"], stdout=out,
+                                stderr=out, stdin=subprocess.DEVNULL, start_new_session=True)
+
+        def end():
+            if lane.poll() is None:
+                lane.terminate()
+            lane.wait(30)
+        self.addCleanup(end)
+        return lane
+
+    def held(self, fid, *more, **keys):
+        """A job whose worker runs until the file `<fid>.go` is there."""
+        return self.box(id=fid, scripts=[[[*more, said(), ["wait", self.gate(fid)], result()]]],
+                        **keys)
+
+    def gate(self, fid):
+        return os.path.join(self.tmp, fid + ".go")
+
+    def open(self, fid):
+        self.put(fid + ".go", "")
+
+    def waits(self, fid):
+        """True once the live record of the job says that a shard of it waits for a place."""
+        return any(v.get("phase") == "place" for v in self.live(fid).get("shards") or [])
+
+    def live(self, fid):
+        try:
+            return self.read("live", SESSION, fid + ".json")
+        except (OSError, ValueError):
+            return {}
+
+
+class K4Lanes(Waits):
+    def test_a_second_lane_on_the_same_server_waits_and_on_another_port_it_does_not(self):
+        self.user(OFF, endpoint(), endpoint("same", url="http://SERVER.example:9000/v2"),
+                  endpoint("other", url="http://server.example:9001"))
+        self.start(self.held("h1"))
+        self.until(lambda: self.noted("start", "h1.part-1"))
+        two, three = self.start(self.box(id="h2", provider="same")), self.start(
+            self.box(id="h3", provider="other"))
+        self.assertEqual(three.wait(20), 0)
+        self.until(lambda: self.waits("h2"))
+        self.assertIsNone(self.noted("start", "h2.part-1"))
+        self.open("h1")
+        self.assertEqual(two.wait(20), 0)
+        self.assertGreaterEqual(self.noted("start", "h2.part-1")[3],
+                                self.noted("end", "h1.part-1")[3])
+
+    def test_a_killed_lanes_place_comes_back_once_its_worker_is_gone(self):
+        """The worker ignores TERM, so it lives for the watcher's whole grace."""
+        one = self.start(self.held("k1", ["deaf", 1]))
+        pid = self.until(lambda: self.noted("start", "k1.part-1"))[4]
+        self.until(lambda: self.read("runs/k1-01/run.json")["pid"] == pid)
+        two = self.start(self.box(id="k2", scripts=[[[["beside", pid], said(), result()]]]))
+        self.until(lambda: self.waits("k2"))
+        one.kill()
+        one.wait(10)
+        time.sleep(1.0)
+        os.killpg(pid, 0)           # it still runs, so the control below says something
+        self.assertIsNone(self.noted("start", "k2.part-1"))
+        self.assertEqual(two.wait(30), 0)
+        self.assertIsNone(self.noted("beside", "k2.part-1"))
+
+    def test_a_smaller_limit_in_a_later_job_is_that_jobs(self):
+        self.user(OFF, endpoint(max_concurrency=2))
+        for fid in ("m1", "m2"):
+            self.start(self.held(fid))
+            self.until(lambda: self.noted("start", fid + ".part-1"))
+        self.user(OFF, endpoint(max_concurrency=1))
+        three = self.start(self.box(id="m3"))
+        self.until(lambda: self.waits("m3"))
+        self.open("m1")             # the first place is free, and the second is held
+        self.until(lambda: self.noted("end", "m1.part-1"))
+        time.sleep(0.6)
+        self.assertIsNone(self.noted("start", "m3.part-1"))
+        self.open("m2")
+        self.assertEqual(three.wait(20), 0)
+
+    def test_a_stop_during_the_wait_ends_the_job_at_once(self):
+        self.hold()
+        for writing in (False, True):
+            with self.subTest(writing=writing):
+                fid = "s-%d" % writing
+                got = self.stopped_job(self.box(
+                    *(["implement"] if writing else ["review"]), writing=writing, id=fid,
+                    timeout_sec=60), lambda: self.waits(fid))
+                took = time.monotonic() - self.at
+                self.assertLess(took, 1.5)
+                self.assertEqual([(s.state, s.reason) for s in got.shards],
+                                 [("skipped", "stopped")])
+                self.assertIsNone(self.noted("start", fid + ".part-1"))
+
+    def test_a_stop_while_a_mend_turn_waits(self):
+        """Its first turn ran, so it is no skipped shard: it ends as one stopped in its check."""
+        self.user(OFF, endpoint())
+        held = threading.Thread(target=lambda: (self.until(
+            lambda: self.noted("end", "j-write.part-1")), time.sleep(0.4), self.hold()))
+        held.start()
+        got = self.stopped_job(self.box("implement", writing=True, check={
+            "commands": [["/bin/sh", "-c", "sleep 1; exit 1"]]}, scripts=[
+                [[["write", ["one.txt", "1\n"]], said(), result()]]]), lambda: self.waits("j-write"))
+        self.assertLess(time.monotonic() - self.at, 1.5)
+        held.join(10)
+        self.assertEqual([(s.state, s.reason, s.cost_usd, s.estimated) for s in got.shards],
+                         [("failed", "signal:SIGTERM", 0.0, False)])
+        self.assertEqual((got.write[0]["commit"], got.write[0]["verify"]["why"]),
+                         ("ok", "stopped"))
+        self.assertIsNone(self.noted("start", "j-write.part-1", 2))
+
+    def test_a_file_that_is_not_the_lanes_own_is_refused(self):
+        never = mock.Mock(side_effect=AssertionError("a worker ran"))
+        name = mod("places")._name(self.key())
+        target = self.put("target", "x")
+        folder = self.state("places")
+        plants = {"link": lambda p: os.symlink(target, p), "folder": os.mkdir,
+                  "fifo": os.mkfifo, "second name": lambda p: os.link(target, p)}
+        for what, plant in plants.items():
+            for at in (name + ".1", name + ".gate", name + ".2"):
+                with self.subTest(what, at=at):
+                    shutil.rmtree(self.roots.state, True)
+                    os.makedirs(folder, 0o700)
+                    plant(os.path.join(folder, at))
+                    with self.assertRaises(mod("places").PlaceError) as got:
+                        self.run_job(self.box(), run_shard=never)
+                    self.assertEqual((got.exception.code, got.exception.fields["path"]),
+                                     ("place.file", os.path.join(folder, at)))
+                    self.assertIn(at, mod("messages").say("place.file", **got.exception.fields))
+        shutil.rmtree(self.roots.state, True)
+        os.makedirs(self.roots.state)
+        os.symlink(self.folder("elsewhere"), folder)
+        with self.assertRaises(mod("places").PlaceError):
+            self.run_job(self.box(), run_shard=never)
+        os.unlink(folder)
+        # one that is planted once the job runs: its shard fails and no worker starts
+        with mock.patch.object(mod("places").Places, "check", lambda *a: None):
+            os.makedirs(folder, 0o700)
+            os.symlink(target, os.path.join(folder, name + ".1"))
+            got = self.run_job(self.box(), run_shard=never).shards[0]
+        self.assertEqual((got.state, got.reason, got.cost_usd, got.estimated),
+                         ("failed", "error:place.file", 0.0, False))
+        with open(target) as fh:
+            self.assertEqual(fh.read(), "x")
+
+
+# ------------------------------------------------------------------ K5: the wait, counted and said
+class K5Waits(Waits):
+    def test_the_jobs_bound_does_not_count_the_wait(self):
+        place = self.hold()
+        threading.Timer(2.0, place.free).start()
+        got = self.run_job(self.box("implement", writing=True, timeout_sec=1.5, check={
+            "commands": [["/bin/sh", "-c", "exit 0"]]}, scripts=[
+                [[["write", ["one.txt", "1\n"]], said(), result()]]]), bound_sec=1.5)
+        self.assertEqual((got.rc, got.write[0]["verify"]["proof"]), (0, "verified"))
+
+    def test_the_bound_still_holds_what_is_no_wait(self):
+        got = self.run_job(self.box("implement", writing=True, check={
+            "commands": [["/bin/sh", "-c", "sleep 30"]]}, scripts=[
+                [[["write", ["one.txt", "1\n"]], said(), result()]]]), bound_sec=1.0)
+        self.assertEqual(got.write[0]["verify"]["why"], "bound")
+
+    def test_status_its_json_and_watch_say_so(self):
+        place = self.hold()
+        lane = self.start(self.box(id="w1"))
+        self.until(lambda: self.waits("w1"))
+        row = self.status("w1")
+        self.assertEqual(row["waiting"], [{"run": "w1-01", "type": "review", "label": "part-1",
+                                           "provider": "box"}])
+        self.assertEqual((row["running"], row["queued"], row["shards_total"]), ([], 0, 1))
+        self.assertEqual((row["helpers"][0]["phase"], row["helpers"][0]["waits"]),
+                         ("place", "box"))
+        rc, out, _err = self.cli("fanout", "status", "w1")
+        self.assertIn("0 running, 1 waiting for a place on box", out.splitlines()[0])
+        self.assertNotIn("$0.00 of", out)
+        self.assertIn("  part-1 (review): waits for a place on box", out)
+        self.assertIn("1 waiting for a place on box", mod("report").line(SESSION, self.roots))
+        threading.Timer(1.0, place.free).start()
+        said_ = {}
+        watchers = [threading.Thread(target=lambda f=flags: said_.update(
+            {f: self.cli("fanout", "watch", "w1", *f)})) for flags in ((), ("--json",))]
+        for t in watchers:
+            t.start()
+        for t in watchers:
+            t.join(30)
+        self.assertEqual(lane.wait(20), 0)
+        self.assertIn("- place.wait run=w1-01 label=part-1: waits for a place on box",
+                      said_[()][1].splitlines())
+        rows = [json.loads(x) for x in said_[("--json",)][1].splitlines()]
+        self.assertEqual([r for r in rows if r["event"] == "place.wait"], [
+            {"event": "place.wait", "run": "w1-01", "type": "review", "label": "part-1",
+             "provider": "box"}])
+        row = self.status("w1")
+        self.assertEqual((row["waiting"], row["helpers"][0]["state"]), ([], "ok"))
+
+
+# ------------------------------------------------------------------ K6: the provider's secrets
+CRED, HEAD = 'made-up"credential-0001', 'made-up"header-0002'
+
+
+class K6Secrets(Box):
+    """Each case is run twice: on the lane's key, as today, and on the endpoint."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.dict(os.environ, {jp2.KEY_VAR: CRED, jp2.HEAD_VAR: HEAD})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.user(ON, endpoint(credential_env=jp2.KEY_VAR, headers_env={"X-Made-Up": jp2.HEAD_VAR}))
+        self.n = 0
+
+    def forms(self):
+        return [CRED, HEAD, json.dumps(CRED)[1:-1], json.dumps(HEAD)[1:-1]]
+
+    def ran(self, secret, **keys):
+        """The shards' records and the trial's of a writing job; its printed text holds none."""
+        self.n += 1
+        own = dict({"provider": None, "budget_usd": 20} if secret == LANE_KEY else {},
+                   id="x%d" % self.n)
+        obj = self.box(*(keys.pop("kinds", None) or ["implement"]), writing=True,
+                       **dict(keys, **own))
+        go = Run.go if secret == LANE_KEY else Box.go
+        rc, out, err = go(self, obj)
+        self.settled()
+        self.assertEqual(rc, 1, out + err)
+        self.assertNotIn(secret, out + err)
+        end = self.read("fanouts", obj["id"], "fanout.json")
+        return [s["write"] for s in end["shards"]], end["trial"]
+
+    def test_a_worker_that_writes_one_into_a_file(self):
+        def case(secret):
+            w = self.ran(secret, scripts=[[[["write", ["one.txt", "a " + secret + "\n"]], said(),
+                                            result()]]])[0][0]
+            self.assertEqual(self.commits(w), 0)
+            return w["commit"], w["state"], w["refused"]
+        want = case(LANE_KEY)
+        self.assertEqual(want, ("none", "leak", ["one.txt"]))
+        for secret in self.forms():
+            with self.subTest(secret):
+                self.assertEqual(case(secret), want)
+
+    def commits(self, w):
+        got = subprocess.run(["git", "-C", self.repo, "rev-list", "--count",
+                              "main.." + w["branch"]], capture_output=True, text=True)
+        return int(got.stdout or 0)
+
+    def tool_that(self, text, secret):
+        self.put("made-up-secret", "out: " + secret + "\n")
+        path = self.put("bin/leaky", "#!/bin/sh\n" + text % os.path.join(
+            self.tmp, "made-up-secret"))
+        os.chmod(path, 0o755)
+        return path
+
+    def test_a_check_that_prints_one(self):
+        def case(secret):
+            w = self.ran(secret, check={"commands": [[self.tool_that("cat '%s'; exit 1\n",
+                                                                      secret)]]},
+                         scripts=[[[["write", ["one.txt", "1\n"]], said(), result()]]])[0][0]
+            self.assertIsNone(self.noted("start", "x%d.part-1" % self.n, 2))    # no mend turn saw it
+            self.assertIsNone(w["verify"]["commands"][0]["tail"])
+            return w["state"], w["verify"]["why"], w["verify"]["commands"][0]["cut"]
+        want = case(LANE_KEY)
+        self.assertEqual(want, ("leak", "state:leak", "leak"))
+        for secret in self.forms():
+            with self.subTest(secret):
+                self.assertEqual(case(secret), want)
+
+    def test_the_check_tools_answer(self):
+        text = mod("verify").tool_text
+        keys = tuple(self.forms())
+        for key, tail, leaks in ([(keys, f, True) for f in keys] + [
+                (keys, "plain", False), ((), "AGE-SECRET" + "-KEY-1", True), ((), "plain", False)]):
+            got, bad = text([0], [["x"]], [{"exit": 0, "seconds": 1.0, "tail": tail}], None, key)
+            self.assertEqual((bad, "refused: leak" in got, tail in got), (leaks, leaks, not leaks))
+
+    def test_the_trial_merge(self):
+        def case(secret):
+            text = "case \"$PWD\" in *%s) cp '%%s' three.txt;; esac\n" % mod("trial").SUFFIX
+            tool = self.tool_that(text, secret)
+            _w, trial = self.ran_trial(secret, tool)
+            return trial["verify"]["proof"], trial["verify"]["why"]
+        want = case(LANE_KEY)
+        self.assertIn("leak", want[1])
+        for secret in self.forms():
+            with self.subTest(secret):
+                self.assertEqual(case(secret), want)
+
+    def ran_trial(self, secret, tool):
+        self.n += 1
+        own = dict({"provider": None, "budget_usd": 20} if secret == LANE_KEY else {})
+        obj = self.box("implement", "implement", writing=True, id="t%d" % self.n,
+                       check={"commands": [[tool]]}, scripts=[
+                           [[["write", ["%s.txt" % n, "1\n"]], said(), result()]]
+                           for n in ("one", "two")], **own)
+        (Run.go if secret == LANE_KEY else Box.go)(self, obj)
+        end = self.read("fanouts", obj["id"], "fanout.json")
+        return [s["write"] for s in end["shards"]], end["trial"]
+
+
+# ------------------------------------------------------------------ K7, K8: the records
+class K7Records(Box):
+    def test_each_turns_counts_and_their_sum(self):
+        self.go(self.box("implement", writing=True, check=K2Runs.CHECK, scripts=[
+            [[["write", ["one.txt", "1\n"]], said(inp=10, out=2, read=3, made=4), result()],
+             [["write", ["two.txt", "2\n"]], said("m1", 30, 5), said("m2", 1, 1), result()]]]))
+        self.settled()
+        rec = self.read("runs/j-write-01/run.json")
+        self.assertEqual(rec["tokens_by_turn"], [
+            {"turn": 1, "input": 10, "cache_read": 3, "cache_creation": 4, "output": 2},
+            {"turn": 2, "input": 31, "cache_read": 0, "cache_creation": 0, "output": 6}])
+        total = {"input": 41, "cache_read": 3, "cache_creation": 4, "output": 8}
+        self.assertEqual(rec["tokens"], total)
+        end = self.read("fanouts/j-write/fanout.json")
+        self.assertEqual((end["tokens"], end["shards"][0]["tokens"]), (total, total))
+        row = self.status("j-write")
+        self.assertEqual((row["tokens"], row["helpers"][0]["tokens"]), (total, total))
+
+    def test_a_turn_past_the_ceiling(self):
+        self.user(OFF, endpoint(max_total_tokens=50))
+        rc, out, _err = self.go(self.box("review", "review", scripts=[
+            [[said(inp=100), ["sleep", 30], result()]]]))
+        self.assertEqual(rc, 1)
+        shards = self.read("fanouts/j-read/fanout.json")["shards"]
+        self.assertEqual([(s["state"], s["reason"]) for s in shards],
+                         [("ceiling", "ceiling:tokens"), ("ok", None)])
+        self.assertEqual(shards[0]["tokens"]["input"], 100)
+        # the next turn counts from nothing: the ceiling is a turn's
+        rc, out, _err = self.go(self.box("implement", writing=True, check=K2Runs.CHECK, scripts=[
+            [[["write", ["one.txt", "1\n"]], said(inp=40), result()],
+             [["write", ["two.txt", "2\n"]], said(inp=40), result()]]]))
+        self.assertEqual(rc, 0, out)
+
+    def test_the_providers_name(self):
+        self.user(ON, endpoint(), "  paid:\n    kind: anthropic\n")
+        for name, go, keys in (("box", Box.go, {}), ("paid", Run.go, {"budget_usd": 20}),
+                               ("anthropic", Run.go, {"budget_usd": 20})):
+            with self.subTest(name):
+                fid = "n-" + name
+                self.assertEqual(go(self, self.box(id=fid, provider=name, **keys))[0], 0)
+                self.settled()
+                self.assertEqual([self.read(*p.split("/"))["provider"] for p in (
+                    "runs/%s-01/run.json" % fid, "fanouts/%s/start.json" % fid,
+                    "fanouts/%s/fanout.json" % fid)], [name] * 3)
+                row = self.status(fid)
+                self.assertEqual((row["provider"], row["helpers"][0]["provider"]), (name, name))
+                self.assertEqual(row.get("kind"), "endpoint" if name == "box" else None)
+                self.assertIn("provider " + name, self.cli("fanout", "status", fid)[1])
+
+    def test_a_running_turns_record_names_it(self):
+        seen = []
+
+        def look():
+            got = [r.get("provider") for r in [self.read("runs/j-read-01/run.json")]
+                   if r["state"] == "running"]
+            seen.extend(got)
+            return "box" in got
+        self.stopped_job(self.box(scripts=[[[said(), ["sleep", 60]]]]), lambda: self.noted(
+            "start", "j-read.part-1") and look())
+        self.assertIn("box", seen)
+
+    def test_an_older_record_reads_as_before(self):
+        self.user(ON, endpoint())
+        self.assertEqual(Run.go(self, self.box(id="old", provider=None, budget_usd=20))[0], 0)
+        row = self.status("old")
+        for key in ("provider", "kind", "waiting", "tokens"):
+            self.assertNotIn(key, row)
+            self.assertNotIn(key, row["helpers"][0])
+
+
+# ------------------------------------------------------------------ K10: what was shown runs
+class K10Shown(Lanes):
+    TWO = endpoint("two", url="http://server.example:9001")
+    MOVES = (("box", "anthropic"), ("box", "two"), ("anthropic", "box"))
+
+    def setUp(self):
+        super().setUp()
+        self.user(ON, endpoint(), self.TWO)
+
+    def chose(self, name, where="here"):
+        self.ask("agents:\n  provider: %s\n" % name, where)
+
+    def moving(self, name):
+        """The plan's part: the repository's file names `name` once the plan is made."""
+        def plan(job, **kw):
+            got = mod("fanout").plan(job, **kw)
+            self.chose(name)
+            return got
+        return plan
+
+    def refused_whole(self, was, now, rc, said_, fid="j-read"):
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(said_.count("was shown on the provider"), 1, said_)
+        self.assertIn("the shard part-1 was shown on the provider %s and would now run on %s"
+                      % (was, now), said_)
+        self.assertEqual(self.probes, [])
+        self.assertFalse(os.path.exists(self.state("places")))
+        self.assertFalse(os.path.exists(self.state("fanouts", fid)))
+        self.assertFalse(os.path.exists(self.state("runs", fid + "-01")))
+        self.assertIsNone(self.noted("start", fid + ".part-1"))
+        self.assertEqual(self.money(), NO_MONEY)
+
+    def test_a_run_and_a_detached_child(self):
+        for was, now in self.MOVES:
+            obj = self.box(provider=None, budget_usd=20)
+            with self.subTest("run", was=was, now=now):
+                self.chose(was)
+                rc, _out, err = self.go(obj, plan=self.moving(now))
+                self.refused_whole(was, now, rc, err)
+            with self.subTest("detach", was=was, now=now):
+                self.chose(was)
+                real = mod("fanout").plan
+                with mock.patch.object(mod("fanout"), "plan", real):
+                    rc, _out, err = self.detach(obj, plan=self.moving(now))
+                self.refused_whole(was, now, rc, err)
+
+    def detach(self, obj, *flags, plan=None, **how):
+        if plan is None:
+            return super().detach(obj, *flags, **how)
+        with mock.patch.object(self, "parts", lambda **k: dict(
+                Run.parts(self, **k), plan=plan)):
+            return super().detach(obj, *flags, **how)
+
+    def test_the_default_and_a_file_that_then_names_one(self):
+        rc, _out, err = self.go(self.box(provider=None, budget_usd=20), plan=self.moving("box"))
+        self.refused_whole("anthropic", "box", rc, err)
+        os.remove(os.path.join(self.here, jp2.CONFIG))
+        rc, _out, err = self.detach(self.box(provider=None, budget_usd=20), plan=self.moving("box"))
+        self.refused_whole("anthropic", "box", rc, err)
+
+    def test_a_resume(self):
+        bad = [[["write", ["one.txt", "1\n"]], said(), result(is_error=True)]]
+        for n, (was, now) in enumerate((("box", "anthropic"), ("box", "two"), (None, "box"))):
+            with self.subTest(was=was, now=now):
+                fid = "r%d" % n
+                path = os.path.join(self.repo, jp2.CONFIG)
+                if was:
+                    self.chose(was, "repo")
+                elif os.path.exists(path):
+                    os.remove(path)
+                go = Box.go if was else Run.go
+                obj = self.box("implement", writing=True, id=fid, provider=None, budget_usd=20,
+                               scripts=[bad])
+                self.assertEqual(go(self, obj)[0], 1)
+                self.settled()
+                self.chose(now, "repo")
+                shutil.rmtree(self.state("places"), True)
+                self.probes, money = [], self.money()
+                rc, _out, err = self.cli("fanout", "resume", fid, "--yes", **self.parts())
+                self.assertEqual(self.money(), money)
+                with mock.patch.object(self, "money", lambda: NO_MONEY):
+                    self.refused_whole(was or "anthropic", now, rc, err, fid + "-r2")
+                # and with the file as it was, the resume runs
+                if was:
+                    self.chose(was, "repo")
+                    rc, _out, err = self.cli("fanout", "resume", fid, "--yes",
+                                             **self.parts(key_load=self.no_key))
+                    self.assertIn("provider %s" % was, err)
+                    self.assertEqual(self.read("fanouts", fid + "-r2", "start.json")["provider"],
+                                     was)
+
+    def test_an_unchanged_file_runs(self):
+        self.chose("box")
+        self.assertEqual(self.go(self.box(provider=None, budget_usd=20))[0], 0)
+        rc, out, err = self.detach(self.box(id="d1", provider=None, budget_usd=20))
+        self.assertEqual((rc, out), (0, "d1\n"), err)
+        self.until(lambda: os.path.exists(self.state("fanouts/d1/fanout.json")), 40)
+
+
+# ------------------------------------------------------------------ K11: the probe, what moves nothing
+class K11Plan(Box):
+    def test_an_endpoint_job_asks_for_the_passes_of_a_key_billed_one(self):
+        self.user(ON, endpoint())
+        for n, (kinds, writing) in enumerate(((("review", "explore"), False),
+                                              (("implement", "mend"), True))):
+            got = []
+            for name, go in (("box", Box.go), ("anthropic", Run.go)):
+                self.probes = []
+                go(self, self.box(*kinds, writing=writing, id="p%d-%s" % (n, name), provider=name,
+                                  budget_usd=20))
+                got.append(self.probes)
+            self.assertEqual(got[0], got[1])
+            self.assertTrue(got[0])
+
+    def test_an_anthropic_entry_that_declares_models(self):
+        models = "    models:\n      review: made-up-id\n"
+        self.user(ON, "  paid:\n    kind: anthropic\n" + models, "  plain:\n    kind: anthropic\n",
+                  "  anthropic:\n    kind: anthropic\n" + models)
+        line = ("  not used, since a key-billed job keeps today's models and limits: models of the "
+                "provider %s")
+        for name, shown in (("paid", True), ("anthropic", True), ("plain", False), (None, False)):
+            with self.subTest(name):
+                obj = self.reading(provider=name)
+                plan = self.plan(obj)
+                self.assertEqual(plan.get("unused"), {name: ["models"]} if shown else None)
+                self.assertEqual(plan["shards"][0]["model"], "claude-opus-5-5")
+                out = self.cli("fanout", "plan", self.job_file(obj))[1]
+                self.assertEqual(line % name in out.splitlines(), shown, out)
 
 
 if __name__ == "__main__":

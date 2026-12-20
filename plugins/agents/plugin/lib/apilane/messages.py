@@ -85,8 +85,11 @@ TEXTS = {
     "provider.kinds": "%s: the job's shards are on both kinds of provider, key-billed ({anthropic}) "
                       "and on an endpoint ({endpoint}), and a job has one kind. Nothing ran; split "
                       "it into two jobs." % DOOR,
-    "provider.unbuilt": "%s: job {id} is on an endpoint, and this version plans such a job and "
-                        "does not run it. Nothing ran." % DOOR,
+    "provider.moved": "%s: the shard {label} was shown on the provider {was} and would now run on "
+                      "{now}, chosen by {by}. Nothing ran; read the plan again, then start the job "
+                      "again." % DOOR,
+    "place.file": "%s: a place of the provider's server cannot be held: {path} is refused ({why}). "
+                  "Nothing ran; move it away and start the job again under another id." % DOOR,
     # al9b: the writing type's refusals, each before anything is reserved
     "write.off": "%s: the writing type is off: {config} lists no repo under write_repos in its "
                  "api block. Nothing ran." % DOOR,
@@ -167,6 +170,19 @@ TEXTS = {
                 "spent; its results are lost",
     "run.still": "fan-out {id}: still running after {after} s: {running_text}{queued_text}, "
                  "{spent_usd_text} of {budget_usd_text} spent; wait again",
+    # the same for a job on an endpoint, which has no price (`say` with `free`)
+    "detach.done.free": "fan-out {id}: detached, pid {pid}; its provider has no price, so nothing is "
+                        "reserved; wait: agentik agents fanout wait {id}",
+    "detach.lost.free": "fan-out {id}: started, then its process ended with no record; its provider "
+                        "has no price, so nothing counts against today",
+    "run.lost.free": "fan-out {id}: stopped without a close; its provider has no price, so nothing "
+                     "counts against today; its shards: agentik agents fanout stop {id}{log_text}",
+    "run.still.free": "fan-out {id}: still running after {after} s: {running_text}{queued_text}; "
+                      "wait again",
+    "run.orphans.free": "fan-out {id}: its process is gone; {groups} shard group{s} ended; its "
+                        "provider has no price, so nothing counts against today",
+    "run.record.free": "%s: the run's record {path} could not be written ({why}); the run stops "
+                       "here." % DOOR,
     "run.sent": "fan-out {id}: stop sent to pid {pid}",
     "run.deaf": "fan-out {id}: still running {after} s after the stop; {groups} shard group{s} "
                 "ended; stop it again, or wait for it",
@@ -361,6 +377,9 @@ TEXTS = {
     # the fan-out's progress, on stderr
     "reserved": "fan-out {fanout}: {budget_usd_text} reserved; today {day_sum_usd_text} before it",
     "done": "fan-out {fanout}: {ok} ok, {failed} failed, {spent_usd_text} of {budget_usd_text} spent{exclude_text}",
+    "started": "fan-out {fanout}: started; its provider has no price, so nothing is reserved",
+    "done.free": "fan-out {fanout}: {ok} ok, {failed} failed, on a provider with no price"
+                 "{exclude_text}",
     "ask": "Run it? [y/N] ",
 }
 
@@ -423,8 +442,9 @@ class _Fields(dict):
 
 
 def say(code, **fields):
-    """The sentence for a code; a code with no sentence is named as it is."""
-    text = TEXTS.get(code)
+    """The sentence for a code; a code with no sentence is named as it is. `free`, a field, asks
+    for the one a job with no price has, where the code has one."""
+    text = fields.pop("free", False) and TEXTS.get(code + ".free") or TEXTS.get(code)
     if text is None:
         return "%s: %s" % (DOOR, code)
     return text.format_map(_Fields(_texts(fields)))
@@ -451,6 +471,9 @@ def plan(p, lane):
             i, s.get("type"), s.get("model"), cents(s.get("grant_usd")), cents(s.get("ceiling_usd")),
             s.get("label")))
         out += _chosen(s)
+    for name, keys in sorted((p.get("unused") or {}).items()):
+        out.append("  not used, since a key-billed job keeps today's models and limits: %s of the "
+                   "provider %s" % (", ".join(keys), name))
     out += _places(p)
     if lane.console_limit_usd is None:
         out.append(say("limit.none"))

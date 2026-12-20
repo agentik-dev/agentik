@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Row s2-agents-job-provider, packet P2b's first half: which provider a job's shards get, and
-the plan that says so (J1 to J9).
+the plan that says so (J1 to J8).
 
     /usr/bin/python3 tests/test_jp2_choice.py [Class]
 
@@ -991,31 +991,6 @@ class J7Switch(Made):
         self.assertEqual((rc, json.loads(out)["refusals"]), (0, []))
         for key in ("budget_usd", "day_sum_usd", "worst_usd", "month", "warn", "raised"):
             self.assertNotIn(key, plan)
-
-
-# ------------------------------------------------------------------ J9: a run is refused whole
-class J9Unbuilt(Made):
-    def test_a_run_on_an_endpoint_ends_before_anything_is_done(self):
-        self.user(ON, endpoint())
-        job = self.put("job.json", json.dumps(self.reading(provider="box", budget_usd=None)))
-        never = mock.Mock(side_effect=AssertionError("something ran"))
-        parts = dict.fromkeys(("find_claude", "probe_ensure", "key_load", "key_present", "run",
-                               "started", "alive"), never)
-        want = mod("messages").say("provider.unbuilt", id="j-read")
-        with mock.patch.multiple(mod("key"), missing=never, load=never):
-            for argv in ([], ["--yes"], ["--detach", "--yes"]):
-                with self.subTest(argv):
-                    self.assertEqual(self.cli("fanout", job, *argv, **parts), (2, "", want + "\n"))
-            rc, out, err = self.cli("fanout", job, "--yes", "--json", **parts)
-            self.assertEqual((rc, err), (2, want + "\n"))
-            self.assertEqual(json.loads(out)["code"], "provider.unbuilt")
-            with self.assertRaises(mod("fanout").FanoutError) as got:
-                mod("fanout").run(self.parse(self.reading(provider="box")), roots=self.roots,
-                                  lane=mod("config").lane(self.roots), session="s",
-                                  claude="/made-up/claude", run_shard=never, wrap=never, key=never,
-                                  ensure_probe=never, started=never, check_probe=never)
-        self.assertEqual(got.exception.code, "provider.unbuilt")
-        self.assertFalse(os.path.lexists(self.roots.state))
 
 
 if __name__ == "__main__":

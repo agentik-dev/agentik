@@ -138,6 +138,14 @@ def tokens(usage):
     return {name: sum(got.get(key, 0) for got in usage.values()) for name, key in TOKENS}
 
 
+def earlier_counts(path):
+    """The turns a helper's run.json counted before this one; none of it that is no count."""
+    got = (_runs._read_own(path) or {}).get("tokens_by_turn")
+    return [t for t in (got if isinstance(got, list) else []) if isinstance(t, dict) and all(
+        isinstance(t.get(k), int) and not isinstance(t.get(k), bool)
+        for k in [name for name, _ in TOKENS] + ["turn"])]
+
+
 def _highest(held, got):
     """A message's `usage` with one more line's: each count the highest a line gave, so an empty
     or a lower one takes nothing back. What is no count above zero is left out."""
@@ -262,12 +270,20 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         record.update({k: write.get(k) for k in ("repo", "worktree", "branch", "from", "from_sha")})
     run_json = os.path.join(run_dir, "run.json")
     usage = {}      # each message's highest `usage`, by its id
+    # on an endpoint the record counts every turn: `tokens_by_turn`, and `tokens`, their sum
+    counts = earlier_counts(run_json) if provider is not None and suffix else []
+
+    def count(turns):
+        record["tokens_by_turn"] = turns
+        record["tokens"] = {name: sum(t[name] for t in turns) for name, _ in TOKENS}
+    if counts:
+        count(counts)
 
     def finish(state, reason, rc, cost_usd, estimated, result_path, envelope=None):
         ended = _now()
         record.update(state=state, rc=rc, ended=ended, cost_usd=cost_usd)
         if provider is not None:
-            record["tokens"] = tokens(usage)
+            count(counts + [dict(tokens(usage), turn=turn if suffix else 1)])
         if isinstance(reason, str) and reason:
             record["reason"] = reason
         _write_json(run_json, record)
