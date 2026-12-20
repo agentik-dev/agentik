@@ -2509,7 +2509,7 @@ def fix9_checks() -> None:
     p = free_port()
     misdeclared = (("a ']' after the port", "http://[::1]:%d]" % bp), ("a ']' and text after the port", "http://[::1]:%d]x" % bp),
                    ("a second bracket and port", "http://[::1]:9]:%d" % bp), ("two bracketed hosts", "http://[::1][::2]:%d" % bp),
-                   ("text after the bracket", "http://[::1]x:%d" % bp))
+                   ("text after the bracket", "http://[::1]x:%d" % bp), ("digits straight after the bracket", "http://[::1]5"))
     ranges = tuple((f"port {n} after {h}", f"http://{h}:{n}") for h in ("127.0.0.1", "[::1]") for n in (0, 65536, 99999))
     loads = (("a bracketed host, no port", "http://[::1]", 80), ("a bracketed host and a port", "http://[::1]:%d" % p, p))
     rows = [(key, label, s) for label, s in misdeclared + ranges + tuple(x[:2] for x in loads) for key in ("url", "models_url")]
@@ -2684,11 +2684,12 @@ def fix11_checks() -> None:
         """No verb ended at import or let an exception out."""
         return g.get("load") == "" and all(v in g and not g[v]["raised"] for v in verbs)
 
-    print("== fix11 T1: an upstream's empty port is the scheme's, whatever its host's name; --check asks for the same ==")
+    print("== fix11 T1, T3: an upstream's empty port is the scheme's, whatever its host's name; --check asks for the same ==")
     H, S = "HTTPConnection", "HTTPSConnection"
     empties = (("http://p:", [H, "p", 80]), ("http://http:", [H, "http", 80]), ("https://s:", [S, "s", 443]),
                ("https://https:", [S, "https", 443]), ("http://proxy:", [H, "proxy", 80]),
                ("http://127.0.0.1:/base", [H, "127.0.0.1", 80]), ("http://[::1]:", [H, "::1", 80]),
+               ("http://127.0.0.1:", [H, "127.0.0.1", 80]),
                # urlsplit drops a tab and a line break, so the url still names its host
                ("http://127.0.\t0.1:", [H, "127.0.0.1", 80]), ("http://pro\nxy:", [H, "proxy", 80]),
                ("http://pro\r\nxy:/ba\tse", [H, "proxy", 80]), ("http://127.0.0.1:\n", [H, "127.0.0.1", 80]))
