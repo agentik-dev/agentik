@@ -2586,6 +2586,15 @@ def fix9_checks() -> None:
                   f"{st} {len(V.seen)} {data[:200]!r}")
     reach_stop(proc)
 
+    print("== fix9 L5: urls that differ in the case of the scheme or host alone are one server ==")
+    p = free_port()
+    g = fix9_probe([{"env": {"AGENTROUTE_BACKENDS": json.dumps({
+        "a": {"kind": "endpoint", "url": f"HTTP://LOCALHOST:{p}", "model": "made-up-one", "max_concurrency": 3},
+        "b": {"kind": "endpoint", "url": f"http://localhost:{p}", "model": "made-up-one", "max_concurrency": 2}})},
+        "sizes": ["a", "b"]}])[0]
+    check(not any(g.get("faults", {"x": 1}).values()) and g.get("servers") == [["http", "localhost", p]] * 2
+          and g.get("sizes") == [2, 2],
+          "HTTP://LOCALHOST:<p> and http://localhost:<p>: one server, its limit the smaller max_concurrency", str(g)[:300])
 
 
 def _quiet_post(p, model):
