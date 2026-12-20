@@ -672,6 +672,7 @@ def main() -> int:
     fix4_checks()
     fix5_checks()
     fix9_checks()
+    fix11_checks()
     print(f"\n{passed} passed, {failed} failed")
     return 1 if failed else 0
 
@@ -2595,6 +2596,124 @@ def fix9_checks() -> None:
     check(not any(g.get("faults", {"x": 1}).values()) and g.get("servers") == [["http", "localhost", p]] * 2
           and g.get("sizes") == [2, 2],
           "HTTP://LOCALHOST:<p> and http://localhost:<p>: one server, its limit the smaller max_concurrency", str(g)[:300])
+
+
+# One process runs the router, in process, once per case, with every dial held: the connection
+# object's connect() is replaced, so a dial is recorded (class, host, port) and refused before a
+# socket is opened, but where the case allows that port (one the system gave a stub). It reads
+# what a Claude model's request gets, and what each command line does when the script runs as
+# __main__: its exit, its output and the exception it let out, if any.
+FIX11_PROBE = r"""
+import contextlib, http.client, importlib.machinery, importlib.util, io, json, os, runpy, sys, threading, traceback
+router, cases = sys.argv[1], json.loads(sys.argv[2])
+saved, real, dials, allowed = dict(os.environ), http.client.HTTPConnection.connect, [], set()
+def held(self):
+    dials.append([type(self).__name__, self.host, self.port])
+    if self.port in allowed:
+        return real(self)
+    raise ConnectionRefusedError("made-up: held, nothing dialled")
+http.client.HTTPConnection.connect = held
+class Own(http.client.HTTPConnection):        # the probe's own request to the router
+    connect = real
+def run(argv):
+    (o, e), raised = [io.TextIOWrapper(io.BytesIO(), "utf-8") for _ in range(2)], ""
+    sys.argv = [router] + argv
+    del dials[:]
+    with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+        try:
+            rc = runpy.run_path(router, run_name="__main__") and None
+        except SystemExit as exc:
+            rc = exc.code
+        except BaseException as exc:
+            rc, raised = "raised", "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))[-400:]
+    for f in (o, e):
+        f.flush()
+    return {"rc": rc, "raised": raised, "dials": [d for d in dials if d[2] not in own],
+            "out": o.buffer.getvalue().decode("utf-8", "replace"), "err": e.buffer.getvalue().decode("utf-8", "replace")}
+out = []
+for n, case in enumerate(cases):
+    os.environ.clear(); os.environ.update(saved); os.environ.update(case["env"])
+    own = [int(case["env"]["AGENTROUTE_LISTEN"].rsplit(":", 1)[1]), case["provider"]]    # no upstream's
+    allowed.clear(); allowed.update(case.get("allow", []))
+    got = {" ".join(v): run(v) for v in (["--check"], ["--check", "--json"], ["--local-default"], ["--version"])}
+    ld = importlib.machinery.SourceFileLoader("agentroute_fix11_%d" % n, router)
+    m = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld))
+    try:
+        ld.exec_module(m)
+    except Exception as exc:
+        out.append(dict(got, load=repr(exc)))
+        continue
+    h, p = m.LISTEN.rsplit(":", 1)
+    srv = m.Server((h, int(p)), m.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    del dials[:]
+    k = Own(h, int(p), timeout=10)
+    k.request("POST", "/v1/messages", body=json.dumps({"model": "claude-opus-4", "max_tokens": 8,
+              "messages": [{"role": "user", "content": "hi"}]}),
+              headers={"Content-Type": "application/json", "Authorization": "Bearer made-up-session-0023"})
+    r = k.getresponse()
+    got.update(load="", status=r.status, body=r.read().decode("utf-8", "replace")[:300], dials=list(dials))
+    srv.shutdown(); srv.server_close()
+    out.append(got)
+print(json.dumps(out))
+"""
+
+
+def fix11_checks() -> None:
+    pp = free_port()
+    table = json.dumps({"default": {"kind": "endpoint", "url": f"http://127.0.0.1:{pp}", "model": "made-up-one"}})
+    verbs = ("--check", "--check --json", "--local-default", "--version")
+
+    def up(u, **kw):
+        return dict({"env": {"AGENTROUTE_UPSTREAM": u, "AGENTROUTE_BACKENDS": table}, "provider": pp}, **kw)
+
+    def fail_row(g, words):
+        """Both forms of --check: exit 1, no exception, and the upstream's one row a fail that holds `words`."""
+        c, j = g.get("--check", {}), g.get("--check --json", {})
+        try:
+            x = [r for r in json.loads(j.get("out", "")).get("rows", []) if r.get("what") == "upstream"]
+        except ValueError:
+            return False
+        line = plain_rows(c.get("out", "").replace("\n    ", " "), "upstream")
+        return (c.get("rc") == 1 and j.get("rc") == 1 and not c.get("raised") and not j.get("raised")
+                and "Traceback" not in c["out"] + c["err"] + j["out"] + j["err"]
+                and len(x) == 1 and x[0].get("state") == "fail" and words in x[0].get("detail", "")
+                and bool(line) and words in " ".join(line[0].split()))
+
+    def ran(g):
+        """No verb ended at import or let an exception out."""
+        return g.get("load") == "" and all(v in g and not g[v]["raised"] for v in verbs)
+
+    print("== fix11 T1: an upstream's empty port is the scheme's, whatever its host's name; --check asks for the same ==")
+    H, S = "HTTPConnection", "HTTPSConnection"
+    empties = (("http://p:", [H, "p", 80]), ("http://http:", [H, "http", 80]), ("https://s:", [S, "s", 443]),
+               ("https://https:", [S, "https", 443]), ("http://proxy:", [H, "proxy", 80]),
+               ("http://127.0.0.1:/base", [H, "127.0.0.1", 80]), ("http://[::1]:", [H, "::1", 80]),
+               # urlsplit drops a tab and a line break, so the url still names its host
+               ("http://127.0.\t0.1:", [H, "127.0.0.1", 80]), ("http://pro\nxy:", [H, "proxy", 80]),
+               ("http://pro\r\nxy:/ba\tse", [H, "proxy", 80]), ("http://127.0.0.1:\n", [H, "127.0.0.1", 80]))
+    for (u, want), g in zip(empties, fix11_probe([up(u) for u, _ in empties])):
+        check(ran(g) and g.get("dials") == [want] and g.get("status") == 502,
+              f"upstream {u!r}: loads; a Claude model's request asks for {want[1]} port {want[2]} (held, nothing dialled)", str(g)[-500:])
+        check(all(g.get(v, {}).get("dials") == [want] for v in verbs[:2]) and fail_row(g, "unreachable"),
+              f"upstream {u!r}: --check and --check --json ask for {want[1]} port {want[2]} (held) and end with no traceback",
+              str(g)[:500])
+
+
+def fix11_probe(cases: list) -> list:
+    """FIX11_PROBE's answer for each case; each case's env has its own state folder and port."""
+    for c in cases:
+        state = tempfile.mkdtemp(prefix="agentroute-fix11-")
+        c["env"] = dict({"AGENTROUTE_STATE_DIR": state, "AGENTROUTE_LOG": state + "/requests.jsonl",
+                         "AGENTROUTE_PING_AFTER_S": "0", "AGENTROUTE_LISTEN": f"127.0.0.1:{free_port()}"}, **c["env"])
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
+    r = subprocess.run([PY, "-c", FIX11_PROBE, str(ROUTER), json.dumps(cases)], env=e,
+                       capture_output=True, text=True, timeout=60)
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        print("  probe: " + (r.stdout + r.stderr)[-600:])
+        return [{} for _ in cases]
 
 
 def _quiet_post(p, model):

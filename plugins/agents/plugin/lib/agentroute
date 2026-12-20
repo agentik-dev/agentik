@@ -140,16 +140,13 @@ UPSTREAM_PATH = url_path(UPSTREAM)
 
 def upstream_base(url: str) -> str:
     """The upstream's url as the router dials it. It is no table entry: where it writes an empty
-    port (`http://host:`) that port is the scheme's, as at the base, so the colon goes; any other
-    port is left as written, for connect to read or refuse."""
-    try:
-        u = urllib.parse.urlsplit(url)
-    except ValueError:
+    port (`http://host:`) that port is the scheme's, as at the base, so the colon goes, and the
+    url is built again from its parts; any other url is left as written, for connect to read or
+    refuse."""
+    u = agents_providers.split(url)
+    if u is None or not u.netloc.endswith(":") or agents_providers.port_text(u) != "":
         return url
-    if not u.netloc.endswith(":") or agents_providers.port_text(u) != "":
-        return url
-    i = url.index(u.netloc) + len(u.netloc)
-    return url[:i - 1] + url[i:]
+    return u._replace(netloc=u.netloc[:-1]).geturl()
 
 
 UPSTREAM_BASE = upstream_base(UPSTREAM)
