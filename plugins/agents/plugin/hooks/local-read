@@ -1,0 +1,128 @@
+#!/bin/sh
+# local-read: the PreToolUse hook on Read, Grep and Glob (R13). It holds a call whose
+# agent_type starts with agents:local-, a subagent's or a session started as such an agent,
+# with or without an agent_id. Such a call is denied where its target, resolved against the
+# event's cwd and through links, lies outside CLAUDE_PROJECT_DIR, or is a .env, key or
+# credential file or lies in a secret folder; a Grep is rewritten to exclude those files, so
+# no line of one comes back. A Glob may still list such a name. A local agent's event this
+# hook cannot read is denied. Every other caller's event passes with no output, and for it
+# no interpreter starts: the case below reads the event's text. Stdin is read whole on every
+# path before the exit (local-guard's review F1). Exit 0 always.
+input=$(cat)
+case $input in
+*'"agent_type"'*'agents:local-'*) ;;
+*) exit 0 ;;
+esac
+py=/usr/bin/python3
+[ -x "$py" ] || py=python3
+out=$(printf '%s' "$input" | "$py" -I -c '
+import fnmatch, json, os, re, sys
+
+# The deny-list, its one place. FOLDERS holds each folder of apilane/wall.py SECRET_ROOTS
+# (tests/test-descriptions.py reads that constant, so the two cannot drift).
+NAMES = (".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx",
+         "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "credentials", "credentials.*",
+         ".git-credentials", ".netrc", ".pgpass", ".npmrc", ".pypirc")
+FOLDERS = (".config/sops", ".config/agentik/agents/secrets", ".ssh", ".gnupg", ".aws",
+           ".config/gh", "Library/Keychains", ".claude")
+MAY = ("a local agent reads only under the workspace of this session, %s, and never a "
+       ".env, key or credential file or a secret folder there")
+
+
+def deny(why):
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": why}}))
+    sys.exit(0)
+
+
+def unread(what, root=None):
+    deny("This call was refused because the hook could not read %s, and %s." % (
+        what, MAY % (root or "CLAUDE_PROJECT_DIR")))
+
+
+def excluded(parts):
+    low = [p.lower() for p in parts]
+    for part in low:
+        if any(fnmatch.fnmatchcase(part, n.lower()) for n in NAMES):
+            return True
+    for folder in FOLDERS:
+        f = folder.lower().split("/")
+        for i in range(len(low) - len(f) + 1):
+            if low[i:i + len(f)] == f:
+                return True
+    return False
+
+
+raw = sys.stdin.read()
+try:
+    ev = json.loads(raw)
+except ValueError:
+    ev = None
+if not isinstance(ev, dict):
+    if re.search(r"\"agent_type\"\s*:\s*\"agents:local-", raw):
+        unread("its event")
+    sys.exit(0)
+kind = ev.get("agent_type")
+if not (isinstance(kind, str) and kind.startswith("agents:local-")):
+    sys.exit(0)
+tool, ti, cwd = ev.get("tool_name"), ev.get("tool_input"), ev.get("cwd")
+root = os.environ.get("CLAUDE_PROJECT_DIR")
+if not (isinstance(root, str) and os.path.isabs(root)):
+    unread("the workspace root, CLAUDE_PROJECT_DIR")
+if not isinstance(tool, str) or not isinstance(ti, dict):
+    unread("its tool_input", root)
+if tool not in ("Read", "Grep", "Glob"):
+    sys.exit(0)
+if not (isinstance(cwd, str) and os.path.isabs(cwd)):
+    unread("its cwd", root)
+if tool == "Read":
+    target = ti.get("file_path")
+    if not (isinstance(target, str) and target):
+        unread("its file_path", root)
+else:
+    target = ti.get("path")
+    if target is None or target == "":
+        target = cwd
+    elif not isinstance(target, str):
+        unread("its path", root)
+if tool == "Glob":
+    pattern = ti.get("pattern")
+    if not isinstance(pattern, str):
+        unread("its pattern", root)
+    if pattern.startswith(("/", "~")) or re.search(r"(^|[/{,])\.\.($|[/},])", pattern):
+        deny("This Glob pattern, %s, reaches outside the workspace, and %s." % (
+            pattern, MAY % root))
+said = target
+if target.startswith("~"):
+    target = os.path.expanduser(target)
+top = os.path.realpath(root)
+full = os.path.realpath(os.path.join(cwd, target))
+if not (full == top or full.startswith(top.rstrip(os.sep) + os.sep)):
+    deny("This %s of %s lies outside the workspace, and %s." % (tool, said, MAY % root))
+rel = os.path.relpath(full, top)
+parts = [] if rel == "." else rel.split(os.sep)
+if excluded(parts) or excluded([os.path.basename(os.path.normpath(target))]):
+    deny("This %s of %s names a .env, key or credential file or a secret folder, and %s." % (
+        tool, said, MAY % root))
+if tool == "Grep":
+    # One token per name and folder, joined by spaces: Claude Code gives each its own
+    # --glob, the later one winning, so the call own glob comes first and still holds.
+    # A token holds no brace: in a brace a part with a slash anchors every part to the
+    # search root (measured, build 6).
+    excl = " ".join("!**/" + n for n in NAMES + FOLDERS)
+    own = ti.get("glob")
+    glob = (own + " " + excl) if isinstance(own, str) and own.strip() else excl
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "allow",
+        "permissionDecisionReason": "A local agent Grep leaves out .env, key and credential "
+        "files and secret folders.",
+        "updatedInput": dict(ti, glob=glob)}}))
+' 2>/dev/null)
+rc=$?
+if [ "$rc" -eq 0 ]; then
+	[ -z "$out" ] || printf '%s\n' "$out"
+else
+	printf '%s\n' '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "This call was refused because the hook could not run its check, and a local agent reads only under the workspace of this session and never a .env, key or credential file or a secret folder there."}}'
+fi
+exit 0

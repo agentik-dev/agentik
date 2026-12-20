@@ -4,6 +4,10 @@
       {
         "matcher": "Agent|Task",
         "hooks": [{"type": "command", "command": "/bin/sh", "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/local-guard"]}]
+      },
+      {
+        "matcher": "Read|Grep|Glob",
+        "hooks": [{"type": "command", "command": "/bin/sh", "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/local-read"]}]
       }
     ],
     "SessionStart": [
