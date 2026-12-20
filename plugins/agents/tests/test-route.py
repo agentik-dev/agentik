@@ -2705,6 +2705,8 @@ def fix11_checks() -> None:
     wrongs = ("http://[::1", "http://", "http://:", "https://:", "127.0.0.1:9", "localhost:9", f"//127.0.0.1:{p}", "/",
               f"http://127.0.0.1:{p}/a b", f"http://127.0.0.1:{p}/a\x7fb", f"http://127.0.0.1:{p}/caf\u00e9", f"http://127.0.0.1:{p}/a\udcff",
               f"http://a b:{p}", f"http://\u4e16\u754c\udcff:{p}", f"http://[::1]x:{p}", "http://[::1?x",
+              # a mistyped scheme is never dialled as plain http: the session's credential would go out in clear
+              f"htps://127.0.0.1:{p}", f"ftp://127.0.0.1:{p}", f"httpss://127.0.0.1:{p}",
               "http://127.0.0.1:99999", "http://127.0.0.1:0", "http://127.0.0.1:x", "http://127.0.0.1:80:9")
     for u, g in zip(wrongs, fix11_probe([up(u) for u in wrongs])):
         check(ran(g) and fail_row(g, "cannot reach") and not g["--check"]["dials"] and not g["--check --json"]["dials"],

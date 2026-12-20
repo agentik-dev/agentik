@@ -480,12 +480,12 @@ def refused_byte(v: str) -> str:
 
 def connect(base: str):
     """A connection to a url's server; the port is read by agents_providers.port_of alone. A url
-    that cannot be parsed, has no scheme or no host, or writes a port that reader refuses raises
+    that cannot be parsed, has another scheme than http or https or no host, or writes a port that reader refuses raises
     ValueError, and one whose host holds a character http.client refuses raises its InvalidURL:
     neither is ever dialled."""
     u = urllib.parse.urlsplit(base)
-    if not u.scheme or not u.hostname:
-        raise ValueError(f"the url {shown_url(base)!r} names no {'host' if u.scheme else 'scheme'}")
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError(f"the url {shown_url(base)!r} names no {'host' if u.scheme in ('http', 'https') else 'http or https scheme'}")
     port = agents_providers.port_of(u)
     if port is False:
         raise ValueError(f"the url {shown_url(base)!r} names no port from 1 to 65535")
