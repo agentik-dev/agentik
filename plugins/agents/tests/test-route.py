@@ -670,6 +670,7 @@ def main() -> int:
     fix3_checks()
     provider_checks()
     fix4_checks()
+    fix5_checks()
     print(f"\n{passed} passed, {failed} failed")
     return 1 if failed else 0
 
@@ -2265,6 +2266,77 @@ def fix4_checks() -> None:
     check(st == 200 and len(V.seen) == 1 and sent.get("user-agent") == "ua/1" and "authorization" not in sent,
           "  the same headers unfolded: served, User-Agent relayed, Authorization not", f"{st} {sent}")
     reach_stop(proc)
+
+
+def fix5_checks() -> None:
+    xdg = pathlib.Path(tempfile.mkdtemp(prefix="agentroute-fix5-"))
+    conf = xdg / "agentik" / "agents"
+    conf.mkdir(parents=True)
+    cfg = conf / "config.yaml"
+    V = reach_stub("V5", {"/v1/models": (200, json.dumps({"data": [{"id": "made-up-one"}]}).encode())})
+    B = reach_stub("B5", {"/v1/models": (200, json.dumps({"data": [{"id": "made-up-one"}]}).encode())})
+    vp, bp, up = free_port(), free_port(), free_port()
+    start(V, vp); start(B, bp); start(UpstreamStub, up)
+    vurl, burl = f"http://127.0.0.1:{vp}", f"http://127.0.0.1:{bp}"
+    state = pathlib.Path(tempfile.mkdtemp(prefix="agentroute-fix5-state-"))
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
+    base.update(T_PROVIDER_FORM="1", T_ROOTS_CONFIG=str(cfg), XDG_CONFIG_HOME=str(xdg),
+                AGENTROUTE_UPSTREAM=f"http://127.0.0.1:{up}", AGENTROUTE_PING_AFTER_S="0",
+                AGENTROUTE_STATE_DIR=str(state), AGENTROUTE_LOG=str(state / "requests.jsonl"))
+
+    def env(**extra):
+        return dict(base, AGENTROUTE_LISTEN=f"127.0.0.1:{free_port()}", **extra)
+
+    def run(e, *args, timeout=20):
+        argv, es = router_cmd(e, *args)
+        try:
+            return subprocess.run(argv, env=es, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(argv, "timeout", "", f"still running after {timeout} s")
+
+    v_entry = f"  v:\n    kind: endpoint\n    url: {vurl}\n    model: made-up-one\n"
+    plug = ROUTER.parent / "agents_plug.py"
+
+    print("== fix5 G1: a url's host part with a second colon or an empty port is that entry's fault ==")
+    numeric = "a host and a numeric port"
+    forms = (("a second port", "http://127.0.0.1:80:%d" % bp), ("a trailing colon", "http://127.0.0.1:%d:" % bp),
+             ("a doubled colon", "http://127.0.0.1::%d" % bp), ("a bracketed host, two ports", "http://[::1]:80:%d" % bp),
+             ("an empty port", "http://127.0.0.1:"))
+    for label, bad in forms:
+        for key in ("url", "models_url"):
+            bad_entry = (f"    url: \"{bad}\"\n" if key == "url" else f"    url: {burl}\n    models_url: \"{bad}\"\n")
+            allowed = numeric if key == "url" else "http or https"
+            for ld in ("v", "bad"):
+                cfg.write_text(f"providers:\n{v_entry}  bad:\n    kind: endpoint\n{bad_entry}"
+                               f"    model: made-up-one\nlocal_default: {ld}\n", encoding="utf-8")
+                rd, rc, rj = run(env(), "--local-default"), run(env(), "--check"), run(env(), "--check", "--json")
+                rp = subprocess.run([PY, "-c", ROOTS_WRAPPER, str(cfg), str(plug), "0.0.0-test", "describe", "config", "--json"],
+                                    capture_output=True, text=True, timeout=20)
+                out = rd.stdout + rd.stderr + rc.stdout + rc.stderr + rj.stdout + rj.stderr + rp.stdout + rp.stderr
+                x = [r for r in json_rows(rj) if r.get("what") == "provider bad"]
+                line = plain_rows(rc.stdout, "provider bad")
+                check("Traceback" not in out and rp.returncode == 0 and x and key in x[0].get("detail", "")
+                      and allowed in x[0].get("detail", "") and line and allowed in line[0]
+                      and x[0].get("state") == ("fail" if ld == "bad" else "warn")
+                      and rd.returncode == (1 if ld == "bad" else 0),
+                      f"{key} {label}, local_default {ld}: no traceback; --check, --local-default and describe "
+                      "config name the entry's fault", out[-300:])
+            cfg.write_text(f"providers:\n{v_entry}  bad:\n    kind: endpoint\n{bad_entry}"
+                           "    model: made-up-one\nlocal_default: v\n", encoding="utf-8")
+            proc, port = reach_serve(env())
+            V.seen.clear(); B.seen.clear()
+            try:
+                st, _, _ = reach_post(port, "local/v")
+                st2, _, data = reach_post(port, "local/bad")
+            except (OSError, http.client.HTTPException) as exc:
+                st = st2 = repr(exc); data = b""
+            check(st == 200 and len(V.seen) == 1 and st2 == 400 and b"bad" in data and key.encode() in data
+                  and allowed.encode() in data and not B.seen,
+                  f"{key} {label}: v is served, bad is a 400 with R3's words, its server gets none",
+                  f"{st} {st2} {len(B.seen)} {data[:200]!r}")
+            reach_stop(proc)
+
+
 
 
 def _quiet_post(p, model):

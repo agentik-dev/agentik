@@ -150,15 +150,22 @@ def unprintable(url):
     return any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
 
 
-def port_of(u):
-    """The port a split url names: an int, None where it names none, or False where the port is
-    no number or outside 1 to 65535."""
+def port_text(u):
+    """What follows the first colon of a split url's host part (outside any brackets): the port
+    as written, "" where the colon ends it, or None where the host part has no colon."""
     raw = u.netloc.rpartition("@")[2]
     raw = raw.rpartition("]")[2] if raw.startswith("[") else raw
     if ":" not in raw:
         return None
-    digits = raw.rpartition(":")[2]
-    if not digits:
+    return raw.partition(":")[2]
+
+
+def port_of(u):
+    """The one reader of a url's port, the router's included: an int, None where the url names
+    none (the scheme's own then), or False where the port is empty, no number (a second colon
+    included) or outside 1 to 65535. urlsplit's own .port is never asked."""
+    digits = port_text(u)
+    if digits is None:
         return None
     if not (digits.isascii() and digits.isdigit()):
         return False
@@ -251,7 +258,9 @@ def entry_faults(entry, env):
     elif split(url) is None:
         out.append("url must be an http or https url with a host and a numeric port")
     elif port_of(split(url)) is False:
-        out.append("url's port must be from 1 to 65535")
+        p = port_text(split(url))
+        out.append("url's port must be from 1 to 65535" if p.isascii() and p.isdigit() else
+                   "url must be an http or https url with a host and a numeric port")
     else:
         u = split(url)
         if url_extra(url):

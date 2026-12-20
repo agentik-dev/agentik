@@ -139,16 +139,16 @@ UPSTREAM_PATH = url_path(UPSTREAM)
 
 
 def server_of(url: str) -> tuple:
-    """A server: the url's scheme, host and port, the port filled in from the scheme. A url
-    urlsplit refuses is a misdeclared entry's (never served): it is a server of its own."""
+    """A server: the url's scheme, host and port (agents_providers.port_of's), the port filled in
+    from the scheme. A url urlsplit or port_of refuses is a misdeclared entry's (never served):
+    it is a server of its own."""
     try:
         u = urllib.parse.urlsplit(url)
     except ValueError:
         return "", url, 0
-    try:
-        port = u.port
-    except ValueError:
-        port = None
+    port = agents_providers.port_of(u)
+    if port is False:
+        return "", url, 0
     scheme = u.scheme.lower()
     return scheme, (u.hostname or "").lower(), port or (443 if scheme == "https" else 80)
 
@@ -439,11 +439,16 @@ def auth_summary(headers) -> dict:
 
 # --------------------------------------------------------------------------- relay
 def connect(base: str):
+    """A connection to a url's server; the port is read by agents_providers.port_of alone. A url
+    whose port that reader refuses is a misdeclared entry's, never served: it is never dialled."""
     u = urllib.parse.urlsplit(base)
+    port = agents_providers.port_of(u)
+    if port is False:
+        raise ValueError(f"the url {shown_url(base)!r} names no port from 1 to 65535")
     if u.scheme == "https":
-        return http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=TIMEOUT_S,
+        return http.client.HTTPSConnection(u.hostname, port or 443, timeout=TIMEOUT_S,
                                            context=ssl.create_default_context()), u
-    return http.client.HTTPConnection(u.hostname, u.port or 80, timeout=TIMEOUT_S), u
+    return http.client.HTTPConnection(u.hostname, port or 80, timeout=TIMEOUT_S), u
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
