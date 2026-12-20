@@ -1998,6 +1998,54 @@ class V1Left(Waits):
         self.assertEqual(keeper.wait(10), 0)
         self.assertEqual(looked(), ["4242 0"] * 2)
 
+    def test_the_lane_signals_no_stranger_with_a_reaped_childs_number(self):
+        other = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+        self.addCleanup(lambda: (other.kill(), other.wait()))
+        reaped = NS(pid=other.pid, returncode=0, poll=lambda: 0)
+        mod("places")._end(reaped, 0.3)
+        with self.assertRaises(subprocess.TimeoutExpired, msg="it ended another's process"):
+            other.wait(0.5)
+        self.assertIsNone(mod("fanout")._Run._group(NS(free=True), NS(child=reaped)))
+
+    def test_a_turn_that_ended_by_itself_leaves_none(self):
+        """No stop: the KILL of the lane's own end of the group, and the job is over with it."""
+        mark = os.path.join(self.tmp, "left")
+        got = self.run_job(self.box(scripts=[[[["leaves", mark], said(), result()]]]))
+        with open(mark) as fh:
+            pid = self.mine(int(fh.read()))
+        self.assertEqual(got.shards[0].state, "ok")
+        self.assertFalse(self.lives(pid))
+        self.assertTrue(self.free())
+
+    def test_a_stop_ends_a_worker_that_ignores_it(self):
+        """The turn still runs: the lane's KILL comes before the lane's end."""
+        lane = self.start(self.box(id="d", scripts=[[[["deaf", 1], ["write", [
+            os.path.join(self.tmp, "deaf"), ""]], ["sleep", 60]]]]))
+        self.until(lambda: os.path.exists(os.path.join(self.tmp, "deaf")))
+        pid = self.mine(self.noted("start", "d.part-1")[4])
+        lane.terminate()
+        lane.wait(30)
+        # sooner than the watcher's KILL, which comes a grace after the lane's end
+        self.until(lambda: not self.lives(pid), mod("run").GRACE_SEC - 2)
+
+    def test_the_keeper_is_told_before_the_record_names_a_process(self):
+        """A lane killed at any later step leaves a keeper that knows the group."""
+        run, places, seen = mod("run"), mod("places"), []
+        write, began = run._write_json, places.Place.began
+
+        def written(path, obj):
+            if os.path.basename(path) == "run.json" and "pid" in obj:
+                seen.append("record")
+            return write(path, obj)
+
+        def told(place, child):
+            began(place, child)
+            seen.append("keeper")
+        with mock.patch.object(run, "_write_json", written), \
+                mock.patch.object(places.Place, "began", told):
+            self.run_job(self.box())
+        self.assertEqual(seen[:2], ["keeper", "record"])
+
 
 # ------------------------------------------------------------------ K5: the wait, counted and said
 class K5Waits(Waits):
@@ -2444,6 +2492,63 @@ class K10Shown(Lanes):
                     self.settled()
                     self.assertEqual(self.read("fanouts", fid + "-r2", "start.json")["provider"],
                                      "box", err)
+
+    BAD = [[["write", ["one.txt", "1\n"]], said(), result(is_error=True)]]
+
+    def moved(self, fid, was, now, *flags, **parts):
+        """A resume of `fid` is refused as moved: no worker, no key asked, the money as it was."""
+        shutil.rmtree(self.state("places"), True)
+        self.probes, money, new = [], self.money(), fid.partition("-r")[0] + "-r%d" % (
+            int(fid.partition("-r")[2] or 1) + 1)
+        rc, _out, err = self.cli("fanout", "resume", fid, "--yes", *flags, **self.parts(
+            key_load=self.no_key, **parts))
+        self.settled()
+        self.assertEqual(self.money(), money)
+        with mock.patch.object(self, "money", lambda: NO_MONEY):
+            self.refused_whole(was, now, rc, err, new)
+
+    def test_the_kind_changed_between_a_resumes_read_and_its_plan(self):
+        """The resume compared the kinds, the file then changes, and the plan is shown after it."""
+        real = mod("resume").plan
+        for n, (first, then, was, now) in enumerate(self.kinds()):
+            def plan(*a, **k):
+                got = real(*a, **k)
+                self.user(ON, then)
+                return got
+            fid = "g%d" % n
+            self.user(ON, first)
+            self.assertEqual(self.go(self.box(
+                "implement", writing=True, id=fid, scripts=[self.BAD], budget_usd=20),
+                key_load=lambda roots: LANE_KEY)[0], 1)
+            self.settled()
+            with self.subTest(was=was), mock.patch.object(mod("resume"), "plan", plan):
+                self.moved(fid, was, now)
+
+    def test_only_a_label_an_earlier_job_kept(self):
+        """`--only` on a helper the first job finished: its kind is that job's, from its own record
+        where the job file was written before `kinds`."""
+        good = [[["write", ["two.txt", "2\n"]], said(), result()]]
+        key = {"key_load": lambda roots: LANE_KEY}
+        for n, (first, then, was, now) in enumerate(self.kinds()):
+            for old in (False, True):
+                fid = "k%d%d" % (n, old)
+                self.user(ON, first)
+                self.assertEqual(self.go(self.box(
+                    "implement", "implement", writing=True, id=fid, budget_usd=30,
+                    scripts=[good, self.BAD]), **key)[0], 1)
+                self.settled()
+                self.assertEqual(self.cli("fanout", "resume", fid, "--yes",
+                                          **self.parts(**key))[0], 1)
+                self.settled()
+                for name in (fid, fid + "-r2") if old else ():
+                    job = self.read("fanouts", name, "job.json")
+                    del job["kinds"]
+                    with open(self.state("fanouts", name, "job.json"), "w") as fh:
+                        json.dump(job, fh)
+                self.user(ON, then)
+                with self.subTest(was=was, old=old):
+                    self.moved(fid + "-r2", was, now, "--only", "part-1", "--prompt-file",
+                               self.put("more.txt", self.steps(fid + "-r3.part-1", *self.BAD)))
 
     def test_an_unchanged_file_runs(self):
         self.chose("box")
