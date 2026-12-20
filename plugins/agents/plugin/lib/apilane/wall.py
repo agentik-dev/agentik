@@ -20,9 +20,15 @@ ends inside a `write` folder, its end by its real path gets the same rule, by wh
 and each step of its reading inside a `write` folder, each folder on the way and each link of a
 chain, gets the path alone, so no step is moved, removed, replaced or repointed),
 then denies the secret roots under the home last, so a later rule keeps a secret root inside a
-re-allowed folder denied. So a shard writes its `write` folders and nothing else, for every type, and cannot
+re-allowed folder denied. The suite's state folders are denied before the `.git` rule, and what
+the lane handed that lies inside one (the run folder, its check's, the probe's) is opened again
+straight after, to the read or the write it was handed, with the metadata of the folders above a
+`write` one. So a shard writes its `write` folders and nothing else, for every type, and cannot
 repoint its worktree's link at another repository. `net="loopback"` denies the network and
-re-allows loopback alone, so no request can leave the machine. `net="none"` denies the network
+re-allows loopback alone, so no request can leave the machine. `net="loopback:<port>"`, for a
+worker whose endpoint is on this machine, re-allows a TCP connect to that one port of 127.0.0.1
+and ::1 and nothing else: no other listener, no listener of its own and no Unix socket; the
+kernel's rule names no other loopback address. `net="none"` denies the network
 whole, loopback included, with no allow: no listener of the host is reachable, and the command
 cannot bind or connect anywhere (a lane-run check, row al21). `contain`, a tag file's path the
 check runner alone gives (row mc2), adds after the secret roots `(deny signal process-info*)`
@@ -55,7 +61,9 @@ namespace whose one interface is its own loopback; `net="all"` shares the host's
 `/etc/resolv.conf` points into `/run` or `/var` binds back read-only its folder, or the file
 alone where it lies directly in one of those two, so names still resolve. `net="none"` is the
 namespace `loopback` makes (`--unshare-net`): its one interface is the command's own loopback,
-so a test that binds a local listener runs and no service of the host is reachable.
+so a test that binds a local listener runs and no service of the host is reachable. A state
+folder a shard could see is covered first, and what was handed inside it bound back after. The
+one-port mode is refused here: no namespace holds it.
 
 What it does not hide, said once: the system list's folders (`/etc`, `/usr`, `/opt`, `/snap`,
 `/sys`) and the nix store, read-only; a socket file a shard may connect to, since a read-only
@@ -67,14 +75,22 @@ job dir to a file outside it. The emptied folders are writable inside and thrown
 """
 
 import os
+import re
 import stat
 import subprocess
 import sys
 
-# Under the home: the folders no shard may read, whatever folder it is handed.
+# Under the home: the folders and files no shard may read, whatever folder it is handed. A name
+# that ends with `*` is every name with that beginning, one made after the wall too.
 SECRET_ROOTS = (".config/sops", ".config/agentik/agents/secrets", ".ssh", ".gnupg", ".aws",
-                ".config/gh", "Library/Keychains", ".claude")
+                ".config/gh", "Library/Keychains", ".claude", ".config/agentik",
+                ".config/gcloud", ".augment", ".claude.json*", ".local/state/agentik*")
+# The roots among them that hold the suite's own state: a folder the lane hands inside one is
+# opened again.
+_STATE = ".local/state/"
 NETS = ("all", "loopback", "none")
+# The fourth network mode: `loopback:<port>`, the one port of an endpoint on this machine.
+_ONE_PORT = "loopback:"
 
 
 class WallError(Exception):
@@ -109,8 +125,9 @@ def wrap(argv, *, read, write, net, home, contain=None):
     argv = list(argv)
     if not argv or not os.path.isabs(argv[0]) or os.path.realpath(argv[0]) != argv[0]:
         raise ValueError("wall.wrap: argv[0] must be an absolute real path")
-    if net not in NETS:
-        raise ValueError("wall.wrap: net is %r, not one of %s" % (net, ", ".join(NETS)))
+    if net not in NETS and _port(net) is None:
+        raise ValueError("wall.wrap: net is %r, not one of %s or %s<a port from 1 to 65535>"
+                         % (net, ", ".join(NETS), _ONE_PORT))
     if contain is not None and (not isinstance(contain, str) or not os.path.isabs(contain)
                                 or os.path.normpath(contain) != contain):
         raise ValueError("wall.wrap: contain is %r, not an absolute normal path" % (contain,))
@@ -122,7 +139,7 @@ def wrap(argv, *, read, write, net, home, contain=None):
 def check_dirs(dirs, *, home):
     """Each job dir's real path; `wall.dir` for one the wall cannot guard."""
     home_real = _canon(home)
-    secrets = _secret_paths(home_real)
+    secrets, names = _secret_places(home_real, SECRET_ROOTS)
     out = []
     for d in dirs:
         real = _canon(d)
@@ -132,7 +149,8 @@ def check_dirs(dirs, *, home):
             raise WallError("wall.dir", dir=d, why="root")
         if _within(home_real, real):
             raise WallError("wall.dir", dir=d, why="home")
-        if any(_within(real, s) or _within(s, real) for s in secrets):
+        if any(_within(real, s) or _within(s, real) for s in secrets) \
+                or any(real.startswith(n) or _within(n, real) for n in names):
             raise WallError("wall.dir", dir=d, why="secret")
         out.append(real)
     return out
@@ -143,15 +161,66 @@ def _within(path, folder):
     return path == folder or path.startswith(folder.rstrip("/") + "/")
 
 
-def _secret_paths(home_real):
-    """Each secret root by its path under the real home, and by its own real path."""
-    out = []
-    for rel in SECRET_ROOTS:
+def _port(net):
+    """The port of the one-port mode, 1 to 65535, or None where `net` is no such mode."""
+    if not isinstance(net, str) or not net.startswith(_ONE_PORT):
+        return None
+    digits = net[len(_ONE_PORT):]
+    if not (digits.isascii() and digits.isdigit()) or len(digits) > 5:
+        return None
+    return int(digits) if 1 <= int(digits) <= 65535 else None
+
+
+def _secret_places(home_real, roots):
+    """(paths, beginnings) of `roots`: each by its path under the real home and by its own real
+    path. A root that ends with `*` is the beginning of a path, under its folder's name and under
+    that folder's real path; an entry there now that is a link is a path too, by where it ends."""
+    paths, names = [], []
+
+    def add(to, value):
+        if value not in to:
+            to.append(value)
+    for rel in roots:
         p = os.path.join(home_real, rel)
-        for q in (p, _canon(p)):
-            if q not in out:
-                out.append(q)
-    return out
+        if not rel.endswith("*"):
+            add(paths, p)
+            add(paths, _canon(p))
+            continue
+        folder, start = os.path.split(p[:-1])
+        for q in (folder, _canon(folder)):
+            add(names, os.path.join(q, start))
+        for q in _starred(folder, start):
+            if not any(q.startswith(n) for n in names):
+                add(paths, q)
+    return paths, names
+
+
+def _starred(folder, start):
+    """The real path of each entry of `folder` whose name begins with `start`, in order."""
+    try:
+        listed = sorted(os.listdir(folder))
+    except OSError:
+        return []
+    return [_canon(os.path.join(folder, n)) for n in listed if n.startswith(start)]
+
+
+def _is_place(path, places):
+    """True when `path` is one of `_secret_places`' places itself."""
+    paths, names = places
+    return path in paths or any(path.startswith(n) and "/" not in path[len(n):] for n in names)
+
+
+def _split_roots():
+    """(the suite's state roots, every other secret root)."""
+    state = tuple(r for r in SECRET_ROOTS if r.startswith(_STATE))
+    return state, tuple(r for r in SECRET_ROOTS if r not in state)
+
+
+def _inside(path, places):
+    """True when `path` lies under one of `_secret_places`' places, and is not the place itself."""
+    paths, names = places
+    return any(path != p and _within(path, p) for p in paths) \
+        or any(path.startswith(n) and "/" in path[len(n):] for n in names)
 
 
 # -- the macOS backend: sandbox-exec -------------------------------------------------------------
@@ -206,6 +275,19 @@ def _filters(paths, kind="subpath"):
                 seen.add(q)
                 out.append(_literal(q, kind))
     return " ".join(out)
+
+
+def _beginning(path):
+    """The filter of every path that begins with `path`, each character of it read as itself."""
+    _literal(path)
+    return '(regex #"^%s")' % re.sub(r"([][\\.^$*+?(){}|])", r"\\\1", path)
+
+
+def _place_filters(places):
+    """The filters of `_secret_places`' places: a subpath a path, a pattern a beginning."""
+    paths, names = places
+    out = [_filters(paths)] if paths else []
+    return " ".join(out + [_beginning(q) for n in names for q in _both(n)])
 
 
 # The write rule's devices, the only paths outside the `write` folders a shard may write.
@@ -317,6 +399,7 @@ def _sandbox_exec_wrap(argv, *, read, write, net, home, contain=None):
     home_real = _canon(home)
     reads = [_canon(p) for p in read] + [os.path.dirname(argv[0])]
     writes = [_canon(p) for p in write]
+    state, secret = (_secret_places(home_real, roots) for roots in _split_roots())
     rules = ["(version 1)", "(allow default)",
              '(deny file-write* (subpath "/"))',
              "(allow file-write* %s)" % " ".join(_DEVICES),
@@ -327,10 +410,23 @@ def _sandbox_exec_wrap(argv, *, read, write, net, home, contain=None):
         rules.append("(allow file-read-metadata %s)" % _filters(_parents(writes), "literal"))
     if writes:
         rules.append("(allow file-read* file-write* %s)" % _filters(writes))
+    if any(state):
+        # the last matching rule wins: the state folders, what the lane handed inside one again,
+        # then the `.git` rule, the secret roots and the check's tag, which hold there too
+        rules.append("(deny file-read* file-write* %s)" % _place_filters(state))
+        for verbs, kind, paths in (
+                ("file-read*", "subpath", [_canon(p) for p in read]),
+                ("file-read-metadata", "literal",
+                 _parents([w for w in writes if _inside(w, state)])),
+                ("file-read* file-write*", "subpath", writes)):
+            back = [p for p in paths if _inside(p, state)
+                    or (kind == "literal" and _is_place(p, state))]
+            if back:
+                rules.append("(allow %s %s)" % (verbs, _filters(back, kind)))
     gits = _git_rules(writes)
     if gits:
         rules.append("(deny file-write* %s)" % gits)
-    rules.append("(deny file-read* file-write* %s)" % _filters(_secret_paths(home_real)))
+    rules.append("(deny file-read* file-write* %s)" % _place_filters(secret))
     if contain is not None:
         # mc2: signals and process reads stay in the check's own sandbox (a new-session child of
         # the check stays signalable), and the tag no process inside can shed
@@ -338,10 +434,13 @@ def _sandbox_exec_wrap(argv, *, read, write, net, home, contain=None):
         rules.append("(allow signal process-info* (target same-sandbox))")
         rules.append("(deny file-read* %s)" % _filters([os.path.dirname(contain)]))
         rules.append("(allow file-read* %s)" % _filters([contain], "literal"))
-    if net in ("loopback", "none"):
+    port = _port(net)
+    if port is not None or net in ("loopback", "none"):
         rules.append("(deny network*)")
     if net == "loopback":
         rules.append('(allow network* (remote ip "localhost:*"))')
+    if port is not None:
+        rules.append('(allow network-outbound (remote tcp "localhost:%d"))' % port)
     return [_SANDBOX_EXEC, "-p", "\n".join(rules)] + argv
 
 
@@ -460,6 +559,8 @@ def _depth(path):
 
 
 def _bwrap_wrap(argv, *, read, write, net, home, contain=None):  # noqa: ARG001 -- mc2
+    if _port(net) is not None:
+        raise ValueError("wall.wrap: net is %r, a mode held on macOS alone" % (net,))
     home_real = _canon(home)
     emptied = []
     for p in list(_BWRAP_EMPTY) + [_BWRAP_RUN, _BWRAP_VAR, os.path.join(_BWRAP_VAR, "tmp")] \
@@ -493,11 +594,25 @@ def _bwrap_wrap(argv, *, read, write, net, home, contain=None):  # noqa: ARG001 
     # last, each secret root a shard could still see, by its real path: inside a bound folder,
     # or outside every emptied one (a link under the home that points out of it)
     bound, covered = reads + writes, []
-    for rel in _BWRAP_SECRET_ROOTS:
-        q = _canon(os.path.join(home_real, rel))
-        if q in covered or not os.path.exists(q):
-            continue
-        if any(_within(q, b) for b in bound) or not any(_within(q, e) for e in emptied):
-            covered.append(q)
-            out += ["--tmpfs", q] if os.path.isdir(q) else ["--ro-bind", "/dev/null", q]
+
+    def cover(roots):
+        for rel in roots:
+            p = os.path.join(home_real, rel)
+            for q in _starred(*os.path.split(p[:-1])) if rel.endswith("*") else [_canon(p)]:
+                if any(_within(q, c) for c in covered) or not os.path.exists(q):
+                    continue
+                if any(_within(q, b) for b in bound) or not any(_within(q, e) for e in emptied):
+                    covered.append(q)
+                    out.extend(["--tmpfs", q] if os.path.isdir(q)
+                               else ["--ro-bind", "/dev/null", q])
+    state = _split_roots()[0]
+    cover(state)
+    if covered:     # what the lane handed inside a covered state folder comes back, as above
+        handed = [_canon(p) for p in read] + writes + [os.path.join(d, ".git") for d in writes]
+        for path, _, flag in dict.fromkeys(ops):
+            if flag != "--tmpfs" and path in handed \
+                    and any(path != c and _within(path, c) for c in covered):
+                out += [flag, path, path]
+        covered = []
+    cover([r for r in _BWRAP_SECRET_ROOTS if r not in state])
     return out + ["--"] + argv

@@ -568,9 +568,11 @@ class ReadHookTest(unittest.TestCase):
                 self.assertFalse(hit(name), name)
 
     def test_j4_a_grep_on_the_way_into_a_secret_folder_is_denied(self):
-        for path in ("sub/.config", "Library", ".config", ".config/agentik", ".config/agentik/agents",
+        for path in ("sub/.config", "Library", ".config", ".local", ".local/state",
                      os.path.join(self.ws, "sub", ".config")):
             self.assert_denied("Grep", {"pattern": "x", "path": path}, "search a narrower folder")
+        for path in (".config/agentik", ".config/agentik/agents"):      # a secret folder whole
+            self.assert_denied("Grep", {"pattern": "x", "path": path}, "secret folder")
         # a .config with no secret folder beneath it is rewritten and passes
         kind, got = self.decision("Grep", {"pattern": "x", "path": "other/.config"})
         self.assertEqual(kind, "allow")

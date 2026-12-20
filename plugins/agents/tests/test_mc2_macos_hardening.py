@@ -75,6 +75,12 @@ class ProfileTest(unittest.TestCase):
         pin = pin_module("wall")
         if pin is None:
             self.skipTest("the pin %s is not in this checkout" % PIN)
+        # the secret roots grew since the pin (test_jp1_worker.py holds the new ones): under the
+        # pin's own list every other line is the pin's
+        for name in ("SECRET_ROOTS", "_BWRAP_SECRET_ROOTS"):
+            patched = mock.patch.object(wall, name, getattr(pin, name))
+            patched.start()
+            self.addCleanup(patched.stop)
         for net in wall.NETS:
             self.assertEqual(wall._sandbox_exec_wrap(self.argv, **self.kw(net)),
                              pin._sandbox_exec_wrap(self.argv, **self.kw(net)), net)

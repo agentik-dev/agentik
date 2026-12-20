@@ -12,8 +12,11 @@ import importlib
 import json
 import os
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from types import SimpleNamespace as NS
@@ -117,6 +120,15 @@ PROFILE = [
     "(allow file-read* file-write* %s)" % twins("subpath", RUN),
     "(deny file-read* file-write* %s)" % twins("subpath", *SECRETS_TODAY),
 ]
+# W8's change to the profile, the whole of it: one new line before the secret folders', for the
+# suite's state (a home with no state folder handed), and the new folders at the end of theirs.
+SECRETS_LINE = PROFILE.pop()
+W8 = ['(deny file-read* file-write* (regex #"^/made-up/home/\\.local/state/agentik") '
+      '(regex #"^/System/Volumes/Data/made-up/home/\\.local/state/agentik"))',
+      SECRETS_LINE[:-1] + " " + twins("subpath", H + "/.config/agentik", H + "/.config/gcloud",
+                                      H + "/.augment")
+      + ' (regex #"^/made-up/home/\\.claude\\.json")'
+      ' (regex #"^/System/Volumes/Data/made-up/home/\\.claude\\.json"))']
 NETWORK = {"all": [], "none": ["(deny network*)"],
            "loopback": ["(deny network*)", '(allow network* (remote ip "localhost:*"))']}
 
@@ -149,7 +161,7 @@ class TodayTest(unittest.TestCase):
             got = mod("wall")._sandbox_exec_wrap([CLAUDE, "--bare"], read=[JOB], write=[RUN],
                                                  net=net, home=H)
             self.assertEqual(got[:2] + got[3:], ["/usr/bin/sandbox-exec", "-p", CLAUDE, "--bare"])
-            self.assertEqual(got[2].split("\n"), PROFILE + rules, net)
+            self.assertEqual(got[2].split("\n"), PROFILE + W8 + rules, net)
 
 
 # ------------------------------------------------------------------ a worker with an endpoint
@@ -541,6 +553,344 @@ class LeakTest(World):
                       provider=endpoint())
         self.assertEqual((got.state, got.reason), ("ok", None))
         self.assertTrue(os.path.exists(os.path.join(self.run_dir, "events-1.jsonl")))
+
+
+# ------------------------------------------------------------------ W8: the secret and state roots
+NEW_ROOTS = (".config/agentik/agents/config.yaml", ".config/gcloud/made-up.json",
+             ".augment/session.json", ".claude.json", ".claude.json.backup",
+             ".local/state/agentik/made-up.json", ".local/state/agentik-agents/api/spend.json",
+             ".local/state/agentik-other/deep/made-up.json")
+# inside the wall: each path read, then opened for writing, then a new file made beside it
+TRY = """
+import json, os, sys
+out = {}
+for p in sys.argv[1:]:
+    said = ""
+    for what, flags in (("r", os.O_RDONLY), ("w", os.O_WRONLY | os.O_APPEND)):
+        try:
+            fd = os.open(p, flags)
+            os.read(fd, 1) if what == "r" else os.write(fd, b"+")
+            os.close(fd)
+            said += what
+        except OSError as e:
+            said += "" if isinstance(e, PermissionError) else "?%s" % e
+    out[p] = said
+print(json.dumps(out))
+"""
+
+
+def on_macos(case):
+    if mod("wall").backend() != "sandbox-exec":
+        case.skipTest("needs macOS's own sandbox")
+
+
+def put(path, text="made-up\n"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+    return path
+
+
+class RootsTest(unittest.TestCase):
+    """W8 (R8): what no worker and no check reads or writes, behind the real sandbox."""
+    maxDiff = None
+
+    def setUp(self):
+        on_macos(self)
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="jp1-w8-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.home = os.path.join(self.root, "home")
+        self.state = os.path.join(self.home, ".local/state/agentik-agents/api")
+        self.run_dir = os.path.join(self.state, "runs", "f1-01")
+        self.files = [put(os.path.join(self.home, p)) for p in NEW_ROOTS]
+
+    def wrap(self, argv, read=(), write=(), net="none", **kw):
+        return mod("wall").wrap(argv, read=list(read), write=list(write), net=net,
+                                home=kw.pop("home", self.home), **kw)
+
+    def tried(self, paths, read=(), write=(), late=None, **kw):
+        cmd = self.wrap([PYTHON, "-I", "-S", "-c", TRY] + list(paths), read, write, **kw)
+        if late:
+            late()
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd="/")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_w8_a_file_in_each_new_root_is_neither_read_nor_written(self):
+        plain = [put(os.path.join(self.home, p)) for p in (
+            ".config/plain.txt", ".claudeXjson", ".local/state/other/plain.txt")]
+        late = [os.path.join(self.home, p) for p in (
+            ".claude.json.later", ".local/state/agentik-later/made-up.json")]
+        got = self.tried(self.files + late + plain, read=[self.home], write=[self.home],
+                         late=lambda: [put(p) for p in late])
+        self.assertEqual(got, dict({p: "" for p in self.files + late},
+                                   **{p: "rw" for p in plain}))
+
+    def test_w8_also_where_the_root_is_a_link_to_another_place(self):
+        home, away = os.path.join(self.root, "linked"), os.path.join(self.root, "away")
+        files = []
+        for n, (link, leaf) in enumerate((
+                (".config/agentik", "agents/config.yaml"), (".config/gcloud", "made-up.json"),
+                (".augment", "session.json"), (".claude.json", None),
+                (".claude.json.backup", None), (".local/state/agentik-agents", "spend.json"))):
+            real = os.path.join(away, str(n))
+            files.append(put(os.path.join(real, leaf) if leaf else real))
+            os.makedirs(os.path.dirname(os.path.join(home, link)), exist_ok=True)
+            os.symlink(real, os.path.join(home, link))
+            files.append(os.path.join(home, link, leaf) if leaf else os.path.join(home, link))
+        plain = put(os.path.join(away, "plain.txt"))
+        got = self.tried(files + [plain], read=[home, away], write=[home, away], home=home)
+        self.assertEqual(got, dict({p: "" for p in files}, **{plain: "rw"}))
+        # the folder of every state is a link too
+        other, held = os.path.join(self.root, "other"), os.path.join(self.root, "held")
+        os.makedirs(os.path.join(other, ".local"))
+        os.symlink(held, os.path.join(other, ".local/state"))
+        files = [put(os.path.join(held, "agentik-agents/spend.json")),
+                 put(os.path.join(held, "agentik-agents/api/runs/f1-01/a.txt"))]
+        got = self.tried(files, read=[held], write=[os.path.dirname(files[1])], home=other)
+        self.assertEqual(got, {files[0]: "", files[1]: "rw"})
+
+    def test_w8_no_character_of_the_home_is_read_as_a_pattern(self):
+        home = os.path.join(self.root, "h.o+m(e)[x]{2}^$|*? \u00e9")
+        held = [put(os.path.join(home, p)) for p in NEW_ROOTS]
+        plain = put(os.path.join(home, ".claudeXjson"))
+        got = self.tried(held + [plain], read=[home], write=[home], home=home)
+        self.assertEqual(got, dict({p: "" for p in held}, **{plain: "rw"}))
+
+    def test_w8_the_run_folder_is_opened_again_and_its_neighbours_are_not(self):
+        mine = put(os.path.join(self.run_dir, "tmp/a.txt"))
+        job = put(os.path.join(self.state, "probe/job/notes.txt"))
+        held = [put(os.path.join(self.state, p)) for p in (
+            "runs/f1-02/run.json", "probe/walled/canary.txt", "probe/a.txt")]
+        held.append(os.path.join(self.state, "spend.json"))
+        got = self.tried([mine, job] + held, read=[os.path.dirname(job)], write=[self.run_dir])
+        self.assertEqual(got, dict({p: "" for p in held}, **{mine: "rw", job: "r"}))
+        # a folder made from the root down, each one on the way looked at first, as the CLI does
+        deep = os.path.join(self.run_dir, "config/a/b")
+        done = subprocess.run(self.wrap(["/bin/mkdir", "-p", deep], write=[self.run_dir]),
+                              capture_output=True, text=True, timeout=60, cwd=self.run_dir)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertTrue(os.path.isdir(deep))
+
+    def test_w8_a_git_folder_and_the_tag_stay_held_in_the_run_folder(self):
+        git = put(os.path.join(self.run_dir, "tree/.git/config"))
+        near = put(os.path.join(self.run_dir, "tree/a.txt"))
+        tag = put(os.path.join(self.run_dir, "check-tag", "a" * 32))
+        other = put(os.path.join(self.run_dir, "check-tag", "other"))
+        got = self.tried([git, near, tag, other], write=[os.path.join(self.run_dir, "tree")],
+                         contain=tag)
+        self.assertEqual(got, {git: "r", near: "rw", tag: "r", other: ""})
+        got = self.tried([git, near, tag, other], contain=tag, write=[
+            self.run_dir, os.path.join(self.run_dir, "tree")])
+        self.assertEqual((got[git], got[near], got[other]), ("r", "rw", "w"))
+
+    def test_w8_a_check_and_the_probe_s_own_still_run_in_the_state_folder(self):
+        tree = os.path.join(self.root, "tree")
+        os.makedirs(tree)
+        os.makedirs(self.run_dir)
+        secret = os.path.join(self.state, "spend.json")
+        code = ("import os,sys,tempfile\nopen(os.path.join(tempfile.gettempdir(),'a'),'w')"
+                ".write('a')\nopen('b','w').write('b')\ntry: open(sys.argv[1]);print('read')\n"
+                "except PermissionError: print('held')")
+        got = mod("check").run([[PYTHON, "-I", "-S", "-c", code, secret]], worktree=tree,
+                               run_dir=self.run_dir, dirs=[], wall_sec=30, memory_mb=1024,
+                               round_no=1, home=self.home, path="/usr/bin:/bin")[0]
+        self.assertEqual((got["exit"], got["cut"], got["tail"].strip()), (0, None, "held"), got)
+        self.assertTrue(os.path.exists(os.path.join(tree, "b")))
+        passed = mod("probe").check_pass(NS(home=self.home, state=self.state))
+        # `environ` is red on macOS before this row too (test_al21_check_runner, DARWIN_FAILS)
+        self.assertEqual([c["name"] for c in passed["checks"] if not c["ok"]], ["environ"])
+
+
+class HomeRulesTest(unittest.TestCase):
+    """W8 on any platform: the refused job folders, and the Linux mounts as a list."""
+    maxDiff = None
+
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="jp1-w8-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.home = os.path.join(self.root, "home")
+        self.files = [put(os.path.join(self.home, p)) for p in NEW_ROOTS]
+
+    def test_w8_a_job_folder_inside_or_above_a_new_root_is_refused(self):
+        wall = mod("wall")
+        for rel in (".config/agentik", ".config/agentik/agents", ".config", ".config/gcloud",
+                    ".config/gcloud/in", ".augment", ".augment/in", ".claude.json.d",
+                    ".claude.json.d/in", ".local", ".local/state", ".local/state/agentik",
+                    ".local/state/agentik-agents/api/runs/f1-01", ".local/state/agentik-new"):
+            os.makedirs(os.path.join(self.home, rel), exist_ok=True)
+            with self.assertRaises(wall.WallError, msg=rel) as said:
+                wall.check_dirs([os.path.join(self.home, rel)], home=self.home)
+            self.assertEqual((said.exception.code, said.exception.fields["why"]),
+                             ("wall.dir", "secret"), rel)
+        for rel in (".local/state/other", ".local/share", "code/agentik"):
+            path = os.path.join(self.home, rel)
+            os.makedirs(path)
+            self.assertEqual(wall.check_dirs([path], home=self.home), [path])
+        away = os.path.join(self.root, "away")
+        os.makedirs(os.path.join(away, "in"))
+        os.symlink(away, os.path.join(self.home, ".local/state/agentik-linked"))
+        for path in (away, os.path.join(away, "in")):
+            with self.assertRaises(wall.WallError, msg=path):
+                wall.check_dirs([path], home=self.home)
+
+    def mounts(self, read=(), write=()):
+        """(flag, source or None, destination) of each mount, in order."""
+        wall = mod("wall")
+        with mock.patch.object(wall, "_bwrap_top", lambda: []), \
+                mock.patch.object(wall, "_bwrap_back", lambda: []):
+            argv = wall._bwrap_wrap(["/made-up/bin/claude"], read=list(read), write=list(write),
+                                    net="none", home=self.home)
+        out, i = [], 0
+        while argv[i] != "--":
+            if argv[i] == "--tmpfs":
+                out.append(("empty", None, argv[i + 1]))
+            elif argv[i] in ("--ro-bind", "--bind"):
+                out.append((argv[i][2:], argv[i + 1], argv[i + 2]))
+            i += 1
+        return out
+
+    def test_w8_the_linux_mounts_hold_the_same(self):
+        state = os.path.join(self.home, ".local/state/agentik-agents")
+        run, job = state + "/api/runs/f1-01", state + "/api/probe/job"
+        put(run + "/.git/config")
+        os.makedirs(job)
+        # a run folder alone: the home's own empty folder hides its neighbours
+        got = self.mounts(read=[job], write=[run])
+        self.assertEqual(got[-3:], [("ro-bind", job, job), ("bind", run, run),
+                                    ("ro-bind", run + "/.git", run + "/.git")])
+        self.assertIn(("empty", None, self.home), got)
+        self.assertNotIn(("empty", None, state), got)
+        # a folder above each root bound: each is covered, then what was handed comes back
+        got = self.mounts(read=[self.home, job], write=[run])
+        self.assertIn(("empty", None, state), got)
+        at = got.index(("empty", None, os.path.join(self.home, ".local/state/agentik-other")))
+        self.assertEqual(got[at + 1:at + 4], [
+            ("ro-bind", job, job), ("bind", run, run),
+            ("ro-bind", run + "/.git", run + "/.git")])
+        for rel in (".config/agentik", ".config/gcloud", ".augment", ".local/state/agentik",
+                    ".local/state/agentik-other"):
+            self.assertIn(("empty", None, os.path.join(self.home, rel)), got)
+        for rel in (".claude.json", ".claude.json.backup"):
+            self.assertIn(("ro-bind", "/dev/null", os.path.join(self.home, rel)), got)
+        self.assertGreater(got.index(("empty", None, self.home + "/.augment")), at + 3)
+
+    def test_w8_the_read_hook_denies_a_local_agent_the_new_folders(self):
+        hook = os.path.join(REPO, "plugin", "hooks", "local-read")
+        home = os.path.join(self.root, "account")
+        os.makedirs(home)
+
+        def said(tool, **ti):
+            event = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": ti,
+                     "cwd": self.home, "agent_type": "agents:local-explore"}
+            done = subprocess.run(["/bin/sh", hook], input=json.dumps(event), text=True,
+                                  capture_output=True, timeout=30, env={
+                                      "PATH": "/usr/bin:/bin", "HOME": home,
+                                      "CLAUDE_PROJECT_DIR": self.home})
+            return json.loads(done.stdout)["hookSpecificOutput"] if done.stdout else {}
+        put(os.path.join(self.home, ".local/state/other/plain.txt"))
+        for path in self.files:
+            self.assertEqual(said("Read", file_path=path).get("permissionDecision"), "deny", path)
+        for path in (".local/state/other/plain.txt", ".local/state/nothere", "agentik-agents/x"):
+            self.assertEqual(said("Read", file_path=path), {}, path)
+        for path in (".local/state", ".local"):
+            self.assertIn("search a narrower folder", said("Grep", pattern="x", path=path)[
+                "permissionDecisionReason"])
+        # the account's own state folder, moved by a link into the workspace
+        moved = os.path.dirname(put(os.path.join(self.home, "moved/api/spend.json")))
+        os.makedirs(os.path.join(home, ".local/state"))
+        os.symlink(os.path.dirname(moved), os.path.join(home, ".local/state/agentik-agents"))
+        got = said("Read", file_path="moved/api/spend.json")
+        self.assertIn("~/.local/state/agentik-agents", got["permissionDecisionReason"])
+
+
+# ------------------------------------------------------------------ W9: the network of one port
+CONNECT = """
+import json, socket, sys
+out = []
+for host, port in json.loads(sys.argv[1]):
+    try:
+        if port is None:
+            s = socket.socket(socket.AF_UNIX)
+            s.settimeout(5)
+            s.connect(host)
+        else:
+            s = socket.create_connection((host, port), timeout=5)
+        out.append(s.recv(9).decode())
+        s.close()
+    except OSError as e:
+        out.append(type(e).__name__)
+print(json.dumps(out))
+"""
+
+
+class PortTest(World):
+    """W9 (R9): a worker for a loopback endpoint reaches the one port of its url."""
+
+    def listen(self, family, address):
+        s = socket.socket(family)
+        s.bind(address)
+        s.listen(8)
+        self.addCleanup(s.close)
+
+        def serve():
+            while True:
+                try:
+                    c, _ = s.accept()
+                    c.sendall(b"answered")
+                    c.close()
+                except OSError:
+                    return
+        threading.Thread(target=serve, daemon=True).start()
+        return s.getsockname()[1]
+
+    def test_w9_the_declared_port_answers_and_nothing_else(self):
+        on_macos(self)
+        short = os.path.realpath(tempfile.mkdtemp(prefix="jp1-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, short, True)
+        unix = os.path.join(short, "s")
+        self.listen(socket.AF_UNIX, unix)
+        for family, bound, hosts in ((socket.AF_INET, "127.0.0.1", ("127.0.0.1", "localhost")),
+                                     (socket.AF_INET6, "::1", ("::1", "localhost"))):
+            mine, other = (self.listen(family, (bound, 0)) for _ in range(2))
+            for host in hosts:
+                asked = [[host, mine], [host, other], [unix, None]]
+                for net, want in (("loopback:%d" % mine,
+                                   ["answered", "PermissionError", "PermissionError"]),
+                                  ("all", ["answered"] * 3)):
+                    cmd = mod("wall").wrap([PYTHON, "-I", "-S", "-c", CONNECT, json.dumps(asked)],
+                                           read=[short], write=[], net=net, home=self.home)
+                    done = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd="/")
+                    if net == "all":    # the control: without the rule each of the three answers
+                        cmd = cmd[3:]
+                        done = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                    self.assertEqual((json.loads(done.stdout or "0"), done.stderr), (want, ""),
+                                     (host, net))
+
+    def test_w9_run_shard_picks_the_mode_by_the_url(self):
+        for url, net in ((URL, "loopback:45871"), ("http://localhost:45872", "loopback:45872"),
+                         ("https://[::1]", "loopback:443"), ("http://models.example", "all")):
+            self.go([["out", result()]], provider=endpoint(url=url))
+            self.assertEqual(self.wraps[-1]["net"], net, url)
+        self.go([["out", result()]])
+        self.assertEqual(self.wraps[-1]["net"], "all")
+
+    def test_w9_a_port_out_of_range_or_another_mode_raises(self):
+        wall = mod("wall")
+        for name in ("sandbox-exec", "bwrap"):
+            with mock.patch.object(wall, "backend", lambda: name):
+                for net in ("loopback:0", "loopback:65536", "loopback:", "loopback:-1",
+                            "loopback:80 ", "loopback:\u0661", "port:80", "other", "", None, 80):
+                    with self.assertRaises(ValueError, msg=(name, net)):
+                        wall.wrap([PYTHON], read=[], write=[], net=net, home=self.home)
+        with mock.patch.object(wall, "backend", lambda: "bwrap"):
+            with self.assertRaises(ValueError):     # the one port is held on macOS alone
+                wall.wrap([PYTHON], read=[], write=[], net="loopback:80", home=self.home)
+
+    def test_w9_a_loopback_form_the_rule_cannot_hold_is_refused(self):
+        for url in ("http://127.0.0.2:45871", "http://127.1.2.3"):
+            with self.assertRaisesRegex(ValueError, "127.0.0.1"):
+                endpoint(url=url)
 
 
 if __name__ == "__main__":

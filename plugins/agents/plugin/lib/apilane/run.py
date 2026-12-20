@@ -243,7 +243,9 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         cmd = _argv.with_session(cmd, resume=resume)
     tree = (write or {}).get("worktree")
     # a writing shard writes its run folder and its worktree, and starts in the worktree (B8)
-    walled = wrap(cmd, read=dirs, write=[run_dir] + ([tree] if tree else []), net="all",
+    # a worker whose endpoint is on this machine reaches that one port alone
+    net = "all" if provider is None or provider.port is None else "loopback:%d" % provider.port
+    walled = wrap(cmd, read=dirs, write=[run_dir] + ([tree] if tree else []), net=net,
                   home=roots.home)
     cwd = _runs.cwd_for((write or {}).get("repo"), dirs)
     record = {"schema": SCHEMA, "id": run_id, "pid": None, "pid_started": None,

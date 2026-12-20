@@ -48,7 +48,8 @@ class Endpoint:
 
 def loopback_port(url):
     """The port of a url whose host is written as loopback, else None. A name that resolves to
-    loopback by a hosts file, and this machine's own address, are another host."""
+    loopback by a hosts file, and this machine's own address, are another host. The sandbox's
+    one-port rule names 127.0.0.1 and ::1 alone, so any other loopback address is refused."""
     u = _table.split(url)
     host = u.hostname or ""
     if host != "localhost":
@@ -58,6 +59,9 @@ def loopback_port(url):
             return None
         if not address.is_loopback:
             return None
+        if str(address) not in ("127.0.0.1", "::1"):
+            raise ProviderError("url: a worker reaches an endpoint on this machine at localhost, "
+                                "127.0.0.1 or [::1], not at %s" % host)
     return _table.port_of(u) or (443 if u.scheme == "https" else 80)
 
 

@@ -27,12 +27,14 @@ out=$(printf '%s' "$input" | "$py" -I -c '
 import fnmatch, json, os, re, sys, unicodedata
 
 # The deny-list, its one place. FOLDERS holds each folder of apilane/wall.py SECRET_ROOTS
-# (tests/test-descriptions.py reads that constant, so the two cannot drift).
+# (tests/test-descriptions.py reads that constant, so the two cannot drift); as there, a name
+# that ends with a star is every name with that beginning.
 NAMES = (".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx",
          "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "credentials", "credentials.*",
          ".git-credentials", ".netrc", ".pgpass", ".npmrc", ".pypirc", ".claude.json*")
 FOLDERS = (".config/sops", ".config/agentik/agents/secrets", ".ssh", ".gnupg", ".aws",
-           ".config/gh", "Library/Keychains", ".claude")
+           ".config/gh", "Library/Keychains", ".claude", ".config/agentik", ".config/gcloud",
+           ".augment", ".claude.json*", ".local/state/agentik*")
 MAY = ("a local agent reads only under the workspace of this session, %s, and never a "
        ".env, key or credential file or a secret folder there")
 
@@ -65,6 +67,11 @@ def loose(s):
 
 def norm(s):
     return unicodedata.normalize("NFKD", unicodedata.normalize("NFKD", s).casefold())
+
+
+def like(name, part):
+    # Whether a name is the one a part of a FOLDERS entry says, its case and form aside.
+    return fnmatch.fnmatchcase(norm(name), norm(part))
 
 
 def both(name):
@@ -109,7 +116,7 @@ def beneath(here, rest):
     for r in rest:
         try:
             with os.scandir(here) as it:
-                hit = [e.name for e in it if norm(e.name) == norm(r)]
+                hit = [e.name for e in it if like(e.name, r)]
         except OSError:
             return False
         if not hit:
@@ -123,12 +130,11 @@ def on_the_way(full):
     # where the rest exists beneath it (R29, B2): a Grep from there would reach into it.
     ups = full.rstrip(os.sep).split(os.sep)
     n = min(max(len(f.split("/")) for f in FOLDERS) - 1, len(ups) - 1)
-    low = [{norm(x) for x in g}
-           for g in names(os.sep.join(ups[:len(ups) - n]) or os.sep, ups[len(ups) - n:])]
+    low = names(os.sep.join(ups[:len(ups) - n]) or os.sep, ups[len(ups) - n:])
     for folder in FOLDERS:
         f = folder.split("/")
         for k in range(1, min(len(f), len(low) + 1)):
-            if (all(norm(f[j]) in low[len(low) - k + j] for j in range(k))
+            if (all(any(like(x, f[j]) for x in low[len(low) - k + j]) for j in range(k))
                     and beneath(full, f[k:])):
                 return folder
     return None
@@ -137,8 +143,18 @@ def on_the_way(full):
 def places(home):
     # Each secret folder of the account home where it really lies, resolved through links
     # (R30, B6): (folder, place, its stat or None, whether a link moved it off its name).
-    real, out = os.path.realpath(home), []
+    real, out, found = os.path.realpath(home), [], []
     for folder in FOLDERS:
+        if not folder.endswith("*"):
+            found.append(folder)
+            continue
+        up, _, start = folder.rpartition("/")
+        try:
+            found += [(up + "/" if up else "") + n for n in os.listdir(os.path.join(home, up))
+                      if like(n, start)]
+        except OSError:
+            pass
+    for folder in found:
         place = os.path.realpath(os.path.join(home, folder))
         try:
             st = os.stat(place)
@@ -177,7 +193,7 @@ def excluded(groups):
     for folder in FOLDERS:
         f = [norm(x) for x in folder.split("/")]
         for i in range(len(low) - len(f) + 1):
-            if all(f[j] in low[i + j] for j in range(len(f))):
+            if all(any(fnmatch.fnmatchcase(n, f[j]) for n in low[i + j]) for j in range(len(f))):
                 return True
     return False
 
