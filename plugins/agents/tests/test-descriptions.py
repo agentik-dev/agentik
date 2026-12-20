@@ -4,6 +4,7 @@ the commands only the owner types hidden with their bodies unchanged, the local 
 once, and the local-guard hook that denies a local agent in a session the router does not
 serve, in one plain sentence. Run as `python3 tests/test-descriptions.py`; spends nothing."""
 import ast
+import fnmatch
 import hashlib
 import json
 import os
@@ -183,6 +184,23 @@ def hook_constant(name):
     return ast.literal_eval(m.group(1))
 
 
+# J2: the hook's one line that folds a name for the match (a test copy swaps it for lower())
+NORM = '    return unicodedata.normalize("NFKD", unicodedata.normalize("NFKD", s).casefold())\n'
+
+
+def both_cases(name):
+    """J3: each letter of a deny-list entry as a class of its two cases."""
+    return "".join("[%s%s]" % (c.lower(), c.upper()) if c.isascii() and c.isalpha() else c
+                   for c in name)
+
+
+def same_file(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 def secret_roots():
     tree = ast.parse((PLUGIN / "lib" / "apilane" / "wall.py").read_text(encoding="utf-8"))
     for node in tree.body:
@@ -287,7 +305,10 @@ class ReadHookTest(unittest.TestCase):
         self.home = os.path.join(self.tmp, "home")
         self.beside = os.path.join(self.tmp, "beside")
         files = ["src/a.py", "notes.txt", "plain.txt", ".env", ".env.made-up", "keys/id_made_up.pem",
-                 "server.key", "credentials.json", "sub/plain.txt"]
+                 "server.key", "credentials.json", "sub/plain.txt", ".claude.json",
+                 ".claude.json.backup", "sub/.ssh/config", "sub/.aws/config", "sub/id_rsa",
+                 "caps/.ENV", "caps/Credentials", "caps/Server.PEM", "caps/plain.txt",
+                 "sub/.config/sops/age.txt", "other/.config/plain.txt"]
         files += [r + "/made-up.txt" for r in secret_roots()]
         for rel in files:
             p = os.path.join(self.ws, rel)
@@ -399,19 +420,21 @@ class ReadHookTest(unittest.TestCase):
     def test_h5_inside_the_root_passes(self):
         for tool, ti in (("Read", {"file_path": "src/a.py"}),
                          ("Read", {"file_path": os.path.join(self.ws, "src", "in-link")}),
-                         ("Read", {"file_path": os.path.join(self.ws, "src", "..", "notes.txt")}),
-                         ("Glob", {"pattern": "**/*"}),
-                         ("Glob", {"pattern": "*.py", "path": "src"}),
-                         ("Glob", {"pattern": "*", "path": os.path.join(self.ws, "sub")})):
+                         ("Read", {"file_path": os.path.join(self.ws, "src", "..", "notes.txt")})):
             self.assertEqual(self.decision(tool, ti), ("pass", None), (tool, ti))
-        kind, _ = self.decision("Grep", {"pattern": "x", "path": "src/in-link"})
-        self.assertEqual(kind, "allow")
+        # J1: an allowed Grep or Glob is rewritten to the folder the hook checked
+        for tool, ti in (("Glob", {"pattern": "**/*"}),
+                         ("Glob", {"pattern": "*.py", "path": "src"}),
+                         ("Glob", {"pattern": "*", "path": os.path.join(self.ws, "sub")}),
+                         ("Grep", {"pattern": "x", "path": "src/in-link"})):
+            kind, _ = self.decision(tool, ti)
+            self.assertEqual(kind, "allow", (tool, ti))
 
     def test_h6_the_deny_list_inside_the_root(self):
         self.assertTrue(set(secret_roots()) <= set(hook_constant("FOLDERS")),
                         "each folder of wall.py SECRET_ROOTS is on the hook's list")
         for rel in (".env", ".env.made-up", "keys/id_made_up.pem", "server.key", "credentials.json",
-                    "src/env-link", "./.ENV"):
+                    "src/env-link", "./.ENV", ".claude.json", ".claude.json.backup"):  # J5
             self.assert_denied("Read", {"file_path": os.path.join(self.ws, rel)}, "secret folder")
         for root in secret_roots():
             self.assert_denied("Read", {"file_path": root + "/made-up.txt"}, "secret folder")
@@ -425,7 +448,7 @@ class ReadHookTest(unittest.TestCase):
     def test_h7_a_grep_leaves_out_the_deny_list(self):
         names, folders = hook_constant("NAMES"), hook_constant("FOLDERS")
         self.assertTrue({".env*", "*.pem", "*.key"} <= set(names))
-        tokens = ["!**/" + n for n in names + folders]
+        tokens = ["!**/" + both_cases(n) for n in names + folders]  # J3
         self.assertNotIn("{", " ".join(tokens))  # a brace anchors its parts (measured, build 6)
         for own, want in ((None, tokens), ("", tokens), ("*.py", ["*.py"] + tokens),
                           ("{*.pem,*.txt}", ["{*.pem,*.txt}"] + tokens)):
@@ -435,9 +458,126 @@ class ReadHookTest(unittest.TestCase):
             kind, got = self.decision("Grep", ti)
             self.assertEqual(kind, "allow", own)
             new = got["updatedInput"]
-            self.assertEqual({k: v for k, v in new.items() if k != "glob"},
+            self.assertEqual({k: v for k, v in new.items() if k not in ("glob", "path")},
                              {k: v for k, v in ti.items() if k != "glob"})
+            self.assertEqual(new["path"], os.path.realpath(self.ws))  # J1
             self.assertEqual(new["glob"].split(" "), want, own)
+
+    def test_j1_whitespace_at_an_end_or_a_control_character_is_denied(self):
+        says = "whitespace at an end or a control character"
+        for tool, ti in (("Grep", {"pattern": "x", "path": " .."}),  # review 4's six rows of B1
+                         ("Grep", {"pattern": "x", "path": " " + self.beside}),
+                         ("Grep", {"pattern": "x", "path": " .env"}),
+                         ("Grep", {"pattern": "x", "path": "sub/.ssh "}),
+                         ("Grep", {"pattern": "x", "path": "keys/id_made_up.pem "}),
+                         ("Glob", {"pattern": "*", "path": " .."}),
+                         ("Read", {"file_path": " .env"}),
+                         ("Read", {"file_path": "src/a.py\t"}),
+                         ("Read", {"file_path": "src/a.py\x00.env"}),  # J6: a NUL
+                         ("Grep", {"pattern": "x", "path": "..\x00"}),
+                         ("Grep", {"pattern": "x", "path": "\ufeffsrc"}),
+                         ("Grep", {"pattern": "x", "path": "src\u00a0"}),
+                         ("Glob", {"pattern": " *"}),
+                         ("Glob", {"pattern": "*\n"}),
+                         ("Glob", {"pattern": "sr\x1bc/*", "path": "src"})):
+            self.assert_denied(tool, ti, says)
+        # an ordinary relative path: the rewrite carries the resolved absolute path
+        top = os.path.realpath(self.ws)
+        for tool, ti, want in (("Grep", {"pattern": "x", "path": "src"}, os.path.join(top, "src")),
+                               ("Grep", {"pattern": "x"}, top),
+                               ("Grep", {"pattern": "x", "path": "src/in-link"},
+                                os.path.join(top, "notes.txt")),
+                               ("Glob", {"pattern": "*.py", "path": "src"}, os.path.join(top, "src")),
+                               ("Glob", {"pattern": "a b/*", "path": "./sub/"}, os.path.join(top, "sub")),
+                               ("Glob", {"pattern": "**/*"}, top)):
+            kind, got = self.decision(tool, ti)
+            self.assertEqual(kind, "allow", (tool, ti))
+            new = got["updatedInput"]
+            self.assertEqual(new["path"], want, (tool, ti))
+            self.assertTrue(os.path.isabs(new["path"]))
+            self.assertEqual({k: v for k, v in new.items() if k not in ("path", "glob")},
+                             {k: v for k, v in ti.items() if k != "path"}, (tool, ti))
+
+    def test_j2_a_name_is_matched_as_the_file_system_reports_it(self):
+        # (as written, the deny-listed file on disk); each row for Read and for a Grep path
+        rows = (("sub/.\u017fsh/config", "sub/.ssh/config"), ("sub/.\u00dfh/config", "sub/.ssh/config"),
+                ("sub/id_r\u017fa", "sub/id_rsa"), ("sub/.aw\u017f/config", "sub/.aws/config"),
+                ("caps/.ENV", "caps/.ENV"), ("caps/Server.PEM", "caps/Server.PEM"),
+                ("caps/Credentials", "caps/Credentials"))
+        folded = []
+        for said, disk in rows:
+            self.assert_denied("Read", {"file_path": said}, "secret folder")
+            self.assert_denied("Grep", {"pattern": "x", "path": said}, "secret folder")
+            if said != disk and same_file(os.path.join(self.ws, said), os.path.join(self.ws, disk)):
+                folded.append(said)
+        # a path that does not exist is matched as written
+        self.assert_denied("Read", {"file_path": "nothere/.\u017fsh/config"}, "secret folder")
+        self.assertEqual(self.decision("Read", {"file_path": "nothere/plain.txt"}), ("pass", None))
+        # the listing half alone: a copy whose match folds case by lower() only still denies a
+        # name this file system folds, since it reads the name the folder lists
+        text = READ_HOOK.read_text(encoding="utf-8")
+        self.assertEqual(text.count(NORM), 1)
+        copy = os.path.join(self.tmp, "local-read-lower")
+        with open(copy, "w") as f:
+            f.write(text.replace(NORM, "    return s.lower()\n"))
+        if not folded:
+            self.skipTest("this file system does not fold .\u017fsh to .ssh: the listing half not run")
+        for said in folded:
+            for tool, ti in (("Read", {"file_path": said}), ("Grep", {"pattern": "x", "path": said})):
+                code, out, err = read_hook(event(tool, ti, self.ws), root=self.ws, script=copy)
+                got = json.loads(out)["hookSpecificOutput"]
+                self.assertEqual(got["permissionDecision"], "deny", (said, tool))
+
+    def test_j3_each_exclusion_matches_both_cases_of_each_letter(self):
+        names, folders = hook_constant("NAMES"), hook_constant("FOLDERS")
+        for own in (None, "*"):
+            ti = {"pattern": "x", "path": "caps"}
+            if own is not None:
+                ti["glob"] = own
+            kind, got = self.decision("Grep", ti)
+            self.assertEqual(kind, "allow", own)
+            tokens = got["updatedInput"]["glob"].split(" ")
+            if own is not None:
+                self.assertEqual(tokens.pop(0), own)
+            self.assertEqual(len(tokens), len(names + folders))
+            pats = []
+            for t in tokens:
+                self.assertTrue(t.startswith("!**/"), t)
+                pats.append(t[4:])
+                bare = re.sub(r"\[([a-z])([A-Z])\]",
+                              lambda m: "" if m.group(1).upper() == m.group(2) else m.group(0), t)
+                self.assertNotRegex(bare, "[A-Za-z]", t)  # every letter is a two-case class
+            # matched by fnmatch, as the tool's globs match a name (no rg on PATH here)
+            hit = lambda name: any(fnmatch.fnmatchcase(name, p) for p in pats)
+            for name in os.listdir(os.path.join(self.ws, "caps")):
+                self.assertEqual(hit(name), name != "plain.txt", name)
+            for name in (".env", "credentials", "server.pem", "LIBRARY/keychains", ".Config/SOPS",
+                         ".SSH", "ID_RSA.pub"):
+                self.assertTrue(hit(name), name)
+            for name in ("a.py", "notes.txt", "Library/Caches"):
+                self.assertFalse(hit(name), name)
+
+    def test_j4_a_grep_on_the_way_into_a_secret_folder_is_denied(self):
+        for path in ("sub/.config", "Library", ".config", ".config/agentik", ".config/agentik/agents",
+                     os.path.join(self.ws, "sub", ".config")):
+            self.assert_denied("Grep", {"pattern": "x", "path": path}, "search a narrower folder")
+        # a .config with no secret folder beneath it is rewritten and passes
+        kind, got = self.decision("Grep", {"pattern": "x", "path": "other/.config"})
+        self.assertEqual(kind, "allow")
+        self.assertEqual(got["updatedInput"]["path"],
+                         os.path.join(os.path.realpath(self.ws), "other", ".config"))
+        self.assertEqual(self.decision("Grep", {"pattern": "x", "path": "sub"})[0], "allow")
+
+    def test_j6_a_null_path_is_absent_and_a_glob_that_is_no_string_is_unread(self):
+        top = os.path.realpath(self.ws)
+        for tool, ti in (("Grep", {"pattern": "x", "path": None}),
+                         ("Glob", {"pattern": "*", "path": None}),
+                         ("Grep", {"pattern": "x", "glob": None})):
+            kind, got = self.decision(tool, ti)
+            self.assertEqual(kind, "allow", (tool, ti))
+            self.assertEqual(got["updatedInput"]["path"], top, (tool, ti))
+        for own in (5, ["*.py"], {"g": "*"}, True):
+            self.assert_denied("Grep", {"pattern": "x", "glob": own}, "could not read its glob")
 
     def test_h8_an_event_the_hook_cannot_read(self):
         bad = [(event("Read", None, self.ws), self.ws),
