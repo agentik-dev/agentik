@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -47,6 +48,14 @@ while time.time() < end:
         f.write(sys.argv[2])
     os.replace(sys.argv[1] + ".g", sys.argv[1])
 """
+LEFT = """
+import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(sys.argv[1] + ".g", "w") as f:
+    f.write(str(os.getpid()))
+os.replace(sys.argv[1] + ".g", sys.argv[1])
+time.sleep(60)
+"""
 turn = sum(1 for n in os.listdir(log) if n.startswith(name + ".") and n.endswith(".json")) + 1
 def note(what):
     with open(os.path.join(log, "order"), "a") as f:
@@ -68,6 +77,11 @@ for what, value in script["turns"][min(turn, len(script["turns"])) - 1]:
     elif what == "child":
         subprocess.Popen(["/bin/sleep", str(value)], stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    elif what == "leaves":      # a process in its group that ignores TERM, its pid in the file
+        subprocess.Popen([sys.executable, "-c", LEFT, value], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        while not os.path.exists(value):
+            time.sleep(0.02)
     elif what == "beside":
         try:
             os.killpg(value, 0)
@@ -1376,6 +1390,15 @@ def written(r, fid, name, obj):
     if name == "start.json" and how.get("die") == "after":
         os._exit(7)
 runs.write = written
+if how.get("die") == "told":        # killed as soon as the keeper knows the group: no watcher yet
+    from apilane import places
+    began = places.Place.began
+    def told(self, child):
+        began(self, child)
+        with open(how["mark"], "w") as f:
+            f.write(str(child.pid))
+        os.kill(os.getpid(), 9)
+    places.Place.began = told
 sys.exit(cli.main(argv, roots=roots, parts=parts))
 """
 
@@ -1533,11 +1556,11 @@ class K3Places(Places):
 
 # ------------------------------------------------------------------ K4: places across processes
 class Waits(Places):
-    def start(self, obj):
+    def start(self, obj, **how):
         """The job in a lane of its own process."""
         out = open(os.path.join(self.tmp, obj["id"] + ".out"), "w")
         self.addCleanup(out.close)
-        lane = subprocess.Popen(self.lane() + ["fanout", self.job_file(obj), "--yes"], stdout=out,
+        lane = subprocess.Popen(self.lane(**how) + ["fanout", self.job_file(obj), "--yes"], stdout=out,
                                 stderr=out, stdin=subprocess.DEVNULL, start_new_session=True)
 
         def end():
@@ -1546,6 +1569,20 @@ class Waits(Places):
             lane.wait(30)
         self.addCleanup(end)
         return lane
+
+    def free(self, url="http://server.example:9000"):
+        """True where a place of the server is free now."""
+        fd = mod("places").Places(self.roots.state)._try(self.key(url), 1)
+        if fd is not None:
+            os.close(fd)
+        return fd is not None
+
+    def alive(self, group):
+        try:
+            os.killpg(group, 0)
+            return True
+        except OSError:
+            return False
 
     def held(self, fid, *more, **keys):
         """A job whose worker runs until the file `<fid>.go` is there."""
@@ -1779,20 +1816,6 @@ class Z1Group(Waits):
 
 
 class Z2Keeper(Waits):
-    def free(self, url):
-        """True where a place of the server is free now."""
-        fd = mod("places").Places(self.roots.state)._try(self.key(url), 1)
-        if fd is not None:
-            os.close(fd)
-        return fd is not None
-
-    def alive(self, group):
-        try:
-            os.killpg(group, 0)
-            return True
-        except OSError:
-            return False
-
     def test_a_killed_lanes_place_is_held_until_its_worker_is_gone_and_no_longer(self):
         """Four lanes, each killed in a turn of a worker that ignores TERM, so it lives for the
         watcher's whole grace; the record names the keeper's own group (0), or one that is gone."""
@@ -1866,6 +1889,114 @@ class Z2Keeper(Waits):
         self.assertEqual((got.state, got.reason), ("failed", "error:place.keeper"))
         self.assertIsNone(self.noted("start", "j-read.part-1"))
         self.assertTrue(self.free("http://server.example:9000"))
+
+
+class V1Left(Waits):
+    """R38: however the lane ends, what a worker left in its group is ended, a process that ignores
+    TERM too, and the place comes back inside the bound of the code."""
+
+    def bound(self):
+        """The keeper's, from the lane's end: its wait, then as long again after its KILL."""
+        return 2 * (mod("run").GRACE_SEC + mod("places").MARGIN_SEC)
+
+    def mine(self, pid):
+        """Ended with the test, whatever it found: a process one of these workers left."""
+        def end():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        self.addCleanup(end)
+        return pid
+
+    def lives(self, pid):
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    def left(self, sig, turn=1):
+        """(the lane, the pid of what its worker left), `sig` sent to the lane while it ends that:
+        the worker of `turn` is over, and the 5 s between TERM and KILL run."""
+        mark = os.path.join(self.tmp, "left")
+        last = [["leaves", mark], said(), result()]
+        obj = self.box(id="v", scripts=[[last]]) if turn == 1 else self.box(
+            "implement", writing=True, id="v",
+            check={"commands": [["/bin/sh", "-c", "exit 1"]]},
+            scripts=[[[["write", ["one.txt", "1\n"]], said(), result()], last]])
+        lane = self.start(obj)
+        self.until(lambda: os.path.exists(mark), 40)
+        with open(mark) as fh:
+            pid = self.mine(int(fh.read()))
+
+        def over():
+            rec = self.read("runs/v-01/run.json")
+            return rec["state"] != "running" and len(rec.get("tokens_by_turn") or []) == turn
+        self.until(over)
+        time.sleep(0.3)
+        self.assertTrue(self.lives(pid))
+        self.assertFalse(self.free())
+        self.assertIsNone(lane.poll())
+        lane.send_signal(sig)
+        lane.wait(30)
+        return lane, pid
+
+    def stopped(self, turn):
+        _lane, pid = self.left(signal.SIGTERM, turn)
+        # sooner than a keeper's KILL: the lane sent its own before it ended
+        self.until(lambda: not self.lives(pid), mod("run").GRACE_SEC)
+        self.until(self.free, self.bound())
+
+    def test_a_stop_ends_it_before_the_lane_does(self):
+        self.stopped(1)
+
+    def test_a_stop_in_a_mend_turn_does_too(self):
+        self.stopped(2)
+
+    def test_the_keeper_ends_it_where_the_lane_is_killed(self):
+        _lane, pid = self.left(signal.SIGKILL)
+        self.until(self.free, self.bound() + 5)
+        self.assertFalse(self.lives(pid), "the place is free beside what the worker left")
+
+    def test_a_worker_with_no_watcher_yet(self):
+        """Killed once the keeper was told and before the watcher's start: the worker lives on, and
+        the keeper ends it before it lets the place go."""
+        self.put("bin/claude", "#!%s\nimport signal, time\nsignal.signal(signal.SIGTERM, "
+                 "signal.SIG_IGN)\ntime.sleep(60)\n" % PYTHON)
+        os.chmod(self.claude, 0o755)
+        mark = os.path.join(self.tmp, "told")
+        lane = self.start(self.box(), die="told", mark=mark)
+        self.assertEqual(lane.wait(30), -9)
+        with open(mark) as fh:
+            pid = self.mine(int(fh.read()))
+        self.assertTrue(self.lives(pid))
+        self.assertFalse(self.free())
+        self.until(self.free, self.bound() + 5)
+        self.assertFalse(self.lives(pid), "the place is free beside its worker")
+
+    def test_a_group_the_keeper_saw_end_is_never_signalled(self):
+        """The keeper's own text, its `killpg` one that finds no group at the second look and one at
+        every look after: that number is another's by then."""
+        places = mod("places")
+        said_ = os.path.join(self.tmp, "killpg")
+        keeper = subprocess.Popen([sys.executable, "-I", "-S", "-c", (
+            "import os, sys\nlooks = []\ndef killpg(group, sig):\n    looks.append(sig)\n"
+            "    with open(%r, 'a') as f:\n        f.write('%%d %%d\\n' %% (group, sig))\n"
+            "    if len(looks) == 2:\n        raise ProcessLookupError(3, 'made up')\n"
+            "os.killpg = killpg\n" % said_) + places.KEEPER, "0.3"], stdin=subprocess.PIPE)
+        self.addCleanup(lambda: (keeper.kill(), keeper.wait()))
+        keeper.stdin.write(b"4242\n")
+        keeper.stdin.flush()
+
+        def looked():
+            with open(said_) as fh:
+                return fh.read().splitlines()
+        self.until(lambda: os.path.exists(said_) and len(looked()) >= 2)
+        time.sleep(0.5)
+        keeper.stdin.close()        # the lane is gone
+        self.assertEqual(keeper.wait(10), 0)
+        self.assertEqual(looked(), ["4242 0"] * 2)
 
 
 # ------------------------------------------------------------------ K5: the wait, counted and said

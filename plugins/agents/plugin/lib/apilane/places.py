@@ -15,7 +15,8 @@ is a link, another kind of file, another account's or one with a second name is 
 
 The lock is held by the lane and by a keeper, a process outside the wall that shares the open file.
 A lane killed with SIGKILL leaves its worker for up to the watcher's grace (`run.WATCHER`); the
-keeper then holds the place until that worker's group has ended, so no new worker starts beside it.
+keeper then holds the place until that worker's group has ended, so no new worker starts beside it,
+and ends what is still in the group `MARGIN_SEC` after the grace. No place is held for good.
 """
 import collections
 import errno
@@ -33,28 +34,47 @@ import time
 FOLDER = "places"
 OPEN_TRIES = 50     # of a lock's file that another process makes at the same moment
 POLL_SEC = 0.1      # how often a turn that waits looks again, and reads the stop
-# What the keeper adds to the watcher's grace where the lane ended before it told a group.
+# What the keeper adds to the watcher's grace before it acts, so the watcher's own KILL comes first.
 MARGIN_SEC = 2
 
-# argv: the seconds to wait where no group was told. stdin, the lane's alone: the process group of
-# the turn's worker and a newline, once it is started; then a byte, where the lane gave the place
-# back. Its end: the lane is gone, so the place is held until that group has ended. It reads no
-# file, since the worker may write its run folder.
+# argv: the seconds from the lane's end to the KILL, or to the place's end where no group was told.
+# stdin, the lane's alone: the process group of the turn's worker and a newline, once it is
+# started; then a byte, where the lane gave the place back. Its end: the lane is gone, so whoever
+# is left in that group after those seconds is ended with KILL, and the place goes with the group's
+# end, or after as many seconds again where even that ends nothing. It reads no file, since the
+# worker may write its run folder.
+# It cannot end a stranger: the kernel gives a group's number to no new process while one of the
+# group lives, and the keeper looks every 0.1 s from the moment it is told. A group it once saw
+# gone is never signalled, and no number comes round again between two looks.
 KEEPER = r"""
-import os, sys, time
-said = got = os.read(0, 64)
-while got and not said.endswith(b"x"):
-    got = os.read(0, 64)
-    said += got
+import os, select, sys, time
+wait, group, lives, got = float(sys.argv[1]), 0, False, b"-"
+def look():
+    try:
+        os.killpg(group, 0)
+        return True
+    except OSError:
+        return False
+while got and not got.endswith(b"x"):
+    if select.select([0], [], [], 0.1 if lives else None)[0]:
+        got = os.read(0, 64)
+        if got.strip(b"x\n"):
+            group = int(got.strip(b"x\n"))
+            lives = True
+    lives = lives and look()
 if not got:
-    end = time.time() + float(sys.argv[1])
-    while said or time.time() < end:
-        if said:
+    end, killed = time.monotonic() + wait, False
+    while lives or not group:
+        if time.monotonic() >= end:
+            if killed or not group:
+                break
             try:
-                os.killpg(int(said), 0)
+                os.killpg(group, 9)
             except OSError:
                 break
+            end, killed = time.monotonic() + wait, True
         time.sleep(0.1)
+        lives = lives and look()
 """
 
 
@@ -256,18 +276,31 @@ def _flock(fd):
         return False
 
 
-def _end(child, grace):
-    """End what is left of a child's process group: TERM, the grace, KILL, and the group's own
-    end. Once the child is reaped, a process with its number is another's and nothing of it."""
-    group = child.pid
+def group_of(child):
+    """The child's process group, or None where nothing of it is left. Once the child is reaped, a
+    process with its number is another's, since a group's number goes to no new process while one
+    of the group lives."""
     if child.returncode is not None:
         try:
-            os.kill(group, 0)
-            return
+            os.kill(child.pid, 0)
+            return None
         except ProcessLookupError:
             pass
         except OSError:
-            return
+            return None
+        try:
+            os.killpg(child.pid, 0)
+        except OSError:
+            return None
+    return child.pid
+
+
+def _end(child, grace):
+    """End what is left of a child's process group: TERM, the grace, KILL, and the group's own
+    end."""
+    group = group_of(child)
+    if group is None:
+        return
     for sig, sec in ((signal.SIGTERM, grace), (signal.SIGKILL, grace)):
         try:
             os.killpg(group, sig)

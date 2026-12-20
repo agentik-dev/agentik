@@ -625,7 +625,7 @@ class _Slot(object):
         self.billed = None      # tw4 n233: its turn's billed figure, read before any end
         self.begun = False      # n290: its thread passed its stop check and runs its turn
         self.choice = None      # its provider (`choose.Choice`), where the job names one
-        self.child = None       # on an endpoint, the process of its turn (`places.Place.began`)
+        self.child = None       # on an endpoint, the process of its turn, while it holds a place
         self.waiting = False    # its turn waits for a place of its provider's, or a stop ended that
         self.place = None       # the place its first turn holds
         self.view = {"label": shard.label, "type": shard.type, "run": run, "phase": "queued",
@@ -976,10 +976,12 @@ class _Run(object):
     # -- a stop -----------------------------------------------------------
     def _group(self, slot):
         """The process group of the slot's running turn, or None. On an endpoint it is that of the
-        child the lane started, never what run.json names, which the worker may write."""
+        child the lane started, never what run.json names, which the worker may write; what that
+        child left in its group is the turn's until its place is given back."""
         if self.free:
+            from apilane import places as _places
             child = slot.child
-            return child.pid if child is not None and child.returncode is None else None
+            return _places.group_of(child) if child is not None else None
         try:
             with open(os.path.join(self.roots.state, "runs", slot.run, "run.json")) as f:
                 rec = json.load(f)
@@ -1163,6 +1165,7 @@ class _Run(object):
         finally:
             if place is not None:
                 place.free()
+                slot.child = None
             name()
 
     def mend(self, run_shard):
