@@ -259,6 +259,8 @@ def entry_faults(entry, env):
         out.append("url is required: an http or https url, which may carry a path")
     elif not isinstance(url, str) or url.partition(":")[0].lower() not in ("http", "https"):
         out.append("url must be an http or https url, which may carry a path")
+    elif re.match(r"[^/?#]*//[^/?#]*@", url):     # a login, whatever else is wrong (R37)
+        out.append("url must carry no user information (the key belongs in credential_env)")
     elif unprintable(url):
         out.append("url must hold no whitespace and no control character")
     elif split(url) is None:
@@ -271,11 +273,9 @@ def entry_faults(entry, env):
         u = split(url)
         if url_extra(url):
             out.append("url must carry no query and no fragment (its path is kept)")
-        if "@" in u.netloc:
-            out.append("url must carry no user information (the key belongs in credential_env)")
         if not u.path.isascii():
             out.append("url's path must be ASCII (percent-encode any other character)")
-        if "@" not in u.netloc and not http_url(url.split("?")[0].split("#")[0]):
+        if not http_url(url.split("?")[0].split("#")[0]):
             out.append("url must be an http or https url with a host and a numeric port")
     if not (isinstance(entry.get("model"), str) and entry.get("model")):
         out.append("model is required: the model id the server serves")

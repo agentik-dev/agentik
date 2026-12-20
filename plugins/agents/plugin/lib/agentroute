@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import errno
 import http.client
 import http.server
 import json
@@ -123,7 +124,6 @@ LOCAL_FORWARD_HEADERS = {"content-type", "accept", "anthropic-version", "anthrop
 LOCAL_FORWARD_PREFIXES = ("x-claude-code-",)
 LOG_LOCK = threading.Lock()
 count_of = agents_providers.count_of
-url_extra = agents_providers.url_extra
 shown_url = agents_providers.shown_url
 
 
@@ -143,23 +143,24 @@ class Upstream:
     def __init__(self, fault: str = "", extra: bool = False):
         self.fault, self.extra = fault, extra      # extra: refused for a query or a fragment, so --serve does not start
         self.scheme = self.host = self.netloc = self.path = self.shown = ""
-        self.port, self.secrets = 0, ()
+        self.port = 0
 
 
 # What a host may be, for the upstream and the listen address: a name or an IPv4 address, or
 # an IPv6 address in brackets (its inside is then read by ip6).
 HOST = r"(?P<host>[A-Za-z0-9_.-]+|\[[0-9A-Fa-f:.]+\])"
-_USER_CHAR = r'!"$-.0-9;-=>A-Z^-~'                       # printable ASCII but / ? # @ : [ ] and a backslash
 # The one form of the upstream's address: these parts in this order, the whole text. Beside
 # each stands what is wrong with a text whose first misfit is in that part.
 UPSTREAM_FORM = (
     (r"(?P<scheme>[Hh][Tt][Tt][Pp][Ss]?)://", "opens with neither http:// nor https://"),
-    (rf"(?:(?P<user>[{_USER_CHAR}][{_USER_CHAR}:]*)@)?{HOST}",
+    (HOST,
      "names no host (a name of ASCII letters, digits, -, _ and ., an IPv4 address, or an IPv6 address in brackets)"),
     (r"(?::(?P<port>[0-9]*))?(?=/|\Z)", "has after its host neither a port from 1 to 65535 nor a path"),
-    (r"(?P<path>/[!-~]*)?\Z", "has a path with a space or a character that is not printable ASCII"),
+    (r'(?P<path>/[!"$->@-~]*)?\Z', "has a path with a space or a character that is not printable ASCII"),
 )
 UPSTREAM_FIX = "give AGENTROUTE_UPSTREAM as scheme://host[:port][/path], a port from 1 to 65535"
+LOGIN = ("holds a login before its host, and a login does not belong in the address: the router sends "
+         "the session's own credential")
 
 
 def ip6(text: str) -> bool:
@@ -174,8 +175,12 @@ def read_upstream(text: str) -> Upstream:
     """The one reader of the upstream's address. A text in UPSTREAM_FORM is accepted, and the
     parts given here are all the router dials, asks for and prints; every other text has a
     `fault` and no part, so nothing is dialled. A fault says what is wrong and never holds the
-    text: it may carry a password. An empty port is the scheme's own."""
-    if agents_providers.split(text.rstrip("/")) is not None and url_extra(text.rstrip("/")):
+    text. An empty port is the scheme's own."""
+    if re.match(r"[^/?#]*//[^/?#]*@", text):       # user information, refused and never shown (R37)
+        return Upstream(LOGIN)
+    if text != text.rstrip(" \t\r\n"):
+        return Upstream("ends in a line break or a space, as a value read from a file may; give it without")
+    if agents_providers.split(text.rstrip("/")) is not None and agents_providers.url_extra(text.rstrip("/")):
         return Upstream("carries a query or a fragment", extra=True)
     form, m = "", None
     for part, wrong in UPSTREAM_FORM:
@@ -193,9 +198,6 @@ def read_upstream(text: str) -> Upstream:
     up.port = int(digits) if digits else (443 if up.scheme == "https" else 80)
     up.path = (m["path"] or "").rstrip("/")
     up.netloc, up.shown = at, f"{m['scheme']}://{at}{up.path}"
-    if m["user"]:
-        up.netloc = f"{m['user']}@{at}"             # the `host` header's, as it always went out
-        up.secrets = tuple(s for s in (m["user"] + "@", m["user"].partition(":")[2]) if s)
     return up
 
 
@@ -204,21 +206,19 @@ UPSTREAM = read_upstream(env("UPSTREAM", "https://api.anthropic.com"))
 
 def read_listen(text: str) -> tuple:
     """(host, port, what is wrong or ""): the one reader of AGENTROUTE_LISTEN, for --serve and
-    --check. The host is what stands before the last colon; which hosts --serve opens on is its
-    own rule. A port of 0 is the system's choice."""
+    --check. The host is what stands before the last colon; localhost is 127.0.0.1, which alone
+    --serve opens. An IPv6 host is refused here, before a socket is made. A port of 0 is the
+    system's choice."""
     host, colon, port = text.rpartition(":")
     if not (colon and port):
         return "", 0, "must be host:port, and it writes no port"
-    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
-    if not (ip6(bare) or bare == host and re.fullmatch(HOST, host)):
+    if host.startswith("[") or ip6(host):
+        return "", 0, "must be host:port with an IPv4 host: the router listens on 127.0.0.1 alone"
+    if not re.fullmatch(HOST, host):
         return "", 0, "must be host:port, and what stands before its last colon is no host"
-    try:
-        n = int(port)
-    except ValueError:
-        n = -1
-    if not 0 <= n <= 65535:
+    if not (port.isascii() and port.isdigit() and int(port) <= 65535):
         return "", 0, "must be host:port, and its port is no number from 1 to 65535"
-    return host, n, ""
+    return ("127.0.0.1" if host.lower() == "localhost" else host), int(port), ""
 
 
 LISTEN_HOST, LISTEN_PORT, LISTEN_FAULT = read_listen(LISTEN)
@@ -549,6 +549,43 @@ def refused_byte(v: str) -> str:
     return ""
 
 
+class NotDialled(ValueError):
+    """connect's refusal, in the router's own words, which name no part of the address."""
+
+
+def why_of(exc) -> str:
+    """The router's words for a connection or an answer that failed: what failed, the error's
+    kind, and the system's error name or number. A library's own text may repeat an address, a
+    header or a server's answer, so it is never written (R37)."""
+    if isinstance(exc, NotDialled):
+        return str(exc)
+    code = None
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        words, n = "the server's certificate is not accepted", getattr(exc, "verify_code", None)
+        code = "" if n is None else f"verify code {n}"
+    elif isinstance(exc, ssl.SSLError):
+        words, r = "the TLS handshake failed", getattr(exc, "reason", None)
+        code = r if isinstance(r, str) and re.fullmatch(r"[A-Z0-9_]+", r) else ""
+    elif isinstance(exc, socket.gaierror):
+        words = "the server's name does not resolve"
+        code = next((n for n in dir(socket) if n.startswith("EAI_") and getattr(socket, n) == exc.errno), exc.errno)
+    elif isinstance(exc, (TimeoutError, socket.timeout)):
+        words = "timed out"
+    elif isinstance(exc, http.client.HTTPException):
+        words = "the server's answer is not HTTP"
+    elif isinstance(exc, ConnectionRefusedError):
+        words = "the server refused the connection"
+    elif isinstance(exc, OSError):
+        words = "the connection failed"
+    elif isinstance(exc, UnicodeError):
+        words = "the server's name cannot be encoded"
+    else:
+        words = "the request could not be made"
+    if code is None and isinstance(getattr(exc, "errno", None), int):
+        code = errno.errorcode.get(exc.errno, exc.errno)
+    return f"{words} ({type(exc).__name__}" + (f", {code})" if code else ")")
+
+
 def dial(scheme: str, host: str, port: int):
     """The connection object, to these parts and no other; nothing is sent here."""
     if scheme == "https":
@@ -563,12 +600,12 @@ def connect(to):
     never dialled."""
     if isinstance(to, Upstream):
         if to.fault:
-            raise ValueError(f"AGENTROUTE_UPSTREAM {to.fault}")
+            raise NotDialled(f"AGENTROUTE_UPSTREAM {to.fault}")
         return dial(to.scheme, to.host, to.port), to
     u = urllib.parse.urlsplit(to)
     port = agents_providers.port_of(u)
     if port is False:
-        raise ValueError(f"the url {shown_url(to)!r} names no port from 1 to 65535")
+        raise NotDialled(f"the url {shown_url(to)!r} names no port from 1 to 65535")
     return dial(u.scheme, u.hostname, port or (443 if u.scheme == "https" else 80)), u
 
 
@@ -711,7 +748,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             write_ledger(rec)
             return
         self._relay(UPSTREAM, UPSTREAM.path + self.path, raw if self.command == "POST" else None, body, rec, t0,
-                    self._upstream_headers, secrets=UPSTREAM.secrets)
+                    self._upstream_headers)
 
     # ---- header policies
     def _upstream_headers(self, netloc: str, raw) -> dict:
@@ -735,7 +772,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _relay(self, to, path: str, raw, body, rec: dict, t0: float, hdr_fn, sem=None, secrets=()) -> None:
         """to: what connect takes, UPSTREAM or the entry's url.
         sem: the semaphore a local request waits on; None (upstream) waits on nothing.
-        secrets: the entry's credentials or the upstream's password, hidden in every error and row the router writes."""
+        secrets: the entry's credentials, hidden in every answer and row of the server's the router writes."""
         streaming = isinstance(body, dict) and body.get("stream") is True and self.command == "POST"
         local = rec.get("route") == "local"
 
@@ -780,7 +817,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 responded.set()
                 if pt:
                     pt.join()
-                why = hide(str(exc), secrets)
+                why = why_of(exc)
                 with wlock:
                     if committed["yes"]:
                         self._chunk(self._sse_error(f"agentroute: backend unreachable: {why}"))
@@ -849,7 +886,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     # The BACKEND died mid-stream (OOM, model eviction). Without this the
                     # client got a chunked stream with no terminator and hung forever,
                     # and no ledger row was ever written.
-                    why = hide(str(exc), secrets)
+                    why = why_of(exc)
                     self._chunk(self._sse_error(f"agentroute: backend stopped mid-response: {why}"))
                     self._chunk(b"")
                     rec.update({"status": resp.status, "error": f"backend stopped mid-response: {why}"[:200],
@@ -896,6 +933,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        # a request that ended in an error: the router's words to the log, not a library's traceback
+        print(f"agentroute: a request ended: {why_of(sys.exc_info()[1])}", file=sys.stderr, flush=True)
 
 
 # --------------------------------------------------------------------------- check
@@ -947,17 +988,17 @@ def check(as_json: bool = False, t=None) -> int:
             row("fail", "router", f"AGENTROUTE_LISTEN is {LISTEN}: port 0 is the system's choice, "
                 "so there is no router here to ask", LISTEN_FIX)
         else:
-            st, _ = _ask(dial("http", LISTEN_HOST.strip("[]"), LISTEN_PORT), LISTEN, "/api/hello", 2.0, "HEAD")
+            st, _ = _ask(dial("http", LISTEN_HOST, LISTEN_PORT), LISTEN, "/api/hello", 2.0, "HEAD")
             row("ok" if st == 200 else "fail", "router", f"http://{LISTEN} answered {st}",
                 "" if st == 200 else "agentroute --serve")
     except (TimeoutError, socket.timeout) as exc:
-        row("unknown", "router", f"http://{LISTEN} timed out ({exc})", "agentroute --serve")
-    except OSError as exc:
-        row("fail", "router", f"http://{LISTEN} not answering ({exc}); start with `agentroute --serve`",
+        row("unknown", "router", f"http://{LISTEN} {why_of(exc)}", "agentroute --serve")
+    except (OSError, http.client.HTTPException) as exc:
+        row("fail", "router", f"http://{LISTEN} not answering ({why_of(exc)}); start with `agentroute --serve`",
             "agentroute --serve",
             **({"not_started": True} if isinstance(exc, ConnectionRefusedError) else {}))
     except ValueError as exc:                       # the resolver's, for a name with an empty or a long label
-        row("fail", "router", f"--check cannot reach http://{LISTEN}: {exc}", LISTEN_FIX)
+        row("fail", "router", f"--check cannot reach http://{LISTEN}: {why_of(exc)}", LISTEN_FIX)
     # 2. upstream reachability (no credential is sent; any HTTP answer proves the path)
     shown = UPSTREAM.shown
     try:
@@ -973,13 +1014,13 @@ def check(as_json: bool = False, t=None) -> int:
             if UPSTREAM.path.lower().endswith("/v1"):
                 row("warn", "upstream", v1_words(shown, UPSTREAM.path))
     except (TimeoutError, socket.timeout) as exc:
-        row("unknown", "upstream", f"{shown} timed out ({exc})")
+        row("unknown", "upstream", f"{shown} {why_of(exc)}")
     except OSError as exc:
-        row("fail", "upstream", f"{shown} unreachable ({exc})")
+        row("fail", "upstream", f"{shown} unreachable ({why_of(exc)})")
     except ValueError as exc:                       # the resolver's, for a name with an empty or a long label
-        row("fail", "upstream", f"the router cannot reach {shown}: {exc}", UPSTREAM_FIX)
+        row("fail", "upstream", f"the router cannot reach {shown}: {why_of(exc)}", UPSTREAM_FIX)
     except http.client.HTTPException as exc:
-        row("fail", "upstream", f"{shown} gave no HTTP answer ({type(exc).__name__})")
+        row("fail", "upstream", f"{shown} gave no HTTP answer ({why_of(exc)})")
     # 3. the provider table, the retired inputs, the local default
     if TABLE.fault:
         f = TABLE.fault
@@ -1032,11 +1073,11 @@ def check(as_json: bool = False, t=None) -> int:
             # the key and headers go to the list only on the url's own server
             st, data = _get(lu, 5.0, headers=hdrs if server_of(lu) == server_of(url) else {})
         except (TimeoutError, socket.timeout) as exc:
-            row(unk, label, f"could not list models at {shown_url(lu)}: timed out ({exc})")
+            row(unk, label, f"could not list models at {shown_url(lu)}: {why_of(exc)}")
             continue
-        except OSError as exc:
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             opt = "" if name == TABLE.local_default else f" (optional provider; local/{name} returns 502 until up)"
-            row(bad, label, f"{shown_url(lu)} unreachable ({hide(str(exc), p.secrets())}){opt}")
+            row(bad, label, f"{shown_url(lu)} unreachable ({why_of(exc)}){opt}")
             continue
         hint = "" if mu else "; name the entry's models_url where this server lists its models"
         if st != 200:
@@ -1102,9 +1143,9 @@ def serve(t=None) -> int:
         agents_cli.refuse(t, label="listen", thing="AGENTROUTE_LISTEN", state=LISTEN_FAULT,
                           why="the router opens one loopback host and port", fix=LISTEN_FIX)
         return 2
-    if LISTEN_HOST not in ("127.0.0.1", "localhost", "::1"):
-        agents_cli.refuse(t, label="listen", thing=LISTEN_HOST, state="is not loopback",
-                          why="this router relays the seat credential and must stay on loopback")
+    if LISTEN_HOST != "127.0.0.1":
+        agents_cli.refuse(t, label="listen", thing=LISTEN_HOST, state="is not 127.0.0.1",
+                          why="this router relays the seat credential and stays on loopback, at 127.0.0.1 alone")
         return 2
     if UPSTREAM.extra:
         agents_cli.refuse(t, label="upstream", thing="AGENTROUTE_UPSTREAM", state="carries a query or a fragment",

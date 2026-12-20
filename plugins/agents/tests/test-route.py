@@ -674,6 +674,7 @@ def main() -> int:
     fix9_checks()
     fix11_checks()
     fix12_checks()
+    fix13_checks()
     print(f"\n{passed} passed, {failed} failed")
     return 1 if failed else 0
 
@@ -2047,8 +2048,8 @@ def fix3_checks() -> None:
     st, _, data = reach_post(port, "local/r")
     rows = reach_rows(es, n0 + 1, timeout=3)
     seen = data.decode("utf-8", "replace") + json.dumps(rows[n0:])
-    check(st == 502 and len(rows) == n0 + 1 and "made-up failure" in seen and "madeup-m3" not in seen,
-          "a 502 and its row, with neither credential in their words", seen[:300])
+    check(st == 502 and len(rows) == n0 + 1 and "RuntimeError" in seen and "made-up failure" not in seen and "madeup-m3" not in seen,
+          "a 502 and its row, with neither credential in their words: the router's, and the error's kind (brief 13 U3)", seen[:300])
     reach_stop(proc)
 
     print("== fix R25 m4: the first kept line of a cut tail is never parsed ==")
@@ -2494,7 +2495,7 @@ def fix9_checks() -> None:
               f"upstream {u}: a Claude model's request builds its connection to {want[0]} port {want[1]} "
               "(read from the object, nothing sent)", str(g)[:300])
     for u, g in zip(wrongs, got[len(empties):]):
-        check(g.get("built") == [["raised", "ValueError"]] and g.get("status") == 502 and "unreachable" in g.get("body", ""),
+        check(g.get("built") == [["raised", "NotDialled"]] and g.get("status") == 502 and "unreachable" in g.get("body", ""),
               f"upstream {u}: a Claude model's request is a 502 with no connection object built", str(g)[:300])
         e = env(AGENTROUTE_UPSTREAM=u, AGENTROUTE_BACKENDS=table)
         rc, rj = run(e, "--check"), run(e, "--check", "--json")
@@ -2605,13 +2606,26 @@ def fix9_checks() -> None:
 # what a Claude model's request gets, and what each command line does when the script runs as
 # __main__: its exit, its output and the exception it let out, if any.
 FIX11_PROBE = r"""
-import contextlib, http.client, importlib.machinery, importlib.util, io, json, os, runpy, signal, sys, threading, traceback
+import contextlib, errno, http.client, importlib.machinery, importlib.util, io, json, os, runpy, signal, socket, ssl, sys, threading, traceback
 router, cases = sys.argv[1], json.loads(sys.argv[2])
-saved, real, dials, allowed = dict(os.environ), http.client.HTTPConnection.connect, [], set()
+saved, real, dials, allowed, fault = dict(os.environ), http.client.HTTPConnection.connect, [], set(), ["", ""]
+def made(kind, plant):
+    # a library's own error, as it would come, with the planted text in its words
+    if kind == "refused":
+        return ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused " + plant)
+    if kind == "name":
+        return socket.gaierror(socket.EAI_NONAME, "nodename nor servname provided " + plant)
+    if kind == "cert":
+        e = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed " + plant)
+        e.verify_code, e.reason, e.verify_message = 62, "CERTIFICATE_VERIFY_FAILED", "Hostname mismatch " + plant
+        return e
+    return http.client.BadStatusLine(plant)
 def held(self):
     dials.append([type(self).__name__, self.host, self.port])
     if self.port in allowed:
         return real(self)
+    if fault[0]:
+        raise made(*fault)
     raise ConnectionRefusedError("made-up: held, nothing dialled")
 http.client.HTTPConnection.connect = held
 asked, opens, puts = [], http.client.HTTPConnection.putrequest, http.client.HTTPConnection.putheader
@@ -2649,6 +2663,7 @@ out = []
 for n, case in enumerate(cases):
     os.environ.clear(); os.environ.update(saved); os.environ.update(case["env"])
     allowed.clear(); allowed.update(case.get("allow", []))
+    fault[:] = [case.get("raise", ""), case.get("plant", "")]
     if case.get("verbs"):
         own = [case["provider"]]
         out.append({" ".join(v): run(v) for v in case["verbs"]})
@@ -2667,7 +2682,7 @@ for n, case in enumerate(cases):
     threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()    # its shutdown waits one poll
     del dials[:], asked[:]
     k = Own(h, int(p), timeout=10)
-    k.request("POST", "/v1/messages", body=json.dumps({"model": "claude-opus-4", "max_tokens": 8,
+    k.request("POST", "/v1/messages", body=json.dumps({"model": case.get("model", "claude-opus-4"), "max_tokens": 8,
               "messages": [{"role": "user", "content": "hi"}]}),
               headers={"Content-Type": "application/json", "Authorization": "Bearer made-up-session-0023"})
     r = k.getresponse()
@@ -2906,7 +2921,6 @@ def fix12_checks() -> None:
         (f"HTTP://127.0.0.1:{q}", [H, "127.0.0.1", q], "", f"127.0.0.1:{q}"),
         (f"HtTp://LOCALHOST:{q}/CaSe/", [H, "localhost", q], "/CaSe", f"LOCALHOST:{q}"),
         ("http://127.0.0.1:/base", [H, "127.0.0.1", 80], "/base", "127.0.0.1"),
-        ("http://u:pw@127.0.0.1:/p", [H, "127.0.0.1", 80], "/p", "u:pw@127.0.0.1"), (f"http://u@127.0.0.1:{q}", [H, "127.0.0.1", q], "", f"u@127.0.0.1:{q}"),
         ("HTTPS://API.example.invalid/gw/", [S, "api.example.invalid", 443], "/gw", "API.example.invalid"),
         ("HTTPS://GW.invalid:", [S, "gw.invalid", 443], "", "GW.invalid"), ("HtTpS://gw.invalid:65535", [S, "gw.invalid", 65535], "", "gw.invalid:65535"),
         ("https://[2001:DB8::1]:/x", [S, "2001:db8::1", 443], "/x", "[2001:DB8::1]"), (f"http://[::1]:{p6}/", [H, "::1", p6], "", f"[::1]:{p6}"))
@@ -2949,30 +2963,21 @@ def fix12_checks() -> None:
         check(ran(g) and g.get("status") == 502 and g.get("dials") == [] and secret not in words and "127.0.0.1:%d" % q not in words
               and "AGENTROUTE_UPSTREAM" in words,
               f"upstream {u!r}: refused; --check, its --json, the 502 and the ledger name the variable, no part of the address", words[-500:])
-    dead = free_port()
-    cases = [up(f"http://u:{secret}@127.0.0.1:{n}/p{x}/v1") for n, x in ((q, ""), (q, "/made-up-echo"), (dead, ""))]
-    for (n, want), c, g in zip(((q, 200), (q, 400), (dead, 502)), cases, fix11_probe(cases)):
-        words = said(c, dict(g, body=g.get("body", "") if want == 502 else ""))     # an upstream's own body is relayed as it is
-        x = rows_of(g, "upstream")
-        shown = c["env"]["AGENTROUTE_UPSTREAM"].replace(f"u:{secret}@", "")
-        check(ran(g) and g.get("status") == want and x and all(shown in d for _, d in x) and secret not in words and "u:" not in words,
-              f"an accepted address with a password, a {want}: --check shows {shown}; no row and no ledger line holds the password", words[-500:])
-        check(all(a[2].startswith(f"u:{secret}@") for a in g.get("asked", [])) and g.get("asked"),
-              f"a {want}: the host header goes out as today", str(g.get("asked")))
-    for u, want in ((f"htps://u:{secret}@127.0.0.1:{q}", 502), (f"http://u:{secret}@127.0.0.1:{q}/p", 200)):
+    for u in (f"htps://u:{secret}@127.0.0.1:{q}", f"http://u:{secret}@127.0.0.1:{q}/p"):
         st, body, out, _, log = serve_once(u)
-        check(st == want and secret not in body + out + log and "upstream=" in out
-              and (f"upstream=http://127.0.0.1:{q}/p " in out if want == 200 else "AGENTROUTE_UPSTREAM" in out and f"127.0.0.1:{q}" not in out),
-              f"upstream {u!r}, --serve: the start line, the answer ({want}) and the ledger hold no password", f"{st} {out[-400:]} {log}")
+        check(st == 502 and secret not in body + out + log and "upstream=refused (AGENTROUTE_UPSTREAM" in out and f"127.0.0.1:{q}" not in out,
+              f"upstream {u!r}, --serve: refused; the start line, the 502 and the ledger hold no part of it", f"{st} {out[-400:]} {log}")
     g = fix11_probe([dict(up(u, AGENTROUTE_LISTEN=f"127.0.0.1:{free_port()}"), verbs=[["--serve"]])
-                     for u in (f"http://u:{secret}@127.0.0.1:{q}?q=1",)])[0].get("--serve", {})
+                     for u in (f"http://127.0.0.1:{q}/?k={secret}",)])[0].get("--serve", {})
     check(g.get("rc") == 2 and "query or a fragment" in g.get("err", "") and secret not in g["out"] + g["err"],
-          "an upstream with a password and a query: --serve refuses, exit 2, without the password", str(g)[:400])
+          "an upstream with a query: --serve refuses, exit 2, without the query", str(g)[:400])
 
     print("== fix12 Y4: a listen address with no host, no port or a wrong port ==")
     p = free_port()
     bad = (f":{p}", "127.0.0.1", "127.0.0.1:", "127.0.0.1:x", "127.0.0.1:65536", "[::1", "[::1]", "127.0.0.1:-1", f"http://127.0.0.1:{p}",
-           f"\u4e16:{p}", f"127.0.0.1\udcff:{p}", ":", f"127.0.0.1:{p}:")
+           f"\u4e16:{p}", f"127.0.0.1\udcff:{p}", ":", f"127.0.0.1:{p}:",
+           # brief 13 U4: IPv6 is refused before a socket is made; a port is ASCII digits alone
+           f"[::1]:{p}", f"::1:{p}", f"127.0.0.1:\u0660{p}", f"127.0.0.1: {p}", f"127.0.0.1:+{p}", f"127.0.0.1:{p}\n", f"127.0.0.1:{p} ")
     verbs = [["--check"], ["--check", "--json"], ["--serve"]]
     for a, g in zip(bad, fix11_probe([dict(up(f"http://127.0.0.1:{q}", AGENTROUTE_LISTEN=a), verbs=verbs) for a in bad])):
         x, s = rows_of(g, "router"), g.get("--serve", {})
@@ -2985,7 +2990,7 @@ def fix12_checks() -> None:
     wide = (f"0.0.0.0:{p}", f"[::]:{p}", f"*:{p}", f"gw.invalid:{p}")
     for a, g in zip(wide, fix11_probe([dict(up(f"http://127.0.0.1:{q}", AGENTROUTE_LISTEN=a), verbs=verbs[2:]) for a in wide])):
         check(g.get("--serve", {}).get("rc") == 2, f"AGENTROUTE_LISTEN={a!r}: --serve never opens there, exit 2", str(g)[:400])
-    asks = ((f"localhost:{p}", [H, "localhost", p]), (f"127.0.0.1:\u0660{p}", [H, "127.0.0.1", p]), (f"[::1]:{p}", [H, "::1", p]), ("127.0.0.1:0", None))
+    asks = ((f"localhost:{p}", [H, "127.0.0.1", p]), (f"LocalHost:{p}", [H, "127.0.0.1", p]), ("127.0.0.1:0", None))
     for (a, want), g in zip(asks, fix11_probe([dict(up(f"http://127.0.0.1:{q}", AGENTROUTE_LISTEN=a), verbs=verbs[:2]) for a, _ in asks])):
         x = rows_of(g, "router")
         check(all(g.get(v, {}).get("dials") == ([want] if want else []) + [[H, "127.0.0.1", q]] and not g[v]["raised"] for v in both)
@@ -2994,13 +2999,13 @@ def fix12_checks() -> None:
     # a name the resolver cannot encode: it raises before anything is asked of the network
     e = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
     e.update(AGENTROUTE_STATE_DIR=tempfile.mkdtemp(prefix="agentroute-fix12-"), AGENTROUTE_BACKENDS=table,
-             AGENTROUTE_UPSTREAM=f"http://u:{secret}@a..invalid:{p}", AGENTROUTE_LISTEN=f"a..invalid:{p}")
+             AGENTROUTE_UPSTREAM=f"http://a..invalid:{p}", AGENTROUTE_LISTEN=f"a..invalid:{p}")
     for r in (reach_check(e), reach_check(e, as_json=True)):
         check(r.returncode == 1 and "Traceback" not in r.stderr and secret not in r.stdout + r.stderr
               and "".join(r.stdout.split()).count("cannotreachhttp://a..invalid:%d:" % p) == 2,
               "a listen address and an upstream whose name has an empty label: two fail rows, no traceback", (r.stdout + r.stderr)[-500:])
     st, _, out, _, _ = serve_once(f"http://127.0.0.1:{q}", AGENTROUTE_LISTEN=f"localhost:{free_port()}")
-    check(st == 200 and "on http://localhost:" in out, "AGENTROUTE_LISTEN=localhost:<port>: --serve serves, as today", f"{st} {out[-300:]}")
+    check(st == 200 and "on http://127.0.0.1:" in out, "AGENTROUTE_LISTEN=localhost:<port>: --serve serves, and opens 127.0.0.1", f"{st} {out[-300:]}")
     e = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
     state = tempfile.mkdtemp(prefix="agentroute-fix12-")
     e.update(AGENTROUTE_STATE_DIR=state, AGENTROUTE_LOG=state + "/requests.jsonl", AGENTROUTE_BACKENDS=table,
@@ -3011,6 +3016,134 @@ def fix12_checks() -> None:
     line = proc.stdout.readline().decode("utf-8", "replace")
     check("on http://127.0.0.1:0 " in line and proc.poll() is None, "AGENTROUTE_LISTEN=127.0.0.1:0: --serve takes a port of the system's, as today", line)
     reach_stop(proc)
+
+def fix13_checks() -> None:
+    """Brief 13: no login in an address (U1), no query behind any host (U2), no library's own words
+    (U3), an address that ends in a line break or a space (U5); the listen address (U4) is fix12's Y4."""
+    pp, q, at = free_port(), free_port(), "@"
+    pw, name, key, hdr = "made" + "-up-pw-13", "made" + "-up-name-13", "made" + "-up-key-13", "made" + "-up-hdr-13"
+    table = json.dumps({"default": {"kind": "endpoint", "url": f"http://127.0.0.1:{pp}", "model": "made-up-one"}})
+    verbs = ("--check", "--check --json")
+
+    def login(who, rest):           # built from parts: no text of this file reads as an address
+        return who + at + rest
+
+    def up(u, **env):
+        return {"env": dict({"AGENTROUTE_UPSTREAM": u, "AGENTROUTE_BACKENDS": table}, **env), "provider": pp}
+
+    def ran(g):
+        return g.get("load") == "" and "Traceback" not in json.dumps(g) and all(v in g and not g[v]["raised"] for v in verbs)
+
+    def said(c, g):
+        log = pathlib.Path(c["env"]["AGENTROUTE_LOG"])
+        return "".join(g.get(v, {}).get(k, "") for v in verbs for k in ("out", "err")) + g.get("body", "") + (
+            log.read_text(encoding="utf-8") if log.exists() else "")
+
+    def upstream_row(g):
+        try:
+            return [r["detail"] for r in json.loads(g["--check --json"]["out"])["rows"] if r["what"] == "upstream"]
+        except (ValueError, KeyError):
+            return []
+
+    print("== fix13 U1: an upstream with a login is refused; the words say why and repeat none of it ==")
+    hp = f"127.0.0.1:{q}"
+    logins = (("a name and a password", login(name + ":" + pw, hp)), ("a name alone", login(name, hp)),
+              ("a password alone", login(":" + pw, hp)), ("an empty password", login(name + ":", hp)),
+              ("an empty login", login("", hp)), ("an empty name and password", login(":", hp)),
+              ("a password with a quote", login(name + ":" + pw + '"x', hp)), ("a password with %40", login(name + ":" + pw + "%40x", hp)),
+              ("a password with a raw @", login(name + ":" + pw, login("x", hp))))
+    texts = [(k, "http://" + w + "/p") for k, w in logins] + [("https and a name", "https://" + login(name + ":" + pw, "gw.invalid"))]
+    cases = [up(u) for _, u in texts]
+    for (kind, u), c, g in zip(texts, cases, fix11_probe(cases)):
+        words, rows = said(c, g), upstream_row(g)
+        check(ran(g) and g.get("status") == 502 and g.get("dials") == [] and all(not g[v]["dials"] for v in verbs)
+              and len(rows) == 1 and "a login does not belong in the address" in rows[0]
+              and "a login does not belong in the address" in g.get("body", "")
+              and not any(x in words for x in (pw, name, hp, "gw.invalid")),
+              f"upstream with {kind}: a fail row and a 502 that say a login does not belong there, nothing dialled, no part repeated", words[-500:])
+
+    print("== fix13 U1: a provider's url with a login is a misdeclared entry that names credential_env ==")
+    urls = ["http://" + login(name + ":" + pw, f"127.0.0.1:{pp}"), "http://" + login(name, f"127.0.0.1:{pp}/p"),
+            "http://" + login(":" + pw, "h.invalid"), "https://" + login("", "h.invalid"), "http://" + login(name + ":" + pw, "127.0.0.1:x"),
+            "http://" + login(name + ":" + pw, "127.0.0.1:99999"), "http://" + login(name + ":" + pw, "[::1"),
+            "http://" + login(name + ":" + pw, "127.0.0.1:1/a b")]
+    reader = ("import json, sys; sys.path.insert(0, sys.argv[1]); import agents_providers as p; "
+              "print(json.dumps([p.entry_faults({'kind': 'endpoint', 'url': u, 'model': 'm'}, {}) for u in json.loads(sys.argv[2])]))")
+    r = subprocess.run([PY, "-c", reader, str(ROUTER.parent), json.dumps(urls + ["http://u:99/x" + at + "h.invalid"])],
+                       capture_output=True, text=True, timeout=30)
+    try:
+        got = json.loads(r.stdout)
+    except ValueError:
+        got = [[]] * (len(urls) + 1)
+    for u, f in zip(urls, got):
+        check(any("credential_env" in x and "user information" in x for x in f) and not any(pw in x or name in x for x in f),
+              f"provider url {u.replace(pw, '<pw>').replace(name, '<name>')!r}: misdeclared, the words name credential_env", str(f) + r.stderr[-300:])
+    check(not any("credential_env" in x for x in got[-1]), "a url whose @ is in its path holds no login", str(got[-1]))
+
+    print("== fix13 U2, U5: no query behind any host, and an end of a line or a space, under each interpreter ==")
+    reader = ("import importlib.machinery, importlib.util, json, sys; "
+              "l = importlib.machinery.SourceFileLoader('r13', sys.argv[1]); "
+              "m = importlib.util.module_from_spec(importlib.util.spec_from_loader('r13', l)); l.exec_module(m); "
+              "print(json.dumps([m.read_upstream(t).fault for t in json.loads(sys.argv[2])]))")
+    queries = ["http://[::ffff:127.0.0.01]:8080/a?q=1", "http://[00001::]/a#f", "http://[::1]/a?q=1", "http://h.invalid/a?"]
+    ends = ["http://127.0.0.1:8080\n", "http://127.0.0.1:8080/\n", "http://127.0.0.1:8080 ", "http://h.invalid/a\r\n", "https://h.invalid/ "]
+    pys = [PY] + sorted({str(x) for x in [shutil.which("python3.12")] + sorted(pathlib.Path.home().glob(
+        ".local/share/uv/python/cpython-3.12*/bin/python3.12")) if x})[:1]
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
+    e.update(AGENTROUTE_STATE_DIR=tempfile.mkdtemp(prefix="agentroute-fix13-"), AGENTROUTE_BACKENDS=table)
+    for py in pys:
+        r = subprocess.run([py, "-c", reader, str(ROUTER), json.dumps(queries + ends)], env=e, capture_output=True, text=True, timeout=30)
+        try:
+            got = json.loads(r.stdout)
+        except ValueError:
+            got = [""] * (len(queries) + len(ends))
+        for t, f in zip(queries, got):
+            check(bool(f), f"{os.path.basename(py)}: upstream {t!r} is refused", repr(f) + r.stderr[-300:])
+        for t, f in zip(ends, got[len(queries):]):
+            check("ends in a line break or a space" in f, f"{os.path.basename(py)}: upstream {t!r} is refused, and the words say it ends so", repr(f))
+
+    print("== fix13 U3: no library's own words reach a client, the ledger or --check ==")
+    ptable = json.dumps({"default": {"kind": "endpoint", "url": f"http://127.0.0.1:{pp}", "model": "made-up-one",
+                                     "credential_env": "T13_KEY", "headers_env": {"x-made-up": "T13_HDR"}}})
+    plant = f"{key} {hdr} planted.invalid made-up-library-words"
+    kinds = (("refused", "ConnectionRefusedError", "ECONNREFUSED"), ("name", "gaierror", "EAI_NONAME"),
+             ("cert", "SSLCertVerificationError", "verify code 62"), ("answer", "BadStatusLine", "BadStatusLine"))
+    rows = [(k, kind, code, target, model) for k, kind, code in kinds
+            for target, model in (("upstream", "claude-opus-4"), ("provider", "local/default"))]
+    cases = [dict(up(f"http://127.0.0.1:{q}", AGENTROUTE_BACKENDS=ptable, T13_KEY=key, T13_HDR=hdr), model=model, plant=plant, **{"raise": k})
+             for k, _, _, _, model in rows]
+    raw = socket.socket()
+    raw.bind(("127.0.0.1", 0))
+    raw.listen(16)
+    rp = raw.getsockname()[1]
+
+    def answer():
+        while True:
+            try:
+                c, _ = raw.accept()
+            except OSError:
+                return
+            with c:
+                try:
+                    c.recv(65536)
+                    c.sendall(f"{key} {hdr} made-up-not-http\r\n\r\n".encode())
+                except OSError:
+                    pass
+    threading.Thread(target=answer, daemon=True).start()
+    real = json.dumps({"default": {"kind": "endpoint", "url": f"http://127.0.0.1:{rp}", "model": "made-up-one",
+                                   "credential_env": "T13_KEY", "headers_env": {"x-made-up": "T13_HDR"}}})
+    rows += [("a real answer", "BadStatusLine", "BadStatusLine", "upstream", "claude-opus-4"),
+             ("a real answer", "BadStatusLine", "BadStatusLine", "provider", "local/default")]
+    cases += [dict(up(f"http://127.0.0.1:{rp}", T13_KEY=key, T13_HDR=hdr), allow=[rp]),
+              dict(up(f"http://127.0.0.1:{q}", AGENTROUTE_BACKENDS=real, T13_KEY=key, T13_HDR=hdr), provider=rp, allow=[rp], model="local/default")]
+    for (k, kind, code, target, _), c, g in zip(rows, cases, fix11_probe(cases)):
+        words = said(c, g)
+        check(ran(g) and g.get("status") == 502 and kind in g.get("body", "") and code in g.get("body", "")
+              and kind in words and code in g.get("--check", {}).get("out", "")
+              and not any(x in words for x in (key, hdr, "planted.invalid", "made-up-library-words", "made-up-not-http")),
+              f"{k}, at the {target}: the 502, the ledger and --check give the router's words, {kind} and {code}, and none of the library's",
+              words[-600:])
+    raw.close()
 
 
 def _quiet_post(p, model):
