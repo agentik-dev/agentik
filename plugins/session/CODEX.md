@@ -14,7 +14,7 @@ in this folder, and whose first prompt holds the tag, so another Codex's record 
 taken) and changes nothing of Codex. When the newest charter's Next act opens `RESPAWN`,
 written after that start, and the turn has ended and stood `settle` seconds, past `floor`
 and under `cap`, and no other record of the folder begun since that start has its turn
-open (it says so once and waits for that turn to end), it interrupts that Codex (TERM, then KILL, if it does not end) and starts a
+open, nor an older one of the folder resumed since, nor a record written since that it cannot read and that names this folder or began under `settle` seconds ago (it names each such record and its reason once, and waits), it interrupts that Codex (TERM, then KILL, if it does not end) and starts a
 fresh one. Before each start, and in its stop line, it prints the band: the project, the
 model, and Codex's 5-hour and weekly use with their resets (`unknown` until a record holds
 them, or where a reset is no time the platform can show). Its lock and saved start are under `respawn-codex/<name>/` in the state folder, apart
