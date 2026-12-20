@@ -795,5 +795,75 @@ class L6Words(jp3.Box):
         self.assertEqual(found, [])
 
 
+
+# ------------------------------------------------------------- L7: acceptance 4.1, end to end
+REAL = {n: getattr(mod("fanout"), n) for n in ("check_probe", "check_on_file")}
+
+
+@on_a_mac
+class L7EndToEnd(jp3.Box):
+    """Acceptance 4.1 with stub workers: after the probe's check pass, a writing job with a check
+    runs it behind this Mac's own sandbox, on an endpoint and on the lane's key; a failing check
+    sends the worker back for a mend turn, and `verified` means that the check passed."""
+
+    def setUp(self):
+        super().setUp()
+        self.user(jp3.ON, jp3.endpoint())
+        for name, fn in REAL.items():      # the lane's own reading of the pass, not Run's stand-in
+            patch = mock.patch.object(mod("fanout"), name, fn)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def proved(self):
+        """The probe's check pass, made behind the real sandbox and kept as `api probe` keeps it."""
+        probe = mod("probe")
+        rec = probe.check_pass(self.roots)
+        os.makedirs(self.roots.state, exist_ok=True)
+        probe._write_private(os.path.join(self.roots.state, "probe.json"),
+                             {"schema": probe.SCHEMA, "check": rec})
+        self.assertEqual(mod("fanout").check_on_file(self.roots), [], rec)
+
+    def ran(self, obj, go):
+        real, walled, sent = mod("wall").wrap, [], []
+        to_model = mod("messages").to_model
+
+        def wrap(argv, **kw):
+            if kw.get("net") != "none":
+                return list(argv)          # the stub worker: a list's copy, as in jp3
+            cmd = real(argv, **kw)
+            walled.append(cmd[0])
+            return cmd
+
+        def told(text, key):
+            sent.append(text)
+            return to_model(text, key)
+        with mock.patch.object(mod("wall"), "wrap", wrap), \
+                mock.patch.object(mod("messages"), "to_model", told):
+            rc, out, err = go(self, obj, wrap=wrap)
+        self.settled()
+        return rc, out + err, walled, sent
+
+    def test_a_failing_check_sends_the_worker_back_and_verified_means_it_passed(self):
+        self.proved()
+        for go, own in ((jp3.Box.go, {}), (jp3.Run.go, {"provider": None, "budget_usd": 7})):
+            with self.subTest("key" if own else "endpoint"):
+                fid = "e%d" % len(own)
+                obj = self.box("implement", writing=True, check=jp3.K2Runs.CHECK, scripts=[
+                    [[["write", ["one.txt", "1\n"]], jp3.said(), jp3.result()],
+                     [["write", ["two.txt", "2\n"]], jp3.said("m2"), jp3.result()]]],
+                    **dict(own, id=fid))
+                rc, out, walled, sent = self.ran(obj, go)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("verified, 1 command, round 2", out)
+                self.assertEqual(set(walled), {"/usr/bin/sandbox-exec"}, "the check's sandbox")
+                self.assertGreaterEqual(len(walled), 2, "each round's check")
+                self.assertEqual(len(sent), 2, out)
+                self.assertIn("Mend what it shows", sent[1], "the mend turn's")
+                self.assertIn("test -f two.txt", sent[1])
+                verify = self.read("runs/%s-01/run.json" % fid)["verify"]
+                self.assertEqual((verify["proof"], verify["rounds"]), ("verified", 2), verify)
+                self.assertEqual([c["exit"] for c in verify["commands"]], [0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
