@@ -338,7 +338,12 @@ def check_plan(job, lane, roots, refusals=None, start=None):
     # al21b review 1 B2: what `check.run` would refuse from the job's own words is refused here,
     # before anything is reserved: each variable (`check.env`), each command (`check.command`),
     # and a command whose argv and variables alone pass the system's limit
-    extra = _collect(refusals, lambda: _check.pairs(c.get("env") or {}), [])
+    reads, env = _job.check_view(job)
+    extra = _collect(refusals, lambda: _check.pairs(env), [])
+    if c.get("read"):       # refused as a job's folder is, and before anything is reserved
+        from apilane import wall as _wall
+        _collect(refusals, lambda: _wall.check_dirs(list(c["read"].values()), home=roots.home),
+                 None)
     from apilane import probe as _probe
     py = _probe._launch_python()
     shards = []
@@ -351,13 +356,15 @@ def check_plan(job, lane, roots, refusals=None, start=None):
             roots.state, "runs", "%s-%02d" % (job.id, n))), _check.CHECK)
         words = [x for pair in _check.variables(check_dir, entries, extra) for x in pair]
         for a in cmds or ():
-            argv = _collect(refusals, lambda: _command(job, roots, a, entries, words, py))
+            argv = _collect(refusals, lambda: _command(reads, roots, a, entries, words, py))
             if argv is not None:
                 got.append(argv)
         shards.append(got if cmds else None)
     n, sec = _collect(refusals, lambda: _runs.check_bound(capped(job, lane), lane), (None, None))
     out = {"wall_sec": wall, "memory_mb": memory, "rounds": rounds, "jobs": cjobs,
            "env": sorted((c.get("env") or {}).keys()), "bound_sec": sec, "shards": shards}
+    if c.get("read"):
+        out["read"] = {k: env[k] for k in c["read"]}
     if start is not False and check_on_file(roots) == []:
         check_starts(job, roots, out, refusals=refusals, start=start, keep=True)
     return out
@@ -395,8 +402,7 @@ def check_starts(job, roots, ck, *, refusals=None, start=None, keep=False):
 
 def _starts(job, roots, ck, refusals, start, keep):
     from apilane import check as _check
-    c = getattr(job, "check", None) or {}
-    dirs, env = list(getattr(job, "dirs", ()) or ()), c.get("env") or {}
+    dirs, env = _job.check_view(job)
     seen, trees = [], {}
     if getattr(job, "providers", None) is not None:     # what the plan showed, no part of the job
         job = job._replace(providers=None, kinds=None)
@@ -460,12 +466,12 @@ def _start_tree(job, sha):
     return tree
 
 
-def _command(job, roots, a, entries, words, py):
+def _command(reads, roots, a, entries, words, py):
     """One check command resolved as the runner resolves it, or its `check.command` refusal."""
     from apilane import check as _check
     argv, folder = _check.resolve(list(a), entries, roots.home)
     size = _check.exec_bytes(argv, words=words, python=py, entries=entries,
-                             reads=list(getattr(job, "dirs", ()) or ()) + [folder])
+                             reads=list(reads) + [folder])
     if size > _check.ARG_ROOM:
         raise _check.CheckError(
             "check.command", command=_check._shown(list(a))[:200],

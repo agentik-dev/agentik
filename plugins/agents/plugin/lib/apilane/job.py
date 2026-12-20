@@ -34,7 +34,7 @@ WRITERS_ID_WHY = (" is too long for a job of several writers, which names its br
 DEFAULT_FROM = "main"
 SHARD_KEYS = ("label", "type", "prompt", "fable", "check", "from")
 # al21b R1: a writing job's `check`; a shard's `check` holds `commands` alone
-CHECK_KEYS = ("commands", "env", "wall_sec", "memory_mb", "rounds", "jobs")
+CHECK_KEYS = ("commands", "env", "read", "wall_sec", "memory_mb", "rounds", "jobs")
 CHECK_ROUNDS = (1, 5)
 DEFAULT_ROUNDS = 3
 DEFAULT_CHECK_JOBS = 1
@@ -146,6 +146,17 @@ def _check(value, jobs):
             for k, v in env.items()):
         raise _shape("check.env", "kind")
     out["env"] = dict(env)
+    # folders the check alone reads and nothing of it writes, each under the variable that names it
+    read = value.get("read", {})
+    if not isinstance(read, dict) or not all(
+            isinstance(k, str) and ENV_NAME.match(k) and isinstance(v, str) and v and "\0" not in v
+            for k, v in read.items()):
+        raise _shape("check.read", "kind")
+    for name in read:
+        if name in env:
+            raise _shape("check.read.%s" % name, "twice")
+    if read:
+        out["read"] = dict(read)
     for key in ("wall_sec", "memory_mb"):
         if value.get(key) is not None:
             v = value[key]
@@ -175,6 +186,16 @@ def shard_check(job, shard):
     return c["commands"] if c else None
 
 
+def check_view(job):
+    """(the folders the job's check reads, its variables): the job's `dirs` and `env`, then each
+    folder of `check.read` and the variable that names it, by its real path, which is the one the
+    sandbox opens. The helpers' own turns are handed `dirs` alone."""
+    c = getattr(job, "check", None) or {}
+    read = {k: os.path.realpath(v) for k, v in (c.get("read") or {}).items()}
+    return (list(getattr(job, "dirs", ()) or ()) + list(read.values()),
+            dict(c.get("env") or {}, **read))
+
+
 def has_check(job):
     """True where any shard of the job runs a check."""
     return any(shard_check(job, s) for s in job.shards)
@@ -184,7 +205,7 @@ def check_obj(c):
     """A job's check as its JSON form, as `from_obj` reads it back (a detached child's)."""
     if not c:
         return None
-    return {k: ([list(a) for a in v] if k == "commands" else (dict(v) if k == "env" else v))
+    return {k: ([list(a) for a in v] if k == "commands" else (dict(v) if k in ("env", "read") else v))
             for k, v in c.items()}
 
 

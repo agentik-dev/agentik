@@ -344,6 +344,8 @@ def example_obj(kind):
             "check": {"commands": "each command's argv, run in the worktree after each turn, "
                                   "no network",
                       "env": "variables the commands get",
+                      "read": "folders the commands read and do not write, such as a module "
+                              "cache, each under the variable that names it",
                       "wall_sec": "the most one command runs, in seconds",
                       "memory_mb": "the most memory one command takes",
                       "rounds": "turns a helper gets to make the check pass, 1 to 5",

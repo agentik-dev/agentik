@@ -8,7 +8,10 @@ test starts the real CLI or a model, opens a key file or reads the live home or 
 uses a network. A system service is looked up by name and never called. Each home, checkout and
 user file is in a temp folder, and every name, key and value is made up.
 """
+import base64
 import ctypes
+import hashlib
+import io
 import json
 import os
 import re
@@ -18,6 +21,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from types import SimpleNamespace as NS
 from unittest import mock
 
@@ -335,6 +339,163 @@ class L3Lookups(Behind):
                  "test \"$(git rev-list --count HEAD)\" = 1\n")
         del git
         self.green(["/bin/sh", "t.sh"])
+
+
+# ------------------------------------------------------------------ L4: check.read
+def h1(files):
+    """Go's hash of a module: `files`, each name to its bytes."""
+    lines = "".join("%s  %s\n" % (hashlib.sha256(files[n]).hexdigest(), n) for n in sorted(files))
+    return "h1:" + base64.b64encode(hashlib.sha256(lines.encode()).digest()).decode()
+
+
+def listed(folder):
+    """Each path under `folder`: its mode, its size, its time and its bytes."""
+    out = {}
+    for root, dirs, files in os.walk(folder):
+        for name in dirs + files:
+            path = os.path.join(root, name)
+            st = os.lstat(path)
+            data = b""
+            if name in files:
+                with open(path, "rb") as fh:
+                    data = fh.read()
+            out[os.path.relpath(path, folder)] = (st.st_mode, st.st_size, st.st_mtime_ns, data)
+    return out
+
+
+def checks_alone():
+    """A context: the platform's own sandbox for a check, and none for a stub worker. The wall's
+    own function is replaced, since the runner gives its tag and its rules to that one alone."""
+    real = mod("wall").wrap
+
+    def wrap(argv, **kw):
+        return real(argv, **kw) if kw.get("net") == "none" else list(argv)
+    return mock.patch.object(mod("wall"), "wrap", wrap)
+
+
+class L4Read(jp3.Box):
+    """`check.read`: folders the check reads and does not write, each under its variable."""
+
+    def setUp(self):
+        super().setUp()
+        self.cache = self.folder("cache")
+        self.put("cache/dep.txt", "in the cache\n")
+
+    def made(self, read, **check):
+        return self.box("implement", writing=True, check=dict(
+            {"commands": [["/bin/sh", "-c", "true"]], "read": read}, **check))
+
+    def refused(self, obj):
+        with self.assertRaises(Exception) as cm:
+            mod("job").from_obj(obj)
+        return cm.exception.code, dict(cm.exception.fields)
+
+    def test_the_form(self):
+        job = mod("job").from_obj(self.made({"GOMODCACHE": self.cache}))
+        self.assertEqual(job.check["read"], {"GOMODCACHE": self.cache})
+        self.assertEqual(mod("job").from_obj(mod("job").to_obj(job)), job, "a detached child's")
+        self.assertNotIn("read", mod("job").from_obj(self.made({})).check)
+        for bad in (["/x"], "/x", {"A B": "/x"}, {"A": ""}, {"A": 1}, {"A": ["/x"]}, {"A": "/x\0"}):
+            with self.subTest(bad):
+                self.assertEqual(self.refused(self.made(bad)), (
+                    "job.shape", {"field": "check.read", "why": "kind"}))
+        self.assertEqual(self.refused(self.made({"A": self.cache}, env={"A": "1"})), (
+            "job.shape", {"field": "check.read.A", "why": "twice"}))
+
+    def planned(self, obj):
+        rc, out, err = self.cli("fanout", "plan", self.job_file(obj), "--json", **self.parts())
+        said = json.loads(out)
+        return rc, [r["code"] for r in said["refusals"]], said, err
+
+    def test_the_refusals_are_a_job_folder_s(self):
+        os.makedirs(os.path.join(self.home, ".ssh"), exist_ok=True)
+        state = os.path.join(self.home, ".local/state/agentik-agents")
+        os.makedirs(state, exist_ok=True)
+        os.symlink(os.path.join(self.home, ".ssh"), os.path.join(self.tmp, "near"))
+        for bad in (os.path.join(self.tmp, "none"), "/", self.home, os.path.dirname(self.home),
+                    os.path.join(self.home, ".ssh"), state, os.path.join(self.tmp, "near")):
+            with self.subTest(bad):
+                as_dir = self.planned(dict(self.made({}), dirs=[bad]))
+                as_read = self.planned(self.made({"MADE_UP": bad}))
+                self.assertEqual((as_read[0], as_read[1]), (2, ["wall.dir"]))
+                self.assertEqual((as_dir[0], as_dir[1]), (2, ["wall.dir"]))
+
+    def test_the_plan_shows_it_and_the_worker_is_not_handed_it(self):
+        obj = self.made({"MADE_UP": self.cache})
+        rc, codes, said, err = self.planned(obj)
+        self.assertEqual((rc, codes), (0, []), err)
+        self.assertEqual(said["plan"]["check"]["read"], {"MADE_UP": self.cache})
+        self.assertNotIn(self.cache, said["plan"]["dirs"])
+        out = self.cli("fanout", self.job_file(obj), "--dry-run", **self.parts())[1]
+        self.assertIn("  check reads %s as MADE_UP\n" % self.cache, out)
+
+    @on_a_mac
+    def test_the_check_reads_it_by_its_variable_and_cannot_write_it(self):
+        before, seen = listed(self.cache), []
+        obj = self.made({"MADE_UP": self.cache}, commands=[["/bin/sh", "-c", (
+            'cat "$MADE_UP/dep.txt" && ! touch "$MADE_UP/dep.txt" 2>/dev/null '
+            '&& ! (echo x > "$MADE_UP/new") 2>/dev/null')]])
+        obj = self.scripted(obj, [[["write", ["one.txt", "1\n"]], jp3.said(), jp3.result()]])
+
+        real = mod("wall").wrap
+
+        def wrap(argv, **kw):
+            seen.append(kw.get("read"))
+            return real(argv, **kw) if kw.get("net") == "none" else list(argv)
+        with mock.patch.object(mod("wall"), "wrap", wrap):
+            rc, out, err = self.go(obj, wrap=wrap)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("verified, 1 command, round 1", out)
+        self.assertNotIn(self.cache, seen[0], "the worker's")
+        self.settled()
+        self.assertTrue([r for r in seen if self.cache in r], "the check's")
+        got = mod("check").run([[PY, "-c", "import os; print(os.environ['MADE_UP'])"],
+                                obj["check"]["commands"][0]], worktree=self.folder("wt"),
+                               run_dir=self.folder("rd"), dirs=[self.cache],
+                               env={"MADE_UP": self.cache}, wall_sec=30, memory_mb=512,
+                               round_no=1, home=self.home)
+        self.assertEqual([r["exit"] for r in got], [0, 0], got)
+        self.assertEqual(got[0]["tail"].strip(), self.cache)
+        self.assertEqual(listed(self.cache), before)
+
+    @on_a_mac
+    def test_a_go_module_with_one_dependency_is_tested_offline(self):
+        """Acceptance 4.3: a made-up module in a made-up cache; nothing is fetched."""
+        go = shutil.which("go", path="/opt/homebrew/bin:/usr/local/bin:/usr/local/go/bin")
+        if go is None:
+            self.skipTest("go is not installed here")
+        name, mod_text = "example.test/dep@v1.0.0", b"module example.test/dep\n\ngo 1.21\n"
+        files = {name + "/go.mod": mod_text, name + "/dep.go":
+                 b"package dep\n\n// Two is two.\nfunc Two() int { return 2 }\n"}
+        box = io.BytesIO()
+        with zipfile.ZipFile(box, "w") as z:
+            for n in sorted(files):
+                z.writestr(n, files[n])
+        at, whole = "cache/cache/download/example.test/dep/@v/v1.0.0.", h1(files)
+        self.put(at + "info", '{"Version":"v1.0.0"}')
+        self.put(at + "mod", mod_text.decode())
+        self.put(at + "ziphash", whole)
+        with open(os.path.join(self.tmp, at + "zip"), "wb") as fh:
+            fh.write(box.getvalue())
+        for n, data in files.items():
+            self.put("cache/" + n, data.decode())
+        before = listed(self.cache)
+        work = {"go.mod": "module example.test/a\n\ngo 1.21\n\nrequire example.test/dep v1.0.0\n",
+                "go.sum": "example.test/dep v1.0.0 %s\nexample.test/dep v1.0.0/go.mod %s\n" % (
+                    whole, h1({"go.mod": mod_text})),
+                "a_test.go": 'package a\n\nimport (\n\t"testing"\n\n\t"example.test/dep"\n)\n\n'
+                "func TestTwo(t *testing.T) {\n\tif dep.Two() != 2 {\n\t\tt.Fatal()\n\t}\n}\n"}
+        obj = self.made({"GOMODCACHE": self.cache}, commands=[[os.path.realpath(go), "test", "./..."]],
+                        env={"GOTOOLCHAIN": "local", "GOPROXY": "off",
+                             "GOFLAGS": "-mod=mod -buildvcs=false"})
+        obj = self.scripted(obj, [[["write", [n, text]] for n, text in work.items()]
+                                  + [jp3.said(), jp3.result()]])
+        with checks_alone():
+            rc, out, err = self.go(obj, wrap=mod("wall").wrap)
+        self.settled()
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("verified, 1 command, round 1", out)
+        self.assertEqual(listed(self.cache), before, "unchanged after")
 
 
 if __name__ == "__main__":

@@ -167,7 +167,8 @@ class Context(object):
         self.event = events or (lambda *a, **k: None)
         c = getattr(job, "check", None) or {}
         self.rounds, self.wall_sec, self.memory_mb, cjobs = _runs.check_caps(job, lane)
-        self.env = dict(c.get("env") or {})
+        from apilane import job as _job
+        self.reads, self.env = _job.check_view(job)     # the check's alone (`check.read`)
         self.sem = threading.BoundedSemaphore(cjobs)
         if check_run is None:
             from apilane import check as _check
@@ -561,7 +562,7 @@ def _check_once(ctx, slot, commands, tree, run_dir, round_no, wall_sec=None, sto
     outer, _LIVE.raised = getattr(_LIVE, "raised", None), []
     try:
         return ctx.check_run(commands, worktree=os.path.realpath(tree), run_dir=run_dir,
-                             dirs=list(getattr(ctx.job, "dirs", ()) or ()), env=ctx.env,
+                             dirs=list(ctx.reads), env=ctx.env,
                              wall_sec=wall_sec or ctx.wall_sec, memory_mb=ctx.memory_mb,
                              round_no=round_no, key=ctx.key, wrap=ctx.wrap,
                              stop=stop if stop is not None else ctx.stop,

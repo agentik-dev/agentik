@@ -293,8 +293,8 @@ TEXTS = {
         "branch (the job names \"repo\" and \"from\"; its shards are all of a writing type). A shard of any type but explore\n"
         "and mend may carry \"fable\": true, for work that is really complex: it then runs on Fable.\n"
         # al21b R11: a writing job's check
-        "A writing job may name a check: \"check\": {{\"commands\": [[argv], ...], \"env\", \"wall_sec\", \"memory_mb\",\n"
-        "\"rounds\" (1 to 5, 3), \"jobs\" (1)}}; a shard's own \"check\": {{\"commands\"}} replaces the list. After each turn\n"
+        "A writing job may name a check: \"check\": {{\"commands\": [[argv], ...], \"env\", \"read\", \"wall_sec\",\n"
+        "\"memory_mb\", \"rounds\" (1 to 5, 3), \"jobs\" (1)}}; a shard's own \"check\": {{\"commands\"}} replaces the list. After each turn\n"
         "the lane runs the commands in the worktree, no network, capped, and on a failure gives the helper a mend turn;\n"
         "the shard reads verified or edited, not verified (why). It runs only where the probe proved the sandbox.\n"
         # al17 B5: the floors, the soft ceilings and the month, with their figures
@@ -521,6 +521,8 @@ def _places(p):
                        c["jobs"], c["bound_sec"]))
         if c.get("env"):
             out.append("  check sets " + ", ".join(c["env"]))
+        for name, path in sorted((c.get("read") or {}).items()):
+            out.append("  check reads %s as %s" % (path, name))
         for i, cmds in enumerate(c.get("shards") or [], 1):
             for argv in cmds or []:
                 out.append("  %02d checks %s" % (i, argv_text(argv)))
