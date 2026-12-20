@@ -16,7 +16,7 @@ esac
 py=/usr/bin/python3
 [ -x "$py" ] || py=python3
 out=$(printf '%s' "$input" | "$py" -I -c '
-import fnmatch, json, os, re, sys
+import fnmatch, json, os, re, sys, unicodedata
 
 # The deny-list, its one place. FOLDERS holds each folder of apilane/wall.py SECRET_ROOTS
 # (tests/test-descriptions.py reads that constant, so the two cannot drift).
@@ -39,6 +39,13 @@ def deny(why):
 def unread(what, root=None):
     deny("This call was refused because the hook could not read %s, and %s." % (
         what, MAY % (root or "CLAUDE_PROJECT_DIR")))
+
+
+def odd(s):
+    # Whitespace at an end, which the tool trims, or a control character (a NUL among them):
+    # the hook does not guess what a tool does to such a path, so it denies it (R28).
+    return (s != s.strip() or s != s.strip("\ufeff")
+            or any(unicodedata.category(c) == "Cc" for c in s))
 
 
 def excluded(parts):
@@ -80,16 +87,26 @@ if tool == "Read":
     target = ti.get("file_path")
     if not (isinstance(target, str) and target):
         unread("its file_path", root)
+    given = [target]
 else:
     target = ti.get("path")
+    given = []
     if target is None or target == "":
         target = cwd
     elif not isinstance(target, str):
         unread("its path", root)
+    else:
+        given = [target]
 if tool == "Glob":
     pattern = ti.get("pattern")
     if not isinstance(pattern, str):
         unread("its pattern", root)
+    given.append(pattern)
+for g in given:
+    if odd(g):
+        deny("This %s of %s has whitespace at an end or a control character, which the tool "
+             "would not read as written, and %s." % (tool, json.dumps(g), MAY % root))
+if tool == "Glob":
     if pattern.startswith(("/", "~")) or re.search(r"(^|[/{,])\.\.($|[/},])", pattern):
         deny("This Glob pattern, %s, reaches outside the workspace, and %s." % (
             pattern, MAY % root))
@@ -105,6 +122,12 @@ parts = [] if rel == "." else rel.split(os.sep)
 if excluded(parts) or excluded([os.path.basename(os.path.normpath(target))]):
     deny("This %s of %s names a .env, key or credential file or a secret folder, and %s." % (
         tool, said, MAY % root))
+if tool == "Glob":
+    # The tool searches the folder the hook checked: the resolved absolute path (R28).
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "allow",
+        "permissionDecisionReason": "A local agent Glob searches the folder the hook checked.",
+        "updatedInput": dict(ti, path=full)}}))
 if tool == "Grep":
     # One token per name and folder, joined by spaces: Claude Code gives each its own
     # --glob, the later one winning, so the call own glob comes first and still holds.
@@ -117,7 +140,7 @@ if tool == "Grep":
         "hookEventName": "PreToolUse", "permissionDecision": "allow",
         "permissionDecisionReason": "A local agent Grep leaves out .env, key and credential "
         "files and secret folders.",
-        "updatedInput": dict(ti, glob=glob)}}))
+        "updatedInput": dict(ti, glob=glob, path=full)}}))
 ' 2>/dev/null)
 rc=$?
 if [ "$rc" -eq 0 ]; then
