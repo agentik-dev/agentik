@@ -341,6 +341,9 @@ it for the owner; the line still waits, and `--stranded` finds it.
 ```bash
 akt [ARGS...]                   # `agentik session run -- ARGS`, the repo's chain: bare, it sends run.model and run.prompt (the newest charter's Next act); `akt --dry-run` prints the first start's command
 agentik session run --profile NAME   # the chain under NAME; under starter (nothing named, no history/sittings/) a bare run prints the two lines that turn the loop on, exit 2
+agentik session run --host codex [--profile NAME] [-- CODEX_OPTIONS]   # a Codex sitting that restarts at a RESPAWN charter, the band before each start; ended by quitting Codex or a stop file; no hooks, observer or helpers for Codex yet
+agentik session status --host codex   # inside Codex (the default where CODEX_THREAD_ID is set): the band, the context's percent and zone, CHECKPOINT past checkpoint_at, EXIT past 90%
+agentik session codex-statusline   # the band in Codex's footer, a stdio MCP status line provider; the README gives the config.toml lines
 agentik session setup [--yes|--no]  # asks once: restart from a written plan instead of compacting? a yes names frontier in the user file
 agentik-session doctor          # the setup, the plugin, its dependencies; exit 2 names the failing check
 agentik-session budget          # the zone and checkpoint cadence

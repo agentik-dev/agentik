@@ -65,6 +65,8 @@ CLI verbs (`agentik session --help`):
 | `budget` | `agentik session budget` |
 | `rules` | `agentik session rules` |
 | `run` | `agentik session run --chain loop -- --model 'opus[1m]' "/loop 30m check in"` |
+| `run --host codex` | `agentik session run --host codex --profile frontier -- -m <model>` |
+| `codex-statusline` | a Codex status line provider (see [Codex](#codex)) |
 | `gate` | `agentik session gate run . -- make check` |
 | `reconcile` | `agentik session reconcile` |
 | `unattended` | `agentik session unattended run . --until 06:30` |
@@ -168,6 +170,54 @@ Gates queue: one per repo under a load ceiling (RUNBOOK §5), cut at `gate.wall`
 - After each turn the packet's acceptance lines run in a fresh tree; a failing line resumes the session in a continuation that names it, two at most, then the row is red `acceptance`. The builder's `--effort` is the row's `effort`, else the `builder` profile's, else `high`.
 - A `merge-on-green` row lands as one gate job through `--land` or `<repo>/scripts/land`; a verdict other than the log's `ok` or `red <step>` reads red `gate-unrun`.
 - Exit 0 at the queue's end, `--until` or `--max-rows`; 3 on a limit, an auth error or the run's `stop` file; `status` and `report` read its ledger.
+
+## Codex
+
+`agentik session run --host codex [--profile P] [-- <codex options>]` runs a Codex sitting
+that restarts from its charter, as `run` does for Claude Code. Run it at a terminal, from a
+folder with `history/sittings/`; `-n` prints the first start's command. Each start runs
+`codex <your options> -- <the start prompt>`: the profile's `run.prompt`, then the rule to
+run `agentik session status --host codex` after each act. The launcher reads the record
+Codex writes under `$CODEX_HOME/sessions/` (the one its start made, by start time and
+folder) and changes nothing of Codex. When the newest charter's Next act opens `RESPAWN`,
+written after that start, and the turn has ended and stood `settle` seconds, past `floor`
+and under `cap`, it interrupts that Codex (TERM, then KILL, if it does not end) and starts a
+fresh one. Before each start, and in its stop line, it prints the band: the project, the
+model, and Codex's 5-hour and weekly use with their resets (`unknown` until a record holds
+them). Its lock and saved start are under `respawn-codex/<name>/` in the state folder, apart
+from a Claude Code chain's.
+
+`agentik session status --host codex` (the default inside Codex, where `CODEX_THREAD_ID` is
+set) prints the band, the context's percent of the record's window and its zone, a
+`CHECKPOINT` line past the profile's `checkpoint_at`, and an `EXIT` line past 90%.
+
+You end the chain by quitting Codex, or with a stop file (`touch
+<state>/respawn-codex/<name>/STOP`, or `<state>/respawn/STOP` for every chain): it then ends
+when Codex does. A crash, an unreadable record, or a record it cannot tell apart from
+another Codex of the same folder ends the chain with the reason.
+
+Not yet for Codex: no guards by hook (the edit gate, the sweep and spawn rules do not hold
+inside Codex), no observer sight, and no helpers or model routing.
+
+**The band in Codex's own footer.** The suite writes no Codex configuration. Codex 0.178.0
+and later can show it two ways; add one to `~/.codex/config.toml`:
+
+```toml
+# 1. Codex's built-in items: the project, the model, the context, the 5-hour and weekly use.
+[tui]
+status_line = ["project-name", "model-with-reasoning", "context-used", "five-hour-limit", "weekly-limit"]
+```
+
+```toml
+# 2. The suite's provider, one line: <project> · <model> · ctx <n>% · 5h <n>% · week <n>% (resets <day time>).
+[mcp_servers.agentik-band]
+command = "agentik"
+args = ["session", "codex-statusline"]
+```
+
+For the second, open `/statusline` in Codex, choose **Choose a status line provider**, and
+pick **agentik band**. Codex takes a provider only as a stdio MCP server; a command as a
+status line source does not exist.
 
 ## Design of record
 
