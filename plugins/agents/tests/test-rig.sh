@@ -121,9 +121,11 @@ check "$?" "no entry's url was redirected by a crafted model id" "rc=$rc out=$ou
 check "$?" "backends.json is still valid JSON after a hostile value"
 
 echo "== default, and what down does to it =="
-"$LOCALRIG" default mlx >/dev/null 2>&1
+dout="$("$LOCALRIG" default mlx 2>&1)"
 /usr/bin/python3 -c "import json,sys; d=json.load(open('$BACKENDS')); sys.exit(0 if d.get('default',{}).get('model')==d['mlx']['model'] else 1)"
 check "$?" "default mlx copies the backend into the default key"
+check "$( contains "$dout" "no longer reads what the rig writes" && contains "$dout" "provider table" && echo 0 || echo 1 )" \
+  "default says, in one line, that the router no longer reads what the rig writes, naming the provider table (R10)" "$dout"
 out="$("$LOCALRIG" default nosuch 2>&1)"; rc=$?
 check "$( [ "$rc" != "0" ] && contains "$out" "not declared" && echo 0 || echo 1 )" \
   "default on an undeclared backend fails with a clear message" "$out"
