@@ -63,6 +63,30 @@ TEXTS = {
     "job.fable": "%s: a {type} shard runs on Sonnet and takes no \"fable\"; ask "
                  "for Fable on a review, analyze, design or implement shard. Nothing ran." % DOOR,
     "lane.off": "%s: the API lane is off in {config}. Nothing ran; %s lists the steps." % (DOOR, STATUS),
+    # s2-agents-job-provider: which provider a job's shards get, refused at the plan
+    "provider.file": "%s: the repository's file {place} is refused: {why}. It may name this job's "
+                     "provider, so it is not passed over. Nothing ran; mend it, or name a provider "
+                     "in the job." % DOOR,
+    "provider.type": "%s: the repository's file {place} names a provider for {type}, which is not "
+                     "a shard type. Nothing ran." % DOOR,
+    "provider.undeclared": "%s: no provider {name} is declared in {config}; asked by {by}. Nothing "
+                           "ran; declare it there, or name another." % DOOR,
+    "provider.misdeclared": "%s: the provider {provider} is misdeclared in the user's file: {why}. "
+                            "Nothing ran." % DOOR,
+    "provider.linux": "%s: the provider {provider} is on this machine's loopback, which a worker's "
+                      "sandbox on Linux cannot reach yet. Nothing ran." % DOOR,
+    "provider.compat": "%s: the provider {provider} declares compat_proxy: true, and a job cannot "
+                       "be sent through the router yet. Nothing ran." % DOOR,
+    "provider.short": "%s: the provider {provider} has a credential or a header's value, or the "
+                      "part after its first word, of under {least} characters: too short to look "
+                      "for in what a worker writes, so a leak could not be told. Nothing ran." % DOOR,
+    "provider.fable": "%s: the shard {label} asks for Fable, and the provider {provider} serves "
+                      "its own model alone. Nothing ran; leave \"fable\" out." % DOOR,
+    "provider.kinds": "%s: the job's shards are on both kinds of provider, key-billed ({anthropic}) "
+                      "and on an endpoint ({endpoint}), and a job has one kind. Nothing ran; split "
+                      "it into two jobs." % DOOR,
+    "provider.unbuilt": "%s: job {id} is on an endpoint, and this version plans such a job and "
+                        "does not run it. Nothing ran." % DOOR,
     # al9b: the writing type's refusals, each before anything is reserved
     "write.off": "%s: the writing type is off: {config} lists no repo under write_repos in its "
                  "api block. Nothing ran." % DOOR,
@@ -367,6 +391,9 @@ def _texts(fields):
                                                  and rest.isdigit()) else run
     if "why" in fields:
         out["why_text"] = WALL_DIR.get(fields["why"], fields["why"])
+    if "path" in fields:        # a file, and its line where one is at fault
+        out["place"] = "%s:%s" % (fields["path"], fields["line"]) if fields.get("line") \
+            else fields["path"]
     out["trial_text"] = (", then the trial merge's check of %s s" % fields["trial"]
                          if fields.get("trial") not in (None, "0") else "")
     out["form_text"] = "" if fields.get("writers") else (
@@ -406,6 +433,8 @@ def say(code, **fields):
 def plan(p, lane):
     """The plan a fan-out prints before it asks or runs."""
     shards = p.get("shards") or []
+    if p.get("kind"):
+        return _endpoint_plan(p, shards)
     out = ["fan-out %s: %d shard%s, budget %s, worst case %s; today %s of %s spent" % (
         p.get("id"), len(shards), "" if len(shards) == 1 else "s", cents(p.get("budget_usd")),
         cents(p.get("worst_usd")), cents(p.get("day_sum_usd")), cents(lane.max_day_usd))]
@@ -421,6 +450,40 @@ def plan(p, lane):
         out.append("  %02d %-8s %-24s grant %s, ceiling %s  %s" % (
             i, s.get("type"), s.get("model"), cents(s.get("grant_usd")), cents(s.get("ceiling_usd")),
             s.get("label")))
+        out += _chosen(s)
+    out += _places(p)
+    if lane.console_limit_usd is None:
+        out.append(say("limit.none"))
+    return "\n".join(out)
+
+
+def _chosen(s):
+    """[a plan's shard's provider and what chose it], or [] where nothing named one."""
+    return ["     provider %s, chosen by %s" % (
+        s["provider"], "the job" if s.get("chosen_by") == "job" else s.get("chosen_by"))] \
+        if s.get("chosen_by") else []
+
+
+def _endpoint_plan(p, shards):
+    """The plan of a job on an endpoint: no sum, no grant and no ceiling in dollars."""
+    out = ["fan-out %s: %d shard%s on a provider with no price: no money is reserved or counted" % (
+        p.get("id"), len(shards), "" if len(shards) == 1 else "s")]
+    unused = p.get("unused") or {}
+    if unused:
+        out.append("  not used, since the provider has no price: " + ", ".join(
+            "%s %s" % (k, cents(v)) for k, v in sorted(unused.items())))
+    for i, s in enumerate(shards, 1):
+        most = s.get("max_total_tokens")
+        out.append("  %02d %-8s %-24s %s  %s" % (
+            i, s.get("type"), control_text(str(s.get("model"))),
+            "up to %s tokens a turn" % most if most else "no ceiling of tokens", s.get("label")))
+        out += _chosen(s)
+    return "\n".join(out + _places(p))
+
+
+def _places(p):
+    """A plan's lines on what the job reads, writes and checks."""
+    out = []
     for d in p.get("dirs") or []:
         out.append("  reads %s" % d)
     w = p.get("write")
@@ -438,9 +501,7 @@ def plan(p, lane):
         for i, cmds in enumerate(c.get("shards") or [], 1):
             for argv in cmds or []:
                 out.append("  %02d checks %s" % (i, argv_text(argv)))
-    if lane.console_limit_usd is None:
-        out.append(say("limit.none"))
-    return "\n".join(out)
+    return out
 
 
 def argv_text(argv):

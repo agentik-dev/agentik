@@ -20,7 +20,7 @@ DEFAULT_PROFILE = "review"
 LABEL_MAX = 80
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}\Z")
 KEYS = ("schema", "id", "budget_usd", "dirs", "shards", "max_shard_usd", "jobs",
-        "timeout_sec", "tag", "repo", "from", "check", "resume")
+        "timeout_sec", "tag", "repo", "from", "check", "resume", "provider")
 # The keys only a writing job holds (design/32 A4); `from` is `from_branch` on the Job.
 WRITE_KEYS = ("repo", "from")
 WRITERS_ID_MAX = 55     # al20 R3: a job of several writers names `<id>-NN` branches
@@ -44,7 +44,10 @@ Shard = collections.namedtuple("Shard", "label type prompt fable check from_ref"
                                defaults=(False, None, None))
 Job = collections.namedtuple(
     "Job", "id budget_usd dirs shards max_shard_usd jobs timeout_sec tag repo from_branch check "
-    "resume", defaults=(None, None, None, None, None))
+    "resume provider", defaults=(None, None, None, None, None, None))
+# `provider`: the name of a provider the user's file declares (`choose.choices`), None where the
+# job names none. Such a job may leave `budget_usd` out: it is then None, and a plan whose shards
+# are key-billed all the same refuses it.
 # al25 R4, R6: a resumed job's `resume`, {from, first, base, kept}: the job it came from, the first
 # job's id, the first job's `from_sha` and the kept helpers' branches
 RESUME_KEYS = ("from", "first", "base", "kept", "labels", "order")
@@ -205,9 +208,15 @@ def from_obj(obj, *, types=None):
     tag = obj.get("tag")
     if tag is not None and (not isinstance(tag, str) or not ID_RE.match(tag)):
         raise JobError("job.tag", tag=tag)
-    if obj.get("budget_usd") is None:
+    provider = obj.get("provider")
+    if "provider" in obj and not isinstance(provider, str):
+        raise _shape("provider", "kind")
+    if provider == "":
+        raise _shape("provider", "empty")
+    if obj.get("budget_usd") is None and provider is None:
         raise _shape("budget_usd", "missing")
-    budget = float(_positive(obj, "budget_usd", None))
+    budget = _positive(obj, "budget_usd", None)
+    budget = None if budget is None else float(budget)
     dirs = obj.get("dirs", [])
     if not isinstance(dirs, list) or not all(isinstance(d, str) and d for d in dirs):
         raise _shape("dirs", "kind")
@@ -298,7 +307,7 @@ def from_obj(obj, *, types=None):
     resume = _resume(obj["resume"], repo) if obj.get("resume") is not None else None
     return Job(jid, budget, tuple(dirs), tuple(shards),
                None if max_shard is None else float(max_shard), jobs, timeout, tag, repo,
-               from_branch, check, resume)
+               from_branch, check, resume, provider)
 
 
 def named(jid, resume):
@@ -355,7 +364,8 @@ def to_obj(job):
             "max_shard_usd": job.max_shard_usd, "jobs": job.jobs, "timeout_sec": job.timeout_sec,
             **({"repo": job.repo, "from": job.from_branch} if getattr(job, "repo", None) else {}),
             **({"check": check_obj(job.check)} if getattr(job, "check", None) else {}),
-            **({"resume": dict(job.resume)} if getattr(job, "resume", None) else {})}
+            **({"resume": dict(job.resume)} if getattr(job, "resume", None) else {}),
+            **({"provider": job.provider} if getattr(job, "provider", None) else {})}
 
 
 def _decode(text):

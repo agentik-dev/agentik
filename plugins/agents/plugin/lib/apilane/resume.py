@@ -385,11 +385,15 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
         groups = _runs.left_checks(roots, old.id, alive, end=False)
         raise ResumeError("resume.done", id=old.id, kept=", ".join(k["label"] for k in keep),
                           **({"checks_left": groups} if groups else {}))
+    from apilane import choose as _choose
     start = run.get("start") or {}
     total = start.get("budget_usd") if isinstance(start.get("budget_usd"), (int, float)) \
         else old.budget_usd
-    budget = float(budget_usd) if budget_usd is not None else round(max(total - spent, 0.0), 6)
-    if budget_usd is None:      # build 2: the budget left is refused as itself, never job.shape
+    # on an endpoint nothing is spent: the old job's own budget, or none, stands, with no floor
+    free = old.budget_usd is None or _choose.on_endpoint(old, roots)
+    budget = float(budget_usd) if budget_usd is not None else old.budget_usd if free else round(
+        max(total - spent, 0.0), 6)
+    if budget_usd is None and not free:     # build 2: refused as itself, never job.shape
         from apilane import types as _types
         need = round(sum(_types.floor(s["type"], bool(s.get("fable"))) for s in shards), 6)
         if budget <= 0 or budget < need - 1e-9:

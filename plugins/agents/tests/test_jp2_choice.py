@@ -558,5 +558,363 @@ TODAY["off"] = {
 }
 
 
+# ------------------------------------------------------------------ J2: the bundle's import
+class J2Import(Made):
+    def test_the_reader_is_imported_only_where_a_repository_file_is_read(self):
+        self.user(ON, endpoint())
+        code = ("import json, os, sys\nfrom types import SimpleNamespace as NS\n"
+                "sys.path.insert(0, %r)\nimport agents_plug, agents_providers\n"
+                "from apilane import choose, cli, config, fanout, job, report\n"
+                "roots = NS(**json.loads(sys.argv[1]))\nasked = json.loads(sys.argv[2])\n"
+                "seen = lambda: 'agentik_core' in sys.modules\nout = [seen()]\n"
+                "for folder in sys.argv[3:]:\n    os.chdir(folder)\n"
+                "    fanout.plan(job.from_obj(asked), lane=config.lane(roots), roots=roots)\n"
+                "    out.append(seen())\n"
+                "import agentik_core\nprint(json.dumps([out, agentik_core.__file__]))\n" % LIB)
+        self.ask("agents:\n  provider: box\n")
+        bare = self.folder("bare")
+        self.folder("bare/.git")
+        run = subprocess.run([sys.executable, "-I", "-B", "-c", code, json.dumps(vars(self.roots)),
+                              json.dumps(self.reading()), bare, self.here],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        seen, where = json.loads(run.stdout)
+        self.assertEqual(seen, [False, False, True])
+        self.assertEqual(os.path.realpath(where),
+                         os.path.join(LIB, "_vendor", "agentik_core", "__init__.py"))
+
+
+# ------------------------------------------------------------------ J3: the order of choice
+class J3Choice(Made):
+    ALL = tuple(endpoint(n, model="m-" + n) for n in ("a", "b", "c"))
+
+    def setUp(self):
+        super().setUp()
+        self.user(ON, *self.ALL)
+
+    def chosen(self, obj):
+        return [(s.get("provider"), s.get("chosen_by")) for s in self.plan(obj)["shards"]]
+
+    def test_the_jobs_key(self):
+        job = mod("job")
+        got = self.parse(self.reading(provider="a"))
+        self.assertEqual(got.provider, "a")
+        self.assertEqual(job.to_obj(got)["provider"], "a")
+        self.assertEqual(job.from_obj(job.to_obj(got)), got)
+        self.assertNotIn("provider", job.to_obj(self.parse(self.reading())))
+        for value, why in ((3, "kind"), (["a"], "kind"), (True, "kind"), ("", "empty")):
+            with self.subTest(value), self.assertRaises(job.JobError) as e:
+                self.parse(self.reading(provider=value))
+            self.assertEqual((e.exception.code, e.exception.fields),
+                             ("job.shape", {"field": "provider", "why": why}))
+        with self.assertRaises(job.JobError) as e:
+            job.from_obj(dict(self.reading(), provider=None))
+        self.assertEqual(e.exception.fields, {"field": "provider", "why": "kind"})
+
+    def test_each_step_alone_and_against_the_next(self):
+        self.assertEqual(self.chosen(self.reading()), [(None, None)])
+        path = self.ask("agents:\n  provider: c\n")
+        self.assertEqual(self.chosen(self.reading()), [("c", path + ":2")])
+        self.ask("agents:\n  types:\n    review: b\n")
+        self.assertEqual(self.chosen(self.reading()), [("b", path + ":3")])
+        self.ask("agents:\n  provider: c\n  types:\n    review: b\n")
+        self.assertEqual(self.chosen(self.reading("review", "explore")),
+                         [("b", path + ":4"), ("c", path + ":2")])
+        self.assertEqual(self.chosen(self.reading("review", "explore", provider="a")),
+                         [("a", "job"), ("a", "job")])
+
+    def test_which_repository_is_asked(self):
+        docs = self.ask("agents:\n  provider: a\n", "docs")
+        self.folder("docs/.git")
+        self.assertEqual(self.chosen(self.reading()), [(None, None)], "a folder of dirs was asked")
+        repo = self.ask("agents:\n  provider: b\n", "repo")
+        here = self.ask("agents:\n  provider: c\n")
+        self.assertEqual(self.chosen(self.writing()), [("b", repo + ":2")])
+        os.chdir(self.folder("here/deep/er"))
+        self.assertEqual(self.chosen(self.reading()), [("c", here + ":2")])
+        tree = self.put("tree/.git", "gitdir: /made-up\n")      # a linked worktree's own file
+        self.ask("agents:\n  provider: a\n", "tree")
+        os.chdir(os.path.dirname(tree))
+        self.assertEqual(self.chosen(self.reading())[0][0], "a")
+        os.chdir(self.tmp)                                      # in no checkout
+        self.ask("agents:\n  provider: a\n", ".")
+        self.assertEqual(self.chosen(self.reading()), [(None, None)])
+        self.assertTrue(docs)
+
+    def test_a_type_no_job_type_has(self):
+        path = self.ask("agents:\n  types:\n    review: a\n    reveiw: b\n")
+        self.assertEqual(self.refused(self.reading()), (
+            "provider.type", {"path": path, "line": 4, "type": "reveiw"}))
+        self.assertIn(path + ":4 ", mod("messages").say("provider.type", path=path, line=4,
+                                                        type="reveiw"))
+
+    def test_a_name_that_is_not_declared_names_the_file_that_asked(self):
+        for text, by in (("agents:\n  provider: nosuch\n", ":2"),
+                         ("agents:\n  types:\n    review: nosuch\n", ":3")):
+            path = self.ask(text)
+            code, fields = self.refused(self.reading())
+            self.assertEqual((code, fields), ("provider.undeclared", {
+                "name": "'nosuch'", "by": path + by, "config": self.roots.config}))
+            said = mod("messages").say(code, **fields)
+            self.assertIn(path + by, said)
+            self.assertIn(self.roots.config, said)
+        self.assertEqual(self.refused(self.reading(provider="nosuch"))[1]["by"], "job")
+
+    def test_a_repository_file_that_cannot_be_read_is_not_passed_over(self):
+        path = os.path.join(self.here, CONFIG)
+        outside = self.put("outside/agentik/config.yaml", "agents:\n  provider: a\n")
+
+        def folder():
+            os.makedirs(path)
+
+        def out():
+            os.symlink(os.path.dirname(os.path.dirname(outside)), os.path.join(self.here, ".claude"))
+
+        def dangling():
+            os.symlink(self.tmp + "/gone", os.path.join(self.here, ".claude"))
+        cases = {"a flow value": (lambda: self.ask("agents: {provider: a}\n"), 1),
+                 "another key": (lambda: self.ask("agents:\n  provider: a\n  url: x\n"), 3),
+                 "an unknown section": (lambda: self.ask("nosuch:\n  a: b\n"), 1),
+                 "a folder": (folder, None), "a link out": (out, None),
+                 "a dangling link": (dangling, None)}
+        for name, (make, line) in cases.items():
+            with self.subTest(name):
+                at = os.path.join(self.here, ".claude")
+                os.unlink(at) if os.path.islink(at) else shutil.rmtree(at, True)
+                make()
+                code, fields = self.refused(self.reading())
+                self.assertEqual((code, fields["path"], fields["line"]),
+                                 ("provider.file", path, line))
+                self.assertEqual(self.chosen(self.reading(provider="b")), [("b", "job")])
+
+    def test_the_harnesss_variable_and_the_routers_default_declare_nothing(self):
+        made = {"box": {"kind": "endpoint", "url": "http://other.example:1", "model": "x"},
+                "a": {"kind": "endpoint", "url": "http://other.example:1", "model": "x"}}
+        with mock.patch.dict(os.environ, {"AGENTROUTE_BACKENDS": json.dumps(made)}):
+            self.assertEqual(self.refused(self.reading(provider="box"))[0], "provider.undeclared")
+            self.assertEqual(self.plan(self.reading(provider="a"))["shards"][0]["model"], "m-a")
+        self.put("home/.config/agentik/agents/config.yaml",
+                 ON + "local_default: a\nproviders:\n" + self.ALL[0])
+        self.assertEqual(self.chosen(self.reading()), [(None, None)])
+
+    def test_a_strangers_file_opens_nothing_and_its_text_is_escaped(self):
+        marker = self.put("marker", "x")
+        opened, on = [], [True]
+
+        def hook(event, args):
+            if on[0] and event == "open":
+                opened.append(str(args[0]))
+        sys.addaudithook(hook)
+        try:
+            for name in (marker, "../../marker", "http://server.example/x", KEY_VAR):
+                self.ask("agents:\n  provider: '%s'\n" % name)
+                self.assertEqual(self.refused(self.reading())[0], "provider.undeclared")
+        finally:
+            on[0] = False
+        self.assertTrue(any(p.endswith(CONFIG) for p in opened))
+        self.assertNotIn(marker, [os.path.realpath(p) for p in opened])
+        self.ask('agents:\n  provider: "\\u001b[31mred\\u009b\\u202e' + "x" * 500 + '"\n')
+        code, fields = self.refused(self.reading())
+        said = mod("messages").say(code, **fields)
+        self.assertTrue(all(c.isprintable() for c in said), ascii(said))
+        self.assertIn("\\x1b[31mred", said)
+        self.assertLess(len(said), 600)
+        plan, _refs = self.listed(self.reading())
+        self.assertTrue(plan["shards"][0]["provider"].isprintable())
+
+    def test_a_folders_name_is_escaped_too(self):
+        here = self.folder("odd\x1b[2Jname")
+        self.folder("odd\x1b[2Jname/.git")
+        self.ask("agents:\n  provider: a\n", "odd\x1b[2Jname")
+        os.chdir(here)
+        plan = self.plan(self.reading())
+        self.assertTrue(plan["shards"][0]["chosen_by"].isprintable())
+
+    def test_a_fault_of_the_users_file_is_said(self):
+        self.put("home/.config/agentik/agents/config.yaml", ON + "providers: box\n")
+        self.assertEqual(self.refused(self.reading(provider="box"))[0], "config.fault")
+
+    def test_a_resumed_job_keeps_its_provider(self):
+        """`resume.plan`'s object, from a stopped job's records, with a budget and with none."""
+        sha = subprocess.run(["git", "-C", self.repo, "rev-parse", "main"], check=True,
+                             capture_output=True, text=True).stdout.strip()
+        for n, (budget, want) in enumerate(((None, None), (1, 1.0))):
+            job = self.parse(self.writing(id="r%d" % n, provider="a", budget_usd=budget))
+            at = "home/.local/state/agentik-agents/api/fanouts/%s/" % job.id
+            folder = mod("runs").folder(self.roots, job.id)
+            self.assertEqual(os.path.realpath(os.path.dirname(os.path.join(self.tmp, at, "x"))),
+                             os.path.realpath(folder))
+            self.put(at + "job.json", json.dumps(mod("job").to_obj(job)))
+            self.put(at + "start.json", json.dumps({
+                "schema": mod("runs").START_SCHEMA, "id": job.id, "pid": 1, "pid_started": "x",
+                "session": "none", "budget_usd": budget}))
+            new, info = mod("resume").plan(self.roots, job.id, alive=lambda *_a: False)
+            got = self.parse(new)
+            self.assertEqual((got.provider, got.budget_usd, info["budget_usd"], info["base"]),
+                             ("a", want, want, sha))
+            self.assertTrue(mod("cli")._resume_lines(info))
+            self.assertEqual(self.chosen(got), [("a", "job")])
+
+    def test_the_detached_child_chooses_the_same(self):
+        """The child plans from the text it is handed, in the folder and the variables it inherits."""
+        self.ask("agents:\n  provider: c\n  types:\n    review: b\n")
+        self.ask("agents:\n  provider: a\n", "repo")
+        plans = self.put("child.py", (
+            "import json, sys\nfrom types import SimpleNamespace as NS\nsys.path.insert(0, %r)\n"
+            "from apilane import config, fanout, job\nroots = NS(**json.loads(sys.argv[1]))\n"
+            "plan = fanout.plan(job.load('-'), lane=config.lane(roots), roots=roots)\n"
+            "json.dump(plan, open(sys.argv[2], 'w'))\n" % LIB))
+        for obj in (self.reading("review", "explore", budget_usd=20), self.writing(),
+                    self.reading(id="j-own", provider="a", budget_usd=None)):
+            with self.subTest(obj["id"]):
+                job, said = self.parse(obj), os.path.join(self.tmp, obj["id"] + ".plan")
+                rc = mod("cli").detach_run(
+                    job, self.roots, io.StringIO(), lambda _t: None, False,
+                    child=[sys.executable, "-I", "-B", plans, json.dumps(vars(self.roots)), said])
+                self.assertEqual(rc, 2)         # it ended with no start record: it only planned
+                with open(said) as fh:
+                    child = json.load(fh)
+                self.assertEqual(child, json.loads(json.dumps(self.plan(job))))
+                self.assertTrue(all(s["chosen_by"] for s in child["shards"]))
+
+
+# ------------------------------------------------------------------ J4, J5: the plan, the budget
+class J4Plan(Made):
+    maxDiff = None
+
+    def setUp(self):
+        super().setUp()
+        self.user(ON, endpoint(max_total_tokens=200000, models={"explore": "made-up-7b"}),
+                  endpoint("paid").replace("endpoint", "anthropic").split("    url")[0])
+
+    def test_an_endpoint_jobs_plan(self):
+        path = self.ask("agents:\n  provider: box\n")
+        plan = self.plan(self.reading("review", "explore", max_shard_usd=3))
+        self.assertEqual(plan, {
+            "id": "j-read", "dirs": [self.docs], "kind": "endpoint",
+            "unused": {"budget_usd": 20.0, "max_shard_usd": 3.0},
+            "shards": [
+                {"label": "part-1", "type": "review", "model": "made-up-32b",
+                 "max_total_tokens": 200000, "provider": "box", "chosen_by": path + ":2"},
+                {"label": "part-2", "type": "explore", "model": "made-up-7b",
+                 "max_total_tokens": 200000, "provider": "box", "chosen_by": path + ":2"}]})
+        self.assertEqual(mod("messages").plan(plan, mod("config").lane(self.roots)).split("\n"), [
+            "fan-out j-read: 2 shards on a provider with no price: no money is reserved or counted",
+            "  not used, since the provider has no price: budget_usd $20.00, max_shard_usd $3.00",
+            "  01 review   made-up-32b              up to 200000 tokens a turn  part-1",
+            "     provider box, chosen by %s:2" % path,
+            "  02 explore  made-up-7b               up to 200000 tokens a turn  part-2",
+            "     provider box, chosen by %s:2" % path,
+            "  reads " + self.docs])
+
+    def test_several_endpoints_in_one_job(self):
+        self.user(ON, endpoint(), endpoint("two", model="other"))
+        self.ask("agents:\n  provider: box\n  types:\n    explore: two\n")
+        self.assertEqual([s["model"] for s in self.plan(
+            self.reading("review", "explore"))["shards"]], ["made-up-32b", "other"])
+
+    def test_a_key_billed_job_a_repository_chose_is_shown(self):
+        path = self.ask("agents:\n  types:\n    review: paid\n")
+        plan = self.plan(self.reading("review", "explore"))
+        self.assertEqual([(s["provider"], s["chosen_by"]) for s in plan["shards"]],
+                         [("paid", path + ":3"), ("anthropic", "default")])
+        self.assertTrue(all(s["grant_usd"] > 0 for s in plan["shards"]))
+        self.assertNotIn("kind", plan)
+        text = mod("messages").plan(plan, mod("config").lane(self.roots))
+        self.assertIn("     provider paid, chosen by %s:3\n" % path, text)
+        self.assertIn("     provider anthropic, chosen by default\n", text)
+
+    def test_both_kinds_in_one_job_are_refused(self):
+        self.ask("agents:\n  types:\n    review: box\n")
+        code, fields = self.refused(self.reading("review", "explore"))
+        self.assertEqual((code, fields), ("provider.kinds", {"anthropic": "anthropic",
+                                                             "endpoint": "box"}))
+        self.assertIn("split it into two jobs", mod("messages").say(code, **fields))
+        plan, codes = self.listed(self.reading("review", "explore"))
+        self.assertEqual((plan["kind"], codes), ("mixed", ["provider.kinds"]))
+
+    def test_a_job_with_no_budget(self):
+        self.assertNotIn("unused", self.plan(self.reading(provider="box", budget_usd=None)))
+        for name in ("anthropic", "paid"):
+            with self.subTest(name):
+                obj = self.reading(provider=name, budget_usd=None)
+                self.assertEqual(self.refused(obj), ("job.shape", {
+                    "field": "budget_usd", "why": "missing"}))
+                self.assertEqual(self.listed(obj)[1], ["job.shape"])
+        with self.assertRaises(mod("job").JobError) as e:
+            self.parse(self.reading(budget_usd=None))
+        self.assertEqual(e.exception.fields, {"field": "budget_usd", "why": "missing"})
+
+
+# ------------------------------------------------------------------ J6: the plan's refusals
+class J6Refusals(Made):
+    def refusal(self, code, *words, obj=None, **keys):
+        """The one refusal of a job on `box`, its code and its text's words; no value in it."""
+        self.user(ON, endpoint(**keys))
+        got, fields = self.refused(obj or self.reading(provider="box"))
+        self.assertEqual(got, code)
+        said = mod("messages").say(got, **fields)
+        self.assertNotIn("?", said)
+        for word in words:
+            self.assertIn(word, said)
+        for value in (SECRET, HEADER, "short-1", "short-2"):
+            self.assertNotIn(value, said + repr(fields))
+        self.assertEqual(self.listed(obj or self.reading(provider="box"))[1], [code])
+        return fields
+
+    def test_a_misdeclared_provider(self):
+        self.refusal("provider.misdeclared", "box", "nosuch", nosuch="x")
+        self.refusal("provider.misdeclared", "MADE_UP_UNSET", credential_env="MADE_UP_UNSET")
+        with mock.patch.dict(os.environ, {KEY_VAR: SECRET + " "}):
+            self.refusal("provider.misdeclared", KEY_VAR, credential_env=KEY_VAR)
+        self.refusal("provider.misdeclared", "url", url="http://127.1:9000")
+
+    def test_a_loopback_url_on_linux(self):
+        with mock.patch.object(mod("wall"), "backend", lambda: "bwrap"):
+            for host in ("127.0.0.1", "localhost", "'[::1]'"):
+                url = "http://%s:9000" % host.strip("'")
+                self.refusal("provider.linux", "box", "Linux", url=url)
+            self.user(ON, endpoint())
+            self.assertEqual(self.plan(self.reading(provider="box"))["kind"], "endpoint")
+        with mock.patch.object(mod("wall"), "backend", lambda: "sandbox-exec"):
+            self.user(ON, endpoint(url="http://127.0.0.1:9000"))
+            self.assertEqual(self.plan(self.reading(provider="box"))["kind"], "endpoint")
+
+    def test_a_compat_proxy(self):
+        self.refusal("provider.compat", "box", "compat_proxy", compat_proxy=True)
+        self.user(ON, endpoint(compat_proxy=False))
+        self.assertEqual(self.plan(self.reading(provider="box"))["kind"], "endpoint")
+
+    def test_a_secret_too_short_to_look_for(self):
+        for value in ("short-1", "Bearer short-2"):
+            with mock.patch.dict(os.environ, {KEY_VAR: value}):
+                self.refusal("provider.short", "box", "8 characters", credential_env=KEY_VAR)
+        with mock.patch.dict(os.environ, {HEAD_VAR: "short-1"}):
+            self.refusal("provider.short", "box", headers_env={"X-Made-Up": HEAD_VAR})
+        with mock.patch.dict(os.environ, {KEY_VAR: "eight-ch"}):
+            self.user(ON, endpoint(credential_env=KEY_VAR, headers_env={"X-Made-Up": HEAD_VAR}))
+            self.assertEqual(self.plan(self.reading(provider="box"))["kind"], "endpoint")
+
+    def test_fable_on_an_endpoint(self):
+        obj = self.reading(provider="box")
+        obj["shards"][0]["fable"] = True
+        self.refusal("provider.fable", "box", "part-1", "Fable", obj=obj)
+
+    def test_every_refusal_is_listed_in_order(self):
+        self.user(ON, endpoint(url="http://127.0.0.1:9000", compat_proxy=True,
+                               credential_env=KEY_VAR), endpoint("bad", nosuch="x"))
+        self.ask("agents:\n  provider: box\n  types:\n    mend: nosuch\n    nosuch: box\n", "repo")
+        obj = self.writing("implement", "mend", "implement", repo=self.repo, **{"from": "gone"})
+        obj["shards"][0]["fable"] = True
+        with mock.patch.object(mod("wall"), "backend", lambda: "bwrap"), \
+                mock.patch.dict(os.environ, {KEY_VAR: "short-1"}):
+            plan, codes = self.listed(obj)
+        self.assertEqual(codes, ["provider.type", "provider.linux", "provider.compat",
+                                 "provider.short", "provider.fable", "provider.undeclared",
+                                 "write.from"])
+        self.assertEqual(plan["kind"], "unknown")
+        self.assertEqual(self.listed(self.reading(provider="bad"))[1], ["provider.misdeclared"])
+
+
 if __name__ == "__main__":
     unittest.main()

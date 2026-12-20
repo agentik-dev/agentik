@@ -584,8 +584,9 @@ def fanout_resume(args, roots, lane, parts, stdin, stdout, err, child, dry, yes,
 
 
 def _resume_lines(info):
-    lines = ["resume: from job %s (first %s), base %s, budget $%.2f (spent $%.2f before)" % (
-        info["from"], info["first"], (info["base"] or "")[:12], info["budget_usd"],
+    lines = ["resume: from job %s (first %s), base %s, %s (spent $%.2f before)" % (
+        info["from"], info["first"], (info["base"] or "")[:12],
+        "no budget" if info["budget_usd"] is None else "budget $%.2f" % info["budget_usd"],
         info["spent_usd"])]
     if info["kept"]:
         lines.append("  kept: " + ", ".join("%s (%s)" % (k["label"], k["branch"])
@@ -741,9 +742,9 @@ def _resumed(job):
 
 
 def _raised_usd(job):
-    """The budget the job runs with, raised to its floors (al17 B1)."""
+    """The budget the job runs with, raised to its floors (al17 B1); None where it names none."""
     from apilane import fanout as _fanout
-    return _fanout.floored(job)[0].budget_usd
+    return None if job.budget_usd is None else _fanout.floored(job)[0].budget_usd
 
 
 def _foreground(job, roots, lane, parts, stdout, err, as_json):

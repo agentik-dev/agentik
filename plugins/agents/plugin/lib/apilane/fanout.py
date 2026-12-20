@@ -162,10 +162,33 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None, refusals=N
     probe, writes no file and makes no folder; it starts the check's commands once each, where
     the probe record holds a proved check pass, and nothing else (al28; `start` as `check_plan`
     takes it). With a list for `refusals` (al26 R1) every refusal is appended in that order and
-    the plan is returned."""
-    if lane.enabled is not True:
-        raise FanoutError("lane.off", config=roots.config)
-    job, raised = floored(job)
+    the plan is returned.
+
+    Each shard's provider is chosen first (`choose.choices`). Shards that are all key-billed are
+    planned as before, under `api.enabled` and the ceilings; on an endpoint, which has no price,
+    the plan reads no day's and no month's sum, applies no floor and shows no grant, and its `kind`
+    is `endpoint` (`mixed`, or `unknown` where a choice was refused, beside the refusals alone)."""
+    from apilane import choose as _choose
+    off = FanoutError("lane.off", config=roots.config)
+    if lane.enabled is not True and not _choose.endpoints(roots):
+        raise off
+    chosen = _choose.choices(job, roots=roots, refuse=lambda e: _refuse(refusals, e))
+    kinds = {c.kind for c in chosen}
+    if {"anthropic", "endpoint"} <= kinds:
+        _refuse(refusals, FanoutError("provider.kinds", **{
+            k: ", ".join(sorted({c.name for c in chosen if c.kind == k}))
+            for k in ("anthropic", "endpoint")}))
+    if "anthropic" in kinds and lane.enabled is not True:
+        raise off
+    billed = kinds == {"anthropic"}
+    kind = None if billed else "endpoint" if kinds == {"endpoint"} else \
+        "unknown" if None in kinds else "mixed"
+    raised = None
+    if billed and job.budget_usd is None:
+        _refuse(refusals, _job.JobError("job.shape", field="budget_usd", why="missing"))
+        billed = False
+    if billed:
+        job, raised = floored(job)
     w = None
     from apilane import write as _write
     if _write.writing(job):
@@ -180,6 +203,64 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None, refusals=N
                     list(job.dirs))
     # al21b R2, R3, R9: before the money checks
     ck = check_plan(job, lane, roots, refusals=refusals, start=start)
+    if models is None:
+        from apilane import types as _types
+        models = {name: t.model for name, t in _types.TYPES.items()}
+    out = {"id": job.id}
+    warn, said = [], None
+    if billed:
+        spend, grants, warn = _money(job, raised, lane, roots, now, refusals)
+        out.update(spend)
+    out["dirs"] = dirs
+    out["shards"] = [_shard_plan(s, c, models) for s, c in zip(job.shards, chosen)]
+    if billed:
+        for row, grant in zip(out["shards"], grants):
+            row.update(grant)
+    if any(c.by != _choose.DEFAULT for c in chosen):
+        for row, c in zip(out["shards"], chosen):
+            row.update(provider=c.name, chosen_by=c.by)
+    if kind is not None:
+        out["kind"] = kind
+        unused = {k: getattr(job, k) for k in ("budget_usd", "max_shard_usd")
+                  if getattr(job, k) is not None}
+        if unused and kind == "endpoint":
+            out["unused"] = unused
+    if w is not None:
+        out["write"] = w
+    if ck is not None:
+        out["check"] = ck
+    if raised:
+        out["raised"] = raised
+    if warn:
+        out["warn"] = warn
+    if billed:
+        from apilane import month as _month
+        said = _month.notices(roots, lane, now=now)     # al17 B3: read here, marked by a run
+    if said:
+        out["month"] = [dict(f, code=c) for c, f in said]
+    return out
+
+
+def _shard_plan(shard, choice, models):
+    """A shard's line of the plan, its money and its provider aside: on an endpoint the model and
+    the tokens a turn that `provider.make` gives, else the type's model, or Fable where asked."""
+    row = {"label": shard.label, "type": shard.type}
+    if choice.kind == "endpoint":
+        row["model"] = choice.endpoint.model
+        if choice.endpoint.max_total_tokens is not None:
+            row["max_total_tokens"] = choice.endpoint.max_total_tokens
+    elif choice.kind is None:
+        row["model"] = None
+    else:
+        row["model"] = models.get(shard.type)
+        if getattr(shard, "fable", False) is True:      # al16 T3: the shard asked for Fable
+            from apilane import types as _types
+            row["model"] = _types.FABLE
+    return row
+
+
+def _money(job, raised, lane, roots, now, refusals):
+    """(the plan's sums, each shard's grant and ceiling, its warnings) of a key-billed job."""
     from apilane.config import SOFT
     asked = asked_usd(job, raised)
     warn = []       # al17 B2: past a ceiling warns, past SOFT times it refuses
@@ -201,38 +282,24 @@ def plan(job, *, lane, roots, models=None, check_dirs=None, now=None, refusals=N
                                       max_day_usd=lane.max_day_usd, hard_usd=hard))
     else:
         warn.extend(day_warn(job.budget_usd, asked, day_sum, lane.max_day_usd, hard))
-    if models is None:
-        from apilane import types as _types
-        models = {name: t.model for name, t in _types.TYPES.items()}
     worst = pools.BudgetPool(job.budget_usd)
     floors = _floors(job)
     asks = pools.wants(job.max_shard_usd, job.budget_usd, floors)
-    shards = []
-    for n, (s, asked) in enumerate(zip(job.shards, asks)):
+    grants = []
+    for n, asked in enumerate(asks):
         grant = worst.reserve(pools.capped(asked, worst.available, sum(floors[n + 1:]), floors[n]))
         worst.settle(grant, grant)
-        model = models.get(s.type)
-        if getattr(s, "fable", False) is True:      # al16 T3: the shard asked for Fable
-            from apilane import types as _types
-            model = _types.FABLE
-        shards.append({"label": s.label, "type": s.type, "model": model,
-                       "grant_usd": round(grant, 6),
+        grants.append({"grant_usd": round(grant, 6),
                        "ceiling_usd": round(grant / pools.OVERSHOOT, 6)})
-    out = {"id": job.id, "budget_usd": job.budget_usd, "day_sum_usd": day_sum,
-           "worst_usd": round(worst.settled, 6), "dirs": dirs, "shards": shards}
-    if w is not None:
-        out["write"] = w
-    if ck is not None:
-        out["check"] = ck
-    if raised:
-        out["raised"] = raised
-    if warn:
-        out["warn"] = warn
-    from apilane import month as _month
-    said = _month.notices(roots, lane, now=now)     # al17 B3: read here, marked by a run
-    if said:
-        out["month"] = [dict(f, code=c) for c, f in said]
-    return out
+    return ({"budget_usd": job.budget_usd, "day_sum_usd": day_sum,
+             "worst_usd": round(worst.settled, 6)}, grants, warn)
+
+
+def unbuilt(p):
+    """Raise `provider.unbuilt` where the plan `p` is on an endpoint: the run of one is not built,
+    so nothing after the plan is done for it."""
+    if (p or {}).get("kind"):
+        raise FanoutError("provider.unbuilt", id=p.get("id"))
 
 
 def check_plan(job, lane, roots, refusals=None, start=None):
@@ -1251,6 +1318,7 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
         told(event, **fields)
     p = plan(job, lane=lane, roots=roots, models=models, check_dirs=check_dirs, now=now,
              start=False)
+    unbuilt(p)
     if events is not None:
         # al25 R3: the job as it was read, before its floors and the reservation, kept for a
         # resume; where it cannot be written the job runs, and `resume` reads `run.path`
