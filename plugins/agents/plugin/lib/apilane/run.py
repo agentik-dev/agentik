@@ -138,6 +138,14 @@ def tokens(usage):
     return {name: sum(got.get(key, 0) for got in usage.values()) for name, key in TOKENS}
 
 
+def turn_tokens(usage, envelope):
+    """`tokens(usage)`, each count the higher of it and the one on the turn's own `result` line
+    (`envelope`, None where it has none): a real server says a message's output there alone."""
+    said = envelope.get("usage") if envelope else None
+    own = _highest({}, said if isinstance(said, dict) else {})
+    return {name: max(n, own.get(key, 0)) for (name, key), n in zip(TOKENS, tokens(usage).values())}
+
+
 def earlier_counts(path):
     """The turns a helper's run.json counted before this one; none of it that is no count."""
     got = (_runs._read_own(path) or {}).get("tokens_by_turn")
@@ -270,7 +278,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     if tree:
         record.update({k: write.get(k) for k in ("repo", "worktree", "branch", "from", "from_sha")})
     run_json = os.path.join(run_dir, "run.json")
-    usage = {}      # each message's highest `usage`, by its id
+    usage, own = {}, None       # each message's highest `usage`, by its id; the turn's result line
     # on an endpoint the record counts every turn: `tokens_by_turn`, and `tokens`, their sum
     counts = earlier_counts(run_json) if provider is not None and suffix else []
 
@@ -284,7 +292,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         ended = _now()
         record.update(state=state, rc=rc, ended=ended, cost_usd=cost_usd)
         if provider is not None:
-            count(counts + [dict(tokens(usage), turn=turn if suffix else 1)])
+            count(counts + [dict(turn_tokens(usage, own), turn=turn if suffix else 1)])
         if isinstance(reason, str) and reason:
             record["reason"] = reason
         _write_json(run_json, record)
@@ -368,7 +376,8 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     text = got["result"]
     envelope = None if timed_out else got["envelope"]
     # tw4 n233: a turn cut at its deadline after its own result line keeps the billed figure
-    billed = _cost(got["envelope"] if got.get("own") is True else envelope)
+    own = got["envelope"] if got.get("own") is True else None
+    billed = _cost(own or envelope)
     record["stream"] = {"lines": got["lines"], "bad": got["bad"], "dropped": got["dropped"],
                         "turns": got["turns"]}
 

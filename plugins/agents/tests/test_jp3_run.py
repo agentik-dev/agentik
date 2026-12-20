@@ -1991,6 +1991,43 @@ class K7Records(Box):
         row = self.status("j-write")
         self.assertEqual((row["tokens"], row["helpers"][0]["tokens"]), (total, total))
 
+    def test_the_output_a_server_gives_on_the_result_line_alone(self):
+        """A real server's form: each message's lines say 0 for output, and the turn's `result`
+        line has the count. Each count is the higher of that line's and the messages' sum."""
+        def usage(inp, read, made, out):
+            return {"usage": {"input_tokens": inp, "cache_read_input_tokens": read,
+                              "cache_creation_input_tokens": made, "output_tokens": out}}
+        turns = [[["write", ["one.txt", "1\n"]], said("a", 1008, 0), said("a", 1008, 0),
+                  said("b", 979, 0, 1056), result(**usage(1987, 1056, 0, 1868))],
+                 [["write", ["two.txt", "2\n"]], said("c", 30, 0, 7, 5),
+                  result(**usage(20, 9, 0, 12))]]
+        self.user(OFF, endpoint(max_total_tokens=3100))     # 3043 in the messages of turn 1
+        rc, out, _err = self.go(self.box("implement", writing=True, check=K2Runs.CHECK,
+                                         scripts=[turns]), "--json")
+        self.settled()
+        self.assertEqual(rc, 0, out)
+        rec = self.read("runs/j-write-01/run.json")
+        self.assertEqual(rec["tokens_by_turn"], [
+            {"turn": 1, "input": 1987, "cache_read": 1056, "cache_creation": 0, "output": 1868},
+            {"turn": 2, "input": 30, "cache_read": 9, "cache_creation": 5, "output": 12}])
+        total = {"input": 2017, "cache_read": 1065, "cache_creation": 5, "output": 1880}
+        row = self.status("j-write")
+        self.assertEqual([rec["tokens"], json.loads(out)["shards"][0]["tokens"], row["tokens"],
+                          row["helpers"][0]["tokens"]], [total] * 4)
+
+    def test_a_result_line_that_does_not_count(self):
+        """One whose `usage` holds no count, and one that came after the lane ended the turn."""
+        odd = {"input_tokens": True, "cache_read_input_tokens": -1, "output_tokens": "9"}
+        self.user(OFF, endpoint(max_total_tokens=50))
+        self.go(self.box("review", "review", "review", scripts=[
+            [[said(), result(usage=odd)]], [[said(), result(usage=["made-up"])]],
+            [[["deaf", 1], said(inp=100), ["sleep", 1],
+              result(usage={"input_tokens": 500, "output_tokens": 999})]]]))
+        self.settled()
+        shards = self.read("fanouts/j-read/fanout.json")["shards"]
+        self.assertEqual([(s["state"], s["tokens"]["input"], s["tokens"]["output"])
+                          for s in shards], [("ok", 10, 2), ("ok", 10, 2), ("ceiling", 100, 2)])
+
     def test_a_turn_past_the_ceiling(self):
         self.user(OFF, endpoint(max_total_tokens=50))
         rc, out, _err = self.go(self.box("review", "review", scripts=[
