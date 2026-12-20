@@ -386,12 +386,13 @@ def _own(pid, command, args):
     """R6: the names process `pid` goes by, from its `ps` row (`ucomm`, `args`): its command and
     its first word by base name, as before, and the agent an interpreter hosts, read from the
     argv the kernel holds (`argv_of`), never from `args` split on spaces; None where an
-    interpreter's argv cannot be read."""
+    interpreter's argv cannot be read or its first word names no interpreter (build 4, review 3
+    F1: an empty argv[0] shifts the words the kernel holds, so the reading fails closed)."""
     words = args.split()
     own = {os.path.basename(command)} | {os.path.basename(word) for word in words[:1]}
     if _interpreter(command) or any(_interpreter(word) for word in words[:1]):
         whole = argv_of(pid)
-        if not whole:
+        if not whole or not _interpreter(whole[0]):
             return None
         agent = hosted(whole, True)
         if agent:

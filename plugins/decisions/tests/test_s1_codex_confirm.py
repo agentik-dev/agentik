@@ -225,5 +225,55 @@ class SpacedInterpreter(unittest.TestCase):
                 self.assertEqual(batchaccept.ancestor_names(), ["codex", "node", "launchd"])
 
 
+# Build 4 (review 3 F1): a fake `sysctl` that hands `argv_of` a KERN_PROCARGS2 buffer of our own
+def kbuf(argc, body):
+    """A KERN_PROCARGS2 buffer: argc, then the exec path, its padding, argv and the environment."""
+    return argc.to_bytes(4, sys.byteorder) + body
+
+
+class FakeLibc:
+    """`sysctl` as `argv_of` calls it: KERN_ARGMAX, then KERN_PROCARGS2 filled with `payload`."""
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    def sysctl(self, mib, n, out, sizep, newp, newlen):
+        import ctypes
+        if n.value == 2:
+            out._obj.value = 4096
+            return 0
+        ctypes.memmove(out, self.payload, len(self.payload))
+        sizep._obj.value = len(self.payload)
+        return 0
+
+
+EMPTY_ARGV0 = kbuf(2, b"/usr/local/bin/node\0\0\0\0/x/my tools/codex\0K=V\0")  # argv "" '<sp>/codex'
+PERSON_TOOL = kbuf(3, b"/usr/local/bin/node\0\0\0node\0/x/tool.js\0codex\0K=V\0")      # node /x/tool.js codex
+
+
+def own_of(module, payload, args):
+    """`module._own` of a `node` row whose kernel argv is `payload`."""
+    from unittest import mock as _mock
+    with _mock.patch("ctypes.CDLL", lambda *a, **k: FakeLibc(payload)), \
+            _mock.patch.object(sys, "platform", "darwin"):
+        return module.argv_of(4242), module._own(4242, "node", args)
+
+
+MOD = batchaccept
+
+
+class EmptyArgv0(unittest.TestCase):
+    """Build 4 (review 3 F1): an empty argv[0] shifts the kernel's words; the row fails closed."""
+
+    def test_b4_an_empty_argv0_before_a_spaced_codex_refuses(self):
+        _, own = own_of(MOD, EMPTY_ARGV0, "node /x/my tools/codex")
+        self.assertIsNone(own)
+
+    def test_b4_a_persons_node_tool_with_a_codex_word_passes(self):
+        argv, own = own_of(MOD, PERSON_TOOL, "node /x/tool.js codex")
+        self.assertEqual(argv, ["node", "/x/tool.js", "codex"])
+        self.assertEqual(own, {"node"})
+
+
 if __name__ == "__main__":
     unittest.main()
