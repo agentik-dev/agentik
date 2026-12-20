@@ -44,13 +44,14 @@ WORD = "zebrafog-quill"          # a made-up credential: it must appear nowhere 
 R6 = {
     "route.listen": "The loopback address the router listens on.",
     "route.upstream": "Where the router sends a request for a Claude model, its headers untouched.",
-    "route.local_default_effort": "The effort a local request gets when it names none.",
-    "route.local_max_effort": "The highest effort a local request may ask for.",
-    "route.local_max_tokens": "The most output tokens a local request may ask for.",
-    "route.local_concurrency": "How many local requests run at once; the rest wait their turn.",
     "route.timeout_s": "The seconds the router waits on a backend before it gives up.",
     "route.log": "The file the router writes one line a request to: sizes and names, never content.",
 }
+# R22: the four harness limit variables govern nothing under the provider table (R7), so
+# describe config lists them no more than it lists AGENTROUTE_BACKENDS
+HARNESS_LIMITS = ("AGENTROUTE_LOCAL_MAX_TOKENS", "AGENTROUTE_LOCAL_CONCURRENCY",
+                  "AGENTROUTE_LOCAL_DEFAULT_EFFORT", "AGENTROUTE_LOCAL_MAX_EFFORT")
+HARNESS_LIMIT_KEYS = tuple("route." + n[len("AGENTROUTE_"):].lower() for n in HARNESS_LIMITS)
 # R7: the keys of what is no longer read; describe config lists none of them
 RETIRED_KEYS = ("route.local_url", "route.local_model", "route.local_auth", "route.backends_file",
                 "backends.default.url", "backends.default.model", "backends.default.auth",
@@ -317,10 +318,13 @@ class Plug(unittest.TestCase):
             if s["default"] is not None:
                 self.assertEqual(s["value"], s["default"], s["key"])
         by = self.by_key(doc)
-        held = int(re.search(r'env_num\("LOCAL_MAX_TOKENS", "(\d+)"\)', read("agentroute")).group(1))
-        self.assertEqual(by["route.local_max_tokens"]["value"], held)
-        self.assertEqual(by["route.local_max_tokens"]["default"], held)
-        self.assertIs(type(by["route.local_max_tokens"]["value"]), int)
+        # R22: the harness's limit variables are no row; a route variable's default is still
+        # the script's own, read from it
+        held = float(re.search(r'env_num\("TIMEOUT_S", "(\d+)", float\)', read("agentroute")).group(1))
+        self.assertEqual(by["route.timeout_s"]["value"], held)
+        self.assertEqual(by["route.timeout_s"]["default"], held)
+        for key in HARNESS_LIMIT_KEYS:
+            self.assertNotIn(key, by)
         for key, summary in R6.items():
             self.assertEqual(by[key]["summary"], summary, key)
         for key in RETIRED_KEYS:
@@ -343,15 +347,17 @@ class Plug(unittest.TestCase):
     # 3
     def test_3_env(self):
         before = self.snapshot()
-        doc = self.config_read(AGENTROUTE_LOCAL_MAX_TOKENS="4096", AGENTROUTE_LOCAL_AUTH=WORD)
+        # R22: the variable here is the router's timeout, since the harness's limit variables
+        # are no row
+        doc = self.config_read(AGENTROUTE_TIMEOUT_S="4096", AGENTROUTE_LOCAL_AUTH=WORD)
         self.assertEqual(doc["layers"][1]["name"], "env")       # R7: the rig layer is gone
         self.assertTrue(doc["layers"][1]["present"])
-        s = self.by_key(doc)["route.local_max_tokens"]
+        s = self.by_key(doc)["route.timeout_s"]
         self.assertEqual(s["value"], 4096)
         self.assertEqual(s["source"], {"layer": "env", "path": None, "line": None})
         self.assertEqual([v["layer"] for v in s["values"]], ["default", "env"])
         self.assertEqual(s["change"]["kind"], "launch")
-        self.assertTrue(s["change"]["command"].startswith("AGENTROUTE_LOCAL_MAX_TOKENS=VALUE "))
+        self.assertTrue(s["change"]["command"].startswith("AGENTROUTE_TIMEOUT_S=VALUE "))
         self.assertIs(s["live"], False)
         by = self.by_key(doc)
         # R7: AGENTROUTE_LOCAL_AUTH is not read, so no key shows it, set or not
@@ -367,7 +373,8 @@ class Plug(unittest.TestCase):
         by = self.by_key(self.config_read())
         keys = set(by)
         self.assertEqual(by["route.local_default"]["change"]["kind"], "file")
-        route = set(re.findall(r'\benv(?:_num)?\("([A-Z0-9_]+)"', read("agentroute"))) - {"BACKENDS"}
+        route = (set(re.findall(r'\benv(?:_num)?\("([A-Z0-9_]+)"', read("agentroute"))) - {"BACKENDS"}
+                 - {n[len("AGENTROUTE_"):] for n in HARNESS_LIMITS})        # R22
         local = set(re.findall(r'(?m)^[A-Za-z_]+="?\$\{(CLAUDE_LOCAL_[A-Z0-9_]+):-',
                                read("claude-local")))
         rig = set(re.findall(r"\$\{(LOCALRIG_[A-Z0-9_]+):-", read("localrig")))
@@ -708,6 +715,108 @@ class Plug(unittest.TestCase):
         self.assertNotIn(self.backends, [layer["path"] for layer in doc["layers"]])
         self.assertEqual(self.run_a("doctor", "--json").returncode, 0)
         self.unchanged(before)
+
+    # review 1, B6 (brief 4, F6): the base's test_16, moved onto the provider table. A name
+    # that is no key segment is left out with one `unknown` warning, in the user file and
+    # under the harness's variable (where any JSON name is possible)
+    def test_16_provider_name_alphabet(self):
+        segment = re.compile(r"[a-z0-9_-]+\Z")
+        entry = {"kind": "endpoint", "url": "http://127.0.0.1:7", "model": "made-up-one"}
+        for where in ("file", "env"):
+            with self.subTest(where=where):
+                extra = {}
+                if where == "file":
+                    self.write_user("providers:\n  Big:\n    kind: endpoint\n    url: http://127.0.0.1:7\n"
+                                    "    model: made-up-one\n  ok-1_x:\n    kind: endpoint\n"
+                                    "    url: http://127.0.0.1:7\n    model: made-up-one\n")
+                    want = ["providers.Big"]
+                else:
+                    extra = {"AGENTROUTE_BACKENDS": json.dumps({"Big Name": entry, "": entry, "a.b": entry,
+                                                                 "ok-1_x": entry})}
+                    want = ["providers.", "providers.Big Name", "providers.a.b"]
+                doc = self.config_read(**extra)
+                for s in doc["settings"]:
+                    self.assertTrue(all(segment.match(p) for p in s["key"].split(".")), s["key"])
+                by = self.by_key(doc)
+                self.assertIn("providers.ok-1_x.url", by)
+                self.assertEqual(sorted(w["key"] for w in doc["warnings"]), want)
+                for w in doc["warnings"]:
+                    self.assertEqual(w["reason"], "unknown")
+                    self.assertEqual(w["path"], self.user if where == "file" else None)
+                    self.assertIsNone(w["line"])
+
+    # review 1, B6 (brief 4, F6): the base's test_17, moved onto the provider table. While
+    # AGENTROUTE_BACKENDS is set the user file is not read, so every providers.* key and
+    # local_default carry that variable's launch line, the file's nowhere
+    def test_17_providers_from_env_launch_line(self):
+        self.write_user("providers:\n  x:\n    kind: endpoint\n    url: http://127.0.0.1:7\n"
+                        "    model: mx\nlocal_default: x\n")
+        line = "AGENTROUTE_BACKENDS=VALUE agentik agents local"
+        values = ('{"default":{"kind":"endpoint","url":"http://127.0.0.1:3","model":"m"},"hare":{}}',
+                  '{"hare":{}}', "[")
+        for value in values:
+            with self.subTest(value=value):
+                doc = self.config_read(AGENTROUTE_BACKENDS=value)
+                keys = [s for s in doc["settings"]
+                        if s["key"].startswith("providers.") or s["key"] == "route.local_default"]
+                names = [s["key"] for s in keys]
+                if value != "[":
+                    self.assertIn("providers.hare.kind", names)
+                if value == values[0]:
+                    self.assertIn("providers.default.url", names)
+                self.assertNotIn("providers.x.url", names)
+                self.assertIn("route.local_default", names)
+                for s in keys:
+                    self.assertEqual(s["change"]["kind"], "launch", s["key"])
+                    self.assertEqual(s["change"]["command"], line, s["key"])
+                    self.assertIsNone(s["change"]["path"])
+                    self.assertIsNone(s["change"]["block"])
+        by = self.by_key(self.config_read())
+        for key in ("providers.x.url", "route.local_default"):
+            self.assertEqual((by[key]["change"]["kind"], by[key]["change"]["path"],
+                              by[key]["change"]["block"]), ("file", self.user, "providers"), key)
+
+    # review 1, B5 (brief 4, F5, R22): beside a user file the four harness limit variables
+    # govern nothing, so no row names them, set or not
+    def test_26_harness_limits_no_row(self):
+        self.write_user("providers:\n  v:\n    kind: endpoint\n    url: http://127.0.0.1:7\n"
+                        "    model: made-up-one\nlocal_default: v\n")
+        four = dict(zip(HARNESS_LIMITS, ("5", "9", "low", "low")))
+        for extra in ({}, four):
+            with self.subTest(set=bool(extra)):
+                doc = self.config_read(**extra)
+                self.assertIn("providers.v.url", self.by_key(doc))
+                for s in doc["settings"]:
+                    self.assertNotIn(s["key"], HARNESS_LIMIT_KEYS)
+                    said = json.dumps(s)
+                    for name in HARNESS_LIMITS:
+                        self.assertNotIn(name, said, s["key"])
+
+    # review 1, B1 and B3 (brief 4, F1, F3): a url urlsplit refuses is listed and answers, and a
+    # user file that is a FIFO is a fault of the file inside 3 s, never a wait
+    def test_27_unsplittable_url_and_fifo(self):
+        for bad in ("http://[::1", "http://exa\u2100mple.test"):
+            with self.subTest(url=bad):
+                self.write_user('providers:\n  bad:\n    kind: endpoint\n    url: "%s"\n'
+                                "    model: made-up-one\n  v:\n    kind: endpoint\n"
+                                "    url: http://127.0.0.1:7\n    model: made-up-one\nlocal_default: v\n" % bad)
+                run = self.run_a("describe", "config", "--json")
+                self.assertNotIn(b"Traceback", run.stdout + run.stderr)
+                by = self.by_key(self.answer(run))
+                self.assertEqual(by["providers.bad.url"]["value"], bad)
+                self.assertEqual(by["providers.v.url"]["value"], "http://127.0.0.1:7")
+        os.remove(self.user)
+        os.mkfifo(self.user)
+        start = time.monotonic()
+        try:
+            run = subprocess.run(SANDBOX + [A, "describe", "config", "--json"], cwd=self.t,
+                                 env=self.env(), capture_output=True, timeout=3)
+        except subprocess.TimeoutExpired:
+            self.fail("describe config still blocked on a FIFO after 3 s")
+        self.assertLess(time.monotonic() - start, 3)
+        doc = self.answer(run)
+        self.assertEqual([(w["reason"], w["path"]) for w in doc["warnings"]], [("unreadable", self.user)])
+        self.assertEqual([k for k in self.by_key(doc) if k.startswith("providers.")], [])
 
     # C2 of the row's third build (R15): with no wrapper, HOME a temp folder is not the account's
     # home, so the read names the fault and the two homes, lists no provider and shows no value

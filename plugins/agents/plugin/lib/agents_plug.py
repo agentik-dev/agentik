@@ -75,7 +75,10 @@ READS = [
 # in a shell script, its default after it; `verb` is the line a `launch` change starts.
 SETTINGS = [
     {"group": "route", "script": "agentroute", "read": "python", "prefix": "AGENTROUTE_",
-     "skip": ("BACKENDS",), "verb": "agentik agents local",
+     # R22: the harness's four limit variables govern nothing under the provider table (R7),
+     # so they are no row, as AGENTROUTE_BACKENDS is none
+     "skip": ("BACKENDS", "LOCAL_MAX_TOKENS", "LOCAL_CONCURRENCY", "LOCAL_DEFAULT_EFFORT",
+              "LOCAL_MAX_EFFORT"), "verb": "agentik agents local",
      "note": "The router reads it when it starts; a shell profile keeps it."},
     {"group": "providers", "read": "providers", "prefix": "AGENTROUTE_", "variable": "BACKENDS",
      "note": "The user file is edited by hand; the router reads it when it starts."},
@@ -104,10 +107,6 @@ SUMMARIES = {
     "route.listen": "The loopback address the router listens on.",
     "route.upstream": "Where the router sends a request for a Claude model, its headers untouched.",
     "route.local_models": "More model names the router sends to the local backend, comma-separated.",
-    "route.local_default_effort": "The effort a local request gets when it names none.",
-    "route.local_max_effort": "The highest effort a local request may ask for.",
-    "route.local_max_tokens": "The most output tokens a local request may ask for.",
-    "route.local_concurrency": "How many local requests run at once; the rest wait their turn.",
     "route.local_strip_token_reminder": "Whether a local request loses the token reminder that "
                                         "defeats the prompt cache.",
     "route.ping_after_s": "The seconds a silent stream waits before the router sends a ping.",
