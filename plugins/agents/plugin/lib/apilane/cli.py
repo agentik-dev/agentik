@@ -306,12 +306,15 @@ def example_obj(kind):
     shard = {"label": "part-1", "type": kind, "prompt": "What this helper is to do, in full.",
              "fable": False}
     job = {"schema": _job.SCHEMA, "id": "example-" + kind, "tag": "example",
+           "provider": "anthropic",
            "budget_usd": round(floor * n, 2), "max_shard_usd": floor, "jobs": n,
            "timeout_sec": _job.DEFAULT_TIMEOUT_SEC, "dirs": [] if writes else [EXAMPLE_PATH]}
     notes = {
         "schema": "the job's schema, as it is",
         "id": "the job's id: letters, digits and dashes, at most 64; omitted, one is made",
         "tag": "an optional word that groups jobs in fanout status",
+        "provider": "optional: anthropic, the key-billed models, or a provider the user's file "
+                    "declares; omitted, the repository's file may name one, else anthropic",
         "budget_usd": "the most the whole job spends; under the types' floors it is raised to them",
         "max_shard_usd": "the most one helper spends; optional",
         "jobs": "how many helpers run at once",
