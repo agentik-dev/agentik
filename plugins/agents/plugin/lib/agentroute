@@ -456,11 +456,25 @@ def auth_summary(headers) -> dict:
 
 
 # --------------------------------------------------------------------------- relay
-def control_char(c: str) -> bool:
-    """A control character but a tab, the ones a header parser may read as a line end included
-    (0x0b, 0x0c, 0x1c to 0x1e, 0x85, U+2028, U+2029): C0, DEL, C1 and the two separators."""
-    o = ord(c)
-    return (o < 32 and c != "\t") or 0x7f <= o <= 0x9f or c in "\u2028\u2029"
+SEPARATORS = (("\xe2\x80\xa8", "the bytes e2 80 a8 (U+2028)"), ("\xe2\x80\xa9", "the bytes e2 80 a9 (U+2029)"))
+
+
+def refused_byte(v: str) -> str:
+    """R26: the words for the first byte of a header value that RFC 9110 bars from a field value
+    or a header parser may read as a line end, "" where it holds none. The server reads a value's
+    bytes one character a byte (latin-1), and the value is never decoded as UTF-8 first: a byte
+    below 0x20 but a tab, 0x7f, 0x85, or the UTF-8 form of U+2028 or U+2029. Any other byte from
+    0x80 up passes."""
+    for i, c in enumerate(v):
+        o = ord(c)
+        if (o < 32 and c != "\t") or o in (0x7f, 0x85):
+            return "the byte 0x%02x" % o
+        for seq, words in SEPARATORS:
+            if v.startswith(seq, i):
+                return words
+        if c in "\u2028\u2029":                 # a value that did not come off the wire
+            return "U+%04X" % o
+    return ""
 
 
 def connect(base: str):
@@ -572,13 +586,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             write_ledger(rec)
             return
         if path.startswith("/v1/messages") and hit:
-            folded = [k for k, v in self.headers.items() if any(control_char(c) for c in v)]
+            folded = [(k, refused_byte(v)) for k, v in self.headers.items() if refused_byte(v)]
             if folded:
-                # R21, R24: a header value that holds a line break (a folded line) or any other
-                # control character but a tab is never relayed
-                msg = (f"agentroute: the header {folded[0]} holds a line break or a control "
-                       "character; a local request is refused rather than relay it. Send each "
-                       "header on one line, with no control character but a tab.")
+                # R21, R26: a header value that holds a line break (a folded line), another control
+                # byte but a tab, or a byte a parser may read as a line end is never relayed
+                msg = (f"agentroute: the header {folded[0][0]} holds {folded[0][1]}, which RFC 9110 bars "
+                       "from a field value or a header parser may read as a line end; a local request "
+                       "is refused rather than relay it. Send each header on one line, with no control "
+                       "character but a tab.")
                 self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": msg}})
                 rec.update({"route": "local-refused-header", "status": 400, "model_in": body.get("model"),
                             "backend": hit[0].name, "error": msg, "wall_s": round(time.time() - t0, 3)})

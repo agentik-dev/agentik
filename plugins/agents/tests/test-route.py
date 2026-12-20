@@ -2086,12 +2086,12 @@ def key_echo_stub(key_seen: list):
     return Echo
 
 
-def raw_post(port: int, head: str, body: dict) -> tuple:
-    """(status, body) of a POST to /v1/messages whose header lines are written as given."""
+def raw_post(port: int, head: str, body: dict, path: str = "/v1/messages", enc: str = "utf-8") -> tuple:
+    """(status, body) of a POST to a path whose header lines are written as given (in `enc`)."""
     raw = json.dumps(body).encode()
     s = socket.create_connection(("127.0.0.1", port), 10)
-    s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: made-up.invalid\r\nContent-Type: application/json\r\n"
-              + head.encode() + b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(raw) + raw)
+    s.sendall(b"POST " + path.encode() + b" HTTP/1.1\r\nHost: made-up.invalid\r\nContent-Type: application/json\r\n"
+              + head.encode(enc) + b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(raw) + raw)
     data = b""
     try:
         while True:
@@ -2560,6 +2560,31 @@ def fix9_checks() -> None:
                   f"{key} {label}: v is served, bad is a 400 with R3's words, its server gets none",
                   f"{st} {st2} {len(B.seen)} {data[:200]!r}")
             reach_stop(proc)
+
+    print("== fix9 L3: a local route refuses the bytes RFC 9110 bars or a parser reads as a line end, and no other ==")
+    cfg.write_text(f"providers:\n{v_entry}local_default: v\n", encoding="utf-8")
+    proc, port = reach_serve(env())
+    body = {"model": "local/v", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}
+    for value, enc in (("ua/1 a \u2013 b", "utf-8"), ("ua/1 it\u2019s", "utf-8"), ("ua/1 \U0001f642", "utf-8"),
+                       ("ua/1 \u4e16\u754c", "utf-8"), ("ua/1 caf\u00e9", "utf-8"), ("ua/1 caf\u00e9", "latin-1")):
+        V.seen.clear()
+        st, data = raw_post(port, f"User-Agent: {value}\r\n", body, enc=enc)
+        want = value.encode(enc).decode("latin-1")
+        got_ua = V.seen[-1]["headers"].get("user-agent") if V.seen else None
+        check(st == 200 and len(V.seen) == 1 and got_ua == want,
+              f"User-Agent {value.encode(enc)!r}: a 200, the provider receives the value intact", f"{st} {got_ua!r} {data[:200]!r}")
+    for path in ("/v1/messages", "/v1/messages/count_tokens"):
+        V.seen.clear()
+        st, data = raw_post(port, "X-Title: a \u2013 b\r\n", body, path=path)
+        check(st == 200, f"X-Title with an en dash on {path} (a header that is not relayed): a 200", f"{st} {data[:200]!r}")
+        for head, named in (("User-Agent: ua/1 \u00c5ngstrom\r\n", b"0x85"), ("X-Title: a\u2028b\r\n", b"e2 80 a8"),
+                            ("X-Title: a\u2029b\r\n", b"e2 80 a9"), ("X-Title: a\x7fb\r\n", b"0x7f")):
+            V.seen.clear()
+            st, data = raw_post(port, head, body, path=path)
+            check(st == 400 and named in data and not V.seen,
+                  f"{head.strip()!r} on {path}: a 400 that names {named.decode()}, no request to the provider",
+                  f"{st} {len(V.seen)} {data[:200]!r}")
+    reach_stop(proc)
 
 
 
