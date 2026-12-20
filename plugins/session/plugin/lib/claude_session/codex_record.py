@@ -1,0 +1,316 @@
+"""The one reader of a Codex session's record (row s2-codex-respawn, ruling R1).
+
+Codex writes each session to `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<local time>-<id>.jsonl`
+(CODEX_HOME defaults to `~/.codex`), one JSON object a line, `{timestamp, type, payload}`.
+Its format "isn't a stable interface", so this module alone reads it, pinned by a sample of
+version 0.179.0 (the tests hold a made-up copy of each kind of line read here):
+
+- the first line, `type: session_meta`: `payload.id`, `payload.cwd`, `payload.timestamp`
+  (ISO 8601, UTC) and `payload.cli_version`;
+- `type: turn_context`: `payload.model`, the model of the turn;
+- `type: event_msg`, `payload.type` `task_started` (or `turn_started`): a turn begins, with
+  `payload.model_context_window`; `task_complete`, `turn_complete` or `turn_aborted`: the
+  turn has ended;
+- `type: event_msg`, `payload.type: token_count`: `payload.info` (null before the first
+  answer) with `last_token_usage.total_tokens` and `model_context_window`, and
+  `payload.rate_limits` with `primary` and `secondary`, each null or `{used_percent,
+  window_minutes, resets_at}`.
+
+Nothing is written at Codex's exit: the launcher learns it from its child. Any other line
+kind is passed over; a first line of another form, or a line that is not JSON before the
+last, is `Unread`, which ends the chain with words, never a restart.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+PINNED = "0.179.0"                   # the version whose record the sample was taken from
+TURN_START = ("task_started", "turn_started")
+TURN_END = ("task_complete", "turn_complete", "turn_aborted")
+FIVE_HOURS, WEEK = 300, 10080        # `window_minutes` of the two windows the band names
+SLACK = 2.0                          # seconds a record's start may precede the launcher's clock
+NAME = re.compile(r"^rollout-.*\.jsonl$")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+class Unread(ValueError):
+    """A record this reader does not know, in one line."""
+
+
+def home(env) -> Path:
+    h = env.get("CODEX_HOME")
+    return Path(h) if h else Path(env.get("HOME") or os.path.expanduser("~")) / ".codex"
+
+
+def sessions(env) -> Path:
+    return home(env) / "sessions"
+
+
+def _epoch(iso) -> float | None:
+    if not isinstance(iso, str):
+        return None
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _real(p) -> str:
+    try:
+        return os.path.realpath(str(p))
+    except (OSError, ValueError):
+        return str(p)
+
+
+def meta(path) -> dict:
+    """The first line's id, cwd, start (epoch) and version. Raises Unread."""
+    try:
+        with open(path, "rb") as f:
+            first = f.readline(1 << 20)
+    except OSError as e:
+        raise Unread(f"the record cannot be read ({e.strerror or e})") from None
+    try:
+        d = json.loads(first)
+    except ValueError:
+        raise Unread("the record's first line is not JSON") from None
+    p = d.get("payload") if isinstance(d, dict) else None
+    if not (isinstance(d, dict) and d.get("type") == "session_meta" and isinstance(p, dict)
+            and isinstance(p.get("id"), str) and isinstance(p.get("cwd"), str)
+            and _epoch(p.get("timestamp")) is not None):
+        raise Unread("the record's first line is not a session_meta of the form "
+                     f"{PINNED} writes")
+    return {"id": p["id"], "cwd": p["cwd"], "started": _epoch(p["timestamp"]),
+            "version": p.get("cli_version") if isinstance(p.get("cli_version"), str) else None}
+
+
+def _days(since: float, now: float) -> list:
+    d, out = datetime.fromtimestamp(since) - timedelta(days=1), []
+    while d.date() <= (datetime.fromtimestamp(now) + timedelta(days=1)).date():
+        out.append(d.strftime("%Y/%m/%d"))
+        d += timedelta(days=1)
+    return out
+
+
+def files(root: Path, since: float, now: float | None = None) -> list:
+    """The record files under `root`'s day folders from the day before `since` on, whose
+    mtime is at or after `since` less SLACK, oldest first."""
+    now = time.time() if now is None else now
+    out = []
+    for day in _days(since, now):
+        try:
+            names = os.listdir(root / day)
+        except OSError:
+            continue
+        for n in names:
+            p = root / day / n
+            try:
+                if NAME.match(n) and p.stat().st_mtime >= since - SLACK:
+                    out.append(p)
+            except OSError:
+                pass
+    return sorted(out, key=lambda p: p.stat().st_mtime if p.exists() else 0)
+
+
+def started_here(root: Path, cwd, since: float) -> list:
+    """The records of the folder `cwd` that began at or after `since` (less SLACK): the
+    one a start made is among them. A record whose first line is unread is passed over
+    here; the caller names it when none other is found."""
+    want, out = _real(cwd), []
+    for p in files(root, since):
+        try:
+            m = meta(p)
+        except Unread:
+            continue
+        if _real(m["cwd"]) == want and m["started"] >= since - SLACK:
+            out.append(p)
+    return out
+
+
+def by_thread(root: Path, thread: str) -> Path | None:
+    """The record whose file name ends with the thread's id (`CODEX_THREAD_ID`)."""
+    if not re.match(r"^[A-Za-z0-9-]{8,80}$", thread or ""):
+        return None
+    try:
+        hits = sorted(root.glob(f"*/*/*/rollout-*-{thread}.jsonl"),
+                      key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return None
+    return hits[-1] if hits else None
+
+
+def newest(root: Path, cwd=None) -> Path | None:
+    """The newest record, of the folder `cwd` where it is given."""
+    try:
+        all_ = sorted(root.glob("*/*/*/rollout-*.jsonl"), key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return None
+    for p in reversed(all_):
+        if cwd is None:
+            return p
+        try:
+            if _real(meta(p)["cwd"]) == _real(cwd):
+                return p
+        except Unread:
+            continue
+    return None
+
+
+class Reader:
+    """What a record says so far, read from where the last call stopped."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.offset = 0
+        self.meta: dict | None = None
+        self.turn_open = False          # a turn has begun and not ended
+        self.turns_ended = 0
+        self.ended_at: float | None = None   # the last turn end's record time
+        self.context: int | None = None
+        self.window: int | None = None
+        self.model: str | None = None
+        self.limits: dict | None = None      # the last rate_limits seen
+
+    def read(self) -> "Reader":
+        """Read the lines added since the last call. Raises Unread."""
+        if self.meta is None:
+            self.meta = meta(self.path)
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(self.offset)
+                data = f.read()
+        except OSError as e:
+            raise Unread(f"the record cannot be read ({e.strerror or e})") from None
+        end = data.rfind(b"\n")
+        if end < 0:
+            return self
+        for i, raw in enumerate(data[:end].split(b"\n")):
+            if not raw.strip():
+                continue
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                raise Unread("a line of the record is not JSON") from None
+            if isinstance(d, dict):
+                self._line(d)
+        self.offset += end + 1
+        return self
+
+    def _line(self, d: dict) -> None:
+        t, p = d.get("type"), d.get("payload")
+        if not isinstance(p, dict):
+            return
+        if t == "turn_context" and isinstance(p.get("model"), str):
+            self.model = p["model"]
+        if t != "event_msg":
+            return
+        k = p.get("type")
+        if k in TURN_START:
+            self.turn_open = True
+            if _int(p.get("model_context_window")):
+                self.window = p["model_context_window"]
+        elif k in TURN_END:
+            self.turn_open = False
+            self.turns_ended += 1
+            self.ended_at = _epoch(d.get("timestamp")) or time.time()
+        elif k == "token_count":
+            info = p.get("info")
+            if isinstance(info, dict):
+                last = info.get("last_token_usage")
+                if isinstance(last, dict) and _int(last.get("total_tokens")):
+                    self.context = last["total_tokens"]
+                if _int(info.get("model_context_window")):
+                    self.window = info["model_context_window"]
+            if isinstance(p.get("rate_limits"), dict):
+                self.limits = p["rate_limits"]
+
+    def pct(self) -> float | None:
+        if self.context is None or not self.window:
+            return None
+        return round(100.0 * self.context / self.window, 1)
+
+
+def _int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
+def last_limits(path) -> dict | None:
+    """The last rate_limits a record holds, or None."""
+    try:
+        r = Reader(path).read()
+    except Unread:
+        return None
+    return r.limits
+
+
+# ---- the band (K7) ------------------------------------------------------------------------
+
+def windows(limits) -> dict:
+    """{FIVE_HOURS: window, WEEK: window} of a rate_limits object, by `window_minutes`."""
+    out = {}
+    if not isinstance(limits, dict):
+        return out
+    for slot in ("primary", "secondary"):
+        w = limits.get(slot)
+        if isinstance(w, dict) and w.get("window_minutes") in (FIVE_HOURS, WEEK):
+            out[w["window_minutes"]] = w
+    return out
+
+
+def _use(w, now: float, day: bool) -> str:
+    if not isinstance(w, dict):
+        return "unknown"
+    u = w.get("used_percent")
+    if not isinstance(u, (int, float)) or isinstance(u, bool):
+        return "unknown"
+    s = f"{u:.0f}%"
+    r = w.get("resets_at")
+    if isinstance(r, (int, float)) and not isinstance(r, bool) and r > now:
+        s += " (resets " + datetime.fromtimestamp(r).strftime("%a %H:%M" if day else "%H:%M") + ")"
+    return s
+
+
+def clean(s, limit: int = 60) -> str:
+    return " ".join(_CONTROL.sub("", str(s)).split())[:limit]
+
+
+def project(cwd) -> str:
+    """The folder's repository name: its Git top's base name, else the folder's own."""
+    try:
+        p = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+                           capture_output=True, text=True, timeout=5)
+        top = p.stdout.strip() if p.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        top = ""
+    return clean(Path(top or cwd).name)
+
+
+def configured_model(env) -> str | None:
+    """`model` at the top of `$CODEX_HOME/config.toml`, the one key of it read here."""
+    try:
+        text = (home(env) / "config.toml").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            return None
+        m = re.match(r'^model\s*=\s*"([^"]{1,80})"\s*(#.*)?$', s)
+        if m:
+            return m.group(1)
+    return None
+
+
+def band(cwd, model, limits, now: float | None = None) -> str:
+    """`band: <project> · <model> · 5h <use> · week <use>`; a use not in the record is
+    `unknown`, never 0."""
+    now = time.time() if now is None else now
+    w = windows(limits)
+    return (f"band: {project(cwd)} · {clean(model) if model else 'model unknown'} · "
+            f"5h {_use(w.get(FIVE_HOURS), now, False)} · week {_use(w.get(WEEK), now, True)}")
