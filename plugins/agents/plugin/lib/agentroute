@@ -139,8 +139,12 @@ UPSTREAM_PATH = url_path(UPSTREAM)
 
 
 def server_of(url: str) -> tuple:
-    """A server: the url's scheme, host and port, the port filled in from the scheme."""
-    u = urllib.parse.urlsplit(url)
+    """A server: the url's scheme, host and port, the port filled in from the scheme. A url
+    urlsplit refuses is a misdeclared entry's (never served): it is a server of its own."""
+    try:
+        u = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "", url, 0
     try:
         port = u.port
     except ValueError:
@@ -235,6 +239,10 @@ def resolve_local(model):
             return default(tail)
         if head in PROVIDERS:
             return PROVIDERS[head], (tail or PROVIDERS[head].model)
+        if tail:
+            # local/<name>/<rest> with <name> undeclared names a provider that is not there,
+            # whatever <rest> holds (R20)
+            return UNKNOWN_BACKEND, head
         if ":" in rest or rest in LOCAL_MODELS:
             return default(rest)
         # An undeclared provider name is a MISTAKE, not a request for the default. Silently
@@ -242,8 +250,8 @@ def resolve_local(model):
         return UNKNOWN_BACKEND, head
     if model in LOCAL_MODELS:
         return default(model)
-    # A colon means a tag -- but real Claude ids carry colons too
-    # (bedrock "anthropic.claude-3-5-sonnet-20241022-v2:0", "...:beta"), so they win.
+    # A colon means a tag -- but a Claude model id may carry a colon too (a Bedrock-form id
+    # ending in a version, or ":beta"), so a name holding "claude" or "anthropic" wins.
     if ":" in model and "claude" not in model.lower() and "anthropic" not in model.lower():
         return default(model)
     return None
@@ -531,6 +539,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             write_ledger(rec)
             return
         if path.startswith("/v1/messages") and hit:
+            folded = [k for k, v in self.headers.items() if "\r" in v or "\n" in v]
+            if folded:
+                # R21: a header value that holds a line break (a folded line) is never relayed
+                msg = (f"agentroute: the header {folded[0]} holds a line break; a local request "
+                       "is refused rather than relay it. Send each header on one line.")
+                self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": msg}})
+                rec.update({"route": "local-refused-header", "status": 400, "model_in": body.get("model"),
+                            "backend": hit[0].name, "error": msg, "wall_s": round(time.time() - t0, 3)})
+                write_ledger(rec)
+                return
             backend, backend_model = hit
             rec["backend"] = backend.name
             rec.update(adjust_local_body(body, backend_model, backend.fold_system, limits_of(backend)))
@@ -885,8 +903,8 @@ def check(as_json: bool = False, t=None) -> int:
             row("warn", label, f"could not list models at {lu} ({why}); the provider is served{hint}",
                 "" if mu else "models_url")
             continue
-        row("ok", label, f"Messages API server at {url}, models listed at {lu}: "
-                         f"{', '.join(sorted(str(n) for n in names if n))[:80]}")
+        listed = hide(", ".join(sorted(str(n) for n in names if n)), p.secrets())   # R8: a list may echo the key
+        row("ok", label, f"Messages API server at {url}, models listed at {lu}: {listed[:80]}")
         want = {p.model} | (LOCAL_MODELS if name == TABLE.local_default else set())
         missing = sorted(w for w in want if w not in names)
         row(bad if missing else "ok", "model",
@@ -1021,6 +1039,12 @@ def main(argv=None) -> int:
         return check(as_json, t=t)
     if a.local_default:
         d = TABLE.default() if not TABLE.fault else None
+        if d is not None and d.faults:
+            # R19: the launcher's refusal does not rest on a preflight a variable skips
+            agents_cli.refuse(t, label="local default", thing=f"local_default: {d.name}",
+                              state=d.words(), why="a misdeclared provider is never served",
+                              fix=f"fix the entry {d.name} in {TABLE.source}")
+            return 1
         if d is not None:
             t.out.write(d.name)
             t.flush()

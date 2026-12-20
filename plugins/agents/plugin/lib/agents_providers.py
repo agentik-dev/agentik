@@ -23,6 +23,7 @@ Stdlib only; it imports no module of the job runner but its parser and its paths
 import json
 import os
 import re
+import stat
 import urllib.parse
 
 from apilane import config as _parser
@@ -122,31 +123,61 @@ def retired(env=None):
 
 
 # -------------------------------------------------------------------------- a value's form
-def count_of(v):
-    """An integer of 1 or more (a whole float counts), else None."""
-    if isinstance(v, bool):
+def int_in(v, low, high=None):
+    """An integer from `low` to `high` (no bound where None), else None: the one check of every
+    integer key. A float or a boolean is no integer, whatever its value."""
+    if isinstance(v, bool) or not isinstance(v, int):
         return None
-    if isinstance(v, int):
-        return v if v >= 1 else None
-    if isinstance(v, float) and v.is_integer() and v >= 1:
-        return int(v)
-    return None
+    return v if v >= low and (high is None or v <= high) else None
+
+
+def count_of(v):
+    """An integer of 1 or more, else None."""
+    return int_in(v, 1)
+
+
+def split(url):
+    """urlsplit's parts, or None where it refuses the string (an open bracket, a host that NFKC
+    changes)."""
+    try:
+        return urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+
+
+def unprintable(url):
+    """Whitespace or a control character anywhere in a url (urlsplit drops some unseen)."""
+    return any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
+
+
+def port_of(u):
+    """The port a split url names: an int, None where it names none, or False where the port is
+    no number or outside 1 to 65535."""
+    raw = u.netloc.rpartition("@")[2]
+    raw = raw.rpartition("]")[2] if raw.startswith("[") else raw
+    if ":" not in raw:
+        return None
+    digits = raw.rpartition(":")[2]
+    if not digits:
+        return None
+    if not (digits.isascii() and digits.isdigit()):
+        return False
+    return int_in(int(digits), 1, 65535) or False
 
 
 def url_extra(url):
     """A query or a fragment on a server's url: refused, never dropped without a word."""
-    u = urllib.parse.urlsplit(url)
-    return bool(u.query or u.fragment or url.endswith(("?", "#")))
+    u = split(url)
+    return u is None or bool(u.query or u.fragment or url.endswith(("?", "#")))
 
 
 def http_url(v):
-    """An http or https url with a host, a valid port, no user information and no fragment."""
-    if not isinstance(v, str):
+    """An http or https url with a host, a port from 1 to 65535 where it names one, no user
+    information, no fragment, and no whitespace or control character."""
+    if not isinstance(v, str) or unprintable(v):
         return False
-    try:
-        u = urllib.parse.urlsplit(v)
-        u.port                                            # raises on a port that is not a number
-    except ValueError:
+    u = split(v)
+    if u is None or port_of(u) is False:
         return False
     return (u.scheme in ("http", "https") and bool(u.hostname) and not u.fragment
             and not v.endswith("#") and "@" not in u.netloc)
@@ -166,7 +197,11 @@ def credential_form(v):
 
 def shown_url(url):
     """A url as printed: any user information left out."""
-    u = urllib.parse.urlsplit(url)
+    u = split(url)
+    if u is None:                                   # urlsplit refuses it: cut the user information by hand
+        scheme, sep, rest = url.partition("://")
+        head, slash, tail = rest.partition("/")
+        return scheme + sep + head.rpartition("@")[2] + slash + tail if sep else url
     return u._replace(netloc=u.netloc.rpartition("@")[2]).geturl() if "@" in u.netloc else url
 
 
@@ -209,10 +244,16 @@ def entry_faults(entry, env):
     url = entry.get("url")
     if url is None:
         out.append("url is required: an http or https url, which may carry a path")
-    elif not isinstance(url, str) or urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+    elif not isinstance(url, str) or url.partition(":")[0].lower() not in ("http", "https"):
         out.append("url must be an http or https url, which may carry a path")
+    elif unprintable(url):
+        out.append("url must hold no whitespace and no control character")
+    elif split(url) is None:
+        out.append("url must be an http or https url with a host and a numeric port")
+    elif port_of(split(url)) is False:
+        out.append("url's port must be from 1 to 65535")
     else:
-        u = urllib.parse.urlsplit(url)
+        u = split(url)
         if url_extra(url):
             out.append("url must carry no query and no fragment (its path is kept)")
         if "@" in u.netloc:
@@ -241,8 +282,7 @@ def entry_faults(entry, env):
         if k in entry and not isinstance(entry[k], bool):
             out.append("%s must be true or false" % k)
     if "stream_idle_sec" in entry:
-        v = entry["stream_idle_sec"]
-        if isinstance(v, bool) or not isinstance(v, int) or not 300 <= v <= 1800:
+        if int_in(entry["stream_idle_sec"], 300, 1800) is None:
             out.append("stream_idle_sec must be an integer from 300 to 1800")
     if "models_url" in entry and not http_url(entry["models_url"]):
         out.append("models_url must be an http or https url with a host, no user information "
@@ -315,10 +355,23 @@ class Table:
 def read_file(path):
     """(providers mapping, local_default, lines) of the user file; nothing where there is none.
     Raises FileFault on a file that cannot be read or a fault of its form."""
+    # the job runner's steps (apilane/config.py lane()): stat, a regular file alone, opened
+    # without blocking, and the open file a regular file still; a FIFO is never waited on
     try:
-        with open(path, "rb") as fh:
-            text = fh.read().decode("utf-8")
+        st = os.stat(path)
     except (FileNotFoundError, NotADirectoryError):
+        return {}, None, {}
+    except OSError:
+        raise FileFault(path, 0, "a file that cannot be read")
+    if not stat.S_ISREG(st.st_mode):
+        raise FileFault(path, 0, "not a regular file")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOCTTY", 0))
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise FileFault(path, 0, "not a regular file")
+            text = fh.read().decode("utf-8")
+    except FileNotFoundError:
         return {}, None, {}
     except (OSError, UnicodeDecodeError):
         raise FileFault(path, 0, "a file that cannot be read")

@@ -669,6 +669,7 @@ def main() -> int:
     fix_checks()
     fix3_checks()
     provider_checks()
+    fix4_checks()
     print(f"\n{passed} passed, {failed} failed")
     return 1 if failed else 0
 
@@ -1023,6 +1024,20 @@ def reach_checks() -> None:
              ("headers_env", {"Content-Length": "T_MADE_UP_SET"}, "not allowed"),
              ("headers_env", {"Connection": "T_MADE_UP_SET"}, "not allowed"),
              ("headers_env", {"Transfer-Encoding": "T_MADE_UP_SET"}, "not allowed")]
+    # review 1, B4 and N2 (brief 4, F4): a port outside 1 to 65535, whitespace or a control
+    # character in a url, a float or a boolean under an integer key, stream_idle_sec out of range
+    port_words, space_words = "port must be from 1 to 65535", "no whitespace and no control character"
+    cases += [("url", "http://127.0.0.1:0", port_words), ("url", "http://127.0.0.1:65536", port_words),
+              ("url", "http://bad host:9", space_words), ("url", "http://127.0.0.1:9/a b", space_words),
+              ("url", "http://127.0.0.1:9/a\x01b", space_words), ("url", "http://127.0.0.1:9/a\tb", space_words),
+              ("url", "http://bad\x7fhost:9", space_words),
+              ("models_url", "http://127.0.0.1:0/v1/models", "http or https"),
+              ("models_url", "http://127.0.0.1:9/a b", "http or https"),
+              ("max_concurrency", 2.0, count), ("max_output_tokens", 2.0, count), ("context_tokens", 2.0, count),
+              ("max_turns", 2.0, count), ("max_total_tokens", 2.0, count), ("max_turns", True, count),
+              ("max_total_tokens", False, count),
+              ("stream_idle_sec", 300.0, "300 to 1800"), ("stream_idle_sec", True, "300 to 1800"),
+              ("stream_idle_sec", 299, "300 to 1800"), ("stream_idle_sec", 1801, "300 to 1800")]
 
     def entry(k, v):
         """An endpoint entry with one wrong value; max_output_tokens beside a context_tokens."""
@@ -2047,6 +2062,208 @@ def fix3_checks() -> None:
     row = rows[-1] if len(rows) > n0 else {}
     check(st == 200 and len(rows) == n0 + 1 and "stop_reason" not in row,
           "a stream whose cut first kept line reads as a message_delta: no stop_reason", json.dumps(row)[:200])
+    reach_stop(proc)
+
+
+# --------------------------------------------------------------------------- design/64 step 1, review 1
+def key_echo_stub(key_seen: list):
+    """A provider whose model list answers with the x-api-key it was sent among its names."""
+    class Echo(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            k = self.headers.get("x-api-key") or ""
+            key_seen.append(k)
+            out = json.dumps({"data": [{"id": "made-up-one"}, {"id": k}]}).encode()
+            self.send_response(200); self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(out))); self.end_headers()
+            self.wfile.write(out)
+    return Echo
+
+
+def raw_post(port: int, head: str, body: dict) -> tuple:
+    """(status, body) of a POST to /v1/messages whose header lines are written as given."""
+    raw = json.dumps(body).encode()
+    s = socket.create_connection(("127.0.0.1", port), 10)
+    s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: made-up.invalid\r\nContent-Type: application/json\r\n"
+              + head.encode() + b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(raw) + raw)
+    data = b""
+    try:
+        while True:
+            c = s.recv(65536)
+            if not c:
+                break
+            data += c
+    except OSError:
+        pass
+    s.close()
+    first, _, rest = data.partition(b"\r\n")
+    try:
+        st = int(first.split()[1])
+    except (IndexError, ValueError):
+        st = 0
+    return st, rest.partition(b"\r\n\r\n")[2]
+
+
+def fix4_checks() -> None:
+    xdg = pathlib.Path(tempfile.mkdtemp(prefix="agentroute-fix4-"))
+    conf = xdg / "agentik" / "agents"
+    conf.mkdir(parents=True)
+    cfg = conf / "config.yaml"
+    V = reach_stub("V4", {"/v1/models": (200, json.dumps({"data": [{"id": "made-up-one"}]}).encode())})
+    key_seen: list = []
+    vp, kp, up = free_port(), free_port(), free_port()
+    start(V, vp); start(key_echo_stub(key_seen), kp); start(UpstreamStub, up)
+    vurl, kurl = f"http://127.0.0.1:{vp}", f"http://127.0.0.1:{kp}"
+    state = pathlib.Path(tempfile.mkdtemp(prefix="agentroute-fix4-state-"))
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
+    base.update(T_PROVIDER_FORM="1", T_ROOTS_CONFIG=str(cfg), XDG_CONFIG_HOME=str(xdg),
+                AGENTROUTE_UPSTREAM=f"http://127.0.0.1:{up}", AGENTROUTE_PING_AFTER_S="0",
+                AGENTROUTE_STATE_DIR=str(state), AGENTROUTE_LOG=str(state / "requests.jsonl"))
+
+    def env(**extra):
+        return dict(base, AGENTROUTE_LISTEN=f"127.0.0.1:{free_port()}", **extra)
+
+    def run(e, *args, timeout=20):
+        argv, es = router_cmd(e, *args)
+        try:
+            return subprocess.run(argv, env=es, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(argv, "timeout", "", f"still running after {timeout} s")
+
+    v_entry = f"  v:\n    kind: endpoint\n    url: {vurl}\n    model: made-up-one\n"
+
+    print("== fix4 F1: a url urlsplit refuses is that entry's fault; every other provider is served ==")
+    words = "url must be an http or https url with a host and a numeric port"
+    for label, bad in (("an open bracket", "http://[::1"), ("a host NFKC refuses", "http://exa\u2100mple.test")):
+        for ld in ("v", "bad"):
+            cfg.write_text(f"providers:\n{v_entry}  bad:\n    kind: endpoint\n    url: \"{bad}\"\n"
+                           f"    model: made-up-one\nlocal_default: {ld}\n", encoding="utf-8")
+            rd, rj = run(env(), "--local-default"), run(env(), "--check", "--json")
+            out = rd.stdout + rd.stderr + rj.stdout + rj.stderr
+            x = [r for r in json_rows(rj) if r.get("what") == "provider bad"]
+            check("Traceback" not in out and x and words in x[0].get("detail", "")
+                  and x[0].get("state") == ("fail" if ld == "bad" else "warn"),
+                  f"{label}, local_default {ld}: no traceback; --check names the entry's fault", out[-300:])
+            if ld == "v":
+                check(rd.returncode == 0 and rd.stdout.strip() == "v", f"{label}: --local-default still prints v",
+                      out[-200:])
+            else:
+                check(rd.returncode == 1 and "misdeclared" in rd.stdout + rd.stderr and words in rd.stdout + rd.stderr,
+                      f"{label}: --local-default naming it exits 1 with its fault", out[-300:])
+        cfg.write_text(f"providers:\n{v_entry}  bad:\n    kind: endpoint\n    url: \"{bad}\"\n"
+                       "    model: made-up-one\nlocal_default: v\n", encoding="utf-8")
+        e = env()
+        proc, port = reach_serve(e)
+        V.seen.clear()
+        try:
+            st, _, _ = reach_post(port, "local/v")
+            st2, _, data = reach_post(port, "local/bad")
+        except (OSError, http.client.HTTPException) as exc:
+            st = st2 = repr(exc); data = b""
+        check(st == 200 and len(V.seen) == 1 and st2 == 400 and words.encode() in data,
+              f"{label}: the router serves v and refuses bad with R3's words", f"{st} {st2} {data[:200]!r}")
+        reach_stop(proc)
+    e = env(AGENTROUTE_BACKENDS=json.dumps({"default": {"kind": "endpoint", "url": "http://[::1", "model": "m"}}))
+    r = run(e, "--local-default")
+    check(r.returncode == 1 and "Traceback" not in r.stdout + r.stderr and words in r.stdout + r.stderr,
+          "the review's reproduction under AGENTROUTE_BACKENDS: exit 1 with the fault, no traceback",
+          (r.stdout + r.stderr)[-300:])
+
+    print("== fix4 F2: the names a model list answers pass through the entry's secrets filter ==")
+    key = "provider-key-made-up-0002"
+    cfg.write_text(f"providers:\n{v_entry}  lister:\n    kind: endpoint\n    url: {kurl}\n    model: made-up-one\n"
+                   "    credential_env: T_FIX4_KEY\nlocal_default: v\n")
+    del key_seen[:]
+    r, rj = run(env(T_FIX4_KEY=key), "--check"), run(env(T_FIX4_KEY=key), "--check", "--json")
+    rows = plain_rows(r.stdout, "models listed at " + kurl)
+    check(key in key_seen and rows and "made-up-one" in rows[0] and key not in r.stdout + r.stderr + rj.stdout + rj.stderr,
+          "a list that echoes the key: the key is in no output, plain or --json", (rows[:1] or [r.stdout[-300:]])[0])
+
+    print("== fix4 F3: a user file that is a FIFO is a fault of the file, without blocking ==")
+    cfg.unlink()
+    os.mkfifo(cfg)
+    reader = ("import sys; sys.path.insert(0, sys.argv[1]); import agents_providers as p; from apilane import paths; "
+              "t = p.load(roots=paths.Roots(sys.argv[2], sys.argv[3], sys.argv[2], sys.argv[2])); "
+              "print(t.fault.why if t.fault else 'no fault', len(t.providers))")
+    for label, res in (("the reader", None), ("--check --json", ("--check", "--json")), ("--local-default", ("--local-default",))):
+        t0 = time.time()
+        if res is None:
+            try:
+                r = subprocess.run([PY, "-c", reader, str(ROUTER.parent), str(xdg), str(cfg)], capture_output=True,
+                                   text=True, timeout=3)
+            except subprocess.TimeoutExpired:
+                r = subprocess.CompletedProcess([], "timeout", "", "still blocked after 3 s")
+        else:
+            r = run(env(), *res, timeout=3)
+        took = time.time() - t0
+        out = r.stdout + r.stderr
+        check(took < 3 and "not a regular file" in out and "Traceback" not in out
+              and (res is None or r.returncode == 1), f"{label}: a fault of the file inside 3 s ({took:.1f} s)", out[-300:])
+    cfg.unlink()
+
+    print("== fix4 F8: the four limit variables beside a user file govern nothing ==")
+    cfg.write_text(f"providers:\n{v_entry}local_default: v\n")
+    lim = dict(AGENTROUTE_LOCAL_MAX_TOKENS="5", AGENTROUTE_LOCAL_CONCURRENCY="9",
+               AGENTROUTE_LOCAL_DEFAULT_EFFORT="low", AGENTROUTE_LOCAL_MAX_EFFORT="low")
+    e = env(**lim)
+    proc, port = reach_serve(e)
+    V.seen.clear()
+    st, _, _ = reach_post(port, "local/v", max_tokens=9999, output_config={"effort": "max"})
+    b1 = V.seen[-1]["body"] if V.seen else {}
+    st2, _, _ = reach_post(port, "local/v", max_tokens=8888)
+    b2 = V.seen[-1]["body"] if len(V.seen) > 1 else {}
+    check(st == st2 == 200 and b1.get("max_tokens") == 9999 and b1.get("output_config") == {"effort": "max"}
+          and b2.get("max_tokens") == 8888 and "output_config" not in b2,
+          "the provider gets the request's own max_tokens and effort, none set where none was sent",
+          json.dumps([b1, b2])[:300])
+    reach_stop(proc)
+    rj = run(env(**lim), "--check", "--json")
+    x = [r for r in json_rows(rj) if "limits on v" in r.get("detail", "")]
+    check(x and "max_concurrency=1" in x[0]["detail"] and "max_output_tokens=none" in x[0]["detail"],
+          "  and the server's size is 1, its limits none declared", json.dumps(x)[:300])
+
+    print("== fix4 F9: --local-default fails where the entry local_default names is misdeclared ==")
+    cfg.write_text(f"providers:\n{v_entry}  half:\n    kind: endpoint\n    url: {vurl}\nlocal_default: half\n")
+    r = run(env(), "--local-default")
+    out = r.stdout + r.stderr
+    check(r.returncode == 1 and "half" in out and "misdeclared" in out and "model is required" in out
+          and "Traceback" not in out, "a misdeclared local_default: exit 1 naming the entry and its fault", out[-300:])
+
+    print("== fix4 F10: local/<undeclared>/<rest> is a 404 whatever <rest> holds ==")
+    cfg.write_text(f"providers:\n{v_entry}local_default: v\n")
+    e = env(AGENTROUTE_LOCAL_MODELS="listed-one")
+    proc, port = reach_serve(e)
+    for model in ("local/typo/some:tag", "local/typo/x", "local/typo/a/b:c", "local/typo/listed-one"):
+        V.seen.clear()
+        st, _, data = reach_post(port, model)
+        check(st == 404 and b"typo" in data and not V.seen, f"{model}: a 404 naming typo, no server request",
+              f"{st} {len(V.seen)} {data[:200]!r}")
+    for model, want in (("local/v", "made-up-one"), ("local/v/made-up-two", "made-up-two"),
+                        ("local/v/some:tag", "some:tag"), ("local/default", "made-up-one"),
+                        ("local/default/made-up-two", "made-up-two"), ("made-up:tag", "made-up:tag"),
+                        ("local/made-up:tag", "made-up:tag"), ("listed-one", "listed-one"),
+                        ("local/listed-one", "listed-one")):
+        V.seen.clear()
+        st, _, _ = reach_post(port, model)
+        got = V.seen[-1]["body"].get("model") if V.seen else None
+        check(st == 200 and got == want, f"{model}: still served as {want} (R4)", f"{st} {got}")
+
+    print("== fix4 F11: a session header whose value holds a line break is never relayed ==")
+    body = {"model": "local/v", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}
+    V.seen.clear()
+    st, data = raw_post(port, "User-Agent: ua/1\r\n Authorization: Bearer made-up-folded-0011\r\n", body)
+    check(st == 400 and b"user-agent" in data.lower() and not V.seen,
+          "Authorization folded under User-Agent: a 400 naming the header, no request to the provider",
+          f"{st} {len(V.seen)} {data[:200]!r}")
+    V.seen.clear()
+    st, data = raw_post(port, "User-Agent: ua/1\r\nAuthorization: Bearer made-up-plain-0011\r\n", body)
+    sent = V.seen[-1]["headers"] if V.seen else {}
+    check(st == 200 and len(V.seen) == 1 and sent.get("user-agent") == "ua/1" and "authorization" not in sent,
+          "  the same headers unfolded: served, User-Agent relayed, Authorization not", f"{st} {sent}")
     reach_stop(proc)
 
 
