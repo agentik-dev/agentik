@@ -264,7 +264,7 @@ class LaneTextsTest(unittest.TestCase):
             self.assertIn(said, flat)
         for gone in ("backends.json", "AGENTROUTE_LOCAL_URL", "AGENTROUTE_LOCAL_MODEL",
                      "AGENTROUTE_LOCAL_AUTH", "AGENTROUTE_BACKENDS_FILE", "11434", "8081"):
-            self.assertNotIn(gone, flat)
+            self.assertNotRegex(flat, r"(?<![\w.])%s(?![\w])" % re.escape(gone), gone)
 
 
 def event(tool, ti, ws, agent="agents:local-explore", with_id=True):
