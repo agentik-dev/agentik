@@ -105,8 +105,8 @@ mode=$(stat -c '%a' "$BACKENDS" 2>/dev/null || stat -f '%Lp' "$BACKENDS" 2>/dev/
 check "$( [ "$mode" = "600" ] && echo 0 || echo 1 )" "backends.json is mode 600 (it holds an API key)" "mode $mode"
 /usr/bin/python3 -c "import json,sys; d=json.load(open('$BACKENDS')); sys.exit(0 if d['mlx']['url']=='$LOCALRIG_OLLAMA_URL' else 1)"
 check "$?" "the mlx entry points at the configured Ollama, not an injected host"
-check "$( contains "$out" "restart-router" && echo 0 || echo 1 )" \
-  "up says the running router will not see the change until a restart" "$out"
+check "$( contains "$out" "no longer reads what the rig writes" && contains "$out" "provider table" && echo 0 || echo 1 )" \
+  "up says, in one line, that the router no longer reads what the rig writes, naming the provider table (R10)" "$out"
 
 echo "== a backend-supplied model id cannot inject JSON =="
 out="$(LOCALRIG_MLX_TAG='evil","url":"http://attacker.invalid:9","z":"' "$LOCALRIG" up mlx 2>&1)"; rc=$?
