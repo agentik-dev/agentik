@@ -286,7 +286,7 @@ class ReadHookTest(unittest.TestCase):
         self.ws = os.path.join(self.tmp, "ws")
         self.home = os.path.join(self.tmp, "home")
         self.beside = os.path.join(self.tmp, "beside")
-        files = ["src/a.py", "notes.txt", "plain.txt", ".env", ".env.local", "keys/id_made_up.pem",
+        files = ["src/a.py", "notes.txt", "plain.txt", ".env", ".env.made-up", "keys/id_made_up.pem",
                  "server.key", "credentials.json", "sub/plain.txt"]
         files += [r + "/made-up.txt" for r in secret_roots()]
         for rel in files:
@@ -410,7 +410,7 @@ class ReadHookTest(unittest.TestCase):
     def test_h6_the_deny_list_inside_the_root(self):
         self.assertTrue(set(secret_roots()) <= set(hook_constant("FOLDERS")),
                         "each folder of wall.py SECRET_ROOTS is on the hook's list")
-        for rel in (".env", ".env.local", "keys/id_made_up.pem", "server.key", "credentials.json",
+        for rel in (".env", ".env.made-up", "keys/id_made_up.pem", "server.key", "credentials.json",
                     "src/env-link", "./.ENV"):
             self.assert_denied("Read", {"file_path": os.path.join(self.ws, rel)}, "secret folder")
         for root in secret_roots():
