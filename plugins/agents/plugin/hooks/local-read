@@ -48,15 +48,52 @@ def odd(s):
             or any(unicodedata.category(c) == "Cc" for c in s))
 
 
-def excluded(parts):
-    low = [p.lower() for p in parts]
-    for part in low:
-        if any(fnmatch.fnmatchcase(part, n.lower()) for n in NAMES):
+def norm(s):
+    return unicodedata.normalize("NFKD", unicodedata.normalize("NFKD", s).casefold())
+
+
+def listed(folder, name):
+    # The name folder lists for the file folder/name: name itself where it is listed as
+    # written, else each entry with that file identity, since a file system that folds
+    # names opens one under another (R28, B4); none where the file does not exist.
+    try:
+        st = os.lstat(os.path.join(folder, name))
+        with os.scandir(folder) as it:
+            entries = list(it)
+    except OSError:
+        return []
+    if any(e.name == name for e in entries):
+        return [name]
+    same = [e.name for e in entries if e.inode() == st.st_ino]
+    if not same:
+        for e in entries:
+            try:
+                if os.path.samestat(st, e.stat(follow_symlinks=False)):
+                    same.append(e.name)
+            except OSError:
+                pass
+    return same
+
+
+def names(top, parts):
+    # Each part below top: the names it is matched on, as written and as listed.
+    out, here = [], top
+    for p in parts:
+        out.append([p] + [n for n in listed(here, p) if n != p])
+        here = os.path.join(here, p)
+    return out
+
+
+def excluded(groups):
+    low = [{norm(n) for n in g} for g in groups]
+    pats = [norm(n) for n in NAMES]
+    for g in low:
+        if any(fnmatch.fnmatchcase(n, p) for n in g for p in pats):
             return True
     for folder in FOLDERS:
-        f = folder.lower().split("/")
+        f = [norm(x) for x in folder.split("/")]
         for i in range(len(low) - len(f) + 1):
-            if low[i:i + len(f)] == f:
+            if all(f[j] in low[i + j] for j in range(len(f))):
                 return True
     return False
 
@@ -119,7 +156,7 @@ if not (full == top or full.startswith(top.rstrip(os.sep) + os.sep)):
     deny("This %s of %s lies outside the workspace, and %s." % (tool, said, MAY % root))
 rel = os.path.relpath(full, top)
 parts = [] if rel == "." else rel.split(os.sep)
-if excluded(parts) or excluded([os.path.basename(os.path.normpath(target))]):
+if excluded(names(top, parts)) or excluded([[os.path.basename(os.path.normpath(target))]]):
     deny("This %s of %s names a .env, key or credential file or a secret folder, and %s." % (
         tool, said, MAY % root))
 if tool == "Glob":
