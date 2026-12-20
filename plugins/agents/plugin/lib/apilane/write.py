@@ -765,6 +765,17 @@ def odd(tree, skip=None):
     return strange, gits
 
 
+# What a refusal names in place of a changed path whose name holds a secret (design/66 2.6).
+NAMED = "a changed file's name holds a secret"
+
+
+def named(paths, key):
+    """True where a path's name, by any of its parts, holds the key's value, one of the
+    provider's secrets, or an age secret key's prefix."""
+    from apilane import classify
+    return any(classify.holds_secret(p, key) for p in paths)
+
+
 def _scan(fh, size, needles):
     """(found, blob id): one file read in CHUNKs, each joined to the last one's tail (the
     longest needle less one byte); the id `hash-object` gives the bytes read, None where they
@@ -1295,6 +1306,11 @@ def _settle(w, *, state, label, run, key, home, commit_step, shard_type="impleme
     if skip:        # al22 review 2 B3: what the check's calls made is the check's, not the turn's
         changed = [r for r in changed if r not in skip]
         ignored = [r for r in ignored if r not in skip]
+    if named(changed + ignored, key):
+        # design/66 2.6: a name that holds a secret is a leak, refused before any list of names is
+        # kept, so no record, event, text or error holds it
+        rec.update(state="leak", refused=[NAMED])
+        return rec
     rec.update(paths=sorted(changed), ignored=sorted(ignored),
                check=check_paths(changed, ignored))
     bad = sorted(r for r in changed + ignored if _control(r))

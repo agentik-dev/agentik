@@ -704,3 +704,16 @@ def write_text(w):
     if w.get("branch_left") and not w.get("left"):
         out.append("branch %s left at %s" % (w.get("branch"), (w.get("from_sha") or "")[:7]))
     return "; ".join(out)
+
+
+# What a turn is handed in place of a text that holds a secret (design/66 2.6).
+WITHHELD = "refused: leak: the lane's text for this turn holds a secret, so it is withheld"
+
+
+def to_model(text, key):
+    """The one place every text the lane hands the model passes (design/66 2.6, the refuter's N1):
+    `text`, or `WITHHELD` where it holds the key's value, a provider's secret or an age key."""
+    from apilane import classify
+    if (key or isinstance(key, tuple)) and classify.holds_secret(text, key):
+        return WITHHELD
+    return text

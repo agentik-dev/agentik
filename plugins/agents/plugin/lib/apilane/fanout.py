@@ -1463,6 +1463,16 @@ def _write_end(slot, settle_one):
     return rec
 
 
+def _sent(run_shard, key):
+    """`run_shard` whose shard's prompt, the text a turn hands the model, first and mend turns
+    alike, goes through `messages.to_model` just before it is sent."""
+    from apilane import messages as _messages
+
+    def send(shard, **kw):
+        return run_shard(shard._replace(prompt=_messages.to_model(shard.prompt, key)), **kw)
+    return send
+
+
 def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=None,
         ensure_probe=None, started=None, emit=None, now=None, check_dirs=None,
         models=None, settle_write=None, mark=True, check_probe=None, bound_sec=None,
@@ -1540,6 +1550,7 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     if run_shard is None:
         from apilane import run as _run
         run_shard = _run.run_shard
+    run_shard = _sent(run_shard, value)     # design/66 2.6: each turn's text, scanned at one place
     pid_started = started(os.getpid())
     from apilane.config import SOFT
     planned = [w["code"] for w in p.get("warn") or []]

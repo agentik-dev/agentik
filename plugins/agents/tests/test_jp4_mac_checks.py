@@ -600,5 +600,113 @@ class P1Write(Behind):
         self.assertEqual(got["listed"], 1)
 
 
+# ------------------------------------------------------------------ L5: a secret in a file's name
+NAMED = "a changed file's name holds a secret"
+
+
+class Secrets(jp3.Box):
+    """`Box` with K6's provider secrets declared."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.dict(os.environ, {jp3.jp2.KEY_VAR: jp3.CRED, jp3.jp2.HEAD_VAR: jp3.HEAD})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.user(jp3.ON, jp3.endpoint(credential_env=jp3.jp2.KEY_VAR,
+                                       headers_env={"X-Made-Up": jp3.jp2.HEAD_VAR}))
+        self.n = 0
+
+
+class L5Names(Secrets):
+    """A worker that names a changed file with the provider's secret, or the lane's key: no
+    commit, and no text, record or event holds the name. The stub worker's script, which names
+    the file, rides in its prompt, so the scan of what is sent is passed by here."""
+
+    forms = jp3.K6Secrets.forms
+    commits = jp3.K6Secrets.commits
+
+    def ran(self, secret, **keys):
+        with mock.patch.object(mod("messages"), "to_model", lambda text, key: text):
+            return jp3.K6Secrets.ran(self, secret, **keys)
+
+    def held(self, secret):
+        """Each file under the state folder whose name or bytes hold `secret`; the job's own file
+        aside, since the stub worker's script, which names the file, rides in its prompt."""
+        out = []
+        for root, dirs, files in os.walk(self.roots.state):
+            for name in [n for n in dirs + files if n != "job.json"]:
+                path = os.path.join(root, name)
+                if secret in name:
+                    out.append(path)
+                elif name in files and os.path.isfile(path):
+                    with open(path, "rb") as fh:
+                        if secret.encode() in fh.read():
+                            out.append(path)
+        return out
+
+    def test_a_worker_that_names_a_file_with_one(self):
+        def case(secret):
+            name = "a-%s.txt" % secret
+            w = self.ran(secret, scripts=[[[["write", [name, "1\n"]], jp3.said(),
+                                            jp3.result()]]])[0][0]
+            self.assertEqual(self.commits(w), 0)
+            self.assertEqual(self.held(secret), [])
+            self.assertNotIn(secret, json.dumps(w))
+            return w["commit"], w["state"], w["refused"], w["paths"]
+        want = case(jp3.LANE_KEY)
+        self.assertEqual(want, ("none", "leak", [NAMED], []))
+        for secret in self.forms():
+            with self.subTest(secret):
+                self.assertEqual(case(secret), want)
+
+    def test_a_name_beside_a_file_that_holds_none_is_still_refused(self):
+        w = self.ran(jp3.CRED, scripts=[[[["write", ["plain.txt", "1\n"]],
+                                          ["write", ["b-%s" % jp3.CRED, "2\n"]],
+                                          jp3.said(), jp3.result()]]])[0][0]
+        self.assertEqual((w["commit"], w["state"], w["refused"]), ("none", "leak", [NAMED]))
+        self.assertEqual(self.commits(w), 0)
+
+
+class L5Sent(Secrets):
+    """Every text a turn hands the model passes `messages.to_model`: the first turn's, with and
+    without a check, and the mend turn's, on an endpoint and on the lane's key."""
+
+    def sent(self, obj, go):
+        real, got = mod("messages").to_model, []
+
+        def to_model(text, key):
+            got.append((text, key))
+            return real(text, key)
+        with mock.patch.object(mod("messages"), "to_model", to_model):
+            rc, out, err = go(self, obj)
+        self.settled()
+        return rc, out + err, got
+
+    def test_each_turn_s_text_reaches_it(self):
+        for go, own in ((jp3.Box.go, {}), (jp3.Run.go, {"provider": None, "budget_usd": 7})):
+            with self.subTest(go):
+                rc, out, got = self.sent(self.box("explore", **dict(own, id="r%d" % len(own))), go)
+                self.assertEqual((rc, len(got)), (0, 1), out)
+                obj = self.box("implement", writing=True, check=jp3.K2Runs.CHECK,
+                               scripts=[[[["write", ["one.txt", "1\n"]], jp3.said(), jp3.result()],
+                                         [["write", ["two.txt", "2\n"]], jp3.said("m2"),
+                                          jp3.result()]]], **dict(own, id="w%d" % len(own)))
+                rc, out, got = self.sent(obj, go)
+                self.assertIn("verified, 1 command, round 2", out)
+                self.assertEqual(len(got), 2, out)
+                self.assertIn("After your turn the lane runs these commands", got[0][0])
+                self.assertIn("Mend what it shows", got[1][0], "the mend turn's")
+                want = jp3.LANE_KEY if own else jp3.CRED
+                self.assertTrue(all(k == want or want in k for _t, k in got), "the scan's key")
+
+    def test_a_text_that_holds_one_is_withheld(self):
+        for key in (jp3.LANE_KEY, (jp3.CRED,)):
+            secret = key if isinstance(key, str) else key[0]
+            self.assertEqual(mod("messages").to_model("a " + secret, key),
+                             "refused: leak: the lane's text for this turn holds a secret, "
+                             "so it is withheld")
+            self.assertEqual(mod("messages").to_model("plain", key), "plain")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
