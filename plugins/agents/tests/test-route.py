@@ -2969,6 +2969,48 @@ def fix12_checks() -> None:
     check(g.get("rc") == 2 and "query or a fragment" in g.get("err", "") and secret not in g["out"] + g["err"],
           "an upstream with a password and a query: --serve refuses, exit 2, without the password", str(g)[:400])
 
+    print("== fix12 Y4: a listen address with no host, no port or a wrong port ==")
+    p = free_port()
+    bad = (f":{p}", "127.0.0.1", "127.0.0.1:", "127.0.0.1:x", "127.0.0.1:65536", "[::1", "[::1]", "127.0.0.1:-1", f"http://127.0.0.1:{p}",
+           f"\u4e16:{p}", f"127.0.0.1\udcff:{p}", ":", f"127.0.0.1:{p}:")
+    verbs = [["--check"], ["--check", "--json"], ["--serve"]]
+    for a, g in zip(bad, fix11_probe([dict(up(f"http://127.0.0.1:{q}", AGENTROUTE_LISTEN=a), verbs=verbs) for a in bad])):
+        x, s = rows_of(g, "router"), g.get("--serve", {})
+        fault = x[0][1].partition("AGENTROUTE_LISTEN ")[2] if x else ""
+        check(all(g.get(v, {}).get("rc") == 1 and not g[v]["raised"] for v in both) and len(x) == 1 and x[0][0] == "fail"
+              and "Traceback" not in str(g) and all(g[v]["dials"] == [[H, "127.0.0.1", q]] for v in both),
+              f"AGENTROUTE_LISTEN={a!r}: --check, plain and --json, is a fail row with no traceback, and asks no router", str(g)[:500])
+        check(s.get("rc") == 2 and not s["raised"] and bool(fault) and "".join(fault.split()) in "".join(s["err"].split()),
+              f"AGENTROUTE_LISTEN={a!r}: --serve refuses with the same words, exit 2", f"{fault!r} {s}"[:500])
+    wide = (f"0.0.0.0:{p}", f"[::]:{p}", f"*:{p}", f"gw.invalid:{p}")
+    for a, g in zip(wide, fix11_probe([dict(up(f"http://127.0.0.1:{q}", AGENTROUTE_LISTEN=a), verbs=verbs[2:]) for a in wide])):
+        check(g.get("--serve", {}).get("rc") == 2, f"AGENTROUTE_LISTEN={a!r}: --serve never opens there, exit 2", str(g)[:400])
+    asks = ((f"localhost:{p}", [H, "localhost", p]), (f"127.0.0.1:\u0660{p}", [H, "127.0.0.1", p]), (f"[::1]:{p}", [H, "::1", p]), ("127.0.0.1:0", None))
+    for (a, want), g in zip(asks, fix11_probe([dict(up(f"http://127.0.0.1:{q}", AGENTROUTE_LISTEN=a), verbs=verbs[:2]) for a, _ in asks])):
+        x = rows_of(g, "router")
+        check(all(g.get(v, {}).get("dials") == ([want] if want else []) + [[H, "127.0.0.1", q]] and not g[v]["raised"] for v in both)
+              and len(x) == 1 and x[0][0] == "fail",
+              f"AGENTROUTE_LISTEN={a!r}: --check asks for {want and want[1:]}, a fail row while nothing answers", str(g)[:500])
+    # a name the resolver cannot encode: it raises before anything is asked of the network
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
+    e.update(AGENTROUTE_STATE_DIR=tempfile.mkdtemp(prefix="agentroute-fix12-"), AGENTROUTE_BACKENDS=table,
+             AGENTROUTE_UPSTREAM=f"http://u:{secret}@a..invalid:{p}", AGENTROUTE_LISTEN=f"a..invalid:{p}")
+    for r in (reach_check(e), reach_check(e, as_json=True)):
+        check(r.returncode == 1 and "Traceback" not in r.stderr and secret not in r.stdout + r.stderr
+              and "".join(r.stdout.split()).count("cannotreachhttp://a..invalid:%d:" % p) == 2,
+              "a listen address and an upstream whose name has an empty label: two fail rows, no traceback", (r.stdout + r.stderr)[-500:])
+    st, _, out, _, _ = serve_once(f"http://127.0.0.1:{q}", AGENTROUTE_LISTEN=f"localhost:{free_port()}")
+    check(st == 200 and "on http://localhost:" in out, "AGENTROUTE_LISTEN=localhost:<port>: --serve serves, as today", f"{st} {out[-300:]}")
+    e = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
+    state = tempfile.mkdtemp(prefix="agentroute-fix12-")
+    e.update(AGENTROUTE_STATE_DIR=state, AGENTROUTE_LOG=state + "/requests.jsonl", AGENTROUTE_BACKENDS=table,
+             AGENTROUTE_UPSTREAM=f"http://127.0.0.1:{q}", AGENTROUTE_LISTEN="127.0.0.1:0")
+    argv, e = router_cmd(e, "--serve")
+    proc = subprocess.Popen(argv, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    ROUTERS.append(proc)
+    line = proc.stdout.readline().decode("utf-8", "replace")
+    check("on http://127.0.0.1:0 " in line and proc.poll() is None, "AGENTROUTE_LISTEN=127.0.0.1:0: --serve takes a port of the system's, as today", line)
+    reach_stop(proc)
 
 
 def _quiet_post(p, model):

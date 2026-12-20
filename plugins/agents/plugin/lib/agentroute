@@ -146,7 +146,7 @@ class Upstream:
         self.port, self.secrets = 0, ()
 
 
-# What a host may be: a name or an IPv4 address, or
+# What a host may be, for the upstream and the listen address: a name or an IPv4 address, or
 # an IPv6 address in brackets (its inside is then read by ip6).
 HOST = r"(?P<host>[A-Za-z0-9_.-]+|\[[0-9A-Fa-f:.]+\])"
 _USER_CHAR = r'!"$-.0-9;-=>A-Z^-~'                       # printable ASCII but / ? # @ : [ ] and a backslash
@@ -200,6 +200,31 @@ def read_upstream(text: str) -> Upstream:
 
 
 UPSTREAM = read_upstream(env("UPSTREAM", "https://api.anthropic.com"))
+
+
+def read_listen(text: str) -> tuple:
+    """(host, port, what is wrong or ""): the one reader of AGENTROUTE_LISTEN, for --serve and
+    --check. The host is what stands before the last colon; which hosts --serve opens on is its
+    own rule. A port of 0 is the system's choice."""
+    host, colon, port = text.rpartition(":")
+    if not (colon and port):
+        return "", 0, "must be host:port, and it writes no port"
+    bare = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if not (ip6(bare) or bare == host and re.fullmatch(HOST, host)):
+        return "", 0, "must be host:port, and what stands before its last colon is no host"
+    try:
+        n = int(port)
+    except ValueError:
+        n = -1
+    if not 0 <= n <= 65535:
+        return "", 0, "must be host:port, and its port is no number from 1 to 65535"
+    return host, n, ""
+
+
+LISTEN_HOST, LISTEN_PORT, LISTEN_FAULT = read_listen(LISTEN)
+if not LISTEN_FAULT:
+    LISTEN = f"{LISTEN_HOST}:{LISTEN_PORT}"        # as it is opened, asked for and printed
+LISTEN_FIX = "give AGENTROUTE_LISTEN as host:port, a loopback host and a port from 1 to 65535"
 
 
 def server_of(url: str) -> tuple:
@@ -916,16 +941,23 @@ def check(as_json: bool = False, t=None) -> int:
 
     # 1. router
     try:
-        conn, u = connect(f"http://{LISTEN}")
-        st, _ = _ask(conn, u.netloc, "/api/hello", 2.0, "HEAD")
-        row("ok" if st == 200 else "fail", "router", f"http://{LISTEN} answered {st}",
-            "" if st == 200 else "agentroute --serve")
+        if LISTEN_FAULT:
+            row("fail", "router", f"the router cannot listen: AGENTROUTE_LISTEN {LISTEN_FAULT}", LISTEN_FIX)
+        elif not LISTEN_PORT:
+            row("fail", "router", f"AGENTROUTE_LISTEN is {LISTEN}: port 0 is the system's choice, "
+                "so there is no router here to ask", LISTEN_FIX)
+        else:
+            st, _ = _ask(dial("http", LISTEN_HOST.strip("[]"), LISTEN_PORT), LISTEN, "/api/hello", 2.0, "HEAD")
+            row("ok" if st == 200 else "fail", "router", f"http://{LISTEN} answered {st}",
+                "" if st == 200 else "agentroute --serve")
     except (TimeoutError, socket.timeout) as exc:
         row("unknown", "router", f"http://{LISTEN} timed out ({exc})", "agentroute --serve")
     except OSError as exc:
         row("fail", "router", f"http://{LISTEN} not answering ({exc}); start with `agentroute --serve`",
             "agentroute --serve",
             **({"not_started": True} if isinstance(exc, ConnectionRefusedError) else {}))
+    except ValueError as exc:                       # the resolver's, for a name with an empty or a long label
+        row("fail", "router", f"--check cannot reach http://{LISTEN}: {exc}", LISTEN_FIX)
     # 2. upstream reachability (no credential is sent; any HTTP answer proves the path)
     shown = UPSTREAM.shown
     try:
@@ -1066,19 +1098,13 @@ def check(as_json: bool = False, t=None) -> int:
 def serve(t=None) -> int:
     if t is None:
         t = agents_cli.make_term()
-    if ":" not in LISTEN:
-        agents_cli.refuse(t, label="listen", thing=LISTEN, state="must be host:port",
-                          why="AGENTROUTE_LISTEN requires host and port")
+    if LISTEN_FAULT:
+        agents_cli.refuse(t, label="listen", thing="AGENTROUTE_LISTEN", state=LISTEN_FAULT,
+                          why="the router opens one loopback host and port", fix=LISTEN_FIX)
         return 2
-    host, port = LISTEN.rsplit(":", 1)
-    if host not in ("127.0.0.1", "localhost", "::1"):
-        agents_cli.refuse(t, label="listen", thing=host, state="is not loopback",
+    if LISTEN_HOST not in ("127.0.0.1", "localhost", "::1"):
+        agents_cli.refuse(t, label="listen", thing=LISTEN_HOST, state="is not loopback",
                           why="this router relays the seat credential and must stay on loopback")
-        return 2
-    try:
-        port_num = int(port)
-    except ValueError:
-        agents_cli.refuse(t, label="listen", thing=LISTEN, state="port is not an integer")
         return 2
     if UPSTREAM.extra:
         agents_cli.refuse(t, label="upstream", thing="AGENTROUTE_UPSTREAM", state="carries a query or a fragment",
@@ -1093,7 +1119,7 @@ def serve(t=None) -> int:
         return 2
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(STATE_DIR, 0o700)
-    srv = Server((host, port_num), Handler)
+    srv = Server((LISTEN_HOST, LISTEN_PORT), Handler)
     (STATE_DIR / "agentroute.pid").write_text(str(os.getpid()))
 
     def stop(*_):
