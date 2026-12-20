@@ -327,14 +327,15 @@ TEXTS = {
     "probe.ok": "api probe: ok at CLI {version}; the lane may run.",
     "probe.bad": "api probe: failed at CLI {version}; nothing runs until it passes. Run \"agentik agents api probe\" after mending the check above.",
     # al21: the check pass, and the check runner's refusals
-    "probe.check_proved": "api probe: the check step is proved on {backend}.",
-    "probe.check_unproved": "api probe: the check step is not proved here ({failed} failed); a job "
-                            "that names a check will be refused.",
-    "status.check_proved": "check:     proved on {backend}",
-    "status.check_unproved": "check:     not proved here ({failed} failed); a job that names a "
-                             "check will be refused",
-    "status.check_owed": "check:     not proved here; owed: agentik agents api probe, while "
-                         "api.write_repos lists a repo",
+    # s2-agents-job-provider L6 (design/66 2.7): the one row of the status and the doctor, proved,
+    # owed or refused, and the probe's line
+    "check.proved": "proved on {place}, by {backend}",
+    "check.owed_row": "owed: agentik agents api probe, with a repo in api.write_repos",
+    "check.refused": "refused: {exposes_text}; a job that names a check is refused; "
+                     '"agentik agents api probe" shows more',
+    "probe.check_proved": "api probe: checks: proved on {place}, by {backend}.",
+    "probe.check_unproved": "api probe: checks: refused on {place}: {exposes_text}; a job that "
+                            "names a check is refused.",
     "check.command": "%s: the check command {command} is refused: {why}. Nothing ran." % DOOR,
     # al21b: a job's check judged at its plan, before anything is reserved
     "check.cap": "%s: the job's check.{key} is {value}, above the user file's {setting} of {cap}. "
@@ -346,9 +347,9 @@ TEXTS = {
                         "{command}: {why}. {ran} command(s) before it ran." % DOOR,
     "check.env.ran": "%s: the check's variable {name} was refused before command {number}: {why}."
                      % DOOR,
-    "check.unproved": "%s: the job names a check, and the check step is not proved here ({failed} "
-                      "failed); a check runs only where the probe proved the sandbox. Nothing ran; "
-                      '"agentik agents api probe" says why.' % DOOR,
+    "check.unproved": "%s: the job names a check, and the check step is not proved here: "
+                      "{exposes_text}. A check runs only where the probe proved the sandbox. "
+                      'Nothing ran; "agentik agents api probe" shows more.' % DOOR,
     # al28: a command started once at the plan, in the sandbox, that could not start there
     "check.start": "%s: the check command {command} could not start in the lane's sandbox (exit "
                    "{exit} among empty copies of the files at the job's base), which reads only "
@@ -398,6 +399,8 @@ def _texts(fields):
     out["need_text"] = "" if isinstance(need, (int, float)) and not odd and (
         need <= 0 or cents(need) == "$0.00") else (
         ", under the %s the helpers to resume need" % ("$?" if odd else cents(need)))
+    if "failed" in fields:     # L6: what each failed test would expose
+        out["exposes_text"] = exposes(fields["failed"])
     out["checks_left_text"] = "".join(   # review 1 F1: a group `resume.done` names, as notes do
         "; %s's check left process group %s%s" % (g.get("run"), g.get("pid"), LEFT.get(
             g.get("state"), GONE))
@@ -434,6 +437,36 @@ GONE = " not signalled: its leader is not proved to be the check's process"
 
 # A field a sentence names only where a refusal gives it: missing, it reads as nothing (al20 R3).
 OPTIONAL = ("writers",)
+
+
+# L6: each test of the probe's check pass in plain words: what its failure shows, and what a
+# check could then reach
+CHECK_FAILED = {
+    "net": "a check reached an address outside this machine, so it could send the worktree out",
+    "loopback": "a check reached a listener on this machine's loopback, so it could talk to a "
+                "local server, a model's among them",
+    "socket": "a check reached a Unix socket outside its folders, so it could drive another "
+              "program here",
+    "write": "a check wrote outside its worktree, so it could change files beyond the job",
+    "home": "a check read a file under the home, so it could read the account's keys",
+    "signal": "a check signalled a process outside it, so it could stop or inspect other programs",
+    "environ": "a check read another process's environment or arguments, so it could read the "
+               "provider's key",
+    "lookup": "a check looked up a system service by name, so it could read the pasteboard or "
+              "fetch from the network through it",
+    "wall": "a check ran past its time cap, so a check could run without end",
+    "memory": "a check ran past its memory cap, so a check could use up this machine's memory",
+}
+CHECK_OTHER = "the pass did not prove the sandbox, so a check could reach what the sandbox hides"
+
+
+def exposes(failed):
+    """The failed tests of a check pass, a list or the comma-joined names a refusal carries, each
+    said with what a check could reach."""
+    names = failed if isinstance(failed, (list, tuple)) else [
+        n.strip() for n in str(failed).split(",") if n.strip()]
+    return "; ".join("%s failed: %s" % (n, CHECK_FAILED.get(n, CHECK_OTHER))
+                     for n in names or ["the pass"])
 
 
 class _Fields(dict):

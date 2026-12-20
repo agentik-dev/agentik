@@ -1615,17 +1615,36 @@ def status(roots, lane, parts, *, as_json=False):
     return "\n".join(out)
 
 
-def _check_said(rec, where):
-    """al21 R11: the check step's one line, from the record's check pass: proved on its backend,
-    not proved with the failed names, or owed where the record holds no pass."""
+def check_row(rec):
+    """The check step's one row in the status and the doctor (al21 R11; design/66 2.7): proved on
+    this machine by its backend, owed with the command that pays it, or refused with each failed
+    test in plain words."""
     from apilane import messages, probe as _probe
+    rec = rec if isinstance(rec, dict) else {}
     if _probe.check_verdict(rec):
-        return messages.say(where + ".check_proved", backend=rec["check"].get("backend"))
+        return "proved", messages.say("check.proved", place=_place(),
+                                      backend=rec["check"].get("backend"))
     failed = _probe.check_failed(rec)
     if failed is None:
-        return messages.say("status.check_owed") if where == "status" else \
-            messages.say("probe.check_unproved", failed="no pass")
-    return messages.say(where + ".check_unproved", failed=", ".join(failed))
+        return "owed", messages.say("check.owed_row")
+    return "refused", messages.say("check.refused", failed=failed or ["the pass"])
+
+
+def _place():
+    return "this Mac" if sys.platform == "darwin" else "this machine"
+
+
+def _check_said(rec, where):
+    """The probe's check line, or the status's row."""
+    from apilane import messages, probe as _probe
+    state, row = check_row(rec)
+    if where == "status":
+        return "check:     " + row
+    if state == "proved":
+        return messages.say("probe.check_proved", place=_place(),
+                            backend=rec["check"].get("backend"))
+    return messages.say("probe.check_unproved", place=_place(),
+                        failed=_probe.check_failed(rec) or ["the pass"])
 
 
 def _writer_verdict(probe):
@@ -1718,6 +1737,8 @@ def doctor_block(roots, lane, parts):
         row("wall", wall),
         row("key", lambda: "set" if parts.key_present(roots) else "not set: agentik agents api key set"),
         row("probe", probe),
+    ] + ([row("check", lambda: check_row(parts.probe_read(roots))[1])]
+         if getattr(lane, "write_repos", ()) else []) + [
         messages.say("doctor.row", name="limit", value=limit),
     ] + (write_check(roots, lane) if getattr(lane, "write_repos", ()) else []) + (
         [messages.say("doctor.row", name="old name",

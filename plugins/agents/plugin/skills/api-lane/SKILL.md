@@ -84,7 +84,7 @@ own committed tree, inside the sandbox; else `unverified` with a `why`. It does 
   record's `paths` and a review catch it;
 - a check where the base already fails it: the lane runs no baseline, so name commands that
   pass on `from`;
-- a hard memory cap (it is sampled) or any disk cap; on macOS no check runs in this build.
+- a hard memory cap (it is sampled) or any disk cap.
 
 A `why` of `check-no-start:<exit>` says a check command exited 126 or 127 before it had
 ever started: the sandbox reads only the job's `dirs` and the command's own folder, so a

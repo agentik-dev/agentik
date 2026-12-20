@@ -1114,15 +1114,16 @@ class CliTest(Case):
         lines = out.splitlines()
         for n in TEN:
             self.assertEqual(len([l for l in lines if (" check %s " % n) in l + " "]), 1, n)
-        self.assertIn("api probe: the check step is not proved here (environ failed); a "
-                      "job that names a check will be refused.", lines)
+        self.assertIn("api probe: checks: refused on %s: environ failed: a check read another "
+                      "process's environment or arguments, so it could read the provider's key; "
+                      "a job that names a check is refused." % PLACE, lines)
         self.assertTrue(lines[-1].startswith("api probe: ok at CLI"))
         rc, out, _err, _p = self.probe_cli(self.rec(self.failed_obj(), ok=False))
         self.assertEqual(rc, 1)
         if wall.backend():
             rc, out, _err, _p = self.probe_cli(self.rec(self.proved_obj()))
             self.assertEqual(rc, 0)
-            self.assertIn("api probe: the check step is proved on %s." % wall.backend(),
+            self.assertIn("api probe: checks: proved on %s, by %s." % (PLACE, wall.backend()),
                           out.splitlines())
 
     def test_probe_without_a_writing_repo_runs_no_pass(self):
@@ -1141,10 +1142,12 @@ class CliTest(Case):
     def test_status_line_and_key(self):
         self.put(True)
         for rec, want in ((self.rec(self.failed_obj()),
-                           "check:     not proved here (environ failed); a job that names "
-                           "a check will be refused"),
-                          (self.rec(None), "check:     not proved here; owed: agentik agents api "
-                                           "probe, while api.write_repos lists a repo")):
+                           "check:     refused: environ failed: a check read another "
+                           "process's environment or arguments, so it could read the provider's "
+                           'key; a job that names a check is refused; "agentik agents api probe" '
+                           "shows more"),
+                          (self.rec(None), "check:     owed: agentik agents api probe, with a "
+                                           "repo in api.write_repos")):
             rc, out, err = self.status(rec)
             self.assertEqual(rc, 0, err)
             self.assertEqual([l for l in out.splitlines() if l.startswith("check:")], [want])
@@ -1153,7 +1156,11 @@ class CliTest(Case):
             self.assertEqual(json.loads(out)["check"], rec.get("check"))
         if wall.backend():
             rc, out, _err = self.status(self.rec(self.proved_obj()))
-            self.assertIn("check:     proved on %s" % wall.backend(), out.splitlines())
+            self.assertIn("check:     proved on %s, by %s" % (PLACE, wall.backend()),
+                          out.splitlines())
+
+# s2-agents-job-provider L6: the words name the machine
+PLACE = "this Mac" if sys.platform == "darwin" else "this machine"
 
 
 if __name__ == "__main__":

@@ -709,5 +709,91 @@ class L5Sent(Secrets):
             self.assertEqual(mod("messages").to_model("plain", key), "plain")
 
 
+
+# ------------------------------------------------------------- L6: how a person meets it
+PLACE = "this Mac" if sys.platform == "darwin" else "this machine"
+ENVIRON = ("environ failed: a check read another process's environment or arguments, so it "
+           "could read the provider's key")
+GONE = re.compile(r"(?i)on macos[^.;]*no check|no check runs[^.;]*macos|every job that names a "
+                  r"check\b(?! is refused)|checks? (do|does) not run")
+MORE = '"agentik agents api probe" shows more'
+OTHER = "did not prove the sandbox"
+
+
+class L6Words(jp3.Box):
+    """The probe's, the status's, the doctor's and a refusal's words, proved, owed and refused."""
+
+    def setUp(self):
+        super().setUp()
+        self.user(jp3.ON, jp3.endpoint())
+
+    def rec(self, state):
+        bad = [dict(c, ok=c["name"] != "environ") for c in passed()["checks"]]
+        check = {"proved": passed(), "refused": passed(ok=False, checks=bad)}.get(state)
+        return dict({"ok": True, "cli_version": "9.9.9"}, **({"check": check} if check else {}))
+
+    def rows(self, state):
+        """(the probe's check line, the status's check line, the two doctors' check rows)."""
+        rec, backend = self.rec(state), mod("wall").backend()
+        parts = {"probe_run": lambda **kw: rec, "probe_read": lambda roots: rec,
+                 "wall_backend": lambda: backend, "key_present": lambda roots: True,
+                 "day": lambda roots: {"sum_usd": 0.0}, "alive": lambda pid, started: False}
+        probe = [l for l in self.cli("api", "probe", **parts)[1].splitlines()
+                 if l.startswith("api probe: check")]
+        status = [l for l in self.cli("api", "status", **parts)[1].splitlines()
+                  if l.startswith("check:")]
+        made = mod("cli").Parts()
+        for name, fn in parts.items():
+            setattr(made, name, fn)
+        lane = mod("config").lane(self.roots)
+        block = [l.split(None, 1)[1] for l in mod("cli").doctor_block(
+            self.roots, lane, made).splitlines() if l.split()[:1] == ["check"]]
+        sys.path.insert(0, os.path.dirname(os.path.dirname(mod("cli").__file__)))
+        import agents_plug
+        rows = [r["detail"] for r in agents_plug.api_checks(lane, self.roots, made)
+                if r["name"] == "api check"]
+        return probe, status, block, rows
+
+    def test_proved(self):
+        if mod("wall").backend() is None:
+            self.skipTest("no wall here")
+        said = "proved on %s, by %s" % (PLACE, mod("wall").backend())
+        self.assertEqual(self.rows("proved"), (
+            ["api probe: checks: %s." % said], ["check:     " + said], [said], [said]))
+
+    def test_owed(self):
+        said = "owed: agentik agents api probe, with a repo in api.write_repos"
+        self.assertEqual(self.rows("owed"), ([], ["check:     " + said], [said], [said]))
+
+    def test_refused(self):
+        said = "refused: %s; a job that names a check is refused; %s" % (ENVIRON, MORE)
+        self.assertEqual(self.rows("refused"), (
+            ["api probe: checks: refused on %s: %s; a job that names a check is refused."
+             % (PLACE, ENVIRON)], ["check:     " + said], [said], [said]))
+
+    def test_a_refused_job_says_what_failed_what_it_exposes_and_the_command(self):
+        text = mod("messages").say("check.unproved", failed="environ, wall")
+        self.assertIn("the check step is not proved here", text, "lane-validate's key")
+        self.assertIn(ENVIRON + "; wall failed: a check ran past its time cap, so a check could "
+                      "run without end. ", text)
+        self.assertTrue(text.endswith("Nothing ran; " + MORE + "."), text)
+        self.assertIn("the pass failed: the pass " + OTHER, mod("messages").say(
+            "check.unproved", failed="the pass"))
+        for name in TEN:
+            self.assertNotIn(OTHER, mod("messages").say(
+                "check.unproved", failed=name), name)
+
+    def test_no_text_says_that_checks_do_not_run_on_macos(self):
+        top = os.path.dirname(HERE)
+        found = []
+        for rel in ("README.md", "design/readme/source.md", "plugin/skills/api-lane/SKILL.md"):
+            with open(os.path.join(top, rel), encoding="utf-8") as fh:
+                found += [(rel, m.group(0)) for m in GONE.finditer(fh.read())]
+        for code, text in mod("messages").TEXTS.items():
+            if isinstance(text, str):
+                found += [(code, m.group(0)) for m in GONE.finditer(text)]
+        self.assertEqual(found, [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

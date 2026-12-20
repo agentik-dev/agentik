@@ -839,8 +839,20 @@ def api_checks(lane=None, roots=None, parts=None):
         row("api limit", limit is not None, "stated: $%s" % limit if limit is not None
             else "not stated in " + roots.config, "edit " + roots.config),
         row("api wall", wall, "%s" % wall if wall else "no wall's wrapper here", None, "fail"),
-    ] + ([] if gated else [row("api gates", False, "%s is not on the gate list" % roots.config,
+    ] + (_check_rows(lane_cli, probe) if getattr(lane, "write_repos", ()) else []) + (
+        [] if gated else [row("api gates", False, "%s is not on the gate list" % roots.config,
                                None, "note")])
+
+
+def _check_rows(lane_cli, probe):
+    """The check step's row while a repo is listed to write (design/66 2.7): proved, owed or
+    refused, each with the lane's own words."""
+    try:
+        state, detail = lane_cli.check_row(probe)
+    except Exception:  # noqa: BLE001  doctor reports, it does not gate
+        state, detail = "unread", "unreadable"
+    return [{"name": "api check", "status": "ok" if state == "proved" else "warn",
+             "detail": detail, "remedy": None if state == "proved" else "agentik agents api probe"}]
 
 
 def doctor(lane=None, roots=None, parts=None):
