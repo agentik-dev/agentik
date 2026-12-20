@@ -89,7 +89,7 @@ TEXTS = {
                       "{now}, chosen by {by}. Nothing ran; read the plan again, then start the job "
                       "again." % DOOR,
     "place.file": "%s: a place of the provider's server cannot be held: {path} is refused ({why}). "
-                  "Nothing ran; move it away and start the job again under another id." % DOOR,
+                  "Nothing ran; move it away and start the job again." % DOOR,
     # al9b: the writing type's refusals, each before anything is reserved
     "write.off": "%s: the writing type is off: {config} lists no repo under write_repos in its "
                  "api block. Nothing ran." % DOOR,
