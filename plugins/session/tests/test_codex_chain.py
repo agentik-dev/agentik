@@ -1,0 +1,455 @@
+"""Row s2-codex-respawn: `agentik session run --host codex`, a Codex sitting that restarts
+from its charter (K1 to K5), and the band (K7 a, b). No test starts a real `codex`: a stub
+of this file's own, first on a made-up PATH under a made-up CODEX_HOME, writes a record of
+the form 0.179.0 writes (made-up lines, one of each kind the reader takes) and acts as the
+case needs. Every test runs under its own temp home, state root and repo (`crate`).
+"""
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "plugin" / "lib"), str(ROOT / "plugin" / "lib" / "_vendor")]
+
+from claude_session import codex_chain, codex_record, ledger  # noqa: E402
+
+BARE = "/usr/bin:/bin"
+MODEL = "made-up-model"
+NOW = time.time()
+
+
+def _iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".000Z"
+
+
+# One made-up line of each kind the reader takes (Step 0's sample, never a real line).
+def meta_line(sid, cwd, t):
+    return {"timestamp": _iso(t), "type": "session_meta",
+            "payload": {"id": sid, "timestamp": _iso(t), "cwd": str(cwd),
+                        "originator": "codex_cli_rs", "cli_version": "0.179.0",
+                        "source": "cli", "model_provider": "openai"}}
+
+
+def turn_context(t):
+    return {"timestamp": _iso(t), "type": "turn_context",
+            "payload": {"turn_id": "turn-1", "cwd": "/made/up", "model": MODEL,
+                        "effort": "high"}}
+
+
+def task_started(t):
+    return {"timestamp": _iso(t), "type": "event_msg",
+            "payload": {"type": "task_started", "turn_id": "turn-1",
+                        "model_context_window": 200000}}
+
+
+def token_count(t, tokens=50000, limits=True):
+    return {"timestamp": _iso(t), "type": "event_msg",
+            "payload": {"type": "token_count",
+                        "info": {"total_token_usage": {"total_tokens": tokens * 3},
+                                 "last_token_usage": {"input_tokens": tokens - 1000,
+                                                      "output_tokens": 1000,
+                                                      "total_tokens": tokens},
+                                 "model_context_window": 200000},
+                        "rate_limits": ({"limit_id": "codex",
+                                         "primary": {"used_percent": 12.0,
+                                                     "window_minutes": 300,
+                                                     "resets_at": int(t) + 3600},
+                                         "secondary": {"used_percent": 34.0,
+                                                       "window_minutes": 10080,
+                                                       "resets_at": int(t) + 3 * 86400},
+                                         "plan_type": "made-up"} if limits else None)}}
+
+
+def task_complete(t):
+    return {"timestamp": _iso(t), "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": "turn-1",
+                        "last_agent_message": "made-up"}}
+
+
+STUB = r'''#!{python}
+import json, os, signal, sys, time, pathlib
+sys.path.insert(0, {tests!r})
+from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
+home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
+def mark(s):
+    with open(log, "a") as f:
+        f.write(s + "\n")
+n = 1 + sum(1 for l in (log.read_text().splitlines() if log.exists() else []) if l.startswith("start"))
+mark("start %d %s" % (n, json.dumps(sys.argv[1:])))
+plan = os.environ.get("STUB_PLAN", "respawn").split(",")
+act = plan[min(n - 1, len(plan) - 1)]
+if os.environ.get("STUB_STOP"):
+    pathlib.Path(os.environ["STUB_STOP"]).write_text("")
+def on_int(s, f):
+    mark("INT")
+    if not act.startswith("stubborn"):
+        sys.exit(0)
+def on_term(s, f):
+    mark("TERM")
+    if act != "stubborn2":
+        sys.exit(0)
+signal.signal(signal.SIGINT, on_int)
+signal.signal(signal.SIGTERM, on_term)
+now = time.time()
+d = home / "sessions" / time.strftime("%Y/%m/%d"); d.mkdir(parents=True, exist_ok=True)
+paths = {}
+def write(sid, lines, raw=""):
+    p = paths.setdefault(sid, d / ("rollout-%s-%s.jsonl" % (time.strftime("%Y-%m-%dT%H-%M-%S"), sid)))
+    with open(p, "a") as f:
+        f.write(raw + "".join(json.dumps(l) + "\n" for l in lines))
+    return p
+sid = "stub-%d-%d" % (os.getpid(), n)
+if act == "crash":
+    sys.exit(3)
+if act != "norecord":
+    write(sid, [meta_line(sid, os.getcwd(), now), turn_context(now), task_started(now),
+                token_count(now)])
+if act == "two":
+    write(sid + "-b", [meta_line(sid + "-b", os.getcwd(), now)])
+if act == "unread":
+    write(sid, [], raw="not json\n")
+def charter(next_act):
+    c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
+    (c / "2026-12-20-1.md").write_text(
+        "# Sitting 2026-12-20-1: stub\n\n## Next act\n%s\n" % next_act)
+if act in ("respawn", "stubborn", "stubborn2", "midturn"):
+    charter("RESPAWN: go on")
+    if act == "midturn":
+        time.sleep(1.0)
+        mark("turn-end")
+elif act == "plain":
+    charter("Build the next item.")
+if act != "norecord":
+    write(sid, [task_complete(time.time())])
+if act == "quit":
+    sys.exit(0)
+end = time.time() + float(os.environ.get("STUB_WAIT", "4"))
+while time.time() < end:
+    time.sleep(0.05)
+mark("exit")
+sys.exit(0)
+'''
+
+
+@pytest.fixture
+def box(tmp_path, monkeypatch):
+    home, stubs, state = tmp_path / "home", tmp_path / "stubs", tmp_path / "state"
+    for d in (home, stubs, state):
+        d.mkdir()
+    crate = tmp_path / "crate"
+    crate.mkdir()
+    subprocess.run(["git", "init", "-q", str(crate)], check=True, capture_output=True)
+    stub = stubs / "codex"
+    stub.write_text(STUB.replace("{python}", sys.executable)
+                    .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    stub.chmod(0o755)
+    env = {"HOME": str(home), "XDG_STATE_HOME": str(state), "CODEX_HOME": str(home / ".codex"),
+           "PATH": f"{stubs}{os.pathsep}{BARE}", "STUB_LOG": str(tmp_path / "stub.log"),
+           "PYTHONPATH": str(ROOT / "plugin" / "lib") + os.pathsep
+           + str(ROOT / "plugin" / "lib" / "_vendor"),
+           "PYTHONDONTWRITEBYTECODE": "1", "GIT_CEILING_DIRECTORIES": str(tmp_path)}
+    monkeypatch.chdir(crate)
+    return {"env": env, "crate": crate, "state": state, "tmp": tmp_path, "home": home,
+            "log": tmp_path / "stub.log", "stubs": stubs}
+
+
+class Fx(codex_chain.Effects):
+    def __init__(self, env):
+        self.env, self.said = env, []
+
+    def environ(self):
+        return dict(self.env)
+
+    def say(self, line):
+        self.said.append(line)
+
+    def tty_save(self):
+        return None
+
+
+def _chain(box, plan, wait=4, name="crate-none-codex", **kw):
+    env = {**box["env"], "STUB_PLAN": plan, "STUB_WAIT": str(wait), **kw.pop("env", {})}
+    fx = Fx(env)
+    g = {"cap": 40, "floor": 0, "settle": 0, **kw.pop("guards", {})}
+    c = codex_chain.Chain(name, kw.pop("args", []), "made-up start prompt", box["state"], fx, g,
+                          cwd=box["crate"], poll=0.1, grace=kw.pop("grace", 2),
+                          kill_grace=kw.pop("kill_grace", 2),
+                          record_wait=kw.pop("record_wait", 5))
+    rc = c.run()
+    log = box["log"].read_text().splitlines() if box["log"].exists() else []
+    return rc, fx.said, log, c
+
+
+def _stops(box):
+    return [l for l in ledger.read_chains(box["state"]) if l.get("kind") == "stop"]
+
+
+def _starts(log):
+    return [l for l in log if l.startswith("start")]
+
+
+# ---- K2, K3: the record, the restart and its rows -----------------------------------------
+
+def test_k3_respawn_after_the_turn_ends_restarts_then_quit_ends_the_chain(box):
+    rc, said, log, c = _chain(box, "respawn,quit")
+    assert len(_starts(log)) == 2 and "INT" in log, log
+    assert c.restarts == 1
+    stop = _stops(box)[-1]
+    assert stop["reason"] == "quit" and stop["restarts"] == 1
+    assert any("the chain stopped (quit" in l for l in said), said
+
+
+def test_k1_each_start_has_the_same_arguments_and_the_prompt_last(box):
+    rc, said, log, c = _chain(box, "respawn,quit", args=["-m", "made-up"])
+    starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
+    assert starts[0] == starts[1] == ["-m", "made-up", "--", "made-up start prompt"]
+
+
+def test_k3_respawn_written_mid_turn_waits_for_the_turn_to_end(box):
+    rc, said, log, c = _chain(box, "midturn,quit")
+    assert "turn-end" in log and "INT" in log
+    assert log.index("turn-end") < log.index("INT"), log
+
+
+def test_k3_a_charter_not_respawn_does_not_restart(box):
+    rc, said, log, c = _chain(box, "plain", wait=1.0)
+    assert len(_starts(log)) == 1 and "INT" not in log
+    assert _stops(box)[-1]["reason"] == "quit"
+
+
+def test_k3_a_respawn_older_than_the_start_does_not_restart(box):
+    p = box["crate"] / "history" / "sittings"
+    p.mkdir(parents=True)
+    f = p / "2026-12-20-1.md"
+    f.write_text("# Sitting 2026-12-20-1: old\n\n## Next act\nRESPAWN: old\n")
+    os.utime(f, (NOW - 600, NOW - 600))
+    rc, said, log, c = _chain(box, "end-only", wait=1.0)
+    assert len(_starts(log)) == 1 and "INT" not in log
+
+
+def test_k3_quit_by_the_person_ends_the_chain_with_its_reason(box):
+    rc, said, log, c = _chain(box, "quit")
+    assert len(_starts(log)) == 1 and rc == 0
+    assert _stops(box)[-1]["reason"] == "quit"
+    assert any("Codex was quit" in l for l in said)
+
+
+def test_k3_a_crash_ends_the_chain(box):
+    rc, said, log, c = _chain(box, "crash")
+    assert rc == 3 and _stops(box)[-1]["reason"] == "crash"
+    assert any("exit 3" in l for l in said)
+
+
+def test_k3_the_cap_holds_the_restart(box):
+    rc, said, log, c = _chain(box, "respawn", wait=1.0, guards={"cap": 1})
+    assert len(_starts(log)) == 2 and log.count("INT") == 1, log
+    assert _stops(box)[-1]["reason"] == "cap"
+
+
+def test_k3_the_floor_holds_the_restart(box):
+    rc, said, log, c = _chain(box, "respawn", wait=1.0, guards={"floor": 600})
+    assert len(_starts(log)) == 1 and "INT" not in log
+
+
+def test_k3_a_stop_file_holds_the_restart(box):
+    stop = box["state"] / "respawn-codex" / "crate-none-codex" / "STOP"
+    rc, said, log, c = _chain(box, "respawn", wait=1.0, env={"STUB_STOP": str(stop)})
+    assert len(_starts(log)) == 1 and "INT" not in log
+    assert _stops(box)[-1]["reason"] == "stop-file"
+
+
+def test_k3_r3_an_interrupt_then_term(box):
+    rc, said, log, c = _chain(box, "stubborn,quit", grace=0.5)
+    assert log.index("INT") < log.index("TERM") and len(_starts(log)) == 2, log
+
+
+def test_k3_r3_kill_last(box):
+    rc, said, log, c = _chain(box, "stubborn2,quit", grace=0.3, kill_grace=0.3)
+    assert "INT" in log and "TERM" in log and "exit" not in log[:log.index("start 2 " + json.dumps(["--", "made-up start prompt"]))]
+    assert len(_starts(log)) == 2
+
+
+def test_k2_an_older_codex_of_the_same_folder_is_not_taken(box):
+    d = Path(box["env"]["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+    d.mkdir(parents=True)
+    other = d / "rollout-older-made-up-0001.jsonl"
+    other.write_text("".join(json.dumps(l) + "\n" for l in (
+        meta_line("made-up-0001", box["crate"], NOW - 3600), task_started(NOW - 3600),
+        task_complete(NOW - 3500))))
+    rc, said, log, c = _chain(box, "end-only", wait=1.0)
+    assert "INT" not in log and len(_starts(log)) == 1
+
+
+def test_k2_two_records_after_the_start_end_the_chain_with_words(box):
+    rc, said, log, c = _chain(box, "two", wait=1.0)
+    assert "INT" not in log
+    assert any("cannot tell which is its own" in l for l in said), said
+    assert _stops(box)[-1]["reason"] == "record"
+
+
+def test_k2_no_record_within_the_bound(box):
+    rc, said, log, c = _chain(box, "norecord", wait=1.5, record_wait=0.5)
+    assert any("no Codex record of this folder appeared" in l for l in said), said
+    assert _stops(box)[-1]["reason"] == "record"
+
+
+def test_k2_an_unread_line_ends_the_chain(box):
+    rc, said, log, c = _chain(box, "unread", wait=1.0)
+    assert "INT" not in log
+    assert any("is not JSON" in l for l in said), said
+    assert _stops(box)[-1]["reason"] == "record"
+
+
+def test_k2_the_reader_takes_turns_counts_and_limits(tmp_path):
+    p = tmp_path / "rollout-x-made-up-0002.jsonl"
+    p.write_text("".join(json.dumps(l) + "\n" for l in (
+        meta_line("made-up-0002", tmp_path, NOW), turn_context(NOW), task_started(NOW),
+        token_count(NOW, 170000))))
+    r = codex_record.Reader(p).read()
+    assert r.turn_open and r.pct() == 85.0 and r.model == MODEL and r.window == 200000
+    with open(p, "a") as f:
+        f.write(json.dumps(task_complete(NOW)) + "\n" + '{"partial": ')
+    r.read()
+    assert not r.turn_open and r.turns_ended == 1
+
+
+def test_k2_a_first_line_of_another_form_is_unread(tmp_path):
+    p = tmp_path / "rollout-x.jsonl"
+    p.write_text(json.dumps({"type": "something_else", "payload": {}}) + "\n")
+    with pytest.raises(codex_record.Unread):
+        codex_record.meta(p)
+
+
+# ---- K5: a home of its own ------------------------------------------------------------------
+
+def test_k5_the_lock_is_the_codex_chains_own(box):
+    claude_home = box["state"] / "respawn" / "crate-none-codex"
+    claude_home.mkdir(parents=True)
+    held = os.open(claude_home / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)       # a Claude chain of the same name
+    try:
+        rc, said, log, c = _chain(box, "quit")
+        assert len(_starts(log)) == 1
+    finally:
+        os.close(held)
+    own = box["state"] / "respawn-codex" / "crate-none-codex"
+    assert (own / "start.json").exists() and (own / "launcher.json").exists()
+    assert json.loads((own / "start.json").read_text())["host"] == "codex"
+    held = os.open(own / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        rc, said, log, c = _chain(box, "quit")
+        assert rc == 2 and any("already runs" in l for l in said)
+    finally:
+        os.close(held)
+
+
+# ---- K7 (a): the band before each start and in the stop line ----------------------------------
+
+def test_k7a_the_band_before_each_start_and_in_the_stop_line(box):
+    rc, said, log, c = _chain(box, "respawn,quit")
+    bands = [l for l in said if l.startswith("band: crate")]
+    assert len(bands) == 2, said
+    assert f"band: crate · {MODEL} · 5h 12% (resets" in said[-2], said
+    assert "week 34% (resets" in said[-2]
+
+
+def test_k7_a_use_not_in_the_record_is_unknown():
+    assert codex_record.band("/made/up/crate", None, None).endswith(
+        "crate · model unknown · 5h unknown · week unknown")
+    w = {"primary": {"used_percent": 0.0, "window_minutes": 10080, "resets_at": None},
+         "secondary": None}
+    assert codex_record.band("/made/up/crate", "m", w).endswith("5h unknown · week 0%")
+
+
+# ---- K1: the command line ---------------------------------------------------------------------
+
+def _run(box, *argv, env=None):
+    p = subprocess.run([sys.executable, "-m", "claude_session", *argv], cwd=box["crate"],
+                       env={**box["env"], **(env or {})}, capture_output=True, text=True,
+                       timeout=60, stdin=subprocess.DEVNULL)
+    return p.returncode, p.stdout, p.stderr
+
+
+def test_k1_dry_run_prints_the_first_start(box):
+    rc, out, err = _run(box, "run", "--host", "codex", "--profile", "frontier", "-n",
+                        "--", "-m", "made-up")
+    assert rc == 0, err
+    import shlex
+    words = shlex.split(out.strip())
+    assert words[0] == "CLAUDE_SESSION_PROFILE=frontier"
+    assert words[1] == "AGENTIK_CODEX_CHAIN=crate-frontier-codex"
+    assert words[2] == str(box["stubs"] / "codex") and words[3:6] == ["-m", "made-up", "--"]
+    assert words[6].startswith("Read the newest charter")
+    assert "agentik session status --host codex" in words[6] and len(words) == 7
+
+
+def test_k1_a_subcommand_is_refused(box):
+    rc, out, err = _run(box, "run", "--host", "codex", "-n", "--", "resume")
+    assert rc == 2 and "reads as a Codex subcommand" in err
+
+
+def test_k1_at_no_terminal_it_is_refused(box):
+    rc, out, err = _run(box, "run", "--host", "codex")
+    assert rc == 2 and "not a terminal" in err
+
+
+def test_k1_refusals_of_where_it_runs(box):
+    env = box["env"]
+    assert "no `codex` on PATH" in codex_chain.refusal([], {**env, "PATH": BARE})
+    for mark in ("CODEX_THREAD_ID", "CODEX_SANDBOX", "CLAUDECODE", "CLAUDE_SESSION_CHAIN",
+                 "AGENTIK_CODEX_CHAIN"):
+        assert "inside an agent's session" in codex_chain.refusal([], {**env, mark: "1"}), mark
+    assert codex_chain.refusal([], env) is None
+    kid = codex_chain.child_env({**env, "CODEX_THREAD_ID": "x", "CLAUDECODE": "1"}, "c")
+    assert "CODEX_THREAD_ID" not in kid and "CLAUDECODE" not in kid
+    assert kid["CODEX_HOME"] == env["CODEX_HOME"] and kid["AGENTIK_CODEX_CHAIN"] == "c"
+
+
+# ---- K4, K7 (b): status ---------------------------------------------------------------------------
+
+def _record(box, tokens, limits=True, tid="made-up-thread-0003"):
+    d = Path(box["env"]["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"rollout-2026-12-20T00-00-00-{tid}.jsonl").write_text("".join(
+        json.dumps(l) + "\n" for l in (meta_line(tid, box["crate"], NOW), turn_context(NOW),
+                                       task_started(NOW), token_count(NOW, tokens, limits))))
+    return {"CODEX_THREAD_ID": tid}
+
+
+def test_k4_status_inside_codex_prints_the_band_first_then_the_context(box):
+    rc, out, err = _run(box, "status", env=_record(box, 50000))
+    lines = out.splitlines()
+    assert rc == 0, err
+    assert lines[0].startswith(f"band: crate · {MODEL} · 5h 12%")
+    assert lines[1] == "context: 25% (50000/200000) · zone clear"
+    assert not any(l.startswith(("CHECKPOINT", "EXIT")) for l in lines)
+
+
+def test_k4_checkpoint_at_the_profiles_threshold(box):
+    rc, out, err = _run(box, "status", "--host", "codex", env=_record(box, 170000))
+    assert "CHECKPOINT: 85% context (170000/200000)" in out and "EXIT" not in out
+    assert "Next act that opens RESPAWN:" in out
+
+
+def test_k4_exit_past_the_line(box):
+    rc, out, err = _run(box, "status", "--host", "codex", env=_record(box, 190000))
+    assert "CHECKPOINT: 95%" in out and "\nEXIT: land the act in flight" in out
+
+
+def test_k4_no_limits_read_unknown(box):
+    rc, out, err = _run(box, "status", "--host", "codex", env=_record(box, 1000, limits=False))
+    assert "5h unknown · week unknown" in out.splitlines()[0]
+
+
+def test_k4_no_record_is_said(box):
+    rc, out, err = _run(box, "status", "--host", "codex")
+    assert rc == 2 and "no Codex record of this folder" in err
+
