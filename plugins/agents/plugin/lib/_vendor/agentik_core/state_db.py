@@ -1,0 +1,1394 @@
+"""agentik_core.state_db: the machine's operational store (hq ADR 138), as a library.
+
+One SQLite file holds work items, findings, check-queue jobs, checkout leases, the owner's
+question batches and the review reports' index. No hook opens it (hq ADR 138); a hook writes a
+heartbeat through `agentik_core.spools`, which never imports this module.
+
+- `open(path)` sets WAL, foreign keys and a 1500 ms busy timeout on every connection and makes
+  schema version 2 in one `BEGIN IMMEDIATE`; a version 1 store moves to 2 in two phases (the
+  roots' repositories read with git and no lock, then one transaction; `_migrate`). It refuses, as `Unavailable(<reason>)`, an SQLite
+  below 3.54.0 or one without FTS5, and makes no folder. A file whose version is above this
+  module's raises `TooNew`.
+- Times are UTC ISO-8601 text to the second (`2025-12-13T10:00:00Z`); every accessor that
+  reads the clock takes `now`, epoch seconds, from its caller.
+- A connection is in autocommit mode; each accessor holds its own `BEGIN IMMEDIATE`.
+- Schema 2 binds each records name to one repository (`records_names`, `repositories`):
+  `import_hq` and `park_finding` bind a name on its first write and refuse it from another
+  repository (`RecordsNameTaken`); five triggers keep a binding from changing.
+- `export_snapshot` writes the format `agentik.snapshot/1`, this module's own: an object with
+  `schema`, `work_items` (the open ones) and `findings` (the parked S3 ones), each a list of
+  the table's rows by id, keys sorted, so an unchanged store gives the same bytes.
+
+Python 3.9 floor; standard library alone.
+"""
+from __future__ import annotations
+
+import builtins
+import contextlib
+import hashlib
+import json
+import math
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from collections import namedtuple
+
+SCHEMA_VERSION = 2
+IDENTITY_TIMEOUT = 10                   # seconds one `git rev-parse` may take
+MIGRATE_BUDGET = 30.0                   # seconds of git the move to schema 2 may spend, in all
+MIGRATE_LOCKS = 3                       # phase B's locks at most (`_migrate`)
+GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                     "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+                     "GIT_NAMESPACE")
+RUN_NAME_KEY = "records_repo"           # a schema 1 run's name, in its `counts`
+GATE_ISSUE = "gate: unreadable result.json"
+MIN_SQLITE = (3, 54, 0)
+BUSY_TIMEOUT_MS = 1500
+S4_DAYS = 30
+ARTIFACT_DAYS = 90
+DAY = 86400
+SNAPSHOT_SCHEMA = "agentik.snapshot/1"
+SNAPSHOT_FILE = os.path.join("state", "snapshot-open.json")
+ASK_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+ASK_LENGTH = 10
+MAX_RESULT_BYTES = 65536                # a gate result is a few KiB
+MAX_JSON_DEPTH = 256                    # a gate result nests a few deep
+READ_ERRORS = (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError)
+TIME_MIN = -62135596800                 # 0001-01-01T00:00:00Z
+TIME_MAX = 253402300800                 # 10000-01-01T00:00:00Z
+
+
+_JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?$)|[\[\]{}]', re.S)
+
+
+def _check_json_depth(text: str, limit: int = MAX_JSON_DEPTH) -> None:
+    """Raise `RecursionError` when `text` nests arrays and objects past `limit`, before any
+    parse: every Python 3 parses a file that shallow, and how deep a file 3.x's C scanner
+    takes before it raises differs from one release to the next (3.15 raises on none).
+    Brackets inside a JSON string, `\\"` escapes included, are not counted."""
+    depth = 0
+    for m in _JSON_TOKEN.finditer(text):
+        c = m.group()
+        if c in "[{":
+            depth += 1
+            if depth > limit:
+                raise RecursionError("JSON nesting exceeds %d" % limit)
+        elif c in "]}":
+            depth -= 1
+
+
+class StateError(Exception):
+    """The store refused; `reason` says why in one line, `code` names it for a verb's JSON."""
+
+    code = "store_unavailable"
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class Unavailable(StateError):
+    """No store here: SQLite too old, FTS5 absent, or the file cannot be opened."""
+
+
+class TooNew(StateError):
+    """The file's schema version is above `SCHEMA_VERSION`."""
+
+
+class RepoUnreadable(StateError):
+    """git cannot tell which repository a root is (`repo_identity`)."""
+
+    code = "repo_unreadable"
+
+
+class InvalidEncoding(StateError):
+    """A root, or the path git names for it, is not UTF-8 or holds a NUL."""
+
+    code = "invalid_encoding"
+
+
+class RecordsNameEmpty(StateError):
+    """The records name is empty: no `records_repo` given, and the root has no folder name."""
+
+    code = "records_repo_empty"
+
+
+class RecordsNameTaken(StateError):
+    """The records name is bound to another repository (`bound_identity`), or held
+    (`held`, `held_detail`) and not claimed; `identity` is the writer's."""
+
+    code = "records_repo_taken"
+
+    def __init__(self, name: str, *, bound_identity, held, held_detail, identity: str):
+        if held:
+            why = "the records name %s is held (%s): %s" % (name, held, held_detail or "")
+        else:
+            why = ("the records name %s is bound to the repository at %s; this root's is %s"
+                   % (name, bound_identity, identity))
+        super().__init__(why)
+        self.name = name
+        self.bound_identity = bound_identity
+        self.held = held
+        self.held_detail = held_detail
+        self.identity = identity
+
+
+Identity = namedtuple("Identity", "identity kind")
+Identity.__doc__ = """A repository: `identity` the disk-spelled real path of its common git
+directory (`kind` `git`), or of a folder no git repository holds (`kind` `folder`)."""
+
+
+# Version 1: the prototype's tables the owner named (hq ADR 138), `records_repo` as text.
+_V1 = (
+    """CREATE TABLE schema_version (
+        version     INTEGER PRIMARY KEY,
+        applied_at  TEXT NOT NULL,
+        note        TEXT NOT NULL)""",
+    """CREATE TABLE work_items (
+        id            INTEGER PRIMARY KEY,
+        records_repo  TEXT NOT NULL,
+        key           TEXT NOT NULL,
+        title         TEXT,
+        level         TEXT CHECK (level IN ('S1', 'S2', 'S3', 'S4')),
+        level_raw     TEXT,
+        origin        TEXT,
+        base          TEXT,
+        branch        TEXT,
+        shape         TEXT,
+        status        TEXT NOT NULL CHECK (status IN
+                      ('open', 'landed', 'pushed', 'closed', 'withdrawn', 'dropped',
+                       'unknown')),
+        done_date     TEXT,
+        done_raw      TEXT,
+        ruling        TEXT,
+        owed          TEXT,
+        has_row_file  INTEGER NOT NULL DEFAULT 1,
+        source_path   TEXT,
+        source_sha256 TEXT,
+        imported_at   TEXT NOT NULL,
+        closed_at     TEXT,
+        UNIQUE (records_repo, key))""",
+    "CREATE INDEX work_items_status ON work_items(status, level)",
+    """CREATE TABLE findings (
+        id            INTEGER PRIMARY KEY,
+        records_repo  TEXT NOT NULL,
+        ext_id        TEXT NOT NULL,
+        level         TEXT CHECK (level IN ('S1', 'S2', 'S3', 'S4')),
+        area          TEXT,
+        section       TEXT,
+        finding       TEXT NOT NULL,
+        evidence      TEXT,
+        origin        TEXT,
+        status        TEXT NOT NULL DEFAULT 'parked'
+                      CHECK (status IN ('parked', 'open', 'promoted', 'closed', 'expired')),
+        work_item_id  INTEGER REFERENCES work_items(id),
+        source_path   TEXT,
+        source_line   INTEGER,
+        source_sha256 TEXT,
+        parked_at     TEXT NOT NULL,
+        expires_at    TEXT,
+        UNIQUE (records_repo, ext_id))""",
+    "CREATE INDEX findings_due ON findings(status, expires_at)",
+    """CREATE TABLE gate_jobs (
+        job_id        TEXT PRIMARY KEY,
+        repo_path     TEXT,
+        head_sha      TEXT,
+        label         TEXT,
+        command       TEXT,
+        state         TEXT NOT NULL CHECK (state IN ('queued', 'running', 'exit', 'cut', 'lost')),
+        exit_code     INTEGER,
+        started_at    TEXT,
+        ended_at      TEXT,
+        seconds       REAL,
+        log_path      TEXT,
+        result_json   TEXT,
+        land_on_green INTEGER NOT NULL DEFAULT 0,
+        caller        TEXT)""",
+    """CREATE TABLE checkout_leases (
+        checkout_path TEXT PRIMARY KEY,
+        session_id    TEXT NOT NULL,
+        purpose       TEXT,
+        acquired_at   TEXT NOT NULL,
+        expires_at    TEXT NOT NULL)""",
+    """CREATE TABLE ask_batches (
+        id            INTEGER PRIMARY KEY,
+        nonce_sha256  TEXT NOT NULL UNIQUE,
+        session_id    TEXT NOT NULL,
+        created_at    TEXT NOT NULL,
+        expires_at    TEXT NOT NULL,
+        consumed_at   TEXT,
+        questions     TEXT NOT NULL)""",
+    """CREATE TABLE review_artifacts (
+        id            INTEGER PRIMARY KEY,
+        work_item_id  INTEGER REFERENCES work_items(id) ON DELETE CASCADE,
+        path          TEXT NOT NULL UNIQUE,
+        sha256        TEXT NOT NULL,
+        bytes         INTEGER NOT NULL,
+        keep_until    TEXT,
+        created_at    TEXT NOT NULL)""",
+    """CREATE TABLE import_runs (
+        id            INTEGER PRIMARY KEY,
+        started_at    TEXT NOT NULL,
+        finished_at   TEXT,
+        source_root   TEXT NOT NULL,
+        dry_run       INTEGER NOT NULL,
+        counts        TEXT)""",
+    """CREATE TABLE import_issues (
+        id            INTEGER PRIMARY KEY,
+        run_id        INTEGER NOT NULL REFERENCES import_runs(id) ON DELETE CASCADE,
+        kind          TEXT NOT NULL,
+        path          TEXT NOT NULL,
+        detail        TEXT)""",
+    "CREATE INDEX import_issues_kind ON import_issues(run_id, kind)",
+    """CREATE TABLE search_docs (
+        id            INTEGER PRIMARY KEY,
+        kind          TEXT NOT NULL CHECK (kind IN ('artifact', 'finding', 'work_item')),
+        ref_id        INTEGER NOT NULL,
+        UNIQUE (kind, ref_id))""",
+    """CREATE VIRTUAL TABLE search USING fts5(
+        title, body,
+        content = '', contentless_delete = 1, tokenize = 'unicode61 remove_diacritics 2')""",
+)
+# Version 2: a records name bound to one repository (the design record's section 2, as
+# written). The tables and columns come before the back-fill, the triggers after it.
+_V2 = (
+    """CREATE TABLE repositories (
+  id INTEGER PRIMARY KEY,
+  identity TEXT NOT NULL UNIQUE CHECK (typeof(identity) = 'text' AND identity <> ''
+                                      AND instr(identity, char(0)) = 0),
+  kind TEXT NOT NULL CHECK (kind IN ('git', 'folder')),
+  first_seen_at TEXT NOT NULL)""",
+    """CREATE TABLE records_names (
+  name TEXT NOT NULL PRIMARY KEY CHECK (typeof(name) = 'text' AND name <> ''),
+  repo_id INTEGER REFERENCES repositories(id),
+  held TEXT CHECK (held IN ('gone', 'shared', 'unknown')),
+  held_detail TEXT CHECK (held_detail IS NULL OR typeof(held_detail) = 'text'),
+  bound_at TEXT NOT NULL,
+  CHECK ((repo_id IS NULL) <> (held IS NULL)),
+  CHECK (held IS NOT NULL OR held_detail IS NULL))""",
+    """ALTER TABLE import_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'rows'
+  CHECK (kind IN ('rows', 'results'))""",
+    "ALTER TABLE import_runs ADD COLUMN records_repo TEXT",
+    "ALTER TABLE import_runs ADD COLUMN repo_id INTEGER REFERENCES repositories(id)",
+)
+_V2_TRIGGERS = (
+    """CREATE TRIGGER import_runs_bound BEFORE INSERT ON import_runs
+  WHEN (NEW.kind = 'rows' AND NOT EXISTS (SELECT 1 FROM records_names
+          WHERE name = NEW.records_repo AND repo_id = NEW.repo_id))
+    OR (NEW.kind = 'results' AND (NEW.records_repo IS NOT NULL OR NEW.repo_id IS NOT NULL))
+  BEGIN SELECT RAISE(ABORT, 'agentik store schema 2: the run''s records name is not bound to its repository; update the agentik plugin'); END""",
+    """CREATE TRIGGER import_runs_fixed BEFORE UPDATE OF kind, records_repo, repo_id ON import_runs
+  BEGIN SELECT RAISE(ABORT, 'agentik store schema 2: a run''s kind, name and repository do not change'); END""",
+    """CREATE TRIGGER records_names_once BEFORE INSERT ON records_names
+  WHEN EXISTS (SELECT 1 FROM records_names WHERE name = NEW.name)
+  BEGIN SELECT RAISE(ABORT, 'agentik store schema 2: the records name has a record'); END""",
+    """CREATE TRIGGER records_names_fixed BEFORE UPDATE OF name, repo_id ON records_names
+  WHEN OLD.repo_id IS NOT NULL OR NEW.name IS NOT OLD.name
+  BEGIN SELECT RAISE(ABORT, 'agentik store schema 2: a bound records name does not change'); END""",
+    """CREATE TRIGGER records_names_kept BEFORE DELETE ON records_names
+  WHEN EXISTS (SELECT 1 FROM import_runs WHERE records_repo = OLD.name)
+  BEGIN SELECT RAISE(ABORT, 'agentik store schema 2: a records name with runs is kept'); END""",
+)
+_MIGRATIONS = {1: _V1, 2: _V2}
+_NOTES = {1: "version 1: hq ADR 138's tables",
+          2: "version 2: each records name bound to one repository"}
+
+
+def iso(t: float) -> str:
+    """Epoch seconds as UTC ISO-8601 text to the second."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def probe() -> tuple:
+    """(the linked SQLite's version tuple, whether FTS5 is compiled in)."""
+    c = sqlite3.connect(":memory:")
+    try:
+        opts = {r[0] for r in c.execute("PRAGMA compile_options")}
+    finally:
+        c.close()
+    return tuple(sqlite3.sqlite_version_info), "ENABLE_FTS5" in opts
+
+
+def _refusal(found) -> str | None:
+    version, fts5 = found
+    if tuple(version) < MIN_SQLITE:
+        return "SQLite %s is below %s" % (".".join(map(str, version)),
+                                          ".".join(map(str, MIN_SQLITE)))
+    if not fts5:
+        return "SQLite %s has no FTS5" % ".".join(map(str, version))
+    return None
+
+
+def _version(conn) -> int:
+    has = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                       "AND name = 'schema_version'").fetchone()
+    if not has:
+        return 0
+    v = conn.execute("SELECT max(version) FROM schema_version").fetchone()[0]
+    return int(v or 0)
+
+
+@contextlib.contextmanager
+def _immediate(conn):
+    """One write transaction, taken at its start (`BEGIN IMMEDIATE`)."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def open(path, *, readonly: bool = False, probe=probe) -> sqlite3.Connection:  # noqa: A001
+    """A connection to the store at `path`, schema version 2 made where it is absent and a
+    version 1 store moved to it (`_migrate`).
+
+    `readonly` opens `mode=ro` and never migrates. `probe` returns (version tuple, has FTS5);
+    tests inject it. Nothing creates a folder: an absent one is `Unavailable`."""
+    why = _refusal(probe())
+    if why:
+        raise Unavailable(why)
+    path = os.path.abspath(os.fspath(path))
+    try:
+        if readonly:
+            uri = "file:%s?mode=ro" % urllib.parse.quote(path)
+            conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+        else:
+            conn = sqlite3.connect(path, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout = %d" % BUSY_TIMEOUT_MS)
+    except sqlite3.Error as err:
+        raise Unavailable("cannot open %s: %s" % (path, err)) from None
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        if readonly:
+            conn.execute("PRAGMA query_only = ON")
+            v = _version(conn)
+            if v > SCHEMA_VERSION:
+                raise TooNew("schema version %d is above %d" % (v, SCHEMA_VERSION))
+            return conn
+        mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+        if str(mode).lower() != "wal":
+            raise Unavailable("journal mode is %s, not wal" % mode)
+        _migrate(conn)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def schema_version(conn) -> int:
+    """The store's schema version: 0 for an empty file, 1 for a store no schema 2 library has
+    written, 2 at this module's (a read-only open never migrates)."""
+    return _version(conn)
+
+
+def _migrate(conn) -> None:
+    """Make the schema where it is absent; move a version 1 store to 2 in two phases.
+
+    Phase A, with no lock, resolves each distinct import root to a repository with git
+    (`_resolve_roots`). Phase B, one `BEGIN IMMEDIATE`, reads the version again (2: nothing to
+    do), reads every run and row from the tables, and where a root the lock shows is not in
+    phase A's map rolls back, resolves it, and locks again, `MIGRATE_LOCKS` locks at most, the
+    last lock's missing roots `unreadable`. The DDL, the back-fill and version row 2 are one
+    transaction: a failure leaves version 1 whole."""
+    with _immediate(conn):
+        v = _version(conn)
+        if v > SCHEMA_VERSION:
+            raise TooNew("schema version %d is above %d" % (v, SCHEMA_VERSION))
+        if v == 0:
+            for stmt in _V1 + _V2 + _V2_TRIGGERS:
+                conn.execute(stmt)
+            for n in (1, 2):
+                conn.execute("INSERT INTO schema_version (version, applied_at, note) "
+                             "VALUES (?, ?, ?)", (n, iso(time.time()), _NOTES[n]))
+            return
+        if v == SCHEMA_VERSION:
+            return
+        roots = _distinct_roots(conn)
+    deadline = time.monotonic() + MIGRATE_BUDGET
+    resolved = {}
+    if roots:
+        sys.stderr.write("agentik store: moving to schema 2; reading %d import roots with git "
+                         "(at most %d s, once)\n" % (len(roots), int(MIGRATE_BUDGET)))
+        sys.stderr.flush()
+        resolved.update(_resolve_roots(roots, deadline))
+    for lock in range(1, MIGRATE_LOCKS + 1):
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            v = _version(conn)
+            if v > SCHEMA_VERSION:
+                raise TooNew("schema version %d is above %d" % (v, SCHEMA_VERSION))
+            missing = [] if v == SCHEMA_VERSION else [
+                r for r in _distinct_roots(conn) if r not in resolved]
+            done = v == SCHEMA_VERSION or not missing or lock == MIGRATE_LOCKS
+            if v != SCHEMA_VERSION and done:
+                for r in missing:
+                    resolved[r] = "unreadable"
+                _to_v2(conn, resolved)
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        if done:
+            conn.execute("COMMIT")
+            return
+        conn.execute("ROLLBACK")
+        resolved.update(_resolve_roots(missing, deadline))
+
+
+def _distinct_roots(conn) -> list:
+    return [bytes(r[0]) for r in conn.execute(
+        "SELECT DISTINCT CAST(source_root AS BLOB) FROM import_runs "
+        "WHERE source_root IS NOT NULL ORDER BY 1")]
+
+
+def _root_text(raw: bytes):
+    """A stored root as text, or None where it is not UTF-8 or holds a NUL."""
+    try:
+        text = bytes(raw).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return None if "\0" in text or not text else text
+
+
+def _resolve_roots(roots, deadline: float, env=None) -> dict:
+    """Each stored root (bytes) to its `Identity`, or `not text`, `gone` or `unreadable`: git
+    once for each root that is text and a folder, while `deadline` (monotonic) has not come;
+    after it the rest are `unreadable`. A call's timeout is `IDENTITY_TIMEOUT` or what is left
+    of the deadline, the smaller. Never under a lock (phase A)."""
+    out = {}
+    for raw in roots:
+        text = _root_text(raw)
+        if text is None:
+            out[raw] = "not text"
+        elif not os.path.isdir(text):
+            out[raw] = "gone"
+        else:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                out[raw] = "unreadable"
+                continue
+            try:
+                out[raw] = repo_identity(text, env=env, timeout=min(IDENTITY_TIMEOUT, left))
+            except (RepoUnreadable, InvalidEncoding):
+                out[raw] = "unreadable"
+    return out
+
+
+def _counts_name(counts):
+    """A schema 1 run's records name from its `counts` (bytes), by `work_cli._run_name`'s
+    rule: not UTF-8, not JSON, nested past `MAX_JSON_DEPTH`, no object or no text name is
+    None."""
+    if counts is None:
+        return None
+    try:
+        text = bytes(counts).decode("utf-8")
+        _check_json_depth(text)
+        doc = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    name = doc.get(RUN_NAME_KEY) if isinstance(doc, dict) else None
+    return name if isinstance(name, str) and name else None
+
+
+def _run_kind(counts, finished_at, issue_kinds) -> str:
+    try:
+        text = bytes(counts).decode("utf-8") if counts is not None else ""
+        _check_json_depth(text)
+        doc = json.loads(text) if text else None
+    except (ValueError, RecursionError):
+        doc = None
+    if isinstance(doc, dict) and set(doc) == {"gate_jobs"}:
+        return "results"
+    if finished_at is None and issue_kinds and all(k == GATE_ISSUE for k in issue_kinds):
+        return "results"
+    return "rows"
+
+
+def _shown(raw: bytes) -> str:
+    return bytes(raw).decode("utf-8", "backslashreplace").replace("\0", "\\x00")
+
+
+def _to_v2(conn, resolved: dict) -> None:
+    """Phase B's work under the lock, SQL alone: the DDL, each run's kind and name, each name
+    holding rows bound or held, the triggers and version row 2."""
+    applied = iso(time.time())
+    for stmt in _V2:
+        conn.execute(stmt)
+    issues = {}
+    for run_id, kind in conn.execute("SELECT run_id, kind FROM import_issues"):
+        issues.setdefault(run_id, []).append(kind)
+    runs = []   # (id, second, root bytes, kind, name)
+    for rid, started, finished, root, counts in conn.execute(
+            "SELECT id, started_at, finished_at, CAST(source_root AS BLOB), "
+            "CAST(counts AS BLOB) FROM import_runs ORDER BY id").fetchall():
+        kind = _run_kind(counts, finished, issues.get(rid))
+        runs.append([rid, started, bytes(root or b""), kind,
+                     _counts_name(counts) if kind == "rows" else None])
+    name_seconds = _name_seconds(conn)
+    seconds = {}   # second -> the names of the rows written then
+    for name, second_set in name_seconds.items():
+        for second in second_set:
+            seconds.setdefault(second, set()).add(name)
+    unnamed = {}
+    for run in runs:
+        if run[3] == "rows" and run[4] is None:
+            unnamed.setdefault(run[1], []).append(run)
+    for second, group in unnamed.items():
+        names = seconds.get(second, set())
+        if len(group) == 1 and len(names) == 1 and isinstance(next(iter(names)), str):
+            group[0][4] = next(iter(names))
+    repo_ids = {}
+
+    def repo_id(ident) -> int:
+        if ident.identity not in repo_ids:
+            conn.execute("INSERT INTO repositories (identity, kind, first_seen_at) "
+                         "VALUES (?, ?, ?)", (ident.identity, ident.kind, applied))
+            repo_ids[ident.identity] = conn.execute(
+                "SELECT id FROM repositories WHERE identity = ?", (ident.identity,)).fetchone()[0]
+        return repo_ids[ident.identity]
+
+    by_second = {}
+    for rid, second, root, kind, name in runs:
+        if kind == "rows":
+            by_second.setdefault(second, []).append((root, name))
+    for name, second_set in sorted(name_seconds.items(), key=lambda kv: str(kv[0])):
+        if not isinstance(name, str) or not name:
+            continue
+        verdicts = [_second_verdict(by_second.get(s, []), name, s, resolved)
+                    for s in sorted(second_set)]
+        gone = [d for k, d in verdicts if k == "gone"]
+        unknown = [d for k, d in verdicts if k == "unknown"]
+        idents = sorted({d for k, d in verdicts if k == "repo"}, key=lambda i: i.identity)
+        if gone:
+            held = ("gone", gone[0])
+        elif unknown:
+            held = ("unknown", unknown[0])
+        elif len(idents) > 1:
+            held = ("shared", "\n".join(i.identity for i in idents))
+        else:
+            conn.execute("INSERT INTO records_names (name, repo_id, bound_at) VALUES (?, ?, ?)",
+                         (name, repo_id(idents[0]), applied))
+            continue
+        conn.execute("INSERT INTO records_names (name, held, held_detail, bound_at) "
+                     "VALUES (?, ?, ?, ?)", (name, held[0], held[1], applied))
+    for rid, second, root, kind, name in runs:
+        ident = resolved.get(root)
+        rep = repo_id(ident) if kind == "rows" and isinstance(ident, Identity) else None
+        conn.execute("UPDATE import_runs SET kind = ?, records_repo = ?, repo_id = ? "
+                     "WHERE id = ?", (kind, name, rep, rid))
+    for stmt in _V2_TRIGGERS:
+        conn.execute(stmt)
+    conn.execute("INSERT INTO schema_version (version, applied_at, note) VALUES (?, ?, ?)",
+                 (2, applied, _NOTES[2]))
+
+
+def _name_seconds(conn) -> dict:
+    out = {}
+    for name, second in conn.execute(
+            "SELECT records_repo, imported_at FROM work_items UNION "
+            "SELECT records_repo, parked_at FROM findings").fetchall():
+        out.setdefault(name, set()).add(second)
+    return out
+
+
+def _second_verdict(runs, name: str, second: str, resolved: dict) -> tuple:
+    """What the runs of one second tell of the repository that wrote `name`'s rows then:
+    ("repo", Identity), ("gone", the root as text) or ("unknown", one line of cause)."""
+    mine = [root for root, n in runs if n == name or n is None]
+    if not mine:
+        return "unknown", "no import run started at %s" % second
+    states = [(root, resolved.get(root, "unreadable")) for root in mine]
+    for root, state in states:
+        if state in ("gone", "not text"):
+            return "gone", _shown(root)
+    for root, state in states:
+        if not isinstance(state, Identity):
+            return "unknown", "git could not read the import root %s" % _shown(root)
+    idents = {state for _, state in states}
+    if len(idents) > 1:
+        return "unknown", "runs of several repositories started at %s: %s" % (
+            second, ", ".join(sorted(_shown(r) for r, _ in states)))
+    return "repo", idents.pop()
+
+
+def repo_identity(root, env=None, timeout=None) -> Identity:
+    """The repository `root` belongs to (R3): kind `git`, the disk-spelled real path of
+    `git rev-parse --git-common-dir` joined to `root`, so a linked worktree gives its main
+    repository's and a bare repository its folder; kind `folder`, the root's disk-spelled real
+    path, only where git exits 128 with `not a git repository` and no `.git` entry is at the
+    root or above it. Any other outcome raises `RepoUnreadable`; a root or a path that is not
+    UTF-8 or holds a NUL raises `InvalidEncoding`. git runs with the caller's environment
+    (`env`, else `os.environ`, not changed) less `GIT_LOCATION_VARS`, under `LC_ALL=C`, for at
+    most `timeout` seconds (`IDENTITY_TIMEOUT` where None)."""
+    if timeout is None:
+        timeout = IDENTITY_TIMEOUT
+    root = os.fspath(root)
+    if isinstance(root, bytes):
+        try:
+            root = root.decode("utf-8")
+        except UnicodeDecodeError:
+            raise InvalidEncoding("the root is not UTF-8: %s" % _shown(root)) from None
+    _check_text("the root", root)
+    base = dict(os.environ if env is None else env)
+    run_env = {k: v for k, v in base.items() if k not in GIT_LOCATION_VARS}
+    run_env["LC_ALL"] = "C"
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", root, "rev-parse", "--git-common-dir"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=run_env, timeout=timeout)
+    except FileNotFoundError:
+        raise RepoUnreadable("no git on PATH to read %s" % root) from None
+    except subprocess.TimeoutExpired:
+        raise RepoUnreadable("git took over %g s on %s" % (timeout, root)) from None
+    except OSError as err:
+        raise RepoUnreadable("git did not run on %s: %s" % (root, err)) from None
+    if proc.returncode == 0:
+        out = proc.stdout[:-1] if proc.stdout.endswith(b"\n") else proc.stdout
+        try:
+            text = out.decode("utf-8")
+        except UnicodeDecodeError:
+            raise InvalidEncoding("git names a path that is not UTF-8 for %s" % root) from None
+        _check_text("the path git names", text)
+        if not text:
+            raise RepoUnreadable("git named no common directory for %s" % root)
+        ident = _disk_path(os.path.join(root, text))
+        _check_text("the repository's path", ident)
+        return Identity(ident, "git")
+    if proc.returncode == 128 and b"not a git repository" in proc.stderr \
+            and not _dot_git_above(root):
+        ident = _disk_path(root)
+        _check_text("the root's path", ident)
+        return Identity(ident, "folder")
+    why = proc.stderr.decode("utf-8", "backslashreplace").strip().splitlines()
+    raise RepoUnreadable("git exited %d on %s: %s" % (proc.returncode, root,
+                                                      why[-1] if why else ""))
+
+
+def _text_bytes(text: str) -> bytes:
+    """The bytes a text stands for: a lone surrogate in U+DC80..U+DCFF as its byte, and any
+    other lone surrogate as its `\\uXXXX` escape, so that showing it never raises."""
+    try:
+        return text.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "backslashreplace")
+
+
+def _check_text(what: str, text: str) -> None:
+    if "\0" in text:
+        raise InvalidEncoding("%s holds a NUL: %s" % (what, _shown(_text_bytes(text))))
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise InvalidEncoding("%s is not UTF-8: %s" % (
+            what, _text_bytes(text).decode("utf-8", "backslashreplace"))) from None
+
+
+def _dot_git_above(root: str) -> bool:
+    """Whether the root or any folder above it holds a `.git` entry, its real path's and its
+    given path's."""
+    for start in (os.path.abspath(root), os.path.realpath(root)):
+        here = start
+        while True:
+            if os.path.lexists(os.path.join(here, ".git")):
+                return True
+            up = os.path.dirname(here)
+            if up == here:
+                break
+            here = up
+    return False
+
+
+def _bind_name(conn, name: str, identity: Identity, claim: bool, now: float) -> int:
+    """Under the caller's lock: the id of `identity`'s repository, `name` bound to it where it
+    has no record (`INSERT ... SELECT ... WHERE NOT EXISTS`); a name bound to another
+    repository raises `RecordsNameTaken`, and so does a held one unless `claim`, which binds
+    it. The caller's transaction rolls back on the raise."""
+    if not isinstance(identity, Identity):
+        raise TypeError("identity is an Identity, from repo_identity")
+    stamp = iso(now)
+    conn.execute("INSERT INTO repositories (identity, kind, first_seen_at) SELECT ?, ?, ? "
+                 "WHERE NOT EXISTS (SELECT 1 FROM repositories WHERE identity = ?)",
+                 (identity.identity, identity.kind, stamp, identity.identity))
+    rid = conn.execute("SELECT id FROM repositories WHERE identity = ?",
+                       (identity.identity,)).fetchone()[0]
+    conn.execute("INSERT INTO records_names (name, repo_id, bound_at) SELECT ?, ?, ? "
+                 "WHERE NOT EXISTS (SELECT 1 FROM records_names WHERE name = ?)",
+                 (name, rid, stamp, name))
+    bound, held, detail = conn.execute(
+        "SELECT repo_id, held, held_detail FROM records_names WHERE name = ?",
+        (name,)).fetchone()
+    if bound == rid:
+        return rid
+    if bound is None and claim:
+        conn.execute("UPDATE records_names SET repo_id = ?, held = NULL, held_detail = NULL "
+                     "WHERE name = ? AND repo_id IS NULL", (rid, name))
+        return rid
+    other = None if bound is None else conn.execute(
+        "SELECT identity FROM repositories WHERE id = ?", (bound,)).fetchone()[0]
+    raise RecordsNameTaken(name, bound_identity=other, held=held, held_detail=detail,
+                           identity=identity.identity)
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read(path: str) -> bytes:
+    """A file's bytes (`open` is this module's own name)."""
+    with builtins.open(path, "rb") as f:
+        return f.read()
+
+
+def _read_bounded(path: str, limit: int = MAX_RESULT_BYTES) -> bytes:
+    """At most `limit` bytes of `path`, by one `limit + 1` read; a larger file raises
+    `ValueError` naming `limit`."""
+    with builtins.open(path, "rb") as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("result.json exceeds %d bytes" % limit)
+    return data
+
+
+def _write_atomic(path: str, data: bytes, mode: int) -> None:
+    """`data` to `path` by a temp file in its folder and `os.replace`; the folder must exist."""
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + os.path.basename(path) + ".",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+# ---- R3: findings ---------------------------------------------------------------------------
+
+def park_finding(conn, *, records_repo: str, identity: Identity, ext_id: str,
+                 level: str | None, finding: str, now: float, area: str | None = None, section: str | None = None,
+                 evidence: str | None = None, origin: str | None = None,
+                 source_path: str | None = None, source_line: int | None = None,
+                 source_sha256: str | None = None) -> int:
+    """A parked finding, keyed by (records_repo, ext_id); its id. An S4 expires 30 days after
+    it was first parked (hq ADR 137); a second park updates the text and keeps `parked_at`.
+    `identity` (from `repo_identity`) is the writer's repository: a name with no record is
+    bound to it, and a name bound to another repository or held raises `RecordsNameTaken`,
+    nothing written."""
+    with _immediate(conn):
+        _bind_name(conn, records_repo, identity, False, now)
+        return _park(conn, records_repo, ext_id, level, finding, now, area, section, evidence,
+                     origin, source_path, source_line, source_sha256)
+
+
+def _park(conn, records_repo, ext_id, level, finding, now, area, section, evidence, origin,
+          source_path, source_line, source_sha256) -> int:
+    expires = iso(now + S4_DAYS * DAY) if level == "S4" else None
+    conn.execute(
+        "INSERT INTO findings (records_repo, ext_id, level, area, section, finding, evidence, "
+        "origin, status, source_path, source_line, source_sha256, parked_at, expires_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'parked', ?, ?, ?, ?, ?) "
+        "ON CONFLICT (records_repo, ext_id) DO UPDATE SET level = excluded.level, "
+        "area = excluded.area, section = excluded.section, finding = excluded.finding, "
+        "evidence = excluded.evidence, origin = excluded.origin, "
+        "source_path = excluded.source_path, source_line = excluded.source_line, "
+        "source_sha256 = excluded.source_sha256, expires_at = CASE "
+        "WHEN excluded.level = 'S4' THEN coalesce(findings.expires_at, "
+        "strftime('%Y-%m-%dT%H:%M:%SZ', findings.parked_at, '+30 days')) ELSE NULL END",
+        (records_repo, ext_id, level, area, section, finding, evidence, origin, source_path,
+         source_line, source_sha256, iso(now), expires))
+    return conn.execute("SELECT id FROM findings WHERE records_repo = ? AND ext_id = ?",
+                        (records_repo, ext_id)).fetchone()[0]
+
+
+def expire_findings(conn, now: float) -> list:
+    """Mark each parked or open finding whose `expires_at` has come `expired`; their ids.
+    No row is deleted."""
+    with _immediate(conn):
+        ids = [r[0] for r in conn.execute(
+            "SELECT id FROM findings WHERE status IN ('parked', 'open') "
+            "AND expires_at IS NOT NULL AND expires_at <= ? ORDER BY id", (iso(now),))]
+        conn.executemany("UPDATE findings SET status = 'expired' WHERE id = ?",
+                         [(i,) for i in ids])
+    return ids
+
+
+# ---- R4: gate jobs, the file first ------------------------------------------------------------
+
+def _when(t):
+    if isinstance(t, bool):
+        return None
+    if isinstance(t, (int, float)):
+        if (isinstance(t, float) and not math.isfinite(t)) or not (TIME_MIN <= t < TIME_MAX):
+            raise ValueError("timestamp %r is not finite or lies outside years 1..9999" % (t,))
+        return iso(t)
+    return t if isinstance(t, str) else None
+
+
+EXIT_MIN, EXIT_MAX = -2 ** 63, 2 ** 63 - 1   # an exit code SQLite's INTEGER holds
+SECONDS_SPAN = TIME_MAX - TIME_MIN          # the most a gate's `seconds` can be, either sign
+
+
+def _refused(field: str, value, why: str) -> ValueError:
+    """The `ValueError` for a value `field` cannot hold, naming the value's type and at most a
+    short form of it: an integer is named by its bits, never by `repr`, so one of thousands
+    of digits neither makes the message long nor fails it."""
+    if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > 64:
+        shown = "an integer of %d bits" % value.bit_length()
+    else:
+        shown = repr(value)
+        shown = shown if len(shown) <= 40 else shown[:37] + "..."
+    return ValueError("%s of type %s is %s: %s" % (field, type(value).__name__, why, shown))
+
+
+def _gate_row(result: dict, path: str) -> tuple:
+    """One `gate_jobs` row from a result's keys, before any write. `exit` is an integer of
+    signed 64 bits (state `exit`, or `cut`) or `null`/absent (state `lost`), and any other
+    value raises `ValueError`; a numeric `seconds` is finite and within `SECONDS_SPAN` or
+    raises `ValueError`, and a non-number is NULL."""
+    gid = result.get("id")
+    if not isinstance(gid, str) or not gid:
+        raise ValueError("a gate result without a string id")
+    rc = result.get("exit")
+    if rc is not None:
+        if not isinstance(rc, int) or isinstance(rc, bool):
+            raise _refused("exit", rc, "not an integer")
+        if not EXIT_MIN <= rc <= EXIT_MAX:
+            raise _refused("exit", rc, "outside signed 64 bits")
+    state = "cut" if result.get("cut") else ("exit" if rc is not None else "lost")
+    command = result.get("command")
+    caller = result.get("caller")
+    if caller is not None and not isinstance(caller, str):
+        caller = json.dumps(caller, sort_keys=True)
+    seconds = result.get("seconds")
+    if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+        if (isinstance(seconds, float) and not math.isfinite(seconds)) \
+                or abs(seconds) > SECONDS_SPAN:
+            raise _refused("seconds", seconds, "not finite or beyond the clock's span")
+    else:
+        seconds = None
+    text = lambda k: result.get(k) if isinstance(result.get(k), str) else None  # noqa: E731
+    return (gid, text("repo"), text("head"), text("label"),
+            json.dumps(command) if isinstance(command, list) else None, state, rc,
+            _when(result.get("started")), _when(result.get("ended")), seconds, text("log"),
+            path, 1 if result.get("land_on_green") is True else 0, caller)
+
+
+def _upsert_gate(conn, row: tuple) -> None:
+    conn.execute(
+        "INSERT INTO gate_jobs (job_id, repo_path, head_sha, label, command, state, exit_code, "
+        "started_at, ended_at, seconds, log_path, result_json, land_on_green, caller) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (job_id) DO UPDATE SET "
+        "repo_path = excluded.repo_path, head_sha = excluded.head_sha, label = excluded.label, "
+        "command = excluded.command, state = excluded.state, exit_code = excluded.exit_code, "
+        "started_at = excluded.started_at, ended_at = excluded.ended_at, "
+        "seconds = excluded.seconds, log_path = excluded.log_path, "
+        "result_json = excluded.result_json, land_on_green = excluded.land_on_green, "
+        "caller = excluded.caller", row)
+
+
+def record_gate_result(conn, result: dict, path) -> None:
+    """Write `result` to `path` (0600, a temp file in its folder, `os.replace`) as the gate
+    writes it, then upsert its `gate_jobs` row; a database failure raises after the file
+    stands (hq ADR 138: both forms). The row is converted first, so a result `_gate_row`
+    refuses (no string `id`, an `exit` or `seconds` the store cannot hold) raises
+    `ValueError` and writes neither the file nor the row."""
+    path = os.fspath(path)
+    row = _gate_row(result, path)
+    _write_atomic(path, (json.dumps(result, indent=1) + "\n").encode("utf-8"), 0o600)
+    with _immediate(conn):
+        _upsert_gate(conn, row)
+
+
+def _run_start(conn, source_root: str, now: float, *, kind: str = "rows",
+               records_repo: str | None = None, repo_id: int | None = None) -> int:
+    """A run's row: `kind` `rows` with its bound name and repository (the trigger
+    `import_runs_bound` checks the pair), or `results` with neither."""
+    return conn.execute("INSERT INTO import_runs (started_at, source_root, dry_run, kind, "
+                        "records_repo, repo_id) VALUES (?, ?, 0, ?, ?, ?)",
+                        (iso(now), source_root, kind, records_repo, repo_id)).lastrowid
+
+
+def _issue(conn, run_id: int, kind: str, path: str, detail: str = "") -> None:
+    conn.execute("INSERT INTO import_issues (run_id, kind, path, detail) VALUES (?, ?, ?, ?)",
+                 (run_id, kind, path, detail or None))
+
+
+def _run_end(conn, run_id: int, now: float, counts: dict) -> None:
+    conn.execute("UPDATE import_runs SET finished_at = ?, counts = ? WHERE id = ?",
+                 (iso(now), json.dumps(counts, sort_keys=True), run_id))
+
+
+# What the store raises for one row's values alone (a constraint, a value it cannot bind or
+# hold); any other `sqlite3.Error` (`OperationalError`, `DatabaseError` and the like) is the
+# store's own and ends the run.
+_ROW_REFUSED = (sqlite3.IntegrityError, sqlite3.DataError, sqlite3.InterfaceError,
+                OverflowError, ValueError, TypeError)
+
+
+class _BadResult(Exception):
+    """One result file that does not read, parse or convert; `err` is the reason."""
+
+    def __init__(self, err: BaseException):
+        super().__init__(err)
+        self.err = err
+
+
+def _import_one(conn, p: str) -> None:
+    """Read (at most `MAX_RESULT_BYTES`), convert and upsert one result file under its own
+    SAVEPOINT, so a file that fails at any byte/value step leaves the run's other rows
+    standing. Errors in `READ_ERRORS` (`RecursionError` from `_check_json_depth` and
+    `ValueError` from `_read_bounded` or `_when` among them) and the store's refusal of the
+    row's values raise `_BadResult`; a programming error or an error of the store itself
+    propagates."""
+    try:
+        text = _read_bounded(p).decode("utf-8")
+        _check_json_depth(text)
+        data = json.loads(text)
+        row = _gate_row(data if isinstance(data, dict) else {}, p)
+    except READ_ERRORS as err:
+        raise _BadResult(err) from None
+    conn.execute("SAVEPOINT gate_result")
+    try:
+        _upsert_gate(conn, row)
+    except BaseException as err:
+        conn.execute("ROLLBACK TO gate_result")
+        conn.execute("RELEASE gate_result")
+        if isinstance(err, _ROW_REFUSED):
+            raise _BadResult(err) from None
+        raise
+    conn.execute("RELEASE gate_result")
+
+
+def import_results(conn, gate_root, *, now: float | None = None) -> int:
+    """Upsert each `<gate_root>/<id>/result.json` into `gate_jobs`; the number read. A file
+    that does not read, parse or convert (a number out of SQLite's or the clock's range among
+    them, and a file nested past `MAX_JSON_DEPTH`) is one `import_issues` line naming it,
+    and every good file of the run is still imported; an error of the store itself ends the
+    run and rolls it back. An `exit` converts only as an integer of signed 64 bits, or as
+    `null`/absent for state `lost`; a numeric `seconds` only where finite and within
+    `SECONDS_SPAN`; any other `exit`, or such a `seconds`, is the file's issue line and
+    writes no row, and an earlier row of that job stands. A second run adds no row, and
+    writes its own issue line for each file it refuses."""
+    gate_root = os.fspath(gate_root)
+    now = time.time() if now is None else now
+    n = 0
+    with _immediate(conn):
+        run_id = _run_start(conn, gate_root, now, kind="results")
+        for name in sorted(os.listdir(gate_root)):
+            p = os.path.join(gate_root, name, "result.json")
+            if not os.path.isfile(p):
+                continue
+            try:
+                _import_one(conn, p)
+            except _BadResult as bad:
+                _issue(conn, run_id, "gate: unreadable result.json", p,
+                       ("%s: %s" % (type(bad.err).__name__, bad.err))[:200])
+                continue
+            n += 1
+        _run_end(conn, run_id, now, {"gate_jobs": n})
+    return n
+
+
+# ---- R5: checkout leases --------------------------------------------------------------------
+
+def _same_file(a: os.stat_result, b: os.stat_result) -> bool:
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def _disk_path(path) -> str:
+    """`os.path.realpath(path)` spelled as the disk spells it: each component replaced by the
+    entry of its parent's `os.listdir()` that names the same file (equal `st_dev` and
+    `st_ino`), so `.../Top` and `.../top` on a case-blind disk give one path. A component
+    that does not exist, or whose parent cannot be listed, is kept as given, and so is the
+    rest of the path after it."""
+    real = os.path.realpath(os.fspath(path))
+    out = os.sep
+    parts = [p for p in real.split(os.sep) if p]
+    for i, comp in enumerate(parts):
+        here = os.path.join(out, comp)
+        try:
+            names = os.listdir(out)
+            want = os.lstat(here)
+        except OSError:
+            return os.path.join(here, *parts[i + 1:])
+        if comp not in names:
+            folded = comp.casefold()
+            for name in sorted(names, key=lambda n: n.casefold() != folded):
+                try:
+                    if _same_file(os.lstat(os.path.join(out, name)), want):
+                        here = os.path.join(out, name)
+                        break
+                except OSError:
+                    continue
+        out = here
+    return out
+
+
+def _lease_key(checkout) -> str:
+    """The lease's key: the checkout's real path as the disk spells it (hq ADR 138, one
+    writer for one checkout however a caller spells it)."""
+    return _disk_path(checkout)
+
+
+def take_lease(conn, checkout, session_id: str, purpose: str | None, seconds: float,
+               now: float) -> bool:
+    """Hold the write lease on `checkout` (its real path, as the disk spells it) for
+    `seconds`: True when it is free, expired or already this session's (renewed), False while
+    another session holds it."""
+    key = _lease_key(checkout)
+    with _immediate(conn):
+        row = conn.execute("SELECT session_id, expires_at FROM checkout_leases "
+                           "WHERE checkout_path = ?", (key,)).fetchone()
+        if row and row[0] != session_id and row[1] > iso(now):
+            return False
+        conn.execute("INSERT OR REPLACE INTO checkout_leases (checkout_path, session_id, "
+                     "purpose, acquired_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+                     (key, session_id, purpose, iso(now), iso(now + seconds)))
+    return True
+
+
+def release(conn, checkout, session_id: str) -> bool:
+    """Drop the lease on `checkout` when `session_id` holds it; whether one was dropped."""
+    with _immediate(conn):
+        cur = conn.execute("DELETE FROM checkout_leases WHERE checkout_path = ? "
+                           "AND session_id = ?", (_lease_key(checkout), session_id))
+    return cur.rowcount > 0
+
+
+def holder(conn, checkout, now: float | None = None) -> dict | None:
+    """The live lease on `checkout` as a dict, or None (none, or expired at `now`)."""
+    now = time.time() if now is None else now
+    row = conn.execute("SELECT checkout_path, session_id, purpose, acquired_at, expires_at "
+                       "FROM checkout_leases WHERE checkout_path = ? AND expires_at > ?",
+                       (_lease_key(checkout), iso(now))).fetchone()
+    if row is None:
+        return None
+    return dict(zip(("checkout_path", "session_id", "purpose", "acquired_at", "expires_at"),
+                    row))
+
+
+# ---- R5: the owner's question batches ----------------------------------------------------------
+
+def _code_digest(code: str) -> str:
+    return _sha256(code.strip().upper().encode("utf-8"))
+
+
+def create_ask(conn, session_id: str, questions, seconds: float, now: float) -> tuple:
+    """A batch of questions and its one-time code: (id, code). The code is returned here once;
+    the store keeps its SHA-256 alone."""
+    code = "".join(secrets.choice(ASK_ALPHABET) for _ in range(ASK_LENGTH))
+    with _immediate(conn):
+        aid = conn.execute(
+            "INSERT INTO ask_batches (nonce_sha256, session_id, created_at, expires_at, "
+            "questions) VALUES (?, ?, ?, ?, ?)",
+            (_code_digest(code), session_id, iso(now), iso(now + seconds),
+             json.dumps(questions, sort_keys=True))).lastrowid
+    return aid, code
+
+
+def redeem_ask(conn, code: str, now: float) -> int | None:
+    """The batch's id when `code` is its unexpired, unused code, which this spends; else None."""
+    if not isinstance(code, str) or not code.strip():
+        return None
+    with _immediate(conn):
+        row = conn.execute("SELECT id FROM ask_batches WHERE nonce_sha256 = ? "
+                           "AND consumed_at IS NULL AND expires_at > ?",
+                           (_code_digest(code), iso(now))).fetchone()
+        if row is None:
+            return None
+        conn.execute("UPDATE ask_batches SET consumed_at = ? WHERE id = ?", (iso(now), row[0]))
+    return row[0]
+
+
+# ---- R5: review reports, kept 90 days ----------------------------------------------------------
+
+def add_review_artifact(conn, path, work_item_id: int | None, now: float) -> int:
+    """Index a review's report by its real path, SHA-256 and size, kept 90 days (hq ADR 138);
+    its id. A second add of one path updates the digest and the term."""
+    real = os.path.realpath(os.fspath(path))
+    data = _read(real)
+    with _immediate(conn):
+        conn.execute(
+            "INSERT INTO review_artifacts (work_item_id, path, sha256, bytes, keep_until, "
+            "created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (path) DO UPDATE SET "
+            "work_item_id = excluded.work_item_id, sha256 = excluded.sha256, "
+            "bytes = excluded.bytes, keep_until = excluded.keep_until",
+            (work_item_id, real, _sha256(data), len(data), iso(now + ARTIFACT_DAYS * DAY),
+             iso(now)))
+        return conn.execute("SELECT id FROM review_artifacts WHERE path = ?",
+                            (real,)).fetchone()[0]
+
+
+def due_artifacts(conn, now: float) -> list:
+    """The paths whose term has come, by id; nothing is deleted."""
+    return [r[0] for r in conn.execute(
+        "SELECT path FROM review_artifacts WHERE keep_until IS NOT NULL AND keep_until <= ? "
+        "ORDER BY id", (iso(now),))]
+
+
+# ---- R6: the snapshot in git, and the records importer -----------------------------------------
+
+def _rows(conn, sql: str) -> list:
+    cur = conn.execute(sql)
+    names = [d[0] for d in cur.description]
+    return [dict(zip(names, r)) for r in cur.fetchall()]
+
+
+def export_snapshot(conn, product_repo) -> str:
+    """Write the open work items and the parked S3 findings to
+    `<product_repo>/state/snapshot-open.json` (format `agentik.snapshot/1`) by an atomic
+    replace; its path. The `state` folder is made inside an existing product repo alone."""
+    product_repo = os.fspath(product_repo)
+    if not os.path.isdir(product_repo):
+        raise FileNotFoundError(product_repo)
+    items = _rows(conn, "SELECT * FROM work_items WHERE status = 'open' ORDER BY id")
+    for it in items:
+        it["owed"] = json.loads(it["owed"]) if it.get("owed") else []
+    findings = _rows(conn, "SELECT * FROM findings WHERE status = 'parked' AND level = 'S3' "
+                           "ORDER BY id")
+    body = {"schema": SNAPSHOT_SCHEMA, "work_items": items, "findings": findings}
+    path = os.path.join(product_repo, SNAPSHOT_FILE)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    data = json.dumps(body, indent=1, sort_keys=True, ensure_ascii=False) + "\n"
+    _write_atomic(path, data.encode("utf-8"), 0o644)
+    return path
+
+
+ROW_TITLE = re.compile(r"^# Row (\S+?):?\s+(.*)$")
+DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+NICE_HEADER = ["id", "level", "area", "finding", "evidence", "from"]
+
+
+def split_cells(line: str) -> list:
+    """A table line's cells: `|` splits outside backticks unless escaped (the prototype's)."""
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith("\\|"):
+        s = s[:-1]
+    cells, cur, tick, i = [], [], False, 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s) and s[i + 1] == "|":
+            cur.append("|")
+            i += 2
+            continue
+        if c == "`":
+            tick = not tick
+        if c == "|" and not tick:
+            cells.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    cells.append("".join(cur).strip())
+    return cells
+
+
+def _is_rule(cells: list) -> bool:
+    return bool(cells) and all(re.fullmatch(r":?-{2,}:?", c) for c in cells)
+
+
+def _item_table(lines: list) -> dict | None:
+    """The first table as a dict when its header is `| item | value |`, else None."""
+    start = next((i for i, ln in enumerate(lines) if ln.lstrip().startswith("|")), None)
+    if start is None:
+        return None
+    head = [c.strip("`").strip().lower() for c in split_cells(lines[start])]
+    if head[:2] != ["item", "value"]:
+        return None
+    out = {}
+    for ln in lines[start + 1:]:
+        if not ln.lstrip().startswith("|"):
+            break
+        cells = split_cells(ln)
+        if _is_rule(cells) or len(cells) < 2:
+            continue
+        out.setdefault(cells[0].strip("`").strip().lower(), " | ".join(cells[1:]).strip())
+    return out
+
+
+def _status(done: str) -> tuple:
+    """(status, done date) from the `done` cell alone: empty is open."""
+    plain = done.replace("`", "").strip()
+    if not plain:
+        return "open", None
+    d = DATE.search(plain)
+    low = plain.lower()
+    kind = "withdrawn" if low.startswith("withdrawn") else (
+        "dropped" if low.startswith("dropped") else "closed")
+    return kind, d.group(1) if d else None
+
+
+def _parse_row(text: str, key: str) -> tuple:
+    """(record, None) or (None, why)."""
+    lines = text.splitlines()
+    first = next((ln for ln in lines if ln.strip()), "")
+    m = ROW_TITLE.match(first)
+    if not m:
+        return None, "row: title is not `# Row <key>: <title>`"
+    if m.group(1).rstrip(":") != key:
+        return None, "row: title names another row than its folder"
+    cells = _item_table(lines)
+    if cells is None:
+        return None, "row: no `| item | value |` table"
+    if "done" not in cells:
+        return None, "row: no done cell"
+    level_raw = cells.get("level", "").replace("`", "").strip()
+    status, done_date = _status(cells["done"])
+    owed, sec = [], None
+    for ln in lines:
+        if ln.startswith("## "):
+            sec = ln[3:].strip().lower()
+            continue
+        mm = re.match(r"^\s*- \[([ xX])\]\s*(.*)$", ln) if sec == "owed" else None
+        if mm:
+            owed.append({"done": mm.group(1) != " ", "text": mm.group(2).strip()})
+    return {"key": key, "title": m.group(2).strip(),
+            "level": level_raw if re.fullmatch(r"S[1-4]", level_raw) else None,
+            "level_raw": level_raw or None, "origin": cells.get("from"),
+            "base": cells.get("base"), "branch": cells.get("branch"),
+            "shape": cells.get("shape"), "ruling": cells.get("ruling"), "status": status,
+            "done_date": done_date, "done_raw": cells["done"] or None,
+            "owed": json.dumps(owed)}, None
+
+
+def _put_item(conn, repo: str, rec: dict, rel: str, digest: str, now: float) -> bool:
+    """Insert or refresh one work item; whether a row was added. An unchanged file is left.
+    A closure the store made (status not open, no `done` cell stored) is kept while the
+    file's `done` cell stays empty; a row its own file closed reopens when the cell empties."""
+    old = conn.execute("SELECT id, source_sha256, status, done_raw, closed_at, done_date "
+                       "FROM work_items WHERE records_repo = ? AND key = ?",
+                       (repo, rec["key"])).fetchone()
+    if old and old[1] == digest:
+        return False
+    status, done_date = rec["status"], rec["done_date"]
+    closed = None if status == "open" else (done_date or iso(now))
+    if old and old[2] != "open" and old[3] is None and rec["done_raw"] is None:
+        status, closed, done_date = old[2], old[4], old[5]
+    vals = (rec["title"], rec["level"], rec["level_raw"], rec["origin"], rec["base"],
+            rec["branch"], rec["shape"], status, done_date, rec["done_raw"],
+            rec["ruling"], rec["owed"], rel, digest, iso(now), closed)
+    if old:
+        conn.execute("UPDATE work_items SET title = ?, level = ?, level_raw = ?, origin = ?, "
+                     "base = ?, branch = ?, shape = ?, status = ?, done_date = ?, done_raw = ?, "
+                     "ruling = ?, owed = ?, source_path = ?, source_sha256 = ?, "
+                     "imported_at = ?, closed_at = ? WHERE id = ?", vals + (old[0],))
+        return False
+    conn.execute("INSERT INTO work_items (title, level, level_raw, origin, base, branch, shape, "
+                 "status, done_date, done_raw, ruling, owed, source_path, source_sha256, "
+                 "imported_at, closed_at, records_repo, key) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 vals + (repo, rec["key"]))
+    return True
+
+
+def _import_nice(conn, run_id: int, repo: str, root: str, now: float) -> int:
+    rel = "NICE_TO_HAVE.md"
+    path = os.path.join(root, rel)
+    if not os.path.isfile(path):
+        return 0
+    data = _read(path)
+    digest = _sha256(data)
+    added, seen, section, header = 0, set(), None, None
+    for i, ln in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+        if ln.startswith("## "):
+            section, header = ln[3:].strip(), None
+            continue
+        if not ln.lstrip().startswith("|"):
+            header = None if not ln.strip() else header
+            continue
+        cells = split_cells(ln)
+        if header is None:
+            header = [c.lower() for c in cells]
+            if header != NICE_HEADER:
+                _issue(conn, run_id, "nice: table header differs from the six columns",
+                       "%s:%d" % (rel, i))
+            continue
+        if header != NICE_HEADER or _is_rule(cells):
+            continue
+        where = "%s:%d" % (rel, i)
+        if len(cells) != 6:
+            _issue(conn, run_id, "nice: a row without six cells", where, str(len(cells)))
+            continue
+        fid, level, area, finding, evidence, origin = cells
+        if not re.fullmatch(r"n\d+", fid):
+            _issue(conn, run_id, "nice: id is not n<digits>", where, fid[:40])
+            continue
+        if level not in ("S1", "S2", "S3", "S4"):
+            _issue(conn, run_id, "nice: level is not S1 to S4", where, level[:40])
+            continue
+        if fid in seen:
+            _issue(conn, run_id, "nice: an id twice", where, fid)
+            continue
+        seen.add(fid)
+        new = conn.execute("SELECT 1 FROM findings WHERE records_repo = ? AND ext_id = ?",
+                           (repo, fid)).fetchone() is None
+        _park(conn, repo, fid, level, finding, now, area, section, evidence, origin, rel, i,
+              digest)
+        added += new
+    return added
+
+
+def import_hq(conn, root, now: float, *, records_repo: str | None = None,
+              identity: Identity | None = None, claim: bool = False) -> dict:
+    """Read `<root>/history/rows/*/row.md` into `work_items` and `<root>/NICE_TO_HAVE.md` into
+    parked `findings`, each with its path (relative to `root`) and SHA-256; the counts. Open
+    or closed comes from the `done` cell alone. A malformed record is an `import_issues` line;
+    a second run over unchanged files adds nothing. `records_repo` defaults to the root's
+    folder name; one given is kept under that key in the run's stored counts, written in the
+    transaction that writes the run.
+
+    `identity` is the root's repository, `repo_identity(root)` read before the lock where none
+    is given (`RepoUnreadable`, `InvalidEncoding`). Under the lock the name is
+    bound to it (`_bind_name`): a name with no record is bound, a name bound to another
+    repository raises `RecordsNameTaken`, and so does a held one unless `claim` (an import
+    made with `--records-repo`), which binds it. Each refusal rolls back, nothing written. An
+    empty name (a root with no folder name, `/`) raises `RecordsNameEmpty` before anything."""
+    root = os.path.realpath(os.fspath(root))
+    repo = records_repo or os.path.basename(root)
+    if not repo:
+        raise RecordsNameEmpty("the root %s has no folder name to name its records; give "
+                               "--records-repo" % root)
+    if identity is None:
+        identity = repo_identity(root)
+    counts = {"work_items_added": 0, "findings_added": 0, "rows_read": 0}
+    with _immediate(conn):
+        repo_id = _bind_name(conn, repo, identity, claim, now)
+        run_id = _run_start(conn, root, now, records_repo=repo, repo_id=repo_id)
+        rows = os.path.join(root, "history", "rows")
+        for key in sorted(os.listdir(rows)) if os.path.isdir(rows) else []:
+            if not os.path.isdir(os.path.join(rows, key)):
+                continue
+            rel = "history/rows/%s/row.md" % key
+            path = os.path.join(root, rel)
+            if not os.path.isfile(path):
+                _issue(conn, run_id, "row: no row.md", rel)
+                continue
+            data = _read(path)
+            counts["rows_read"] += 1
+            try:
+                rec, why = _parse_row(data.decode("utf-8"), key)
+            except UnicodeDecodeError:
+                rec, why = None, "row: not UTF-8"
+            if rec is None:
+                _issue(conn, run_id, why, rel)
+                continue
+            counts["work_items_added"] += _put_item(conn, repo, rec, rel, _sha256(data), now)
+        counts["findings_added"] = _import_nice(conn, run_id, repo, root, now)
+        counts["issues"] = conn.execute("SELECT count(*) FROM import_issues WHERE run_id = ?",
+                                        (run_id,)).fetchone()[0]
+        _run_end(conn, run_id, now,
+                 dict(counts, records_repo=records_repo) if records_repo else counts)
+    return counts

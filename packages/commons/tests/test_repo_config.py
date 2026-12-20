@@ -373,6 +373,66 @@ class Keys(Tree):
         self.assertEqual(rc.sections["tiers"], {"t1": {"model": "m"}})
 
 
+class Agents(Tree):
+    """Row s2-agents-job-provider, J2: the section `agents` names providers and declares none."""
+
+    def refused_reason(self, text, line, *words):
+        self.write(text)
+        with self.assertRaises(RepoConfigError) as got:
+            read(self.top)
+        self.assertEqual((got.exception.path, got.exception.line), (self.path(), line))
+        for word in words:
+            self.assertIn(word, got.exception.reason)
+
+    def test_both_keys_are_read(self):
+        self.write("agents:\n  provider: box\n  types:\n    review: other\n    mend: box\n")
+        rc = read(self.top)
+        self.assertEqual(rc.sections, {"agents": {"provider": "box", "types": {
+            "review": "other", "mend": "box"}}})
+        self.assertEqual((rc.posture, rc.ceilings_source), ("unconfigured", "profile"))
+
+    def test_each_key_alone_and_an_empty_section(self):
+        for text, want in (("agents:\n  provider: box\n", {"agents": {"provider": "box"}}),
+                           ("agents:\n  types:\n    review: box\n",
+                            {"agents": {"types": {"review": "box"}}}), ("agents:\n", {})):
+            with self.subTest(text):
+                self.write(text)
+                self.assertEqual(read(self.top).sections, want)
+
+    def test_any_other_key_is_refused(self):
+        for key in ("url", "headers_env", "credential_env", "kind", "model", "providers",
+                    "local_default", "X-Api-Key"):
+            with self.subTest(key):
+                self.refused_reason("role: managed\nschema: agentik.repo/1\nagents:\n"
+                                    "  provider: box\n  %s: x\n" % key, 5, repr(key), "`agents`")
+
+    def test_another_kind_of_value_is_refused(self):
+        for text, line, word in (
+                ("agents: box\n", 1, "block mapping"), ("agents:\n  - box\n", 1, "block mapping"),
+                ("agents:\n  provider: 3\n", 2, "string"), ("agents:\n  provider:\n", 2, "string"),
+                ("agents:\n  provider: true\n", 2, "string"),
+                ("agents:\n  provider:\n    url: x\n", 2, "string"),
+                ("agents:\n  provider:\n    - box\n", 2, "string"),
+                ("agents:\n  types: box\n", 2, "block mapping"),
+                ("agents:\n  types:\n", 2, "block mapping"),
+                ("agents:\n  types:\n    - box\n", 2, "block mapping"),
+                ("agents:\n  types:\n    review: box\n    mend: 4\n", 4, "string"),
+                ("agents:\n  types:\n    review:\n", 3, "string"),
+                ("agents:\n  types:\n    review:\n      url: x\n", 3, "string")):
+            with self.subTest(text):
+                self.refused_reason(text, line, word)
+
+    def test_read_lines_says_each_keys_line(self):
+        self.write("# a word\nagents:\n  types:\n    review: box\n  provider: box\n")
+        rc, where = repo_config.read_lines(self.top)
+        self.assertEqual(rc, read(self.top))
+        self.assertEqual((where[("agents", "types", "review")], where[("agents", "provider")]),
+                         (4, 5))
+
+    def test_read_lines_with_no_file(self):
+        self.assertEqual(repo_config.read_lines(self.top), (read(self.top), {}))
+
+
 class Ceilings(Tree):
     """R5: `ceilings_source` is `config` where `session:` sets ceilings, else `profile`."""
 

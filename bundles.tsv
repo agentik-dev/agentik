@@ -3,3 +3,4 @@ session	agentik_core	packages/commons/lib/agentik_core
 session	agentik_runner	packages/agentik_runner/agentik_runner
 relay	agentik_runner	packages/agentik_runner/agentik_runner
 harness	agentik_core	packages/commons/lib/agentik_core
+agents	agentik_core	packages/commons/lib/agentik_core

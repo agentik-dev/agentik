@@ -105,3 +105,10 @@ records: out
 CLAUDE.md: sibling
 # The sops rules' age recipient is a public key, kept and published (hq row hp1-hygiene-patch R4).
 .sops.yaml: account
+# row s2-agents-job-provider (J2): vendored verbatim from commons by scripts/build-plugins; each of
+# these five files already carries a sibling allow row in packages/commons/.hygiene-allow
+plugin/lib/_vendor/agentik_core/ancestry.py: sibling
+plugin/lib/_vendor/agentik_core/repo_cli.py: sibling
+plugin/lib/_vendor/agentik_core/repo_config.py: sibling
+plugin/lib/_vendor/agentik_core/settle.py: sibling
+plugin/lib/_vendor/agentik_core/work_cli.py: sibling
