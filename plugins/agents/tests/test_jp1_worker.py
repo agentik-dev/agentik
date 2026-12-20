@@ -502,6 +502,20 @@ class CeilingTest(World):
         for pid in self.read(pids):
             self.assertTrue(gone(pid), pid)
 
+    def test_x2_a_later_line_never_lowers_a_message_s_usage(self):
+        empty = message("m1", 0, 0)
+        empty["message"]["usage"] = {}
+        # each count at its highest: 40, 8, 2 and 10, though no one line gave all four
+        steps = [["out", message("m1", 40, 5, read=8, made=2)],
+                 ["out", message("m1", 3, 10, read=1)], ["out", empty]]
+        got = self.go(steps + [["out", result()]], provider=endpoint(max_total_tokens=60))
+        self.assertEqual((got.state, got.reason), ("ok", None))
+        self.assertEqual(self.run_json()["tokens"],
+                         {"input": 40, "cache_read": 8, "cache_creation": 2, "output": 10})
+        got = self.go(steps + [["out", message("m2", 1, 0)], ["out", result()]],
+                      provider=endpoint(max_total_tokens=60))
+        self.assertEqual((got.state, got.reason), ("ceiling", "ceiling:tokens"))
+
     def test_w6_a_result_behind_the_response_that_passed_is_no_ok(self):
         got = self.go([["out", message("m1", 101, 0)], ["out", result()]],
                       provider=endpoint(max_total_tokens=100))

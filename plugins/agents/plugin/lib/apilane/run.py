@@ -134,13 +134,18 @@ def _envelope(text):
 
 
 def tokens(usage):
-    """The turn's tokens by kind, from each message's last `usage` by its id."""
-    out = {name: 0 for name, _ in TOKENS}
-    for got in usage.values():
-        for name, key in TOKENS:
-            n = got.get(key)
-            if isinstance(n, int) and not isinstance(n, bool) and n > 0:
-                out[name] += n
+    """The turn's tokens by kind, from each message's `usage` by its id, as `_highest` left it."""
+    return {name: sum(got.get(key, 0) for got in usage.values()) for name, key in TOKENS}
+
+
+def _highest(held, got):
+    """A message's `usage` with one more line's: each count the highest a line gave, so an empty
+    or a lower one takes nothing back. What is no count above zero is left out."""
+    out = dict(held)
+    for _, key in TOKENS:
+        n = got.get(key)
+        if isinstance(n, int) and not isinstance(n, bool) and n > out.get(key, 0):
+            out[key] = n
     return out
 
 
@@ -256,7 +261,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     if tree:
         record.update({k: write.get(k) for k in ("repo", "worktree", "branch", "from", "from_sha")})
     run_json = os.path.join(run_dir, "run.json")
-    usage = {}      # each message's last `usage`, by its id
+    usage = {}      # each message's highest `usage`, by its id
 
     def finish(state, reason, rc, cost_usd, estimated, result_path, envelope=None):
         ended = _now()
@@ -501,7 +506,8 @@ def read_line(data, box, tree=None):
     mid = msg.get("id")
     key = mid if isinstance(mid, str) and mid else "line-%d" % box["lines"]
     if isinstance(box.get("usage"), dict) and isinstance(msg.get("usage"), dict):
-        box["usage"][key] = msg["usage"]    # a message's lines repeat it: the last one counts
+        # a message's lines repeat it: it counts once
+        box["usage"][key] = _highest(box["usage"].get(key, {}), msg["usage"])
     if key not in box["ids"]:
         box["ids"].add(key)
         box["turns"] += 1
