@@ -23,6 +23,9 @@ carries `model: local/default`, a name only the router understands.
 those to the session's workspace, never a `.env`, key or credential file or a secret folder
 there. Writing a file and running a test or a build are a job's, never a local agent's:
 send them to `agentik agents fanout`, which runs each task in a sandbox of its own.
+A local agent reads nothing under a `.claude/` folder, the workspace's own included (its
+settings, agents, skills and worktrees). It reads nothing at all in a session whose root lies
+inside a secret folder of the account's home, such as `~/.ssh` or `~/.claude`.
 
 Follow these steps precisely.
 

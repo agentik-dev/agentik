@@ -271,6 +271,15 @@ class LaneTextsTest(unittest.TestCase):
         for row in re.findall(r"(?m)^\s*\|.*`agents:local-[a-z]+`.*$", body):
             self.assertNotRegex(row, r"(?i)\b(edit|write|run a|test)\b", row)
 
+    def test_m2_the_skill_says_what_a_local_agent_never_reads(self):
+        _, body = split(PLUGIN / "skills" / "local-delegation" / "SKILL.md")
+        paras = [" ".join(p.split()) for p in body.split("\n\n")
+                 if p.lstrip().startswith("**A local agent only reads.**")]
+        self.assertEqual(len(paras), 1)
+        for said in ("`.claude/`", "the workspace's own included", "settings, agents, skills and worktrees",
+                     "nothing at all in a session whose root lies inside a secret folder"):
+            self.assertIn(said, paras[0])
+
     def test_h9_the_guide_is_in_line_with_the_provider_table(self):
         text = (REPO / "design" / "05-local-lane-guide.md").read_text(encoding="utf-8")
         flat = " ".join(text.split())
