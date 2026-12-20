@@ -92,7 +92,6 @@ def env_num(name: str, default: str, cast=int):
 
 
 LISTEN = env("LISTEN", "127.0.0.1:8787")
-UPSTREAM = env("UPSTREAM", "https://api.anthropic.com").rstrip("/")
 LOCAL_MODELS = {m.strip() for m in env("LOCAL_MODELS", "").split(",") if m.strip()}
 # The test harness's defaults under AGENTROUTE_BACKENDS (R7): each applies where an entry
 # names no such limit, only while the harness's variable is set, and never to the provider
@@ -137,23 +136,70 @@ def url_path(url: str) -> str:
     return "" if u is None else u.path.rstrip("/")
 
 
-UPSTREAM_PATH = url_path(UPSTREAM)
+class Upstream:
+    """The upstream's address, as read_upstream gives it: what is wrong with it (`fault`, "" for
+    an accepted one), and the parts every connection, request and printed word is built from."""
+
+    def __init__(self, fault: str = "", extra: bool = False):
+        self.fault, self.extra = fault, extra      # extra: refused for a query or a fragment, so --serve does not start
+        self.scheme = self.host = self.netloc = self.path = self.shown = ""
+        self.port, self.secrets = 0, ()
 
 
-def upstream_base(url: str) -> str:
-    """The upstream's url as the router dials it. It is no table entry: where it writes an empty
-    port (`http://host:`) that port is the scheme's, as at the base, so the colon goes, and the
-    url is built again from its parts; any other url is left as written, for connect to read or
-    refuse."""
-    u = agents_providers.split(url)
-    if u is None or not u.netloc.endswith(":") or agents_providers.port_text(u) != "":
-        return url
-    return u._replace(netloc=u.netloc[:-1]).geturl()
+# What a host may be: a name or an IPv4 address, or
+# an IPv6 address in brackets (its inside is then read by ip6).
+HOST = r"(?P<host>[A-Za-z0-9_.-]+|\[[0-9A-Fa-f:.]+\])"
+_USER_CHAR = r'!"$-.0-9;-=>A-Z^-~'                       # printable ASCII but / ? # @ : [ ] and a backslash
+# The one form of the upstream's address: these parts in this order, the whole text. Beside
+# each stands what is wrong with a text whose first misfit is in that part.
+UPSTREAM_FORM = (
+    (r"(?P<scheme>[Hh][Tt][Tt][Pp][Ss]?)://", "opens with neither http:// nor https://"),
+    (rf"(?:(?P<user>[{_USER_CHAR}][{_USER_CHAR}:]*)@)?{HOST}",
+     "names no host (a name of ASCII letters, digits, -, _ and ., an IPv4 address, or an IPv6 address in brackets)"),
+    (r"(?::(?P<port>[0-9]*))?(?=/|\Z)", "has after its host neither a port from 1 to 65535 nor a path"),
+    (r"(?P<path>/[!-~]*)?\Z", "has a path with a space or a character that is not printable ASCII"),
+)
+UPSTREAM_FIX = "give AGENTROUTE_UPSTREAM as scheme://host[:port][/path], a port from 1 to 65535"
 
 
-UPSTREAM_BASE = upstream_base(UPSTREAM)
-# url_extra is true of a url that cannot be parsed as well; that one is connect's to refuse.
-UPSTREAM_EXTRA = agents_providers.split(UPSTREAM) is not None and url_extra(UPSTREAM)
+def ip6(text: str) -> bool:
+    try:
+        socket.inet_pton(socket.AF_INET6, text)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def read_upstream(text: str) -> Upstream:
+    """The one reader of the upstream's address. A text in UPSTREAM_FORM is accepted, and the
+    parts given here are all the router dials, asks for and prints; every other text has a
+    `fault` and no part, so nothing is dialled. A fault says what is wrong and never holds the
+    text: it may carry a password. An empty port is the scheme's own."""
+    if agents_providers.split(text.rstrip("/")) is not None and url_extra(text.rstrip("/")):
+        return Upstream("carries a query or a fragment", extra=True)
+    form, m = "", None
+    for part, wrong in UPSTREAM_FORM:
+        form += part
+        m = re.match(form, text)
+        if m is None:
+            return Upstream(wrong)
+    host, digits = m["host"], (m["port"] or "").lstrip("0")
+    if host.startswith("[") and not ip6(host[1:-1]):
+        return Upstream(UPSTREAM_FORM[1][1])
+    if m["port"] and not (0 < len(digits) < 6 and int(digits) < 65536):
+        return Upstream(UPSTREAM_FORM[2][1])
+    up, at = Upstream(), host + (f":{m['port']}" if m["port"] else "")
+    up.scheme, up.host = m["scheme"].lower(), host.strip("[]").lower()
+    up.port = int(digits) if digits else (443 if up.scheme == "https" else 80)
+    up.path = (m["path"] or "").rstrip("/")
+    up.netloc, up.shown = at, f"{m['scheme']}://{at}{up.path}"
+    if m["user"]:
+        up.netloc = f"{m['user']}@{at}"             # the `host` header's, as it always went out
+        up.secrets = tuple(s for s in (m["user"] + "@", m["user"].partition(":")[2]) if s)
+    return up
+
+
+UPSTREAM = read_upstream(env("UPSTREAM", "https://api.anthropic.com"))
 
 
 def server_of(url: str) -> tuple:
@@ -478,21 +524,27 @@ def refused_byte(v: str) -> str:
     return ""
 
 
-def connect(base: str):
-    """A connection to a url's server; the port is read by agents_providers.port_of alone. A url
-    that cannot be parsed, has another scheme than http or https or no host, or writes a port that reader refuses raises
-    ValueError, and one whose host holds a character http.client refuses raises its InvalidURL:
-    neither is ever dialled."""
-    u = urllib.parse.urlsplit(base)
-    if u.scheme not in ("http", "https") or not u.hostname:
-        raise ValueError(f"the url {shown_url(base)!r} names no {'host' if u.scheme in ('http', 'https') else 'http or https scheme'}")
+def dial(scheme: str, host: str, port: int):
+    """The connection object, to these parts and no other; nothing is sent here."""
+    if scheme == "https":
+        return http.client.HTTPSConnection(host, port, timeout=TIMEOUT_S, context=ssl.create_default_context())
+    return http.client.HTTPConnection(host, port, timeout=TIMEOUT_S)
+
+
+def connect(to):
+    """(a connection to a server, the parts of its address). `to` is UPSTREAM, whose parts
+    read_upstream gave, or a table entry's url, whose port agents_providers.port_of alone reads.
+    An upstream with a fault, or a url whose port that reader refuses, raises ValueError: it is
+    never dialled."""
+    if isinstance(to, Upstream):
+        if to.fault:
+            raise ValueError(f"AGENTROUTE_UPSTREAM {to.fault}")
+        return dial(to.scheme, to.host, to.port), to
+    u = urllib.parse.urlsplit(to)
     port = agents_providers.port_of(u)
     if port is False:
-        raise ValueError(f"the url {shown_url(base)!r} names no port from 1 to 65535")
-    if u.scheme == "https":
-        return http.client.HTTPSConnection(u.hostname, port or 443, timeout=TIMEOUT_S,
-                                           context=ssl.create_default_context()), u
-    return http.client.HTTPConnection(u.hostname, port or 80, timeout=TIMEOUT_S), u
+        raise ValueError(f"the url {shown_url(to)!r} names no port from 1 to 65535")
+    return dial(u.scheme, u.hostname, port or (443 if u.scheme == "https" else 80)), u
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -625,7 +677,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if isinstance(body, dict):
             rec["model_in"] = rec["model_out"] = body.get("model")
             rec.update(shape(body))
-        if UPSTREAM_PATH and not self.path.startswith("/"):
+        if UPSTREAM.path and not self.path.startswith("/"):
             # joined to the upstream's path, such a target would reach outside it
             msg = "agentroute: a request target must open with / where the upstream's url carries a path"
             self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": msg}})
@@ -633,8 +685,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         "wall_s": round(time.time() - t0, 3)})
             write_ledger(rec)
             return
-        self._relay(UPSTREAM_BASE, UPSTREAM_PATH + self.path, raw if self.command == "POST" else None, body, rec, t0,
-                    self._upstream_headers)
+        self._relay(UPSTREAM, UPSTREAM.path + self.path, raw if self.command == "POST" else None, body, rec, t0,
+                    self._upstream_headers, secrets=UPSTREAM.secrets)
 
     # ---- header policies
     def _upstream_headers(self, netloc: str, raw) -> dict:
@@ -655,9 +707,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return put_headers(h, p.headers)                    # the entry's own headers win
 
     # ---- the relay proper
-    def _relay(self, base: str, path: str, raw, body, rec: dict, t0: float, hdr_fn, sem=None, secrets=()) -> None:
-        """sem: the semaphore a local request waits on; None (upstream) waits on nothing.
-        secrets: the entry's credentials, hidden in every error and row the router writes."""
+    def _relay(self, to, path: str, raw, body, rec: dict, t0: float, hdr_fn, sem=None, secrets=()) -> None:
+        """to: what connect takes, UPSTREAM or the entry's url.
+        sem: the semaphore a local request waits on; None (upstream) waits on nothing.
+        secrets: the entry's credentials or the upstream's password, hidden in every error and row the router writes."""
         streaming = isinstance(body, dict) and body.get("stream") is True and self.command == "POST"
         local = rec.get("route") == "local"
 
@@ -695,7 +748,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         conn = None
         try:
             try:
-                conn, u = connect(base)
+                conn, u = connect(to)
                 conn.request(self.command, path, body=raw, headers=hdr_fn(u.netloc, raw))
                 resp = conn.getresponse()
             except Exception as exc:          # any error building or sending: the backend is unreachable
@@ -821,19 +874,21 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 # --------------------------------------------------------------------------- check
-def _get(url: str, timeout: float = 5.0, method: str = "GET", headers: dict | None = None):
-    conn, u = connect(url)
+def _ask(conn, netloc: str, path: str, timeout: float = 5.0, method: str = "GET", headers: dict | None = None):
     conn.timeout = timeout
-    path = u.path or "/"
-    if u.query:
-        path += "?" + u.query
     try:
-        h = put_headers({"host": u.netloc, "user-agent": "agentroute-check/" + VERSION}, headers or {})
+        h = put_headers({"host": netloc, "user-agent": "agentroute-check/" + VERSION}, headers or {})
         conn.request(method, path, headers=h)
         r = conn.getresponse()
         return r.status, r.read()
     finally:
         conn.close()
+
+
+def _get(url: str, timeout: float = 5.0, headers: dict | None = None):
+    """A table entry's url, asked for as it is written."""
+    conn, u = connect(url)
+    return _ask(conn, u.netloc, (u.path or "/") + ("?" + u.query if u.query else ""), timeout, headers=headers)
 
 
 def v1_words(url: str, path: str) -> str:
@@ -861,7 +916,8 @@ def check(as_json: bool = False, t=None) -> int:
 
     # 1. router
     try:
-        st, _ = _get(f"http://{LISTEN}/api/hello", 2.0, "HEAD")
+        conn, u = connect(f"http://{LISTEN}")
+        st, _ = _ask(conn, u.netloc, "/api/hello", 2.0, "HEAD")
         row("ok" if st == 200 else "fail", "router", f"http://{LISTEN} answered {st}",
             "" if st == 200 else "agentroute --serve")
     except (TimeoutError, socket.timeout) as exc:
@@ -871,24 +927,27 @@ def check(as_json: bool = False, t=None) -> int:
             "agentroute --serve",
             **({"not_started": True} if isinstance(exc, ConnectionRefusedError) else {}))
     # 2. upstream reachability (no credential is sent; any HTTP answer proves the path)
+    shown = UPSTREAM.shown
     try:
-        if UPSTREAM_EXTRA:
+        if UPSTREAM.extra:
             row("fail", "upstream", "AGENTROUTE_UPSTREAM carries a query or a fragment; "
                 "give it as scheme://host[:port][/path]")
+        elif UPSTREAM.fault:                        # connect refuses it as well: nothing is dialled
+            row("fail", "upstream", f"the router cannot reach its upstream: AGENTROUTE_UPSTREAM {UPSTREAM.fault}", UPSTREAM_FIX)
         else:
-            st, _ = _get(UPSTREAM_BASE + "/api/hello", 5.0, "HEAD")
-            row("ok", "upstream", f"{UPSTREAM} reachable (HEAD /api/hello status {st})")
-            if UPSTREAM_PATH.lower().endswith("/v1"):
-                row("warn", "upstream", v1_words(UPSTREAM, UPSTREAM_PATH))
+            conn, u = connect(UPSTREAM)
+            st, _ = _ask(conn, u.netloc, u.path + "/api/hello", 5.0, "HEAD")
+            row("ok", "upstream", f"{shown} reachable (HEAD /api/hello status {st})")
+            if UPSTREAM.path.lower().endswith("/v1"):
+                row("warn", "upstream", v1_words(shown, UPSTREAM.path))
     except (TimeoutError, socket.timeout) as exc:
-        row("unknown", "upstream", f"{UPSTREAM} timed out ({exc})")
+        row("unknown", "upstream", f"{shown} timed out ({exc})")
     except OSError as exc:
-        row("fail", "upstream", f"{UPSTREAM} unreachable ({exc})")
-    except (ValueError, http.client.InvalidURL) as exc:     # connect or the request refuses the url: nothing is dialled
-        row("fail", "upstream", f"the router cannot reach {UPSTREAM}: {exc}",
-            "give AGENTROUTE_UPSTREAM as scheme://host[:port][/path], a port from 1 to 65535")
+        row("fail", "upstream", f"{shown} unreachable ({exc})")
+    except ValueError as exc:                       # the resolver's, for a name with an empty or a long label
+        row("fail", "upstream", f"the router cannot reach {shown}: {exc}", UPSTREAM_FIX)
     except http.client.HTTPException as exc:
-        row("fail", "upstream", f"{UPSTREAM} gave no HTTP answer ({type(exc).__name__})")
+        row("fail", "upstream", f"{shown} gave no HTTP answer ({type(exc).__name__})")
     # 3. the provider table, the retired inputs, the local default
     if TABLE.fault:
         f = TABLE.fault
@@ -1021,7 +1080,7 @@ def serve(t=None) -> int:
     except ValueError:
         agents_cli.refuse(t, label="listen", thing=LISTEN, state="port is not an integer")
         return 2
-    if UPSTREAM_EXTRA:
+    if UPSTREAM.extra:
         agents_cli.refuse(t, label="upstream", thing="AGENTROUTE_UPSTREAM", state="carries a query or a fragment",
                           why="the router asks for the url's path followed by each request's own path and query",
                           fix="give AGENTROUTE_UPSTREAM as scheme://host[:port][/path]")
@@ -1042,9 +1101,10 @@ def serve(t=None) -> int:
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    summary = ", ".join(f"{n}: {shown_url(p.url)} {p.model}" for n, p in PROVIDERS.items())
-    print(f"agentroute {VERSION} on http://{LISTEN}  upstream={UPSTREAM}  providers={{{summary}}}  ledger={LOG_PATH}", flush=True)
     try:
+        summary = ", ".join(f"{n}: {shown_url(p.url)} {p.model}" for n, p in PROVIDERS.items())
+        to = UPSTREAM.shown or f"refused (AGENTROUTE_UPSTREAM {UPSTREAM.fault})"
+        print(f"agentroute {VERSION} on http://{LISTEN}  upstream={to}  providers={{{summary}}}  ledger={LOG_PATH}", flush=True)
         srv.serve_forever()
     finally:
         srv.server_close()
