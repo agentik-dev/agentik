@@ -2355,6 +2355,19 @@ def fix5_checks() -> None:
         check(st == 404 and not V.seen and b"local/default/<model id>" in data,
               f"{model}: a 404 whose words name local/default/<model id>", f"{st} {len(V.seen)} {data[:300]!r}")
 
+    print("== fix5 G3: a session header with a control character other than a tab is never relayed ==")
+    body = {"model": "local/v", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}
+    for c in ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x7f", "\x85", "\u2028", "\u2029"):
+        V.seen.clear()
+        st, data = raw_post(port, f"User-Agent: ua/1{c} Authorization: Bearer made-up-ctl-0012\r\n", body)
+        check(st == 400 and b"user-agent" in data.lower() and not V.seen,
+              f"Authorization after {c!r} under User-Agent: a 400, no request to the provider",
+              f"{st} {len(V.seen)} {data[:200]!r}")
+    V.seen.clear()
+    st, data = raw_post(port, "User-Agent: ua/1\tmade-up\r\n", body)
+    check(st == 200 and len(V.seen) == 1 and V.seen[-1]["headers"].get("user-agent") == "ua/1\tmade-up",
+          "  a tab in a value: served and relayed", f"{st} {len(V.seen)}")
+
     reach_stop(proc)
 
 
