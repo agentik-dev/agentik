@@ -677,6 +677,7 @@ NOT_STATE = {("__init__", "_pin"), ("admission", "decode"), ("chain", "file_chec
              ("admission", "_api_count"),           # al5-band: the API lane's record, not this tool's
              ("codex_record", "meta"),              # s2-codex-respawn: Codex's own record, not this tool's
              ("codex_record", "read"),              # and its lines, read by Reader.read
+             ("codex_record", "tagged"),            # and its first prompt, for the chain's tag (B2)
              ("codex_statusline", "serve"),         # s2-codex-respawn: Codex's JSON-RPC requests on stdin, no state file
              ("admission", "spend_part"),           # sb1-band-dollars: the lane's spend.json, not this tool's
              ("schedule", "_rows"),                 # sq3 S5: another tool's printed rows, no state
