@@ -813,7 +813,9 @@ def check(as_json: bool = False, t=None) -> int:
     # 3. the provider table, the retired inputs, the local default
     if TABLE.fault:
         f = TABLE.fault
-        row("fail", "providers", f"{f.path}:{f.line}: {f.why}", "fix the file, then restart the router")
+        row("fail", "providers", f"{f.place()}: {f.why}",
+            "fix the file, then restart the router" if f.path else
+            "run the router as the account whose home holds the user file, with HOME unset or that home")
     elif TABLE.harness:
         row("ok", "providers", "read from AGENTROUTE_BACKENDS, the test harness's override; no file is read")
     else:
@@ -821,7 +823,8 @@ def check(as_json: bool = False, t=None) -> int:
     old = agents_providers.retired()
     if old:
         row("warn", "retired", f"{', '.join(old)} {'is' if len(old) == 1 else 'are'} not read; the router "
-            f"reads the provider table: providers and local_default in {agents_providers.user_file()}",
+            f"reads the provider table: providers and local_default in "
+            f"{TABLE.path or agents_providers.USER_FILE_WORDS}",
             "remove them, and declare providers in the user file")
     if not TABLE.fault:
         d = TABLE.default()
@@ -859,10 +862,11 @@ def check(as_json: bool = False, t=None) -> int:
             # the key and headers go to the list only on the url's own server
             st, data = _get(lu, 5.0, headers=hdrs if server_of(lu) == server_of(url) else {})
         except (TimeoutError, socket.timeout) as exc:
-            row(unk, label, f"{lu} timed out ({exc})")
+            row(unk, label, f"could not list models at {shown_url(lu)}: timed out ({exc})")
             continue
         except OSError as exc:
-            row(bad, label, f"{shown_url(lu)} unreachable ({hide(str(exc), p.secrets())})")
+            opt = "" if name == TABLE.local_default else f" (optional provider; local/{name} returns 502 until up)"
+            row(bad, label, f"{shown_url(lu)} unreachable ({hide(str(exc), p.secrets())}){opt}")
             continue
         hint = "" if mu else "; name the entry's models_url where this server lists its models"
         if st != 200:
@@ -871,10 +875,13 @@ def check(as_json: bool = False, t=None) -> int:
             continue
         try:
             listing = json.loads(data)
+            if not (isinstance(listing.get("data"), list) or isinstance(listing.get("models"), list)):
+                raise ValueError("no data list")
             names = ({m.get("id") for m in listing.get("data") or [] if isinstance(m, dict)}
                      | {m.get("name") for m in listing.get("models") or [] if isinstance(m, dict)})
         except (ValueError, RecursionError, AttributeError, TypeError) as exc:
-            row("warn", label, f"could not list models at {lu} ({type(exc).__name__}); the provider is served{hint}",
+            why = str(exc) if str(exc) == "no data list" else type(exc).__name__
+            row("warn", label, f"could not list models at {lu} ({why}); the provider is served{hint}",
                 "" if mu else "models_url")
             continue
         row("ok", label, f"Messages API server at {url}, models listed at {lu}: "
@@ -942,8 +949,8 @@ def serve(t=None) -> int:
         return 2
     if TABLE.fault:
         f = TABLE.fault
-        agents_cli.refuse(t, label="providers", thing=f"{f.path}:{f.line}", state=f.why,
-                          why="a fault of the user file's form stops the router",
+        agents_cli.refuse(t, label="providers", thing=f.place(), state=f.why,
+                          why="a fault of the user file stops the router",
                           fix="fix the file, then start the router")
         return 2
     STATE_DIR.mkdir(parents=True, exist_ok=True)

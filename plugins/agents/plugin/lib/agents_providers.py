@@ -1,19 +1,22 @@
 """agents_providers: the one reader of the provider table (design/64 step 1).
 
-The user file is `config.yaml` under `$XDG_CONFIG_HOME/agentik/agents/`, else under the
-account's home as the job runner finds it (`apilane/paths.py`). Of it this module reads two keys,
-`providers` and `local_default`, with the job runner's own parser (`apilane/config.py` `parse`),
-and holds the checks of an entry; keys outside those two are not this reader's. The router
-imports it, and `describe config` reads it; no other parser and no other copy of the checks
-exists.
+The user file is `config.yaml` in the account's own home, found by the job runner's
+`apilane/paths.py` `account` and by nothing else (R15): no `XDG_*` variable and no `HOME` moves
+it. Where that function refuses (`home.none`, `home.differs`) there is no table: the fault is a
+`HomeFault`, which the router and `describe config` treat as a fault of the file. A caller may
+hand the places in as `roots`, as the job runner's own functions take them. Of the file this
+module reads two keys, `providers` and `local_default`, with the job runner's own parser
+(`apilane/config.py` `parse`), and holds the checks of an entry; keys outside those two are not
+this reader's. The router imports it, and `describe config` reads it; no other parser and no
+other copy of the checks exists.
 
 A fault of the file's form (a tab, a key given twice, a list where a mapping belongs) is a
 `FileFault` naming the file and the line: the router refuses to serve on it. A fault of one
 entry's values marks that entry misdeclared: it is never served, and every other is.
 
-`AGENTROUTE_BACKENDS` is the test harness's override: where it is set, no file is read, the
-variable holds the `providers` mapping as JSON, the entry named `default` is the local default,
-and the four limit variables are the defaults under it.
+`AGENTROUTE_BACKENDS` is the test harness's override: where it is set, no file is read and no
+place is resolved, the variable holds the `providers` mapping as JSON, the entry named `default`
+is the local default, and the four limit variables are the defaults under it.
 
 Stdlib only; it imports no module of the job runner but its parser and its paths.
 """
@@ -23,6 +26,7 @@ import re
 import urllib.parse
 
 from apilane import config as _parser
+from apilane import paths as _paths
 
 EFFORT_RANK = {"low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 4}
 KINDS = ("endpoint", "anthropic")
@@ -50,30 +54,59 @@ HARNESS = "AGENTROUTE_BACKENDS"
 
 class FileFault(Exception):
     """A fault of the user file's form: (path, line, why)."""
+    code = "file.form"
 
     def __init__(self, path, line, why):
         Exception.__init__(self, "%s:%s: %s" % (path, line, why))
         self.path, self.line, self.why = path, line, why
 
+    def place(self):
+        """Where the fault is: the file and the line."""
+        return "%s:%s" % (self.path, self.line)
+
+
+class HomeFault(FileFault):
+    """No user file can be found (R15): `home.none` or `home.differs`, with the two homes."""
+
+    def __init__(self, code, home, account):
+        if code == "home.differs":
+            why = ("HOME is %s and the account's home is %s; the user file is read in the "
+                   "account's own home alone, so no provider is read" % (home, account))
+        else:
+            why = ("HOME is %s and the password database gives this account no absolute home; "
+                   "the user file is read in the account's own home alone, so no provider is "
+                   "read" % (home or "not set"))
+        Exception.__init__(self, "%s: %s" % (code, why))
+        self.code, self.home, self.account = code, home, account
+        self.path, self.line, self.why = None, None, why
+
+    def place(self):
+        return self.code
+
+
+# Where the user file is, in words, for a sentence that must resolve no place.
+USER_FILE_WORDS = "the user file, ~/.config/agentik/agents/config.yaml in the account's own home"
+
 
 def config_home(env):
+    """The base's config folder, where the retired files of R7 are still looked for."""
     xdg = env.get("XDG_CONFIG_HOME") or ""
     if os.path.isabs(xdg):
         return xdg
     return os.path.join(os.path.expanduser("~"), ".config")
 
 
-def user_file(env=None):
-    """The user file's path: under `$XDG_CONFIG_HOME` where it is set, else the job runner's."""
+def user_file(env=None, roots=None):
+    """The user file's path: `roots.config` where the caller hands the places in, else the job
+    runner's `apilane.paths.account(env).config`. Raises HomeFault where that refuses."""
+    if roots is not None:
+        return roots.config
     env = os.environ if env is None else env
-    xdg = env.get("XDG_CONFIG_HOME") or ""
-    if os.path.isabs(xdg):
-        return os.path.join(xdg, "agentik", "agents", "config.yaml")
     try:
-        from apilane import paths
-        return paths.account(env).config
-    except Exception:  # noqa: BLE001  home.none or home.differs: the file under HOME
-        return os.path.join(config_home(env), "agentik", "agents", "config.yaml")
+        return _paths.account(env).config
+    except _paths.HomeError as h:
+        raise HomeFault(h.code, h.fields.get("home") or env.get("HOME") or "",
+                        h.fields.get("account") or "")
 
 
 def retired(env=None):
@@ -310,8 +343,9 @@ def read_file(path):
     return providers, ld, lines
 
 
-def load(env=None):
-    """The table, never raising: a file fault is kept in `fault` with no provider."""
+def load(env=None, roots=None):
+    """The table, never raising: a file fault or a home fault is kept in `fault` with no
+    provider. `roots` hands the places in, as the job runner's functions take them."""
     env = os.environ if env is None else env
     raw = env.get(HARNESS) or ""
     if raw:
@@ -331,7 +365,10 @@ def load(env=None):
                 provs[name] = Provider(name, {}, env, ["the entry must be an object"])
         return Table(provs, "default" if "default" in provs else None, HARNESS, None, {},
                      harness=True)
-    path = user_file(env)
+    try:
+        path = user_file(env, roots)
+    except HomeFault as f:
+        return Table({}, None, f.code, None, {}, f)
     try:
         found, ld, lines = read_file(path)
     except FileFault as f:
@@ -349,4 +386,4 @@ def two_lines(table):
     """The two lines that declare a provider and name it as the local default."""
     return ("under providers: `example: {kind: endpoint, url: http://127.0.0.1:PORT, "
             "model: MODEL-ID}`, and at the top: `local_default: example`, in %s"
-            % (table.path or user_file()))
+            % (table.path or USER_FILE_WORDS))

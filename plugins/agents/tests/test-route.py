@@ -15,6 +15,7 @@ import http.server
 import json
 import os
 import pathlib
+import shutil
 import signal
 import socket
 import subprocess
@@ -76,6 +77,31 @@ def free_port() -> int:
 # the entry stays misdeclared. The harness's two effort defaults keep the values they had.
 RETIRED = ("AGENTROUTE_LOCAL_URL", "AGENTROUTE_LOCAL_MODEL", "AGENTROUTE_LOCAL_AUTH",
            "AGENTROUTE_BACKENDS_FILE")
+
+
+# R15: the user file is found by apilane.paths.account alone, and no variable of the production
+# code moves it. A whole process is handed its roots by this wrapper: it puts the script's folder
+# first on sys.path, replaces apilane.paths.account with one that returns roots around the given
+# config.yaml, and runs the script as __main__. argv: config.yaml, the script, the script's args.
+ROOTS_WRAPPER = "\n".join((
+    "import os, runpy, sys",
+    "cfg, script = sys.argv[1], sys.argv[2]",
+    "sys.path.insert(0, os.path.dirname(script))",
+    "from apilane import paths",
+    "home = os.path.dirname(cfg)",
+    "paths.account = lambda env=None: paths.Roots(home, cfg, os.path.join(home, 'state'), os.path.join(home, 'store'))",
+    "sys.argv = sys.argv[2:]",
+    "runpy.run_path(script, run_name='__main__')"))
+
+
+def router_cmd(e: dict, *args) -> tuple:
+    """(argv, env) for the router: under the roots wrapper where the test's own key
+    T_ROOTS_CONFIG names a user file (the key is taken out before the launch)."""
+    e = as_providers(e)
+    cfg = e.pop("T_ROOTS_CONFIG", None)
+    if cfg:
+        return [PY, "-c", ROOTS_WRAPPER, cfg, str(ROUTER), *args], e
+    return [PY, str(ROUTER), *args], e
 
 
 def as_providers(e: dict) -> dict:
@@ -170,6 +196,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
             out = json.dumps({"version": "0.33.2"}).encode()
         elif self.path.startswith("/api/tags"):
             out = json.dumps({"models": [{"name": m} for m in type(self).models]}).encode()
+        elif self.path.startswith("/v1/models"):
+            out = json.dumps({"data": [{"id": m} for m in type(self).models]}).encode()
         else:
             out = b"{}"
         self.send_response(200); self.send_header("content-type", "application/json")
@@ -290,7 +318,8 @@ def main() -> int:
                                                "llama": {"url": f"http://127.0.0.1:{mlx_port}", "model": "qwen-mlx-8bit", "fold_system": True}}),
                AGENTROUTE_LOCAL_MAX_TOKENS="100",
                AGENTROUTE_PING_AFTER_S="0.5", AGENTROUTE_PING_EVERY_S="0.3",
-               AGENTROUTE_STATE_DIR=str(tmp), AGENTROUTE_LOG=str(tmp / "requests.jsonl"))
+               AGENTROUTE_STATE_DIR=str(tmp), AGENTROUTE_LOG=str(tmp / "requests.jsonl"),
+               XDG_CONFIG_HOME=str(tmp / "config"))
     proc = subprocess.Popen([PY, str(ROUTER), "--serve"], env=as_providers(env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     ROUTERS.append(proc)
     check(wait_port(rt_port), "router comes up on its loopback port")
@@ -568,23 +597,32 @@ def main() -> int:
 
     print("== --check ==")
     r = subprocess.run([PY, str(ROUTER), "--check"], env=as_providers(env), capture_output=True, text=True)
-    check(r.returncode == 0 and "provider default" in r.stdout and "ollama 0.33.2" in r.stdout and "backend mlx" in r.stdout
-          and "qwen-mlx-8bit present on mlx" in r.stdout, "--check passes against healthy stubs and probes every backend",
-          r.stdout + r.stderr)
+    probes = [s["path"] for s in LocalStub.seen if s["method"] == "GET"]
+    check(r.returncode == 0 and "provider default" in r.stdout and "provider mlx" in r.stdout
+          and "qwen-mlx-8bit present on mlx" in r.stdout and "stub:q8 present on default" in r.stdout
+          and "/v1/models" in probes and not any(x.startswith("/api/") for x in probes),
+          "--check passes against healthy stubs and reads each provider's list at /v1/models alone (R5)",
+          r.stdout + r.stderr + str(probes))
     r2 = subprocess.run([PY, str(ROUTER), "--check"], env=as_providers(dict(env, AGENTROUTE_LOCAL_MODEL="missing:model")), capture_output=True, text=True)
     check(r2.returncode == 1 and "missing on default: missing:model" in r2.stdout, "--check fails closed when the model is not served", r2.stdout)
     dead = json.dumps({"mlx": {"url": f"http://127.0.0.1:{free_port()}", "model": "x"}})
     r4 = subprocess.run([PY, str(ROUTER), "--check"], env=as_providers(dict(env, AGENTROUTE_BACKENDS=dead)), capture_output=True, text=True)
-    check(r4.returncode == 0 and "! backend mlx" in r4.stdout and "optional backend" in r4.stdout,
+    check(r4.returncode == 0 and "! provider mlx" in r4.stdout and "optional provider" in r4.stdout,
           "--check only warns when a NON-default backend is down", r4.stdout)
-    # backends file: used when the env var is absent; a "default" key overrides LOCAL_URL/LOCAL_MODEL
+    # R7: a backends file is not read; the user file's local_default is local/default
     bf = tmp / "backends.json"
-    bf.write_text(json.dumps({"default": {"url": f"http://127.0.0.1:{mlx_port}", "model": "qwen-mlx-8bit", "auth": "Bearer mlx-key"}}))
-    env_file = {k: v for k, v in env.items() if k != "AGENTROUTE_BACKENDS"}
-    env_file["AGENTROUTE_BACKENDS_FILE"] = str(bf)
-    r5 = subprocess.run([PY, str(ROUTER), "--check"], env=as_providers(env_file), capture_output=True, text=True)
-    check(r5.returncode == 0 and "qwen-mlx-8bit present on default" in r5.stdout,
-          "backends file's default key becomes local/default when the env var is unset", r5.stdout)
+    bf.write_text(json.dumps({"default": {"url": "http://127.0.0.1:9", "model": "made-up-other"}}))
+    ucfg = tmp / "user" / "config.yaml"
+    ucfg.parent.mkdir()
+    ucfg.write_text(f"providers:\n  d:\n    kind: endpoint\n    url: http://127.0.0.1:{mlx_port}\n"
+                    "    model: qwen-mlx-8bit\nlocal_default: d\n")
+    env_file = {k: v for k, v in env.items() if not k.startswith(("AGENTROUTE_BACKENDS", "AGENTROUTE_LOCAL_"))}
+    env_file.update(T_PROVIDER_FORM="1", T_ROOTS_CONFIG=str(ucfg), AGENTROUTE_BACKENDS_FILE=str(bf))
+    argv5, env5 = router_cmd(env_file, "--check")
+    r5 = subprocess.run(argv5, env=env5, capture_output=True, text=True)
+    check(r5.returncode == 0 and "qwen-mlx-8bit present on d" in r5.stdout and "made-up-other" not in r5.stdout
+          and "AGENTROUTE_BACKENDS_FILE is not read" in r5.stdout,
+          "a backends file is not read: the user file's local_default is local/default (R7)", r5.stdout)
 
     print("== bind policy ==")
     r3 = subprocess.run([PY, str(ROUTER), "--serve"], env=as_providers(dict(env, AGENTROUTE_LISTEN=f"0.0.0.0:{free_port()}")),
@@ -601,19 +639,21 @@ def main() -> int:
     print("== the folders: the new one, else the old one while it alone exists, else the new ==")
     # agentik-r1 6.3 c17 (state) and c19 (config), read at import; AGENTROUTE_STATE_DIR wins.
     probe = ("import runpy; g = runpy.run_path(%r, run_name='probe'); "
-             "print(g['STATE_DIR']); print(g['BACKENDS_FILE'])" % str(ROUTER))
+             "print(g['STATE_DIR']); print('BACKENDS_FILE' in g)" % str(ROUTER))
     with tempfile.TemporaryDirectory() as fd:
         x = pathlib.Path(fd)
         base = {k: v for k, v in os.environ.items()
                 if not k.startswith("AGENTROUTE_") and not k.startswith("XDG_")}
-        base.update(XDG_STATE_HOME=str(x / "state"), XDG_CONFIG_HOME=str(x / "config"))
+        base.update(XDG_STATE_HOME=str(x / "state"), XDG_CONFIG_HOME=str(x / "config"),
+                    AGENTROUTE_BACKENDS="{}")   # no place is resolved under the harness (R15)
 
         def folders(extra=None) -> list[str]:
             out = subprocess.run([PY, "-c", probe], env=dict(base, **(extra or {})),
                                  capture_output=True, text=True, timeout=30).stdout
-            return [os.path.relpath(line, fd) for line in out.split()]
-        new = ["state/agentik-agents/route", "config/agentik/agents/route/backends.json"]
-        old = ["state/agentroute", "config/agentroute/backends.json"]
+            got = out.split()
+            return [os.path.relpath(got[0], fd)] + got[1:] if got else []
+        new = ["state/agentik-agents/route", "False"]
+        old = ["state/agentroute", "False"]
         check(folders() == new, "neither folder: the new ones", str(folders()))
         (x / "state" / "agentroute").mkdir(parents=True)
         (x / "config" / "agentroute").mkdir(parents=True)
@@ -773,7 +813,8 @@ def reach_env(backends: dict, **extra) -> dict:
 
 
 def reach_serve(e: dict):
-    proc = subprocess.Popen([PY, str(ROUTER), "--serve"], env=as_providers(e), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    argv, env = router_cmd(e, "--serve")
+    proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     ROUTERS.append(proc)
     port = int(e["AGENTROUTE_LISTEN"].rsplit(":", 1)[1])
     check(wait_port(port), f"a router comes up on its own port ({len(ROUTERS)})")
@@ -807,8 +848,8 @@ def reach_post(port: int, model: str, path: str = "/v1/messages", headers=None, 
 
 
 def reach_check(e: dict, as_json: bool = False):
-    argv = [PY, str(ROUTER), "--check"] + (["--json"] if as_json else [])
-    return subprocess.run(argv, env=as_providers(e), capture_output=True, text=True, timeout=60)
+    argv, env = router_cmd(e, "--check", *(["--json"] if as_json else []))
+    return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
 
 
 def plain_rows(stdout: str, words: str) -> list:
@@ -915,8 +956,9 @@ def reach_checks() -> None:
     reach_post(port, "local/hd", headers={"anthropic-version": "2023-06-01"})
     got = P.seen[-1] if P.seen else {"headers": {}, "raw": []}
     av = [v for k, v in got["raw"] if k == "anthropic-version"]
-    check(got["headers"].get("x-made-up-key") == HDR_SECRET and got["headers"].get("authorization") == AUTH_SECRET,
-          "the backend receives each declared header and its auth", str(sorted(got["headers"])))
+    check(got["headers"].get("x-made-up-key") == HDR_SECRET and got["headers"].get("x-api-key") == AUTH_SECRET
+          and "authorization" not in got["headers"],
+          "the backend receives each declared header, and its key as x-api-key alone (R8)", str(sorted(got["headers"])))
     check(av == ["2099-01-01"], "  a declared header wins over a forwarded one of the same name", str(av))
     P.seen.clear()
     st_bad, _, bad_body = reach_post(port, "local/hdbad")
@@ -939,12 +981,14 @@ def reach_checks() -> None:
     print("== reach R8: a backend's own limits in --check ==")
     r, rj = reach_check(e), reach_check(e, True)
     lim_line = plain_rows(r.stdout, "limits on lim")
-    jl = [x for x in json_rows(rj) if x.get("what") == "backend lim" and "limits on lim" in x.get("detail", "")]
-    want_lim = "limits on lim: effort default=medium max=high; max_tokens<=64; concurrency=1"
+    jl = [x for x in json_rows(rj) if x.get("what") == "provider lim" and "limits on lim" in x.get("detail", "")]
+    want_lim = ("limits on lim: context_tokens=1000000000; max_output_tokens=64; default_effort=medium; "
+                "max_effort=high; max_concurrency=1 (none declared)")
     check(lim_line and want_lim in lim_line[0] and jl and jl[0]["detail"] == want_lim and jl[0]["state"] == "ok",
           "--check shows the limits of the backend that names them, plain and --json", r.stdout[-600:])
-    check("limits on plain" not in r.stdout and "limits on default" not in r.stdout,
-          "  a backend that names no limit gets no such row")
+    pl = [x for x in json_rows(rj) if x.get("what") == "provider plain" and "limits on plain" in x.get("detail", "")]
+    check(pl and "context_tokens=none declared" in pl[0]["detail"] and "(none declared)" in pl[0]["detail"],
+          "  a provider that names no limit shows none declared (R6)", json.dumps(pl)[:300])
     out = reach_stop(proc)
     ledger_txt = pathlib.Path(e["AGENTROUTE_LOG"]).read_text()
     for where, txt in (("the ledger", ledger_txt), ("--check plain", r.stdout + r.stderr),
@@ -1059,9 +1103,9 @@ def reach_checks() -> None:
     check(not Q.seen, "  the server at url gets no probe at all when models_url is named", str([s["path"] for s in Q.seen]))
     by = {s["path"]: s["headers"] for s in L.seen}
     h4, h5 = by.get("/lists/one?for=4", {}), by.get("/lists/one?for=5", {})
-    check(h4.get("authorization") == AUTH_SECRET and h4.get("x-made-up-key") == HDR_SECRET,
-          "  auth and headers reach a models_url on the url's own server", str(sorted(h4)))
-    check(h5 and "authorization" not in h5 and "x-made-up-key" not in h5,
+    check(h4.get("x-api-key") == AUTH_SECRET and h4.get("x-made-up-key") == HDR_SECRET and "authorization" not in h4,
+          "  the key (as x-api-key, R8) and headers reach a models_url on the url's own server", str(sorted(h4)))
+    check(h5 and "authorization" not in h5 and "x-api-key" not in h5 and "x-made-up-key" not in h5,
           "  and never a models_url on another server", str(sorted(h5)))
     jr = {x.get("what"): x for x in json_rows(rj)}
     for name, state, words in (("ml404", "warn", "status 404"), ("mltext", "warn", "could not list models"),
@@ -1077,7 +1121,8 @@ def reach_checks() -> None:
                                     "models_url": "http://127.0.0.1:%d/lists" % silent.getsockname()[1]}},
                        AGENTROUTE_LISTEN=em["AGENTROUTE_LISTEN"], AGENTROUTE_UPSTREAM=url["U"])
         rj = reach_check(et, True)
-        x = [y for y in json_rows(rj) if y.get("what") == "provider default"]
+        x = [y for y in json_rows(rj) if y.get("what") == "provider default"
+             and not y.get("detail", "").startswith("limits on default:")]     # R6's row comes first
         check(rj.returncode == 3 and x and x[0]["state"] == "unknown" and "could not list models" in x[0]["detail"],
               "  a models_url that answers nothing in time: unknown, as the base's own list probe", rj.stdout[-300:])
     finally:
@@ -1114,13 +1159,24 @@ def reach_checks() -> None:
         fire(p, "local/default")
         HOLD.count(1, 5)
         fire(p, "local/y")
-        HOLD.count(2, GRACE)
+        HOLD.count(2, 5)
+        a = HOLD.arrivals
+        HOLD.release(0)
+        return a[0]["stub"] == "X" and a[1]["stub"] == "Y" and a[1]["inside"].get("X", 0) == 1, "S1"
+    state("S1 no entry names concurrency, two servers: Y's request does not wait for X's (R16)",
+          {"y": {"url": yu, "model": one}}, s1, AGENTROUTE_LOCAL_URL=xu)
+
+    def s1b(p):
+        fire(p, "local/default")
+        HOLD.count(1, 5)
+        fire(p, "local/x2")
+        early = HOLD.count(2, GRACE)
         HOLD.release(0)
         HOLD.count(2, 5)
         a = HOLD.arrivals
-        return a[0]["stub"] == "X" and a[1]["stub"] == "Y" and a[1]["inside"].get("X", 0) == 0, "S1"
-    state("S1 no entry names concurrency: Y's request waits for X's to end (the base)",
-          {"y": {"url": yu, "model": one}}, s1, AGENTROUTE_LOCAL_URL=xu)
+        return not early and a[1]["stub"] == "X" and a[1]["inside"].get("X", 0) == 0, "S1b"
+    state("S1b two providers on one server, none names concurrency: the second waits for the first (R16)",
+          {"x2": {"url": xu, "model": one}}, s1b, AGENTROUTE_LOCAL_URL=xu)
 
     def s2(p):
         fire(p, "local/x"); fire(p, "local/x")
@@ -1476,7 +1532,7 @@ def fix_checks() -> None:
         want = ([v for k, v in post if k == "authorization"], [v for k, v in post if k == "user-agent"])
         gets = [(p, [v for k, v in raw if k == "authorization"], [v for k, v in raw if k == "user-agent"])
                 for (m, p), raw in sent.items() if m == "GET"]
-        check(want == (["Bearer from-headers-made-up"], ["declared-made-up/1"]) and len(gets) >= 2
+        check(want == (["Bearer from-headers-made-up"], ["declared-made-up/1"]) and len(gets) >= 1
               and all((a, u) == want for _, a, u in gets),
               f"--check with {auth_name} and {ua_name} declared: one of each, the ones a request carries",
               f"{want} {gets}")
@@ -1494,7 +1550,8 @@ def fix_checks() -> None:
         for name in ("k", "default"):
             Ktab.clear(); Ktab.update(table)
             r, rows = check_rows({name: {"url": url["K"] + "/gw", "model": "made-up-two"}})
-            mine = [x for x in rows if x.get("what") == f"provider {name}"
+            mine = [x for x in rows if (x.get("what") == f"provider {name}"
+                                        and not x.get("detail", "").startswith(f"limits on {name}:"))
                     or (x.get("what") == "model" and f" on {name}" in x.get("detail", ""))]
             check(mine and all("models_url" in x.get("detail", "") for x in mine) and "Traceback" not in r.stderr,
                   f"{label} [{name}]: every row of the url names models_url", json.dumps(mine)[:300])
@@ -1555,7 +1612,7 @@ def fix_checks() -> None:
         bodies += msg
         extra = {"k1": "max_token", "k2": "Concurrency", "k3": "note"}.get(n)
         check(st == 400 and len(rows) == n0 + 1 and n in msg
-              and (extra is None or (extra in msg and "max_tokens" in msg and "models_url" in msg and "headers" in msg)),
+              and (extra is None or (extra in msg and "max_output_tokens" in msg and "models_url" in msg and "headers_env" in msg)),
               f"local/{n}: misdeclared, a 400" + (f" naming {extra!r} and the known keys" if extra else ""), msg[:300])
     check(not C.seen, "  nothing reached the server", str([s["path"] for s in C.seen]))
     r, rj = reach_check(e), reach_check(e, True)
@@ -1570,7 +1627,7 @@ def fix_checks() -> None:
     print("== fix N7: the check's limits row lowers a default above the maximum ==")
     r, rows = check_rows({"lo": {"url": url["K"], "model": one, "default_effort": "high", "max_effort": "medium"}})
     x = [y for y in rows if "limits on lo" in y.get("detail", "")]
-    check(x and "effort default=medium max=medium" in x[0]["detail"], "the limits row shows the default lowered to the maximum",
+    check(x and "default_effort=medium; max_effort=medium" in x[0]["detail"], "the limits row shows the default lowered to the maximum",
           json.dumps(x))
 
 
@@ -1608,7 +1665,7 @@ def trim_echo_stub():
             if body.get("stream"):
                 time.sleep(0.6)
             parts = [f"{k}={got[k]} j={json.dumps(got[k])[1:-1]} u={json.dumps(got[k], ensure_ascii=False)[1:-1]} "
-                     f"t={got[k].split(' ', 1)[-1]}" for k in ("authorization", "x-made-up-key") if got.get(k)]
+                     f"t={got[k].split(' ', 1)[-1]}" for k in ("authorization", "x-api-key", "x-made-up-key") if got.get(k)]
             out = ("made-up refusal " + " ".join(parts)).encode("utf-8")
             self.send_response(401); self.send_header("content-type", "text/plain; charset=utf-8")
             self.send_header("content-length", str(len(out))); self.end_headers(); self.wfile.write(out)
@@ -1669,7 +1726,10 @@ def provider_checks() -> None:
     vurl = f"http://127.0.0.1:{vp}"
     state = pathlib.Path(tempfile.mkdtemp(prefix="agentroute-prov-state-"))
     base = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTROUTE_", "XDG_CONFIG_HOME"))}
-    base.update(T_PROVIDER_FORM="1", XDG_CONFIG_HOME=str(xdg), AGENTROUTE_UPSTREAM=f"http://127.0.0.1:{up}",
+    # the user file is handed in through the roots wrapper (R15); XDG_CONFIG_HOME is where the
+    # base's retired files are still looked for (R7)
+    base.update(T_PROVIDER_FORM="1", T_ROOTS_CONFIG=str(cfg), XDG_CONFIG_HOME=str(xdg),
+                AGENTROUTE_UPSTREAM=f"http://127.0.0.1:{up}",
                 AGENTROUTE_PING_AFTER_S="0", AGENTROUTE_STATE_DIR=str(state), AGENTROUTE_LOG=str(state / "requests.jsonl"))
 
     def env(**extra):
@@ -1688,7 +1748,8 @@ def provider_checks() -> None:
                               ("a list where a mapping belongs", "providers:\n  v:\n    - kind\nlocal_default: v\n", 2)):
         write(text)
         r = reach_check(env(), True)
-        s = subprocess.run([PY, str(ROUTER), "--serve"], env=env(), capture_output=True, text=True, timeout=20)
+        argv, es = router_cmd(env(), "--serve")
+        s = subprocess.run(argv, env=es, capture_output=True, text=True, timeout=20)
         where = f"{cfg}:{line}"
         rows = [x for x in json_rows(r) if x.get("what") == "providers"]
         check(r.returncode == 1 and rows and rows[0]["state"] == "fail" and rows[0]["detail"].startswith(where),
@@ -1746,6 +1807,50 @@ def provider_checks() -> None:
         check(r.returncode == 1 and rows and rows[0]["state"] == "fail",
               f"{label}: route --check fails (so `agentik agents local` refuses to start)", json.dumps(rows)[:300])
         reach_stop(proc)
+
+    print("== providers R15: the user file is the account's, found by apilane.paths alone ==")
+    sys.path.insert(0, str(ROUTER.parent))
+    import agents_providers as prov
+    from apilane import paths as apaths
+    write(good)
+    acct = apaths.account({})
+    got = prov.user_file({"XDG_CONFIG_HOME": str(xdg)})
+    check(got == acct.config and not got.startswith(str(xdg)),
+          "with XDG_CONFIG_HOME naming a folder that holds a valid user file, the reader's path is the account's",
+          f"{got} {acct.config}")
+    other = tempfile.mkdtemp(prefix="agentroute-home-")
+    t = prov.load({"HOME": other, "XDG_CONFIG_HOME": str(xdg)})
+    f = t.fault
+    check(isinstance(f, prov.HomeFault) and f.code == "home.differs" and not t.providers and t.path is None
+          and other in f.why and acct.home in f.why,
+          "with HOME naming another folder: home.differs with the two homes, and no table", repr(f))
+    real = apaths.account
+
+    def no_home(env=None):
+        raise apaths.HomeError("home.none")
+    try:
+        apaths.account = no_home
+        t = prov.load({"HOME": other})
+        check(isinstance(t.fault, prov.HomeFault) and t.fault.code == "home.none" and not t.providers
+              and other in t.fault.why, "no absolute home for the account: home.none, and no table", repr(t.fault))
+        t = prov.load({"AGENTROUTE_BACKENDS": json.dumps({"default": {"kind": "endpoint", "url": vurl,
+                                                                      "model": "made-up-one"}})})
+        check(t.fault is None and t.harness and "default" in t.providers,
+              "under AGENTROUTE_BACKENDS no place is resolved", repr(t.fault))
+    finally:
+        apaths.account = real
+    eh = env(HOME=other)
+    eh.pop("T_ROOTS_CONFIG")
+    r = reach_check(eh, True)
+    rows = [x for x in json_rows(r) if x.get("what") == "providers"]
+    check(r.returncode == 1 and rows and rows[0]["state"] == "fail" and rows[0]["detail"].startswith("home.differs: ")
+          and other in rows[0]["detail"] and acct.home in rows[0]["detail"],
+          "HOME naming another folder: route --check fails with home.differs and the two homes", json.dumps(rows)[:300])
+    argv, es = router_cmd(eh, "--serve")
+    s = subprocess.run(argv, env=es, capture_output=True, text=True, timeout=20)
+    check(s.returncode == 2 and "home.differs" in s.stdout + s.stderr and other in s.stdout + s.stderr,
+          "HOME naming another folder: route --serve stops with home.differs", (s.stdout + s.stderr)[-300:])
+    shutil.rmtree(other, True)
 
     print("== providers A7: the retired inputs are not read, and said once ==")
     write(good)
@@ -1883,7 +1988,7 @@ def fix3_checks() -> None:
         rows = reach_rows(e, n0 + 1, timeout=3)
         msg = data.decode("utf-8", "replace")
         bodies += msg
-        key = "auth" if n.startswith("auth_") else "X-Made-Up-Key"
+        key = "auth" if n.startswith("auth_") else ("headers_env" if n.startswith("hdr_d_") else "X-Made-Up-Key")
         check(st == 400 and n in msg and key in msg and "misdeclared" in msg and len(rows) == n0 + 1
               and rows[-1].get("status") == 400, f"local/{n}: a 400 naming the entry and the key, and a ledger row",
               f"{st} {msg[:200]!r}")

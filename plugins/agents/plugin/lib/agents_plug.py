@@ -435,14 +435,18 @@ PROVIDER_SHOWN = ("context_tokens", "max_output_tokens", "default_effort", "max_
                   "fold_system", "compat_proxy", "models_url", "credential_env")
 
 
-def read_providers(row, state):
+def read_providers(row, state, roots=None):
     """The provider table (R9): each provider's name, kind, url with any user information
     hidden, model, limits and the names of its variables, never a value; and local_default.
     A limit the entry does not declare is listed with no value. A file the reader refuses is a
-    warning and no provider, as the router serves none."""
+    warning and no provider, as the router serves none; so is a home the job runner's paths
+    refuse (R15), whose warning's reason is the fault's code and whose value names the two homes."""
     import agents_providers as prov
-    table = prov.load()
-    if table.fault:
+    table = prov.load(roots=roots)
+    if isinstance(table.fault, prov.HomeFault):
+        state["warnings"].append({"key": None, "reason": table.fault.code,
+                                  "value": table.fault.why, "path": None, "line": None})
+    elif table.fault:
         f = table.fault
         state["warnings"].append({"key": None, "reason": "unreadable", "value": None,
                                   "path": f.path if table.path else None,
@@ -557,7 +561,7 @@ def config(key=None, roots=None):
     settings, route, any_set = [], {}, False
     for row in SETTINGS:
         if row["read"] == "providers":
-            got = read_providers(row, state)
+            got = read_providers(row, state, roots)
             any_set = any_set or set_(row["prefix"] + row["variable"])
         else:
             found = read_python(row) if row["read"] == "python" else read_shell(row)
@@ -570,7 +574,10 @@ def config(key=None, roots=None):
     roots = api_roots(roots)
     settings.extend(api_settings(roots))
     import agents_providers
-    user = roots.config if roots is not None else agents_providers.user_file()
+    try:
+        user = agents_providers.user_file(roots=roots)
+    except agents_providers.HomeFault:
+        user = None
     layers = [{"name": "default", "path": None, "present": True, "travels": False},
               {"name": "env", "path": None, "present": any_set, "travels": False},
               {"name": "user", "path": user, "present": exists(user), "travels": False}]
