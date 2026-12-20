@@ -79,6 +79,7 @@ class _Ctx(object):
         self.events = []
         self.check_run = check.run
         self.job = types.SimpleNamespace(dirs=[])
+        self.reads = self.job.dirs      # verify's Context: the dirs and check.read
         self.env, self.wall_sec, self.memory_mb, self.key = {}, 30, 1024, None
         self.wrap, self.stop = al21.WRAP, threading.Event()
         self.roots = types.SimpleNamespace(home=case.home.root)
