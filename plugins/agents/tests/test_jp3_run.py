@@ -2216,6 +2216,20 @@ class K7Records(Box):
         self.assertEqual([(s["state"], s["tokens"]["input"], s["tokens"]["output"])
                           for s in shards], [("ok", 10, 2), ("ok", 10, 2), ("ceiling", 100, 2)])
 
+    def test_two_result_lines(self):
+        """R39: the last one read before the lane ended the turn stands; a later one is nothing."""
+        def usage(inp, out):
+            return result(usage={"input_tokens": inp, "output_tokens": out})
+        self.user(OFF, endpoint(max_total_tokens=50))
+        self.go(self.box("review", "review", scripts=[
+            [[said(), usage(40, 5), usage(20, 7)]],
+            [[["deaf", 1], said(), usage(10, 5), said("m2", 100), ["sleep", 1],
+              usage(500, 999)]]]))
+        self.settled()
+        shards = self.read("fanouts/j-read/fanout.json")["shards"]
+        self.assertEqual([(s["state"], s["tokens"]["input"], s["tokens"]["output"])
+                          for s in shards], [("ok", 20, 7), ("ceiling", 110, 5)])
+
     def test_a_turn_past_the_ceiling(self):
         self.user(OFF, endpoint(max_total_tokens=50))
         rc, out, _err = self.go(self.box("review", "review", scripts=[

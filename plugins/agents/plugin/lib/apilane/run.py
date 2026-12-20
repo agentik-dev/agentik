@@ -278,7 +278,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     if tree:
         record.update({k: write.get(k) for k in ("repo", "worktree", "branch", "from", "from_sha")})
     run_json = os.path.join(run_dir, "run.json")
-    usage, own = {}, None       # each message's highest `usage`, by its id; the turn's result line
+    usage, last = {}, None      # each message's highest `usage`, by its id; the turn's result line
     # on an endpoint the record counts every turn: `tokens_by_turn`, and `tokens`, their sum
     counts = earlier_counts(run_json) if provider is not None and suffix else []
 
@@ -292,7 +292,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         ended = _now()
         record.update(state=state, rc=rc, ended=ended, cost_usd=cost_usd)
         if provider is not None:
-            count(counts + [dict(turn_tokens(usage, own), turn=turn if suffix else 1)])
+            count(counts + [dict(turn_tokens(usage, last), turn=turn if suffix else 1)])
         if isinstance(reason, str) and reason:
             record["reason"] = reason
         _write_json(run_json, record)
@@ -377,6 +377,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
     envelope = None if timed_out else got["envelope"]
     # tw4 n233: a turn cut at its deadline after its own result line keeps the billed figure
     own = got["envelope"] if got.get("own") is True else None
+    last = got["last_result"]
     billed = _cost(own or envelope)
     record["stream"] = {"lines": got["lines"], "bad": got["bad"], "dropped": got["dropped"],
                         "turns": got["turns"]}
@@ -613,7 +614,8 @@ def _read_turn(child, prompt, secrets, timeout_sec, fd, *, tree=None, tick=None,
     longest = max((len(n) for n in needles), default=0)
     box = {"lines": 0, "bad": 0, "dropped": 0, "turns": 0, "last": None, "ids": set(),
            "envelope": None, "result": "", "leak": False, "timed_out": False, "seen": False,
-           "own": None, "usage": {} if usage is None else usage, "ceiling": False}
+           "own": None, "last_result": None, "usage": {} if usage is None else usage,
+           "ceiling": False}
     size, carry, part, ended, eof = 0, b"", b"", False, False
     start, cut = 0, False     # the size where the line began; whether it is dropped
     deadline = time.monotonic() + timeout_sec
@@ -682,6 +684,8 @@ def _read_turn(child, prompt, secrets, timeout_sec, fd, *, tree=None, tick=None,
                         note(turns=box["turns"], last=box["last"])
                     except Exception:   # noqa: BLE001 -- a view's fault never ends a turn
                         pass
+                if not ended:       # one read after the lane ended the turn counts for nothing
+                    box["last_result"] = box["envelope"]
                 if box["own"] is None and box["envelope"] is not None:
                     # tw4 n233: a result line read before the lane ended the group is the
                     # turn's own end, so its billed figure is all the turn spent
