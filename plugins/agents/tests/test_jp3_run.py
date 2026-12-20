@@ -1560,8 +1560,9 @@ class Waits(Places):
         """The job in a lane of its own process."""
         out = open(os.path.join(self.tmp, obj["id"] + ".out"), "w")
         self.addCleanup(out.close)
-        lane = subprocess.Popen(self.lane(**how) + ["fanout", self.job_file(obj), "--yes"], stdout=out,
-                                stderr=out, stdin=subprocess.DEVNULL, start_new_session=True)
+        lane = subprocess.Popen(self.lane(**how) + ["fanout", self.job_file(obj), "--yes"],
+                                stdout=out, stderr=out, stdin=subprocess.DEVNULL,
+                                start_new_session=True)
 
         def end():
             if lane.poll() is None:
