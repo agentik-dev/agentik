@@ -193,6 +193,12 @@ def choices(job, *, roots, refuse):
         elif provider.kind == "anthropic" and not provider.faults:
             kind = "anthropic"
             more = {"idle": tuple(sorted(k for k in provider.entry if k != "kind"))}
+        elif name == ANTHROPIC and not provider.faults:
+            # a record that says `anthropic` means the key-billed path, so a move from one to the
+            # other would not be seen (R30)
+            refuse(ChoiceError("provider.misdeclared", provider=name,
+                               why="this name is the key-billed path's; give the endpoint "
+                                   "another name"))
         else:
             made = _endpoint(provider, shard, refuse)
             kind = None if made is None else "endpoint"

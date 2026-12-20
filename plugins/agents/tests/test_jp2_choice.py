@@ -869,6 +869,15 @@ class J6Refusals(Made):
             self.refusal("provider.misdeclared", KEY_VAR, credential_env=KEY_VAR)
         self.refusal("provider.misdeclared", "url", url="http://127.1:9000")
 
+    def test_an_endpoint_under_the_key_billed_path_s_name(self):
+        """R30: a record that says `anthropic` means the key-billed path and nothing else."""
+        self.user(ON, endpoint("anthropic"))
+        obj = self.reading(provider="anthropic")
+        code, fields = self.refused(obj)
+        self.assertEqual((code, fields["provider"]), ("provider.misdeclared", "anthropic"))
+        self.assertIn("another name", mod("messages").say(code, **fields))
+        self.assertEqual(self.listed(obj)[1], [code])
+
     def test_a_loopback_url_on_linux(self):
         with mock.patch.object(mod("wall"), "backend", lambda: "bwrap"):
             for host in ("127.0.0.1", "localhost", "'[::1]'"):
