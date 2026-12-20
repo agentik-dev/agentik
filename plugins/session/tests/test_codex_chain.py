@@ -979,3 +979,98 @@ def test_c1_an_older_thread_of_another_folder_does_not_hold(tmp_path):
     elsewhere.mkdir()
     _old_record(day, elsewhere, since - 3600, open_turn=True)
     assert codex_record.other_open(root, here, since, own) is None
+
+
+# ---- build 4, C2 (review 3, F2): an unread record holds only where it may be this folder's --
+
+def _first_line_cut(cwd, t):
+    """A session_meta line Codex has begun to write: no newline yet, so it does not read."""
+    return json.dumps(meta_line("made-up-0011", cwd, t))[:-20]
+
+
+def test_c2_another_folders_record_whose_first_line_does_not_read_does_not_hold(tmp_path):
+    """Review 3's probe: another folder's record, its first line over the reader's cap."""
+    root, day, here, since, own = _here(tmp_path)
+    big = meta_line("made-up-0012", tmp_path / "elsewhere", since - 3600)
+    big["payload"]["instructions"] = "y" * (1 << 20)
+    (day / "rollout-elsewhere-big.jsonl").write_text(json.dumps(big) + "\n")
+    (day / "rollout-elsewhere-cut.jsonl").write_text(_first_line_cut(tmp_path / "elsewhere",
+                                                                      since))
+    assert codex_record.other_open(root, here, since, own, settle=60) is None
+
+
+def test_c2_another_folders_empty_record_does_not_hold_past_settle(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    (day / "rollout-starting-elsewhere.jsonl").write_text("")
+    assert codex_record.other_open(root, here, since, own, now=time.time() + 61,
+                                   settle=60) is None
+
+
+def test_c2_an_empty_record_from_before_the_start_does_not_hold(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    e = day / "rollout-empty-before.jsonl"
+    e.write_text("")
+    os.utime(e, (since - 1, since - 1))
+    assert codex_record.other_open(root, here, since, own, settle=60) is None
+
+
+def test_c2_a_fresh_empty_record_holds_then_stops_after_settle(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    e = day / "rollout-starting.jsonl"
+    e.write_text("")
+    why = codex_record.other_open(root, here, since, own, now=time.time(), settle=60)
+    assert why is not None and str(e) in why and "may be this folder's" in why, why
+    assert "begun at or after this start" not in why, why
+    assert codex_record.other_open(root, here, since, own, now=time.time() + 61,
+                                   settle=60) is None
+
+
+def test_c2_an_unread_record_of_this_folder_holds_past_settle(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    cut = day / "rollout-cut-here.jsonl"
+    cut.write_text(_first_line_cut(here, since))
+    why = codex_record.other_open(root, here, since, own, now=time.time() + 61, settle=60)
+    assert why is not None and str(cut) in why and "of this folder" in why, why
+
+
+TWOHOLDS = NEWTHREAD.split("time.sleep(0.5)\n")[0] + r"""time.sleep(0.5)
+b = d / ("rollout-b-%d.jsonl" % os.getpid())        # a new thread of this folder, turn open
+old = pathlib.Path(os.environ["OLD_RECORD"])        # and a resumed older one, turn open
+t = time.time()
+with open(b, "a") as f:
+    for l in (meta_line("b", os.getcwd(), t), user_message(t, "a new thread"), task_started(t)):
+        f.write(json.dumps(l) + "\n")
+with open(old, "a") as f:
+    for l in (user_message(t, "resumed"), task_started(t)):
+        f.write(json.dumps(l) + "\n")
+mark("both open")
+c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
+(c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+time.sleep(1.5)
+with open(b, "a") as f:
+    f.write(json.dumps(task_complete(time.time())) + "\n")
+mark("B end")
+time.sleep(1.5)
+with open(old, "a") as f:
+    f.write(json.dumps(task_complete(time.time())) + "\n")
+mark("old end")
+time.sleep(3.0)
+mark("exit")
+"""
+
+
+def test_c2_two_holds_in_turn_print_two_lines(box):
+    d = Path(box["env"]["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+    old = _old_record(d, box["crate"], time.time() - 3600)
+    (box["stubs"] / "codex").write_text(
+        TWOHOLDS.replace("{python}", sys.executable)
+        .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    fx = Fx({**box["env"], "OLD_RECORD": str(old)})
+    c = codex_chain.Chain("crate-none-codex", [], "p", box["state"], fx,
+                          {"cap": 1, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
+                          grace=5, kill_grace=5, record_wait=10)
+    c.run()
+    log = box["log"].read_text().splitlines()
+    assert "old end" in log and "INT" in log and log.index("old end") < log.index("INT"), log
+    held = [l for l in fx.said if "has its turn open" in l]
+    assert len(held) == 2 and "rollout-b-" in held[0] and str(old) in held[1], fx.said

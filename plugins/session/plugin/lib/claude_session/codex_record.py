@@ -193,30 +193,88 @@ def _written_since(p: Path, r: "Reader", since: float) -> bool:
     return r.last_at is not None and at_or_after(r.last_at, r.last_digits, since)
 
 
-def other_open(root: Path, cwd, since: float, own) -> str | None:
+_CWD = re.compile(rb'"cwd"\s*:\s*("(?:[^"\\]|\\.)*")')
+
+
+def _cwd_hint(p: Path) -> str | None:
+    """The folder a record's first line names, read even where that line does not parse (a
+    line Codex has not finished, or one past the reader's cap); None where it names none."""
+    try:
+        with open(p, "rb") as f:
+            head = f.read(1 << 20).split(b"\n", 1)[0]
+    except OSError:
+        return None
+    m = _CWD.search(head)
+    try:
+        v = json.loads(m.group(1)) if m else None
+    except ValueError:
+        return None
+    return v if isinstance(v, str) else None
+
+
+def _unread_hold(p: Path, e: Unread, want: str, since: float, now: float,
+                 settle: float) -> str | None:
+    """C2: a record whose first line does not read holds only where it may be this folder's:
+    written at or after `since`, and either its first line names this folder, or it names
+    none and began under `settle` seconds ago (a Codex that has not written its first line)."""
+    try:
+        st = p.stat()
+    except OSError:
+        return None                                      # gone: nothing to wait for
+    if st.st_mtime < since:
+        return None
+    hint = _cwd_hint(p)
+    if hint is not None:
+        if _real(hint) != want:
+            return None
+        return f"a Codex record of this folder written to since this start cannot be read ({p}: {e})"
+    born = getattr(st, "st_birthtime", None) or st.st_mtime
+    if now - born >= settle:
+        return None
+    return (f"a Codex record begun under {settle:g} s ago that may be this folder's cannot be "
+            f"read yet ({p}: {e})")
+
+
+def other_open(root: Path, cwd, since: float, own, now: float | None = None,
+               settle: float = 0) -> str | None:
     """Why a restart must wait for another record (review 2, F3): a record of the folder
     `cwd`, other than `own`, whose turn is open and which either began at or after `since`
     or began before it and was written to since (a resumed older thread, build 4 C1); or a
-    record of that span that cannot be read; None where there is none."""
+    record that cannot be read and may be this folder's (C2, `_unread_hold`); None where
+    there is none. Each reason names the record's path."""
+    now = time.time() if now is None else now
     want = _real(cwd)
     for p in recent(root, since):
         if own is not None and _real(p) == _real(own):
             continue
         try:
             m = meta(p)
-            if _real(m["cwd"]) != want:
-                continue
-            after = at_or_after(m["started"], m["digits"], since)
-            r = Reader(p).read()
-            if not (r.turn_open and (after or _written_since(p, r, since))):
-                continue
-            if after:
-                return ("another Codex record of this folder begun at or after this start "
-                        f"has its turn open ({p})")
-            return ("a Codex record of this folder begun before this start was written to "
-                    f"since, a resumed thread, and has its turn open ({p})")
         except Unread as e:
-            return f"a Codex record begun at or after this start cannot be read ({p.name}: {e})"
+            why = _unread_hold(p, e, want, since, now, settle)
+            if why is not None:
+                return why
+            continue
+        if _real(m["cwd"]) != want:
+            continue
+        after = at_or_after(m["started"], m["digits"], since)
+        try:
+            r = Reader(p).read()
+        except Unread as e:
+            try:
+                touched = p.stat().st_mtime >= since
+            except OSError:
+                touched = False
+            if after or touched:
+                return ("a Codex record of this folder written to since this start cannot "
+                        f"be read ({p}: {e})")
+            continue
+        if not (r.turn_open and (after or _written_since(p, r, since))):
+            continue
+        if after:
+            return ("another Codex record of this folder begun at or after this start "
+                    f"has its turn open ({p})")
+        return ("a Codex record of this folder begun before this start was written to "
+                f"since, a resumed thread, and has its turn open ({p})")
     return None
 
 

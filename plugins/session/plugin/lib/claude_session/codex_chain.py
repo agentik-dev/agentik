@@ -491,9 +491,10 @@ class Chain:
                 self._once("why", f"{why}; this sitting is not restarted")
                 continue
             busy = codex_record.other_open(codex_record.sessions(self.env), self.cwd, start,
-                                           record.path)       # F3: again, just before
-            if busy is not None:
-                self._once("busy", f"{busy}; no restart until it ends")
+                                           record.path, now=self.fx.now(),
+                                           settle=self.g["settle"])   # F3: again, just before
+            if busy is not None:                                   # C2: once per record and reason
+                self._once("busy:" + busy, f"{busy}; no restart until it ends")
                 continue
             self._charter = p
             self.fx.send(proc, signal.SIGINT)
