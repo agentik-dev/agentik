@@ -6,25 +6,30 @@ The session plugin's `run --host codex` and `status --host codex`; the [README](
 that restarts from its charter, as `run` does for Claude Code. Run it at a terminal, from a
 folder with `history/sittings/`; `-n` prints the first start's command. Each start runs
 `codex <your options> -- <the start prompt>`: the profile's `run.prompt`, then the rule to
-run `agentik session status --host codex` after each act. The launcher reads the record
-Codex writes under `$CODEX_HOME/sessions/` (the one its start made, by start time and
-folder) and changes nothing of Codex. When the newest charter's Next act opens `RESPAWN`,
+run `agentik session status --host codex` after each act, then the chain's tag,
+`[agentik chain <name> <random hex>]`, the same at each start of one launch. The launcher
+reads the record
+Codex writes under `$CODEX_HOME/sessions/` (the one its start made: begun after the start,
+in this folder, and whose first prompt holds the tag, so another Codex's record is never
+taken) and changes nothing of Codex. When the newest charter's Next act opens `RESPAWN`,
 written after that start, and the turn has ended and stood `settle` seconds, past `floor`
-and under `cap`, it interrupts that Codex (TERM, then KILL, if it does not end) and starts a
+and under `cap`, and no other record of the folder begun since that start has its turn
+open (it says so once and waits for that turn to end), it interrupts that Codex (TERM, then KILL, if it does not end) and starts a
 fresh one. Before each start, and in its stop line, it prints the band: the project, the
 model, and Codex's 5-hour and weekly use with their resets (`unknown` until a record holds
-them). Its lock and saved start are under `respawn-codex/<name>/` in the state folder, apart
+them, or where a reset is no time the platform can show). Its lock and saved start are under `respawn-codex/<name>/` in the state folder, apart
 from a Claude Code chain's.
 
 `agentik session status --host codex` (the default inside Codex, where `CODEX_THREAD_ID` is
-set) prints the band, the context's percent of the record's window and its zone, a
+set, unless `--all`, `--json` or `--transcript` is given, which read as for Claude Code)
+prints the band, the context's percent of the record's window and its zone, a
 `CHECKPOINT` line past the profile's `checkpoint_at`, and an `EXIT` line past 90%.
 
 You end the chain by quitting Codex, or with a stop file (`touch
 <state>/respawn-codex/<name>/STOP`, or `<state>/respawn/STOP` for every chain): it then ends
 when Codex does. A crash or an unreadable record ends the chain with the reason. A record
-is the child's only where its start is at or after the launch; where two of the folder
-qualify the launcher takes neither, restarts nothing, and says so after its bound. An
+is the child's only where its start is at or after the launch and its first prompt holds
+the tag; where two qualify the launcher takes neither, restarts nothing, and says so after its bound. An
 unreadable ledger holds the restart as `cap`. A Codex chain's ledger lines are named
 `codex:<name>`, so a Claude Code chain of the same name never counts them, nor the reverse.
 
