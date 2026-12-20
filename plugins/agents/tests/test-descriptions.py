@@ -579,6 +579,45 @@ class ReadHookTest(unittest.TestCase):
         for own in (5, ["*.py"], {"g": "*"}, True):
             self.assert_denied("Grep", {"pattern": "x", "glob": own}, "could not read its glob")
 
+    def test_k1_the_path_sent_on_is_the_path_checked(self):
+        says = "whitespace at an end or a control character"
+        # review 5's four rows of B5: whitespace before a trailing / or /. ends the resolved path
+        for tool, ti in (("Grep", {"pattern": "x", "path": "sub/.ssh /"}),
+                         ("Grep", {"pattern": "x", "path": "keys/id_made_up.pem /."}),
+                         ("Grep", {"pattern": "x", "path": "sub/.config/sops\u00a0/"}),
+                         ("Glob", {"pattern": "*", "path": "sub/.ssh /"}),
+                         ("Grep", {"pattern": "x", "path": "sub/.config /"}),  # B2's form
+                         ("Grep", {"pattern": "x", "path": "src\u3000/"}),
+                         ("Glob", {"pattern": "*", "path": "./src\ufeff/."})):
+            self.assert_denied(tool, ti, says)
+        # a root whose own name ends with a space, beside a folder of the trimmed name
+        for d in ("wsp ", "wsp"):
+            os.makedirs(os.path.join(self.tmp, d, "src"))
+            with open(os.path.join(self.tmp, d, "src", "a.py"), "w") as f:
+                f.write("made-up\n")
+        odd_root = os.path.join(self.tmp, "wsp ")
+        for tool, ti in (("Grep", {"pattern": "x"}), ("Glob", {"pattern": "*"}),
+                         ("Read", {"file_path": "src/a.py"})):
+            code, out, err = read_hook(event(tool, ti, odd_root), root=odd_root, home=self.home)
+            got = json.loads(out)["hookSpecificOutput"]
+            self.assertEqual(got["permissionDecision"], "deny", (tool, ti))
+            self.assertIn(says, got["permissionDecisionReason"])
+        # a cwd inside the root whose name ends with a space
+        os.makedirs(os.path.join(self.ws, "dir "))
+        for tool, ti in (("Grep", {"pattern": "x"}), ("Glob", {"pattern": "*"}),
+                         ("Read", {"file_path": os.path.join(self.ws, "src", "a.py")})):
+            code, out, err = read_hook(event(tool, ti, os.path.join(self.ws, "dir ")),
+                                       root=self.ws, home=self.home)
+            got = json.loads(out)["hookSpecificOutput"]
+            self.assertEqual(got["permissionDecision"], "deny", (tool, ti))
+            self.assertIn(says, got["permissionDecisionReason"])
+        # an ordinary trailing / or /. still resolves and passes
+        top = os.path.realpath(self.ws)
+        for tool, ti in (("Grep", {"pattern": "x", "path": "src/"}),
+                         ("Glob", {"pattern": "*", "path": "src/."})):
+            kind, got = self.decision(tool, ti)
+            self.assertEqual((kind, got["updatedInput"]["path"]), ("allow", os.path.join(top, "src")))
+
     def test_h8_an_event_the_hook_cannot_read(self):
         bad = [(event("Read", None, self.ws), self.ws),
                (event("Read", "file_path", self.ws), self.ws),

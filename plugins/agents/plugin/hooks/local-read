@@ -155,6 +155,17 @@ if tool not in ("Read", "Grep", "Glob"):
     sys.exit(0)
 if not (isinstance(cwd, str) and os.path.isabs(cwd)):
     unread("its cwd", root)
+
+
+def strange(g):
+    deny("This %s of %s has whitespace at an end or a control character, which the tool "
+         "would not read as written, and %s." % (tool, json.dumps(g), MAY % root))
+
+
+# The root and the cwd as given and as resolved: a tool trims each as it trims a path (K1).
+for g in (root, os.path.realpath(root), cwd, os.path.realpath(cwd)):
+    if odd(g):
+        strange(g)
 if tool == "Read":
     target = ti.get("file_path")
     if not (isinstance(target, str) and target):
@@ -176,8 +187,7 @@ if tool == "Glob":
     given.append(pattern)
 for g in given:
     if odd(g):
-        deny("This %s of %s has whitespace at an end or a control character, which the tool "
-             "would not read as written, and %s." % (tool, json.dumps(g), MAY % root))
+        strange(g)
 if tool == "Glob":
     if pattern.startswith(("/", "~")) or re.search(r"(^|[/{,])\.\.($|[/},])", pattern):
         deny("This Glob pattern, %s, reaches outside the workspace, and %s." % (
@@ -189,11 +199,19 @@ top = os.path.realpath(root)
 full = os.path.realpath(os.path.join(cwd, target))
 if not (full == top or full.startswith(top.rstrip(os.sep) + os.sep)):
     deny("This %s of %s lies outside the workspace, and %s." % (tool, said, MAY % root))
+if tool != "Read" and odd(full):
+    # Whitespace before a trailing / or /. ends the resolved path, which is sent on (K1, B5).
+    strange(full)
 rel = os.path.relpath(full, top)
 parts = [] if rel == "." else rel.split(os.sep)
 if excluded(names(top, parts)) or excluded([[os.path.basename(os.path.normpath(target))]]):
     deny("This %s of %s names a .env, key or credential file or a secret folder, and %s." % (
         tool, said, MAY % root))
+def way_in(folder):
+    deny("This %s of %s starts on the way into the secret folder %s, so search a narrower "
+         "folder that does not hold it, and %s." % (tool, said, folder, MAY % root))
+
+
 if tool == "Glob":
     # The tool searches the folder the hook checked: the resolved absolute path (R28).
     print(json.dumps({"hookSpecificOutput": {
@@ -203,8 +221,7 @@ if tool == "Glob":
 if tool == "Grep":
     way = on_the_way(full)
     if way:
-        deny("This Grep of %s starts on the way into the secret folder %s, so search a narrower "
-             "folder that does not hold it, and %s." % (said, way, MAY % root))
+        way_in(way)
     own = ti.get("glob")
     if own is not None and not isinstance(own, str):
         unread("its glob", root)
