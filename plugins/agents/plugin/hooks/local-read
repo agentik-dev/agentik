@@ -8,6 +8,14 @@
 # hook cannot read is denied. Every other caller's event passes with no output, and for it
 # no interpreter starts: the case below reads the event's text. Stdin is read whole on every
 # path before the exit (local-guard's review F1). Exit 0 always.
+# For a local agent it refuses, beside what lies outside the root and the deny-list as written:
+#   J1: a written path with whitespace at an end or a control character.
+#   J2: a deny-listed name under any spelling the file system opens it by.
+#   J3: a Grep's lines from a deny-listed file whose name is in another case.
+#   J4: a Grep that starts on the way into a secret folder beneath it.
+#   K1: a root, a cwd, or a Grep's or Glob's resolved path that J1 would refuse.
+#   K2: a home's secret folder where it really lies, through links, and a search that holds it.
+#   M1: a written path with whitespace at an end of any part between its slashes.
 input=$(cat)
 case $input in
 *'"agent_type"'*'agents:local-'*) ;;
@@ -46,6 +54,13 @@ def odd(s):
     # the hook does not guess what a tool does to such a path, so it denies it (R28).
     return (s != s.strip() or s != s.strip("\ufeff")
             or any(unicodedata.category(c) == "Cc" for c in s))
+
+
+def loose(s):
+    # Whitespace at an end of any part of a written path, not of the whole alone (R32, M1).
+    # It counts the characters str.strip() leaves: U+180E, U+200B to U+200D, U+2060, U+FEFF.
+    blank = "\u180e\u200b\u200c\u200d\u2060\ufeff"
+    return any(p != p.strip() or p != p.strip(blank) for p in s.split("/"))
 
 
 def norm(s):
@@ -223,7 +238,7 @@ if tool == "Glob":
         unread("its pattern", root)
     given.append(pattern)
 for g in given:
-    if odd(g):
+    if odd(g) or loose(g):
         strange(g)
 if tool == "Glob":
     if pattern.startswith(("/", "~")) or re.search(r"(^|[/{,])\.\.($|[/},])", pattern):

@@ -619,6 +619,45 @@ class ReadHookTest(unittest.TestCase):
             kind, got = self.decision(tool, ti)
             self.assertEqual((kind, got["updatedInput"]["path"]), ("allow", os.path.join(top, "src")))
 
+    def test_m1_whitespace_at_an_end_of_any_part_is_denied(self):
+        says = "whitespace at an end or a control character"
+        for tool, ti in (("Read", {"file_path": "sub/.ssh /config"}),
+                         ("Read", {"file_path": "sub/ .ssh/config"}),
+                         ("Read", {"file_path": "keys/id_made_up.pem /"}),
+                         ("Read", {"file_path": "keys /id_made_up.pem"}),
+                         ("Read", {"file_path": os.path.join(self.ws, "sub/.ssh /config")}),
+                         ("Read", {"file_path": "~ /file.txt"}),
+                         ("Grep", {"pattern": "x", "path": "sub/.ssh /config"}),
+                         ("Grep", {"pattern": "x", "path": "sub/.config /sops"}),
+                         ("Glob", {"pattern": "*", "path": "sub/.ssh /config"}),
+                         ("Glob", {"pattern": "*", "path": "sub/.config /sops"}),
+                         ("Glob", {"pattern": "sub/.ssh /*"}),
+                         ("Grep", {"pattern": "x", "path": "sub/.ssh\u200b/"}),
+                         ("Grep", {"pattern": "x", "path": "sub/.ssh\u180e/"}),
+                         ("Glob", {"pattern": "*", "path": "sub/.ssh\u200b/"}),
+                         ("Glob", {"pattern": "*", "path": "sub/.ssh\u180e/"}),
+                         ("Read", {"file_path": "keys/id_made_up.pem\u2060"})):
+            self.assert_denied(tool, ti, says)
+        # each character that str.strip() leaves, at either end of a part
+        for c in "\u180e\u200b\u200c\u200d\u2060\ufeff":
+            for path in ("src" + c + "/a.py", c + "src/a.py", "src/" + c + "a.py"):
+                self.assert_denied("Read", {"file_path": path}, says)
+        # a space inside a part is no fault, nor is a part that is empty or a dot
+        for rel in ("src/my file.py", "src//a.py", "./src/a.py"):
+            self.assertEqual(self.decision("Read", {"file_path": rel}), ("pass", None), rel)
+        top = os.path.realpath(self.ws)
+        for tool, ti, want in (("Grep", {"pattern": "x", "path": "src/"}, os.path.join(top, "src")),
+                               ("Grep", {"pattern": "x", "path": "./src/."}, os.path.join(top, "src")),
+                               ("Glob", {"pattern": "**/*.py"}, top),
+                               ("Glob", {"pattern": "src/**/my file*.md"}, top)):
+            kind, got = self.decision(tool, ti)
+            self.assertEqual((kind, got["updatedInput"]["path"]), ("allow", want), (tool, ti))
+            self.assertEqual(got["updatedInput"]["pattern"], ti["pattern"])
+        # the header comment says in one line each what these rules refuse
+        head = READ_HOOK.read_text(encoding="utf-8").split("input=$(cat)")[0]
+        for rule in ("J1", "J2", "J3", "J4", "K1", "K2", "M1"):
+            self.assertEqual(len(re.findall(r"(?m)^#   %s: \S" % rule, head)), 1, rule)
+
     def test_k2_a_home_secret_folder_is_refused_where_it_really_lies(self):
         # a made-up home whose .config, .ssh and .aws are links into a dotfiles folder (B6)
         hh = os.path.join(self.tmp, "linkhome")
