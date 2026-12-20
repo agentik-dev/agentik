@@ -577,7 +577,9 @@ def cmd_status(args) -> int:
     sitting, one line each, or `agentik.session.sittings/1`."""
     env = os.environ
     host = getattr(args, "host", None)               # row s2-codex-respawn K4
-    if host == "codex" or (host is None and env.get("CODEX_THREAD_ID")
+    plain = not (getattr(args, "all", False) or getattr(args, "json", False)
+                 or getattr(args, "transcript", None))    # F4: those read as on main
+    if host == "codex" or (host is None and plain and env.get("CODEX_THREAD_ID")
                            and not env.get("CLAUDE_CODE_SESSION_ID")):
         return _status_codex(args)
 

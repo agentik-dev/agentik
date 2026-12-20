@@ -829,3 +829,17 @@ def test_b3_a_second_record_with_its_turn_open_holds_the_restart(box):
     assert len(_starts(log)) == 2, log                  # the restart follows once B's turn ends
     held = [l for l in fx.said if "has its turn open" in l]
     assert len(held) == 1, fx.said                      # said once
+
+
+@pytest.mark.parametrize("argv,want", [
+    (("status", "--all"), "no open sitting"),
+    (("status", "--all", "--json"), None),
+])
+def test_b4_status_all_or_json_inside_codex_is_mains(box, argv, want):
+    rc, out, err = _run(box, *argv, env={"CODEX_THREAD_ID": "0199aaaa-made-up-0001"})
+    assert rc == 0, (out, err)
+    if want:
+        assert out.strip() == want, out
+    else:
+        doc = json.loads(out)
+        assert doc["schema"] == "agentik.session.sittings/1" and doc["sittings"] == [], doc
