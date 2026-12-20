@@ -2590,5 +2590,74 @@ class K11Plan(Box):
                 self.assertEqual(line % name in out.splitlines(), shown, out)
 
 
+COUNTER = r"""
+import json, os, signal, sys, time
+def res(i, o):
+    return {"type": "result", "subtype": "success", "is_error": False, "result": "a",
+            "usage": {"input_tokens": i, "output_tokens": o}}
+def msg(i, o, tool=False):
+    return {"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": i,
+            "output_tokens": o}, "content": [{"type": "tool_use", "name": "Read",
+            "input": {"file_path": "a.txt"}}] if tool else []}}
+first, on_term, mark = json.loads(sys.argv[1])
+def on(*_a):
+    if on_term:
+        sys.stdout.write(json.dumps(res(*on_term)) + "\n")
+        sys.stdout.flush()
+    os._exit(0)
+signal.signal(signal.SIGTERM, on)
+sys.stdin.read()
+sys.stdout.write("".join(json.dumps(msg(*a) if len(a) == 3 else res(*a)) + "\n" for a in first))
+sys.stdout.flush()
+open(mark, "w").close()
+time.sleep(60)
+"""
+
+
+class S1Counts(unittest.TestCase):
+    """R40: a result line counts where the lane read it out of the pipe before the stop, though it
+    is handled after it; one read later counts for nothing; no count is under the messages'."""
+    def setUp(self):
+        self.run_mod = jp2.mod("run")
+        self.dir = jp2.tempfile.mkdtemp(prefix="s1-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def turn(self, first, on_term, stop_in_note):
+        mark = os.path.join(self.dir, "up")
+        child = subprocess.Popen([PYTHON, "-I", "-c", COUNTER, json.dumps([first, on_term, mark])],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(lambda: child.poll() is None and os.killpg(child.pid, signal.SIGKILL))
+        stop = threading.Event()
+
+        def note(**_k):
+            if stop_in_note:        # the lane is busy with the line before: the stop comes now
+                stop.set()
+        if not stop_in_note:
+            def later():
+                while not os.path.exists(mark):
+                    time.sleep(0.02)
+                time.sleep(0.3)
+                stop.set()      # as the lane's stop: the flag, then TERM from another thread
+                os.killpg(child.pid, signal.SIGTERM)
+            threading.Thread(target=later, daemon=True).start()
+        fd = os.open(os.path.join(self.dir, "events.jsonl"),
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        box = self.run_mod._read_turn(child, b"go", None, 30, fd, note=note, stop=stop)
+        got = self.run_mod.turn_tokens(box["usage"], box["last_result"])
+        return got["input"], got["output"]
+
+    def test_a_line_read_before_the_stop_and_handled_after_it_counts(self):
+        self.assertEqual(self.turn([(10, 1, True), (10, 5)], None, True), (10, 5))
+
+    def test_a_line_printed_on_the_stops_term_counts_for_nothing(self):
+        self.assertEqual(self.turn([(10, 1, False)], (500, 999), False), (10, 1))
+        self.assertEqual(self.turn([(10, 1, False), (10, 5)], (500, 999), False), (10, 5))
+
+    def test_a_line_of_zeros_after_a_stop_puts_no_count_under_the_messages(self):
+        self.assertEqual(self.turn([(10, 1, False)], (0, 0), False), (10, 1))
+        self.assertEqual(self.turn([(40, 3, True), (10, 5)], (0, 0), True), (40, 5))
+
+
 if __name__ == "__main__":
     unittest.main()
