@@ -9,7 +9,8 @@ runs: the child takes the terminal's foreground in a process group of its own, a
 launcher takes it back, and the terminal's modes, only after the child is gone.
 
 The launcher changes nothing of Codex (R1): it reads the record the start made
-(`codex_record`), found by its start time and folder, for the turn's end and the band. It
+(`codex_record`), found by its start time and folder and by the tag that ends its start
+prompt, for the turn's end and the band. It
 restarts only where the newest charter's Next act opens RESPAWN, written after that start,
 and the turn has ended and stood `settle` seconds, past `floor` and under `cap` and the stop
 files (R2); it ends only the Codex it started, its own group, an interrupt first, then TERM,
@@ -26,6 +27,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import secrets
 import shlex
 import shutil
 import signal
@@ -41,8 +43,8 @@ from agentik_runner.process import ProcessEffects, _status
 HOME = "respawn-codex"
 CHAIN_VAR = "AGENTIK_CODEX_CHAIN"
 LEDGER_PREFIX = "codex:"   # R8: a Codex chain's ledger lines; a Claude chain's name never holds ":"
-MANY = ("more than one Codex record of this folder began at or after this start; "
-        "the launcher cannot tell which is its own")
+MANY = ("more than one Codex record of this folder begun at or after this start holds this "
+        "chain's tag; the launcher cannot tell which is its own")
 KEEP = ("CODEX_HOME",)              # the one CODEX_ name that is the person's, not a mark
 RECORD_WAIT = 60                    # seconds a start's record may take to appear
 PROMPT_MAX = 16384
@@ -115,6 +117,12 @@ def child_env(env, name: str) -> dict:
         out.pop(k, None)
     out[CHAIN_VAR] = name
     return out
+
+
+def tag(name: str) -> str:
+    """The chain's tag, last in its start prompt: the launcher takes as its child's only the
+    record whose first prompt holds it (review 2, F2). Random per launch."""
+    return f"[agentik chain {name} {secrets.token_hex(8)}]"
 
 
 def command(program: str, args, start_prompt: str) -> list:
@@ -229,6 +237,7 @@ class Chain:
         self.limits = None
         self._said: set = set()
         self._taken: set = set()     # the records this chain's starts made
+        self.tag = tag(name)
 
     # ---- the start ------------------------------------------------------------------------
 
@@ -297,7 +306,8 @@ class Chain:
             self.fx.say(self._band())
             start = self.fx.now()
             try:
-                proc = self.fx.spawn(command(program, self.args, self.prompt), kid)
+                proc = self.fx.spawn(command(program, self.args, f"{self.prompt} {self.tag}"),
+                                     kid)
             except OSError as e:
                 self.fx.tty_restore(attrs)
                 self.fx.say(f"{self.name}: codex did not start ({e})")
@@ -355,10 +365,12 @@ class Chain:
 
     def _find(self, start: float):
         """(the record's reader, more than one): the one record of this folder begun at or
-        after `start` (R6); where more than one qualifies, none is taken yet."""
+        after `start` (R6) whose first prompt holds this chain's tag (F2); a record without
+        the tag is never the child's, and where more than one holds it none is taken."""
         found = [p for p in codex_record.started_here(codex_record.sessions(self.env),
                                                       self.cwd, start)
-                 if p not in self._taken]          # a record an earlier start made is not this one's
+                 if p not in self._taken          # a record an earlier start made is not this one's
+                 and codex_record.tagged(p, self.tag) is True]
         if len(found) > 1:
             return None, True
         if found:
@@ -404,7 +416,8 @@ class Chain:
                         self._once("many", f"{MANY}; no restart until one alone does")
                         continue
                     why = (f"no Codex record of this folder appeared within "
-                           f"{self.record_wait} s of the start")
+                           f"{self.record_wait} s of the start with this chain's tag "
+                           "in its first prompt")
                     self._once("why", f"{why}; this sitting is not restarted")
                     continue
             try:
@@ -555,4 +568,4 @@ def dry_line(program, args, start_prompt, env, name) -> str:
     prof = env.get("CLAUDE_SESSION_PROFILE")
     names = (f"CLAUDE_SESSION_PROFILE={shlex.quote(prof)} " if prof else "")
     return (f"{names}{CHAIN_VAR}={shlex.quote(name)} "
-            + shlex.join(command(program, args, start_prompt)))
+            + shlex.join(command(program, args, f"{start_prompt} {tag(name)}")))

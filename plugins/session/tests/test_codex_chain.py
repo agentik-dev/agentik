@@ -7,6 +7,7 @@ case needs. Every test runs under its own temp home, state root and repo (`crate
 import fcntl
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -68,6 +69,13 @@ def token_count(t, tokens=50000, limits=True):
                                          "plan_type": "made-up"} if limits else None)}}
 
 
+def user_message(t, text):
+    """The person's prompt as Codex's own event (codex-rs protocol `EventMsg::UserMessage`,
+    `{type: user_message, message}`); the launcher's start prompt is the first."""
+    return {"timestamp": _iso(t), "type": "event_msg",
+            "payload": {"type": "user_message", "message": text, "images": []}}
+
+
 def task_complete(t):
     return {"timestamp": _iso(t), "type": "event_msg",
             "payload": {"type": "task_complete", "turn_id": "turn-1",
@@ -78,6 +86,7 @@ STUB = r'''#!{python}
 import json, os, signal, sys, time, pathlib
 sys.path.insert(0, {tests!r})
 from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
+from test_codex_chain import user_message
 home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
 def mark(s):
     with open(log, "a") as f:
@@ -110,10 +119,10 @@ sid = "stub-%d-%d" % (os.getpid(), n)
 if act == "crash":
     sys.exit(3)
 if act != "norecord":
-    write(sid, [meta_line(sid, os.getcwd(), now), turn_context(now), task_started(now),
-                token_count(now)])
+    write(sid, [meta_line(sid, os.getcwd(), now), user_message(now, sys.argv[-1]),
+                turn_context(now), task_started(now), token_count(now)])
 if act == "two":
-    write(sid + "-b", [meta_line(sid + "-b", os.getcwd(), now)])
+    write(sid + "-b", [meta_line(sid + "-b", os.getcwd(), now), user_message(now, sys.argv[-1])])
 if act == "unread":
     write(sid, [], raw="not json\n")
 def charter(next_act):
@@ -210,7 +219,9 @@ def test_k3_respawn_after_the_turn_ends_restarts_then_quit_ends_the_chain(box):
 def test_k1_each_start_has_the_same_arguments_and_the_prompt_last(box):
     rc, said, log, c = _chain(box, "respawn,quit", args=["-m", "made-up"])
     starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
-    assert starts[0] == starts[1] == ["-m", "made-up", "--", "made-up start prompt"]
+    assert starts[0] == starts[1] and starts[0][:3] == ["-m", "made-up", "--"], starts
+    assert starts[0][3] == "made-up start prompt " + c.tag, starts     # B2: the chain's tag last
+    assert re.fullmatch(r"\[agentik chain crate-none-codex [0-9a-f]{16}\]", c.tag), c.tag
 
 
 def test_k3_respawn_written_mid_turn_waits_for_the_turn_to_end(box):
@@ -273,7 +284,8 @@ def test_k3_r3_an_interrupt_then_term(box):
 
 def test_k3_r3_kill_last(box):
     rc, said, log, c = _chain(box, "stubborn2,quit", grace=0.3, kill_grace=0.3)
-    assert "INT" in log and "TERM" in log and "exit" not in log[:log.index("start 2 " + json.dumps(["--", "made-up start prompt"]))]
+    two = next(i for i, l in enumerate(log) if l.startswith("start 2 "))
+    assert "INT" in log and "TERM" in log and "exit" not in log[:two]
     assert len(_starts(log)) == 2
 
 
@@ -513,6 +525,7 @@ LATE = r"""#!{python}
 import json, os, signal, sys, time, pathlib
 sys.path.insert(0, {tests!r})
 from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
+from test_codex_chain import user_message
 home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
 def mark(s):
     with open(log, "a") as f:
@@ -529,8 +542,8 @@ time.sleep(2.0)
 d = home / "sessions" / time.strftime("%Y/%m/%d"); d.mkdir(parents=True, exist_ok=True)
 p = d / ("rollout-late-own-%d.jsonl" % os.getpid())
 with open(p, "a") as f:
-    for l in (meta_line("own-%d" % os.getpid(), os.getcwd(), now), turn_context(now),
-              task_started(now), token_count(now)):
+    for l in (meta_line("own-%d" % os.getpid(), os.getcwd(), now), user_message(now, sys.argv[-1]),
+              turn_context(now), task_started(now), token_count(now)):
         f.write(json.dumps(l) + "\n")
 mark("own-open")
 time.sleep(1.5)
@@ -715,3 +728,49 @@ def test_b1_an_error_inside_a_method_is_answered_with_its_id(monkeypatch):
     out = _serve('{"jsonrpc":"2.0","id":7,"method":"ping"}\n')
     assert out == [{"jsonrpc": "2.0", "id": 7,
                     "error": {"code": -32603, "message": "Internal error"}}], out
+
+
+class OtherAfter(OtherFirst):
+    """Review 2's p2: another Codex of the folder, begun just after the launch, whose turn
+    has ended and whose record is written before the chain's own child's (LATE, 2 s)."""
+
+    def spawn(self, argv, env):
+        self.n += 1
+        if self.n == 1:
+            t = time.time()
+            d = Path(env["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "rollout-other-made-up-0003.jsonl").write_text("".join(
+                json.dumps(l) + "\n" for l in (meta_line("made-up-0003", self.crate, t),
+                                               user_message(t, "another person's prompt"),
+                                               task_started(t), task_complete(t + 0.2))))
+        return Fx.spawn(self, argv, env)
+
+
+def test_b2_another_codex_begun_after_the_launch_is_not_the_childs(box):
+    stub = box["stubs"] / "codex"
+    stub.write_text(LATE.replace("{python}", sys.executable)
+                    .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    fx = OtherAfter({**box["env"]}, box["crate"])
+    c = codex_chain.Chain("crate-none-codex", [], "p", box["state"], fx,
+                          {"cap": 1, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
+                          grace=5, kill_grace=5, record_wait=10)
+    c.run()
+    log = box["log"].read_text().splitlines()
+    assert "INT before its own turn ended" not in log, log
+    assert "INT after the turn" in log, log            # the child's own record is taken
+
+
+def test_b2_the_tag_is_read_from_the_first_user_message(tmp_path):
+    tag = "[agentik chain x 00ff00ff00ff00ff]"
+    p = tmp_path / "rollout-x.jsonl"
+    p.write_text(json.dumps(meta_line("made-up-0005", tmp_path, NOW)) + "\n")
+    assert codex_record.tagged(p, tag) is None                       # no prompt yet
+    with open(p, "a") as f:
+        f.write(json.dumps(user_message(NOW, "go on " + tag)) + "\n")
+    assert codex_record.tagged(p, tag) is True
+    q = tmp_path / "rollout-y.jsonl"
+    q.write_text("".join(json.dumps(l) + "\n" for l in (
+        meta_line("made-up-0006", tmp_path, NOW), user_message(NOW, "a person's prompt"),
+        user_message(NOW, "later, quoting " + tag))))
+    assert codex_record.tagged(q, tag) is False                      # only the first counts

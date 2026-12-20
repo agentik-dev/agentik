@@ -11,6 +11,10 @@ version 0.179.0 (the tests hold a made-up copy of each kind of line read here):
 - `type: event_msg`, `payload.type` `task_started` (or `turn_started`): a turn begins, with
   `payload.model_context_window`; `task_complete`, `turn_complete` or `turn_aborted`: the
   turn has ended;
+- `type: event_msg`, `payload.type: user_message`: `payload.message`, the person's prompt
+  (codex-rs `EventMsg::UserMessage`); the first is the start prompt, which holds the
+  launcher's tag (`tagged`); a `response_item` of `role: user` whose `input_text` holds the
+  tag is taken as well;
 - `type: event_msg`, `payload.type: token_count`: `payload.info` (null before the first
   answer) with `last_token_usage.total_tokens` and `model_context_window`, and
   `payload.rate_limits` with `primary` and `secondary`, each null or `{used_percent,
@@ -147,6 +151,41 @@ def started_here(root: Path, cwd, since: float) -> list:
         if _real(m["cwd"]) == want and at_or_after(m["started"], m["digits"], since):
             out.append(p)
     return out
+
+
+def _holds(item, tag: str) -> bool:
+    """A `response_item` user message one of whose `input_text` parts holds `tag`."""
+    if item.get("type") != "message" or item.get("role") != "user":
+        return False
+    parts = item.get("content") if isinstance(item.get("content"), list) else []
+    return any(isinstance(c, dict) and isinstance(c.get("text"), str) and tag in c["text"]
+               for c in parts)
+
+
+def tagged(path, tag: str, limit: int = 8 << 20) -> bool | None:
+    """Whether the record is the one a start whose prompt held `tag` made (review 2, F2):
+    True where its first `user_message` event (or a user `response_item` before it) holds the
+    tag, False where that first event does not, None while none is written yet or the
+    record cannot be read. The tag is random per chain, so no other Codex holds it."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(limit)
+    except OSError:
+        return None
+    end = data.rfind(b"\n")
+    for raw in (data[:end].split(b"\n") if end >= 0 else ()):
+        try:
+            d = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        p = d.get("payload") if isinstance(d, dict) else None
+        if not isinstance(p, dict):
+            continue
+        if d.get("type") == "response_item" and _holds(p, tag):
+            return True
+        if d.get("type") == "event_msg" and p.get("type") == "user_message":
+            return isinstance(p.get("message"), str) and tag in p["message"]
+    return None
 
 
 def by_thread(root: Path, thread: str) -> Path | None:
