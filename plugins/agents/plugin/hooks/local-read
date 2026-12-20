@@ -52,6 +52,11 @@ def norm(s):
     return unicodedata.normalize("NFKD", unicodedata.normalize("NFKD", s).casefold())
 
 
+def both(name):
+    return "".join("[%s%s]" % (c.lower(), c.upper()) if c.isascii() and c.isalpha() else c
+                   for c in name)
+
+
 def listed(folder, name):
     # The name folder lists for the file folder/name: name itself where it is listed as
     # written, else each entry with that file identity, since a file system that folds
@@ -169,8 +174,9 @@ if tool == "Grep":
     # One token per name and folder, joined by spaces: Claude Code gives each its own
     # --glob, the later one winning, so the call own glob comes first and still holds.
     # A token holds no brace: in a brace a part with a slash anchors every part to the
-    # search root (measured, build 6).
-    excl = " ".join("!**/" + n for n in NAMES + FOLDERS)
+    # search root (measured, build 6). The tool matches a glob case-sensitive and the hook
+    # cannot pass it a case-blind flag, so each letter is a class of its two cases (R29, B3).
+    excl = " ".join("!**/" + both(n) for n in NAMES + FOLDERS)
     own = ti.get("glob")
     glob = (own + " " + excl) if isinstance(own, str) and own.strip() else excl
     print(json.dumps({"hookSpecificOutput": {
