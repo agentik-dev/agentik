@@ -139,6 +139,12 @@ class NetNoneTest(unittest.TestCase):
         pin = pin_wall()
         if pin is None:
             self.skipTest("the pin %s is not in this checkout" % PIN)
+        # the secret roots grew since the pin (test_jp1_worker.py holds the new ones): under the
+        # pin's own list every other line is the pin's
+        for name in ("SECRET_ROOTS", "_BWRAP_SECRET_ROOTS"):
+            patched = mock.patch.object(wall, name, getattr(pin, name))
+            patched.start()
+            self.addCleanup(patched.stop)
         for net in ("all", "loopback"):
             self.assertEqual(self.both(wall, net), self.both(pin, net), net)
 
