@@ -1623,8 +1623,6 @@ def _check_said(rec, where):
     if failed is None:
         return messages.say("status.check_owed") if where == "status" else \
             messages.say("probe.check_unproved", failed="no pass")
-    if not failed:
-        failed = ["its platform, backend or version"]
     return messages.say(where + ".check_unproved", failed=", ".join(failed))
 
 

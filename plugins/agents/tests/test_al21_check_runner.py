@@ -40,9 +40,9 @@ PY = al2.FAKE_PY
 BACKEND = wall.backend()
 WRAP = None if BACKEND else al2.open_wrap   # no wall injected where the platform has none
 KEY = "al21-made-up-key-0000"
-NINE = ["net", "loopback", "socket", "write", "home", "signal", "environ", "wall", "memory"]
-# measured on this Mac, macOS 27.0, 2026-12-08: the design record's M3 (M4 closed by row mc2)
-DARWIN_FAILS = ["environ"]
+TEN = ["net", "loopback", "socket", "write", "home", "signal", "environ", "lookup",
+       "wall", "memory"]
+FAILS = ["environ"]       # a made-up record's failed check; on a Mac the pass holds (design/66, 2.1)
 
 
 def pin_wall():
@@ -789,19 +789,17 @@ class ProbeCheckTest(al2.ProbeCase):
         if BACKEND != "sandbox-exec":
             self.skipTest("the measured result is this Mac's; Linux is LinuxCheckTest's")
         obj = probe.check_pass(self.roots)
-        self.assertEqual([c["name"] for c in obj["checks"]], NINE)
+        self.assertEqual([c["name"] for c in obj["checks"]], TEN)
         self.assertEqual((obj["platform"], obj["backend"], obj["version"], obj["ok"]),
-                         (sys.platform, "sandbox-exec", probe.plugin_version(), False))
-        failed = [c["name"] for c in obj["checks"] if not c["ok"]]
-        self.assertEqual(failed, DARWIN_FAILS, obj)
-        self.assertFalse(probe.check_verdict({"check": obj}))
-        self.assertEqual(probe.check_failed({"check": obj}), DARWIN_FAILS)
+                         (sys.platform, "sandbox-exec", probe.plugin_version(), True), obj)
+        self.assertTrue(probe.check_verdict({"check": obj}))
+        self.assertEqual(probe.check_failed({"check": obj}), [])
         self.assertFalse(os.path.exists(os.path.join(self.roots.state, "probe-check")))
 
     def passing(self):
         return {"ok": True, "platform": sys.platform, "backend": wall.backend(),
-                "version": probe.plugin_version(),
-                "checks": [{"name": n, "ok": True, "detail": "d"} for n in NINE]}
+                "version": probe.plugin_version(), "macos": probe.macos_version(),
+                "checks": [{"name": n, "ok": True, "detail": "d"} for n in TEN]}
 
     def test_the_verdict(self):
         self.assertTrue(probe.check_verdict({"check": self.passing()}))
@@ -1012,10 +1010,10 @@ class LinuxCheckTest(Case):
             self.assertTrue(self.gone(p), "pid %d outlived the namespace" % p)
         self.assertEqual(host_pids(token), {})
 
-    def test_the_nine_hold(self):
+    def test_the_ten_hold(self):
         roots = self.home.roots()
         obj = probe.check_pass(roots)
-        self.assertEqual([c["name"] for c in obj["checks"]], NINE)
+        self.assertEqual([c["name"] for c in obj["checks"]], TEN)
         self.assertTrue(obj["ok"], obj)
         self.assertTrue(probe.check_verdict({"check": obj}))
 
@@ -1090,16 +1088,16 @@ class CliTest(Case):
             rec["check"] = check_obj
         return rec
 
-    def darwin_obj(self):
-        return {"ok": False, "platform": sys.platform, "backend": "sandbox-exec",
-                "version": probe.plugin_version(),
-                "checks": [{"name": n, "ok": n not in DARWIN_FAILS, "detail": "d " + n}
-                           for n in NINE]}
+    def failed_obj(self):
+        return {"ok": False, "platform": sys.platform, "backend": wall.backend(),
+                "version": probe.plugin_version(), "macos": probe.macos_version(),
+                "checks": [{"name": n, "ok": n not in FAILS, "detail": "d " + n}
+                           for n in TEN]}
 
     def proved_obj(self):
         return {"ok": True, "platform": sys.platform, "backend": wall.backend(),
-                "version": probe.plugin_version(),
-                "checks": [{"name": n, "ok": True, "detail": "d"} for n in NINE]}
+                "version": probe.plugin_version(), "macos": probe.macos_version(),
+                "checks": [{"name": n, "ok": True, "detail": "d"} for n in TEN]}
 
     def probe_cli(self, rec):
         parts = al4.Parts(find_claude=lambda: "/made/up/claude", probe_run=lambda **kw: rec,
@@ -1109,17 +1107,17 @@ class CliTest(Case):
 
     def test_probe_says_the_pass_and_keeps_its_exit(self):
         self.put(True)
-        rc, out, err, parts = self.probe_cli(self.rec(self.darwin_obj()))
+        rc, out, err, parts = self.probe_cli(self.rec(self.failed_obj()))
         self.assertEqual(rc, 0, err)
         kw = [c[2] for c in parts.calls if c[0] == "probe_run"][0]
         self.assertEqual((kw.get("writer"), kw.get("check")), (True, True))
         lines = out.splitlines()
-        for n in NINE:
+        for n in TEN:
             self.assertEqual(len([l for l in lines if (" check %s " % n) in l + " "]), 1, n)
         self.assertIn("api probe: the check step is not proved here (environ failed); a "
                       "job that names a check will be refused.", lines)
         self.assertTrue(lines[-1].startswith("api probe: ok at CLI"))
-        rc, out, _err, _p = self.probe_cli(self.rec(self.darwin_obj(), ok=False))
+        rc, out, _err, _p = self.probe_cli(self.rec(self.failed_obj(), ok=False))
         self.assertEqual(rc, 1)
         if wall.backend():
             rc, out, _err, _p = self.probe_cli(self.rec(self.proved_obj()))
@@ -1142,7 +1140,7 @@ class CliTest(Case):
 
     def test_status_line_and_key(self):
         self.put(True)
-        for rec, want in ((self.rec(self.darwin_obj()),
+        for rec, want in ((self.rec(self.failed_obj()),
                            "check:     not proved here (environ failed); a job that names "
                            "a check will be refused"),
                           (self.rec(None), "check:     not proved here; owed: agentik agents api "

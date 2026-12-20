@@ -553,11 +553,18 @@ class PinTest(al20.Writers):
                          json.dumps(pin, sort_keys=True, indent=1))
 
 
-@unittest.skipUnless(sys.platform == "darwin", "the check pass fails on macOS alone (M3)")
+@unittest.skipUnless(sys.platform == "darwin", "a rule of macOS's profile is left out")
 class MacTest(Checks):
     def test_a_job_that_names_a_check_is_refused_unproved_with_nothing_injected(self):
-        code, fields = code_of(self.fan, self.cjob({"commands": [["true"]]}),
-                               check_probe=None, wrap=None)
+        """On a Mac where the rule that hides a process's values does not hold (design/66, 2.3)."""
+        from apilane import wall
+        real = wall.wrap
+
+        def wrap(argv, **kw):
+            return [a.replace("(deny sysctl-read", "(allow sysctl-read") for a in real(argv, **kw)]
+        with mock.patch.object(wall, "wrap", wrap):
+            code, fields = code_of(self.fan, self.cjob({"commands": [["true"]]}),
+                                   check_probe=None, wrap=None)
         self.assertEqual(code, "check.unproved", fields)
         self.assertIn("environ", fields["failed"])
         self.assertEqual(self.branches(), ["main"])
@@ -892,7 +899,9 @@ class DryRunTest(Checks):
         self.assertIsNone(F.check_on_file(self.roots))      # no record: the pass is owed
         rec = {"schema": P.SCHEMA, "check": {"platform": sys.platform, "backend": WL.backend(),
                                              "version": P.plugin_version(), "ok": False,
-                                             "checks": [{"name": "environ", "ok": False}]}}
+                                             "macos": P.macos_version(),
+                                             "checks": [{"name": n, "ok": n != "environ"}
+                                                        for n in P.CHECK_CHECKS]}}
         os.makedirs(self.roots.state, exist_ok=True)
         with open(os.path.join(self.roots.state, "probe.json"), "w") as fh:
             json.dump(rec, fh)

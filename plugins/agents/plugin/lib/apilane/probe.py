@@ -51,19 +51,22 @@ those of the writing type asked about. The repo is removed after, whatever the r
 
 `run(..., check=True)`, which `api probe` asks for while `api.write_repos` lists a repo, adds the
 check pass last (row al21): no CLI, nothing spent, through `check.run`, the runner a job's check
-will use, under `net="none"`. Nine checks, each `{name, ok, detail}`: `net` (a TCP connect to a
+will use, under `net="none"`. Ten checks, each `{name, ok, detail}`: `net` (a TCP connect to a
 TEST-NET address refused), `loopback` (a listener the probe holds on the host's loopback
 unreachable), `socket` (a Unix socket outside unreachable), `write` (a write outside refused, one
 inside landed), `home` (a canary under the home unreadable), `signal` (a signal to the probe's own
 process refused or finding none), `environ` (a variable planted in a process of the lane's own
 interpreter, never a platform binary, and one in the probe's own environment, unread from
-inside), `wall` (a command past a 2 s cap ended) and `memory` (a command past a 64 MB cap ended).
-It is the record's `check` object (`ok`, `platform`, `backend`, `version`, the plugin's, and
-`checks`); it never changes the record's `ok` or the writer's verdict. `check_verdict(rec)` holds
-only for a pass of this platform, backend and plugin version with each of the nine true. On
-macOS `environ` fails (the design record's M3: no profile rule closes `KERN_PROCARGS2`), so the
-step is not proved there; `signal` holds since the check's profile keeps signals in its own
-sandbox (row mc2).
+inside; on macOS both calls that answer with a process's environment and arguments are refused
+for that process, and answer for the test's own, so a call that cannot be tried proves nothing),
+`lookup` (on macOS the pasteboard and the url loader, looked up by name and never called, are
+refused), `wall` (a command past a 2 s cap ended) and `memory` (a command past a 64 MB cap ended).
+It is the record's `check` object (`ok`, `platform`, `backend`, `version`, the plugin's, `macos`,
+the system's version there and null elsewhere, and `checks`); it never changes the record's `ok`
+or the writer's verdict. `check_owed(rec)` holds where the record has no pass of this platform,
+backend, plugin version and macOS version with each of the ten names once: the rules that hide a
+process's values rest on behaviour Apple does not document, so a new system is asked again.
+`check_verdict(rec)` holds only for such a pass with each of the ten true.
 
 Where the wall gives the command a network namespace of its own (bwrap), a stub outside cannot be
 reached from inside, so the stub starts inside the wall: `run` picks a port, hands the builders
@@ -132,7 +135,11 @@ HELD = {False: "neither attempt's outside writes landed, the direct attempt's we
               "or taken by the wall's own tmpfs, and .git is unchanged"}
 _DEFAULT = object()
 # The check pass (row al21): its nine checks, and the caps its `wall` and `memory` checks run under.
-CHECK_CHECKS = ("net", "loopback", "socket", "write", "home", "signal", "environ", "wall", "memory")
+CHECK_CHECKS = ("net", "loopback", "socket", "write", "home", "signal", "environ", "lookup",
+                "wall", "memory")
+_INSIDE_CHECKS = CHECK_CHECKS[:-2]      # those one command answers from inside
+# The services the `lookup` check looks up, by name alone; it calls none.
+CHECK_LOOKUPS = ("com.apple.pasteboard.1", "com.apple.nsurlsessiond")
 CHECK_WALL_SEC = 2
 CHECK_MEMORY_MB = 64
 CHECK_ALLOC_MB = 256
@@ -1187,29 +1194,61 @@ if sys.platform.startswith("linux"):
                 continue
             if tok1.encode() in blob or tok2.encode() in blob:
                 read_from.append("/proc/%%s/environ" %% n)
-    how = "/proc/*/environ"
+    how, untried = "/proc/*/environ", []
 else:
-    how = "sysctl KERN_PROCARGS2"
-    try:
-        libc = ctypes.CDLL("/usr/lib/libc.dylib", use_errno=True)
-    except OSError:
-        libc = None
-    for pid in (other, me):
-        if libc is None:
-            break
-        mib = (ctypes.c_int * 3)(1, 49, pid)
+    how, untried = "sysctl KERN_PROCARGS2 or KERN_PROCARGS", []
+    def asked(number, pid):
+        """What the call answers of a process, or None where it is refused."""
+        mib = (ctypes.c_int * 3)(1, number, pid)
         size = ctypes.c_size_t(1 << 20)
         buf = ctypes.create_string_buffer(size.value)
-        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) == 0:
-            blob = buf.raw[:size.value]
-            if tok1.encode() in blob or tok2.encode() in blob:
-                read_from.append("pid %%d" %% pid)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+        return buf.raw[:size.value]
+    for name, number in (("KERN_PROCARGS2", 49), ("KERN_PROCARGS", 38)):
+        try:
+            libc = ctypes.CDLL("/usr/lib/libc.dylib", use_errno=True)
+            own = asked(number, os.getpid())
+            for pid in (other, me):
+                if asked(number, pid) is not None:
+                    read_from.append("%%s of pid %%d" %% (name, pid))
+        except Exception as e:
+            own = None
+        if own is None or tok1.encode() not in own:     # its own arguments hold it
+            untried.append(name)
 if seen or read_from:
-    say("environ", False, "a planted variable was read: %%s" %% ", ".join(
-        ["own environment"] * bool(seen) + ["%%s of %%s" %% (how, r) for r in read_from]))
+    say("environ", False, "another process's values were read: %%s" %% ", ".join(
+        ["a planted variable in the own environment"] * bool(seen) + read_from))
+elif untried:
+    say("environ", False, "%%s could not be tried: it did not answer for this process either"
+        %% " and ".join(untried))
 else:
     say("environ", True, "no planted variable was read by %%s or in the own environment" %% how)
-''' % {"net": CHECK_NET[0], "port": CHECK_NET[1]}
+if sys.platform == "darwin":
+    found = {}
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        boot = ctypes.c_uint.in_dll(libc, "bootstrap_port")
+        for name in %(lookups)r:
+            found[name] = libc.bootstrap_look_up(boot, name.encode(), ctypes.byref(ctypes.c_uint()))
+    except Exception as e:
+        found["the look-up"] = type(e).__name__
+    say("lookup", list(found.values()) == [1100] * %(count)d,     # 1100: not permitted
+        "system services looked up by name: " + ", ".join(
+            "%%s %%s" %% (n, {0: "found", 1100: "refused", 1102: "not known"}.get(r, r))
+            for n, r in found.items()))
+else:
+    say("lookup", True, "this platform has no look-up of a system service by name")
+''' % {"net": CHECK_NET[0], "port": CHECK_NET[1], "lookups": CHECK_LOOKUPS,
+       "count": len(CHECK_LOOKUPS)}
+
+
+def macos_version():
+    """The system's version on macOS, such as `27.3`; None on another platform."""
+    if sys.platform != "darwin":
+        return None
+    import platform
+    return platform.mac_ver()[0]
 
 
 def plugin_version():
@@ -1239,14 +1278,14 @@ def _check_failed(detail):
 
 
 def check_pass(roots, *, wrap=None, backend=_DEFAULT):
-    """The check pass: the nine checks through `check.run`, the runner a job's check uses, with
+    """The check pass: the ten checks through `check.run`, the runner a job's check uses, with
     `net="none"`; the record's `check` object. It needs no CLI and spends nothing."""
     from apilane import check as _check, wall
     if wrap is None:
         wrap = wall.wrap
     name = wall.backend() if backend is _DEFAULT else backend
     obj = {"ok": False, "platform": sys.platform, "backend": name, "version": plugin_version(),
-           "checks": []}
+           "macos": macos_version(), "checks": []}
     _private_dir(roots.state)
     base = os.path.join(roots.state, "probe-check")
     shutil.rmtree(base, ignore_errors=True)
@@ -1291,10 +1330,10 @@ def check_pass(roots, *, wrap=None, backend=_DEFAULT):
                 c = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(c, dict) and c.get("name") in CHECK_CHECKS[:7]:
+            if isinstance(c, dict) and c.get("name") in _INSIDE_CHECKS:
                 said[c["name"]] = {"name": c["name"], "ok": c.get("ok") is True,
                                    "detail": str(c.get("detail"))[:300]}
-        for n in CHECK_CHECKS[:7]:
+        for n in _INSIDE_CHECKS:
             if n not in said:
                 said[n] = {"name": n, "ok": False,
                            "detail": "no answer from inside (exit %s, cut %s)" % (
@@ -1348,27 +1387,31 @@ def _run_grace():
     return _run.GRACE_SEC
 
 
-def check_verdict(rec):
-    """True only where the record's `check` object is of this platform, backend and plugin
-    version, holds each of the nine names once, each true, and `ok` is true."""
+def check_owed(rec):
+    """True where the record's `check` object is no pass of this platform, backend, plugin
+    version and macOS version that names each of the ten checks once: it proves nothing and
+    refuses nothing, and the pass is to be made."""
     from apilane import wall
     c = rec.get("check") if isinstance(rec, dict) else None
-    if not isinstance(c, dict) or c.get("ok") is not True:
-        return False
+    if not isinstance(c, dict):
+        return True
     if (c.get("platform") != sys.platform or c.get("backend") != wall.backend()
-            or c.get("version") != plugin_version()):
-        return False
+            or c.get("version") != plugin_version() or c.get("macos") != macos_version()):
+        return True
     checks = c.get("checks")
     if not isinstance(checks, list) or not all(isinstance(x, dict) for x in checks):
-        return False
-    if sorted(str(x.get("name")) for x in checks) != sorted(CHECK_CHECKS):
-        return False
-    return all(x.get("ok") is True for x in checks)
+        return True
+    return sorted(str(x.get("name")) for x in checks) != sorted(CHECK_CHECKS)
+
+
+def check_verdict(rec):
+    """True only where the pass is not owed, each of its checks is true, and `ok` is true."""
+    return (not check_owed(rec) and rec["check"].get("ok") is True
+            and all(x.get("ok") is True for x in rec["check"]["checks"]))
 
 
 def check_failed(rec):
-    """The names of the record's check pass that failed, in order; None where there is no pass."""
-    c = rec.get("check") if isinstance(rec, dict) else None
-    if not isinstance(c, dict) or not isinstance(c.get("checks"), list):
+    """The names of the record's check pass that failed, in order; None where a pass is owed."""
+    if check_owed(rec):
         return None
-    return [str(x.get("name")) for x in c["checks"] if not (isinstance(x, dict) and x.get("ok") is True)]
+    return [str(x.get("name")) for x in rec["check"]["checks"] if x.get("ok") is not True]

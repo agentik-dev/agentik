@@ -1,0 +1,341 @@
+#!/usr/bin/python3
+"""Row s2-agents-job-provider, packet P2c-1: a job's check on a Mac (L1 to L7).
+
+    /usr/bin/python3 tests/test_jp4_mac_checks.py [Class]
+
+Every worker is a stub child and every check a real child behind the platform's own sandbox. No
+test starts the real CLI or a model, opens a key file or reads the live home or state, and none
+uses a network. A system service is looked up by name and never called. Each home, checkout and
+user file is in a temp folder, and every name, key and value is made up.
+"""
+import ctypes
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace as NS
+from unittest import mock
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import test_jp3_run as jp3  # noqa: E402  (its stub worker, temp home, checkout and user file)
+
+mod = jp3.mod
+PY = "/usr/bin/python3"
+MAC = mod("wall").backend() == "sandbox-exec"
+on_a_mac = unittest.skipUnless(MAC, "macOS's own sandbox, where it can be used")
+TEN = ["net", "loopback", "socket", "write", "home", "signal", "environ", "lookup", "wall",
+       "memory"]
+PROCARGS2, PROCARGS = 49, 38
+REFUSED, UNKNOWN = 1100, 1102       # launchd's answers to a look-up
+ARGS_RULE = '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))'
+INFO_RULE = "(deny signal process-info*)"
+NEEDED = ("com.apple.system.opendirectoryd.libinfo",
+          "com.apple.system.opendirectoryd.membership")
+OUTSIDE = ("com.apple.pasteboard.1", "com.apple.nsurlsessiond")
+
+# Inside the sandbox: what each call says of a process, `rc errno found`, one JSON object.
+READS = r'''
+import ctypes, json, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+def read(call, pid):
+    mib, size = (ctypes.c_int * 3)(1, call, pid), ctypes.c_size_t(1 << 20)
+    buf = ctypes.create_string_buffer(size.value)
+    rc = libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0)
+    got = buf.raw[:size.value] if rc == 0 else b""
+    return [rc, ctypes.get_errno() if rc else 0, [w for w in sys.argv[2:] if w.encode() in got]]
+print(json.dumps({"%s %d" % (who, call): read(call, pid) for call in (49, 38)
+                  for who, pid in (("other", int(sys.argv[1])), ("own", os.getpid()))}))
+'''
+LOOKS = r'''
+import ctypes, json, sys
+libc = ctypes.CDLL(None)
+port = ctypes.c_uint.in_dll(libc, "bootstrap_port")
+print(json.dumps({n: libc.bootstrap_look_up(port, n.encode(), ctypes.byref(ctypes.c_uint()))
+                  for n in sys.argv[1:]}))
+'''
+
+
+def outside_reads(pid, word):
+    """Whether this process, in no sandbox, reads `word` of another by KERN_PROCARGS2."""
+    libc = ctypes.CDLL(None)
+    mib, size = (ctypes.c_int * 3)(1, PROCARGS2, pid), ctypes.c_size_t(1 << 20)
+    buf = ctypes.create_string_buffer(size.value)
+    return libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) == 0 and \
+        word.encode() in buf.raw[:size.value]
+
+
+class Behind(unittest.TestCase):
+    """A made-up home, a worktree and a run folder; commands go through the check's own runner."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="jp4-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home, self.tree, self.runs = (self.folder(n) for n in ("home", "tree", "runs"))
+        self.state = self.folder("home/.local/state/made-up")
+        self.roots = NS(home=self.home, state=self.state)
+        self.n = 0
+
+    def folder(self, rel):
+        path = os.path.join(self.tmp, rel)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def check(self, *commands, **more):
+        self.n += 1
+        args = dict(worktree=self.tree, run_dir=self.folder("runs/r%d" % self.n), dirs=[],
+                    wall_sec=60, memory_mb=2048, round_no=1, home=self.home,
+                    path="/usr/bin:/bin")
+        args.update(more)
+        return mod("check").run(list(commands), **args)
+
+    def answer(self, code, *args, **more):
+        got = self.check([PY, "-I", "-S", "-c", code] + [str(a) for a in args], **more)[-1]
+        self.assertEqual((got["exit"], got["cut"]), (0, None), got)
+        return json.loads(got["tail"])
+
+    def without(self, *rules):
+        """A context: the platform's own wall with these rules left out of the profile."""
+        real = mod("wall").wrap
+
+        def wrap(argv, **kw):
+            cmd = real(argv, **kw)
+            for rule in rules:
+                self.assertEqual(cmd[2].count(rule), 1, rule)
+                cmd[2] = cmd[2].replace(rule, "")
+            return cmd
+        return mock.patch.object(mod("wall"), "wrap", wrap)
+
+
+def rules_of(**kw):
+    """The profile's lines, for a command in made-up folders."""
+    with mock.patch.object(mod("wall"), "backend", lambda: "sandbox-exec"):
+        return mod("wall").wrap(["/bin/sh"], read=["/opt/made-up"], write=["/opt/made-up-tree"],
+                                home="/opt/made-up-home", **kw)[2].splitlines()
+
+
+# ------------------------------------------------------------------ L1: another process's values
+@on_a_mac
+class L1Procargs(Behind):
+    def setUp(self):
+        super().setUp()
+        self.env, self.arg = ("made-up-%s-%s" % (w, os.urandom(6).hex()) for w in ("env", "arg"))
+        other = subprocess.Popen(mod("probe").planted_argv() + [self.arg],
+                                 env={"PATH": "/usr/bin:/bin", "MADE_UP": self.env},
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.pid, end = other.pid, time.monotonic() + 20
+        while not outside_reads(self.pid, self.env) and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertTrue(outside_reads(self.pid, self.env), "outside, the value is there to read")
+
+    def reads(self, **more):
+        return self.answer(READS, self.pid, self.env, self.arg, **more)
+
+    def test_both_calls_are_refused_for_another_process_and_answered_for_its_own(self):
+        got = self.reads()
+        for call in (PROCARGS2, PROCARGS):
+            self.assertEqual(got["other %d" % call], [-1, 1, []], "EPERM, and nothing read")
+            self.assertEqual(got["own %d" % call][0], 0)
+            self.assertIn(self.arg, got["own %d" % call][2], "its own arguments")
+
+    def test_either_rule_left_out_shows_the_values(self):
+        for rules in ((ARGS_RULE,), (INFO_RULE,)):
+            with self.subTest(rules), self.without(*rules):
+                got = self.reads()
+                for call in (PROCARGS2, PROCARGS):
+                    self.assertEqual(got["other %d" % call], [0, 0, [self.env, self.arg]])
+
+    def test_the_rules_hold_for_a_later_command_whose_tag_folder_a_worker_took(self):
+        run_dir = self.folder("runs/taken")
+        with open(os.path.join(run_dir, "check-tag"), "w") as fh:
+            fh.write("a file where the lane makes its folder\n")
+        one = [PY, "-I", "-S", "-c", READS, str(self.pid), self.env, self.arg]
+        got = [json.loads(r["tail"]) for r in self.check(one, one, run_dir=run_dir)]
+        self.assertEqual([g["other 49"] for g in got], [[-1, 1, []]] * 2)
+
+
+class L1Profile(unittest.TestCase):
+    """The profile as text, on any platform."""
+
+    def test_a_workers_profile_has_none_of_the_new_rules(self):
+        for net in ("all", "loopback", "none", "loopback:4242"):
+            text = "\n".join(rules_of(net=net))
+            for word in ("sysctl", "mach-lookup", "process-info"):
+                self.assertNotIn(word, text, net)
+
+    def test_a_checks_rules_are_its_own_lines_beside_the_workers(self):
+        plain, check = rules_of(net="none"), rules_of(net="none", contain="/opt/made-up-tag/t")
+        self.assertEqual([r for r in check if r in plain], plain, "each of them, in its order")
+        added = [r for r in check if r not in plain]
+        self.assertEqual(added[:5], [
+            INFO_RULE, "(allow signal process-info* (target same-sandbox))", ARGS_RULE,
+            "(deny mach-lookup)",
+            "(allow mach-lookup %s)" % " ".join('(global-name "%s")' % n for n in NEEDED)])
+        self.assertEqual(len(added), 7, "and the tag's two")
+
+
+# ------------------------------------------------------------------ L2: the proof
+def passed(**more):
+    """A check record as this machine's pass leaves it, proved."""
+    probe = mod("probe")
+    return dict({"ok": True, "platform": sys.platform, "backend": mod("wall").backend(),
+                 "version": probe.plugin_version(), "macos": probe.macos_version(),
+                 "checks": [{"name": n, "ok": True, "detail": "d"} for n in TEN]}, **more)
+
+
+class L2Proof(Behind):
+    def said(self, check):
+        """(the verdict, what the plan reads of the file) for this check record."""
+        probe = mod("probe")
+        with open(os.path.join(self.state, "probe.json"), "w") as fh:
+            json.dump({"schema": probe.SCHEMA, "check": check}, fh)
+        return probe.check_verdict({"check": check}), mod("fanout").check_on_file(self.roots)
+
+    def test_proved_and_refused(self):
+        self.assertEqual(self.said(passed()), (True, []))
+        bad = [dict(c, ok=c["name"] != "environ") for c in passed()["checks"]]
+        self.assertEqual(self.said(passed(ok=False, checks=bad)), (False, ["environ"]))
+
+    def test_a_record_of_another_system_version_is_owed_whatever_it_says(self):
+        checks = passed()["checks"]
+        failed = [dict(c, ok=False) for c in checks]
+        before = {k: v for k, v in passed().items() if k != "macos"}
+        with mock.patch.object(mod("probe"), "macos_version", lambda: "99.2"):
+            for rec in (passed(macos="99.1"), passed(macos="99.1", ok=False, checks=failed),
+                        before, dict(before, ok=False, checks=failed)):
+                self.assertEqual(self.said(rec), (False, None))
+            self.assertEqual(self.said(passed(macos="99.2")), (True, []))
+
+    def test_a_name_missing_twice_or_unknown_is_owed_never_passed_or_failed(self):
+        checks = passed()["checks"]
+        for ok in (True, False):
+            for names in (checks[:-1], checks + checks[:1], [], None, checks + [{"ok": True}],
+                          checks[:-1] + [{"name": "made-up", "ok": True}], checks[:-1] + ["x"]):
+                with self.subTest(ok=ok, n=names):
+                    self.assertEqual(self.said(passed(ok=ok, checks=names)), (False, None))
+
+    def test_a_record_from_before_this_change_is_owed(self):
+        nine = [{"name": n, "ok": n != "environ", "detail": "d"} for n in TEN if n != "lookup"]
+        old = {k: v for k, v in passed(ok=False, checks=nine).items() if k != "macos"}
+        self.assertEqual(self.said(old), (False, None))
+
+    def test_an_owed_record_has_the_run_make_the_pass_and_keep_it(self):
+        for rec in (passed(macos="0.1") if sys.platform == "darwin" else passed(version="0"),
+                    passed(checks=passed()["checks"][1:])):
+            self.said(rec)
+            with mock.patch.object(mod("probe"), "check_pass", return_value=passed()) as made:
+                self.assertEqual(mod("fanout").check_probe(self.roots, None), [])
+                self.assertEqual(mod("fanout").check_probe(self.roots, None), [])
+            made.assert_called_once()
+
+    @on_a_mac
+    def test_the_pass_proves_this_mac_and_names_its_version(self):
+        rec = mod("probe").check_pass(self.roots)
+        self.assertEqual([(c["name"], c["ok"]) for c in rec["checks"]], [(n, True) for n in TEN],
+                         rec)
+        self.assertEqual((rec["ok"], rec["macos"]), (True, mod("probe").macos_version()))
+        self.assertRegex(rec["macos"], r"^[0-9]+(\.[0-9]+)+$")
+        self.assertTrue(mod("probe").check_verdict({"check": rec}))
+        detail = {c["name"]: c["detail"] for c in rec["checks"]}
+        for word in ("KERN_PROCARGS2", "KERN_PROCARGS "):
+            self.assertIn(word, detail["environ"] + " ")
+
+    @on_a_mac
+    def test_the_environ_test_fails_where_either_rule_is_out_or_a_call_cannot_be_tried(self):
+        def environ():
+            rec = mod("probe").check_pass(self.roots)
+            return [c["name"] for c in rec["checks"] if not c["ok"]]
+        for rule, want in ((ARGS_RULE, ["environ"]), (INFO_RULE, ["signal", "environ"])):
+            with self.subTest(rule), self.without(rule):
+                self.assertEqual(environ(), want)
+        inside = mod("probe")._CHECK_INSIDE
+        for was, now in (('CDLL("/usr/lib/libc.', 'CDLL("/usr/lib/none.'),
+                         ('"KERN_PROCARGS2", 49', '"KERN_PROCARGS2", 4900')):
+            with self.subTest(now):
+                self.assertIn(was, inside)
+                with mock.patch.object(mod("probe"), "_CHECK_INSIDE", inside.replace(was, now)):
+                    self.assertEqual(environ(), ["environ"])
+
+
+# ------------------------------------------------------------------ L3: look-ups
+@on_a_mac
+class L3Lookups(Behind):
+    def test_the_measured_names_alone_are_found(self):
+        self.assertEqual(self.answer(LOOKS, *(NEEDED + OUTSIDE)),
+                         dict([(n, 0) for n in NEEDED] + [(n, REFUSED) for n in OUTSIDE]))
+
+    def test_with_the_rule_out_the_two_answer(self):
+        with self.without("(deny mach-lookup)"):
+            got = self.answer(LOOKS, *(OUTSIDE + ("agentik.made.up",)))
+            rec = mod("probe").check_pass(self.roots)
+        self.assertEqual([got[n] for n in OUTSIDE], [0, 0])
+        self.assertEqual(got["agentik.made.up"], UNKNOWN)
+        self.assertEqual([c["name"] for c in rec["checks"] if not c["ok"]], ["lookup"], rec)
+
+    def tool(self, name):
+        path = shutil.which(name, path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+        if path is None:
+            self.skipTest("%s is not installed here" % name)
+        return os.path.realpath(path)
+
+    def put(self, rel, text):
+        path = os.path.join(self.tree, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(text)
+
+    def green(self, argv, env=()):
+        got = self.check(argv, env=dict(env), path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+        self.assertEqual((got[0]["exit"], got[0]["cut"]), (0, None), got[0]["tail"])
+        return got[0]["tail"]
+
+    def test_python(self):
+        self.put("test_a.py", "import multiprocessing as mp, os, pwd, unittest\n"
+                 "def twice(n): return 2 * n\n"
+                 "class T(unittest.TestCase):\n"
+                 "    def test_user(self): self.assertTrue(pwd.getpwuid(os.getuid()).pw_name)\n"
+                 "    def test_pool(self):\n"
+                 "        with mp.get_context('spawn').Pool(2) as p:\n"
+                 "            self.assertEqual(p.map(twice, [1, 2]), [2, 4])\n")
+        self.green([PY, "-m", "unittest", "test_a"])
+
+    def test_go(self):
+        go = self.tool("go")
+        self.put("go.mod", "module example.test/a\n\ngo 1.21\n")
+        self.put("a_test.go", 'package a\n\nimport (\n\t"os/user"\n\t"testing"\n)\n\n'
+                 "func TestUser(t *testing.T) {\n\tif u, err := user.Current(); err != nil || "
+                 'u.Username == "" {\n\t\tt.Fatal(err)\n\t}\n}\n')
+        self.green([go, "test", "./..."], {"GOTOOLCHAIN": "local", "GOPROXY": "off"})
+
+    def test_node(self):
+        node = self.tool("node")
+        self.put("a.test.js", "const t = require('node:test'), os = require('node:os');\n"
+                 "t('user', () => { if (!os.userInfo().username) throw new Error('none'); });\n")
+        self.green([node, "--test"])
+
+    def test_make_with_cc(self):
+        self.tool("cc")
+        self.put("a.c", "#include <pwd.h>\n#include <unistd.h>\n"
+                 "int main(void) { return getpwuid(getuid()) ? 0 : 1; }\n")
+        self.put("Makefile", "test: a\n\t./a\na: a.c\n\tcc -Wall -o a a.c\n")
+        self.green([self.tool("make"), "test"])
+
+    def test_git(self):
+        git = self.tool("git")
+        self.put("t.sh", "set -e\ngit init -q r\ncd r\necho a > a\ngit add a\n"
+                 "git -c user.name=Made -c user.email=made commit -qm one\ngit status --porcelain\n"
+                 "test \"$(git rev-list --count HEAD)\" = 1\n")
+        del git
+        self.green(["/bin/sh", "t.sh"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

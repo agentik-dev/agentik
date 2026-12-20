@@ -769,8 +769,7 @@ class RootsTest(unittest.TestCase):
         self.assertEqual((got["exit"], got["cut"], got["tail"].strip()), (0, None, "held"), got)
         self.assertTrue(os.path.exists(os.path.join(tree, "b")))
         passed = mod("probe").check_pass(NS(home=self.home, state=self.state))
-        # `environ` is red on macOS before this row too (test_al21_check_runner, DARWIN_FAILS)
-        self.assertEqual([c["name"] for c in passed["checks"] if not c["ok"]], ["environ"])
+        self.assertEqual([c["name"] for c in passed["checks"] if not c["ok"]], [])
 
 
 class HomeRulesTest(unittest.TestCase):

@@ -34,7 +34,10 @@ whole, loopback included, with no allow: no listener of the host is reachable, a
 cannot bind or connect anywhere (a lane-run check, row al21). `contain`, a tag file's path the
 check runner alone gives (row mc2), adds after the secret roots `(deny signal process-info*)`
 and its re-allow toward the command's own sandbox, so a check signals and inspects no process
-outside it, and the tag: its folder denied for reading and the tag file alone re-allowed, a mark
+outside it; `(deny sysctl-read ...)` of every name that begins with `kern.procargs`, which with
+the rule before it hides the environment and the arguments of each other process (either alone
+hides neither, and a process still reads its own); `(deny mach-lookup)` of every system service
+but `_CHECK_LOOKUPS`; and the tag: its folder denied for reading and the tag file alone re-allowed, a mark
 no process of the sandbox can shed, read from outside by `sandbox_check`. Unset, the profile is
 as before; the reader's and the writer's CLI never set it.
 
@@ -229,6 +232,14 @@ def _inside(path, places):
 _SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 _DATA_VOLUME = "/System/Volumes/Data"
 _DENIED = ("/Users", "/private/tmp", "/Volumes")
+
+
+# The system services a check may look up, each needed by a toolchain's own small test behind this
+# profile (Python, Go, Node, `make` with `cc`, git; macOS 27.3): the first says who the user is,
+# the second lets `cc` and git's shim find a temporary folder they can write. Nothing else: not
+# the pasteboard, Launch Services, the keychain's server, the url loader or the system's log.
+_CHECK_LOOKUPS = ("com.apple.system.opendirectoryd.libinfo",
+                  "com.apple.system.opendirectoryd.membership")
 
 
 def _sandbox_exec_ready():
@@ -433,6 +444,12 @@ def _sandbox_exec_wrap(argv, *, read, write, net, home, contain=None):
         # the check stays signalable), and the tag no process inside can shed
         rules.append("(deny signal process-info*)")
         rules.append("(allow signal process-info* (target same-sandbox))")
+        # with the two above: another process's environment and arguments. The prefix is needed;
+        # the exact names close nothing
+        rules.append('(deny sysctl-read (sysctl-name-prefix "kern.procargs"))')
+        rules.append("(deny mach-lookup)")
+        rules.append("(allow mach-lookup %s)" % " ".join(
+            '(global-name "%s")' % n for n in _CHECK_LOOKUPS))
         rules.append("(deny file-read* %s)" % _filters([os.path.dirname(contain)]))
         rules.append("(allow file-read* %s)" % _filters([contain], "literal"))
     port = _port(net)

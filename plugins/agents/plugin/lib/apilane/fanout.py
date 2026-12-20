@@ -502,39 +502,28 @@ def probes_on_file(roots, job, check):
 
 def check_on_file(roots):
     """What the probe record says of the check pass, running nothing (al21b review 1 N4, N5):
-    None where it holds no pass of this platform, backend and plugin version (the run makes it
-    first), else the names that failed, empty where it is proved."""
-    import sys
-    from apilane import probe, wall
+    None where a pass is owed (`probe.check_owed`; the run makes it first), else the names that
+    failed, empty where it is proved."""
+    from apilane import probe
     rec = probe.read(roots) or {}
-    c = rec.get("check")
-    if not (isinstance(c, dict) and c.get("platform") == sys.platform
-            and c.get("backend") == wall.backend() and c.get("version") == probe.plugin_version()):
+    if probe.check_owed(rec):
         return None
     if probe.check_verdict(rec):
         return []
-    return list(probe.check_failed(rec) or []) or ["the pass"]
+    return probe.check_failed(rec) or ["the pass"]
 
 
 def check_probe(roots, wrap):
     """The names of the probe's check pass that failed, empty where it is proved (al21b R3). The
-    pass is run where the record holds none of this platform, backend and plugin version, and
-    kept in the record where there is one. Tw4 n239: an owed pass is made under the probe's
+    pass is run where one is owed (`probe.check_owed`), and kept in the record where there is one. Tw4 n239: an owed pass is made under the probe's
     lock, after a second read under it, so jobs started together make it once, whatever the
     record held before (n243)."""
-    import sys
-    from apilane import probe, wall
-
-    def owed(rec):
-        c = rec.get("check")
-        return not (isinstance(c, dict) and c.get("platform") == sys.platform
-                    and c.get("backend") == wall.backend()
-                    and c.get("version") == probe.plugin_version())
+    from apilane import probe
     rec = probe.read(roots) or {}
-    if owed(rec):
+    if probe.check_owed(rec):
         with probe.locked(roots):
             rec = probe.read(roots) or {}
-            if owed(rec):
+            if probe.check_owed(rec):
                 rec = dict(rec, check=probe.check_pass(roots, wrap=wrap))
                 # n243: a missing record, or one of another schema, keeps the pass alone
                 kept = rec if rec.get("schema") == probe.SCHEMA else {"check": rec["check"]}

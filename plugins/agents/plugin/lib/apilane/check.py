@@ -952,11 +952,12 @@ def run(commands, *, worktree, run_dir, dirs, env=(), wall_sec, memory_mb, round
     # mc2: a fresh tag a command, where the call is to macOS's own wall
     tagged = sys.platform == "darwin" and wrap is wall.wrap
     tags = [os.path.join(tag_dir, secrets.token_hex(16)) if tagged else None for _ in plan]
+    marks = list(tags)      # the profile's: its rules stay where the sweep's tag cannot be made
 
     def build(argv, folder, n):
         inner = inner_argv(argv, words, py)
         rd = list(reads) + ([folder] if folder not in reads else [])
-        contain = {"contain": tags[n - 1]} if tags[n - 1] else {}
+        contain = {"contain": marks[n - 1]} if marks[n - 1] else {}
         try:
             cmd = [NICE, "-n", NICENESS] + list(wrap(inner, read=rd, write=[worktree, check_dir],
                                                      net="none", home=home, **contain))
