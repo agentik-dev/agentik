@@ -1,0 +1,52 @@
+# Codex chains
+
+The session plugin's `run --host codex` and `status --host codex`; the [README](README.md) has the rest.
+
+`agentik session run --host codex [--profile P] [-- <codex options>]` runs a Codex sitting
+that restarts from its charter, as `run` does for Claude Code. Run it at a terminal, from a
+folder with `history/sittings/`; `-n` prints the first start's command. Each start runs
+`codex <your options> -- <the start prompt>`: the profile's `run.prompt`, then the rule to
+run `agentik session status --host codex` after each act. The launcher reads the record
+Codex writes under `$CODEX_HOME/sessions/` (the one its start made, by start time and
+folder) and changes nothing of Codex. When the newest charter's Next act opens `RESPAWN`,
+written after that start, and the turn has ended and stood `settle` seconds, past `floor`
+and under `cap`, it interrupts that Codex (TERM, then KILL, if it does not end) and starts a
+fresh one. Before each start, and in its stop line, it prints the band: the project, the
+model, and Codex's 5-hour and weekly use with their resets (`unknown` until a record holds
+them). Its lock and saved start are under `respawn-codex/<name>/` in the state folder, apart
+from a Claude Code chain's.
+
+`agentik session status --host codex` (the default inside Codex, where `CODEX_THREAD_ID` is
+set) prints the band, the context's percent of the record's window and its zone, a
+`CHECKPOINT` line past the profile's `checkpoint_at`, and an `EXIT` line past 90%.
+
+You end the chain by quitting Codex, or with a stop file (`touch
+<state>/respawn-codex/<name>/STOP`, or `<state>/respawn/STOP` for every chain): it then ends
+when Codex does. A crash or an unreadable record ends the chain with the reason. A record
+is the child's only where its start is at or after the launch; where two of the folder
+qualify the launcher takes neither, restarts nothing, and says so after its bound. An
+unreadable ledger holds the restart as `cap`. A Codex chain's ledger lines are named
+`codex:<name>`, so a Claude Code chain of the same name never counts them, nor the reverse.
+
+Not yet for Codex: no guards by hook (the edit gate, the sweep and spawn rules do not hold
+inside Codex), no observer sight, and no helpers or model routing.
+
+**The band in Codex's own footer.** The suite writes no Codex configuration. Codex 0.178.0
+and later can show it two ways; add one to `~/.codex/config.toml`:
+
+```toml
+# 1. Codex's built-in items: the project, the model, the context, the 5-hour and weekly use.
+[tui]
+status_line = ["project-name", "model-with-reasoning", "context-used", "five-hour-limit", "weekly-limit"]
+```
+
+```toml
+# 2. The suite's provider, one line: <project> · <model> · ctx <n>% · 5h <n>% · week <n>% (resets <day time>).
+[mcp_servers.agentik-band]
+command = "agentik"
+args = ["session", "codex-statusline"]
+```
+
+For the second, open `/statusline` in Codex, choose **Choose a status line provider**, and
+pick **agentik band**. Codex takes a provider only as a stdio MCP server; a command as a
+status line source does not exist.
