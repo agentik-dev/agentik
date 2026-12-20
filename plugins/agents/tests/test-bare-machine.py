@@ -114,8 +114,10 @@ class BareMachine(unittest.TestCase):
         run = self.run_tool("route", "--check", net=True)
         # every probe is refused, so fail rows and exit 1: the check ran, and gated
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
-        for row in ("router", "upstream", "backend default", "local policy"):
-            self.assertRegex(run.stdout, r"(?m)^  [+!x?\u2713\u2717\u00b7] +%s\b" % re.escape(row))
+        rows = re.findall(r"(?m)^  [+!x?\u2713\u2717\u00b7] +(.+?)(?:  +.*)?$", run.stdout)
+        self.assertEqual(rows, ["router", "upstream", "providers", "local policy", "ledger"], run.stdout)
+        # HOME is made up, so it is not the account's: no provider table is read, and the row says so
+        self.assertRegex(run.stdout, r"(?m)^  [x\u2717] +providers +home\.differs: HOME is\b")
         self.assertNotIn("FAIL", run.stdout)
         self.assertIn("unhealthy", run.stdout)
 
