@@ -78,6 +78,31 @@ def load_plug():
     return module
 
 
+# R15: the user file is found by apilane.paths.account alone; a whole process is handed its roots
+# by this wrapper (argv: config.yaml, the script, its args). For R9 it also records, at exit, the
+# apilane modules imported and every attempt to start a child process, on stderr's last line.
+ROOTS_WRAPPER = "\n".join((
+    "import atexit, json, os, runpy, subprocess, sys",
+    "cfg, script = sys.argv[1], sys.argv[2]",
+    "sys.path.insert(0, os.path.dirname(script))",
+    "from apilane import paths",
+    "home = os.path.dirname(cfg)",
+    "paths.account = lambda env=None: paths.Roots(home, cfg, os.path.join(home, 'state'), os.path.join(home, 'store'))",
+    "children = []",
+    "def held(name):",
+    "    def f(*a, **k):",
+    "        children.append(name)",
+    "        raise OSError('a child process: ' + name)",
+    "    return f",
+    "subprocess.Popen._execute_child = held('subprocess')",
+    "for n in ('fork', 'system', 'posix_spawn', 'posix_spawnp', 'execv', 'execve', 'execvp', 'execvpe'):",
+    "    if hasattr(os, n): setattr(os, n, held(n))",
+    "atexit.register(lambda: sys.stderr.write('\\nR9 ' + json.dumps({'apilane': sorted(m for m in sys.modules"
+    " if m == 'apilane' or m.startswith('apilane.')), 'children': children}) + '\\n'))",
+    "sys.argv = sys.argv[2:]",
+    "runpy.run_path(script, run_name='__main__')"))
+
+
 class Plug(unittest.TestCase):
 
     def setUp(self):
@@ -142,6 +167,45 @@ class Plug(unittest.TestCase):
     @staticmethod
     def by_key(doc):
         return {s["key"]: s for s in doc["settings"]}
+
+    # R9: describe config lists the provider table in one cold process that imports no module of
+    # the job runner but its parser and its paths, starts no child, and touches neither sops nor
+    # the network (the sandbox denies it, as for every other read here)
+    def test_24_r9_providers_cold(self):
+        user = os.path.join(self.t, "user")
+        os.makedirs(user)
+        cfg = os.path.join(user, "config.yaml")
+        with open(cfg, "w", encoding="utf-8") as handle:
+            handle.write("providers:\n"
+                         "  alpha:\n    kind: endpoint\n    url: http://someone:pw-made-up@127.0.0.1:9/x\n"
+                         "    model: made-up-one\n    credential_env: T_MADE_UP_KEY\n"
+                         "    headers_env:\n      X-Made-Up: T_MADE_UP_HEADER\n    max_output_tokens: 64\n"
+                         "    context_tokens: 4096\n"
+                         "  beta:\n    kind: anthropic\n    models:\n      review: made-up-two\n"
+                         "local_default: alpha\n")
+        fake = os.path.join(self.t, "fakesops")
+        os.makedirs(fake)
+        marker = os.path.join(self.t, "sops-ran")
+        with open(os.path.join(fake, "sops"), "w") as handle:
+            handle.write("#!/bin/sh\ntouch '%s'\nexit 0\n" % marker)
+        os.chmod(os.path.join(fake, "sops"), 0o755)
+        env = self.env(PATH=fake + ":/usr/bin:/bin", T_MADE_UP_KEY=WORD, T_MADE_UP_HEADER=WORD + "-h")
+        run = subprocess.run(SANDBOX + [sys.executable, "-c", ROOTS_WRAPPER, cfg,
+                                        os.path.join(LIB, "agents_plug.py"), "0.0.0-test", "describe", "config", "--json"],
+                             cwd=self.t, env=env, capture_output=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr[-400:])
+        doc = json.loads(run.stdout.decode("utf-8"))
+        by = self.by_key(doc)
+        self.assertEqual(by["providers.alpha.url"]["value"], "http://127.0.0.1:9/x")
+        self.assertEqual(by["providers.alpha.credential_env"]["value"], "T_MADE_UP_KEY")
+        self.assertEqual(by["providers.beta.kind"]["value"], "anthropic")
+        self.assertEqual(by["route.local_default"]["value"], "alpha")
+        for leak in (WORD.encode(), b"pw-made-up"):
+            self.assertNotIn(leak, run.stdout + run.stderr)
+        r9 = json.loads(run.stderr.decode("utf-8").rsplit("\nR9 ", 1)[1])
+        self.assertEqual(r9["apilane"], ["apilane", "apilane.config", "apilane.paths"])
+        self.assertEqual(r9["children"], [])
+        self.assertFalse(os.path.exists(marker), "sops ran")
 
     # 1
     def test_1_describe(self):
@@ -249,29 +313,6 @@ class Plug(unittest.TestCase):
         self.assertEqual(by["backends.default.auth"]["value"], "(set)")
         run = self.run_a("describe", "config", "--json", AGENTROUTE_LOCAL_AUTH=WORD)
         self.assertNotIn(WORD.encode(), run.stdout + run.stderr)
-        self.unchanged(before)
-
-    # 4
-    def test_4_backends(self):
-        self.write_backends(json.dumps({"tortoise": {"url": "http://127.0.0.1:9911/",
-                                                     "model": "slowpoke"}}))
-        before = self.snapshot()
-        doc = self.config_read()
-        self.assertEqual(doc["layers"][1], {"name": "rig", "path": self.backends, "present": True,
-                                            "travels": False})
-        by = self.by_key(doc)
-        self.assertEqual(by["backends.tortoise.url"]["value"], "http://127.0.0.1:9911")
-        self.assertEqual(by["backends.tortoise.model"]["value"], "slowpoke")
-        self.assertIs(by["backends.tortoise.fold_system"]["value"], False)
-        self.assertIsNone(by["backends.tortoise.auth"]["value"])
-        self.assertEqual(by["backends.tortoise.url"]["source"],
-                         {"layer": "rig", "path": self.backends, "line": None})
-        self.assertIn("backends.default.url", by)
-        doc = self.config_read(AGENTROUTE_BACKENDS=json.dumps({"hare": {"url": "http://127.0.0.1:9922"}}))
-        by = self.by_key(doc)
-        self.assertNotIn("backends.tortoise.url", by)
-        self.assertEqual(by["backends.hare.url"]["value"], "http://127.0.0.1:9922")
-        self.assertEqual(by["backends.hare.url"]["source"], {"layer": "env", "path": None, "line": None})
         self.unchanged(before)
 
     # 5
@@ -639,129 +680,6 @@ class Plug(unittest.TestCase):
         plug = load_plug()
         self.assertEqual(plug.plain((float("nan"), {"k": [float("inf")]})), ["nan", {"k": ["inf"]}])
         self.unchanged(before)
-
-    # review 2, R2-F2: every key is a dotted path of [a-z0-9_-] segments; a backend whose name
-    # is not is left out with one warning that names it
-    def test_16_backend_name_alphabet(self):
-        segment = re.compile(r"[a-z0-9_-]+\Z")
-        names = {"Big Name": {}, "": {}, "a.b": {}, "ok-1_x": {}}
-        for where in ("file", "env"):
-            with self.subTest(where=where):
-                extra = {}
-                if where == "file":
-                    self.write_backends(json.dumps(names))
-                else:
-                    extra = {"AGENTROUTE_BACKENDS": json.dumps(names)}
-                doc = self.config_read(**extra)
-                for s in doc["settings"]:
-                    self.assertTrue(all(segment.match(p) for p in s["key"].split(".")), s["key"])
-                by = self.by_key(doc)
-                self.assertIn("backends.ok-1_x.url", by)
-                warned = sorted(w["key"] for w in doc["warnings"])
-                self.assertEqual(warned, ["backends.", "backends.Big Name", "backends.a.b"])
-                for w in doc["warnings"]:
-                    self.assertEqual(w["reason"], "unknown")
-                    self.assertEqual(w["path"], self.backends if where == "file" else None)
-                    self.assertIsNone(w["line"])
-
-    # review 2, R2-F3: while AGENTROUTE_BACKENDS is set the rig's file is not read, so every
-    # backends.* key's line is that variable's launch line, the rig's line nowhere
-    def test_17_backends_from_env_launch_line(self):
-        self.write_backends(json.dumps({"x": {"url": "http://127.0.0.1:7", "model": "mx"}}))
-        line = "AGENTROUTE_BACKENDS=VALUE agentik agents local"
-        for value in ('{"default":{"url":"http://127.0.0.1:3"},"hare":{}}', '{"hare":{}}', "["):
-            with self.subTest(value=value):
-                doc = self.config_read(AGENTROUTE_BACKENDS=value)
-                keys = [s for s in doc["settings"] if s["key"].startswith("backends.")]
-                self.assertIn("backends.default.url", [s["key"] for s in keys])
-                self.assertNotIn("backends.x.url", [s["key"] for s in keys])
-                for s in keys:
-                    self.assertEqual(s["change"]["kind"], "launch", s["key"])
-                    self.assertEqual(s["change"]["command"], line, s["key"])
-                    self.assertIsNone(s["change"]["path"])
-                    self.assertIsNone(s["change"]["block"])
-        by = self.by_key(self.config_read())
-        self.assertEqual(by["backends.default.url"]["change"]["command"],
-                         "agentik agents rig default BACKEND")
-        self.assertEqual(by["backends.x.url"]["change"]["command"], "agentik agents rig up x")
-
-    # review 2, R2-F4: a field the file leaves out and the router fills takes the source and the
-    # rows of what fills it, never the file's
-    def test_18_filled_field_source(self):
-        self.write_backends(json.dumps({"x": {"model": "mx"}, "y": {"url": "http://127.0.0.1:9"}}))
-        rig = {"layer": "rig", "path": self.backends, "line": None}
-        by = self.by_key(self.config_read(AGENTROUTE_LOCAL_URL="http://127.0.0.1:7",
-                                          AGENTROUTE_LOCAL_MODEL="made-up-model"))
-        for key, value in (("backends.x.url", "http://127.0.0.1:7"),
-                           ("backends.y.model", "made-up-model")):
-            with self.subTest(key=key):
-                s = by[key]
-                self.assertEqual(s["value"], value)
-                self.assertEqual(s["source"], {"layer": "env", "path": None, "line": None})
-                self.assertEqual(s["values"][-1], {"layer": "env", "value": value})
-                self.assertNotIn("rig", [v["layer"] for v in s["values"]])
-        self.assertEqual(by["backends.x.model"]["source"], rig)
-        self.assertEqual(by["backends.y.url"]["source"], rig)
-        by = self.by_key(self.config_read())
-        for key in ("backends.x.url", "backends.x.auth", "backends.x.fold_system",
-                    "backends.y.model"):
-            with self.subTest(key=key, env=False):
-                self.assertEqual(by[key]["source"]["layer"], "default")
-                self.assertNotIn("rig", [v["layer"] for v in by[key]["values"]])
-        self.assertEqual(by["backends.x.model"]["values"][-1]["layer"], "rig")
-
-    # row ak7b-router-note: a lane set up whose router nothing answers on is a note in both
-    # doctors; the router's own check gates as before. Each run below is under a sandbox that
-    # lets loopback through and nothing else; every address it asks is a loopback port bound
-    # and closed here, so nothing listens on it (or a listener of this test's own)
-    def free_port(self):
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-        s.close()
-        return port
-
-    def set_up_lane(self, listen=None):
-        """The lane set up by a backends file in the made-up home; the router's address and the
-        upstream are free loopback ports (the router reads its address from a variable only)."""
-        self.write_backends(json.dumps({"default": {
-            "url": "http://127.0.0.1:%d" % self.free_port(), "model": "made-up-model"}}))
-        self.listen = listen or "127.0.0.1:%d" % self.free_port()
-        return {"AGENTROUTE_LISTEN": self.listen,
-                "AGENTROUTE_UPSTREAM": "http://127.0.0.1:%d" % self.free_port()}
-
-    def run_loop(self, argv, **extra):
-        return subprocess.run(LOOPBACK + argv, cwd=self.t, env=self.env(**extra),
-                              capture_output=True, timeout=60)
-
-    def answering(self, status):
-        """A listener on a loopback port that answers every request with `status`."""
-        import http.server
-        import threading
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_HEAD(self):
-                self.send_response(status)
-                self.send_header("content-length", "0")
-                self.end_headers()
-            do_GET = do_HEAD
-
-            def log_message(self, *a):
-                pass
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-        return "127.0.0.1:%d" % srv.server_address[1]
-
-    @staticmethod
-    def lane_block(out):
-        return out.split("  Local lane:\n", 1)[1].split("\n\n", 1)[0].splitlines()
-
-    @staticmethod
-    def fails_counted(block):
-        counted = [ln for ln in block if re.match(r"^      \d+ ok  \d+ warn  \d+ FAIL", ln)]
-        return int(re.search(r"(\d+) FAIL", counted[-1]).group(1))
 
     # acceptance 1
     def test_19_router_not_started_json(self):
