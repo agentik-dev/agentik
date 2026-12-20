@@ -67,8 +67,8 @@ TEXTS = {
     "provider.file": "%s: the repository's file {place} is refused: {why}. It may name this job's "
                      "provider, so it is not passed over. Nothing ran; mend it, or name a provider "
                      "in the job." % DOOR,
-    "provider.type": "%s: the repository's file {place} names a provider for {type}, which is not "
-                     "a shard type. Nothing ran." % DOOR,
+    "provider.type": "%s: the repository's file {place} names a provider for {type}, which no shard "
+                     "can have as its type. Nothing ran." % DOOR,
     "provider.undeclared": "%s: no provider {name} is declared in {config}; asked by {by}. Nothing "
                            "ran; declare it there, or name another." % DOOR,
     "provider.misdeclared": "%s: the provider {provider} is misdeclared in the user's file: {why}. "
