@@ -219,8 +219,8 @@ def test_k3_respawn_after_the_turn_ends_restarts_then_quit_ends_the_chain(box):
 def test_k1_each_start_has_the_same_arguments_and_the_prompt_last(box):
     rc, said, log, c = _chain(box, "respawn,quit", args=["-m", "made-up"])
     starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
-    assert starts[0] == starts[1] and starts[0][:3] == ["-m", "made-up", "--"], starts
-    assert starts[0][3] == "made-up start prompt " + c.tag, starts     # B2: the chain's tag last
+    assert starts[0] == starts[1] and starts[0][:9] == AUTO + ["-m", "made-up", "--"], starts
+    assert starts[0][9] == "made-up start prompt " + c.tag, starts     # B2: the chain's tag last
     assert re.fullmatch(r"\[agentik chain crate-none-codex [0-9a-f]{16}\]", c.tag), c.tag
 
 
@@ -406,9 +406,10 @@ def test_k1_dry_run_prints_the_first_start(box):
     words = shlex.split(out.strip())
     assert words[0] == "CLAUDE_SESSION_PROFILE=frontier"
     assert words[1] == "AGENTIK_CODEX_CHAIN=crate-frontier-codex"
-    assert words[2] == str(box["stubs"] / "codex") and words[3:6] == ["-m", "made-up", "--"]
-    assert words[6].startswith("Read the newest charter")
-    assert "agentik session status --host codex" in words[6] and len(words) == 7
+    assert words[2] == str(box["stubs"] / "codex") and words[3:9] == AUTO           # B6
+    assert words[9:12] == ["-m", "made-up", "--"]
+    assert words[12].startswith("Read the newest charter")
+    assert "agentik session status --host codex" in words[12] and len(words) == 13
 
 
 def test_k1_a_subcommand_is_refused(box):
@@ -843,3 +844,44 @@ def test_b4_status_all_or_json_inside_codex_is_mains(box, argv, want):
     else:
         doc = json.loads(out)
         assert doc["schema"] == "agentik.session.sittings/1" and doc["sittings"] == [], doc
+
+
+# ---- The owner's B6: Codex starts in Auto-review mode by default -----------------------------
+
+AUTO = ["--sandbox", "workspace-write", "--ask-for-approval", "on-request",
+        "-c", "approvals_reviewer=auto_review"]
+
+
+def test_b6_each_start_carries_auto_review_before_the_persons_options(box):
+    rc, said, log, c = _chain(box, "respawn,quit", args=["-m", "made-up"])
+    starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
+    assert len(starts) == 2, log
+    assert starts[0][:len(AUTO)] == AUTO and starts[0][len(AUTO):len(AUTO) + 3] == [
+        "-m", "made-up", "--"], starts
+    assert starts[1][:len(AUTO) + 3] == starts[0][:len(AUTO) + 3], starts   # the restart's too
+    assert not any("deferred" in l or "Auto-review" in l for l in said), said
+
+
+@pytest.mark.parametrize("opts", [
+    ["-s", "read-only"], ["--sandbox", "danger-full-access"], ["--sandbox=read-only"],
+    ["-a", "never"], ["--ask-for-approval", "untrusted"], ["--ask-for-approval=never"],
+    ["-c", "approvals_reviewer=user"], ["--config", "approvals_reviewer=user"],
+    ["--config=approvals_reviewer=user"], ["-c", "sandbox_mode=read-only"],
+    ["-c", "approval_policy=never"], ["-c", " approval_policy = \"never\""],
+    ["--dangerously-bypass-approvals-and-sandbox"], ["--yolo"],
+])
+def test_b6_an_option_of_the_persons_own_suppresses_all_three(box, opts):
+    rc, said, log, c = _chain(box, "respawn,quit", args=["-m", "made-up", *opts])
+    starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
+    assert len(starts) == 2, log
+    for st in starts:
+        assert st[:-1] == ["-m", "made-up", *opts, "--"], st
+    told = [l for l in said if "Auto-review" in l]
+    assert len(told) == 1 and opts[0].split("=")[0] in told[0], said
+
+
+def test_b6_another_config_key_keeps_auto_review(box):
+    rc, said, log, c = _chain(box, "quit", args=["-c", "model_reasoning_effort=high"])
+    st = json.loads(_starts(log)[0].split(" ", 2)[2])
+    assert st[:len(AUTO)] == AUTO and st[len(AUTO):len(AUTO) + 2] == [
+        "-c", "model_reasoning_effort=high"], st

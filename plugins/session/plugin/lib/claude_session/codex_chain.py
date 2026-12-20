@@ -84,6 +84,41 @@ def refusal(args, env, where=True) -> str | None:
     return None
 
 
+AUTO_REVIEW = ("--sandbox", "workspace-write", "--ask-for-approval", "on-request",
+               "-c", "approvals_reviewer=auto_review")   # Codex's Auto-review mode (B6)
+MODE_KEYS = ("approvals_reviewer", "sandbox_mode", "approval_policy")
+_VALUED = {"-s": "--sandbox", "-a": "--ask-for-approval"}
+
+
+def mode_option(args) -> str | None:
+    """The first of the person's Codex options that sets the sandbox, the approval policy
+    or the reviewer, as given; None where none does, and the launcher adds AUTO_REVIEW."""
+    args = [str(a) for a in args]
+    for i, a in enumerate(args):
+        if a in ("--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto"):
+            return a
+        for short, long in _VALUED.items():
+            if a in (short, long) or a.startswith(long + "=") or (
+                    a.startswith(short) and len(a) > 2):
+                return a.split("=")[0] if a.startswith("--") else a[:2]
+        value = None
+        if a in ("-c", "--config"):
+            value = args[i + 1] if i + 1 < len(args) else ""
+        elif a.startswith("--config="):
+            value = a[len("--config="):]
+        elif a.startswith("-c") and len(a) > 2:
+            value = a[2:]
+        if value is not None and value.partition("=")[0].strip() in MODE_KEYS:
+            return f"{'--config' if a.startswith('--config') else '-c'} {value.strip()}"
+    return None
+
+
+def codex_args(args) -> list:
+    """The options each start passes Codex: AUTO_REVIEW first unless the person's own set
+    one of its three, then the person's options."""
+    return ([] if mode_option(args) else list(AUTO_REVIEW)) + [str(a) for a in args]
+
+
 def default_name(cwd, env) -> str:
     return chain.default_name(cwd, env)[:58] + "-codex"
 
@@ -302,12 +337,16 @@ class Chain:
             "args": [str(a) for a in self.args],
             "profile": env.get("CLAUDE_SESSION_PROFILE"), "flags": self.flags})
         attrs = self.fx.tty_save()
+        own = mode_option(self.args)
+        if own:
+            self.fx.say(f"{self.name}: Codex starts with your {own}; the launcher adds no "
+                        "Auto-review settings")
         while True:
             self.fx.say(self._band())
             start = self.fx.now()
             try:
-                proc = self.fx.spawn(command(program, self.args, f"{self.prompt} {self.tag}"),
-                                     kid)
+                proc = self.fx.spawn(command(program, codex_args(self.args),
+                                             f"{self.prompt} {self.tag}"), kid)
             except OSError as e:
                 self.fx.tty_restore(attrs)
                 self.fx.say(f"{self.name}: codex did not start ({e})")
@@ -573,4 +612,4 @@ def dry_line(program, args, start_prompt, env, name) -> str:
     prof = env.get("CLAUDE_SESSION_PROFILE")
     names = (f"CLAUDE_SESSION_PROFILE={shlex.quote(prof)} " if prof else "")
     return (f"{names}{CHAIN_VAR}={shlex.quote(name)} "
-            + shlex.join(command(program, args, f"{start_prompt} {tag(name)}")))
+            + shlex.join(command(program, codex_args(args), f"{start_prompt} {tag(name)}")))

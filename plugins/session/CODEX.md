@@ -25,6 +25,14 @@ set, unless `--all`, `--json` or `--transcript` is given, which read as for Clau
 prints the band, the context's percent of the record's window and its zone, a
 `CHECKPOINT` line past the profile's `checkpoint_at`, and an `EXIT` line past 90%.
 
+The chain starts Codex in Auto-review mode by default: each start passes `--sandbox
+workspace-write --ask-for-approval on-request -c approvals_reviewer=auto_review` before your
+options, so a reviewer agent, not you, answers Codex's approval requests. To opt out, give
+`-- -c approvals_reviewer=user`, or any sandbox or approval option of your own (`-s`, `-a`,
+`--full-auto`, `--yolo`, or `-c` with `sandbox_mode` or `approval_policy`); the launcher then
+adds none of the three and says which option it deferred to. These flags override the
+sandbox and approval keys of a Codex `--profile` unless you give one of those options.
+
 You end the chain by quitting Codex, or with a stop file (`touch
 <state>/respawn-codex/<name>/STOP`, or `<state>/respawn/STOP` for every chain): it then ends
 when Codex does. A crash or an unreadable record ends the chain with the reason. A record
