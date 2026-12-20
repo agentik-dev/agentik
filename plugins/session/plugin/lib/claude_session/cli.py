@@ -2455,6 +2455,12 @@ def _run_codex(args) -> int:
                              argv=["agentik", "session", *args.raw_argv]).run()
 
 
+def cmd_codex_statusline(args) -> int:
+    """`agentik session codex-statusline` (row s2-codex-respawn K7 c)."""
+    from . import codex_statusline
+    return codex_statusline.serve()
+
+
 def _status_codex(args) -> int:
     """`agentik session status --host codex` (row s2-codex-respawn K4, K7 b)."""
     from . import codex_chain
@@ -3836,6 +3842,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "or `models` alone, first: print each helper's model ids against the "
                          "pin and exit 0, 1 on a mismatch or none found, 2 on no session")
     sr.set_defaults(func=cmd_security_review)
+
+    cs = sub.add_parser("codex-statusline", help="a Codex status line provider (a stdio MCP "
+                        "server): the band in Codex's footer; add it to ~/.codex/config.toml "
+                        "and pick it in /statusline")
+    cs.set_defaults(func=cmd_codex_statusline)
 
     rn = sub.add_parser("run", help="start claude, and restart it at each RESPAWN "
                                      "close (the chain); `akt` is `run` with its words as "

@@ -453,3 +453,47 @@ def test_k4_no_record_is_said(box):
     rc, out, err = _run(box, "status", "--host", "codex")
     assert rc == 2 and "no Codex record of this folder" in err
 
+
+
+# ---- K7 (c): the band in Codex's own footer -----------------------------------------------------
+
+SNAPSHOT = {"account": {"rate_limits": [{"limit_id": "codex", "limit_name": None,
+                                         "primary_limit": {"used_percent": 20.0,
+                                                           "window_minutes": 300,
+                                                           "resets_at": None},
+                                         "secondary_limit": {"used_percent": 61.0,
+                                                             "window_minutes": 10080,
+                                                             "resets_at": None}}]},
+            "app": {"cli_version": "0.179.0", "display_mode": "standard"},
+            "config": {"statusline_items": []},
+            "thread": {"id": "made-up", "name": None, "agent": {"state": "ready"},
+                       "model": {"display_name": MODEL, "provider": "openai"},
+                       "workspace": {"cwd": "/made/up/crate"},
+                       "usage": {"context": {"used_percentage": 42.4}}}}
+
+
+def test_k7c_the_provider_answers_codex_with_the_band(box):
+    reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "resources/read",
+             "params": {"uri": "ui://agentik-session/band",
+                        "_meta": {"com.openai/codex-statusline-state": SNAPSHOT}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "resources/read",
+             "params": {"uri": "ui://agentik-session/band", "_meta": {}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "no/such"}]
+    p = subprocess.run([sys.executable, "-m", "claude_session", "codex-statusline"],
+                       cwd=box["crate"], env=box["env"], capture_output=True, text=True,
+                       timeout=30, input="".join(json.dumps(r) + "\n" for r in reqs))
+    out = [json.loads(l) for l in p.stdout.splitlines()]
+    assert [o["id"] for o in out] == [1, 2, 3, 4, 5], p.stderr
+    tool = out[1]["result"]["tools"][0]
+    assert tool["_meta"]["openai/ui"]["entrypoints"] == [
+        {"type": "statusline", "resourceUri": "ui://agentik-session/band"}]
+    tree = json.loads(out[2]["result"]["contents"][0]["text"])
+    assert tree["children"][0]["children"] == [
+        f"crate · {MODEL} · ctx 42% · 5h 20% · week 61%"]
+    bare = json.loads(out[3]["result"]["contents"][0]["text"])
+    assert bare["children"][0]["children"][0].endswith(
+        "model unknown · ctx unknown · 5h unknown · week unknown")
+    assert out[4]["error"]["code"] == -32601
