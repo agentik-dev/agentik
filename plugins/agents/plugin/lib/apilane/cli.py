@@ -616,7 +616,8 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
     if getattr(job, "providers", None) is None and (
             resumed is not None or runs.adopted(roots, job.id, stdout)):
         # R27: the parent that showed this job, or the run it resumes, named no provider
-        job = job._replace(providers=("anthropic",) * len(job.shards))
+        job = job._replace(providers=("anthropic",) * len(job.shards),
+                           kinds=("anthropic",) * len(job.shards))
     if dry and as_json:
         return plan_json(job, roots, lane, parts, stdout, err, detach, resumed)
     plan = parts.plan(job, lane=lane, roots=roots)
@@ -624,7 +625,8 @@ def _run_job(job, roots, lane, parts, stdin, stdout, err, child, dry, yes, as_js
     # R27: what is shown here is what runs, in this process or in the detached child
     rows = plan.get("shards") or []
     if len(rows) == len(job.shards):
-        job = job._replace(providers=tuple(s.get("provider", "anthropic") for s in rows))
+        job = job._replace(providers=tuple(s.get("provider", "anthropic") for s in rows),
+                           kinds=(plan.get("kind") or "anthropic",) * len(rows))
     if resumed is not None:
         plan = dict(plan, resume=resumed)
     # al21b review 1 N4, N5: the probe record's verdict on the check pass, read and never run, is

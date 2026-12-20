@@ -399,7 +399,7 @@ def _starts(job, roots, ck, refusals, start, keep):
     dirs, env = list(getattr(job, "dirs", ()) or ()), c.get("env") or {}
     seen, trees = [], {}
     if getattr(job, "providers", None) is not None:     # what the plan showed, no part of the job
-        job = job._replace(providers=None)
+        job = job._replace(providers=None, kinds=None)
     for shard, got in zip(job.shards, ck.get("shards") or ()):
         base = _start_base(job, shard) if got else None
         if base is None:
@@ -1486,7 +1486,7 @@ def run(job, *, lane, roots, session, claude, run_shard=None, wrap=None, key=Non
     chosen = []
     p = plan(job, lane=lane, roots=roots, models=models, check_dirs=check_dirs, now=now,
              start=False, keep=chosen)
-    job = job._replace(providers=tuple(c.name for c in chosen))
+    job = job._replace(providers=tuple(c.name for c in chosen), kinds=tuple(c.kind for c in chosen))
     free = p.get("kind") == "endpoint"
     if events is not None:
         # al25 R3: the job as it was read, before its floors and the reservation, kept for a

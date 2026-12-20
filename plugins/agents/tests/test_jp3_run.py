@@ -2134,6 +2134,63 @@ class K10Shown(Lanes):
                     self.assertEqual(self.read("fanouts", fid + "-r2", "start.json")["provider"],
                                      was)
 
+    PAID = "  box:\n    kind: anthropic\n"
+    ENDPOINT, BILLED = "box (kind endpoint)", "box (kind anthropic, key-billed)"
+
+    def kinds(self):
+        """(the user's `box` as it was shown, as it is then, the words of both), each way."""
+        return ((endpoint(), self.PAID, self.ENDPOINT, self.BILLED),
+                (self.PAID, endpoint(), self.BILLED, self.ENDPOINT))
+
+    def test_a_provider_whose_kind_changed_under_its_name(self):
+        """R36: the user's own file gives `box` another kind once the plan is shown."""
+        for first, then, was, now in self.kinds():
+            def plan(job, **kw):
+                got = mod("fanout").plan(job, **kw)
+                self.user(ON, then)
+                return got
+            for how in (self.go, self.detach):
+                for provider in ("box", None):      # named by the job, then by the repository
+                    with self.subTest(how.__name__, was=was, provider=provider):
+                        self.user(ON, first)
+                        self.chose("box")
+                        obj = self.box(provider=provider, budget_usd=20)
+                        rc, _out, err = how(obj, plan=plan, **(
+                            {"key_load": lambda roots: LANE_KEY} if how == self.go else {}))
+                        self.refused_whole(was, now, rc, err)
+
+    def test_a_resume_after_the_kind_changed(self):
+        """The same at a resume; a job file from before `kinds` is judged by its start record."""
+        bad = [[["write", ["one.txt", "1\n"]], said(), result(is_error=True)]]
+        key = {"key_load": lambda roots: LANE_KEY}
+        for n, (first, then, was, now) in enumerate(self.kinds()):
+            for old in (False, True):
+                with self.subTest(was=was, old=old):
+                    fid = "c%d-%d" % (n, old)
+                    self.user(ON, first)
+                    self.assertEqual(self.go(self.box(
+                        "implement", writing=True, id=fid, budget_usd=20, scripts=[bad]), **key)[0],
+                        1)
+                    self.settled()
+                    path = self.state("fanouts", fid, "job.json")
+                    job = self.read("fanouts", fid, "job.json")
+                    self.assertEqual(job.pop("kinds"), [was.split()[2].strip("),")])
+                    if old:
+                        with open(path, "w") as fh:
+                            json.dump(job, fh)
+                    shutil.rmtree(self.state("places"), True)
+                    self.user(ON, then)
+                    self.probes, money = [], self.money()
+                    rc, _out, err = self.cli("fanout", "resume", fid, "--yes", **self.parts())
+                    self.assertEqual(self.money(), money)
+                    with mock.patch.object(self, "money", lambda: NO_MONEY):
+                        self.refused_whole(was, now, rc, err, fid + "-r2")
+                    self.user(ON, first)        # and as it was, the resume runs
+                    rc, _out, err = self.cli("fanout", "resume", fid, "--yes", **self.parts())
+                    self.settled()
+                    self.assertEqual(self.read("fanouts", fid + "-r2", "start.json")["provider"],
+                                     "box", err)
+
     def test_an_unchanged_file_runs(self):
         self.chose("box")
         self.assertEqual(self.go(self.box(provider=None, budget_usd=20))[0], 0)

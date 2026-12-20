@@ -755,6 +755,23 @@ class J3Choice(Made):
             self.assertTrue(mod("cli")._resume_lines(info))
             self.assertEqual(self.chosen(got), [("a", "job")])
 
+    def test_the_kinds_a_job_file_holds(self):
+        """The lane writes them beside `providers`; a file from before them reads as it did."""
+        job = mod("job")
+        obj = self.reading("review", "explore", provider="a", budget_usd=None)
+        was = self.parse(dict(obj, providers=["a", "a"]))
+        self.assertIsNone(was.kinds)
+        self.assertNotIn("kinds", job.to_obj(was))
+        self.assertEqual(self.chosen(was), [("a", "job")] * 2)
+        for kinds in (["endpoint", "endpoint"], ["endpoint", None]):
+            now = self.parse(dict(obj, providers=["a", "a"], kinds=kinds))
+            self.assertEqual(job.to_obj(now)["kinds"], kinds)
+            self.assertEqual(self.parse(job.to_obj(now)), now)
+            self.assertEqual(self.chosen(now), [("a", "job")] * 2)
+        for bad in ("endpoint", ["endpoint"], ["endpoint", "made-up"], ["endpoint", 1], None):
+            with self.subTest(bad), self.assertRaises(job.JobError):
+                self.parse(dict(obj, providers=["a", "a"], kinds=bad))
+
     def test_the_detached_child_chooses_the_same(self):
         """The child plans from the text it is handed, in the folder and the variables it inherits."""
         self.ask("agents:\n  provider: c\n  types:\n    review: b\n")

@@ -19,6 +19,7 @@ import sys
 
 ANTHROPIC = "anthropic"
 JOB, DEFAULT = "job", "default"     # `by`, beside `<the repository file>:<line>`
+KINDS = {"anthropic": "anthropic, key-billed", "endpoint": "endpoint"}      # each in words
 SECRET_MIN = 8      # a shorter string would end nearly every turn as a leak (R13)
 SHOWN_MAX = 80
 
@@ -152,13 +153,27 @@ def _endpoint(provider, shard, refuse):
     return None if refused else made
 
 
-def _moved(job, asked):
+def _kind(name, table):
+    """The kind of a provider a worker could be started on, or None: its refusal says why."""
+    provider = table.providers.get(name)
+    if provider is None:
+        return "anthropic" if name == ANTHROPIC and table.fault is None else None
+    return None if provider.faults or provider.kind not in KINDS else provider.kind
+
+
+def _moved(job, asked, table):
     """The refusal of a job whose shard would run on another provider than the one it was shown
-    on (`job.providers`, or the record a resume read), for the first such shard, else None."""
-    for shard, was, (name, by) in zip(job.shards, getattr(job, "providers", None) or (), asked):
-        if plain(name[:SHOWN_MAX]) != was:
-            return ChoiceError("provider.moved", label=shard.label, was=was,
-                               now=plain(name[:SHOWN_MAX]), by=by)
+    on (`job.providers`, or the record a resume read), or on one of that name whose kind is
+    another now (`job.kinds`), for the first such shard, else None."""
+    names = getattr(job, "providers", None) or ()
+    kinds = getattr(job, "kinds", None) or (None,) * len(names)
+    for shard, was, kind, (name, by) in zip(job.shards, names, kinds, asked):
+        shown, now = plain(name[:SHOWN_MAX]), kind and by != DEFAULT and _kind(name, table)
+        if shown != was:
+            return ChoiceError("provider.moved", label=shard.label, was=was, now=shown, by=by)
+        if now and now != kind:
+            return ChoiceError("provider.moved", label=shard.label, by=by, **{
+                k: "%s (kind %s)" % (was, KINDS[v]) for k, v in (("was", kind), ("now", now))})
     return None
 
 
@@ -171,16 +186,16 @@ def choices(job, *, roots, refuse):
     except ChoiceError as e:
         refuse(e)
         return [Choice(None, None, None, None)] * len(job.shards)
-    moved = _moved(job, asked)
+    table = None if all(by == DEFAULT for _name, by in asked) else _table(roots)
+    moved = _moved(job, asked, table)
     if moved is not None:
         refuse(moved)
         return [Choice(None, None, None, None)] * len(job.shards)
-    table, out = None, []
+    out = []
     for shard, (name, by) in zip(job.shards, asked):
         if by == DEFAULT:
             out.append(Choice(ANTHROPIC, DEFAULT, "anthropic", None))
             continue
-        table = table or _table(roots)
         provider, kind, made, more = table.providers.get(name), None, None, {}
         if table.fault is not None:
             refuse(ChoiceError("config.fault", path=table.fault.path, line=table.fault.line,

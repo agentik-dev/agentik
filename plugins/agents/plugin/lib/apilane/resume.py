@@ -343,7 +343,7 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
     if len(same) > 1:   # review 1 note 4: `--only` names one helper
         raise ResumeError("resume.only", id=old.id, label=only, count=len(same))
     keep, shards, notes, spent = [], [], [], 0.0
-    shown, was = _shown(old), []
+    shown, was = _shown(old, run), []
     for i, (s, run_id) in enumerate(zip(old.shards, run_ids)):
         rec, end, w = _rec(roots, run_id), end_of[i], wrec[i]
         cost = end.get("cost_usd")
@@ -393,8 +393,9 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
     total = start.get("budget_usd") if isinstance(start.get("budget_usd"), (int, float)) \
         else old.budget_usd
     # on an endpoint nothing is spent: the old job's own budget, or none, stands, with no floor
-    # R27: each helper on the provider its job recorded, or the resume is refused
-    free = _choose.on_endpoint(old._replace(providers=tuple(was), shards=tuple(
+    # R27: each helper on the provider its job recorded, of that kind, or the resume is refused
+    was, kinds = [n for n, _k in was], [k for _n, k in was]
+    free = _choose.on_endpoint(old._replace(providers=tuple(was), kinds=tuple(kinds), shards=tuple(
         _job.Shard(s["label"], s["type"], s["prompt"], bool(s.get("fable"))) for s in shards)),
         roots) or old.budget_usd is None
     budget = float(budget_usd) if budget_usd is not None else old.budget_usd if free else round(
@@ -417,16 +418,24 @@ def plan(roots, fid, *, alive, budget_usd=None, only=None, prompt=None):
     new = dict(_job.to_obj(old), id=new_id, budget_usd=budget, shards=shards,
                tag=None, resume={"from": old.id, "first": first, "base": base,
                                  "kept": kept_all, "labels": labels, "order": order})
-    new.pop("providers", None)
+    for key in _job.LANE_KEYS:
+        new.pop(key, None)
     if any(n != _choose.ANTHROPIC for n in was):
-        new["providers"] = was
+        new.update(providers=was, kinds=kinds)
     return new, {"from": old.id, "first": first, "base": base, "kept": keep, "notes": notes,
                  "budget_usd": budget, "spent_usd": round(spent, 6)}
 
 
-def _shown(job):
-    """The provider each shard of a job on record ran on: `anthropic` where it names none."""
-    return list(getattr(job, "providers", None) or [job.provider or "anthropic"] * len(job.shards))
+def _shown(job, run):
+    """(name, kind) of the provider each shard of a job on record ran on: `anthropic` where it
+    names none. Where the job was written before it held `kinds`, its start record says which the
+    job ran on, and None is the kind where that names no provider either."""
+    names = list(getattr(job, "providers", None) or [job.provider or "anthropic"] * len(job.shards))
+    start = run.get("start") or {}
+    said = None if not start.get("provider") else \
+        "endpoint" if start.get("kind") == "endpoint" else "anthropic"
+    kinds = getattr(job, "kinds", None) or [said] * len(names)
+    return [(n, "anthropic" if n == "anthropic" else k) for n, k in zip(names, kinds)]
 
 
 def brief(old, s):
@@ -515,7 +524,7 @@ def earlier(roots, res, label, repo, base, prompt):
         note = "from kept branch %s at %s" % (branch, tip[:12]) if tip else \
             "kept branch %s is gone; it starts from the base" % branch
         return k, shard, {"label": label, "from": tip or base, "note": note, "cut": []}, \
-            _shown(src)[n - 1]
+            _shown(src, run)[n - 1]
     raise _job.JobError("job.shape", field="only", why="label")
 
 
