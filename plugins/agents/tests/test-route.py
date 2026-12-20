@@ -2504,6 +2504,63 @@ def fix9_checks() -> None:
               f"upstream {u}: --check and --check --json end with no traceback; an upstream it cannot reach",
               out[-300:])
 
+    print("== fix9 L2: in a table entry a bracketed host is followed by nothing or by a colon and digits ==")
+    p = free_port()
+    misdeclared = (("a ']' after the port", "http://[::1]:%d]" % bp), ("a ']' and text after the port", "http://[::1]:%d]x" % bp),
+                   ("a second bracket and port", "http://[::1]:9]:%d" % bp), ("two bracketed hosts", "http://[::1][::2]:%d" % bp),
+                   ("text after the bracket", "http://[::1]x:%d" % bp))
+    ranges = tuple((f"port {n} after {h}", f"http://{h}:{n}") for h in ("127.0.0.1", "[::1]") for n in (0, 65536, 99999))
+    loads = (("a bracketed host, no port", "http://[::1]", 80), ("a bracketed host and a port", "http://[::1]:%d" % p, p))
+    rows = [(key, label, s) for label, s in misdeclared + ranges + tuple(x[:2] for x in loads) for key in ("url", "models_url")]
+    cases = [{"env": {"AGENTROUTE_BACKENDS": json.dumps({
+        "default": {"kind": "endpoint", "url": vurl, "model": "made-up-one"},
+        "bad": dict({"kind": "endpoint", "url": burl, "model": "made-up-one"}, **{key: s})})},
+        "connect": [s] if key == "url" else []} for key, _, s in rows]
+    got = dict(zip(((key, s) for key, _, s in rows), fix9_probe(cases)))
+    faulted = set()
+    for key, label, s in rows:
+        g = got[(key, s)]
+        f = g.get("faults", {}).get("bad")
+        if s in dict((a, b) for _, a, b in loads):
+            want = dict((a, b) for _, a, b in loads)[s]
+            check(f == [] and not g["faults"].get("default") and (key != "url" or g["conn"].get(s) == ["::1", want, "HTTPConnection"]),
+                  f"{key} {s}: loads; the connection object's port is {want}", str(g)[:300])
+            continue
+        check(bool(f) and any(key in w for w in f) and not g.get("faults", {}).get("default"),
+              f"{key} {label} ({s}): that entry's fault, every other provider loads", str(g)[:300])
+        if f:
+            faulted.add((key, s))
+    for label, bad in misdeclared:
+        for key in ("url", "models_url"):
+            if (key, bad) not in faulted:
+                # it loads: a request or a --check would dial a port its url does not write
+                check(False, f"{key} {label}: not run, the entry loads (it would dial a port the url does not write)")
+                continue
+            allowed = "a host and a numeric port" if key == "url" else "http or https"
+            bad_entry = (f"    url: \"{bad}\"\n" if key == "url" else f"    url: {burl}\n    models_url: \"{bad}\"\n")
+            cfg.write_text(f"providers:\n{v_entry}  bad:\n    kind: endpoint\n{bad_entry}"
+                           "    model: made-up-one\nlocal_default: v\n", encoding="utf-8")
+            rd, rc, rj = run(env(), "--local-default"), run(env(), "--check"), run(env(), "--check", "--json")
+            rp = subprocess.run([PY, "-c", ROOTS_WRAPPER, str(cfg), str(plug), "0.0.0-test", "describe", "config", "--json"],
+                                capture_output=True, text=True, timeout=20)
+            out = rd.stdout + rd.stderr + rc.stdout + rc.stderr + rj.stdout + rj.stderr + rp.stdout + rp.stderr
+            x = [r for r in json_rows(rj) if r.get("what") == "provider bad"]
+            check("Traceback" not in out and rp.returncode == 0 and rd.returncode == 0 and x
+                  and key in x[0].get("detail", "") and allowed in x[0].get("detail", ""),
+                  f"{key} {label}: --check, --local-default and describe config raise nothing; --check names the fault",
+                  out[-300:])
+            proc, port = reach_serve(env())
+            V.seen.clear(); B.seen.clear()
+            try:
+                st, _, _ = reach_post(port, "local/v")
+                st2, _, data = reach_post(port, "local/bad")
+            except (OSError, http.client.HTTPException) as exc:
+                st = st2 = repr(exc); data = b""
+            check(st == 200 and len(V.seen) == 1 and st2 == 400 and key.encode() in data and not B.seen,
+                  f"{key} {label}: v is served, bad is a 400 with R3's words, its server gets none",
+                  f"{st} {st2} {len(B.seen)} {data[:200]!r}")
+            reach_stop(proc)
+
 
 
 def _quiet_post(p, model):

@@ -152,9 +152,15 @@ def unprintable(url):
 
 def port_text(u):
     """What follows the first colon of a split url's host part (outside any brackets): the port
-    as written, "" where the colon ends it, or None where the host part has no colon."""
+    as written, "" where the colon ends it, or None where the host part has no colon. A bracketed
+    host is followed by nothing or by a colon: anything else after its first "]" is returned with
+    that bracket, a text that is never digits, so port_of refuses it."""
     raw = u.netloc.rpartition("@")[2]
-    raw = raw.rpartition("]")[2] if raw.startswith("[") else raw
+    if raw.startswith("["):
+        rest = raw.partition("]")[2]
+        if not rest:
+            return None
+        return rest[1:] if rest.startswith(":") else "]" + rest
     if ":" not in raw:
         return None
     return raw.partition(":")[2]
