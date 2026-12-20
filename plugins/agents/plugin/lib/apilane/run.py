@@ -52,9 +52,17 @@ GRACE_SEC = 5
 SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 
 # al14's watcher: an end of file on its stdin, the fan-out gone, ends the group; a byte, no one.
-WATCHER = ("import os,sys,time\ng,s=int(sys.argv[1]),float(sys.argv[2])\nif not os.read(0,1):\n"
-           " try:\n  os.killpg(g,15);t=time.time()+s\n  while time.time()<t:os.killpg(g,0)"
-           ";time.sleep(.1)\n  os.killpg(g,9)\n except OSError:pass\n")
+# S3: before each signal it reads the start time of the process with the group's number, where there
+# is one (argv 3, as `proc.started` prints it); another's, it signals nothing.
+WATCHER = ("import os,subprocess,sys,time\ng,s,k=int(sys.argv[1]),float(sys.argv[2]),sys.argv[3]\n"
+           "def mine():\n try:r=subprocess.run(['ps','-o','lstart=','-p',str(g)],stdout=subproc"
+           "ess.PIPE,stderr=subprocess.DEVNULL,timeout=10,universal_newlines=True,env={'PATH':'/b"
+           "in:/usr/bin','LC_ALL':'C','TZ':'UTC'})\n except Exception:return False\n n=' '.join"
+           "(r.stdout.split())\n return bool(k) and (n==k if r.returncode==0 and n else r.returnc"
+           "ode==1 and not n)\nif not os.read(0,1):\n"
+           " try:\n  if not mine():sys.exit()\n  os.killpg(g,15);t=time.time()+s\n"
+           "  while time.time()<t:os.killpg(g,0);time.sleep(.1)\n  mine() and os.killpg(g,9)\n"
+           " except OSError:pass\n")
 
 
 # al24: the shard's thread wakes at least this often while a turn runs (the `tick` seam, al22)
@@ -290,6 +298,7 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
 
     def finish(state, reason, rc, cost_usd, estimated, result_path, envelope=None):
         ended = _now()
+        _unlink(_runs.turn_at(run_dir))
         record.update(state=state, rc=rc, ended=ended, cost_usd=cost_usd)
         if provider is not None:
             count(counts + [dict(turn_tokens(usage, last), turn=turn if suffix else 1)])
@@ -348,9 +357,13 @@ def run_shard(shard, *, grant_usd, fanout, number, session, roots, lane, claude,
         began(child)
     record["pid"] = child.pid
     record["pid_started"] = _proc.started(child.pid)
+    if record["pid_started"]:   # R41: what a detached stop reads, never run.json
+        _write_json(_runs.turn_at(run_dir), {"pid": child.pid,
+                                             "pid_started": record["pid_started"]})
     try:   # outside the wall; it gets the group id and the grace alone (O3)
         watch, note_text = subprocess.Popen([sys.executable, "-I", "-c", WATCHER, str(child.pid),
-                                        _seconds(GRACE_SEC)], stdin=subprocess.PIPE, env={},
+                                        _seconds(GRACE_SEC), record["pid_started"] or ""],
+                                       stdin=subprocess.PIPE, env={},
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                        start_new_session=True), ""
     except OSError as e:   # a soft fault (O3): the shard runs as before, said in stderr.txt

@@ -92,11 +92,13 @@ for what, value in script["turns"][min(turn, len(script["turns"])) - 1]:
         with open(value[0], "w") as f:
             f.write(value[1])
     elif what == "forge":       # the worker may write its run folder: its record names another group
-        how, path, pid = value
+        how, path, pid = value[:3]
+        known = value[3] if len(value) > 3 else None    # the other's start time, read by `ps`
         while json.load(open(path)).get("pid") != os.getpid():
             time.sleep(0.02)
         time.sleep(0.5)         # the lane's own first writes are over
-        text = json.dumps({"pid": pid, "pid_started": None, "state": "running"})
+        text = json.dumps({"pid": pid, "pid_started": known, "state": "running", "fanout":
+                           os.path.basename(os.path.dirname(path)).rsplit("-", 1)[0]})
         if how == "folder":     # and the lane's last write of it fails
             os.mkdir("%s.tmp.%d" % (path, os.getppid()))
         if how == "loop":
@@ -1814,6 +1816,116 @@ class Z1Group(Waits):
         self.lives(other)
         with self.assertRaises(OSError):
             os.killpg(self.noted("start", "z-stop.part-1")[4], 0)
+
+
+class S2Keyed(Z1Group):
+    """R41: a key-billed worker writes another group's number and start time into its run.json;
+    no stop, no turn's end and no detached stop signals that group, and the worker's own ends."""
+
+    def keyed(self, fid, *then):
+        self.user(jp2.ON)
+        other = self.stranger()
+        known = mod("proc").started(other.pid)
+        obj = self.scripted(self.reading("review", id=fid), [[
+            ["forge", ["once", self.state("runs", fid + "-01", "run.json"), other.pid, known]],
+            *then, said(), result()]])
+        return other, obj
+
+    def test_at_a_turns_end(self):
+        other, obj = self.keyed("k-end")
+        self.run_job(obj, key=lambda *a, **k: LANE_KEY)
+        self.lives(other)
+
+    def test_at_a_stop(self):
+        other, obj = self.keyed("k-stop", ["deaf", 1], ["sleep", 60])
+        got = self.stopped_job(obj, lambda: self.noted("forged", "k-stop.part-1"),
+                               key=lambda *a, **k: LANE_KEY)
+        self.assertEqual([s.reason for s in got.shards], ["signal:SIGTERM"])
+        self.lives(other)
+        with self.assertRaises(OSError):
+            os.killpg(self.noted("start", "k-stop.part-1")[4], 0)
+
+    def test_at_a_detached_stop(self):
+        other, obj = self.keyed("k-gone", ["sleep", 60])
+        lane = threading.Thread(target=self.run_job, args=(obj,),
+                                kwargs={"key": lambda *a, **k: LANE_KEY}, daemon=True)
+        lane.start()
+        self.until(lambda: self.noted("forged", "k-gone.part-1"), 20)
+        mine = self.noted("start", "k-gone.part-1")[4]
+        n = mod("runs").end_groups(self.roots, "k-gone", mod("proc").alive)
+        lane.join(30)
+        self.lives(other)
+        self.assertEqual(n, 1)
+        with self.assertRaises(OSError):
+            os.killpg(mine, 0)
+
+
+# S4: the keeper's own text, its `os.killpg` a stand-in: the group lives on `LATE` s after its KILL
+LATE_KILL = """
+import os, sys, time
+real, said = os.killpg, []
+def killpg(group, sig):
+    if sig == 9:
+        said.append(time.monotonic())
+        with open(sys.argv[2], "w") as f:
+            f.write(repr(time.time()))
+    elif said and time.monotonic() - said[0] > float(sys.argv[3]):
+        raise ProcessLookupError()
+    else:
+        real(group, 0)
+os.killpg = killpg
+"""
+
+
+class S3Keeper(unittest.TestCase):
+    """S3: the keeper is told the group's number and its leader's start time, and before its KILL
+    it reads whether the process of that number, where there is one, has that start time."""
+
+    def setUp(self):
+        self.places = jp2.mod("places")
+        self.dir = jp2.tempfile.mkdtemp(prefix="s3-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def group(self):
+        p = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p
+
+    def keeper(self, group, known, wait=0.3, prelude="", *more):
+        k = subprocess.Popen([PYTHON, "-I", "-S", "-c", prelude + self.places.KEEPER, str(wait)]
+                             + list(more), stdin=subprocess.PIPE, env={}, cwd="/",
+                             start_new_session=True)
+        self.addCleanup(lambda: k.poll() is None and (k.kill(), k.wait()))
+        k.stdin.write(("%d %s\n" % (group.pid, known)).encode())
+        k.stdin.flush()
+        time.sleep(0.3)
+        k.stdin.close()     # the lane is gone
+        return k
+
+    def test_the_group_told_is_ended(self):
+        g = self.group()
+        k = self.keeper(g, mod("proc").started(g.pid))
+        self.assertEqual(g.wait(5), -signal.SIGKILL)
+        self.assertEqual(k.wait(5), 0)
+
+    def test_a_number_handed_to_a_stranger_is_not_signalled(self):
+        """The process now at the number told started at another time: it is another's."""
+        g = self.group()
+        k = self.keeper(g, "Thu Jan 1 00:00:00 1970")
+        self.assertEqual(k.wait(5), 0)          # the place is given back
+        with self.assertRaises(subprocess.TimeoutExpired, msg="the keeper ended a stranger"):
+            g.wait(0.5)
+
+    def test_after_its_kill_the_place_is_held_until_the_group_is_gone(self):
+        """S4, `keeper-no-second-wait`: a group that is not gone at the next look after the KILL
+        still holds the place, up to the wait again."""
+        g = self.group()
+        mark = os.path.join(self.dir, "killed")
+        k = self.keeper(g, mod("proc").started(g.pid), 2.0, LATE_KILL, mark, "1.0")
+        self.assertEqual(k.wait(10), 0)
+        with open(mark) as f:
+            held = time.time() - float(f.read())
+        self.assertGreater(held, 0.9)
 
 
 class Z2Keeper(Waits):

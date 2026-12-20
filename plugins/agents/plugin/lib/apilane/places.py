@@ -38,17 +38,32 @@ POLL_SEC = 0.1      # how often a turn that waits looks again, and reads the sto
 MARGIN_SEC = 2
 
 # argv: the seconds from the lane's end to the KILL, or to the place's end where no group was told.
-# stdin, the lane's alone: the process group of the turn's worker and a newline, once it is
-# started; then a byte, where the lane gave the place back. Its end: the lane is gone, so whoever
+# stdin, the lane's alone: the process group of the turn's worker, a space, its leader's start time
+# as `proc.started` prints it, and a newline, once it is started; then a byte, where the lane gave the place back. Its end: the lane is gone, so whoever
 # is left in that group after those seconds is ended with KILL, and the place goes with the group's
 # end, or after as many seconds again where even that ends nothing. It reads no file, since the
 # worker may write its run folder.
 # It cannot end a stranger: the kernel gives a group's number to no new process while one of the
 # group lives, and the keeper looks every 0.1 s from the moment it is told. A group it once saw
-# gone is never signalled, and no number comes round again between two looks.
+# gone is never signalled, and no number comes round again between two looks. Before its KILL it
+# reads the start time of the process with the group's number, where there is one (S3): another
+# than the one told, it signals nothing and gives the place back.
 KEEPER = r"""
 import os, select, sys, time
-wait, group, lives, got = float(sys.argv[1]), 0, False, b"-"
+wait, group, lives, got, known = float(sys.argv[1]), 0, False, b"-", b""
+def mine():
+    # S3: the process of the group's number, where there is one, has the start time told; with
+    # none, the group's number is given to no new process while one of the group lives
+    import subprocess
+    try:
+        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(group)], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=10,
+                           env={"PATH": "/bin:/usr/bin", "LC_ALL": "C", "TZ": "UTC"})
+    except Exception:
+        return False
+    now = b" ".join(r.stdout.split())
+    return bool(known) and (now == known if r.returncode == 0 and now else
+                            r.returncode == 1 and not now)
 def look():
     try:
         os.killpg(group, 0)
@@ -59,14 +74,15 @@ while got and not got.endswith(b"x"):
     if select.select([0], [], [], 0.1 if lives else None)[0]:
         got = os.read(0, 64)
         if got.strip(b"x\n"):
-            group = int(got.strip(b"x\n"))
+            told = got.strip(b"x\n").split(b" ", 1)
+            group, known = int(told[0]), b" ".join(told[1:]).strip()
             lives = True
     lives = lives and look()
 if not got:
     end, killed = time.monotonic() + wait, False
     while lives or not group:
         if time.monotonic() >= end:
-            if killed or not group:
+            if killed or not group or not mine():
                 break
             try:
                 os.killpg(group, 9)
@@ -237,9 +253,11 @@ class Place:
     def began(self, child):
         """The turn's worker is started, the leader of its process group: kept here, and told to
         the keeper in one write, so it has the whole of it or none."""
+        from apilane import proc
         self.child = child
         try:
-            self.keeper.stdin.write(b"%d\n" % child.pid)
+            self.keeper.stdin.write(b"%d %s\n" % (child.pid, (proc.started(child.pid) or "")
+                                                   .encode()))
         except OSError:     # the keeper is gone; the turn runs on
             pass
 

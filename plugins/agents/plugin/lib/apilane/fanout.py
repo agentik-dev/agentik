@@ -975,25 +975,14 @@ class _Run(object):
 
     # -- a stop -----------------------------------------------------------
     def _group(self, slot):
-        """The process group of the slot's running turn, or None. On an endpoint it is that of the
-        child the lane started, never what run.json names, which the worker may write; what that
-        child left in its group is the turn's until its place is given back."""
-        if self.free:
-            from apilane import places as _places
-            child = slot.child
-            return _places.group_of(child) if child is not None else None
-        try:
-            with open(os.path.join(self.roots.state, "runs", slot.run, "run.json")) as f:
-                rec = json.load(f)
-        except (OSError, ValueError):
-            return None
-        pid = rec.get("pid") if isinstance(rec, dict) else None
-        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
-            return None
-        known = rec.get("pid_started")
-        if known and self.started is not None and self.started(pid) != known:
-            return None
-        return pid
+        """The process group of the slot's last turn, or None: that of the child the lane started,
+        known by its handle, for either kind of provider (R41), never what run.json names, which
+        the worker or its check may write. The child is kept after its turn (S4): once it is
+        reaped, `group_of` names its group only while no process has its number, so a stop
+        reaches what it left in its group and never another's."""
+        from apilane import places as _places
+        child = slot.child
+        return _places.group_of(child) if child is not None else None
 
     @staticmethod
     def _alive(group):
@@ -1154,19 +1143,27 @@ class _Run(object):
                 named.append(name())
             return inner() if inner is not None else 0.0
         kwargs = dict(kwargs, tick=tick)
-        if self.free:
-            def began(child):
-                slot.child = child
+        def began(child):
+            slot.child = child
+            if place is not None:
                 place.began(child)
+        if self.free:
             kwargs.update(provider=slot.choice.endpoint, grant_usd=0.0)
-            kwargs.update(began=began)
+        kwargs.update(began=began)      # R41: the lane knows the turn's process by its handle
         try:
             return run_shard(shard, **kwargs)
         finally:
             if place is not None:
                 place.free()
-                slot.child = None
             name()
+
+    @staticmethod
+    def _own_turn(slot, run_shard, kwargs):
+        """A turn with no provider (R41): the lane knows its process by its handle, for a stop;
+        its command line, environment and profile are as before."""
+        def began(child):
+            slot.child = child
+        return run_shard(slot.shard, **dict(kwargs, began=began))
 
     def mend(self, run_shard):
         """`run_shard` for a helper's later turns, each with a place of its own; a stop in the
@@ -1356,7 +1353,7 @@ class _Run(object):
             if error is not None:
                 raise error
             kwargs = dict(kwargs, grant_usd=slot.grant, fanout=self.job.id, number=slot.number)
-            raw = run_shard(slot.shard, **kwargs) if slot.choice is None else self.turn(
+            raw = self._own_turn(slot, run_shard, kwargs) if slot.choice is None else self.turn(
                 slot, slot.place, run_shard, slot.shard, kwargs)
         except Exception as e:  # a shard that raises is a failed shard
             error = e
