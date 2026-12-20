@@ -8,6 +8,7 @@ Every worker is a stub child. No test starts the real CLI or a model, opens a ke
 byte anywhere or reads the live home: each home, checkout and user file is in a temp folder, and
 every name, url and key is made up. No listener is opened.
 """
+import errno
 import io
 import json
 import os
@@ -1646,6 +1647,51 @@ class K4Lanes(Waits):
 
 
 # ------------------------------------------------------------------ what a worker writes is not believed
+FIRST = """
+import sys, threading, time
+sys.path.insert(0, sys.argv[1])
+from apilane import places
+mine = places.Places(sys.argv[2])
+for n in range(200):
+    while time.time() < float(sys.argv[3]) + n * 0.01:
+        pass
+    try:
+        mine.check({"http://server.example:%d" % (n + 1)})
+    except places.PlaceError as e:
+        print(n, e.code, e.fields["why"], flush=True)
+"""
+
+
+class Z3FirstUse(Waits):
+    def test_two_processes_at_a_servers_first_use(self):
+        """Each server's files are made by both at one moment, and neither is refused."""
+        at = str(time.time() + 1.0)
+        two = [subprocess.Popen([sys.executable, "-I", "-B", "-c", FIRST, jp2.LIB, self.roots.state,
+                                 at], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+               for _ in range(2)]
+        self.assertEqual([p.communicate(timeout=60)[0] for p in two], ["", ""])
+        self.assertEqual([p.returncode for p in two], [0, 0])
+        self.assertEqual(len(os.listdir(self.state("places"))), 400)
+
+    def test_an_open_that_goes_on_failing_is_refused_and_any_other_fault_at_once(self):
+        places = mod("places")
+        for code, most in ((errno.ENOENT, places.OPEN_TRIES), (errno.EACCES, 1)):
+            with self.subTest(errno.errorcode[code]):
+                tries = []
+
+                def opened(name, flags, mode=0o777, **k):
+                    if not flags & os.O_CREAT:
+                        return real(name, flags, mode, **k)
+                    tries.append(name)
+                    raise OSError(code, os.strerror(code))
+                real = os.open
+                with mock.patch.object(places.os, "open", opened), \
+                        self.assertRaises(places.PlaceError) as got:
+                    places.Places(self.roots.state).check([self.key()])
+                self.assertEqual((got.exception.code, got.exception.fields["why"], len(tries)),
+                                 ("place.file", os.strerror(code), most))
+
+
 class Z1Group(Waits):
     """The worker may write its run folder. The group the lane ends, and the one a keeper waits
     on, is that of the child the lane started, whatever run.json says."""

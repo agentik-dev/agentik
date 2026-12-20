@@ -18,6 +18,7 @@ A lane killed with SIGKILL leaves its worker for up to the watcher's grace (`run
 keeper then holds the place until that worker's group has ended, so no new worker starts beside it.
 """
 import collections
+import errno
 import fcntl
 import hashlib
 import os
@@ -30,6 +31,7 @@ import threading
 import time
 
 FOLDER = "places"
+OPEN_TRIES = 50     # of a lock's file that another process makes at the same moment
 POLL_SEC = 0.1      # how often a turn that waits looks again, and reads the stop
 # What the keeper adds to the watcher's grace where the lane ended before it told a group.
 MARGIN_SEC = 2
@@ -104,13 +106,18 @@ class Places:
         return fd
 
     def _open(self, at, name):
-        """A lock's file, made where there is none."""
+        """A lock's file, made where there is none. On macOS the open fails with ENOENT where
+        another process makes the file at that moment, so it is then tried again."""
         path = os.path.join(self.folder, name)
-        try:
-            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600,
-                         dir_fd=at)
-        except OSError as e:
-            raise _bad(path, e.strerror or type(e).__name__)
+        for left in reversed(range(OPEN_TRIES)):
+            try:
+                fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600,
+                             dir_fd=at)
+                break
+            except OSError as e:
+                if e.errno != errno.ENOENT or not left:
+                    raise _bad(path, e.strerror or type(e).__name__)
+                time.sleep(0.001)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
             os.close(fd)
