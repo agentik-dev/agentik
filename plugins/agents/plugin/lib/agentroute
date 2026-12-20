@@ -222,6 +222,7 @@ def resolve_local(model):
     local/<name>             -> the provider <name>, its model
     local/<name>/<model>     -> the provider <name>, that model
     local/<tag:x>            -> local_default's provider, that tag
+    local/<a listed model>   -> local_default's provider, that model (a slash in it too)
     <anything with ':'>      -> local_default's provider, as-is
     An undeclared <name> gives (UNKNOWN_BACKEND, name); a model that goes to local_default
     where it names no endpoint provider gives (NO_DEFAULT, model).
@@ -239,9 +240,9 @@ def resolve_local(model):
             return default(tail)
         if head in PROVIDERS:
             return PROVIDERS[head], (tail or PROVIDERS[head].model)
-        if tail:
+        if tail and rest not in LOCAL_MODELS:
             # local/<name>/<rest> with <name> undeclared names a provider that is not there,
-            # whatever <rest> holds (R20)
+            # whatever <rest> holds (R20), unless the whole rest is a listed local model (R23)
             return UNKNOWN_BACKEND, head
         if ":" in rest or rest in LOCAL_MODELS:
             return default(rest)
@@ -522,6 +523,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 declared = ", ".join(sorted(PROVIDERS)) or "none"
                 msg = (f"agentroute: no provider named {hit[1]!r}. Declared: {declared}. "
                        f"Declare it under providers in {TABLE.source}, then restart the router.")
+                if "/" in body["model"][len("local/"):]:
+                    msg += (" To send a model id that holds a slash to the default provider, "
+                            "name it local/default/<model id>.")
                 route_name, backend = "local-unknown-backend", hit[1]
             else:
                 msg = (f"agentroute: {hit[1]!r} goes to the provider local_default names, and "

@@ -2336,6 +2336,26 @@ def fix5_checks() -> None:
                   f"{st} {st2} {len(B.seen)} {data[:200]!r}")
             reach_stop(proc)
 
+    print("== fix5 G2: under local/, a rest that is whole a listed model goes to the default ==")
+    cfg.write_text(f"providers:\n{v_entry}local_default: v\n", encoding="utf-8")
+    proc, port = reach_serve(env(AGENTROUTE_LOCAL_MODELS="listed-model,org/listed"))
+    for model, want in (("local/org/listed", "org/listed"), ("local/v", "made-up-one"), ("local/v/other", "other"),
+                        ("local/v/a/b", "a/b"), ("local/v/x:tag", "x:tag"), ("local/default", "made-up-one"),
+                        ("local/default/other", "other"), ("local/default/x:tag", "x:tag"),
+                        ("listed-model", "listed-model"), ("org/listed", "org/listed"), ("some:tag", "some:tag"),
+                        ("local/some:tag", "some:tag"), ("local/listed-model", "listed-model"),
+                        ("hf.co/org/m:Q4", "hf.co/org/m:Q4"), ("local/default/org/listed", "org/listed")):
+        V.seen.clear()
+        st, _, _ = reach_post(port, model)
+        got = V.seen[-1]["body"].get("model") if V.seen else None
+        check(st == 200 and got == want, f"{model}: served at the default as {want}", f"{st} {got}")
+    for model in ("local/typo/x", "local/org/other", "local/hf.co/org/m:Q4"):
+        V.seen.clear()
+        st, _, data = reach_post(port, model)
+        check(st == 404 and not V.seen and b"local/default/<model id>" in data,
+              f"{model}: a 404 whose words name local/default/<model id>", f"{st} {len(V.seen)} {data[:300]!r}")
+
+    reach_stop(proc)
 
 
 
