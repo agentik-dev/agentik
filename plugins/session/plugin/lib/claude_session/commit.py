@@ -167,6 +167,13 @@ def _env(index=None) -> dict:
     return env
 
 
+def _reason(err) -> str:
+    """git's stderr less its advice, the lines that open `hint:`, the others in their order: a
+    git older than 2.46 prints the graft advice under the gate's rule (s2-gate-graft-advice R2)."""
+    return "".join(ln for ln in err.decode(errors="replace").splitlines(keepends=True)
+                   if not ln.startswith("hint:"))
+
+
 def _git(cwd, *args, z=False, stdin=None, index=None):
     p = subprocess.run(("git",) + args, cwd=cwd, env=_env(index), input=stdin,
                        stdin=None if stdin is not None else DEVNULL,
@@ -769,7 +776,11 @@ def _witnessed(top, cwd, name, paths, argv, msg, env, gated, caller, wall, index
         old = _head(top)
         code, said, err = _git(cwd, "commit", "-q", "--only", *msg, "--", *paths)
         if code != 0:                   # git's reason on stdout ("nothing to commit") too
-            sys.stderr.write(err.decode(errors="replace") or said and said + "\n")
+            # R8: a reason is never lost: stderr as it came where nothing else is left;
+            # R11: a blank line beside the advice is nothing
+            text = _reason(err)
+            sys.stderr.write(text.strip() and text or said and said + "\n"
+                             or err.decode(errors="replace"))
             raise Red("commit", _code(code))
         sha = _head(top)                # this call's commit: no other call holds the lock
         _drop(snap)

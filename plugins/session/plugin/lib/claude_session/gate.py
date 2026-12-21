@@ -1991,7 +1991,8 @@ def grant_env(e: dict) -> dict:
     by `land.sanitized_git_env`, the rule a check's `land.bare_env` runs `make check` with, so a
     command job (`-- make check` among them) reads what a `--check` job reads; the entry's `env`
     holds the barrier its caller read (`entry_env`). The owner's ruling on update 19, Part 1.2
-    (a): the same rule sets GIT_NO_REPLACE_OBJECTS=1 and GIT_GRAFT_FILE /dev/null and drops
+    (a): the same rule sets GIT_NO_REPLACE_OBJECTS=1 and GIT_GRAFT_FILE /dev/null (with
+    GIT_ADVICE=0, so the graft advice /dev/null brings stays quiet: s2-gate-graft-advice) and drops
     GIT_REPLACE_REF_BASE, GIT_OBJECT_DIRECTORY and GIT_ALTERNATE_OBJECT_DIRECTORIES, for every
     job kind (`--check`, a command, `land`, `batch-merge`, `publish`)."""
     from . import land
@@ -3019,7 +3020,8 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
         return branch == tree["branch"] and res.get("key") == tree["key"]
     for n in names:
         res = _load(result_path(root, n))
-        if res is None:
+        if res is None or res.get("id") != n or type(res.get("exit")) is not int \
+                or not 0 <= res["exit"] <= 255:
             continue
         item = {**{k: res.get(k) for k in DONE_KEYS}, "head": _clean_head(res.get("head")),
                 "land": land_branch(res.get("command"))}
@@ -3034,6 +3036,12 @@ def status(root, now, alive=_alive, fx: Fx | None = None, repo: str | None = Non
             continue
         if mine(res.get("repo")) or landed(res, item["land"]):
             done.append(item)
+    # _finish publishes a result before removing its entry and refreshing runner.json.
+    # Show it once, after calculating waits. Strict machine counts keep both active lists.
+    if not strict:
+        finished = {x["id"] for x in done}
+        running = [x for x in running if x["id"] not in finished]
+        queued = [x for x in queued if x["id"] not in finished]
     runner = {"pid": live.get("pid"), "since": live.get("since")} if live else None
     st = {"running": running, "queued": queued, "done": done, "runner": runner}
     if want is None:
