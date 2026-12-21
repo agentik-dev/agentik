@@ -374,3 +374,143 @@ def test_parallel_stale_open(two, plain, monkeypatch):
             stale.result(timeout=5)
     assert replies(sender, lid) == [reply]
     assert lines.show(root, lid)["state"] == "closed as done"
+
+
+def test_read_error_under_lock(two, plain, monkeypatch):
+    a, b = two
+    lid = send(b, a)
+    receiver = str(a.resolve())
+    src = lines.box(state(), receiver) / (lid + ".json")
+    original, read = src.read_bytes(), Path.read_text
+
+    def fail(path, *args, **kwargs):
+        if path == src:
+            raise PermissionError
+        return read(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", fail)
+        with pytest.raises(lines.Refused, match="permissions"):
+            lines.close(state(), receiver, lid, "done")
+    assert src.read_bytes() == original
+    assert lines.close(state(), receiver, lid, "done")[0]
+
+
+@pytest.mark.parametrize("replay", [True, False])
+def test_reply_link_collision(two, plain, monkeypatch, replay):
+    a, b = two
+    receiver, sender = (str(p.resolve()) for p in two)
+    root, lid = state(), send(b, a)
+    link, first = os.link, []
+
+    def collide(src, dest):
+        if dest.parent == lines.box(root, sender) and not first:
+            first.append(dest)
+            if replay:
+                link(src, dest)
+            else:
+                dest.write_bytes(b"other")
+        return link(src, dest)
+
+    monkeypatch.setattr(os, "link", collide)
+    reply, _ = lines.close(root, receiver, lid, "done")
+    assert replies(sender, lid) == [reply]
+    assert (first[0].stem == reply) is replay
+    if not replay:
+        assert first[0].read_bytes() == b"other"
+
+
+@pytest.mark.parametrize("stage", ["taken", "linked", "unlink"])
+def test_interrupted_transfer_receipt(three, plain, monkeypatch, stage):
+    a, b, c = three
+    home, sender, target = (str(p.resolve()) for p in three)
+    root, lid = state(), send(b, c)
+    hb, tb = lines.box(root, home), lines.box(root, target)
+    moving = hb / lines.MOVING / (lid + ".json")
+    assert lines.mark_opened(root, lid, home) is None
+    link, unlink, fired = os.link, os.unlink, []
+
+    def cut_link(src, dest):
+        link(src, dest)
+        if src == moving and dest.parent == tb and stage != "unlink":
+            fired.append(True)
+            if stage == "linked":
+                raise KeyboardInterrupt
+            assert lid in take(target, "other")
+            raise OSError(errno.EIO, "uncertain")
+
+    def cut_unlink(p, *args, **kwargs):
+        if p == moving and stage == "unlink":
+            fired.append(True)
+            raise KeyboardInterrupt
+        return unlink(p, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", cut_link)
+        patch.setattr(os, "unlink", cut_unlink)
+        if stage == "taken":
+            lines._carry(root, target, "reader")
+        else:
+            with pytest.raises(KeyboardInterrupt):
+                take(target)
+    assert fired and not (hb / moving.name).exists()
+    reply, _ = lines.close(root, target, lid, "done")
+    assert replies(sender, lid) == [reply]
+    assert marks(c) and not marks(a)
+    assert not take(target) and not moving.exists()
+    assert lines.show(root, lid)["state"] == "closed as done"
+
+
+def test_retained_transfer_notice(three, plain, monkeypatch):
+    from test_lr3_standing import routed_back
+    a, b, c = three
+    home, _, target = (str(p.resolve()) for p in three)
+    root, lid = state(), routed_back(c, b)
+    moving = lines.box(root, home) / lines.MOVING / (lid + ".json")
+    unlink = os.unlink
+
+    def cut(p, *args, **kwargs):
+        if p == moving:
+            raise PermissionError
+        return unlink(p, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", cut)
+        assert lid in take(target)
+    assert moving.exists()
+    now = time.time() + lines.KEEP + 2
+    lines.prune(root, now)
+    assert lines.show(root, lid)["state"] == "printed"
+    assert not take(target) and not moving.exists()
+    lines.prune(root, now)
+    assert lines.show(root, lid) is None
+
+
+def test_unresolved_notice_is_inspectable(two, plain, monkeypatch, capsys):
+    a, b = two
+    receiver, sender = (str(p.resolve()) for p in two)
+    root, req = state(), send(b, a)
+    lid, _ = lines.close(root, receiver, req, "done")
+    dest = lines.box(root, sender)
+    link = os.link
+
+    def fail(src, dst):
+        if dst.parent in (dest / lines.CLOSED, dest):
+            raise PermissionError
+        return link(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", fail)
+        with pytest.raises(lines.Refused, match="list --closed"):
+            lines.close(root, sender, lid, "done")
+    monkeypatch.chdir(b)
+    monkeypatch.setenv("CODEX_THREAD_ID", "reader")
+    claim = dest / lines.CLOSING / (lid + ".json")
+    original = claim.read_bytes()
+    rc, out, _ = verb(capsys, "list", "--closed")
+    assert rc == 0 and f"{lid}  closure unconfirmed" in out
+    assert not scan(sender, lid) and lid not in line_inbox.snapshot(root, sender, "reader")
+    assert not take(sender)
+    assert original == claim.read_bytes() and not marks(b)
+    with pytest.raises(lines.Refused, match="unresolved"):
+        lines.close(root, sender, lid, "done")
