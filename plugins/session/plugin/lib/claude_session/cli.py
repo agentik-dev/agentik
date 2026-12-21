@@ -2006,12 +2006,13 @@ def _named(path: str, paths) -> bool:
     return False
 
 
-def _commit_one(workdir: str, paths: list, msg: str) -> None:
+def _commit_one(workdir: str, paths: list, msg: str) -> str | None:
     """fw5 R3: the named paths alone, through `commit`'s core with no check (its witness, its
     lock, `commit --only`), so another writer's staged or edited file stays out."""
     from . import commit as core
     try:
-        code = core.commit_paths(workdir, paths, msg, os.environ)
+        got = []
+        code = core.commit_paths(workdir, paths, msg, os.environ, got)
     except core.Nothing:
         print("nothing to commit")
     except core.Refused as err:
@@ -2019,6 +2020,7 @@ def _commit_one(workdir: str, paths: list, msg: str) -> None:
     else:
         if code != 0:
             _die(f"commit failed: exit {code}; nothing recorded")
+        return got[0] if got else None
 
 
 def _under(full: str, top: str) -> bool:
@@ -2086,7 +2088,7 @@ def _charter_reds(workdir: str, a, theirs: list, hold: str, rel: list) -> list:
     return out
 
 
-def _commit_named(workdir: str, paths: list, msg: str, given=None) -> None:
+def _commit_named(workdir: str, paths: list, msg: str, given=None) -> str | None:
     """Packet rr5b R1 to R5. `own`, `unset` and `broken` (and `out` with no record path named):
     the pin, `_commit_one`. In `out` each path is sorted by its real path: under the work tree
     the call stands in, the clone's; under the records folder, a record; under neither, the
@@ -2187,6 +2189,28 @@ def cmd_checkpoint(args) -> int:
     if getattr(args, "waiting_owner", False) and args.respawn:
         _die("checkpoint --waiting-owner marks a pause for the owner and is never a RESPAWN "
              "close; drop one of the two flags", 2)
+    if (os.environ.get("AGENTIK_HOST") == "codex" or os.environ.get("AGENTIK_CODEX_CHAIN")
+            or os.environ.get("CODEX_THREAD_ID")):
+        from . import codex_chain
+        if not args.commit or args.state or args.waiting_owner:
+            _die("Codex checkpoint needs --commit FILE --respawn --charter FILE", 2)
+
+        def commit():
+            return _commit_named(os.getcwd(), paths, args.message or "checkpoint", args.message)
+
+        rel = args.charter
+        if not rel and os.environ.get("AGENTIK_CHAIN_GEN"):
+            candidates = [p for p in paths if charter.NAME.fullmatch(os.path.basename(p))]
+            if len(candidates) == 1:
+                rel = candidates[0]
+        if not args.respawn and not rel:
+            commit()
+        else:
+            try:
+                codex_chain.checkpoint(os.environ, os.getcwd(), paths, rel, commit)
+            except (ValueError, RuntimeError, OSError) as e:
+                _die(f"Codex checkpoint: {e}", 2)
+        return 0
     mark = _respawn_check(args)
     cfg, _ = sessionconfig.effective()
     workdir = os.getcwd()

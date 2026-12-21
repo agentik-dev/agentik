@@ -11,7 +11,7 @@ launcher takes it back, and the terminal's modes, only after the child is gone.
 The launcher changes nothing of Codex (R1): it reads the record the start made
 (`codex_record`), found by its start time and folder and by the tag that ends its start
 prompt, for the turn's end and the band. It
-restarts only where the newest charter's Next act opens RESPAWN, written after that start,
+restarts only with this generation's committed charter whose Next act opens RESPAWN,
 and the turn has ended and stood `settle` seconds, past `floor` and under `cap` and the stop
 files (R2); it ends only the Codex it started, its own group, an interrupt first, then TERM,
 KILL last (R3). Anything else that ends Codex ends the chain with the reason.
@@ -50,7 +50,8 @@ RECORD_WAIT = 60                    # seconds a start's record may take to appea
 PROMPT_MAX = 16384
 METER = ("After each act, run `agentik session status --host codex` in a shell call of its "
          "own. At its CHECKPOINT line, bring the charter current with a Next act that opens "
-         "RESPAWN:, commit, and end the turn: the launcher restarts this sitting once the turn "
+         "RESPAWN:, run `agentik session checkpoint --commit FILE --respawn --charter FILE` "
+         "with that charter, and end the turn: the launcher restarts this sitting once the turn "
          "has ended. At its EXIT line, land the act in flight the same way and end the turn; "
          "never compact.")
 
@@ -145,11 +146,13 @@ def prompt(start: str) -> str:
     return f"{start.strip()} {METER}"
 
 
-def child_env(env, name: str) -> dict:
+def child_env(env, name: str, gen: int = 1) -> dict:
     out = {k: v for k, v in launch.scrub(env).items()
            if not (k.startswith("CODEX_") and k not in KEEP)}
     for k in (launch.DEPTH_VAR, "RELAY_ROW", hooks.CHAIN_VAR):
         out.pop(k, None)
+    out.pop("AGENTIK_HANDOFF", None)
+    out.update(AGENTIK_HOST="codex", AGENTIK_CHAIN=name, AGENTIK_CHAIN_GEN=str(gen))
     out[CHAIN_VAR] = name
     return out
 
@@ -164,37 +167,85 @@ def command(program: str, args, start_prompt: str) -> list:
     return [program, *[str(a) for a in args], "--", start_prompt]
 
 
-def newest_charter(cwd, d: str) -> Path | None:
-    """The newest `<date>-<n>[-row].md` under the charter folder `d` of `cwd`."""
-    folder = Path(cwd) / d
-    best = None
+def _git(cwd, *args) -> str:
     try:
-        names = os.listdir(folder)
-    except OSError:
-        return None
-    for n in names:
-        m = charter.NAME.match(n)
-        if m:
-            key = (m.group(1), int(m.group(2)))
-            if best is None or key > best[0]:
-                best = (key, folder / n)
-    return best[1] if best else None
+        return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE,
+                                       timeout=5).decode().rstrip("\n")
+    except subprocess.SubprocessError as e:
+        raise ValueError(f"cannot verify the committed charter ({e})") from e
 
 
-def respawn_written(cwd, d: str, since: float) -> Path | None:
-    """The newest charter where its Next act opens RESPAWN and it was written at or after
-    `since`; None otherwise."""
-    p = newest_charter(cwd, d)
-    if p is None:
+def _launch(folder, gen, cwd):
+    data = chain._json(folder / "launch.json") or {}
+    if (type(data.get("gen")) is not int or gen <= 0 or data["gen"] != gen
+            or data.get("cwd") != os.path.realpath(cwd)):
+        raise ValueError("wrong Codex launch generation or working tree")
+    return data
+
+
+def _note(cwd, launch, rel):
+    if not isinstance(rel, str) or not isinstance(launch.get("charter_dir"), str):
+        raise ValueError("missing charter path")
+    path = Path(cwd).resolve() / rel
+    if (not charter.NAME.fullmatch(path.name) or path.parent != Path(cwd).resolve() / launch["charter_dir"]
+            or path.resolve() != path or not path.is_file()
+            or path.relative_to(Path(cwd).resolve()).as_posix() != rel
+            or _git(cwd, "rev-parse", "--show-prefix")):
+        raise ValueError("name a repository-relative charter in the launch directory")
+    line = charter.next_act_line(path.read_text(encoding="utf-8"))
+    if not line or not charter.RESPAWN.match(line):
+        raise ValueError("the charter's Next act must open RESPAWN")
+    return path
+
+
+def _proof(cwd, launch, rel, sha):
+    path = _note(cwd, launch, rel)
+    head = _git(cwd, "rev-parse", "--verify", "HEAD")
+    if not sha or sha != head:
+        raise ValueError("the checkpoint commit is not HEAD")
+    if not _git(cwd, "diff-tree", "--root", "-r", "--name-only", "HEAD", "--", rel):
+        raise ValueError("the checkpoint did not commit a charter change")
+    blob = _git(cwd, "rev-parse", "--verify", f"HEAD:{rel}")
+    if not blob or _git(cwd, "hash-object", "--no-filters", "--", str(path)) != blob:
+        raise ValueError("the charter differs from its committed blob")
+    return blob
+
+
+def handoff_path(folder, gen):
+    return folder / f"handoff-gen-{gen}.json"
+
+
+def verified(folder, gen, cwd):
+    launch = _launch(folder, gen, cwd)
+    data = chain._json(handoff_path(folder, gen))
+    if data is None:
         return None
-    try:
-        st = os.stat(p)
-        line = charter.next_act_line(p.read_bytes().decode("utf-8", "replace"))
-    except (OSError, ValueError):
-        return None
-    if line is None or not charter.RESPAWN.match(line) or st.st_mtime < since:
-        return None
-    return p
+    if type(data.get("gen")) is not int or data["gen"] != gen:
+        raise ValueError("stale handoff generation")
+    blob = _proof(cwd, launch, data.get("charter_path"), data.get("commit_sha"))
+    if data.get("blob_sha") != blob:
+        raise ValueError("wrong charter blob")
+    return data
+
+
+def checkpoint(env, cwd, paths, rel, commit):
+    name = env.get("AGENTIK_CHAIN") or env.get(CHAIN_VAR)
+    folder = home(resolver.state_dir(env), name)
+    gen = int(env.get("AGENTIK_CHAIN_GEN") or "0")
+    if not folder or rel not in paths:
+        raise ValueError("name this chain's charter explicitly in --commit and --charter")
+    target = handoff_path(folder, gen)
+    launch = _launch(folder, gen, cwd)
+    _note(cwd, launch, rel)
+    if target.exists():
+        raise ValueError("this generation already has a handoff")
+    sha = commit()
+    blob = _proof(cwd, launch, rel, sha)
+    _launch(folder, gen, cwd)
+    doc = {"gen": gen, "charter_path": rel, "commit_sha": sha, "blob_sha": blob,
+           "pending_gate_jobs": []}
+    store._write_private(target, json.dumps(doc) + "\n")
+    print(f"checkpoint recorded at {sha} in {target}")
 
 
 def _restore_foreground() -> None:
@@ -328,7 +379,11 @@ class Chain:
     def _chain(self) -> int:
         self.env = env = self.fx.environ()
         program = shutil.which("codex", path=env.get("PATH")) or "codex"
-        kid = child_env(env, self.name)
+        previous = chain._json(self.home / "launch.json")
+        gen = 0 if previous is None else previous.get("gen")
+        if type(gen) is not int or gen < 0:
+            return self._cannot("invalid launch.json generation")
+        incoming = None
         self.started = self.fx.now()
         self._save(chain.LAUNCHER, {"pid": os.getpid(), "started": self.started})
         self._save(chain.START, {
@@ -343,10 +398,26 @@ class Chain:
                         "Auto-review settings")
         while True:
             self.fx.say(self._band())
+            gen += 1
+            self.gen = gen
+            if handoff_path(self.home, gen).exists():
+                return self._cannot("a handoff exists for this launch generation")
+            kid = child_env(env, self.name, gen)
+            text = self.prompt
+            if incoming:
+                kid["AGENTIK_HANDOFF"] = str(incoming)
+                text = ("Read exactly the handoff at $AGENTIK_HANDOFF and its charter_path. "
+                        "Run agentik session resume --inspect before the Next act. " + METER)
             start = self.fx.now()
+            launch_doc = {"gen": gen, "cwd": os.path.realpath(self.cwd),
+                          "charter_dir": self.charter_dir, "started": start}
+            try:
+                store._write_private(self.home / "launch.json", json.dumps(launch_doc) + "\n")
+            except OSError as e:
+                return self._cannot(f"cannot advance launch.json: {e}")
             try:
                 proc = self.fx.spawn(command(program, codex_args(self.args),
-                                             f"{self.prompt} {self.tag}"), kid)
+                                             f"{text} {self.tag}"), kid)
             except OSError as e:
                 self.fx.tty_restore(attrs)
                 self.fx.say(f"{self.name}: codex did not start ({e})")
@@ -360,6 +431,13 @@ class Chain:
                 self.limits = record.limits or self.limits
             reason, code = self._decide(rc, ended_by, why)
             if reason is None:
+                try:
+                    if verified(self.home, gen, self.cwd) != self._handoff:
+                        raise ValueError("handoff changed while stopping")
+                except (OSError, RuntimeError, ValueError) as e:
+                    self.fx.say(f"{self.name}: {e}")
+                    return self._stop(sid, "record", 1, seconds)
+                incoming = handoff_path(self.home, gen)
                 now = self.fx.now()
                 count = self._count(now)
                 entry = {"kind": "restart", "chain": self.key, "seq": self.restarts + 1,
@@ -472,8 +550,12 @@ class Chain:
                 ended_seen = now
             if now - ended_seen < self.g["settle"]:
                 continue
-            p = respawn_written(self.cwd, self.charter_dir, start)
-            if p is None:
+            try:
+                handoff = verified(self.home, self.gen, self.cwd)
+            except (OSError, RuntimeError, ValueError) as e:
+                self._once("handoff:" + str(e), f"restart held: {e}")
+                continue
+            if handoff is None:
                 continue
             if self._stop_file():
                 self._once("stop", "a stop file is written; the chain ends when Codex does")
@@ -496,7 +578,8 @@ class Chain:
             if busy is not None:                                   # C2: once per record and reason
                 self._once("busy:" + busy, f"{busy}; no restart until it ends")
                 continue
-            self._charter = p
+            self._handoff = handoff
+            self._charter = Path(self.cwd) / handoff["charter_path"]
             self.fx.send(proc, signal.SIGINT)
             ended_by, term_at = "launcher", now
 

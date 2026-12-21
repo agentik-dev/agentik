@@ -5,14 +5,19 @@ The session plugin's `run --host codex` and `status --host codex`; the [README](
 `agentik session run --host codex [--profile P] [-- <codex options>]` runs a Codex sitting
 that restarts from its charter, as `run` does for Claude Code. Run it at a terminal, from a
 folder with `history/sittings/`; `-n` prints the first start's command. Each start runs
-`codex <your options> -- <the start prompt>`: the profile's `run.prompt`, then the rule to
+`codex <your options> -- <the start prompt>`: the profile's `run.prompt` on the first start, then the rule to
 run `agentik session status --host codex` after each act, then the chain's tag,
 `[agentik chain <name> <random hex>]`, the same at each start of one launch. The launcher
 reads the record
 Codex writes under `$CODEX_HOME/sessions/` (the one its start made: begun after the start,
 in this folder, and whose first prompt holds the tag, so another Codex's record is never
-taken) and changes nothing of Codex. When the newest charter's Next act opens `RESPAWN`,
-written after that start, and the turn has ended and stood `settle` seconds, past `floor`
+taken) and changes nothing of Codex. Use `agentik session checkpoint --commit FILE --respawn --charter FILE`
+at the repository root with the exact relative charter path. Only a successful commit
+that changes that charter and opens Next act with `RESPAWN` publishes a handoff.
+Each start advances `launch.json`. The successor reads `$AGENTIK_HANDOFF`, the previous
+generation's `handoff-gen-N.json`. If publication fails after a commit, verify HEAD,
+update the charter and checkpoint again. A different HEAD or edited charter holds restart.
+When the handoff verifies and the turn has ended and stood `settle` seconds, past `floor`
 and under `cap`, and no other record of the folder begun since that start has its turn
 open, nor an older one of the folder resumed since, nor a record written since that it cannot read and that names this folder or began under `settle` seconds ago (it names each such record and its reason once, and waits), it interrupts that Codex (TERM, then KILL, if it does not end) and starts a
 fresh one. Before each start, and in its stop line, it prints the band: the project, the

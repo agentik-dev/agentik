@@ -82,11 +82,24 @@ def task_complete(t):
                         "last_agent_message": "made-up"}}
 
 
+NOTE = "history/sittings/2026-12-20-1.md"
+
+
+def checkpoint():
+    from claude_session import cli
+    assert os.environ["AGENTIK_HOST"] == "codex"
+    assert os.environ["AGENTIK_CHAIN"] == os.environ["AGENTIK_CODEX_CHAIN"]
+    assert int(os.environ["AGENTIK_CHAIN_GEN"]) > 0
+    with open(NOTE, "a") as f:
+        f.write("Generation " + os.environ["AGENTIK_CHAIN_GEN"] + "\n")
+    assert cli.main(["checkpoint", "--commit", NOTE]) == 0
+
+
 STUB = r'''#!{python}
 import json, os, signal, sys, time, pathlib
 sys.path.insert(0, {tests!r})
 from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
-from test_codex_chain import user_message
+from test_codex_chain import user_message, checkpoint
 home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
 def mark(s):
     with open(log, "a") as f:
@@ -131,6 +144,7 @@ def charter(next_act):
         "# Sitting 2026-12-20-1: stub\n\n## Next act\n%s\n" % next_act)
 if act in ("respawn", "stubborn", "stubborn2", "midturn"):
     charter("RESPAWN: go on")
+    checkpoint()
     if act == "midturn":
         time.sleep(1.0)
         mark("turn-end")
@@ -165,6 +179,11 @@ def box(tmp_path, monkeypatch):
            "PYTHONPATH": str(ROOT / "plugin" / "lib") + os.pathsep
            + str(ROOT / "plugin" / "lib" / "_vendor"),
            "PYTHONDONTWRITEBYTECODE": "1", "GIT_CEILING_DIRECTORIES": str(tmp_path)}
+    env.update(GIT_AUTHOR_NAME="Tester", GIT_COMMITTER_NAME="Tester",
+               GIT_AUTHOR_EMAIL="demo-author", GIT_COMMITTER_EMAIL="demo-author")
+    from claude_session import resolver
+    state = resolver.state_dir(env)
+    state.mkdir()
     monkeypatch.chdir(crate)
     return {"env": env, "crate": crate, "state": state, "tmp": tmp_path, "home": home,
             "log": tmp_path / "stub.log", "stubs": stubs}
@@ -210,6 +229,9 @@ def _starts(log):
 def test_k3_respawn_after_the_turn_ends_restarts_then_quit_ends_the_chain(box):
     rc, said, log, c = _chain(box, "respawn,quit")
     assert len(_starts(log)) == 2 and "INT" in log, log
+    assert json.loads((c.home / "launch.json").read_text())["gen"] == 2
+    doc = json.loads((c.home / "handoff-gen-1.json").read_text())
+    assert doc["gen"] == 1 and doc["charter_path"] == NOTE and doc["pending_gate_jobs"] == []
     assert c.restarts == 1
     stop = _stops(box)[-1]
     assert stop["reason"] == "quit" and stop["restarts"] == 1
@@ -219,7 +241,8 @@ def test_k3_respawn_after_the_turn_ends_restarts_then_quit_ends_the_chain(box):
 def test_k1_each_start_has_the_same_arguments_and_the_prompt_last(box):
     rc, said, log, c = _chain(box, "respawn,quit", args=["-m", "made-up"])
     starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
-    assert starts[0] == starts[1] and starts[0][:9] == AUTO + ["-m", "made-up", "--"], starts
+    assert starts[0][:-1] == starts[1][:-1] and starts[0][:9] == AUTO + ["-m", "made-up", "--"], starts
+    assert "$AGENTIK_HANDOFF" in starts[1][-1] and starts[1][-1].endswith(c.tag)
     assert starts[0][9] == "made-up start prompt " + c.tag, starts     # B2: the chain's tag last
     assert re.fullmatch(r"\[agentik chain crate-none-codex [0-9a-f]{16}\]", c.tag), c.tag
 
@@ -526,7 +549,7 @@ LATE = r"""#!{python}
 import json, os, signal, sys, time, pathlib
 sys.path.insert(0, {tests!r})
 from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
-from test_codex_chain import user_message
+from test_codex_chain import user_message, checkpoint
 home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
 def mark(s):
     with open(log, "a") as f:
@@ -538,6 +561,7 @@ signal.signal(signal.SIGINT, on_int)
 mark("start")
 c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
 (c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+checkpoint()
 now = time.time()
 time.sleep(2.0)
 d = home / "sessions" / time.strftime("%Y/%m/%d"); d.mkdir(parents=True, exist_ok=True)
@@ -781,7 +805,7 @@ NEWTHREAD = r"""#!{python}
 import json, os, signal, sys, time, pathlib
 sys.path.insert(0, {tests!r})
 from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
-from test_codex_chain import user_message
+from test_codex_chain import user_message, checkpoint
 home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
 def mark(s):
     with open(log, "a") as f:
@@ -807,6 +831,7 @@ with open(b, "a") as f:
 mark("B open")
 c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
 (c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+checkpoint()
 time.sleep(2.0)
 with open(b, "a") as f:
     f.write(json.dumps(task_complete(time.time())) + "\n")
@@ -898,6 +923,7 @@ with open(old, "a") as f:
 mark("old open")
 c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
 (c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+checkpoint()
 time.sleep(2.0)
 with open(old, "a") as f:
     f.write(json.dumps(task_complete(time.time())) + "\n")
@@ -1046,6 +1072,7 @@ with open(old, "a") as f:
 mark("both open")
 c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
 (c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+checkpoint()
 time.sleep(1.5)
 with open(b, "a") as f:
     f.write(json.dumps(task_complete(time.time())) + "\n")
@@ -1074,3 +1101,40 @@ def test_c2_two_holds_in_turn_print_two_lines(box):
     assert "old end" in log and "INT" in log and log.index("old end") < log.index("INT"), log
     held = [l for l in fx.said if "has its turn open" in l]
     assert len(held) == 2 and "rollout-b-" in held[0] and str(old) in held[1], fx.said
+
+
+def test_checkpoint_generation_commit_and_edits(box):
+    _, _, _, c = _chain(box, "quit")
+    env = {"AGENTIK_HOST": "codex", "AGENTIK_CHAIN": c.name, "AGENTIK_CHAIN_GEN": "1"}
+    p = Path(NOTE)
+    p.parent.mkdir(parents=True)
+    p.write_text("## Next act\nRESPAWN: ready\n")
+    args = ["checkpoint", "--commit", NOTE, "--respawn", "--charter", NOTE]
+    target = c.home / "handoff-gen-1.json"
+    assert _run(box, *args, env={**env, "AGENTIK_CHAIN_GEN": "0"})[0] != 0
+    assert not target.exists()
+    Path("excluded").write_text("unrelated")
+    subprocess.run(["git", "add", "excluded"], check=True)
+    hook = Path(".git/hooks/pre-commit")
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o700)
+    assert _run(box, *args, env=env)[0] != 0 and not target.exists()
+    hook.unlink()
+    rc, out, err = _run(box, *args, env=env)
+    assert rc == 0, (out, err)
+    assert subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "HEAD"]).decode().strip() == NOTE
+    doc = json.loads(target.read_text())
+    p.with_name("2026-12-20-99.md").write_text("## Next act\nRESPAWN: unrelated\n")
+    assert codex_chain.verified(c.home, 1, c.cwd) == doc
+    for field, bad in (("gen", 2), ("commit_sha", "0"*40), ("blob_sha", "0"*40),
+                       ("charter_path", "../" + NOTE)):
+        target.write_text(json.dumps({**doc, field: bad}))
+        with pytest.raises(ValueError):
+            codex_chain.verified(c.home, 1, c.cwd)
+    target.write_text(json.dumps(doc))
+    p.write_text("## Next act\nRESPAWN: edited\n")
+    with pytest.raises(ValueError):
+        codex_chain.verified(c.home, 1, c.cwd)
+    _, _, _, c = _chain(box, "quit")
+    with pytest.raises(ValueError):
+        codex_chain.verified(c.home, 1, c.cwd)

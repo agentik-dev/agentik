@@ -54,6 +54,8 @@ INHERITED = ("ANTHROPIC_MODEL", "CLAUDE_SESSION_PROFILE", "CLAUDE_SESSION_CONFIG
              # the marks of the Claude Code session the suite runs in, which `run`
              # refuses (S20 ruling 10)
              "CLAUDECODE", "CLAUDE_CODE_SESSION_ID",
+             "AGENTIK_HOST", "AGENTIK_CHAIN", "AGENTIK_CHAIN_GEN", "AGENTIK_CODEX_CHAIN",
+             "AGENTIK_HANDOFF", "CODEX_THREAD_ID",
              # the marks of an engine `security-review` started, which the pin rule reads
              # (packet sr1b G1; review 1 F8)
              "AGENTIK_SECURITY_RUN", "CLAUDE_CODE_SUBAGENT_MODEL",
