@@ -495,7 +495,7 @@ def test_k4_no_limits_read_unknown(box):
 
 def test_k4_no_record_is_said(box):
     rc, out, err = _run(box, "status", "--host", "codex")
-    assert rc == 2 and "no Codex record of this folder" in err
+    assert rc == 1 and "no Codex record" in err
 
 
 
@@ -713,7 +713,8 @@ def test_b1_the_launchers_band_and_status_survive_a_reset_out_of_range(box):
     (d / "rollout-x-made-up-0009.jsonl").write_text("".join(
         json.dumps(l) + "\n" for l in (meta_line("made-up-0009", box["crate"], NOW),
                                        task_started(NOW), tc)))
-    lines, code = codex_chain.status_lines(box["env"], box["crate"], 0.8)
+    lines, code = codex_chain.status_lines({**box["env"], "CODEX_THREAD_ID": "made-up-0009"},
+                                          box["crate"], 0.8)
     assert code == 0 and "week 34% (resets unknown)" in lines[0], lines
 
 
@@ -857,18 +858,49 @@ def test_b3_a_second_record_with_its_turn_open_holds_the_restart(box):
     assert len(held) == 1, fx.said                      # said once
 
 
-@pytest.mark.parametrize("argv,want", [
-    (("status", "--all"), "no open sitting"),
-    (("status", "--all", "--json"), None),
-])
-def test_b4_status_all_or_json_inside_codex_is_mains(box, argv, want):
-    rc, out, err = _run(box, *argv, env={"CODEX_THREAD_ID": "0199aaaa-made-up-0001"})
-    assert rc == 0, (out, err)
-    if want:
-        assert out.strip() == want, out
-    else:
+def test_b4_status_resolves_host_before_formatting(box):
+    env = {**_record(box, 50000), "CLAUDE_CODE_SESSION_ID": "other-session"}
+    _record(box, 170000, tid="other-thread-0002")
+    for flags in ([], ["--host", "codex"]):
+        rc, out, err = _run(box, "status", "--json", *flags, env=env)
+        assert rc == 0, (out, err)
         doc = json.loads(out)
-        assert doc["schema"] == "agentik.session.sittings/1" and doc["sittings"] == [], doc
+        assert doc["host"] == "codex" and doc["thread_id"] == env["CODEX_THREAD_ID"]
+        assert doc["context"] == 50000 and doc["window"] == 200000
+    rc, out, err = _run(box, "status", "--host", "claude", "--json", env=env)
+    assert rc == 2 and "no meter" in err
+    rc, out, err = _run(box, "status", "--all", "--json", env=env)
+    assert rc == 0 and json.loads(out)["sittings"][0]["host"] == "codex"
+    rc, out, err = _run(box, "status", "--all", env=env)
+    assert rc == 0 and "codex" in out.lower()
+
+
+@pytest.mark.parametrize("env", [{"CODEX_THREAD_ID": "missing-thread"}, {"AGENTIK_CODEX_CHAIN": "demo"}])
+def test_unavailable_thread_never_borrows_another(box, env):
+    _record(box, 50000)
+    rc, out, err = _run(box, "status", "--json", env=env)
+    assert rc == 1 and json.loads(out)["available"] is False, (out, err)
+
+
+@pytest.mark.parametrize("n,check,stop", [
+    (206719, False, False), (206720, True, False), (232559, True, False), (232560, True, True)])
+def test_live_window_thresholds(box, n, check, stop):
+    env = _record(box, n)
+    p = codex_record.by_thread(codex_record.sessions(box["env"]), env["CODEX_THREAD_ID"])
+    p.write_text(p.read_text().replace('"model_context_window": 200000', '"model_context_window": 258400'))
+    rc, out, err = _run(box, "status", "--json", env=env)
+    assert rc == 0, (out, err)
+    doc = json.loads(out)
+    assert (doc["checkpoint_tokens"], doc["exit_tokens"]) == (206720, 232560)
+    assert doc["checkpoint"] is check and doc["exit"] is stop
+    rc, out, err = _run(box, "status", env=env)
+    assert ("CHECKPOINT:" in out) is check and ("EXIT:" in out) is stop
+
+
+def test_limits_need_positive_evidence():
+    week = {"window_minutes": 10080, "used_percent": 5}
+    assert codex_record.five_hour({"primary": week}) == "unknown"
+    assert codex_record.five_hour({"primary": {"window_minutes": 300, "unlimited": True}}) == "absent"
 
 
 # ---- The owner's B6: Codex starts in Auto-review mode by default -----------------------------

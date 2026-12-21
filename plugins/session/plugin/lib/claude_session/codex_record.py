@@ -511,10 +511,23 @@ def configured_model(env) -> str | None:
     return None
 
 
+def five_hour(limits) -> str:
+    """A weekly window alone says nothing about a five-hour allowance."""
+    window = windows(limits).get(FIVE_HOURS, {})
+    if window.get("unlimited") is True:
+        return "absent"
+    used = window.get("used_percent")
+    if type(used) in (int, float) and 0 <= used <= 100:
+        return "present"
+    return "unknown"
+
+
 def band(cwd, model, limits, now: float | None = None) -> str:
     """`band: <project> · <model> · 5h <use> · week <use>`; a use not in the record is
     `unknown`, never 0."""
     now = time.time() if now is None else now
     w = windows(limits)
+    five = ("no five-hour limit" if five_hour(limits) == "absent"
+            else "5h " + _use(w.get(FIVE_HOURS), now, False))
     return (f"band: {project(cwd)} · {clean(model) if model else 'model unknown'} · "
-            f"5h {_use(w.get(FIVE_HOURS), now, False)} · week {_use(w.get(WEEK), now, True)}")
+            f"{five} · week {_use(w.get(WEEK), now, True)}")

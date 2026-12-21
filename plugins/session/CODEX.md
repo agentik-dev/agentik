@@ -26,7 +26,10 @@ them, or where a reset is no time the platform can show). Its lock and saved sta
 from a Claude Code chain's.
 
 `agentik session status --host codex` (the default inside Codex, where `CODEX_THREAD_ID` is
-set, unless `--all`, `--json` or `--transcript` is given, which read as for Claude Code)
+set or `AGENTIK_CODEX_CHAIN` names a chain) reads only the current thread. Use
+`--host claude` for Claude, including transcripts. Both text and `--json` exit 1 if the
+Codex meter is unavailable. Use `--all` to list open sessions on both hosts.
+The Codex meter
 prints the band, the context's percent of the record's window and its zone, a
 `CHECKPOINT` line past the profile's `checkpoint_at`, and an `EXIT` line past 90%.
 

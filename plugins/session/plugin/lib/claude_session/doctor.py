@@ -131,11 +131,10 @@ class Report:
         return bool(self.checks) and all(c.ok for c in self.checks)
 
     def as_dict(self) -> dict:
-        """The plug's doctor read (packet ak5 R8): `ok` says the read ran; `failed`, `warned`,
-        and `unknown` count the statuses, so "no check failed" is `failed` 0."""
+        """The doctor read reports the same health verdict as the command's exit code."""
         from .plug import withheld     # plug imports this module; a secret's text stays out
         st = [c.status for c in self.checks]
-        doc = {"schema": "agentik.doctor/1", "ok": True, "tool": "session",
+        doc = {"schema": "agentik.doctor/1", "ok": exit_code(self) == 0, "tool": "session",
                "failed": st.count("fail"), "warned": st.count("warn")}
         if "unknown" in st:
             doc["unknown"] = st.count("unknown")

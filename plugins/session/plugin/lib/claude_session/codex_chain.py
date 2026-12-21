@@ -660,36 +660,79 @@ CHECKPOINT_TAIL = ("bring the charter current with a Next act that opens RESPAWN
 EXIT_LINE = "EXIT: land the act in flight at a checkpoint, then end the turn; never compact"
 
 
-def status_lines(env, cwd, checkpoint_at: float, policy=None) -> tuple[list, int]:
-    """`status --host codex`: the band first, then the context's percent and zone, then the
-    CHECKPOINT and EXIT lines where the context is past the profile's thresholds."""
+def readings(r, checkpoint_at, policy=None):
+    """One calculation for JSON, text and hooks. Round only the displayed percentage."""
+    from decimal import Decimal, ROUND_CEILING
     from . import budget
+
+    def threshold(fraction):
+        if r.window:
+            return int((Decimal(str(fraction)) * r.window).to_integral_value(rounding=ROUND_CEILING))
+
+    check, end = threshold(checkpoint_at), threshold(EXIT_SHARE)
+    used = 100 * r.context / r.window if r.context and r.window else None
+    return {"thread_id": r.meta["id"], "observed_at": r.last_at, "model": r.model,
+            "context": r.context, "window": r.window, "pct_context": r.pct(),
+            "zone": budget.zone_for(used, policy or budget.Policy()),
+            "checkpoint_tokens": check, "exit_tokens": end,
+            "checkpoint": r.context >= check if used is not None else None,
+            "exit": r.context >= end if used is not None else None,
+            "five_hour_limit": codex_record.five_hour(r.limits)}
+
+
+def sittings(env, now):
+    """The same activity window as the Claude sitting list, including resumed threads."""
+    seen, rows = set(), []
+    for path in reversed(codex_record.recent(codex_record.sessions(env), now - hooks.OPEN_S)):
+        try:
+            r = codex_record.Reader(path).read()
+        except codex_record.Unread:
+            continue
+        if r.last_at is None or abs(now - r.last_at) > hooks.OPEN_S or r.meta["id"] in seen:
+            continue
+        seen.add(r.meta["id"])
+        rows.append(dict(host="codex", session_id=r.meta["id"], at=r.last_at,
+                         pct_context=r.pct(), pct_turns=None, profile=None,
+                         zone=readings(r, 0.8)["zone"]))
+    return rows
+
+
+def status(env, cwd, checkpoint_at, policy=None):
+    tid = env.get("CODEX_THREAD_ID")
+    doc = {"host": "codex", "thread_id": tid, "available": False,
+           "chain": env.get("AGENTIK_CHAIN") or env.get(CHAIN_VAR)}
     root = codex_record.sessions(env)
-    tid = env.get("CODEX_THREAD_ID") or ""
-    path = (codex_record.by_thread(root, tid) if tid else None) or (
-        None if tid else codex_record.newest(root, cwd))
-    if path is None:
-        return [f"no Codex record of {'this thread' if tid else 'this folder'} under "
-                f"{root}"], 2
+    path = codex_record.by_thread(root, tid) if tid else None
     try:
+        if not path:
+            raise codex_record.Unread(f"no Codex record of this thread under {root}")
         r = codex_record.Reader(path).read()
+        if r.meta["id"] != tid:
+            raise codex_record.Unread("the record belongs to another thread")
     except codex_record.Unread as e:
-        return [f"the Codex record cannot be read: {e}"], 2
-    out = [codex_record.band(cwd, r.model, r.limits)]
-    pct = r.pct()
-    pol = policy or budget.Policy()
+        doc["error"] = f"Codex meter unavailable: {e}"
+        return doc, [doc["error"]], 1
+    doc.update(readings(r, checkpoint_at, policy))
+    doc["band"] = codex_record.band(cwd, r.model, r.limits)
+    out = [doc["band"]]
+    pct = doc["pct_context"]
     if pct is None:
-        out.append("context: unknown (no token count in the record yet) · zone unknown")
-        return out, 0
-    out.append(f"context: {pct:g}% ({r.context}/{r.window}) · zone "
-               f"{budget.zone_for(pct, pol)}")
-    share = r.context / r.window              # F5: the unrounded share, never the printed one
-    if share >= checkpoint_at:
+        doc["error"] = "Codex meter unavailable: no token count or window in the record yet"
+        out.append(doc["error"])
+        return doc, out, 1
+    doc["available"] = True
+    out.append(f"context: {pct:g}% ({r.context}/{r.window}) · zone {doc['zone']}")
+    if doc["checkpoint"]:
         out.append(f"CHECKPOINT: {pct:g}% context ({r.context}/{r.window}); "
                    + CHECKPOINT_TAIL)
-    if share >= EXIT_SHARE:
+    if doc["exit"]:
         out.append(EXIT_LINE)
-    return out, 0
+    return doc, out, 0
+
+
+def status_lines(env, cwd, checkpoint_at: float, policy=None) -> tuple[list, int]:
+    _, lines, code = status(env, cwd, checkpoint_at, policy)
+    return lines, code
 
 
 def dry_line(program, args, start_prompt, env, name) -> str:

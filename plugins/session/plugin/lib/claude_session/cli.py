@@ -576,21 +576,32 @@ def cmd_status(args) -> int:
     each helper out with its expected end (nw4 R10). `--all` (packet su4, R3): every open
     sitting, one line each, or `agentik.session.sittings/1`."""
     env = os.environ
-    host = getattr(args, "host", None)               # row s2-codex-respawn K4
-    plain = not (getattr(args, "all", False) or getattr(args, "json", False)
-                 or getattr(args, "transcript", None))    # F4: those read as on main
-    if host == "codex" or (host is None and plain and env.get("CODEX_THREAD_ID")
-                           and not env.get("CLAUDE_CODE_SESSION_ID")):
+    host = getattr(args, "host", None)
+    if getattr(args, "all", False):
+        from . import codex_chain
+        now = time.time()
+        rows = [] if host == "codex" else hooks.sittings(env, now)
+        if host != "claude":
+            rows.extend(codex_chain.sittings(env, now))
+            rows.sort(key=lambda r: r["at"], reverse=True)
+        if args.json:
+            print(plug.dumps(plug.envelope("sittings", {"sittings": rows})))
+        elif rows:
+            for row in rows:
+                prefix = "codex " if row.get("host") == "codex" else ""
+                print(prefix + hooks.sittings_lines([row])[0])
+        else:
+            print("no open sitting")
+        return 0
+    if host == "codex" or (host is None and (env.get("CODEX_THREAD_ID")
+                                              or env.get("AGENTIK_CODEX_CHAIN"))):
+        if getattr(args, "transcript", None):
+            _die("status --transcript needs --host claude", 2)
         return _status_codex(args)
 
     def warned(sdir) -> dict:              # pf1 F3: the resolved file's warning, where set
         w = hooks._regular_json(sdir / "resolved.json").get("profile_warning")   # in READERS
         return {"profile_warning": w} if isinstance(w, str) and w else {}
-    if getattr(args, "all", False):        # packet su4, R3: every open sitting, a read
-        rows = hooks.sittings(env, time.time())
-        print(plug.dumps(plug.envelope("sittings", {"sittings": rows})) if args.json
-              else "\n".join(hooks.sittings_lines(rows)))
-        return 0
     state = resolver.state_dir(env)
     if args.transcript:
         stem = os.path.splitext(os.path.basename(args.transcript))[0]
@@ -2496,8 +2507,11 @@ def _status_codex(args) -> int:
         cp = float(_codex_session(cwd, env).get("checkpoint_at") or 0.8)
     except resolver.ResolveError:
         cp = 0.8
-    lines, code = codex_chain.status_lines(env, cwd, cp)
-    print("\n".join(lines), file=sys.stdout if code == 0 else sys.stderr)
+    doc, lines, code = codex_chain.status(env, cwd, cp)
+    if args.json:
+        print(plug.dumps({**plug.envelope("meter", doc), "ok": code == 0}))
+    else:
+        print("\n".join(lines), file=sys.stdout if code == 0 else sys.stderr)
     return code
 
 
