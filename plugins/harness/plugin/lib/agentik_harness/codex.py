@@ -74,15 +74,31 @@ def rules():
     return "\n".join(lines) + "\n"
 
 
-def instructions(home, repos):
+def instructions(home, repos, folder=None):
     # Keep the personal source separate from the scoped rules. Never change a repo file.
     user = (home / ".claude/CLAUDE.md").read_text()
-    body = [BEGIN, user]
-    trees = sorted(set(repo.parent for repo in repos))
-    for tree in trees:
+    edits = json.loads(read(home / ".config/agentik/codex.json") or "{}")
+    if not isinstance(edits, dict) or set(edits) - {"trees", "drop_lines"}:
+        raise ValueError("expected trees and drop_lines in codex.json")
+    trees = edits.get("trees", sorted({str(repo.parent) for repo in repos}))
+    drop = edits.get("drop_lines", [])
+    if not trees or not all(isinstance(group, list) and
+                            all(isinstance(line, str) and line for line in group)
+                            for group in (trees, drop)):
+        raise ValueError("invalid instruction edit table")
+    lines = user.splitlines()
+    for old in drop:
+        if lines.count(old) != 1:
+            raise ValueError("a host-only personal instruction changed")
+        lines.remove(old)
+    body = [BEGIN, "\n".join(lines)]
+    for name in trees:
+        tree = home / name[2:] if name.startswith("~/") else Path(name)
+        if not tree.is_absolute() or ".." in tree.parts:
+            raise ValueError("instruction tree must be an absolute path")
         body.extend(["## In %s and below" % tree, (tree / "CLAUDE.md").read_text()])
     text = "\n".join(body + [END, ""])
-    old = read(home / ".codex/AGENTS.md")
+    old = read((folder or home / ".codex") / "AGENTS.md")
     if BEGIN in old or END in old:
         if old.count(BEGIN) != 1 or old.count(END) != 1 or old.index(BEGIN) > old.index(END):
             raise ValueError("invalid managed instruction block")
@@ -108,6 +124,20 @@ def skill(source, name):
     header, count = re.subn(r"(?m)^allowed-tools:.*(?:\n  - .*)*\Z", "", header)
     if count != 1:
         raise ValueError("unexpected skill tools for " + name)
+    commands = {"session": ("status", "profile", "set", "checkpoint", "doctor", "report", "gate"),
+                "decisions": ("init",), "spec": ()}
+    for verb in commands[name]:
+        old = "/" + name + ":" + verb
+        if old not in body:
+            raise ValueError("skill command changed: " + old)
+        body = body.replace(old, "agentik " + name + " " + verb)
+    if name == "decisions":
+        old = "- The owner audits a hand-kept CLAUDE.md by typing `/decisions:audit-claude-md`.\n"
+        if body.count(old) != 1:
+            raise ValueError("skill audit instruction changed")
+        body = body.replace(old, "")
+    if "/" + name + ":" in body:
+        raise ValueError("unmapped skill command")
     return header.replace("name: " + name, "name: agentik-" + name, 1) + "---\n" + body
 
 
@@ -135,9 +165,7 @@ def sync(env, repos, preview, render=False):
             raise ValueError("foreign agentik.rules, preserve or relocate it before sync")
         targets[policy] = rules()
         if render:
-            if folder != home / ".codex":
-                raise ValueError("instructions require the default Codex home")
-            targets[folder / "AGENTS.md"] = instructions(home, roots)
+            targets[folder / "AGENTS.md"] = instructions(home, roots, folder)
             for name in ("session", "decisions", "spec"):
                 candidates = [d / "plugins" / name / "plugin/skills" / name / "SKILL.md"
                               for repo in roots for d in (repo, repo.parent / "agentik")]
@@ -148,6 +176,10 @@ def sync(env, repos, preview, render=False):
                 if read(path) and not read(path).startswith("---\nname: agentik-" + name + "\n"):
                     raise ValueError("foreign skill at " + str(path))
                 targets[path] = skill(source.read_text(), name)
+        for target in targets:
+            base = home if home in target.parents else folder
+            if target.resolve() != base.resolve() / target.relative_to(base):
+                raise ValueError("refusing redirected Codex sync target " + str(target))
         for path, content in targets.items():
             old = read(path)
             action = {"host": "codex", "target": str(path),

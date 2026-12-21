@@ -77,3 +77,31 @@ class TestCodex(unittest.TestCase):
             cmd = codex.command(Path("/usr/bin/false"), event)
             r = subprocess.run(["/bin/sh", "-c", cmd], capture_output=True)
             self.assertEqual(r.returncode, code)
+
+    def test_scoped_instruction_edits_and_skills(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            (home / ".claude").mkdir()
+            (home / ".claude/CLAUDE.md").write_text("Personal\nOther host only\n")
+            tree = home / "tree"
+            tree.mkdir()
+            (tree / "CLAUDE.md").write_text("36. **Commits.** Commit by explicit path.\n")
+            folder = home / ".config/agentik"
+            folder.mkdir(parents=True)
+            (folder / "codex.json").write_text(json.dumps(
+                {"trees": ["~/tree"], "drop_lines": ["Other host only"]}))
+            text = codex.instructions(home, [tree / "repo"])
+            self.assertIn("36. **Commits.**", text)
+            self.assertNotIn("Other host only", text)
+            (home / ".claude/CLAUDE.md").write_text("Personal\nChanged host line\n")
+            with self.assertRaises(ValueError):
+                codex.instructions(home, [tree / "repo"])
+        top = Path(__file__).resolve().parents[2]
+        for name in ("session", "decisions", "spec"):
+            source = top / name / "plugin/skills" / name / "SKILL.md"
+            if not source.exists():
+                self.skipTest("requires the suite checkout")
+            result = codex.skill(source.read_text(), name)
+            self.assertIn("name: agentik-" + name, result)
+            self.assertNotIn("allowed-tools:", result)
+            self.assertNotIn("/" + name + ":", result)

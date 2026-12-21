@@ -64,6 +64,11 @@ From the workspace root, preview the configuration in an external owner terminal
 policy and instruction changes. Review them before running the same command without
 `--dry-run`. Omit `--instructions` to leave personal instructions and skills untouched.
 The sync keeps foreign hooks, prints sandbox settings and leaves config.toml alone.
+By default the renderer reads the personal instruction file and each named
+repository's parent CLAUDE.md. An optional ~/.config/agentik/codex.json may supply
+a list of tree paths under \"trees\" and exact personal lines to omit under
+\"drop_lines\". A missing or duplicated line stops the preview. The renderer
+preserves text outside the managed block and leaves repository instructions intact.
 Trust the resulting hooks in Codex with `/hooks`. Repeat the trust check after hook changes.
 
 Use `agentik session doctor --host codex --json` to distinguish configured hooks, a
