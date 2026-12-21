@@ -2840,7 +2840,9 @@ def cmd_line(args) -> int:
     verb = args.line_verb
     text = getattr(args, "text", None) if verb == "send" else None
     start = None if text is not None else lines.here(env)   # in5t R2: a text names no sender
-    by = env.get("CLAUDE_CODE_SESSION_ID")                  # ln1 L1: kept, never printed
+    # Keep one private sender identity across send, inbox, show and close, even
+    # when the Codex process inherited the outer session's environment.
+    by = env.get("CODEX_THREAD_ID") or env.get("CLAUDE_CODE_SESSION_ID")
     try:
         if verb == "wait":
             return _line_wait(root, env)
@@ -2873,7 +2875,7 @@ def cmd_line(args) -> int:
             raise lines.Refused(lines._clean(f"line {verb}: {start} is in no checkout"))
         if verb == "inbox":
             from . import line_inbox
-            return line_inbox.run(root, here, env, args.after, args.timeout)
+            return line_inbox.run(root, here, env, by, args.after, args.timeout)
         if sweep:
             return _line_stranded(root, here, args)
         if verb == "close":

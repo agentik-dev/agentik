@@ -55,6 +55,47 @@ def test_arrivals_between_calls_and_receipts(repos, capsys, monkeypatch):
     assert back in out and "reply" in out and new_id not in out and file_id not in out
 
 
+@pytest.mark.parametrize("form", ["file", "text"])
+@pytest.mark.parametrize("inherited", [False, True])
+def test_cli_thread_exclusion_and_receipts(repos, monkeypatch, capsys, form, inherited):
+    sender, recipient = repos
+    if inherited:
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "outer-session")
+    monkeypatch.setenv("CODEX_THREAD_ID", "first-thread")
+    path = sender / "request.md"
+    path.write_text("A request")
+    arg = str(path) if form == "file" else "A notice"
+    rc, out, err = verb(capsys, "send", str(recipient), "--" + form, arg)
+    assert rc == 0, err
+    lid = out.strip()
+    assert lines.ID.fullmatch(lid)
+
+    def check(checkout, thread, item, own):
+        monkeypatch.chdir(checkout)
+        monkeypatch.setenv("CODEX_THREAD_ID", thread)
+        footer = codex_statusline.text({"thread": {"id": thread, "workspace": {"cwd": str(checkout)}}})
+        assert ("inbox 1" in footer) == (not own)
+        assert (item in read(capsys)[1]) == (not own)
+        rc, out, err = verb(capsys, "show", item)
+        assert rc == 0, err
+        assert "by" not in json.loads(out)["pointer"]
+        assert json.loads(out)["state"] == ("waiting" if own else "opened")
+        assert ("first-thread" not in out and "second-thread" not in out
+                and "outer-session" not in out)
+
+    check(recipient, "first-thread", lid, True)
+    check(recipient, "second-thread", lid, False)
+    rc, out, err = verb(capsys, "close", lid, "--as", "done")
+    assert rc == 0, err
+    if form == "file":
+        reply = out.strip()
+        assert lines.ID.fullmatch(reply)
+        check(sender, "second-thread", reply, True)
+        check(sender, "first-thread", reply, False)
+    else:
+        assert "no sender" in out
+
+
 def test_arrival_during_poll_and_stable_timeout(repos, capsys, monkeypatch):
     from claude_session import line_inbox
     a, b = repos

@@ -97,15 +97,14 @@ def _print(token, rows):
         print(f"All messages: {lines.LIST}. To record a receipt: {lines.SHOW} ID")
 
 
-def run(root, checkout, env, after, timeout):
-    if lines.taker({"cwd": checkout, "session_id": env.get("CODEX_THREAD_ID")}, env) != checkout:
+def run(root, checkout, env, sid, after, timeout):
+    if lines.taker({"cwd": checkout, "session_id": sid}, env) != checkout:
         raise lines.Refused("line inbox: run in the receiving checkout as its coordinator")
     if after is not None and not re.fullmatch("[a-f0-9]{32}", after):
         raise lines.Refused("line inbox: use the cursor printed by " + COMMAND)
     if timeout is not None and (not after or not 1 <= timeout <= 3600):
         raise lines.Refused("line inbox: --timeout requires --after and 1 to 3600 seconds")
     deadline = time.monotonic() + (timeout or 60)
-    sid = env.get("CODEX_THREAD_ID") or env.get("CLAUDE_CODE_SESSION_ID")
     while True:
         rows = snapshot(root, checkout, sid)
         token = cursor(checkout, rows)
