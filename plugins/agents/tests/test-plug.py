@@ -198,7 +198,7 @@ class Plug(unittest.TestCase):
                 self.assertIn(s["key"][4:], ("enabled", "max_fanout_usd", "max_day_usd",
                                              "console_limit_usd", "proxy", "ca_file",
                                              "write_repos", "max_month_usd",
-                                             "check_wall_sec", "check_memory_mb"))   # al21 R9
+                                             "check_wall_sec", "check_memory_mb", "opus_model"))   # al21 R9
             self.assertIn(s["type"], TYPES, s["key"])
             self.assertEqual(s["source"], {"layer": "default", "path": None, "line": None}, s["key"])
             self.assertTrue(all(v["layer"] in names for v in s["values"]), s["key"])

@@ -628,21 +628,24 @@ def price_checks() -> None:
           "unknown model is unpriced rather than assumed")
 
     print("== the 5.x price rows (packet a-s3, ruling 9) ==")
-    for m, want in (("claude-opus-5-5", (4.00, 20.00)), ("claude-fable-5-1", (10.00, 50.00)),
+    for m, want in (("claude-opus-5-6", (4.00, 20.00)), ("claude-opus-5-5", (4.00, 20.00)),
+                    ("claude-fable-5-1", (10.00, 50.00)),
                     ("claude-sonnet-5-5", (2.00, 10.00)), ("claude-haiku-5-5", (0.10, 0.50))):
         check(cc.rates(m) == want, f"{m} is priced at {want[0]:g}/{want[1]:g}", str(cc.rates(m)))
         check(cc.rates(m + "[1m]") == want, f"{m}[1m] folds into {m}", str(cc.rates(m + "[1m]")))
     one_m_read = {"in": 0, "out": 0, "cr": 1_000_000, "cw": 0}
-    for m, want in (("claude-opus-5-5", 0.20), ("claude-sonnet-5-5", 0.10), ("claude-fable-5-1", 0.25),
+    for m, want in (("claude-opus-5-6", 0.20), ("claude-opus-5-5", 0.20),
+                    ("claude-sonnet-5-5", 0.10), ("claude-fable-5-1", 0.25),
                     ("claude-haiku-5-5", 0.10 * cc.CACHE_READ_MULT),
                     ("claude-sonnet-5", 2.00 * cc.CACHE_READ_MULT)):
         got = cc.predicted_cost(m, one_m_read)
         check(got is not None and abs(got - want) < 1e-12,
               f"{m}: 1M cache reads cost ${want:g} (a per-model rate overrides the multiplier "
               f"where the list names one)", str(got))
-    got = cc.predicted_cost("claude-opus-5-5", {"in": 1000, "out": 2000, "cr": 100_000, "cw": 10_000})
-    check(got is not None and abs(got - 0.114) < 1e-12,
-          "opus 5.5: input, output, cache read and cache write together", str(got))
+    for m in ("claude-opus-5-5", "claude-opus-5-6"):
+        got = cc.predicted_cost(m, {"in": 1000, "out": 2000, "cr": 100_000, "cw": 10_000})
+        check(got is not None and abs(got - 0.114) < 1e-12,
+              f"{m}: input, output, cache read and cache write together", str(got))
     # packet a-s7, ruling 3: the page's model table and footnote (Pricing page, as of
     # 2026-10-14): Sonnet 5's $2/$10 launch price is now its standard price.
     check(cc.rates("claude-sonnet-5") == (2.00, 10.00), "claude-sonnet-5 is priced at the page's 2/10",
