@@ -2,6 +2,7 @@
 
 import json
 import os
+import tempfile
 
 from agentik_term import term
 from agentik_harness.band import read_meter
@@ -71,6 +72,21 @@ class BannerUsageTest(HarnessBase):
                     "context_window_size": 1000000, "current_usage": {"input_tokens": tokens},
                 })
                 self.assertIn("(" + expected + ")", line)
+
+    def test_agy_context_rounds_once_with_and_without_a_meter(self):
+        for persist in (False, True):
+            for tokens, percent in ((281749, 80), (281750, 81), (281751, 81)):
+                with self.subTest(persist=persist, tokens=tokens), tempfile.TemporaryDirectory(dir=self.tmp) as home:
+                    env = {"HOME": home, "XDG_STATE_HOME": os.path.join(home, "state")}
+                    payload = {"cwd": self.repo, "context_window": {"current_usage": {"input_tokens": tokens}}}
+                    if persist:
+                        payload["conversation_id"] = "conv-round"
+                    line = render_statusline(payload, env=env, plain=True)
+                    if persist:
+                        meter = read_meter("conv-round", env=env)
+                        self.assertEqual(meter["estimated_tokens"], tokens)
+                        self.assertEqual(meter["ratio"], 0.805)
+                    self.assertIn("(%d%% CHECKPOINT)" % percent, line)
 
     def test_queue_uses_the_session_state_root_even_before_its_first_gate(self):
         def populate(root, count):

@@ -1249,7 +1249,9 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None,
 
     ctx_k = int(round(tokens / 1000.0))
     ceil_k = int(round(ceiling / 1000.0))
-    pct_i = _display_percent(ratio)
+    # The Antigravity meter rounds its ratio to four places before rendering.
+    display_ratio = Decimal(tokens) / ceiling if resolved_host == "agy" and tokens and ceiling > 0 else ratio
+    pct_i = _display_percent(display_ratio)
     bar_str = _bar(ratio, width=8)
 
     open_g = _count_open_gates(env=env)
