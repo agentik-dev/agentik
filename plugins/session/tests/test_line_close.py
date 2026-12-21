@@ -416,6 +416,7 @@ def test_reply_link_collision(two, plain, monkeypatch, replay):
     monkeypatch.setattr(os, "link", collide)
     reply, _ = lines.close(root, receiver, lid, "done")
     assert replies(sender, lid) == [reply]
+    assert not list(first[0].parent.glob(".new.*.tmp"))
     assert (first[0].stem == reply) is replay
     if not replay:
         assert first[0].read_bytes() == b"other"
@@ -703,7 +704,9 @@ def test_take_keeps_the_limit_and_gets_past_faulty_files(two, plain, monkeypatch
     assert lid in take(here)
 
 
-def test_publish_finishes_during_a_failed_read(two, plain, monkeypatch):
+@pytest.mark.parametrize("finish", ["before", "after"])
+@pytest.mark.parametrize("fail_cleanup", [False, True])
+def test_publish_finishes_during_a_failed_read(two, plain, monkeypatch, finish, fail_cleanup):
     a, b = two
     here, there = [str(p.resolve()) for p in two]
     root, lid = state(), send(b, a)
@@ -727,13 +730,100 @@ def test_publish_finishes_during_a_failed_read(two, plain, monkeypatch):
         hooks.append(pool.submit(take, there))
         assert ready.wait(5)
 
+    unlink, cleaned = os.unlink, []
+
+    def cleanup(path, *args, **kwargs):
+        if path.parent == box and path.suffix == ".tmp":
+            cleaned.append(path)
+            if finish == "before":
+                resume.set()
+                assert hooks[0].result(5) is None
+            if fail_cleanup:
+                raise PermissionError
+        return unlink(path, *args, **kwargs)
+
     with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
         patch.setattr(os, "link", publish)
+        patch.setattr(os, "unlink", cleanup)
         try:
-            reply, _ = lines.close(root, here, lid, "done")
+            if fail_cleanup:
+                with pytest.raises(lines.Refused, match="published, cleanup failed"):
+                    lines.close(root, here, lid, "done")
+            else:
+                reply, _ = lines.close(root, here, lid, "done")
         finally:
             resume.set()
         assert hooks[0].result(5) is None
+    if fail_cleanup:
+        reply, = replies(there, lid)
+    assert len(cleaned) == 1 and cleaned[0].exists() == fail_cleanup
     assert replies(there, lid) == [reply]
     assert reply in take(there)
     assert not take(there)
+
+
+@pytest.mark.parametrize("kind", ["reply", "malformed"])
+@pytest.mark.parametrize("linked", [False, True])
+def test_inaccessible_prefix(two, plain, kind, linked):
+    receiver, sender = two
+    here, there = [str(p.resolve()) for p in two]
+    root = state()
+    box = lines.box(root, there)
+    good = send(receiver, sender)
+    for n in range(lines.ASIDE_MOST):
+        if kind == "reply":
+            reply, _ = lines.close(root, here, send(sender, receiver), "done")
+            p = box / (reply + ".json")
+        else:
+            p = box / ("%012x.json" % n)
+            p.write_text("invalid")
+        if linked:
+            os.link(p, box / (".new.%d.tmp" % n))
+        p.chmod(0)
+        os.utime(p, (1, 1))
+        with pytest.raises(PermissionError):
+            p.read_bytes()
+    delivered = []
+    for _ in range(2):
+        before = set((box / lines.ASIDE).glob("*.json"))
+        delivered.append(take(there))
+        assert len(set((box / lines.ASIDE).glob("*.json")) - before) <= lines.ASIDE_MOST
+    assert sum(good in (text or "") for text in delivered) == 1
+
+
+@pytest.mark.parametrize("stage", ["write", "lock", "link"])
+def test_early_reply_failure_removes_temp(two, plain, monkeypatch, stage):
+    a, b = two
+    here, there = [str(p.resolve()) for p in two]
+    root, lid = state(), send(b, a)
+    box = lines.box(root, there)
+    create, link, pack = os.open, os.link, lines._pack
+    denied = []
+
+    def deny():
+        denied.append(stage)
+        raise PermissionError
+
+    def encode(ptr, verb):
+        if stage == "write" and "closes" in ptr and list(box.glob(".new.*.tmp")):
+            deny()
+        return pack(ptr, verb)
+
+    def acquire(path, flags, *args, **kwargs):
+        if stage == "lock" and not flags & os.O_CREAT and Path(path).parent == box:
+            deny()
+        return create(path, flags, *args, **kwargs)
+
+    def publish(src, dst):
+        if stage == "link" and dst.parent == box:
+            deny()
+        link(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lines, "_pack", encode)
+        patch.setattr(os, "open", acquire)
+        patch.setattr(os, "link", publish)
+        with pytest.raises(lines.Refused, match="reply delivery unconfirmed"):
+            lines.close(root, here, lid, "done")
+    assert denied == [stage]
+    assert not list(box.glob(".new.*.tmp")) and not replies(there, lid)

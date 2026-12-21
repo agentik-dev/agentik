@@ -76,7 +76,7 @@ import stat
 import sys
 import time
 import unicodedata
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from . import gate, records
@@ -352,7 +352,20 @@ def _load(p: Path, *, strict_io=False, taking=False):
             return None
         # During publication a reply also has its temp name. Check before
         # reading, since the publisher may finish while the read fails.
-        if not strict_io and not (taking and st.st_nlink > 1):
+        if taking and st.st_nlink > 1:
+            try:
+                with _exclusive(p) as held:
+                    if not held:
+                        raise FileNotFoundError
+            except BlockingIOError:
+                # A transfer can still deliver an ordinary request. Never
+                # set aside a failed read that began under a publisher lock,
+                # even if cleanup fails and leaves both names behind.
+                ptr = gate._load(p)
+                if ptr is None or "closes" in ptr:
+                    raise
+                return ptr
+        elif not strict_io:
             return gate._load(p)
         ptr = gate._load(p, strict=True)
         if ptr is None:                     # the strict reader's only missing-file result
@@ -433,17 +446,16 @@ def _new(root, ptr: dict, verb: str) -> str:
     for _ in range(8):
         tmp = b / f".new.{os.getpid()}.{secrets.token_hex(8)}.tmp"
         ptr = dict(ptr, id=secrets.token_hex(6))
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(_pack(ptr, verb))
-        linked = False
         dest = b / f"{ptr['id']}.json"
-        try:
-            # Hold the reply inode across publication, including a replay of
-            # link. A hook must not free the waiting name between attempts.
-            lock = _exclusive(tmp) if "closes" in ptr else nullcontext(True)
-            with lock as held:
-                if not held:
+        linked = False
+        # Keep the reply locked through the unlink attempt. Register the
+        # lock only after the write, but clean up even if either step fails.
+        with ExitStack() as locks:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(_pack(ptr, verb))
+                if "closes" in ptr and not locks.enter_context(_exclusive(tmp)):
                     raise OSError("reply changed before publication")
                 try:
                     os.link(tmp, dest)
@@ -454,13 +466,13 @@ def _new(root, ptr: dict, verb: str) -> str:
                             continue
                         raise
                 linked = True
-        finally:
-            try:
-                os.unlink(tmp)
-            except OSError as exc:
-                if linked and "closes" in ptr:
-                    raise _Published(ptr["id"]) from exc
-                raise
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError as exc:
+                    if linked and "closes" in ptr:
+                        raise _Published(ptr["id"]) from exc
+                    raise
         return ptr["id"]
     raise Refused(f"{verb}: no free id")
 
@@ -870,9 +882,12 @@ def take(root, payload: dict, env, start: bool = False) -> str | None:
         for p in _oldest(src):
             try:
                 ptr = _load(p, taking=True)
+            except BlockingIOError:
+                continue
             except OSError:
-                # An unreadable reply must keep its name during publication.
-                _take_move(p, b / ASIDE, None, unreadable=True)
+                # Only a completed move consumes the set-aside allowance.
+                if _take_move(p, b / ASIDE, None, unreadable=True) is None:
+                    continue
                 aside += 1
                 if aside >= ASIDE_MOST:
                     return None
@@ -895,7 +910,9 @@ def take(root, payload: dict, env, start: bool = False) -> str | None:
                 moved = _move(got, b / ASIDE)
             else:                           # lr2 A5: straight aside, never through `taken/`
                 moved = _take_move(p, b / ASIDE, ptr)
-            if moved is not None and not told:
+            if moved is None:
+                continue
+            if not told:
                 _report(root, ptr, p.stem, t, why or TOO_LONG)
             aside += 1
             if aside >= ASIDE_MOST:
