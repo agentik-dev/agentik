@@ -1,0 +1,244 @@
+"""Auggie handovers for the terminal supervisor. Each spawn gets a new private meter."""
+
+import hashlib
+import os
+import re
+import shlex
+import stat
+import time
+import uuid
+
+from . import drivers
+from .band import modify_meter, patch_meter, read_meter, valid_conversation_id
+from .conversations_client import _emit_json, _has_live_interactive_supervisor, build_handover_prompt
+from .session_loop import MIN_USER_TURNS
+
+LAUNCH = "AGENTIK_AUGGIE_LAUNCH"
+START_TIMEOUT = 30
+
+
+def _digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _read(path):
+    """One bounded, nonempty Next act. Never follow a replacement symlink or wait on a pipe."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("handover must be a regular file")
+        raw = f.read(65537)
+    if len(raw) > 65536:
+        raise ValueError("handover exceeds 64 KiB")
+    text = raw.decode("utf-8")
+    parts = re.split(r"(?im)^##[ \t]+Next act[ \t]*\r?$", text)
+    if len(parts) != 2 or "\0" in text:
+        raise ValueError("handover needs exactly one Next act heading")
+    act = re.split(r"(?m)^#{1,2}\s+", parts[1], maxsplit=1)[0].strip()
+    if not act or re.match(r"(?i)^(none|no pending work|nothing pending)\b", act):
+        raise ValueError("no pending Next act")
+    return _digest(text), act
+
+
+def _active(env):
+    key = env.get(LAUNCH)
+    if (env.get("AGENTIK_ROLE") not in (None, "", "driver")
+            or env.get("AGENTIK_DRIVER") != "auggie"
+            or not env.get("AGENTIK_LAUNCH_ID") or key != "auggie-" + env["AGENTIK_LAUNCH_ID"]
+            or not valid_conversation_id(key) or not _has_live_interactive_supervisor(env)):
+        return None
+    doc = read_meter(key, env) or {}
+    if doc.get("supervisor_pid") != env.get("AGENTIK_SUPERVISOR_PID") or doc.get("closed"):
+        return None
+    return key
+
+
+def _prompt(payload):
+    """Use the first nonblank text, preserving whitespace for exact matching."""
+    for field in ("prompt", "user_prompt"):
+        text = payload.get(field)
+        if isinstance(text, str) and text.strip():
+            return text
+    return None
+
+
+def _count_turn(doc, payload, prompt):
+    """Keep only enough distinct owner turns for the floor, without storing prompt text."""
+    if prompt is None or _digest(prompt) == doc.get("expected"):
+        return
+    seen = doc.setdefault("owner_turn_ids", [])
+    if len(seen) >= MIN_USER_TURNS:
+        return
+    # Without a host turn id, treat identical text conservatively as a replay.
+    key = _digest(prompt)
+    for field in ("turn_id", "message_id", "prompt_id", "event_id"):
+        value = payload.get(field)
+        if type(value) in (int, str) and value != "":
+            key = _digest("%s:%s" % (field, value))
+            break
+    if key not in seen:
+        seen.append(key)
+        doc["user_turns"] = len(seen)
+
+
+def observe(event, payload, sid, mark, env):
+    """Bind this generation to one session and ask for a handover at most once."""
+    key = _active(env)
+    if not key or not sid or payload.get("agent_id") or payload.get("parent_session_id"):
+        return {}
+    reply = {}
+
+    def update(doc):
+        if doc.get("closed") or doc.get("session_id", sid) != sid:
+            return None
+        doc["session_id"] = sid
+        if event in ("UserPromptSubmit", "PreToolUse"):
+            doc["agent_state"] = "working"
+            prompt = _prompt(payload)
+            if event == "UserPromptSubmit":
+                _count_turn(doc, payload, prompt)
+            # The first explicit prompt supersedes any provisional tool evidence.
+            if doc.get("expected") and prompt is not None:
+                doc.setdefault("submitted", _digest(prompt) == doc["expected"])
+            elif event == "PreToolUse" and doc.get("expected"):
+                doc["tool_observed"] = True
+        elif event == "Stop":
+            state = str(payload.get("agent_state") or "").lower()
+            busy = state in ("working", "tool_use", "reviewing", "initializing", "error")
+            busy = busy or any(payload.get(k) for k in (
+                "error", "running_subagents", "tool_confirmation_pending", "continuationActive",
+                "pending_tool_calls", "running_tools"))
+            doc["agent_state"] = "working" if busy else "idle"
+            if not busy and mark == "RESPAWN" and not doc.get("handover_state"):
+                if doc.get("handover_requested") or payload.get("stop_hook_active"):
+                    reply["systemMessage"] = "Agentik: handover already requested. This Stop passes."
+                else:
+                    doc["handover_requested"] = 1
+                    reason = ("RESPAWN: write a concise handover with a ## Next act section. "
+                              "Run agentik harness respawn --handover FILE with its path, "
+                              "then finish this turn. If no work remains use --done.")
+                    reply["hookSpecificOutput"] = {
+                        "hookEventName": "Stop", "decision": "block", "reason": reason}
+        return doc
+
+    return reply if modify_meter(key, update, env, create=False) else {}
+
+
+def record(args, env, out, err):
+    """Publish only to this live wrapper. Never contact another host's conversation service."""
+    path = args.charter or args.handover
+    try:
+        if not args.done and not path:
+            raise ValueError("use --handover FILE or --charter FILE")
+        if path:
+            path = os.path.abspath(path)
+        digest = None if args.done else _read(path)[0]
+        key = _active(env)
+        current = (read_meter(key, env) or {}) if key else {}
+        if not current.get("session_id"):
+            if path and not args.done:
+                err.write("No active Auggie supervisor. Start a fresh session with:\n"
+                          "agentik harness session --host auggie --handover %s\n" % shlex.quote(path))
+                return 2
+            raise ValueError("no active Auggie supervisor")
+        # A host can supply multiple ids. A matching contract id must never
+        # mask a different native session id from a nested process.
+        ids = {drivers.read_contract(env).session_id, args.conversation_id}
+        for name in ("AUGMENT_SESSION_ID", "AUGGIE_SESSION_ID"):
+            if env.get(name):
+                ids.add(drivers.contract_for_hook("auggie", {"session_id": env[name]}, env).session_id)
+        ids.discard(None)
+        kind = "done" if args.done else ("charter" if args.charter else "handover")
+
+        def publish(doc):
+            if (doc.get("closed") or doc.get("handover_state") or not doc.get("session_id")
+                    or doc.get("supervisor_pid") != env["AGENTIK_SUPERVISOR_PID"]
+                    or ids - {doc["session_id"]}):
+                return None
+            if not args.dry_run:
+                doc.update(handover_state="completed", handover_kind=kind,
+                           handover_path=None if args.done else path, digest=digest,
+                           handed_over_at=round(time.time(), 3))
+            return doc
+
+        saved = publish(current) if args.dry_run else modify_meter(key, publish, env, create=False)
+        if not saved:
+            raise ValueError("no bound session, already recorded, or cannot save handover")
+        if args.json or args.dry_run:
+            _emit_json(out, dict(ok=True, recorded=not args.dry_run, dry_run=args.dry_run,
+                                 done=args.done, successor_cid=None, predecessor_cid=saved["session_id"],
+                                 handover_state=saved.get("handover_state"), handover_kind=kind,
+                                 handed_over_at=saved.get("handed_over_at"), source_path=path,
+                                 handover_path=saved.get("handover_path"), warnings=[]))
+        elif args.done:
+            out.write("Auggie session completed with no pending work.\n")
+        else:
+            out.write("Auggie handover recorded. Finish this turn.\n")
+        return 0
+    except (ValueError, OSError) as exc:
+        err.write("respawn: %s\n" % exc)
+        return 2
+
+
+class AuggieAdapter:
+    """Use a positional initial instruction, never a resume or continuation token."""
+
+    def __init__(self, flags, source=None):
+        self.flags = []
+        remaining = iter(flags)
+        for token in remaining:
+            name = token.split("=", 1)[0]
+            if name in ("--resume", "--continue", "-r", "-c", "--session-id"):
+                if "=" not in token and name not in ("-c", "--continue"):
+                    next(remaining, None)
+                continue
+            if name in ("-p", "--print", "--prompt", "-i") or not token.startswith("-"):
+                raise ValueError("use the session -i option for supervised Auggie prompts")
+            self.flags.append(token)
+            if name in ("--model", "-m", "--workspace-root", "--rules", "--mode") and "=" not in token:
+                self.flags.append(next(remaining, ""))
+        self.used = set()
+        self.previous = None
+        self.expected = None
+        self.key = None
+        self.source = source
+
+    def seed(self, path, digest=None):
+        got, act = _read(path)
+        if digest is not None and got != digest:
+            raise ValueError("handover changed after recording")
+        if got in self.used:
+            raise ValueError("this handover has already been submitted")
+        self.used.add(got)
+        prompt = build_handover_prompt("interactive", handover_path=path)
+        prompt += "\nNext act (execute once):\n" + act
+        self.expected = _digest(prompt)
+        self.source = path
+        return self.flags + [prompt]
+
+    def prepare(self, supervisor):
+        supervisor.launch_id = str(uuid.uuid4())
+        self.key = "auggie-" + supervisor.launch_id
+        if not patch_meter(self.key, {"supervisor_pid": str(os.getpid()), "expected": self.expected,
+                                      "agent_state": "starting"}, env=supervisor.env):
+            raise ValueError("cannot create Auggie launch state")
+
+    def child_env(self, env):
+        for name in ("AUGMENT_SESSION_ID", "AUGGIE_SESSION_ID", "AGENTIK_SESSION_ID"):
+            env.pop(name, None)
+        env.update(AGENTIK_DRIVER="auggie", AGENTIK_HOST="auggie")
+        env[LAUNCH] = self.key
+
+    def successor(self, env):
+        doc = read_meter(self.key, env) or {}
+        path = doc.get("handover_path") if doc.get("handover_state") == "completed" else None
+        return self.key, path, doc
+
+    def unconfirmed(self, doc):
+        confirmed = doc.get("submitted", doc.get("tool_observed"))
+        return self.expected and (not confirmed or doc.get("session_id") == self.previous)
+
+    def failure(self):
+        return ("Auggie successor did not confirm the initial prompt. Check its work and hooks "
+                "before retrying: agentik harness session --host auggie --handover %s"
+                % shlex.quote(self.source))

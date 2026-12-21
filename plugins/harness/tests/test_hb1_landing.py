@@ -147,22 +147,22 @@ class BandLoginTest(_Band, HarnessBase):
         # Probe r12: sessions[sid] names A, and A's entry has no seven-day reset.
         a = self.band_entry(P7=None, week=None)
         self.write_band(dict(a, accounts={"a": a}, sessions={SID: "a"}))
-        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render())
 
     def test_band_without_a_week_reset_keeps_the_payload(self):
         # Probe r13: no accounts map, and the band has no seven-day reset.
         self.write_band(self.band_entry(P7=None, week=None))
-        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render())
 
     def test_payload_without_a_week_reset_keeps_its_figure(self):
         # Probe r14: the payload's seven-day figure has no reset; the band is of another week.
         self.write_band(self.band_entry(week=WEEK_RESET + 2 * 86400))
-        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render(week=(22, None)))
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used)", self.render(week=(22, None)))
 
     def test_the_same_login_still_replaces(self):
         # Both seven-day resets known and the same: the larger band figure of one window wins.
         self.write_band(self.band_entry())
-        self.assertIn("(5h 80% · wk 60%, 3h00m)", self.render())
+        self.assertIn("(5h 80%, 3h00m · 7d 60% used, 5d0h)", self.render())
 
 
 class GuardTest(_Band, HarnessBase):
@@ -173,11 +173,11 @@ class GuardTest(_Band, HarnessBase):
         for bad in ("many", "", [50], {"v": 50}, True, float("nan"), float("inf"), float("-inf"),
                     10 ** 400):
             with self.subTest(bad=repr(bad)[:20]):
-                self.assertIn("band steady (wk 22%, 5d0h)", self.render(five=(bad, FIVE_RESET)))
+                self.assertIn("band steady (7d 22% used, 5d0h)", self.render(five=(bad, FIVE_RESET)))
                 line = self.render(week=(bad, WEEK_RESET))
                 self.assertIn("(5h 14%, 3h00m)", line)
         # A number in a string is read as before.
-        self.assertIn("(5h 50% · wk 22%, 3h00m)", self.render(five=("50", FIVE_RESET)))
+        self.assertIn("(5h 50%, 3h00m · 7d 22% used, 5d0h)", self.render(five=("50", FIVE_RESET)))
 
     def test_a_deeply_nested_settings_file_is_unreadable(self):
         from agentik_harness.sync import sync_targets
@@ -198,9 +198,9 @@ class BandGuardTest(_Band, HarnessBase):
     def test_a_band_figure_wins_only_when_it_is_larger(self):
         # The same login and the same windows: a lower band figure never replaces the payload's.
         self.write_band(self.band_entry(P=10.0, P7=5.0))
-        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render())
         self.write_band(self.band_entry(P=14.0, P7=22.0))
-        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render())
 
     def test_a_negative_band_percent_is_no_figure(self):
         # With no payload figure the band fills the line: a negative percent is no figure.
@@ -209,7 +209,7 @@ class BandGuardTest(_Band, HarnessBase):
         self.write_band(dict(entry, accounts={"a": entry}, sessions={SID: "a"}))
         line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
                                  color=False, now=NOW)
-        self.assertIn("(wk 30%,", line)
+        self.assertIn("(7d 30% used,", line)
         self.assertNotIn("5h", line.rsplit("band", 1)[1])
 
     def test_an_epoch_past_the_upper_bound_is_no_time(self):
@@ -233,39 +233,39 @@ class ReadAtTest(_Band, HarnessBase):
         # newest reading); the band still holds the older 60 with the same resets.
         self.write_band(self.band_entry(P=40.0, P7=60.0, read_at=int(NOW) - 300))
         line = self.render(five=(40, FIVE_RESET), week=(5, WEEK_RESET), seen=NOW - 200)
-        self.assertIn("band steady (5h 40% · wk 5%, 3h00m)", line)
+        self.assertIn("band steady (5h 40%, 3h00m · 7d 5% used, 5d0h)", line)
         # A reading after that sighting is newer than the payload's, so it replaces.
         self.write_band(self.band_entry(P=40.0, P7=60.0, read_at=int(NOW) - 100))
         line = self.render(five=(40, FIVE_RESET), week=(5, WEEK_RESET), seen=None)
-        self.assertIn("(5h 40% · wk 60%, 3h00m)", line)
+        self.assertIn("(5h 40%, 3h00m · 7d 60% used, 5d0h)", line)
 
     def test_a_reading_at_the_sighting_s_own_second_is_not_later(self):
         self.write_band(self.band_entry(read_at=int(NOW) - 300))
-        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render(seen=NOW - 300))
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render(seen=NOW - 300))
         self.write_band(self.band_entry(read_at=int(NOW) - 299))
-        self.assertIn("(5h 80% · wk 60%, 3h00m)", self.render(seen=None))
+        self.assertIn("(5h 80%, 3h00m · 7d 60% used, 5d0h)", self.render(seen=None))
 
     def test_an_entry_with_no_read_at_never_replaces(self):
         for read_at in (None, 0, -5, "soon", True, [1], 10 ** 400):
             with self.subTest(read_at=str(read_at)[:20]):
                 self.write_band(self.band_entry(read_at=read_at))
-                self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+                self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render())
         # A window the payload lacks is still filled from such an entry (R4) that band.json
         # ties to this session (L12).
         entry = self.band_entry(read_at=None)
         self.write_band(dict(entry, accounts={"a": entry}, sessions={SID: "a"}))
         line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
                                  color=False, now=NOW)
-        self.assertIn("(5h 80% · wk 60%, 3h00m)", line)
+        self.assertIn("(5h 80%, 3h00m · 7d 60% used, 5d0h)", line)
 
     def test_the_sighting_is_written_only_when_its_pair_changes(self):
         self.render(seen=None, now=NOW - 600)
         self.render(seen=None, now=NOW - 150)           # the same pair: no new sighting
         self.write_band(self.band_entry(read_at=int(NOW) - 200))
-        self.assertIn("(5h 80% · wk 60%, 3h00m)", self.render(seen=None))
+        self.assertIn("(5h 80%, 3h00m · 7d 60% used, 5d0h)", self.render(seen=None))
         # The five-hour pair changes after the band's reading; the week's does not.
         self.render(five=(20, FIVE_RESET), seen=None, now=NOW - 50)
-        self.assertIn("(5h 20% · wk 60%, 3h00m)", self.render(five=(20, FIVE_RESET), seen=None))
+        self.assertIn("(5h 20%, 3h00m · 7d 60% used, 5d0h)", self.render(five=(20, FIVE_RESET), seen=None))
 
     def test_the_sighting_is_whole_utc_epoch_seconds(self):
         # L8: never a float, a local time or a formatted one.
@@ -285,12 +285,12 @@ class ReadAtTest(_Band, HarnessBase):
                            "seven_day": {"used": 0.22, "resets": WEEK_RESET}})
         self.write(self.seen_file(), body)
         self.write_band(self.band_entry(read_at=1700000000))
-        self.assertIn("(5h 80% · wk 60%, 3h00m)", self.render(seen=None))
+        self.assertIn("(5h 80%, 3h00m · 7d 60% used, 5d0h)", self.render(seen=None))
         with open(self.seen_file(), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), body)
         # An entry with no `read_at` reads as 0 too, and 0 is not later than 0.
         self.write_band(self.band_entry(read_at=None))
-        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render(seen=None))
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render(seen=None))
 
 
 class FillTieTest(_Band, HarnessBase):
@@ -310,13 +310,30 @@ class FillTieTest(_Band, HarnessBase):
             payload["rate_limits"] = rl
         return render_statusline(payload, color=False, now=NOW)
 
+    def test_weekly_only_band_never_supplies_a_five_hour_reset(self):
+        # Session still reports window=five_hour before the first fresh five-hour reading.
+        week = _iso(WEEK_RESET)
+        for window in ("five_hour", "none"):
+            with self.subTest(window=window):
+                self.write_band({"window": window, "P": None, "P7": 30.0, "bound": "seven_day",
+                                 "resetsAt": week, "until": week, "at": _iso(NOW - 120),
+                                 "sessions": {SID: week}})
+                self.assertIn("(5h 14% · 7d 30% used, 5d0h)", self.bare(five=(14, None)))
+                self.assertIn("(5h 14%, 3h00m · 7d 30% used, 5d0h)", self.bare(five=(14, FIVE_RESET)))
+
+    def test_a_weekly_bound_can_still_have_a_separate_five_hour_reset(self):
+        entry = dict(self.band_entry(P=0, P7=30), bound="seven_day", until=_iso(WEEK_RESET),
+                     sessions={SID: _iso(WEEK_RESET)})
+        self.write_band(entry)
+        self.assertIn("(5h 14%, 3h00m · 7d 30% used, 5d0h)", self.bare(five=(14, None)))
+
     def test_c1b_a_login_without_a_week_never_shows_another_login_s_week(self):
         # The band the session's writer builds from review 3's two ledger rows (L11): login A's
         # entry alone, with no `sessions` map. Login B's payload has no seven-day figure.
         self.write_band(self.band_entry(P=14.0, P7=22.0, read_at=int(NOW) - 1200))
         line = self.bare(five=(80, FIVE_RESET + 20))
         self.assertIn("(5h 80%, 3h00m)", line)
-        self.assertNotIn("wk", line.rsplit("band", 1)[1])
+        self.assertNotIn("7d", line.rsplit("band", 1)[1])
 
     def test_c7_an_untied_entry_fills_no_window(self):
         self.write_band(self.band_entry(P=80.0, P7=60.0, read_at=int(NOW) - 60))
@@ -325,18 +342,18 @@ class FillTieTest(_Band, HarnessBase):
         # With no payload figure at all, the untied entry fills neither window.
         line = self.bare()
         self.assertNotIn("5h", line.rsplit("band", 1)[1])
-        self.assertNotIn("wk", line.rsplit("band", 1)[1])
+        self.assertNotIn("7d", line.rsplit("band", 1)[1])
 
     def test_an_entry_of_a_map_that_does_not_name_the_session_fills_nothing(self):
         other = self.band_entry(P=80.0, P7=60.0)
         self.write_band(dict(other, accounts={"a": other}, sessions={"cc-other": "a"}))
-        self.assertNotIn("wk", self.bare(five=(14, FIVE_RESET)).rsplit("band", 1)[1])
+        self.assertNotIn("7d", self.bare(five=(14, FIVE_RESET)).rsplit("band", 1)[1])
 
     def test_the_session_s_own_mapped_entry_still_fills(self):
         other, mine = self.band_entry(P=80.0, P7=60.0), self.band_entry(P=40.0, P7=30.0)
         self.write_band(dict(other, accounts={"a": other, "b": mine}, sessions={SID: "b"}))
-        self.assertIn("(5h 14% · wk 30%, 3h00m)", self.bare(five=(14, FIVE_RESET)))
-        self.assertIn("(5h 40% · wk 30%, 3h00m)", self.bare())
+        self.assertIn("(5h 14%, 3h00m · 7d 30% used, 5d0h)", self.bare(five=(14, FIVE_RESET)))
+        self.assertIn("(5h 40%, 3h00m · 7d 30% used, 5d0h)", self.bare())
 
     # Landing L16 (it completes L12): the writer maps its sessions in a single-login band too.
     # The band below is the shape the session's writer builds for one login: its entry at the
@@ -345,20 +362,20 @@ class FillTieTest(_Band, HarnessBase):
     def test_l16_a_session_a_single_login_band_names_is_filled(self):
         self.write_band(dict(self.band_entry(P=40.0, P7=30.0),
                              sessions={SID: "2026-12-11T05:00Z"}))
-        self.assertIn("(5h 40% · wk 30%, 3h00m)", self.bare())
-        self.assertIn("(5h 14% · wk 30%, 3h00m)", self.bare(five=(14, FIVE_RESET)))
+        self.assertIn("(5h 40%, 3h00m · 7d 30% used, 5d0h)", self.bare())
+        self.assertIn("(5h 14%, 3h00m · 7d 30% used, 5d0h)", self.bare(five=(14, FIVE_RESET)))
 
     def test_l16_a_session_a_single_login_band_does_not_name_is_not_filled(self):
         self.write_band(dict(self.band_entry(P=40.0, P7=30.0),
                              sessions={"cc-other": "2026-12-11T05:00Z"}))
         self.assertNotIn("5h", self.bare().rsplit("band", 1)[1])
-        self.assertNotIn("wk", self.bare(five=(14, FIVE_RESET)).rsplit("band", 1)[1])
+        self.assertNotIn("7d", self.bare(five=(14, FIVE_RESET)).rsplit("band", 1)[1])
 
     def test_l16_a_map_value_that_is_no_key_ties_nothing(self):
         for value in (None, 7, "", ["2026-12-11T05:00Z"]):
             with self.subTest(value=value):
                 self.write_band(dict(self.band_entry(P=40.0, P7=30.0), sessions={SID: value}))
-                self.assertNotIn("wk", self.bare().rsplit("band", 1)[1])
+                self.assertNotIn("7d", self.bare().rsplit("band", 1)[1])
 
 
 class ClockTest(_Band, HarnessBase):
@@ -370,14 +387,14 @@ class ClockTest(_Band, HarnessBase):
         # fallen 5 at NOW-300; a rebuild after the set-back stamps `at` NOW-290.
         self.write_band(self.band_entry(P=60.0, P7=30.0, at=NOW - 290, read_at=int(NOW) - 100))
         line = self.render(five=(5, FIVE_RESET), seen=NOW - 300, now=NOW - 280)
-        self.assertIn("(5h 5% · wk 22%,", line)
+        self.assertIn("(5h 5%, 3h04m · 7d 22% used,", line)
 
     def test_an_at_ahead_of_the_clock_is_not_used(self):
         self.write_band(self.band_entry(at=NOW + 30))
-        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render())
         # Stamped at the reader's own second, the entry is used.
         self.write_band(self.band_entry(at=NOW))
-        self.assertIn("(5h 80% · wk 60%, 3h00m)", self.render(seen=None))
+        self.assertIn("(5h 80%, 3h00m · 7d 60% used, 5d0h)", self.render(seen=None))
 
     def test_a_tied_entry_stamped_ahead_fills_nothing(self):
         entry = self.band_entry(read_at=int(NOW) + 100)
@@ -385,7 +402,7 @@ class ClockTest(_Band, HarnessBase):
         line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
                                  color=False, now=NOW)
         self.assertNotIn("5h", line.rsplit("band", 1)[1])
-        self.assertNotIn("wk", line.rsplit("band", 1)[1])
+        self.assertNotIn("7d", line.rsplit("band", 1)[1])
 
 
 class WeekReadAtTest(_Band, HarnessBase):
@@ -400,24 +417,24 @@ class WeekReadAtTest(_Band, HarnessBase):
         self.write_band(self.band_entry(P=12.0, P7=70.0, read_at=int(NOW) - 60,
                                         week_read_at=int(NOW) - 3000))
         line = self.render(five=(12, FIVE_RESET), week=(30, WEEK_RESET), seen=NOW - 600)
-        self.assertIn("(5h 12% · wk 30%, 3h00m)", line)
+        self.assertIn("(5h 12%, 3h00m · 7d 30% used, 5d0h)", line)
         # A week's reading after that sighting is newer than the payload's, so it replaces.
         self.write_band(self.band_entry(P=12.0, P7=70.0, read_at=int(NOW) - 60,
                                         week_read_at=int(NOW) - 300))
         line = self.render(five=(12, FIVE_RESET), week=(30, WEEK_RESET), seen=None)
-        self.assertIn("(5h 12% · wk 70%, 3h00m)", line)
+        self.assertIn("(5h 12%, 3h00m · 7d 70% used, 5d0h)", line)
 
     def test_an_entry_without_week_read_at_never_replaces_the_week(self):
         for val in (None, 0, "soon", True, 10 ** 400):
             with self.subTest(week_read_at=str(val)[:20]):
                 self.write_band(self.band_entry(week_read_at=val))
                 # the five-hour figure, gated by read_at, still replaces
-                self.assertIn("(5h 80% · wk 22%, 3h00m)", self.render())
+                self.assertIn("(5h 80%, 3h00m · 7d 22% used, 5d0h)", self.render())
 
     def test_a_week_read_at_ahead_of_the_clock_is_not_used(self):
         # L13 holds for the week's stamp too.
         self.write_band(self.band_entry(week_read_at=int(NOW) + 60))
-        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render())
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render())
 
 
 class ReadKeyedTest(_Band, HarnessBase):
@@ -436,7 +453,7 @@ class ReadKeyedTest(_Band, HarnessBase):
                                 read_at=int(NOW) - 120, week_read_at=int(NOW) - 600,
                                 read_keyed=False)
         self.write_band(dict(entry, sessions={SID: key, "cc-switch": key}))
-        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render(seen=NOW - 1200))
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render(seen=NOW - 1200))
 
     def test_an_entry_without_the_stamp_never_replaces_the_five_hour_figure(self):
         for val in (None, False, 1, "true", [True], {"x": True}):
@@ -446,16 +463,16 @@ class ReadKeyedTest(_Band, HarnessBase):
                     entry.pop("read_keyed", None)        # an older session component's entry
                 self.write_band(entry)
                 # the week, gated by week_read_at alone, still replaces (L14)
-                self.assertIn("(5h 14% · wk 60%, 3h00m)", self.render())
+                self.assertIn("(5h 14%, 3h00m · 7d 60% used, 5d0h)", self.render())
         self.write_band(self.band_entry(read_keyed=True))
-        self.assertIn("(5h 80% · wk 60%, 3h00m)", self.render(seen=None))
+        self.assertIn("(5h 80%, 3h00m · 7d 60% used, 5d0h)", self.render(seen=None))
 
     def test_the_fill_of_a_window_the_payload_lacks_is_unchanged(self):
         entry = self.band_entry(P=40.0, P7=30.0, read_keyed=False)
         self.write_band(dict(entry, sessions={SID: "2026-12-11T05:00Z"}))
         line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
                                  color=False, now=NOW)
-        self.assertIn("(5h 40% · wk 30%, 3h00m)", line)
+        self.assertIn("(5h 40%, 3h00m · 7d 30% used, 5d0h)", line)
 
 
 class GuardEachTest(_Band, HarnessBase):
@@ -464,7 +481,7 @@ class GuardEachTest(_Band, HarnessBase):
     def test_h1b_a_read_at_ahead_of_the_clock_is_not_used(self):
         # `read_at` one second ahead, `week_read_at` behind: only `read_at` says ahead.
         self.write_band(self.band_entry(read_at=int(NOW) + 1, week_read_at=int(NOW) - 600))
-        self.assertIn("(5h 14% · wk 22%, 3h00m)", self.render(seen=NOW - 1200))
+        self.assertIn("(5h 14%, 3h00m · 7d 22% used, 5d0h)", self.render(seen=NOW - 1200))
 
     def test_h1d_a_tied_entry_with_at_ahead_of_the_clock_fills_nothing(self):
         # The fill path: `at` one second ahead, both reading times behind.
@@ -473,7 +490,7 @@ class GuardEachTest(_Band, HarnessBase):
         line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
                                  color=False, now=NOW)
         self.assertNotIn("5h", line.rsplit("band", 1)[1])
-        self.assertNotIn("wk", line.rsplit("band", 1)[1])
+        self.assertNotIn("7d", line.rsplit("band", 1)[1])
 
     def test_h2_an_entry_whose_at_is_ahead_is_not_own_and_fresh(self):
         for ahead in (1, 30, 59):
@@ -489,4 +506,4 @@ class GuardEachTest(_Band, HarnessBase):
         line = render_statusline({"hook_event_name": "Status", "session_id": SID, "cwd": self.repo},
                                  color=False, now=NOW)
         self.assertNotIn("5h", line.rsplit("band", 1)[1])
-        self.assertNotIn("wk", line.rsplit("band", 1)[1])
+        self.assertNotIn("7d", line.rsplit("band", 1)[1])
