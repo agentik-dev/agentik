@@ -93,7 +93,7 @@ def _ancestor(repo, sha):
     try:
         p = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha,
                             "refs/remotes/origin/main"], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3,
                            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
     except (OSError, subprocess.SubprocessError):
         return None
@@ -104,15 +104,25 @@ def _observe(root, job, running):
     gid, repo, sha = job["job_id"], job["repo"], job["expected_sha"]
     current = gate.followed(root, gid)
     record = gate.show(root, current)
+    head, landed = [], None
     try:
-        head = subprocess.check_output(
-            ["git", "-C", repo, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
-            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, text=True,
-            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}).splitlines()
+        # These two local reads are independent. Keep both bounded and reap on a timeout.
+        with subprocess.Popen(["git", "-C", repo, "rev-parse", "HEAD", "--abbrev-ref", "HEAD"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+                              stderr=subprocess.DEVNULL, env={k: v for k, v in os.environ.items()
+                                                              if not k.startswith("GIT_")}) as proc:
+            try:
+                landed = _ancestor(repo, sha)
+                output, _ = proc.communicate(timeout=3)
+                if proc.returncode == 0:
+                    head = output.splitlines()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
     except (OSError, subprocess.SubprocessError):
-        head = []
-    evidence = {**job, "state": "unavailable", "on_origin_main": _ancestor(repo, sha),
-                "moved": head != [sha, job["branch"]]}
+        pass
+    evidence = {**job, "state": "unavailable", "on_origin_main": landed,
+                "moved": head != [sha, job["branch"]], "clean_check": None}
     if current != gid:
         evidence["rerun"] = current
     if not record:
@@ -127,13 +137,61 @@ def _observe(root, job, running):
             evidence["state"] = "mismatch"
         else:
             evidence.update(state="passed" if code == 0 else "failed", exit=code)
+            dirty = record.get("dirty")
+            if isinstance(dirty, dict):
+                counts = [dirty.get(k) for k in ("start", "end")]
+                if any(type(n) is int and n > 0 for n in counts):
+                    evidence["clean_check"] = False
+                elif all(type(n) is int and n == 0 for n in counts):
+                    evidence["clean_check"] = True
     else:
         evidence["state"] = "running" if current in running else "queued"
     return evidence
 
 
-_SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
-_LAND = re.compile(r"\b(?:land|merge|push|publish)\b", re.I)
+_SHA = re.compile(r"[0-9a-f]{7,40}")
+_LAND = re.compile(r"^(?:[-*]\s+|[0-9]+\.\s+)?(?:land|merge|push|publish)\b\s*", re.I)
+_TARGET = re.compile(r"[\w][\w./-]*")
+_THEN = re.compile(r"\s*(?:[,;.] +(?:and +|then +)?| +(?:and +(?:then +)?|then +))", re.I)
+
+
+def _completed(target, jobs, cwd):
+    """Return True only for the exact target. Do not infer landing proof from exit 0."""
+    names = target.rstrip(".").replace("`", "").split()
+    if not names or len(names) > 2 or any(not _TARGET.fullmatch(n) for n in names):
+        return None
+    name = names[0]
+    sha = names[-1] if _SHA.fullmatch(names[-1]) else None
+    if len(names) == 2 and not sha:
+        return None
+    matches = [j for j in jobs if name in (j["job_id"], j["branch"])
+               or (name == sha and j["expected_sha"].startswith(sha))]
+    if matches:
+        if len(matches) != 1:
+            return None
+        job = matches[0]
+        if sha and not job["expected_sha"].startswith(sha):
+            return None
+        if job["on_origin_main"] is True and (sha or not job["moved"]):
+            return True
+        if job.get("clean_check") is False:
+            return "dirty"
+        if (job["state"] == "passed" and not job["moved"] and job.get("clean_check") is True
+                and job["on_origin_main"] is False):
+            return False
+        return None
+    # Once a job has left the queue, only local branch refs and commit IDs can settle it.
+    if ".." in name or gate.ID.fullmatch(name):
+        return None
+    ref = name if name == sha else "refs/heads/" + name
+    if len(names) == 2:
+        try:
+            head = _git(cwd, "rev-parse", "--verify", ref)
+        except (OSError, ValueError):
+            return None
+        if not head.startswith(sha):
+            return None
+    return True if _ancestor(cwd, ref) is True else None
 
 
 def _next(text, jobs, cwd):
@@ -147,18 +205,18 @@ def _next(text, jobs, cwd):
         action = re.sub(r"^RESPAWN\b[:.]?\s*", "", line.strip())
         if not action or action.lower().startswith("- [x]"):
             continue
-        if _LAND.search(action):
-            refs = _SHA.findall(action)
-            matches = [j for j in jobs if j["job_id"] in action
-                       or any(j["expected_sha"].startswith(ref) for ref in refs)
-                       or (not refs and j["branch"] in action)]
-            if matches and all(j["on_origin_main"] is True for j in matches):
-                continue
-            if not matches and refs and all(_ancestor(cwd, ref) is True for ref in refs):
-                continue
-            if any(j["moved"] or j["state"] != "passed" for j in matches):
-                return "Reconcile branch and gate evidence before landing"
-        return action
+        while action:
+            verb = _LAND.match(action)
+            if not verb:
+                return action
+            pieces = _THEN.split(action[verb.end():], maxsplit=1)
+            result = _completed(pieces[0], jobs, cwd)
+            if result is False:
+                return action
+            if result is not True:
+                detail = "dirty check" if result == "dirty" else "branch and gate evidence"
+                return f"Reconcile {detail} before proceeding with {action}"
+            action = pieces[1].strip() if len(pieces) == 2 else ""
     return None
 
 
@@ -198,4 +256,6 @@ def lines(doc):
     yield "next    " + (doc["next_act"] or "no unfinished instruction")
     for j in doc["jobs"]:
         flags = (" · moved" if j["moved"] else "") + (" · on origin/main" if j["on_origin_main"] else "")
+        if j.get("clean_check") is False:
+            flags += " · dirty check"
         yield f"gate    {j['job_id']} {j['branch']} {j['expected_sha'][:9]} {j['state']}{flags}"

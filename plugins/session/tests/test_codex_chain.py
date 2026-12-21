@@ -1242,6 +1242,13 @@ def test_cross_host_job_handoff_and_inspection(box):
     assert inspect()[1]["state"] == "mismatch"
     finish(0, sha)
     assert inspect()[1]["state"] == "passed"
+    passed = json.loads(result.read_text())
+    result.write_text(json.dumps(dict(passed, dirty={"start": 2, "end": 0})))
+    doc, report = inspect()
+    assert report["state"] == "passed" and report["clean_check"] is False
+    assert doc["next_act"].startswith("Reconcile") and "dirty" in doc["next_act"]
+    result.write_text(json.dumps(dict(passed, dirty={"start": 0, "end": 0})))
+    assert inspect()[1]["clean_check"] is True
     git("commit", "--allow-empty", "-qm", "second")
     assert inspect()[1]["moved"]
     git("update-ref", "refs/remotes/origin/main", sha)
@@ -1480,3 +1487,25 @@ def test_codex_doctor_loads_installed_adapter_without_writes(box, monkeypatch):
         doc = ready.doctor(env, box["crate"])
         assert not doc["loadable"] and not doc["prelaunch"] and not doc["ok"], doc
         (tree / "saved").rename(target)
+
+
+def test_codex_named_landing_and_follow_up_without_pending_job(box):
+    from claude_session import resume
+    def git(*args):
+        return subprocess.check_output(["git", *args], text=True, env=box["env"]).strip()
+    git("commit", "--allow-empty", "-qm", "first")
+    git("branch", "finished")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    sha = git("rev-parse", "--short", "HEAD")
+    def next_act(action, jobs=()):
+        return resume._next("## Next act\nRESPAWN: " + action + "\nNext item\n", jobs, box["crate"])
+    assert next_act("land finished") == "Next item"
+    assert next_act("land " + sha + " and verify installation") == "verify installation"
+    assert next_act("land finished, then verify installation.") == "verify installation."
+    assert next_act("land unknown").startswith("Reconcile")
+    assert next_act("land unfinished").startswith("Reconcile")
+    assert next_act("land finished and land unknown").startswith("Reconcile")
+    evidence = dict(job_id="demo", branch="finish", expected_sha="a"*40, moved=True,
+                    on_origin_main=True, state="passed")
+    assert next_act("land finish-extra", [evidence]).startswith("Reconcile")
+    assert next_act("verify installation then land finished").startswith("verify installation")
