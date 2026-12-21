@@ -71,7 +71,9 @@ def observe(event, payload, sid, mark, env):
             elif event == "PreToolUse" and doc.get("expected"):
                 doc["tool_observed"] = True
         elif event == "Stop":
-            busy = any(payload.get(k) for k in (
+            state = str(payload.get("agent_state") or "").lower()
+            busy = state in ("working", "tool_use", "reviewing", "initializing", "error")
+            busy = busy or any(payload.get(k) for k in (
                 "error", "running_subagents", "tool_confirmation_pending", "continuationActive",
                 "pending_tool_calls", "running_tools"))
             doc["agent_state"] = "working" if busy else "idle"

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from unittest import mock
 
@@ -120,6 +121,42 @@ class AuggieSessionTest(HarnessBase):
         result = handle_auggie_hook_event("Stop", dict(conversation_id=sid, cwd=os.getcwd()),
                                           sup.child_env())
         self.assertEqual(result["hookSpecificOutput"]["decision"], "block")
+
+    def test_busy_stops_delay_request_and_termination(self):
+        adapter = self.bound()
+        busy = [dict(agent_state=state) for state in
+                ("working", "tool_use", "reviewing", "initializing", "error")]
+        busy.extend([{field: 1} for field in ("error", "running_subagents",
+                     "tool_confirmation_pending", "continuationActive", "pending_tool_calls",
+                     "running_tools")])
+
+        def stop(**fields):
+            payload = dict(session_id="parent", cwd=self.repo, usage=dict(total_tokens=139999))
+            return handle_auggie_hook_event("Stop", dict(payload, **fields))
+
+        for fields in busy:
+            with self.subTest(fields=fields):
+                self.assertNotIn("hookSpecificOutput", stop(**fields))
+                self.assertNotIn("handover_requested", adapter.successor(os.environ)[2])
+        self.assertEqual(stop(agent_state="idle")["hookSpecificOutput"]["decision"], "block")
+        self.assertIn("already requested", stop()["systemMessage"])
+        self.assertEqual(self.run_cli("respawn", "--handover", "handover.md")[0], 0)
+
+        sup = SessionSupervisor([], adapter=adapter, auto_rotate=True, quiet_seconds=0)
+        sup.child = mock.Mock()
+        sup.terminate_child = mock.Mock()
+        events = iter(busy + [dict(agent_state="idle")])
+
+        def wait(timeout=None):
+            if timeout is None:
+                return 0
+            stop(**next(events))
+            raise subprocess.TimeoutExpired("fake", timeout)
+
+        sup.child.wait.side_effect = wait
+        self.assertEqual(sup.wait_child(), (0, True))
+        sup.terminate_child.assert_called_once_with()
+        self.assertEqual(list(events), [])
 
     def test_stop_latch_and_no_supervisor(self):
         adapter = AuggieAdapter([])
