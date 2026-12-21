@@ -1329,6 +1329,7 @@ def test_codex_read_only_preflight(box, monkeypatch):
     monkeypatch.setattr(ready, "configured", lambda env: (True, True))
     monkeypatch.setattr(ready, "owner_confirmation", lambda env: True)
     monkeypatch.setattr(ready, "version", lambda env: True)
+    monkeypatch.setattr(ready, "loadable", lambda env: True)
     doc = ready.doctor(env, box["crate"])
     assert doc["configured"] and not doc["loadable"] and not doc["observed"]
     assert not doc["ok"] and not doc["prelaunch"]
@@ -1440,3 +1441,28 @@ def test_codex_excludes_nested_and_detached_worktrees(box):
     roots = {Path(row) for row in ready.roots(env, box["crate"])}
     assert child.resolve() in roots and check.resolve() not in roots and main.resolve() not in roots
     assert not any(a in b.parents for a in roots for b in roots)
+
+
+def test_codex_doctor_loads_installed_adapter_without_writes(box, monkeypatch):
+    import shutil
+    from claude_session import codex_ready as ready, install, SEMVER
+    env = dict(box["env"], AGENTIK_PYTHON=sys.executable)
+    for key in ("owner_confirmation", "policy_active", "version"):
+        monkeypatch.setattr(ready, key, lambda env: True)
+    monkeypatch.setattr(ready, "configured", lambda env: (True, True))
+    launcher = box["home"] / ".local/bin/agentik-session"
+    launcher.parent.mkdir(parents=True)
+    tree = box["home"] / ".local/share/agentik-session/fixture"
+    shutil.copytree(ROOT / "plugin/lib", tree, ignore=shutil.ignore_patterns("__pycache__"))
+    launcher.write_text(install.launcher_text(tree, SEMVER))
+    launcher.chmod(0o755)
+    before = list(box["home"].rglob("*"))
+    doc = ready.doctor(env, box["crate"])
+    assert doc["prelaunch"] and doc["loadable"] and not doc["observed"], doc
+    assert list(box["home"].rglob("*")) == before
+    for entry in ("agentik-session", "claude_session/codex_record.py"):
+        target = tree / entry
+        target.rename(tree / "saved")
+        doc = ready.doctor(env, box["crate"])
+        assert not doc["loadable"] and not doc["prelaunch"] and not doc["ok"], doc
+        (tree / "saved").rename(target)

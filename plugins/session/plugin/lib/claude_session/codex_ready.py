@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import codex_hooks, codex_record, config, gate
+from . import SEMVER, codex_hooks, codex_record, config, gate, install
 
 PROBE = "agentik session status --host codex"
 START = ("Readiness check only. Run exactly the following shell command in its own call, "
@@ -61,6 +61,39 @@ def owner_confirmation(env):
 def run(env, args):
     return subprocess.check_output(args, env=env, timeout=5, text=True,
                                    stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def loadable(env):
+    """Use the installed launcher's interpreter and runner. No hooks, cache or writes."""
+    launcher = Path(env["HOME"]) / ".local/bin/agentik-session"
+    text = launcher.read_text()
+    line, = re.findall(r"^TREE=(.+)$", text, re.M)
+    tree, = shlex.split(line)
+    runner = Path(tree) / "agentik-session"
+    if (not runner.is_absolute() or not runner.is_file() or not os.access(runner, os.R_OK)
+            or not os.access(launcher, os.X_OK) or text != install.launcher_text(tree, SEMVER)
+            or runner.read_bytes() != (Path(__file__).parents[1] / "agentik-session").read_bytes()):
+        return False
+    python = env.get("AGENTIK_PYTHON") or "/usr/bin/python3"
+    if not os.path.isfile(python) or not os.access(python, os.X_OK):
+        python = shutil.which("python3", path=env.get("PATH"))
+    if not python:
+        return False
+    # Import the adapter via the same entrypoint as an actual hook, with no stdin event.
+    code = """import os, runpy, sys
+runner = sys.argv[1]
+sys.argv[:] = [runner, "hook", "--host", "codex", "--help"]
+try:
+    runpy.run_path(runner, run_name="__main__")
+except SystemExit as e:
+    if e.code != 0:
+        raise
+from claude_session import codex_hooks, codex_ready
+if os.path.dirname(os.path.dirname(codex_hooks.__file__)) != os.path.realpath(os.path.dirname(runner)):
+    raise SystemExit(1)
+print("adapter loaded")
+"""
+    return run(env, [python, "-I", "-B", "-c", code, str(runner)]).endswith("adapter loaded\n")
 
 
 def configured(env):
@@ -190,9 +223,9 @@ def doctor(env, cwd):
         return True
     state_ok = check("session state", readable)
     seen = observed(env, 0)
-    loadable = bool(allowed and valid and confirmed)
-    ready = bool(hooks_ok and loadable and policy and writable and state_ok and not errors)
-    return {"host": "codex", "configured": hooks_ok, "loadable": loadable, "observed": seen,
+    loaded = bool(allowed and valid and confirmed and check("session runner", lambda: loadable(env)))
+    ready = bool(hooks_ok and loaded and policy and writable and state_ok and not errors)
+    return {"host": "codex", "configured": hooks_ok, "loadable": loaded, "observed": seen,
             "owner_confirmation": confirmed, "forbidden_rules": policy, "roots": writable,
             "prelaunch": ready, "ok": ready and (seen or not env.get("CODEX_THREAD_ID")),
             "errors": errors}
