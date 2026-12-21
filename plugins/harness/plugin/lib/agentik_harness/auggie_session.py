@@ -64,12 +64,12 @@ def observe(event, payload, sid, mark, env):
         doc["session_id"] = sid
         if event in ("UserPromptSubmit", "PreToolUse"):
             doc["agent_state"] = "working"
-            prompt = payload.get("prompt") or payload.get("user_prompt")
-            # Auggie releases without UserPromptSubmit still report tool activity.
-            if event == "PreToolUse" and not prompt and doc.get("expected"):
-                doc["submitted"] = True
-            if isinstance(prompt, str) and _digest(prompt) == doc.get("expected"):
-                doc["submitted"] = True
+            prompt = payload.get("prompt", payload.get("user_prompt"))
+            # The first explicit prompt supersedes any provisional tool evidence.
+            if doc.get("expected") and isinstance(prompt, str):
+                doc.setdefault("submitted", _digest(prompt) == doc["expected"])
+            elif event == "PreToolUse" and doc.get("expected"):
+                doc["tool_observed"] = True
         elif event == "Stop":
             busy = any(payload.get(k) for k in (
                 "error", "running_subagents", "tool_confirmation_pending", "continuationActive",
@@ -190,7 +190,8 @@ class AuggieAdapter:
         return self.key, path, doc
 
     def unconfirmed(self, doc):
-        return self.expected and (not doc.get("submitted") or doc.get("session_id") == self.previous)
+        confirmed = doc.get("submitted", doc.get("tool_observed"))
+        return self.expected and (not confirmed or doc.get("session_id") == self.previous)
 
     def failure(self):
         return ("Auggie successor did not confirm the initial prompt. Check its work and hooks "

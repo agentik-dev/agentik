@@ -149,6 +149,18 @@ class AuggieSessionTest(HarnessBase):
         self.assertFalse(a["launch"])
         self.assertTrue(b["launch"])
 
+    def test_initial_prompt_evidence(self):
+        self.fake(FAKE)
+        for mode, code in (("mismatch", 2), ("tool_only", 0), ("tool_then_mismatch", 2),
+                           ("matched", 0), ("idle", 2)):
+            with self.subTest(mode=mode):
+                os.environ["TEST_MODE"] = mode
+                rc, out, err = self.run_cli("session", "--host", "auggie",
+                                            "--handover", "handover.md")
+                self.assertEqual(rc, code, (out, err))
+                self.assertEqual("did not confirm" in err, code == 2)
+                self.log.unlink()
+
     def test_detached_recovery_fresh_and_idle_failure(self):
         self.fake(FAKE)
         os.environ.update(AGENTIK_DRIVER="auggie", TEST_MODE="plain")
@@ -219,6 +231,15 @@ from agentik_harness.hooks import handle_auggie_hook_event as hook
 from agentik_harness.cli import main
 payload = dict(session_id="first" if first else "second", cwd=os.getcwd(),
                prompt=sys.argv[-1], usage=dict(total_tokens=500))
+if mode in ("mismatch", "tool_only", "tool_then_mismatch", "matched"):
+    tool = dict(session_id=payload["session_id"], cwd=os.getcwd(), tool_name="read")
+    if mode in ("tool_only", "tool_then_mismatch"):
+        hook("PreToolUse", tool)
+    if mode != "tool_only":
+        hook("UserPromptSubmit", payload if mode == "matched" else dict(payload, prompt="other"))
+        hook("PreToolUse", tool)
+        hook("UserPromptSubmit", dict(payload, prompt="other") if mode == "matched" else payload)
+    sys.exit(0)
 hook("UserPromptSubmit", payload)
 if first and mode != "plain":
     if mode == "done":
