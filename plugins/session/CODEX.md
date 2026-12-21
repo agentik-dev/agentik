@@ -57,10 +57,31 @@ the tag; where two qualify the launcher takes neither, restarts nothing, and say
 unreadable ledger holds the restart as `cap`. A Codex chain's ledger lines are named
 `codex:<name>`, so a Claude Code chain of the same name never counts them, nor the reverse.
 
-Not yet for Codex: no guards by hook (the edit gate, the sweep and spawn rules do not hold
-inside Codex), no observer sight, and no helpers or model routing.
+## Owner setup and unattended readiness
 
-**The band in Codex's own footer.** The suite writes no Codex configuration. Codex 0.178.0
+From the workspace root, preview the configuration in an external owner terminal with
+`agentik harness sync --host codex --instructions --dry-run`. The preview shows hook,
+policy and instruction changes. Review them before running the same command without
+`--dry-run`. Omit `--instructions` to leave personal instructions and skills untouched.
+The sync keeps foreign hooks, prints sandbox settings and leaves config.toml alone.
+Trust the resulting hooks in Codex with `/hooks`. Repeat the trust check after hook changes.
+
+Use `agentik session doctor --host codex --json` to distinguish configured hooks, a
+loadable installation and a guard observed on this thread. The read-only command
+`agentik session run --host codex --unattended --diagnose` checks the launch conditions.
+It verifies the frozen owner checks, the installed policy and repository roots.
+The workspace cannot enclose another checked-out worktree. Detached and ancestor
+worktrees are excluded from additional writable roots.
+
+An unattended launch requires those checks before each start. It sets workspace-write
+and approval policy never, with no additional host overrides. The first prompt only
+requests the status command. The tool guard supplies the work instructions once the
+current thread is observed. A missing guard or unreadable thread stops the launch.
+Supervisor messages during the TUI go to `chain.log` in the chain folder. On macOS
+the launcher prevents idle sleep while the child runs or a gate wait is pending.
+Subagent routing and observer support remain outside this mode.
+
+**The band in Codex's own footer.** Codex 0.178.0
 and later can show it two ways; add one to `~/.codex/config.toml`:
 
 ```toml

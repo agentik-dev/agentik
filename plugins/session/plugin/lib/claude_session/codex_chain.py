@@ -291,7 +291,8 @@ class Chain:
 
     def __init__(self, name, args, start_prompt, state, effects, guards, *, cwd=None,
                  poll=2, grace=10, kill_grace=10, record_wait=RECORD_WAIT,
-                 charter_dir=charter.DEFAULT_DIR, argv=None, flags=None):
+                 charter_dir=charter.DEFAULT_DIR, argv=None, flags=None, unattended=False):
+        self.unattended = unattended
         self.name, self.args, self.prompt = name, list(args), start_prompt
         self.key = LEDGER_PREFIX + name      # R8: the ledger's chain field, the host's own
         self.state, self.fx, self._guards = Path(state), effects, guards
@@ -315,7 +316,17 @@ class Chain:
 
     # ---- the start ------------------------------------------------------------------------
 
+    def _options(self, env):
+        if not self.unattended:
+            return codex_args(self.args)
+        from . import codex_ready
+        return codex_ready.options(self.args, codex_ready.doctor(env, self.cwd))
+
     def run(self) -> int:
+        try:
+            self.options = self._options(self.fx.environ())
+        except ValueError as e:
+            return self._cannot(str(e))
         try:
             self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
             fd = os.open(self.home / "lock", os.O_RDWR | os.O_CREAT, 0o600)
@@ -396,6 +407,15 @@ class Chain:
                 kid["AGENTIK_HANDOFF"] = str(incoming)
                 text = ("Read exactly the handoff at $AGENTIK_HANDOFF and its charter_path. "
                         "Run agentik session resume --inspect before the Next act. " + METER)
+            if self.unattended:
+                from . import codex_ready
+                if incoming:
+                    try:
+                        self.options = self._options(env)
+                    except ValueError as e:
+                        return self._cannot(str(e))
+                kid["AGENTIK_CODEX_WORK"] = text
+                text = codex_ready.START
             start = self.fx.now()
             launch_doc = {"gen": gen, "cwd": os.path.realpath(self.cwd),
                           "charter_dir": self.charter_dir, "started": start}
@@ -404,7 +424,7 @@ class Chain:
             except OSError as e:
                 return self._cannot(f"cannot advance launch.json: {e}")
             try:
-                proc = self.fx.spawn(command(program, codex_args(self.args),
+                proc = self.fx.spawn(command(program, self.options,
                                              f"{text} {self.tag}"), kid)
             except OSError as e:
                 self.fx.tty_restore(attrs)
@@ -500,6 +520,7 @@ class Chain:
         """Wait for the child; end it when the restart's conditions hold. Returns (status,
         ended_by, why the chain cannot restart or None, the record's reader or None)."""
         record = why = ended_by = None
+        guarded = not self.unattended
         many = False
         ended_seen = term_at = None
         self._charter = None
@@ -507,6 +528,8 @@ class Chain:
         while True:
             rc = self.fx.wait(proc, self.poll)
             if rc is not None:
+                if not guarded:
+                    return rc, "guard", "no observed first-turn guard", record
                 if record is None and why is None and many:
                     why = MANY
                 return rc, ended_by, why, record
@@ -519,9 +542,14 @@ class Chain:
                 if ended_by == "launcher" and now - term_at >= self.grace:
                     self.fx.send(proc, signal.SIGTERM)
                     ended_by, term_at = "term", now
-                elif ended_by in ("signal", "term") and now - term_at >= self.kill_grace:
+                elif ended_by in ("signal", "term", "guard") and now - term_at >= self.kill_grace:
                     self.fx.send(proc, signal.SIGKILL)
-                    ended_by = "kill"
+                    ended_by = "guard-kill" if ended_by == "guard" else "kill"
+                continue
+            if self.unattended and (why or (not guarded and now - start >= self.record_wait)):
+                self._once("guard", "unattended hold: no readable record and first-turn guard")
+                self.fx.send(proc, signal.SIGTERM)
+                ended_by, term_at = "guard", now
                 continue
             if why is not None:
                 continue                                     # blind: Codex runs on
@@ -544,6 +572,15 @@ class Chain:
                 why = f"its record cannot be read: {e}"
                 self._once("why", f"{why}; this sitting is not restarted")
                 continue
+            if self.unattended:
+                from . import codex_ready
+                thread = dict(self.env, CODEX_THREAD_ID=record.meta["id"],
+                              AGENTIK_CHAIN=self.name, AGENTIK_CHAIN_GEN=str(self.gen))
+                guarded = codex_ready.observed(thread, start)
+                if not guarded:
+                    if record.turns_ended:
+                        why = "a turn ended with no guard"
+                    continue
             if record.turn_open or record.turns_ended == 0:
                 ended_seen = None
                 continue
@@ -589,6 +626,9 @@ class Chain:
         code = 0 if ended_by else _status(rc)
         if self._stopping():
             return ("hangup" if signal.SIGHUP in self.got else "terminated"), code
+        if ended_by in ("guard", "guard-kill"):
+            self.fx.say("Unattended launch held: no verified guard or readable thread record")
+            return "record", 1
         if ended_by in ("launcher", "term", "kill"):
             if self._stop_file():
                 return "stop-file", code
@@ -718,8 +758,9 @@ def status(env, cwd, checkpoint_at, policy=None):
     from .codex_hooks import observed
     seen = observed(env)
     doc["guards"] = seen or None
-    out = [doc["band"], "guards: seen " + str(seen["at"]) if seen else
-           "guards: NOT SEEN, trust them in /hooks"]
+    out = [doc["band"]]
+    guard_line = ("guards: seen " + str(seen["at"]) if seen else
+                  "guards: NOT SEEN, trust them in /hooks")
     pct = doc["pct_context"]
     if pct is None:
         doc["error"] = "Codex meter unavailable: no token count or window in the record yet"
@@ -727,6 +768,7 @@ def status(env, cwd, checkpoint_at, policy=None):
         return doc, out, 1
     doc["available"] = True
     out.append(f"context: {pct:g}% ({r.context}/{r.window}) · zone {doc['zone']}")
+    out.append(guard_line)
     if doc["checkpoint"]:
         out.append(f"CHECKPOINT: {pct:g}% context ({r.context}/{r.window}); "
                    + CHECKPOINT_TAIL)

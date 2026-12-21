@@ -139,6 +139,15 @@ def handle(event, payload, env):
             folder = hooks._session_dir(sid, env, fallback=False)
             store._write_private(folder / "meter.json", json.dumps(dict(doc, pct_turns=0)))
         context = "\n".join(line for line in lines if line.startswith(("CHECKPOINT", "EXIT")))
+    from . import codex_ready
+    work = env.get("AGENTIK_CODEX_WORK")
+    probe = work and event == "PreToolUse" and not codex_ready.observed(env, 0)
+    if event == "PreToolUse" and work:
+        if code:
+            return hooks._deny("Unattended Codex needs a readable thread meter", None)
+        if probe and (payload.get("tool_name") != "Bash" or
+                      payload.get("tool_input", {}).get("command") != codex_ready.PROBE):
+            return hooks._deny("Run the guarded Codex readiness check first", None)
     raw = {}
     if event == "Stop":
         hooks._backs(payload, env)
@@ -154,9 +163,13 @@ def handle(event, payload, env):
         if event == "PreCompact":
             payload.setdefault("trigger", "auto")
         raw = hooks.HANDLERS[event](payload) or {}
+    if probe:
+        if raw.get("hookSpecificOutput", {}).get("permissionDecision") == "deny":
+            return output(event, raw, context)
+        context = "\n".join(filter(None, (context, work)))
     result = output(event, raw, context)
     old = observed(env)
-    if not old or (event == "PreToolUse" and not old.get("pre_tool")):
+    if probe or not old or (event == "PreToolUse" and not old.get("pre_tool")):
         store._write_private(stamp_path(env), json.dumps({
             "thread_id": sid, "at": time.time(), "pre_tool": event == "PreToolUse",
             "generation": env.get("AGENTIK_CHAIN_GEN"), "chain": env.get("AGENTIK_CHAIN")}))

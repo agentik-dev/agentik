@@ -663,7 +663,8 @@ READERS = {
 }
 # What reads JSON that is not this tool's state between versions, or reads it by name in a verb
 # the test above drives: a stdin, a transcript, Claude Code's files, this package's manifest.
-NOT_STATE = {("codex_hooks", "dispatch"), ("__init__", "_pin"), ("admission", "decode"), ("chain", "file_checks"), ("cli", "_coerce"),
+NOT_STATE = {("codex_ready", "configured"), ("codex_ready", "policy_active"),
+             ("codex_ready", "settings"), ("codex_hooks", "dispatch"), ("__init__", "_pin"), ("admission", "decode"), ("chain", "file_checks"), ("cli", "_coerce"),
              ("doctor", "_plugin_list"), ("doctor", "_check_plugin"), ("doctor", "_check_meter_hook"),
              ("doctor", "hooks_of"), ("hooks", "_with_gate"), ("hooks", "dispatch"), ("hooks", "_confirm"),
              ("ledger", "read_chains"), ("ledger", "restarts_in"), ("meter", "_scan"), ("unattended", "_parse"),

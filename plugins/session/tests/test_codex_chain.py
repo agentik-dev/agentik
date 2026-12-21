@@ -1318,3 +1318,125 @@ def test_codex_forced_screen_restoration(monkeypatch):
     monkeypatch.setattr(cp.os, "write", lambda fd, data: writes.append(data))
     cp.restore_screen()
     assert b"\x1b[?1049l" in b"".join(writes)
+
+
+def test_codex_read_only_preflight(box, monkeypatch):
+    from claude_session import codex_ready as ready
+    env = box["env"]
+    folder = Path(env["CODEX_HOME"])
+    folder.mkdir()
+    (folder / "config.toml").write_text("[features]\nhooks = false\n")
+    monkeypatch.setattr(ready, "configured", lambda env: (True, True))
+    monkeypatch.setattr(ready, "owner_confirmation", lambda env: True)
+    monkeypatch.setattr(ready, "version", lambda env: True)
+    doc = ready.doctor(env, box["crate"])
+    assert doc["configured"] and not doc["loadable"] and not doc["observed"]
+    assert not doc["ok"] and not doc["prelaunch"]
+    (folder / "config.toml").write_text("[features]\nhooks = true\n")
+    monkeypatch.setattr(ready, "policy_active", lambda env: True)
+    doc = ready.doctor(env, box["crate"])
+    assert doc["prelaunch"] and doc["loadable"] and not doc["observed"]
+    assert not (box["home"] / ".local").exists()
+    monkeypatch.setattr(ready, "owner_confirmation", lambda env: False)
+    assert not ready.doctor(env, box["crate"])["prelaunch"]
+    assert ready.options([], doc)[:4] == ["--sandbox", "workspace-write",
+                                          "--ask-for-approval", "never"]
+    for option in ["--yolo", "--dangerously-bypass-hook-trust", "--add-dir", "-c",
+                   "--profile", "--config=features.hooks=false", "-aon-request"]:
+        with pytest.raises(ValueError):
+            ready.options([option], doc)
+
+
+def test_codex_diagnose_refuses_without_config_and_writes_nothing(box):
+    before = list(box["state"].rglob("*"))
+    for args in (["doctor", "--host", "codex", "--json"],
+                 ["run", "--host", "codex", "--unattended", "--diagnose"]):
+        rc, out, err = _run(box, *args)
+        assert rc == 1 and json.loads(out)["ok"] is False, (rc, out, err)
+    assert not box["log"].exists()
+    assert list(box["state"].rglob("*")) == before
+
+
+def test_codex_unattended_probe_only_once(box, monkeypatch):
+    from claude_session import codex_hooks as ch, codex_ready as ready, hooks
+    env = {**box["env"], **_record(box, 50000), "AGENTIK_CHAIN": "isolated",
+           "AGENTIK_CHAIN_GEN": "1", "AGENTIK_CODEX_WORK": "isolated task"}
+    monkeypatch.setitem(hooks.HANDLERS, "PreToolUse", lambda p: {})
+    pre = {"cwd": str(box["crate"]), "tool_name": "Bash", "tool_input": {"command": "pwd"}}
+    assert "deny" in str(ch.handle("PreToolUse", pre, env))
+    assert not ready.observed(env, 0)
+    pre["tool_input"]["command"] = ready.PROBE
+    response = ch.handle("PreToolUse", pre, env)
+    assert "isolated task" in str(response)
+    assert ready.observed(env, 0)
+    assert not ready.observed(dict(env, AGENTIK_CHAIN_GEN="2"), 0)
+    assert not ready.observed(env, time.time() + 1)
+    assert not ch.handle("PreToolUse", pre, env)
+
+
+def test_codex_first_turn_guard_deadline(box, monkeypatch):
+    from claude_session import codex_ready as ready
+    monkeypatch.setattr(ready, "doctor", lambda env, cwd: {"prelaunch": True, "roots": []})
+    fx = Fx({**box["env"], "STUB_PLAN": "plain"})
+    c = codex_chain.Chain("fixture", [], "private task", box["state"], fx, {}, unattended=True,
+                          record_wait=1, poll=0.1)
+    assert c.run() == 1
+    log = box["log"].read_text()
+    assert "private task" not in log and "never" in log and "TERM" in log
+    assert any("no verified guard" in line for line in fx.said)
+
+
+def test_codex_installed_guard_files_and_policy(box):
+    from claude_session import codex_ready as ready
+    local = box["home"] / ".local/bin"
+    local.mkdir(parents=True)
+    env = dict(box["env"], PATH=str(local) + ":" + box["env"]["PATH"])
+    for plugin, files in ready.OWNER_FILES.items():
+        launcher = local / ("agentik-" + plugin)
+        source = ROOT.parent / plugin / "plugin/lib"
+        if not source.is_dir():
+            pytest.skip("this fixture requires the suite checkout")
+        tree = box["tmp"] / plugin
+        names = list(files)
+        if plugin == "session":
+            names.extend("claude_session/" + f for f in ("codex_hooks.py", "codex_ready.py", "cli.py"))
+        for relative in names:
+            dest = tree / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes((source / relative).read_bytes())
+        launcher.write_text("#!/bin/sh\nTREE='" + str(tree) + "'\nexit 1\n")
+        launcher.chmod(0o755)
+    assert ready.owner_confirmation(env)
+    (box["tmp"] / "harness/agentik_suite/send.py").write_text("# older\n")
+    assert not ready.owner_confirmation(env)
+    current = Path(env["CODEX_HOME"])
+    stub = local / "agentik-harness"
+    fresh = [{"target": str(current / rel), "status": "fresh"}
+             for rel in ("hooks.json", "rules/agentik.rules")]
+    status = {"host": "codex", "ok": True, "actions": fresh, "dry_run": True}
+    stub.write_text("#!/bin/sh\necho '" + json.dumps(status) + "'\n")
+    assert ready.configured(env) == (True, True)
+    stub = box["stubs"] / "codex"
+    stub.write_text("#!/bin/sh\necho '{\"decision\":\"forbidden\"}'\n")
+    assert ready.policy_active(env)
+    stub.write_text("#!/bin/sh\necho '{\"decision\":\"allow\"}'\n")
+    assert not ready.policy_active(env)
+
+
+def test_codex_excludes_nested_and_detached_worktrees(box):
+    from claude_session import codex_ready as ready
+    main = box["tmp"] / "product"
+    env = box["env"]
+    def git(*words):
+        subprocess.check_call(["git", "-C", str(main), *words], env=env)
+    main.mkdir()
+    git("init", "-q")
+    git("commit", "--allow-empty", "-qm", "fixture")
+    child = main / ".claude/worktrees/topic"
+    check = main / ".claude/worktrees/publish-check-fixture"
+    git("worktree", "add", "-qb", "topic", str(child))
+    git("worktree", "add", "-q", "--detach", str(check))
+    (box["crate"] / "suite.json").write_text(json.dumps({"repos": [{"name": "product"}]}))
+    roots = {Path(row) for row in ready.roots(env, box["crate"])}
+    assert child.resolve() in roots and check.resolve() not in roots and main.resolve() not in roots
+    assert not any(a in b.parents for a in roots for b in roots)

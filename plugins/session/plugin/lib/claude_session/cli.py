@@ -434,6 +434,11 @@ def _fmt_value(v):
 
 
 def cmd_doctor(args) -> int:
+    if getattr(args, "host", None) == "codex":
+        from . import codex_ready
+        doc = codex_ready.doctor(os.environ, os.getcwd())
+        print(plug.dumps(doc) if args.json else "\n".join(f"{k}: {v}" for k, v in doc.items()))
+        return 0 if doc["ok"] else 1
     t = _ux_term(args)
     try:
         rep = doctor.run()
@@ -2481,6 +2486,17 @@ def _run_codex(args) -> int:
     dry = getattr(args, "dry_run", False)
     cwd = os.getcwd()
     given = list(args.claude_args)
+    unattended = getattr(args, "unattended", False)
+    if getattr(args, "diagnose", False):
+        from . import codex_ready
+        doc = codex_ready.doctor(env, cwd)
+        if given and unattended:
+            doc["errors"].append("unattended Codex does not accept host overrides")
+            doc.update(ok=False, prelaunch=False)
+        print(plug.dumps(doc))
+        return 0 if doc["ok"] else 1
+    if unattended and given:
+        _die("unattended Codex does not accept host overrides", 2)
     why = codex_chain.refusal(given, env, where=False)
     if why:
         _die(f"{RUN}: {why}", 2)
@@ -2506,13 +2522,21 @@ def _run_codex(args) -> int:
     if dry:
         import shutil
         program = shutil.which("codex", path=env.get("PATH")) or "codex"
+        if unattended:
+            from . import codex_ready
+            try:
+                options = codex_ready.options(given, codex_ready.doctor(env, cwd))
+            except ValueError as e:
+                _die(str(e), 2)
+            print(shlex.join(codex_chain.command(program, options, codex_ready.START)))
+            return 0
         print(codex_chain.dry_line(program, given, text, env, name))
         return 0
     if env.get("CLAUDE_SESSION_PROFILE"):
         os.environ["CLAUDE_SESSION_PROFILE"] = env["CLAUDE_SESSION_PROFILE"]
     return codex_chain.Chain(name, given, text, resolver.state_dir(env), codex_chain.Effects(),
                              lambda: chain.run_guards(cwd, env, flags), cwd=cwd,
-                             charter_dir=d, flags=flags,
+                             charter_dir=d, flags=flags, unattended=unattended,
                              argv=["agentik", "session", *args.raw_argv]).run()
 
 
@@ -2547,6 +2571,8 @@ def cmd_run(args, extra_env=None) -> int:
     from . import chain
     if getattr(args, "host", None) == "codex":          # row s2-codex-respawn K1
         return _run_codex(args)
+    if getattr(args, "unattended", False) or getattr(args, "diagnose", False):
+        _die("--unattended and --diagnose require --host codex", 2)
     if getattr(args, "rejoin", None) is not None:
         return _rejoin(args)
     env = dict(os.environ)
@@ -3713,6 +3739,7 @@ def build_parser() -> argparse.ArgumentParser:
     dr = sub.add_parser("doctor", help="check the tool, the plugin and its dependencies")
     dr.add_argument("--json", action="store_true")
     dr.add_argument("--all", action="store_true", help="show passing checks too")
+    dr.add_argument("--host", choices=("claude", "codex"))
     dr.set_defaults(func=cmd_doctor)
 
     ds = sub.add_parser("describe", description="The reads the agentik suite takes: "
@@ -3932,6 +3959,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="alone: resume the sitting a closed window left, under its chain's "
                          "saved start (default: the chain of this folder that stopped last, "
                          "within 24 h)")
+    rn.add_argument("--unattended", action="store_true",
+                    help="require verified Codex guards and disable prompts")
+    rn.add_argument("--diagnose", action="store_true",
+                    help="print read-only Codex readiness checks, without launching")
     rn.add_argument("--host", choices=("claude", "codex"),
                     help="codex: start `codex` and restart it at each RESPAWN charter "
                          "(the arguments after -- are codex's options)")
