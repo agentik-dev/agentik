@@ -1002,7 +1002,7 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
 def _auggie_log_tokens(workspace, sid, env):
     """Inspect a bounded tail of this session's usage log, never another session's."""
     import stat
-    if not sid or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid):
+    if not isinstance(sid, str) or not valid_conversation_id(sid):
         return None
     folder = os.path.abspath(workspace).replace(os.sep, "-")
     path = os.path.join(env.get("HOME") or os.path.expanduser("~"), ".augment",

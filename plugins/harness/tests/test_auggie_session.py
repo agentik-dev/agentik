@@ -108,13 +108,17 @@ class AuggieSessionTest(HarnessBase):
 
     def test_linux_session_log_without_payload_usage(self):
         from agentik_harness.statusline import _auggie_log_tokens
-        sid = "fixture-linux"
+        sid = "fixture-linux.1"
         log = (Path(self.home) / ".augment/sessions-v2" / str(Path.cwd()).replace("/", "-")
                / (sid + ".jsonl"))
         self.assertIsNone(_auggie_log_tokens(os.getcwd(), sid, os.environ))
         self.write(str(log), "bad log")
         self.assertIsNone(_auggie_log_tokens(os.getcwd(), sid, os.environ))
         self.write(str(log), '{"usage":{"total_tokens":200}}\n{"usage":{"total_tokens":139999}}\n')
+        for invalid in (".hidden", "bad..id", "../escape", "sub/file", "x" * 129):
+            with self.subTest(invalid=invalid), mock.patch("os.open") as opened:
+                self.assertIsNone(_auggie_log_tokens(os.getcwd(), invalid, os.environ))
+                opened.assert_not_called()
         adapter = AuggieAdapter([])
         sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
         adapter.prepare(sup)
