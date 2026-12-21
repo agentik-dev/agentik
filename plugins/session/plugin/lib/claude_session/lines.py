@@ -612,18 +612,8 @@ def _routed_back(ptr) -> bool:
     return isinstance(ptr, dict) and "closes" in ptr and "for" in ptr
 
 
-def _why_not(ptr, name: str, to: str | None, from_checkout: bool = True,
-             printed: bool = False) -> str | None:
-    """None when the fields are a pointer's (R5), else one of WHYS, or WAIT: each known key of
-    its type (an unknown one is ignored, as every reader here ignores one, and never printed),
-    `id` the file's name, no path holding a character `_breaks` names, `to` the taker's
-    checkout by the box's key, `from` a checkout's top and no worktree (unless `from_checkout`
-    is False: a close), `file` under `from`, or under `to` or `from` for a close-back (lr1 N2;
-    lr2: or under its `for`, where the map names `to` as `for`'s answerer), or, rr5c R2, under
-    that checkout's records folder where the resolver answers `out` for it; WAIT where only the
-    resolver's answer could hold it and it gave none (lr1 N3), or the map's fault leaves a
-    routed close-back's file unheld (lr3 A5). With `printed`, a routed close-back's file was
-    judged at its take and is not asked again: no map's fault or dropped row undoes a print."""
+def _metadata_error(ptr, name, to, printed):
+    """Validate identity and fields for counts and IDs, without resolving the file."""
     if isinstance(ptr, dict) and "form" in ptr:          # in5t R4: a text line, or none
         return _text_why_not(ptr, name, to, printed)
     if not isinstance(ptr, dict) or not set(REQUIRED) <= set(ptr):
@@ -644,6 +634,24 @@ def _why_not(ptr, name: str, to: str | None, from_checkout: bool = True,
         return NO_POINTER
     if to is not None and not _own(ptr, to, printed):
         return ELSEWHERE if _whose(ptr, to, printed) is False else WAIT   # F3: a fault waits
+    return None
+
+
+def _why_not(ptr, name: str, to: str | None, from_checkout: bool = True,
+             printed: bool = False) -> str | None:
+    """None when the fields are a pointer's (R5), else one of WHYS, or WAIT: each known key of
+    its type (an unknown one is ignored, as every reader here ignores one, and never printed),
+    `id` the file's name, no path holding a character `_breaks` names, `to` the taker's
+    checkout by the box's key, `from` a checkout's top and no worktree (unless `from_checkout`
+    is False: a close), `file` under `from`, or under `to` or `from` for a close-back (lr1 N2;
+    lr2: or under its `for`, where the map names `to` as `for`'s answerer), or, rr5c R2, under
+    that checkout's records folder where the resolver answers `out` for it; WAIT where only the
+    resolver's answer could hold it and it gave none (lr1 N3), or the map's fault leaves a
+    routed close-back's file unheld (lr3 A5). With `printed`, a routed close-back's file was
+    judged at its take and is not asked again: no map's fault or dropped row undoes a print."""
+    why = _metadata_error(ptr, name, to, printed)
+    if why is not None or "form" in ptr:
+        return why
     if from_checkout and (top(ptr["from"]) is None or not same(top(ptr["from"]), ptr["from"])):
         return GONE
     bases = (ptr["to"], ptr["from"]) if "closes" in ptr else (ptr["from"],)

@@ -126,6 +126,11 @@ def render(state, now: float | None = None) -> dict:
         notice = codex_countdown.current(os.environ, th.get("id"), cwd, now)
         if notice:
             fields.append(notice)
+    if cwd and os.path.isabs(cwd):
+        from . import line_inbox
+        inbox = line_inbox.summary(os.environ, cwd, th.get("id"), compact=True)
+        if inbox:
+            fields.append((inbox, "yellow"))
     fields.append(_context(_obj(_obj(th.get("usage")).get("context")), cwd))
     windows = _windows(state)
     five = windows.get(codex_record.FIVE_HOURS, {})

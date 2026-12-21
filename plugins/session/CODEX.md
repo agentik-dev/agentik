@@ -63,10 +63,28 @@ unreadable ledger holds the restart as `cap`. A Codex chain's ledger lines are n
 
 ## Messages and receipts
 
-Textual `agentik session status --host codex` counts open requests for this checkout
-without claiming them. Use `agentik session line list` to inspect the inbox.
-Codex receives waiting messages and gate results on a prompt. Running a tool
-does not claim them. An idle Codex session does not wake for new messages.
+A new Codex launcher asks the coordinator to check the inbox after reading the
+charter, including on restart. Existing sessions can use these commands immediately.
+Neither command needs hooks or writes a receipt.
+
+1. Run `agentik session line inbox` in the receiving checkout. The read-only
+   snapshot shows the ten newest IDs and states plus a cursor for the whole
+   inbox. Run `agentik session line list` to inspect messages. Follow existing
+   permissions. Report unsent or blocked replies before waiting. A receipt
+   alone does not mean the work is complete.
+2. When blocked on another checkout, run
+   `agentik session line inbox --after CURSOR --timeout 60` with the printed
+   cursor. This foreground command checks immediately, then every five seconds.
+   An arrival, closure or receipt change returns a fresh snapshot and exit 0.
+   Recheck the list on change. Exit 1 means unchanged at timeout (1 to 3600
+   seconds, default 60). Exit 2 means an error. Avoid automatic resends.
+
+Textual `agentik session status --host codex` and the configured footer count
+open file requests, including opened ones, plus waiting texts and reply notices.
+These counts never claim a message. With trusted hooks, Codex can receive
+messages and gate results on a prompt. An idle Codex session does not wake
+for new messages. A missing registration cannot tell whether an unregistered
+terminal is running.
 
 Run `agentik session line show ID` from the receiving checkout to record an
 opened receipt. If the receipt cannot be written, the command still prints the

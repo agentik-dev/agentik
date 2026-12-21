@@ -264,6 +264,7 @@ def test_k1_each_start_has_the_same_arguments_and_the_prompt_last(box):
     starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
     assert starts[0][:-1] == starts[1][:-1] and starts[0][:9] == AUTO + ["-m", "made-up", "--"], starts
     assert "$AGENTIK_HANDOFF" in starts[1][-1] and starts[1][-1].endswith(c.tag)
+    assert "agentik session line inbox" in starts[1][-1] and "--after" in starts[1][-1]
     assert starts[0][9] == "made-up start prompt " + c.tag, starts     # B2: the chain's tag last
     assert re.fullmatch(r"\[agentik chain crate-none-codex [0-9a-f]{16}\]", c.tag), c.tag
 

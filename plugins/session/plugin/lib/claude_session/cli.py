@@ -2559,7 +2559,8 @@ def _status_codex(args) -> int:
     if args.json:
         print(plug.dumps({**plug.envelope("meter", doc), "ok": code == 0}))
     else:
-        count = _lines_open(resolver.state_dir(env), env.get("CODEX_THREAD_ID"), env)
+        from . import line_inbox
+        count = line_inbox.summary(env, cwd, env.get("CODEX_THREAD_ID"))
         if count:
             lines.append(count)
         print("\n".join(lines), file=sys.stdout if code == 0 else sys.stderr)
@@ -2829,7 +2830,7 @@ def _line_wait(root, env) -> int:
 
 
 def cmd_line(args) -> int:
-    """`agentik session line send|list|show|close|wait` (packet in3-line): a pointer under the
+    """`agentik session line send|list|inbox|show|close|wait` (packet in3-line): a pointer under the
     state root, never a file of a checkout. This checkout is `CLAUDE_PROJECT_DIR`'s, else
     the shell's. `send --text` (packet in5t-line-text) reads neither: a text line names no
     sender, so it is sent the same from any folder. A refusal is exit 2 with its reason."""
@@ -2839,7 +2840,9 @@ def cmd_line(args) -> int:
     verb = args.line_verb
     text = getattr(args, "text", None) if verb == "send" else None
     start = None if text is not None else lines.here(env)   # in5t R2: a text names no sender
-    by = env.get("CLAUDE_CODE_SESSION_ID")                  # ln1 L1: kept, never printed
+    # Keep one private sender identity across send, inbox, show and close, even
+    # when the Codex process inherited the outer session's environment.
+    by = env.get("CODEX_THREAD_ID") or env.get("CLAUDE_CODE_SESSION_ID")
     try:
         if verb == "wait":
             return _line_wait(root, env)
@@ -2870,6 +2873,9 @@ def cmd_line(args) -> int:
         here = lines.own_checkout(start)
         if here is None and not (sweep and args.all):
             raise lines.Refused(lines._clean(f"line {verb}: {start} is in no checkout"))
+        if verb == "inbox":
+            from . import line_inbox
+            return line_inbox.run(root, here, env, by, args.after, args.timeout)
         if sweep:
             return _line_stranded(root, here, args)
         if verb == "close":
@@ -4132,7 +4138,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ln = sub.add_parser("line", help="a line between sittings: send a file's pointer, or one "
                                       "line of text, to a checkout; list, show, close")
-    lsub = ln.add_subparsers(dest="line_verb", required=True, metavar="send|list|show|close")
+    lsub = ln.add_subparsers(dest="line_verb", required=True, metavar="send|list|inbox|show|close")
     ls_ = lsub.add_parser("send", help="send a file of this checkout, or one line of text, "
                                        "to another checkout's sitting; print the line's id")
     ls_.add_argument("checkout", help="the checkout's top level the line is addressed to")
@@ -4156,6 +4162,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="with --stranded, longer than this is too long: 90m, 12h, 3d "
                          "(default: 1d)")
     ll.add_argument("--all", action="store_true", help="with --stranded, every box")
+    li = lsub.add_parser("inbox", help="read incoming IDs and states, optionally until changed",
+                         description="Print a read-only inbox snapshot and cursor. Exit 0 for a "
+                                     "snapshot or change, 1 for timeout, 2 for error.")
+    li.add_argument("--after", metavar="CURSOR", help="return when the printed cursor changes")
+    li.add_argument("--timeout", type=int, metavar="SECONDS",
+                    help="with --after, poll for 1 to 3600 seconds (default 60)")
     lw = lsub.add_parser("show", help="one line's pointer whole")
     lw.add_argument("id")
     lc = lsub.add_parser("close", help="close a line addressed to this checkout and send one "

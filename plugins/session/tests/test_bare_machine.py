@@ -524,7 +524,7 @@ def _modules():
         "instructions", "ledger",
         "measure",
         "meter", "mod", "models", "unattended", "policystore", "resolver", "rules", "sessionconfig", "state", "tiers",
-        "fill", "lines", "waiter")}
+        "fill", "lines", "line_inbox", "waiter")}
 
 
 def _state_env(d):
@@ -555,6 +555,8 @@ def _holder(m, d):
 
 
 READERS = {
+    ("line_inbox", "_read"): ("message.json", {"id": "0123456789ab"},
+                             lambda m, d: m["line_inbox"]._read(d / "message.json")),
     ("admission", "_rows"): ("l.jsonl", {"ts": NOW_TS, "kind": "spawn"},
                              lambda m, d: m["admission"]._rows(d / "l.jsonl")),
     ("admission", "_dated"): ("l.jsonl", {"ts": NOW_TS},

@@ -199,6 +199,6 @@ def told(root, ptr: dict, now: float, by: str | None = None) -> str:
     wakes = waiter.armed(root, ptr["to"], now, recs, os.environ)
     routed = f", which answers for {ptr['for']} by the map" if "for" in ptr else ""
     many = f" (the newest of {len(recs)} sessions)" if len(recs) > 1 else ""
-    waits = "" if recs else "; it waits for the next one started there"
+    waits = "" if recs else " registered. The recipient can check agentik session line inbox"
     return lines._clean(f"line send: box of {ptr['to']}{routed}: "
                         f"{state(recs[0] if recs else None, now, wakes)}{many}{waits}")
