@@ -1991,7 +1991,8 @@ def grant_env(e: dict) -> dict:
     by `land.sanitized_git_env`, the rule a check's `land.bare_env` runs `make check` with, so a
     command job (`-- make check` among them) reads what a `--check` job reads; the entry's `env`
     holds the barrier its caller read (`entry_env`). The owner's ruling on update 19, Part 1.2
-    (a): the same rule sets GIT_NO_REPLACE_OBJECTS=1 and GIT_GRAFT_FILE /dev/null and drops
+    (a): the same rule sets GIT_NO_REPLACE_OBJECTS=1 and GIT_GRAFT_FILE /dev/null (with
+    GIT_ADVICE=0, so the graft advice /dev/null brings stays quiet: s2-gate-graft-advice) and drops
     GIT_REPLACE_REF_BASE, GIT_OBJECT_DIRECTORY and GIT_ALTERNATE_OBJECT_DIRECTORIES, for every
     job kind (`--check`, a command, `land`, `batch-merge`, `publish`)."""
     from . import land

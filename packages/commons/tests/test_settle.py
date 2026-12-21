@@ -2206,5 +2206,47 @@ class GitPathsAtAnyDepth(Base):
                 self.assertIsNone(settle.git_control_path(path))
 
 
+class GraftAdvice(Base):
+    """s2-gate-graft-advice R9: settle's git children are the gate's. git prints its graft advice
+    wherever a graft file opens, /dev/null among them, and reads GIT_ADVICE from 2.46 on; a git
+    older than that prints it anyway, so `run_git`'s reason drops the `hint:` lines first."""
+
+    def test_scrubbed_env_and_ancestrys_quiet_the_advice(self):
+        base = dict(os.environ, GIT_ADVICE="1")
+        self.assertEqual(settle.scrubbed_env(base)["GIT_ADVICE"], "0")
+        self.assertEqual(settle.scrubbed_env()["GIT_ADVICE"], "0")
+        from agentik_core import ancestry
+        self.assertEqual(ancestry.Ancestry(str(WORK), {}, "refs/heads/main", base)
+                         .env["GIT_ADVICE"], "0")
+
+    def test_a_failing_reads_reason_holds_gits_fatal_line(self):
+        # GIT_ADVICE taken out, as a git older than 2.46 reads the environment
+        r = self.repo()
+        env = settle.scrubbed_env(r.env)
+        env.pop("GIT_ADVICE", None)
+        with self.assertRaises(settle.GitError) as cm:
+            settle.run_git(str(r.path), ["rev-list", "HEAD", "--not", "made-up-ref"], env)
+        self.assertIn("fatal:", str(cm.exception))
+        self.assertIn("made-up-ref", str(cm.exception))
+
+    def test_advice_alone_is_kept_as_the_reason(self):
+        said = b"hint: one\nhint: two\n"
+        done = subprocess.CompletedProcess([], 1, b"", said)
+        with mock.patch.object(settle.subprocess, "run", return_value=done):
+            with self.assertRaises(settle.GitError) as cm:
+                settle.run_git(str(WORK), ["rev-list", "HEAD"], {})
+        self.assertIn("hint: one", str(cm.exception))
+        self.assertIn("hint: two", str(cm.exception))
+
+    def test_the_advice_is_dropped_before_the_cut(self):
+        said = b"hint: " + b"x" * 400 + b"\nerror: the real reason\nhint: after\n"
+        done = subprocess.CompletedProcess([], 128, b"", said)
+        with mock.patch.object(settle.subprocess, "run", return_value=done):
+            with self.assertRaises(settle.GitError) as cm:
+                settle.run_git(str(WORK), ["rev-list", "HEAD"], {})
+        self.assertIn("error: the real reason", str(cm.exception))
+        self.assertNotIn("hint:", str(cm.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

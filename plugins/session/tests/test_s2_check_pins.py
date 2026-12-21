@@ -60,3 +60,33 @@ def test_the_comparison_leaves_out_both_alone():
     assert land.env_differs(was, land.env_digest({"A": "y", PINS[1]: "1"})) == "A"
     assert land.env_differs(was, land.env_digest({"A": "x", "GIT_REPLACE_REF_BASE": "r"})) \
         == "GIT_REPLACE_REF_BASE"
+
+
+# s2-gate-graft-advice R7: the rule sets GIT_ADVICE=0, which changes no object git reads; a
+# check record written before the rule (without the name, or without all three) is kept.
+
+ADVICE = "GIT_ADVICE"
+
+
+@pytest.mark.parametrize("lost", [(ADVICE,), (ADVICE,) + PINS])
+def test_kept_record_from_before(box, unpinned, monkeypatch, lost):
+    monkeypatch.delenv(ADVICE, raising=False)
+    remake(box)
+    gid = box.check()
+    rec = box.record(gid)
+    assert ADVICE in rec["env"]
+    box.rewrite(gid, env={k: v for k, v in rec["env"].items() if k not in lost})
+    rc, out, err = box.land()
+    assert (rc, out, box.count()) == (0, ok(box, gid), 1), err
+    assert "land-step: check: kept " + gid in err
+
+
+def test_the_comparison_leaves_out_the_advice_and_pinned_is_as_it_was():
+    assert land.PINNED == (NO_REPLACE, GRAFTS)
+    was = land.env_digest({"A": "x"})
+    for value in ("0", "1", ""):
+        assert land.env_differs(was, land.env_digest({"A": "x", ADVICE: value})) is None
+        assert land.env_differs(land.env_digest({"A": "x", ADVICE: value}), was) is None
+    assert land.env_differs(was, land.env_digest({"A": "y", ADVICE: "0"})) == "A"
+    for name in ("GIT_REPLACE_REF_BASE", "GIT_OBJECT_DIRECTORY", "GIT_ADVICE_X", "LANG"):
+        assert land.env_differs(was, land.env_digest({"A": "x", name: "r"})) == name
