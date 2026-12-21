@@ -90,22 +90,43 @@ Supervisor messages during the TUI go to `chain.log` in the chain folder. On mac
 the launcher prevents idle sleep while the child runs or a gate wait is pending.
 Subagent routing and observer support remain outside this mode.
 
-**The band in Codex's own footer.** Codex 0.178.0
-and later can show it two ways; add one to `~/.codex/config.toml`:
+### Choose a Codex footer
+
+In Codex 0.178.0 and later, the built-in footer and **agentik band** are separate
+choices. The built-in limit items can show remaining allowance. To see consumption
+count up and the supervised restart countdown, register the existing provider in
+`~/.codex/config.toml` if needed.
 
 ```toml
-# 1. Codex's built-in items: the project, the model, the context, the 5-hour and weekly use.
-[tui]
-status_line = ["project-name", "model-with-reasoning", "context-used", "five-hour-limit", "weekly-limit"]
-```
-
-```toml
-# 2. The suite's provider, one line: <project> · <model> · ctx <n>% · 5h <n>% · week <n>% (resets <day time>).
 [mcp_servers.agentik-band]
 command = "agentik"
 args = ["session", "codex-statusline"]
 ```
 
-For the second, open `/statusline` in Codex, choose **Choose a status line provider**, and
-pick **agentik band**. Codex takes a provider only as a stdio MCP server; a command as a
-status line source does not exist.
+Start a new conversation, open `/statusline`, choose **Choose a status line provider**
+and pick **agentik band**. Restart its stdio process after an upgrade. Select
+**Default status line** to return to the built-in items, which you can configure
+separately.
+
+```toml
+[tui]
+status_line = ["project-name", "model-with-reasoning", "context-used", "five-hour-limit", "weekly-limit"]
+```
+
+The band shows the displayed thread's context usage, weekly quota use,
+project and model. For example, `ctx 61% (158.6K/258.4K)` gives used tokens and
+the effective window in thousands. A percentage alone stays a percentage. CHECKPOINT
+and EXIT use unrounded readings and the same thresholds as the Codex meter.
+`7d 19% used` means 81% remains. Weekly use is green through 80%, yellow at 81–94%
+and red from 95%. Unknown weekly use stays neutral. A weekly-only account
+shows `ctx 61% (158.6K/258.4K) 7d 19% used` followed by project and model.
+A measured five-hour window adds a field such as `5h 12% used`. Missing and
+unlimited five-hour windows are both hidden. The JSON meter distinguishes
+unknown from absent. Reset times are local.
+
+After a turn ends with a verified handoff, `respawn in 1:00` counts down to the
+later of the settling and minimum runtime deadlines. It turns red for the last
+ten seconds. Pending means the deadline passed and checks remain. A hold names
+another open turn, an unreadable record, a stop file or the restart cap. The
+supervisor retries on its normal schedule. Resuming work cancels the countdown.
+The footer refreshes about once a second and cannot authorize a restart.

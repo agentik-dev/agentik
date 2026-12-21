@@ -40,6 +40,7 @@ from . import charter, chain, codex_process, codex_record, hooks, ledger, resolv
 from agentik_runner import launch
 from agentik_runner.process import ProcessEffects, _status
 
+from .codex_countdown import Notice
 from .resume import HOME, _git, _note, _proof, home
 
 CHAIN_VAR = "AGENTIK_CODEX_CHAIN"
@@ -349,6 +350,7 @@ class Chain:
         self._said: set = set()
         self._taken: set = set()     # the records this chain's starts made
         self.tag = tag(name)
+        self.notice = Notice(self.state, name, self.cwd)
 
     # ---- the start ------------------------------------------------------------------------
 
@@ -477,6 +479,7 @@ class Chain:
                 self.fx.wait(proc, self.kill_grace)
                 raise
             finally:
+                self.notice.clear()
                 self.fx.tty_restore(attrs)
                 if forced:
                     codex_process.restore_screen()
@@ -560,10 +563,13 @@ class Chain:
         active_since = start
         many = False
         ended_seen = term_at = None
+        ended_turn = None
         self._charter = None
         self._said = set()
         while True:
             rc = self.fx.wait(proc, self.poll)
+            if rc is not None or self._stopping():
+                self.notice.clear()
             if rc is _STOPPED:
                 if ended_by is not None or self._stopping():
                     self.fx.send(proc, signal.SIGCONT)
@@ -616,6 +622,7 @@ class Chain:
             try:
                 record.read()
             except codex_record.Unread as e:
+                self.notice.clear()
                 why = f"its record cannot be read: {e}"
                 self._once("why", f"{why}; this sitting is not restarted")
                 continue
@@ -625,35 +632,44 @@ class Chain:
                               AGENTIK_CHAIN=self.name, AGENTIK_CHAIN_GEN=str(self.gen))
                 guarded = codex_ready.observed(thread, start)
                 if not guarded:
+                    self.notice.clear()
                     if record.turns_ended:
                         why = "a turn ended with no guard"
                     continue
             if record.turn_open or record.turns_ended == 0:
+                self.notice.clear()
                 ended_seen = None
                 continue
-            if ended_seen is None:
-                ended_seen = now
-            if now - ended_seen < self.g["settle"]:
-                continue
+            # A resumed turn can start and finish between two reads.
+            if ended_seen is None or ended_turn != record.turns_ended:
+                ended_seen, ended_turn = now, record.turns_ended
+            deadline = max(ended_seen + self.g["settle"], active_since + self.g["floor"])
             try:
                 handoff = verified(self.home, self.gen, self.cwd)
             except (OSError, RuntimeError, ValueError) as e:
+                self.notice.clear()
                 self._once("handoff:" + str(e), f"restart held: {e}")
                 continue
             if handoff is None:
+                self.notice.clear()
                 continue
+            status = (record.meta["id"], self.gen, start, now, deadline)
             if self._stop_file():
+                self.notice.show(*status, "stop file")
                 self._once("stop", "a stop file is written; the chain ends when Codex does")
                 continue
-            if now - active_since < self.g["floor"]:
+            if now < deadline:
+                self.notice.show(*status)
                 continue
             if self._capped(now):
+                self.notice.show(*status, "restart cap")
                 self._once("cap", f"the cap of {self.g['cap']} restarts in 24 h is reached; "
                                   "the chain ends when Codex does")
                 continue
             try:
                 self.g = self.guards()                  # again before each restart
             except resolver.ResolveError as e:
+                self.notice.clear()
                 why = str(e)
                 self._once("why", f"{why}; this sitting is not restarted")
                 continue
@@ -661,8 +677,11 @@ class Chain:
                                            record.path, now=self.fx.now(),
                                            settle=self.g["settle"])   # F3: again, just before
             if busy is not None:                                   # C2: once per record and reason
+                self.notice.show(*status, "another turn" if "has its turn open" in busy
+                                 else "unreadable record")
                 self._once("busy:" + busy, f"{busy}; no restart until it ends")
                 continue
+            self.notice.clear()
             self._handoff = handoff
             self._charter = Path(self.cwd) / handoff["charter_path"]
             self.fx.send(proc, signal.SIGINT)

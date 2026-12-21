@@ -535,11 +535,14 @@ def test_k7c_the_provider_answers_codex_with_the_band(box):
     assert tool["_meta"]["openai/ui"]["entrypoints"] == [
         {"type": "statusline", "resourceUri": "ui://agentik-session/band"}]
     tree = json.loads(out[2]["result"]["contents"][0]["text"])
-    assert tree["children"][0]["children"] == [
-        f"crate · {MODEL} · ctx 42% · 5h 20% · week 61%"]
+    assert [item["children"][0] for item in tree["children"]] == [
+        "ctx 42%", "5h 20% used", "7d 61% used", "crate", MODEL]
     bare = json.loads(out[3]["result"]["contents"][0]["text"])
-    assert bare["children"][0]["children"][0].endswith(
-        "model unknown · ctx unknown · 5h unknown · week unknown")
+    assert [item["children"][0] for item in bare["children"]] == [
+        "ctx unknown", "7d unknown", "project unknown", "model unknown"]
+    assert [item["props"]["color"] for item in tree["children"]] == [
+        "primary", "primary", "green", "primary", "primary"]
+    assert all(item["props"]["color"] == "primary" for item in bare["children"])
     assert out[4]["error"]["code"] == -32601
 
 
@@ -737,7 +740,7 @@ def test_b1_the_provider_answers_after_a_reset_out_of_range():
                                         "_meta": {"com.openai/codex-statusline-state": snap}}})
                  + "\n" + PING)
     assert [o["id"] for o in out] == [1, 2] and out[1]["result"] == {}, out
-    assert "week 20% (resets unknown)" in out[0]["result"]["contents"][0]["text"]
+    assert "7d 20% used (resets unknown)" in out[0]["result"]["contents"][0]["text"]
 
 
 def test_b1_the_provider_answers_after_json_nested_past_the_recursion_limit():
@@ -1627,3 +1630,206 @@ def test_codex_suspend_does_not_expire_record_watchdog(box, monkeypatch):
     find.assert_called_once_with(9)
     fx.suspend.assert_called_once()
     fx.send.assert_not_called()
+
+
+def _footer(snapshot, now=NOW):
+    from claude_session import codex_statusline
+    tree = codex_statusline.render(snapshot, now)
+    assert tree["props"]["wrap"] == "wrap" and tree["props"]["rowGap"] == 0
+    return [(n["children"][0], n["props"].get("color")) for n in tree["children"]]
+
+
+@pytest.mark.parametrize("used,word,color", [
+    (19, "19% used", "green"), (80, "80% used", "green"), (80.5, "81% used", "yellow"),
+    (81, "81% used", "yellow"), (94, "94% used", "yellow"), (94.5, "95% used", "red"),
+    (95, "95% used", "red"), (103, "103% used", "red"), (0, "0% used", "green"),
+    (-1, "unknown", None), (True, "unknown", None), ("81", "unknown", None),
+    (float("inf"), "unknown", None), (float("nan"), "unknown", None)])
+def test_footer_consumption(used, word, color):
+    week = {"window_minutes": 10080, "used_percent": used}
+    limit = {"limit_id": "codex", "primary_limit": week}
+    other = {"limit_id": "other", "primary_limit": {**week, "used_percent": 77}}
+    snapshot = {"account": {"rate_limits": [other, limit]}}
+    assert _footer(snapshot)[1] == ("7d " + word, color or "primary")
+    assert not any(word.startswith("5h") for word, _ in _footer(snapshot))
+    assert _footer({"account": {"rate_limits": [other]}})[1] == ("7d unknown", "primary")
+
+
+def test_footer_windows():
+    limit = {"limit_id": "codex", "secondary_limit": {"window_minutes": 300, "unlimited": True},
+             "primary_limit": {"window_minutes": 10080, "used_percent": 19, "resets_at": NOW + 60}}
+    snapshot = {"account": {"rate_limits": [limit]}}
+    reset = time.strftime("%a %H:%M", time.localtime(NOW + 60))
+    for five in ({"unlimited": True, "used_percent": 0}, {}, {"used_percent": -1},
+                 {"used_percent": True}, {"used_percent": "0"}):
+        limit["secondary_limit"] = {"window_minutes": 300, **five}
+        assert _footer(snapshot)[1] == (f"7d 19% used (resets {reset})", "green")
+    limit["secondary_limit"] = {"window_minutes": 300, "used_percent": 50, "resets_at": NOW + 30}
+    assert _footer(snapshot)[1][0] == "5h 50% used (resets " + time.strftime(
+        "%H:%M", time.localtime(NOW + 30)) + ")"
+
+
+def test_footer_context(monkeypatch, tmp_path):
+    from claude_session import cli
+    ctx = {}
+    snapshot = {"thread": {"workspace": {"cwd": str(tmp_path)}, "usage": {"context": ctx}}}
+    monkeypatch.setattr(cli, "_codex_session", lambda *a: {"checkpoint_at": 0.8})
+    for count, pct, warning in [(0, 0, ""), (158605, 61, ""), (206719, 80, ""),
+                                (206720, 80, " CHECKPOINT"), (232559, 90, " CHECKPOINT"),
+                                (232560, 90, " EXIT")]:
+        ctx.update(used_tokens=count, context_window_size=258400, used_percentage=22)
+        assert _footer(snapshot)[0][0] == f"ctx {pct}%{warning} ({count / 1000:.1f}K/258.4K)"
+    ctx.update(used_tokens=158605)
+    monkeypatch.setattr(cli, "_codex_session", lambda *a: {"checkpoint_at": 0.6})
+    assert _footer(snapshot)[0][0] == "ctx 61% CHECKPOINT (158.6K/258.4K)"
+    ctx.clear()
+    ctx.update(used_percentage=42.5)
+    assert _footer(snapshot)[0][0] == "ctx 43%"
+    for bad in (None, -1, True, float("nan"), "0"):
+        ctx.update(used_percentage=bad, used_tokens=bad, context_window_size=100)
+        assert _footer(snapshot)[0] == ("ctx unknown", "primary")
+
+
+@pytest.mark.parametrize("finish", ["task_complete", "turn_aborted"])
+def test_footer_supervisor(box, monkeypatch, finish):
+    from unittest.mock import Mock
+    from claude_session import store
+    monkeypatch.setenv("XDG_STATE_HOME", box["env"]["XDG_STATE_HOME"])
+    fx = Mock()
+    c = codex_chain.Chain("fixture", [], "work", box["state"], fx,
+                          lambda: c.g, cwd=box["crate"])
+    c.env, c.gen, c.started = box["env"], 1, NOW
+    c.home.mkdir(parents=True)
+    launch = {"gen": 1, "cwd": c.cwd, "started": NOW}
+    path = c.home / "launch.json"
+    path.write_text(json.dumps(launch))
+    day = codex_record.sessions(c.env) / time.strftime("%Y/%m/%d", time.localtime(NOW))
+    own = _old_record(day, c.cwd, NOW)
+    worker = _old_record(day, c.cwd, NOW, "worker-0001", open_turn=True)
+    thread = {"id": "made-up-0010", "workspace": {"cwd": c.cwd}}
+    snap = {"thread": thread}
+    monkeypatch.setattr(c, "_find", lambda start: (codex_record.Reader(own), False))
+    proof = {"charter_path": NOTE}
+    verify = Mock(return_value=proof)
+    monkeypatch.setattr(codex_chain, "verified", verify)
+    monkeypatch.setattr(c, "_capped", lambda now: False)
+    clock = [NOW + 1]
+    fx.now.side_effect = lambda: clock[0]
+
+    def check(seconds, expected=None, color=None):
+        clock[0] = NOW + seconds
+        actual = [item for item in _footer(snap, clock[0]) if item[0].startswith("respawn")]
+        assert actual == ([(expected, color)] if expected else [])
+
+    def ticks():
+        c.g.update(floor=0, settle=60)
+        yield None
+        check(1, "respawn in 1:00", "yellow")
+        check(1.01, "respawn in 1:00", "yellow")
+        thread["id"] = "foreign-0001"
+        check(1)
+        thread["id"] = "made-up-0010"
+        thread["workspace"]["cwd"] = "/wrong"
+        check(1)
+        thread["workspace"]["cwd"] = c.cwd
+        path.write_text(json.dumps({**launch, "gen": 2}))
+        check(1)
+        path.write_text(json.dumps(launch))
+        check(20)
+        for tick, shown, color in [(50, "0:11", "yellow"), (51, "0:10", "red"), (60, "0:01", "red")]:
+            clock[0] = NOW + tick
+            yield None
+            check(tick, "respawn in " + shown, color)
+        check(61, "respawn in 0:00", "red")
+        yield None
+        check(61, "respawn held: another turn", "yellow")
+        with own.open("a") as f:
+            f.write(json.dumps(task_started(NOW + 62)) + "\n")
+        clock[0] = NOW + 62
+        yield None
+        check(62)
+        with own.open("a") as f:
+            f.write(json.dumps(task_complete(NOW + 63)) + "\n")
+        clock[0] = NOW + 63
+        yield None
+        check(63, "respawn in 1:00", "yellow")
+        c.g.update(floor=3664)
+        yield None
+        check(63, "respawn in 1:00:01", "yellow")
+        yield codex_chain._STOPPED
+        check(63)
+        c.g.update(floor=0, settle=0)
+        (c.home / "STOP").touch()
+        yield None
+        check(63, "respawn held: stop file", "yellow")
+        (c.home / "STOP").unlink()
+        monkeypatch.setattr(c, "_capped", lambda now: True)
+        yield None
+        check(63, "respawn held: restart cap", "yellow")
+        monkeypatch.setattr(c, "_capped", lambda now: False)
+        verify.side_effect = ValueError("changed")
+        yield None
+        check(63)
+        verify.side_effect = None
+        yield None
+        check(63, "respawn held: another turn", "yellow")
+        with worker.open("a") as f:
+            f.write(json.dumps({"type": "event_msg", "payload": {"type": finish}}) + "\n")
+        c.g.update(settle=60)
+        broken = Mock(side_effect=OSError("full"))
+        monkeypatch.setattr(store, "_write_private", broken)
+        yield None
+        broken.assert_called_once()
+        check(63)
+        c.g.update(settle=0)
+        yield None
+        check(63)
+        yield 0
+
+    fx.wait.side_effect = ticks()
+    proc = Mock()
+    assert c._watch(proc, NOW)[1] == "launcher"
+    fx.send.assert_called_once_with(proc, signal.SIGINT)
+
+
+def test_footer_stdio_thread_and_notice_validation(box, monkeypatch):
+    from claude_session import codex_countdown
+    monkeypatch.setenv("XDG_STATE_HOME", box["env"]["XDG_STATE_HOME"])
+    now = time.time()
+    cwd = str(box["crate"])
+    thread = {**SNAPSHOT["thread"], "workspace": {"cwd": cwd}, "id": "thread-0001",
+              "usage": {"context": {"used_tokens": 158605, "context_window_size": 258400}}}
+    launch = box["state"] / "respawn-codex" / "fixture" / "launch.json"
+    launch.parent.mkdir(parents=True)
+    launch.write_text(json.dumps({"gen": 2, "started": now, "cwd": cwd}))
+    notice = codex_countdown.Notice(box["state"], "fixture", cwd)
+    notice.show(thread["id"], 2, now, now, now + 60)
+    assert notice.path.stat().st_mode & 0o777 == 0o600
+    states = [thread, {**thread, "id": "other-0001"}, {**thread, "agent": {"state": "working"}}]
+    account = {"rate_limits": [{"limit_id": "codex", "secondary_limit": {
+        "window_minutes": 10080, "used_percent": 19}}]}
+    params = [{"uri": "ui://agentik-session/band",
+               "_meta": {"com.openai/codex-statusline-state": {"account": account, "thread": th}}}
+              for th in states]
+    calls = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": "resources/read",
+                                "params": p}) + "\n" for i, p in enumerate(params))
+    result = subprocess.run([sys.executable, "-m", "claude_session", "codex-statusline"],
+                            env=box["env"], capture_output=True, text=True, check=True,
+                            input=calls, timeout=10)
+    first, other, resumed = [json.loads(json.loads(line)["result"]["contents"][0]["text"])
+                             for line in result.stdout.splitlines()]
+    assert first["children"][0]["children"][0].startswith("respawn in ")
+    assert first["children"][0]["props"]["color"] == "yellow"
+    assert first["children"][1:] == other["children"] == resumed["children"]
+    assert other["children"][0]["children"] == ["ctx 61% (158.6K/258.4K)"]
+    assert other["children"][1]["children"] == ["7d 19% used"]
+    assert [n["props"]["color"] for n in other["children"]] == [
+        "primary", "green", "primary", "primary"]
+    doc = json.loads(notice.path.read_text())
+    for bad in ({"gen": True}, {"at": now + 1}, {"deadline": "soon"}, {"hold": "unknown"},
+                {"chain": ".."}, {"started": now - 1}, {"thread": "other-0001"}):
+        notice.path.write_text(json.dumps({**doc, **bad}))
+        assert _footer({"thread": thread}, now)[0][0].startswith("ctx ")
+    for raw in ("{", " " * 65537 + json.dumps(doc)):
+        notice.path.write_text(raw)
+        assert _footer({"thread": thread}, now)[0][0].startswith("ctx ")

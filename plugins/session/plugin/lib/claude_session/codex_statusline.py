@@ -6,17 +6,19 @@ with one JSON UI tree. The suite writes no Codex configuration: the person adds 
 to `~/.codex/config.toml` and picks it in `/statusline` (the README gives the lines).
 
 The footer shows the project (the folder's repository name), the model, the context's use
-and Codex's 5-hour and weekly use with the weekly reset, from the snapshot; a use the
-snapshot lacks reads `unknown`, never 0.
+and weekly consumption. A five-hour field appears only with a measured allowance.
+The supervisor can supply an advisory restart countdown for this exact thread.
 """
 
 from __future__ import annotations
 
 import json
+import os
+from decimal import Decimal, ROUND_HALF_UP
 import sys
 import time
 
-from . import codex_record
+from . import codex_countdown, codex_record, resolver
 
 URI = "ui://agentik-session/band"
 STATE_KEY = "com.openai/codex-statusline-state"
@@ -29,37 +31,118 @@ TOOL = {
 }
 
 
-def _limits(state: dict) -> dict:
-    """The snapshot's rate limits in the record's shape (`primary`, `secondary`)."""
-    acct = state.get("account") if isinstance(state.get("account"), dict) else {}
-    snaps = acct.get("rate_limits") if isinstance(acct.get("rate_limits"), list) else []
-    for s in snaps:
-        if isinstance(s, dict):
-            return {"primary": s.get("primary_limit"), "secondary": s.get("secondary_limit")}
-    return {}
+def _obj(value):
+    return value if isinstance(value, dict) else {}
 
 
-def text(state, now: float | None = None) -> str:
-    """The footer's words for one snapshot."""
-    state = state if isinstance(state, dict) else {}
-    th = state.get("thread") if isinstance(state.get("thread"), dict) else {}
-    ws = th.get("workspace") if isinstance(th.get("workspace"), dict) else {}
-    model = th.get("model") if isinstance(th.get("model"), dict) else {}
-    usage = th.get("usage") if isinstance(th.get("usage"), dict) else {}
-    ctx = usage.get("context") if isinstance(usage.get("context"), dict) else {}
-    band = codex_record.band(ws.get("cwd") or ".", model.get("display_name") or model.get("id"),
-                             _limits(state), now)
-    pct = ctx.get("used_percentage")
-    used = (f"{pct:.0f}%" if isinstance(pct, (int, float)) and not isinstance(pct, bool)
-            else "unknown")
-    head, _, rest = band[len("band: "):].partition(" · 5h ")
-    return f"{head} · ctx {used} · 5h {rest}"
+def _number(value):
+    return type(value) in (int, float) and 0 <= value <= sys.maxsize
+
+
+def _round(value):
+    return int(Decimal(str(value)).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def _windows(state):
+    limits = _obj(state.get("account")).get("rate_limits")
+    if not isinstance(limits, list):
+        return {}
+    # An older snapshot can lack the limit ID. Never borrow a named, unrelated quota.
+    legacy = {}
+    for limit in limits:
+        if not isinstance(limit, dict):
+            continue
+        if limit.get("limit_id") == "codex":
+            break
+        if limit.get("limit_id") is None and not legacy:
+            legacy = limit
+    else:
+        limit = legacy
+    return codex_record.windows({"primary": limit.get("primary_limit"),
+                                 "secondary": limit.get("secondary_limit")})
+
+
+def _quota(window, now, weekly):
+    label = "7d" if weekly else "5h"
+    if window.get("unlimited") is True:
+        return f"{label} unlimited", None
+    value = window.get("used_percent")
+    if not _number(value):
+        return f"{label} unknown", None
+    used = _round(value)
+    word = f"{label} {used}% used"
+    when = window.get("resets_at")
+    if when is not None:
+        at = codex_record.reset_time(when)
+        if at is None:
+            word += " (resets unknown)"
+        elif when > now:
+            word += " (resets " + at.strftime("%a %H:%M" if weekly else "%H:%M") + ")"
+    color = "green" if used <= 80 else "yellow" if used < 95 else "red"
+    return word, color if weekly else None
+
+
+def _k(tokens):
+    return f"{_round(Decimal(tokens) / 100) / 10:.1f}K"
+
+
+def _context(context, cwd):
+    from . import cli, codex_chain
+
+    used, window = context.get("used_tokens"), context.get("context_window_size")
+    counts = ""
+    if (type(used) is int and 0 <= used <= sys.maxsize
+            and type(window) is int and 0 < window <= sys.maxsize):
+        pct = Decimal(used) * 100 / window
+        counts = f" ({_k(used)}/{_k(window)})"
+    else:
+        value = context.get("used_percentage")
+        if not _number(value):
+            return "ctx unknown", None
+        pct = Decimal(str(value))
+    word = f"ctx {_round(pct)}%"
+    if pct >= Decimal(str(codex_chain.EXIT_SHARE)) * 100:
+        return word + " EXIT" + counts, "red"
+    try:
+        session = cli._codex_session(cwd, dict(os.environ)) if cwd and os.path.isabs(cwd) else {}
+    except (OSError, ValueError, resolver.ResolveError):
+        session = {}
+    if pct >= Decimal(str(session.get("checkpoint_at") or 0.8)) * 100:
+        return word + " CHECKPOINT" + counts, "yellow"
+    return word + counts, None
 
 
 def render(state, now: float | None = None) -> dict:
+    now = time.time() if now is None else now
+    state = _obj(state)
+    th = _obj(state.get("thread"))
+    cwd = _obj(th.get("workspace")).get("cwd")
+    if not isinstance(cwd, str) or not cwd or "\0" in cwd:
+        cwd = None
+    model = _obj(th.get("model"))
+    name = model.get("display_name") or model.get("id")
+    fields = []
+    if _obj(th.get("agent")).get("state") in (None, "ready"):
+        notice = codex_countdown.current(os.environ, th.get("id"), cwd, now)
+        if notice:
+            fields.append(notice)
+    fields.append(_context(_obj(_obj(th.get("usage")).get("context")), cwd))
+    windows = _windows(state)
+    five = windows.get(codex_record.FIVE_HOURS, {})
+    if five.get("unlimited") is not True and _number(five.get("used_percent")):
+        fields.append(_quota(five, now, False))
+    fields.append(_quota(windows.get(codex_record.WEEK, {}), now, True))
+    fields.append((codex_record.project(cwd) if cwd else "project unknown", None))
+    fields.append((codex_record.clean(name) if isinstance(name, str) and name else "model unknown",
+                   None))
     return {"type": "row", "props": {"gap": 1, "rowGap": 0, "wrap": "wrap"},
-            "children": [{"type": "text", "props": {"color": "status-model"},
-                          "children": [text(state, now)]}]}
+            "children": [{"type": "text", "props": {"color": color or "primary"},
+                          "children": [word]} for word, color in fields]}
+
+
+def text(state, now: float | None = None) -> str:
+    """The plain text of the same structured snapshot."""
+    return " · ".join(field["children"][0] for field in render(state, now)["children"])
 
 
 def respond(method: str, params: dict):
