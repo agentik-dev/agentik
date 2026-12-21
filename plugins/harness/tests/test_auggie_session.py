@@ -1,0 +1,169 @@
+"""Local fake hosts only. No account, service or real session is used."""
+import json
+import os
+from pathlib import Path
+import sys
+
+from agentik_harness.auggie_session import AuggieAdapter
+from agentik_harness.hooks import handle_auggie_hook_event
+
+from agentik_harness.session_loop import SessionSupervisor
+from tests.test_harness import HarnessBase
+from tests.test_session_loop import FAKE_AGY
+
+
+class AuggieSessionTest(HarnessBase):
+    def setUp(self):
+        super().setUp()
+        os.environ["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "plugin/lib")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        self.log = Path(self.tmp) / "calls"
+        self.host = Path(self.tmp) / "fake"
+        self.handover = Path(self.repo) / "handover.md"
+        self.handover.write_text("## Next act\nRun the fixture check.\n")
+
+    def fake(self, source):
+        self.host.write_text(source.replace("{python}", sys.executable))
+        self.host.chmod(0o755)
+        os.environ.update(AUGGIE_BIN=str(self.host), TEST_CALLS=str(self.log))
+
+    def calls(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_early_exit_audit(self):
+        self.fake(FAKE_AGY % {"python": sys.executable})
+        plan = Path(self.tmp) / "plan"
+        plan.write_text(json.dumps([{"cid": "old", "successor": "fresh"}, {"cid": "fresh"}]))
+        os.environ.update(FAKE_AGY_LOG=str(self.log), FAKE_AGY_PLAN=str(plan))
+        sup = SessionSupervisor([], agy_bin=str(self.host), auto_rotate=True, quiet_seconds=60,
+                                clock=lambda: 48, poll_interval=0.1)
+        self.assertEqual(sup.run(), 0)
+        self.assertEqual([call["argv"] for call in self.calls()], [[], ["-r", "fresh"]])
+
+    def test_auggie_recorded_then_clean_exit(self):
+        self.fake(FAKE)
+        rc, out, err = self.run_cli("session", "--host", "auggie", "--auto-rotate",
+                                    "--quiet-seconds", "60", "-m", "example", "-i", "original")
+        self.assertEqual(rc, 0, err)
+        first, second = self.calls()
+        self.assertTrue(first["launch"])
+        self.assertNotEqual(first["launch"], second["launch"])
+        self.assertEqual(first["terminal"], second["terminal"])
+        self.assertEqual(second["args"][:-1], ["--model", "example"])
+        self.assertIn("Run the fixture check.", second["args"][-1])
+        self.assertNotIn("original", second["args"])
+        self.assertNotIn("--resume", out + err)
+
+
+    def test_linux_session_log_without_payload_usage(self):
+        from agentik_harness.statusline import _auggie_log_tokens
+        sid = "fixture-linux"
+        log = (Path(self.home) / ".augment/sessions-v2" / str(Path.cwd()).replace("/", "-")
+               / (sid + ".jsonl"))
+        self.assertIsNone(_auggie_log_tokens(os.getcwd(), sid, os.environ))
+        self.write(str(log), "bad log")
+        self.assertIsNone(_auggie_log_tokens(os.getcwd(), sid, os.environ))
+        self.write(str(log), '{"usage":{"total_tokens":200}}\n{"usage":{"total_tokens":139999}}\n')
+        adapter = AuggieAdapter([])
+        sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
+        adapter.prepare(sup)
+        result = handle_auggie_hook_event("Stop", dict(conversation_id=sid, cwd=os.getcwd()),
+                                          sup.child_env())
+        self.assertEqual(result["hookSpecificOutput"]["decision"], "block")
+
+    def test_stop_latch_and_no_supervisor(self):
+        adapter = AuggieAdapter([])
+        sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
+        adapter.prepare(sup)
+        env = sup.child_env()
+        payload = dict(conversation_id="unit-test-1", cwd=self.repo, usage=dict(total_tokens=139999))
+        def stop(**kwargs):
+            return handle_auggie_hook_event("Stop", dict(payload, **kwargs), env)
+        self.assertNotIn("hookSpecificOutput", handle_auggie_hook_event("Stop", payload))
+        self.assertNotIn("hookSpecificOutput", stop(running_subagents=1))
+        block = stop()["hookSpecificOutput"]
+        self.assertEqual(block["decision"], "block")
+        self.assertIn("respawn --handover", block["reason"])
+        self.assertEqual(adapter.successor(env)[2]["handover_requested"], 1)
+        second = stop()
+        self.assertNotIn("hookSpecificOutput", second)
+        self.assertIn("already requested", second["systemMessage"])
+
+    def test_chartered_no_handover_and_passthrough(self):
+        self.fake(FAKE)
+        os.environ["TEST_MODE"] = "plain"
+        self.assertEqual(self.run_cli("session", "--host", "auggie", "-i", "first")[0], 0)
+        Path("history/sittings").mkdir(parents=True)
+        self.assertEqual(self.run_cli("session", "--host", "auggie", "-i", "second")[0], 0)
+        a, b = self.calls()
+        self.assertFalse(a["launch"])
+        self.assertTrue(b["launch"])
+
+    def test_detached_recovery_fresh_and_idle_failure(self):
+        self.fake(FAKE)
+        os.environ.update(AGENTIK_DRIVER="auggie", TEST_MODE="plain")
+        rc, out, err = self.run_cli("respawn", "--handover", "handover.md")
+        self.assertEqual(rc, 2)
+        self.assertIn("session --host auggie --handover", err)
+        args = ("session", "--host", "auggie", "--handover", "handover.md")
+        self.assertEqual(self.run_cli(*args)[0], 0)
+        self.assertIn("Run the fixture check.", self.calls()[0]["args"][-1])
+        os.environ["TEST_MODE"] = "idle"
+        rc, out, err = self.run_cli(*args)
+        self.assertEqual(rc, 2)
+        self.assertIn("did not confirm", err)
+        self.assertNotIn("--resume", out + err)
+
+    def test_stop_completes_live_hop_without_copying_pins(self):
+        self.fake(FAKE)
+        os.environ["TEST_MODE"] = "live"
+        rc, out, err = self.run_cli("session", "--host", "auggie", "--auto-rotate",
+                                    "--quiet-seconds", "0", "--", "--resume", "old")
+        self.assertEqual(rc, 0, err)
+        first, second = self.calls()
+        self.assertEqual(first["args"], ["--resume", "old"])
+        self.assertEqual(len(second["args"]), 1)
+        self.assertIn("Run the fixture check.", second["args"][0])
+
+    def test_changed_or_done_handover_and_rotation_cap(self):
+        self.fake(FAKE)
+        for mode in ("changed", "done", "cap"):
+            self.handover.write_text("## Next act\nRun the fixture check.\n")
+            os.environ["TEST_MODE"] = mode
+            rc, out, err = self.run_cli("session", "--host", "auggie", "--auto-rotate",
+                                        "--max-rotations", "0" if mode == "cap" else "2")
+            self.assertEqual(rc, 2, (mode, out, err))
+            self.assertEqual(len(self.calls()), 1)
+            self.log.unlink()
+
+
+FAKE = r"""#!{python}
+import json, os, sys
+from pathlib import Path
+path = Path(os.environ["TEST_CALLS"])
+first = not path.exists()
+launch = os.environ.get("AGENTIK_LAUNCH_ID")
+with path.open("a") as f:
+    f.write(json.dumps(dict(launch=launch, args=sys.argv[1:], terminal=os.fstat(0).st_ino)) + "\n")
+mode = os.environ.get("TEST_MODE")
+if not launch or mode == "idle":
+    sys.exit(0)
+from agentik_harness.hooks import handle_auggie_hook_event as hook
+from agentik_harness.cli import main
+payload = dict(session_id="first" if first else "second", cwd=os.getcwd(),
+               prompt=sys.argv[-1], usage=dict(total_tokens=500))
+hook("UserPromptSubmit", payload)
+if first and mode != "plain":
+    if mode == "done":
+        Path("handover.md").write_text("## Next act\nNone.\n")
+    rc = main(["respawn", "--handover", "handover.md"])
+    if mode == "changed":
+        Path("handover.md").write_text("## Next act\nChanged.\n")
+    if mode == "live":
+        hook("Stop", payload)
+        import time
+        time.sleep(4)
+        sys.exit(3)
+    sys.exit(rc)
+"""

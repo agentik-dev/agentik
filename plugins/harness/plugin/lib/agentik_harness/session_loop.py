@@ -280,7 +280,9 @@ class SessionSupervisor(object):
 
     def __init__(self, agy_args, agy_bin="agy", env=None, auto_rotate=False, headless=False,
                  exec_reattach=False, quiet_seconds=30, floor_seconds=600, max_rotations=12,
-                 tty_fd=None, out=None, err=None, poll_interval=1.0, kill_grace=3.0, clock=None):
+                 tty_fd=None, out=None, err=None, poll_interval=1.0, kill_grace=3.0, clock=None,
+                 adapter=None):
+        self.adapter = adapter
         self.env = dict(os.environ if env is None else env)
         self.args = list(agy_args)
         self.agy_bin = agy_bin
@@ -337,6 +339,8 @@ class SessionSupervisor(object):
             env["AGENTIK_SESSION_MODE"] = "unattended"
         else:
             env["AGENTIK_INTERACTIVE_WRAPPER"] = "1"
+        if self.adapter:
+            self.adapter.child_env(env)
         return env
 
     def bound_conversation(self):
@@ -355,6 +359,8 @@ class SessionSupervisor(object):
         return _meter_bound_conversation(self.launch_id, self.env)
 
     def successor(self):
+        if self.adapter:
+            return self.adapter.successor(self.env)
         cid = self.bound_conversation()
         meter = read_meter(cid, self.env) if cid else None
         succ = str((meter or {}).get("successor_cid") or "")
@@ -406,6 +412,8 @@ class SessionSupervisor(object):
     # child lifecycle
 
     def spawn(self):
+        if self.adapter:
+            self.adapter.prepare(self)
         self.hop_started = self.clock()
         self.tty_restored = False
         self.child = subprocess.Popen([self.agy_bin] + self.args, env=self.child_env())
@@ -442,6 +450,12 @@ class SessionSupervisor(object):
                 continue
             _cid, succ, meter = self.successor()
             meter = meter or {}
+            if self.adapter and self.adapter.unconfirmed(meter):
+                from .auggie_session import START_TIMEOUT
+                if self.clock() - self.hop_started >= START_TIMEOUT:
+                    self._term.err.write(self.adapter.failure())
+                    auto_blocked = True
+                continue
             settled = (
                 succ
                 and str(meter.get("handover_state")) == "completed"
@@ -458,6 +472,9 @@ class SessionSupervisor(object):
             ok, why = self.may_rotate(automatic=True, meter=meter)
             if not ok:
                 auto_blocked = True
+                if self.adapter:
+                    self._term.err.write("Auggie rotation held: %s" % why)
+                    continue
                 self._term.err.write("agentik session: auto-rotate stopped: %s; type /exit to switch." % why)
                 continue
             self.terminate_child()
@@ -535,6 +552,8 @@ class SessionSupervisor(object):
         while True:
             try:
                 self.spawn()
+            except ValueError as exc:
+                return refuse(self._term, "session", str(exc))
             except OSError as exc:
                 refuse(self._term, "session", "cannot start %s: %s" % (self.agy_bin, exc), state="failed")
                 return 127
@@ -543,9 +562,23 @@ class SessionSupervisor(object):
             if self.stop_signal:
                 raise SystemExit(128 + self.stop_signal)
             cid, succ, meter = self.successor()
+            if self.adapter:
+                patch_meter(cid, {"closed": True}, env=self.env, create=False)
+                if self.adapter.unconfirmed(meter):
+                    return refuse(self._term, "session", self.adapter.failure())
             if not succ or not (rc == 0 or by_signal):
                 return rc if rc >= 0 else 128 - rc
-            ok, why = self.may_rotate(automatic=self.headless, meter=meter)
+            ok, why = self.may_rotate(automatic=self.headless or bool(self.adapter), meter=meter)
+            if self.adapter:
+                if not ok:
+                    return refuse(self._term, "session", why)
+                try:
+                    self.adapter.previous = meter.get("session_id")
+                    self.args = self.adapter.seed(succ, meter["digest"])
+                except (OSError, ValueError, KeyError) as exc:
+                    return refuse(self._term, "session", "Auggie handover refused: %s" % exc)
+                self.rotations.append(self.clock())
+                continue
             if not ok:
                 self._term.err.write("agentik session: not switching to %s: %s; resume it with:" % (succ, why))
                 self._term.err.write("    %s" % self._attach_line(meter, succ, self.env))
@@ -726,6 +759,9 @@ def cmd_session(args, out, err):
     spath = _search_path(env)
     exec_mode = bool(getattr(args, "exec_reattach", False))
 
+    source = getattr(args, "handover", None)
+    if source and resolved_host != "auggie":
+        return refuse(t, "session", "--handover requires --host auggie")
     if resolved_host == "claude":
         sess_bin = env.get("AGENTIK_SESSION_BIN") or shutil.which("agentik-session", path=spath)
         claude_bin = env.get("CLAUDE_BIN") or shutil.which("claude", path=spath) or "claude"
@@ -746,9 +782,27 @@ def cmd_session(args, out, err):
         if model and not _has_flag(host_args, "--model"):
             auggie_args.extend(["--model", model])
         auggie_args.extend(host_args)
-        if prompt:
-            auggie_args.append(prompt)
-        return _run_host_passthrough([auggie_bin] + auggie_args, env=env, exec_reattach=exec_mode, err=err, term_obj=t)
+        chartered = os.path.isdir(os.path.join(cwd, "history", "sittings"))
+        if not (args.auto_rotate or source or chartered):
+            if prompt:
+                auggie_args.append(prompt)
+            return _run_host_passthrough([auggie_bin] + auggie_args, env=env,
+                                         exec_reattach=exec_mode, err=err, term_obj=t)
+        from .auggie_session import AuggieAdapter
+        if exec_mode or args.headless or (source and prompt):
+            return refuse(t, "session", "supervised Auggie needs one interactive prompt and no --exec")
+        try:
+            adapter = AuggieAdapter(auggie_args)
+        except ValueError as exc:
+            return refuse(t, "session", str(exc))
+        if source:
+            try:
+                auggie_args = adapter.seed(os.path.abspath(source))
+            except (OSError, ValueError) as exc:
+                return refuse(t, "session", "Auggie handover refused: %s" % exc)
+        elif prompt:
+            auggie_args = auggie_args + [prompt]
+        return _supervised(args, auggie_args, auggie_bin, prefs, env, out, err, t, adapter)
 
     agy_bin = getattr(args, "agy", None) or env.get("AGY_BIN") or shutil.which("agy", path=spath) or "agy"
     agy_host_args = []
@@ -757,8 +811,12 @@ def cmd_session(args, out, err):
     agy_host_args.extend(host_args)
     if prompt:
         agy_host_args.extend(["-i", prompt])
+    return _supervised(args, agy_host_args, agy_bin, prefs, env, out, err, t)
+
+
+def _supervised(args, agy_host_args, agy_bin, prefs, env, out, err, t, adapter=None):
     ctx = prefs.get("context") or {}
-    auto = bool(args.auto_rotate or ctx.get("auto_rotate_tui", False))
+    auto = bool(adapter or args.auto_rotate or ctx.get("auto_rotate_tui", False))
     tty_fd = sys.stdin.fileno() if hasattr(sys.stdin, "fileno") else None
     try:
         if tty_fd is not None and not os.isatty(tty_fd):
@@ -778,7 +836,8 @@ def cmd_session(args, out, err):
         env=env,
         auto_rotate=auto,
         headless=args.headless,
-        exec_reattach=exec_mode,
+        exec_reattach=bool(getattr(args, "exec_reattach", False)),
+        adapter=adapter,
         quiet_seconds=args.quiet_seconds if args.quiet_seconds is not None
         else ctx.get("auto_rotate_quiet_seconds", 30),
         floor_seconds=ctx.get("min_rotation_floor_seconds", 600),

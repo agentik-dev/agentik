@@ -1273,6 +1273,10 @@ def handle_auggie_hook_event(event, payload, env=None):
     payload = dict(payload or {})
     cwd = _resolve_hook_workspace(payload, env=env) or (payload.get("cwd") or os.getcwd())
 
+    if event == "PreToolUse" and env.get("AGENTIK_AUGGIE_LAUNCH"):
+        from .auggie_session import observe
+        observe(event, payload, _hook_contract("auggie", payload, env=env).session_id, None, env)
+
     if event == "PreToolUse":
         tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
         tname = str(payload.get("tool_name") or tool.get("name") or "").lower()
@@ -1324,6 +1328,7 @@ def handle_auggie_hook_event(event, payload, env=None):
         cache_name = ("%s.json" % safe_sid) if safe_sid.startswith("auggie-") else ("auggie-%s.json" % safe_sid)
         cpath = os.path.join(state_dir(env), "statusline", cache_name)
         notice = ""
+        mark = None
         if os.path.isfile(cpath):
             try:
                 with open(cpath, encoding="utf-8") as fh:
@@ -1346,6 +1351,12 @@ def handle_auggie_hook_event(event, payload, env=None):
             except (OSError, ValueError):
                 pass
         resp = {"systemMessage": line, "continue": True}
+        if env.get("AGENTIK_AUGGIE_LAUNCH"):
+            from .auggie_session import observe
+            extra = observe(event, payload, contract.session_id, mark, env)
+            if "systemMessage" in extra:
+                extra["systemMessage"] = line + "\n" + extra["systemMessage"]
+            resp.update(extra)
         if notice and event in ("SessionStart", "UserPromptSubmit"):
             resp["hookSpecificOutput"] = {
                 "hookEventName": event,

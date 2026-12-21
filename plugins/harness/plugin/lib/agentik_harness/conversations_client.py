@@ -587,6 +587,10 @@ def cmd_respawn(args, out, err):
         err.write("respawn: pass exactly one of --charter FILE, --ephemeral, or --handover FILE\n")
         return 2
 
+    if env.get("AGENTIK_AUGGIE_LAUNCH") or env.get("AGENTIK_DRIVER") == "auggie":
+        from .auggie_session import record
+        return record(args, env, out, err)
+
     cid = getattr(args, "conversation_id", None) or env.get("ANTIGRAVITY_CONVERSATION_ID") or None
     if cid and not valid_conversation_id(cid):
         err.write(
