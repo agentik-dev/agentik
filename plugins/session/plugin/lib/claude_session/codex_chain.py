@@ -249,6 +249,9 @@ def _own_group() -> None:                       # runs in the child, before exec
         pass
 
 
+_STOPPED = object()
+
+
 class Effects(ProcessEffects):
     """The Codex launcher's seam: the child in a group of its own, signalled as a group."""
 
@@ -266,6 +269,39 @@ class Effects(ProcessEffects):
 
     def spawn(self, argv, env):
         return subprocess.Popen(list(argv), env=env, preexec_fn=_own_group)
+
+    def wait(self, proc, timeout):
+        # Popen.wait consumes exit statuses only. On a tty, own both kinds of
+        # status here so an exit racing a stop is never lost to a second waiter.
+        if not os.isatty(0):
+            return super().wait(proc, timeout)
+        until = time.monotonic() + timeout
+        while proc.returncode is None:
+            pid, status = os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)
+            if pid:
+                if os.WIFSTOPPED(status):
+                    return _STOPPED
+                proc.returncode = os.waitstatus_to_exitcode(status)
+                break
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(remaining, 0.05))
+        return proc.returncode
+
+    def suspend(self, proc, attrs, stopping):
+        """Expose the stopped job to the shell and wait for foreground ownership."""
+        child_attrs = self.tty_save()
+        self.tty_restore(attrs)
+        # A non-job-control shell may share our group. Never suspend the shell.
+        while not stopping():
+            os.kill(os.getpid(), signal.SIGSTOP)
+            if os.tcgetpgrp(0) == os.getpgrp():
+                super().tty_restore(child_attrs)
+                os.tcsetpgrp(0, proc.pid)
+                break
+            # A background continue is not an invitation to take the tty.
+        self.send(proc, signal.SIGCONT)
 
     def send(self, proc, sig: int) -> None:
         try:
@@ -434,7 +470,7 @@ class Chain:
             forced = True
             try:
                 with codex_process.awake():
-                    rc, ended_by, why, record = self._watch(proc, start)
+                    rc, ended_by, why, record = self._watch(proc, start, attrs)
                     forced = bool(ended_by) or rc < 0
             except BaseException:
                 self.fx.send(proc, signal.SIGKILL)
@@ -516,17 +552,28 @@ class Chain:
             return codex_record.Reader(found[0]), False
         return None, False
 
-    def _watch(self, proc, start: float):
+    def _watch(self, proc, start: float, attrs=None):
         """Wait for the child; end it when the restart's conditions hold. Returns (status,
         ended_by, why the chain cannot restart or None, the record's reader or None)."""
         record = why = ended_by = None
         guarded = not self.unattended
+        active_since = start
         many = False
         ended_seen = term_at = None
         self._charter = None
         self._said = set()
         while True:
             rc = self.fx.wait(proc, self.poll)
+            if rc is _STOPPED:
+                if ended_by is not None or self._stopping():
+                    self.fx.send(proc, signal.SIGCONT)
+                else:
+                    before = self.fx.now()
+                    self.fx.suspend(proc, attrs, self._stopping)
+                    # Keep the original wall-clock launch time for record identity.
+                    active_since += max(0, self.fx.now() - before)
+                    ended_seen = None
+                continue
             if rc is not None:
                 if not guarded:
                     return rc, "guard", "no observed first-turn guard", record
@@ -546,7 +593,7 @@ class Chain:
                     self.fx.send(proc, signal.SIGKILL)
                     ended_by = "guard-kill" if ended_by == "guard" else "kill"
                 continue
-            if self.unattended and (why or (not guarded and now - start >= self.record_wait)):
+            if self.unattended and (why or (not guarded and now - active_since >= self.record_wait)):
                 self._once("guard", "unattended hold: no readable record and first-turn guard")
                 self.fx.send(proc, signal.SIGTERM)
                 ended_by, term_at = "guard", now
@@ -556,7 +603,7 @@ class Chain:
             if record is None:
                 record, many = self._find(start)
                 if record is None:
-                    if now - start < self.record_wait:
+                    if now - active_since < self.record_wait:
                         continue
                     if many:                         # R6: none taken until one alone qualifies
                         self._once("many", f"{MANY}; no restart until one alone does")
@@ -598,7 +645,7 @@ class Chain:
             if self._stop_file():
                 self._once("stop", "a stop file is written; the chain ends when Codex does")
                 continue
-            if now - start < self.g["floor"]:
+            if now - active_since < self.g["floor"]:
                 continue
             if self._capped(now):
                 self._once("cap", f"the cap of {self.g['cap']} restarts in 24 h is reached; "

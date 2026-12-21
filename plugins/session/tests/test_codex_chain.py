@@ -1533,3 +1533,97 @@ def test_codex_wait_chain_releases_power_on_interrupt(box, monkeypatch):
         cli._gate_wait_chain(box["state"], args, env)
     helper.terminate.assert_called_once()
     helper.wait.assert_called_once()
+
+
+@pytest.mark.skipif(not Path("/bin/zsh").exists(), reason="requires interactive zsh")
+@pytest.mark.parametrize("finish", ["interrupt", "terminate"])
+def test_codex_zsh_job_control(box, finish):
+    """A real controlling terminal, a disposable shell and a foreground TUI surrogate."""
+    import pty
+    import select
+    import shlex
+
+    stub = box["stubs"] / "codex"
+    stub.write_text("#!" + sys.executable + "\n" + r'''
+import os, signal
+
+def report(what):
+    print(what, os.getpid(), os.getppid(), os.tcgetpgrp(0) == os.getpgrp(), flush=True)
+
+signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGCONT, lambda *_: report("continued"))
+report("started")
+while True:
+    if input() == "pause":
+        os.kill(0, signal.SIGTSTP)
+''')
+    env = {**box["env"], "ZDOTDIR": str(box["home"]), "PS1": "ready%# ",
+           "TERM": "dumb", "HISTFILE": "/dev/null"}
+    shell, master = pty.fork()
+    if shell == 0:
+        os.execve("/bin/zsh", ["zsh", "-fi"], env)
+    buf = bytearray()
+
+    def expect(pattern):
+        deadline = time.monotonic() + 7
+        while time.monotonic() < deadline:
+            match = re.search(pattern, buf)
+            if match:
+                groups = match.groups()
+                del buf[:match.end()]
+                return groups
+            if select.select([master], [], [], 0.1)[0]:
+                block = os.read(master, 4096)
+                if not block:
+                    break
+                buf.extend(block)
+        pytest.fail("missing %r in %r" % (pattern, bytes(buf)[-600:]))
+
+    prompt = rb"ready[%#] "
+    child = None
+    try:
+        expect(prompt)
+        cmd = shlex.join([sys.executable, "-m", "claude_session", "run", "--host", "codex"])
+        os.write(master, (cmd + "\n").encode())
+        pid, parent = expect(rb"started (\d+) (\d+) True")
+        child = int(pid)
+        for suspend in (b"\x1a", b"pause\n"):
+            os.write(master, suspend)
+            expect(prompt)
+            os.write(master, b"fg\n")
+            assert expect(rb"continued (\d+) (\d+) True") == (pid, parent)
+        if finish == "interrupt":
+            os.write(master, b"\x03")
+        else:
+            os.kill(int(parent), signal.SIGTERM)
+        expect(prompt)
+        with pytest.raises(ProcessLookupError):
+            os.kill(child, 0)
+        child = None
+    finally:
+        if child:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        os.close(master)
+        try:
+            os.kill(shell, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(shell, 0)
+
+
+def test_codex_suspend_does_not_expire_record_watchdog(box, monkeypatch):
+    from unittest.mock import Mock
+    fx = Mock()
+    fx.wait.side_effect = [codex_chain._STOPPED, None, 0]
+    fx.now.side_effect = [10, 130, 131]
+    c = codex_chain.Chain("fixture", [], "work", box["state"], fx, {}, record_wait=5)
+    find = Mock(return_value=(None, False))
+    monkeypatch.setattr(c, "_find", find)
+    assert c._watch(Mock(), 9) == (0, None, None, None)
+    find.assert_called_once_with(9)
+    fx.suspend.assert_called_once()
+    fx.send.assert_not_called()

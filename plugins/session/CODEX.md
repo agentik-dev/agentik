@@ -49,6 +49,10 @@ options, so a reviewer agent, not you, answers Codex's approval requests. To opt
 adds none of the three and says which option it deferred to. These flags override the
 sandbox and approval keys of a Codex `--profile` unless you give one of those options.
 
+In a shell with job control, Ctrl-Z suspends the current Codex and its launcher.
+Use `fg` to return to the same Codex process. Time spent suspended does not
+count toward the launcher's record deadline or minimum restart time.
+
 You end the chain by quitting Codex, or with a stop file (`touch
 <state>/respawn-codex/<name>/STOP`, or `<state>/respawn/STOP` for every chain): it then ends
 when Codex does. A crash or an unreadable record ends the chain with the reason. A record
