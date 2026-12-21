@@ -173,7 +173,8 @@ def test_serve_runs_fifo_and_writes_the_result_last(w):
     assert (kw["cwd"], kw["env"]) == (os.path.realpath(w.repo), {    # hw6 B5: the grant
         **ENV, gate.JOB_MARK: a["id"], "AGENTIK_CPUS": "4", "AGENTIK_MEM_MB": "2048",
         "GOMAXPROCS": "4",
-        NO_REPLACE: "1", GRAFTS: os.devnull})  # update 19 Part 1.2 (a): every job's two pins
+        NO_REPLACE: "1", GRAFTS: os.devnull,  # update 19 Part 1.2 (a): every job's two pins
+        "GIT_ADVICE": "0"})  # R1 suppresses graft advice without changing either pin.
     assert kw["start_new_session"] is True and kw["close_fds"] is True
     assert kw["stderr"] == subprocess.STDOUT
     ra, rb = w.result(a["id"]), w.result(b["id"])
