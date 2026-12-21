@@ -68,7 +68,7 @@ CLI verbs (`agentik session --help`):
 | `unattended` | `agentik session unattended run . --until 06:30` |
 | `akt` | `akt --dry-run`; `akt` is `run --`, used alone with `run.prompt` (it needs an agentik setup) |
 
-Hooks (`plugin/hooks/hooks.json`) fire at these points: SessionStart; PreToolUse on every tool, which gates `Agent|Task`, denies `Workflow`, and refuses writes to files that the checkout's, a folder's or the user's gate list names (`*` matches one path segment; `agentik session guard` lists these files and their refusals); PostToolUse; PostToolUseFailure; PostToolBatch; UserPromptSubmit; Stop; SessionEnd; and PreCompact, which blocks an automatic compaction (a sitting restarts instead; `starter` allows it) but never blocks a typed `/compact`.
+Hooks (`plugin/hooks/hooks.json`) fire at these points: SessionStart; PreToolUse on every tool, which gates `Agent|Task`, denies `Workflow`, and refuses writes to files that the checkout's, a folder's or the user's gate list names (`*` matches one path segment; `agentik session guard` says what arms each guard and what each refused this session); PostToolUse; PostToolUseFailure; PostToolBatch; UserPromptSubmit; Stop; SessionEnd; and PreCompact, which blocks an automatic compaction (a sitting restarts instead; `starter` allows it) but never blocks a typed `/compact`.
 
 ## Profiles
 
