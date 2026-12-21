@@ -25,7 +25,6 @@ other's lock or files. The global stop file `<state>/respawn/STOP` stops both.
 from __future__ import annotations
 
 import fcntl
-import hashlib
 import json
 import os
 import secrets
@@ -41,7 +40,8 @@ from . import charter, chain, codex_record, hooks, ledger, resolver, store
 from agentik_runner import launch
 from agentik_runner.process import ProcessEffects, _status
 
-HOME = "respawn-codex"
+from .resume import HOME, _git, _note, _proof, home
+
 CHAIN_VAR = "AGENTIK_CODEX_CHAIN"
 LEDGER_PREFIX = "codex:"   # R8: a Codex chain's ledger lines; a Claude chain's name never holds ":"
 MANY = ("more than one Codex record of this folder begun at or after this start holds this "
@@ -125,12 +125,6 @@ def default_name(cwd, env) -> str:
     return chain.default_name(cwd, env)[:58] + "-codex"
 
 
-def home(state, name: str) -> Path | None:
-    if not (isinstance(name, str) and hooks.CHAIN_RE.match(name)):
-        return None
-    return Path(state) / HOME / name
-
-
 def stop_file(state, name: str, since: float) -> bool:
     """The global stop file, or the chain's own, written at or after `since`."""
     for p in (Path(state) / "respawn" / "STOP", Path(state) / HOME / name / "STOP"):
@@ -168,49 +162,12 @@ def command(program: str, args, start_prompt: str) -> list:
     return [program, *[str(a) for a in args], "--", start_prompt]
 
 
-def _git(cwd, *args) -> str:
-    try:
-        return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE,
-                                       timeout=5).decode().rstrip("\n")
-    except subprocess.SubprocessError as e:
-        raise ValueError(f"cannot verify the committed charter ({e})") from e
-
-
 def _launch(folder, gen, cwd):
     data = chain._json(folder / "launch.json") or {}
     if (type(data.get("gen")) is not int or gen <= 0 or data["gen"] != gen
             or data.get("cwd") != os.path.realpath(cwd)):
         raise ValueError("wrong Codex launch generation or working tree")
     return data
-
-
-def _note(cwd, launch, rel):
-    if not isinstance(rel, str) or not isinstance(launch.get("charter_dir"), str):
-        raise ValueError("missing charter path")
-    path = Path(cwd).resolve() / rel
-    if (not charter.NAME.fullmatch(path.name) or path.parent != Path(cwd).resolve() / launch["charter_dir"]
-            or path.resolve() != path or not path.is_file()
-            or path.relative_to(Path(cwd).resolve()).as_posix() != rel):
-        raise ValueError("name a repository-relative charter in the launch directory")
-    raw, _ = charter._read_regular(path)
-    line = charter.next_act_line(raw.decode("utf-8"))
-    if not line or not charter.RESPAWN.match(line):
-        raise ValueError("the charter's Next act must open RESPAWN")
-    return raw
-
-
-def _proof(cwd, launch, rel, sha):
-    raw = _note(cwd, launch, rel)
-    prefix, head, blob = _git(cwd, "rev-parse", "--show-prefix", "HEAD", f"HEAD:{rel}").splitlines()
-    if prefix or not sha or sha != head:
-        raise ValueError("the checkpoint commit is not HEAD at the repository root")
-    if not _git(cwd, "diff-tree", "--root", "-r", "--name-only", head, "--", rel):
-        raise ValueError("the checkpoint did not commit a charter change")
-    # Hash exactly the bytes whose marker was read, including Git's blob header.
-    digest = hashlib.sha256 if len(blob) == 64 else hashlib.sha1
-    if digest(f"blob {len(raw)}\0".encode() + raw).hexdigest() != blob:
-        raise ValueError("the charter differs from its committed blob")
-    return blob, raw
 
 
 def handoff_path(folder, gen):

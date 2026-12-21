@@ -2,12 +2,58 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
 from pathlib import Path
 
-from . import chain, charter, gate, resolver
+from . import charter, config, gate
+
+HOME = "respawn-codex"
+
+
+def home(state, name: str) -> Path | None:
+    if not (isinstance(name, str) and config.CHAIN_RE.match(name)):
+        return None
+    return Path(state) / HOME / name
+
+
+def _git(cwd, *args) -> str:
+    try:
+        return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE,
+                                       timeout=5).decode().rstrip("\n")
+    except subprocess.SubprocessError as e:
+        raise ValueError(f"cannot verify the committed charter ({e})") from e
+
+
+def _note(cwd, launch, rel):
+    if not isinstance(rel, str) or not isinstance(launch.get("charter_dir"), str):
+        raise ValueError("missing charter path")
+    path = Path(cwd).resolve() / rel
+    if (not charter.NAME.fullmatch(path.name) or path.parent != Path(cwd).resolve() / launch["charter_dir"]
+            or path.resolve() != path or not path.is_file()
+            or path.relative_to(Path(cwd).resolve()).as_posix() != rel):
+        raise ValueError("name a repository-relative charter in the launch directory")
+    raw, _ = charter._read_regular(path)
+    line = charter.next_act_line(raw.decode("utf-8"))
+    if not line or not charter.RESPAWN.match(line):
+        raise ValueError("the charter's Next act must open RESPAWN")
+    return raw
+
+
+def _proof(cwd, launch, rel, sha):
+    raw = _note(cwd, launch, rel)
+    prefix, head, blob = _git(cwd, "rev-parse", "--show-prefix", "HEAD", f"HEAD:{rel}").splitlines()
+    if prefix or not sha or sha != head:
+        raise ValueError("the checkpoint commit is not HEAD at the repository root")
+    if not _git(cwd, "diff-tree", "--root", "-r", "--name-only", head, "--", rel):
+        raise ValueError("the checkpoint did not commit a charter change")
+    # Hash exactly the bytes whose marker was read, including Git's blob header.
+    digest = hashlib.sha256 if len(blob) == 64 else hashlib.sha1
+    if digest(f"blob {len(raw)}\0".encode() + raw).hexdigest() != blob:
+        raise ValueError("the charter differs from its committed blob")
+    return blob, raw
 
 
 def validate(jobs):
@@ -117,25 +163,23 @@ def _next(text, jobs, cwd):
 
 
 def inspect(env, cwd, handoff=None, requested=()):
-    from . import codex_chain
-    root = resolver.state_dir(env)
+    root = config.state_dir(env)
     source = handoff or env.get("AGENTIK_HANDOFF")
     inherited = []
     if source:
         path = Path(source)
-        data = chain._json(path) or {}
+        data = gate._load(path, strict=True) or {}
         gen = data.get("gen")
         rel = data.get("charter_path")
         if (type(gen) is not int or gen < 1 or path.name != f"handoff-gen-{gen}.json"
                 or not isinstance(rel, str)):
             raise ValueError("invalid handoff")
         if not handoff and env.get("AGENTIK_CHAIN_GEN"):
-            folder = codex_chain.home(root, env.get("AGENTIK_CHAIN"))
+            folder = home(root, env.get("AGENTIK_CHAIN"))
             if not folder or path.parent != folder or gen + 1 != int(env["AGENTIK_CHAIN_GEN"]):
                 raise ValueError("this handoff does not precede the current launch")
         note = Path(cwd) / rel
-        blob, raw = codex_chain._proof(cwd, {"charter_dir": str(Path(rel).parent)},
-                                      rel, data.get("commit_sha"))
+        blob, raw = _proof(cwd, {"charter_dir": str(Path(rel).parent)}, rel, data.get("commit_sha"))
         if blob != data.get("blob_sha"):
             raise ValueError("wrong charter blob")
         text = raw.decode()

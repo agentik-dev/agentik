@@ -220,7 +220,7 @@ FULL_PROFILE = "frontier"
 # respawns) carries the chain's name here; with nothing naming a profile it runs
 # FULL_PROFILE, as before st1, since a launched chain is the sitting discipline.
 CHAIN_VAR = "CLAUDE_SESSION_CHAIN"
-CHAIN_RE = re.compile(r"^(?!\.+\Z)[A-Za-z0-9._-]{1,64}\Z")    # a file name: never . or ..
+CHAIN_RE = cfgmod.CHAIN_RE
 
 # The overlay keeps its pre-profile knob names; these are the ones that differ.
 OVERLAY_RENAMES = {"subagent_model": "subagents"}

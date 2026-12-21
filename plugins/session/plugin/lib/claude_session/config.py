@@ -8,8 +8,10 @@ path.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
+CHAIN_RE = re.compile(r"^(?!\.+\Z)[A-Za-z0-9._-]{1,64}\Z")    # a file name: never . or ..
 APP = "agentik-session"
 # agentik-r1 §6.3 c1: the state folder's name before the rename, read until r2 removes it.
 OLD_APP = "claude-code-session"
