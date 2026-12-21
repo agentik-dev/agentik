@@ -1,0 +1,616 @@
+"""`agentik session run --host codex`: a Codex sitting that restarts from its charter
+(row s2-codex-respawn, rulings R1 to R5).
+
+The launcher is the person's foreground job. Each start runs `codex <the person's codex
+arguments> -- <the start prompt>`, the same at every start, with the launcher's environment
+less the agent marks (`launch.scrub`, every `CODEX_` name but `CODEX_HOME`, the depth and the
+chains' own names) plus `AGENTIK_CODEX_CHAIN`. Codex's screen owns the terminal while it
+runs: the child takes the terminal's foreground in a process group of its own, and the
+launcher takes it back, and the terminal's modes, only after the child is gone.
+
+The launcher changes nothing of Codex (R1): it reads the record the start made
+(`codex_record`), found by its start time and folder and by the tag that ends its start
+prompt, for the turn's end and the band. It
+restarts only where the newest charter's Next act opens RESPAWN, written after that start,
+and the turn has ended and stood `settle` seconds, past `floor` and under `cap` and the stop
+files (R2); it ends only the Codex it started, its own group, an interrupt first, then TERM,
+KILL last (R3). Anything else that ends Codex ends the chain with the reason.
+
+It reuses the Claude Code chain's rules by import (the guards, the RESPAWN rule, the ledger,
+the stop line's words) and keeps its lock, `start.json`, `launcher.json` and STOP under a
+home of its own, `<state>/respawn-codex/<name>/`, so the two kinds of chain never take each
+other's lock or files. The global stop file `<state>/respawn/STOP` stops both.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import secrets
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from . import charter, chain, codex_record, hooks, ledger, resolver, store
+from agentik_runner import launch
+from agentik_runner.process import ProcessEffects, _status
+
+HOME = "respawn-codex"
+CHAIN_VAR = "AGENTIK_CODEX_CHAIN"
+LEDGER_PREFIX = "codex:"   # R8: a Codex chain's ledger lines; a Claude chain's name never holds ":"
+MANY = ("more than one Codex record of this folder begun at or after this start holds this "
+        "chain's tag; the launcher cannot tell which is its own")
+KEEP = ("CODEX_HOME",)              # the one CODEX_ name that is the person's, not a mark
+RECORD_WAIT = 60                    # seconds a start's record may take to appear
+PROMPT_MAX = 16384
+METER = ("After each act, run `agentik session status --host codex` in a shell call of its "
+         "own. At its CHECKPOINT line, bring the charter current with a Next act that opens "
+         "RESPAWN:, commit, and end the turn: the launcher restarts this sitting once the turn "
+         "has ended. At its EXIT line, land the act in flight the same way and end the turn; "
+         "never compact.")
+
+
+def marks(env) -> list:
+    """The agent marks `env` holds: a sign the launcher runs inside an agent's session."""
+    out = [k for k in launch.SCRUB if env.get(k)]
+    out += sorted(k for k in env if k.startswith("CODEX_") and k not in KEEP and env.get(k))
+    for k in (hooks.CHAIN_VAR, CHAIN_VAR):
+        if env.get(k):
+            out.append(k)
+    d = launch.depth(env)
+    if d is None or d >= 1:
+        out.append(launch.DEPTH_VAR)
+    return out
+
+
+def refusal(args, env, where=True) -> str | None:
+    """The first refusal `args` (codex's arguments) and `env` meet, in one line."""
+    if args and not str(args[0]).startswith("-"):
+        return (f"{str(args[0])[:40]!r} reads as a Codex subcommand or prompt; give options "
+                "alone after --, since the start prompt is the launcher's")
+    if not where:
+        return None
+    m = marks(env)
+    if m:
+        return (f"inside an agent's session ({', '.join(m[:3])} set); run it from a plain "
+                "terminal")
+    if shutil.which("codex", path=env.get("PATH")) is None:
+        return "no `codex` on PATH; install Codex or add it to PATH"
+    return None
+
+
+AUTO_REVIEW = ("--sandbox", "workspace-write", "--ask-for-approval", "on-request",
+               "-c", "approvals_reviewer=auto_review")   # Codex's Auto-review mode (B6)
+MODE_KEYS = ("approvals_reviewer", "sandbox_mode", "approval_policy")
+_VALUED = {"-s": "--sandbox", "-a": "--ask-for-approval"}
+
+
+def mode_option(args) -> str | None:
+    """The first of the person's Codex options that sets the sandbox, the approval policy
+    or the reviewer, as given; None where none does, and the launcher adds AUTO_REVIEW."""
+    args = [str(a) for a in args]
+    for i, a in enumerate(args):
+        if a in ("--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto"):
+            return a
+        for short, long in _VALUED.items():
+            if a in (short, long) or a.startswith(long + "=") or (
+                    a.startswith(short) and len(a) > 2):
+                return a.split("=")[0] if a.startswith("--") else a[:2]
+        value = None
+        if a in ("-c", "--config"):
+            value = args[i + 1] if i + 1 < len(args) else ""
+        elif a.startswith("--config="):
+            value = a[len("--config="):]
+        elif a.startswith("-c") and len(a) > 2:
+            value = a[2:]
+        if value is not None and value.partition("=")[0].strip() in MODE_KEYS:
+            return f"{'--config' if a.startswith('--config') else '-c'} {value.strip()}"
+    return None
+
+
+def codex_args(args) -> list:
+    """The options each start passes Codex: AUTO_REVIEW first unless the person's own set
+    one of its three, then the person's options."""
+    return ([] if mode_option(args) else list(AUTO_REVIEW)) + [str(a) for a in args]
+
+
+def default_name(cwd, env) -> str:
+    return chain.default_name(cwd, env)[:58] + "-codex"
+
+
+def home(state, name: str) -> Path | None:
+    if not (isinstance(name, str) and hooks.CHAIN_RE.match(name)):
+        return None
+    return Path(state) / HOME / name
+
+
+def stop_file(state, name: str, since: float) -> bool:
+    """The global stop file, or the chain's own, written at or after `since`."""
+    for p in (Path(state) / "respawn" / "STOP", Path(state) / HOME / name / "STOP"):
+        try:
+            if os.stat(p).st_mtime >= since:
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def prompt(start: str) -> str:
+    """The start prompt Codex gets first: the profile's `run.prompt`, then the meter's rule."""
+    return f"{start.strip()} {METER}"
+
+
+def child_env(env, name: str) -> dict:
+    out = {k: v for k, v in launch.scrub(env).items()
+           if not (k.startswith("CODEX_") and k not in KEEP)}
+    for k in (launch.DEPTH_VAR, "RELAY_ROW", hooks.CHAIN_VAR):
+        out.pop(k, None)
+    out[CHAIN_VAR] = name
+    return out
+
+
+def tag(name: str) -> str:
+    """The chain's tag, last in its start prompt: the launcher takes as its child's only the
+    record whose first prompt holds it (review 2, F2). Random per launch."""
+    return f"[agentik chain {name} {secrets.token_hex(8)}]"
+
+
+def command(program: str, args, start_prompt: str) -> list:
+    return [program, *[str(a) for a in args], "--", start_prompt]
+
+
+def newest_charter(cwd, d: str) -> Path | None:
+    """The newest `<date>-<n>[-row].md` under the charter folder `d` of `cwd`."""
+    folder = Path(cwd) / d
+    best = None
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return None
+    for n in names:
+        m = charter.NAME.match(n)
+        if m:
+            key = (m.group(1), int(m.group(2)))
+            if best is None or key > best[0]:
+                best = (key, folder / n)
+    return best[1] if best else None
+
+
+def respawn_written(cwd, d: str, since: float) -> Path | None:
+    """The newest charter where its Next act opens RESPAWN and it was written at or after
+    `since`; None otherwise."""
+    p = newest_charter(cwd, d)
+    if p is None:
+        return None
+    try:
+        st = os.stat(p)
+        line = charter.next_act_line(p.read_bytes().decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return None
+    if line is None or not charter.RESPAWN.match(line) or st.st_mtime < since:
+        return None
+    return p
+
+
+def _restore_foreground() -> None:
+    """Take the terminal's foreground back for the launcher's group, where there is one."""
+    try:
+        if not os.isatty(0):
+            return
+        old = signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        try:
+            os.tcsetpgrp(0, os.getpgrp())
+        finally:
+            signal.signal(signal.SIGTTOU, old)
+    except (OSError, ValueError):
+        pass
+
+
+def _own_group() -> None:                       # runs in the child, before exec
+    os.setpgid(0, 0)
+    try:
+        if os.isatty(0):
+            signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+            os.tcsetpgrp(0, os.getpgrp())
+            signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+    except OSError:
+        pass
+
+
+class Effects(ProcessEffects):
+    """The Codex launcher's seam: the child in a group of its own, signalled as a group."""
+
+    def spawn(self, argv, env):
+        return subprocess.Popen(list(argv), env=env, preexec_fn=_own_group)
+
+    def send(self, proc, sig: int) -> None:
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def tty_restore(self, attrs) -> None:
+        _restore_foreground()
+        super().tty_restore(attrs)
+
+    def append(self, state, entry: dict):
+        return ledger.append_chain(state, entry)
+
+    def restarts(self, state, name: str, now: float) -> int:
+        return ledger.restarts_in(state, name, now)
+
+
+class Chain:
+    """One Codex chain. `guards` is a mapping or a callable that resolves one (cap, floor,
+    settle); `poll`, `grace` (the interrupt's), `kill_grace` (TERM's) and `record_wait` are
+    seconds; `charter_dir` is the profile's charter folder, under the working folder."""
+
+    def __init__(self, name, args, start_prompt, state, effects, guards, *, cwd=None,
+                 poll=2, grace=10, kill_grace=10, record_wait=RECORD_WAIT,
+                 charter_dir=charter.DEFAULT_DIR, argv=None, flags=None):
+        self.name, self.args, self.prompt = name, list(args), start_prompt
+        self.key = LEDGER_PREFIX + name      # R8: the ledger's chain field, the host's own
+        self.state, self.fx, self._guards = Path(state), effects, guards
+        self.cwd = str(cwd or os.getcwd())
+        self.poll, self.grace, self.kill_grace = poll, grace, kill_grace
+        self.record_wait, self.charter_dir = record_wait, charter_dir
+        self.argv = list(argv) if argv else ["agentik", "session", "run", "--host", "codex",
+                                             "--chain", name, "--", *self.args]
+        self.flags = dict(flags or {})
+        self.home = self.state / HOME / name
+        self.g = dict(chain.DEFAULTS)
+        self.got: list = []
+        self.restarts = 0
+        self.tally: list = []
+        self.started = 0.0
+        self.model = None
+        self.limits = None
+        self._said: set = set()
+        self._taken: set = set()     # the records this chain's starts made
+        self.tag = tag(name)
+
+    # ---- the start ------------------------------------------------------------------------
+
+    def run(self) -> int:
+        try:
+            self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(self.home / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as e:
+            return self._cannot(f"the chain's lock cannot be opened: {e}")
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return self._cannot(f"the chain {self.name} already runs "
+                                    f"(its lock {self.home / 'lock'} is held)")
+            try:
+                self.g = self.guards()
+            except resolver.ResolveError as e:
+                return self._cannot(str(e))
+            old = self._trap()
+            try:
+                return self._chain()
+            finally:
+                self._untrap(old)
+        finally:
+            os.close(fd)
+
+    def guards(self) -> dict:
+        g = self._guards() if callable(self._guards) else self._guards
+        return {**chain.DEFAULTS, **{k: v for k, v in (g or {}).items()
+                                     if k in chain.DEFAULTS}}
+
+    def _cannot(self, why: str) -> int:
+        self.fx.say(f"error: agentik-session run: {why}")
+        return 2
+
+    def _save(self, name: str, doc: dict) -> None:
+        try:
+            store._write_private(self.home / name, json.dumps(doc) + "\n")
+        except (OSError, TypeError, ValueError) as e:
+            self.fx.say(f"{self.name}: {name} was not written ({e})")
+
+    def _band(self) -> str:
+        """The band the next start shows: this chain's last record first, else the newest
+        record under the Codex home, for the account's use."""
+        root = codex_record.sessions(self.env)
+        if self.limits is None:
+            p = codex_record.newest(root)
+            self.limits = codex_record.last_limits(p) if p else None
+        model = self.model or codex_record.configured_model(self.env)
+        return codex_record.band(self.cwd, model, self.limits)
+
+    def _chain(self) -> int:
+        self.env = env = self.fx.environ()
+        program = shutil.which("codex", path=env.get("PATH")) or "codex"
+        kid = child_env(env, self.name)
+        self.started = self.fx.now()
+        self._save(chain.LAUNCHER, {"pid": os.getpid(), "started": self.started})
+        self._save(chain.START, {
+            "format": chain.START_FORMAT, "host": "codex", "launched": self.started,
+            "cwd": self.cwd, "argv": [str(a) for a in self.argv],
+            "args": [str(a) for a in self.args],
+            "profile": env.get("CLAUDE_SESSION_PROFILE"), "flags": self.flags})
+        attrs = self.fx.tty_save()
+        own = mode_option(self.args)
+        if own:
+            self.fx.say(f"{self.name}: Codex starts with your {own}; the launcher adds no "
+                        "Auto-review settings")
+        while True:
+            self.fx.say(self._band())
+            start = self.fx.now()
+            try:
+                proc = self.fx.spawn(command(program, codex_args(self.args),
+                                             f"{self.prompt} {self.tag}"), kid)
+            except OSError as e:
+                self.fx.tty_restore(attrs)
+                self.fx.say(f"{self.name}: codex did not start ({e})")
+                return self._stop(None, "spawn", 1, 0)
+            rc, ended_by, why, record = self._watch(proc, start)
+            self.fx.tty_restore(attrs)              # before anything prints
+            seconds = round(self.fx.now() - start)
+            sid = record.meta.get("id") if record is not None and record.meta else None
+            if record is not None:
+                self.model = record.model or self.model
+                self.limits = record.limits or self.limits
+            reason, code = self._decide(rc, ended_by, why)
+            if reason is None:
+                now = self.fx.now()
+                count = self._count(now)
+                entry = {"kind": "restart", "chain": self.key, "seq": self.restarts + 1,
+                         "from_session": sid, "to_session": None,
+                         "profile": env.get("CLAUDE_SESSION_PROFILE") or None,
+                         "repo": Path(self.cwd).name, "charter": str(self._charter or ""),
+                         "sitting_seconds": seconds, "ended_by": "launcher",
+                         "restarts_24h": (len(self.tally) if count is None else count) + 1,
+                         "cap": self.g["cap"],
+                         "model": self.model}
+                try:
+                    self.fx.append(self.state, entry)
+                except (OSError, ledger.LedgerError) as e:
+                    self.fx.say(f"{self.name}: the restart line was not written ({e}); "
+                                "no successor starts")
+                    return self._stop(sid, "cap", code, seconds)
+                self.restarts += 1
+                self.tally.append(now)
+                continue
+            return self._stop(sid, reason, code, seconds)
+
+    # ---- the watch ------------------------------------------------------------------------
+
+    def _once(self, key: str, line: str) -> None:
+        if key not in self._said:
+            self._said.add(key)
+            self.fx.say(f"{self.name}: {line}")
+
+    def _count(self, now: float) -> int | None:
+        """The restarts in the past 24 h, the larger of the ledger's count of this host's
+        lines and the launcher's tally; None where the ledger cannot be read (R7)."""
+        try:
+            n = self.fx.restarts(self.state, self.key, now)
+        except ledger.LedgerError:
+            return None
+        return max(n, sum(1 for t in self.tally if t > now - 86400))
+
+    def _capped(self, now: float) -> bool:
+        """R7: an unreadable ledger holds the restart as `cap`, as the Claude chain's does."""
+        n = self._count(now)
+        return n is None or n >= self.g["cap"]
+
+    def _find(self, start: float):
+        """(the record's reader, more than one): the one record of this folder begun at or
+        after `start` (R6) whose first prompt holds this chain's tag (F2); a record without
+        the tag is never the child's, and where more than one holds it none is taken."""
+        found = [p for p in codex_record.started_here(codex_record.sessions(self.env),
+                                                      self.cwd, start)
+                 if p not in self._taken          # a record an earlier start made is not this one's
+                 and codex_record.tagged(p, self.tag) is True]
+        if len(found) > 1:
+            return None, True
+        if found:
+            self._taken.add(found[0])
+            return codex_record.Reader(found[0]), False
+        return None, False
+
+    def _watch(self, proc, start: float):
+        """Wait for the child; end it when the restart's conditions hold. Returns (status,
+        ended_by, why the chain cannot restart or None, the record's reader or None)."""
+        record = why = ended_by = None
+        many = False
+        ended_seen = term_at = None
+        self._charter = None
+        self._said = set()
+        while True:
+            rc = self.fx.wait(proc, self.poll)
+            if rc is not None:
+                if record is None and why is None and many:
+                    why = MANY
+                return rc, ended_by, why, record
+            now = self.fx.now()
+            if self._stopping() and ended_by is None:
+                self.fx.send(proc, signal.SIGTERM)          # forwarded; the chain stops
+                ended_by, term_at = "signal", now
+                continue
+            if ended_by is not None:                         # R3: interrupt, TERM, KILL
+                if ended_by == "launcher" and now - term_at >= self.grace:
+                    self.fx.send(proc, signal.SIGTERM)
+                    ended_by, term_at = "term", now
+                elif ended_by == "term" and now - term_at >= self.kill_grace:
+                    self.fx.send(proc, signal.SIGKILL)
+                    ended_by = "kill"
+                continue
+            if why is not None:
+                continue                                     # blind: Codex runs on
+            if record is None:
+                record, many = self._find(start)
+                if record is None:
+                    if now - start < self.record_wait:
+                        continue
+                    if many:                         # R6: none taken until one alone qualifies
+                        self._once("many", f"{MANY}; no restart until one alone does")
+                        continue
+                    why = (f"no Codex record of this folder appeared within "
+                           f"{self.record_wait} s of the start with this chain's tag "
+                           "in its first prompt")
+                    self._once("why", f"{why}; this sitting is not restarted")
+                    continue
+            try:
+                record.read()
+            except codex_record.Unread as e:
+                why = f"its record cannot be read: {e}"
+                self._once("why", f"{why}; this sitting is not restarted")
+                continue
+            if record.turn_open or record.turns_ended == 0:
+                ended_seen = None
+                continue
+            if ended_seen is None:
+                ended_seen = now
+            if now - ended_seen < self.g["settle"]:
+                continue
+            p = respawn_written(self.cwd, self.charter_dir, start)
+            if p is None:
+                continue
+            if self._stop_file():
+                self._once("stop", "a stop file is written; the chain ends when Codex does")
+                continue
+            if now - start < self.g["floor"]:
+                continue
+            if self._capped(now):
+                self._once("cap", f"the cap of {self.g['cap']} restarts in 24 h is reached; "
+                                  "the chain ends when Codex does")
+                continue
+            try:
+                self.g = self.guards()                  # again before each restart
+            except resolver.ResolveError as e:
+                why = str(e)
+                self._once("why", f"{why}; this sitting is not restarted")
+                continue
+            busy = codex_record.other_open(codex_record.sessions(self.env), self.cwd, start,
+                                           record.path, now=self.fx.now(),
+                                           settle=self.g["settle"])   # F3: again, just before
+            if busy is not None:                                   # C2: once per record and reason
+                self._once("busy:" + busy, f"{busy}; no restart until it ends")
+                continue
+            self._charter = p
+            self.fx.send(proc, signal.SIGINT)
+            ended_by, term_at = "launcher", now
+
+    def _decide(self, rc, ended_by, why):
+        """(reason, exit code): reason None restarts."""
+        code = 0 if ended_by else _status(rc)
+        if self._stopping():
+            return ("hangup" if signal.SIGHUP in self.got else "terminated"), code
+        if ended_by in ("launcher", "term", "kill"):
+            if self._stop_file():
+                return "stop-file", code
+            return None, code
+        if why is not None:
+            return "record", code
+        if rc not in (0, None):
+            return "crash", code
+        if self._stop_file():
+            return "stop-file", code
+        if "cap" in self._said and self._capped(self.fx.now()):
+            return "cap", code
+        return "quit", code
+
+    def _stop_file(self) -> bool:
+        return stop_file(self.state, self.name, self.started)
+
+    def _stop(self, sid, reason: str, code: int, seconds: int) -> int:
+        entry = {"kind": "stop", "chain": self.key, "session": sid,
+                 "profile": self.env.get("CLAUDE_SESSION_PROFILE") or None,
+                 "repo": Path(self.cwd).name, "reason": reason, "exit_status": code,
+                 "sitting_seconds": seconds, "restarts": self.restarts,
+                 "launched": self.started}
+        quiet = reason == "hangup"
+        try:
+            self.fx.append(self.state, entry)
+        except (OSError, ledger.LedgerError) as e:
+            if not quiet:
+                self.fx.say(f"{self.name}: the stop line was not written ({e})")
+        if not quiet:
+            words = {"quit": "Codex was quit", "crash": f"Codex ended with exit {code}",
+                     "record": "its record could not be read",
+                     "stop-file": "a stop file", "cap": "the cap was reached"}
+            self.fx.say(f"{self.name}: the chain stopped ({reason}: "
+                        f"{words.get(reason, reason)}) after {self.restarts} restart(s); "
+                        f"{self._band()}; to start it again:")
+            self.fx.say(chain.start_line(self.argv, self.env))
+        return code
+
+    # ---- the signals ------------------------------------------------------------------------
+
+    def _stopping(self) -> bool:
+        return signal.SIGHUP in self.got or signal.SIGTERM in self.got
+
+    def _trap(self) -> dict:
+        def record(signum, frame):
+            self.got.append(signum)
+        old = {}
+        for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGTERM):
+            try:
+                old[s] = signal.signal(s, record)
+            except (OSError, ValueError):
+                pass
+        return old
+
+    def _untrap(self, old: dict) -> None:
+        for s, h in old.items():
+            try:
+                signal.signal(s, h)
+            except (OSError, ValueError, TypeError):
+                pass
+
+
+# ---- the meter (K4) -------------------------------------------------------------------------
+
+EXIT_SHARE = 0.9    # EXIT at 90% of the record's window: Claude Code's 180k of 200k
+CHECKPOINT_TAIL = ("bring the charter current with a Next act that opens RESPAWN:, commit, "
+                   "then end the turn; the launcher restarts this sitting once the turn has "
+                   "ended")
+EXIT_LINE = "EXIT: land the act in flight at a checkpoint, then end the turn; never compact"
+
+
+def status_lines(env, cwd, checkpoint_at: float, policy=None) -> tuple[list, int]:
+    """`status --host codex`: the band first, then the context's percent and zone, then the
+    CHECKPOINT and EXIT lines where the context is past the profile's thresholds."""
+    from . import budget
+    root = codex_record.sessions(env)
+    tid = env.get("CODEX_THREAD_ID") or ""
+    path = (codex_record.by_thread(root, tid) if tid else None) or (
+        None if tid else codex_record.newest(root, cwd))
+    if path is None:
+        return [f"no Codex record of {'this thread' if tid else 'this folder'} under "
+                f"{root}"], 2
+    try:
+        r = codex_record.Reader(path).read()
+    except codex_record.Unread as e:
+        return [f"the Codex record cannot be read: {e}"], 2
+    out = [codex_record.band(cwd, r.model, r.limits)]
+    pct = r.pct()
+    pol = policy or budget.Policy()
+    if pct is None:
+        out.append("context: unknown (no token count in the record yet) · zone unknown")
+        return out, 0
+    out.append(f"context: {pct:g}% ({r.context}/{r.window}) · zone "
+               f"{budget.zone_for(pct, pol)}")
+    share = r.context / r.window              # F5: the unrounded share, never the printed one
+    if share >= checkpoint_at:
+        out.append(f"CHECKPOINT: {pct:g}% context ({r.context}/{r.window}); "
+                   + CHECKPOINT_TAIL)
+    if share >= EXIT_SHARE:
+        out.append(EXIT_LINE)
+    return out, 0
+
+
+def dry_line(program, args, start_prompt, env, name) -> str:
+    prof = env.get("CLAUDE_SESSION_PROFILE")
+    names = (f"CLAUDE_SESSION_PROFILE={shlex.quote(prof)} " if prof else "")
+    return (f"{names}{CHAIN_VAR}={shlex.quote(name)} "
+            + shlex.join(command(program, codex_args(args), f"{start_prompt} {tag(name)}")))
