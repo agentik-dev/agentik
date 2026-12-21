@@ -217,10 +217,25 @@ def own_checkout(start) -> str | None:
         at = up
 
 
+def _claude_project(env, host=None):
+    """Claude keeps its project after cd. Codex may inherit that unrelated directory."""
+    if (host == "codex" or env.get("AGENTIK_HOST") == "codex"
+            or env.get("AGENTIK_CODEX_CHAIN") or env.get("CODEX_THREAD_ID")):
+        return None
+    return env.get("CLAUDE_PROJECT_DIR")
+
+
 def here(env, cwd=None) -> str:
-    """The project directory: `CLAUDE_PROJECT_DIR`, else `cwd`, else the process's."""
-    pd = env.get("CLAUDE_PROJECT_DIR")
-    return pd if pd else (cwd or os.getcwd())
+    """Where to start looking for the current command's checkout."""
+    return _claude_project(env) or cwd or os.getcwd()
+
+
+def hook_checkout(payload, env) -> str | None:
+    """Only an explicit checkout top can receive a hook. Never use the hook process cwd."""
+    pd = _claude_project(env, payload.get("_agentik_host")) or payload.get("cwd")
+    if not isinstance(pd, str) or not os.path.isabs(pd):
+        return None
+    return top(pd)
 
 
 def _fold(path: str, at: str | None = None) -> str:
@@ -730,19 +745,11 @@ def render(ptr: dict) -> str | None:
 
 
 def taker(payload: dict, env) -> str | None:
-    """R3: the checkout a session takes for, or None: a helper (`agent_id`,
-    `CLAUDE_SESSION_HELPER=1`), a `claude -p` or SDK child (`child`: a supervised main thread,
-    rs1 R2, is none), a project
-    directory that is no checkout's top or is a worktree, a checkout the map answers for (lr2
-    A3, until lr6 R2: a mapped one takes its own). `CLAUDE_PROJECT_DIR` first, which a `cd` does not move; the payload's `cwd` only where
-    it is unset."""
+    """Only the main session can take, including in a mapped checkout (lr6 R2)."""
     if payload.get("agent_id") or env.get("CLAUDE_SESSION_HELPER") == "1" \
             or child(env, payload.get("session_id")):
         return None
-    pd = env.get("CLAUDE_PROJECT_DIR") or payload.get("cwd")
-    if not isinstance(pd, str) or not os.path.isabs(pd):
-        return None
-    return top(pd)                          # lr6 R2: a repo in the map takes its own too
+    return hook_checkout(payload, env)
 
 
 def _oldest(d: Path, refused=None) -> list[Path]:
