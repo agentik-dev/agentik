@@ -6,11 +6,11 @@ top level by its real path, spelled as a folder name here (`<name>-<hash>`), sin
 state spells a repo only as the device and inode of its common dir, which a move keeps. On a
 volume that folds case the path is folded first, and `to` and `from` are compared that way.
 
-A pointer is never rewritten after it is written (fix 1, C4): each state change is one rename,
+A pointer is never rewritten after it is written (fix 1, C4): the take uses one rename,
 and a step reads the pointer before its rename. The take moves a waiting pointer into
 `taken/`, a SessionStart a taken one into `again/` (printed once more), a close an open one
-into `closing/`, then publishes the closed pointer, its record written before, by a rename
-into `closed/`. Two sessions cannot both win a rename. A pointer whose fields are not a
+into `closing/`, then publishes a complete record by a non-replacing link into `closed/`.
+The claim stays locked until publication or rollback. A pointer whose fields are not a
 pointer's goes to `aside/`, unprinted, at most ASIDE_MOST a hook. The gate's prune pass removes
 a closed pointer after `KEEP`, an open one never. Nothing here writes outside the state root
 or reads the network. Packet rr5c R2: a file that is not under its checkout is asked of the
@@ -66,6 +66,7 @@ waits here (`line wait`, a hook's second command); it renames nothing.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -75,6 +76,7 @@ import stat
 import sys
 import time
 import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import gate, records
@@ -397,24 +399,39 @@ def _route(ptr: dict, verb: str, say: bool = True, root=None, by=None) -> dict:
                 **{"for": ptr["to"]})
 
 
+class _Published(OSError):
+    """A reply was linked, but its temporary name survived cleanup."""
+
+    def __init__(self, lid):
+        super().__init__("reply cleanup failed")
+        self.lid = lid
+
+
 def _new(root, ptr: dict, verb: str) -> str:
     """Write `ptr` under a fresh id, by a link that never overwrites; the id. Its bytes are
     checked before anything is written."""
     _pack(ptr, verb)
     b = box(root, ptr["to"])
     _mkdir(b)
-    tmp = b / f".new.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     for _ in range(8):
+        tmp = b / f".new.{os.getpid()}.{secrets.token_hex(8)}.tmp"
         ptr = dict(ptr, id=secrets.token_hex(6))
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as fh:
             fh.write(_pack(ptr, verb))
+        linked = False
         try:
             os.link(tmp, b / f"{ptr['id']}.json")
+            linked = True
         except FileExistsError:
             continue
         finally:
-            os.unlink(tmp)
+            try:
+                os.unlink(tmp)
+            except OSError as exc:
+                if linked and "closes" in ptr:
+                    raise _Published(ptr["id"]) from exc
+                raise
         return ptr["id"]
     raise Refused(f"{verb}: no free id")
 
@@ -859,6 +876,50 @@ def _link(src: Path, dest: Path) -> bool:
     return True
 
 
+def _exists(path: Path) -> bool:
+    """Only a missing path establishes absence. Permission errors must propagate."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+@contextmanager
+def _exclusive(path: Path):
+    """Lock the pointer across renames and hard links, without creating a lock file.
+    A lost race before the lock is acquired is no permission to act on a stale read."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        yield None
+        return
+    try:
+        current = os.fstat(fd)
+        if not stat.S_ISREG(current.st_mode):
+            raise OSError("unexpected pointer type")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            held = os.path.samestat(current, path.lstat())
+        except FileNotFoundError:
+            held = False
+        yield current if held else None
+    finally:
+        os.close(fd)
+
+
+def _transferred(claim: Path, hb: Path, tb: Path) -> Path | None:
+    """A previous link may already have been taken, claimed or closed in either box.
+    Check before even the sender-session fallback. A different waiting file at the
+    target still gets the ordinary collision handling in _land."""
+    for b in (hb, tb):
+        for f in (*OPEN, ASIDE, CLOSING, CLOSED):
+            p = b / f / claim.name
+            if _exists(p) and (f or b == hb or os.path.samefile(p, claim)):
+                return p
+    return None
+
+
 def _land(claim: Path, hb: Path, tb: Path, t: str, sid=None) -> int:
     """lr6 R2: one claim in the answerer's `moving/` linked into `t`'s box, its `opened` marker
     with it; 1 where it moved. A claim whose id `t`'s box holds as another file, or any failed
@@ -869,13 +930,21 @@ def _land(claim: Path, hb: Path, tb: Path, t: str, sid=None) -> int:
     ptr = _load(claim)
     if not _for(ptr, claim.stem, t):
         return 0                            # no claim of `_carry`'s: left as it is
-    if not _for(ptr, claim.stem, t, sid):
-        try:
-            if os.path.samefile(claim, tb / claim.name):   # review 2, F2: landed already
+    previous = _transferred(claim, hb, tb)
+    if previous is not None:
+        if os.path.samefile(claim, previous):
+            if previous.parent in (tb, tb / TAKEN, tb / AGAIN):
+                _link(hb / f"{claim.stem}{OPENED}", tb / f"{claim.stem}{OPENED}")
+            os.unlink(claim)
+        elif previous.parent.name == CLOSED:
+            # Only the exact pointer plus a valid disposition proves a completed transfer.
+            closed = _load(previous)
+            if (isinstance(closed, dict) and closed.get("closed")
+                    and _metadata_error(closed, claim.stem, None, True) is None
+                    and {k: v for k, v in closed.items() if k != "closed"} == ptr):
                 os.unlink(claim)
-                return 0
-        except OSError:
-            pass
+        return 0
+    if not _for(ptr, claim.stem, t, sid):
         _link(claim, hb / claim.name)       # F2: the answerer's, never over another
         return 0
     _mkdir(tb)
@@ -915,18 +984,21 @@ def _carry(root, t: str, sid=None) -> int:
     except Exception:                       # closed: a carry never fails the take
         return 0
     n = 0
-    for p in claims:
+    for p in claims + waiting:
         try:
-            n += _land(p, hb, tb, t, sid)
-        except Exception:                   # closed: this one alone is skipped
-            continue
-    for p in waiting:
-        try:
-            if not _for(_load(p), p.stem, t, sid):
+            if not _for(_load(p), p.stem, t):
                 continue
-            claim = _move(p, hb / MOVING)
-            if claim is not None:
-                n += _land(claim, hb, tb, t, sid)
+            with _exclusive(p) as held:
+                if not held:
+                    continue
+                claim = p
+                if p.parent == hb:
+                    if not _for(_load(p), p.stem, t, sid) or any(
+                            _exists(hb / f / p.name) for f in (MOVING, CLOSING, CLOSED)):
+                        continue
+                    claim = _move(p, hb / MOVING)
+                if claim is not None:
+                    n += _land(claim, hb, tb, t, sid)
         except Exception:                   # closed: this one alone is skipped
             continue
     return n
@@ -1038,7 +1110,14 @@ def _all(root):
     for b in boxes:
         for f in (*OPEN, MOVING, CLOSED, ASIDE):
             for p in _oldest(b / f if f else b):
-                yield f, p, _load(p)
+                ptr = _load(p)
+                if f == MOVING and isinstance(ptr, dict) and "for" in ptr and _spelt(ptr):
+                    try:
+                        if _transferred(p, b, box(root, ptr["for"])) is not None:
+                            continue
+                    except OSError:
+                        pass
+                yield f, p, ptr
 
 
 def _aged(state: str, p: Path, ptr: dict, now: float) -> dict:
@@ -1159,11 +1238,93 @@ def count_line(got: dict) -> str | None:
                 + (f", {got['aside']} set aside" if got["aside"] else "") + f": {LIST}", SHARE - 4)
 
 
+def _check_close(b: Path, name: str) -> None:
+    """A claim alone carries neither a disposition nor the original folder."""
+    record = b / CLOSED / name
+    lid = record.stem
+    if _exists(record):
+        ptr = _load(record)
+        if (isinstance(ptr, dict) and ptr.get("closed")
+                and _metadata_error(ptr, lid, None, True) is None):
+            raise Refused(f"line close: {lid} is already closed")
+        raise Refused(f"line close: {lid} has an unreadable closure, inspect {LIST} --closed")
+    if _exists(b / CLOSING / name):
+        raise Refused(f"line close: {lid} has an unresolved claim, inspect {LIST} --stranded "
+                      f"--older 0s and {LIST} --closed before any further action")
+
+
+def _release_claim(claim: Path, held: os.stat_result) -> None:
+    if not os.path.samestat(held, claim.lstat()):
+        raise OSError("claim changed")
+    os.unlink(claim)
+
+
+def _rollback(src: Path, claim: Path, record: Path, held: os.stat_result) -> None:
+    """Restore only our own pointer, without replacing any intervening file."""
+    try:
+        if not _exists(record) and os.path.samestat(held, claim.lstat()):
+            os.link(claim, src)
+            _release_claim(claim, held)
+            return
+    except OSError:
+        pass
+    raise Refused(f"line close: {src.stem} publication or recovery uncertain, inspect "
+                  f"{LIST} --closed and {LIST} --stranded --older 0s before any further action")
+
+
+def _publish(src: Path, claim: Path, record: Path, data: bytes, held: os.stat_result) -> bool:
+    """Publish once under the pointer lock. Return whether both names were cleaned up."""
+    tmp = record.parent / f".{src.stem}.{secrets.token_hex(8)}.tmp"
+    created = False
+    clean = True
+    try:
+        _mkdir(record.parent)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        if not os.path.samestat(held, claim.lstat()):
+            raise OSError("claim changed")
+        os.link(tmp, record)
+    except OSError:
+        _rollback(src, claim, record, held)
+        raise Refused(f"line close: {src.stem} publication failed, pointer restored. "
+                      "Check state directory permissions and free space before retrying.")
+    finally:
+        if created:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                clean = False
+    try:
+        _release_claim(claim, held)
+    except OSError:
+        clean = False
+    return clean
+
+
+def _reply(root, lid, how, back, why, clean):
+    """The record is final even if creating a reply or cleaning up a link fails."""
+    problem = f"line close: {lid} closed as {how}"
+    check = f"verify with {LIST} --closed --json by matching closes to {lid}"
+    if back is None:
+        if clean:
+            return None, why
+        raise Refused(f"{problem}, cleanup failed. No reply intended. Inspect {LIST} --closed")
+    try:
+        reply = _new(root, back, "line close")
+    except _Published as exc:
+        reply, clean = exc.lid, False
+    except (OSError, Refused):
+        raise Refused(f"{problem}, reply delivery unconfirmed. {check}")
+    if not clean:
+        raise Refused(f"{problem}, reply {reply} published, cleanup failed. {check}")
+    return reply, None
+
+
 def close(root, t: str, lid: str, how: str, note=None, now=None, by=None) -> tuple:
-    """R7: (the line back's id, None), or (None, why no line went back). The pointer is read,
-    claimed by a rename into `closing/`, then the closed pointer, its record written first,
-    is published by a rename into `closed/` (C4). Every byte is checked before the claim
-    (C1). A `from` that is no checkout still closes, with no line back (C3)."""
+    """R7: validate before claiming. Only an open file can start a close. Check a
+    remaining claim under the same lock to distinguish busy from interrupted."""
     verb = "line close"
     if how not in HOWS:
         raise Refused(f"{verb}: --as is one of {', '.join(HOWS)}")
@@ -1178,56 +1339,79 @@ def close(root, t: str, lid: str, how: str, note=None, now=None, by=None) -> tup
         raise Refused(f"{verb}: {_cut(_clean(str(lid)), 64)} is no line id")
     b = box(root, t)
     now = time.time() if now is None else now
-    for f in OPEN:
-        src = (b / f if f else b) / f"{lid}.json"
-        if not src.is_file():
-            continue
-        ok = valid(_load(src), lid, t, from_checkout=False, waits=True, printed=f in PRINTED)
-        if ok is not None and "closed" not in ok:
-            if "closes" in ok and note is not None:         # lr1 N1: a notice asks nothing
-                raise Refused(f"{verb}: {lid} is a close-back, a notice that asks for nothing, "
-                              "and takes no --note; to say more, send a line: "
-                              "agentik session line send")
-            data = _pack(dict(ok, closed={"as": how, "note": note, "at": now}), verb)
-            if ok.get("form") == TEXT:                      # in5t R6: no sender, no line back
-                why = "a text line names no sender"
-            elif "closes" in ok:
-                why = "a close-back is a notice; no line goes back"
-            elif top(ok["from"]) is None or not same(top(ok["from"]), ok["from"]):
-                why = f"{ok['from']} is no checkout's top"
-            else:
-                why = None
-            back = None if why else _pointer(
-                ok["from"], t, ok["file"], f"line {lid} closed as {how}"
-                + (f": {note}" if note else ""), closes=lid, now=now)
-            if back is not None:
-                back = _route(back | _by(by), verb, root=root, by=by)  # lr2 A2, lr6 R1
-                try:
-                    _pack(back, verb)
-                    asked = _ask(back)                      # lr1 N3: the take's question
-                except Refused:                             # lr2 A4: over the bound, closed
-                    asked = TOO_LONG
-                if asked is not None:
-                    back, why = None, f"the line back would be set aside ({asked})"
-        got = _move(src, b / CLOSING)
-        if got is None:
-            continue
-        if ok is None or "closed" in ok:
-            _move(got, b / ASIDE)
-            raise Refused(f"{verb}: {lid} is not a pointer; set aside")
-        _mkdir(b / CLOSED)
-        tmp = b / CLOSED / f".{lid}.{os.getpid()}.tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        os.rename(tmp, b / CLOSED / f"{lid}.json")
-        os.unlink(got)
-        if back is None:
-            return None, why
-        return _new(root, back, verb), None
-    if (b / CLOSED / f"{lid}.json").exists() or (b / CLOSING / f"{lid}.json").exists():
-        raise Refused(f"{verb}: {lid} is already closed")
+    name = f"{lid}.json"
+    try:
+        for f in (*OPEN, CLOSING):
+            src = b / f / name
+            with _exclusive(src) as held:
+                if not held:
+                    continue
+                _check_close(b, name)
+                if f == CLOSING:
+                    continue
+                result = _close_open(root, t, b, src, f, held, how, note, now, by)
+                if result is not None:
+                    return result
+        _check_close(b, name)
+    except BlockingIOError:
+        raise Refused(f"{verb}: {lid} operation in progress, check {LIST} --closed")
+    except OSError as exc:
+        raise Refused(f"{verb}: cannot access or claim {lid} ({type(exc).__name__}). "
+                      "Check state directory permissions and free space.")
     raise Refused(f"{verb}: {lid} is not addressed to this checkout, {t}")
+
+
+def _close_open(root, t, b, src, f, held, how, note, now, by):
+    verb, lid = "line close", src.stem
+    ok = valid(_load(src), lid, t, from_checkout=False, waits=True, printed=f in PRINTED)
+    if ok is not None and "closed" not in ok:
+        if "closes" in ok and note is not None:         # lr1 N1: a notice asks nothing
+            raise Refused(f"{verb}: {lid} is a close-back, a notice that asks for nothing, "
+                          "and takes no --note; to say more, send a line: "
+                          "agentik session line send")
+        data = _pack(dict(ok, closed={"as": how, "note": note, "at": now}), verb)
+        if ok.get("form") == TEXT:                      # in5t R6: no sender, no line back
+            why = "a text line names no sender"
+        elif "closes" in ok:
+            why = "a close-back is a notice; no line goes back"
+        elif top(ok["from"]) is None or not same(top(ok["from"]), ok["from"]):
+            why = f"{ok['from']} is no checkout's top"
+        else:
+            why = None
+        back = None if why else _pointer(
+            ok["from"], t, ok["file"], f"line {lid} closed as {how}"
+            + (f": {note}" if note else ""), closes=lid, now=now)
+        if back is not None:
+            back = _route(back | _by(by), verb, root=root, by=by)  # lr2 A2, lr6 R1
+            try:
+                _pack(back, verb)
+                asked = _ask(back)                      # lr1 N3: the take's question
+            except Refused:                             # lr2 A4: over the bound, closed
+                asked = TOO_LONG
+            if asked is not None:
+                back, why = None, f"the line back would be set aside ({asked})"
+        if "for" in ok:
+            for key in ("to", "for"):
+                peer = box(root, ok[key])
+                if peer != b:
+                    _check_close(peer, src.name)
+                    if any(_exists(peer / folder / src.name) for folder in OPEN):
+                        raise Refused(f"{verb}: {lid} in two boxes, inspect {LIST} --closed")
+    claim = b / CLOSING / src.name
+    _mkdir(claim.parent)
+    try:
+        if not os.path.samestat(held, src.lstat()) or _exists(claim):
+            raise Refused(f"{verb}: {lid} changed, inspect {LIST} --closed")
+        os.rename(src, claim)
+    except FileNotFoundError:
+        if _exists(src):
+            raise
+        return None                         # a hook took it, try the next folder
+    if ok is None or "closed" in ok:
+        _move(claim, b / ASIDE)
+        raise Refused(f"{verb}: {lid} is not a pointer; set aside")
+    clean = _publish(src, claim, b / CLOSED / src.name, data, held)
+    return _reply(root, lid, how, back, why, clean)
 
 
 def _sent_at(p: Path, ptr, now: float) -> float | None:
@@ -1276,6 +1460,15 @@ def prune(root, now: float) -> None:
                 continue
             at = _sent_at(p, {"sent": at}, now)     # sw11b n646: `sent`'s guard, no overflow
             if at is not None and now - at > KEEP:
+                # A surviving claim must never become eligible again after expiry.
+                try:
+                    if _exists(b / CLOSING / p.name):
+                        continue
+                    if "for" in ptr and _spelt(ptr) and isinstance(ptr.get("to"), str):
+                        if _exists(box(root, ptr["to"]) / MOVING / p.name):
+                            continue
+                except (OSError, ValueError):
+                    continue
                 _drop(p, CLOSED)
         for f in (TAKEN, AGAIN, ASIDE):
             if os.path.islink(b / f):
