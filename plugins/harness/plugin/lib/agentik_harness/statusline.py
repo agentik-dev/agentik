@@ -999,6 +999,40 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
     }
 
 
+def _auggie_log_tokens(workspace, sid, env):
+    """Inspect a bounded tail of this session's usage log, never another session's."""
+    import stat
+    if not isinstance(sid, str) or not valid_conversation_id(sid):
+        return None
+    folder = os.path.abspath(workspace).replace(os.sep, "-")
+    path = os.path.join(env.get("HOME") or os.path.expanduser("~"), ".augment",
+                        "sessions-v2", folder, sid + ".jsonl")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            f.seek(max(0, st.st_size - 262144))
+            tail = f.read(262144)
+    except OSError:
+        return None
+    for raw in reversed(tail.splitlines()):
+        try:
+            doc = json.loads(raw)
+            if not isinstance(doc, dict):
+                continue
+            usage = doc.get("usage")
+            if not isinstance(usage, dict):
+                continue
+            tokens = _extract_exact_tokens({"usage": usage})
+            if tokens and tokens > 0:
+                return tokens
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            continue
+    return None
+
+
 def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
     try:
         contract = drivers.contract_for_hook("auggie", payload, env=env)
@@ -1023,6 +1057,8 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
 
     ceiling = int(ctx_cfg.get("auggie_ceiling_tokens", 140000))
     tokens = _extract_exact_tokens(payload)
+    if tokens is None and env and env.get("AGENTIK_AUGGIE_LAUNCH"):
+        tokens = _auggie_log_tokens(workspace, contract.session_id, env)
     if tokens is None:
         tpath = payload.get("transcript_path") or payload.get("transcriptPath")
         if tpath:
