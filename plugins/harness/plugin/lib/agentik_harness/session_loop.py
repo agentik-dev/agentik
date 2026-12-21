@@ -37,6 +37,7 @@ from .yaml_lite import (
     configured_default_host,
     is_ignored_workspace_path,
     load_merged_preferences,
+    resolve_clean_workspace,
 )
 
 try:
@@ -782,8 +783,8 @@ def cmd_session(args, out, err):
         if model and not _has_flag(host_args, "--model"):
             auggie_args.extend(["--model", model])
         auggie_args.extend(host_args)
-        chartered = os.path.isdir(os.path.join(cwd, "history", "sittings"))
-        if not (args.auto_rotate or source or chartered):
+        from .hooks import has_charter
+        if not (args.auto_rotate or source or has_charter(resolve_clean_workspace([cwd], env))):
             if prompt:
                 auggie_args.append(prompt)
             return _run_host_passthrough([auggie_bin] + auggie_args, env=env,

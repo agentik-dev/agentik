@@ -184,6 +184,18 @@ def _live_chains(repo):
     return chains
 
 
+def has_charter(repo):
+    """Whether the workspace contains a charter, independent of its live status."""
+    if not repo:
+        return False
+    try:
+        with os.scandir(os.path.join(repo, "history", "sittings")) as entries:
+            return any(_CHARTER_RE.fullmatch(e.name) and e.is_file(follow_symlinks=False)
+                       for e in entries)
+    except OSError:
+        return False
+
+
 def resolve_handover_target(repo, meter=None):
     """Return the live sitting charter for `repo`, or `None` for the ephemeral fallback.
 

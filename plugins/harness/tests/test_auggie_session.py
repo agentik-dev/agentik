@@ -181,10 +181,33 @@ class AuggieSessionTest(HarnessBase):
         os.environ["TEST_MODE"] = "plain"
         self.assertEqual(self.run_cli("session", "--host", "auggie", "-i", "first")[0], 0)
         Path("history/sittings").mkdir(parents=True)
-        self.assertEqual(self.run_cli("session", "--host", "auggie", "-i", "second")[0], 0)
+        args = ("session", "--host", "auggie", "-i", "second", "--", "--example", "value")
+        self.assertEqual(self.run_cli(*args)[0], 0)
         a, b = self.calls()
         self.assertFalse(a["launch"])
-        self.assertTrue(b["launch"])
+        self.assertFalse(b["launch"])
+        self.assertEqual(b["args"], ["--example", "value", "second"])
+        with mock.patch("os.execvp", side_effect=SystemExit(0)) as execute:
+            with self.assertRaises(SystemExit):
+                self.run_cli("session", "--host", "auggie", "--exec", "--", "--example")
+            execute.assert_called_once_with(str(self.host), [str(self.host), "--example"])
+
+    def test_charter_from_subdirectory(self):
+        self.fake(FAKE)
+        os.environ["TEST_MODE"] = "plain"
+        folder = Path("history/sittings")
+        folder.mkdir(parents=True)
+        (folder / "notes.md").write_text("unrelated")
+        (folder / "2026-01-01-1.md").mkdir()
+        self.assertEqual(self.run_cli("session", "--host", "auggie")[0], 0)
+        (folder / "2026-01-01-2-chain.md").write_text(self.handover.read_text())
+        Path("subdir").mkdir()
+        os.chdir("subdir")
+        self.assertEqual(self.run_cli("session", "--host", "auggie")[0], 0)
+        a, b = self.calls()
+        with self.subTest("nested"):
+            self.assertTrue(b["launch"])
+        self.assertFalse(a["launch"])
 
     def test_initial_prompt_evidence(self):
         self.fake(FAKE)
