@@ -27,7 +27,7 @@ __all__ = [
     "resolve_clean_workspace",
 ]
 
-HOST_CONFIG_CHOICES = ("auto", "agy", "claude", "auggie", "codex")
+HOST_CONFIG_CHOICES = ("auto", "agy", "claude", "auggie")
 
 DEFAULT_PREFERENCES = {
     "version": 1,
