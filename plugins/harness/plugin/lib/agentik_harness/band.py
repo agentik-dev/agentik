@@ -1470,32 +1470,33 @@ def _count_open_questions(cwd):
 def _count_open_gates(env=None):
     env = os.environ if env is None else env
     home = env.get("HOME") or os.path.expanduser("~")
-    xdg = env.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
-    for folder in ("agentik-session", "claude-code-session"):
-        gdir = os.path.join(xdg, folder, "gate")
-        if not os.path.isdir(gdir):
-            continue
-        # Session gate.entries keeps both queued and running jobs here until completion.
-        queue = os.path.join(gdir, "queue")
-        open_count = 0
-        try:
-            with os.scandir(queue) as entries:
-                for entry in entries:
-                    if not re.fullmatch(r"\d{8}-\d{6}-[1-9]\d{0,11}\.json", entry.name):
+    xdg = env.get("XDG_STATE_HOME")
+    base = os.path.expanduser(xdg) if xdg else os.path.join(home, ".local", "state")
+    # Match Session's state_dir even before the first gate creates its queue.
+    root = os.path.join(base, "agentik-session")
+    legacy = os.path.join(base, "claude-code-session")
+    if not os.path.exists(root) and os.path.exists(legacy):
+        root = legacy
+    # Session gate.entries keeps both queued and running jobs here until completion.
+    queue = os.path.join(root, "gate", "queue")
+    open_count = 0
+    try:
+        with os.scandir(queue) as entries:
+            for entry in entries:
+                if not re.fullmatch(r"\d{8}-\d{6}-[1-9]\d{0,11}\.json", entry.name):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
                         continue
-                    try:
-                        if not entry.is_file(follow_symlinks=False):
-                            continue
-                        with open(entry.path, encoding="utf-8") as fh:
-                            job = json.load(fh)
-                    except (OSError, ValueError, RecursionError):
-                        continue
-                    if isinstance(job, dict) and job.get("id") == entry.name[:-5]:
-                        open_count += 1
-        except OSError:
-            pass
-        return open_count
-    return 0
+                    with open(entry.path, encoding="utf-8") as fh:
+                        job = json.load(fh)
+                except (OSError, ValueError, RecursionError):
+                    continue
+                if isinstance(job, dict) and job.get("id") == entry.name[:-5]:
+                    open_count += 1
+    except OSError:
+        pass
+    return open_count
 
 
 def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcript_path=None,

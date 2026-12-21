@@ -310,6 +310,23 @@ class FillTieTest(_Band, HarnessBase):
             payload["rate_limits"] = rl
         return render_statusline(payload, color=False, now=NOW)
 
+    def test_weekly_only_band_never_supplies_a_five_hour_reset(self):
+        # Session still reports window=five_hour before the first fresh five-hour reading.
+        week = _iso(WEEK_RESET)
+        for window in ("five_hour", "none"):
+            with self.subTest(window=window):
+                self.write_band({"window": window, "P": None, "P7": 30.0, "bound": "seven_day",
+                                 "resetsAt": week, "until": week, "at": _iso(NOW - 120),
+                                 "sessions": {SID: week}})
+                self.assertIn("(5h 14% · 7d 30% used, 5d0h)", self.bare(five=(14, None)))
+                self.assertIn("(5h 14%, 3h00m · 7d 30% used, 5d0h)", self.bare(five=(14, FIVE_RESET)))
+
+    def test_a_weekly_bound_can_still_have_a_separate_five_hour_reset(self):
+        entry = dict(self.band_entry(P=0, P7=30), bound="seven_day", until=_iso(WEEK_RESET),
+                     sessions={SID: _iso(WEEK_RESET)})
+        self.write_band(entry)
+        self.assertIn("(5h 14%, 3h00m · 7d 30% used, 5d0h)", self.bare(five=(14, None)))
+
     def test_c1b_a_login_without_a_week_never_shows_another_login_s_week(self):
         # The band the session's writer builds from review 3's two ledger rows (L11): login A's
         # entry alone, with no `sessions` map. Login B's payload has no seven-day figure.

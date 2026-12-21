@@ -25,6 +25,7 @@ from .band import (
     _estimate_transcript_tokens,
     _extract_groups,
     _fmt_duration,
+    bucket_for_model,
     classify_auggie_band,
     classify_band,
     extract_agy_pid,
@@ -649,6 +650,20 @@ def _agy_used(group):
     return 1 - Decimal(str(remaining))
 
 
+def _agy_windows(groups, family, now, mode, secondary=False):
+    prefix = "3p" if family == "claude" else "gemini"
+    five = groups.get(prefix + "-5h", {})
+    week = groups.get(prefix + "-weekly", {})
+    used_7d = _agy_used(week)
+    # Keep the secondary summary compact unless its only reading is five-hour.
+    if secondary and used_7d is not None:
+        return _weekly(used_7d, mode)
+    return _windows(
+        _agy_used(five), used_7d, _parse_reset_epoch(five.get("reset_time")),
+        _parse_reset_epoch(week.get("reset_time")), now, mode, show_missing=True,
+    )
+
+
 def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, env, now, mode):
     ceiling = int(ctx_cfg.get("ceiling_tokens", 350000))
     exact_tokens = _extract_exact_tokens(payload)
@@ -717,17 +732,13 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
     buckets = band_info.get("buckets") or {}
     quota_txt = ""
     if band_info.get("source_available"):
-        act = band_info["bucket"]
-        prefix = "3p" if act == "claude" else "gemini"
-        five = groups.get(prefix + "-5h", {})
-        week = groups.get(prefix + "-weekly", {})
-        quota_txt = act + " " + _windows(
-            _agy_used(five), _agy_used(week), _parse_reset_epoch(five.get("reset_time")),
-            _parse_reset_epoch(week.get("reset_time")), now, mode, show_missing=True,
-        )
-        if len(buckets) > 1 and (width == 0 or width >= 135):
-            other, key = ("gemini", "gemini-weekly") if act == "claude" else ("claude", "3p-weekly")
-            quota_txt += " · %s %s" % (other, _weekly(_agy_used(groups.get(key, {})), mode))
+        # Pacing can fall back to the other family. Keep the explicit model on screen.
+        model = model_id or raw_model_str or model_display
+        active = bucket_for_model(model) if model else band_info["bucket"]
+        quota_txt = active + " " + _agy_windows(groups, active, now, mode)
+        other = "gemini" if active == "claude" else "claude"
+        if other in buckets and (width == 0 or width >= 135):
+            quota_txt += " · %s %s" % (other, _agy_windows(groups, other, now, mode, secondary=True))
 
     subagents = payload.get("subagents") if isinstance(payload.get("subagents"), list) else []
     running_subs = sum(1 for s in subagents if isinstance(s, dict) and s.get("status") == "running")
@@ -992,8 +1003,13 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now, mode)
         used_5h = _band_fraction(fill.get("P"))
     if used_7d is None:
         used_7d = _band_fraction(fill.get("P7"))
+    five_reset = ep_5h
     if ep_5h is None and fill.get("window") != "none":
         ep_5h = _parse_reset_epoch(fill.get("resetsAt"))
+        # Before the first five-hour reading, Session puts the weekly reset in
+        # both time fields even on a five-hour login. Keep the policy input.
+        if fill.get("P") is not None or fill.get("bound") != "seven_day":
+            five_reset = ep_5h
     # The policy fallback may name a five-hour reset. Use it for display only
     # when the legacy band explicitly reports no five-hour window.
     week_reset = ep_7d or _band_week_epoch(fill)
@@ -1003,7 +1019,7 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now, mode)
             week_reset = ep_7d
 
     bname = _classify_fractions(used_5h, used_7d, ep_5h, ep_7d, prefs, now)
-    quota_txt = _windows(used_5h, used_7d, ep_5h, week_reset, now, mode)
+    quota_txt = _windows(used_5h, used_7d, five_reset, week_reset, now, mode)
 
     helpers_n = 0
     subagents = payload.get("subagents") if isinstance(payload.get("subagents"), list) else []
@@ -1233,7 +1249,7 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None,
 
     ctx_k = int(round(tokens / 1000.0))
     ceil_k = int(round(ceiling / 1000.0))
-    pct_i = int(round(ratio * 100))
+    pct_i = _display_percent(ratio)
     bar_str = _bar(ratio, width=8)
 
     open_g = _count_open_gates(env=env)
