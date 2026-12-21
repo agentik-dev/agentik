@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from unittest import mock
 
 from agentik_harness.auggie_session import AuggieAdapter
 from agentik_harness.hooks import handle_auggie_hook_event
@@ -30,6 +31,54 @@ class AuggieSessionTest(HarnessBase):
 
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def bound(self):
+        adapter = AuggieAdapter([])
+        sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
+        adapter.prepare(sup)
+        os.environ.update(sup.child_env())
+        handle_auggie_hook_event("SessionStart", dict(session_id="parent", cwd=self.repo))
+        return adapter
+
+    def test_worker_publication(self):
+        self.fake(WORKER)
+        os.environ.update(CLAUDE_BIN=str(self.host))
+        adapter = self.bound()
+        os.environ.update(AUGMENT_SESSION_ID="parent")
+        for host in ("auggie", "claude"):
+            for flag in ("--handover", "--done"):
+                with self.subTest(host=host, flag=flag):
+                    os.environ["TEST_FLAG"] = flag
+                    rc, out, err = self.run_cli("exec", "--host", host, "--lane", "subscription",
+                                                "--cwd", self.repo, "work")
+                    self.assertEqual(rc, 0, (out, err))
+                    call = self.calls()[-1]
+                    self.assertEqual(call["role"], "worker")
+                    self.assertEqual(call["driver"], host)
+                    self.assertEqual(call["parent"], "parent")
+                    self.assertNotIn("handover_state", adapter.successor(os.environ)[2])
+                    self.assertEqual(call["inherited"], [])
+        self.assertEqual(self.run_cli("respawn", "--handover", "handover.md")[0], 0)
+        self.assertEqual(self.run_cli("respawn", "--done")[0], 2)
+        self.assertEqual(adapter.successor(os.environ)[1], str(self.handover.resolve()))
+
+    def test_publication_identity(self):
+        for name, value in (("AGENTIK_DRIVER", "claude"), ("AGENTIK_ROLE", "worker"),
+                            ("AGENTIK_ROLE", "service"), ("AGENTIK_SESSION_ID", "child"),
+                            ("AUGMENT_SESSION_ID", "child"), ("AUGGIE_SESSION_ID", "child"),
+                            ("AGENTIK_LAUNCH_ID", "different"), ("AGENTIK_SUPERVISOR_PID", "0"),
+                            ("--conversation-id", "child")):
+            with self.subTest(name=name, value=value), mock.patch.dict(os.environ):
+                adapter = self.bound()
+                os.environ.update(AGENTIK_SESSION_ID="parent")
+                args = []
+                if name.startswith("--"):
+                    args = [name, value]
+                else:
+                    os.environ[name] = value
+                for flags in (["--handover", "handover.md"], ["--done"]):
+                    self.assertEqual(self.run_cli("respawn", *flags, *args)[0], 2)
+                self.assertNotIn("handover_state", adapter.successor(os.environ)[2])
 
     def test_early_exit_audit(self):
         self.fake(FAKE_AGY % {"python": sys.executable})
@@ -136,6 +185,23 @@ class AuggieSessionTest(HarnessBase):
             self.assertEqual(rc, 2, (mode, out, err))
             self.assertEqual(len(self.calls()), 1)
             self.log.unlink()
+
+
+WORKER = r"""#!{python}
+import json, os
+from unittest import mock
+from agentik_harness.cli import main
+names = ("AGENTIK_AUGGIE_LAUNCH", "AGENTIK_LAUNCH_ID", "AGENTIK_SUPERVISOR_PID",
+         "AGENTIK_INTERACTIVE_WRAPPER", "AUGMENT_SESSION_ID", "AUGGIE_SESSION_ID")
+with open(os.environ["TEST_CALLS"], "a") as f:
+    f.write(json.dumps(dict(driver=os.getenv("AGENTIK_DRIVER"), role=os.getenv("AGENTIK_ROLE"),
+                            parent=os.getenv("AGENTIK_PARENT_SID"),
+                            inherited=[name for name in names if name in os.environ])) + "\n")
+args = ["--done"] if os.environ["TEST_FLAG"] == "--done" else ["--handover", "handover.md"]
+with mock.patch("agentik_harness.conversations_client.create_spawned_conversation",
+                return_value=(None, "offline")):
+    main(["respawn"] + args)
+"""
 
 
 FAKE = r"""#!{python}

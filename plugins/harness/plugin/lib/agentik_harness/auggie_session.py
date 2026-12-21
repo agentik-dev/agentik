@@ -7,6 +7,7 @@ import shlex
 import stat
 import uuid
 
+from . import drivers
 from .band import modify_meter, patch_meter, read_meter, valid_conversation_id
 from .conversations_client import _has_live_interactive_supervisor, build_handover_prompt
 
@@ -39,7 +40,10 @@ def _read(path):
 
 def _active(env):
     key = env.get(LAUNCH)
-    if not key or not valid_conversation_id(key) or not _has_live_interactive_supervisor(env):
+    if (env.get("AGENTIK_ROLE") not in (None, "", "driver")
+            or env.get("AGENTIK_DRIVER") != "auggie"
+            or not env.get("AGENTIK_LAUNCH_ID") or key != "auggie-" + env["AGENTIK_LAUNCH_ID"]
+            or not valid_conversation_id(key) or not _has_live_interactive_supervisor(env)):
         return None
     doc = read_meter(key, env) or {}
     if doc.get("supervisor_pid") != env.get("AGENTIK_SUPERVISOR_PID") or doc.get("closed"):
@@ -96,18 +100,27 @@ def record(args, env, out, err):
             path = os.path.abspath(path)
         digest = None if args.done else _read(path)[0]
         key = _active(env)
-        if not key:
+        if not key or not (read_meter(key, env) or {}).get("session_id"):
             if path and not args.done:
                 err.write("No active Auggie supervisor. Start a fresh session with:\n"
                           "agentik harness session --host auggie --handover %s\n" % shlex.quote(path))
                 return 2
             raise ValueError("no active Auggie supervisor")
+        # A host can supply multiple ids. A matching contract id must never
+        # mask a different native session id from a nested process.
+        ids = {drivers.read_contract(env).session_id, args.conversation_id}
+        for name in ("AUGMENT_SESSION_ID", "AUGGIE_SESSION_ID"):
+            if env.get(name):
+                ids.add(drivers.contract_for_hook("auggie", {"session_id": env[name]}, env).session_id)
+        ids.discard(None)
         if args.dry_run:
             out.write("Auggie handover checked. No transition recorded.\n")
             return 0
 
         def publish(doc):
-            if doc.get("closed") or doc.get("handover_state") or not doc.get("session_id"):
+            if (doc.get("closed") or doc.get("handover_state") or not doc.get("session_id")
+                    or doc.get("supervisor_pid") != env["AGENTIK_SUPERVISOR_PID"]
+                    or ids - {doc["session_id"]}):
                 return None
             doc.update(handover_state="done" if args.done else "completed",
                        handover_path=path, digest=digest)

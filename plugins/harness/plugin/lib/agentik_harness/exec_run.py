@@ -352,6 +352,11 @@ def _build_dispatch(
     append_system_prompt=None,
 ):
     child_env = dict(env)
+    if child_env.get("AGENTIK_AUGGIE_LAUNCH"):
+        # Keep the parent id for accounting, never its interactive launch binding.
+        for name in ("AGENTIK_AUGGIE_LAUNCH", "AGENTIK_LAUNCH_ID", "AGENTIK_SUPERVISOR_PID",
+                     "AGENTIK_INTERACTIVE_WRAPPER", "AUGMENT_SESSION_ID", "AUGGIE_SESSION_ID"):
+            child_env.pop(name, None)
     if parent_sid:
         child_env["AGENTIK_PARENT_SID"] = parent_sid
     env_overrides = {}
