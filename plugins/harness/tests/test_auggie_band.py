@@ -1,4 +1,5 @@
 """Display only the Auggie hook sample belonging to the current session."""
+import hashlib
 import io
 import json
 import os
@@ -168,3 +169,75 @@ class AuggieBandTest(HarnessBase):
         self.cache.unlink()
         os.mkfifo(self.cache)
         self.absent()
+
+    def test_alternating_normalized_id_samples(self):
+        native = "native/name"
+        sid = "auggie-" + hashlib.sha256(native.encode()).hexdigest()
+        for supervised in (False, True):
+            with mock.patch.dict(os.environ):
+                if supervised:
+                    self.launch()
+                os.environ.update(AGENTIK_DRIVER="auggie", AGENTIK_SESSION_ID=sid, AUGGIE_SESSION_ID=native)
+                # Make chronology independent of clock resolution and filesystem ordering.
+                start = int(time.time()) - 10
+                for index, (payload_id, tokens) in enumerate(((None, 0), (native, 175000),
+                                                               (None, 125), (native, None),
+                                                               (native, 350), (None, None))):
+                    with self.subTest(supervised=supervised, index=index):
+                        with mock.patch("time.time", return_value=start + index):
+                            self.hook(tokens, sid=payload_id)
+                        if tokens is None:
+                            self.absent()
+                        else:
+                            self.assertEqual(self.snapshot()["context"]["estimated_tokens"], tokens)
+
+    def test_ambiguous_sample_times(self):
+        native = "native/name"
+        sid = "auggie-" + hashlib.sha256(native.encode()).hexdigest()
+        os.environ.update(AGENTIK_DRIVER="auggie", AGENTIK_SESSION_ID=sid, AUGGIE_SESSION_ID=native)
+        self.hook(0, sid=None)
+        self.hook(175000, sid=native)
+        first = self.cache.parent / ("auggie-" + sid + ".json")
+        second = self.cache.parent / (sid + ".json")
+        a, b = json.loads(first.read_text()), json.loads(second.read_text())
+        stamp = int(time.time()) - 5
+        for invalid in (stamp, None, float("nan"), stamp + 600, "bad"):
+            for x, y in ((stamp, invalid), (invalid, stamp)):
+                with self.subTest(x=x, y=y):
+                    first.write_text(json.dumps(dict(a, updated_at_epoch=x)))
+                    second.write_text(json.dumps(dict(b, updated_at_epoch=y)))
+                    self.absent()
+        first.write_text(json.dumps(dict(a, updated_at_epoch=stamp - 300)))
+        second.write_text(json.dumps(dict(b, updated_at_epoch=stamp)))
+        self.assertEqual(self.snapshot()["context"]["mark"], "RESPAWN")
+
+    def test_explicit_agy_hook_with_auggie_default_and_partial_meter(self):
+        os.environ.pop("AUGGIE_SESSION_ID")
+        self.write(os.path.join(self.repo, ".agentik/config.yaml"), "defaults:\n  host: auggie\n")
+        meter = self.state_root / "sessions/agy-parent/meter.json"
+        payload = json.dumps(dict(conversationId="agy-parent", cwd=self.repo))
+        for event in ("SessionStart", "PreInvocation"):
+            for fields in ({}, {"estimated_tokens": 4321},
+                           {"estimated_tokens": 175000, "ceiling_tokens": 350000, "mark": "OK"}):
+                with self.subTest(event=event, fields=fields):
+                    self.write(str(meter), json.dumps(dict(conversation_id="agy-parent", workspace=self.repo,
+                                                         agent_state="working", **fields)))
+                    with mock.patch("sys.stdin", io.StringIO(payload)):
+                        rc, out, err = self.run_cli("hook", "--host", "agy", event)
+                    self.assertEqual(rc, 0, err)
+                    self.assertIn("injectSteps", json.loads(out))
+
+    def test_incomplete_launch_cannot_cross_direct_boundary(self):
+        self.hook(175000)
+        direct = dict(os.environ)
+        self.launch()
+        os.environ["AUGGIE_SESSION_ID"] = "parent.1"
+        with self.subTest(source="direct"), mock.patch.dict(os.environ):
+            os.environ.pop("AGENTIK_AUGGIE_LAUNCH")
+            self.absent()
+        self.hook(0)
+        sample = json.loads(self.cache.read_text())
+        del sample["launch"]
+        self.cache.write_text(json.dumps(sample))
+        with self.subTest(source="supervised"), mock.patch.dict(os.environ, direct, clear=True):
+            self.absent()

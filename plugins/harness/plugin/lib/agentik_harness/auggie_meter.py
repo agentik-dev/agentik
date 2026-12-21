@@ -122,12 +122,22 @@ def unavailable(reason):
     return dict(estimated_tokens=None, ceiling_tokens=None, ratio=None, mark=None, reason=reason)
 
 
-def display_context(sample):
-    """Display the hook's recorded decision for at most three minutes. Never used by Stop."""
-    stamp = sample.get("updated_at_epoch")
+def display_context(matches):
+    """Display the latest hook decision for at most three minutes. Never used by Stop."""
+    if not matches:
+        return unavailable("no matching hook sample")
+    # Native and normalized IDs can alternate. Order before checking usage so
+    # a newer unmeasured turn also supersedes the previous measurement.
     now = round(time.time(), 3)
-    if type(stamp) not in (int, float) or not now - 180 <= stamp <= now:
-        return unavailable("stale or invalid hook time")
+    stamps = [sample.get("updated_at_epoch") for sample in matches]
+    if any(type(t) not in (int, float) or not 0 < t <= now for t in stamps):
+        return unavailable("invalid hook time")
+    latest = max(stamps)
+    if latest < now - 180:
+        return unavailable("stale hook measurement")
+    if stamps.count(latest) != 1:
+        return unavailable("ambiguous hook time")
+    sample = matches[stamps.index(latest)]
     tokens = sample.get("estimated_tokens")
     ceiling = sample.get("ceiling_tokens")
     mark = sample.get("mark")

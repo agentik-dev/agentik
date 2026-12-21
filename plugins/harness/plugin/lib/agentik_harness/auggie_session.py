@@ -190,6 +190,9 @@ def band_context(workspace, env):
                 or doc.get("workspace") != workspace or not _owns(doc, key, sid, workspace, env)):
             return missing("no bound session")
         ids.add(sid)
+    elif (launch is not None or env.get("AGENTIK_LAUNCH_ID") or env.get("AGENTIK_SUPERVISOR_PID")
+          or env.get("AGENTIK_INTERACTIVE_WRAPPER") == "1"):
+        return missing("incomplete launch identity")
     if len(ids) != 1:
         return missing("no unique session identity")
     sid = ids.pop()
@@ -197,18 +200,19 @@ def band_context(workspace, env):
     # A normalized ID already has a prefix when the native ID required hashing.
     if re.fullmatch(r"auggie-[a-f0-9]{64}", sid):
         names.append(sid)
+    matches = []
     for name in names:
         sample = auggie_meter.read_snapshot(os.path.join(state_dir(env), "statusline", name + ".json"))
         folder = sample.get("workspace")
         if (sample.get("host") != "auggie" or sample.get("session_id") != sid
-                or sample.get("launch") != launch or not isinstance(folder, str)):
+                or "launch" not in sample or sample["launch"] != launch or not isinstance(folder, str)):
             continue
         try:
             if os.path.isabs(folder) and os.path.realpath(folder) == workspace:
-                return auggie_meter.display_context(sample)
+                matches.append(sample)
         except (OSError, ValueError, RecursionError):
             return missing("invalid hook workspace")
-    return missing("no matching hook sample")
+    return auggie_meter.display_context(matches)
 
 
 def record(args, env, out, err):

@@ -1527,7 +1527,8 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
         raw_usage, source = read_agy_usage(refresh=refresh, ttl_seconds=ttl, env=env)
     auggie_usage = read_auggie_usage(refresh=refresh, ttl_seconds=ttl, env=env)
     # Explicit conversation and transcript arguments belong to Antigravity hooks.
-    if active_host == "auggie" and not conversation_id and not transcript_path:
+    agy_hook = bool(conversation_id or transcript_path)
+    if active_host == "auggie" and not agy_hook:
         from .auggie_session import band_context
         meter = band_context((find_git_top(clean_ws) or clean_ws) if clean_ws else "", env)
     else:
@@ -1592,6 +1593,7 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
         }
     return {
         "schema": "agentik.harness.band/1",
+        **({"context_host": "agy"} if agy_hook else {}),
         "ok": True,
         "available": bool(band_info.get("source_available")),
         "host": active_host or "auto",
@@ -1653,7 +1655,8 @@ def format_band_markdown(snap):
         quota_part = aug_part
     else:
         quota_part = "usage unprobed"
-    context = _auggie_context(c, markdown=True) if snap.get("host") == "auggie" else _context_markdown(c)
+    context_host = snap.get("context_host", snap.get("host"))
+    context = _auggie_context(c, markdown=True) if context_host == "auggie" else _context_markdown(c)
     return (
         "**Agentik** · band `%s` (%s) · ctx %s · gate `%d open` · decisions `%d open`"
         % (b["band"], quota_part, context, snap.get("open_gates", 0), snap.get("open_questions", 0))
