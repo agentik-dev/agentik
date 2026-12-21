@@ -1,0 +1,176 @@
+"""Codex inbox snapshots use only the test checkout and temporary state."""
+import json
+import os
+import re
+import subprocess
+import time
+
+import pytest
+
+from claude_session import cli, codex_chain, codex_statusline, lines
+from test_in3_line import SID, send, state
+from test_lr3_standing import _codex_thread, verb
+
+
+@pytest.fixture
+def repos(tmp_path, monkeypatch):
+    pair = [tmp_path / name for name in ("alpha", "beta")]
+    for folder in pair:
+        subprocess.run(["git", "init", "-q", str(folder)], check=True)
+    monkeypatch.chdir(pair[0])
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    return [p.resolve() for p in pair]
+
+
+def read(capsys, *args, code=0):
+    rc, out, err = verb(capsys, "inbox", *args)
+    assert rc == code, (out, err)
+    cursor = re.search(r"^cursor ([a-f0-9]{32})$", out, re.M)
+    assert cursor, out
+    return cursor.group(1), out
+
+
+def test_arrivals_between_calls_and_receipts(repos, capsys, monkeypatch):
+    a, b = repos
+    first, _ = read(capsys)
+    assert not lines.box(state(), str(a)).exists()
+    file_id = send(b, a, "private words")
+    text_id = lines.send_text(state(), str(a), "private words")
+    second, out = read(capsys, "--after", first, "--timeout", "1")
+    assert first != second and file_id in out and text_id in out
+    assert "waiting" in out and "private" not in out and str(a) not in out
+    assert {x["state"] for x in lines.listing(state(), str(b))["sent"]} == {"waiting"}
+    assert verb(capsys, "show", file_id)[0] == 0
+    third, out = read(capsys, "--after", second, "--timeout", "1")
+    assert third != second and file_id in out and "opened" in out
+    assert lines.listing(state(), str(b))["sent"][0]["state"] == "opened"
+    lines.close(state(), str(a), text_id, "done")
+    new_id = lines.send_text(state(), str(a), "private words")
+    fourth, out = read(capsys, "--after", third, "--timeout", "1")
+    assert fourth != third and new_id in out and text_id not in out
+    back, _ = lines.close(state(), str(a), file_id, "done")
+    assert file_id not in read(capsys, "--after", fourth, "--timeout", "1")[1]
+    monkeypatch.chdir(b)
+    _, out = read(capsys)
+    assert back in out and "reply" in out and new_id not in out and file_id not in out
+
+
+def test_arrival_during_poll_and_stable_timeout(repos, capsys, monkeypatch):
+    from claude_session import line_inbox
+    a, b = repos
+    send(b, a)
+    first, _ = read(capsys)
+    clock = [0]
+    arrived = []
+    def step(delta):
+        assert 0 < delta <= 5
+        clock[0] += delta
+        if not arrived:
+            arrived.append(lines.send_text(state(), str(a), "later"))
+    monkeypatch.setattr(line_inbox.time, "sleep", step)
+    monkeypatch.setattr(line_inbox.time, "monotonic", lambda: clock[0])
+    second, out = read(capsys, "--after", first)
+    assert arrived[0] in out and second != first
+    before = clock[0]
+    last, out = read(capsys, "--after", second, "--timeout", "31", code=1)
+    assert last == second and "timeout" in out and clock[0] == before + 31
+
+
+def test_text_only_status_and_footer_then_reply(repos, tmp_path, monkeypatch, capsys):
+    a, b = repos
+    _codex_thread(a, tmp_path, monkeypatch)
+    monkeypatch.setenv("AGENTIK_HOST", "codex")
+    monkeypatch.setenv("AGENTIK_CODEX_CHAIN", "test-chain")
+    monkeypatch.setenv("AGENTIK_CHAIN", "test-chain")
+    monkeypatch.setenv("AGENTIK_CHAIN_GEN", "2")
+    text_id = lines.send_text(state(), str(a), "private words")
+    req = send(a, b)
+    def check(n):
+        capsys.readouterr()
+        assert cli.main(["status", "--host", "codex"]) == 0
+        out = capsys.readouterr().out
+        assert "CHECKPOINT: 85%" in out and "line inbox" in out and "private" not in out
+        assert "1 text" in out and ("1 reply" in out) == (n == 2)
+        assert cli.main(["status", "--host", "codex", "--json"]) == 0
+        status = json.loads(capsys.readouterr().out)
+        assert "inbox" not in str(status)
+        def footer(p):
+            return codex_statusline.text({"thread": {"id": SID, "workspace": {"cwd": str(p)}}})
+        assert f"inbox {n}" in footer(a) and "private" not in footer(a)
+        assert "inbox " not in footer(tmp_path)
+    check(1)
+    back, _ = lines.close(state(), str(b), req, "done")
+    check(2)
+    assert back in read(capsys)[1]
+    assert {x["id"] for x in lines.listing(state(), str(a))["to"]
+            if x["state"] == "waiting"} == {text_id, back}
+    monkeypatch.setenv("CLAUDE_SESSION_HELPER", "1")
+    assert verb(capsys, "inbox")[0] == 2
+    assert cli.main(["status", "--host", "codex"]) == 0
+    assert "line inbox" not in capsys.readouterr().out
+
+
+def test_age_and_aside_survive(repos, tmp_path, monkeypatch, capsys):
+    a, b = repos
+    _codex_thread(a, tmp_path, monkeypatch)
+    send(b, a)
+    aside = lines.box(state(), str(a)) / lines.ASIDE
+    aside.mkdir()
+    (aside / "0123456789ab.json").write_text("{}")
+    assert cli.main(["status", "--host", "codex"]) == 0
+    out = capsys.readouterr().out
+    assert "1 requests open here, the oldest" in out and "1 set aside" in out
+
+
+def test_excludes_own_text_and_linked_worktree(repos, capsys, tmp_path, monkeypatch):
+    a, b = repos
+    monkeypatch.setenv("CODEX_THREAD_ID", SID)
+    mine = lines.send_text(state(), str(a), "mine", by=SID)
+    assert mine not in read(capsys)[1]
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / ".git").write_text("gitdir: " + str(a / ".git"))
+    monkeypatch.chdir(linked)
+    assert verb(capsys, "inbox")[0] == 2
+
+
+def test_unreadable_inbox(repos, capsys, monkeypatch):
+    from claude_session import line_inbox
+    a, b = repos
+    send(b, a)
+    def refused(path):
+        raise PermissionError("unreadable")
+    monkeypatch.setattr(line_inbox, "_read", refused)
+    assert verb(capsys, "inbox")[0] == 2
+    assert "unavailable" in line_inbox.summary(os.environ, str(a), SID)
+    assert line_inbox.summary(os.environ, str(a), SID, compact=True) is None
+
+
+def test_bounded_output_and_untrusted_entries(repos, capsys):
+    a, b = repos
+    ids = [lines.send_text(state(), str(a), "private words", now=time.time() + i) for i in range(22)]
+    box = lines.box(state(), str(a))
+    foreign = lines.send_text(state(), str(b), "private words")
+    other = lines.box(state(), str(b)) / (foreign + ".json")
+    (box / other.name).write_bytes(other.read_bytes())
+    (box / "0123456789ab.json").write_text("{")
+    os.mkfifo(box / "0123456789ac.json")
+    (box / "0123456789ad.json").symlink_to(other)
+    _, out = read(capsys)
+    assert ids[-1] in out and ids[0] not in out and len(out) < 1024
+    assert "private" not in out and foreign not in out and "0123456789" not in out
+
+
+@pytest.mark.parametrize("args", [
+    ("--after", "bad"), ("--timeout", "10"), ("--after", "a"*32, "--timeout", "-1"),
+    ("--after", "a"*32, "--timeout", "3601"), ("--after", "a"*32, "--timeout", "bad")])
+def test_invalid_inbox_arguments(repos, capsys, args):
+    assert verb(capsys, "inbox", *args)[0] == 2
+
+
+def test_startup_and_sender_advice(repos, capsys):
+    a, b = repos
+    prompt = codex_chain.prompt("start")
+    assert "agentik session line inbox" in prompt and "--after" in prompt and "unsent" in prompt
+    rc, out, err = verb(capsys, "send", str(b), "--text", "private words")
+    assert rc == 0 and "registered" in err and "line inbox" in err

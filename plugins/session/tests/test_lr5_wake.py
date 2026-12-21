@@ -882,7 +882,7 @@ def test_a3_the_waiter_of_another_live_session_arms_and_a_gone_one_s_or_the_send
     made_up(alpha, "s-2", now, pid=dead_pid())
     assert told(capsys, alpha).endswith(": idle 3h, nothing will wake it")
     rec_file(alpha, "s-1").unlink()
-    assert "no session; it waits" in told(capsys, alpha)
+    assert "no session registered" in told(capsys, alpha)
     made_up(alpha, "s-1", now)
     assert told(capsys, alpha).endswith(": live")
 
