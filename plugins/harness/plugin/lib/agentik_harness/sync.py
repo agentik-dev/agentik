@@ -267,10 +267,19 @@ def _sync_auggie_settings_locked(settings_path, launcher_cmd, dry_run, env):
     return _write_if_changed(settings_path, text, dry_run=dry_run)
 
 
-def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=None, force=False, driver=None):
+def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=None, force=False, driver=None,
+                 instructions=False):
     env = os.environ if env is None else env
     eff_host = driver if driver is not None else host
     repos = [os.path.abspath(r) for r in (repos or [os.getcwd()])]
+    if eff_host == "codex":
+        from . import codex
+        try:
+            return codex.sync(env, repos, dry_run, instructions)
+        except (OSError, ValueError, RecursionError) as exc:
+            raise SyncSettingsError(str(exc)) from exc
+    if instructions:
+        raise SyncSettingsError("--instructions requires --host codex")
     primary_cwd = repos[0] if repos else os.getcwd()
     prefs, layers = load_merged_preferences(cwd=primary_cwd, env=env)
     hosts = ("agy", "claude", "auggie") if eff_host == "all" else (eff_host,)
@@ -354,6 +363,7 @@ def cmd_sync(args, out, err):
         res = sync_targets(
             host=target_host,
             repos=args.repos,
+            instructions=getattr(args, "instructions", False),
             plugin_dir=args.plugin_dir,
             dry_run=args.dry_run or check,
             env=env,
@@ -376,6 +386,11 @@ def cmd_sync(args, out, err):
     for act, st in zip(actions, states):
         rows.append((st, [term.name(act["host"]), term.path(act["target"]), act["status"]], None))
     t.table(rows)
+    if target_host == "codex":
+        for action in actions:
+            if action.get("diff"):
+                out.write(action["diff"])
+        out.write(res["sandbox"] + "\n")
     return term.grade_exit(states)
 
 

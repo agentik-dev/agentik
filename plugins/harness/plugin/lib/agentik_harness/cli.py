@@ -465,7 +465,8 @@ def build_parser():
     subs = parser.add_subparsers(dest="verb", metavar="<verb>")
 
     p_sync = subs.add_parser("sync", help=HARNESS_ONLY_SUMMARIES["sync"])
-    _add_driver_flag(p_sync, choices=("agy", "claude", "auggie", "all"), default="all")
+    _add_driver_flag(p_sync, choices=("agy", "claude", "auggie", "codex", "all"), default="all")
+    p_sync.add_argument("--instructions", action="store_true")
     p_sync.add_argument("--plugin-dir", default=None, help="override Antigravity plugin destination")
     p_sync.add_argument("--dry-run", action="store_true")
     p_sync.add_argument("--check", action="store_true",

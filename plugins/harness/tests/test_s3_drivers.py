@@ -115,7 +115,7 @@ class ValuesTest(unittest.TestCase):
             "DRIVERS", "ROLES", "VARS", "AUGGIE_EVENTS", "Contract", "ContractError",
             "read_contract", "contract_for_hook", "apply_contract", "compile_auggie_settings",
         ]))
-        self.assertEqual(DRIVERS, ("claude", "auggie", "agy"))
+        self.assertEqual(DRIVERS, ("claude", "auggie", "agy", "codex"))
         self.assertEqual(ROLES, ("driver", "worker", "service"))
         self.assertEqual(VARS, ("AGENTIK_DRIVER", "AGENTIK_SESSION_ID", "AGENTIK_ROLE"))
         self.assertEqual(AUGGIE_EVENTS, ("SessionStart", "UserPromptSubmit", "Stop", "PreToolUse"))
@@ -349,7 +349,7 @@ class HookContractTest(unittest.TestCase):
                                  Contract("auggie", want, None))
 
     def test_a_host_outside_the_drivers_raises(self):
-        for host in ("Auggie", "codex", "", None, "auggie "):
+        for host in ("Auggie", "unknown", "", None, "auggie "):
             with self.subTest(host=host):
                 with self.assertRaises(ContractError):
                     contract_for_hook(host, {"session_id": "s"}, {})
