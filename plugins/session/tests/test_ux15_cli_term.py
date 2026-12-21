@@ -80,6 +80,7 @@ def test_doctor_unknown_and_fail_exit_codes_and_json_parity(monkeypatch, capsys)
 
     assert cli.main(["doctor", "--json"]) == 3
     doc = json.loads(capsys.readouterr().out)
+    assert doc["ok"] is False
     assert doc["unknown"] == 1 and doc["checks"][1]["status"] == "unknown"
 
 

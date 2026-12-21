@@ -11,7 +11,7 @@ launcher takes it back, and the terminal's modes, only after the child is gone.
 The launcher changes nothing of Codex (R1): it reads the record the start made
 (`codex_record`), found by its start time and folder and by the tag that ends its start
 prompt, for the turn's end and the band. It
-restarts only where the newest charter's Next act opens RESPAWN, written after that start,
+restarts only with this generation's committed charter whose Next act opens RESPAWN,
 and the turn has ended and stood `settle` seconds, past `floor` and under `cap` and the stop
 files (R2); it ends only the Codex it started, its own group, an interrupt first, then TERM,
 KILL last (R3). Anything else that ends Codex ends the chain with the reason.
@@ -36,11 +36,13 @@ import sys
 import time
 from pathlib import Path
 
-from . import charter, chain, codex_record, hooks, ledger, resolver, store
+from . import charter, chain, codex_process, codex_record, hooks, ledger, resolver, store
 from agentik_runner import launch
 from agentik_runner.process import ProcessEffects, _status
 
-HOME = "respawn-codex"
+from .codex_countdown import Notice
+from .resume import HOME, _git, _note, _proof, home
+
 CHAIN_VAR = "AGENTIK_CODEX_CHAIN"
 LEDGER_PREFIX = "codex:"   # R8: a Codex chain's ledger lines; a Claude chain's name never holds ":"
 MANY = ("more than one Codex record of this folder begun at or after this start holds this "
@@ -50,7 +52,8 @@ RECORD_WAIT = 60                    # seconds a start's record may take to appea
 PROMPT_MAX = 16384
 METER = ("After each act, run `agentik session status --host codex` in a shell call of its "
          "own. At its CHECKPOINT line, bring the charter current with a Next act that opens "
-         "RESPAWN:, commit, and end the turn: the launcher restarts this sitting once the turn "
+         "RESPAWN:, run `agentik session checkpoint --commit FILE --respawn --charter FILE` "
+         "with that charter, and end the turn: the launcher restarts this sitting once the turn "
          "has ended. At its EXIT line, land the act in flight the same way and end the turn; "
          "never compact.")
 
@@ -123,12 +126,6 @@ def default_name(cwd, env) -> str:
     return chain.default_name(cwd, env)[:58] + "-codex"
 
 
-def home(state, name: str) -> Path | None:
-    if not (isinstance(name, str) and hooks.CHAIN_RE.match(name)):
-        return None
-    return Path(state) / HOME / name
-
-
 def stop_file(state, name: str, since: float) -> bool:
     """The global stop file, or the chain's own, written at or after `since`."""
     for p in (Path(state) / "respawn" / "STOP", Path(state) / HOME / name / "STOP"):
@@ -145,11 +142,13 @@ def prompt(start: str) -> str:
     return f"{start.strip()} {METER}"
 
 
-def child_env(env, name: str) -> dict:
+def child_env(env, name: str, gen: int = 1) -> dict:
     out = {k: v for k, v in launch.scrub(env).items()
            if not (k.startswith("CODEX_") and k not in KEEP)}
     for k in (launch.DEPTH_VAR, "RELAY_ROW", hooks.CHAIN_VAR):
         out.pop(k, None)
+    out.pop("AGENTIK_HANDOFF", None)
+    out.update(AGENTIK_HOST="codex", AGENTIK_CHAIN=name, AGENTIK_CHAIN_GEN=str(gen))
     out[CHAIN_VAR] = name
     return out
 
@@ -164,37 +163,66 @@ def command(program: str, args, start_prompt: str) -> list:
     return [program, *[str(a) for a in args], "--", start_prompt]
 
 
-def newest_charter(cwd, d: str) -> Path | None:
-    """The newest `<date>-<n>[-row].md` under the charter folder `d` of `cwd`."""
-    folder = Path(cwd) / d
-    best = None
-    try:
-        names = os.listdir(folder)
-    except OSError:
-        return None
-    for n in names:
-        m = charter.NAME.match(n)
-        if m:
-            key = (m.group(1), int(m.group(2)))
-            if best is None or key > best[0]:
-                best = (key, folder / n)
-    return best[1] if best else None
+def _launch(folder, gen, cwd):
+    data = chain._json(folder / "launch.json") or {}
+    if (type(data.get("gen")) is not int or gen <= 0 or data["gen"] != gen
+            or data.get("cwd") != os.path.realpath(cwd)):
+        raise ValueError("wrong Codex launch generation or working tree")
+    return data
 
 
-def respawn_written(cwd, d: str, since: float) -> Path | None:
-    """The newest charter where its Next act opens RESPAWN and it was written at or after
-    `since`; None otherwise."""
-    p = newest_charter(cwd, d)
-    if p is None:
+def handoff_path(folder, gen):
+    return folder / f"handoff-gen-{gen}.json"
+
+
+def verified(folder, gen, cwd):
+    launch = _launch(folder, gen, cwd)
+    data = chain._json(handoff_path(folder, gen))
+    if data is None:
         return None
+    if type(data.get("gen")) is not int or data["gen"] != gen:
+        raise ValueError("stale handoff generation")
+    from . import resume
+    resume.validate(data.get("pending_gate_jobs"))
+    blob, _ = _proof(cwd, launch, data.get("charter_path"), data.get("commit_sha"))
+    if data.get("blob_sha") != blob:
+        raise ValueError("wrong charter blob")
+    return data
+
+
+def checkpoint(env, cwd, paths, rel, commit, requested=()):
+    name = env.get("AGENTIK_CHAIN") or env.get(CHAIN_VAR)
+    folder = home(resolver.state_dir(env), name)
+    gen = int(env.get("AGENTIK_CHAIN_GEN") or "0")
+    if not folder or rel not in paths or env.get("CLAUDE_SESSION_HELPER") == "1":
+        raise ValueError("name this chain's charter explicitly in --commit and --charter")
+    target = handoff_path(folder, gen)
+    launch = _launch(folder, gen, cwd)
+    _note(cwd, launch, rel)
+    if _git(cwd, "rev-parse", "--show-prefix"):
+        raise ValueError("run Codex checkpoint at the repository root")
+    if target.exists():
+        raise ValueError("this generation already has a handoff")
+    from . import gate, resume
+    root = resolver.state_dir(env)
+    carried = []
+    if env.get("AGENTIK_HANDOFF"):
+        previous = handoff_path(folder, gen - 1)
+        if Path(env["AGENTIK_HANDOFF"]) != previous:
+            raise ValueError("wrong predecessor handoff")
+        inherited = resume.validate((chain._json(previous) or {}).get("pending_gate_jobs"))
+        carried = [j for j in inherited if not gate.result_path(root, gate.followed(root, j["job_id"])).exists()]
     try:
-        st = os.stat(p)
-        line = charter.next_act_line(p.read_bytes().decode("utf-8", "replace"))
-    except (OSError, ValueError):
-        return None
-    if line is None or not charter.RESPAWN.match(line) or st.st_mtime < since:
-        return None
-    return p
+        jobs = resume.capture(root, env, requested, carried)
+    except gate.GateError as e:
+        raise ValueError(str(e)) from e
+    sha = commit()
+    blob, _ = _proof(cwd, launch, rel, sha)
+    _launch(folder, gen, cwd)
+    doc = {"gen": gen, "charter_path": rel, "commit_sha": sha, "blob_sha": blob,
+           "pending_gate_jobs": jobs}
+    store._write_private(target, json.dumps(doc) + "\n")
+    print(f"checkpoint recorded at {sha} in {target}")
 
 
 def _restore_foreground() -> None:
@@ -222,11 +250,59 @@ def _own_group() -> None:                       # runs in the child, before exec
         pass
 
 
+_STOPPED = object()
+
+
 class Effects(ProcessEffects):
     """The Codex launcher's seam: the child in a group of its own, signalled as a group."""
 
+    log = None
+
+    def say(self, line):
+        if self.log is None:
+            return super().say(line)
+        try:
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(self.log, flags, 0o600), "a") as stream:
+                print(line, file=stream)
+        except OSError:
+            pass  # Never print over a child's TUI.
+
     def spawn(self, argv, env):
         return subprocess.Popen(list(argv), env=env, preexec_fn=_own_group)
+
+    def wait(self, proc, timeout):
+        # Popen.wait consumes exit statuses only. On a tty, own both kinds of
+        # status here so an exit racing a stop is never lost to a second waiter.
+        if not os.isatty(0):
+            return super().wait(proc, timeout)
+        until = time.monotonic() + timeout
+        while proc.returncode is None:
+            pid, status = os.waitpid(proc.pid, os.WNOHANG | os.WUNTRACED)
+            if pid:
+                if os.WIFSTOPPED(status):
+                    return _STOPPED
+                proc.returncode = os.waitstatus_to_exitcode(status)
+                break
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(remaining, 0.05))
+        return proc.returncode
+
+    def suspend(self, proc, attrs, stopping):
+        """Expose the stopped job to the shell and wait for foreground ownership."""
+        child_attrs = self.tty_save()
+        self.tty_restore(attrs)
+        # A non-job-control shell may share our group. Never suspend the shell.
+        while not stopping():
+            os.kill(os.getpid(), signal.SIGSTOP)
+            if os.tcgetpgrp(0) == os.getpgrp():
+                super().tty_restore(child_attrs)
+                os.tcsetpgrp(0, proc.pid)
+                break
+            # A background continue is not an invitation to take the tty.
+        self.send(proc, signal.SIGCONT)
 
     def send(self, proc, sig: int) -> None:
         try:
@@ -252,7 +328,8 @@ class Chain:
 
     def __init__(self, name, args, start_prompt, state, effects, guards, *, cwd=None,
                  poll=2, grace=10, kill_grace=10, record_wait=RECORD_WAIT,
-                 charter_dir=charter.DEFAULT_DIR, argv=None, flags=None):
+                 charter_dir=charter.DEFAULT_DIR, argv=None, flags=None, unattended=False):
+        self.unattended = unattended
         self.name, self.args, self.prompt = name, list(args), start_prompt
         self.key = LEDGER_PREFIX + name      # R8: the ledger's chain field, the host's own
         self.state, self.fx, self._guards = Path(state), effects, guards
@@ -273,10 +350,21 @@ class Chain:
         self._said: set = set()
         self._taken: set = set()     # the records this chain's starts made
         self.tag = tag(name)
+        self.notice = Notice(self.state, name, self.cwd)
 
     # ---- the start ------------------------------------------------------------------------
 
+    def _options(self, env):
+        if not self.unattended:
+            return codex_args(self.args)
+        from . import codex_ready
+        return codex_ready.options(self.args, codex_ready.doctor(env, self.cwd))
+
     def run(self) -> int:
+        try:
+            self.options = self._options(self.fx.environ())
+        except ValueError as e:
+            return self._cannot(str(e))
         try:
             self.home.mkdir(parents=True, exist_ok=True, mode=0o700)
             fd = os.open(self.home / "lock", os.O_RDWR | os.O_CREAT, 0o600)
@@ -328,7 +416,11 @@ class Chain:
     def _chain(self) -> int:
         self.env = env = self.fx.environ()
         program = shutil.which("codex", path=env.get("PATH")) or "codex"
-        kid = child_env(env, self.name)
+        previous = chain._json(self.home / "launch.json")
+        gen = 0 if previous is None else previous.get("gen")
+        if type(gen) is not int or gen < 0:
+            return self._cannot("invalid launch.json generation")
+        incoming = None
         self.started = self.fx.now()
         self._save(chain.LAUNCHER, {"pid": os.getpid(), "started": self.started})
         self._save(chain.START, {
@@ -343,16 +435,55 @@ class Chain:
                         "Auto-review settings")
         while True:
             self.fx.say(self._band())
+            gen += 1
+            self.gen = gen
+            if handoff_path(self.home, gen).exists():
+                return self._cannot("a handoff exists for this launch generation")
+            kid = child_env(env, self.name, gen)
+            text = self.prompt
+            if incoming:
+                kid["AGENTIK_HANDOFF"] = str(incoming)
+                text = ("Read exactly the handoff at $AGENTIK_HANDOFF and its charter_path. "
+                        "Run agentik session resume --inspect before the Next act. " + METER)
+            if self.unattended:
+                from . import codex_ready
+                if incoming:
+                    try:
+                        self.options = self._options(env)
+                    except ValueError as e:
+                        return self._cannot(str(e))
+                kid["AGENTIK_CODEX_WORK"] = text
+                text = codex_ready.START
             start = self.fx.now()
+            launch_doc = {"gen": gen, "cwd": os.path.realpath(self.cwd),
+                          "charter_dir": self.charter_dir, "started": start}
             try:
-                proc = self.fx.spawn(command(program, codex_args(self.args),
-                                             f"{self.prompt} {self.tag}"), kid)
+                store._write_private(self.home / "launch.json", json.dumps(launch_doc) + "\n")
+            except OSError as e:
+                return self._cannot(f"cannot advance launch.json: {e}")
+            try:
+                proc = self.fx.spawn(command(program, self.options,
+                                             f"{text} {self.tag}"), kid)
             except OSError as e:
                 self.fx.tty_restore(attrs)
                 self.fx.say(f"{self.name}: codex did not start ({e})")
                 return self._stop(None, "spawn", 1, 0)
-            rc, ended_by, why, record = self._watch(proc, start)
-            self.fx.tty_restore(attrs)              # before anything prints
+            self.fx.log = self.home / "chain.log"
+            forced = True
+            try:
+                with codex_process.awake():
+                    rc, ended_by, why, record = self._watch(proc, start, attrs)
+                    forced = bool(ended_by) or rc < 0
+            except BaseException:
+                self.fx.send(proc, signal.SIGKILL)
+                self.fx.wait(proc, self.kill_grace)
+                raise
+            finally:
+                self.notice.clear()
+                self.fx.tty_restore(attrs)
+                if forced:
+                    codex_process.restore_screen()
+                self.fx.log = None
             seconds = round(self.fx.now() - start)
             sid = record.meta.get("id") if record is not None and record.meta else None
             if record is not None:
@@ -360,6 +491,13 @@ class Chain:
                 self.limits = record.limits or self.limits
             reason, code = self._decide(rc, ended_by, why)
             if reason is None:
+                try:
+                    if verified(self.home, gen, self.cwd) != self._handoff:
+                        raise ValueError("handoff changed while stopping")
+                except (OSError, RuntimeError, ValueError) as e:
+                    self.fx.say(f"{self.name}: {e}")
+                    return self._stop(sid, "record", 1, seconds)
+                incoming = handoff_path(self.home, gen)
                 now = self.fx.now()
                 count = self._count(now)
                 entry = {"kind": "restart", "chain": self.key, "seq": self.restarts + 1,
@@ -417,17 +555,34 @@ class Chain:
             return codex_record.Reader(found[0]), False
         return None, False
 
-    def _watch(self, proc, start: float):
+    def _watch(self, proc, start: float, attrs=None):
         """Wait for the child; end it when the restart's conditions hold. Returns (status,
         ended_by, why the chain cannot restart or None, the record's reader or None)."""
         record = why = ended_by = None
+        guarded = not self.unattended
+        active_since = start
         many = False
         ended_seen = term_at = None
+        ended_turn = None
         self._charter = None
         self._said = set()
         while True:
             rc = self.fx.wait(proc, self.poll)
+            if rc is not None or self._stopping():
+                self.notice.clear()
+            if rc is _STOPPED:
+                if ended_by is not None or self._stopping():
+                    self.fx.send(proc, signal.SIGCONT)
+                else:
+                    before = self.fx.now()
+                    self.fx.suspend(proc, attrs, self._stopping)
+                    # Keep the original wall-clock launch time for record identity.
+                    active_since += max(0, self.fx.now() - before)
+                    ended_seen = None
+                continue
             if rc is not None:
+                if not guarded:
+                    return rc, "guard", "no observed first-turn guard", record
                 if record is None and why is None and many:
                     why = MANY
                 return rc, ended_by, why, record
@@ -440,16 +595,21 @@ class Chain:
                 if ended_by == "launcher" and now - term_at >= self.grace:
                     self.fx.send(proc, signal.SIGTERM)
                     ended_by, term_at = "term", now
-                elif ended_by == "term" and now - term_at >= self.kill_grace:
+                elif ended_by in ("signal", "term", "guard") and now - term_at >= self.kill_grace:
                     self.fx.send(proc, signal.SIGKILL)
-                    ended_by = "kill"
+                    ended_by = "guard-kill" if ended_by == "guard" else "kill"
+                continue
+            if self.unattended and (why or (not guarded and now - active_since >= self.record_wait)):
+                self._once("guard", "unattended hold: no readable record and first-turn guard")
+                self.fx.send(proc, signal.SIGTERM)
+                ended_by, term_at = "guard", now
                 continue
             if why is not None:
                 continue                                     # blind: Codex runs on
             if record is None:
                 record, many = self._find(start)
                 if record is None:
-                    if now - start < self.record_wait:
+                    if now - active_since < self.record_wait:
                         continue
                     if many:                         # R6: none taken until one alone qualifies
                         self._once("many", f"{MANY}; no restart until one alone does")
@@ -462,31 +622,54 @@ class Chain:
             try:
                 record.read()
             except codex_record.Unread as e:
+                self.notice.clear()
                 why = f"its record cannot be read: {e}"
                 self._once("why", f"{why}; this sitting is not restarted")
                 continue
+            if self.unattended:
+                from . import codex_ready
+                thread = dict(self.env, CODEX_THREAD_ID=record.meta["id"],
+                              AGENTIK_CHAIN=self.name, AGENTIK_CHAIN_GEN=str(self.gen))
+                guarded = codex_ready.observed(thread, start)
+                if not guarded:
+                    self.notice.clear()
+                    if record.turns_ended:
+                        why = "a turn ended with no guard"
+                    continue
             if record.turn_open or record.turns_ended == 0:
+                self.notice.clear()
                 ended_seen = None
                 continue
-            if ended_seen is None:
-                ended_seen = now
-            if now - ended_seen < self.g["settle"]:
+            # A resumed turn can start and finish between two reads.
+            if ended_seen is None or ended_turn != record.turns_ended:
+                ended_seen, ended_turn = now, record.turns_ended
+            deadline = max(ended_seen + self.g["settle"], active_since + self.g["floor"])
+            try:
+                handoff = verified(self.home, self.gen, self.cwd)
+            except (OSError, RuntimeError, ValueError) as e:
+                self.notice.clear()
+                self._once("handoff:" + str(e), f"restart held: {e}")
                 continue
-            p = respawn_written(self.cwd, self.charter_dir, start)
-            if p is None:
+            if handoff is None:
+                self.notice.clear()
                 continue
+            status = (record.meta["id"], self.gen, start, now, deadline)
             if self._stop_file():
+                self.notice.show(*status, "stop file")
                 self._once("stop", "a stop file is written; the chain ends when Codex does")
                 continue
-            if now - start < self.g["floor"]:
+            if now < deadline:
+                self.notice.show(*status)
                 continue
             if self._capped(now):
+                self.notice.show(*status, "restart cap")
                 self._once("cap", f"the cap of {self.g['cap']} restarts in 24 h is reached; "
                                   "the chain ends when Codex does")
                 continue
             try:
                 self.g = self.guards()                  # again before each restart
             except resolver.ResolveError as e:
+                self.notice.clear()
                 why = str(e)
                 self._once("why", f"{why}; this sitting is not restarted")
                 continue
@@ -494,9 +677,13 @@ class Chain:
                                            record.path, now=self.fx.now(),
                                            settle=self.g["settle"])   # F3: again, just before
             if busy is not None:                                   # C2: once per record and reason
+                self.notice.show(*status, "another turn" if "has its turn open" in busy
+                                 else "unreadable record")
                 self._once("busy:" + busy, f"{busy}; no restart until it ends")
                 continue
-            self._charter = p
+            self.notice.clear()
+            self._handoff = handoff
+            self._charter = Path(self.cwd) / handoff["charter_path"]
             self.fx.send(proc, signal.SIGINT)
             ended_by, term_at = "launcher", now
 
@@ -505,6 +692,9 @@ class Chain:
         code = 0 if ended_by else _status(rc)
         if self._stopping():
             return ("hangup" if signal.SIGHUP in self.got else "terminated"), code
+        if ended_by in ("guard", "guard-kill"):
+            self.fx.say("Unattended launch held: no verified guard or readable thread record")
+            return "record", 1
         if ended_by in ("launcher", "term", "kill"):
             if self._stop_file():
                 return "stop-file", code
@@ -553,9 +743,9 @@ class Chain:
         def record(signum, frame):
             self.got.append(signum)
         old = {}
-        for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGTERM):
+        for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGTERM, signal.SIGTTOU):
             try:
-                old[s] = signal.signal(s, record)
+                old[s] = signal.signal(s, signal.SIG_IGN if s == signal.SIGTTOU else record)
             except (OSError, ValueError):
                 pass
         return old
@@ -577,36 +767,85 @@ CHECKPOINT_TAIL = ("bring the charter current with a Next act that opens RESPAWN
 EXIT_LINE = "EXIT: land the act in flight at a checkpoint, then end the turn; never compact"
 
 
-def status_lines(env, cwd, checkpoint_at: float, policy=None) -> tuple[list, int]:
-    """`status --host codex`: the band first, then the context's percent and zone, then the
-    CHECKPOINT and EXIT lines where the context is past the profile's thresholds."""
+def readings(r, checkpoint_at, policy=None):
+    """One calculation for JSON, text and hooks. Round only the displayed percentage."""
+    from decimal import Decimal, ROUND_CEILING
     from . import budget
+
+    def threshold(fraction):
+        if r.window:
+            return int((Decimal(str(fraction)) * r.window).to_integral_value(rounding=ROUND_CEILING))
+
+    check, end = threshold(checkpoint_at), threshold(EXIT_SHARE)
+    used = 100 * r.context / r.window if r.context and r.window else None
+    return {"thread_id": r.meta["id"], "observed_at": r.last_at, "model": r.model,
+            "context": r.context, "window": r.window, "pct_context": r.pct(),
+            "zone": budget.zone_for(used, policy or budget.Policy()),
+            "checkpoint_tokens": check, "exit_tokens": end,
+            "checkpoint": r.context >= check if used is not None else None,
+            "exit": r.context >= end if used is not None else None,
+            "five_hour_limit": codex_record.five_hour(r.limits)}
+
+
+def sittings(env, now):
+    """The same activity window as the Claude sitting list, including resumed threads."""
+    seen, rows = set(), []
+    for path in reversed(codex_record.recent(codex_record.sessions(env), now - hooks.OPEN_S)):
+        try:
+            r = codex_record.Reader(path).read()
+        except codex_record.Unread:
+            continue
+        if r.last_at is None or abs(now - r.last_at) > hooks.OPEN_S or r.meta["id"] in seen:
+            continue
+        seen.add(r.meta["id"])
+        rows.append(dict(host="codex", session_id=r.meta["id"], at=r.last_at,
+                         pct_context=r.pct(), pct_turns=None, profile=None,
+                         zone=readings(r, 0.8)["zone"]))
+    return rows
+
+
+def status(env, cwd, checkpoint_at, policy=None):
+    tid = env.get("CODEX_THREAD_ID")
+    doc = {"host": "codex", "thread_id": tid, "available": False,
+           "chain": env.get("AGENTIK_CHAIN") or env.get(CHAIN_VAR)}
     root = codex_record.sessions(env)
-    tid = env.get("CODEX_THREAD_ID") or ""
-    path = (codex_record.by_thread(root, tid) if tid else None) or (
-        None if tid else codex_record.newest(root, cwd))
-    if path is None:
-        return [f"no Codex record of {'this thread' if tid else 'this folder'} under "
-                f"{root}"], 2
+    path = codex_record.by_thread(root, tid) if tid else None
     try:
+        if not path:
+            raise codex_record.Unread(f"no Codex record of this thread under {root}")
         r = codex_record.Reader(path).read()
+        if r.meta["id"] != tid:
+            raise codex_record.Unread("the record belongs to another thread")
     except codex_record.Unread as e:
-        return [f"the Codex record cannot be read: {e}"], 2
-    out = [codex_record.band(cwd, r.model, r.limits)]
-    pct = r.pct()
-    pol = policy or budget.Policy()
+        doc["error"] = f"Codex meter unavailable: {e}"
+        return doc, [doc["error"]], 1
+    doc.update(readings(r, checkpoint_at, policy))
+    doc["band"] = codex_record.band(cwd, r.model, r.limits)
+    from .codex_hooks import observed
+    seen = observed(env)
+    doc["guards"] = seen or None
+    out = [doc["band"]]
+    guard_line = ("guards: seen " + str(seen["at"]) if seen else
+                  "guards: NOT SEEN, trust them in /hooks")
+    pct = doc["pct_context"]
     if pct is None:
-        out.append("context: unknown (no token count in the record yet) · zone unknown")
-        return out, 0
-    out.append(f"context: {pct:g}% ({r.context}/{r.window}) · zone "
-               f"{budget.zone_for(pct, pol)}")
-    share = r.context / r.window              # F5: the unrounded share, never the printed one
-    if share >= checkpoint_at:
+        doc["error"] = "Codex meter unavailable: no token count or window in the record yet"
+        out.append(doc["error"])
+        return doc, out, 1
+    doc["available"] = True
+    out.append(f"context: {pct:g}% ({r.context}/{r.window}) · zone {doc['zone']}")
+    out.append(guard_line)
+    if doc["checkpoint"]:
         out.append(f"CHECKPOINT: {pct:g}% context ({r.context}/{r.window}); "
                    + CHECKPOINT_TAIL)
-    if share >= EXIT_SHARE:
+    if doc["exit"]:
         out.append(EXIT_LINE)
-    return out, 0
+    return doc, out, 0
+
+
+def status_lines(env, cwd, checkpoint_at: float, policy=None) -> tuple[list, int]:
+    _, lines, code = status(env, cwd, checkpoint_at, policy)
+    return lines, code
 
 
 def dry_line(program, args, start_prompt, env, name) -> str:

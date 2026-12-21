@@ -454,6 +454,8 @@ def sittings(env, now: float) -> list:
     found = []
     for sid in names:
         a = _small_json(base / sid / ACTIVITY)
+        if a and a.get("host") == "codex":
+            continue  # Its rollout, not the shared activity stamp, supplies this row.
         at = _pct(a.get("at")) if a else None
         if at is not None and abs(now - at) <= OPEN_S:
             found.append((at, sid))
@@ -611,6 +613,8 @@ def _stamp(payload: dict, env, name: str, body: dict) -> None:
     try:
         sdir = _session_dir(payload.get("session_id"), env, fallback=False)
         if sdir is not None:
+            if name == ACTIVITY and payload.get("_agentik_host") == "codex":
+                body = dict(body, host="codex")
             store._write_private(sdir / name, json.dumps(body))
     except Exception:                                   # noqa: BLE001
         pass
@@ -4430,7 +4434,11 @@ def post_tool_use(payload: dict, env=None) -> dict:
     env = os.environ if env is None else env
     _write_heartbeat(payload, env, "PostToolUse")
     waiting = instructionguard.post(payload, env)     # held on disk first (brief 3 H1)
-    out = _with_changed(payload, env, _post_tool_use(payload, env), waiting)
+    out = _post_tool_use(payload, env)
+    if payload.get("_agentik_host") == "codex":
+        # Codex discards post-tool context. Leave notices for UserPromptSubmit.
+        return out
+    out = _with_changed(payload, env, out, waiting)
     return _with_gate(out, "PostToolUse", _gate_lines(payload, env, "PostToolUse", out, False,
                                                       line=_line_take(payload, env, out=out)))
 

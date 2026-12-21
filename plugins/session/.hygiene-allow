@@ -210,3 +210,6 @@ plugin/lib/_vendor/agentik_core/repo_config.py: sibling
 plugin/lib/_vendor/agentik_core/settle.py: sibling
 plugin/lib/_vendor/agentik_core/work_cli.py: sibling
 tests/*: sibling                        # the tests import the package and name respeak
+# d4b5e013a checks the public decisions component and its batchaccept.py owner guard.
+plugin/lib/claude_session/codex_ready.py: sibling
+plugin/lib/claude_session/codex_countdown.py: sibling

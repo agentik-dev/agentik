@@ -82,11 +82,24 @@ def task_complete(t):
                         "last_agent_message": "made-up"}}
 
 
+NOTE = "history/sittings/2026-12-20-1.md"
+
+
+def checkpoint():
+    from claude_session import cli
+    assert os.environ["AGENTIK_HOST"] == "codex"
+    assert os.environ["AGENTIK_CHAIN"] == os.environ["AGENTIK_CODEX_CHAIN"]
+    assert int(os.environ["AGENTIK_CHAIN_GEN"]) > 0
+    with open(NOTE, "a") as f:
+        f.write("Generation " + os.environ["AGENTIK_CHAIN_GEN"] + "\n")
+    assert cli.main(["checkpoint", "--commit", NOTE]) == 0
+
+
 STUB = r'''#!{python}
 import json, os, signal, sys, time, pathlib
 sys.path.insert(0, {tests!r})
 from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
-from test_codex_chain import user_message
+from test_codex_chain import user_message, checkpoint
 home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
 def mark(s):
     with open(log, "a") as f:
@@ -131,6 +144,7 @@ def charter(next_act):
         "# Sitting 2026-12-20-1: stub\n\n## Next act\n%s\n" % next_act)
 if act in ("respawn", "stubborn", "stubborn2", "midturn"):
     charter("RESPAWN: go on")
+    checkpoint()
     if act == "midturn":
         time.sleep(1.0)
         mark("turn-end")
@@ -167,6 +181,11 @@ def box(tmp_path, monkeypatch):
            "PYTHONPATH": str(ROOT / "plugin" / "lib") + os.pathsep
            + str(ROOT / "plugin" / "lib" / "_vendor"),
            "PYTHONDONTWRITEBYTECODE": "1", "GIT_CEILING_DIRECTORIES": str(tmp_path)}
+    env.update(GIT_AUTHOR_NAME="Tester", GIT_COMMITTER_NAME="Tester",
+               GIT_AUTHOR_EMAIL="demo-author", GIT_COMMITTER_EMAIL="demo-author")
+    from claude_session import resolver
+    state = resolver.state_dir(env)
+    state.mkdir()
     monkeypatch.chdir(crate)
     return {"env": env, "crate": crate, "state": state, "tmp": tmp_path, "home": home,
             "log": tmp_path / "stub.log", "stubs": stubs}
@@ -231,6 +250,9 @@ def _starts(log):
 def test_k3_respawn_after_the_turn_ends_restarts_then_quit_ends_the_chain(box):
     rc, said, log, c = _chain(box, "respawn,quit")
     assert len(_starts(log)) == 2 and "INT" in log, log
+    assert json.loads((c.home / "launch.json").read_text())["gen"] == 2
+    doc = json.loads((c.home / "handoff-gen-1.json").read_text())
+    assert doc["gen"] == 1 and doc["charter_path"] == NOTE and doc["pending_gate_jobs"] == []
     assert c.restarts == 1
     stop = _stops(box)[-1]
     assert stop["reason"] == "quit" and stop["restarts"] == 1
@@ -240,7 +262,8 @@ def test_k3_respawn_after_the_turn_ends_restarts_then_quit_ends_the_chain(box):
 def test_k1_each_start_has_the_same_arguments_and_the_prompt_last(box):
     rc, said, log, c = _chain(box, "respawn,quit", args=["-m", "made-up"])
     starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
-    assert starts[0] == starts[1] and starts[0][:9] == AUTO + ["-m", "made-up", "--"], starts
+    assert starts[0][:-1] == starts[1][:-1] and starts[0][:9] == AUTO + ["-m", "made-up", "--"], starts
+    assert "$AGENTIK_HANDOFF" in starts[1][-1] and starts[1][-1].endswith(c.tag)
     assert starts[0][9] == "made-up start prompt " + c.tag, starts     # B2: the chain's tag last
     assert re.fullmatch(r"\[agentik chain crate-none-codex [0-9a-f]{16}\]", c.tag), c.tag
 
@@ -493,7 +516,7 @@ def test_k4_no_limits_read_unknown(box):
 
 def test_k4_no_record_is_said(box):
     rc, out, err = _run(box, "status", "--host", "codex")
-    assert rc == 2 and "no Codex record of this folder" in err
+    assert rc == 1 and "no Codex record" in err
 
 
 
@@ -533,11 +556,14 @@ def test_k7c_the_provider_answers_codex_with_the_band(box):
     assert tool["_meta"]["openai/ui"]["entrypoints"] == [
         {"type": "statusline", "resourceUri": "ui://agentik-session/band"}]
     tree = json.loads(out[2]["result"]["contents"][0]["text"])
-    assert tree["children"][0]["children"] == [
-        f"crate · {MODEL} · ctx 42% · 5h 20% · week 61%"]
+    assert [item["children"][0] for item in tree["children"]] == [
+        "ctx 42%", "5h 20% used", "7d 61% used", "crate", MODEL]
     bare = json.loads(out[3]["result"]["contents"][0]["text"])
-    assert bare["children"][0]["children"][0].endswith(
-        "model unknown · ctx unknown · 5h unknown · week unknown")
+    assert [item["children"][0] for item in bare["children"]] == [
+        "ctx unknown", "7d unknown", "project unknown", "model unknown"]
+    assert [item["props"]["color"] for item in tree["children"]] == [
+        "primary", "primary", "green", "primary", "primary"]
+    assert all(item["props"]["color"] == "primary" for item in bare["children"])
     assert out[4]["error"]["code"] == -32601
 
 
@@ -547,7 +573,7 @@ LATE = r"""#!{python}
 import json, os, signal, sys, time, pathlib
 sys.path.insert(0, {tests!r})
 from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
-from test_codex_chain import user_message
+from test_codex_chain import user_message, checkpoint
 home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
 def mark(s):
     with open(log, "a") as f:
@@ -559,6 +585,7 @@ signal.signal(signal.SIGINT, on_int)
 mark("start")
 c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
 (c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+checkpoint()
 now = time.time()
 time.sleep(2.0)
 d = home / "sessions" / time.strftime("%Y/%m/%d"); d.mkdir(parents=True, exist_ok=True)
@@ -710,7 +737,8 @@ def test_b1_the_launchers_band_and_status_survive_a_reset_out_of_range(box):
     (d / "rollout-x-made-up-0009.jsonl").write_text("".join(
         json.dumps(l) + "\n" for l in (meta_line("made-up-0009", box["crate"], NOW),
                                        task_started(NOW), tc)))
-    lines, code = codex_chain.status_lines(box["env"], box["crate"], 0.8)
+    lines, code = codex_chain.status_lines({**box["env"], "CODEX_THREAD_ID": "made-up-0009"},
+                                          box["crate"], 0.8)
     assert code == 0 and "week 34% (resets unknown)" in lines[0], lines
 
 
@@ -733,7 +761,7 @@ def test_b1_the_provider_answers_after_a_reset_out_of_range():
                                         "_meta": {"com.openai/codex-statusline-state": snap}}})
                  + "\n" + PING)
     assert [o["id"] for o in out] == [1, 2] and out[1]["result"] == {}, out
-    assert "week 20% (resets unknown)" in out[0]["result"]["contents"][0]["text"]
+    assert "7d 20% used (resets unknown)" in out[0]["result"]["contents"][0]["text"]
 
 
 def test_b1_the_provider_answers_after_json_nested_past_the_recursion_limit():
@@ -802,7 +830,7 @@ NEWTHREAD = r"""#!{python}
 import json, os, signal, sys, time, pathlib
 sys.path.insert(0, {tests!r})
 from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
-from test_codex_chain import user_message
+from test_codex_chain import user_message, checkpoint
 home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
 def mark(s):
     with open(log, "a") as f:
@@ -828,6 +856,7 @@ with open(b, "a") as f:
 mark("B open")
 c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
 (c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+checkpoint()
 time.sleep(2.0)
 with open(b, "a") as f:
     f.write(json.dumps(task_complete(time.time())) + "\n")
@@ -853,18 +882,63 @@ def test_b3_a_second_record_with_its_turn_open_holds_the_restart(box):
     assert len(held) == 1, fx.said                      # said once
 
 
-@pytest.mark.parametrize("argv,want", [
-    (("status", "--all"), "no open sitting"),
-    (("status", "--all", "--json"), None),
-])
-def test_b4_status_all_or_json_inside_codex_is_mains(box, argv, want):
-    rc, out, err = _run(box, *argv, env={"CODEX_THREAD_ID": "0199aaaa-made-up-0001"})
-    assert rc == 0, (out, err)
-    if want:
-        assert out.strip() == want, out
-    else:
+def test_b4_status_resolves_host_before_formatting(box):
+    env = {**_record(box, 50000), "CLAUDE_CODE_SESSION_ID": "other-session"}
+    _record(box, 170000, tid="other-thread-0002")
+    for flags in ([], ["--host", "codex"]):
+        rc, out, err = _run(box, "status", "--json", *flags, env=env)
+        assert rc == 0, (out, err)
         doc = json.loads(out)
-        assert doc["schema"] == "agentik.session.sittings/1" and doc["sittings"] == [], doc
+        assert doc["host"] == "codex" and doc["thread_id"] == env["CODEX_THREAD_ID"]
+        assert doc["context"] == 50000 and doc["window"] == 200000
+    rc, out, err = _run(box, "status", "--host", "claude", "--json", env=env)
+    assert rc == 2 and "no meter" in err
+    # Both session types use the same state root, and a Codex call also writes activity.
+    for host, sid in (("claude", "other-session"), ("codex", env["CODEX_THREAD_ID"])):
+        call = {"tool_name": "Bash", "tool_input": {"command": "pwd"},
+                "cwd": str(box["crate"]), "session_id": sid}
+        p = subprocess.run([sys.executable, "-m", "claude_session", "hook", "--host", host,
+                            "PreToolUse"], text=True, input=json.dumps(call), capture_output=True,
+                           env={**box["env"], **env}, cwd=box["crate"])
+        assert p.returncode == 0, (p.stdout, p.stderr)
+    expected = {"claude": ["other-session"], "codex": [env["CODEX_THREAD_ID"], "other-thread-0002"]}
+    for hosts in (["claude"], ["codex"], ["claude", "codex"]):
+        flags = ["--host", hosts[0]] if len(hosts) == 1 else []
+        rc, out, err = _run(box, "status", "--all", "--json", *flags, env=env)
+        assert rc == 0, (out, err)
+        rows = json.loads(out)["sittings"]
+        assert sorted((r.get("host", "claude"), r["session_id"]) for r in rows) == sorted(
+            (host, sid) for host in hosts for sid in expected[host])
+    rc, out, err = _run(box, "status", "--all", env=env)
+    assert rc == 0 and "codex" in out.lower()
+
+
+@pytest.mark.parametrize("env", [{"CODEX_THREAD_ID": "missing-thread"}, {"AGENTIK_CODEX_CHAIN": "demo"}])
+def test_unavailable_thread_never_borrows_another(box, env):
+    _record(box, 50000)
+    rc, out, err = _run(box, "status", "--json", env=env)
+    assert rc == 1 and json.loads(out)["available"] is False, (out, err)
+
+
+@pytest.mark.parametrize("n,check,stop", [
+    (206719, False, False), (206720, True, False), (232559, True, False), (232560, True, True)])
+def test_live_window_thresholds(box, n, check, stop):
+    env = _record(box, n)
+    p = codex_record.by_thread(codex_record.sessions(box["env"]), env["CODEX_THREAD_ID"])
+    p.write_text(p.read_text().replace('"model_context_window": 200000', '"model_context_window": 258400'))
+    rc, out, err = _run(box, "status", "--json", env=env)
+    assert rc == 0, (out, err)
+    doc = json.loads(out)
+    assert (doc["checkpoint_tokens"], doc["exit_tokens"]) == (206720, 232560)
+    assert doc["checkpoint"] is check and doc["exit"] is stop
+    rc, out, err = _run(box, "status", env=env)
+    assert ("CHECKPOINT:" in out) is check and ("EXIT:" in out) is stop
+
+
+def test_limits_need_positive_evidence():
+    week = {"window_minutes": 10080, "used_percent": 5}
+    assert codex_record.five_hour({"primary": week}) == "unknown"
+    assert codex_record.five_hour({"primary": {"window_minutes": 300, "unlimited": True}}) == "absent"
 
 
 # ---- The owner's B6: Codex starts in Auto-review mode by default -----------------------------
@@ -919,6 +993,7 @@ with open(old, "a") as f:
 mark("old open")
 c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
 (c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+checkpoint()
 time.sleep(2.0)
 with open(old, "a") as f:
     f.write(json.dumps(task_complete(time.time())) + "\n")
@@ -1067,6 +1142,7 @@ with open(old, "a") as f:
 mark("both open")
 c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
 (c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+checkpoint()
 time.sleep(1.5)
 with open(b, "a") as f:
     f.write(json.dumps(task_complete(time.time())) + "\n")
@@ -1095,3 +1171,686 @@ def test_c2_two_holds_in_turn_print_two_lines(box):
     assert "old end" in log and "INT" in log and log.index("old end") < log.index("INT"), log
     held = [l for l in fx.said if "has its turn open" in l]
     assert len(held) == 2 and "rollout-b-" in held[0] and str(old) in held[1], fx.said
+
+
+def test_checkpoint_generation_commit_and_edits(box):
+    _, _, _, c = _chain(box, "quit")
+    env = {"AGENTIK_HOST": "codex", "AGENTIK_CHAIN": c.name, "AGENTIK_CHAIN_GEN": "1"}
+    p = Path(NOTE)
+    p.parent.mkdir(parents=True)
+    p.write_text("## Next act\nRESPAWN: ready\n")
+    args = ["checkpoint", "--commit", NOTE, "--respawn", "--charter", NOTE]
+    from claude_session import gate
+    repo = box["tmp"] / "other"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "--allow-empty", "-qm", "initial"], check=True)
+    active = gate.enqueue(box["state"], repo, ["true"], env, [], 10, "active", None, NOW)
+    gate.enqueue(box["state"], repo, ["true"], {"CLAUDE_SESSION_CHAIN": c.name},
+                 [], 10, "other", None, NOW)
+    target = c.home / "handoff-gen-1.json"
+    assert _run(box, *args, env={**env, "AGENTIK_CHAIN_GEN": "0"})[0] != 0
+    assert not target.exists()
+    Path("excluded").write_text("unrelated")
+    subprocess.run(["git", "add", "excluded"], check=True)
+    hook = Path(".git/hooks/pre-commit")
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o700)
+    assert _run(box, *args, env=env)[0] != 0 and not target.exists()
+    hook.unlink()
+    rc, out, err = _run(box, *args, env=env)
+    assert rc == 0, (out, err)
+    assert subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "HEAD"]).decode().strip() == NOTE
+    doc = json.loads(target.read_text())
+    assert [j["job_id"] for j in doc["pending_gate_jobs"]] == [active["id"]]
+    p.with_name("2026-12-20-99.md").write_text("## Next act\nRESPAWN: unrelated\n")
+    assert codex_chain.verified(c.home, 1, c.cwd) == doc
+    for field, bad in (("gen", 2), ("commit_sha", "0"*40), ("blob_sha", "0"*40),
+                       ("pending_gate_jobs", [{}]), ("charter_path", "../" + NOTE)):
+        target.write_text(json.dumps({**doc, field: bad}))
+        with pytest.raises(ValueError):
+            codex_chain.verified(c.home, 1, c.cwd)
+    target.write_text(json.dumps(doc))
+    p.write_text("## Next act\nRESPAWN: edited\n")
+    with pytest.raises(ValueError):
+        codex_chain.verified(c.home, 1, c.cwd)
+    _, _, _, c = _chain(box, "quit")
+    with pytest.raises(ValueError):
+        codex_chain.verified(c.home, 1, c.cwd)
+
+
+def test_cross_host_job_handoff_and_inspection(box):
+    from claude_session import gate
+    _, _, _, c = _chain(box, "quit")
+    env = {"AGENTIK_HOST": "codex", "AGENTIK_CHAIN": c.name, "AGENTIK_CHAIN_GEN": "1"}
+    repo = box["tmp"] / "component"
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    repo.mkdir()
+    git("init", "-q")
+    git("checkout", "-qb", "topic")
+    git("commit", "--allow-empty", "-qm", "first")
+    sha = git("rev-parse", "HEAD")
+    job = gate.enqueue(box["state"], repo, ["true"], {"CLAUDE_SESSION_CHAIN": c.name},
+                       [], 30, "work", None, NOW)
+    gid = job["id"]
+    p = Path(NOTE)
+    p.parent.mkdir(parents=True)
+    p.write_text("## Next act\nRESPAWN: land topic " + sha[:9] + "\nVerify install\n")
+    rc, out, err = _run(box, "checkpoint", "--commit", NOTE, "--pending-gate", gid, env=env)
+    assert rc == 0, (out, err)
+    target = c.home / "handoff-gen-1.json"
+    saved = json.loads(target.read_text())
+    assert saved["pending_gate_jobs"] == [{"job_id": gid, "repo": str(repo), "branch": "topic",
+                                           "expected_sha": sha}]
+    env = {"AGENTIK_HANDOFF": str(target)}
+
+    def inspect():
+        rc, out, err = _run(box, "resume", "--inspect", "--json", env=env)
+        assert rc == 0, (out, err)
+        doc = json.loads(out)
+        assert len(doc["jobs"]) == 1
+        return doc, doc["jobs"][0]
+
+    assert inspect()[1]["state"] == "queued"
+    result = gate.result_path(box["state"], gid)
+    result.parent.mkdir(parents=True)
+    def finish(exit_code, head):
+        result.write_text(json.dumps({"id": gid, "repo": str(repo), "head": head,
+                                      "exit": exit_code, "ended": NOW, "chain": c.name}))
+    finish(1, sha)
+    assert inspect()[1]["state"] == "failed"
+    finish(0, "0"*40)
+    assert inspect()[1]["state"] == "mismatch"
+    finish(0, sha)
+    assert inspect()[1]["state"] == "passed"
+    passed = json.loads(result.read_text())
+    result.write_text(json.dumps(dict(passed, dirty={"start": 2, "end": 0})))
+    doc, report = inspect()
+    assert report["state"] == "passed" and report["clean_check"] is False
+    assert doc["next_act"].startswith("Reconcile") and "dirty" in doc["next_act"]
+    result.write_text(json.dumps(dict(passed, dirty={"start": 0, "end": 0})))
+    assert inspect()[1]["clean_check"] is True
+    git("commit", "--allow-empty", "-qm", "second")
+    assert inspect()[1]["moved"]
+    git("update-ref", "refs/remotes/origin/main", sha)
+    doc, report = inspect()
+    assert report["on_origin_main"] is True and doc["next_act"] == "Verify install"
+    assert target.read_bytes() and not gate.chain_inbox(box["state"], c.name).exists()
+
+
+def test_codex_guard_paths_and_outputs(box, monkeypatch):
+    from claude_session import codex_hooks as ch, hooks
+    cwd = box["crate"]
+    (cwd / ".claude").mkdir(exist_ok=True)
+    (cwd / ".claude" / "edit-gates").write_text("AGENTS.md\n")
+    (cwd / "alias").symlink_to(cwd / "AGENTS.md")
+    env = {**box["env"], "CODEX_THREAD_ID": "thread-2"}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    event = "PreToolUse"
+
+    def pre(body):
+        return ch.handle(event, {"cwd": str(cwd), "tool_name": "apply_patch",
+                                 "tool_input": {"command": "*** Begin Patch\n" + body +
+                                                "\n*** End Patch"}}, env)
+
+    for body in ["*** Add File: AGENTS.md\n+x", "*** Update File: foo\n*** Move to: alias\n-x\n+y",
+                 "*** Delete File: " + str(cwd / "AGENTS.md"), "*** Update File: x\noops",
+                 "*** Unknown: x", "*** Delete File: x\n*** Move to: y", "*** Add File: "]:
+        assert pre(body)["hookSpecificOutput"]["permissionDecision"] == "deny", body
+    assert ch.paths("*** Begin Patch\n*** Add File: x\n+one\n*** Update File: y\n"
+                    "*** Move to: z\n@@\n-old\n+new\n*** Delete File: w\n*** End Patch") == [
+                        "x", "y", "z", "w"]
+    assert ch.output(event, {"hookSpecificOutput": {"permissionDecision": "allow",
+                                                     "updatedInput": {}, "other": 1}}) == {}
+    asked = ch.output(event, {"hookSpecificOutput": {"permissionDecision": "ask",
+                                                     "permissionDecisionReason": "why"}})
+    assert "why" in str(asked) and "permissionDecision" not in str(asked)
+    assert ch.handle("PreCompact", {"trigger": "auto"}, env)["continue"] is False
+    assert ch.observed(env)["thread_id"] == "thread-2"
+    assert ch.observed({**env, "CODEX_THREAD_ID": "other"}) == {}
+    monkeypatch.setitem(hooks.HANDLERS, event, lambda p: 1 / 0)
+    assert pre("*** Delete File: x")["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_codex_hook_meter_and_denial(box):
+    env = {**box["env"], **_record(box, 164000)}
+    (box["crate"] / "CLAUDE.md").write_text("36. **Commits.** Commit by explicit path.\n")
+    args = ["hook", "--host", "codex", "PreToolUse"]
+    call = {"tool_name": "Bash", "tool_input": {"command": "git add -A"},
+            "cwd": str(box["crate"]), "session_id": env["CODEX_THREAD_ID"]}
+    p = subprocess.run([sys.executable, "-m", "claude_session", *args], text=True,
+                       input=json.dumps(call), capture_output=True, env=env, cwd=box["crate"])
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "CHECKPOINT" in p.stdout
+    path = box["state"] / "sessions" / env["CODEX_THREAD_ID"] / "meter.json"
+    assert json.loads(path.read_text())["pct_context"] == 82
+
+
+def test_codex_process_cleanup(box, monkeypatch):
+    from unittest.mock import Mock
+    from claude_session import codex_process as cp
+    helper = Mock()
+    monkeypatch.setattr(cp.sys, "platform", "darwin")
+    popen = Mock(return_value=helper)
+    monkeypatch.setattr(cp.subprocess, "Popen", popen)
+    with pytest.raises(RuntimeError):
+        with cp.awake():
+            raise RuntimeError("cut")
+    assert popen.call_args[0][0][:2] == ["/usr/bin/caffeinate", "-i"]
+    helper.terminate.assert_called_once()
+    helper.wait.assert_called_once()
+    fx = codex_chain.Effects()
+    fx.log = box["tmp"] / "chain.log"
+    fx.say("hold")
+    assert "hold" in fx.log.read_text()
+    c = codex_chain.Chain("demo", [], "start", box["state"], fx, {}, cwd=box["crate"])
+    old = c._trap()
+    try:
+        assert signal.getsignal(signal.SIGTTOU) == signal.SIG_IGN
+    finally:
+        c._untrap(old)
+
+
+def test_codex_forced_screen_restoration(monkeypatch):
+    from claude_session import codex_process as cp
+    writes = []
+    monkeypatch.setattr(cp.os, "isatty", lambda fd: True)
+    monkeypatch.setattr(cp.os, "write", lambda fd, data: writes.append(data))
+    cp.restore_screen()
+    assert b"\x1b[?1049l" in b"".join(writes)
+
+
+def test_codex_read_only_preflight(box, monkeypatch):
+    from claude_session import codex_ready as ready
+    env = box["env"]
+    folder = Path(env["CODEX_HOME"])
+    folder.mkdir()
+    (folder / "config.toml").write_text("[features]\nhooks = false\n")
+    monkeypatch.setattr(ready, "configured", lambda env: (True, True))
+    monkeypatch.setattr(ready, "owner_confirmation", lambda env: True)
+    monkeypatch.setattr(ready, "version", lambda env: True)
+    monkeypatch.setattr(ready, "loadable", lambda env: True)
+    doc = ready.doctor(env, box["crate"])
+    assert doc["configured"] and not doc["loadable"] and not doc["observed"]
+    assert not doc["ok"] and not doc["prelaunch"]
+    (folder / "config.toml").write_text("[features]\nhooks = true\n")
+    monkeypatch.setattr(ready, "policy_active", lambda env: True)
+    doc = ready.doctor(env, box["crate"])
+    assert doc["prelaunch"] and doc["loadable"] and not doc["observed"]
+    assert not (box["home"] / ".local").exists()
+    monkeypatch.setattr(ready, "owner_confirmation", lambda env: False)
+    assert not ready.doctor(env, box["crate"])["prelaunch"]
+    assert ready.options([], doc)[:4] == ["--sandbox", "workspace-write",
+                                          "--ask-for-approval", "never"]
+    for option in ["--yolo", "--dangerously-bypass-hook-trust", "--add-dir", "-c",
+                   "--profile", "--config=features.hooks=false", "-aon-request"]:
+        with pytest.raises(ValueError):
+            ready.options([option], doc)
+
+
+def test_codex_diagnose_refuses_without_config_and_writes_nothing(box):
+    before = list(box["state"].rglob("*"))
+    for args in (["doctor", "--host", "codex", "--json"],
+                 ["run", "--host", "codex", "--unattended", "--diagnose"]):
+        rc, out, err = _run(box, *args)
+        assert rc == 1 and json.loads(out)["ok"] is False, (rc, out, err)
+    assert not box["log"].exists()
+    assert list(box["state"].rglob("*")) == before
+
+
+def test_codex_unattended_probe_only_once(box, monkeypatch):
+    from claude_session import codex_hooks as ch, codex_ready as ready, hooks
+    env = {**box["env"], **_record(box, 50000), "AGENTIK_CHAIN": "isolated",
+           "AGENTIK_CHAIN_GEN": "1", "AGENTIK_CODEX_WORK": "isolated task"}
+    monkeypatch.setitem(hooks.HANDLERS, "PreToolUse", lambda p: {})
+    pre = {"cwd": str(box["crate"]), "tool_name": "Bash", "tool_input": {"command": "pwd"}}
+    assert "deny" in str(ch.handle("PreToolUse", pre, env))
+    assert not ready.observed(env, 0)
+    pre["tool_input"]["command"] = ready.PROBE
+    response = ch.handle("PreToolUse", pre, env)
+    assert "isolated task" in str(response)
+    assert ready.observed(env, 0)
+    assert not ready.observed(dict(env, AGENTIK_CHAIN_GEN="2"), 0)
+    assert not ready.observed(env, time.time() + 1)
+    assert not ch.handle("PreToolUse", pre, env)
+
+
+def test_codex_first_turn_guard_deadline(box, monkeypatch):
+    from claude_session import codex_ready as ready
+    monkeypatch.setattr(ready, "doctor", lambda env, cwd: {"prelaunch": True, "roots": []})
+    fx = Fx({**box["env"], "STUB_PLAN": "plain"})
+    c = codex_chain.Chain("fixture", [], "private task", box["state"], fx, {}, unattended=True,
+                          record_wait=1, poll=0.1)
+    assert c.run() == 1
+    log = box["log"].read_text()
+    assert "private task" not in log and "never" in log and "TERM" in log
+    assert any("no verified guard" in line for line in fx.said)
+
+
+def test_codex_installed_guard_files_and_policy(box):
+    from claude_session import codex_ready as ready
+    local = box["home"] / ".local/bin"
+    local.mkdir(parents=True)
+    env = dict(box["env"], PATH=str(local) + ":" + box["env"]["PATH"])
+    for plugin, files in ready.OWNER_FILES.items():
+        launcher = local / ("agentik-" + plugin)
+        source = ROOT.parent / plugin / "plugin/lib"
+        if not source.is_dir():
+            pytest.skip("this fixture requires the suite checkout")
+        tree = box["tmp"] / plugin
+        names = list(files)
+        if plugin == "session":
+            names.extend("claude_session/" + f for f in ("codex_hooks.py", "codex_ready.py", "cli.py"))
+        for relative in names:
+            dest = tree / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes((source / relative).read_bytes())
+        launcher.write_text("#!/bin/sh\nTREE='" + str(tree) + "'\nexit 1\n")
+        launcher.chmod(0o755)
+    assert ready.owner_confirmation(env)
+    (box["tmp"] / "harness/agentik_suite/send.py").write_text("# older\n")
+    assert not ready.owner_confirmation(env)
+    current = Path(env["CODEX_HOME"])
+    stub = local / "agentik-harness"
+    fresh = [{"target": str(current / rel), "status": "fresh"}
+             for rel in ("hooks.json", "rules/agentik.rules")]
+    status = {"host": "codex", "ok": True, "actions": fresh, "dry_run": True}
+    stub.write_text("#!/bin/sh\necho '" + json.dumps(status) + "'\n")
+    assert ready.configured(env) == (True, True)
+    stub = box["stubs"] / "codex"
+    stub.write_text("#!/bin/sh\necho '{\"decision\":\"forbidden\"}'\n")
+    assert ready.policy_active(env)
+    stub.write_text("#!/bin/sh\necho '{\"decision\":\"allow\"}'\n")
+    assert not ready.policy_active(env)
+
+
+def test_codex_excludes_nested_and_detached_worktrees(box):
+    from claude_session import codex_ready as ready
+    main = box["tmp"] / "product"
+    env = box["env"]
+    def git(*words):
+        subprocess.check_call(["git", "-C", str(main), *words], env=env)
+    main.mkdir()
+    git("init", "-q")
+    git("commit", "--allow-empty", "-qm", "fixture")
+    child = main / ".claude/worktrees/topic"
+    check = main / ".claude/worktrees/publish-check-fixture"
+    git("worktree", "add", "-qb", "topic", str(child))
+    git("worktree", "add", "-q", "--detach", str(check))
+    (box["crate"] / "suite.json").write_text(json.dumps({"repos": [{"name": "product"}]}))
+    roots = {Path(row) for row in ready.roots(env, box["crate"])}
+    assert child.resolve() in roots and check.resolve() not in roots and main.resolve() not in roots
+    assert not any(a in b.parents for a in roots for b in roots)
+
+
+def test_codex_doctor_loads_installed_adapter_without_writes(box, monkeypatch):
+    import shutil
+    from claude_session import codex_ready as ready, install, SEMVER
+    env = dict(box["env"], AGENTIK_PYTHON=sys.executable)
+    for key in ("owner_confirmation", "policy_active", "version"):
+        monkeypatch.setattr(ready, key, lambda env: True)
+    monkeypatch.setattr(ready, "configured", lambda env: (True, True))
+    launcher = box["home"] / ".local/bin/agentik-session"
+    launcher.parent.mkdir(parents=True)
+    tree = box["home"] / ".local/share/agentik-session/fixture"
+    shutil.copytree(ROOT / "plugin/lib", tree, ignore=shutil.ignore_patterns("__pycache__"))
+    launcher.write_text(install.launcher_text(tree, SEMVER))
+    launcher.chmod(0o755)
+    before = list(box["home"].rglob("*"))
+    doc = ready.doctor(env, box["crate"])
+    assert doc["prelaunch"] and doc["loadable"] and not doc["observed"], doc
+    assert list(box["home"].rglob("*")) == before
+    for entry in ("agentik-session", "claude_session/codex_record.py"):
+        target = tree / entry
+        target.rename(tree / "saved")
+        doc = ready.doctor(env, box["crate"])
+        assert not doc["loadable"] and not doc["prelaunch"] and not doc["ok"], doc
+        (tree / "saved").rename(target)
+
+
+def test_codex_named_landing_and_follow_up_without_pending_job(box):
+    from claude_session import resume
+    def git(*args):
+        return subprocess.check_output(["git", *args], text=True, env=box["env"]).strip()
+    git("commit", "--allow-empty", "-qm", "first")
+    git("branch", "finished")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    sha = git("rev-parse", "--short", "HEAD")
+    def next_act(action, jobs=()):
+        return resume._next("## Next act\nRESPAWN: " + action + "\nNext item\n", jobs, box["crate"])
+    assert next_act("land finished") == "Next item"
+    assert next_act("land " + sha + " and verify installation") == "verify installation"
+    assert next_act("land finished, then verify installation.") == "verify installation."
+    assert next_act("land unknown").startswith("Reconcile")
+    assert next_act("land unfinished").startswith("Reconcile")
+    assert next_act("land finished and land unknown").startswith("Reconcile")
+    evidence = dict(job_id="demo", branch="finish", expected_sha="a"*40, moved=True,
+                    on_origin_main=True, state="passed")
+    assert next_act("land finish-extra", [evidence]).startswith("Reconcile")
+    assert next_act("verify installation then land finished").startswith("verify installation")
+
+
+def test_codex_wait_chain_releases_power_on_interrupt(box, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from claude_session import cli, codex_process as cp, gate
+    helper = Mock()
+    monkeypatch.setattr(cp.sys, "platform", "darwin")
+    popen = Mock(return_value=helper)
+    monkeypatch.setattr(cp.subprocess, "Popen", popen)
+    env = dict(box["env"], AGENTIK_CHAIN="fixture", CODEX_THREAD_ID="thread")
+    monkeypatch.setattr(gate, "chain_taker", lambda root, env, sid: gate.environment_chain(env))
+
+    def wait(root, name, sid, timeout):
+        assert sid == "thread" and name == "codex:fixture"
+        assert popen.called and not helper.terminate.called
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(gate, "wait_chain", wait)
+    args = SimpleNamespace(id=None, strict=False, json=False, timeout=5)
+    with pytest.raises(KeyboardInterrupt):
+        cli._gate_wait_chain(box["state"], args, env)
+    helper.terminate.assert_called_once()
+    helper.wait.assert_called_once()
+
+
+@pytest.mark.skipif(not Path("/bin/zsh").exists(), reason="requires interactive zsh")
+@pytest.mark.parametrize("finish", ["interrupt", "terminate"])
+def test_codex_zsh_job_control(box, finish):
+    """A real controlling terminal, a disposable shell and a foreground TUI surrogate."""
+    import pty
+    import select
+    import shlex
+
+    stub = box["stubs"] / "codex"
+    stub.write_text("#!" + sys.executable + "\n" + r'''
+import os, signal
+
+def report(what):
+    print(what, os.getpid(), os.getppid(), os.tcgetpgrp(0) == os.getpgrp(), flush=True)
+
+signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGCONT, lambda *_: report("continued"))
+report("started")
+while True:
+    if input() == "pause":
+        os.kill(0, signal.SIGTSTP)
+''')
+    env = {**box["env"], "ZDOTDIR": str(box["home"]), "PS1": "ready%# ",
+           "TERM": "dumb", "HISTFILE": "/dev/null"}
+    shell, master = pty.fork()
+    if shell == 0:
+        os.execve("/bin/zsh", ["zsh", "-fi"], env)
+    buf = bytearray()
+
+    def expect(pattern):
+        deadline = time.monotonic() + 7
+        while time.monotonic() < deadline:
+            match = re.search(pattern, buf)
+            if match:
+                groups = match.groups()
+                del buf[:match.end()]
+                return groups
+            if select.select([master], [], [], 0.1)[0]:
+                block = os.read(master, 4096)
+                if not block:
+                    break
+                buf.extend(block)
+        pytest.fail("missing %r in %r" % (pattern, bytes(buf)[-600:]))
+
+    prompt = rb"ready[%#] "
+    child = None
+    try:
+        expect(prompt)
+        cmd = shlex.join([sys.executable, "-m", "claude_session", "run", "--host", "codex"])
+        os.write(master, (cmd + "\n").encode())
+        pid, parent = expect(rb"started (\d+) (\d+) True")
+        child = int(pid)
+        for suspend in (b"\x1a", b"pause\n"):
+            os.write(master, suspend)
+            expect(prompt)
+            os.write(master, b"fg\n")
+            assert expect(rb"continued (\d+) (\d+) True") == (pid, parent)
+        if finish == "interrupt":
+            os.write(master, b"\x03")
+        else:
+            os.kill(int(parent), signal.SIGTERM)
+        expect(prompt)
+        with pytest.raises(ProcessLookupError):
+            os.kill(child, 0)
+        child = None
+    finally:
+        if child:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        os.close(master)
+        try:
+            os.kill(shell, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.waitpid(shell, 0)
+
+
+def test_codex_suspend_does_not_expire_record_watchdog(box, monkeypatch):
+    from unittest.mock import Mock
+    fx = Mock()
+    fx.wait.side_effect = [codex_chain._STOPPED, None, 0]
+    fx.now.side_effect = [10, 130, 131]
+    c = codex_chain.Chain("fixture", [], "work", box["state"], fx, {}, record_wait=5)
+    find = Mock(return_value=(None, False))
+    monkeypatch.setattr(c, "_find", find)
+    assert c._watch(Mock(), 9) == (0, None, None, None)
+    find.assert_called_once_with(9)
+    fx.suspend.assert_called_once()
+    fx.send.assert_not_called()
+
+
+def _footer(snapshot, now=NOW):
+    from claude_session import codex_statusline
+    tree = codex_statusline.render(snapshot, now)
+    assert tree["props"]["wrap"] == "wrap" and tree["props"]["rowGap"] == 0
+    return [(n["children"][0], n["props"].get("color")) for n in tree["children"]]
+
+
+@pytest.mark.parametrize("used,word,color", [
+    (19, "19% used", "green"), (80, "80% used", "green"), (80.5, "81% used", "yellow"),
+    (81, "81% used", "yellow"), (94, "94% used", "yellow"), (94.5, "95% used", "red"),
+    (95, "95% used", "red"), (103, "103% used", "red"), (0, "0% used", "green"),
+    (-1, "unknown", None), (True, "unknown", None), ("81", "unknown", None),
+    (float("inf"), "unknown", None), (float("nan"), "unknown", None)])
+def test_footer_consumption(used, word, color):
+    week = {"window_minutes": 10080, "used_percent": used}
+    limit = {"limit_id": "codex", "primary_limit": week}
+    other = {"limit_id": "other", "primary_limit": {**week, "used_percent": 77}}
+    snapshot = {"account": {"rate_limits": [other, limit]}}
+    assert _footer(snapshot)[1] == ("7d " + word, color or "primary")
+    assert not any(word.startswith("5h") for word, _ in _footer(snapshot))
+    assert _footer({"account": {"rate_limits": [other]}})[1] == ("7d unknown", "primary")
+
+
+def test_footer_windows():
+    limit = {"limit_id": "codex", "secondary_limit": {"window_minutes": 300, "unlimited": True},
+             "primary_limit": {"window_minutes": 10080, "used_percent": 19, "resets_at": NOW + 60}}
+    snapshot = {"account": {"rate_limits": [limit]}}
+    reset = time.strftime("%a %H:%M", time.localtime(NOW + 60))
+    for five in ({"unlimited": True, "used_percent": 0}, {}, {"used_percent": -1},
+                 {"used_percent": True}, {"used_percent": "0"}):
+        limit["secondary_limit"] = {"window_minutes": 300, **five}
+        assert _footer(snapshot)[1] == (f"7d 19% used (resets {reset})", "green")
+    limit["secondary_limit"] = {"window_minutes": 300, "used_percent": 50, "resets_at": NOW + 30}
+    assert _footer(snapshot)[1][0] == "5h 50% used (resets " + time.strftime(
+        "%H:%M", time.localtime(NOW + 30)) + ")"
+
+
+def test_footer_context(monkeypatch, tmp_path):
+    from claude_session import cli
+    ctx = {}
+    snapshot = {"thread": {"workspace": {"cwd": str(tmp_path)}, "usage": {"context": ctx}}}
+    monkeypatch.setattr(cli, "_codex_session", lambda *a: {"checkpoint_at": 0.8})
+    for count, pct, warning in [(0, 0, ""), (158605, 61, ""), (206719, 80, ""),
+                                (206720, 80, " CHECKPOINT"), (232559, 90, " CHECKPOINT"),
+                                (232560, 90, " EXIT")]:
+        ctx.update(used_tokens=count, context_window_size=258400, used_percentage=22)
+        assert _footer(snapshot)[0][0] == f"ctx {pct}%{warning} ({count / 1000:.1f}K/258.4K)"
+    ctx.update(used_tokens=158605)
+    monkeypatch.setattr(cli, "_codex_session", lambda *a: {"checkpoint_at": 0.6})
+    assert _footer(snapshot)[0][0] == "ctx 61% CHECKPOINT (158.6K/258.4K)"
+    ctx.clear()
+    ctx.update(used_percentage=42.5)
+    assert _footer(snapshot)[0][0] == "ctx 43%"
+    for bad in (None, -1, True, float("nan"), "0"):
+        ctx.update(used_percentage=bad, used_tokens=bad, context_window_size=100)
+        assert _footer(snapshot)[0] == ("ctx unknown", "primary")
+
+
+@pytest.mark.parametrize("finish", ["task_complete", "turn_aborted"])
+def test_footer_supervisor(box, monkeypatch, finish):
+    from unittest.mock import Mock
+    from claude_session import store
+    monkeypatch.setenv("XDG_STATE_HOME", box["env"]["XDG_STATE_HOME"])
+    fx = Mock()
+    c = codex_chain.Chain("fixture", [], "work", box["state"], fx,
+                          lambda: c.g, cwd=box["crate"])
+    c.env, c.gen, c.started = box["env"], 1, NOW
+    c.home.mkdir(parents=True)
+    launch = {"gen": 1, "cwd": c.cwd, "started": NOW}
+    path = c.home / "launch.json"
+    path.write_text(json.dumps(launch))
+    day = codex_record.sessions(c.env) / time.strftime("%Y/%m/%d", time.localtime(NOW))
+    own = _old_record(day, c.cwd, NOW)
+    worker = _old_record(day, c.cwd, NOW, "worker-0001", open_turn=True)
+    thread = {"id": "made-up-0010", "workspace": {"cwd": c.cwd}}
+    snap = {"thread": thread}
+    monkeypatch.setattr(c, "_find", lambda start: (codex_record.Reader(own), False))
+    proof = {"charter_path": NOTE}
+    verify = Mock(return_value=proof)
+    monkeypatch.setattr(codex_chain, "verified", verify)
+    monkeypatch.setattr(c, "_capped", lambda now: False)
+    clock = [NOW + 1]
+    fx.now.side_effect = lambda: clock[0]
+
+    def check(seconds, expected=None, color=None):
+        clock[0] = NOW + seconds
+        actual = [item for item in _footer(snap, clock[0]) if item[0].startswith("respawn")]
+        assert actual == ([(expected, color)] if expected else [])
+
+    def ticks():
+        c.g.update(floor=0, settle=60)
+        yield None
+        check(1, "respawn in 1:00", "yellow")
+        check(1.01, "respawn in 1:00", "yellow")
+        thread["id"] = "foreign-0001"
+        check(1)
+        thread["id"] = "made-up-0010"
+        thread["workspace"]["cwd"] = "/wrong"
+        check(1)
+        thread["workspace"]["cwd"] = c.cwd
+        path.write_text(json.dumps({**launch, "gen": 2}))
+        check(1)
+        path.write_text(json.dumps(launch))
+        check(20)
+        for tick, shown, color in [(50, "0:11", "yellow"), (51, "0:10", "red"), (60, "0:01", "red")]:
+            clock[0] = NOW + tick
+            yield None
+            check(tick, "respawn in " + shown, color)
+        check(61, "respawn in 0:00", "red")
+        yield None
+        check(61, "respawn held: another turn", "yellow")
+        with own.open("a") as f:
+            f.write(json.dumps(task_started(NOW + 62)) + "\n")
+        clock[0] = NOW + 62
+        yield None
+        check(62)
+        with own.open("a") as f:
+            f.write(json.dumps(task_complete(NOW + 63)) + "\n")
+        clock[0] = NOW + 63
+        yield None
+        check(63, "respawn in 1:00", "yellow")
+        c.g.update(floor=3664)
+        yield None
+        check(63, "respawn in 1:00:01", "yellow")
+        yield codex_chain._STOPPED
+        check(63)
+        c.g.update(floor=0, settle=0)
+        (c.home / "STOP").touch()
+        yield None
+        check(63, "respawn held: stop file", "yellow")
+        (c.home / "STOP").unlink()
+        monkeypatch.setattr(c, "_capped", lambda now: True)
+        yield None
+        check(63, "respawn held: restart cap", "yellow")
+        monkeypatch.setattr(c, "_capped", lambda now: False)
+        verify.side_effect = ValueError("changed")
+        yield None
+        check(63)
+        verify.side_effect = None
+        yield None
+        check(63, "respawn held: another turn", "yellow")
+        with worker.open("a") as f:
+            f.write(json.dumps({"type": "event_msg", "payload": {"type": finish}}) + "\n")
+        c.g.update(settle=60)
+        broken = Mock(side_effect=OSError("full"))
+        monkeypatch.setattr(store, "_write_private", broken)
+        yield None
+        broken.assert_called_once()
+        check(63)
+        c.g.update(settle=0)
+        yield None
+        check(63)
+        yield 0
+
+    fx.wait.side_effect = ticks()
+    proc = Mock()
+    assert c._watch(proc, NOW)[1] == "launcher"
+    fx.send.assert_called_once_with(proc, signal.SIGINT)
+
+
+def test_footer_stdio_thread_and_notice_validation(box, monkeypatch):
+    from claude_session import codex_countdown
+    monkeypatch.setenv("XDG_STATE_HOME", box["env"]["XDG_STATE_HOME"])
+    now = time.time()
+    cwd = str(box["crate"])
+    thread = {**SNAPSHOT["thread"], "workspace": {"cwd": cwd}, "id": "thread-0001",
+              "usage": {"context": {"used_tokens": 158605, "context_window_size": 258400}}}
+    launch = box["state"] / "respawn-codex" / "fixture" / "launch.json"
+    launch.parent.mkdir(parents=True)
+    launch.write_text(json.dumps({"gen": 2, "started": now, "cwd": cwd}))
+    notice = codex_countdown.Notice(box["state"], "fixture", cwd)
+    notice.show(thread["id"], 2, now, now, now + 60)
+    assert notice.path.stat().st_mode & 0o777 == 0o600
+    states = [thread, {**thread, "id": "other-0001"}, {**thread, "agent": {"state": "working"}}]
+    account = {"rate_limits": [{"limit_id": "codex", "secondary_limit": {
+        "window_minutes": 10080, "used_percent": 19}}]}
+    params = [{"uri": "ui://agentik-session/band",
+               "_meta": {"com.openai/codex-statusline-state": {"account": account, "thread": th}}}
+              for th in states]
+    calls = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": "resources/read",
+                                "params": p}) + "\n" for i, p in enumerate(params))
+    result = subprocess.run([sys.executable, "-m", "claude_session", "codex-statusline"],
+                            env=box["env"], capture_output=True, text=True, check=True,
+                            input=calls, timeout=10)
+    first, other, resumed = [json.loads(json.loads(line)["result"]["contents"][0]["text"])
+                             for line in result.stdout.splitlines()]
+    assert first["children"][0]["children"][0].startswith("respawn in ")
+    assert first["children"][0]["props"]["color"] == "yellow"
+    assert first["children"][1:] == other["children"] == resumed["children"]
+    assert other["children"][0]["children"] == ["ctx 61% (158.6K/258.4K)"]
+    assert other["children"][1]["children"] == ["7d 19% used"]
+    assert [n["props"]["color"] for n in other["children"]] == [
+        "primary", "green", "primary", "primary"]
+    doc = json.loads(notice.path.read_text())
+    for bad in ({"gen": True}, {"at": now + 1}, {"deadline": "soon"}, {"hold": "unknown"},
+                {"chain": ".."}, {"started": now - 1}, {"thread": "other-0001"}):
+        notice.path.write_text(json.dumps({**doc, **bad}))
+        assert _footer({"thread": thread}, now)[0][0].startswith("ctx ")
+    for raw in ("{", " " * 65537 + json.dumps(doc)):
+        notice.path.write_text(raw)
+        assert _footer({"thread": thread}, now)[0][0].startswith("ctx ")

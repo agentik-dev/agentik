@@ -38,7 +38,7 @@ __all__ = [
     "compile_auggie_settings",
 ]
 
-DRIVERS = ("claude", "auggie", "agy")
+DRIVERS = ("claude", "auggie", "agy", "codex")
 ROLES = ("driver", "worker", "service")
 VARS = ("AGENTIK_DRIVER", "AGENTIK_SESSION_ID", "AGENTIK_ROLE")
 AUGGIE_EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "PreToolUse")
@@ -55,11 +55,13 @@ _SESSION_ID_RE = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
 
 # The host variables the suite reads today, by driver, and the ones that carry its session id.
 _HOST_VARS = {
+    "codex": ("CODEX_THREAD_ID",),
     "claude": ("CLAUDE_CODE_SESSION_ID", "CLAUDECODE"),
     "auggie": ("AUGMENT_SESSION_ID", "AUGGIE_SESSION_ID"),
     "agy": ("ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_LS_ADDRESS"),
 }
 _HOST_SESSION_VARS = {
+    "codex": ("CODEX_THREAD_ID",),
     "claude": ("CLAUDE_CODE_SESSION_ID",),
     "auggie": ("AUGMENT_SESSION_ID", "AUGGIE_SESSION_ID"),
     "agy": ("ANTIGRAVITY_CONVERSATION_ID",),
