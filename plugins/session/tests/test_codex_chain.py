@@ -1,0 +1,1076 @@
+"""Row s2-codex-respawn: `agentik session run --host codex`, a Codex sitting that restarts
+from its charter (K1 to K5), and the band (K7 a, b). No test starts a real `codex`: a stub
+of this file's own, first on a made-up PATH under a made-up CODEX_HOME, writes a record of
+the form 0.179.0 writes (made-up lines, one of each kind the reader takes) and acts as the
+case needs. Every test runs under its own temp home, state root and repo (`crate`).
+"""
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "plugin" / "lib"), str(ROOT / "plugin" / "lib" / "_vendor")]
+
+from claude_session import codex_chain, codex_record, ledger  # noqa: E402
+
+BARE = "/usr/bin:/bin"
+MODEL = "made-up-model"
+NOW = time.time()
+
+
+def _iso(t):
+    """Milliseconds, as Codex writes its times."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".%03dZ" % int((t % 1) * 1000)
+
+
+# One made-up line of each kind the reader takes (Step 0's sample, never a real line).
+def meta_line(sid, cwd, t):
+    return {"timestamp": _iso(t), "type": "session_meta",
+            "payload": {"id": sid, "timestamp": _iso(t), "cwd": str(cwd),
+                        "originator": "codex_cli_rs", "cli_version": "0.179.0",
+                        "source": "cli", "model_provider": "openai"}}
+
+
+def turn_context(t):
+    return {"timestamp": _iso(t), "type": "turn_context",
+            "payload": {"turn_id": "turn-1", "cwd": "/made/up", "model": MODEL,
+                        "effort": "high"}}
+
+
+def task_started(t):
+    return {"timestamp": _iso(t), "type": "event_msg",
+            "payload": {"type": "task_started", "turn_id": "turn-1",
+                        "model_context_window": 200000}}
+
+
+def token_count(t, tokens=50000, limits=True):
+    return {"timestamp": _iso(t), "type": "event_msg",
+            "payload": {"type": "token_count",
+                        "info": {"total_token_usage": {"total_tokens": tokens * 3},
+                                 "last_token_usage": {"input_tokens": tokens - 1000,
+                                                      "output_tokens": 1000,
+                                                      "total_tokens": tokens},
+                                 "model_context_window": 200000},
+                        "rate_limits": ({"limit_id": "codex",
+                                         "primary": {"used_percent": 12.0,
+                                                     "window_minutes": 300,
+                                                     "resets_at": int(t) + 3600},
+                                         "secondary": {"used_percent": 34.0,
+                                                       "window_minutes": 10080,
+                                                       "resets_at": int(t) + 3 * 86400},
+                                         "plan_type": "made-up"} if limits else None)}}
+
+
+def user_message(t, text):
+    """The person's prompt as Codex's own event (codex-rs protocol `EventMsg::UserMessage`,
+    `{type: user_message, message}`); the launcher's start prompt is the first."""
+    return {"timestamp": _iso(t), "type": "event_msg",
+            "payload": {"type": "user_message", "message": text, "images": []}}
+
+
+def task_complete(t):
+    return {"timestamp": _iso(t), "type": "event_msg",
+            "payload": {"type": "task_complete", "turn_id": "turn-1",
+                        "last_agent_message": "made-up"}}
+
+
+STUB = r'''#!{python}
+import json, os, signal, sys, time, pathlib
+sys.path.insert(0, {tests!r})
+from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
+from test_codex_chain import user_message
+home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
+def mark(s):
+    with open(log, "a") as f:
+        f.write(s + "\n")
+n = 1 + sum(1 for l in (log.read_text().splitlines() if log.exists() else []) if l.startswith("start"))
+mark("start %d %s" % (n, json.dumps(sys.argv[1:])))
+plan = os.environ.get("STUB_PLAN", "respawn").split(",")
+act = plan[min(n - 1, len(plan) - 1)]
+if os.environ.get("STUB_STOP"):
+    pathlib.Path(os.environ["STUB_STOP"]).write_text("")
+def on_int(s, f):
+    mark("INT")
+    if not act.startswith("stubborn"):
+        sys.exit(0)
+def on_term(s, f):
+    mark("TERM")
+    if act != "stubborn2":
+        sys.exit(0)
+signal.signal(signal.SIGINT, on_int)
+signal.signal(signal.SIGTERM, on_term)
+now = time.time()
+d = home / "sessions" / time.strftime("%Y/%m/%d"); d.mkdir(parents=True, exist_ok=True)
+paths = {}
+def write(sid, lines, raw=""):
+    p = paths.setdefault(sid, d / ("rollout-%s-%s.jsonl" % (time.strftime("%Y-%m-%dT%H-%M-%S"), sid)))
+    with open(p, "a") as f:
+        f.write(raw + "".join(json.dumps(l) + "\n" for l in lines))
+    return p
+sid = "stub-%d-%d" % (os.getpid(), n)
+if act == "crash":
+    sys.exit(3)
+if act != "norecord":
+    write(sid, [meta_line(sid, os.getcwd(), now), user_message(now, sys.argv[-1]),
+                turn_context(now), task_started(now), token_count(now)])
+if act == "two":
+    write(sid + "-b", [meta_line(sid + "-b", os.getcwd(), now), user_message(now, sys.argv[-1])])
+if act == "unread":
+    write(sid, [], raw="not json\n")
+def charter(next_act):
+    c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
+    (c / "2026-12-20-1.md").write_text(
+        "# Sitting 2026-12-20-1: stub\n\n## Next act\n%s\n" % next_act)
+if act in ("respawn", "stubborn", "stubborn2", "midturn"):
+    charter("RESPAWN: go on")
+    if act == "midturn":
+        time.sleep(1.0)
+        mark("turn-end")
+elif act == "plain":
+    charter("Build the next item.")
+if act != "norecord":
+    write(sid, [task_complete(time.time())])
+if act == "quit":
+    sys.exit(0)
+end = time.time() + float(os.environ.get("STUB_WAIT", "4"))
+while time.time() < end:
+    time.sleep(0.05)
+mark("exit")
+sys.exit(0)
+'''
+
+
+@pytest.fixture
+def box(tmp_path, monkeypatch):
+    home, stubs, state = tmp_path / "home", tmp_path / "stubs", tmp_path / "state"
+    for d in (home, stubs, state):
+        d.mkdir()
+    crate = tmp_path / "crate"
+    crate.mkdir()
+    subprocess.run(["git", "init", "-q", str(crate)], check=True, capture_output=True)
+    stub = stubs / "codex"
+    stub.write_text(STUB.replace("{python}", sys.executable)
+                    .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    stub.chmod(0o755)
+    env = {"HOME": str(home), "XDG_STATE_HOME": str(state), "CODEX_HOME": str(home / ".codex"),
+           "PATH": f"{stubs}{os.pathsep}{BARE}", "STUB_LOG": str(tmp_path / "stub.log"),
+           "PYTHONPATH": str(ROOT / "plugin" / "lib") + os.pathsep
+           + str(ROOT / "plugin" / "lib" / "_vendor"),
+           "PYTHONDONTWRITEBYTECODE": "1", "GIT_CEILING_DIRECTORIES": str(tmp_path)}
+    monkeypatch.chdir(crate)
+    return {"env": env, "crate": crate, "state": state, "tmp": tmp_path, "home": home,
+            "log": tmp_path / "stub.log", "stubs": stubs}
+
+
+class Fx(codex_chain.Effects):
+    def __init__(self, env):
+        self.env, self.said = env, []
+
+    def environ(self):
+        return dict(self.env)
+
+    def say(self, line):
+        self.said.append(line)
+
+    def tty_save(self):
+        return None
+
+
+def _chain(box, plan, wait=4, name="crate-none-codex", **kw):
+    env = {**box["env"], "STUB_PLAN": plan, "STUB_WAIT": str(wait), **kw.pop("env", {})}
+    fx = Fx(env)
+    g = {"cap": 40, "floor": 0, "settle": 0, **kw.pop("guards", {})}
+    c = codex_chain.Chain(name, kw.pop("args", []), "made-up start prompt", box["state"], fx, g,
+                          cwd=box["crate"], poll=0.1, grace=kw.pop("grace", 2),
+                          kill_grace=kw.pop("kill_grace", 2),
+                          record_wait=kw.pop("record_wait", 5))
+    rc = c.run()
+    log = box["log"].read_text().splitlines() if box["log"].exists() else []
+    return rc, fx.said, log, c
+
+
+def _stops(box):
+    return [l for l in ledger.read_chains(box["state"]) if l.get("kind") == "stop"]
+
+
+def _starts(log):
+    return [l for l in log if l.startswith("start")]
+
+
+# ---- K2, K3: the record, the restart and its rows -----------------------------------------
+
+def test_k3_respawn_after_the_turn_ends_restarts_then_quit_ends_the_chain(box):
+    rc, said, log, c = _chain(box, "respawn,quit")
+    assert len(_starts(log)) == 2 and "INT" in log, log
+    assert c.restarts == 1
+    stop = _stops(box)[-1]
+    assert stop["reason"] == "quit" and stop["restarts"] == 1
+    assert any("the chain stopped (quit" in l for l in said), said
+
+
+def test_k1_each_start_has_the_same_arguments_and_the_prompt_last(box):
+    rc, said, log, c = _chain(box, "respawn,quit", args=["-m", "made-up"])
+    starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
+    assert starts[0] == starts[1] and starts[0][:9] == AUTO + ["-m", "made-up", "--"], starts
+    assert starts[0][9] == "made-up start prompt " + c.tag, starts     # B2: the chain's tag last
+    assert re.fullmatch(r"\[agentik chain crate-none-codex [0-9a-f]{16}\]", c.tag), c.tag
+
+
+def test_k3_respawn_written_mid_turn_waits_for_the_turn_to_end(box):
+    rc, said, log, c = _chain(box, "midturn,quit")
+    assert "turn-end" in log and "INT" in log
+    assert log.index("turn-end") < log.index("INT"), log
+
+
+def test_k3_a_charter_not_respawn_does_not_restart(box):
+    rc, said, log, c = _chain(box, "plain", wait=1.0)
+    assert len(_starts(log)) == 1 and "INT" not in log
+    assert _stops(box)[-1]["reason"] == "quit"
+
+
+def test_k3_a_respawn_older_than_the_start_does_not_restart(box):
+    p = box["crate"] / "history" / "sittings"
+    p.mkdir(parents=True)
+    f = p / "2026-12-20-1.md"
+    f.write_text("# Sitting 2026-12-20-1: old\n\n## Next act\nRESPAWN: old\n")
+    os.utime(f, (NOW - 600, NOW - 600))
+    rc, said, log, c = _chain(box, "end-only", wait=1.0)
+    assert len(_starts(log)) == 1 and "INT" not in log
+
+
+def test_k3_quit_by_the_person_ends_the_chain_with_its_reason(box):
+    rc, said, log, c = _chain(box, "quit")
+    assert len(_starts(log)) == 1 and rc == 0
+    assert _stops(box)[-1]["reason"] == "quit"
+    assert any("Codex was quit" in l for l in said)
+
+
+def test_k3_a_crash_ends_the_chain(box):
+    rc, said, log, c = _chain(box, "crash")
+    assert rc == 3 and _stops(box)[-1]["reason"] == "crash"
+    assert any("exit 3" in l for l in said)
+
+
+def test_k3_the_cap_holds_the_restart(box):
+    rc, said, log, c = _chain(box, "respawn", wait=1.0, guards={"cap": 1})
+    assert len(_starts(log)) == 2 and log.count("INT") == 1, log
+    assert _stops(box)[-1]["reason"] == "cap"
+
+
+def test_k3_the_floor_holds_the_restart(box):
+    rc, said, log, c = _chain(box, "respawn", wait=1.0, guards={"floor": 600})
+    assert len(_starts(log)) == 1 and "INT" not in log
+
+
+def test_k3_a_stop_file_holds_the_restart(box):
+    stop = box["state"] / "respawn-codex" / "crate-none-codex" / "STOP"
+    rc, said, log, c = _chain(box, "respawn", wait=1.0, env={"STUB_STOP": str(stop)})
+    assert len(_starts(log)) == 1 and "INT" not in log
+    assert _stops(box)[-1]["reason"] == "stop-file"
+
+
+def test_k3_r3_an_interrupt_then_term(box):
+    rc, said, log, c = _chain(box, "stubborn,quit", grace=0.5)
+    assert log.index("INT") < log.index("TERM") and len(_starts(log)) == 2, log
+
+
+def test_k3_r3_kill_last(box):
+    rc, said, log, c = _chain(box, "stubborn2,quit", grace=0.3, kill_grace=0.3)
+    two = next(i for i, l in enumerate(log) if l.startswith("start 2 "))
+    assert "INT" in log and "TERM" in log and "exit" not in log[:two]
+    assert len(_starts(log)) == 2
+
+
+def test_k2_an_older_codex_of_the_same_folder_is_not_taken(box):
+    d = Path(box["env"]["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+    d.mkdir(parents=True)
+    other = d / "rollout-older-made-up-0001.jsonl"
+    other.write_text("".join(json.dumps(l) + "\n" for l in (
+        meta_line("made-up-0001", box["crate"], NOW - 3600), task_started(NOW - 3600),
+        task_complete(NOW - 3500))))
+    rc, said, log, c = _chain(box, "end-only", wait=1.0)
+    assert "INT" not in log and len(_starts(log)) == 1
+
+
+def test_k2_r6_two_records_after_the_start_take_none_and_say_so_after_the_bound(box):
+    rc, said, log, c = _chain(box, "two", wait=1.5, record_wait=0.5)
+    assert "INT" not in log and len(_starts(log)) == 1
+    assert any("cannot tell which is its own" in l and "until one alone does" in l
+               for l in said), said
+    assert _stops(box)[-1]["reason"] == "record"
+
+
+def test_k2_r6_two_records_inside_the_bound_say_nothing_yet(box):
+    rc, said, log, c = _chain(box, "two", wait=0.5, record_wait=5)
+    assert "INT" not in log
+    assert not any("cannot tell which is its own" in l for l in said), said
+
+
+def test_k2_no_record_within_the_bound(box):
+    rc, said, log, c = _chain(box, "norecord", wait=1.5, record_wait=0.5)
+    assert any("no Codex record of this folder appeared" in l for l in said), said
+    assert _stops(box)[-1]["reason"] == "record"
+
+
+def test_k2_an_unread_line_ends_the_chain(box):
+    rc, said, log, c = _chain(box, "unread", wait=1.0)
+    assert "INT" not in log
+    assert any("is not JSON" in l for l in said), said
+    assert _stops(box)[-1]["reason"] == "record"
+
+
+def test_k2_the_reader_takes_turns_counts_and_limits(tmp_path):
+    p = tmp_path / "rollout-x-made-up-0002.jsonl"
+    p.write_text("".join(json.dumps(l) + "\n" for l in (
+        meta_line("made-up-0002", tmp_path, NOW), turn_context(NOW), task_started(NOW),
+        token_count(NOW, 170000))))
+    r = codex_record.Reader(p).read()
+    assert r.turn_open and r.pct() == 85.0 and r.model == MODEL and r.window == 200000
+    with open(p, "a") as f:
+        f.write(json.dumps(task_complete(NOW)) + "\n" + '{"partial": ')
+    r.read()
+    assert not r.turn_open and r.turns_ended == 1
+
+
+def test_k2_a_first_line_of_another_form_is_unread(tmp_path):
+    p = tmp_path / "rollout-x.jsonl"
+    p.write_text(json.dumps({"type": "something_else", "payload": {}}) + "\n")
+    with pytest.raises(codex_record.Unread):
+        codex_record.meta(p)
+
+
+# ---- K5: a home of its own ------------------------------------------------------------------
+
+def test_k5_the_lock_is_the_codex_chains_own(box):
+    claude_home = box["state"] / "respawn" / "crate-none-codex"
+    claude_home.mkdir(parents=True)
+    held = os.open(claude_home / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)       # a Claude chain of the same name
+    try:
+        rc, said, log, c = _chain(box, "quit")
+        assert len(_starts(log)) == 1
+    finally:
+        os.close(held)
+    own = box["state"] / "respawn-codex" / "crate-none-codex"
+    assert (own / "start.json").exists() and (own / "launcher.json").exists()
+    assert json.loads((own / "start.json").read_text())["host"] == "codex"
+    held = os.open(own / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        rc, said, log, c = _chain(box, "quit")
+        assert rc == 2 and any("already runs" in l for l in said)
+    finally:
+        os.close(held)
+
+
+# ---- K7 (a): the band before each start and in the stop line ----------------------------------
+
+def test_k7a_the_band_before_each_start_and_in_the_stop_line(box):
+    rc, said, log, c = _chain(box, "respawn,quit")
+    bands = [l for l in said if l.startswith("band: crate")]
+    assert len(bands) == 2, said
+    assert f"band: crate · {MODEL} · 5h 12% (resets" in said[-2], said
+    assert "week 34% (resets" in said[-2]
+
+
+def test_k7_a_use_not_in_the_record_is_unknown():
+    assert codex_record.band("/made/up/crate", None, None).endswith(
+        "crate · model unknown · 5h unknown · week unknown")
+    w = {"primary": {"used_percent": 0.0, "window_minutes": 10080, "resets_at": None},
+         "secondary": None}
+    assert codex_record.band("/made/up/crate", "m", w).endswith("5h unknown · week 0%")
+
+
+# ---- K1: the command line ---------------------------------------------------------------------
+
+def _run(box, *argv, env=None):
+    p = subprocess.run([sys.executable, "-m", "claude_session", *argv], cwd=box["crate"],
+                       env={**box["env"], **(env or {})}, capture_output=True, text=True,
+                       timeout=60, stdin=subprocess.DEVNULL)
+    return p.returncode, p.stdout, p.stderr
+
+
+def test_k1_dry_run_prints_the_first_start(box):
+    rc, out, err = _run(box, "run", "--host", "codex", "--profile", "frontier", "-n",
+                        "--", "-m", "made-up")
+    assert rc == 0, err
+    import shlex
+    words = shlex.split(out.strip())
+    assert words[0] == "CLAUDE_SESSION_PROFILE=frontier"
+    assert words[1] == "AGENTIK_CODEX_CHAIN=crate-frontier-codex"
+    assert words[2] == str(box["stubs"] / "codex") and words[3:9] == AUTO           # B6
+    assert words[9:12] == ["-m", "made-up", "--"]
+    assert words[12].startswith("Read the newest charter")
+    assert "agentik session status --host codex" in words[12] and len(words) == 13
+
+
+def test_k1_a_subcommand_is_refused(box):
+    rc, out, err = _run(box, "run", "--host", "codex", "-n", "--", "resume")
+    assert rc == 2 and "reads as a Codex subcommand" in err
+
+
+def test_k1_at_no_terminal_it_is_refused(box):
+    rc, out, err = _run(box, "run", "--host", "codex")
+    assert rc == 2 and "not a terminal" in err
+
+
+def test_k1_refusals_of_where_it_runs(box):
+    env = box["env"]
+    assert "no `codex` on PATH" in codex_chain.refusal([], {**env, "PATH": BARE})
+    for mark in ("CODEX_THREAD_ID", "CODEX_SANDBOX", "CLAUDECODE", "CLAUDE_SESSION_CHAIN",
+                 "AGENTIK_CODEX_CHAIN"):
+        assert "inside an agent's session" in codex_chain.refusal([], {**env, mark: "1"}), mark
+    assert codex_chain.refusal([], env) is None
+    kid = codex_chain.child_env({**env, "CODEX_THREAD_ID": "x", "CLAUDECODE": "1"}, "c")
+    assert "CODEX_THREAD_ID" not in kid and "CLAUDECODE" not in kid
+    assert kid["CODEX_HOME"] == env["CODEX_HOME"] and kid["AGENTIK_CODEX_CHAIN"] == "c"
+
+
+# ---- K4, K7 (b): status ---------------------------------------------------------------------------
+
+def _record(box, tokens, limits=True, tid="made-up-thread-0003"):
+    d = Path(box["env"]["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"rollout-2026-12-20T00-00-00-{tid}.jsonl").write_text("".join(
+        json.dumps(l) + "\n" for l in (meta_line(tid, box["crate"], NOW), turn_context(NOW),
+                                       task_started(NOW), token_count(NOW, tokens, limits))))
+    return {"CODEX_THREAD_ID": tid}
+
+
+def test_k4_status_inside_codex_prints_the_band_first_then_the_context(box):
+    rc, out, err = _run(box, "status", env=_record(box, 50000))
+    lines = out.splitlines()
+    assert rc == 0, err
+    assert lines[0].startswith(f"band: crate · {MODEL} · 5h 12%")
+    assert lines[1] == "context: 25% (50000/200000) · zone clear"
+    assert not any(l.startswith(("CHECKPOINT", "EXIT")) for l in lines)
+
+
+def test_k4_checkpoint_at_the_profiles_threshold(box):
+    rc, out, err = _run(box, "status", "--host", "codex", env=_record(box, 170000))
+    assert "CHECKPOINT: 85% context (170000/200000)" in out and "EXIT" not in out
+    assert "Next act that opens RESPAWN:" in out
+
+
+def test_k4_exit_past_the_line(box):
+    rc, out, err = _run(box, "status", "--host", "codex", env=_record(box, 190000))
+    assert "CHECKPOINT: 95%" in out and "\nEXIT: land the act in flight" in out
+
+
+def test_k4_no_limits_read_unknown(box):
+    rc, out, err = _run(box, "status", "--host", "codex", env=_record(box, 1000, limits=False))
+    assert "5h unknown · week unknown" in out.splitlines()[0]
+
+
+def test_k4_no_record_is_said(box):
+    rc, out, err = _run(box, "status", "--host", "codex")
+    assert rc == 2 and "no Codex record of this folder" in err
+
+
+
+# ---- K7 (c): the band in Codex's own footer -----------------------------------------------------
+
+SNAPSHOT = {"account": {"rate_limits": [{"limit_id": "codex", "limit_name": None,
+                                         "primary_limit": {"used_percent": 20.0,
+                                                           "window_minutes": 300,
+                                                           "resets_at": None},
+                                         "secondary_limit": {"used_percent": 61.0,
+                                                             "window_minutes": 10080,
+                                                             "resets_at": None}}]},
+            "app": {"cli_version": "0.179.0", "display_mode": "standard"},
+            "config": {"statusline_items": []},
+            "thread": {"id": "made-up", "name": None, "agent": {"state": "ready"},
+                       "model": {"display_name": MODEL, "provider": "openai"},
+                       "workspace": {"cwd": "/made/up/crate"},
+                       "usage": {"context": {"used_percentage": 42.4}}}}
+
+
+def test_k7c_the_provider_answers_codex_with_the_band(box):
+    reqs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "resources/read",
+             "params": {"uri": "ui://agentik-session/band",
+                        "_meta": {"com.openai/codex-statusline-state": SNAPSHOT}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "resources/read",
+             "params": {"uri": "ui://agentik-session/band", "_meta": {}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "no/such"}]
+    p = subprocess.run([sys.executable, "-m", "claude_session", "codex-statusline"],
+                       cwd=box["crate"], env=box["env"], capture_output=True, text=True,
+                       timeout=30, input="".join(json.dumps(r) + "\n" for r in reqs))
+    out = [json.loads(l) for l in p.stdout.splitlines()]
+    assert [o["id"] for o in out] == [1, 2, 3, 4, 5], p.stderr
+    tool = out[1]["result"]["tools"][0]
+    assert tool["_meta"]["openai/ui"]["entrypoints"] == [
+        {"type": "statusline", "resourceUri": "ui://agentik-session/band"}]
+    tree = json.loads(out[2]["result"]["contents"][0]["text"])
+    assert tree["children"][0]["children"] == [
+        f"crate · {MODEL} · ctx 42% · 5h 20% · week 61%"]
+    bare = json.loads(out[3]["result"]["contents"][0]["text"])
+    assert bare["children"][0]["children"][0].endswith(
+        "model unknown · ctx unknown · 5h unknown · week unknown")
+    assert out[4]["error"]["code"] == -32601
+
+
+# ---- Review 1's findings, each the reviewer's probe made a test (brief 2, G1 to G5) ---------
+
+LATE = r"""#!{python}
+import json, os, signal, sys, time, pathlib
+sys.path.insert(0, {tests!r})
+from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
+from test_codex_chain import user_message
+home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
+def mark(s):
+    with open(log, "a") as f:
+        f.write(s + "\n")
+def on_int(s, f):
+    mark("INT before its own turn ended")
+    sys.exit(0)
+signal.signal(signal.SIGINT, on_int)
+mark("start")
+c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
+(c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+now = time.time()
+time.sleep(2.0)
+d = home / "sessions" / time.strftime("%Y/%m/%d"); d.mkdir(parents=True, exist_ok=True)
+p = d / ("rollout-late-own-%d.jsonl" % os.getpid())
+with open(p, "a") as f:
+    for l in (meta_line("own-%d" % os.getpid(), os.getcwd(), now), user_message(now, sys.argv[-1]),
+              turn_context(now), task_started(now), token_count(now)):
+        f.write(json.dumps(l) + "\n")
+mark("own-open")
+time.sleep(1.5)
+with open(p, "a") as f:
+    f.write(json.dumps(task_complete(time.time())) + "\n")
+mark("own-end")
+signal.signal(signal.SIGINT, lambda s, f: (mark("INT after the turn"), sys.exit(0)))
+time.sleep(2.0)
+mark("exit")
+"""
+
+
+class OtherFirst(Fx):
+    """Another Codex of the same folder, begun `before` seconds ahead of the chain's first
+    child (milliseconds, as Codex writes them), whose turn has ended."""
+
+    def __init__(self, env, crate, before=1.0):
+        super().__init__(env)
+        self.crate, self.n, self.before = crate, 0, before
+
+    def spawn(self, argv, env):
+        self.n += 1
+        if self.n == 1:
+            t = time.time() - self.before
+            d = Path(env["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "rollout-other-made-up-0002.jsonl").write_text("".join(
+                json.dumps(l) + "\n" for l in (meta_line("made-up-0002", self.crate, t),
+                                               task_started(t), task_complete(t + 0.2))))
+        return super().spawn(argv, env)
+
+
+def test_g1_r6_a_codex_begun_a_second_before_the_child_is_not_taken(box):
+    stub = box["stubs"] / "codex"
+    stub.write_text(LATE.replace("{python}", sys.executable)
+                    .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    stub.chmod(0o755)
+    fx = OtherFirst({**box["env"]}, box["crate"])
+    c = codex_chain.Chain("crate-none-codex", [], "made-up start prompt", box["state"], fx,
+                          {"cap": 1, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
+                          grace=5, kill_grace=5, record_wait=10)
+    c.run()
+    log = box["log"].read_text().splitlines()
+    assert "INT before its own turn ended" not in log, log
+    assert "INT after the turn" in log, log            # its own record is then taken
+
+
+def _meta_at(tmp_path, stamp):
+    d = tmp_path / "sessions" / "2026" / "12" / "20"
+    d.mkdir(parents=True, exist_ok=True)
+    m = meta_line("made-up-0004", tmp_path, 0)
+    m["payload"]["timestamp"] = m["timestamp"] = stamp
+    p = d / "rollout-made-up-0004.jsonl"
+    p.write_text(json.dumps(m) + "\n")
+    return p
+
+
+@pytest.mark.parametrize("stamp,since,taken", [
+    ("2026-12-20T10:00:00Z", "2026-12-20T10:00:00.700Z", True),       # seconds: the same second
+    ("2026-12-20T09:59:59Z", "2026-12-20T10:00:00.700Z", False),
+    ("2026-12-20T10:00:00.699Z", "2026-12-20T10:00:00.700Z", False),  # milliseconds
+    ("2026-12-20T10:00:00.700Z", "2026-12-20T10:00:00.700Z", True),
+    ("2026-12-20T10:00:00.700400Z", "2026-12-20T10:00:00.700500Z", False),  # microseconds
+])
+def test_g1_r6_a_records_start_is_compared_at_its_own_precision(tmp_path, stamp, since, taken):
+    _meta_at(tmp_path, stamp)
+    at = codex_record._epoch(since)
+    got = codex_record.started_here(tmp_path / "sessions", tmp_path, at)
+    assert bool(got) is taken, (stamp, since, got)
+
+
+def test_g3_r7_an_unreadable_ledger_holds_the_restart_as_cap(box):
+    ledger.append_chain(box["state"], {"kind": "restart", "chain": "codex:crate-none-codex",
+                                       "seq": 1, "from_session": None, "to_session": None,
+                                       "profile": None, "repo": "crate", "charter": "",
+                                       "sitting_seconds": 1, "ended_by": "launcher",
+                                       "restarts_24h": 1, "cap": 5, "model": None})
+    with open(ledger.path(box["state"]), "ab") as f:
+        f.write(b"\xff\xfe not utf-8\n")
+    with pytest.raises(ledger.LedgerError):
+        ledger.restarts_in(box["state"], "codex:crate-none-codex", time.time())
+    rc, said, log, c = _chain(box, "respawn,quit", wait=1.0, guards={"cap": 5})
+    assert len(_starts(log)) == 1 and "INT" not in log, ("restarted past the cap", log)
+    assert any("cap" in l for l in said), said
+
+
+def _claude_restart(box, name):
+    ledger.append_chain(box["state"], {"kind": "restart", "chain": name, "seq": 1,
+                                       "from_session": None, "to_session": None,
+                                       "profile": None, "repo": "crate", "charter": "",
+                                       "sitting_seconds": 1, "ended_by": "launcher",
+                                       "restarts_24h": 1, "cap": 1, "model": None})
+
+
+def test_g4_r8_a_claude_chains_lines_never_count_for_a_codex_chain_of_its_name(box):
+    _claude_restart(box, "X")
+    rc, said, log, c = _chain(box, "respawn,quit", wait=1.0, name="X", guards={"cap": 1})
+    assert len(_starts(log)) == 2, ("the Claude chain's restart held the Codex chain's", said)
+
+
+def test_g4_r8_a_codex_chains_lines_never_count_for_a_claude_chain_of_its_name(box):
+    rc, said, log, c = _chain(box, "respawn,quit", wait=1.0, name="X", guards={"cap": 1})
+    assert len(_starts(log)) == 2
+    now = time.time()
+    assert ledger.restarts_in(box["state"], "X", now) == 0          # what the Claude chain counts
+    rows = [r for r in ledger.read_chains(box["state"]) if r.get("chain") == "X"]
+    assert rows == [], rows                                         # nor its stop line to rejoin
+
+
+@pytest.mark.parametrize("tokens,want", [
+    (160000, ["CHECKPOINT"]), (159999, []),
+    (180000, ["CHECKPOINT", "EXIT"]), (179999, ["CHECKPOINT"]),
+])
+def test_g5_checkpoint_and_exit_compare_the_unrounded_share(box, tokens, want):
+    env = {**box["env"], **_record(box, tokens)}
+    lines, code = codex_chain.status_lines(env, str(box["crate"]), 0.8)
+    kinds = [k for k in ("CHECKPOINT", "EXIT") if any(l.startswith(k) for l in lines)]
+    assert code == 0 and kinds == want, lines
+
+
+# ---- Review 2's findings, each the reviewer's probe made a test (brief 3, B1 to B4) ---------
+
+@pytest.mark.parametrize("reset", [10 ** 20, 1766300000000, -5, "soon", float("inf"),
+                                   float("nan"), [1]])
+def test_b1_a_reset_out_of_range_reads_unknown(reset):
+    w = {"primary": {"used_percent": 12.0, "window_minutes": 300, "resets_at": reset},
+         "secondary": {"used_percent": 34.0, "window_minutes": 10080, "resets_at": reset}}
+    assert codex_record.band("/made/up/crate", "m", w, NOW).endswith(
+        "5h 12% (resets unknown) · week 34% (resets unknown)")
+
+
+def test_b1_the_launchers_band_and_status_survive_a_reset_out_of_range(box):
+    fx = Fx({**box["env"]})
+    c = codex_chain.Chain("crate-none-codex", [], "p", box["state"], fx, {}, cwd=box["crate"])
+    c.env = fx.environ()
+    c.limits = {"primary": {"used_percent": 1.0, "window_minutes": 300, "resets_at": 1e20}}
+    assert "5h 1% (resets unknown)" in c._band()
+    d = Path(box["env"]["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+    d.mkdir(parents=True)
+    tc = token_count(NOW)
+    tc["payload"]["rate_limits"]["secondary"]["resets_at"] = 10 ** 20
+    (d / "rollout-x-made-up-0009.jsonl").write_text("".join(
+        json.dumps(l) + "\n" for l in (meta_line("made-up-0009", box["crate"], NOW),
+                                       task_started(NOW), tc)))
+    lines, code = codex_chain.status_lines(box["env"], box["crate"], 0.8)
+    assert code == 0 and "week 34% (resets unknown)" in lines[0], lines
+
+
+def _serve(text):
+    import io
+    from claude_session import codex_statusline
+    out = io.StringIO()
+    assert codex_statusline.serve(io.BytesIO(text.encode()), out) == 0
+    return [json.loads(l) for l in out.getvalue().splitlines()]
+
+
+PING = '{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+
+
+def test_b1_the_provider_answers_after_a_reset_out_of_range():
+    snap = {"account": {"rate_limits": [{"secondary_limit": {
+        "used_percent": 20, "window_minutes": 10080, "resets_at": 10 ** 20}}]}}
+    out = _serve(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "resources/read",
+                             "params": {"uri": "ui://agentik-session/band",
+                                        "_meta": {"com.openai/codex-statusline-state": snap}}})
+                 + "\n" + PING)
+    assert [o["id"] for o in out] == [1, 2] and out[1]["result"] == {}, out
+    assert "week 20% (resets unknown)" in out[0]["result"]["contents"][0]["text"]
+
+
+def test_b1_the_provider_answers_after_json_nested_past_the_recursion_limit():
+    deep = '{"jsonrpc":"2.0","id":1,"method":"ping","params":' + "[" * 50000 + "]" * 50000 + "}"
+    out = _serve(deep + "\n" + PING)
+    assert out[-1] == {"jsonrpc": "2.0", "id": 2, "result": {}}, out
+    assert "error" in out[0], out
+
+
+def test_b1_an_error_inside_a_method_is_answered_with_its_id(monkeypatch):
+    from claude_session import codex_statusline
+    monkeypatch.setattr(codex_statusline, "respond",
+                        lambda m, p: (_ for _ in ()).throw(RuntimeError("made-up")))
+    out = _serve('{"jsonrpc":"2.0","id":7,"method":"ping"}\n')
+    assert out == [{"jsonrpc": "2.0", "id": 7,
+                    "error": {"code": -32603, "message": "Internal error"}}], out
+
+
+class OtherAfter(OtherFirst):
+    """Review 2's p2: another Codex of the folder, begun just after the launch, whose turn
+    has ended and whose record is written before the chain's own child's (LATE, 2 s)."""
+
+    def spawn(self, argv, env):
+        self.n += 1
+        if self.n == 1:
+            t = time.time()
+            d = Path(env["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "rollout-other-made-up-0003.jsonl").write_text("".join(
+                json.dumps(l) + "\n" for l in (meta_line("made-up-0003", self.crate, t),
+                                               user_message(t, "another person's prompt"),
+                                               task_started(t), task_complete(t + 0.2))))
+        return Fx.spawn(self, argv, env)
+
+
+def test_b2_another_codex_begun_after_the_launch_is_not_the_childs(box):
+    stub = box["stubs"] / "codex"
+    stub.write_text(LATE.replace("{python}", sys.executable)
+                    .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    fx = OtherAfter({**box["env"]}, box["crate"])
+    c = codex_chain.Chain("crate-none-codex", [], "p", box["state"], fx,
+                          {"cap": 1, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
+                          grace=5, kill_grace=5, record_wait=10)
+    c.run()
+    log = box["log"].read_text().splitlines()
+    assert "INT before its own turn ended" not in log, log
+    assert "INT after the turn" in log, log            # the child's own record is taken
+
+
+def test_b2_the_tag_is_read_from_the_first_user_message(tmp_path):
+    tag = "[agentik chain x 00ff00ff00ff00ff]"
+    p = tmp_path / "rollout-x.jsonl"
+    p.write_text(json.dumps(meta_line("made-up-0005", tmp_path, NOW)) + "\n")
+    assert codex_record.tagged(p, tag) is None                       # no prompt yet
+    with open(p, "a") as f:
+        f.write(json.dumps(user_message(NOW, "go on " + tag)) + "\n")
+    assert codex_record.tagged(p, tag) is True
+    q = tmp_path / "rollout-y.jsonl"
+    q.write_text("".join(json.dumps(l) + "\n" for l in (
+        meta_line("made-up-0006", tmp_path, NOW), user_message(NOW, "a person's prompt"),
+        user_message(NOW, "later, quoting " + tag))))
+    assert codex_record.tagged(q, tag) is False                      # only the first counts
+
+
+NEWTHREAD = r"""#!{python}
+import json, os, signal, sys, time, pathlib
+sys.path.insert(0, {tests!r})
+from test_codex_chain import meta_line, turn_context, task_started, token_count, task_complete
+from test_codex_chain import user_message
+home = pathlib.Path(os.environ["CODEX_HOME"]); log = pathlib.Path(os.environ["STUB_LOG"])
+def mark(s):
+    with open(log, "a") as f:
+        f.write(s + "\n")
+n = 1 + sum(1 for l in (log.read_text().splitlines() if log.exists() else []) if l.startswith("start"))
+mark("start %d" % n)
+signal.signal(signal.SIGINT, lambda s, f: (mark("INT"), sys.exit(0)))
+d = home / "sessions" / time.strftime("%Y/%m/%d"); d.mkdir(parents=True, exist_ok=True)
+now = time.time()
+with open(d / ("rollout-a-%d-%d.jsonl" % (os.getpid(), n)), "a") as f:
+    for l in (meta_line("a-%d" % n, os.getcwd(), now), user_message(now, sys.argv[-1]),
+              turn_context(now), task_started(now), token_count(now), task_complete(now + 0.1)):
+        f.write(json.dumps(l) + "\n")
+if n > 1:
+    sys.exit(0)
+time.sleep(0.5)
+b = d / ("rollout-b-%d.jsonl" % os.getpid())        # a second thread of this folder, turn open
+t = time.time()
+with open(b, "a") as f:
+    for l in (meta_line("b", os.getcwd(), t), user_message(t, "a new thread"), turn_context(t),
+              task_started(t), token_count(t)):
+        f.write(json.dumps(l) + "\n")
+mark("B open")
+c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
+(c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+time.sleep(2.0)
+with open(b, "a") as f:
+    f.write(json.dumps(task_complete(time.time())) + "\n")
+mark("B end")
+time.sleep(3.0)
+mark("exit")
+"""
+
+
+def test_b3_a_second_record_with_its_turn_open_holds_the_restart(box):
+    stub = box["stubs"] / "codex"
+    stub.write_text(NEWTHREAD.replace("{python}", sys.executable)
+                    .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    fx = Fx({**box["env"]})
+    c = codex_chain.Chain("crate-none-codex", [], "p", box["state"], fx,
+                          {"cap": 1, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
+                          grace=5, kill_grace=5, record_wait=10)
+    c.run()
+    log = box["log"].read_text().splitlines()
+    assert "B open" in log and "INT" in log and log.index("B end") < log.index("INT"), log
+    assert len(_starts(log)) == 2, log                  # the restart follows once B's turn ends
+    held = [l for l in fx.said if "has its turn open" in l]
+    assert len(held) == 1, fx.said                      # said once
+
+
+@pytest.mark.parametrize("argv,want", [
+    (("status", "--all"), "no open sitting"),
+    (("status", "--all", "--json"), None),
+])
+def test_b4_status_all_or_json_inside_codex_is_mains(box, argv, want):
+    rc, out, err = _run(box, *argv, env={"CODEX_THREAD_ID": "0199aaaa-made-up-0001"})
+    assert rc == 0, (out, err)
+    if want:
+        assert out.strip() == want, out
+    else:
+        doc = json.loads(out)
+        assert doc["schema"] == "agentik.session.sittings/1" and doc["sittings"] == [], doc
+
+
+# ---- The owner's B6: Codex starts in Auto-review mode by default -----------------------------
+
+AUTO = ["--sandbox", "workspace-write", "--ask-for-approval", "on-request",
+        "-c", "approvals_reviewer=auto_review"]
+
+
+def test_b6_each_start_carries_auto_review_before_the_persons_options(box):
+    rc, said, log, c = _chain(box, "respawn,quit", args=["-m", "made-up"])
+    starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
+    assert len(starts) == 2, log
+    assert starts[0][:len(AUTO)] == AUTO and starts[0][len(AUTO):len(AUTO) + 3] == [
+        "-m", "made-up", "--"], starts
+    assert starts[1][:len(AUTO) + 3] == starts[0][:len(AUTO) + 3], starts   # the restart's too
+    assert not any("deferred" in l or "Auto-review" in l for l in said), said
+
+
+@pytest.mark.parametrize("opts", [
+    ["-s", "read-only"], ["--sandbox", "danger-full-access"], ["--sandbox=read-only"],
+    ["-a", "never"], ["--ask-for-approval", "untrusted"], ["--ask-for-approval=never"],
+    ["-c", "approvals_reviewer=user"], ["--config", "approvals_reviewer=user"],
+    ["--config=approvals_reviewer=user"], ["-c", "sandbox_mode=read-only"],
+    ["-c", "approval_policy=never"], ["-c", " approval_policy = \"never\""],
+    ["--dangerously-bypass-approvals-and-sandbox"], ["--yolo"],
+])
+def test_b6_an_option_of_the_persons_own_suppresses_all_three(box, opts):
+    rc, said, log, c = _chain(box, "respawn,quit", args=["-m", "made-up", *opts])
+    starts = [json.loads(l.split(" ", 2)[2]) for l in _starts(log)]
+    assert len(starts) == 2, log
+    for st in starts:
+        assert st[:-1] == ["-m", "made-up", *opts, "--"], st
+    told = [l for l in said if "Auto-review" in l]
+    assert len(told) == 1 and opts[0].split("=")[0] in told[0], said
+
+
+def test_b6_another_config_key_keeps_auto_review(box):
+    rc, said, log, c = _chain(box, "quit", args=["-c", "model_reasoning_effort=high"])
+    st = json.loads(_starts(log)[0].split(" ", 2)[2])
+    assert st[:len(AUTO)] == AUTO and st[len(AUTO):len(AUTO) + 2] == [
+        "-c", "model_reasoning_effort=high"], st
+
+
+# ---- build 4, C1 (review 3, F1): a resumed older thread of this folder, mid-turn ----------
+
+RESUMED = NEWTHREAD.split("time.sleep(0.5)\n")[0] + r"""time.sleep(0.5)
+old = pathlib.Path(os.environ["OLD_RECORD"])      # /resume: the old thread's file, appended
+with open(old, "a") as f:
+    t = time.time()
+    for l in (user_message(t, "resumed"), turn_context(t), task_started(t)):
+        f.write(json.dumps(l) + "\n")
+mark("old open")
+c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
+(c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+time.sleep(2.0)
+with open(old, "a") as f:
+    f.write(json.dumps(task_complete(time.time())) + "\n")
+mark("old end")
+time.sleep(3.0)
+mark("exit")
+"""
+
+
+def _old_record(folder, cwd, t0, sid="made-up-0010", open_turn=False):
+    folder.mkdir(parents=True, exist_ok=True)
+    p = folder / f"rollout-old-{sid}.jsonl"
+    lines = [meta_line(sid, cwd, t0), user_message(t0, "an hour ago"), task_started(t0)]
+    if not open_turn:
+        lines.append(task_complete(t0 + 1))
+    p.write_text("".join(json.dumps(l) + "\n" for l in lines))
+    return p
+
+
+def test_c1_a_resumed_older_thread_mid_turn_holds_the_restart(box):
+    """Review 3's probe r3c: the old thread's turn, resumed after the start, ends before the
+    interrupt, and the restart follows."""
+    d = Path(box["env"]["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+    old = _old_record(d, box["crate"], time.time() - 3600)
+    (box["stubs"] / "codex").write_text(
+        RESUMED.replace("{python}", sys.executable)
+        .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    fx = Fx({**box["env"], "OLD_RECORD": str(old)})
+    c = codex_chain.Chain("crate-none-codex", [], "p", box["state"], fx,
+                          {"cap": 1, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
+                          grace=5, kill_grace=5, record_wait=10)
+    c.run()
+    log = box["log"].read_text().splitlines()
+    assert "old end" in log and "INT" in log and log.index("old end") < log.index("INT"), log
+    assert len(_starts(log)) == 2, log
+    held = [l for l in fx.said if "begun before this start" in l and str(old) in l]
+    assert len(held) == 1, fx.said
+
+
+def _here(tmp_path):
+    root = tmp_path / "sessions"
+    day = root / time.strftime("%Y/%m/%d")
+    day.mkdir(parents=True)
+    here = tmp_path / "here"
+    here.mkdir()
+    since = time.time()
+    own = day / "rollout-own.jsonl"
+    own.write_text(json.dumps(meta_line("own", here, since)) + "\n")
+    return root, day, here, since, own
+
+
+def test_c1_an_older_thread_of_an_earlier_day_written_since_the_start_holds(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    back = root / time.strftime("%Y/%m/%d", time.localtime(since - 5 * 86400))
+    old = _old_record(back, here, since - 5 * 86400, open_turn=True)
+    why = codex_record.other_open(root, here, since, own)
+    assert why is not None and str(old) in why and "turn open" in why, why
+
+
+def test_c1_an_older_thread_open_but_not_written_since_the_start_does_not_hold(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    old = _old_record(day, here, since - 3600, open_turn=True)
+    os.utime(old, (since - 1, since - 1))          # inside the files' slack, before the start
+    assert codex_record.other_open(root, here, since, own) is None
+
+
+def test_c1_an_older_thread_whose_newest_line_is_after_the_start_holds(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    old = _old_record(day, here, since - 3600, open_turn=True)
+    with open(old, "a") as f:
+        f.write(json.dumps(token_count(since + 0.5)) + "\n")
+    os.utime(old, (since - 1, since - 1))          # the file's time says before; its line, after
+    assert codex_record.other_open(root, here, since, own) is not None
+
+
+def test_c1_an_older_thread_of_another_folder_does_not_hold(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _old_record(day, elsewhere, since - 3600, open_turn=True)
+    assert codex_record.other_open(root, here, since, own) is None
+
+
+# ---- build 4, C2 (review 3, F2): an unread record holds only where it may be this folder's --
+
+def _first_line_cut(cwd, t):
+    """A session_meta line Codex has begun to write: no newline yet, so it does not read."""
+    return json.dumps(meta_line("made-up-0011", cwd, t))[:-20]
+
+
+def test_c2_another_folders_record_whose_first_line_does_not_read_does_not_hold(tmp_path):
+    """Review 3's probe: another folder's record, its first line over the reader's cap."""
+    root, day, here, since, own = _here(tmp_path)
+    big = meta_line("made-up-0012", tmp_path / "elsewhere", since - 3600)
+    big["payload"]["instructions"] = "y" * (1 << 20)
+    (day / "rollout-elsewhere-big.jsonl").write_text(json.dumps(big) + "\n")
+    (day / "rollout-elsewhere-cut.jsonl").write_text(_first_line_cut(tmp_path / "elsewhere",
+                                                                      since))
+    assert codex_record.other_open(root, here, since, own, settle=60) is None
+
+
+def test_c2_another_folders_empty_record_does_not_hold_past_settle(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    (day / "rollout-starting-elsewhere.jsonl").write_text("")
+    assert codex_record.other_open(root, here, since, own, now=time.time() + 61,
+                                   settle=60) is None
+
+
+def test_c2_an_empty_record_from_before_the_start_does_not_hold(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    e = day / "rollout-empty-before.jsonl"
+    e.write_text("")
+    os.utime(e, (since - 1, since - 1))
+    assert codex_record.other_open(root, here, since, own, settle=60) is None
+
+
+def test_c2_a_fresh_empty_record_holds_then_stops_after_settle(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    e = day / "rollout-starting.jsonl"
+    e.write_text("")
+    why = codex_record.other_open(root, here, since, own, now=time.time(), settle=60)
+    assert why is not None and str(e) in why and "may be this folder's" in why, why
+    assert "begun at or after this start" not in why, why
+    assert codex_record.other_open(root, here, since, own, now=time.time() + 61,
+                                   settle=60) is None
+
+
+def test_c2_an_unread_record_of_this_folder_holds_past_settle(tmp_path):
+    root, day, here, since, own = _here(tmp_path)
+    cut = day / "rollout-cut-here.jsonl"
+    cut.write_text(_first_line_cut(here, since))
+    why = codex_record.other_open(root, here, since, own, now=time.time() + 61, settle=60)
+    assert why is not None and str(cut) in why and "of this folder" in why, why
+
+
+TWOHOLDS = NEWTHREAD.split("time.sleep(0.5)\n")[0] + r"""time.sleep(0.5)
+b = d / ("rollout-b-%d.jsonl" % os.getpid())        # a new thread of this folder, turn open
+old = pathlib.Path(os.environ["OLD_RECORD"])        # and a resumed older one, turn open
+t = time.time()
+with open(b, "a") as f:
+    for l in (meta_line("b", os.getcwd(), t), user_message(t, "a new thread"), task_started(t)):
+        f.write(json.dumps(l) + "\n")
+with open(old, "a") as f:
+    for l in (user_message(t, "resumed"), task_started(t)):
+        f.write(json.dumps(l) + "\n")
+mark("both open")
+c = pathlib.Path("history/sittings"); c.mkdir(parents=True, exist_ok=True)
+(c / "2026-12-20-1.md").write_text("# Sitting 2026-12-20-1: stub\n\n## Next act\nRESPAWN: go on\n")
+time.sleep(1.5)
+with open(b, "a") as f:
+    f.write(json.dumps(task_complete(time.time())) + "\n")
+mark("B end")
+time.sleep(1.5)
+with open(old, "a") as f:
+    f.write(json.dumps(task_complete(time.time())) + "\n")
+mark("old end")
+time.sleep(3.0)
+mark("exit")
+"""
+
+
+def test_c2_two_holds_in_turn_print_two_lines(box):
+    d = Path(box["env"]["CODEX_HOME"]) / "sessions" / time.strftime("%Y/%m/%d")
+    old = _old_record(d, box["crate"], time.time() - 3600)
+    (box["stubs"] / "codex").write_text(
+        TWOHOLDS.replace("{python}", sys.executable)
+        .replace("{tests!r}", repr(str(Path(__file__).parent))))
+    fx = Fx({**box["env"], "OLD_RECORD": str(old)})
+    c = codex_chain.Chain("crate-none-codex", [], "p", box["state"], fx,
+                          {"cap": 1, "floor": 0, "settle": 0}, cwd=box["crate"], poll=0.1,
+                          grace=5, kill_grace=5, record_wait=10)
+    c.run()
+    log = box["log"].read_text().splitlines()
+    assert "old end" in log and "INT" in log and log.index("old end") < log.index("INT"), log
+    held = [l for l in fx.said if "has its turn open" in l]
+    assert len(held) == 2 and "rollout-b-" in held[0] and str(old) in held[1], fx.said

@@ -30,8 +30,6 @@ Each session gets a named profile, a budget with a stop and a written charter: w
 
 ## Commands and skills
 
-Each command wraps one CLI verb.
-
 | command | example | what it does |
 |---|---|---|
 | `/session:status` | `/session:status --json` | this session's meter: context, turns, zone |
@@ -70,7 +68,7 @@ CLI verbs (`agentik session --help`):
 | `unattended` | `agentik session unattended run . --until 06:30` |
 | `akt` | `akt --dry-run`; `akt` is `run --`, alone with `run.prompt` (needs an agentik setup) |
 
-Hooks (`plugin/hooks/hooks.json`): SessionStart, PreToolUse on every tool (gates `Agent|Task`, denies `Workflow`, refuses writes to files the checkout's, a folder's or the user's gate list names, `*` in one segment; `agentik session guard` says which guards hold, what arms each and what each refused this session), PostToolUse, PostToolUseFailure, PostToolBatch, UserPromptSubmit, Stop, SessionEnd, and PreCompact, which blocks an automatic compaction (a sitting restarts instead; `starter` allows it), never a typed `/compact`.
+Hooks (`plugin/hooks/hooks.json`): SessionStart, PreToolUse on every tool (gates `Agent|Task`, denies `Workflow`, refuses writes to files the checkout's, a folder's or the user's gate list names, `*` in one segment; `agentik session guard` says what arms each, what each refused), PostToolUse, PostToolUseFailure, PostToolBatch, UserPromptSubmit, Stop, SessionEnd, and PreCompact, which blocks an automatic compaction (a sitting restarts instead; `starter` allows it), never a typed `/compact`.
 
 ## Profiles
 
@@ -158,7 +156,7 @@ Six parts, under 4,096 bytes: title; table (goal, budget, pin, window, agents); 
 
 Gates queue: one per repo under a load ceiling (RUNBOOK §5), cut at `gate.wall`.
 
-- `gate run <repo> [--lock PATH]... -- <command>` prints `queued <id>`, then `est <m> min` on stderr (the key's last 3 to 5 greens' median; none under 3); an existing lock path, or a running gate's, holds it.
+- `gate run <repo> [--lock PATH]... -- <command>` prints `queued <id>`, then `est <m> min` on stderr (the median of the key's last greens; none under 3); an existing lock path, or a running gate's, holds it.
 - Wake on a background `gate wait <id>` or the hook's line; successors re-arm `## Gates`. It exits 0, 2 no such id, 1 timeout; `gate wait <id> --strict`, the job's: 124 the wall, 125 a dead runner, 126 a lock past it. Results keep `head`.
 - `gate land` reds a nested worktree, a branch behind main or a bad merge file.
 
@@ -169,6 +167,10 @@ Gates queue: one per repo under a load ceiling (RUNBOOK §5), cut at `gate.wall`
 - After each turn the packet's acceptance lines run in a fresh tree; a failing line resumes the session in a continuation that names it, two at most, then the row is red `acceptance`. The builder's `--effort` is the row's `effort`, else the `builder` profile's, else `high`.
 - A `merge-on-green` row lands as one gate job through `--land` or `<repo>/scripts/land`; a verdict other than the log's `ok` or `red <step>` reads red `gate-unrun`.
 - Exit 0 at the queue's end, `--until` or `--max-rows`; 3 on a limit, an auth error or the run's `stop` file; `status` and `report` read its ledger.
+
+## Codex
+
+A Codex chain, `run --host codex`, and its meter: `CODEX.md`.
 
 ## Design of record
 
@@ -194,7 +196,7 @@ Gates queue: one per repo under a load ceiling (RUNBOOK §5), cut at `gate.wall`
 
 ## Status
 
-Status: version `v2.0.0-alpha.381`, rendered `2026-12-04`, `11773` tests in the suite.
+Status: version `v2.0.0-alpha.383`, rendered `2026-12-20`, `11861` tests in the suite.
 
 ## Credit
 

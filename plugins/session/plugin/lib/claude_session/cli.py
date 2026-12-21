@@ -576,6 +576,12 @@ def cmd_status(args) -> int:
     each helper out with its expected end (nw4 R10). `--all` (packet su4, R3): every open
     sitting, one line each, or `agentik.session.sittings/1`."""
     env = os.environ
+    host = getattr(args, "host", None)               # row s2-codex-respawn K4
+    plain = not (getattr(args, "all", False) or getattr(args, "json", False)
+                 or getattr(args, "transcript", None))    # F4: those read as on main
+    if host == "codex" or (host is None and plain and env.get("CODEX_THREAD_ID")
+                           and not env.get("CLAUDE_CODE_SESSION_ID")):
+        return _status_codex(args)
 
     def warned(sdir) -> dict:              # pf1 F3: the resolved file's warning, where set
         w = hooks._regular_json(sdir / "resolved.json").get("profile_warning")   # in READERS
@@ -2390,12 +2396,95 @@ def _rejoin(args) -> int:
                        resolved=start.get("profile_resolved") is True).run()
 
 
+def _codex_session(cwd, env) -> dict:
+    """The resolved session section a Codex chain reads, as its chain resolves it."""
+    from . import chain
+    return resolver.resolve(cwd, chain._GUARD_SESSION, env,
+                            profile=env.get("CLAUDE_SESSION_PROFILE") or None, overlay={},
+                            chain=True).sections["session"]
+
+
+def _run_codex(args) -> int:
+    """`agentik session run --host codex` (row s2-codex-respawn K1, K5): start `codex` with
+    the profile's start prompt, and restart it at each RESPAWN charter. Every refusal before
+    the first start exits 2 with one line."""
+    from . import chain, codex_chain
+    if getattr(args, "rejoin", None) is not None:
+        _die(f"{RUN}: --rejoin is not made for a Codex chain", 2)
+    env = dict(os.environ)
+    prof = getattr(args, "profile", None)
+    if prof is not None:
+        if not prof:
+            _die(f"{RUN}: --profile takes a profile's name", 2)
+        env["CLAUDE_SESSION_PROFILE"] = prof
+    flags = {k: _respawn_flag(k, getattr(args, k)) for k in resolver.RESPAWN_KEYS
+             if getattr(args, k, None) is not None}
+    dry = getattr(args, "dry_run", False)
+    cwd = os.getcwd()
+    given = list(args.claude_args)
+    why = codex_chain.refusal(given, env, where=False)
+    if why:
+        _die(f"{RUN}: {why}", 2)
+    if not dry and not chain.on_tty():
+        _die(f"{RUN}: stdin or stdout is not a terminal; run it at a terminal", 2)
+    why = codex_chain.refusal(given, env, where=not dry)
+    if why:
+        _die(f"{RUN}: {why}", 2)
+    name = args.chain if args.chain is not None else codex_chain.default_name(cwd, env)
+    if not hooks.CHAIN_RE.match(name):
+        _die(f"{RUN}: chain name {name[:80]!r} refused; use 1 to 64 characters of "
+             "A-Z a-z 0-9 . _ -", 2)
+    try:
+        chain.guards(cwd, env, flags)
+        sect = _codex_session(cwd, env)
+    except resolver.ResolveError as e:
+        _die(f"{RUN}: {e}", 2)
+    text = codex_chain.prompt(sect["run"]["prompt"])
+    if "\0" in text or len(text) > codex_chain.PROMPT_MAX:
+        _die(f"{RUN}: run.prompt is longer than {codex_chain.PROMPT_MAX} characters or holds "
+             "a NUL", 2)
+    d = (sect.get("charter") or {}).get("dir") or "history/sittings"
+    if dry:
+        import shutil
+        program = shutil.which("codex", path=env.get("PATH")) or "codex"
+        print(codex_chain.dry_line(program, given, text, env, name))
+        return 0
+    if env.get("CLAUDE_SESSION_PROFILE"):
+        os.environ["CLAUDE_SESSION_PROFILE"] = env["CLAUDE_SESSION_PROFILE"]
+    return codex_chain.Chain(name, given, text, resolver.state_dir(env), codex_chain.Effects(),
+                             lambda: chain.run_guards(cwd, env, flags), cwd=cwd,
+                             charter_dir=d, flags=flags,
+                             argv=["agentik", "session", *args.raw_argv]).run()
+
+
+def cmd_codex_statusline(args) -> int:
+    """`agentik session codex-statusline` (row s2-codex-respawn K7 c)."""
+    from . import codex_statusline
+    return codex_statusline.serve()
+
+
+def _status_codex(args) -> int:
+    """`agentik session status --host codex` (row s2-codex-respawn K4, K7 b)."""
+    from . import codex_chain
+    env = dict(os.environ)
+    cwd = os.getcwd()
+    try:
+        cp = float(_codex_session(cwd, env).get("checkpoint_at") or 0.8)
+    except resolver.ResolveError:
+        cp = 0.8
+    lines, code = codex_chain.status_lines(env, cwd, cp)
+    print("\n".join(lines), file=sys.stdout if code == 0 else sys.stderr)
+    return code
+
+
 def cmd_run(args, extra_env=None) -> int:
     """`agentik session run`: start claude, and restart it at each confirmed RESPAWN
     close (respawn-r1 §3). Every refusal before the first start exits 2 with one line.
     `extra_env` (packet sr1a-review-profile A4), names the dry line shows and the chain's
     every start carries; None, as `run` itself passes, changes nothing."""
     from . import chain
+    if getattr(args, "host", None) == "codex":          # row s2-codex-respawn K1
+        return _run_codex(args)
     if getattr(args, "rejoin", None) is not None:
         return _rejoin(args)
     env = dict(os.environ)
@@ -3647,6 +3736,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sm = sub.add_parser("status", help="this session's meter: context, turns, zone")
     sm.add_argument("--json", action="store_true", help="print meter.json")
+    sm.add_argument("--host", choices=("claude", "codex"),
+                    help="codex: the Codex session's band, context and lines, from its "
+                         "record (the default inside Codex, where CODEX_THREAD_ID is set)")
     one = sm.add_mutually_exclusive_group()
     one.add_argument("--transcript", metavar="PATH",
                      help="parse this transcript once; write nothing")
@@ -3753,6 +3845,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "pin and exit 0, 1 on a mismatch or none found, 2 on no session")
     sr.set_defaults(func=cmd_security_review)
 
+    cs = sub.add_parser("codex-statusline", help="a Codex status line provider (a stdio MCP "
+                        "server): the band in Codex's footer; add it to ~/.codex/config.toml "
+                        "and pick it in /statusline")
+    cs.set_defaults(func=cmd_codex_statusline)
+
     rn = sub.add_parser("run", help="start claude, and restart it at each RESPAWN "
                                      "close (the chain); `akt` is `run` with its words as "
                                      "claude's")
@@ -3762,6 +3859,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="alone: resume the sitting a closed window left, under its chain's "
                          "saved start (default: the chain of this folder that stopped last, "
                          "within 24 h)")
+    rn.add_argument("--host", choices=("claude", "codex"),
+                    help="codex: start `codex` and restart it at each RESPAWN charter "
+                         "(the arguments after -- are codex's options)")
     rn.add_argument("--chain", metavar="NAME",
                     help="the chain's name (default: <cwd name>-<profile or none>)")
     rn.add_argument("--profile", metavar="NAME",
