@@ -10,6 +10,7 @@ import uuid
 from . import drivers
 from .band import modify_meter, patch_meter, read_meter, valid_conversation_id
 from .conversations_client import _has_live_interactive_supervisor, build_handover_prompt
+from .session_loop import MIN_USER_TURNS
 
 LAUNCH = "AGENTIK_AUGGIE_LAUNCH"
 START_TIMEOUT = 30
@@ -51,6 +52,25 @@ def _active(env):
     return key
 
 
+def _count_turn(doc, payload, prompt):
+    """Keep only enough distinct owner turns for the floor, without storing prompt text."""
+    if not isinstance(prompt, str) or not prompt.strip() or _digest(prompt) == doc.get("expected"):
+        return
+    seen = doc.setdefault("owner_turn_ids", [])
+    if len(seen) >= MIN_USER_TURNS:
+        return
+    # Without a host turn id, treat identical text conservatively as a replay.
+    key = _digest(prompt)
+    for field in ("turn_id", "message_id", "prompt_id", "event_id"):
+        value = payload.get(field)
+        if type(value) in (int, str) and value != "":
+            key = _digest("%s:%s" % (field, value))
+            break
+    if key not in seen:
+        seen.append(key)
+        doc["user_turns"] = len(seen)
+
+
 def observe(event, payload, sid, mark, env):
     """Bind this generation to one session and ask for a handover at most once."""
     key = _active(env)
@@ -65,6 +85,8 @@ def observe(event, payload, sid, mark, env):
         if event in ("UserPromptSubmit", "PreToolUse"):
             doc["agent_state"] = "working"
             prompt = payload.get("prompt", payload.get("user_prompt"))
+            if event == "UserPromptSubmit":
+                _count_turn(doc, payload, prompt)
             # The first explicit prompt supersedes any provisional tool evidence.
             if doc.get("expected") and isinstance(prompt, str):
                 doc.setdefault("submitted", _digest(prompt) == doc["expected"])

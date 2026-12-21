@@ -247,6 +247,32 @@ class AuggieSessionTest(HarnessBase):
         self.assertEqual(len(second["args"]), 1)
         self.assertIn("Run the fixture check.", second["args"][0])
 
+    def test_rotation_floor(self):
+        self.fake(FAKE)
+        for mode in ("turns", "no_turns", "duplicates"):
+            with self.subTest(mode=mode):
+                os.environ["TEST_MODE"] = mode
+                rc, out, err = self.run_cli("session", "--host", "auggie", "--auto-rotate")
+                calls = self.calls()
+                self.log.unlink()
+                if mode == "turns":
+                    self.assertEqual(rc, 0, (out, err))
+                    self.assertEqual(len(calls), 3)
+                    self.assertIn("Second check.", calls[2]["args"][-1])
+                else:
+                    self.assertEqual(rc, 2, (out, err))
+                    self.assertIn("floor", err)
+                    self.assertEqual(len(calls), 2)
+
+    def test_rotation_cap_after_owner_turns(self):
+        self.fake(FAKE)
+        os.environ["TEST_MODE"] = "turns"
+        rc, out, err = self.run_cli("session", "--host", "auggie", "--auto-rotate",
+                                    "--max-rotations", "1")
+        self.assertEqual(rc, 2, (out, err))
+        self.assertIn("1 rotations in 24 h", err)
+        self.assertEqual(len(self.calls()), 2)
+
     def test_changed_or_done_handover_and_rotation_cap(self):
         self.fake(FAKE)
         for mode in ("changed", "done", "cap"):
@@ -289,7 +315,8 @@ if not launch or mode == "idle":
     sys.exit(0)
 from agentik_harness.hooks import handle_auggie_hook_event as hook
 from agentik_harness.cli import main
-payload = dict(session_id="first" if first else "second", cwd=os.getcwd(),
+generation = len(path.read_text().splitlines())
+payload = dict(session_id="generation-%d" % generation, cwd=os.getcwd(),
                prompt=sys.argv[-1], usage=dict(total_tokens=500))
 if mode in ("mismatch", "tool_only", "tool_then_mismatch", "matched"):
     tool = dict(session_id=payload["session_id"], cwd=os.getcwd(), tool_name="read")
@@ -301,6 +328,18 @@ if mode in ("mismatch", "tool_only", "tool_then_mismatch", "matched"):
         hook("UserPromptSubmit", dict(payload, prompt="other") if mode == "matched" else payload)
     sys.exit(0)
 hook("UserPromptSubmit", payload)
+if generation == 2 and mode in ("turns", "duplicates", "no_turns"):
+    if mode != "no_turns":
+        hook("UserPromptSubmit", payload)
+        hook("PreToolUse", dict(payload, prompt="tool"))
+        hook("UserPromptSubmit", dict(payload, agent_id="helper", prompt="worker"))
+        hook("UserPromptSubmit", dict(payload, parent_session_id="parent", prompt="child"))
+        for turn in (1, 2, 1):
+            hook("UserPromptSubmit", dict(payload, prompt="continue", turn_id=turn))
+        if mode == "turns":
+            hook("UserPromptSubmit", dict(payload, prompt="another"))
+    Path("second.md").write_text("## Next act\nSecond check.\n")
+    sys.exit(main(["respawn", "--handover", "second.md"]))
 if first and mode != "plain":
     if mode == "done":
         Path("handover.md").write_text("## Next act\nNone.\n")
