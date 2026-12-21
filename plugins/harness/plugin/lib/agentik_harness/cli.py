@@ -477,7 +477,12 @@ def build_parser():
 
     # `quota` (design/48 section 1.1, row mh1b R1) is the standard term for `band`: one flag set.
     for band_verb in ("band", "quota"):
-        p_band = subs.add_parser(band_verb, help=HARNESS_ONLY_SUMMARIES[band_verb])
+        p_band = subs.add_parser(
+            band_verb, help=HARNESS_ONLY_SUMMARIES[band_verb],
+            description="Show credit usage and context. Auggie displays the current session's "
+                        "latest matching hook measurement for up to 180 seconds. Missing or stale "
+                        "context shows a reason. Credit availability determines the exit status.",
+        )
         p_band.add_argument("--repo", default=None)
         p_band.add_argument("--model", default=None)
         _add_driver_flag(p_band, choices=("auto", "agy", "claude", "auggie"), default=None)

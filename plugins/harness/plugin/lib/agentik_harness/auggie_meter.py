@@ -3,6 +3,7 @@ import json
 import os
 import re
 import stat
+import time
 
 from ._auggie_windows import STANDARD, WIDE, WINDOWS
 from .band import valid_conversation_id
@@ -100,3 +101,40 @@ def log_reading(workspace, sid, env):
             if tokens is not None:
                 return tokens, None
     return None, "invalid session log" if st.st_size else "empty session log"
+
+
+def read_snapshot(path):
+    """A launch record or display sample should fit comfortably within 64 KiB."""
+    limit = 65536
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return {}
+            raw = f.read(limit + 1)
+        doc = json.loads(raw) if len(raw) <= limit else None
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError, RecursionError, OverflowError):
+        return {}
+
+
+def unavailable(reason):
+    return dict(estimated_tokens=None, ceiling_tokens=None, ratio=None, mark=None, reason=reason)
+
+
+def display_context(sample):
+    """Display the hook's recorded decision for at most three minutes. Never used by Stop."""
+    stamp = sample.get("updated_at_epoch")
+    now = round(time.time(), 3)
+    if type(stamp) not in (int, float) or not now - 180 <= stamp <= now:
+        return unavailable("stale or invalid hook time")
+    tokens = sample.get("estimated_tokens")
+    ceiling = sample.get("ceiling_tokens")
+    mark = sample.get("mark")
+    if tokens is None:
+        return unavailable("no hook measurement")
+    if (type(tokens) is not int or not 0 <= tokens <= 2**53
+            or type(ceiling) is not int or not 0 < ceiling <= 2**53
+            or mark not in ("OK", "CHECKPOINT", "RESPAWN")):
+        return unavailable("invalid hook measurement")
+    return dict(estimated_tokens=tokens, ceiling_tokens=ceiling, ratio=tokens / ceiling, mark=mark)

@@ -1526,7 +1526,12 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
     else:
         raw_usage, source = read_agy_usage(refresh=refresh, ttl_seconds=ttl, env=env)
     auggie_usage = read_auggie_usage(refresh=refresh, ttl_seconds=ttl, env=env)
-    meter = read_meter(conversation_id=conversation_id, env=env)
+    # Explicit conversation and transcript arguments belong to Antigravity hooks.
+    if active_host == "auggie" and not conversation_id and not transcript_path:
+        from .auggie_session import band_context
+        meter = band_context((find_git_top(clean_ws) or clean_ws) if clean_ws else "", env)
+    else:
+        meter = read_meter(conversation_id=conversation_id, env=env)
     eff_parent = (
         parent_cid
         or meter_text((meter or {}).get("parent_cid"))
@@ -1648,6 +1653,30 @@ def format_band_markdown(snap):
         quota_part = aug_part
     else:
         quota_part = "usage unprobed"
+    context = _auggie_context(c, markdown=True) if snap.get("host") == "auggie" else _context_markdown(c)
+    return (
+        "**Agentik** · band `%s` (%s) · ctx %s · gate `%d open` · decisions `%d open`"
+        % (b["band"], quota_part, context, snap.get("open_gates", 0), snap.get("open_questions", 0))
+    )
+
+
+def _auggie_context(c, markdown=False):
+    """Use compact thousands only where they preserve the hook's exact counts."""
+    if c.get("estimated_tokens") is None:
+        return c["reason"]
+
+    tokens, ceiling, mark = c["estimated_tokens"], c["ceiling_tokens"], c["mark"]
+    if tokens % 1000 == ceiling % 1000 == 0:
+        usage = "%dk/%dk" % (tokens // 1000, ceiling // 1000)
+    else:
+        usage = "%d/%d" % (tokens, ceiling)
+    pct = _meter_percent(tokens, ceiling)
+    if markdown:
+        return "`%s` (%d%%%s)" % (usage, pct, "" if mark == "OK" else " [%s]" % mark)
+    return "%s (%d%% %s)" % (usage, pct, mark)
+
+
+def _context_markdown(c):
     ctx_k = int(round(meter_number(c.get("estimated_tokens", 0)) / 1000.0))
     ceil_k = int(round(meter_number(c.get("ceiling_tokens", 350000), 350000) / 1000.0))
     tokens = meter_number(c.get("estimated_tokens"), None)
@@ -1661,19 +1690,7 @@ def format_band_markdown(snap):
     if not isinstance(mark, str):
         mark = "OK"
     mark_str = "" if mark == "OK" else " [%s]" % mark
-    return (
-        "**Agentik** · band `%s` (%s) · ctx `%dk/%dk` (%d%%%s) · gate `%d open` · decisions `%d open`"
-        % (
-            b["band"],
-            quota_part,
-            ctx_k,
-            ceil_k,
-            pct,
-            mark_str,
-            snap.get("open_gates", 0),
-            snap.get("open_questions", 0),
-        )
-    )
+    return "`%dk/%dk` (%d%%%s)" % (ctx_k, ceil_k, pct, mark_str)
 
 
 def cmd_band(args, out, err):
@@ -1737,16 +1754,20 @@ def cmd_band(args, out, err):
     c = snap["context"]
     grade_map = {"steady": "healthy", "paced": "degraded", "conserve": "degraded", "reserve": "unhealthy"}
     grade = grade_map.get(b["band"], "unknown")
-    ctx_k = int(round(c.get("estimated_tokens", 0) / 1000.0))
-    ceil_k = int(round(c.get("ceiling_tokens", 350000) / 1000.0))
-    pct = int(round(c.get("ratio", 0.0) * 100))
+    if snap["host"] == "auggie":
+        context = _auggie_context(c)
+    else:
+        ctx_k = int(round(c.get("estimated_tokens", 0) / 1000.0))
+        ceil_k = int(round(c.get("ceiling_tokens", 350000) / 1000.0))
+        pct = int(round(c.get("ratio", 0.0) * 100))
+        context = "%dk/%dk (%d%% %s)" % (ctx_k, ceil_k, pct, c.get("mark", "OK"))
     rows = [
         {"state": "ok" if b["band"] == "steady" else ("fail" if b["band"] == "reserve" else "warn"),
          "label": "band",
          "finding": "%s (%s)" % (b["band"], b.get("bucket") or "auto")},
         {"state": "ok" if c.get("mark") == "OK" else ("fail" if c.get("mark") == "RESPAWN" else "warn"),
          "label": "context",
-         "finding": "%dk/%dk (%d%% %s)" % (ctx_k, ceil_k, pct, c.get("mark", "OK"))},
+         "finding": context},
         {"state": "ok", "label": "gate", "finding": "%d open" % snap.get("open_gates", 0)},
         {"state": "ok", "label": "decisions", "finding": "%d open" % snap.get("open_questions", 0)},
     ]
