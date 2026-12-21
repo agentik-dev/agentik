@@ -965,10 +965,20 @@ def _mark(p: Path, folder: str) -> Path:
     return (p.parent.parent if folder else p.parent) / f"{p.stem}{OPENED}"
 
 
-def mark_opened(root, lid: str, here: str | None, by=None) -> None:
+def _opened(path: Path) -> bool:
+    """A receipt is an empty regular file, never a link or directory."""
+    try:
+        st = path.lstat()
+        return stat.S_ISREG(st.st_mode) and st.st_size == 0
+    except OSError:
+        return False
+
+
+def mark_opened(root, lid: str, here: str | None, by=None) -> str | None:
     """lr3 A3: `line show` run from the addressee's checkout by any process but the sender's
     session (`by`) marks the line opened, once; the pointer is not touched. A closed pointer,
-    or one whose fields `show` withholds, gets no mark. Never raises."""
+    or one whose fields `show` withholds, gets no mark. Return an error only if an eligible
+    receipt could not be recorded."""
     try:
         if here is None or not ID.match(lid or ""):
             return
@@ -979,8 +989,14 @@ def mark_opened(root, lid: str, here: str | None, by=None) -> None:
             if _withheld(root, f, p, ptr) or "closed" in ptr or not _own(ptr, here) \
                     or (by and ptr.get("by") == by):
                 continue
-            os.close(os.open(_mark(p, f), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-            return
+            marker = _mark(p, f)
+            try:
+                os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            except OSError as e:
+                # A concurrent show may already have written a valid receipt.
+                if not _opened(marker):
+                    return e.strerror or type(e).__name__
+            return None
     except (OSError, ValueError):
         pass
 
@@ -1022,7 +1038,7 @@ def _item(f: str, p: Path, ptr) -> dict:
     if ok is None:
         return {"id": _cut(_clean(p.stem), 64), "state": "set aside"}
     c = ok.get("closed")
-    st = _state(f, ok, os.path.lexists(_mark(p, f)))
+    st = _state(f, ok, _opened(_mark(p, f)))
     return {"id": ok["id"], "state": st, **_aged(st, p, ok, time.time()),
             "from": ok.get("from"), "to": ok["to"],
             "file": ok.get("file"), "head": head_of(ok), "sent": ok["sent"],
@@ -1080,7 +1096,7 @@ def show(root, lid: str) -> dict | None:
         if p.stem != lid:
             continue
         if not _withheld(root, f, p, ptr):
-            st = _state(f, ptr, os.path.lexists(_mark(p, f)))
+            st = _state(f, ptr, _opened(_mark(p, f)))
             return {"state": st, **_aged(st, p, ptr, time.time()), "pointer": ptr}
         aside = aside or (f, p, ptr)
     return None if aside is None else {"id": lid, "state": _item(*aside)["state"],

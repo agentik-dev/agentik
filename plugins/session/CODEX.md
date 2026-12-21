@@ -61,6 +61,19 @@ the tag; where two qualify the launcher takes neither, restarts nothing, and say
 unreadable ledger holds the restart as `cap`. A Codex chain's ledger lines are named
 `codex:<name>`, so a Claude Code chain of the same name never counts them, nor the reverse.
 
+## Messages and receipts
+
+Textual `agentik session status --host codex` counts open requests for this checkout
+without claiming them. Use `agentik session line list` to inspect the inbox.
+Codex receives waiting messages and gate results on a prompt. Running a tool
+does not claim them. An idle Codex session does not wake for new messages.
+
+Run `agentik session line show ID` from the receiving checkout to record an
+opened receipt. If the receipt cannot be written, the command still prints the
+pointer JSON on stdout, explains the failure on stderr and exits 1. Retry the
+same command where you have permission to write session state. Reading a line
+again keeps the original receipt. Opening a request leaves it open until closed.
+
 ## Owner setup and unattended readiness
 
 From the workspace root, preview the configuration in an external owner terminal with

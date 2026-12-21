@@ -968,3 +968,116 @@ def test_r2_f1_a_good_stderr_gets_the_line_whole(two, tmp_path, script, form):
     assert (p.returncode, p.stdout) == (0, ids[0] + "\n") and len(ids) == 1
     assert p.stderr == (f"line send: box of {os.path.realpath(alpha)}: no session; it waits for "
                         "the next one started there\n")
+
+
+def test_receipt_denied_then_retried(two, capsys, monkeypatch):
+    alpha, beta = two
+    lid = send(beta, alpha)
+    box = lines.box(state(), str(alpha.resolve()))
+    pointer, marker = box / f"{lid}.json", box / f"{lid}.opened"
+    original = pointer.read_bytes(), pointer.stat().st_ino, pointer.stat().st_mtime_ns
+    real_open = os.open
+
+    def denied(path, flags, *args, **kwargs):
+        if path == marker and flags & os.O_CREAT:
+            raise PermissionError("denied")
+        return real_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "open", denied)
+        rc, out, err = verb(capsys, "show", lid)
+        assert json.loads(out)["pointer"]["id"] == lid
+        assert rc == 1 and "receipt" in err and f"agentik session line show {lid}" in err
+        assert not marker.exists()
+        assert listed(alpha, lid)["state"] == listed(beta, lid, "sent")["state"] == "waiting"
+    assert shown(capsys, lid)["state"] == "opened"
+    assert marker.stat().st_mode & 0o777 == 0o600 and marker.stat().st_size == 0
+    assert listed(alpha, lid)["state"] == listed(beta, lid, "sent")["state"] == "opened"
+    monkeypatch.setattr(os, "open", denied)
+    assert shown(capsys, lid)["state"] == "opened"
+    assert (pointer.read_bytes(), pointer.stat().st_ino, pointer.stat().st_mtime_ns) == original
+
+
+def test_receipt_concurrent_creator(two, capsys, monkeypatch):
+    alpha, beta = two
+    lid = send(beta, alpha)
+    marker = lines.box(state(), str(alpha.resolve())) / f"{lid}.opened"
+    real_open = os.open
+
+    def raced(path, flags, *args, **kwargs):
+        if path == marker and flags & os.O_CREAT:
+            os.close(real_open(path, flags, *args, **kwargs))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", raced)
+    assert shown(capsys, lid)["state"] == "opened"
+
+
+@pytest.mark.parametrize("bad", ["directory", "symlink", "content"])
+def test_receipt_invalid_existing_marker(two, capsys, bad):
+    alpha, beta = two
+    lid = send(beta, alpha)
+    box = lines.box(state(), str(alpha.resolve()))
+    marker = box / f"{lid}.opened"
+    if bad == "directory":
+        marker.mkdir()
+    elif bad == "symlink":
+        marker.symlink_to(box / "missing")
+    else:
+        marker.write_text("invalid")
+    rc, out, err = verb(capsys, "show", lid)
+    assert rc == 1 and json.loads(out)["state"] == "waiting" and "receipt" in err
+    assert listed(alpha, lid)["state"] == listed(beta, lid, "sent")["state"] == "waiting"
+
+
+def _codex_thread(alpha, tmp_path, monkeypatch):
+    from test_codex_chain import _record
+    monkeypatch.chdir(alpha)
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setenv("CODEX_THREAD_ID", SID)
+    _record({"env": os.environ, "crate": alpha}, 170000, tid=SID)
+
+
+def test_codex_prompt_claims_after_tool(two, tmp_path, monkeypatch, capsys):
+    from claude_session import codex_hooks
+    alpha, beta = two
+    _codex_thread(alpha, tmp_path, monkeypatch)
+    lid = send(beta, alpha)
+    job = gate.inbox_write(state(), SID, results(1)[0])
+
+    def adapter(event, **fields):
+        return codex_hooks.handle(event, {"session_id": SID, "hook_event_name": event,
+                                          "cwd": str(alpha), **fields}, os.environ)
+
+    assert not ctx(adapter("PostToolUse", tool_name="Bash", tool_input={"command": "ls"}))
+    assert codex_hooks.observed(os.environ)["thread_id"] == SID
+    assert job.exists() and listed(alpha, lid)["state"] == "waiting"
+    first = ctx(adapter("UserPromptSubmit", prompt="go"))
+    assert f"line show {lid}" in first and job.stem in first and "CHECKPOINT" in first
+    assert not job.exists() and listed(alpha, lid)["state"] == "taken"
+    second = ctx(adapter("UserPromptSubmit", prompt="again"))
+    assert lid not in second and job.stem not in second and marks(alpha) == []
+    assert shown(capsys, lid)["state"] == "opened"
+
+
+def test_codex_status_counts_without_claims(two, tmp_path, monkeypatch, capsys):
+    alpha, beta = two
+    _codex_thread(alpha, tmp_path, monkeypatch)
+    lid = send(beta, alpha)
+    request(alpha, beta, HOUR, by=SID)
+    capsys.readouterr()
+    for _ in range(2):
+        assert cli.main(["status", "--host", "codex"]) == 0
+        out = capsys.readouterr().out
+        assert "CHECKPOINT: 85%" in out and "lines: 1 requests open here" in out
+    assert cli.main(["status", "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert "lines" not in doc and "requests open here" not in str(doc)
+    assert marks(alpha) == [] and listed(alpha, lid)["state"] == "waiting"
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["status"]) == 0
+    assert "requests open here" not in capsys.readouterr().out
+    monkeypatch.setenv("CODEX_THREAD_ID", "missing-thread")
+    assert cli.main(["status"]) == 1
+    assert "unavailable" in capsys.readouterr().err

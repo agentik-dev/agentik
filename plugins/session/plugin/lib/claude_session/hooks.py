@@ -4434,7 +4434,11 @@ def post_tool_use(payload: dict, env=None) -> dict:
     env = os.environ if env is None else env
     _write_heartbeat(payload, env, "PostToolUse")
     waiting = instructionguard.post(payload, env)     # held on disk first (brief 3 H1)
-    out = _with_changed(payload, env, _post_tool_use(payload, env), waiting)
+    out = _post_tool_use(payload, env)
+    if payload.get("_agentik_host") == "codex":
+        # Codex discards post-tool context. Leave notices for UserPromptSubmit.
+        return out
+    out = _with_changed(payload, env, out, waiting)
     return _with_gate(out, "PostToolUse", _gate_lines(payload, env, "PostToolUse", out, False,
                                                       line=_line_take(payload, env, out=out)))
 

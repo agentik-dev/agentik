@@ -2559,6 +2559,9 @@ def _status_codex(args) -> int:
     if args.json:
         print(plug.dumps({**plug.envelope("meter", doc), "ok": code == 0}))
     else:
+        count = _lines_open(resolver.state_dir(env), env.get("CODEX_THREAD_ID"), env)
+        if count:
+            lines.append(count)
         print("\n".join(lines), file=sys.stdout if code == 0 else sys.stderr)
     return code
 
@@ -2850,12 +2853,16 @@ def cmd_line(args) -> int:
                 lines.send_text(root, args.checkout, text, by=by, wrote=wrote)
             return 0
         if verb == "show":
-            lines.mark_opened(root, args.id, lines.own_checkout(start), by)    # lr3 A3
+            fault = lines.mark_opened(root, args.id, lines.own_checkout(start), by)
             got = lines.show(root, args.id)
             if got is None:
                 raise lines.Refused(f"line show: no line {args.id[:40]!r}")
             got.get("pointer", {}).pop("by", None)
             print(json.dumps(got, indent=2))
+            if fault and got["state"] != "opened":
+                _line_said(lambda: f"line show: receipt not recorded ({fault}). "
+                           f"Retry with permission to write session state: {lines.SHOW} {args.id}")
+                return 1
             return 0
         sweep = verb == "list" and args.stranded
         if verb == "list" and not sweep and (args.all or args.older is not None):
