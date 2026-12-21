@@ -55,6 +55,7 @@ READS = [
 
 SUMMARIES = {
     "defaults.host": "Default host for agentik harness session (auto, agy, claude, or auggie).",
+    "context.auggie_ceiling_tokens": "Positive token limit for Auggie. Auto follows the model window with a 140000 fallback.",
     "context.ceiling_tokens": "The token ceiling on Antigravity 1M context windows before clean charter respawn.",
     "alignment.max_parallel_workers": "Default maximum active builder subagents per sitting.",
     "alignment.cutoff_severity": "Lowest severity built in active runs before deferring to NICE_TO_HAVE.md.",
@@ -123,7 +124,10 @@ SUITE_DEFAULT_SUMMARIES = {
 def config_object(key=None, cwd=None, env=None, summaries=None):
     cwd = os.getcwd() if cwd is None else cwd
     env = os.environ if env is None else env
-    prefs, layers = load_merged_preferences(cwd=cwd, env=env)
+    sources = {}
+    prefs, layers = load_merged_preferences(cwd=cwd, env=env, sources=sources)
+    aug_key = "context.auggie_ceiling_tokens"
+    aug_layer, aug_path = sources.get(aug_key, ("default", None))
     active_layer = "default"
     active_path = None
     for ly in layers:
@@ -162,6 +166,14 @@ def config_object(key=None, cwd=None, env=None, summaries=None):
             "integer",
             active_layer,
             active_path,
+        ),
+        _make_setting(
+            aug_key,
+            (prefs.get("context") or {}).get("auggie_ceiling_tokens", "auto"),
+            "auto",
+            "integer",
+            aug_layer,
+            aug_path,
         ),
         _make_setting(
             "alignment.max_parallel_workers",

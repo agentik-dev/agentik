@@ -15,7 +15,7 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from agentik_term import term
 
-from . import drivers
+from . import auggie_meter, drivers
 from .band import (
     COMPACTION_DROP_CEILING,
     COMPACTION_PREV_FLOOR,
@@ -31,6 +31,7 @@ from .band import (
     extract_agy_pid,
     extract_launch_id,
     extract_parent_cid,
+    format_meter,
     handover_unattached_minutes,
     is_interactive_wrapper,
     modify_meter,
@@ -52,7 +53,6 @@ from .yaml_lite import (
 __all__ = ["cmd_statusline", "detect_statusline_host", "render_statusline"]
 
 _DATE_SUFFIX_RE = re.compile(r"-20\d{6}\Z")
-_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _OBS_SESSIONS_RE = re.compile(r"(\d+)\s+sessions?\b")
 _OBS_STUCK_RE = re.compile(r"(\d+)\s+stuck\b")
 _OBS_LIMITED_RE = re.compile(r"(\d+)\s+limited\b")
@@ -1050,74 +1050,52 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now, mode)
 
 
 def _auggie_log_tokens(workspace, sid, env):
-    """Inspect a bounded tail of this session's usage log, never another session's."""
-    import stat
-    if not isinstance(sid, str) or not valid_conversation_id(sid):
-        return None
-    folder = os.path.abspath(workspace).replace(os.sep, "-")
-    path = os.path.join(env.get("HOME") or os.path.expanduser("~"), ".augment",
-                        "sessions-v2", folder, sid + ".jsonl")
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        with os.fdopen(fd, "rb") as f:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                return None
-            f.seek(max(0, st.st_size - 262144))
-            tail = f.read(262144)
-    except OSError:
-        return None
-    for raw in reversed(tail.splitlines()):
-        try:
-            doc = json.loads(raw)
-            if not isinstance(doc, dict):
-                continue
-            usage = doc.get("usage")
-            if not isinstance(usage, dict):
-                continue
-            tokens = _extract_exact_tokens({"usage": usage})
-            if tokens and tokens > 0:
-                return tokens
-        except (ValueError, TypeError, OverflowError, RecursionError):
-            continue
-    return None
+    return auggie_meter.log_reading(workspace, sid, env)[0]
 
 
 def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
     try:
-        contract = drivers.contract_for_hook("auggie", payload, env=env)
+        sid = drivers.contract_for_hook("auggie", payload, env=env).session_id
     except drivers.ContractError:
-        contract = drivers.Contract("auggie", None, None)
-    sid = str(
-        contract.session_id
-        or (env.get("AUGMENT_SESSION_ID") if env else "")
-        or (env.get("AUGGIE_SESSION_ID") if env else "")
-        or os.path.basename(workspace.rstrip(os.sep))
-        or "default"
-    )
-    safe_sid = (
-        contract.session_id
-        if contract.session_id
-        else (_SAFE_ID_RE.sub("_", sid)[:96] or "default")
-    )
+        sid = None
+    # A normalized cache id (possibly hashed) is never a native log filename.
+    native = drivers.auggie_native_id(payload, env)
+    if not sid and not env.get("AGENTIK_DRIVER") and isinstance(native, str) and valid_conversation_id(native):
+        sid = native
     cache_dir = os.path.join(state_dir(env), "statusline")
-    cache_name = ("%s.json" % safe_sid) if safe_sid.startswith("auggie-") else ("auggie-%s.json" % safe_sid)
-    cache_path = os.path.join(cache_dir, cache_name)
-    prev = _read_json_quiet(cache_path) or {}
+    cache_name = "auggie-%s" % sid if sid == native else sid
+    cache_path = os.path.join(cache_dir, cache_name + ".json") if sid else None
+    launch = env.get("AGENTIK_AUGGIE_LAUNCH")
+    if launch:
+        # The supervised session owns its model even when its display cache is stale.
+        from .auggie_session import launch_state
+        prev = launch_state(payload, sid, workspace, env)
+    elif auggie_meter.parent_event(payload, env):
+        prev = _read_json_quiet(cache_path) or {}
+        if prev.get("launch") or prev.get("session_id") != sid or prev.get("workspace") != workspace:
+            prev = {}
+    else:
+        prev = None
+    if prev is None:
+        # A helper can have the same session id as its parent.
+        cache_path = None
+        native = None
+        prev = {}
 
-    ceiling = int(ctx_cfg.get("auggie_ceiling_tokens", 140000))
-    tokens = _extract_exact_tokens(payload)
-    if tokens is None and env and env.get("AGENTIK_AUGGIE_LAUNCH"):
-        tokens = _auggie_log_tokens(workspace, contract.session_id, env)
+    model = payload.get("model")
+    model_obj = model if isinstance(model, dict) else {}
+    model_id = auggie_meter.model_id(payload) or prev.get("model_id")
+    model_id = model_id.strip() if isinstance(model_id, str) else ""
+    ceiling = auggie_meter.ceiling_for(model_id, ctx_cfg)
+    tokens = auggie_meter.payload_tokens(payload)
+    reason = None
     if tokens is None:
-        tpath = payload.get("transcript_path") or payload.get("transcriptPath")
-        if tpath:
-            tokens = _estimate_transcript_tokens(tpath)
-    if tokens is None:
-        tokens = int(prev.get("estimated_tokens") or 0)
+        tokens, reason = auggie_meter.log_reading(workspace, native if native == sid else None, env)
 
-    ratio = (tokens / float(ceiling)) if ceiling > 0 else 0.0
-    if ratio >= rs_pct:
+    ratio = tokens / ceiling if tokens is not None else 0.0
+    if tokens is None:
+        mark = None
+    elif ratio >= rs_pct:
         mark = "RESPAWN"
     elif ratio >= cp_pct:
         mark = "CHECKPOINT"
@@ -1141,17 +1119,8 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
 
     auggie_cfg = ((prefs.get("models") or {}).get("auggie")) or {}
     default_model = str(auggie_cfg.get("default") or auggie_cfg.get("workhorse") or "Auggie")
-    model_obj = payload.get("model") if isinstance(payload.get("model"), dict) else {}
-    model_id = str(model_obj.get("id") or "")
     model_display = str(model_obj.get("display_name") or "")
-    raw_model_str = (
-        str(payload.get("model"))
-        if isinstance(payload.get("model"), str)
-        else str(payload.get("modelName") or prev.get("model") or "")
-    )
-    model_label = _format_model_name(
-        model_display, model_id or raw_model_str, fallback=default_model
-    )
+    model_label = _format_model_name(model_display, model_id, fallback=default_model)
 
     budget_usd = float(auggie_cfg.get("monthly_budget_usd", 200))
     credits = payload.get("credits") if isinstance(payload.get("credits"), dict) else {}
@@ -1186,30 +1155,32 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
             bname = "steady"
             quota_txt = "auggie ?"
 
-    try:
-        os.makedirs(cache_dir, exist_ok=True)
-        tmp = cache_path + ".tmp.%d" % os.getpid()
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(
-                {
+    if cache_path:
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            tmp = cache_path + ".tmp.%d" % os.getpid()
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({
                     "session_id": sid,
                     "host": "auggie",
+                    "launch": launch,
                     "workspace": workspace,
                     "model": model_label,
-                    "estimated_tokens": int(tokens),
-                    "ceiling_tokens": int(ceiling),
+                    "model_id": model_id,
+                    "estimated_tokens": tokens,
+                    "ceiling_tokens": ceiling,
                     "mark": mark,
                     "band": bname,
                     "updated_at_epoch": round(now, 3),
-                },
-                fh,
-                indent=2,
-            )
-        os.replace(tmp, cache_path)
-    except OSError:
-        pass
+                }, fh, indent=2)
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
 
     return {
+        "reason": reason,
+        "workspace": workspace,
+        "respawn_pct": rs_pct,
         "state_lbl": state_lbl,
         "state_tok": state_tok,
         "model_label": model_label,
@@ -1226,6 +1197,12 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
 def render_statusline(payload, color=True, host="auto", env=None, now=None,
                       plain=False, ascii_mode=False, force_color=False, driver=None):
     """Render the unified single-line status bar across Antigravity, Claude Code, and Auggie."""
+    return statusline_with_state(payload, color, host, env, now, plain, ascii_mode, force_color, driver)[0]
+
+
+def statusline_with_state(payload, color=True, host="auto", env=None, now=None,
+                          plain=False, ascii_mode=False, force_color=False, driver=None):
+    """Give hooks the same reading as the display even if the cache cannot be written."""
     env = os.environ if env is None else env
     now = time.time() if now is None else float(now)
     payload = payload if isinstance(payload, dict) else {}
@@ -1283,18 +1260,19 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None,
         else (term.TokenWarn if bname in ("conserve", "paced") else term.TokenOK)
     )
 
-    ctx_k = int(round(tokens / 1000.0))
-    ceil_k = int(round(ceiling / 1000.0))
-    # The Antigravity meter rounds its ratio to four places before rendering.
-    display_ratio = Decimal(tokens) / ceiling if resolved_host == "agy" and tokens and ceiling > 0 else ratio
-    pct_i = _display_percent(display_ratio)
-    bar_str = _bar(ratio, width=8)
+    if tokens is None:
+        ctx_body = st["reason"]
+        mark_tok = term.TokenWarn
+    else:
+        ctx_k = int(round(tokens / 1000.0))
+        ceil_k = round(Decimal(ceiling) / 1000)
+        pct_i = _display_percent(Decimal(tokens) / ceiling) if ceiling > 0 else 0
+        ctx_body = "%s %dk/%dk (%d%% %s)" % (_bar(ratio), ctx_k, ceil_k, pct_i, mark)
 
     open_g = _count_open_gates(env=env)
     open_q = _count_open_questions(workspace) if workspace else 0
     obs_alert = _observer_alert(env=env, now=now)
 
-    ctx_body = "%s %dk/%dk (%d%% %s)" % (bar_str, ctx_k, ceil_k, pct_i, mark)
     parts = [
         term.paint_token("Agentik", term.TokenTitle, mode),
         term.paint_token(repo_label, term.TokenAccent, mode),
@@ -1314,6 +1292,8 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None,
         # Right after ctx so narrow terminals keep it when the model name drops.
         bold_prefix = term.BOLD if mode.color else ""
         parts.insert(5, bold_prefix + term.paint_token(handover_txt, htok, mode))
+    if tokens is not None and ceiling > 0:
+        parts.append(format_meter(tokens, ceiling))
     use_ascii = mode.ascii
     tight = 0 < width < 120
     if helpers_txt:
@@ -1340,7 +1320,7 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None,
         parts.pop(3)
 
     sep = " %s " % term.paint_token("\u00b7", term.TokenMuted, mode)
-    return sep.join(parts)
+    return sep.join(parts), st
 
 
 def cmd_statusline(args, out, err):

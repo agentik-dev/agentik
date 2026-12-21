@@ -59,7 +59,6 @@ DEFAULT_PREFERENCES = {
         "ceiling_tokens": 350000,
         "checkpoint_pct": 0.80,
         "respawn_pct": 0.90,
-        "auggie_ceiling_tokens": 140000,
         "swarm_wave_cutoff_pct": 0.70,
         "swarm_drain_ceiling_tokens": 450000,
         "auto_handover_unattended": True,
@@ -600,7 +599,7 @@ def _extract_host_defaults_only(doc):
     return sub
 
 
-def load_merged_preferences(cwd=None, env=None):
+def load_merged_preferences(cwd=None, env=None, sources=None):
     """Return `(merged_preferences, layers)` from default, user, tree, repo, and local files."""
     cwd = os.getcwd() if cwd is None else os.path.abspath(cwd)
     env = os.environ if env is None else env
@@ -615,6 +614,20 @@ def load_merged_preferences(cwd=None, env=None):
         if os.path.isfile(sub_cfg):
             merged = deep_merge(merged, _extract_host_defaults_only(load_yaml_file(sub_cfg)))
 
+    def merge_file(path, layer):
+        # The two user files share a layer. Keep the exact supplying file even
+        # when the later file or a higher layer changes another context key.
+        doc = load_yaml_file(path)
+        context = doc.get("context")
+        key = "auggie_ceiling_tokens"
+        if isinstance(context, dict) and key in context:
+            value = context[key]
+            if type(value) is not int or value <= 0:
+                del context[key]
+            elif sources is not None:
+                sources["context." + key] = (layer, path)
+        return deep_merge(merged, doc)
+
     prefs_path = os.path.join(cfg_home, "agentik", "preferences.yaml")
     cfg_path = os.path.join(cfg_home, "agentik", "config.yaml")
     prefs_present = os.path.isfile(prefs_path)
@@ -623,9 +636,9 @@ def load_merged_preferences(cwd=None, env=None):
     user_path = cfg_path if cfg_present else prefs_path
     layers.append({"name": "user", "path": user_path, "present": user_present, "travels": False})
     if prefs_present:
-        merged = deep_merge(merged, load_yaml_file(prefs_path))
+        merged = merge_file(prefs_path, "user")
     if cfg_present:
-        merged = deep_merge(merged, load_yaml_file(cfg_path))
+        merged = merge_file(cfg_path, "user")
 
     top = find_git_top(cwd)
     if top:
@@ -634,7 +647,7 @@ def load_merged_preferences(cwd=None, env=None):
         tree_present = os.path.isfile(tree_cfg)
         if tree_present:
             layers.append({"name": "tree", "path": tree_cfg, "present": True, "travels": False})
-            merged = deep_merge(merged, load_yaml_file(tree_cfg))
+            merged = merge_file(tree_cfg, "tree")
 
         claude_repo_cfg = os.path.join(top, ".claude", "agentik", "config.yaml")
         if os.path.isfile(claude_repo_cfg):
@@ -644,13 +657,13 @@ def load_merged_preferences(cwd=None, env=None):
         repo_present = os.path.isfile(repo_cfg)
         layers.append({"name": "repo", "path": repo_cfg, "present": repo_present, "travels": True})
         if repo_present:
-            merged = deep_merge(merged, load_yaml_file(repo_cfg))
+            merged = merge_file(repo_cfg, "repo")
 
         local_cfg = os.path.join(top, ".agentik", "config.local.yaml")
         local_present = os.path.isfile(local_cfg)
         layers.append({"name": "local", "path": local_cfg, "present": local_present, "travels": False})
         if local_present:
-            merged = deep_merge(merged, load_yaml_file(local_cfg))
+            merged = merge_file(local_cfg, "local")
 
     return merged, layers
 

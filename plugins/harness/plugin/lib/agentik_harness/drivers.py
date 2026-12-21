@@ -153,6 +153,18 @@ def read_contract(env=None):
     return Contract(driver, _session_id(env, driver), role)
 
 
+def auggie_native_id(payload, env):
+    """The literal session id for a log lookup, before any cache-safe hashing."""
+    for key in _PAYLOAD_ID_FIELDS:
+        if payload.get(key) not in (None, ""):
+            return payload[key]
+    if env.get("AGENTIK_DRIVER") == "auggie" and env.get("AGENTIK_SESSION_ID"):
+        return env["AGENTIK_SESSION_ID"]
+    if env.get("AGENTIK_DRIVER") in (None, "", "auggie"):
+        return env.get("AUGMENT_SESSION_ID") or env.get("AUGGIE_SESSION_ID")
+    return None
+
+
 def contract_for_hook(host, payload, env=None):
     """The contract of a process started by `<launcher> hook --host <host> <Event>`.
 

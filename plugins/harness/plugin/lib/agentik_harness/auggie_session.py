@@ -8,7 +8,7 @@ import stat
 import time
 import uuid
 
-from . import drivers
+from . import auggie_meter, drivers
 from .band import modify_meter, patch_meter, read_meter, valid_conversation_id
 from .conversations_client import _emit_json, _has_live_interactive_supervisor, build_handover_prompt
 from .session_loop import MIN_USER_TURNS
@@ -81,17 +81,41 @@ def _count_turn(doc, payload, prompt):
         doc["user_turns"] = len(seen)
 
 
-def observe(event, payload, sid, mark, env):
+def _owns(doc, key, sid, workspace, env):
+    """Allow initial binding or a match on this live generation, session and workspace."""
+    return (sid and workspace and not doc.get("closed")
+            and doc.get("conversation_id") == key
+            and doc.get("supervisor_pid") == env.get("AGENTIK_SUPERVISOR_PID")
+            and doc.get("session_id", sid) == sid
+            and doc.get("workspace", workspace) == workspace)
+
+
+def launch_state(payload, sid, workspace, env):
+    """Only an eligible parent can read this launch's model or publish its display."""
+    key = _active(env)
+    if key and workspace and auggie_meter.parent_event(payload, env):
+        doc = read_meter(key, env) or {}
+        if _owns(doc, key, sid, os.path.realpath(workspace), env):
+            return doc
+    return None
+
+
+def observe(event, payload, sid, mark, env, workspace):
     """Bind this generation to one session and ask for a handover at most once."""
     key = _active(env)
-    if not key or not sid or payload.get("agent_id") or payload.get("parent_session_id"):
+    if not key or not workspace or not auggie_meter.parent_event(payload, env):
         return {}
+    workspace = os.path.realpath(workspace)
+    model = auggie_meter.model_id(payload)
     reply = {}
 
     def update(doc):
-        if doc.get("closed") or doc.get("session_id", sid) != sid:
+        if not _owns(doc, key, sid, workspace, env):
             return None
         doc["session_id"] = sid
+        doc["workspace"] = workspace
+        if model:
+            doc["model_id"] = model
         if event in ("UserPromptSubmit", "PreToolUse"):
             doc["agent_state"] = "working"
             prompt = _prompt(payload)

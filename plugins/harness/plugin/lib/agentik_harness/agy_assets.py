@@ -3,6 +3,7 @@
 import json
 
 from . import VERSION, drivers
+from .auggie_meter import FALLBACK, STANDARD, WIDE
 
 __all__ = [
     "auggie_rules_markdown",
@@ -380,12 +381,18 @@ def auggie_rules_markdown(prefs):
     """Compact <2 KB `.augment/rules/agentik.md` rule sheet for the $200/month Auggie tier."""
     models = (prefs.get("models") or {}).get("auggie") or {}
     budget = int(models.get("monthly_budget_usd", 200))
-    ctx = int((prefs.get("context") or {}).get("auggie_ceiling_tokens", 140000))
+    ctx = (prefs.get("context") or {}).get("auggie_ceiling_tokens")
+    limit = (
+        "Use the configured limit of {:,} tokens.".format(ctx)
+        if type(ctx) is int and ctx > 0 else
+        "The model window selects the token limit automatically "
+        "({:,} for 200K, {:,} for 1M, {:,} for an unknown model).".format(STANDARD, WIDE, FALLBACK)
+    )
     return """# Agentik Work Profile (`auggie_work`, $%d/month cap)
 
 - **Credit discipline.** Operate single-threaded with zero unsolicited subagent fan-out. Prefer targeted file reads (`read_file` line ranges and symbol search) over broad directory dumps.
 - **Narrative and vocabulary.** Lead with the conclusion and exact file paths. Never use em-dashes or bare internal row identifiers; follow `.agentik/vocabulary.yaml` when present.
 - **CLI style contract.** Build Go CLIs on `github.com/agentik-dev/cli-base` and Python CLIs on `agentik_term`: `unknown` never exits `0`, `--json` never alters exit codes, `Visible(Screen) == NO_COLOR`, and runnable `fix` commands stand unprefixed on their own lines.
 - **Decisions and scope.** Read `AGENTS.md` / `DECISIONS.md` before changing a decided area. Execute S1-S3 items on `HANDOFF.md` and log S4 ideas in `NICE_TO_HAVE.md`. Never edit `DECISIONS.md`, `CLAUDE.md`, or `AGENTS.md` directly.
-- **Context ceiling.** Keep sittings under `%s` tokens; write a concise handover in `history/sittings/` before starting a fresh session rather than compacting.
-""" % (budget, "{:,}".format(ctx))
+- **Context ceiling.** %s Write a concise handover in `history/sittings/` before starting a fresh session rather than compacting.
+""" % (budget, limit)

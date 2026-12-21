@@ -930,7 +930,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         line = render_statusline(aug_payload, color=False, now=1796533200.0)
         self.assertNotIn("\n", line)
         self.assertIn("Agentik · sample-repo · READY · Claude Sonnet 4.5", line)
-        self.assertIn("30k/140k (21% OK)", line)
+        self.assertIn("30k/180k (17% OK)", line)
         self.assertIn("band steady ($30/$200 mo · 15%)", line)
 
         # Auggie UserPromptSubmit hook emits single-line systemMessage and zero model context at OK
@@ -943,10 +943,10 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertNotIn("\n", resp_ok["systemMessage"])
         self.assertNotIn("hookSpecificOutput", resp_ok)
 
-        # Crossing 90% of 140k (126k+) adds RESPAWN additionalContext on UserPromptSubmit
+        # Crossing 90% of Sonnet's 180k (162k+) adds RESPAWN additionalContext on UserPromptSubmit
         resp_rs = handle_auggie_hook_event(
             "UserPromptSubmit",
-            {"session_id": "aug-1", "cwd": self.repo, "usage": {"total_tokens": 130000}},
+            {"session_id": "aug-1", "cwd": self.repo, "usage": {"total_tokens": 162000}},
         )
         self.assertIn("RESPAWN", resp_rs["systemMessage"])
         self.assertIn("RESPAWN", resp_rs["hookSpecificOutput"]["additionalContext"])
