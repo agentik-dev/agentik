@@ -3502,7 +3502,10 @@ def _gate_wait_chain(root, args, env) -> int:
 
 def _gate_wait(root, gid: str, timeout, as_json: bool, strict: bool = False, *, observe=False) -> int:
     from . import gate
-    rc, result = gate.wait(root, gid, timeout=timeout, follow=True, observe=observe)      # hw5 F3
+    from . import codex_process
+    with codex_process.awake(bool(os.environ.get("CODEX_THREAD_ID") or
+                                  os.environ.get("AGENTIK_CODEX_CHAIN"))):
+        rc, result = gate.wait(root, gid, timeout=timeout, follow=True, observe=observe)
     if rc == 2:
         _die(f"gate wait: no gate {gid[:40]!r} under {gate.gate_dir(root)}; "
              "agentik session gate status lists them", 2)

@@ -36,7 +36,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import charter, chain, codex_record, hooks, ledger, resolver, store
+from . import charter, chain, codex_process, codex_record, hooks, ledger, resolver, store
 from agentik_runner import launch
 from agentik_runner.process import ProcessEffects, _status
 
@@ -252,6 +252,18 @@ def _own_group() -> None:                       # runs in the child, before exec
 class Effects(ProcessEffects):
     """The Codex launcher's seam: the child in a group of its own, signalled as a group."""
 
+    log = None
+
+    def say(self, line):
+        if self.log is None:
+            return super().say(line)
+        try:
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(self.log, flags, 0o600), "a") as stream:
+                print(line, file=stream)
+        except OSError:
+            pass  # Never print over a child's TUI.
+
     def spawn(self, argv, env):
         return subprocess.Popen(list(argv), env=env, preexec_fn=_own_group)
 
@@ -398,8 +410,21 @@ class Chain:
                 self.fx.tty_restore(attrs)
                 self.fx.say(f"{self.name}: codex did not start ({e})")
                 return self._stop(None, "spawn", 1, 0)
-            rc, ended_by, why, record = self._watch(proc, start)
-            self.fx.tty_restore(attrs)              # before anything prints
+            self.fx.log = self.home / "chain.log"
+            forced = True
+            try:
+                with codex_process.awake():
+                    rc, ended_by, why, record = self._watch(proc, start)
+                    forced = bool(ended_by) or rc < 0
+            except BaseException:
+                self.fx.send(proc, signal.SIGKILL)
+                self.fx.wait(proc, self.kill_grace)
+                raise
+            finally:
+                self.fx.tty_restore(attrs)
+                if forced:
+                    codex_process.restore_screen()
+                self.fx.log = None
             seconds = round(self.fx.now() - start)
             sid = record.meta.get("id") if record is not None and record.meta else None
             if record is not None:
@@ -494,7 +519,7 @@ class Chain:
                 if ended_by == "launcher" and now - term_at >= self.grace:
                     self.fx.send(proc, signal.SIGTERM)
                     ended_by, term_at = "term", now
-                elif ended_by == "term" and now - term_at >= self.kill_grace:
+                elif ended_by in ("signal", "term") and now - term_at >= self.kill_grace:
                     self.fx.send(proc, signal.SIGKILL)
                     ended_by = "kill"
                 continue
@@ -612,9 +637,9 @@ class Chain:
         def record(signum, frame):
             self.got.append(signum)
         old = {}
-        for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGTERM):
+        for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGTERM, signal.SIGTTOU):
             try:
-                old[s] = signal.signal(s, record)
+                old[s] = signal.signal(s, signal.SIG_IGN if s == signal.SIGTTOU else record)
             except (OSError, ValueError):
                 pass
         return old

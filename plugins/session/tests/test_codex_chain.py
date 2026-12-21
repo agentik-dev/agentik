@@ -1284,3 +1284,37 @@ def test_codex_hook_meter_and_denial(box):
     assert "CHECKPOINT" in p.stdout
     path = box["state"] / "sessions" / env["CODEX_THREAD_ID"] / "meter.json"
     assert json.loads(path.read_text())["pct_context"] == 82
+
+
+def test_codex_process_cleanup(box, monkeypatch):
+    from unittest.mock import Mock
+    from claude_session import codex_process as cp
+    helper = Mock()
+    monkeypatch.setattr(cp.sys, "platform", "darwin")
+    popen = Mock(return_value=helper)
+    monkeypatch.setattr(cp.subprocess, "Popen", popen)
+    with pytest.raises(RuntimeError):
+        with cp.awake():
+            raise RuntimeError("cut")
+    assert popen.call_args[0][0][:2] == ["/usr/bin/caffeinate", "-i"]
+    helper.terminate.assert_called_once()
+    helper.wait.assert_called_once()
+    fx = codex_chain.Effects()
+    fx.log = box["tmp"] / "chain.log"
+    fx.say("hold")
+    assert "hold" in fx.log.read_text()
+    c = codex_chain.Chain("demo", [], "start", box["state"], fx, {}, cwd=box["crate"])
+    old = c._trap()
+    try:
+        assert signal.getsignal(signal.SIGTTOU) == signal.SIG_IGN
+    finally:
+        c._untrap(old)
+
+
+def test_codex_forced_screen_restoration(monkeypatch):
+    from claude_session import codex_process as cp
+    writes = []
+    monkeypatch.setattr(cp.os, "isatty", lambda fd: True)
+    monkeypatch.setattr(cp.os, "write", lambda fd, data: writes.append(data))
+    cp.restore_screen()
+    assert b"\x1b[?1049l" in b"".join(writes)
