@@ -734,9 +734,10 @@ def base(root):
 
 def grafts_file(root):
     """hq R13: the repository's graft file (`info/grafts`, or where GIT_GRAFT_FILE points) where
-    it exists, else None."""
+    it exists, else None. The null device holds no graft, and git given it reads no
+    `info/grafts`, so it is none."""
     out = git(root, "rev-parse", "--path-format=absolute", "--git-path", "info/grafts")[1]
-    return out if out and os.path.lexists(out) else None
+    return out if out and out != os.devnull and os.path.lexists(out) else None
 
 
 def info_attributes_refusal(root):

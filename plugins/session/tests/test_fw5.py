@@ -228,6 +228,124 @@ def test_fw5_f1_gits_reason_on_stdout_reaches_stderr(repo):
     assert "nothing" in err and repo.took() == ["a.txt"], err
 
 
+def graft_rule(monkeypatch):
+    """s2-gate-graft-advice R2: the gate's two settings, GIT_ADVICE unset by the test, so git
+    prints its graft advice as a git older than 2.46 does under the rule."""
+    monkeypatch.setenv("GIT_GRAFT_FILE", os.devnull)
+    monkeypatch.setenv("GIT_NO_REPLACE_OBJECTS", "1")
+    monkeypatch.delenv("GIT_ADVICE", raising=False)
+
+
+def test_graft_advice_is_no_reason_and_stdouts_reason_is_written(repo, monkeypatch):
+    """R2: where git's stderr holds its `hint:` lines alone, the reason is stdout's. The check's
+    own git calls write theirs to the caller's stderr before it: the reason is the last line."""
+    graft_rule(monkeypatch)
+    repo.write("a.txt", "mine\n")
+    rc, out, err = repo.commit("a.txt", check=f"sh -c 'git add a.txt && {OTHER} commit -qm t'")
+    assert (rc, out) == (1, "commit scratch: red commit exit 1\n")
+    assert err.endswith("nothing to commit, working tree clean\n"), err
+    assert repo.took() == ["a.txt"], err
+
+
+def test_graft_advice_is_dropped_from_gits_other_stderr_lines(repo, monkeypatch):
+    """R2: where git's stderr holds other lines, they are written in their order, the advice
+    lines left out."""
+    hook = repo.path / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho 'made-up reason one' >&2\necho 'made-up reason two' >&2\n"
+                    "exit 1\n")
+    hook.chmod(0o755)
+    graft_rule(monkeypatch)
+    repo.write("a.txt", "mine\n")
+    rc, out, err = repo.commit("a.txt")
+    assert (rc, out) == (1, "commit scratch: red commit exit 1\n")
+    lines = err.splitlines()
+    assert "hint:" not in err, err
+    assert lines.index("made-up reason one") < lines.index("made-up reason two"), err
+
+
+def _hook(repo, body):
+    hook = repo.path / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\n" + body)
+    hook.chmod(0o755)
+
+
+@pytest.mark.parametrize("body,said", [
+    ("echo 'hint: run the formatter first' >&2\nexit 1\n", "hint: run the formatter first\n"),
+    # git sends a hook's stdout to its own stderr
+    ("echo 'hint: on the hook stdout'\nexit 1\n", "hint: on the hook stdout\n")])
+def test_r8_a_stderr_of_hint_lines_alone_with_no_stdout_is_still_the_reason(repo, monkeypatch,
+                                                                             body, said):
+    """s2-gate-graft-advice R8: where the filtered text and stdout are both empty, the verb
+    writes git's stderr as it came: a reason is never lost."""
+    for name in ("GIT_GRAFT_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_ADVICE"):
+        monkeypatch.delenv(name, raising=False)
+    _hook(repo, body)
+    repo.write("a.txt", "mine\n")
+    rc, out, err = repo.commit("a.txt")
+    assert (rc, out) == (1, "commit scratch: red commit exit 1\n")
+    assert said in err, err
+
+
+HINT = "echo 'hint: run the formatter first' >&2\n"
+
+
+@pytest.mark.parametrize("body,said,rule", [
+    ("echo >&2\n" + HINT, "\nhint: run the formatter first\n", False),         # J1
+    (HINT + "echo >&2\n", "hint: run the formatter first\n\n", False),         # J2
+    ("echo '   ' >&2\n" + HINT, "   \nhint: run the formatter first\n", False),  # J3
+    ("echo >&2\n" + HINT, "\nhint: run the formatter first\n", True)])         # J8
+def test_r11_a_blank_line_beside_hint_lines_with_no_stdout_gives_stderr_as_it_came(
+        repo, monkeypatch, body, said, rule):
+    """s2-gate-graft-advice R11: an empty or blank line beside the `hint:` lines is no reason;
+    with nothing on stdout the verb writes git's stderr as it came."""
+    for name in ("GIT_GRAFT_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_ADVICE"):
+        monkeypatch.delenv(name, raising=False)
+    if rule:
+        graft_rule(monkeypatch)
+    _hook(repo, body + "exit 1\n")
+    repo.write("a.txt", "mine\n")
+    rc, out, err = repo.commit("a.txt")
+    assert (rc, out) == (1, "commit scratch: red commit exit 1\n")
+    if rule:
+        assert said in err, err
+    else:
+        assert err == said, err
+
+
+def test_r11_a_blank_line_beside_hint_lines_with_stdout_gives_stdouts_reason(repo):
+    """R11: the same stderr beside git's reason on stdout ("nothing to commit"): stdout's."""
+    _hook(repo, "echo >&2\n" + HINT + "exit 0\n")
+    repo.write("a.txt", "mine\n")
+    rc, out, err = repo.commit("a.txt", check=f"sh -c 'git add a.txt && {OTHER} commit -qm t'")
+    assert (rc, out) == (1, "commit scratch: red commit exit 1\n")
+    assert err.endswith("nothing to commit, working tree clean\n"), err
+    assert repo.took() == ["a.txt"], err
+
+
+def test_r11_a_real_reason_and_a_blank_line_keep_both_and_lose_the_advice(repo):
+    """R11 (A2): a plain line and a blank line beside a `hint:` line: the two, in their order."""
+    _hook(repo, "echo 'made-up reason' >&2\necho >&2\n" + HINT + "exit 1\n")
+    repo.write("a.txt", "mine\n")
+    rc, out, err = repo.commit("a.txt")
+    assert (rc, out) == (1, "commit scratch: red commit exit 1\n")
+    assert err == "made-up reason\n\n", err
+
+
+def test_r10_a_line_holding_hint_past_its_start_or_indented_is_kept(repo, monkeypatch):
+    """s2-gate-graft-advice R10 (M9, M10): only a line that opens `hint:` is advice. A plain line
+    beside them, so the filtered text is never empty and R8's stderr as it came masks no drop."""
+    _hook(repo, "echo 'made-up reason' >&2\necho 'lint: a.txt:1: hint: use tabs' >&2\n"
+                "echo '  hint: indented' >&2\nexit 1\n")
+    graft_rule(monkeypatch)
+    repo.write("a.txt", "mine\n")
+    rc, out, err = repo.commit("a.txt")
+    assert (rc, out) == (1, "commit scratch: red commit exit 1\n")
+    lines = err.splitlines()
+    assert "lint: a.txt:1: hint: use tabs" in lines and "  hint: indented" in lines, err
+
+
 # ---- R3 (n78): checkpoint --commit <paths...> -------------------------------------------------
 
 @pytest.fixture

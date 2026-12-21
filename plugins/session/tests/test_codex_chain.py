@@ -138,6 +138,8 @@ elif act == "plain":
     charter("Build the next item.")
 if act != "norecord":
     write(sid, [task_complete(time.time())])
+if act == "two":
+    log.with_suffix(".ready").touch()
 if act == "quit":
     sys.exit(0)
 end = time.time() + float(os.environ.get("STUB_WAIT", "4"))
@@ -173,6 +175,25 @@ def box(tmp_path, monkeypatch):
 class Fx(codex_chain.Effects):
     def __init__(self, env):
         self.env, self.said = env, []
+
+    def spawn(self, argv, env):
+        proc = super().spawn(argv, env)
+        if env.get("STUB_PLAN") != "two":
+            return proc
+        # The first observation must see both closed records, even on a slow start.
+        ready = Path(env["STUB_LOG"]).with_suffix(".ready")
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            if time.monotonic() >= deadline:
+                proc.kill()
+                proc.wait(timeout=5)
+                pytest.fail("Codex stub did not finish both records within 10 seconds")
+            try:
+                rc = proc.wait(timeout=0.02)
+            except subprocess.TimeoutExpired:
+                continue
+            pytest.fail(f"Codex stub exited with {rc} before both records were ready")
+        return proc
 
     def environ(self):
         return dict(self.env)

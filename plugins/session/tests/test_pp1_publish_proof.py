@@ -236,3 +236,17 @@ def test_f1_a_cut_or_unrun_check_is_no_red(pub, capsys, case):
     assert pub.count() == 2 and pub.record(again)["exit"] == 0
     rc, out, err = publish_(pub)
     assert rc == 0 and pushed(pub, s, out, err), err
+
+
+# s2-gate-graft-advice R7: a check record written before the rule set GIT_ADVICE proves a publish.
+
+@pytest.mark.parametrize("lost", [("GIT_ADVICE",),
+                                  ("GIT_ADVICE", "GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE")])
+def test_r7_a_record_without_the_advice_name_still_proves(pub, lost):
+    gid = pub.check()
+    rec = pub.record(gid)
+    pub.rewrite(gid, env={k: v for k, v in rec["env"].items() if k not in lost})
+    s = forward(pub)
+    rc, out, err = publish_(pub)
+    assert rc == 0 and pushed(pub, s, out, err), err
+    assert ("the check record %s of main's tree, main's head its checked head\n" % gid) in err
