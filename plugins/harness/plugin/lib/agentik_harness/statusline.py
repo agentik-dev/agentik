@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import time
+from decimal import Decimal, ROUND_HALF_UP
 
 from agentik_term import term
 
@@ -22,6 +23,7 @@ from .band import (
     _count_open_gates,
     _count_open_questions,
     _estimate_transcript_tokens,
+    _extract_groups,
     _fmt_duration,
     classify_auggie_band,
     classify_band,
@@ -605,7 +607,49 @@ def _select_claude_account_band(aband, sid):
     return aband
 
 
-def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, env, now):
+def _display_percent(fraction):
+    return int((Decimal(str(fraction)) * 100).to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def _weekly(used, mode):
+    if used is None:
+        return "7d ?"
+    pct = _display_percent(used)
+    tone = term.TokenBroken if pct >= 95 else term.TokenWarn if pct >= 81 else term.TokenOK
+    return term.paint_token("7d %d%% used" % pct, tone, mode)
+
+
+def _windows(used_5h, used_7d, reset_5h, reset_7d, now, mode, show_missing=False):
+    # Keep the reset beside its own figure. A missing reset is not a reset right now.
+    parts = []
+    if used_5h is not None or show_missing:
+        text = "5h ?" if used_5h is None else "5h %d%%" % _display_percent(used_5h)
+        if used_5h is not None and reset_5h is not None:
+            text += ", " + _fmt_duration(reset_5h - now)
+        parts.append(text)
+    if used_7d is not None or show_missing:
+        text = _weekly(used_7d, mode)
+        if used_7d is not None and reset_7d is not None:
+            text += ", " + _fmt_duration(reset_7d - now)
+        parts.append(text)
+    return " · ".join(parts)
+
+
+def _agy_used(group):
+    # Pacing defaults an absent bucket to full allowance. Only a reading belongs on screen.
+    value = group.get("remaining_fraction")
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+    remaining = _finite(value)
+    if remaining is None or not 0 <= remaining <= 1:
+        return None
+    return 1 - Decimal(str(remaining))
+
+
+def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, env, now, mode):
     ceiling = int(ctx_cfg.get("ceiling_tokens", 350000))
     exact_tokens = _extract_exact_tokens(payload)
     tpath = payload.get("transcript_path") or payload.get("transcriptPath")
@@ -632,9 +676,18 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
     model_display = str(model_obj.get("display_name") or "")
     raw_model_str = str(payload.get("model")) if isinstance(payload.get("model"), str) else ""
     model_label = _format_model_name(model_display, model_id or raw_model_str, fallback="auto")
-    band_info = classify_band(
-        raw_usage, prefs=prefs, now=now, model=(model_id or model_label)
-    )
+    groups = _extract_groups(raw_usage)
+    try:
+        band_info = classify_band(raw_usage, prefs=prefs, now=now, model=(model_id or model_label))
+    except (ValueError, TypeError, OverflowError):
+        # Only retry a malformed host reading. Never edit the cached groups or pacing defaults.
+        clean = []
+        for group in groups.values():
+            if "remaining_fraction" in group and _agy_used(group) is None:
+                group = dict(group)
+                group.pop("remaining_fraction")
+            clean.append(group)
+        band_info = classify_band({"groups": clean}, prefs=prefs, now=now, model=(model_id or model_label))
     cid = str(payload.get("conversation_id") or payload.get("session_id") or "")
     meter_doc = _persist_live_telemetry(
         cid, payload, workspace, model_label, tokens, ceiling, mark, band_info,
@@ -662,27 +715,19 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
 
     bname = band_info["band"]
     buckets = band_info.get("buckets") or {}
+    quota_txt = ""
     if band_info.get("source_available"):
-        u5 = int(round((band_info.get("used_5h") or 0.0) * 100))
-        uw = int(round((band_info.get("used_7d") or 0.0) * 100))
-        rst = band_info.get("reset_5h_in") or ""
-        rst_part = (", %s" % rst) if rst else ""
-        if "gemini" in buckets and "claude" in buckets:
-            act = band_info.get("bucket") if band_info.get("bucket") in ("claude", "gemini") else "gemini"
-            other = "gemini" if act == "claude" else "claude"
-            other_uw = int(round((buckets[other].get("used_7d") or 0.0) * 100))
-            if width == 0 or width >= 135:
-                quota_txt = "%s (%s 5h %d%% · wk %d%% · %s wk %d%%%s)" % (
-                    bname, act, u5, uw, other, other_uw, rst_part
-                )
-            else:
-                quota_txt = "%s (%s 5h %d%% · wk %d%%%s)" % (
-                    bname, act, u5, uw, rst_part
-                )
-        else:
-            quota_txt = "%s (5h %d%% · wk %d%%%s)" % (bname, u5, uw, rst_part)
-    else:
-        quota_txt = bname
+        act = band_info["bucket"]
+        prefix = "3p" if act == "claude" else "gemini"
+        five = groups.get(prefix + "-5h", {})
+        week = groups.get(prefix + "-weekly", {})
+        quota_txt = act + " " + _windows(
+            _agy_used(five), _agy_used(week), _parse_reset_epoch(five.get("reset_time")),
+            _parse_reset_epoch(week.get("reset_time")), now, mode, show_missing=True,
+        )
+        if len(buckets) > 1 and (width == 0 or width >= 135):
+            other, key = ("gemini", "gemini-weekly") if act == "claude" else ("claude", "3p-weekly")
+            quota_txt += " · %s %s" % (other, _weekly(_agy_used(groups.get(key, {})), mode))
 
     subagents = payload.get("subagents") if isinstance(payload.get("subagents"), list) else []
     running_subs = sum(1 for s in subagents if isinstance(s, dict) and s.get("status") == "running")
@@ -823,7 +868,7 @@ def _first_seen(sid, pairs, now, env):
     return seen
 
 
-def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
+def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now, mode):
     sid = str(
         payload.get("session_id")
         or (env.get("CLAUDE_CODE_SESSION_ID") if env else "")
@@ -949,27 +994,16 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
         used_7d = _band_fraction(fill.get("P7"))
     if ep_5h is None and fill.get("window") != "none":
         ep_5h = _parse_reset_epoch(fill.get("resetsAt"))
+    # The policy fallback may name a five-hour reset. Use it for display only
+    # when the legacy band explicitly reports no five-hour window.
+    week_reset = ep_7d or _band_week_epoch(fill)
     if ep_7d is None:
         ep_7d = _parse_reset_epoch(fill.get("until") or fill.get("resetsAt"))
+        if week_reset is None and fill.get("window") == "none":
+            week_reset = ep_7d
 
     bname = _classify_fractions(used_5h, used_7d, ep_5h, ep_7d, prefs, now)
-    if used_5h is not None and used_7d is not None:
-        rst_ep = ep_5h if ep_5h is not None else ep_7d
-        rst = _fmt_duration((rst_ep - now) if rst_ep is not None else None) if rst_ep else ""
-        rst_part = (", %s" % rst) if rst else ""
-        quota_txt = "%s (5h %d%% · wk %d%%%s)" % (
-            bname, int(round(used_5h * 100)), int(round(used_7d * 100)), rst_part
-        )
-    elif used_7d is not None:
-        rst = _fmt_duration((ep_7d - now) if ep_7d is not None else None) if ep_7d else ""
-        rst_part = (", %s" % rst) if rst else ""
-        quota_txt = "%s (wk %d%%%s)" % (bname, int(round(used_7d * 100)), rst_part)
-    elif used_5h is not None:
-        rst = _fmt_duration((ep_5h - now) if ep_5h is not None else None) if ep_5h else ""
-        rst_part = (", %s" % rst) if rst else ""
-        quota_txt = "%s (5h %d%%%s)" % (bname, int(round(used_5h * 100)), rst_part)
-    else:
-        quota_txt = bname
+    quota_txt = _windows(used_5h, used_7d, ep_5h, week_reset, now, mode)
 
     helpers_n = 0
     subagents = payload.get("subagents") if isinstance(payload.get("subagents"), list) else []
@@ -1081,24 +1115,24 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
     if used_usd is not None and limit_usd > 0:
         frac = max(0.0, min(1.0, float(used_usd) / float(limit_usd)))
         bname = _classify_fractions(None, frac, None, None, prefs, now)
-        quota_txt = "%s ($%d/$%d mo · %d%%)" % (
-            bname, int(round(float(used_usd))), int(round(limit_usd)), int(round(frac * 100))
+        quota_txt = "$%d/$%d mo · %d%%" % (
+            int(round(float(used_usd))), int(round(limit_usd)), int(round(frac * 100))
         )
     elif used_pct is not None:
         frac = max(0.0, min(1.0, float(used_pct) / 100.0))
         bname = _classify_fractions(None, frac, None, None, prefs, now)
-        quota_txt = "%s (mo %d%% of $%d)" % (
-            bname, int(round(frac * 100)), int(round(limit_usd))
+        quota_txt = "mo %d%% of $%d" % (
+            int(round(frac * 100)), int(round(limit_usd))
         )
     else:
         auggie_usage = read_auggie_usage(refresh=False, ttl_seconds=600, env=env, now=now)
         if auggie_usage.get("used_ratio") is not None:
             frac = max(0.0, min(1.0, float(auggie_usage["used_ratio"])))
             bname = classify_auggie_band(frac, prefs=prefs)["band"]
-            quota_txt = "%s (auggie %d%%)" % (bname, int(round(frac * 100)))
+            quota_txt = "auggie %d%%" % int(round(frac * 100))
         else:
             bname = "steady"
-            quota_txt = "%s (auggie ?)" % bname
+            quota_txt = "auggie ?"
 
     try:
         os.makedirs(cache_dir, exist_ok=True)
@@ -1171,11 +1205,11 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None,
     width = int(payload.get("terminal_width") or 0)
 
     if resolved_host == "claude":
-        st = _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now)
+        st = _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now, mode)
     elif resolved_host == "auggie":
         st = _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env, now)
     else:
-        st = _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, env, now)
+        st = _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, env, now, mode)
 
     tokens = st["tokens"]
     ceiling = st["ceiling"]
@@ -1213,7 +1247,7 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None,
         term.paint_token(state_lbl, state_tok, mode),
         model_label,
         "ctx %s" % term.paint_token(ctx_body, mark_tok, mode),
-        "band %s" % term.paint_token(quota_txt, band_tok, mode),
+        "band " + term.paint_token(bname, band_tok, mode) + (" (%s)" % quota_txt if quota_txt else ""),
     ]
 
     handover_txt = st.get("handover_txt")
@@ -1235,15 +1269,12 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None,
         else:
             parts.append(helpers_txt)
     if open_g:
-        if tight:
-            parts.append(("g%d" if use_ascii else "\u2699%d") % open_g)
-        else:
-            parts.append("gate %d open" % open_g)
+        parts.append(("machine gates %d" if tight else "machine gates %d open") % open_g)
     if open_q:
         if tight:
             parts.append(("q%d" if use_ascii else "\u2696%d") % open_q)
         else:
-            parts.append("decisions %d open" % open_q)
+            parts.append("questions %d open" % open_q)
     if obs_alert:
         parts.append(term.paint_token("obs %s" % obs_alert, term.TokenWarn, mode))
     next_move_txt = st.get("next_move_txt")

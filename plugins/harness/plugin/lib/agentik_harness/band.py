@@ -1475,16 +1475,23 @@ def _count_open_gates(env=None):
         gdir = os.path.join(xdg, folder, "gate")
         if not os.path.isdir(gdir):
             continue
+        # Session gate.entries keeps both queued and running jobs here until completion.
+        queue = os.path.join(gdir, "queue")
         open_count = 0
         try:
-            for entry in os.listdir(gdir):
-                jdir = os.path.join(gdir, entry)
-                if not os.path.isdir(jdir):
-                    continue
-                if os.path.isfile(os.path.join(jdir, "job.json")) and not os.path.isfile(
-                    os.path.join(jdir, "result.json")
-                ):
-                    open_count += 1
+            with os.scandir(queue) as entries:
+                for entry in entries:
+                    if not re.fullmatch(r"\d{8}-\d{6}-[1-9]\d{0,11}\.json", entry.name):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        with open(entry.path, encoding="utf-8") as fh:
+                            job = json.load(fh)
+                    except (OSError, ValueError, RecursionError):
+                        continue
+                    if isinstance(job, dict) and job.get("id") == entry.name[:-5]:
+                        open_count += 1
         except OSError:
             pass
         return open_count
