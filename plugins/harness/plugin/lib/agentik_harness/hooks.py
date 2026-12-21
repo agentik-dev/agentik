@@ -1290,7 +1290,7 @@ def handle_auggie_hook_event(event, payload, env=None):
 
     if event == "PreToolUse" and env.get("AGENTIK_AUGGIE_LAUNCH"):
         from .auggie_session import observe
-        observe(event, payload, _hook_contract("auggie", payload, env=env).session_id, None, env)
+        observe(event, payload, _hook_contract("auggie", payload, env=env).session_id, None, env, cwd)
 
     if event == "PreToolUse":
         tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
@@ -1349,7 +1349,7 @@ def handle_auggie_hook_event(event, payload, env=None):
         resp = {"systemMessage": line, "continue": True}
         if env.get("AGENTIK_AUGGIE_LAUNCH"):
             from .auggie_session import observe
-            extra = observe(event, payload, contract.session_id, mark, env)
+            extra = observe(event, payload, contract.session_id, mark, env, reading["workspace"])
             if "systemMessage" in extra:
                 extra["systemMessage"] = line + " · " + extra["systemMessage"]
             resp.update(extra)

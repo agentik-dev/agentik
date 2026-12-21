@@ -110,6 +110,64 @@ class MeterTest(HarnessBase):
         for sid in ("../other", ".other", None, 123):
             self.assertNotIn("[meter:", self.auggie(session_id=sid)["systemMessage"])
 
+    def launch(self):
+        adapter = AuggieAdapter([])
+        supervisor = SessionSupervisor([], adapter=adapter, auto_rotate=True)
+        adapter.prepare(supervisor)
+        os.environ.update(supervisor.child_env())
+        return adapter
+
+    def test_shared_id_helpers_are_isolated_in_both_directions(self):
+        for supervised in (False, True):
+            for child, role in (({"agent_id": "helper"}, "driver"),
+                                ({"parent_session_id": "work.1"}, "driver"),
+                                ({}, "worker"), ({}, "service")):
+                with self.subTest(supervised=supervised, child=child, role=role), mock.patch.dict(os.environ):
+                    if supervised:
+                        self.launch()
+                    self.auggie("SessionStart", model="opus[1m]")
+                    original = self.cache.read_bytes()
+                    with mock.patch.dict(os.environ, AGENTIK_ROLE=role):
+                        reply = self.auggie("Stop", usage={"total_tokens": 170000}, **child)
+                        helper_line = reply["systemMessage"]
+                        self.assertNotIn("hookSpecificOutput", reply)
+                        self.auggie(model="sonnet", **child)
+                    after_helper = self.cache.read_bytes()
+                    reply = self.auggie("Stop", usage={"total_tokens": 170000})
+                    self.check_line(reply["systemMessage"], 170000, 400000, 43)
+                    self.assertNotIn("hookSpecificOutput", reply)
+                    self.assertEqual(after_helper, original)
+                    self.check_line(helper_line, 170000, 140000, 121)
+
+    def test_session_switch_survives_real_status_cache_failure(self):
+        self.launch()
+        self.auggie("SessionStart", model="sonnet")
+        self.assertEqual(json.loads(self.cache.read_text())["model_id"], "sonnet")
+        # A directory at the staging path causes the real cache open to fail.
+        Path(str(self.cache) + ".tmp.%d" % os.getpid()).mkdir()
+        usage = {"total_tokens": 170000}
+        self.check_line(self.auggie(model="opus[1m]", usage=usage)["systemMessage"],
+                        170000, 400000, 43)
+        self.assertEqual(json.loads(self.cache.read_text())["model_id"], "sonnet")
+        reply = self.auggie("Stop", usage=usage)
+        self.assertNotIn("hookSpecificOutput", reply)
+        self.check_line(reply["systemMessage"], 170000, 400000, 43)
+
+    def test_launch_model_requires_matching_workspace_generation_and_session(self):
+        adapter = self.launch()
+        self.auggie("SessionStart", model="sonnet")
+        for fields, env in (({"session_id": "other"}, {}), ({"cwd": self.tmp}, {}),
+                            ({}, {"AGENTIK_LAUNCH_ID": "other"})):
+            with self.subTest(fields=fields, env=env), mock.patch.dict(os.environ, env):
+                self.auggie(model="opus[1m]", **fields)
+        reply = self.auggie("Stop", usage={"total_tokens": 170000})
+        self.check_line(reply["systemMessage"], 170000, 180000, 94)
+        self.assertEqual(reply["hookSpecificOutput"]["decision"], "block")
+        self.assertEqual(adapter.successor(os.environ)[2]["model_id"], "sonnet")
+        self.launch()
+        fresh = self.auggie("SessionStart", usage={"total_tokens": 14000})
+        self.check_line(fresh["systemMessage"], 14000, 140000, 10)
+
     def test_cache_failure_never_drives_supervised_stop(self):
         adapter = AuggieAdapter([])
         sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
@@ -203,6 +261,24 @@ class MeterTest(HarnessBase):
                 line = self.command(payload, "statusline", "--host", host)
                 self.check_line(line, used, ceiling, 80)
                 self.assertIn("80% " + ("CHECKPOINT" if delta == 0 else "OK"), line)
+
+    def test_agy_turn_uses_exact_fraction_for_mark_and_half_up_for_display(self):
+        log = Path(self.repo) / "transcript.jsonl"
+        payload = dict(conversationId=self.sid, cwd=self.repo, transcriptPath=str(log))
+        for used, pct, mark in ((148750, 43, ""), (279999, 80, ""), (280000, 80, "CHECKPOINT"),
+                                (314999, 90, "CHECKPOINT"), (315000, 90, "RESPAWN")):
+            with self.subTest(used=used):
+                log.write_text(json.dumps(dict(type="PLANNER_RESPONSE", input_tokens=used)))
+                reply = json.loads(self.command(payload, "hook", "--host", "agy", "PreInvocation"))
+                step = reply["injectSteps"][0]["systemMessage"]
+                banner = step["metadata"]["user_markdown"]
+                self.check_line(banner, used, 350000, pct)
+                self.assertIn("(%d%%%s)" % (pct, " [%s]" % mark if mark else ""),
+                              banner.split("[meter:")[0])
+                if used in (280000, 315000):
+                    self.assertIn(mark, step["systemMessage"])
+                else:
+                    self.assertEqual(step["systemMessage"], "")
 
     def test_agy_turn_banner_is_user_only(self):
         log = Path(self.repo) / "transcript.jsonl"

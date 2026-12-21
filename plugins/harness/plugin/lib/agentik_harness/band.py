@@ -1342,7 +1342,7 @@ def update_meter(conversation_id, transcript_path=None, workspace=None, model_na
         transcript_path and os.path.isfile(transcript_path) and os.path.getsize(transcript_path) > 0
     )
     tokens = _estimate_transcript_tokens(transcript_path)
-    ratio = round(tokens / float(ceiling), 4) if ceiling > 0 else 0.0
+    ratio = tokens / float(ceiling) if ceiling > 0 else 0.0
     if ratio >= rs_pct:
         mark = "RESPAWN"
     elif ratio >= cp_pct:
@@ -1357,7 +1357,7 @@ def update_meter(conversation_id, transcript_path=None, workspace=None, model_na
         "model": model_name,
         "estimated_tokens": tokens,
         "ceiling_tokens": ceiling,
-        "ratio": ratio,
+        "ratio": round(ratio, 4),
         "mark": mark,
         "band": band_name or (band_info or {}).get("band"),
         "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -1600,9 +1600,13 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
     }
 
 
-def format_meter(tokens, ceiling):
+def _meter_percent(tokens, ceiling):
     """Round the exact ratio half up, independently of threshold decisions."""
-    pct = (200 * tokens + ceiling) // (2 * ceiling)
+    return (200 * tokens + ceiling) // (2 * ceiling)
+
+
+def format_meter(tokens, ceiling):
+    pct = _meter_percent(tokens, ceiling)
     return "[meter: %d / %d (%d%%)]" % (tokens, ceiling, pct)
 
 
@@ -1646,8 +1650,13 @@ def format_band_markdown(snap):
         quota_part = "usage unprobed"
     ctx_k = int(round(meter_number(c.get("estimated_tokens", 0)) / 1000.0))
     ceil_k = int(round(meter_number(c.get("ceiling_tokens", 350000), 350000) / 1000.0))
-    pct_f = meter_number(c.get("ratio", 0.0), 0.0) * 100
-    pct = int(round(pct_f)) if math.isfinite(pct_f) else 0  # a finite ratio too large to scale
+    tokens = meter_number(c.get("estimated_tokens"), None)
+    ceiling = meter_number(c.get("ceiling_tokens"), None)
+    if tokens is not None and tokens >= 0 and ceiling is not None and int(ceiling) > 0:
+        pct = _meter_percent(int(tokens), int(ceiling))
+    else:
+        pct_f = meter_number(c.get("ratio", 0.0), 0.0) * 100
+        pct = int(round(pct_f)) if math.isfinite(pct_f) else 0
     mark = c.get("mark", "OK")
     if not isinstance(mark, str):
         mark = "OK"

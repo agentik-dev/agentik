@@ -1065,14 +1065,26 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
     cache_dir = os.path.join(state_dir(env), "statusline")
     cache_name = "auggie-%s" % sid if sid == native else sid
     cache_path = os.path.join(cache_dir, cache_name + ".json") if sid else None
-    prev = _read_json_quiet(cache_path) or {}
-    if prev.get("session_id") != sid or prev.get("workspace") != workspace:
+    launch = env.get("AGENTIK_AUGGIE_LAUNCH")
+    if launch:
+        # The supervised session owns its model even when its display cache is stale.
+        from .auggie_session import launch_state
+        prev = launch_state(payload, sid, workspace, env)
+    elif auggie_meter.parent_event(payload, env):
+        prev = _read_json_quiet(cache_path) or {}
+        if prev.get("launch") or prev.get("session_id") != sid or prev.get("workspace") != workspace:
+            prev = {}
+    else:
+        prev = None
+    if prev is None:
+        # A helper can have the same session id as its parent.
+        cache_path = None
+        native = None
         prev = {}
 
     model = payload.get("model")
     model_obj = model if isinstance(model, dict) else {}
-    model_id = model if isinstance(model, str) else model_obj.get("id")
-    model_id = model_id or payload.get("modelName") or prev.get("model_id")
+    model_id = auggie_meter.model_id(payload) or prev.get("model_id")
     model_id = model_id.strip() if isinstance(model_id, str) else ""
     ceiling = auggie_meter.ceiling_for(model_id, ctx_cfg)
     tokens = auggie_meter.payload_tokens(payload)
@@ -1151,6 +1163,7 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
                 json.dump({
                     "session_id": sid,
                     "host": "auggie",
+                    "launch": launch,
                     "workspace": workspace,
                     "model": model_label,
                     "model_id": model_id,
@@ -1166,6 +1179,7 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
 
     return {
         "reason": reason,
+        "workspace": workspace,
         "respawn_pct": rs_pct,
         "state_lbl": state_lbl,
         "state_tok": state_tok,

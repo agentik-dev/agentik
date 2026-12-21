@@ -12,6 +12,21 @@ FALLBACK = 140000
 _MARKER = re.compile(r"\[1m\]\s*$", re.IGNORECASE)
 
 
+def parent_event(payload, env):
+    """Only the main session can share its readings and model across events."""
+    return (not payload.get("agent_id") and not payload.get("parent_session_id")
+            and env.get("AGENTIK_ROLE") in (None, "", "driver"))
+
+
+def model_id(payload):
+    model = payload.get("model")
+    raw = model.get("id") if isinstance(model, dict) else model
+    for value in (raw, payload.get("modelName")):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
 def ceiling_for(model, context):
     """Match session models.window_of and window_class, with a separate unknown default."""
     override = context.get("auggie_ceiling_tokens")
