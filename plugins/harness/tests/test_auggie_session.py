@@ -1,9 +1,12 @@
 """Local fake hosts only. No account, service or real session is used."""
 import io
+import itertools
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
+import tempfile
 import sys
 from unittest import mock
 
@@ -280,13 +283,56 @@ class AuggieSessionTest(HarnessBase):
                 self.assertEqual("did not confirm" in err, code == 2)
                 self.log.unlink()
 
+    def test_detached_recovery_driver_precedence(self):
+        explicit = (({}, None), (dict(AGENTIK_DRIVER="auggie"), True),
+                    (dict(AGENTIK_DRIVER="agy"), False), (dict(AGENTIK_HOST="auggie"), True),
+                    (dict(AGENTIK_HOST="claude"), False), (dict(AGENTIK_HOST="auto"), None),
+                    (dict(AGENTIK_DRIVER="auggie", AGENTIK_HOST="agy"), True),
+                    (dict(AGENTIK_DRIVER="claude", AGENTIK_HOST="auggie"), False))
+        native = ({}, dict(AUGMENT_SESSION_ID="one"), dict(AUGGIE_SESSION_ID="two"),
+                  dict(AUGMENT_SESSION_ID="one", AUGGIE_SESSION_ID="two"))
+        others = ({}, dict(CLAUDE_CODE_SESSION_ID="other"), dict(ANTIGRAVITY_CONVERSATION_ID="old"))
+        path = self.handover.rename("pending work.md").resolve()
+        for (choice, selected), ids, other in itertools.product(explicit, native, others):
+            env = dict(choice, **ids, **other)
+            auggie = selected if selected is not None else bool(ids and not other)
+            with self.subTest(env=env), tempfile.TemporaryDirectory(dir=self.tmp) as state, \
+                    mock.patch.dict(os.environ, env, XDG_STATE_HOME=state), \
+                    mock.patch("agentik_harness.conversations_client.call_conversation_service",
+                               return_value=(None, "offline")) as service:
+                rc, out, err = self.run_cli("respawn", "--handover", str(path))
+                self.assertEqual(rc, 2, (out, err))
+                if auggie:
+                    service.assert_not_called()
+                    self.assertEqual(shlex.split(err.splitlines()[-1]),
+                                     ["agentik", "harness", "session", "--host", "auggie",
+                                      "--handover", str(path)])
+                    self.assertNotIn("agy -i", out + err)
+                else:
+                    service.assert_called()
+                    self.assertIn("agy -i", out)
+
+    def test_bad_launch_binding_never_falls_back_to_conversation_service(self):
+        adapter = self.bound()
+        os.environ.update(AGENTIK_AUGGIE_LAUNCH="auggie-invalid", AGENTIK_DRIVER="agy")
+        with mock.patch("agentik_harness.conversations_client.call_conversation_service") as service:
+            for flags in (["--handover", "handover.md"], ["--done"]):
+                self.assertEqual(self.run_cli("respawn", *flags)[0], 2)
+            service.assert_not_called()
+        self.assertNotIn("handover_state", adapter.successor(os.environ)[2])
+
     def test_detached_recovery_fresh_and_idle_failure(self):
         self.fake(FAKE)
-        os.environ.update(AGENTIK_DRIVER="auggie", TEST_MODE="plain")
-        rc, out, err = self.run_cli("respawn", "--handover", "handover.md")
-        self.assertEqual(rc, 2)
-        self.assertIn("session --host auggie --handover", err)
-        args = ("session", "--host", "auggie", "--handover", "handover.md")
+        os.environ.update(AUGMENT_SESSION_ID="old", TEST_MODE="plain")
+        path = self.handover.rename("pending work.md").resolve()
+        with mock.patch("agentik_harness.conversations_client.call_conversation_service",
+                        return_value=(None, "offline")) as service:
+            rc, out, err = self.run_cli("respawn", "--handover", str(path))
+            self.assertEqual(rc, 2)
+            service.assert_not_called()
+        command = shlex.split(err.splitlines()[-1])
+        self.assertEqual(command[:2], ["agentik", "harness"])
+        args = command[2:]
         self.assertEqual(self.run_cli(*args)[0], 0)
         self.assertIn("Run the fixture check.", self.calls()[0]["args"][-1])
         os.environ["TEST_MODE"] = "idle"
