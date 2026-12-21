@@ -53,9 +53,18 @@ def _active(env):
     return key
 
 
+def _prompt(payload):
+    """Use the first nonblank text, preserving whitespace for exact matching."""
+    for field in ("prompt", "user_prompt"):
+        text = payload.get(field)
+        if isinstance(text, str) and text.strip():
+            return text
+    return None
+
+
 def _count_turn(doc, payload, prompt):
     """Keep only enough distinct owner turns for the floor, without storing prompt text."""
-    if not isinstance(prompt, str) or not prompt.strip() or _digest(prompt) == doc.get("expected"):
+    if prompt is None or _digest(prompt) == doc.get("expected"):
         return
     seen = doc.setdefault("owner_turn_ids", [])
     if len(seen) >= MIN_USER_TURNS:
@@ -85,11 +94,11 @@ def observe(event, payload, sid, mark, env):
         doc["session_id"] = sid
         if event in ("UserPromptSubmit", "PreToolUse"):
             doc["agent_state"] = "working"
-            prompt = payload.get("prompt", payload.get("user_prompt"))
+            prompt = _prompt(payload)
             if event == "UserPromptSubmit":
                 _count_turn(doc, payload, prompt)
             # The first explicit prompt supersedes any provisional tool evidence.
-            if doc.get("expected") and isinstance(prompt, str):
+            if doc.get("expected") and prompt is not None:
                 doc.setdefault("submitted", _digest(prompt) == doc["expected"])
             elif event == "PreToolUse" and doc.get("expected"):
                 doc["tool_observed"] = True

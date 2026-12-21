@@ -1,4 +1,5 @@
 """Local fake hosts only. No account, service or real session is used."""
+import io
 import json
 import os
 from pathlib import Path
@@ -213,6 +214,60 @@ class AuggieSessionTest(HarnessBase):
             self.assertTrue(b["launch"])
         self.assertFalse(a["launch"])
 
+    def test_prompt_fields_through_hook_cli(self):
+        def hook(event, **fields):
+            payload = dict(session_id="fresh", cwd=self.repo, **fields)
+            with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+                rc, out, err = self.run_cli("hook", "--host", "auggie", event)
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(json.loads(out)["continue"])
+
+        # A trailing space changes the digest, even though blank fields are skipped.
+        missing = object()
+        expected = AuggieAdapter([]).seed(str(self.handover))[-1]
+        cases = ((missing, None), (None, None), ("", None), (" \t", None), (42, None),
+                 (expected, True), (expected + " ", False))
+        for primary, first in cases:
+            for alternate, second in cases:
+                with self.subTest(primary=primary, alternate=alternate), mock.patch.dict(os.environ):
+                    adapter = AuggieAdapter([])
+                    adapter.seed(str(self.handover))
+                    sup = SessionSupervisor([], adapter=adapter, auto_rotate=True)
+                    adapter.prepare(sup)
+                    os.environ.update(sup.child_env())
+                    fields = {}
+                    if primary is not missing:
+                        fields["prompt"] = primary
+                    if alternate is not missing:
+                        fields["user_prompt"] = alternate
+                    match = first if first is not None else second
+                    hook("UserPromptSubmit", **fields)
+                    doc = adapter.successor(os.environ)[2]
+                    self.assertIs(doc.get("submitted"), match)
+                    self.assertEqual(bool(adapter.unconfirmed(doc)), match is not True)
+                    hook("UserPromptSubmit", **fields)
+                    hook("PreToolUse", tool_name="read", prompt=" ")
+                    doc = adapter.successor(os.environ)[2]
+                    self.assertEqual(doc.get("user_turns", 0), int(match is False))
+                    self.assertIs(doc.get("submitted"), match)
+                    self.assertEqual(bool(adapter.unconfirmed(doc)), match is False)
+
+    def test_fresh_session_with_alternate_prompt(self):
+        self.fake(FAKE)
+        cli = Path(__file__).resolve().parents[1] / "plugin/lib/agentik-harness"
+        for mode, code in (("alternate", 0), ("alternate_mismatch", 2)):
+            with self.subTest(mode=mode):
+                os.environ.update(TEST_MODE=mode, TEST_CLI=str(cli))
+                result = subprocess.run([sys.executable, str(cli), "session", "--host", "auggie",
+                                         "--handover", str(self.handover)], capture_output=True,
+                                        text=True, timeout=15)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual("did not confirm" in result.stderr, code == 2)
+                call, hooks = self.calls()[-2:]
+                self.assertEqual(hooks["sent"], mode)
+                self.assertTrue(call["launch"])
+                self.assertIn("Run the fixture check.", call["args"][-1])
+
     def test_initial_prompt_evidence(self):
         self.fake(FAKE)
         for mode, code in (("mismatch", 2), ("tool_only", 0), ("tool_then_mismatch", 2),
@@ -349,6 +404,20 @@ from agentik_harness.cli import main
 generation = len(path.read_text().splitlines())
 payload = dict(session_id="generation-%d" % generation, cwd=os.getcwd(),
                prompt=sys.argv[-1], usage=dict(total_tokens=500))
+if mode in ("alternate", "alternate_mismatch"):
+    import subprocess
+    def send(event, **fields):
+        payload = dict(session_id="fresh", cwd=os.getcwd(), **fields)
+        result = subprocess.run([sys.executable, os.environ["TEST_CLI"], "hook", "--host",
+                                 "auggie", event], input=json.dumps(payload), text=True,
+                                capture_output=True, check=True)
+        assert json.loads(result.stdout)["continue"]
+    send("UserPromptSubmit", prompt=None, user_prompt=sys.argv[-1] if mode == "alternate" else "other")
+    if mode == "alternate_mismatch":
+        send("PreToolUse", tool_name="read")
+    with path.open("a") as f:
+        f.write(json.dumps(dict(sent=mode)) + "\n")
+    sys.exit(0)
 if mode in ("mismatch", "tool_only", "tool_then_mismatch", "matched"):
     tool = dict(session_id=payload["session_id"], cwd=os.getcwd(), tool_name="read")
     if mode in ("tool_only", "tool_then_mismatch"):
@@ -366,9 +435,9 @@ if generation == 2 and mode in ("turns", "duplicates", "no_turns"):
         hook("UserPromptSubmit", dict(payload, agent_id="helper", prompt="worker"))
         hook("UserPromptSubmit", dict(payload, parent_session_id="parent", prompt="child"))
         for turn in (1, 2, 1):
-            hook("UserPromptSubmit", dict(payload, prompt="continue", turn_id=turn))
+            hook("UserPromptSubmit", dict(payload, prompt=None, user_prompt="continue", turn_id=turn))
         if mode == "turns":
-            hook("UserPromptSubmit", dict(payload, prompt="another"))
+            hook("UserPromptSubmit", dict(payload, prompt=" ", user_prompt="another"))
     Path("second.md").write_text("## Next act\nSecond check.\n")
     sys.exit(main(["respawn", "--handover", "second.md"]))
 if first and mode != "plain":
