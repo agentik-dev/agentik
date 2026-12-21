@@ -3513,7 +3513,9 @@ def _gate_wait_chain(root, args, env) -> int:
     if gate.chain_taker(root, env, sid) != name or not name:
         _die("gate wait --chain: this session is not its chain's sitting; wait by id: "
              "agentik session gate wait <id>", 2)
-    rc, n = gate.wait_chain(root, name, sid, timeout=args.timeout)
+    from . import codex_process
+    with codex_process.awake(name.startswith(gate.CODEX_PREFIX)):
+        rc, n = gate.wait_chain(root, name, sid, timeout=args.timeout)
     if rc == 2:
         _die(f"gate wait --chain: chain {name} has no open job and no line", 2)
     if rc == 1 and gate.sitting_closed(root, sid):      # brief 2, R4: a line may wait

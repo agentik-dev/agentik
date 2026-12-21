@@ -1509,3 +1509,27 @@ def test_codex_named_landing_and_follow_up_without_pending_job(box):
                     on_origin_main=True, state="passed")
     assert next_act("land finish-extra", [evidence]).startswith("Reconcile")
     assert next_act("verify installation then land finished").startswith("verify installation")
+
+
+def test_codex_wait_chain_releases_power_on_interrupt(box, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from claude_session import cli, codex_process as cp, gate
+    helper = Mock()
+    monkeypatch.setattr(cp.sys, "platform", "darwin")
+    popen = Mock(return_value=helper)
+    monkeypatch.setattr(cp.subprocess, "Popen", popen)
+    env = dict(box["env"], AGENTIK_CHAIN="fixture", CODEX_THREAD_ID="thread")
+    monkeypatch.setattr(gate, "chain_taker", lambda root, env, sid: gate.environment_chain(env))
+
+    def wait(root, name, sid, timeout):
+        assert sid == "thread" and name == "codex:fixture"
+        assert popen.called and not helper.terminate.called
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(gate, "wait_chain", wait)
+    args = SimpleNamespace(id=None, strict=False, json=False, timeout=5)
+    with pytest.raises(KeyboardInterrupt):
+        cli._gate_wait_chain(box["state"], args, env)
+    helper.terminate.assert_called_once()
+    helper.wait.assert_called_once()
