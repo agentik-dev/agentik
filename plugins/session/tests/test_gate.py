@@ -429,6 +429,39 @@ def test_status_lines_running_queued_done_and_the_runner(w, tmp_path):
     assert lines[8:] == [f"runner: pid {os.getpid()} since {time.strftime('%H:%M', time.localtime(T0))}"]
 
 
+@pytest.mark.parametrize("scoped", [False, True])
+def test_status_shows_a_published_result_once_before_runner_and_queue_cleanup(w, scoped):
+    running, active, queued, waiting = [w.put()["id"] for _ in range(4)]
+    g = gate.gate_dir(w.root)
+    jobs = [{"id": running}, {"id": active}]
+    (g / "runner.json").write_text(json.dumps({"pid": os.getpid(), "since": T0, "running": jobs}))
+    for gid, code in ((running, 123), (queued, 0)):
+        gate.entry_dir(w.root, gid).mkdir()
+        gate.result_path(w.root, gid).write_text(json.dumps(
+            {"id": gid, "repo": str(w.repo), "exit": code, "ended": T0, "seconds": 1}))
+    st = gate.status(w.root, T0, repo=str(w.repo) if scoped else None)
+    assert [x["id"] for x in st["running"]] == [active]
+    assert [x["id"] for x in st["queued"]] == [waiting]
+    assert [(x["id"], x["exit"]) for x in st["done"]] == [(queued, 0), (running, 123)]
+    strict = gate.status(w.root, T0, strict=True)
+    assert [x["id"] for x in strict["running"]] == [running, active]
+    assert [x["id"] for x in strict["queued"]] == [queued, waiting]
+
+
+def test_status_keeps_entries_without_a_matching_readable_terminal_result(w):
+    ids = [w.put()["id"] for _ in range(6)]
+    bad, wrong, unknown, flag, invalid, missing = ids
+    for gid, body in ((bad, "{"), (wrong, json.dumps({"id": missing, "exit": 0})),
+                      (unknown, json.dumps({"id": unknown, "exit": None})),
+                      (flag, json.dumps({"id": flag, "exit": False})),
+                      (invalid, json.dumps({"id": invalid, "exit": 256}))):
+        gate.entry_dir(w.root, gid).mkdir()
+        gate.result_path(w.root, gid).write_text(body)
+    st = gate.status(w.root, T0)
+    assert [x["id"] for x in st["queued"]] == ids
+    assert st["done"] == []
+
+
 def test_status_with_nothing_says_runner_none(w):
     st = gate.status(w.root, T0)
     assert list(st) == ["running", "queued", "done", "runner"]
