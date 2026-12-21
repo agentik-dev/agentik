@@ -869,8 +869,22 @@ def test_b4_status_resolves_host_before_formatting(box):
         assert doc["context"] == 50000 and doc["window"] == 200000
     rc, out, err = _run(box, "status", "--host", "claude", "--json", env=env)
     assert rc == 2 and "no meter" in err
-    rc, out, err = _run(box, "status", "--all", "--json", env=env)
-    assert rc == 0 and json.loads(out)["sittings"][0]["host"] == "codex"
+    # Both session types use the same state root, and a Codex call also writes activity.
+    for host, sid in (("claude", "other-session"), ("codex", env["CODEX_THREAD_ID"])):
+        call = {"tool_name": "Bash", "tool_input": {"command": "pwd"},
+                "cwd": str(box["crate"]), "session_id": sid}
+        p = subprocess.run([sys.executable, "-m", "claude_session", "hook", "--host", host,
+                            "PreToolUse"], text=True, input=json.dumps(call), capture_output=True,
+                           env={**box["env"], **env}, cwd=box["crate"])
+        assert p.returncode == 0, (p.stdout, p.stderr)
+    expected = {"claude": ["other-session"], "codex": [env["CODEX_THREAD_ID"], "other-thread-0002"]}
+    for hosts in (["claude"], ["codex"], ["claude", "codex"]):
+        flags = ["--host", hosts[0]] if len(hosts) == 1 else []
+        rc, out, err = _run(box, "status", "--all", "--json", *flags, env=env)
+        assert rc == 0, (out, err)
+        rows = json.loads(out)["sittings"]
+        assert sorted((r.get("host", "claude"), r["session_id"]) for r in rows) == sorted(
+            (host, sid) for host in hosts for sid in expected[host])
     rc, out, err = _run(box, "status", "--all", env=env)
     assert rc == 0 and "codex" in out.lower()
 

@@ -129,7 +129,7 @@ def handle(event, payload, env):
     if not sid or not hooks._SID.fullmatch(sid) or payload.get("session_id", sid) != sid:
         raise ValueError("missing or inconsistent Codex thread")
     env = dict(env, CODEX_THREAD_ID=sid)
-    payload = dict(payload, session_id=sid)
+    payload = dict(payload, session_id=sid, _agentik_host="codex")
     payload.pop("transcript_path", None)
     context = ""
     if event in ("PreToolUse", "UserPromptSubmit"):
