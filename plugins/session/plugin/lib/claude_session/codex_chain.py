@@ -733,7 +733,11 @@ def status(env, cwd, checkpoint_at, policy=None):
         return doc, [doc["error"]], 1
     doc.update(readings(r, checkpoint_at, policy))
     doc["band"] = codex_record.band(cwd, r.model, r.limits)
-    out = [doc["band"]]
+    from .codex_hooks import observed
+    seen = observed(env)
+    doc["guards"] = seen or None
+    out = [doc["band"], "guards: seen " + str(seen["at"]) if seen else
+           "guards: NOT SEEN, trust them in /hooks"]
     pct = doc["pct_context"]
     if pct is None:
         doc["error"] = "Codex meter unavailable: no token count or window in the record yet"

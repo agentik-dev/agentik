@@ -153,6 +153,12 @@ def cmd_hook(args) -> int:
     one, once, never none.
     Packet rr5a, review 1's F1: the records resolver asked inside the hook ends its child by the
     hook's own deadline less its margin, and a cut kills any child still alive."""
+    if getattr(args, "host", None) == "codex":
+        from . import codex_hooks
+        if args.event == "PreToolUse" and not guardproc.held():
+            return pretool.run(lambda: codex_hooks.dispatch(args.event), harness.take_t0(os.environ),
+                               harness.deadline(args.event), args.event)
+        return codex_hooks.dispatch(args.event)
     if args.event == "capture":     # hw4 P6: a verb, not an event: no hook row
         return cmd_capture(args)
     t0 = harness.take_t0(os.environ)
@@ -4179,6 +4185,7 @@ def build_parser() -> argparse.ArgumentParser:
         "payloads (1 to 5, 1 by default; PostToolUse a Bash call's alone), whole, under this "
         "session's state folder in captures/; `hook capture --show` lists them. A capture "
         "changes nothing the hook prints or decides.")
+    hk.add_argument("--host", choices=("claude", "codex"))
     hk.add_argument("event", choices=sorted(hooks.HANDLERS) + ["capture"],
                     help="the event, or `capture`")
     hk.add_argument("target", nargs="?", choices=sorted(set(hooks.CAPTURE_EVENTS.values())),

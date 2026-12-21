@@ -1234,3 +1234,53 @@ def test_cross_host_job_handoff_and_inspection(box):
     doc, report = inspect()
     assert report["on_origin_main"] is True and doc["next_act"] == "Verify install"
     assert target.read_bytes() and not gate.chain_inbox(box["state"], c.name).exists()
+
+
+def test_codex_guard_paths_and_outputs(box, monkeypatch):
+    from claude_session import codex_hooks as ch, hooks
+    cwd = box["crate"]
+    (cwd / ".claude").mkdir(exist_ok=True)
+    (cwd / ".claude" / "edit-gates").write_text("AGENTS.md\n")
+    (cwd / "alias").symlink_to(cwd / "AGENTS.md")
+    env = {**box["env"], "CODEX_THREAD_ID": "thread-2"}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    event = "PreToolUse"
+
+    def pre(body):
+        return ch.handle(event, {"cwd": str(cwd), "tool_name": "apply_patch",
+                                 "tool_input": {"command": "*** Begin Patch\n" + body +
+                                                "\n*** End Patch"}}, env)
+
+    for body in ["*** Add File: AGENTS.md\n+x", "*** Update File: foo\n*** Move to: alias\n-x\n+y",
+                 "*** Delete File: " + str(cwd / "AGENTS.md"), "*** Update File: x\noops",
+                 "*** Unknown: x", "*** Delete File: x\n*** Move to: y", "*** Add File: "]:
+        assert pre(body)["hookSpecificOutput"]["permissionDecision"] == "deny", body
+    assert ch.paths("*** Begin Patch\n*** Add File: x\n+one\n*** Update File: y\n"
+                    "*** Move to: z\n@@\n-old\n+new\n*** Delete File: w\n*** End Patch") == [
+                        "x", "y", "z", "w"]
+    assert ch.output(event, {"hookSpecificOutput": {"permissionDecision": "allow",
+                                                     "updatedInput": {}, "other": 1}}) == {}
+    asked = ch.output(event, {"hookSpecificOutput": {"permissionDecision": "ask",
+                                                     "permissionDecisionReason": "why"}})
+    assert "why" in str(asked) and "permissionDecision" not in str(asked)
+    assert ch.handle("PreCompact", {"trigger": "auto"}, env)["continue"] is False
+    assert ch.observed(env)["thread_id"] == "thread-2"
+    assert ch.observed({**env, "CODEX_THREAD_ID": "other"}) == {}
+    monkeypatch.setitem(hooks.HANDLERS, event, lambda p: 1 / 0)
+    assert pre("*** Delete File: x")["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_codex_hook_meter_and_denial(box):
+    env = {**box["env"], **_record(box, 164000)}
+    (box["crate"] / "CLAUDE.md").write_text("36. **Commits.** Commit by explicit path.\n")
+    args = ["hook", "--host", "codex", "PreToolUse"]
+    call = {"tool_name": "Bash", "tool_input": {"command": "git add -A"},
+            "cwd": str(box["crate"]), "session_id": env["CODEX_THREAD_ID"]}
+    p = subprocess.run([sys.executable, "-m", "claude_session", *args], text=True,
+                       input=json.dumps(call), capture_output=True, env=env, cwd=box["crate"])
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "CHECKPOINT" in p.stdout
+    path = box["state"] / "sessions" / env["CODEX_THREAD_ID"] / "meter.json"
+    assert json.loads(path.read_text())["pct_context"] == 82
