@@ -991,7 +991,8 @@ class PureBareEnvBarrierTest(unittest.TestCase):
             self.assertEqual({k: v for k, v in got.items() if land.git_config_env(k)},
                              _group(EMPTY, DENY), drop)
         self.assertEqual(got, {**_group(EMPTY, DENY),   # update 19 Part 1.2 (a): the two pins
-                               NO_REPLACE: "1", GRAFTS: os.devnull})
+                               NO_REPLACE: "1", GRAFTS: os.devnull,
+                               "GIT_ADVICE": "0"})   # s2-gate-graft-advice R1
 
 
 class BarrierPushUnderAnUnreadableCountTest(unittest.TestCase):

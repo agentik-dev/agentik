@@ -51,6 +51,9 @@ _HEX16 = re.compile(r"^[0-9a-f]{16}\Z")
 # The landing's own git settings, which `sanitized_git_env` gives every child of a gate job,
 # the check among them: never compared (`env_differs`); `substituted` reads a record's.
 PINNED = (_runner.NO_REPLACE, _runner.GRAFTS)
+# The rule's other setting, which changes no object git reads (s2-gate-graft-advice R7): never
+# compared either, so a check record written before the rule set it still proves its tree.
+QUIET = (_runner.ADVICE,)
 
 
 def check_config(tree=None):
@@ -199,10 +202,11 @@ def env_differs(was, now, held=None, ignore=()):
     names: every script a landing or a check starts runs with the landing's own values of them,
     whatever its caller held (`_runner.git_env`), so they never set two checks apart, and the
     landing's own environment holds them where its builder's check record does not
-    (s2-live-wiring-settle-landing, the check of c6f4765aa)."""
+    (s2-live-wiring-settle-landing, the check of c6f4765aa). Nor are `QUIET`'s, for the same
+    reason (s2-gate-graft-advice R7)."""
     from . import gate
     held = held or {}
-    skipped = set(ignore) | set(PINNED)
+    skipped = set(ignore) | set(PINNED) | set(QUIET)
     return next((k for k in sorted(set(was) | set(now))
                  if k not in skipped and k not in gate.GRANT_ENV and not gate.withheld(k)
                  and was.get(k) != now.get(k, held.get(k))), None)

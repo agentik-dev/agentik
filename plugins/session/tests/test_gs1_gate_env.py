@@ -122,7 +122,8 @@ def test_g2_an_entry_and_its_requeue_hold_no_value(tmp_path):
     assert on2["env"] == on["env"] and on2["withheld"] == NAMES
     assert held_nowhere(tmp_path) >= 3
     assert set(gate.grant_env(on)) == {"PATH", *STAY, gate.JOB_MARK, *gate.GRANT_ENV,
-                                       NO_REPLACE, GRAFTS}  # update 19 Part 1.2 (a)
+                                       NO_REPLACE, GRAFTS,  # update 19 Part 1.2 (a)
+                                       "GIT_ADVICE"}  # s2-gate-graft-advice R1
 
 
 def test_g2_an_entry_with_nothing_withheld_keeps_the_pins_keys(tmp_path):
