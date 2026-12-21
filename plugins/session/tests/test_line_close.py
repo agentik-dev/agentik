@@ -570,7 +570,7 @@ def test_receipt(three, plain, monkeypatch, phase, finish):
 
 
 @pytest.mark.parametrize("replay", [False, True])
-@pytest.mark.parametrize("prior", ["waiting", "taken", "repeated"])
+@pytest.mark.parametrize("prior", ["waiting", "taken", "repeated", "denied"])
 def test_reply(two, plain, monkeypatch, prior, replay):
     receiver, sender = two
     here, there = [str(p.resolve()) for p in two]
@@ -583,7 +583,21 @@ def test_reply(two, plain, monkeypatch, prior, replay):
         if dst.parent != box or published:
             return
         published.append(dst.stem)
-        if prior != "waiting":
+        if prior == "denied":
+            read, attempts = Path.read_text, []
+
+            def denied(path, *args, **kwargs):
+                if path == dst:
+                    attempts.append(path)
+                    raise PermissionError
+                return read(path, *args, **kwargs)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(Path, "read_text", denied)
+                observed.append(take(there, "first"))
+            assert attempts == [dst] and dst.exists()
+            assert not (box / lines.ASIDE / dst.name).exists()
+        elif prior != "waiting":
             observed.append(take(there, "first"))
         if prior == "repeated":
             observed.append(take(there, "restart", start=True))
@@ -616,3 +630,110 @@ def test_reply_never_replaces_another_file(two, plain):
     taken.write_bytes(b"unrelated")
     assert take(there) is None
     assert taken.read_bytes() == b"unrelated" and waiting.exists()
+
+
+@pytest.mark.parametrize("operation", ["close", "prompt", "restart", "refusal"])
+@pytest.mark.parametrize("error", [0, errno.EIO, errno.EINTR])
+def test_pointer_lock_release(two, plain, monkeypatch, operation, error):
+    receiver, sender = two
+    here, there = [str(p.resolve()) for p in two]
+    root, lid = state(), send(sender, receiver)
+    box = lines.box(root, there)
+    source = lines.box(root, here) / (lid + ".json")
+    start = operation == "restart"
+    if operation != "close":
+        reply, _ = lines.close(root, here, lid, "done")
+        if start:
+            assert reply in take(there, "initial")
+        source = (box / lines.TAKEN if start else box) / (reply + ".json")
+    before = source.stat()
+    close_fd, fired = os.close, []
+
+    def finish(fd):
+        assert fd not in fired, "never retry close on a released descriptor"
+        if os.path.samestat(before, os.fstat(fd)):
+            fired.append(fd)
+            close_fd(fd)
+            if error:
+                raise OSError(error, "simulated descriptor cleanup failure")
+            return
+        return close_fd(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "close", finish)
+        if operation == "close":
+            reply, _ = lines.close(root, here, lid, "done")
+        elif operation == "refusal":
+            with pytest.raises(lines.Refused, match="takes no --note"):
+                lines.close(root, there, reply, "done", note="unused")
+        else:
+            assert reply in (take(there, "first", start=start) or "")
+    assert fired and source.exists() == (operation == "refusal")
+    assert replies(there, lid) == [reply]
+    if operation in ("close", "refusal"):
+        assert reply in take(there, "first")
+    assert not take(there, "next", start=start)
+    assert lines.show(root, lid)["state"] == "closed as done"
+
+
+@pytest.mark.parametrize("mode", ["malformed", "denied", "permissions", "linked"])
+def test_take_keeps_the_limit_and_gets_past_faulty_files(two, plain, monkeypatch, mode):
+    a, b = two
+    here, root = str(a.resolve()), state()
+    lid = send(b, a)
+    box = lines.box(root, here)
+    bad = [box / ("%012x.json" % n) for n in range(lines.ASIDE_MOST)]
+    for p in bad:
+        p.write_text("invalid")
+        os.utime(p, (1, 1))
+        if mode == "permissions":
+            p.chmod(0)
+        if mode == "linked":
+            os.link(p, box / ("." + p.name))
+    read = Path.read_text
+
+    def denied(path, *args, **kwargs):
+        if mode in ("denied", "linked") and path in bad:
+            raise PermissionError
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", denied)
+    assert take(here) is None
+    assert all((box / lines.ASIDE / p.name).exists() for p in bad)
+    assert lid in take(here)
+
+
+def test_publish_finishes_during_a_failed_read(two, plain, monkeypatch):
+    a, b = two
+    here, there = [str(p.resolve()) for p in two]
+    root, lid = state(), send(b, a)
+    box, link, read = lines.box(root, there), os.link, Path.read_text
+    ready, resume = threading.Event(), threading.Event()
+    hooks = []
+
+    def publish(src, dst):
+        link(src, dst)
+        if dst.parent != box:
+            return
+
+        def denied(path, *args, **kwargs):
+            if path == dst:
+                ready.set()
+                assert resume.wait(10)
+                raise PermissionError
+            return read(path, *args, **kwargs)
+
+        patch.setattr(Path, "read_text", denied)
+        hooks.append(pool.submit(take, there))
+        assert ready.wait(5)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(os, "link", publish)
+        try:
+            reply, _ = lines.close(root, here, lid, "done")
+        finally:
+            resume.set()
+        assert hooks[0].result(5) is None
+    assert replies(there, lid) == [reply]
+    assert reply in take(there)
+    assert not take(there)

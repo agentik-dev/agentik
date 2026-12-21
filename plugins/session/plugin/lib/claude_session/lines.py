@@ -76,7 +76,7 @@ import stat
 import sys
 import time
 import unicodedata
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 
 from . import gate, records
@@ -343,13 +343,16 @@ def _pack(ptr: dict, verb: str) -> bytes:
     return data
 
 
-def _load(p: Path, *, strict_io=False):
+def _load(p: Path, *, strict_io=False, taking=False):
     """The bounded gate reader. A close must distinguish an unreadable pointer from
     malformed data before deciding whether to set it aside."""
     try:
-        if os.stat(p).st_size > _SIDE:
+        st = os.stat(p)
+        if st.st_size > _SIDE:
             return None
-        if not strict_io:
+        # During publication a reply also has its temp name. Check before
+        # reading, since the publisher may finish while the read fails.
+        if not strict_io and not (taking and st.st_nlink > 1):
             return gate._load(p)
         ptr = gate._load(p, strict=True)
         if ptr is None:                     # the strict reader's only missing-file result
@@ -359,7 +362,7 @@ def _load(p: Path, *, strict_io=False):
         if isinstance(exc.__cause__, OSError):
             raise exc.__cause__
     except OSError:
-        if strict_io:
+        if strict_io or taking:
             raise
     except RecursionError:
         pass
@@ -831,14 +834,18 @@ def _move(p: Path, folder: Path) -> Path | None:
     return dest
 
 
-def _take_move(p: Path, folder: Path, ptr) -> Path | None:
+def _take_move(p: Path, folder: Path, ptr, *, unreadable=False) -> Path | None:
     """Defer a reply until its publisher has finished linking it. A later hook
     can take it even if the publisher exits before cleaning up its temp file."""
-    if not isinstance(ptr, dict) or "closes" not in ptr:
+    if not unreadable and not (isinstance(ptr, dict) and "closes" in ptr):
         return _move(p, folder)
     try:
         with _exclusive(p) as held:
             if not held or _exists(folder / p.name):
+                return None
+            # If the publisher finished during the read, allow a fresh take.
+            # A persistently unreadable, unlocked hard link may go aside.
+            if unreadable and (held.st_nlink == 1 or _load(p) is not None):
                 return None
             return _move(p, folder)
     except OSError:
@@ -861,7 +868,15 @@ def take(root, payload: dict, env, start: bool = False) -> str | None:
     aside = 0
     for src, dest in (((b / TAKEN, b / AGAIN),) if start else ()) + ((b, b / TAKEN),):
         for p in _oldest(src):
-            ptr = _load(p)
+            try:
+                ptr = _load(p, taking=True)
+            except OSError:
+                # An unreadable reply must keep its name during publication.
+                _take_move(p, b / ASIDE, None, unreadable=True)
+                aside += 1
+                if aside >= ASIDE_MOST:
+                    return None
+                continue
             by = isinstance(ptr, dict) and "closed" not in ptr and ptr.get("by") or None
             if isinstance(by, str) and by == payload.get("session_id"):
                 continue                    # ln1 M1: its own, left as it is; `valid` is not asked
@@ -962,7 +977,10 @@ def _exclusive(path: Path):
             held = False
         yield current if held else None
     finally:
-        os.close(fd)
+        # A read-only lock has no writes to flush. Preserve the operation's
+        # result or exception, and never retry a possibly reused descriptor.
+        with suppress(OSError):
+            os.close(fd)
 
 
 def _transferred(claim: Path, hb: Path, tb: Path) -> Path | None:
