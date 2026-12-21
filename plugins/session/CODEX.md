@@ -25,6 +25,14 @@ model, and Codex's 5-hour and weekly use with their resets (`unknown` until a re
 them, or where a reset is no time the platform can show). Its lock and saved start are under `respawn-codex/<name>/` in the state folder, apart
 from a Claude Code chain's.
 
+A checkpoint carries the chain's open gate jobs. Add `--pending-gate ID` for each
+job from another chain. On either host, `agentik session resume --inspect [--json]`
+reads the handoff and checks each job's ID, repository, branch and commit. To inspect
+a different chain's handoff, specify `--handoff FILE`. The report compares landing
+instructions against local `origin/main` without fetching. A moved branch and a result
+for another commit need reconciliation. `gate status` and `gate wait ID` only observe
+the queue. They neither start the runner nor take another chain's inbox messages.
+
 `agentik session status --host codex` (the default inside Codex, where `CODEX_THREAD_ID` is
 set or `AGENTIK_CODEX_CHAIN` names a chain) reads only the current thread. Use
 `--host claude` for Claude, including transcripts. Both text and `--json` exit 1 if the

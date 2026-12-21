@@ -658,3 +658,27 @@ def test_a_set_aside_that_fails_stops_no_take(root, repo, monkeypatch):
     assert [ln for ln in got if own["id"] in ln] and [ln for ln in got if fresh["id"] in ln]
     assert box(root) == [f"{stale}.json"]                     # left where it is
     assert os.listdir(root / "sessions" / A / "inbox") == ["read"]
+
+
+def test_codex_chain_resolution_and_read_only_observation(root, repo, monkeypatch):
+    env = cenv(AGENTIK_CHAIN=NAME, AGENTIK_CODEX_CHAIN="old", CODEX_THREAD_ID=B)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    c = put(root, repo, env, B)
+    other = put(root, repo, cenv(), A)
+    assert c["chain"] == "codex:" + NAME and other["chain"] == NAME
+    assert gate.chain_for(root, {"AGENTIK_CODEX_CHAIN": NAME}, B) == c["chain"]
+
+    def refuse(*args):
+        pytest.fail("observation tried to start the runner or open its log")
+
+    monkeypatch.setattr(gate, "spawn_serve", refuse)
+    monkeypatch.setattr(gate, "_open_log", refuse)
+    for flags in ([], ["--json"]):
+        rc, out, err = run("gate", "status", "--chain", *flags)
+        assert rc == 0 and c["id"] in out and other["id"] not in out, (out, err)
+        assert run("gate", "status", "--repo", str(repo), *flags)[0] == 0
+        assert run("gate", "wait", other["id"], "--timeout", "0", *flags)[0] == 1
+    path = gate.inbox_write(root, B, c)
+    assert path.parent == root / "respawn-codex" / NAME / "inbox"
+    assert not box(root)

@@ -25,6 +25,7 @@ other's lock or files. The global stop file `<state>/respawn/STOP` stops both.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import secrets
@@ -189,26 +190,27 @@ def _note(cwd, launch, rel):
     path = Path(cwd).resolve() / rel
     if (not charter.NAME.fullmatch(path.name) or path.parent != Path(cwd).resolve() / launch["charter_dir"]
             or path.resolve() != path or not path.is_file()
-            or path.relative_to(Path(cwd).resolve()).as_posix() != rel
-            or _git(cwd, "rev-parse", "--show-prefix")):
+            or path.relative_to(Path(cwd).resolve()).as_posix() != rel):
         raise ValueError("name a repository-relative charter in the launch directory")
-    line = charter.next_act_line(path.read_text(encoding="utf-8"))
+    raw, _ = charter._read_regular(path)
+    line = charter.next_act_line(raw.decode("utf-8"))
     if not line or not charter.RESPAWN.match(line):
         raise ValueError("the charter's Next act must open RESPAWN")
-    return path
+    return raw
 
 
 def _proof(cwd, launch, rel, sha):
-    path = _note(cwd, launch, rel)
-    head = _git(cwd, "rev-parse", "--verify", "HEAD")
-    if not sha or sha != head:
-        raise ValueError("the checkpoint commit is not HEAD")
-    if not _git(cwd, "diff-tree", "--root", "-r", "--name-only", "HEAD", "--", rel):
+    raw = _note(cwd, launch, rel)
+    prefix, head, blob = _git(cwd, "rev-parse", "--show-prefix", "HEAD", f"HEAD:{rel}").splitlines()
+    if prefix or not sha or sha != head:
+        raise ValueError("the checkpoint commit is not HEAD at the repository root")
+    if not _git(cwd, "diff-tree", "--root", "-r", "--name-only", head, "--", rel):
         raise ValueError("the checkpoint did not commit a charter change")
-    blob = _git(cwd, "rev-parse", "--verify", f"HEAD:{rel}")
-    if not blob or _git(cwd, "hash-object", "--no-filters", "--", str(path)) != blob:
+    # Hash exactly the bytes whose marker was read, including Git's blob header.
+    digest = hashlib.sha256 if len(blob) == 64 else hashlib.sha1
+    if digest(f"blob {len(raw)}\0".encode() + raw).hexdigest() != blob:
         raise ValueError("the charter differs from its committed blob")
-    return blob
+    return blob, raw
 
 
 def handoff_path(folder, gen):
@@ -222,28 +224,45 @@ def verified(folder, gen, cwd):
         return None
     if type(data.get("gen")) is not int or data["gen"] != gen:
         raise ValueError("stale handoff generation")
-    blob = _proof(cwd, launch, data.get("charter_path"), data.get("commit_sha"))
+    from . import resume
+    resume.validate(data.get("pending_gate_jobs"))
+    blob, _ = _proof(cwd, launch, data.get("charter_path"), data.get("commit_sha"))
     if data.get("blob_sha") != blob:
         raise ValueError("wrong charter blob")
     return data
 
 
-def checkpoint(env, cwd, paths, rel, commit):
+def checkpoint(env, cwd, paths, rel, commit, requested=()):
     name = env.get("AGENTIK_CHAIN") or env.get(CHAIN_VAR)
     folder = home(resolver.state_dir(env), name)
     gen = int(env.get("AGENTIK_CHAIN_GEN") or "0")
-    if not folder or rel not in paths:
+    if not folder or rel not in paths or env.get("CLAUDE_SESSION_HELPER") == "1":
         raise ValueError("name this chain's charter explicitly in --commit and --charter")
     target = handoff_path(folder, gen)
     launch = _launch(folder, gen, cwd)
     _note(cwd, launch, rel)
+    if _git(cwd, "rev-parse", "--show-prefix"):
+        raise ValueError("run Codex checkpoint at the repository root")
     if target.exists():
         raise ValueError("this generation already has a handoff")
+    from . import gate, resume
+    root = resolver.state_dir(env)
+    carried = []
+    if env.get("AGENTIK_HANDOFF"):
+        previous = handoff_path(folder, gen - 1)
+        if Path(env["AGENTIK_HANDOFF"]) != previous:
+            raise ValueError("wrong predecessor handoff")
+        inherited = resume.validate((chain._json(previous) or {}).get("pending_gate_jobs"))
+        carried = [j for j in inherited if not gate.result_path(root, gate.followed(root, j["job_id"])).exists()]
+    try:
+        jobs = resume.capture(root, env, requested, carried)
+    except gate.GateError as e:
+        raise ValueError(str(e)) from e
     sha = commit()
-    blob = _proof(cwd, launch, rel, sha)
+    blob, _ = _proof(cwd, launch, rel, sha)
     _launch(folder, gen, cwd)
     doc = {"gen": gen, "charter_path": rel, "commit_sha": sha, "blob_sha": blob,
-           "pending_gate_jobs": []}
+           "pending_gate_jobs": jobs}
     store._write_private(target, json.dumps(doc) + "\n")
     print(f"checkpoint recorded at {sha} in {target}")
 

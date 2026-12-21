@@ -569,6 +569,19 @@ def cmd_schedule(args) -> int:
     return 0
 
 
+def cmd_resume(args) -> int:
+    from . import gate, resume
+    try:
+        doc = resume.inspect(os.environ, os.getcwd(), args.handoff, args.pending_gate)
+    except (gate.GateError, OSError, ValueError, RuntimeError) as e:
+        if args.json:
+            print(plug.dumps({"ok": False, "error": str(e)}))
+            return 1
+        _die(f"resume: {e}")
+    print(plug.dumps({"ok": True, **doc}) if args.json else "\n".join(resume.lines(doc)))
+    return 0
+
+
 def cmd_status(args) -> int:
     """The session's meter: one line, or meter.json with --json; then the band, the spend mix
     and the admission's mode, which the prompt line no longer says (pl1 R3), and last, in a
@@ -2215,13 +2228,18 @@ def cmd_checkpoint(args) -> int:
             if len(candidates) == 1:
                 rel = candidates[0]
         if not args.respawn and not rel:
+            if getattr(args, "pending_gate", ()):
+                _die("checkpoint --pending-gate needs a Codex charter", 2)
             commit()
         else:
             try:
-                codex_chain.checkpoint(os.environ, os.getcwd(), paths, rel, commit)
+                codex_chain.checkpoint(os.environ, os.getcwd(), paths, rel, commit,
+                                       getattr(args, "pending_gate", ()))
             except (ValueError, RuntimeError, OSError) as e:
                 _die(f"Codex checkpoint: {e}", 2)
         return 0
+    if getattr(args, "pending_gate", ()):
+        _die("use resume --inspect --pending-gate ID to inspect a job outside a Codex checkpoint", 2)
     mark = _respawn_check(args)
     cfg, _ = sessionconfig.effective()
     workdir = os.getcwd()
@@ -2874,7 +2892,7 @@ def cmd_gate(args) -> int:
             _die(f"gate wait: this is gate job {own['id'][:40]}; {args.id[:40]} is queued on its "
                  "own repo and waits behind it until the wall cuts it: wait from outside the "
                  "job", 2)
-        return _gate_wait(root, args.id, args.timeout, args.json, args.strict)
+        return _gate_wait(root, args.id, args.timeout, args.json, args.strict, observe=True)
     if verb == "land":
         return _gate_land(root, args, env)
     if verb == "train":                                   # sq2a-train
@@ -2899,19 +2917,17 @@ def cmd_gate(args) -> int:
                                      else [], root, env.get(gate.JOB_MARK))
         return publish.main(list(args.repos), root, env, dry=args.dry_run, install=args.install)
     if verb == "status" and args.chain is not None:
-        name = args.chain or str(env.get(hooks.CHAIN_VAR) or "")
-        if not hooks.CHAIN_RE.match(name):
-            _die("gate status --chain: no chain is named, and $CLAUDE_SESSION_CHAIN names none",
+        name = gate.environment_chain(env, args.chain)
+        if not name:
+            _die("gate status --chain: no chain is named, and the environment names none",
                  2)
         if args.json:                                  # rs2-service-profile R10: reads only
             print(json.dumps(gate.chain_status(root, name, time.time()), allow_nan=False),
                   flush=True)
             return 0
-        gate.spawn_serve(root)
         print("\n".join(gate.chain_status_lines(root, name, time.time())))
         return 0
     if verb == "status":
-        gate.spawn_serve(root)
         st = gate.status(root, time.time(), repo=getattr(args, "repo", None),
                          largest=_disk_largest(env, root))      # hw6 fix 1, F1 and F4
         est = gate.entry_estimates(root)
@@ -3459,8 +3475,9 @@ def _gate_wait_chain(root, args, env) -> int:
     from . import gate
     if args.id is not None or args.json or args.strict:
         _die("gate wait --chain takes no id, --json or --strict", 2)
-    name = str(env.get(hooks.CHAIN_VAR) or "")
-    sid = env.get("CLAUDE_CODE_SESSION_ID") or ""
+    name = gate.environment_chain(env)
+    sid = env.get("CODEX_THREAD_ID" if (name or "").startswith(gate.CODEX_PREFIX)
+                  else "CLAUDE_CODE_SESSION_ID") or ""
     if gate.chain_taker(root, env, sid) != name or not name:
         _die("gate wait --chain: this session is not its chain's sitting; wait by id: "
              "agentik session gate wait <id>", 2)
@@ -3477,9 +3494,9 @@ def _gate_wait_chain(root, args, env) -> int:
     return 0
 
 
-def _gate_wait(root, gid: str, timeout, as_json: bool, strict: bool = False) -> int:
+def _gate_wait(root, gid: str, timeout, as_json: bool, strict: bool = False, *, observe=False) -> int:
     from . import gate
-    rc, result = gate.wait(root, gid, timeout=timeout, follow=True)      # hw5 F3
+    rc, result = gate.wait(root, gid, timeout=timeout, follow=True, observe=observe)      # hw5 F3
     if rc == 2:
         _die(f"gate wait: no gate {gid[:40]!r} under {gate.gate_dir(root)}; "
              "agentik session gate status lists them", 2)
@@ -3770,7 +3787,16 @@ def build_parser() -> argparse.ArgumentParser:
                     help="with --respawn, optional: the sitting's state for its successor "
                          "(a title line, then ## Helpers, ## Gates, ## Last acts and ## Read "
                          "first, under 8192 bytes), checked, then copied to the chain home")
+    cp.add_argument("--pending-gate", action="append", default=[], metavar="ID",
+                    help="carry this gate job by ID in the Codex handoff (repeatable)")
     cp.set_defaults(func=cmd_checkpoint)
+
+    rs = sub.add_parser("resume", help="inspect the next action and gate jobs without writing")
+    rs.add_argument("--inspect", action="store_true", required=True)
+    rs.add_argument("--json", action="store_true")
+    rs.add_argument("--handoff", metavar="FILE", help="a committed Codex handoff from another chain")
+    rs.add_argument("--pending-gate", action="append", default=[], metavar="ID")
+    rs.set_defaults(func=cmd_resume)
 
     sm = sub.add_parser("status", help="this session's meter: context, turns, zone")
     sm.add_argument("--json", action="store_true", help="print meter.json")
@@ -4048,10 +4074,10 @@ def build_parser() -> argparse.ArgumentParser:
     gs.add_argument("--json", action="store_true")
     gs.add_argument("--chain", nargs="?", const="", metavar="NAME",
                     help="the chain's open jobs and its results of the last 24 hours "
-                         "(default: $CLAUDE_SESSION_CHAIN)")
+                         "(default: $AGENTIK_CHAIN, $AGENTIK_CODEX_CHAIN, $CLAUDE_SESSION_CHAIN)")
     gs.add_argument("--repo", type=_nonempty_path, metavar="PATH",
                     help="list this folder's jobs and every result kept for it, newest first")
-    gv = gsub.add_parser("serve")     # internal: the runner that run, wait and status spawn
+    gv = gsub.add_parser("serve")     # internal: the runner started at submission
     gv.add_argument("--root", help=argparse.SUPPRESS)
     gt.set_defaults(func=cmd_gate)
 

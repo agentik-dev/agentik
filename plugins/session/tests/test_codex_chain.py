@@ -1142,6 +1142,14 @@ def test_checkpoint_generation_commit_and_edits(box):
     p.parent.mkdir(parents=True)
     p.write_text("## Next act\nRESPAWN: ready\n")
     args = ["checkpoint", "--commit", NOTE, "--respawn", "--charter", NOTE]
+    from claude_session import gate
+    repo = box["tmp"] / "other"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "--allow-empty", "-qm", "initial"], check=True)
+    active = gate.enqueue(box["state"], repo, ["true"], env, [], 10, "active", None, NOW)
+    gate.enqueue(box["state"], repo, ["true"], {"CLAUDE_SESSION_CHAIN": c.name},
+                 [], 10, "other", None, NOW)
     target = c.home / "handoff-gen-1.json"
     assert _run(box, *args, env={**env, "AGENTIK_CHAIN_GEN": "0"})[0] != 0
     assert not target.exists()
@@ -1156,10 +1164,11 @@ def test_checkpoint_generation_commit_and_edits(box):
     assert rc == 0, (out, err)
     assert subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "HEAD"]).decode().strip() == NOTE
     doc = json.loads(target.read_text())
+    assert [j["job_id"] for j in doc["pending_gate_jobs"]] == [active["id"]]
     p.with_name("2026-12-20-99.md").write_text("## Next act\nRESPAWN: unrelated\n")
     assert codex_chain.verified(c.home, 1, c.cwd) == doc
     for field, bad in (("gen", 2), ("commit_sha", "0"*40), ("blob_sha", "0"*40),
-                       ("charter_path", "../" + NOTE)):
+                       ("pending_gate_jobs", [{}]), ("charter_path", "../" + NOTE)):
         target.write_text(json.dumps({**doc, field: bad}))
         with pytest.raises(ValueError):
             codex_chain.verified(c.home, 1, c.cwd)
@@ -1170,3 +1179,58 @@ def test_checkpoint_generation_commit_and_edits(box):
     _, _, _, c = _chain(box, "quit")
     with pytest.raises(ValueError):
         codex_chain.verified(c.home, 1, c.cwd)
+
+
+def test_cross_host_job_handoff_and_inspection(box):
+    from claude_session import gate
+    _, _, _, c = _chain(box, "quit")
+    env = {"AGENTIK_HOST": "codex", "AGENTIK_CHAIN": c.name, "AGENTIK_CHAIN_GEN": "1"}
+    repo = box["tmp"] / "component"
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    repo.mkdir()
+    git("init", "-q")
+    git("checkout", "-qb", "topic")
+    git("commit", "--allow-empty", "-qm", "first")
+    sha = git("rev-parse", "HEAD")
+    job = gate.enqueue(box["state"], repo, ["true"], {"CLAUDE_SESSION_CHAIN": c.name},
+                       [], 30, "work", None, NOW)
+    gid = job["id"]
+    p = Path(NOTE)
+    p.parent.mkdir(parents=True)
+    p.write_text("## Next act\nRESPAWN: land topic " + sha[:9] + "\nVerify install\n")
+    rc, out, err = _run(box, "checkpoint", "--commit", NOTE, "--pending-gate", gid, env=env)
+    assert rc == 0, (out, err)
+    target = c.home / "handoff-gen-1.json"
+    saved = json.loads(target.read_text())
+    assert saved["pending_gate_jobs"] == [{"job_id": gid, "repo": str(repo), "branch": "topic",
+                                           "expected_sha": sha}]
+    env = {"AGENTIK_HANDOFF": str(target)}
+
+    def inspect():
+        rc, out, err = _run(box, "resume", "--inspect", "--json", env=env)
+        assert rc == 0, (out, err)
+        doc = json.loads(out)
+        assert len(doc["jobs"]) == 1
+        return doc, doc["jobs"][0]
+
+    assert inspect()[1]["state"] == "queued"
+    result = gate.result_path(box["state"], gid)
+    result.parent.mkdir(parents=True)
+    def finish(exit_code, head):
+        result.write_text(json.dumps({"id": gid, "repo": str(repo), "head": head,
+                                      "exit": exit_code, "ended": NOW, "chain": c.name}))
+    finish(1, sha)
+    assert inspect()[1]["state"] == "failed"
+    finish(0, "0"*40)
+    assert inspect()[1]["state"] == "mismatch"
+    finish(0, sha)
+    assert inspect()[1]["state"] == "passed"
+    git("commit", "--allow-empty", "-qm", "second")
+    assert inspect()[1]["moved"]
+    git("update-ref", "refs/remotes/origin/main", sha)
+    doc, report = inspect()
+    assert report["on_origin_main"] is True and doc["next_act"] == "Verify install"
+    assert target.read_bytes() and not gate.chain_inbox(box["state"], c.name).exists()

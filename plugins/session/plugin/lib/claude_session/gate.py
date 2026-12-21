@@ -719,7 +719,26 @@ def resolve_caller(args, env) -> str | None:
     return sid if _SID.match(sid) else None
 
 
+CODEX_PREFIX = "codex:"
+
+
+def chain_address(name):
+    """Legacy names address Claude. The Codex prefix cannot occur in a chain name."""
+    return isinstance(name, str) and bool(CHAIN_RE.fullmatch(name.removeprefix(CODEX_PREFIX)))
+
+
+def environment_chain(env, explicit=None):
+    name = explicit or env.get("AGENTIK_CHAIN") or env.get("AGENTIK_CODEX_CHAIN") or env.get(CHAIN_VAR)
+    if not isinstance(name, str) or not CHAIN_RE.fullmatch(name):
+        return None
+    codex = env.get("AGENTIK_CODEX_CHAIN") or env.get("AGENTIK_HOST") == "codex" or (
+        env.get("AGENTIK_CHAIN") and env.get("CODEX_THREAD_ID"))
+    return CODEX_PREFIX + name if codex else name
+
+
 def chain_home(root, name: str) -> Path:
+    if name.startswith(CODEX_PREFIX) and chain_address(name):
+        return Path(root) / "respawn-codex" / name[len(CODEX_PREFIX):]
     return Path(root) / "respawn" / name
 
 
@@ -760,8 +779,8 @@ def predecessor(root, name: str, sid: str) -> str | None:
 def _env_chain(env) -> str | None:
     """The chain's name where the environment is a chain's sitting or its helper: no depth
     mark and no relay row (`state.main_sitting`, its helper's test aside)."""
-    name = str(env.get(CHAIN_VAR) or "")
-    if not CHAIN_RE.match(name):
+    name = environment_chain(env)
+    if not name:
         return None
     return name if statefile.main_sitting({**env, "CLAUDE_SESSION_HELPER": ""}) else None
 
@@ -1054,13 +1073,18 @@ def enqueue(root, repo, command, env, locks, wall, label, caller, now,
     top = top_level(real)               # build 2, S3: kept only where it is not `real`
     cls = job_class(root, real, command, classes, cpu, mem_mb, jvm, light)
     kept, names = entry_env(env)
+    address = chain_for(root, env, caller, named)
+    branch = _branch(real) if address else None
+    expected = _head(real) if branch else None
 
     def build(gid):
         entry = {"id": gid, "repo": real, "command": list(command), "env": kept,
                  "locks": [lock_path(p) for p in locks], "wall": wall,
                  "label": label or "", "caller": caller, "queued": now, "key": key,
                  "key_name": os.path.basename(real),
-                 "chain": chain_for(root, env, caller, named)}
+                 "chain": address}
+        if expected:
+            entry.update(branch=branch, expected_sha=expected)
         if _clean_head(tree):
             entry["tree"] = tree
         if top != real:
@@ -1088,7 +1112,7 @@ def _requeue(root, e: dict, now) -> dict:
     def build(gid):
         entry = {k: e.get(k) for k in ENTRY_KEYS}
         entry.update({"id": gid, "queued": now})
-        entry.update({k: e[k] for k in ("tree", "top", *CLASS_KEYS, "jvm", "priority", "light")
+        entry.update({k: e[k] for k in ("tree", "top", "branch", "expected_sha", *CLASS_KEYS, "jvm", "priority", "light")
                       if k in e})
         entry.update({"rerun_of": e["id"], "flaked": now})
         names = set(_withheld_names(e))
@@ -1275,7 +1299,7 @@ def reclaim_enqueue(root, env, now) -> tuple[dict, str]:
     if e is not None:
         return e, "open"
     os.makedirs(root, exist_ok=True)
-    env = {k: v for k, v in (env or {}).items() if k not in (CHAIN_VAR, JOB_MARK)}
+    env = {k: v for k, v in (env or {}).items() if k not in (CHAIN_VAR, "AGENTIK_CHAIN", "AGENTIK_CODEX_CHAIN", JOB_MARK)}
     found = []
 
     def unless():
@@ -1881,8 +1905,9 @@ def _finish(root, fx: Fx, cfg: dict, e: dict, rc: int, started, ended, cut,
               "head": _clean_head(e.get("head")), "key": _str_or_none(e.get("key")),
               **_machine(e), "make_env": make_env(e.get("env"))}
     chain = e.get("chain")
-    if isinstance(chain, str) and CHAIN_RE.match(chain):     # nw2 R1: kept, the pin's keys first
+    if chain_address(chain):     # nw2 R1: kept, the pin's keys first
         result.update({"chain": chain, "label": e.get("label") or ""})
+        result.update({k: e[k] for k in ("branch", "expected_sha") if k in e})
     result.update(_measures(e))                               # hw1 W2: after every pin's key
     if flake is not None:                     # hw5 F3: a red whose second test was asked
         ceiling, along = e.get("ceiling"), e.get("alongside")
@@ -2822,9 +2847,9 @@ def followed(root, gid: str) -> str:
 
 
 def wait(root, gid: str, poll=WAIT_POLL, timeout=None, sleep=None, clock=None, spawn=None,
-         alive=_alive, follow: bool = False) -> tuple[int, dict | None]:
+         alive=_alive, follow: bool = False, observe: bool = False) -> tuple[int, dict | None]:
     """(0, result) once result.json is there; (2, None) for an id neither queued nor
-    done; (1, None) past `timeout` seconds. Spawns `serve` at the first poll, and again
+    done; (1, None) past `timeout` seconds. Unless observing, spawns `serve` at the first poll, and again
     only when runner.json names no live pid. `follow` (hw5 F3, `gate wait`): a load flake's
     wait is its rerun's, and the flake's own result once its rerun is taken out."""
     sleep, clock = sleep or time.sleep, clock or time.monotonic
@@ -2841,7 +2866,7 @@ def wait(root, gid: str, poll=WAIT_POLL, timeout=None, sleep=None, clock=None, s
             if r is None and cur != gid:                # the rerun taken out: the flake's
                 r = _load(result_path(root, gid))
             return (0, resolved(root, r)) if r is not None else (2, None)
-        if first or not alive((runner_info(root) or {}).get("pid")):
+        if not observe and (first or not alive((runner_info(root) or {}).get("pid"))):
             (spawn or spawn_serve)(root)
             first = False
         left = None if timeout is None else timeout - (clock() - t0)
@@ -3221,7 +3246,7 @@ def inbox_write(root, sid: str, result: dict) -> Path | None:
     if not ID.match(str(result.get("id"))):
         return None
     chain = result.get("chain")
-    if "chain" in result and not (isinstance(chain, str) and CHAIN_RE.match(chain)):
+    if "chain" in result and not chain_address(chain):
         return None
     if "chain" not in result and (not isinstance(sid, str) or not _SID.match(sid)):
         return None
