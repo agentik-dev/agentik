@@ -66,7 +66,7 @@ def run(env, args):
 def configured(env):
     """Reuse the harness's exact, idempotent merge, including handler order and timeouts."""
     binary = Path(env["HOME"]) / ".local/bin/agentik-harness"
-    result = json.loads(run(env, [str(binary), "sync", "--host", "codex", "--check", "--json"]))
+    result = json.loads(run(env, [str(binary), "sync", "--host", "codex", "--dry-run", "--json"]))
     if (result.get("host") != "codex" or result.get("dry_run") is not True
             or result.get("ok") is not True):
         return False, False
@@ -94,6 +94,11 @@ def settings(env):
     try:
         raw = path.read_text()
     except FileNotFoundError:
+        return {}
+    simple = re.fullmatch(r"\s*\[features\]\s*\n\s*hooks\s*=\s*(true|false)\s*", raw)
+    if simple:
+        return {"features": {"hooks": simple.group(1) == "true"}}
+    if not raw.strip():
         return {}
     if sys.version_info >= (3, 11):
         import tomllib
@@ -129,13 +134,17 @@ def roots(env, cwd):
     trees, detached = set(), set()
     for repo in repos:
         listing = run(env, ["git", "-C", str(repo), "worktree", "list", "--porcelain", "-z"])
-        for entry in listing.split("\0"):
-            if entry == "detached":
-                detached.add(tree)
-            if entry.startswith("worktree "):
-                tree = Path(entry[9:]).resolve()
-                if (tree / ".git").exists():
-                    trees.add(tree)
+        for record in listing.split("\0\0"):
+            if not record:
+                continue
+            label, *attrs = record.split("\0")
+            if not label.startswith("worktree ") or not Path(label[9:]).is_absolute():
+                raise ValueError("unreadable worktree list")
+            tree = Path(label[9:]).resolve()
+            if (tree / ".git").exists():
+                trees.add(tree)
+                if "detached" in attrs:
+                    detached.add(tree)
     if base not in trees - detached or any(base in child.parents for child in trees):
         raise ValueError("workspace must not contain nested worktrees")
     safe = [tree for tree in trees - detached if not any(tree in other.parents for other in trees)]
@@ -173,6 +182,7 @@ def doctor(env, cwd):
     policy = bool(rules_ok and check("rules", lambda: policy_active(env)))
     writable = check("roots", lambda: roots(env, cwd), [])
     state = config.state_dir(env)
+
     def readable():
         gate.entries(state, strict=True)
         if state.exists():

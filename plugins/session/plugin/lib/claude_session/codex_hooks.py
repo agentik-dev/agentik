@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -113,9 +114,10 @@ def observed(env):
     try:
         stamp = hooks._regular_json(stamp_path(env))
         if (stamp.get("thread_id") == env["CODEX_THREAD_ID"]
-                and isinstance(stamp.get("at"), (int, float))):
+                and type(stamp.get("at")) in (int, float) and math.isfinite(stamp["at"])
+                and 0 < stamp["at"] <= time.time()):
             return stamp
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, OverflowError):
         pass
     return {}
 
