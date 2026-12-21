@@ -1,0 +1,87 @@
+"""Auggie model and usage policy for the standalone harness."""
+import json
+import os
+import re
+import stat
+
+from ._auggie_windows import STANDARD, WIDE, WINDOWS
+from .band import valid_conversation_id
+
+
+FALLBACK = 140000
+_MARKER = re.compile(r"\[1m\]\s*$", re.IGNORECASE)
+
+
+def ceiling_for(model, context):
+    """Match session models.window_of and window_class, with a separate unknown default."""
+    override = context.get("auggie_ceiling_tokens")
+    if type(override) is int and override > 0:
+        return override
+    if isinstance(model, str):
+        marked = _MARKER.search(model)
+        for family in re.split(r"[^a-z0-9]+", _MARKER.sub("", model.strip().lower())):
+            if family in WINDOWS:
+                window = WINDOWS.get(family + "-1m", WINDOWS[family]) if marked else WINDOWS[family]
+                return WIDE if window >= 1000000 else STANDARD
+    return FALLBACK
+
+
+def _count(usage):
+    """Reject an invalid reading as a unit. JSON counts must be exact integers."""
+    if not isinstance(usage, dict):
+        return None
+    fields = ("input_tokens", "output_tokens", "cache_read_tokens",
+              "cache_read_input_tokens", "cache_creation_input_tokens", "total_tokens")
+    counts = {k: usage[k] for k in fields if k in usage}
+    if not counts or any(type(n) is not int or not 0 <= n <= 2**53 for n in counts.values()):
+        return None
+    if "total_tokens" in counts:
+        return counts["total_tokens"]
+    if "cache_read_tokens" in counts:
+        counts.pop("cache_read_input_tokens", None)
+    total = sum(counts.values())
+    return total if total <= 2**53 else None
+
+
+def payload_tokens(payload):
+    window = payload.get("context_window")
+    if isinstance(window, dict):
+        current = _count(window.get("current_usage"))
+        if current is not None:
+            return current
+    return _count(payload.get("usage"))
+
+
+def log_reading(workspace, sid, env):
+    """Newest valid usage and an absence reason. Read at most 256 KiB plus a delimiter."""
+    if not workspace or not isinstance(sid, str) or not valid_conversation_id(sid):
+        return None, "session path unavailable"
+    folder = os.path.abspath(workspace).replace(os.sep, "-")
+    path = os.path.join(env.get("HOME") or os.path.expanduser("~"), ".augment",
+                        "sessions-v2", folder, sid + ".jsonl")
+    limit = 262144
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None, "invalid session log"
+            if st.st_size > limit:
+                f.seek(st.st_size - limit - 1)
+                tail = f.read(limit + 1).partition(b"\n")[2]
+            else:
+                tail = f.read(limit)
+    except FileNotFoundError:
+        return None, "missing session log"
+    except (OSError, ValueError):
+        return None, "unreadable session log"
+    for raw in reversed(tail.split(b"\n")):
+        try:
+            doc = json.loads(raw)
+        except (ValueError, RecursionError, OverflowError):
+            continue
+        if isinstance(doc, dict):
+            tokens = _count(doc.get("usage"))
+            if tokens is not None:
+                return tokens, None
+    return None, "invalid session log" if st.st_size else "empty session log"

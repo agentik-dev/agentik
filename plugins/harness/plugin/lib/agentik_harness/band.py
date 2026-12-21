@@ -35,6 +35,7 @@ __all__ = [
     "extract_launch_id",
     "extract_parent_cid",
     "format_band_markdown",
+    "format_meter",
     "handover_unattached_minutes",
     "is_interactive_wrapper",
     "modify_meter",
@@ -1597,6 +1598,12 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
         "open_gates": _count_open_gates(env=env),
         "open_questions": _count_open_questions(clean_ws) if clean_ws else 0,
     }
+
+
+def format_meter(tokens, ceiling):
+    """Round the exact ratio half up, independently of threshold decisions."""
+    pct = (200 * tokens + ceiling) // (2 * ceiling)
+    return "[meter: %d / %d (%d%%)]" % (tokens, ceiling, pct)
 
 
 def format_band_markdown(snap):
