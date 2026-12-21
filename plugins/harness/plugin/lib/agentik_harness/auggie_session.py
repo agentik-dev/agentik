@@ -9,7 +9,7 @@ import time
 import uuid
 
 from . import auggie_meter, drivers
-from .band import modify_meter, patch_meter, read_meter, valid_conversation_id
+from .band import modify_meter, patch_meter, read_meter, session_dir, state_dir, valid_conversation_id
 from .conversations_client import _emit_json, _has_live_interactive_supervisor, build_handover_prompt
 from .session_loop import MIN_USER_TURNS
 
@@ -40,12 +40,19 @@ def _read(path):
     return _digest(text), act
 
 
-def _active(env):
+def _live_key(env):
     key = env.get(LAUNCH)
     if (env.get("AGENTIK_ROLE") not in (None, "", "driver")
             or env.get("AGENTIK_DRIVER") != "auggie"
             or not env.get("AGENTIK_LAUNCH_ID") or key != "auggie-" + env["AGENTIK_LAUNCH_ID"]
             or not valid_conversation_id(key) or not _has_live_interactive_supervisor(env)):
+        return None
+    return key
+
+
+def _active(env):
+    key = _live_key(env)
+    if not key:
         return None
     doc = read_meter(key, env) or {}
     if doc.get("supervisor_pid") != env.get("AGENTIK_SUPERVISOR_PID") or doc.get("closed"):
@@ -148,6 +155,66 @@ def observe(event, payload, sid, mark, env, workspace):
     return reply if modify_meter(key, update, env, create=False) else {}
 
 
+def _session_ids(env):
+    # A matching contract ID must never mask a different nested host session.
+    ids = {drivers.read_contract(env).session_id}
+    for name in ("AUGMENT_SESSION_ID", "AUGGIE_SESSION_ID"):
+        if env.get(name):
+            ids.add(drivers.contract_for_hook("auggie", {"session_id": env[name]}, env).session_id)
+    ids.discard(None)
+    return ids
+
+
+def band_context(workspace, env):
+    """Read only the parent session's display sample, including a bound ID from a live launch."""
+    missing = auggie_meter.unavailable
+    driver = env.get("AGENTIK_DRIVER")
+    if not workspace or not auggie_meter.parent_event({}, env) or driver not in (None, "", "auggie"):
+        return missing("no Auggie driver session")
+    if not driver and not (env.get("AUGMENT_SESSION_ID") or env.get("AUGGIE_SESSION_ID")):
+        # An explicit --driver flag alone cannot make an inherited host ID an Auggie ID.
+        return missing("no Auggie session identity")
+    try:
+        ids = _session_ids(env)
+    except drivers.ContractError:
+        return missing("invalid session identity")
+    workspace = os.path.realpath(workspace)
+    launch = env.get(LAUNCH)
+    if launch:
+        key = _live_key(env)
+        if not key:
+            return missing("no active launch")
+        doc = auggie_meter.read_snapshot(os.path.join(session_dir(key, env), "meter.json"))
+        sid = doc.get("session_id")
+        if (not isinstance(sid, str) or not valid_conversation_id(sid)
+                or doc.get("workspace") != workspace or not _owns(doc, key, sid, workspace, env)):
+            return missing("no bound session")
+        ids.add(sid)
+    elif (launch is not None or env.get("AGENTIK_LAUNCH_ID") or env.get("AGENTIK_SUPERVISOR_PID")
+          or env.get("AGENTIK_INTERACTIVE_WRAPPER") == "1"):
+        return missing("incomplete launch identity")
+    if len(ids) != 1:
+        return missing("no unique session identity")
+    sid = ids.pop()
+    names = ["auggie-" + sid]
+    # A normalized ID already has a prefix when the native ID required hashing.
+    if re.fullmatch(r"auggie-[a-f0-9]{64}", sid):
+        names.append(sid)
+    matches = []
+    for name in names:
+        sample = auggie_meter.read_snapshot(os.path.join(state_dir(env), "statusline", name + ".json"))
+        folder = sample.get("workspace")
+        if (sample.get("host") != "auggie" or sample.get("session_id") != sid
+                or "launch" not in sample or sample["launch"] != launch or not isinstance(folder, str)):
+            continue
+        try:
+            if os.path.isabs(folder) and os.path.realpath(folder) == workspace:
+                matches.append(sample)
+        except (OSError, ValueError, RecursionError):
+            return missing("invalid hook workspace")
+    return auggie_meter.display_context(matches)
+
+
 def record(args, env, out, err):
     """Publish only to this live wrapper. Never contact another host's conversation service."""
     path = args.charter or args.handover
@@ -165,13 +232,9 @@ def record(args, env, out, err):
                           "agentik harness session --host auggie --handover %s\n" % shlex.quote(path))
                 return 2
             raise ValueError("no active Auggie supervisor")
-        # A host can supply multiple ids. A matching contract id must never
-        # mask a different native session id from a nested process.
-        ids = {drivers.read_contract(env).session_id, args.conversation_id}
-        for name in ("AUGMENT_SESSION_ID", "AUGGIE_SESSION_ID"):
-            if env.get(name):
-                ids.add(drivers.contract_for_hook("auggie", {"session_id": env[name]}, env).session_id)
-        ids.discard(None)
+        ids = _session_ids(env)
+        if args.conversation_id is not None:
+            ids.add(args.conversation_id)
         kind = "done" if args.done else ("charter" if args.charter else "handover")
 
         def publish(doc):
