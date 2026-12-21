@@ -14,6 +14,7 @@ import time
 import urllib.error
 import urllib.request
 
+from . import drivers
 from .band import (
     handover_unattached_minutes,
     is_interactive_wrapper,
@@ -569,6 +570,17 @@ def _emit_json(out, doc):
     out.write(json.dumps(doc, indent=2) + "\n")
 
 
+def _auggie_respawn(env):
+    # Even a stale binding must go through the supervisor's publication checks.
+    if env.get("AGENTIK_AUGGIE_LAUNCH"):
+        return True
+    driver = str(env.get("AGENTIK_DRIVER") or "").strip().lower()
+    host = driver or str(env.get("AGENTIK_HOST") or "").strip().lower()
+    if host in ("", "auto"):
+        host = drivers._inferred_driver(env)
+    return host == "auggie"
+
+
 def cmd_respawn(args, out, err):
     """Start a successor conversation from a charter or an out-of-tree handover file.
 
@@ -586,6 +598,10 @@ def cmd_respawn(args, out, err):
     if (done_flag and src_count > 1) or (not done_flag and src_count != 1):
         err.write("respawn: pass exactly one of --charter FILE, --ephemeral, or --handover FILE\n")
         return 2
+
+    if _auggie_respawn(env):
+        from .auggie_session import record
+        return record(args, env, out, err)
 
     cid = getattr(args, "conversation_id", None) or env.get("ANTIGRAVITY_CONVERSATION_ID") or None
     if cid and not valid_conversation_id(cid):

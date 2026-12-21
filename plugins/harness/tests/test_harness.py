@@ -695,9 +695,9 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertIn("sample-repo", line)
         self.assertIn("BUSY", line)
         self.assertIn("87k/350k", line)
-        self.assertIn("steady (5h 12% · wk 4%", line)
+        self.assertIn("steady (gemini 5h 12%, 4h00m · 7d 4% used", line)
         self.assertIn("helpers 1/2", line)
-        self.assertIn("decisions 1 open", line)
+        self.assertIn("questions 1 open", line)
         self.assertNotIn("\u2014", line)
 
     def test_sync_agents_md_updates_hygiene_allow_idempotently(self):
@@ -787,7 +787,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             color=False,
             now=1796533200.0,
         )
-        self.assertIn("steady (claude 5h 20% · wk 18% · gemini wk 100%", claude_wide)
+        self.assertIn("steady (claude 5h 20%, 3h00m · 7d 18% used, 5d20h · gemini 7d 100% used", claude_wide)
         meter_c = read_meter("conv-sl-claude")
         self.assertEqual(meter_c["quota_bucket"], "claude")
         self.assertEqual(meter_c["band"], "steady")
@@ -804,8 +804,8 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             color=False,
             now=1796533200.0,
         )
-        self.assertIn("steady (claude 5h 20% · wk 18%,", claude_narrow)
-        self.assertNotIn("gemini wk", claude_narrow)
+        self.assertIn("steady (claude 5h 20%, 3h00m · 7d 18% used,", claude_narrow)
+        self.assertNotIn("gemini 7d", claude_narrow)
 
         gemini_wide = render_statusline(
             {
@@ -819,7 +819,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             color=False,
             now=1796533200.0,
         )
-        self.assertIn("reserve (gemini 5h 100% · wk 100% · claude wk 18%", gemini_wide)
+        self.assertIn("reserve (gemini 5h 100%, 4h00m · 7d 100% used, 6d20h · claude 7d 18% used", gemini_wide)
         meter_g = read_meter("conv-sl-gemini")
         self.assertEqual(meter_g["quota_bucket"], "gemini")
         self.assertEqual(meter_g["band"], "reserve")
@@ -879,7 +879,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertNotIn("\n", line)
         self.assertIn("Agentik · sample-repo · READY · Claude Opus 5.5", line)
         self.assertIn("ctx ████░░░░ 176k/400k (44% OK)", line)
-        self.assertIn("band conserve (wk 88%,", line)
+        self.assertIn("band conserve (7d 88% used, 5d8h)", line)
         self.assertIn("helpers 2", line)
         self.assertNotIn("obs ", line)
         # Never writes Claude sessions into agentik-harness/sessions/
@@ -914,7 +914,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertIn("LIMITED", rl_line)
         self.assertIn("Claude Sonnet 5.5", rl_line)
         self.assertIn("335k/400k (84% CHECKPOINT)", rl_line)
-        self.assertIn("band steady (5h 14% · wk 22%, 3h00m)", rl_line)
+        self.assertIn("band steady (5h 14%, 3h00m · 7d 22% used, 5d0h)", rl_line)
         self.assertIn("obs \u23f81", rl_line)
 
     def test_statusline_auggie_host_and_hooks(self):

@@ -71,13 +71,27 @@ def _rule(path):
     return tuple(found[n] for n in RULE)
 
 
-# R4: a child that runs one check against the real `ps`, under a parent whose argv[0] the test
-# sets; `claude` is left out of its table, since a test may run under a Claude Code session
+# R4: a child that runs one check under a real fixture parent.
 CHILD = r"""
 import os, sys
 sys.path.insert(0, sys.argv[1])
 from agentik_suite import inbox, send
-inbox.AGENTS = tuple(a for a in inbox.AGENTS if a != "claude")
+
+# Both checks walk from the child. Keep its real ps row and its fixture
+# parent's, so an enclosing test runner cannot supply the agent name.
+ancestry = inbox.ancestry
+def fixture_ancestry(listing, pid):
+    assert pid == os.getpid()
+    parent = os.getppid()
+    rows = []
+    for wanted in (pid, parent):
+        found = [line for line in listing.splitlines() if line.split(None, 1)[:1] == [str(wanted)]]
+        assert len(found) == 1 and len(found[0].split(None, 3)) == 4
+        rows.append(found[0])
+    assert rows[0].split()[1] == str(parent)
+    return ancestry("\n".join(rows), pid)
+
+inbox.ancestry = fixture_ancestry
 env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"}
 env.update(kv.split("=", 1) for kv in sys.argv[3:])
 if sys.argv[2] == "inbox":
