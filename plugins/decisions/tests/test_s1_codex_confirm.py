@@ -171,10 +171,24 @@ def argv_read(reader):
 
 
 DECISIONS_CHILD = r"""
-import sys
+import os, sys
 sys.path.insert(0, sys.argv[1])
 from decisions import batchaccept
-batchaccept.AGENTS = tuple(a for a in batchaccept.AGENTS if a != "claude")
+
+# The interpreter is the fixture. Keep its real ps row and kernel argv, and
+# leave the test runner's own ancestors out of both sides of the comparison.
+run = batchaccept.subprocess.run
+def parent_ps(argv, **kwargs):
+    assert argv[:2] == [batchaccept.PS, "-A"]
+    pid = str(os.getppid())
+    result = run(argv, **kwargs)
+    if result.returncode == 0:
+        rows = [line for line in result.stdout.splitlines() if line.split(None, 1)[:1] == [pid]]
+        assert len(rows) == 1 and len(rows[0].split(None, 3)) == 4
+        result.stdout = rows[0]
+    return result
+
+batchaccept.subprocess.run = parent_ps
 print(batchaccept.in_session({"HOME": "/nonexistent"}, batchaccept.ancestor_names))
 """
 

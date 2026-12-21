@@ -196,10 +196,24 @@ def argv_read(reader):
 
 
 SESSION_CHILD = r"""
-import sys
+import os, sys
 sys.path.insert(0, sys.argv[1])
 from claude_session import gatesconfirm
-gatesconfirm.AGENTS = tuple(a for a in gatesconfirm.AGENTS if a != "claude")
+
+# The interpreter is the fixture. Keep its real ps row and kernel argv, and
+# leave the test runner's own ancestors out of both sides of the comparison.
+run = gatesconfirm.subprocess.run
+def parent_ps(argv, **kwargs):
+    assert argv[:2] == [gatesconfirm.PS, "-A"]
+    pid = str(os.getppid())
+    result = run(argv, **kwargs)
+    if result.returncode == 0:
+        rows = [line for line in result.stdout.splitlines() if line.split(None, 1)[:1] == [pid]]
+        assert len(rows) == 1 and len(rows[0].split(None, 3)) == 4
+        result.stdout = rows[0]
+    return result
+
+gatesconfirm.subprocess.run = parent_ps
 print(gatesconfirm.in_session({"HOME": "/nonexistent"}, gatesconfirm.ancestor_names))
 """
 
