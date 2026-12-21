@@ -76,7 +76,7 @@ import stat
 import sys
 import time
 import unicodedata
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from . import gate, records
@@ -436,17 +436,21 @@ def _new(root, ptr: dict, verb: str) -> str:
         linked = False
         dest = b / f"{ptr['id']}.json"
         try:
-            os.link(tmp, dest)
-            linked = True
-        except FileExistsError:
-            # A replay of a completed link can also report EEXIST. Retry only a
-            # proven collision. A hook may already have moved our published inode.
-            if os.path.samefile(tmp, dest):
+            # Hold the reply inode across publication, including a replay of
+            # link. A hook must not free the waiting name between attempts.
+            lock = _exclusive(tmp) if "closes" in ptr else nullcontext(True)
+            with lock as held:
+                if not held:
+                    raise OSError("reply changed before publication")
+                try:
+                    os.link(tmp, dest)
+                except FileExistsError:
+                    # Retry with a new ID only for a proven collision.
+                    if not os.path.samefile(tmp, dest):
+                        if tmp.stat().st_nlink == 1:
+                            continue
+                        raise
                 linked = True
-            elif tmp.stat().st_nlink == 1:
-                continue
-            else:
-                raise
         finally:
             try:
                 os.unlink(tmp)
@@ -827,6 +831,20 @@ def _move(p: Path, folder: Path) -> Path | None:
     return dest
 
 
+def _take_move(p: Path, folder: Path, ptr) -> Path | None:
+    """Defer a reply until its publisher has finished linking it. A later hook
+    can take it even if the publisher exits before cleaning up its temp file."""
+    if not isinstance(ptr, dict) or "closes" not in ptr:
+        return _move(p, folder)
+    try:
+        with _exclusive(p) as held:
+            if not held or _exists(folder / p.name):
+                return None
+            return _move(p, folder)
+    except OSError:
+        return None
+
+
 def take(root, payload: dict, env, start: bool = False) -> str | None:
     """R3 to R6: one printed line, or None. At SessionStart a taken line not yet printed
     again goes first; then the oldest waiting one. Each pointer is read, then claimed by a
@@ -853,7 +871,7 @@ def take(root, payload: dict, env, start: bool = False) -> str | None:
                 #                             (lr3 A5: or printed once and its row dropped)
             told = (b / ASIDE / p.name).exists()            # lr1 N4: no second for that line
             if why is None:
-                got = _move(p, dest)
+                got = _take_move(p, dest, ptr)
                 if got is None:
                     continue
                 line = render(ptr)
@@ -861,7 +879,7 @@ def take(root, payload: dict, env, start: bool = False) -> str | None:
                     return line
                 moved = _move(got, b / ASIDE)
             else:                           # lr2 A5: straight aside, never through `taken/`
-                moved = _move(p, b / ASIDE)
+                moved = _take_move(p, b / ASIDE, ptr)
             if moved is not None and not told:
                 _report(root, ptr, p.stem, t, why or TOO_LONG)
             aside += 1
@@ -1114,6 +1132,7 @@ def mark_opened(root, lid: str, here: str | None, by=None) -> str | None:
         if here is None or not ID.match(lid or ""):
             return
         b = box(root, here)
+        moved = False
         for f in OPEN:
             p = (b / f if f else b) / f"{lid}.json"
             ptr = _load(p)
@@ -1122,12 +1141,20 @@ def mark_opened(root, lid: str, here: str | None, by=None) -> str | None:
                 continue
             marker = _mark(p, f)
             try:
-                os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+                # _carry locks this same inode from claim through receipt
+                # transfer. A receipt for a stale location must never succeed.
+                with _exclusive(p) as held:
+                    if not held or _load(p) != ptr:
+                        moved = True
+                        continue
+                    os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
             except OSError as e:
                 # A concurrent show may already have written a valid receipt.
                 if not _opened(marker):
                     return e.strerror or type(e).__name__
             return None
+        if moved:
+            return "pointer changed during receipt"
     except (OSError, ValueError):
         pass
 

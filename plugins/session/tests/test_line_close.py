@@ -1,7 +1,9 @@
 """Fault injection for line close in temporary checkouts and state."""
 import errno
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -345,7 +347,6 @@ def test_claim_changes_from_active_to_unresolved(two, plain, monkeypatch):
 
 def test_parallel_stale_open(two, plain, monkeypatch):
     """The second closer already has the file open when a hook and a close win."""
-    from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
     a, b = two
@@ -514,3 +515,104 @@ def test_unresolved_notice_is_inspectable(two, plain, monkeypatch, capsys):
     assert original == claim.read_bytes() and not marks(b)
     with pytest.raises(lines.Refused, match="unresolved"):
         lines.close(root, sender, lid, "done")
+
+
+@pytest.mark.parametrize("phase", ["early", "unlink", "late"])
+@pytest.mark.parametrize("finish", ["taken", "closed"])
+def test_receipt(three, plain, monkeypatch, phase, finish):
+    _, sender, target = three
+    home, origin, dest = [str(p.resolve()) for p in three]
+    root, lid = state(), send(sender, target)
+    hb, tb = lines.box(root, home), lines.box(root, dest)
+    moving = hb / lines.MOVING / (lid + ".json")
+    marker = hb / (lid + ".opened")
+    create, unlink = os.open, os.unlink
+    ready, resume = threading.Event(), threading.Event()
+    delivered, cuts = [], []
+
+    def pause(path, *args, **kwargs):
+        if path == marker and not ready.is_set():
+            ready.set()
+            assert resume.wait(10)
+        return create(path, *args, **kwargs)
+
+    def retire(path, *args, **kwargs):
+        if path == moving and phase == "unlink":
+            cuts.append(path)
+            resume.set()
+            assert writer.result(5) is None
+        return unlink(path, *args, **kwargs)
+
+    if phase == "early":
+        assert lines.mark_opened(root, lid, home) is None
+    else:
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+            patch.setattr(os, "open", pause)
+            patch.setattr(os, "unlink", retire)
+            writer = pool.submit(lines.mark_opened, root, lid, home)
+            try:
+                assert ready.wait(5)
+                delivered.append(take(dest, "first"))
+            finally:
+                resume.set()
+            assert writer.result(5) is None
+        assert delivered == [None] and not cuts
+    # A nonblocking transfer can defer while the receipt writer holds the pointer.
+    delivered.append(take(dest, "next"))
+    assert sum(lid in (msg or "") for msg in delivered) == 1
+    if finish == "closed":
+        reply, why = lines.close(root, dest, lid, "done")
+        assert why is None and replies(origin, lid) == [reply]
+    else:
+        assert lines.show(root, lid)["state"] == "opened"
+    assert (tb / marker.name).is_file()
+    assert not marker.exists() and not moving.exists()
+
+
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("prior", ["waiting", "taken", "repeated"])
+def test_reply(two, plain, monkeypatch, prior, replay):
+    receiver, sender = two
+    here, there = [str(p.resolve()) for p in two]
+    root, lid = state(), send(sender, receiver)
+    box, link = lines.box(root, there), os.link
+    published, observed = [], []
+
+    def publish(src, dst, *args, **kwargs):
+        link(src, dst, *args, **kwargs)
+        if dst.parent != box or published:
+            return
+        published.append(dst.stem)
+        if prior != "waiting":
+            observed.append(take(there, "first"))
+        if prior == "repeated":
+            observed.append(take(there, "restart", start=True))
+        if replay:
+            link(src, dst, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", publish)
+        reply, why = lines.close(root, here, lid, "done")
+    assert why is None and published == [reply]
+    assert replies(there, lid) == [reply]
+    assert not any(observed)
+    assert reply in take(there, "second")
+    assert not take(there, "third")
+    assert reply in take(there, "restart", start=True)
+    assert not take(there, "restart2", start=True)
+    assert replies(there, lid) == [reply]
+    assert not (box / (reply + ".json")).exists()
+
+
+def test_reply_never_replaces_another_file(two, plain):
+    a, b = two
+    here, there = [str(p.resolve()) for p in two]
+    root, lid = state(), send(b, a)
+    reply, _ = lines.close(root, here, lid, "done")
+    box = lines.box(root, there)
+    waiting = box / (reply + ".json")
+    taken = box / lines.TAKEN / waiting.name
+    taken.parent.mkdir(exist_ok=True)
+    taken.write_bytes(b"unrelated")
+    assert take(there) is None
+    assert taken.read_bytes() == b"unrelated" and waiting.exists()
