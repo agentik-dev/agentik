@@ -324,3 +324,49 @@ def test_checkout_forget(mixed):
         path.write_text("invalid")
     standing.forget(state(), {"session_id": SID, "cwd": str(b)}, os.environ)
     assert not rec_file(b).exists() and rec_file(c).exists()
+
+
+@pytest.mark.parametrize("host", ["claude", "codex", None])
+def test_checkout_status_dispatch(mixed, host, capsys):
+    a, b, c, request, other = mixed
+    send(a, c)
+    sid = os.environ["CLAUDE_CODE_SESSION_ID"]
+    folder = state() / "sessions" / sid
+    folder.mkdir(parents=True)
+    (folder / "meter.json").write_text(json.dumps({
+        "session_id": sid, "turns": 3, "context": 9000, "pct_context": 4.5, "pct_turns": 2.0,
+        "ceilings": {"context": 200000, "turns": 150}, "at": time.time()}))
+    flags = ["--host", host] if host else []
+    assert cli.main(["status", *flags]) == 0
+    count = 2 if host == "claude" else 1
+    assert f"lines: {count} requests open here" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("host", ["claude", None, "codex"])
+def test_checkout_hook_dispatch(mixed, host, monkeypatch, capsys):
+    import io
+    from test_lr3_standing import rec_file
+    a, b, c, request, other = mixed
+    flags = ["--host", host] if host else []
+    codex = host == "codex"
+    sid = SID if codex else os.environ["CLAUDE_CODE_SESSION_ID"]
+    if codex:
+        monkeypatch.delenv("CODEX_THREAD_ID")
+
+    def hook(event):
+        payload = {"session_id": sid, "hook_event_name": event, "prompt": "go", "cwd": str(b)}
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+        assert cli.main(["hook", *flags, event]) == 0
+        return capsys.readouterr().out
+
+    selected, excluded = (request, other) if codex else (other, request)
+    assert selected in hook("UserPromptSubmit")
+    assert lines.show(state(), selected)["state"] == "taken"
+    assert lines.show(state(), excluded)["state"] == "waiting"
+    if not codex:
+        for folder in (b, c):
+            path = rec_file(folder, sid)
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("invalid")
+        hook("SessionEnd")
+        assert rec_file(b, sid).exists() and not rec_file(c, sid).exists()

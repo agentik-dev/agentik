@@ -219,15 +219,16 @@ def own_checkout(start) -> str | None:
 
 def _claude_project(env, host=None):
     """Claude keeps its project after cd. Codex may inherit that unrelated directory."""
-    if (host == "codex" or env.get("AGENTIK_HOST") == "codex"
-            or env.get("AGENTIK_CODEX_CHAIN") or env.get("CODEX_THREAD_ID")):
-        return None
-    return env.get("CLAUDE_PROJECT_DIR")
+    # A selected host takes precedence. Only a direct command needs to infer it.
+    if host is None and (env.get("AGENTIK_HOST") == "codex"
+                         or env.get("AGENTIK_CODEX_CHAIN") or env.get("CODEX_THREAD_ID")):
+        host = "codex"
+    return None if host == "codex" else env.get("CLAUDE_PROJECT_DIR")
 
 
-def here(env, cwd=None) -> str:
+def here(env, cwd=None, *, host=None) -> str:
     """Where to start looking for the current command's checkout."""
-    return _claude_project(env) or cwd or os.getcwd()
+    return _claude_project(env, host) or cwd or os.getcwd()
 
 
 def hook_checkout(payload, env) -> str | None:

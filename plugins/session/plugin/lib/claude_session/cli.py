@@ -2768,7 +2768,7 @@ def _lines_open(root, sid, env) -> str | None:
     """Packet lr3-standing A4: the count of this checkout's box, as the hook says it, or None."""
     from . import lines
     try:
-        t = lines.own_checkout(lines.here(env))
+        t = lines.own_checkout(lines.here(env, host="claude"))
         return lines.count_line(lines.open_here(root, t, sid)) if t else None
     except (OSError, ValueError):
         return None

@@ -3216,6 +3216,11 @@ def _with_gate(out: dict, event: str, lines: list[str]) -> dict:
 LINE_SHARE = 256                        # lines.SHARE: a hook's bytes kept for its line (R4)
 
 
+def _line_payload(payload: dict) -> dict:
+    """The Codex adapter marks its payload. Plain hook dispatch always selects Claude."""
+    return payload if payload.get("_agentik_host") == "codex" else dict(payload, _agentik_host="claude")
+
+
 def _line_take(payload: dict, env, start: bool = False, out: dict | None = None) -> str | None:
     """One line for this session, or None: on PostToolUse only while the handler's own
     output leaves the line its share (`out`). Never raises."""
@@ -3224,6 +3229,7 @@ def _line_take(payload: dict, env, start: bool = False, out: dict | None = None)
             return None
         from . import lines
         root = resolver.state_dir(env)
+        payload = _line_payload(payload)
         line = lines.take(root, payload, env, start=start)
         return line if line is not None else _line_count(root, payload, env)
     except Exception:                                   # noqa: BLE001 - never a failed hook
@@ -3256,7 +3262,7 @@ def _standing(payload: dict, env, act: str) -> None:
     SessionStart and removed (`forget`) at SessionEnd. Never raises."""
     try:
         from . import standing
-        getattr(standing, act)(resolver.state_dir(env), payload, env)
+        getattr(standing, act)(resolver.state_dir(env), _line_payload(payload), env)
     except Exception:                                   # noqa: BLE001 - never a failed hook
         pass
 
