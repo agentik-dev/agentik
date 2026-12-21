@@ -247,6 +247,33 @@ class AuggieSessionTest(HarnessBase):
         self.assertEqual(len(second["args"]), 1)
         self.assertIn("Run the fixture check.", second["args"][0])
 
+    def test_respawn_json(self):
+        for done in (False, True):
+            for flags in (["--json"], ["--dry-run"], ["--dry-run", "--json"]):
+                with self.subTest(done=done, flags=flags):
+                    adapter = self.bound()
+                    before = adapter.successor(os.environ)[2]
+                    args = ["--done"] if done else ["--handover", "handover.md"]
+                    rc, out, err = self.run_cli("respawn", *args, *flags)
+                    self.assertEqual(rc, 0, err)
+                    result = json.loads(out)
+                    _, path, after = adapter.successor(os.environ)
+                    dry = "--dry-run" in flags
+                    self.assertTrue(result["ok"])
+                    self.assertEqual(result["recorded"], not dry)
+                    self.assertEqual(result["dry_run"], dry)
+                    self.assertEqual(result["done"], done)
+                    self.assertEqual(result["predecessor_cid"], "parent")
+                    self.assertIsNone(result["successor_cid"])
+                    self.assertEqual(result["handover_state"], after.get("handover_state"))
+                    self.assertEqual(path, None if dry or done else str(self.handover.resolve()))
+                    if dry:
+                        self.assertEqual(before, after)
+                    else:
+                        self.assertEqual(result["handover_state"], "completed")
+                        self.assertEqual(result["handover_kind"], after["handover_kind"])
+                        self.assertEqual(result["handover_kind"] == "done", done)
+
     def test_rotation_floor(self):
         self.fake(FAKE)
         for mode in ("turns", "no_turns", "duplicates"):

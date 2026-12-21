@@ -5,11 +5,12 @@ import os
 import re
 import shlex
 import stat
+import time
 import uuid
 
 from . import drivers
 from .band import modify_meter, patch_meter, read_meter, valid_conversation_id
-from .conversations_client import _has_live_interactive_supervisor, build_handover_prompt
+from .conversations_client import _emit_json, _has_live_interactive_supervisor, build_handover_prompt
 from .session_loop import MIN_USER_TURNS
 
 LAUNCH = "AGENTIK_AUGGIE_LAUNCH"
@@ -124,7 +125,8 @@ def record(args, env, out, err):
             path = os.path.abspath(path)
         digest = None if args.done else _read(path)[0]
         key = _active(env)
-        if not key or not (read_meter(key, env) or {}).get("session_id"):
+        current = (read_meter(key, env) or {}) if key else {}
+        if not current.get("session_id"):
             if path and not args.done:
                 err.write("No active Auggie supervisor. Start a fresh session with:\n"
                           "agentik harness session --host auggie --handover %s\n" % shlex.quote(path))
@@ -137,22 +139,32 @@ def record(args, env, out, err):
             if env.get(name):
                 ids.add(drivers.contract_for_hook("auggie", {"session_id": env[name]}, env).session_id)
         ids.discard(None)
-        if args.dry_run:
-            out.write("Auggie handover checked. No transition recorded.\n")
-            return 0
+        kind = "done" if args.done else ("charter" if args.charter else "handover")
 
         def publish(doc):
             if (doc.get("closed") or doc.get("handover_state") or not doc.get("session_id")
                     or doc.get("supervisor_pid") != env["AGENTIK_SUPERVISOR_PID"]
                     or ids - {doc["session_id"]}):
                 return None
-            doc.update(handover_state="done" if args.done else "completed",
-                       handover_path=path, digest=digest)
+            if not args.dry_run:
+                doc.update(handover_state="completed", handover_kind=kind,
+                           handover_path=None if args.done else path, digest=digest,
+                           handed_over_at=round(time.time(), 3))
             return doc
 
-        if not modify_meter(key, publish, env, create=False):
+        saved = publish(current) if args.dry_run else modify_meter(key, publish, env, create=False)
+        if not saved:
             raise ValueError("no bound session, already recorded, or cannot save handover")
-        out.write("Auggie handover recorded. Finish this turn.\n")
+        if args.json or args.dry_run:
+            _emit_json(out, dict(ok=True, recorded=not args.dry_run, dry_run=args.dry_run,
+                                 done=args.done, successor_cid=None, predecessor_cid=saved["session_id"],
+                                 handover_state=saved.get("handover_state"), handover_kind=kind,
+                                 handed_over_at=saved.get("handed_over_at"), source_path=path,
+                                 handover_path=saved.get("handover_path"), warnings=[]))
+        elif args.done:
+            out.write("Auggie session completed with no pending work.\n")
+        else:
+            out.write("Auggie handover recorded. Finish this turn.\n")
         return 0
     except (ValueError, OSError) as exc:
         err.write("respawn: %s\n" % exc)
