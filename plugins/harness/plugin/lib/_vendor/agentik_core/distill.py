@@ -4,7 +4,8 @@ Writes three files atomically and deterministically under a product repository (
   1. `STATE.md`: milestone summary with zero requirement citations outside structured bullets.
   2. `DELTA-m<M>.md`: top-level `- ` bullets (`M1..Mn`) carrying EITHER funnel-qualified
      `<key>:R<n>.<k>` tag(s) OR `[non-spec]` (never both, never bare `R<n>.<k>`).
-  3. `state/snapshot-open.json`: `agentik.snapshot/1` generated via `state_db.export_snapshot`.
+  3. `state/snapshot-open.json`: the bytes `agentik state export` writes there, its closures and
+     its size bound included (`work_cli.snapshot_to_write`).
 
 Refuses symlink destinations (`lstat`/`O_NOFOLLOW`) across all target files and intermediate
 segments before touching any file, stages all three outputs via `O_CREAT | O_EXCL | O_NOFOLLOW`
@@ -20,12 +21,11 @@ import contextlib
 import os
 import re
 import secrets
-import shutil
 import stat
-import tempfile
+import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from agentik_core import state_db
+from agentik_core import state_db, work_cli
 
 MILESTONE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MILESTONE_PREFIX_RE = re.compile(r"^[mM]([0-9][A-Za-z0-9._-]*)$")
@@ -488,24 +488,6 @@ def _commit_staged_writes(staged: Sequence[Tuple[str, str]]) -> None:
                 os.unlink(keep_path)
 
 
-def _export_snapshot_bytes(conn) -> bytes:
-    """Render canonical `agentik.snapshot/1` bytes via `state_db.export_snapshot` in isolation."""
-    stage_root = tempfile.mkdtemp(prefix="agentik-distill-snap-")
-    try:
-        os.chmod(stage_root, 0o700)
-        snap_file = state_db.export_snapshot(conn, stage_root)
-        with open(snap_file, "rb") as handle:
-            return handle.read()
-    finally:
-        shutil.rmtree(stage_root, ignore_errors=True)
-
-
-def _query_rows(conn, sql: str) -> List[Dict[str, Any]]:
-    cur = conn.execute(sql)
-    names = [d[0] for d in cur.description]
-    return [dict(zip(names, row)) for row in cur.fetchall()]
-
-
 def _derive_default_items(
     open_items: Sequence[Dict[str, Any]],
     parked_s3: Sequence[Dict[str, Any]],
@@ -623,10 +605,15 @@ def distill_milestone(
     """Atomically distill `STATE.md`, `DELTA-m<M>.md`, and `state/snapshot-open.json`.
 
     Validates all inputs, checks every destination path and intermediate directory for symbolic
-    links, renders `state/snapshot-open.json` via `state_db.export_snapshot`, stages all three
-    `O_CREAT|O_EXCL|O_NOFOLLOW` temp files, and commits them via `os.replace`: any refusal or
-    error before the commit leaves zero partial output behind, and the three files are replaced as
-    one set against an error raised during the commit.
+    links, reads the records of the one product `product_repo` holds (`state_db.product_of`;
+    `ProductUnresolved` where the store knows none for it) in one read transaction (the
+    caller's where one is open), renders
+    `state/snapshot-open.json` as `agentik state export` does (`work_cli.snapshot_to_write`;
+    `state_db.SnapshotTooLarge` past its bound), stages all three `O_CREAT|O_EXCL|O_NOFOLLOW` temp
+    files, and commits them via `os.replace`: any refusal or error before the commit leaves zero
+    partial output behind, and the three files are replaced as one set against an error raised
+    during the commit. The result has `standing_snapshot` only where the snapshot that stood
+    there could not be read, so that no closure was carried from it: why.
     """
     milestone_id = normalize_milestone(milestone)
     repo_path = os.path.abspath(os.fspath(product_repo))
@@ -646,10 +633,12 @@ def distill_milestone(
     _refuse_symlink_dir(snapshot_dir, must_exist=False)
     _refuse_symlink_file(snapshot_path)
 
-    open_items = _query_rows(conn, "SELECT * FROM work_items WHERE status = 'open' ORDER BY id")
-    parked_s3 = _query_rows(
-        conn, "SELECT * FROM findings WHERE status = 'parked' AND level = 'S3' ORDER BY id"
-    )
+    identity = state_db.repo_identity(repo_path)
+    with state_db._one_moment(conn):
+        product_id = state_db.product_of(conn, identity)
+        open_items, parked_s3, _closed = state_db.product_rows(conn, product_id)
+        snapshot_bytes, _body, unread = work_cli.snapshot_to_write(
+            conn, dest_dir, time.time(), identity=identity)
 
     if items is None:
         bullets = _derive_default_items(open_items, parked_s3, milestone_id)
@@ -669,8 +658,6 @@ def distill_milestone(
             "rendered DELTA-m%s.md failed validation: %s" % (milestone_id, "; ".join(delta_errs))
         )
 
-    snapshot_bytes = _export_snapshot_bytes(conn)
-
     if out_dir is not None:
         _ensure_real_dir(dest_dir)
     _ensure_real_dir(snapshot_dir)
@@ -688,7 +675,7 @@ def distill_milestone(
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
 
-    return {
+    result = {
         "milestone": milestone_id,
         "state_path": state_path,
         "delta_path": delta_path,
@@ -697,3 +684,6 @@ def distill_milestone(
         "open_work_items": len(open_items),
         "parked_s3_findings": len(parked_s3),
     }
+    if unread:
+        result["standing_snapshot"] = unread
+    return result

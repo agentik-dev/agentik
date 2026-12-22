@@ -59,7 +59,7 @@ HARNESS_ONLY_SUMMARIES = {
     "batch-merge": "runs agentik session gate train, arguments passed through",
     "work": "import, list, inspect, and close SQLite-backed work items",
     "findings": "list and update severity levels on SQLite-backed findings",
-    "state": "export deterministic SQLite operational state snapshots",
+    "state": "export the SQLite operational state's snapshot, or restore it with import",
     "repo": "list and verify repository postures, instruction files, and leases",
     "target": "register and verify external target stubs with zero target footprint",
     "search": "search repo-scoped SQLite FTS5 records and optional Markdown",
@@ -292,7 +292,14 @@ def cmd_milestone(args, out, err):
                     result["parked_s3_findings"],
                 ),
             },
-        ],
+        ]
+        + (
+            # R5: the line `state export` prints where the snapshot that stood was replaced unread
+            [{"state": "warn", "label": "standing_snapshot",
+              "finding": distill.work_cli.STANDING_REPLACED + result["standing_snapshot"]}]
+            if result.get("standing_snapshot")
+            else []
+        ),
         passed=4,
         all_rows=True,
     )
@@ -749,6 +756,10 @@ def build_parser():
     p_wimp.add_argument("root", nargs="?", default=None)
     p_wimp.add_argument("--db", default=None)
     p_wimp.add_argument("--records-repo", default=None)
+    p_wimp.add_argument("--dry-run", action="store_true", default=False,
+                        help="run the import into a copy of the store and write nothing")
+    p_wimp.add_argument("--replay", action="store_true", default=False,
+                        help="import, export, restore and import again in throwaway stores")
     p_wimp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     for wsub in ("list", "status"):
         p_wls = wsubs.add_parser(wsub, help="show SQLite work items joined with live worktrees and gate_jobs")
@@ -758,12 +769,24 @@ def build_parser():
         p_wls.add_argument("--repo-dir", action="append", dest="repo_dirs", default=None)
         p_wls.add_argument("--db", default=None)
         p_wls.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        if wsub == "status":
+            for flag, words in (("--handbacks", "the hand-backs that wait for a ruling"),
+                                ("--lines", "the landing line of each ready row"),
+                                ("--check", "exit 1 where a row's records contradict git"),
+                                ("--closed", "with --json, the closed rows too")):
+                p_wls.add_argument(flag, action="store_true", default=False, help=words)
     p_wshow = wsubs.add_parser("show", help="inspect one work item by key")
     p_wshow.add_argument("key")
     p_wshow.add_argument("--repo", default=None)
     p_wshow.add_argument("--repo-dir", action="append", dest="repo_dirs", default=None)
     p_wshow.add_argument("--db", default=None)
     p_wshow.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_word = wsubs.add_parser("order", help="print the build order the store holds")
+    p_word.add_argument("--markdown", action="store_true", default=False,
+                        help="print it as HANDOFF.md's table")
+    p_word.add_argument("--repo", default=None)
+    p_word.add_argument("--db", default=None)
+    p_word.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p_wclose = wsubs.add_parser("close", help="close a work item and record UTC closed_at")
     p_wclose.add_argument("key")
     p_wclose.add_argument("--status", default="closed")
@@ -798,6 +821,17 @@ def build_parser():
     p_sexp.add_argument("product_repo", nargs="?", default=None)
     p_sexp.add_argument("--db", default=None)
     p_sexp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_simp = ssubs.add_parser("import", help="restore state/snapshot-open.json into the store; reopens nothing")
+    p_simp.add_argument("product_repo", nargs="?", default=None)
+    p_simp.add_argument("--records-repo", default=None,
+                        help="the product repository's records name (default: its folder's name)")
+    p_simp.add_argument("--db", default=None)
+    p_simp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_sbak = ssubs.add_parser("backup", help="write the whole store, every product's records, to a new file outside git")
+    p_sbak.add_argument("dest")
+    p_sbak.add_argument("--db", default=None)
+    p_sbak.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     p_repo = subs.add_parser("repo", help=HARNESS_ONLY_SUMMARIES["repo"])
     p_repo.add_argument("--json", action="store_true", default=False)
