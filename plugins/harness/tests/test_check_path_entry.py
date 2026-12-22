@@ -164,8 +164,9 @@ class CheckPathEntryTest(unittest.TestCase):
     def test_a4_relative_plugin_root(self):
         self.stub(os.path.join(self.work, "plug", "bin"), "planted")
         self.plugin("plug")
-        self.run_cmd(SYSTEM_PATH, "status", "--check")
+        rc, out, err = self.run_cmd(SYSTEM_PATH, "status", "--check")
         self.assertFalse(self.ran("planted"))
+        self.assertEqual((rc, out, err), (0, "", ""))
 
 
 if __name__ == "__main__":
