@@ -1,7 +1,11 @@
 #!/usr/bin/python3
-"""root-tests: the root's own tests, each file of tests/ in a process of its own.
+"""root-tests: a folder's tests, each file of its tests/ in a process of its own.
 
-Usage: root-tests        from the repository's top, no argument
+Usage: root-tests [--first FILE ...]
+
+Run from the folder that holds tests/: the repository's top, or a component's (commons' Makefile
+calls it by path; there is one copy). --first names the files that start first, in that order, in
+place of the root's own list; a name that is no file there is said, and is no red.
 
 What runs is what `python3 -m unittest discover -s tests` finds, and the run proves it: a first
 process lists that command's test ids, each file's process runs the same command with its own
@@ -23,7 +27,7 @@ below this one, removes that folder and ends this one by the same signal; an err
 own, its closed output included, ends them and removes it too. The processes stay in the caller's
 process group, so the gate's memory sample and its kill reach them.
 
-Exits: 0 when every listed test ran once and passed, 1 otherwise, 2 on an argument.
+Exits: 0 when every listed test ran once and passed, 1 otherwise, 2 on any other argument.
 """
 import collections
 import fnmatch
@@ -39,8 +43,8 @@ import unittest
 
 TESTS, PATTERN, MOST = "tests", "test*.py", 4
 STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-# The files that take the longest, slowest first, so that none starts last; the others follow by
-# size. A name that is wrong or gone costs time and nothing else.
+# The root's files that take the longest, slowest first, so that none starts last; the others follow
+# by size. A name that is wrong or gone costs time and nothing else.
 SLOW = ("test_root_hygiene.py", "test_root_index_inputs.py", "test_root_attributes.py",
         "test_root_gates.py", "test_root_link_reach.py", "test_affected.py", "test_root_links.py")
 
@@ -162,7 +166,7 @@ class Part(object):
             if each.startswith("unittest.loader._FailedTest."):
                 said.append("%s: does not import" % each.rsplit(".", 1)[1])
         said += [each for each in self.rows("bad") if "unittest.loader._FailedTest" not in each]
-        if not said and code:
+        if not said and code and (code != 5 or self.rows("start")):   # 5, from 3.12: ran no test
             said.append("%s: exit %d with no failing test" % (name, code))
         return said
 
@@ -218,9 +222,9 @@ def say(line, raw=b""):
         sys.stdout.buffer.flush()
 
 
-def files():
-    """The names of the files discover loads, in tests/ and each package below it, the slow ones
-    first. One name in two folders is one entry: discover takes both by that pattern."""
+def files(first):
+    """The names of the files discover loads, in tests/ and each package below it, those of first
+    at the front. One name in two folders is one entry: discover takes both by that pattern."""
     size = collections.Counter()
     for folder, below_it, names in os.walk(TESTS):
         if folder != TESTS and "__init__.py" not in names:
@@ -229,7 +233,7 @@ def files():
         for name in names:
             if fnmatch.fnmatch(name, PATTERN) and name[:-3].isidentifier():
                 size[name] += os.path.getsize(os.path.join(folder, name))
-    return sorted(size, key=lambda f: (SLOW.index(f) if f in SLOW else len(SLOW), -size[f], f))
+    return sorted(size, key=lambda f: (first.index(f) if f in first else len(first), -size[f], f))
 
 
 def judge(listed, empty, parts):
@@ -249,7 +253,7 @@ def judge(listed, empty, parts):
     return said
 
 
-def run(folder, most, live):
+def run(folder, most, live, first_files):
     """The reasons the run is red. live holds the parts that run, for the caller to end where this
     raises."""
     began, done = time.monotonic(), []
@@ -278,7 +282,7 @@ def run(folder, most, live):
         return ["discover -s %s: the listing ended with exit %d" % (TESTS, first.proc.returncode)]
     if not listed:
         return ["discover -s %s: finds no test" % TESTS]
-    queue = files() if most > 1 else [""]
+    queue = files(first_files) if most > 1 else [""]
     while queue or live:
         while queue and len(live) < most:
             live.append(Part(folder, 1 + len(done) + len(live), queue.pop(0), most == 1))
@@ -301,13 +305,19 @@ def run(folder, most, live):
 def main(argv):
     if argv[:1] == ["--worker"]:
         return worker(*argv[1:])
-    if argv:
-        sys.stderr.write("root-tests: takes no argument; AGENTIK_CPUS sets the processes\n")
+    first = SLOW
+    if argv[:1] == ["--first"]:
+        first = argv[1:]
+        for name in sorted(set(first) - set(files(()))):
+            say("root-tests: --first: no file of %s/ is %s" % (TESTS, name))
+    elif argv:
+        sys.stderr.write("root-tests: takes --first FILE ... and no other argument; AGENTIK_CPUS "
+                         "sets the processes\n")
         return 2
     folder, live = tempfile.mkdtemp(prefix="root-tests-"), []
     try:
         try:
-            said = run(folder, jobs(os.environ, os.cpu_count()), live)
+            said = run(folder, jobs(os.environ, os.cpu_count()), live, first)
         finally:   # none is left but where run raised; one polled as ended has no process
             end_all([part.proc.pid for part in live if part.proc.returncode is None])
     finally:
