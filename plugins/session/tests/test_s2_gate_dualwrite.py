@@ -219,11 +219,11 @@ def test_the_row_comes_after_the_line_and_the_queue(tmp_path, monkeypatch, name)
     w = World(tmp_path)
     make_store(w)
     real, seen, pruned = state_db.upsert_gate_result, [], []
-    def upsert(conn, result, path):
+    def upsert(conn, result, path, **more):
         gid = result["id"]
         seen.append((gid, os.path.exists(path), (gate._queue(w.root) / f"{gid}.json").exists(),
                      (gate._inbox(w.root, "s1") / f"{gid}.json").exists(), gid in pruned))
-        return real(conn, result, path)
+        return real(conn, result, path, **more)
     prune = gate._prune
     monkeypatch.setattr(state_db, "upsert_gate_result", upsert)
     monkeypatch.setattr(gate, "_prune", lambda root, now: (

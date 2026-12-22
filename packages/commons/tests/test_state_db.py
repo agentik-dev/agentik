@@ -880,6 +880,25 @@ class TestCoverage(Base):
         self.assertEqual([i[0] for i in record[2]], [UNKEPT])
         self.same(upsert, record)
 
+    def test_w53_a_repository_the_caller_read_is_not_asked_of_git_again(self):
+        """The gate reads it before its job's result: the row is the one git's answer gives, and
+        a repository it could not read is null, as an import leaves it."""
+        repo = self.tmp / "made-up-repo"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, timeout=30)
+        doc, path = dict(result(), repo=str(repo), **WHOLE), str(self.tmp / "result.json")
+        read, got = state_db.gate_target(str(repo)), []
+        for n, more in enumerate(({}, {"target": read}, {"target": None})):
+            c = state_db.open(str(self.tmp / ("handed-%d.db" % n)))
+            self.conns.append(c)
+            with mock.patch.object(state_db, "gate_target", return_value=read) as asked:
+                state_db.upsert_gate_result(c, doc, path, **more)
+            self.assertEqual(asked.call_count, 0 if more else 1)
+            cur = c.execute("SELECT * FROM gate_jobs")
+            got.append(dict(zip([d[0] for d in cur.description], cur.fetchone())))
+        self.assertIsNotNone(got[0]["target_repo_id"])
+        self.assertEqual(got[1], got[0])
+        self.assertEqual(got[2], dict(got[0], target_repo_id=None))
+
     def test_v6_ten_thousand_names_are_kept_by_their_bytes(self):
         """The stored text of the four is `MAX_RESULT_BYTES` at most; no count of names is."""
         names = ["c"] * 10000

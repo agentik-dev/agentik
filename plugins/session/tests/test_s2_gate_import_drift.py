@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1499,3 +1500,123 @@ def test_a_finished_reclaim_and_a_finished_job_hold_no_other_verb(m_, monkeypatc
         assert [e["id"] for e in gate.entries(w.root)] == [gid]
         assert gate.reclaim_open(w.root) is None
         assert deliver.hold(str(w.repo), w.root, dict(os.environ)) is None
+
+
+# ---- the row's repository is read with git before the job's result ----------------------------
+
+TARGET = ("SELECT (SELECT identity FROM repositories WHERE id = target_repo_id) FROM gate_jobs "
+          "WHERE job_id = ?")
+
+
+def target_of(db, gid):
+    with contextlib.closing(sqlite3.connect(str(db))) as c:
+        return c.execute(TARGET, (gid,)).fetchone()[0]
+
+
+def slow_git(monkeypatch, tmp_path, delay) -> Path:
+    """A `git` first on PATH that takes `delay` s for the call that names a repository, and
+    writes a line for each such call."""
+    folder, calls = tmp_path / "slow-git", tmp_path / "git-calls"
+    folder.mkdir()
+    git = folder / "git"
+    git.write_text("#!/bin/sh\ncase \"$*\" in *--git-common-dir*) echo call >> '%s'; sleep %s;; "
+                   "esac\nexec '%s' \"$@\"\n" % (calls, delay, shutil.which("git")))
+    git.chmod(0o755)
+    monkeypatch.setenv("PATH", "%s:%s" % (folder, os.environ["PATH"]))
+    return calls
+
+
+def late_writer(monkeypatch, db, after):
+    """Another writer takes the store's lock once the runner has opened the store, so the
+    runner's own write ends at the busy timeout."""
+    real, held = state_db.open, []
+
+    def opened(path, *a, **kw):
+        conn = real(path, *a, **kw)
+        if not kw.get("readonly") and not held:
+            held.append(sqlite3.connect(str(db), isolation_level=None))
+            after.callback(held[0].close)
+            held[0].execute("BEGIN IMMEDIATE")
+        return conn
+    monkeypatch.setattr(state_db, "open", opened)
+    return held
+
+
+@pytest.mark.parametrize("delay", ["1.5", "3"])
+def test_a_waiter_at_work_prints_the_failed_store_write_with_a_slow_git(
+        m_, monkeypatch, tmp_path, delay):
+    """R10 whatever git takes: the runner's store write is not held by a git call."""
+    db = make_store(m_)
+    calls = slow_git(monkeypatch, tmp_path, delay)
+    slow_store(monkeypatch)
+    with contextlib.ExitStack() as after:
+        held = late_writer(monkeypatch, db, after)
+        rc, out, err, gid, _ = finished_under_a_waiter(m_, tmp_path)
+    assert len(held) == 1 and calls.read_text() == "call\n"
+    assert (rc, out) == (0, gate.wait_line(m_.result(gid)) + "\n")
+    assert err.count("\n") == 1 and err.startswith(f"gate {gid}: state.db not written: "), err
+
+
+@pytest.mark.parametrize("delay", ["1.5", "3"])
+def test_a_chains_line_is_not_held_by_a_slow_git(m_, monkeypatch, tmp_path, delay):
+    """A good store: the chain's line within 0.5 s of the result, the row with its repository."""
+    db = make_store(m_)
+    calls = slow_git(monkeypatch, tmp_path, delay)
+    gid = queue(m_, "a-chain")
+    work(m_)
+    line = gate.chain_inbox(m_.root, "a-chain") / f"{gid}.json"
+    after = line.stat().st_mtime - gate.result_path(m_.root, gid).stat().st_mtime
+    assert 0 <= after < 0.5, after
+    assert calls.read_text() == "call\n"
+    assert target_of(db, gid) == os.path.realpath(m_.repo)
+
+
+def asked(monkeypatch, w):
+    """Each ask for a job's repository: whether a result with no mark stood then."""
+    real, seen = state_db.gate_target, []
+
+    def ask(path):
+        seen.append(any(not (d / gate.STORE_ENDED).exists() for d in
+                        (p.parent for p in gate.gate_dir(w.root).glob("*/result.json"))))
+        return real(path)
+    monkeypatch.setattr(state_db, "gate_target", ask)
+    return seen
+
+
+@pytest.mark.parametrize("road", ["run", "no_start", "caller", "drop", "rerun"])
+def test_a_jobs_repository_is_read_once_before_its_result(m_, monkeypatch, road):
+    w = m_
+    db = make_store(w)
+    seen = asked(monkeypatch, w)
+    gid = queue(w)
+    if road == "no_start":
+        w.plan["a"] = OSError("made up")
+    if road == "caller":
+        gate.cancel(w.root, gid)
+    if road == "rerun":                                 # one taken out of the queue
+        amend(w, gid, rerun_of="20261029-120000-9", flaked=w.t)
+    if road in ("drop", "rerun"):
+        assert gate.drop(w.root, gid, w.fx())[0] == 0
+    else:
+        work(w)
+    assert seen == [False] and target_of(db, gid) == os.path.realpath(w.repo)
+
+
+def test_a_dead_runners_result_has_its_row_with_no_git(m_, monkeypatch):
+    """The next runner finds the result there: its row has no repository until the import."""
+    w = m_
+    db = make_store(w)
+    gid = queue(w)
+    dies_at(monkeypatch, state_db, "upsert_gate_result", w)
+    seen = asked(monkeypatch, w)
+    work(w)
+    assert seen == [] and [r[0] for r in rows(db)] == [gid] and target_of(db, gid) is None
+    assert run("gate", "import-results")[:2] == (0, "imported 1\n")
+    assert target_of(db, gid) == os.path.realpath(w.repo)
+
+
+def test_no_store_asks_git_nothing(m_, monkeypatch):
+    seen = asked(monkeypatch, m_)
+    queue(m_)
+    work(m_)
+    assert seen == []
